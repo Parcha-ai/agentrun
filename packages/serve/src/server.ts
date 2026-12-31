@@ -323,6 +323,7 @@ import { emailHookTools } from "./email-hook.js";
 import { PAYLOAD_KEPT_BYTES } from "./trigger-adapter.js";
 import { checkWorkflowPackage, choiceUnrunnable, type Package, packageModel, packageTiers, readPackages, type ShellHere, TEMPLATES_DIR, TemplateRegistry, type TemplatesDeps } from "./templates.js";
 import { templatePreparation } from "./template-prepare.js";
+import { namedShell } from "./default-sandbox.js";
 import { applyImported, deleteTemplate, dropRemovedUploads, importTemplate, loadImported, type TemplateImportDeps } from "./template-import.js";
 import { Marketplace, marketplaceUrlOf } from "./marketplace.js";
 import { GITHUB_HOSTS, IMPORT_LIMITS } from "./template-source.js";
@@ -1204,6 +1205,8 @@ function capabilitiesWith(env: NodeJS.ProcessEnv, maxRuns: number, harnesses: Ha
       files_from_run: false as boolean,
       /** The run read says `not_exportable` `files_incomplete` where the run does not have the files it was started with. */
       run_files_incomplete: true,
+      /** POST /templates/{template}/apply, its dry run too, takes `default_sandbox` from a server token (default-sandbox.ts). */
+      default_sandbox: true,
       run_mcp_grants: true,
       media_program: false,
       inline_media_program: false,
@@ -4202,7 +4205,8 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     needAgent, triggersOf: (id) => store.triggers.list(id), agentWorkspace: (id) => store.agents.workspace(id),
     loginNow, refuseHarness, packageHarness, hasKey: (name) => Boolean(secret(name, storedKeys)),
     savedSources: (workspace) => [...metaSeen(workspace)].map(([name, meta]) => ({ name, ...meta.source })),
-    shellHere,
+    shellHere, runnerShellNow, revisionsOf: (id) => store.agents.revisions(id),
+    shellNamed: (provider, where) => namedShell(provider, { providers: claimRegistry().PROVIDERS, ready: (computer) => computerReady(computer, { reading: true, ...where }), givesShell: async (computer) => (await shellOf(computer)) === "computer", tools: [...shellTools("computer")] }),
     checkChoice: (choice) => choiceUnrunnable(env, choice, offers.find((offer) => offer.id === choice.harness)),
     pickModel: (model, harness) => packageModel(env, model, harness),
     pickTiers: (model, harness, own) => packageTiers(env, model, harness, own),
@@ -4593,7 +4597,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   const sealedModelLogins = modelLoginStore({ archil, byHost, onStore: turnOn("model_login", "the sealed model login") });
 
   const { applyRoute, listTemplates, listMarketplaceTemplates, getTemplate, getTemplateSample, importRoute, deleteRoute } = templateCatalogRoutes({
-    bodyOf, keyedMake, agentNamed: (id) => getAgent(store, id), applyTemplate, resumeApply, mayHoldSecrets,
+    bodyOf, byServerToken, keyedMake, agentNamed: (id) => getAgent(store, id), applyTemplate, resumeApply, mayHoldSecrets,
     uploadBody: (req) => bodyOf(req, TEMPLATE_UPLOAD_BODY),
     importPackage: (body, signal) => importTemplate(importDeps, body, signal),
     deletePackage: (id, sha) => deleteTemplate(importDeps, id, sha),

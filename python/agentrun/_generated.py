@@ -12653,6 +12653,7 @@ class Features(_FeaturesRequired, total=False):
     files_from_run: bool
     existing_computer: bool
     run_files_incomplete: bool
+    default_sandbox: bool
     run_mcp_grants: bool
     media_program: bool
     inline_media_program: bool
@@ -13497,6 +13498,7 @@ class ApplyTemplateBody(TypedDict, total=False):
     overrides: ApplyTemplateBodyOverrides
     revision: str
     sha: str
+    default_sandbox: str
 
 
 class ApplyTemplateBodyOverrides(TypedDict, total=False):

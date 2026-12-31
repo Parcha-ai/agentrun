@@ -889,6 +889,7 @@ export interface components {
     files_from_run?: boolean;
     existing_computer?: boolean;
     run_files_incomplete?: boolean;
+    default_sandbox?: boolean;
     run_mcp_grants?: boolean;
     media_program?: boolean;
     inline_media_program?: boolean;
@@ -2623,6 +2624,7 @@ export interface operations {
       };
       revision?: string;
       sha?: string;
+      default_sandbox?: string;
     };
     answer: {
       template: string;
