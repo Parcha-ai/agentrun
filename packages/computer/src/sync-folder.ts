@@ -1393,6 +1393,7 @@ export class FolderSync {
 		const path = dir === "" ? this.#root : `${this.#root}/${dir}`;
 		const options = signal ? { signal } : {};
 		const wentSince = (code: ComputerErrorCode) => code === "not_found" || code === "not_dir";
+		let ownMode: number | undefined;
 		for (let asked = 1; ; asked++) {
 			const page = await this.#client.call("files.list", { path, depth: 1, offset: 0 }, options);
 			// A socket or a fifo is not the folder's (#list), so one that holds those alone is empty.
@@ -1404,10 +1405,13 @@ export class FolderSync {
 			if (wentSince(code)) return ok("empty");
 			const unlisted = !page.ok && code === "invalid" && dir !== "" && !this.#holdsUnder(dir);
 			if (code !== "denied" && !unlisted) return lookFailed(code);
-			if (asked === 2) return ok(unlisted ? "unlisted" : "unreadable");
+			if (asked === 2 && unlisted) return ok("unlisted");
+			// Denied after an `invalid`: the folder's own only where its mode shuts someone out, as at the first.
+			if (asked === 2) return ownMode !== undefined && shutsOut(ownMode) ? ok("unreadable") : lookFailed(code);
 			const own = await this.#client.call("files.stat", { path, follow: false }, options);
 			if (own.ok ? own.value.type !== "dir" : wentSince(own.error.code)) return ok("empty");
 			if (!own.ok || (!unlisted && !shutsOut(own.value.mode))) return lookFailed(code);
+			ownMode = own.value.mode;
 		}
 	}
 
