@@ -1,6 +1,6 @@
 // The starts of a new computer in place of a lost one that failed, in a row, in one turn of the run: how long the next one
 // waits, and how many there are at most. The count belongs to the turn, not to the claim: a runner that takes the turn up
-// reads what the ones before it counted (a settings row, written at each failed start, that names its turn), and a turn that
+// reads what the ones before it counted, and when the next may begin (a settings row, written at each failed start, that names its turn), and a turn that
 // a message or a wake began counts from nothing, whatever an earlier turn left.
 import type { Settings } from "../store/index.js";
 import { lostStartsKeyOf } from "../store/lost-starts-key.js";
@@ -40,12 +40,14 @@ export function lostStarts({ settings, runId, resumed, turn, pausesMs = LOST_STA
   const read = (): Promise<void> =>
     (earlier ??= (async () => {
       const kept = resumed ? await settings?.get(key).catch(() => undefined) : undefined;
-      const { failed, turn: of } = (kept ?? {}) as { failed?: unknown; turn?: unknown };
+      const { failed, turn: of, from: next } = (kept ?? {}) as { failed?: unknown; turn?: unknown; from?: unknown };
       if (of !== turn) return;
       if (typeof failed !== "number" || !Number.isSafeInteger(failed) || failed < 1) return;
       count = failed;
       written = true;
+      // Counted from the failed start, not from this read; never longer than one wait, whatever the other runner's clock said.
       wait();
+      if (typeof next === "number") from = Math.min(from, next);
     })());
   return {
     async may() {
@@ -59,7 +61,7 @@ export function lostStarts({ settings, runId, resumed, turn, pausesMs = LOST_STA
       count += 1;
       wait();
       written = true;
-      await settings?.put(key, { failed: count, ...(turn === undefined ? {} : { turn }) }).catch(() => undefined);
+      await settings?.put(key, { failed: count, from, ...(turn === undefined ? {} : { turn }) }).catch(() => undefined);
     },
     async done() {
       await earlier;

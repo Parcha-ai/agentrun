@@ -305,6 +305,9 @@ export interface ComputerForClaimDeps {
    *  before the computer is sent anything (false). Meanwhile the claim holds nothing that is at work, so a runner that
    *  drains hands the run on (LoopDeps.heldForClients). Absent: nothing is told. */
   readonly onPauseWait?: (waiting: boolean) => void;
+  /** Told since when (ms, its last answer) the claim's computer gives no sign of life while it is tried again, once that is
+   *  SILENT_SAID_MS, and undefined once it answers, or another takes its place, or it is given up. Absent: nothing is told. */
+  readonly onComputerSilent?: (since: number | undefined) => void;
   /** Told each time the claim's current sandbox is found lost, with serve's words for the loss (never the provider's).
    *  A caller whose calls come from outside the run's tool calls, where no new one is started in its place (lostAware), lets
    *  the claim go here and makes another: a Codex pane's sandbox (pane-loop.ts). Absent: nothing is told. */
@@ -1684,8 +1687,15 @@ type Renewal = {
   quiet(held: ProviderComputer, said: Quiet): void;
   /** `held`'s time ended, at that last answer. */
   untimed(held: ProviderComputer): Promise<void>;
+  /** `held` left a second connection unanswered too, as it does at each try until it answers. None: the claim lets go of
+   *  its computer, so nobody waits for it any more. */
+  silent(held: ProviderComputer | undefined): void;
 };
 
+/** A computer that gave no sign of life for this long is told as silent (ComputerForClaimDeps.onComputerSilent). */
+export const SILENT_SAID_MS = 60_000;
+/** How often a computer told as silent is looked at for an answer that came meanwhile. */
+const SILENCE_LOOK_MS = 1_000;
 /** An answer this recent is a sign of life by itself: the computer is not asked for another. */
 const FRESH_MS = 2_000;
 /** A call unanswered for `seconds`, by its method: `box`, whether the computer itself answered then; or `then`, its end:
@@ -2056,7 +2066,7 @@ function lostAware(first: ProviderComputer | undefined, renewal: Renewal): Provi
         quiet.add(held);
         renewal.quiet(held, { call: method, seconds: seconds(), box: silent >= 2 ? "silent" : "answers" });
       }
-      if (silent >= 2) await relink(held);
+      if (silent >= 2 && !(await relink(held)) && !ended) renewal.silent(held);
       if (!ended) next(n + 1);
     };
     const next = (n: number): void => {
@@ -2336,6 +2346,7 @@ function lostAware(first: ProviderComputer | undefined, renewal: Renewal): Provi
       const waiting = held && cutOf(held);
       record({ type: "released" });
       askNoMore();
+      renewal.silent(undefined);
       // The wait ends with the claim: nothing connects to the computer again, and its delete goes out now.
       waiting?.stop.abort();
       if (held && !waiting && !lost.has(held) && (await silentFor(held)) === 0) letGoAlive.add(held);
@@ -2982,6 +2993,27 @@ export async function computerForClaim(
   /** The new one being asked for: the claim's `times`th, how many made for it had ended, and whether the request it is
    *  asked for under now has a mount credential of its own. */
   let renewing = { times: 0, ended: 0, keyed: false };
+  /** The silence told now (ComputerForClaimDeps.onComputerSilent), and the look that ends it at the computer's next answer. */
+  let silence: { readonly held: ProviderComputer; readonly since: number; readonly look: NodeJS.Timeout } | undefined;
+  /** Ends the silence told of `held`, or of whichever one, when none is given. */
+  const silenceOver = (held?: ProviderComputer): void => {
+    if (!silence || (held && silence.held !== held)) return;
+    clearInterval(silence.look);
+    silence = undefined;
+    deps.onComputerSilent?.(undefined);
+  };
+  /** Tells that `held` gives no sign of life, once its last answer is SILENT_SAID_MS ago. */
+  const saySilent = (held: ProviderComputer): void => {
+    const since = held.line.answeredAt();
+    if (!deps.onComputerSilent || Date.now() - since < SILENT_SAID_MS || (silence?.held === held && silence.since === since)) return;
+    if (silence) clearInterval(silence.look);
+    const look = setInterval(() => {
+      if (held.line.answeredAt() !== since) silenceOver(held);
+    }, SILENCE_LOOK_MS);
+    look.unref?.();
+    silence = { held, since, look };
+    deps.onComputerSilent(since);
+  };
   const renewalOf = (provider: ComputerProvider, entry: ProviderEntry, keys: Readonly<Record<string, string>>, specNow: () => Promise<ComputerSpec>, folder: MountKind | undefined, kind: MadeKind = "sandbox", untold?: readonly Untold[]): Renewal => ({
     provider,
     ...(untold ? { untold } : {}),
@@ -3075,6 +3107,7 @@ export async function computerForClaim(
       return again;
     },
     started: (name) => {
+      silenceOver();
       // A park after this keeps the new one, whose labels and mount are this claim's epoch's and disk's (a kept one taken
       // back carried its park's).
       if (keepable) {
@@ -3094,12 +3127,22 @@ export async function computerForClaim(
     mounts: folder === "archil",
     ...(deps.signal ? { signal: deps.signal } : {}),
     note: (words) => deps.onComputerNote?.(words),
-    asked: (held, tried, ms) => (deps.log ?? stderrLog)(logLine("computer_reconnect", { run: launch.runId, provider: entry.id, computer: held.ref.name, found: tried.is, ...(held.line.endedBy() ? { ended: held.line.endedBy() } : {}), ...(tried.is === "back" ? {} : { code: tried.error.code, ...(tried.error.standing ? { standing: tried.error.standing } : {}), ...(tried.error.goneReason ? { reason: tried.error.goneReason } : {}), ...(tried.error.refusal ? { refusal: tried.error.refusal } : {}) }), ms })),
+    asked: (held, tried, ms) => {
+      if (tried.is === "again") saySilent(held);
+      else silenceOver(held);
+      (deps.log ?? stderrLog)(logLine("computer_reconnect", { run: launch.runId, provider: entry.id, computer: held.ref.name, found: tried.is, ...(held.line.endedBy() ? { ended: held.line.endedBy() } : {}), ...(tried.is === "back" ? {} : { code: tried.error.code, ...(tried.error.standing ? { standing: tried.error.standing } : {}), ...(tried.error.goneReason ? { reason: tried.error.goneReason } : {}), ...(tried.error.refusal ? { refusal: tried.error.refusal } : {}) }), ms }));
+    },
     renewed: (held, how, ms) => (deps.log ?? stderrLog)(logLine("computer_line_renewed", { run: launch.runId, provider: entry.id, computer: held.ref.name, line: how, ms })),
-    quiet: (held, said) => (deps.log ?? stderrLog)(logLine("then" in said ? "computer_silent_over" : "computer_silent", { run: launch.runId, provider: entry.id, computer: held.ref.name, ...said, ...("box" in said && said.box === "silent" ? { level: "warn" } : {}) })),
+    quiet: (held, said) => {
+      if ("then" in said) silenceOver(held);
+      else if (said.box === "silent") saySilent(held);
+      (deps.log ?? stderrLog)(logLine("then" in said ? "computer_silent_over" : "computer_silent", { run: launch.runId, provider: entry.id, computer: held.ref.name, ...said, ...("box" in said && said.box === "silent" ? { level: "warn" } : {}) }));
+    },
     timed: (held, silentFor) => void signs.set(signOf(entry.id, held.ref.id), silentFor),
     letGoFound: () => letGoFound,
+    silent: (held) => (held ? saySilent(held) : silenceOver()),
     untimed: async (held) => {
+      silenceOver(held);
       if (unsized(entry.id)) lastHeard.set(signOf(entry.id, held.ref.id), now() - Math.max(0, Date.now() - held.line.answeredAt()));
       await meter?.stop(entry.id, held.ref.id);
     },

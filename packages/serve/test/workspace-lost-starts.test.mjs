@@ -14,6 +14,7 @@ import { CreateRequests } from "../../computer/dist/create-requests.js";
 import { ARCHIL_API_KEY_ROW, archilClaim, archilWorkspace, computerForClaim, localWorkspace, runKey } from "../dist/workspace/index.js";
 import { archilMount } from "../dist/workspace/archil-claim.js";
 import { lostStartsKeyOf } from "../dist/store/lost-starts-key.js";
+import { lostStarts } from "../dist/workspace/lost-starts.js";
 import { sweepMountRevokes } from "../dist/workspace/mount-revoke-left.js";
 import { removeRunMountTokens } from "../dist/workspace/archil-mount-credential.js";
 import { sealColumn, sealedAt } from "../dist/store/seal.js";
@@ -360,6 +361,23 @@ test("a new sandbox that stands only once the claim has let go is booked by noth
   await starting;
   assert.deepEqual([w.live.size, w.held.size, w.intervals.rows.get("modal\u0000c2").bookedMs], [0, 0, 0]);
   assert.equal(w.control.users.size, 0);
+});
+
+test("the wait after a failed start goes on over a change of runners, and begins again with none", async () => {
+  const kept = new Map();
+  const settings = { get: async (key) => kept.get(key), put: async (key, value) => void kept.set(key, value), remove: async (key) => void kept.delete(key) };
+  const clock = { now: 1_000_000 };
+  const runner = () => lostStarts({ settings, runId: "run-1", resumed: true, turn: 1, pausesMs: [0, 45_000], now: () => clock.now });
+  const first = runner();
+  await first.failed();
+  await first.failed();
+  clock.now += 30_000;
+  await assert.rejects(runner().may(), /may begin in 15 s/);
+  clock.now += 15_000;
+  await runner().may();
+  // A runner whose clock is behind waits no longer than the one wait.
+  clock.now -= 3_600_000;
+  await assert.rejects(runner().may(), /may begin in 45 s/);
 });
 
 test("a turn whose first runner is gone has all its starts, whatever the turn before it had counted", async (t) => {
