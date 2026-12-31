@@ -21,8 +21,11 @@ import { startFauxGateway } from "./fixtures/faux-gateway.mjs";
 import { streamingSandbox } from "./fixtures/streaming-sandbox.mjs";
 import { raw } from "./store-target.mjs";
 import { agent, scratch, serve, startInProcessRunner, withEnv } from "./support.mjs";
+import { dueWake } from "./goes-on-support.mjs";
 import { hookServer } from "./trigger-support.mjs";
-import { attachMessage, startRunFront, STOP_NOT_KEPT } from "../dist/runner/codex-run-front.js";
+import { launchBody } from "../dist/run-launch.js";
+import { attachMessage, startRunFront, STOP_NOT_KEPT, STOP_NOT_SURE } from "../dist/runner/codex-run-front.js";
+import { HELD_FOR_CLIENTS } from "../dist/runner/journal-kinds.js";
 import { MESSAGE_CHECK_FLOOR } from "../dist/runner/presence.js";
 import { Channel } from "../dist/runner/run-channel.js";
 import { mintSecret } from "../dist/standard-webhooks.js";
@@ -49,11 +52,12 @@ const NOTE = "stopped before any work on it began";
 
 /** The model of a test, a gateway: it answers "On say N: done." to a request whose newest words are "say N", and holds one whose
  *  newest words are "drop N" open for good, so a turn that was not stopped shows. */
-async function modelFor(t, usage) {
+async function modelFor(t, usage, more = {}) {
   const gateway = await startFauxGateway({
     usage,
     text: ({ body }) => `On ${wordsIn(body).at(-1)}: done.`,
     hang: ({ body }) => wordsIn(body).at(-1)?.startsWith("drop") === true,
+    ...more,
   });
   t.after(() => gateway.close());
   return { url: gateway.url, bodies: async () => gateway.requests.filter(({ method }) => method === "POST").map(({ body }) => body) };
@@ -196,10 +200,13 @@ async function talking(t, subject, { run: asks = {}, joins = true, ...more } = {
     await until(async () => (await server.store.runners.live(RUNNER_STALE_MS)).length > 0, "a runner says it is there");
     for (const row of await server.store.runners.live(RUNNER_STALE_MS)) await server.store.runners.put({ ...row, version: MESSAGE_CHECK_FLOOR });
   }
-  assert.equal((await server.api("POST", "/agents", agent("one", subject.agent))).status, 201);
-  const run = await server.api("POST", "/agents/one/runs", { input: { content: joins ? "" : "say 1" }, ...asks });
-  assert.equal(run.status, 202, JSON.stringify(run.body));
-  const id = run.body.run_id;
+  const started = async () => {
+    assert.equal((await server.api("POST", "/agents", agent("one", subject.agent))).status, 201);
+    const run = await server.api("POST", "/agents/one/runs", { input: { content: joins ? "" : "say 1" }, ...asks });
+    assert.equal(run.status, 202, JSON.stringify(run.body));
+    return run.body.run_id;
+  };
+  const id = await (subject.started ?? started)(server);
   const client = joins ? await dial(t, server, id, subject.cli) : undefined;
   const rows = async () => (await server.api("GET", `/runs/${id}/timeline?limit=500`)).body.rows;
   const texts = async (kind) => (await rows()).filter((row) => row.kind === kind).map((row) => row.text);
@@ -553,6 +560,28 @@ test("a stop kept for a message whose check stays out is answered in time with n
   passed();
   await until(() => wrote.length === 1, "the stop written all the same");
   assert.deepEqual([front.stopped(message), wrote], [true, [message]]);
+});
+
+test("a stop of the turn cuts it first, and is answered once it is on the run's record; where it is not there in time, or not taken, it is not said to be done, and the next one is", { timeout: 60_000 }, async (t) => {
+  const seen = [];
+  let keep;
+  const { stop, answered } = await frontWith(t, { submit: async () => {}, interrupt: async () => void seen.push("cut") }, { stopWaitMs: 300, pressed: async () => () => (seen.push("kept"), keep()) });
+  const turn = { turnId: "tu-1" };
+  const there = Promise.withResolvers();
+  keep = () => there.promise;
+  const first = stop(2, turn);
+  await until(() => seen.length === 2, "the stop goes to the record");
+  assert.deepEqual([seen, answered(2)], [["cut", "kept"], false]);
+  there.resolve();
+  assert.deepEqual((await first).result, {});
+  for (const [id, late] of [[3, () => new Promise(() => {})], [4, async () => { throw new Error("the store took no write"); }]]) {
+    keep = late;
+    const { result, error } = await stop(id, turn);
+    assert.deepEqual([result, error?.message], [undefined, STOP_NOT_SURE]);
+  }
+  keep = async () => {};
+  assert.deepEqual((await stop(5, turn)).result, {});
+  assert.deepEqual(seen, ["cut", "kept", "cut", "kept", "cut", "kept", "cut", "kept"]);
 });
 
 test("a message stopped while it waits and sent again under its id is one message, still stopped; a caller's own `stopped` reaches no message's row", { timeout: 300_000, skip: SUBJECTS["Claude Code"].skip }, async (t) => {
@@ -917,8 +946,9 @@ const turnsEnded = async (talk) => {
 };
 
 /** `subject`, its runs in processes of their own, on runners of the test's own: `closes()` closes the first, `next()` starts
- *  another. While `quiet`, a run's process tells its runner no more that its clients have a turn. */
-const onRunners = (t, subject, more) => {
+ *  another. While `quiet`, a run's process tells its runner no more that its clients have a turn. `runner`: more of each
+ *  runner's own options. */
+const onRunners = (t, subject, more, runner = {}) => {
   let server, close;
   const on = { quiet: false };
   const { expose } = Channel.prototype;
@@ -926,11 +956,11 @@ const onRunners = (t, subject, more) => {
   Channel.prototype.expose = function (name, target) {
     return expose.call(this, name, name !== "runner" || typeof target !== "function" ? target : (method, args, ...rest) => (on.quiet && method === "clients" && args[0] === false ? undefined : target(method, args, ...rest)));
   };
-  const start = async () => void (close = await startInProcessRunner(server.data, { faux: undefined, childRuns: { log: () => {} }, runnerTiming: { drainMs: 3_000 } }));
+  const start = async () => void (close = await startInProcessRunner(server.data, { faux: undefined, childRuns: { log: () => {} }, runnerTiming: { drainMs: 3_000 }, ...runner }));
   return Object.assign(on, {
-    subject: { ...subject, env: (model, t) => subject.env(model, t, more), served: async (one) => { server = one; await start(); await subject.served(one); } },
+    subject: { ...subject, env: (model, t) => subject.env(model, t, more), served: async (one) => { server = one; await start(); t.after(() => close()); await subject.served?.(one); } },
     closes: () => close(),
-    next: async () => { await start(); t.after(close); },
+    next: start,
   });
 };
 /** What the run's journal says of each turn Codex stopped: whether a person did. */
@@ -1389,3 +1419,138 @@ test("Claude Code: a stop while a request waits for the log to have the message 
   assert.equal(held.length, 1);
   assert.equal((await talk.texts("user_message")).filter((text) => text.includes("say 3")).length, 1, "say 3 on the timeline once");
 });
+
+/** A program at work in a command of "drop 2", on runners of the test's own. The run's computer ends that command once
+ *  `obeys` is called, and no sooner. `idleMs`: how long the run waits for its terminal before it pauses. `wakes`: it set a
+ *  wake in its first turn, so its pause takes one. */
+async function inCommand(t, name, { idleMs = 600_000, wakes = false } = {}) {
+  const subject = SUBJECTS[name];
+  const id = `run-${randomBytes(4).toString("hex")}`;
+  const obeys = Promise.withResolvers();
+  let folder;
+  let calls = 0;
+  const tool = ({ tools = [] }, of) => tools.map(({ name }) => name).find((name) => name === of || name?.endsWith(`__${of}`));
+  const ran = ({ messages, input }) => /"(tool_result|function_call_output)"/.test(JSON.stringify((messages ?? input).at(-1)));
+  const works = (body) => wordsIn(body).at(-1) === "drop 2" && tool(body, "bash") !== undefined && !ran(body);
+  const on = onRunners(t, {
+    ...subject,
+    env: async (...given) => {
+      const env = await subject.env(...given);
+      return { ...env, AGENTRUN_RUN_WAKES: "1", AGENTRUN_SERVE_CODEX_STANDIN: JSON.stringify({ command: process.execPath, ...JSON.parse(env.AGENTRUN_SERVE_CODEX_STANDIN ?? "{}"), attachGraceMs: 2_000, attachIdleMs: idleMs }) };
+    },
+    model: (t) => modelFor(t, undefined, {
+      call: ({ body }) => {
+        const id = `call_${(calls += 1)}`;
+        if (works(body)) return { name: tool(body, "bash"), id, input: { command: "echo began >> work.txt; for i in $(seq 1200); do echo on >> work.txt; sleep 0.1; done" } };
+        if (wakes && wordsIn(body).at(-1) === "say 1" && !ran(body)) return { name: tool(body, "wake"), id, input: { action: "set", reason: "Look again.", in_s: 36_000 } };
+        return undefined;
+      },
+      hang: ({ body }) => wordsIn(body).at(-1)?.startsWith("drop") === true && !works(body),
+    }),
+    // Kept as the server keeps them: a start's own check asks for a computer of the server's, and this one is the test's.
+    started: async ({ data, store }) => {
+      folder = runFolder(data, "one", id);
+      await store.agents.create({ id: "one", name: "one" }, { id: "rev-one", kind: "agentic", body: { instructions: "Answer.", ...subject.agent, tools: ["bash", ...(wakes ? ["wake"] : [])] } });
+      const model = subject.agent.model && { provider: "anthropic", modelId: subject.agent.model.split("/")[1] };
+      await store.runs.create({ id, agentId: "one", revisionId: "rev-one" }, { body: launchBody({ input: { content: "" }, title: "t", place: { mode: "runner" }, harness: subject.agent.harness, ...(model ? { model } : {}), caller: "token:default" }) });
+      return id;
+    },
+  }, name === "Codex" ? AS_CODEX : undefined, {
+    computerForClaim: async () => {
+      const box = streamingSandbox(folder);
+      const { overrides } = box.computer.computer;
+      const { "process.signal": signal } = overrides;
+      overrides["process.signal"] = async (args) => (await obeys.promise, signal(args));
+      return box;
+    },
+  });
+  const talk = await talking(t, on.subject, { runner: false });
+  const lines = async () => (await readFile(join(folder, "work.txt"), "utf8").catch(() => "")).split("\n");
+  const command = {
+    /** How many times it was begun. */
+    begun: async () => (await lines()).filter((line) => line === "began").length,
+    writes: async () => {
+      const { length } = await lines();
+      await pause(400);
+      return (await lines()).length > length;
+    },
+  };
+  const said = talk.say("drop 2");
+  await until(command.writes, "the command at work");
+  assert.equal(await said, undefined);
+  const stops = () => heldIn(talk, HELD_FOR_CLIENTS);
+  // `onRecord` waits less long than a program waits for its command (20 s): the stop is there before the turn ends.
+  return { ...on, talk, command, obeys: () => obeys.resolve(), posted: await talk.posted(), stops, onRecord: () => until(async () => (await stops()) === 1, "the stop on the record", 10_000) };
+}
+const reads = async (talk) => { const { status, state } = (await talk.api("GET", "")).body; return [status, state].join(); };
+
+for (const name of ["Claude Code", "Codex"]) {
+  const { skip } = claude;
+  for (const from of ["the page", "its terminal"]) test(`${name}: a stop is on the run's record at once, however long the turn's command takes to end; a message from ${from} meanwhile waits for that end, and is one request`, { timeout: 300_000, skip }, async (t) => {
+    const { talk, command, obeys, posted, stops, onRecord } = await inCommand(t, name);
+    const stopped = talk.stop();
+    await onRecord();
+    assert.equal(await command.writes(), true, "the command is not over");
+    const sent = from === "the page" ? talk.api("POST", "/messages", { content: "say 3" }) : talk.say("say 3");
+    await pause(1_000);
+    assert.deepEqual([await talk.posted(), await reads(talk)], [posted, "working,working"], "nothing starts beside the command");
+    obeys();
+    assert.equal(await stopped, SUBJECTS[name].stopped);
+    assert.equal((await sent)?.status, from === "the page" ? 202 : undefined);
+    await talk.over("say 3");
+    assert.deepEqual([await talk.posted(), (await talk.asked()).at(-1), await command.writes(), await command.begun(), await stops()], [posted + 1, "say 3", false, 1, 1]);
+  });
+
+  test(`${name}: a stopped turn whose command still runs: the run does not pause, and a wake that comes due waits, until the next message has its turn`, { timeout: 300_000, skip }, async (t) => {
+    const { talk, command, obeys, posted, stops, onRecord } = await inCommand(t, name, { idleMs: 500, wakes: true });
+    void talk.stop().catch(() => {});
+    await onRecord();
+    const became = await dueWake(talk.server, "one", talk.id);
+    const { runs } = talk.server.store;
+    await pause(2_000);
+    assert.deepEqual([(await became())[0], (await runs.get(talk.id)).state, await talk.posted(), await command.writes()], ["due", "running", posted, true]);
+    obeys();
+    await until(async () => (await runs.get(talk.id)).state === "parked", "the run paused");
+    assert.equal(await command.writes(), false);
+    await pause(1_500);
+    assert.deepEqual([(await became())[0], await talk.posted(), await stops()], ["due", posted, 1], "a stopped run stays stopped");
+    assert.equal((await talk.api("POST", "/messages", { content: "say 3" })).status, 202);
+    await talk.answered("say 3");
+    await until(async () => (await became())[0] === "sent", "the wake", 60_000);
+    await until(async () => (await talk.posted()) === posted + 2, "the wake's turn", 60_000);
+    assert.equal(await command.begun(), 1);
+  });
+
+  for (const [how, closes] of [["closes", true], ["loses the run", false]]) for (const behind of [true, false]) {
+    test(`${name}: a person's stop, and its runner ${how} while the turn's command still runs, ${behind ? "a message waiting" : "nobody writing"}: the turn stays stopped, and the next message is answered once`, { timeout: 300_000, skip }, async (t) => {
+      const { talk, command, obeys, posted, stops, onRecord, closes: close, next } = await inCommand(t, name);
+      void talk.stop().catch(() => {});
+      await onRecord();
+      if (behind) assert.equal((await talk.api("POST", "/messages", { content: "say 3" })).status, 202);
+      assert.equal(await command.writes(), true, "the command is not over");
+      if (closes) {
+        await close();
+        await next();
+      } else await lost(talk);
+      obeys();
+      if (!behind) {
+        await until(async () => (await talk.server.store.runs.get(talk.id)).runner !== null && (await reads(talk)) === "working,idle", "the run between turns", 90_000);
+        await pause(1_500);
+        assert.deepEqual([await talk.posted(), await command.writes()], [posted, false], "nothing is taken up");
+        assert.equal((await talk.api("POST", "/messages", { content: "say 3" })).status, 202);
+      }
+      await talk.over("say 3");
+      assert.deepEqual([await talk.posted(), (await talk.asked()).at(-1), await command.writes(), await command.begun(), await stops()], [posted + 1, "say 3", false, 1, 1]);
+      await settledOnce(talk);
+    });
+  }
+
+  test(`${name}: a runner closes on a command at work that nobody stopped: no stop is on the record, and the next runner goes on with the turn`, { timeout: 300_000, skip }, async (t) => {
+    const { talk, obeys, posted, stops, closes, next } = await inCommand(t, name);
+    await closes();
+    obeys();
+    await next();
+    await until(async () => (await talk.posted()) > posted, "the model asked again", 90_000);
+    assert.deepEqual([(await talk.asked()).at(-1), await stops()], ["drop 2", 0]);
+  });
+}

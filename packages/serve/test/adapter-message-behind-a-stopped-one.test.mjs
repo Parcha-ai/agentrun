@@ -4,6 +4,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { observed, queue, recorder, release, STEADY_LEASE, stores, until } from "./runner-support.mjs";
+import { raw } from "./store-target.mjs";
 
 const { startRunner } = await import("../dist/runner/runner.js");
 const { createAdapterLoop } = await import("../dist/runner/adapter-loop.js");
@@ -82,8 +83,8 @@ test("a message that comes while a stopped message's turn is still ending joins 
 });
 
 /** A run whose session is a stand-in at work on "Go.", ended by the test. `sent`: told as the first turn began; `steered`: a
- *  message was handed over. */
-async function atWork(t, { sent = () => {}, steered = () => {}, runCap } = {}) {
+ *  message was handed over; `marked`: what the session's own record says of a stop, where it keeps one and holds the message. */
+async function atWork(t, { sent = () => {}, steered = () => {}, marked, runCap } = {}) {
   const at = { opened: await stores({ runners: 1 }), seen: [], state: "new" };
   const { seen, opened } = at;
   let here = true;
@@ -92,12 +93,15 @@ async function atWork(t, { sent = () => {}, steered = () => {}, runCap } = {}) {
     check: () => [],
     async open(_spec, io) {
       let turn;
+      const begins = () => {
+        at.state = "running";
+        turn = new Promise((resolve) => (at.end = (status) => (io.onEvent({ type: "turn_end", status }), resolve({ status }))));
+      };
       return {
         get state() { return at.state; },
         async send(text) {
           await io.writer.append([{ kind: "stand-in.sent", data: null }]);
-          at.state = "running";
-          turn = new Promise((resolve) => (at.end = (status) => (io.onEvent({ type: "turn_end", status }), resolve({ status }))));
+          begins();
           seen.push(`turn ${text}`);
           if (seen.length === 1) sent(io);
         },
@@ -105,9 +109,13 @@ async function atWork(t, { sent = () => {}, steered = () => {}, runCap } = {}) {
           seen.push(`joined ${text}`);
           steered(io, id);
         },
-        holds: () => false,
-        async recover() { seen.push("taken up again"); },
+        holds: () => marked !== undefined,
+        async recover() {
+          begins();
+          seen.push("taken up again");
+        },
         async stopUnread() {},
+        ...(marked ? { stopMarked: async () => marked } : {}),
         async settleOpenTurn({ givenBack }) { at.state = "idle"; seen.push(`settled, ${givenBack.length} given back`); },
         turnEnd: () => turn,
         async interrupt() {},
@@ -124,7 +132,7 @@ async function atWork(t, { sent = () => {}, steered = () => {}, runCap } = {}) {
       attached: { held: () => here, used() {}, idle: () => false, stopped: () => false, begun: () => false },
     };
   });
-  const runner = startRunner({ store: observed(opened.runners[0], recorder()), createLoop, name: "runner-0", ...TIMING });
+  const runner = startRunner({ store: observed(opened.runners[0], recorder()), createLoop, name: "runner-0", ...TIMING, renewEveryMs: 1_000 });
   t.after(async () => {
     here = false;
     await runner.close().catch(() => {});
@@ -179,6 +187,55 @@ test("a message handed over while the turn's request waits to be let go is not i
   at.end("interrupted");
   await until(() => seen.length === 5, "the next turn", 20_000);
   assert.deepEqual(seen, ["turn Go.", "joined say 3", "asked", "settled, 1 given back", "turn say 3"]);
+  at.state = "idle";
+  at.end("completed");
+});
+
+/** The run lost to its runner as it stands: the next claim takes it up. */
+async function lost(opened) {
+  const db = await raw(opened.file);
+  await db.exec("UPDATE runs SET runner = NULL, claimed_until = 0, epoch = epoch + 1 WHERE id = 'run-1'");
+  await db.close();
+}
+
+for (const [whose, marked, given] of [["the run's record", undefined, 1], ["its session, whose own record of the stop goes first", { turn: ["input"], givenBack: [] }, 0]]) test(`a message no request had as the turn was stopped, the runner lost before the turn's end: it is the next turn as ${whose} says`, { timeout: 60_000 }, async (t) => {
+  const at = await atWork(t, { marked, steered: (io, id) => io.onEvent({ type: "message_taken", ids: [id], next: true }) });
+  const { seen, opened } = at;
+  await until(() => seen.length === 1, "the first turn", 20_000);
+  await sendCommand(opened.server, "run-1", { kind: "steer", body: { text: "say 3", message_id: NEXT } });
+  await until(() => seen.includes("joined say 3"), "the message is handed over", 20_000);
+  const keep = await at.escape();
+  await keep();
+  at.state = "open_turn";
+  await lost(opened);
+  at.end("interrupted");
+  await until(() => seen.some((one) => one.startsWith("settled")), "the next claim", 40_000);
+  await new Promise((resolve) => setTimeout(resolve, 1_000));
+  assert.deepEqual(seen, ["turn Go.", "joined say 3", `settled, ${given} given back`, ...(given ? ["turn say 3"] : [])]);
+  at.state = "idle";
+  at.end("completed");
+});
+
+test("a stop that is on the record as its turn completes all the same is no stop of it: what its session still holds is taken up by another runner", { timeout: 60_000 }, async (t) => {
+  const at = await atWork(t);
+  const { seen, opened } = at;
+  await until(() => seen.length === 1, "the first turn", 20_000);
+  const keep = await at.escape();
+  await keep();
+  at.state = "idle";
+  at.end("completed");
+  const ended = async () => {
+    const db = await raw(opened.file);
+    const rows = await db.all("SELECT record FROM pi_entries WHERE run_id = 'run-1' AND CAST(record AS TEXT) LIKE '%agentrun.turn.end%'");
+    await db.close();
+    return rows.length;
+  };
+  await until(async () => (await ended()) === 1, "the turn's end on the record", 20_000);
+  // A message its session took and no turn did: the session reads its turn open.
+  at.state = "open_turn";
+  await lost(opened);
+  await until(() => seen.length === 2, "another runner", 40_000);
+  assert.deepEqual(seen, ["turn Go.", "taken up again"]);
   at.state = "idle";
   at.end("completed");
 });
