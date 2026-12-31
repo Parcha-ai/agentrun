@@ -1591,7 +1591,7 @@ export function startRunner(options: RunnerOptions): Runner {
       if (data.state === "stopped" && root) {
         const entries = await journalEntries(journal, BACKGROUND_CONTEXT);
         unanswered = await unansweredMessages(journal, conversationId, entries, BACKGROUND_CONTEXT);
-        atWork = !restsAtPause(entries);
+        atWork = !(await restsAtPause(journal, BACKGROUND_CONTEXT));
         const withdrawn = withdrawnAnswers(entries, new Date(now()).toISOString(), withdrawnAs);
         mayWithdraw = withdrawn.length > 0;
         for (const answer of withdrawn) {

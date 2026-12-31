@@ -4216,7 +4216,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
             // pi's open turn is cut in its own record first, as a stop of its session cuts it: left there, the next message's
             // claim would go on with it (Reopened, below). Not cut in time, the end is not written over it. A run that
             // rests has no turn at work, and what stands in it stays.
-            if (spec.record === "loop" || cut.cancel || !restsAtPause(await journalEntries(gate.journal, context))) {
+            if (spec.record === "loop" || cut.cancel || !(await restsAtPause(gate.journal, context))) {
               const uncut = await cutOpenTurn(stopped);
               if (uncut) return uncut;
               // The old runner may have written pi's cut answer but lost its claim before the note. The untaken
@@ -6431,7 +6431,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
     // (neverWaits): the ask its park wrote is withdrawn with it.
     const byPerson = data.state === "stopped" || loopStop.snapshot.reason?.kind === "command" || specNow?.neverWaits !== undefined;
     // A cancel's calls read cancelled with their run; a stop's, withdrawn.
-    const atWorkNow = byPerson && !cliRecord && !restsAtPause(await journalEntries(theGate.journal, context));
+    const atWorkNow = byPerson && !cliRecord && !(await restsAtPause(theGate.journal, context));
     const unfinished = byPerson ? withdrawnAnswers(await entriesOf(theGate.journal, conversation.id, context), isoNow(), loopStop.snapshot.reason?.kind === "command" && loopStop.snapshot.reason.cancel ? "canceled" : "withdrawn") : [];
     // A CLI's call on the record from its gate and never sent (parked, or its runner gone before its send): its record ends
     // with the run's, in the same commit, saying it was not run (never interrupted: it never left). pi's nested calls

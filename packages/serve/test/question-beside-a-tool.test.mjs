@@ -357,11 +357,11 @@ async function open(t, harness, round, { approval = false, cap = false, lose = f
     /** `meanwhile`: done once the runner is gone and before the next one starts. */
     loseRunner: async (late, meanwhile) => {
       runners[0].kill();
-      await meanwhile?.();
       // A parked run may already have released its claim. Otherwise change only its deadline,
       // leaving the runner and epoch in place for the ordinary takeover.
       const [claim] = await server.runs.claimsOf(runners[0].name);
       if (claim) await server.renew(claim, { leaseMs: 0 });
+      await meanwhile?.();
       startOne(1, late);
     },
     answerWhileRunning: async (id = "m-1", more = {}) => {
@@ -1062,6 +1062,7 @@ const behindThePark = (round) => {
   };
   return { round, held: { write: wait, read: wait }, approval: true, stopped: true, parkSiblingsMs: 1_000 };
 };
+const resultsIn = (body) => (JSON.parse(body).messages ?? []).flatMap(({ content }) => (Array.isArray(content) ? content : [])).filter(({ type }) => type === "tool_result").map(({ content }) => (typeof content === "string" ? content : content.map(({ text }) => text).join("")));
 const asks = async (run) => (await run.recordOf()).filter((one) => one.kind === "agentrun.ask").length;
 describe("pi: a call whose turn was stopped before it began", { concurrency: 4 }, () => {
   const open_ = (t, { round, ...given }, more = {}) => open(t, "pi", round, { ...given, ...more });
@@ -1095,6 +1096,23 @@ describe("pi: a call whose turn was stopped before it began", { concurrency: 4 }
     const after = await run.look("after the next message");
     assert.deepEqual([after.state, after.words, run.ran, await asks(run)], ["ended", [0, 1], [], 1]);
     assert.equal(told(run, STOPPED_NOT_RUN), 2, "both calls of the stopped turn");
+  });
+  for (const twice of [false, true]) test(`one that needs approval beside one that runs${twice ? ", the run claimed twice" : ""}: neither runs again, and the next message is asked once`, { timeout: 120_000 }, async (t) => {
+    let run;
+    run = await open(t, "pi", ["read-1", "write-1"], { approval: true, stopped: true, lose: true, held: { write: () => until(() => run?.ran.length === 1, "the other call running") } });
+    await run.untilSeen(async () => run.ran.length === 1 && (await asks(run)) === 1, "asked, the other call running");
+    await run.loseRunner(undefined, async () => {
+      await run.command("stop", {});
+      if (twice) await run.claimAndLose();
+    });
+    await run.look("stopped");
+    await run.reopen();
+    await until(() => run.llm.seen.length === 2, "the model asked with the next message", 30_000);
+    const after = await run.look("after the next message");
+    t.diagnostic(`the results the model was sent: ${JSON.stringify(resultsIn(run.llm.seen.at(-1)))}`);
+    assert.deepEqual([after.state, after.words, run.ran, await asks(run)], ["ended", [0, 1], ["read-1.md"], 1]);
+    assert.deepEqual(after.calls, ["read:failed", "write:failed"]);
+    bookedOnce(await run.recordOf());
   });
   test("stopped by an earlier version, both calls are answered as not run with the next message", { timeout: 120_000 }, async (t) => {
     const run = await open_(t, behindThePark(["write-1", "write-2"]), { lose: true, oldEnd: true });

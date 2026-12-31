@@ -1,10 +1,11 @@
 import type { Context } from "@earendil-works/chord/context";
-import type { Conversation, Harness, SubmissionRecord } from "@earendil-works/pi-durable";
+import type { Conversation, EntryRecord, Harness, SubmissionRecord } from "@earendil-works/pi-durable";
 import type { AdapterSession, ModelRequest } from "@parcha/agentrun-kernel";
 import { IDLE_PAUSED_WORDS } from "../../idle-pause.js";
 import { HOST_PHASE, type MessageOrigin, REQUEST_STARTED } from "../../timeline/index.js";
 import { durableWait } from "../../workflow/pi-versions.js";
 import { type AnswerData, type AskData, KINDS, type RaiseData } from "../journal-kinds.js";
+import { type JournalReads, journalConversations, journalRecords } from "../journal-reader.js";
 import { commandRequest, type entriesOf, findData, type Gate, settleRace, writesEntry, writesSubmission } from "../loop.js";
 import type { Command, CommandOutcome } from "../loop-contract.js";
 
@@ -28,24 +29,45 @@ export const openAsk = (entries: Awaited<ReturnType<typeof entriesOf>>, ended: (
 export const STALE_USAGE = "Usage is stale. Send a message after usage refreshes to continue.";
 export const isUsagePause = (entry: { readonly kind: string; readonly data?: unknown }): boolean =>
   entry.kind === HOST_PHASE && (entry.data as { summary?: unknown } | undefined)?.summary === STALE_USAGE;
-/** Whether the run rests, by its record (`entries`, every conversation's): the last pause it wrote (an approval, a
- *  question, its cap, stale usage, nothing to do) has nothing of a turn after it. No request left, no call began, and
- *  nobody answered or raised its cap. An end is no pause: what comes after it is the next turn's. */
-export const restsAtPause = (entries: readonly { readonly id: unknown; readonly kind: string; readonly data?: unknown }[]): boolean => {
+/** Whether `entries` (every conversation's) end on a pause of the run (an approval, a question, its cap, stale usage) with
+ *  nothing of a turn after it: no request left, no call began, and nobody answered or raised its cap. An end is no pause,
+ *  nor is a run paused with nothing to do: what comes after is the next turn's. */
+const endsOnPause = (entries: readonly EntryRecord[]): EntryRecord | undefined => {
   for (const entry of entries.toSorted((a, b) => Number(b.id) - Number(a.id))) {
     const { kind } = entry;
-    if (kind === KINDS.ask || kind === KINDS.budget || isUsagePause(entry)) return true;
-    if (kind === HOST_PHASE && (entry.data as { summary?: unknown } | undefined)?.summary === IDLE_PAUSED_WORDS) return true;
+    if (kind === KINDS.ask || kind === KINDS.budget || isUsagePause(entry)) return entry;
     if (kind === KINDS.personAsked) {
       const { inClaim, answered } = entry.data as { inClaim?: true; answered?: true };
-      if (answered) return false;
-      if (!inClaim) return true;
+      if (answered) return undefined;
+      if (!inClaim) return entry;
     }
-    if (kind === KINDS.raise && (entry.data as RaiseData | undefined)?.lowers === undefined) return false;
-    if (kind === REQUEST_STARTED || kind === KINDS.callStart || kind === KINDS.answer || kind === KINDS.end) return false;
+    if (kind === KINDS.raise && (entry.data as unknown as RaiseData).lowers === undefined) return undefined;
+    if (kind === HOST_PHASE && (entry.data as { summary?: unknown } | undefined)?.summary === IDLE_PAUSED_WORDS) return undefined;
+    if (kind === REQUEST_STARTED || kind === KINDS.callStart || kind === KINDS.answer || kind === KINDS.end) return undefined;
   }
-  return false;
+  return undefined;
 };
+
+/** Whether the run rests, by its record: it ends on a pause, and no call of pi's has begun and not ended, but one that
+ *  waits for the sub-agent the pause, or an approval, is of. */
+export async function restsAtPause(journal: JournalReads, context: Context): Promise<boolean> {
+  const { entries, tasks } = await journalRecords(journal, context);
+  const pause = endsOnPause(entries);
+  if (!pause) return false;
+  const begun = tasks.filter(({ kind, state }) => kind === "pi.tool" && (state as { checkpoint?: { phase?: unknown } }).checkpoint?.phase === "execute" && state.status !== "terminal" && state.status !== "completing");
+  if (begun.length === 0) return true;
+  const conversations = new Map((await journalConversations(journal, context)).map((one) => [Number(one.id), one]));
+  const byId = new Map(tasks.map((task) => [Number(task.id), task]));
+  const waiting = new Set<number>();
+  for (const { kind, conversationId } of entries) {
+    if (kind !== KINDS.ask && conversationId !== pause.conversationId) continue;
+    for (let owner = conversations.get(Number(conversationId))?.owner; owner; owner = conversations.get(Number(byId.get(Number(owner.taskId))?.conversationId))?.owner) {
+      if (waiting.has(Number(owner.taskId))) break;
+      waiting.add(Number(owner.taskId));
+    }
+  }
+  return begun.every(({ id }) => waiting.has(Number(id)));
+}
 
 /** How long a turn's end waits for the runner to hand on the rows it has not yet (LoopDeps.deliverNow). */
 const DELIVER_NOW_MS = 5_000;

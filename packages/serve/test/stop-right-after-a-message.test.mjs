@@ -914,6 +914,31 @@ for (const by of ["its terminal", "the run's page"]) for (const waiting of [["sa
   });
 }
 
+test("pi: a message to a run paused with nothing to do, stopped before the model is asked with it, is not asked again by the next runner, and the message after it is asked once", { timeout: 300_000 }, async (t) => {
+  const { pi } = SUBJECTS;
+  const env = async (model, t) => {
+    const given = await pi.env(model, t);
+    return { ...given, AGENTRUN_SERVE_CODEX_STANDIN: JSON.stringify({ ...JSON.parse(given.AGENTRUN_SERVE_CODEX_STANDIN ?? "{}"), attachIdleMs: 3_000 }) };
+  };
+  const talk = await talking(t, { ...pi, env });
+  const { store, data } = talk.server;
+  await until(async () => (await store.runs.get(talk.id)).state === "parked", "the run paused", 60_000);
+  const posted = await talk.posted();
+  const db = await raw(join(data, "store.sqlite"));
+  await db.exec(`CREATE TRIGGER lose_claim AFTER INSERT ON pi_entries WHEN NEW.run_id = '${talk.id}' AND json_extract(NEW.record, '$.kind') = 'pi.user' AND NEW.record LIKE '%drop 2%'
+    BEGIN INSERT INTO commands (run_id, kind, body, created_at) VALUES (NEW.run_id, 'stop', '{}', ${Date.now()});
+    UPDATE runs SET runner = NULL, claimed_until = 0, epoch = epoch + 1 WHERE id = NEW.run_id; END`);
+  await db.close();
+  assert.equal((await talk.api("POST", "/messages", { content: "drop 2" })).status, 202);
+  await until(async () => (await store.runs.get(talk.id)).state === "stopped", "the run stopped", 60_000);
+  assert.equal(await talk.posted(), posted, "the model is not asked");
+  assert.equal((await talk.api("POST", "/messages", { content: "say 3" })).status, 202);
+  await talk.over("say 3");
+  await once2(talk, "say 3");
+  assert.deepEqual([(await talk.asked()).filter((one) => one === "drop 2").length, await talk.posted()], [0, posted + 1], "one request, the next message's");
+  assert.equal((await talk.last()).split(NOTE).length - 1, 1, "the model is told that a person stopped it");
+});
+
 test("pi: a message's turn that began after a person stopped the run goes on with the next runner", { timeout: 300_000 }, async (t) => {
   const talk = await talking(t, SUBJECTS.pi);
   await talk.begins("drop 2");
