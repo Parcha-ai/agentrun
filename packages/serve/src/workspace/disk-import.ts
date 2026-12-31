@@ -1,6 +1,7 @@
 // EXPERIMENTAL. The server keeps the move journal outside both agent folders.
 // Only an open page keeps names. Completed writes keep hashes of the path and the kind-qualified identity.
 import { createHash, randomUUID } from "node:crypto";
+import { dirname } from "node:path";
 import { ApiError } from "../errors.js";
 import { serverFilesOn } from "../store/server-files.js";
 import type { Settings, Store } from "../store/index.js";
@@ -150,9 +151,21 @@ async function execute(job: Import, deadline: number, step: object, only?: "sour
     const list = await withinDeadline(deadline, () => disk.listPage(prefix, { recursive: false })).catch(diskFailure);
     if (!list.objects.length && !list.commonPrefixes.length && !list.next) {
       if (!create) return;
-      await withinDeadline(deadline, () => disk.createObject(prefix, new Uint8Array(0))).catch(diskFailure);
+      await makeFolder(disk, subdirectory).catch(diskFailure);
     }
     return subdirectory;
+  }
+  // The disk answers 404 for a folder whose own parent is missing.
+  async function makeFolder(disk: ArchilDisk, folder: string): Promise<void> {
+    const make = () => withinDeadline(deadline, () => disk.createObject(folder + "/", new Uint8Array(0)));
+    try {
+      await make();
+    } catch (error) {
+      const above = dirname(folder);
+      if ((error as { status?: number })?.status !== 404 || above === ".") throw error;
+      await makeFolder(disk, above);
+      await make();
+    }
   }
   const from = fromServer && await records(await withinDeadline(deadline, () => job.page.openSource(source.disk)), source.subdirectory, false);
   const to = toServer && await records(job.disk, target.subdirectory, writing);

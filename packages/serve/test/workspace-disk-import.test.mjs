@@ -2500,10 +2500,13 @@ for (const [part, fromServer, toServer] of [
   }
   put(fromServer ? serverFolder(source(), old) : src, sync, record);
   if (toServer) await switched(store, to.id);
+  // The home row starts with no server folder at all, the run row beside another agent's record.
+  const beside = part === "run" && serverFolder(to, "another");
+  if (beside) put(beside, "home.sync.json", "{}");
   const dry = await send({ ...request, dry: true });
   assert.equal(dry.status, 200, dry.text);
   assert.equal(existsSync(dest), false);
-  assert.equal(existsSync(join(to.root, "server")), false);
+  assert.equal(existsSync(join(to.root, "server")), !!beside);
   const moved = await send(request);
   assert.equal(moved.status, 200, moved.text);
   assert.equal(moved.body.same, true);
@@ -2512,6 +2515,7 @@ for (const [part, fromServer, toServer] of [
   const root = toServer ? serverFolder(to, moved.body.agent_id) : dest;
   assert.equal(readFileSync(join(root, sync), "utf8"), record);
   if (toServer) assert.equal(existsSync(join(dest, sync)), false);
+  if (beside) assert.equal(readFileSync(join(beside, "home.sync.json"), "utf8"), "{}");
   const mounts = to.requests.at(-1).disks;
   if (fromServer) assert.deepEqual(mounts.record_source, { ...mounts.source, subdirectory: "server/" + agentFolderKey(old) });
   if (toServer) assert.deepEqual(mounts.record_target, { ...mounts.target, subdirectory: "server/" + agent });
