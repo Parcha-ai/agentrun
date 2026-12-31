@@ -1876,6 +1876,7 @@ export type StopResult = {
   stopped: boolean;
   status: RunStatus;
   state: RunState;
+  wakes_ended?: number;
 };
 
 export type TimelinePage = {

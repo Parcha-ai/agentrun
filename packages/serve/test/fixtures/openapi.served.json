@@ -320,6 +320,7 @@
         "Features.workspaces.echoed",
         "Features.workspaces.accounts",
         "Features.webhooks.env",
+        "StopResult.wakes_ended",
         "Features.files.content",
         "RunList.wake_unreadable",
         "RunList.scope",
@@ -81358,6 +81359,12 @@
           },
           "state": {
             "$ref": "#/components/schemas/RunState"
+          },
+          "wakes_ended": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "How many waiting wakes the run had set on itself this stop took away: they will not come. Absent when it took none.",
+            "x-agentrun-serve": "stopwakes/1"
           }
         }
       },

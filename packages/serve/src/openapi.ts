@@ -6126,6 +6126,10 @@ const LAUNCH_LOST = "server_lost_at_launch";
 const SETUP_LOST = "server_lost_at_setup";
 
 const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
+  // stopwakes/1: a resting run's stop answers `stopped: false` though it took a wake away, so the answer counts them.
+  StopResult: {
+    wakes_ended: { type: "integer", minimum: 1, description: "How many waiting wakes the run had set on itself this stop took away: they will not come. Absent when it took none.", "x-agentrun-serve": "stopwakes/1" },
+  },
   "Features/files": {
     content: {
       type: "boolean",
