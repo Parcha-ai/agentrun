@@ -1487,6 +1487,69 @@ test("an end given up after the person wrote during its tries is told with the n
   assert.equal(times(next.input.content, " ended: "), 1, next.input.content);
 });
 
+/** A wake the lead set itself, for the clock's next look; `hand`: what its host was handed of it, once there is one. */
+async function ownWake(at) {
+  const next = Math.max(at.clock.now(), Date.now()) + 1_000;
+  await at.store.triggers.create({ id: "own", agentId: "lead", name: "own", enabled: true, source: { kind: "schedule", at: new Date(next).toISOString() }, target: wakeTarget(at.lead, { by: "run", reason: "Look again." }), nextAt: next, catchupWindowS: 3_600 });
+  const hands = () => wakeHands(at).filter((one) => one.trigger_id === "own");
+  return { hands, hand: (n = 1) => until(async () => (await at.tick(), hands()[n - 1]), 60_000, "the lead's own wake is handed") };
+}
+/** `sent` brought to the lead, as its host brings it. */
+async function bring(at, { trigger_id, firing_id, input }) {
+  const answer = await at.api("POST", `/runs/${at.lead}/messages`, { content: input.content, trigger_firing: { trigger_id, firing_id } });
+  assert.equal(answer.status, 202, JSON.stringify(answer.body));
+  await follow(at.api, at.lead, ["completed"], { deadlineMs: 60_000 });
+}
+
+test("a lost end is told with the lead's own wake, in its text and its news, and not again with the next worker's end", { timeout: 300_000 }, async (t) => {
+  const at = await leading(t, ["a", "b"]);
+  at.host.news = DOWN;
+  await at.end("a");
+  await lost(at, 1);
+  at.host.news = undefined;
+  // The first try of it fails: the same words are handed again.
+  let tried = 0;
+  at.host.wakes = (res) => (tried++ ? answers(202, {}) : DOWN)(res);
+  const own = await ownWake(at);
+  const sent = await own.hand(2);
+  await bring(at, sent);
+  await at.end("b");
+  const next = await brought(at, at.runs.b);
+  const line = `Run ${at.runs.a} ended: completed.`;
+  assert.deepEqual([own.hands()[0], sent, next].map((one) => [times(one.input.content, line), (one.news ?? []).filter((news) => news.run_id === at.runs.a)]), [[1, [{ run_id: at.runs.a, ended: "completed" }]], [1, [{ run_id: at.runs.a, ended: "completed" }]], [0, []]]);
+  assert.ok(sent.input.content.includes("Look again.") && sent.input.content === own.hands()[0].input.content, sent.input.content);
+});
+
+test("a lost end is not told with the lead's own wake once a person turned the team's wake off", { timeout: 300_000 }, async (t) => {
+  const at = await leading(t, ["a", "b"]);
+  at.host.news = DOWN;
+  await at.end("a");
+  await lost(at, 1);
+  assert.equal((await at.api("PATCH", `/triggers/${teamWakeId(at.lead)}`, { enabled: false })).status, 200);
+  const sent = await (await ownWake(at)).hand();
+  assert.deepEqual([times(sent.input.content, " ended: "), sent.news], [0, undefined], sent.input.content);
+});
+
+test("an end that comes while the host holds the lead's own wake is told after it, once", { timeout: 300_000 }, async (t) => {
+  const at = await leading(t, ["a", "b"]);
+  at.host.wakes = answers(503, { code: "wake_not_yet", wake: "keep", retry_after_s: 60 });
+  const own = await ownWake(at);
+  await own.hand();
+  at.host.news = DOWN;
+  await at.end("a");
+  await own.hand(3);
+  assert.deepEqual([(await wakeFailed(at)).length, wakeHands(at).filter((one) => one.trigger_id !== "own").length], [0, 0], "nothing of the team is tried meanwhile");
+  at.host.wakes = undefined;
+  const count = own.hands().length;
+  const sent = await own.hand(count + 1);
+  await bring(at, sent);
+  await lost(at, 1);
+  at.host.news = undefined;
+  await at.end("b");
+  const next = await brought(at, at.runs.b);
+  assert.deepEqual([sent, next].map((one) => times(one.input.content, `Run ${at.runs.a} ended`)), [0, 1]);
+});
+
 test("a lost end of a worker that went on since is not told with the next news", { timeout: 300_000 }, async (t) => {
   const at = await leading(t, ["a", "b"]);
   at.host.news = DOWN;

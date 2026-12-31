@@ -48,7 +48,7 @@ import { RUN_DELETED } from "./store/trigger-firings.js";
 import { type Handed, handToHost, HookFailed, type HookFiring, type HookMessage, LAUNCH_HOOK_LATE_START_MS, LAUNCH_HOOK_SECRET_ENV, LAUNCH_HOOK_URL_ENV, type LaunchHook, RUN_ASKS } from "./trigger-launch-hook.js";
 import { API_ONLY_ENV } from "./env-switch.js";
 import { MAX_EVERY_S } from "./trigger-schedule.js";
-import { overAt, saidAt, shownReason, stands, untold } from "./run-wake-view.js";
+import { endedByPerson, overAt, saidAt, shownReason, stands, untold } from "./run-wake-view.js";
 import type { RunCut } from "./run-cut.js";
 import { earlierFirings, hostKeptUntil, spentBefore, WAKE_AT_HOST, WAKE_HOST_KEPT_MS, WAKE_HOST_WAITS, WAKE_MAYBE_MISSED, WAKE_SPENT, WAKE_SPENT_GOES_ON, WAKE_SPENT_RESTS, WAKE_UNDELIVERED, wakeEnds } from "./run-wakes-host.js";
 import { CONNECTION_GATHER_MS, connection, type ConnectionEvent, connectionOf, connectionTold, gatherMs, heard } from "./wake-connection.js";
@@ -1364,9 +1364,9 @@ export class Triggers {
     }
   }
 
-  /** The ends of the workers of run `lead` that no turn of it heard of since its last message, as its wake tells them with
-   *  its next news: each once, without those its model has read since. */
-  private async endsLost(lead: string): Promise<{ readonly line: string; readonly attrs: Record<string, string> }[]> {
+  /** The ends of the workers of run `lead` that no turn of it heard of since its last message, told as its
+   *  next wake does: each once, without those its model has read since, oldest end first. */
+  private async endsLost(lead: string): Promise<{ readonly at: number; readonly line: string; readonly attrs: Record<string, string> }[]> {
     const all = await this.store.triggers.firings(teamWakeId(lead));
     const said = await saidAt(this.store, lead);
     const lost = all.filter((firing) => untold(firing) && overAt(firing) > said);
@@ -1377,7 +1377,7 @@ export class Triggers {
     return Promise.all(runs.filter((run) => !shown.has(run.id)).map(async (run) => {
       const status = (await this.deps.statusOf(run.id)) ?? "completed";
       const capped = overCapMessage(run.summary) !== undefined;
-      return { line: runNewsLine(run.id, status, undefined, capped), attrs: newsAttrs({ run_id: run.id, ended: status, ...(capped ? { capped } : {}) }) };
+      return { at: run.endedAt!, line: runNewsLine(run.id, status, undefined, capped), attrs: newsAttrs({ run_id: run.id, ended: status, ...(capped ? { capped } : {}) }) };
     }));
   }
 
@@ -2193,14 +2193,17 @@ export class Triggers {
     }
     let waitsTold: readonly Waiting[] | undefined; // the workers its text says wait for their person, where it says so as they stand now
     let waitsOver = false; // its text says of workers alone that they wait no longer
-    // Ends the lead was to hear of and did not, told with this news of its team.
-    const lost = [lead, ...others].some((f) => f.triggerId === teamWakeId(runId)) ? await this.endsLost(runId) : [];
+    // Ends the lead was to hear of and did not, told as news of its team with whichever wake opens this turn: no later one
+    // finds an end given up before the run's last message. A person who took the team's wake away wants none told.
+    const team = rows.get(teamWakeId(runId));
+    const lost = team && !endedByPerson(team) ? await this.endsLost(runId) : [];
     const told = (await Promise.all([...rows.values()].map(async (row) => {
       const mine = [lead, ...others].filter((f) => f.triggerId === row.id).sort((a, b) => a.nominalAt - b.nominalAt);
-      if (!mine.length) return [];
-      const heardNow = wakeTold(row, mine, now);
+      const late = row === team ? lost : [];
+      if (!mine.length && !late.length) return [];
+      const heardNow = mine.length ? wakeTold(row, mine, now) : { ...wakeTold(row, mine, now), times: [second(late.at(-1)!.at)] };
       if (heardNow.source !== RUN) return [heardNow];
-      const one = row.id === teamWakeId(runId) && lost.length ? { ...heardNow, news: [...lost.map((end) => end.line), ...(heardNow.news ?? [])] } : heardNow;
+      const one = late.length ? { ...heardNow, news: [...late.map((end) => end.line), ...(heardNow.news ?? [])] } : heardNow;
       // The workers that wait for their person are said as they stand now, but for those the other news names itself.
       const news = (one.news ?? []).filter((line) => !isWaitsLine(line));
       let left: readonly Waiting[] | undefined; // the one read that decides says the waits too
