@@ -3,7 +3,7 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { spawnSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, realpathSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, realpathSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { after, test } from "node:test";
@@ -52,15 +52,16 @@ async function copied(files, { own = false } = {}) {
     if (method !== "tar.pull.read") return call(method, params, options);
     return { ok: true, value: { data: spawnSync("tar", ["-cf", "-", "-C", computer.plant.at(params.id), "."], { maxBuffer: 64 * 1024 * 1024 }).stdout.toString("base64"), eof: true } };
   };
+  const logs = [];
   const LIST = `${AGENT}/runs/${RUN}/copy.json`;
   const kept = {
     get list() { return JSON.parse(Buffer.from(disk.files.get(LIST)).toString()); },
     set list(list) { list === undefined ? disk.files.delete(LIST) : disk.files.set(LIST, Buffer.from(JSON.stringify(list))); },
   };
   // A claim of the run: what it knows of the last one is on the disk.
-  const claim = async (serverFiles = false) => (await openRunWorkspace({ mode: 2, ...(own ? {} : { copies: true }), agentId: "acme", runId: RUN, redact: KEEP_FILES, archil: { disk, serverFiles, region: "aws-us-east-1", token: async () => "fake" }, log: () => {} })).workspace.syncStore();
+  const claim = async (serverFiles = false) => (await openRunWorkspace({ mode: 2, ...(own ? {} : { copies: true }), agentId: "acme", runId: RUN, redact: KEEP_FILES, archil: { disk, serverFiles, region: "aws-us-east-1", token: async () => "fake" }, log: (line) => void logs.push(line) })).workspace.syncStore();
   const store = await claim();
-  const run = { root, disk, computer, kept, put, store };
+  const run = { root, disk, computer, kept, put, store, logs };
   /** The run in a new computer, the first one gone. */
   run.elsewhere = async () => {
     const at = realpathSync(mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "agentrun-shared-")));
@@ -521,6 +522,175 @@ test("links and modes: the run's own below its folder are kept with it, the agen
   assert.deepEqual(record(`${AGENT}/agent.sync.json`).links, { mine: "a.txt", theirs: "tool.sh" });
 });
 
+const linkAt = (at) => { try { return readlinkSync(at); } catch { return undefined; } };
+const links = (run) => JSON.parse(Buffer.from(run.disk.files.get(`${AGENT}/agent.sync.json`)).toString()).links;
+
+for (const [what, other] of [["file", "x"], ["folder", "x/in.txt"]]) test(`a link and a ${what} of one name by two runs both stand, in every run's copy`, async () => {
+  const run = await copied({ "a.txt": "a" });
+  // This run's link, another's entry.
+  symlinkSync("a.txt", join(run.root, "x"));
+  run.put(other, "theirs");
+  run.write("same-save.txt", "s");
+  await run.save();
+  assert.deepEqual([run.there(other), run.there("same-save.txt"), links(run)], ["theirs", "s", { x: "a.txt" }]);
+  const beside = "x (another run's)";
+  const { list } = run.kept;
+  const next = await run.elsewhere();
+  assert.deepEqual([next.here(other), linkAt(join(next.root, beside))], ["theirs", "a.txt"]);
+  run.kept.list = list;
+  // The run itself, coming back once and again.
+  for (let times = 0; times < 2; times++) {
+    await run.back();
+    assert.deepEqual([run.here(other), linkAt(join(run.root, beside)), run.there(other)], ["theirs", "a.txt", "theirs"]);
+  }
+  // A later save writes what it changed: the link has one name on record.
+  symlinkSync("a.txt", join(run.root, "more"));
+  await run.save();
+  assert.deepEqual(links(run), { more: "a.txt", x: "a.txt" });
+  // The name free again, the link has it.
+  run.gone(other);
+  if (what === "folder") run.gone("x/");
+  await run.back();
+  assert.deepEqual([linkAt(join(run.root, "x")), linkAt(join(run.root, beside))], ["a.txt", undefined]);
+});
+
+for (const [what, record, body, shown] of [
+  ["file", { "d/x": "../a.txt" }, "theirs", { "d (another run's)/x": "../a.txt" }],
+  ["link", { d: "a.txt", "d/x": "../a.txt" }, undefined, { d: "a.txt", "d (another run's)/x": "../a.txt" }],
+  ["link, and one below that,", { d: "a.txt", "d/x": "../a.txt", "d/x/y": "q" }, undefined, { d: "a.txt", "d (another run's)/x": "../a.txt", "d (another run's)/x (another run's)/y": "q" }],
+  ["file, and a link has the name below it,", { "d/x": "../a.txt", "d/x/y": "q" }, "theirs", { "d (another run's)/x": "../a.txt", "d (another run's)/x (another run's)/y": "q" }],
+]) test(`a link in a folder stands where another run has a ${what} of the folder's name`, async () => {
+  const run = await copied({ "a.txt": "a" });
+  run.disk.files.set(`${AGENT}/agent.sync.json`, Buffer.from(JSON.stringify({ modes: {}, links: record })));
+  if (body !== undefined) run.put("d", body);
+  const stands = (root) => {
+    for (const [path, target] of Object.entries(shown)) assert.equal(linkAt(join(root, path)), target, path);
+    if (body !== undefined) assert.equal(readFileSync(join(root, "d"), "utf8"), body);
+  };
+  for (let times = 0; times < 3; times++) {
+    await run.back();
+    stands(run.root);
+    run.write(`own-${times}.txt`, "own");
+    await run.save();
+    assert.deepEqual(links(run), record);
+  }
+  stands((await run.elsewhere()).root);
+  assert.equal(run.there("d"), body);
+});
+
+test("every link on record stands once, below no file and no link, whatever files, folders and links the disk has", async () => {
+  const run = await copied({ "a.txt": "a" });
+  let seed = 7;
+  const pick = (of) => of[(seed = (seed * 48271) % 2147483647) % of.length];
+  const NAMES = ["a", "b", "a (another run's)", "b (another run's)", "a (another run's 2)"];
+  const some = () => Array.from({ length: pick([1, 2, 3]) }, () => pick(NAMES)).join("/");
+  const above = (path) => path.split("/").slice(1).map((_, i) => path.split("/").slice(0, i + 1).join("/"));
+  for (let round = 0; round < 3000; round++) {
+    const disk = new Map();
+    for (let n = pick([0, 2, 4, 8]); n > 0; n--) {
+      const path = some();
+      if (disk.has(path) || above(path).some((up) => (disk.get(up) ?? "dir") !== "dir")) continue;
+      for (const up of above(path)) disk.set(up, "dir");
+      disk.set(path, pick(["file", "file", "dir", "link"]));
+    }
+    // Each link's target is its own name on record.
+    const recorded = Object.fromEntries(Array.from({ length: pick([1, 3, 6, 10]) }, some).map((path) => [path, path]));
+    run.disk.links.clear();
+    for (const [path, type] of disk) if (type === "link") run.disk.links.set(`${AGENT}/${path}`, "q");
+    const listed = [...disk].map(([path, type]) => ({ path, type: type === "dir" ? "dir" : "file", size: type === "file" ? 1 : 0 }));
+    const { links: shown, nameless } = await run.store.shared.linksOf(listed, recorded);
+    const said = JSON.stringify({ disk: [...disk], recorded: Object.keys(recorded), shown });
+    assert.deepEqual(Object.values(shown).sort(), Object.keys(recorded).sort(), said);
+    const stands = (path) => disk.has(path) && !nameless.has(path) && !(disk.get(path) === "link" && Object.hasOwn(shown, path));
+    for (const path of Object.keys(shown)) {
+      assert.equal(stands(path), false, `${path}: ${said}`);
+      for (const up of above(path)) assert.equal(Object.hasOwn(shown, up) || disk.get(up) === "file", false, `${path}: ${said}`);
+    }
+    for (const path of disk.keys()) for (const up of above(path)) assert.equal(Object.hasOwn(shown, up), false, `${path}: ${said}`);
+  }
+});
+
+test("a folder that a run makes a file of leaves another run's link in it standing, and the link has its name again once the file is gone", async () => {
+  const run = await copied({ "a.txt": "a", "d/own.txt": "own" });
+  run.disk.files.set(`${AGENT}/agent.sync.json`, Buffer.from(JSON.stringify({ modes: {}, links: { "d/x": "../a.txt" } })));
+  rmSync(join(run.root, "d"), { recursive: true });
+  run.write("d", "a file now");
+  await run.save();
+  const next = await run.elsewhere();
+  assert.deepEqual([next.here("d"), linkAt(join(next.root, "d (another run's)/x")), links(run)], ["a file now", "../a.txt", { "d/x": "../a.txt" }]);
+  run.gone("d");
+  assert.equal(linkAt(join((await run.elsewhere()).root, "d/x")), "../a.txt");
+});
+
+for (const where of ["the same computer", "a new one"]) test(`the folder a displaced link stands in is in the copy alone, and goes from it with the link, in ${where}`, async () => {
+  const run = await copied({ "a.txt": "a" });
+  run.disk.files.set(`${AGENT}/agent.sync.json`, Buffer.from(JSON.stringify({ modes: {}, links: { "d/x": "../a.txt" } })));
+  run.put("d", "theirs");
+  const saved = () => [...run.disk.dirs, ...run.disk.files.keys()].filter((key) => key.includes("another run's"));
+  if (where === "a new one") run.folder = await holdFolder(run.store, run.computer.client, await storedFolder(run.store));
+  else await run.back();
+  assert.equal(linkAt(join(run.root, "d (another run's)/x")), "../a.txt");
+  run.write("own.txt", "own");
+  await run.save();
+  assert.deepEqual(saved(), []);
+  run.gone("d");
+  await run.back();
+  assert.deepEqual([linkAt(join(run.root, "d/x")), existsSync(join(run.root, "d (another run's)")), saved()], ["../a.txt", false, []]);
+  assert.deepEqual(links(run), { "d/x": "../a.txt" });
+});
+
+test("a file saved in a folder that only a link stood in is there in the next computer, its link gone", async () => {
+  const run = await copied({ "a.txt": "a" });
+  run.disk.files.set(`${AGENT}/agent.sync.json`, Buffer.from(JSON.stringify({ modes: {}, links: { "d/x": "../a.txt" } })));
+  await run.back();
+  rmSync(join(run.root, "d/x"));
+  run.write("d/own.txt", "own");
+  await run.save();
+  assert.deepEqual([run.there("d/own.txt"), links(run)], ["own", {}]);
+  assert.equal((await run.elsewhere()).here("d/own.txt"), "own");
+  await run.back();
+  assert.equal(run.here("d/own.txt"), "own");
+});
+
+test("a link has any name a path may have", async () => {
+  const run = await copied({ "a.txt": "a" });
+  const { links: shown } = await run.store.shared.linksOf([], JSON.parse('{"__proto__":"a.txt"}'));
+  assert.deepEqual(Object.entries(shown), [["__proto__", "a.txt"]]);
+});
+
+test("a file saved at the name of another run's link stands with it", async () => {
+  const run = await copied({ "a.txt": "a" });
+  run.disk.files.set(`${AGENT}/agent.sync.json`, Buffer.from(JSON.stringify({ modes: {}, links: { x: "a.txt" } })));
+  run.write("x", "mine");
+  await run.save();
+  assert.equal(run.there("x"), "mine");
+  const next = await run.elsewhere();
+  assert.deepEqual([next.here("x"), linkAt(join(next.root, "x (another run's)"))], ["mine", "a.txt"]);
+});
+
+test("a link on record at what is no path in the folder is in no copy, and moves no other", async () => {
+  const run = await copied({ "a.txt": "a" });
+  run.disk.files.set(`${AGENT}/agent.sync.json`, Buffer.from(JSON.stringify({ modes: {}, links: { "x/../y": "a.txt", "/z": "a.txt", x: "a.txt", y: "a.txt" } })));
+  const next = await run.elsewhere();
+  assert.deepEqual(readdirSync(next.root).sort(), ["a.txt", "runs", "x", "y"]);
+  assert.deepEqual([linkAt(join(next.root, "x")), linkAt(join(next.root, "y"))], ["a.txt", "a.txt"]);
+});
+
+test("a link on the disk that no record names is in no copy, and a save leaves it as it is", async () => {
+  const run = await copied({ "a.txt": "a", "empty.txt": "" });
+  run.disk.links.set(`${AGENT}/bare`, "a.txt");
+  run.disk.links.set(`${AGENT}/way`, "d");
+  const next = await run.elsewhere();
+  assert.deepEqual([existsSync(join(next.root, "bare")), next.here("empty.txt"), run.logs], [false, "", ["run r1: 2 links in its agent's folder are left out of its copy: no record says where they point"]]);
+  await run.back();
+  run.write("bare", "mine");
+  run.write("way/in.txt", "in");
+  await run.save();
+  assert.deepEqual([run.there("bare (this run's)"), run.there("way (this run's)/in.txt"), [...run.disk.links.keys()].sort()], ["mine", "in", [`${AGENT}/bare`, `${AGENT}/way`]]);
+  await run.back();
+  assert.deepEqual([run.here("bare (this run's)"), run.here("way (this run's)/in.txt"), existsSync(join(run.root, "bare"))], ["mine", "in", false]);
+});
+
 test("the disk is asked for the run's part alone: no listing of another run's folder, and a name there that can't be copied stops nobody", async () => {
   const run = await copied({ "a.txt": "a", "d/b.txt": "b", "runs/r1/work/own.txt": "own", "runs/r2/work/bad\\name": "x" });
   assert.deepEqual([run.here("a.txt"), run.here("d/b.txt"), run.here("runs/r1/work/own.txt")], ["a", "b", "own"]);
@@ -587,4 +757,11 @@ test("What the server keeps for an agent lies in a folder of its own.", async t 
     assert.equal(run.here(path), path === "missing" ? "one" : "two");
     assert.equal(run.there("tool"), "script");
   }
+});
+
+test("An import reads and writes a folder's modes and links where the disk keeps them.", async () => {
+  const run = await copied({ "home/file": "work", "home.sync.json": "{}", "home.exec-out/out": "output" });
+  assert.equal(run.here("home/file"), "work");
+  assert.equal(run.here("home.sync.json"), undefined);
+  assert.equal(run.here("home.exec-out/out"), undefined);
 });

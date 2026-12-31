@@ -1511,6 +1511,8 @@ export interface Triggers {
   teamWindowSeen(triggerId: string, key: string, startBy: number): Promise<void>;
   /** Whether the wake `id` may open run `runId` at an end that broke off, or as it is paused idle (own-wake.ts opensAt): the opening write asks again. */
   opensEnd(id: string, runId: string): Promise<boolean>;
+  /** Whether run `runId` is held (own-wake.ts heldBackAt): a wake of its own that comes due waits for a person's turn. */
+  heldBack(runId: string): Promise<boolean>;
   /** Whether run `runId`, stopped by its host or by its spent model key and by no person, leaves to its host whether a wake
    *  of its own goes on with it (own-wake.ts hostSays). */
   hostSays(runId: string): Promise<boolean>;
@@ -1536,8 +1538,10 @@ export interface Triggers {
    *  event (waits_on names a firing that holds no room) once none is; any other, waiting for its trigger's room, once
    *  fewer of what holds that room (roomTaken) than its max_active_runs, or no max_active_runs (cleared while the firing
    *  waited: the engine's own check decides). `parked`: it waits for the turn of a run that no runner works on now, one
-   *  that waits for a person. One read for all of them. */
-  waiting(now: number): Promise<(FiringRow & { readonly free: boolean; readonly parked: boolean })[]>;
+   *  that waits for a person. One whose run is held (heldBack) is not free, whatever its state says, and is parked;
+   *  `heldTarget`: its trigger's target, which says how long it is kept. One read for all of them, and one more for each
+   *  whose run is stopped. */
+  waiting(now: number): Promise<(FiringRow & { readonly free: boolean; readonly parked: boolean; readonly heldTarget?: unknown })[]>;
   /** The newest due firing of the trigger recorded before firing `key` that is an event of the same conversation (its
    *  attrs' `conversation`): an earlier event not answered yet, which `key`'s is handed after (triggers.ts drive). One
    *  read; undefined when there is none, or `key` names no conversation. */
@@ -1585,6 +1589,8 @@ export interface Triggers {
 export interface Runs {
   /** A server-only step on an Archil disk, fenced by its holder and the database clock. */
   diskStep(disk: string, holder: string, step: import("./server-files.js").DiskStep, budget?: number): Promise<import("./server-files.js").DiskState>;
+  /** Check every disk of an import together. A writing page holds them until released or its deadline plus clock skew. */
+  openImportPage(disks: readonly string[], deadline?: number): Promise<() => Promise<void>>;
   diskHeld(runId: string): Promise<boolean>;
   /** Live and archived agents, with their own workspace and whether a launch or claim placed a run on this disk. */
   diskAgents(disk: string): Promise<{ id: string; workspace: string | null; placed: boolean }[]>;

@@ -2323,6 +2323,7 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
           const last = summary.lastAgentMessage;
           const said = note.turn.entries.some((e) => e.data.type === 'message' && e.data.role === 'assistant' && e.data.text === last);
           if (last && !said) journal.message({ type: 'message', role: 'assistant', text: last });
+          if (last) ctx.live({ type: 'text', delta: last, found: true });
           // A script of the turn the code-mode host did not run: Codex ended it completed before the interrupt reached it, and the
           // crash took the failed end the live turn was given. It ends failed here as it did there.
           const unrun = await code.unrunInLastTurn(lines);

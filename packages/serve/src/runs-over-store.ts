@@ -95,7 +95,7 @@ import { paneDiskRefusal } from "./workspace/pane-folder.js";
 import { paneLimitRefusal, paneMaxOf } from "./pane-names.js";
 import { clip } from "@parcha/agentrun-web/server";
 import { plainOtherwise } from "./question-answers.js";
-import { BY_TEAM, TEAM_TOOL } from "./team.js";
+import { atComputer, BY_TEAM, TEAM_TOOL } from "./team.js";
 import { type PausedFor, pausedRun } from "./host-pause.js";
 import { teamListOf } from "./team-list.js";
 import { blankInputIssue, IDEMPOTENCY_TTL_S, inputIssues, isObject, type Json } from "./validate.js";
@@ -181,6 +181,8 @@ export interface EndRequest {
   readonly byTeam?: true;
   /** The run's host stops it, and no person (`by_host`): its own wakes stay, for the host to say if they go on with it. */
   readonly byHost?: true;
+  /** Its person pressed Stop at the run's paired computer, told then (ms: computer-attach.ts). No request says so. */
+  readonly pressedAt?: number;
   readonly lastMessageId?: string;
   /** Its host pauses the run for this (host-pause.ts): its turn ends, and nobody stopped it. */
   readonly pause?: PausedFor;
@@ -188,7 +190,7 @@ export interface EndRequest {
 }
 
 /** The body of the stop or the cancel that `request` asks for. */
-const endBody = ({ key, byTeam, byHost, pause }: EndRequest) => ({ ...(key === undefined ? {} : { key }), ...(byTeam ? BY_TEAM : {}), ...(byHost ? { by_host: true } : {}), ...(pause === undefined ? {} : { pause }) });
+const endBody = ({ key, byTeam, byHost, pressedAt, pause }: EndRequest) => ({ ...(key === undefined ? {} : { key }), ...(byTeam ? BY_TEAM : {}), ...(byHost ? { by_host: true } : {}), ...(pressedAt === undefined ? {} : atComputer(pressedAt)), ...(pause === undefined ? {} : { pause }) });
 
 /** When a stop or a cancel under `key` was written, if a repeat of it is still one: an older one's key asks anew. */
 export function sentUnder(commands: Awaited<ReturnType<RunsStore["commands"]>>, kind: "stop" | "cancel", key: string | undefined, now = Date.now()): { readonly sentAt: number } | undefined {

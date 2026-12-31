@@ -6,7 +6,7 @@ import { test } from "node:test";
 import { loseClaim } from "./store-target.mjs";
 import { dueWake, hasWoken, wakeAtPause } from "./goes-on-support.mjs";
 import { mintSecret } from "../dist/standard-webhooks.js";
-import { hookServer } from "./trigger-support.mjs";
+import { hookServer, quickClock } from "./trigger-support.mjs";
 import { agent, scratch, serve, withEnv } from "./support.mjs";
 import { until, codexServe, talked, dial, read, pausedSoon, askedWith, answered, IDLE, IDLE_AGAINST } from "./codex-attach-support.mjs";
 
@@ -16,7 +16,7 @@ const WAKES = { name: "wake", arguments: JSON.stringify({ action: "set", reason:
 async function wakingServe(t, more = {}, then = () => "Codex answered.", idle = IDLE) {
   withEnv(t, { AGENTRUN_RUN_WAKES: "1" });
   const sets = (body) => JSON.stringify(body.input?.findLast((item) => item.role === "user") ?? "").includes("set a wake") && body.input.at(-1).type !== "function_call_output";
-  const server = await codexServe(t, { childRuns: {}, ...more }, { attachIdleMs: idle }, (body) => (sets(body) ? WAKES : then(body)), { FAKE_CODEX_MODEL: "responses" });
+  const server = await codexServe(t, { childRuns: {}, triggerClock: quickClock, ...more }, { attachIdleMs: idle }, (body) => (sets(body) ? WAKES : then(body)), { FAKE_CODEX_MODEL: "responses" });
   assert.equal((await server.api("POST", "/agents", agent("goer", { harness: "codex", tools: ["wake"] }))).status, 201);
   return { ...server, asked: () => server.gw.seen.length };
 }
@@ -38,7 +38,7 @@ test("a codex run's own wake opens its idle pause on the key the run holds, also
   await pausedSoon(server, id);
   assert.equal((await read(server.api, id)).takes_wakes, true);
   await server.close();
-  const second = await serve(t, { faux: undefined, childRuns: {}, data });
+  const second = await serve(t, { faux: undefined, childRuns: {}, triggerClock: quickClock, data });
   const became = await dueWake(second, "goer", id, "after-restart");
   const before = server.asked();
   await until(() => server.asked() > before, "the wake's turn on the second server", 90_000);

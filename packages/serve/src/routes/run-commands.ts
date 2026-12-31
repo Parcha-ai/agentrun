@@ -210,10 +210,11 @@ export function runCommandRoutes<Handed extends Parameters<typeof handedSecretVa
   }
 
   /** A Stop pressed at the computer run `id` holds (computer-attach.ts personStopped): the page's own stop, with no request.
-   *  `held` false: the run lost the computer as its runner went, and is stopped only if it is still at work. */
-  async function stopAtComputer(id: string, held: boolean): Promise<void> {
+   *  `held` false: the run lost the computer as its runner went, and is stopped only if it is still at work. `pressedAt`:
+   *  its person pressed it there, told then; absent where the computer was removed from its account. */
+  async function stopAtComputer(id: string, held: boolean, pressedAt?: number): Promise<void> {
     const run = await needRun(id);
-    if (held || (await runStatusState(id)).state === "working") await stopRun(run, {});
+    if (held || (await runStatusState(id)).state === "working") await stopRun(run, pressedAt === undefined ? {} : { pressedAt });
   }
 
   async function stop(req: IncomingMessage, res: ServerResponse, url: URL, id: string) {

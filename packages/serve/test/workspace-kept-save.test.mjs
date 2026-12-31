@@ -70,8 +70,26 @@ test("a save ends within the time it is given, and never outlasts the keep", asy
   assert.equal((await one.row()).taking, undefined);
 });
 test("two servers asked at once make one save, and both say what came of it", async (t) => {
-  const one = await keptRun(t), puts = t.mock.method(one.disk, "putObject").mock;
-  assert.deepEqual(await Promise.all([one.save(), one.save(), one.save()]), ["saved", "saved", "saved"]);
+  const one = await keptRun(t), land = holding(t, one), puts = t.mock.method(one.disk, "putObject").mock;
+  // The write is held until the two saves that do not have it have looked again: they wait for the one that has.
+  const looks = [0, 0, 0], waiting = Promise.withResolvers();
+  const saves = looks.map((_, at) => {
+    const settings = new Proxy(one.deps.store.settings, { get(target, name) {
+      const value = Reflect.get(target, name, target);
+      if (name !== "get") return typeof value === "function" ? value.bind(target) : value;
+      return (key) => {
+        if (key === keptKeyOf("run-1") && puts.callCount() > 0) looks[at]++;
+        if (looks.filter((count) => count > 1).length === 2) waiting.resolve();
+        return target.get(key);
+      };
+    } });
+    return saveKeptNow({ ...one.deps, store: { ...one.deps.store, settings } }, "run-1");
+  });
+  const late = setTimeout(() => waiting.reject(new Error("not within 10000 ms: two saves look again while a third writes")), 10_000);
+  await waiting.promise.finally(() => clearTimeout(late));
+  assert.equal(looks.filter((count) => count === 0).length, 1, "the one at its write looks at nothing");
+  land();
+  assert.deepEqual(await Promise.all(saves), ["saved", "saved", "saved"]);
   assert.equal(puts.calls.filter(({ arguments: [key] }) => key === `${ROOT}/last.txt`).length, 1);
   assert.deepEqual(one.account.calls.filter(([what]) => what === "delete"), [["delete", "c1"]]);
 });

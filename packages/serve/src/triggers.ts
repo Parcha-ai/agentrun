@@ -314,7 +314,8 @@ export type TriggerDeps = {
   settings(adapterId: string): { mint(scope: string, field: string): Promise<string>; set(scope: string, field: string, value: string, as?: "utf8"): Promise<void>; remove(scope: string): Promise<void>; get(scope: string, field: string): string | undefined; refresh(scope: string): Promise<void>; unopenedAt(scope: string, field: string): boolean } | undefined;
   /** A run's status, or null when there is no such run. */
   statusOf(runId: string): Promise<string | null>;
-  /** Whether the turn that run `runId` waits after was interrupted (run-wake-view.ts): its wakes are held. */
+  /** Whether the turn that run `runId` waits after was interrupted or broke off (run-wake-view.ts holdsWakes): a wake of its
+   *  own that doesn't open it is held. */
   interrupted?(runId: string): Promise<boolean>;
   /** The run the store started under origin `key`, if one: a firing left due by a server that went down mid-start. A run
    *  is inserted whole (its row and launch in one transaction), so a found run started. */
@@ -1498,7 +1499,8 @@ export class Triggers {
       }
       const waiting = (await this.store.triggers.waiting(now)).filter((f) => !asleep.has(f.triggerId));
       this.waiting = waiting.some((f) => !f.parked);
-      for (const firing of waiting) if (firing.free) this.lineUp(firing.triggerId, firing.key);
+      // One on a held run is not free: it is looked at again only once it is kept no longer, to be dropped.
+      for (const firing of waiting) if (firing.free || (firing.heldTarget !== undefined && (await this.keptNoLonger(firing.heldTarget, firing.nominalAt, now)))) this.lineUp(firing.triggerId, firing.key);
     } catch (error) {
       // The store did not answer: the timer tries again after the backoff table's first wait.
       this.deps.say({ condition: "triggers_unreadable", error: String((error as Error)?.message ?? error), level: "error" });
@@ -2046,8 +2048,20 @@ export class Triggers {
     return next.key;
   }
 
-  /** wake, in the run's turn. The run is woken only once its turn is over; while it is at work, or waits for a person, its
-   *  wakes wait (waits_on `turn:<run>`: the store says when). A run a person stopped is not woken. One that can't be woken
+  /** The time after which a wake due since `nominalAt`, still waiting, is dropped. */
+  private keptUntil(wake: Wake, nominalAt: number): number {
+    return this.deps.launchHook ? hostKeptUntil(wake, nominalAt) : lastOf(wake) + WAKE_KEPT_PAST_MS;
+  }
+
+  /** Whether a wake due since `nominalAt`, waiting on a held run, is kept no longer, as wakeRun reckons it: one due while
+   *  its host paused that run is kept a day past the answer. */
+  private async keptNoLonger(target: unknown, nominalAt: number, now: number): Promise<boolean> {
+    const kept = this.keptUntil(wakeOf(target)!, nominalAt);
+    return now > (await wakeEnds([kept], now, () => this.store.commands((target as { run_id: string }).run_id, 0)))(kept);
+  }
+
+  /** wake, in the run's turn. The run is woken only once its turn is over; while it is at work, waits for a person, or is
+   *  held (only a person opens it), its wakes wait (waits_on `turn:<run>`: the store says when). A run a person stopped is not woken. One that can't be woken
    *  at all (it failed, was archived) has its wakes put to rest, in words. */
   private async wakeRun(runId: string, key: string): Promise<void> {
     if (this.closed) return;
@@ -2057,10 +2071,7 @@ export class Triggers {
     // Told with another wake while it waited its turn, or put off with one.
     const own = all.find((f) => f.key === key);
     if (!own || (own.retryAt !== null && own.retryAt > now)) return;
-    const keptUntil = (f: FiringRow) => {
-      const wake = wakeOf(rows.get(f.triggerId)!.target)!;
-      return this.deps.launchHook ? hostKeptUntil(wake, f.nominalAt) : lastOf(wake) + WAKE_KEPT_PAST_MS;
-    };
+    const keptUntil = (f: FiringRow) => this.keptUntil(wakeOf(rows.get(f.triggerId)!.target)!, f.nominalAt);
     const ends = await wakeEnds(all.map(keptUntil), now, () => this.store.commands(runId, 0));
     const untilOf = (f: FiringRow) => ends(keptUntil(f));
     const settle = async (firings: readonly FiringRow[], reason: string) => {
@@ -2126,7 +2137,8 @@ export class Triggers {
       return later(due.filter((f) => !told.includes(f)), now + LOOK_MS, WAKE_BEHIND_TURN);
     }
     if (run.state !== "ended" && isFinalRunState(run.state)) {
-      // A wake of the run's own opens a turn that broke off.
+      // A wake of the run's own opens a turn that broke off. Where none may, a held run's wakes wait for its person.
+      if (opening.size === 0 && (await this.store.triggers.heldBack(runId))) return behind();
       const why = run.state === "stopped" ? RUN_STOPPED : "The run failed: no wake goes on with it.";
       const opener = due.find((f) => opening.has(f.triggerId));
       const resting = due.filter((f) => !opening.has(f.triggerId));
@@ -3164,7 +3176,7 @@ export class Triggers {
     const [last] = await this.store.triggers.firings(trigger.id);
     const runId = wake && trigger.target.kind === "message_run" ? trigger.target.run_id : undefined;
     // A run that can't be read says nothing of it, and hides no row.
-    const held = runId !== undefined && stands(trigger, last?.status === "due") && (await this.deps.interrupted?.(runId).catch(() => false)) === true && !(await this.store.triggers.opensEnd(trigger.id, runId)) && !(this.deps.launchHook && (await this.store.triggers.hostSays(runId)));
+    const held = runId !== undefined && stands(trigger, last?.status === "due") && (await this.deps.interrupted?.(runId).catch(() => false)) === true && !(await this.store.triggers.opensEnd(trigger.id, runId)) && !(this.deps.launchHook && (await this.store.triggers.hostSays(runId)) && !(await this.store.triggers.heldBack(runId)));
     const adapter = adapterIn(this.adapters, trigger.source.kind);
     const hook = adapter?.push ? `/v2/hooks/${adapter.hookOf?.(trigger.source) ?? (adapter.settings?.scope === "server" ? adapter.id : trigger.id)}` : undefined;
     // A polled source's last check: when, whether it read, in words; null before its first.
