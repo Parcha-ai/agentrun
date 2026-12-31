@@ -941,7 +941,7 @@ const stopsKept = async (talk) => {
   return rows.flatMap(({ record }) => (typeof record === "string" ? JSON.parse(record) : record).data?.input?.streams?.["codex.question"]?.entries ?? []).map(({ data }) => data.byPerson === true);
 };
 
-test("Codex: a run with a limit, its runner lost once Codex's note is on the record after a stop, a message waiting: what the stopped request held is settled once, and the message has the room that is left", { timeout: 300_000 }, async (t) => {
+test("Codex: a stopped turn of a run with a limit: each request is held once and settled once, and the next message has the room that is left", { timeout: 300_000 }, async (t) => {
   const cap = 0.3;
   const subject = { ...SUBJECTS.Codex, env: (model, t) => SUBJECTS.Codex.env(model, t, AS_CODEX) };
   const talk = await talking(t, subject, { run: { max_cost_usd: cap, raises: "never" } });
