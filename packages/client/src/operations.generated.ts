@@ -567,10 +567,12 @@ export type RunSummary = {
   wake_missed?: {
     at: string;
     reason: string;
+    workers?: Array<string>;
   };
   wake_held?: true;
   team?: {
     workers?: number;
+    waiting?: number;
     lead?: string;
     name?: string;
   };
@@ -1175,10 +1177,12 @@ export type Run = {
   wake_missed?: {
     at: string;
     reason: string;
+    workers?: Array<string>;
   };
   wake_held?: true;
   team?: {
     workers?: number;
+    waiting?: number;
     lead?: string;
     name?: string;
   };
@@ -1204,6 +1208,9 @@ export type Run = {
     reason: string;
     refused_at: string;
   }>;
+  computer_silent?: {
+    since: string;
+  };
   approvals?: "ask" | "never";
   last_progress_at?: string | null;
   recordings?: Array<{
@@ -2351,6 +2358,7 @@ export type Features = {
   learning?: "on" | "off";
   caller?: boolean;
   caller_revoke?: boolean;
+  computer_silent?: boolean;
   model_key_spent_wait?: boolean;
   replay_only?: boolean;
   tool_quotas?: boolean;
