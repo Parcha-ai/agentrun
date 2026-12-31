@@ -446,6 +446,9 @@ export interface LoopDeps {
    *  failed with nobody stopping it (a pane's, a hosted run's): a machine's stop may signal that CLI and its runner at
    *  once, and the CLI's end be heard first. Absent: no. */
   closesUnder?: () => Promise<boolean>;
+  /** Whether the runner closes, or begins to within RUN_GONE_CLOSE_WAIT_MS: closesUnder's question with nothing marked,
+   *  for the words of a call its agent left. Absent: no. */
+  closing?: () => Promise<boolean>;
   /** The incarnation of the runner's word in the store (runner/presence.ts), the claim's runner being the claim's own
    *  `runner`: a park that keeps a computer only this runner can reach again pins it to both (workspace/computer-kept.ts
    *  pinnedOf), so the claim rule gives the run back to this runner while it is there. Absent: nothing is pinned. */
