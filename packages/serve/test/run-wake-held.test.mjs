@@ -354,7 +354,7 @@ test("a person's stop after its host's ends a held run's wake", { timeout: 240_0
   assert.equal((await at.row("once")).disabled.detail, RUN_STOPPED);
 });
 
-// A wake of its own may open this one, so its host's stop reads as any stop does: these pass without the change as well.
+// A wake of its own may open this one, so its host's stop reads as any stop does.
 test("a broken-off run that its wake may open, stopped by its host, keeps its wake and is not listed for its person", { timeout: 240_000 }, async (t) => {
   const at = await woken(t, "End interrupted.");
   await hosted(t, at);
