@@ -10,7 +10,7 @@ import { openSqliteStore } from "../dist/store/index.js";
 import { startRunner } from "../dist/runner/runner.js";
 import { after } from "node:test";
 import { closeOpenSessions, piAdapterSpec, piAdapterSubject, scriptedOrigin } from "./conformance-pi-adapter.mjs";
-import { STEADY_LEASE } from "./runner-support.mjs";
+import { runsOfLoops, STEADY_LEASE } from "./runner-support.mjs";
 
 const { createAdapterLoop } = await import("../dist/runner/adapter-loop.js");
 
@@ -24,14 +24,18 @@ const TIMING = { ...STEADY_LEASE, pollMs: 20, commandPollMs: 30 };
 const EVENT_WAIT_MS = 30_000;
 
 /** `fetch` (the provider's, behind pi's session proxy) whose first model request never answers: `out` resolves as it
- *  goes, and it fails only when its signal aborts. The runner that sent it is lost there, its request out. */
-const lostAtFirst = (fetch, out) => {
+ *  goes, and it fails only when its signal aborts, or as the test's end calls what it left in `hung`. The runner that sent
+ *  it is lost there, its request out. */
+const lostAtFirst = (fetch, out, hung) => {
   let first = true;
   return (url, init = {}) => {
     if (!first) return fetch(url, init);
     first = false;
     out();
-    return new Promise((_, reject) => init.signal?.addEventListener("abort", () => reject(init.signal.reason ?? new Error("aborted")), { once: true }));
+    return new Promise((_, reject) => {
+      hung.push(() => reject(new Error("the runner died")));
+      init.signal?.addEventListener("abort", () => reject(init.signal.reason ?? new Error("aborted")), { once: true });
+    });
   };
 };
 
@@ -43,11 +47,19 @@ async function order(t, tool, { lost = false } = {}) {
   const server = await openSqliteStore({ dataDir: dir, role: "server", now });
   const stores = [await openSqliteStore({ dataDir: dir, role: "runner", now }), await openSqliteStore({ dataDir: dir, role: "runner", now })];
   const runners = [];
+  const runs = runsOfLoops();
+  /** Fails the model request a lost runner's run waits on. */
+  const hung = [];
   t.after(async () => {
     await Promise.all(runners.map((runner) => runner.close()));
-    for (const store of stores) await store.close().catch(() => {});
-    await server.close().catch(() => {});
-    rmSync(dir, { recursive: true, force: true });
+    for (const letGo of hung) letGo();
+    try {
+      await runs.ended();
+    } finally {
+      for (const store of stores) await store.close().catch(() => {});
+      await server.close().catch(() => {});
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
   await server.agents.create({ id: "agent-1", name: "Flush" }, { id: "rev-1", kind: "agentic", body: {} });
   await server.runs.create({ id: "run-1", agentId: "agent-1", revisionId: "rev-1" });
@@ -61,15 +73,15 @@ async function order(t, tool, { lost = false } = {}) {
   let out = () => {};
   const firstOut = new Promise((resolve) => (out = resolve));
   const inner = lost
-    ? createAdapterLoop(piAdapterSpec({ script, tools, hooks: quiet }, { fetch: lostAtFirst(scriptedOrigin(script), () => (seen.push("request lost"), out())) }))
+    ? createAdapterLoop(piAdapterSpec({ script, tools, hooks: quiet }, { fetch: lostAtFirst(scriptedOrigin(script), () => (seen.push("request lost"), out()), hung) }))
     : piAdapterSubject.createLoop({ script, tools, hooks: quiet });
   const createLoop = (deps) => inner({ ...deps, flush: async () => (seen.push("flush"), deps.flush()) });
-  runners.push(startRunner({ store: stores[0], createLoop, name: "runner-a", ...TIMING }));
+  runners.push(startRunner({ store: stores[0], createLoop: runs.of(createLoop), name: "runner-a", ...TIMING }));
   if (lost) {
     await bounded(firstOut, "the first runner's first model request goes out");
     runners[0].kill();
     skew.ms = TIMING.leaseMs * 2;
-    runners.push(startRunner({ store: stores[1], createLoop, name: "runner-b", ...TIMING }));
+    runners.push(startRunner({ store: stores[1], createLoop: runs.of(createLoop), name: "runner-b", ...TIMING }));
   }
   const deadline = Date.now() + EVENT_WAIT_MS;
   for (;;) {

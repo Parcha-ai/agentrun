@@ -24,6 +24,7 @@ import { endsWith } from "./fixtures/endings.mjs";
 import { startFauxGateway } from "./fixtures/faux-gateway.mjs";
 import { acpFakeTable, fauxTable } from "./fixtures/faux-table.mjs";
 import { connect as wsConnect } from "./fixtures/ws-client.mjs";
+import { runsOfLoops } from "./runner-support.mjs";
 import { KINDS } from "./workspace-kinds-fixture.mjs";
 
 const { openSqliteStore } = await import("../dist/store/index.js");
@@ -115,21 +116,27 @@ const computerDepsOver = (url, record) => ({
 });
 
 /** A store on a new data directory with Browserbase's keys saved (and `keys`), an agent of `body`, and run-1 launched
- *  with `launch`. */
+ *  with `launch`. `runs`: the runs of the loops its runners start, each ended before the stores close and the directory
+ *  goes. */
 async function storeWith(t, body, launch, keys = {}) {
   const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "runner-browser-computer-"));
   const server = await openSqliteStore({ dataDir: dir, role: "server" });
   const store = await openSqliteStore({ dataDir: dir, role: "runner" });
+  const runs = runsOfLoops();
   endsWith(t, async () => {
-    await store.close().catch(() => {});
-    await server.close().catch(() => {});
-    rmSync(dir, { recursive: true, force: true });
+    try {
+      await runs.ended();
+    } finally {
+      await store.close().catch(() => {});
+      await server.close().catch(() => {});
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
   for (const [name, value] of Object.entries({ ...BROWSERBASE, ...keys })) await putSealedKey(server, SEAL_KEY, name, value);
   await server.agents.create({ id: "agent-1", name: "Agent" }, { id: "rev-1", kind: "agentic", body: { instructions: "Browse.", ...body } });
   await server.runs.create({ id: RUN, agentId: "agent-1", revisionId: "rev-1" }, { body: launch });
   await server.flush?.();
-  return { dir, server, store };
+  return { dir, server, store, runs };
 }
 
 test("pi: an agent whose computer is a Browserbase browser runs: its snapshot and its click reach the browser the claim started, over the URL the provider's connect handed over", { timeout: 120_000 }, async (t) => {
@@ -143,7 +150,7 @@ test("pi: an agent whose computer is a Browserbase browser runs: its snapshot an
   const deps = { env: {}, data: opened.dir, journal: (claim) => opened.store.journal(claim), store: opened.store, sealKey: SEAL_KEY, routeOf: async () => route, computerForClaim: claimComputer, computerDeps: computerDepsOver(`${page.url}?${SIGNED}`, record) };
   const runner = startRunner({
     store: opened.store, name: "runner-a", leaseMs: 30_000, stopMarginMs: 5_000,
-    createLoop: createDispatchLoop({ launchOf: (runId) => opened.store.runs.launch(runId), resolve: (name, given) => (name === "pi" ? createAdapterLoop((claim, run) => adapterRunSpecFromLaunch(given, run, deps, claim)) : undefined) }),
+    createLoop: opened.runs.of(createDispatchLoop({ launchOf: (runId) => opened.store.runs.launch(runId), resolve: (name, given) => (name === "pi" ? createAdapterLoop((claim, run) => adapterRunSpecFromLaunch(given, run, deps, claim)) : undefined) })),
   });
   endsWith(t, () => runner.close().catch(() => {}));
   let last;
@@ -217,7 +224,7 @@ async function cliClaim(t, harness, cdpUrl, record, tools, instructions = "Snaps
   const start = (name, timing = {}) => {
     const runner = startRunner({
       store: opened.store, name, leaseMs: 30_000, stopMarginMs: 5_000, ...options.runner, ...timing,
-      createLoop: createDispatchLoop({ launchOf: (runId) => opened.store.runs.launch(runId), resolve: (id, given) => (id === harness ? createAdapterLoop((claim, run) => cliRunSpecFromLaunch(given, run, deps, claim)) : undefined) }),
+      createLoop: opened.runs.of(createDispatchLoop({ launchOf: (runId) => opened.store.runs.launch(runId), resolve: (id, given) => (id === harness ? createAdapterLoop((claim, run) => cliRunSpecFromLaunch(given, run, deps, claim)) : undefined) })),
     });
     endsWith(t, () => runner.close().catch(() => {}));
     return runner;
@@ -380,7 +387,6 @@ for (const harness of ["goose", "cursor"]) {
  *  browser computer's, which nothing of such a run may reach. */
 async function planeRun(t, harness, table, tools, instructions = undefined) {
   const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "runner-browser-plane-"));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
   const log = join(dir, "browser.jsonl");
   writeFileSync(log, "");
   const prior = process.env.FAUX_BROWSER_LOG;
@@ -388,6 +394,8 @@ async function planeRun(t, harness, table, tools, instructions = undefined) {
   t.after(() => (prior === undefined ? delete process.env.FAUX_BROWSER_LOG : (process.env.FAUX_BROWSER_LOG = prior)));
   const page = await fakeAxPage();
   t.after(() => page.close());
+  // The first ending given, so the last to run: the run's browser writes its log there until the run has ended.
+  endsWith(t, () => rmSync(dir, { recursive: true, force: true }));
   const record = { created: [], released: [], connects: 0 };
   const claim = await cliClaim(t, harness, `${page.url}?${SIGNED}`, record, tools, instructions, table, {
     computer: null, plane: { browser: "kernel" }, keys: { KERNEL_API_KEY: fake("kernel") }, env: { [FAUX_ENV]: FAUX_MODEL, [FAUX_BROWSER_ENV]: FAUX_BROWSER },
