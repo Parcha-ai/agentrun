@@ -201,9 +201,11 @@ for (const asked of [false, true]) {
   test(`a pi run sent a message while its first request is out, that turn then refused at its cap, raised${asked ? ", asks its question and is answered" : ""}: the model has each message once, and the run finishes`, { timeout: 180_000 }, async (t) => {
     const hold = join(await scratch(t), "hold");
     withEnv(t, { FAUX_HOLD: hold });
-    const run = await raisedOnce(t, [[], asked ? [ask()] : []], { cap: LITTLE, first: [LONG], status: asked ? "input_required" : "completed", meanwhile: async (made) => {
+    const held = holds(t);
+    const run = await raisedOnce(t, [[], asked ? [ask()] : []], { watchRunnerStore: held.watchRunnerStore, cap: LITTLE, first: [LONG], status: asked ? "input_required" : "completed", meanwhile: async (made) => {
       await until(() => existsSync(`${hold}.waiting`), 60_000, "the first request out");
       await made.says("Mind the birds.", "steer");
+      await held.queued.opened;
       writeFileSync(hold, "");
     } });
     if (asked) await run.answers();

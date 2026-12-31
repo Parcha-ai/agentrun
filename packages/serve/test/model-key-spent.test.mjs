@@ -395,6 +395,7 @@ for (const wait of [true, false]) {
     await until(() => at.posts().length === 1, 60_000, "the first request out");
     const sent = await at.api("POST", `/runs/${runId}/messages`, { content: "Mind the birds.", ...(wait ? { model_key: KEY_ONE } : {}) });
     assert.deepEqual([sent.status, sent.body.mode], [202, "steer"], JSON.stringify(sent.body));
+    await held.queued.opened;
     first.open();
     await held.reached.opened;
     // The next runner is the server's own too: a build with no release's version takes a new key beside no other.
@@ -403,6 +404,7 @@ for (const wait of [true, false]) {
     held.release();
     const run = await rests(["input_required", "completed", "failed"]);
     assert.equal(at.posts().length, 2, "the refused request is not asked again");
+    assert.ok(at.posts()[1].raw.includes("Mind the birds."), "the refused turn had the message");
     if (!wait) {
       assert.equal(run.status, "failed", JSON.stringify(run));
       assert.match(run.error?.message, /Budget has been exceeded/);
