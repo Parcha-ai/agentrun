@@ -114,6 +114,8 @@ async function restPlay(t, harness, { rest, when, lost = false, atOnce = false, 
     const has = (words) => llm.seen.map((body) => body.split(words).length - 1);
     return {
       sent: llm.seen.length, booked: booked.size, held: turns("runner.request").filter((turn) => !booked.has(turn)).length, words: has(WORDS).at(-1), second: has(SECOND).at(-1),
+      // What a message of a turn stopped at work is marked with: none at a run that rested.
+      marked: has("stopped before any work").at(-1),
       rows: (await server.commands(RUN, 0)).filter((one) => one.kind === "steer").map((one) => (one.takenAt === null ? "waiting" : one.refused === null ? "taken" : "named")),
       order: has(WORDS).at(-1) && has(SECOND).at(-1) ? llm.seen.at(-1).indexOf(WORDS) < llm.seen.at(-1).indexOf(SECOND) : undefined,
       // The file is not there: a call that ran says so, one declined or withdrawn does not.
@@ -223,11 +225,15 @@ for (const harness of Object.keys(PROGRAMS)) describe(`${harness}: a parked run 
   });
   for (const atOnce of [false, true]) test(`approval, a stop ${atOnce ? "right behind the message" : "while a message waits"}: the call never runs and the message is asked once`, { timeout: 120_000 }, async (t) => {
     const { then } = await restPlay(t, harness, { rest: "approval", when: "after", atOnce, answer: "stop" });
-    assert.deepEqual([then.end, then.ran, then.words, then.booked, then.held, then.rows], ["ended", 0, 1, then.sent, 0, ["taken"]]);
+    assert.deepEqual([then.end, then.ran, then.words, then.marked, then.booked, then.held, then.rows], ["ended", 0, 1, 0, then.sent, 0, ["taken"]]);
+  });
+  test("question, a stop right behind the message: the message is asked once, as it was sent", { timeout: 120_000 }, async (t) => {
+    const { then } = await restPlay(t, harness, { rest: "question", when: "after", atOnce: true, answer: "stop" });
+    assert.deepEqual([then.end, then.words, then.marked, then.booked, then.held, then.rows], ["ended", 1, 0, then.sent, 0, ["taken"]]);
   });
   for (const atOnce of [false, true]) test(`approval, the runner the message woke is lost, another message comes and a stop ${atOnce ? "right behind them" : "while both wait"}: the call never runs and each message is asked once`, { timeout: 120_000 }, async (t) => {
     const { then } = await restPlay(t, harness, { rest: "approval", when: "after", lost: true, atOnce, answer: "stop" });
-    assert.deepEqual([then.end, then.ran, then.words, then.second, then.booked, then.held, then.rows], ["ended", 0, 1, 1, then.sent, 0, ["taken", "taken"]]);
+    assert.deepEqual([then.end, then.ran, then.words, then.second, then.marked, then.booked, then.held, then.rows], ["ended", 0, 1, 1, 0, then.sent, 0, ["taken", "taken"]]);
   });
   for (const atOnce of [false, true]) test(`approval, the run cancelled ${atOnce ? "right behind the message" : "while a message waits"}: nothing is sent and the message is named`, { timeout: 120_000 }, async (t) => {
     const { then } = await restPlay(t, harness, { rest: "approval", when: "after", atOnce, answer: "cancel" });
