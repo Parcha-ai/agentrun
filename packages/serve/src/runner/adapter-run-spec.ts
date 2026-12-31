@@ -1286,7 +1286,7 @@ async function adapterSpec(launch: RunLaunch, run: AdapterRun, given: AdapterSpe
       try {
         // A client's stop is the session's interrupt of its turn, and the run ends with it. The run's one redactor (`cut`,
         // run.redact) cuts a client's words before they are written, and every frame a client is sent.
-        opened = await openRunFront(session, () => session.interrupt({ byPerson: true, unasked: run.unasked }), {
+        opened = await openRunFront(session, () => session.interrupt(), {
           pressed: run.escape,
           cli: attachCli,
           claim,

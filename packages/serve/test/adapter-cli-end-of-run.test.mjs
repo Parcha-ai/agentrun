@@ -12,7 +12,6 @@ import { observed, queue, recorder, STEADY_LEASE, stores, until } from "./runner
 
 const { startRunner } = await import("../dist/runner/runner.js");
 const { createAdapterLoop } = await import("../dist/runner/adapter-loop.js");
-const { reflectRequestId } = await import("../dist/runner/end-of-run.js");
 const { journalRecords, messagesOf } = await import("../dist/runner/journal-reader.js");
 // One claim per runner: a lease no stall of a loaded machine outlasts. A short one was lost to a stall between a turn's
 // answer and its commit, and the claim that retook it asked that turn again, so a count of sends read the takeover's.
@@ -165,9 +164,8 @@ test("a draft the checks refuse is asked again in the same session: the runner's
 
 /** A CLI stand-in whose session survives its runner: what it was sent and what it finished are in the session's own
  *  records, so a process opened after a crash finds the turn it was in (open_turn); recover() resumes that turn and
- *  settleOpenTurn() closes it unanswered. A turn `hold` says yes to never ends (its runner is killed under it). `marked`:
- *  what its record says of a stop of the turn it was in (AdapterSession.stopMarked). */
-function durableCli(log, hold, marked) {
+ *  settleOpenTurn() closes it unanswered. A turn `hold` says yes to never ends (its runner is killed under it). */
+function durableCli(log, hold) {
   return {
     id: "stand-in-cli",
     capabilities: () => ({}),
@@ -202,14 +200,12 @@ function durableCli(log, hold, marked) {
           state = "idle";
           answer(cut);
         },
-        async settleOpenTurn(options) {
+        async settleOpenTurn() {
           log.settled.push(cut);
-          if (marked) log.options.push(options ?? {});
           state = "idle";
         },
-        ...(marked ? { stopMarked: async () => marked, stopUnread: async () => [] } : {}),
         turnEnd: () => turn,
-        interrupt: async (options = {}) => void log.interrupts?.push(options.byPerson === true),
+        async interrupt() {},
         async close() {},
       };
     },
@@ -266,61 +262,4 @@ test("a CLI feedback round whose runner died mid end-of-run turn: the next claim
   assert.deepEqual(log.recovered, [], "the cut look-back is never recovered as the job's turn");
   assert.deepEqual(log.settled, looks.slice(0, 1), "the next claim settled the cut look-back");
   assert.deepEqual(answers.at(-1), { ended: true, answer: "the round's note" }, "the step read the second ask's answer");
-});
-
-for (const [whose, turn, stopped] of [["the end-of-run turn's, at its time limit", (id) => [id], false], ["a person's", () => ["agentrun:input"], true]]) test(`a CLI's own record of a stop as its runner is lost: ${whose} ${stopped ? "ends the turn as stopped" : "is no person's stop"}`, async (t) => {
-  const opened = await stores({ runners: 2 });
-  await queue(opened.server, "run-1");
-  const log = { sent: [], recovered: [], settled: [], options: [] };
-  const held = stopped ? INPUT : "What did you learn?";
-  let holds = 1;
-  const createLoop = createAdapterLoop((claim) => ({
-    adapter: claim.runId === "run-1" ? durableCli(log, (text) => text === held && holds-- > 0, { turn: turn(reflectRequestId("run-1")), givenBack: [] }) : standInCli([]),
-    session: { key: "root", label: "root", system: [], tools: [], context: "fresh" },
-    input: INPUT,
-    runCap: { capUsd: () => undefined, modelOf: () => undefined },
-    record: "loop",
-    agentId: "agent-1",
-    endOfRun: async (input) => void (await input.ask("What did you learn?", { origin: "reflect", deadlineMs: 5_000 })),
-    hooks: quiet,
-  }));
-  const first = startRunner({ store: opened.runners[0], createLoop, name: "runner-a", ...TIMING });
-  let second;
-  t.after(async () => {
-    first.kill();
-    await second?.close();
-  });
-  await until(async () => log.sent.at(-1) === held, "the turn was sent", 10_000);
-  first.kill();
-  opened.clock.skewMs += TIMING.leaseMs * 2;
-  second = startRunner({ store: opened.runners[1], createLoop, name: "runner-b", ...TIMING });
-  const ends = await until(async () => {
-    const row = await opened.server.runs.get("run-1");
-    const { entries } = await journalRecords(opened.server.journal({ runId: "run-1", runner: "reader", epoch: row.epoch, until: 0, from: row.state }), BACKGROUND_CONTEXT);
-    const found = entries.filter(({ kind }) => kind === "agentrun.turn.end");
-    return log.options.length > 0 && found.length > 0 && found.map(({ data }) => [data.status, data.byPerson === true]);
-  }, "the turn's end on the record", 10_000);
-  assert.deepEqual(log.recovered, [], "the stopped turn is not taken up again");
-  assert.deepEqual(log.options.map((options) => options.stopped === true), [stopped]);
-  assert.deepEqual(ends, [stopped ? ["interrupted", true] : ["completed", false]]);
-});
-
-test("a CLI's end-of-run turn is stopped at its time limit as the host's own stop, never a person's", async (t) => {
-  const log = { sent: [], recovered: [], settled: [], interrupts: [] };
-  const opened = await stores({ runners: 1 });
-  await queue(opened.server, "run-1");
-  const createLoop = createAdapterLoop(() => ({
-    adapter: durableCli(log, (text) => text === "What did you learn?"),
-    session: { key: "root", label: "root", system: [], tools: [], context: "fresh" },
-    input: INPUT,
-    runCap: { capUsd: () => undefined, modelOf: () => undefined },
-    record: "loop",
-    agentId: "agent-1",
-    endOfRun: async (input) => void (await input.ask("What did you learn?", { origin: "reflect", deadlineMs: 300 })),
-    hooks: quiet,
-  }));
-  const runner = startRunner({ store: opened.runners[0], createLoop, name: "runner-a", ...TIMING });
-  t.after(() => runner.close());
-  await until(async () => log.interrupts.length > 0, "the turn stopped at its limit", 10_000);
-  assert.deepEqual(log.interrupts, [false]);
 });

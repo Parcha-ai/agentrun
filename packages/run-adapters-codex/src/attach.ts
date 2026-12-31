@@ -93,8 +93,8 @@ export const RUNNER_ID = /^(recover:|harness:|agentrun:(?!input$|command:))/;
 
 /** The run's log of how turns were ended early, so a later drive reads them as they were. */
 export const QUESTION_STREAM = 'codex.question';
-/** `stopped`: a stop that was not the question's cut. `unasked`: the messages of a turn a person stopped that no request of it had. */
-export type QuestionTurn = { turn: string; stopped?: true; byPerson?: true; unasked?: readonly string[] };
+/** `stopped`: a stop that was not the question's cut. */
+export type QuestionTurn = { turn: string; stopped?: true };
 
 /** How long a session holds app-server after its last client left. */
 export const ATTACH_GRACE_MS = 30_000;
@@ -342,7 +342,6 @@ export class CodexAttachHub implements AttachPoint {
   private readonly stops = new Set<string>();
   /** The last stop, until the halted drive has it for the log. */
   private stoppedNow: QuestionTurn | undefined;
-  private stillUnasked: () => readonly string[] = () => [];
   /** The running turn's newest question that was asked. */
   private question: { turn: unknown; item: Fields } | undefined;
   /** The turn that ended at its question, and the clients that heard it end and have had no answer with the question
@@ -501,26 +500,19 @@ export class CodexAttachHub implements AttachPoint {
     await this.keep({ turn });
   }
 
-  /** The session is about to be interrupted: unless that is the question's cut, the running turn was stopped, by a person
-   *  or by the host (`byPerson`). Nothing is written here: a write the stop cuts off would end the drive's log before its last lines are kept. */
-  stopping(byPerson = false, unasked: () => readonly string[] = () => []): void {
+  /** The session is about to be interrupted: unless that is the question's cut, the running turn was stopped. Nothing is
+   *  written here: a write the stop cuts off would end the drive's log before its last lines are kept. */
+  stopping(): void {
     const turn = this.turnId;
     if (turn === undefined || this.cuts.has(turn)) return;
     this.stops.add(turn);
-    // A person's stop stays one where the host stops the same turn beside it.
-    if (this.stoppedNow?.turn === turn && this.stoppedNow.byPerson) return;
-    this.stoppedNow = { turn, stopped: true, ...(byPerson ? { byPerson: true } : {}) };
-    const had = byPerson ? unasked() : [];
-    // One that a request took along after all, its turn not cut yet, is that turn's.
-    this.stillUnasked = () => { const now = new Set(unasked()); return had.filter((id) => now.has(id)); };
+    this.stoppedNow = { turn, stopped: true };
   }
 
   stoppedTurn(): QuestionTurn | undefined {
     const record = this.stoppedNow;
     this.stoppedNow = undefined;
-    if (!record?.byPerson) return record;
-    const unasked = this.stillUnasked();
-    return unasked.length ? { ...record, unasked } : record;
+    return record;
   }
 
   private async keep(record: QuestionTurn): Promise<void> {
