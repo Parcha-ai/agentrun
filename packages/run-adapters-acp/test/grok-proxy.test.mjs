@@ -539,7 +539,7 @@ test('a long turn passes as Grok sent it; a block where Grok never puts it, a ca
 
 /** Grok 2.0.25's answer for a server whose full list it filed, as the program words it. */
 const filedAs = (tools) => {
-  const filePath = '/agent/home/.grok/agent-host/projects/example/agent-tools/8ebc663c.txt';
+  const filePath = '/agent/.grok/agent-host/projects/example/agent-tools/8ebc663c.txt';
   return JSON.stringify({ mode: 'server', server: 'agentrun', serverStatus: 'ready', tools, note: `Large output has been written to: ${filePath} (17.1 KB, 172 lines). Call GetMcpTools with server and toolName for one tool.`, filePath });
 };
 const filedList = filedAs([{ tool: 'echo', description: 'Echo the text' }]);
