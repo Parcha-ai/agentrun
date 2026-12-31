@@ -93,6 +93,8 @@ export interface components {
             resets_at?: string;
           };
           by_team?: true;
+          at_computer?: true;
+          at?: string;
           pause?: string;
           question?: string;
           questions?: {
@@ -1610,6 +1612,8 @@ export interface components {
         resets_at?: string;
       };
       by_team?: true;
+      at_computer?: true;
+      at?: string;
       pause?: string;
       question?: string;
       questions?: {
@@ -2381,6 +2385,8 @@ export interface components {
         resets_at?: string;
       };
       by_team?: true;
+      at_computer?: true;
+      at?: string;
       pause?: string;
       question?: string;
       questions?: {

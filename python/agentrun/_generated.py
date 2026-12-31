@@ -2507,6 +2507,8 @@ class AgentRunsTopPending6(_AgentRunsTopPending6Required, total=False):
     message: str
     plan_limit: AgentRunsTopPending6PlanLimit
     by_team: Literal[True]
+    at_computer: Literal[True]
+    at: str
     pause: str
     question: str
     questions: list[AgentRunsTopPending6QuestionsItem]
@@ -3366,6 +3368,8 @@ class GetAgentResponseRunsTopPending6(_GetAgentResponseRunsTopPending6Required, 
     message: str
     plan_limit: GetAgentResponseRunsTopPending6PlanLimit
     by_team: Literal[True]
+    at_computer: Literal[True]
+    at: str
     pause: str
     question: str
     questions: list[GetAgentResponseRunsTopPending6QuestionsItem]
@@ -4964,6 +4968,8 @@ class RunSummaryPending6(_RunSummaryPending6Required, total=False):
     message: str
     plan_limit: RunSummaryPending6PlanLimit
     by_team: Literal[True]
+    at_computer: Literal[True]
+    at: str
     pause: str
     question: str
     questions: list[RunSummaryPending6QuestionsItem]
@@ -9108,6 +9114,8 @@ class RunPending6(_RunPending6Required, total=False):
     message: str
     plan_limit: RunPending6PlanLimit
     by_team: Literal[True]
+    at_computer: Literal[True]
+    at: str
     pause: str
     question: str
     questions: list[RunPending6QuestionsItem]
