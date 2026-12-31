@@ -340,7 +340,9 @@ export async function startCodexFront(opts: CodexFrontOptions): Promise<CodexFro
           output = result.timedOut ? `${both}${both.endsWith("\n") || !both ? "" : "\n"}[timed out after ${Math.round(timeoutMs / 1000)} s]\n` : both;
         }
       } catch (error) {
-        output = stop.signal.aborted ? "[interrupted: the command was stopped in the box]\n" : `${commandFailure(error)}\n`;
+        output = stop.signal.aborted
+          ? ran ? "[interrupted: the command was stopped in the box]\n" : "[interrupted: the command was stopped before it began]\n"
+          : `${commandFailure(error)}\n`;
       } finally {
         shells.delete(turnId);
         opts.clock?.work.end(Date.now());

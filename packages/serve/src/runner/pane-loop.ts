@@ -374,6 +374,7 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
           let { capUsd, ceilingUsd } = paneBudgetNowOf(launch, previous);
           const raised = foldCapRaiseState(previous);
           let lastRaise = raised.lastRaise;
+          let waitingAt = raised.budget?.data.pending.cap_usd;
           raiseOn = async (command) => {
             const body = command.body as { capUsd?: unknown; ceilingUsd?: unknown } | null;
             const usd = typeof body?.capUsd === "number" ? body.capUsd : Number.NaN;
@@ -1005,6 +1006,7 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
               beforeRequest: async (request) => {
                 const admit = admitting.then(async () => {
                   const next = turn + 1;
+                  const requestedAt = capUsd;
                   // The run booking reads the run's spend and its requests in flight itself, in place of these.
                   const answer = await rule({ ...request, key: PANE_SESSION, label: "pane", turn: next, maxTurns: null, spentUsd: 0, inFlight: [] });
                   // Refused in the rule's words, with its code and figures: the proxy tells the cap's refusal by its code,
@@ -1015,6 +1017,9 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
                   if (answer && "refuse" in answer) {
                     const atGuard = admission.turnBudget !== undefined && capUsd === undefined && answer.forGood === false;
                     if (atGuard) throw Object.assign(new Error(`${CAP_REFUSAL_CODE}${BUDGET_EXHAUSTED}`), answer.code ? { code: answer.code } : {});
+                    // The pane stays open instead of journaling a budget pause. Remember a refusal for room
+                    // at the requested cap only, so a raise during admission already answers it.
+                    if (answer.forGood === false && answer.figures) waitingAt = requestedAt;
                     throw Object.assign(new Error(answer.refuse), { ...(answer.code ? { code: answer.code } : {}), ...(answer.figures ? { figures: answer.figures } : {}), ...(answer.hostAmounts && { hostAmounts: true }) });
                   }
                   const holdUsd = answer?.holdUsd;
@@ -1192,7 +1197,7 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
                 judged: boxPaid.ledger.judged!,
                 read: async () => {
                   const spentUsd = capUsd === undefined ? null : await cap.settledSpend();
-                  return { capUsd, spentUsd, waitingAt: raised.budget?.data.pending.cap_usd };
+                  return { capUsd, spentUsd, waitingAt };
                 },
               },
               serverFacts: host.serverFacts,

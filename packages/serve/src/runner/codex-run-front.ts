@@ -649,7 +649,9 @@ export async function startRunFront(opts: RunFrontOptions): Promise<RunFront> {
           output = done.timedOut ? `${done.output}${done.output.endsWith("\n") || !done.output ? "" : "\n"}[timed out after ${Math.round(timeoutMs / 1000)} s]\n` : done.output;
         }
       } catch (error) {
-        output = stop.signal.aborted ? "[interrupted: the command was stopped in the box]\n" : `agentrun: the command's result did not come back from the box (check what it did before running it again): ${wordsOf(error, opts.redact)}\n`;
+        output = stop.signal.aborted
+          ? ran ? "[interrupted: the command was stopped in the box]\n" : "[interrupted: the command was stopped before it began]\n"
+          : `agentrun: the command's result did not come back from the box (check what it did before running it again): ${wordsOf(error, opts.redact)}\n`;
         release?.();
       } finally {
         shells.delete(turnId);

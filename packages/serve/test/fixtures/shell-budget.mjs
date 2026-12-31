@@ -80,7 +80,7 @@ export function shellBudgetTests(name, connect, door = true) {
     state.ready = ready.promise;
     const one = send();
     await one.stop();
-    assert.match(await one.done, /interrupted/);
+    assert.equal(await one.done, "[interrupted: the command was stopped before it began]");
     ready.resolve();
     assert.deepEqual(calls, []);
     assert.equal(paid.capSpentUsd(), 0);
