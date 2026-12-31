@@ -2,6 +2,7 @@
 // it, what it leaves standing, what stops the run for good afterwards, and that its lead reads it as one that asks.
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
+import { rm } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
@@ -322,11 +323,24 @@ test("a pause sent again under its key answers as the first did, the run at work
   await follow(at.api, run, ["working"], { deadlineMs: MIN });
   assert.deepEqual(await pause(), [200, true]);
   assert.equal((await at.read(run)).status, "working");
-  // The same after a restart, which lost the kept answer: the stop's own row holds the key.
-  await at.server.stop();
-  const next = await serve(t, { data: at.data, runner: false });
-  assert.deepEqual(await pause(next), [200, true]);
-  assert.equal((await next.store.commands(run, 0)).filter(({ kind }) => kind === "stop").length, 1);
+  // The same after a restart that lost the kept answer: the stop's own row holds the key.
+  const again = async (server) => {
+    await server.stop();
+    await rm(join(at.data, ".idempotency.json"), { force: true });
+    const next = await serve(t, { data: at.data, runner: false });
+    await next.store.replays?.forget(`run:${run}`);
+    return next;
+  };
+  const next = await again(at.server);
+  const stops = async ({ store }) => (await store.commands(run, 0)).filter(({ kind }) => kind === "stop").length;
+  assert.deepEqual([await pause(next), await stops(next)], [[200, true], 1]);
+  // Two days later the key asks anew, and a run at work is no run to pause.
+  const later = await again(next);
+  const real = Date.now;
+  const days = t.mock.method(Date, "now", () => real() + 2 * 86_400_000);
+  const asked = await pause(later);
+  days.mock.restore();
+  assert.deepEqual([asked, await stops(later)], [[200, false], 1]);
 });
 
 test("a message meant for a newer state is refused: a pause that names an older message than the run's newest stops nothing", { timeout: 180_000 }, async (t) => {

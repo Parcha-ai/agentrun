@@ -182,6 +182,12 @@ export interface EndRequest {
 /** The body of the stop or the cancel that `request` asks for. */
 const endBody = ({ key, byTeam, pause }: EndRequest) => ({ ...(key === undefined ? {} : { key }), ...(byTeam ? BY_TEAM : {}), ...(pause === undefined ? {} : { pause }) });
 
+/** When a stop or a cancel under `key` was written, if a repeat of it is still one: an older one's key asks anew. */
+export function sentUnder(commands: Awaited<ReturnType<RunsStore["commands"]>>, kind: "stop" | "cancel", key: string | undefined, now = Date.now()): { readonly sentAt: number } | undefined {
+  const sent = key === undefined ? undefined : commands.find((command) => command.kind === kind && isObject(command.body) && command.body.key === key && now - command.createdAt <= IDEMPOTENCY_TTL_S * 1000);
+  return sent && { sentAt: sent.createdAt };
+}
+
 /** Writes a stop or a cancel, once for its key and only for the turn its sender saw. `sentAt`: a command of this kind
  *  under the key is in the store already, written then by a try whose answer was lost; a second one would stop whatever turn
  *  runs by then. "final": the run is over, so nothing was written. A newer message than `lastMessageId` is 412, nothing
@@ -192,8 +198,8 @@ async function sendEnd(store: RunsStore, moment: RunMoment, kind: "stop" | "canc
   for (let tries = 1; ; tries++) {
     const commands = key === undefined && lastMessageId === undefined ? [] : await store.commands(moment.id, 0);
     const newest = (of: string): number => commands.findLast((command) => command.kind === of)?.id ?? 0;
-    const sent = key === undefined ? undefined : commands.find((command) => command.kind === kind && isObject(command.body) && command.body.key === key && now - command.createdAt <= IDEMPOTENCY_TTL_S * 1000);
-    if (sent) return { sentAt: sent.createdAt };
+    const sent = sentUnder(commands, kind, key, now);
+    if (sent) return sent;
     // A run that reads over takes neither, whichever turn was meant.
     if (moment.terminal || (kind === "cancel" && moment.cancelled)) return "ended";
     if (lastMessageId !== undefined) {

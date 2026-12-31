@@ -20,7 +20,7 @@ import type { ModelKeyTarget } from "../run-model-key.js";
 import { SAID_MAX } from "../learning.js";
 import { type BesideRunner, MESSAGE_FILES_ENV } from "../runner/presence.js";
 import type { RunMoment, State, Status } from "../run-view.js";
-import { approve, archiveRun, cancel, cancelStart, type EndRequest, type HostDriven, hostDrivenOf, type LowerCap, lowerCapOf, message, MESSAGE_MODES, type MessageMode, type MessageUploads, modeNotExpected, modeOf, NO_MESSAGE, pause as pauseRunOverStore, refuseSuperseded, resume as resumeRunOverStore, type RunsStore, stop as stopRunOverStore, takesAs } from "../runs-over-store.js";
+import { approve, archiveRun, cancel, cancelStart, type EndRequest, type HostDriven, hostDrivenOf, type LowerCap, lowerCapOf, message, MESSAGE_MODES, type MessageMode, type MessageUploads, modeNotExpected, modeOf, NO_MESSAGE, pause as pauseRunOverStore, refuseSuperseded, resume as resumeRunOverStore, type RunsStore, stop as stopRunOverStore, takesAs, sentUnder } from "../runs-over-store.js";
 import { CommandRaced, lastMessageId as newestMessageId, type LaunchSealed, type Store } from "../store/index.js";
 import { staleTurn } from "../turn-budget.js";
 import { reasoned, type RevisionMove, revisionBodyIssues } from "../run-revision-move.js";
@@ -185,9 +185,10 @@ export function runCommandRoutes<Handed extends Parameters<typeof handedSecretVa
   async function pauseFor(id: string, request: EndRequest) {
     const commands = await store.commands(id, 0);
     const held = newestMessageId(commands) ?? NO_MESSAGE;
-    const sent = request.key !== undefined && commands.some(({ kind, body }) => kind === "stop" && isObject(body) && body.key === request.key);
+    const replayed = sentUnder(commands, "stop", request.key);
+    if (replayed) return { stopped: true, replayed };
     const run = await needRun(id);
-    if (!sent && run.pausedFor === undefined && (run.questionAskedAt === undefined || turnBudgets(await store.runs.launch(id)))) return { stopped: false };
+    if (run.pausedFor === undefined && (run.questionAskedAt === undefined || turnBudgets(await store.runs.launch(id)))) return { stopped: false };
     try {
       return await stopRunOverStore(store, run, { lastMessageId: held, ...request });
     } catch (error) {
