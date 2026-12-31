@@ -133,6 +133,11 @@ export function pricedOf(provider: string, figures: ComputeFigures, env: NodeJS.
   });
 }
 
+/** Whether the time of a computer of `provider`, kept past its run's end, is told apart on what the run is billed: a claim
+ *  books some resource of it, so the rest of its life reads as held by none (`unheld_quantity`), or its provider bills
+ *  nothing. With no price nothing is booked, and the kept time reads like the time the run worked. */
+export const keptTimeApart = (provider: string, figures: ComputeFigures, env: NodeJS.ProcessEnv): boolean => unmetered(provider) || pricedOf(provider, figures, env).length > 0;
+
 /** How long a stretch is: what the claim holds ahead, and how often it books what ran. */
 export const COMPUTE_STRETCH_S = 300;
 /** The tag of a booking of one resource: its resource, and a GPU's type. */

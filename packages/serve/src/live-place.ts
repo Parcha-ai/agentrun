@@ -5,9 +5,10 @@
 // in the write that keeps them for the run (endLiveOfOther, store/): nobody can ask an agent where another person is. Nor
 // does it begin while such words wait to be read (waitsOfOther).
 // Nothing brings it back but another answer. No number of a place is in any word made here but the tool's.
+import { setTimeout as sleep } from "node:timers/promises";
 import { offersLive } from "./device-answers.js";
 import { type Given, kindSpec } from "./device-kinds/index.js";
-import { ago, isExact, OLD_MS, ONE_PLACE, SHARED } from "./device-kinds/location.js";
+import { ago, isExact, OLD_MS, ONE_PLACE, SHARED, WAIT_MOST_S, withinOf } from "./device-kinds/location.js";
 import { ApiError, invalid, type InputIssue } from "./errors.js";
 import { type Ended, liveByKey, liveKey, liveOverKey } from "./store/live-place-keys.js";
 import { readLaunchBody } from "./run-launch.js";
@@ -167,7 +168,10 @@ export async function otherWrote(store: Pick<Store, "runs" | "wroteBeside">, run
  *  that was old when the answer gave it is their last known place, until a new one has come. `off`: the server does not
  *  offer this any more, or this runner is not told that it does, so what is still kept is read by nobody. */
 export async function liveWords(store: Settings, runId: string, now: number, off = false): Promise<string> {
-  const live = off ? undefined : await read(store, runId);
+  return wordsOf(store, runId, off ? undefined : await read(store, runId), now);
+}
+
+async function wordsOf(store: Settings, runId: string, live: Live | undefined, now: number): Promise<string> {
   if (!live || timeOver(live, now)) {
     return `${(await sharers(store, runId)).length ? "The person no longer shares where they are" : "The person does not share where they are"}, so their place now is not known. Go on without it, or ask for it again with ask_person if your answer needs it. Don't tell anybody else a place you read before.`;
   }
@@ -176,6 +180,64 @@ export async function liveWords(store: Settings, runId: string, now: number, off
   const place = kindSpec("location").line(live.point, {});
   if (live.received === live.since && live.since - at > OLD_MS) return `Their last known place, from ${ago(age)}; no new one has come since they began to share, so they may be elsewhere now. ${place}`;
   return age > OLD_MS ? `This is old: it is from ${ago(age)} and nothing newer has come, so they may be elsewhere now. ${place}` : `The newest, from ${ago(age)}: ${place}`;
+}
+
+/** What a call that waits asks for (live-place-tool.ts), either alone or both; with neither it does not wait. */
+export type LiveAsk = { readonly moved_m?: unknown; readonly wait_s?: unknown };
+/** The place one claim's agent counts a move from, in its runner's memory alone: a runner after it begins anew. `of`: which
+ *  sharing that is of. `told`: the last message a wait came back for. */
+export type StartingPlace = { of?: string; point?: Given; told?: number };
+
+/** Less is no move, whatever was asked for: a phone may call a place exact to the metre, and one that stands still would end every wait. */
+const MOVE_LEAST_M = 1;
+const amount = (value: unknown, most: number): number | undefined => (typeof value === "number" && Number.isFinite(value) ? Math.min(Math.max(value, 0), most) : undefined);
+/** The metres between two places. */
+function metres(a: Given, b: Given): number {
+  const [lat1, lon1, lat2, lon2] = [a.latitude, a.longitude, b.latitude, b.longitude].map((one) => ((one as number) * Math.PI) / 180) as [number, number, number, number];
+  const half = Math.sin((lat2 - lat1) / 2) ** 2 + Math.cos(lat1) * Math.cos(lat2) * Math.sin((lon2 - lon1) / 2) ** 2;
+  return 2 * 6_371_000 * Math.asin(Math.min(1, Math.sqrt(half)));
+}
+
+/** liveWords, held back until the person is `ask.moved_m` metres from the starting place (`last`), or until `ask.wait_s`
+ *  seconds are over; what ended the wait is said first. Each place told is the next starting place, but for one told by a
+ *  call with `moved_m` before they were that far: so the steps of somebody slow add up. A move counts only once it is at
+ *  least what either place is uncertain by. At once, as liveWords: where nothing is asked for, where the agent has read no
+ *  place of this sharing yet, and where it is over or not offered (`off`). It comes back early when the sharing ends or a
+ *  message comes, for the agent reads one only after its call, and throws once `signal` is aborted. Between two looks it
+ *  holds nothing of the store. */
+export async function waitLive(store: Settings & Pick<Store, "commands">, runId: string, ask: LiveAsk, last: StartingPlace, { off = () => false, signal, now = Date.now, lookMs = APART_MS }: { off?: () => boolean; signal?: AbortSignal; now?: () => number; lookMs?: number } = {}): Promise<string> {
+  const [moved, seconds] = [amount(ask.moved_m, Infinity), amount(ask.wait_s, WAIT_MOST_S)];
+  const waits = moved !== undefined || seconds !== undefined;
+  const until = now() + (seconds ?? WAIT_MOST_S) * 1000;
+  // Of two calls at once each counts from the place that stood as it began: the same move, or message, answers both.
+  const from = { ...last };
+  // The newest command the wait began with: of those only a message not read yet counts, and each once; of later ones any.
+  let seen: number | undefined;
+  for (;;) {
+    signal?.throwIfAborted();
+    const rows = waits ? await store.commands(runId, seen ?? from.told ?? 0) : [];
+    const message = rows.findLast((row) => row.kind === "steer" && row.refused === null && (seen !== undefined || row.takenAt === null));
+    seen = rows.at(-1)?.id ?? seen ?? from.told ?? 0;
+    if (message) last.told = message.id;
+    const wrote = message ? "A message has come for you: go by that before you wait again. " : "";
+    const live = off() ? undefined : await read(store, runId);
+    if (!live || timeOver(live, now())) {
+      delete last.point;
+      return wrote + (await wordsOf(store, runId, undefined, now()));
+    }
+    const of = `${live.by} ${live.since}`;
+    const far = from.of === of && from.point ? metres(from.point, live.point) : undefined;
+    const there = far !== undefined && moved !== undefined && far >= Math.max(moved, MOVE_LEAST_M, withinOf(from.point!), withinOf(live.point));
+    const why = far === undefined || wrote || !waits ? wrote
+      : there ? `They have moved: about ${Math.round(far)} m from the starting place, and counting starts again from here. `
+      : now() < until ? undefined
+      : moved === undefined ? "The time is over. " : "The time ran out: they are not that far from the starting place yet, as far as can be told. ";
+    if (why !== undefined) {
+      if (far === undefined || moved === undefined || (there && !wrote)) [last.of, last.point] = [of, live.point];
+      return why + (await wordsOf(store, runId, live, now()));
+    }
+    await sleep(Math.min(until - now(), lookMs), undefined, signal ? { signal } : {});
+  }
 }
 
 /** Removes every row whose time is over or whose run is; all of them where the server does not offer this (`off`). */
