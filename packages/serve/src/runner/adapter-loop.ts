@@ -4582,8 +4582,9 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           }
           // The messages that turn has already, their rows untaken as its runner was lost, are handed over first: its next
           // request takes them, and a stop from then on is theirs too. One before that ends the turn, never taken up. A turn
-          // that asked the person waits for them at its question (askCut).
-          if (record && round?.asked === undefined) {
+          // that asked the person waits for them at its question (askCut), and one with a call at its approval at that call,
+          // which reads the answer among them.
+          if (record && round?.asked === undefined && !openAsk(foundEntries, (callId) => cliRecord?.endOf(callId) !== undefined)) {
             await settlePlacing(undefined, true);
             const cutBy = loopStop.snapshot.reason as StopReason | undefined;
             if (cutBy?.kind === "command") return await writeEnd(harness, root, gate, stopEnd(cutBy.cancel), [cutBy.commandId], await cutRows(claim, spec, "stopped"));
