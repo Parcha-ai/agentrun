@@ -1,6 +1,7 @@
 import { act, createElement } from "react";
 import { createRoot } from "react-dom/client";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { createClient } from "@/lib/client";
 import { RaceJudges } from "./RaceJudges";
 import fixture from "@/lib/scorecard.fixture.json";
 import { QUICK_JUDGE, QUICK_JUDGE_CAP_USD } from "@/lib/raceJudges";
@@ -42,6 +43,40 @@ async function settle() { for (let i = 0; i < 20; i++) await act(async () => { a
 
 describe("RaceJudges", () => {
   const lanes = [1, 2, 3, 4].map((n) => run(`r${n}`, { race: "bench", lane: String(n), harness: `h${n}`, model: `m${n}` }));
+
+  it("neither judge sends the browser zone offered for a person's words", async ({ onTestFinished }) => {
+    const options = Intl.DateTimeFormat().resolvedOptions();
+    const zone = vi.spyOn(Intl.DateTimeFormat.prototype, "resolvedOptions").mockReturnValue({ ...options, timeZone: "Europe/London" });
+    onTestFinished(() => { zone.mockRestore(); });
+    const bodies: Record<string, unknown>[] = [];
+    const client = createClient({ fetch: async (url, init) => {
+      if (url === "/v2/capabilities") return Response.json({ features: { messages: { time_zone: true } } });
+      bodies.push(JSON.parse(String(init?.body)));
+      return Response.json({});
+    } });
+    await client.capabilities();
+    await client.startRun("lane", { input: { content: TASK } }, "lane-key");
+    const api = {
+      ...client, ...server(lanes).v2, startRun: client.startRun,
+      runExport: async () => ({ format: "agentrun.share/1", rows: [] }),
+    };
+    const host = document.body.appendChild(document.createElement("div"));
+    root = createRoot(host);
+    act(() => root!.render(createElement(RaceJudges, {
+      v2: api as never, label: "bench", lanes: lanes.map(listed), judges: [], now: Date.now(), onStarted: () => {},
+      harnesses: [{ id: "claude-agent", available: true, default_model: "anthropic/claude-opus-5.5" }],
+      upload: async (file) => ({ file_id: file.name }),
+    })));
+    await settle();
+    const judge = [...host.querySelectorAll<HTMLButtonElement>("[data-deep-judge] button")].find((b) => /Judge/.test(b.textContent ?? ""));
+    act(() => judge!.click());
+    await settle();
+    expect(bodies).toHaveLength(3);
+    expect(bodies[0].time_zone).toBe("Europe/London");
+    expect(bodies[1]).toMatchObject({ labels: { role: "quick-judge" } });
+    expect(bodies[2]).toMatchObject({ labels: { role: "deep-judge" } });
+    expect(bodies.slice(1).map((body) => Object.hasOwn(body, "time_zone"))).toEqual([false, false]);
+  });
 
   it("the quick judge starts once every lane has ended, over each lane's whole answer and task, though the race passes list copies", async () => {
     const { v2, started, whole } = server(lanes);
