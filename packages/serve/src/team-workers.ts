@@ -179,8 +179,8 @@ function endedWhole(root: readonly Said[], at: number): number | undefined {
  *  the team tool, asked after that end, answered that the worker has ended, the model was handed the answer and replied, and
  *  its turn then ended whole under the claim that handed it over. In doubt none: its news is told. Of the lead's journal it
  *  reads the root's entries back to the oldest of those ends, a page at a time, and of each other conversation (a harness's
- *  session says there that it cut an answer) what was written since. */
-export async function endsShown(store: Pick<Store, "readJournal"> & Partial<Pick<Store, "runAttempts">>, lead: string, ends: ReadonlyMap<string, number>): Promise<ReadonlySet<string>> {
+ *  session says there that it cut an answer) what was written since. `lists`: false for those a `read` showed alone. */
+export async function endsShown(store: Pick<Store, "readJournal"> & Partial<Pick<Store, "runAttempts">>, lead: string, ends: ReadonlyMap<string, number>, lists = true): Promise<ReadonlySet<string>> {
   const shown = new Set<string>();
   const journal = store.readJournal(lead, SERVED_JOURNAL);
   const conversations: { readonly id: unknown }[] = [];
@@ -219,7 +219,7 @@ export async function endsShown(store: Pick<Store, "readJournal"> & Partial<Pick
         for (const { type, id, name, arguments: args } of message.content as Part[]) {
           if (type !== "toolCall" || !id || id.includes("/") || name?.split("__").at(-1) !== TEAM_TOOL) continue;
           const asked = datedAt(entry);
-          if (asked !== undefined && (args?.action === "list" || (args?.action === "read" && args.path == null))) calls.set(id, asked);
+          if (asked !== undefined && ((lists && args?.action === "list") || (args?.action === "read" && args.path == null))) calls.set(id, asked);
         }
       }
       const asked = calls.get(message.toolCallId ?? "");

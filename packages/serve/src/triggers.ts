@@ -1038,7 +1038,8 @@ export class Triggers {
   }
 
   /** The firings of `told`, news of run `lead`'s team wake, that say an end its model was shown (endsShown): the end its
-   *  worker's run stands at, under the key that end is told by. None where that can't be read. */
+   *  worker's run stands at, under the key that end is told by. Where they are all there is to tell and no
+   *  worker is open, nothing else would wake the lead: then those a `read` showed alone. None where that can't be read. */
   private async shownAlready(lead: string, told: readonly FiringRow[]): Promise<FiringRow[]> {
     const wake = teamWakeId(lead);
     try {
@@ -1051,7 +1052,8 @@ export class Triggers {
         ends.set(run.id, run.endedAt);
         about.set(firing, run.id);
       }
-      const shown = ends.size ? await endsShown(this.store, lead, ends) : new Set<string>();
+      let shown = ends.size ? await endsShown(this.store, lead, ends) : new Set<string>();
+      if (shown.size && told.every((firing) => shown.has(about.get(firing) ?? "")) && !(await anyOpen(this.store, lead, this.clock.now()))) shown = await endsShown(this.store, lead, ends, false);
       return [...about].flatMap(([firing, run]) => (shown.has(run) ? [firing] : []));
     } catch (error) {
       this.deps.say({ condition: "triggers_unwritable", run: lead, error: (error as Error).message, level: "warn" });

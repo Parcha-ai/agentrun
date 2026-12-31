@@ -651,6 +651,8 @@ test("a wait its person settles before the lead is woken takes no turn of the le
 });
 
 const LISTS = ["team", { action: "list" }];
+/** The `read` of the first worker a test starts. */
+const READS = ["team", { action: "read", name: "agent-2" }];
 /** A lead whose later turns make the calls its person asks for (fauxLater), with what those tests wait for. */
 async function reading(t, more = {}) {
   const one = await leading(t, { faux: more.faux ?? await fauxLater(t), ...more });
@@ -679,7 +681,7 @@ test("a lead that read its worker's end is not woken for it, and hears its next 
   const one = await reading(t);
   const read = await one.worker();
   await one.heard(1);
-  await (await one.say([LISTS])).over();
+  await (await one.say([READS])).over();
   assert.equal((await one.brought(2)).length, 2, "no second turn");
   assert.equal(await one.left(), 1);
   assert.equal((await one.read()).wake_missed, undefined);
@@ -688,6 +690,17 @@ test("a lead that read its worker's end is not woken for it, and hears its next 
   await one.heard(2);
   const [, , told, ...more] = await one.brought(3);
   assert.ok(more.length === 0 && told.includes(endOf(next)) && !told.includes(read), told);
+});
+
+test("the only worker's end, which a list alone showed the lead, wakes it once and is told", { timeout: 240_000 }, async (t) => {
+  const one = await reading(t);
+  const worker = await one.worker();
+  await one.heard(1);
+  await (await one.say([LISTS])).over();
+  const [, , told, ...more] = await one.brought(3);
+  assert.ok(more.length === 0 && told.includes(endOf(worker)), told);
+  await sleep(1_500);
+  assert.deepEqual([(await one.messages(3)).length, (await one.firings()).length, await one.left()], [3, 1, 0], "once");
 });
 
 for (const action of ["list", "read"]) test(`of two workers, one read as ended by ${action}: one turn of the lead, which names only the one that ends later`, { timeout: 240_000 }, async (t) => {
@@ -706,10 +719,10 @@ for (const action of ["list", "read"]) test(`of two workers, one read as ended b
 
 // Every harness but pi has its record written by the server: one of them stands for all.
 test("a lead on a harness with the server's record is not woken for an end it read", { timeout: 240_000 }, async (t) => {
-  const file = join(await scratch(t), "faux-lists.mjs");
+  const file = join(await scratch(t), "faux-reads.mjs");
   await writeFile(file, `export { default } from ${JSON.stringify(pathToFileURL(FAUX_WAKE).href)};
-// Its steps run on from turn to turn: the first turn answers, the second lists.
-export const script = () => [{ say: "Asleep." }, { end: true }, { call: "team", args: { action: "list" } }, { say: "Read." }];
+// Its steps run on from turn to turn: the first turn answers, the second reads.
+export const script = () => [{ say: "Asleep." }, { end: true }, { call: "team", args: { action: "read", name: "agent-2" } }, { say: "Read." }];
 `);
   const one = await reading(t, { faux: file, harness: "claude-agent" });
   const worker = await one.worker();
