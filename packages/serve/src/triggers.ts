@@ -53,14 +53,14 @@ import { earlierFirings, hostKeptUntil, spentBefore, WAKE_AT_HOST, WAKE_HOST_KEP
 import { CONNECTION_GATHER_MS, connection, type ConnectionEvent, connectionOf, connectionTold, gatherMs, heard } from "./wake-connection.js";
 import { type HandedEvent, handedNews, newsTold, samePull, type WatchedPull } from "./wake-pull-request.js";
 import { pausedFor } from "./host-pause.js";
-import { isWaitsLine, newsAttrs, newsAsTold, NOT_DELIVERED, NOT_STARTED, RUN, runNewsLine, WAIT_ATTR, waitOverLine, wakesLead, watchedRun, workersIn, workerWaitsLine, workerWaitsNews } from "./wake-run.js";
+import { isWaitsLine, newsAttrs, newsAsTold, newsOf, NOT_DELIVERED, NOT_STARTED, RUN, runNewsLine, WAIT_ATTR, waitOverLine, wakesLead, watchedRun, workersIn, workerWaitsLine, workerWaitsNews } from "./wake-run.js";
 import { newestRootEntryOf } from "./runner/journal-reader.js";
 import { type EndData, KINDS } from "./runner/journal-kinds.js";
 import { sleeps, wakeStands } from "./runner/wake-rows.js";
 import { type RunNotice, stopMarkerOf } from "./webhooks.js";
 import { fromAgent, LEAD, startRowId, type Team, TEAM_STOPPED, teamOf, WorkerLimitsRefused, WORKER_STOPPED } from "./team.js";
 import { workerOf } from "./team-proof.js";
-import { anyOpen, onlyWaiting, teamWake, teamWakeGoesOn, teamWakeId, waitingWorkers, type Waiting, waitOf } from "./team-workers.js";
+import { anyOpen, endsShown, onlyWaiting, teamWake, teamWakeGoesOn, teamWakeId, waitingWorkers, type Waiting, waitOf } from "./team-workers.js";
 import { WAITS_ON_A_PERSON } from "./runs-over-store.js";
 import { lastOf, LEAD_SETTLE_MS, OFF_BY_PERSON, offReason, REMOVED_BY_PERSON, removedWake, RUN_STOPPED, START_TURNED_OFF, type Wake, WAKE_ARCHIVED, WAKE_BEHIND_TURN, WAKE_CANCELLED, WAKE_GATHERS, WAKE_KEPT_PAST_MS, WAKE_KEPT_TOO_LONG, WAKE_MOVED, WAKE_NOT_ITS_OWN, WAKE_REMOVED, WAKE_RESTS, WAKE_SETTLE_MS, WAKE_TURNED_OFF, defused, wakeInput, wakeOf, type WakeTold, wakeToldWith, WAKE_WAITS_OVER } from "./run-wakes.js";
 import { isFinalRunState } from "./store/run-states.js";
@@ -279,7 +279,7 @@ export type TriggerDeps = {
    *  ordered on this server alone. */
   onStore?: StoreTurn;
   /** Where the triggers and their firings live, and the agents they run as (an archived agent's turn off with it). */
-  store: Pick<Store, "triggers" | "runs" | "agents" | "commands" | "runOfOrigin" | "readJournal"> & Partial<Pick<Store, "pairedComputers">>;
+  store: Pick<Store, "triggers" | "runs" | "agents" | "commands" | "runOfOrigin" | "readJournal"> & Partial<Pick<Store, "pairedComputers" | "runAttempts">>;
   /** The refusal of `agentId`'s trigger of source `kind` made or turned on here, when it cannot be (the connection it
    *  needs is not there, or not that agent's: GitHub not connected). Undefined, or no such dep, when it can. */
   unavailable?(kind: string, agentId: string): ApiError | undefined | Promise<ApiError | undefined>;
@@ -1036,6 +1036,32 @@ export class Triggers {
   /** Firing `key` of the team's message `trigger`, not taken by its run in the words of `reason`: skipped, and told. */
   private async teamSkipped(trigger: Trigger, key: string, reason: string): Promise<void> {
     if (await this.store.triggers.settle(trigger.id, key, { status: "skipped", reason })) await this.teamNews(trigger, key);
+  }
+
+  /** The firings of `told`, news of run `lead`'s team wake, that say an end its model was shown (endsShown): the end its
+   *  worker's run stands at, under the key that end is told by. Where they are all there is to tell and no
+   *  worker is open, nothing else would wake the lead: then those a `read` showed alone. None where that can't be read. */
+  private async shownAlready(lead: string, told: readonly FiringRow[]): Promise<FiringRow[]> {
+    const wake = teamWakeId(lead);
+    try {
+      const ends = new Map<string, number>();
+      const about = new Map<FiringRow, string>();
+      for (const firing of told) {
+        const news = firing.triggerId === wake ? newsOf([firing.attrs])?.[0] : undefined;
+        const run = news && "ended" in news ? await this.store.runs.get(news.run_id) : undefined;
+        if (!run || !isFinalRunState(run.state) || run.endedAt === null || firing.key !== firingKey(RUN, wake, `${run.id} ${new Date(run.endedAt).toISOString()}`)) continue;
+        ends.set(run.id, run.endedAt);
+        about.set(firing, run.id);
+      }
+      let shown = ends.size ? await endsShown(this.store, lead, ends) : new Set<string>();
+      // A wait for a person may be over by now, and is then dropped with no turn: it is not counted as news that wakes the lead.
+      const wakes = (firing: FiringRow) => !shown.has(about.get(firing) ?? "") && !(isObject(firing.attrs) && WAIT_ATTR in firing.attrs);
+      if (shown.size && !told.some(wakes) && !(await anyOpen(this.store, lead, this.clock.now()))) shown = await endsShown(this.store, lead, ends, false);
+      return [...about].flatMap(([firing, run]) => (shown.has(run) ? [firing] : []));
+    } catch (error) {
+      this.deps.say({ condition: "triggers_unwritable", run: lead, error: (error as Error).message, level: "warn" });
+      return [];
+    }
   }
 
   /** receive, for a wake that waits for a pull request (wake-pull-request.ts) or on a connection (wake-connection.ts, with
@@ -2097,6 +2123,13 @@ export class Triggers {
     if (!asked && heard(lead)) {
       const gathered = due[0]!.nominalAt + (await gatherMs(this.store, runId, rows, due[0]!.nominalAt));
       if (now < gathered) return later(due, gathered, WAKE_GATHERS);
+    }
+    // An end the run's model was shown takes no turn of it. A message its host was asked to take stands as written.
+    const known = asked ? [] : await this.shownAlready(runId, [lead, ...others]);
+    if (known.length) {
+      await skip(known, WAKE_WAITS_OVER);
+      const next = due.find((f) => !known.includes(f) && (f.retryAt === null || f.retryAt <= now));
+      return next && this.wakeRun(runId, next.key);
     }
     let waitsTold: readonly Waiting[] | undefined; // the workers its text says wait for their person, where it says so as they stand now
     let waitsOver = false; // its text says of workers alone that they wait no longer
