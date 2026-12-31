@@ -705,7 +705,9 @@ export type PlanRefusal = { readonly why: "plan_limit"; readonly limit: PlanLimi
  *  `tool_end`: its turn's `turn_end` closes it. */
 export type AdapterEvent =
   | ChildEvent
-  | ({ type: "text"; delta: string } & InConversation)
+  /** `found`: the open turn's last message, whole, read back from the session's records as another process takes the turn
+   *  over. The host may have it from the process before. */
+  | ({ type: "text"; delta: string; found?: true } & InConversation)
   /** The model's message ended inside the turn, and another may follow in it (a CLI that resumes a cut answer itself):
    *  what it said so far is one message. */
   | ({ type: "text_end" } & InConversation)
@@ -827,8 +829,8 @@ export interface AdapterSession {
   resendsOnRecovery?(id: string): Promise<boolean>;
   /** The answer of the session's last turn, where that turn was the message of this id alone, the program's history has the
    *  message, and the turn completed with an answer. Undefined where any of that is missing. Absent when the session
-   *  cannot tell. */
-  finished?(id: string): Promise<string | undefined>;
+   *  cannot tell. `joined`: other messages may have joined that turn. */
+  finished?(id: string, options?: { readonly joined?: boolean }): Promise<string | undefined>;
   /** The session's own model route, for a request the host sends beside the harness's own (a learned workflow's model
    *  node): its model proxy's address with a side key minted for `label` (ModelProxy.sideKey), the model its policy
    *  takes and the API it speaks. Undefined while no proxy is up (no turn has attached one yet). Every model request of

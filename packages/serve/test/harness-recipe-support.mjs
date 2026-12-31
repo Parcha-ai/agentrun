@@ -2,7 +2,7 @@
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { scratch } from "./support.mjs";
 import { zipOf } from "./fixtures/zip-of.mjs";
@@ -78,23 +78,50 @@ export function cliEnv(extra = {}) {
   return { ...env, ...extra };
 }
 
+// A thread can disappear between any two reads. Keep whichever fields are available.
+function threadDetails(pid) {
+  if (process.platform !== "linux") return [];
+  const task = `/proc/${pid}/task`;
+  let ids;
+  try {
+    ids = readdirSync(task);
+  } catch {
+    return [];
+  }
+  return ids.map((id) => {
+    function read(file) {
+      try {
+        return readFileSync(join(task, id, file), "utf8").trim();
+      } catch {
+        return undefined;
+      }
+    }
+    const comm = read("comm");
+    const state = read("status")?.match(/^State:\s*(.+)$/m)?.[1];
+    const wchan = read("wchan");
+    return [`thread ${id}`, comm && `comm=${comm}`, state && `state=${state}`, wchan && `wchan=${wchan}`].filter(Boolean).join(" ");
+  });
+}
+
 /** `agentrun-serve <args>`, run to its end: status and output. A child still running after `boundMs` is killed and
  *  resolves with `stalled` set and its output so far, so one stall fails its own assertion instead of the test's timeout. */
-export function cli(args, env = cliEnv(), boundMs = 60_000) {
+export function cli(args, env = cliEnv(), boundMs = 60_000, report) {
   return new Promise((resolve) => {
     const child = spawn(process.execPath, [CLI, ...args], { env, stdio: ["ignore", "pipe", "pipe"] });
     let stdout = "";
     let stderr = "";
-    let stalled = false;
+    let diagnostics;
     const bound = setTimeout(() => {
-      stalled = true;
+      diagnostics = [`stdout: ${stdout.slice(0, 500) || "(empty)"}`, ...threadDetails(child.pid)];
+      if (report) diagnostics.push(`report: ${existsSync(report) ? "present" : "absent"}`);
       child.kill("SIGKILL");
     }, boundMs);
     child.stdout.on("data", (c) => (stdout += c));
     child.stderr.on("data", (c) => (stderr += c));
     child.on("close", (status) => {
       clearTimeout(bound);
-      resolve({ status, stdout, stderr: stalled ? `stalled past ${boundMs} ms: ${args.join(" ")}\n${stderr}` : stderr, stalled });
+      const stalled = diagnostics !== undefined;
+      resolve({ status, stdout, stderr: stalled ? `stalled past ${boundMs} ms: ${args.join(" ")}\n${stderr}\n${diagnostics.join("\n")}` : stderr, stalled });
     });
   });
 }
@@ -102,7 +129,7 @@ export function cli(args, env = cliEnv(), boundMs = 60_000) {
 /** The check of `file` on `data`, its report read back (`written`: the file as it is on disk). */
 export async function check(t, file, data, env = cliEnv(), extra = []) {
   const report = join(await scratch(t), "report.json");
-  const run = await cli(["check-harness", "--recipe", file, "--data", data, "--model", MODEL, "--report", report, ...extra], env);
+  const run = await cli(["check-harness", "--recipe", file, "--data", data, "--model", MODEL, "--report", report, ...extra], env, undefined, report);
   const written = existsSync(report) ? readFileSync(report, "utf8") : undefined;
   return { ...run, written, report: written === undefined ? undefined : JSON.parse(written) };
 }

@@ -40,7 +40,7 @@ const until = async (done, what, ms = 30_000) => {
 /** A signed-in owner's server with the faux browser, and a run of an agent with the browser and ask_person on `input`.
  *  `env`: more of the run's switches (FAUX_BROWSER_PERSON_MS: the person's windows, the wait's bound among them).
  *  `hook`: the server's outbound webhook, set before the run starts. */
-async function asking(t, input, env = {}, hook = undefined, runner = {}) {
+async function asking(t, input, env = {}, hook = undefined, runner = {}, launch = {}) {
   if (PG_URL) {
     const schema = await freshSchema();
     withEnv(t, { AGENTRUN_STORE_URL: PG_URL, AGENTRUN_STORE_SCHEMA: schema });
@@ -56,7 +56,7 @@ async function asking(t, input, env = {}, hook = undefined, runner = {}) {
   // The webhook is a secret write: the owner's own session sets it.
   if (hook) assert.equal((await call(server.port, { method: "PUT", path: "/v2/settings/webhook", headers: { ...json, origin, cookie }, body: { url: hook } })).status, 201);
   assert.equal((await server.api("POST", "/agents", { definition: { id: "watch", name: "watch", instructions: "Browse, then ask.", tools: ["browser", "ask_person"] } })).status, 201);
-  const started = await server.api("POST", "/agents/watch/runs", { input: { content: input } });
+  const started = await server.api("POST", "/agents/watch/runs", { input: { content: input }, ...launch });
   assert.equal(started.status, 202, JSON.stringify(started.body));
   const runId = started.body.run_id;
   const computer = async () => (await call(server.port, { path: `/v2/runs/${runId}/computer`, headers: { cookie } })).json;
@@ -128,6 +128,35 @@ test("ask_person with the browser open waits in the claim: viewer row kept, GET 
   assert.equal((await released(w, "ended")).state, "ended");
   await browserLetGo(w, "at the run's end");
 });
+
+for (const [sender, expected] of [["plain answer", null], ["late answer", 2], ["conversation event", null]]) {
+  test(`a ${sender} in the claim ${expected === null ? "clears the previous figure" : "keeps the opening figure"}`, async (t) => {
+    const { message } = await import("../dist/runs-over-store.js");
+    const { momentOverStore } = await import("../dist/store-view.js");
+    const w = await asking(t, "Ask twice.", {}, undefined, {}, { max_cost_usd: 10 });
+    const { store, beside } = w.server;
+    assert.ok((await askedAndSettled(w)).held);
+    await message(store, await momentOverStore(store, w.runId), "Yes.", { turnCost: 1, beside });
+    const now = await until(async () => {
+      const moment = await momentOverStore(store, w.runId);
+      return moment.questionWords === "And then?" && moment.awaitingAnswer && moment;
+    }, "the second question");
+    assert.equal((await store.runs.get(w.runId)).state, "running");
+    await message(store, now, "Then stop.", {
+      ...(sender === "conversation event" ? { answers: "question", origin: { kind: "trigger", trigger_id: "t1", source: "webhook", owner: true } } : {}),
+      beforeSubmit: () => sender === "late answer" ? message(store, now, "Finish.", { turnCost: 2, beside }) : undefined,
+    });
+    const row = (await store.commands(w.runId, 0)).at(-1);
+    assert.equal(row.body.text, "Then stop.");
+    if (expected === null) assert.equal(row.body.max_turn_cost_usd, null);
+    else assert.equal("max_turn_cost_usd" in row.body, false);
+    await released(w, "ended");
+    const figures = (await w.records()).entries.filter((entry) => entry.kind === "agentrun.turn.figure");
+    assert.equal(figures[0].data.usd, 1);
+    if (expected === null) assert.deepEqual(figures.at(-1).data, { command: row.id });
+    else assert.equal(figures.at(-1).data.usd, expected);
+  });
+}
 
 test("the wait in the claim is bounded as a hand-over is: past the bound the browser is let go, its time booked, and the run parks on its question as before", { timeout: 180_000 }, async (t) => {
   // The person's windows under --faux (browser-person.ts personWindows): the wait's bound, the hand-over's, is 3 s here.

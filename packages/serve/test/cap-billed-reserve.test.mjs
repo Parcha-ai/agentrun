@@ -9,7 +9,7 @@ import { createAdapterLoop } from "../dist/runner/adapter-loop.js";
 import { piTool } from "../dist/runner/adapters/pi.js";
 import { sendCommand } from "../dist/runner/commands.js";
 import { startRunner } from "../dist/runner/runner.js";
-import { WRAP_UP_TEXT } from "../dist/wrap-up.js";
+import { TURN_WRAP_UP_TEXT, WRAP_UP_TEXT } from "../dist/wrap-up.js";
 import { cap, quiet, rootEntries, STEADY } from "./adapter-pi-cap-support.mjs";
 import { queue, stores, until } from "./runner-support.mjs";
 
@@ -27,7 +27,7 @@ const finish = (input = 9_500) => ({
   tokens: { input, output: 100 }, usd: input / 1e5 + 0.04,
 });
 
-async function run(t, { capUsd, actions = [start, command, finish()], rates = price, book, late, cached, move, raise, turnBudget, adapterRead, beforeCommand, reading, bridge, reportsModelText }) {
+async function run(t, { capUsd, turnUsd, actions = [start, command, finish()], rates = price, book, late, cached, move, raise, turnBudget, adapterRead, beforeCommand, reading, bridge, reportsModelText }) {
   const { server, runners, clock } = await stores({ runners: 2 });
   const gates = [], calls = [], held = [], notes = [], said = [], spend = [];
   let earlier, offered;
@@ -95,7 +95,9 @@ async function run(t, { capUsd, actions = [start, command, finish()], rates = pr
     }) },
     session: { key: "root", label: "root", system: [], tools, context: "fresh" },
     input: "Read and answer.", record: "loop", hooks: quiet, gate: () => "allow",
-    cap: { capUsd, park: (error) => cap.parkOf(error, capUsd), checkRaise: cap.checkRaise, followUpOf: cap.followUpOf },
+    cap: { capUsd,
+      figureRows: async () => turnUsd === undefined ? [] : [{ id: 1, kind: "steer", body: { max_turn_cost_usd: turnUsd } }],
+      park: (error) => cap.parkOf(error, capUsd), checkRaise: cap.checkRaise, followUpOf: cap.followUpOf },
     runCap: {
       capUsd: () => capUsd, ...(cached ? { capPricing: "expected" } : {}),
       turnBudget,
@@ -269,6 +271,17 @@ test("a structured value beside the result text leaves room for the next command
 });
 
 const adapterActions = [start, { ...step, calls: [{ call: "read", args: { bytes: 10_000 } }, { call: "command" }] }, finish(19_500)];
+
+test("the last bill leaves room for a command under the turn's figure when the result size is known", async (t) => {
+  const got = await run(t, { capUsd: 5, turnUsd: 1.1, actions: adapterActions, adapterRead: { result: "x".repeat(10_000) } });
+  assert.deepEqual(got.calls, ["read", "command"]);
+});
+
+test("an unknown result size keeps the full reserve under the turn's figure", async (t) => {
+  const got = await run(t, { capUsd: 5, turnUsd: 1.1, actions: adapterActions, adapterRead: {} });
+  assert.deepEqual(got.calls, ["read"]);
+  assert.equal(got.gates[1].deny, TURN_WRAP_UP_TEXT);
+});
 
 test("a tool_end alone without result keeps the admitted reserve", async (t) => {
   const got = await run(t, { capUsd: 1, actions: adapterActions, adapterRead: {} });

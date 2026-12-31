@@ -753,7 +753,7 @@ test("an end read by a lead whose journal can't be read at the time of telling i
   const one = await reading(t);
   const worker = await one.worker();
   await one.heard(1);
-  await (await one.say([LISTS])).over();
+  await (await one.say([READS])).over();
   const held = one.held();
   const read = held.readJournal;
   let failed = 0;
@@ -767,13 +767,13 @@ test("an end read by a lead whose journal can't be read at the time of telling i
   assert.ok(failed > 0 && told.includes(endOf(worker)), told);
 });
 
-test("a list the lead read before its worker ended leaves the end to be told", { timeout: 240_000 }, async (t) => {
+test("a read of a worker before it ended leaves its end to be told", { timeout: 240_000 }, async (t) => {
   const one = await reading(t);
   const dir = await scratch(t);
   const [end, turn] = [join(dir, "end"), join(dir, "turn")];
   t.after(() => Promise.all([end, turn].map((file) => writeFile(file, ""))));
   const worker = await one.worker([], { hold: end });
-  const said = await one.say([LISTS], { hold: turn });
+  const said = await one.say([READS], { hold: turn });
   await one.reads(turn);
   await writeFile(end, "");
   await one.heard(1);
@@ -805,7 +805,7 @@ test("a worker written to after the lead read its end ends again, and that end i
   const one = await reading(t);
   const worker = await one.worker();
   await one.heard(1);
-  await (await one.say([LISTS])).over();
+  await (await one.say([READS])).over();
   const turns = (await one.brought(2)).length;
   const before = (await one.store().runs.get(worker)).endedAt;
   assert.ok((await one.api("POST", `/runs/${worker}/messages`, { content: "Once more." })).status < 300);
@@ -821,7 +821,7 @@ test("an end read in a turn the server started anew in is told", { timeout: 240_
   t.after(() => writeFile(turn, ""));
   const worker = await one.worker();
   await one.heard(1);
-  const said = await one.say([LISTS], { hold: turn });
+  const said = await one.say([READS], { hold: turn });
   await one.reads(turn);
   await one.restart();
   await writeFile(turn, "");

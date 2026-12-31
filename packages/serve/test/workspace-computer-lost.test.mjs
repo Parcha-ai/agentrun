@@ -9,16 +9,18 @@
 // The provider is a loopback fake; the kind registry is the agreed stand-in (workspace-kinds-fixture.mjs).
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { randomBytes } from "node:crypto";
-import { chmodSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { createHash, randomBytes } from "node:crypto";
+import { chmodSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, dirname, join, relative } from "node:path";
 import { after, test } from "node:test";
 import { readBackOf } from "@parcha/agentrun-computer";
 import { putSealedKey } from "../dist/server-keys.js";
 import { accountOf, imageKey } from "../dist/image-builds.js";
 import { archilWorkspace, computerForClaim, localWorkspace, runKey } from "../dist/workspace/index.js";
 import { KEEP_MS, keptKeyOf, readKept } from "../dist/workspace/computer-kept.js";
+import { RunnerClosing } from "../dist/workspace/archil-claim.js";
+import { runnerCloseOf } from "../dist/workspace/open-commands.js";
 import { FINAL_SYNC_MS } from "../dist/workspace/synced-folder.js";
 import { bookedIn } from "../dist/paid-calls.js";
 import { runHands } from "../dist/workspace/run-tools.js";
@@ -66,20 +68,40 @@ const SYNCED = runKey("acme", "r1");
 /** A fake sandbox over a folder of its own, reading back a synced folder under epoch 3: a push into it is extracted for
  *  real, each file at its header's mtime as computerd's extraction keeps it (the one FolderSync.push gives), and its
  *  exec writes out.txt, the same bytes each time. Written again in the millisecond of the push that brought them, they
- *  keep its size, and the write still moves its mtime off the pushed one, so the next sync sees it. */
-function syncedComputer() {
+ *  keep its size, and the write still moves its mtime off the pushed one, so the next sync sees it. `atOnce`: what has
+ *  arrived of a push lies in the folder before its end, as computerd's extraction leaves it. */
+function syncedComputer(atOnce = false) {
   const root = realpathSync(mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "agentrun-lost-synced-")));
   dirs.push(root);
   const computer = fakeComputer(root, { readBack: { kind: "sync", epoch: 3 }, exec: () => (writeFileSync(join(root, "out.txt"), "made by the exec\n"), undefined) });
   const pushes = [];
   computer.overrides["tar.push.begin"] = () => ({ id: `push-${pushes.push([])}` });
   const of = (id) => pushes[Number(id.slice("push-".length)) - 1];
-  computer.overrides["tar.push.write"] = ({ id, data }) => (of(id).push(Buffer.from(data, "base64")), {});
+  computer.overrides["tar.push.write"] = ({ id, data }) => {
+    of(id).push(Buffer.from(data, "base64"));
+    if (atOnce) spawnSync("tar", ["-x", "-C", root], { input: Buffer.concat(of(id)) });
+    return {};
+  };
+  computer.root = root;
   computer.overrides["tar.push.end"] = ({ id }) => {
     const extracted = spawnSync("tar", ["-x", "-C", root], { input: Buffer.concat(of(id).splice(0)) });
     if (extracted.status !== 0) throw new Error(`tar: ${extracted.stderr}`);
     return { entries: readdirSync(root).length };
   };
+  const pulls = new Map();
+  computer.overrides["tar.pull.begin"] = ({ path }) => {
+    const id = `pull-${pulls.size + 1}`;
+    const from = join(root, relative("/workspace", path));
+    const what = statSync(from).isDirectory() ? [from, "."] : [dirname(from), basename(from)];
+    pulls.set(id, spawnSync("tar", ["-cf", "-", "-C", ...what], { maxBuffer: 1 << 26 }).stdout);
+    return { id };
+  };
+  computer.overrides["tar.pull.read"] = ({ id, maxBytes = 262_144 }) => {
+    const part = pulls.get(id).subarray(0, maxBytes);
+    pulls.set(id, pulls.get(id).subarray(maxBytes));
+    return { data: part.toString("base64"), eof: part.length < maxBytes };
+  };
+  computer.overrides["tar.pull.end"] = () => ({});
   return computer;
 }
 
@@ -96,9 +118,9 @@ function syncedComputer() {
  * lines are `record.said`, each kind told to the run's journal `record.made`, and every call the provider's machines
  * were sent `record.calls` (method names). `record.fail(id, method)`, when it answers an error, is that call's answer, the
  * machine left as it was; `record.releaseFails`: a delete answers a failure. `signal`: the claim's. `runs`: the store's
- * runs, which the claim reads its own row from.
+ * runs, which the claim reads its own row from. `atOnce`: syncedComputer's.
  */
-async function claim({ signal, runs, recreates, kept = false, synced, archil, keys: saved, lazy = false, noExec, onLost, onSandboxLost, image, pins = {}, resources } = {}) {
+async function claim({ signal, runs, recreates, kept = false, synced, archil, keys: saved, lazy = false, noExec, onLost, onSandboxLost, image, pins = {}, resources, atOnce } = {}) {
   const dir = realpathSync(mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "agentrun-lost-computer-")));
   dirs.push(dir);
   const root = join(dir, "work");
@@ -151,7 +173,7 @@ async function claim({ signal, runs, recreates, kept = false, synced, archil, ke
       }
       record.created.push(spec);
       const id = `c${record.created.length}`;
-      held.set(id, synced ? syncedComputer() : fakeComputer(root));
+      held.set(id, synced ? syncedComputer(atOnce) : fakeComputer(root));
       return { ok: true, value: { id, name: id, ...(resources ? { resources } : {}) } };
     },
     async connect(ref) {
@@ -228,7 +250,7 @@ async function claim({ signal, runs, recreates, kept = false, synced, archil, ke
     ...(recreates === undefined ? {} : { recreates }),
     launchRetry: { pausesMs: [1, 1], leastMs: 1, totalMs: 60_000 },
     ...(noExec === undefined ? {} : { noExec }),
-    ...(signal === undefined ? {} : { signal }),
+    ...(signal === undefined || epoch !== 3 ? {} : { signal, close: runnerCloseOf(signal) }),
     ...(onLost === undefined ? {} : { onLost }),
     ...(onSandboxLost === undefined ? {} : { onSandboxLost }),
   });
@@ -241,7 +263,7 @@ async function claim({ signal, runs, recreates, kept = false, synced, archil, ke
   /** One call of the computer's, inside a tool call of the run's. */
   const inCall = (method, params) => inTool(() => client.call(method, params));
   if (!lazy && answer.computer.lazy) await inTool(() => answer.computer.lazy.make());
-  return { record, answer, client, inCall, inTool, paused, store, at, workspace, root };
+  return { record, answer, client, inCall, inTool, paused, store, at, workspace, root, held };
 }
 
 const STAT = ["files.stat", { path: "/workspace" }];
@@ -1233,3 +1255,57 @@ test("while a first start sets its sandbox up, only the set-up's own calls reach
   hands.ending();
   await answer.release();
 });
+
+const sumOf = (bytes) => createHash("sha256").update(bytes).digest("hex");
+/** Every file under `root` with its bytes' sum, by path. */
+const filesUnder = (root) => Object.fromEntries(readdirSync(root, { recursive: true, withFileTypes: true }).filter((one) => one.isFile())
+  .map((one) => join(one.parentPath, one.name)).sort().map((path) => [path.slice(root.length + 1), sumOf(readFileSync(path))]));
+/** Every file of the run's folder on `disk` with its bytes' sum, by path. */
+const filesOn = (disk) => Object.fromEntries([...disk.files].filter(([key]) => key.startsWith(`${SYNCED}/`)).sort(([a], [b]) => (a < b ? -1 : 1))
+  .map(([key, bytes]) => [key.slice(SYNCED.length + 1), sumOf(bytes)]));
+
+for (const where of ["at the run's first call", "in a lost one's place"]) for (const how of ["a person's stop", "its runner's close"])
+  test(`a folder on its way into a computer made ${where}, cut by ${how}: the disk keeps every file, that computer is not kept, and the next claim's has the whole folder`, { timeout: 60_000 }, async () => {
+    const disk = new FakeArchilDisk();
+    for (let i = 0; i < 12; i++) disk.files.set(`${SYNCED}/f${i % 3}/n${i}.txt`, Buffer.from(`file ${i}\n`));
+    disk.files.set(`${SYNCED}/large.bin`, randomBytes(3 * 1024 * 1024));
+    const target = where === "in a lost one's place" ? "c2" : "c1";
+    const stop = new AbortController();
+    let epoch = 3, writes = 0, cut;
+    const reached = new Promise((resolve) => (cut = resolve));
+    const run = await claim({ synced: disk, lazy: true, atOnce: true, signal: stop.signal, runs: { get: async () => ({ epoch }), workspace: async () => null } });
+    // The third piece of the push gets no answer until the stop.
+    run.record.fail = (id, method, signal) => {
+      if (id !== target || method !== "tar.push.write" || ++writes !== 3) return undefined;
+      cut();
+      return new Promise((resolve) => signal?.addEventListener("abort", () => resolve({ code: "aborted", message: "aborted" }), { once: true }));
+    };
+    if (target === "c2") {
+      assert.equal((await run.inCall("exec.run", { argv: ["sh", "-c", "x"], cwd: "/workspace", timeoutMs: 10_000 })).ok, true);
+      run.record.lose = (id, method) => id === "c1" && method === "files.stat";
+      await run.inCall(...STAT);
+    }
+    const before = filesOn(disk);
+    assert.equal("out.txt" in before, target === "c2", "the lost one's own file is on the disk");
+    const filling = run.inCall(...STAT);
+    await reached;
+    const half = filesUnder(run.held.get(target).root);
+    assert.ok(Object.keys(half).length > 0, "some of it arrived");
+    assert.notDeepEqual(half, before, "and not all of it");
+    const closes = how === "its runner's close";
+    stop.abort(closes ? new RunnerClosing() : new Error("cut"));
+    // A runner that closes ends the run's commands first, while the folder is still on its way.
+    if (closes) await run.answer.endCommands?.();
+    await filling;
+    await run.answer.finalSync?.sync();
+    if (closes) assert.notEqual(await run.answer.park("shutdown"), true, "nothing is kept");
+    await run.answer.release();
+    assert.ok(run.record.released.some(([id]) => id === target), "it is let go");
+    assert.equal(await readKept(run.store.settings, "run-1"), undefined);
+    epoch = 4;
+    const next = await run.at(4);
+    await bookedIn({ call: "toolu_next", pause: async () => {} }, () => next.computer.lazy.make());
+    assert.deepEqual(filesUnder(run.held.get(`c${run.record.created.length}`).root), before, "the next computer has the whole folder");
+    await next.release();
+    assert.deepEqual(filesOn(disk), before);
+  });
