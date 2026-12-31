@@ -56,6 +56,9 @@ host's input entry. It sends no other attribution details. Older clients can ign
 and a message sent with an API key have no such field.
 While a message waits for its turn, `queue_update` shows it without its origin.
 
+When the frame's `error` says the conversation could not be read, `agentrun pi` attaches again by itself, up to three
+times in a row, with what is on the screen left there, and only then says so.
+
 `agentrun pi` shows the full text of these inputs in dim type under "agentrun: this came in through a trigger:"
 or "agentrun: the server wrote this:". They stay out of the person's message boxes and up-arrow history.
 They never confirm delivery of a person's message with the same words.

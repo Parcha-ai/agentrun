@@ -7,7 +7,7 @@
 // At each attach (the first, and each again after the connection went) the screen is drawn anew from the history the
 // run sends first, and the live messages after it are drawn on top. A typed line enters the chat only when the run sends it
 // back, as it sends a line from the console, MCP or another terminal: a separate preview shows what is
-// still on its way.
+// still on its way. A history the run could not read is asked for again on a new connection (UNREAD_TRIES).
 //
 // A run paused with nothing to do leaves the TUI open and undialed: Enter wakes it (a message typed is sent once it is
 // back), as a message from elsewhere does. Only that Enter's dial asks the server to wake it.
@@ -107,6 +107,11 @@ const RUN_DECIDES = new Set(["model", "thinking", "compact", "settings", "scoped
 export const REDIAL = new Set([1001, 1005, 1006, 1011, 1012, 1013, 1014]);
 /** The longest wait between dials while the run's attach closes before it sends a history. */
 const REDIAL_MAX_MS = 5_000;
+/** The dials in a row for a history the run could not read, how long such a connection stays open for the answers to what
+ *  was sent on it, and how it ends then: let go by the TUI, and dialed again as a lost one is (REDIAL). */
+const UNREAD_TRIES = 3;
+const UNREAD_ACK_MS = 5_000;
+const UNREAD_CLOSE = { code: 1012, reason: "" };
 /** How long a kept stop waits for the run's answer before it is given up. */
 const STOP_CHECK_MS = 5_000;
 /** What a message still waiting on the run's answer gets when the connection goes. */
@@ -728,8 +733,9 @@ export class PiScreen {
     const request = this.stopRequest;
     request.settled = false;
     const answer = await Promise.race([this.send({ type: "get_state" }), sleep(STOP_CHECK_MS, { late: true }, { ref: false })]);
-    // The connection went: the next history asks anew. Or it was decided meanwhile: a park (pause), a second history's answer.
-    if (answer.disconnected || this.stopRequest !== request || !request.kept) return;
+    // The connection went, or a history on it was not read: the next one asks anew. Or it was decided meanwhile: a park
+    // (pause), a second history's answer.
+    if (answer.disconnected || !this.synced || this.stopRequest !== request || !request.kept) return;
     this.decideStop(request, unread || answer.late === true);
     this.sendQueued();
   }
@@ -869,6 +875,13 @@ export class PiScreen {
   drawStatus() {
     this.status.setText(this.working ? DIM("Working. Esc stops the turn; Enter steers it.") : "");
     this.ui.requestRender();
+  }
+
+  /** The history could not be read and the run is dialed again: the screen stays as it is, and nothing typed is sent
+   *  until the next one. */
+  readAgain() {
+    this.synced = false;
+    this.setLink(this.attached || this.talked ? "reconnecting" : "attaching");
   }
 
   /** The connection went: the editor stays, and nothing is sent until the next history is drawn. */
@@ -1309,7 +1322,8 @@ export class PiScreen {
  *
  * `attach({ say, signal })` opens the run's attach WebSocket (`/v2/runs/{run_id}/attach/pi` with the person's key in
  * its header) and resolves it: anything with send, close, readyState and addEventListener, as Node's WebSocket. It is
- * called at the start and again after each close the TUI redials at (REDIAL), and the run sends a fresh history on each.
+ * called at the start, again after each close the TUI redials at (REDIAL) and after a history the run could not read
+ * (UNREAD_TRIES), and the run sends a fresh history on each.
  * It may wait for the run first, saying its phase with `say(phase)` (drawn in the footer), and is called off with
  * `signal` when the TUI ends (a socket it resolves after that is closed). Its throw ends the TUI: it throws at a
  * refused handshake (401, 403) itself, since Node's WebSocket closes a socket refused before it opened with 1006, which
@@ -1360,6 +1374,12 @@ export async function runPiTui({ runId, back, attach, post, terminal = new T.Pro
   let turn = 0;
   /** Whether the read before said completed while a connection stood open. */
   let over = false;
+  /** The dials in a row made for a history the run could not read; a history that was read sets it back. */
+  let tries = 0;
+  /** The open connection: whether it brought a history that was read, and, once one of its could not be, the timer that
+   *  ends the wait for its commands' answers. */
+  let read = false;
+  let unread;
   const pause = (mode = "paused", info = {}) => {
     if (waking || leaving) return;
     if (parked && screen.park?.mode === mode && screen.parkId === (info.id ?? mode) && !info.answer) return;
@@ -1446,8 +1466,20 @@ export async function runPiTui({ runId, back, attach, post, terminal = new T.Pro
     if (typeof frame.ack === "string") {
       const resolve = waiting.get(frame.ack);
       waiting.delete(frame.ack);
-      return void resolve?.(frame);
+      resolve?.(frame);
+      if (unread && !waiting.size) drop?.(UNREAD_CLOSE);
+      return;
     }
+    // About to be let go: nothing else it says is drawn, the next history has it.
+    if (unread) return;
+    if (typeof frame.error === "string" && tries < UNREAD_TRIES) {
+      tries++;
+      screen.readAgain();
+      unread = setTimeout(() => drop?.(UNREAD_CLOSE), UNREAD_ACK_MS);
+      if (!waiting.size) drop?.(UNREAD_CLOSE);
+      return;
+    }
+    if (Array.isArray(frame.history) && typeof frame.error !== "string") (tries = 0), (read = true);
     try {
       screen.frame(frame);
     } catch {
@@ -1489,20 +1521,23 @@ export async function runPiTui({ runId, back, attach, post, terminal = new T.Pro
       }
       turn++;
       socket = ws;
+      read = false;
+      unread = undefined;
       ws.addEventListener("message", (event) => socket === ws && typeof event.data === "string" && onFrame(event.data));
       ws.addEventListener("error", () => {});
       const { code, reason } = await new Promise((resolve) => {
         ws.addEventListener("close", (event) => resolve({ code: event.code, reason: event.reason }));
-        drop = () => resolve(RUN_PAUSED);
+        drop = (how = RUN_PAUSED) => resolve(how);
       });
       drop = undefined;
       socket = undefined;
-      const drew = screen.synced;
+      clearTimeout(unread);
+      const drew = screen.synced || read;
       const paused = !leaving && code === RUN_PAUSED.code && reason === RUN_PAUSED.reason;
       const again = !leaving && REDIAL.has(code);
       // Detached first, so what the waiting messages are told is said again under the next history.
       if (paused && !parked) pause();
-      else if (again) screen.detached("reconnecting");
+      else if (again && !unread) screen.detached("reconnecting");
       for (const resolve of waiting.values()) resolve({ disconnected: true, lostAck: true, error: { message: LOST } });
       waiting.clear();
       if (leaving) return;
@@ -1512,6 +1547,7 @@ export async function runPiTui({ runId, back, attach, post, terminal = new T.Pro
         continue;
       }
       if (!again) return void finished({ closed: { code, reason } });
+      if (unread) ws.close(1000);
       // Again soon after a connection that drew its history; slower each time one closes before it does.
       delay = drew ? redialMs : Math.min(delay * 2, REDIAL_MAX_MS);
       await sleep(delay, undefined, { signal: off.signal }).catch(() => undefined);
@@ -1527,6 +1563,7 @@ export async function runPiTui({ runId, back, attach, post, terminal = new T.Pro
   leaving = true;
   off.abort();
   clearTimeout(opening?.timer);
+  clearTimeout(unread);
   for (const [signal, onSignal] of signals) process.off(signal, onSignal);
   socket?.close(1000);
   await screen.stop();
