@@ -12,10 +12,14 @@ import { momentOverStore, viewOverStore } from "../dist/store-view.js";
 import { runTimeline } from "../dist/store-reads/journal.js";
 import { assistant, user } from "./timeline-lib-support.mjs";
 import { agentWithRevision, queued, storeOn } from "./store-helpers.mjs";
+import { closeOpenSessions, piAdapterSpec } from "./conformance-pi-adapter.mjs";
+import { STEADY_LEASE, until } from "./runner-support.mjs";
+import { startRunner } from "../dist/runner/runner.js";
+import { createAdapterLoop } from "../dist/runner/adapter-loop.js";
 import { journalSessions } from "../dist/runner/sessions.js";
 import { bookCutRequests } from "../dist/runner/book-cut.js";
 import { journalEntries } from "../dist/runner/journal-reader.js";
-import { runCostOf, bookedCapSpend } from "../dist/runner/metrics.js";
+import { runCostOf, endCostOf, bookedCapSpend } from "../dist/runner/metrics.js";
 import { stepCostOf } from "../dist/runner/learning-end.js";
 import { usageLinesOf } from "../dist/run-usage.js";
 import { Gate, writesEntry } from "../dist/runner/loop.js";
@@ -238,6 +242,55 @@ test("a late report leaves the run paused until a raise, then the freed room cou
   await assert.rejects(port.models.beforeRequest(ask), /spend_cap_reached/);
 });
 
+test("one failed report read at run end leaves the answer readable and the completed end intact", async t => {
+  const s = await setup(t);
+  await (await s.open(s.other, s.next)).booking.bookCut();
+  await s.other.release(s.next, { state: "running" });
+  s.clock.now = Date.now();
+
+  const reports = s.other.modelReports;
+  const read = reports.forRun;
+  let ending = false;
+  let failures = 0;
+  reports.forRun = async runId => {
+    if (ending && !failures) {
+      failures++;
+      throw new Error("report read unavailable");
+    }
+    return read(runId);
+  };
+  const spec = piAdapterSpec({ script: [{ say: "done" }], tools: {},
+    hooks: { beforeIntent: async () => {}, beforeResult: async () => {} } });
+  const loop = createAdapterLoop((claim, run) => ({
+    ...spec(claim, run), endCost: async () => endCostOf(runCostOf(await s.read())),
+  }));
+  const runner = startRunner({
+    store: s.other, name: "last", ...STEADY_LEASE, pollMs: 20,
+    // The answer arrives after the turn drain, just before the run's final cost read.
+    createLoop: deps => loop({ ...deps, ledgerSettled: async () => {
+      await s.answer();
+      ending = true;
+    } }),
+  });
+  try {
+    const row = await until(async () => {
+      const run = await s.store.runs.get(s.runId);
+      return run.endedAt !== null && run;
+    }, "the final run row", 15000);
+    assert.equal(failures, 1);
+    assert.equal(row.state, "ended");
+    assert.equal(row.costAtMostUsd, 0.5);
+    const entries = await s.read();
+    assert.deepEqual(entries.filter(e => e.kind === KINDS.end).map(({ data }) =>
+      [data.state, data.costUsd, data.costUpperBound]), [["ended", 0.5, true]]);
+    assert.ok(!entries.some(e => e.kind === "runner.modelReport"));
+    assert.deepEqual((await s.rows()).map(row => row.data.usd), [amount.usd]);
+  } finally {
+    await runner.close();
+    await closeOpenSessions();
+  }
+});
+
 test("a no-loop end takes the report before cutting", async t => {
   const s = await setup(t);
   await s.answer();
@@ -264,6 +317,8 @@ test("only the admitting epoch and valid figures are accepted, without logging c
   assert.equal(rows.length, 1);
   assert.equal(rows[0].data.usd, amount.usd);
   assert.doesNotMatch(JSON.stringify(rows), /private/);
+  await keep.remove(report.turn);
+  assert.deepEqual(await s.rows(), rows, "the previous claim cannot discard the next claim's report");
 });
 
 for (const operation of ["purge", "remove"]) test(operation + " and a concurrent answer leave no report", async t => {

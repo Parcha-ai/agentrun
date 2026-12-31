@@ -49,18 +49,19 @@ export async function bookToolReceipts(journal: Journal, context: Context, flush
 /** Books, under the claim that holds `journal`, every model request of the run's sessions that an earlier claim left
  *  open (bookCut: at its hold, else at an unknown price). The paid-tools and decisions sessions are not model requests'
  *  and stay as they are. Idempotent: a booked request is answered. */
-export async function bookCutRequests(journal: Journal, context: Context, flush: () => Promise<void>,
+export async function bookCutRequests(journal: Journal | (() => Journal), context: Context, flush: () => Promise<void>,
   recovery?: { reports: ModelReports | undefined; claim: Claim; reportsOnly?: boolean }): Promise<void> {
   // An active loop can still have requests in flight. Visit only sessions with reports and cut nothing.
   const keys = recovery?.reportsOnly ? new Set((await recovery.reports?.forRun(recovery.claim.runId) ?? []).map(row => row.key)) : undefined;
-  if (keys?.size === 0) return;
-  const harness = await Harness.open(unclosed(journal), { models: createModels(), registry: createRegistry(), onReport: () => {} }, context);
+  if (keys?.size === 0 || context.abortSignal?.aborted) return;
+  const source = typeof journal === "function" ? await journal() : journal;
+  const harness = await Harness.open(unclosed(source), { models: createModels(), registry: createRegistry(), onReport: () => {} }, context);
   try {
     const sessions = journalSessions(harness, context, { flush });
     for (const key of await sessions.keys()) {
       if (key === TOOL_SESSION || key === DECISION_SESSION || (keys && !keys.has(key))) continue;
       const writer = await sessions.open(key);
-      const modelReports = recovery?.reports?.session(recovery.claim, key);
+      const modelReports = recovery?.reports?.session(recovery.claim, key, undefined, context.abortSignal);
       await (await modelPortFor(writer, { key, ...(modelReports && { modelReports }) })).bookCut(keys ? () => false : undefined);
     }
     await flush();

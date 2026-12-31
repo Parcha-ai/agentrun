@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import type { ModelPortOptions, ModelReport } from "@parcha/agentrun-kernel";
 import { DECISION_SESSION, TOOL_SESSION } from "@parcha/agentrun-kernel/kernel/cap";
 import { KINDS } from "../runner/journal-kinds.js";
+import { claimFence, storeNow } from "./fence.js";
 import type { Claim } from "./store.js";
 import type { SqliteExecutor, StoreConnection, Tx } from "./sqlite/connection.js";
 import { readableJson } from "./sqlite/run-launch.js";
@@ -16,7 +17,7 @@ type Row = { key: string; entry: number; data: ModelReport };
 type Owner = Pick<Claim, "runId" | "epoch" | "runner">;
 export interface ModelReports {
   forRun(runId: string): Promise<Row[]>;
-  session(claim: Owner, key: string, log?: (line: string) => void): NonNullable<ModelPortOptions["modelReports"]>;
+  session(claim: Owner, key: string, log?: (line: string) => void, gone?: AbortSignal): NonNullable<ModelPortOptions["modelReports"]>;
 }
 
 const figure = (n: number) => Number.isFinite(n) && n >= 0;
@@ -73,7 +74,7 @@ export function modelReports(db: StoreConnection, now: () => number): ModelRepor
   };
   return {
     forRun,
-    session(claim, key, log = console.warn) {
+    session(claim, key, log = console.warn, gone) {
       const { runId } = claim;
       const warn = (reason: string) => log(`model_report_${reason} run=${runId}`);
       const reject = (reason: string) => {
@@ -105,7 +106,15 @@ export function modelReports(db: StoreConnection, now: () => number): ModelRepor
           return rows.sort((a, b) => a.entry - b.entry).map(({ entry, data }) => ({ data, ended: entry < Number(end?.id ?? 0) }));
         },
         async remove(turn) {
-          await db.write([{ sql: "DELETE FROM settings WHERE key = ?", params: [keyOf(runId, key, turn)] }], { full: true });
+          // Even discarding a duplicate or an ended turn's report needs a live claim.
+          await db.transaction(async tx => {
+            await tx.dialect.lockRow(tx, "runs", "id", runId, "update");
+            if (gone?.aborted) return;
+            const fence = claimFence(claim, storeNow(tx.dialect, now));
+            await tx.run(`DELETE FROM settings WHERE key = ? AND EXISTS
+              (SELECT 1 FROM runs WHERE ${fence.where} AND runner = ?)`,
+              keyOf(runId, key, turn), ...fence.params, claim.runner);
+          }, { full: true });
         },
         above: () => warn("above_cut"),
       };
