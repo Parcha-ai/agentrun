@@ -6,13 +6,13 @@
 // What crosses: the files git tracks and the new ones it does not ignore, and .git's objects and refs. What never does:
 // .git's settings (addresses with keys in them, helpers, hooks), files whose names say they hold secrets, files that hold
 // a value the runner keeps secret, and links that lead out of the repository. Each is said, a held value never.
-import { createHash, type Hash } from "node:crypto";
+import { createHash, type Hash, randomUUID } from "node:crypto";
 import { pipeline, type Transform } from "node:stream";
 import { createGunzip, createGzip, gzipSync } from "node:zlib";
 import { type ComputerClient, MAX_CHUNK_BYTES, PROCESS_LOG_BYTES, pullTarStream, pushTar, type Result, type TarEntry, tarStream, untarPieces, WORK, writeFile } from "@parcha/agentrun-computer";
 import { splitAt, tailOf } from "../computer-exec.js";
 import type { OffloadCheck } from "../offload-check.js";
-import { OFFLOAD_DIR, OFFLOAD_FILES, type OffloadAsk } from "../offload-names.js";
+import { OFFLOAD_DIR, OFFLOAD_FILES, type Keep, type OffloadAsk } from "../offload-names.js";
 import type { Redact } from "../runner/redact.js";
 import { credentialFilePath } from "../secret-rules.js";
 import { type HeldChecks, heldChecks } from "./held-files.js";
@@ -50,6 +50,7 @@ export type OffloadRunDeps = {
   /** The run's folder on its own computer. */
   readonly root: string;
   readonly second: OffloadComputers;
+  readonly context?: Parameters<OffloadComputers["keep"]>[1];
   /** The host's say on it, asked just before it is made. */
   readonly check?: OffloadCheck;
   readonly redact: Redact;
@@ -63,7 +64,7 @@ export type OffloadRunDeps = {
   /** The room the archives are held in: this runner's one (HELD) unless a test gives its own. */
   readonly room?: CopyRoom;
 };
-export type OffloadAnswer = { readonly text: string; readonly isError?: true };
+export type OffloadAnswer = { readonly saved?: string[]; readonly text: string; readonly isError?: true };
 
 /** Whether a number a computer said is a size: never a negative one, which would give room instead of taking it. */
 const isSize = (n: number | undefined): n is number => Number.isSafeInteger(n) && n! >= 0;
@@ -136,15 +137,27 @@ function inside(path: string): string | undefined {
   return path.startsWith("/") || parts.includes("..") ? undefined : parts.join("/");
 }
 
+const validName = (name: unknown): name is string => typeof name === "string" && /^[a-z0-9-]{1,40}$/.test(name);
 /** The call's arguments, or what is wrong with them. */
-export function offloadAsk(args: Record<string, unknown>): OffloadAsk | string {
+export function offloadAsk(args: Record<string, unknown>, enabled = false): OffloadAsk | { end: string } | string {
+  if ("end" in args || "keep" in args) {
+    if (!enabled) return "Keeping a second computer is off.";
+    if ("end" in args) return Object.keys(args).length === 1 && validName(args.end) ? { end: args.end } : "Give end the name alone.";
+    if ("size" in args) return "Leave size out with keep.";
+    if (Object.keys(args).some(k => !["command", "keep", "folder", "files"].includes(k))) return "Give command, keep and optionally folder and files.";
+    const keep = args.keep as Partial<Keep>;
+    if (!keep || !validName(keep.name)) return "Give keep a name of 1 to 40 lowercase letters, digits or dashes.";
+    if (Object.keys(keep).some(k => !["name", "minutes", "because"].includes(k))) return "Give keep only name, minutes and because.";
+    if (!Number.isInteger(keep.minutes) || keep.minutes! < 1 || keep.minutes! > 240) return "Give minutes as a whole number from 1 to 240.";
+    if (typeof keep.because !== "string" || !keep.because.trim() || keep.because.length > 200 || /[\r\n]|[.!?]\s+\S/.test(keep.because)) return "Give because as one sentence of up to 200 characters.";
+  }
   const { command, size, folder, files = [] } = args;
   if (typeof command !== "string" || !command.trim() || command.includes("\0")) return "command is the shell command to run.";
   const of = OFFLOAD_SIZES.find((one) => one === size);
-  if (of === undefined) return `size is ${OFFLOAD_SIZES.join(", ")}: the computer's processors.`;
+  if (!args.keep && of === undefined) return `size is ${OFFLOAD_SIZES.join(", ")}: the computer's processors.`;
   if (folder !== undefined && (!isPath(folder) || inside(folder) === undefined)) return "folder is a path in your folder, relative to it, with no .. part.";
   if (!Array.isArray(files) || files.length > OFFLOAD_FILES || !files.every((one) => isPath(one) && inside(one))) return `files is up to ${OFFLOAD_FILES} paths relative to the repository's top, with no .. part.`;
-  return { command, size: of, ...(folder === undefined ? {} : { folder: inside(folder as string)! }), files: files.map((one) => inside(one as string)!) };
+  return { command, ...(of ? { size: of } : { keep: args.keep as Keep }), ...(folder === undefined ? {} : { folder: inside(folder as string)! }), files: files.map((one) => inside(one as string)!) };
 }
 
 /** Whether a file's name says it holds a secret: it stays behind, whatever is in it. */
@@ -265,6 +278,49 @@ one tree "$most"
 const UNPACK = `[ "$(($(wc -c < "$1")))" = "$2" ] || { echo "it did not come whole" >&2; exit 1; }
 umask 022; mkdir -p -- "$3" && { gzip -dc < "$1" || : > "$1.bad"; } | tar -xpof - -C "$3" && [ ! -e "$1.bad" ]
 code=$?; rm -f -- "$1" "$1.bad"; exit $code`;
+
+// Extract to a fresh folder. Only paths from the previous copy go away. Never follow
+// a link left by a program in the old tree when removing or replacing a path.
+const REFRESH = `set -eu
+stage=$(mktemp -d "$3.stage.XXXXXXXX")
+trap 'rm -rf -- "$stage" "$1"' EXIT
+[ "$(wc -c < "$1")" -eq "$2" ]
+tar -xzof "$1" -C "$stage"
+python3 - "$stage" "$3" <<'PYTHON'
+import filecmp, json, os, pathlib, shutil, sys
+src, dst = map(pathlib.Path, sys.argv[1:])
+manifest = dst.with_suffix(".copied")
+def remove(p):
+    if p.is_symlink() or p.is_file(): p.unlink()
+    elif p.is_dir(): shutil.rmtree(p)
+if dst.is_symlink(): dst.unlink()
+dst.mkdir(exist_ok=True)
+old = json.loads(manifest.read_text()) if manifest.is_file() and not manifest.is_symlink() else []
+if manifest.is_symlink(): manifest.unlink()
+copied = []
+def move(folder, to):
+    for child in folder.iterdir():
+        target = to / child.name
+        if not child.is_symlink() and child.is_dir():
+            if target.is_symlink() or not target.is_dir(): remove(target)
+            target.mkdir(exist_ok=True)
+            move(child, target)
+        else:
+            copied.append(str(target.relative_to(dst)))
+            if target.is_symlink():
+                if child.is_symlink() and os.readlink(child) == os.readlink(target): continue
+            elif target.is_dir(): remove(target)
+            elif target.is_file() and not child.is_symlink():
+                if child.stat().st_mode == target.stat().st_mode and filecmp.cmp(child, target, shallow=False): continue
+            os.replace(child, target)
+move(src, dst)
+for name in set(old) - set(copied):
+    path = pathlib.Path(name)
+    if path.is_absolute() or not path.parts or ".." in path.parts: continue
+    p = dst / path
+    if not any(q.is_symlink() for q in p.parents) and (p.is_file() or p.is_symlink()): p.unlink()
+manifest.write_text(json.dumps(copied))
+PYTHON`;
 
 async function pack(client: ComputerClient, from: string, to: string, most: number, what: readonly string[], signal?: AbortSignal): Promise<{ readonly bytes: number; readonly code: number }> {
   const ran = await sh(client, PACK, [from, to, String(most + 1), ...what], signal);
@@ -538,6 +594,7 @@ export async function offloadRun(deps: OffloadRunDeps, ask: OffloadAsk): Promise
   let tmp: string | undefined;
   let gone: AbortSignal | undefined;
   let started = false;
+  let keptCall: import("./keep-computer.js").KeptCall | undefined;
   let release = (): void => {};
   let lapAt = Date.now();
   const laps: string[] = [];
@@ -550,11 +607,12 @@ export async function offloadRun(deps: OffloadRunDeps, ask: OffloadAsk): Promise
   try {
     await backFolder(own, root, signal);
     const copy = await packed(deps, ask.folder ? `${root}/${ask.folder}` : root, behind, notes, { lap, made: (at) => (tmp = at), holds: (back) => (release = back) }, checks);
-    deps.say?.(`Waiting for a second computer of ${ask.size} processors to start…`);
+    if (!ask.keep) deps.say?.(`Waiting for a second computer of ${ask.size ?? 2} processors to start…`);
     const begun = Date.now();
-    const had = await second.take(ask.size, signal, deps.check);
+    const had = ask.keep ? await second.keep(ask.keep, { ...deps.context!, say: deps.say }, signal) : await second.take(ask.size, signal, deps.check);
     if (!had.ok) return no(had.words);
     const { client } = had.computer;
+    if ("before" in had.computer) keptCall = had.computer as import("./keep-computer.js").KeptCall;
     gone = had.computer.gone;
     if (had.computer.note) notes.push(had.computer.note);
     const until = signal ? AbortSignal.any([signal, gone]) : gone;
@@ -567,7 +625,7 @@ export async function offloadRun(deps: OffloadRunDeps, ask: OffloadAsk): Promise
     lap("send");
     // Not what was checked: a program of the run's changed the archive between its two reads. Nothing of it is unpacked there.
     if (read.digest("hex") !== copy.sum) refuse("the repository's copy changed after it was checked");
-    const laid = await sh(client, UNPACK, [`${there}.tar.gz`, String(size), there], until);
+    const laid = await sh(client, keptCall ? REFRESH : UNPACK, [`${there}.tar.gz`, String(size), there], until);
     if (laid.failed !== undefined) refuse(`the repository could not be copied: ${laid.failed}`);
     lap("unpack");
     laps.push(`files=${copy.tree.go.size}`, `tree_bytes=${copy.tree.unpacked}`, `tree_gzip=${copy.tree.bytes}`, `git_gzip=${copy.git?.bytes ?? 0}`, `sent_bytes=${size}`, `read=${once ? "once" : "twice"}`);
@@ -576,10 +634,19 @@ export async function offloadRun(deps: OffloadRunDeps, ask: OffloadAsk): Promise
     deps.say?.("Waiting for the command on the second computer to end…");
     const ranAt = Date.now();
     let overAt: number | undefined;
-    const logFile = `${there}.log`;
+    const logFile = keptCall ? `${there}.${randomUUID()}.log` : `${there}.log`;
+    if (keptCall && !await keptCall.before()) refuse("the claim or the kept computer ended");
     started = true;
-    const run = value(await client.call("process.start", { argv: ["sh", "-c", 'exec "$@" 2>&1', "sh", "bash", "-lc", ask.command], cwd: there, log: logFile }, { signal: until }), "the command could not be started");
-    const last = deps.limits?.runMs === undefined ? begun + OFFLOAD_LIFE_MS - BACK_MS : ranAt + deps.limits.runMs;
+    // Losing the start reply must never leave an unrecorded command running. Only a shell
+    // waiting for a line can outlive that reply, for at most thirty seconds.
+    const shell = keptCall ? ["bash", "-c", 'read -t 30 -r && exec "$@" </dev/null 2>&1'] : ["sh", "-c", 'exec "$@" 2>&1'];
+    const run = value(await client.call("process.start", { argv: [...shell, "sh", "bash", "-lc", ask.command], cwd: there, log: logFile,
+      ...(keptCall ? { stdin: true, orphans: "keep" as const } : {}) }, { signal: until }), "the command could not be started");
+    if (keptCall) {
+      if (!await keptCall.started(run.id) || !await keptCall.before()) refuse("the claim or the kept computer ended");
+      value(await client.call("process.write", { id: run.id, data: Buffer.from("go\n").toString("base64"), close: true }, { signal: until }), "the command could not be started");
+    }
+    const last = deps.limits?.runMs === undefined ? (keptCall ? ranAt + OFFLOAD_LIFE_MS : begun + OFFLOAD_LIFE_MS - BACK_MS) : ranAt + deps.limits.runMs;
     for (let misses = 0; !ended; ) {
       const left = last - Date.now();
       if (left <= 0) {
@@ -600,6 +667,7 @@ export async function offloadRun(deps: OffloadRunDeps, ask: OffloadAsk): Promise
       } else if (!waited.value.running) ended = { code: waited.value.exitCode, signal: waited.value.signal };
       else misses = 0;
     }
+    await keptCall?.finished();
     const seconds = Math.round(((overAt ?? Date.now()) - ranAt) / 1000);
 
     const into = await newBackFolder(own, root, until);
@@ -610,23 +678,27 @@ export async function offloadRun(deps: OffloadRunDeps, ask: OffloadAsk): Promise
       value(await writeFile(own, `${root}/${into}/log.txt`, typeof kept.data === "string" ? Buffer.from(kept.data) : kept.data, { mode: 0o644, signal: until }), "the log could not be saved");
       notes.push(`Log: ${into}/log.txt${output.size > PROCESS_LOG_BYTES ? ` (its first ${PROCESS_LOG_BYTES / 1024 / 1024} MB)` : ""}`);
     }
+    let saved: string[] | undefined;
     if (ask.files.length) {
       const back = await bringBack(deps, client, there, ask.files, into, behind, notes, until);
+      if (back.length) saved = back.map(name => into + "/files/" + name);
       if (back.length) notes.push(`Brought back into ${into}/files/: ${named(back)}`);
     }
-    const end = ended.cut ? `Stopped after ${seconds} s: a second computer lives ${OFFLOAD_LIFE_MS / 60_000} minutes at most.` : ended.signal ? `Ended by signal ${ended.signal} after ${seconds} s.` : `Exit code ${ended.code} after ${seconds} s.`;
-    return { text: offloadText(end, behind, notes, output), ...(ended.code === 0 ? {} : { isError: true as const }) };
+    const end = ended.cut && keptCall ? `Stopped after ${seconds} s. A command can run for one hour. The computer stays. Start a server in the background.` : ended.cut ? `Stopped after ${seconds} s: a second computer lives ${OFFLOAD_LIFE_MS / 60_000} minutes at most.` : ended.signal ? `Ended by signal ${ended.signal} after ${seconds} s.` : `Exit code ${ended.code} after ${seconds} s.`;
+    return { ...(saved ? { saved } : {}), text: offloadText(end, behind, notes, output), ...(ended.code === 0 ? {} : { isError: true as const }) };
   } catch (error) {
     const words = error instanceof Refused ? error.message : "a step failed";
     if (!(error instanceof Refused)) log(`a second computer's command failed: ${error instanceof Error ? error.message : String(error)}`);
     const why = signal?.aborted ? "the call was stopped" : gone?.aborted ? ((gone.reason as Error | undefined)?.message ?? "it was let go") : words;
     if (!started) return no(`Not run: ${why}.`);
     if (ended) return no(`The command ended (${ended.code === null ? "stopped" : `exit code ${ended.code}`}), but its results were lost: ${why}. It was not run again.`);
+    if (keptCall) return no(`The command was interrupted: ${why}. It was not run again.`);
     return no(`The second computer was lost before the command ended: ${why}. What it did is gone, and it was not run again.`);
   } finally {
     release();
     if (laps.length) log(`a second computer's copy, not finished: ${laps.join(" ")}`);
-    await second.letGo("its command is over");
+    if (keptCall) await keptCall.close();
+    else if (!ask.keep) await second.letGo("its command is over");
     if (tmp && /\/tmp\.[A-Za-z0-9]+$/.test(tmp)) await sh(own, 'rm -rf -- "$1"', [tmp]).catch(() => undefined);
   }
 }

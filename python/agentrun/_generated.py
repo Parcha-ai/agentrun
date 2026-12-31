@@ -400,6 +400,8 @@ __all__ = [
     "DiscoverNativeResponseTargetsItemConfigurationItem",
     "DiscoverNativeResponseTargetsItemSelector",
     "Effort",
+    "EndKeptComputerBody",
+    "EndKeptComputerResponse",
     "EnrollCliLearningBody",
     "EnrollCliLearningBodySourceSync",
     "EnrollCliLearningResponse",
@@ -979,6 +981,8 @@ __all__ = [
     "ListHomeFilesResponse",
     "ListHomeFilesResponseFilesItem1",
     "ListHomeFilesResponseFilesItem2",
+    "ListKeptComputersResponse",
+    "ListKeptComputersResponseKeptComputersItem",
     "ListLearnedWorkflowRevisionsResponse",
     "ListLearnedWorkflowRevisionsResponseRevisionsItem",
     "ListLearnedWorkflowRevisionsResponseRevisionsItemBy1",
@@ -1401,6 +1405,7 @@ __all__ = [
     "RunFolderSyncFailed",
     "RunHostScope",
     "RunImportedFrom",
+    "RunKeptComputer",
     "RunLearning",
     "RunLearningReceipt",
     "RunLearningReceiptItemsItem1",
@@ -5650,6 +5655,28 @@ GetHeldComputerExecResponseStdout = TypedDict("GetHeldComputerExecResponseStdout
 GetHeldComputerExecResponseStderr = TypedDict("GetHeldComputerExecResponseStderr", {"size": "int", "from": "int", "data": "str", "encoding": "Literal[\"base64\"]"})
 
 
+class ListKeptComputersResponse(TypedDict):
+    kept_computers: list[ListKeptComputersResponseKeptComputersItem]
+
+
+class _ListKeptComputersResponseKeptComputersItemRequired(TypedDict):
+    id: str
+    name: str
+    because: str
+    state: Literal["making", "living", "ending", "ended"]
+    made_at: int
+    until: int
+    cpus: int
+    memory_mb: int
+    usd_per_hour: float | None
+    run_id: Id
+
+
+class ListKeptComputersResponseKeptComputersItem(_ListKeptComputersResponseKeptComputersItemRequired, total=False):
+    why: Literal["agent", "person", "time", "balance", "limit", "refused", "archived", "deleted", "lost", "failed"]
+    ended_at: int
+
+
 class _ListHeldComputersResponseRequired(TypedDict):
     computers: list[ListHeldComputersResponseComputersItem]
 
@@ -8500,6 +8527,7 @@ class Run(_RunRequired, total=False):
     workflow_calls: list[RunWorkflowCallsItem] | None
     first_choice: Literal["served", "replay", "replay_missing", "none_laid", "off", "none_fit", "many_fit", "not_promoted", "champion_misfit", "many_champions", "cost_stop", "no_by_hand_cost", "past_unread", "held", "withheld"] | None
     host_scope: RunHostScope
+    kept_computer: RunKeptComputer
 
 
 class _RunResultRequired(TypedDict):
@@ -9198,6 +9226,23 @@ class RunHostScope(TypedDict):
     kind: str
     id: str
     version: str
+
+
+class _RunKeptComputerRequired(TypedDict):
+    id: str
+    name: str
+    because: str
+    state: Literal["making", "living", "ending", "ended"]
+    made_at: int
+    until: int
+    cpus: int
+    memory_mb: int
+    usd_per_hour: float | None
+
+
+class RunKeptComputer(_RunKeptComputerRequired, total=False):
+    why: Literal["agent", "person", "time", "balance", "limit", "refused", "archived", "deleted", "lost", "failed"]
+    ended_at: int
 
 
 class ListSuggestionsResponse(TypedDict):
@@ -11096,6 +11141,27 @@ CreateRunComputerViewerBody: TypeAlias = "dict[str, Any]"
 class CreateRunComputerViewerResponse(TypedDict):
     url: str
     expires_at: str
+
+
+class EndKeptComputerBody(TypedDict):
+    id: str
+
+
+class _EndKeptComputerResponseRequired(TypedDict):
+    id: str
+    name: str
+    because: str
+    state: Literal["making", "living", "ending", "ended"]
+    made_at: int
+    until: int
+    cpus: int
+    memory_mb: int
+    usd_per_hour: float | None
+
+
+class EndKeptComputerResponse(_EndKeptComputerResponseRequired, total=False):
+    why: Literal["agent", "person", "time", "balance", "limit", "refused", "archived", "deleted", "lost", "failed"]
+    ended_at: int
 
 
 class GetRunExportResponse(TypedDict):
@@ -16918,6 +16984,7 @@ OPERATIONS: dict[str, Operation] = {
     "execHeldComputer": Operation(method="POST", path="/computers/held/{id}/exec", path_params=("id",), multi_segment=(), query=(), headers=(), body=OperationBody(required=True, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
     "getHeldComputer": Operation(method="GET", path="/computers/held/{id}", path_params=("id",), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "getHeldComputerExec": Operation(method="GET", path="/computers/held/{id}/exec/{process_id}", path_params=("id", "process_id"), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
+    "listKeptComputers": Operation(method="GET", path="/kept-computers", path_params=(), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "listHeldComputers": Operation(method="GET", path="/computers/held", path_params=(), multi_segment=(), query=("name", "lookup_only"), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "openHeldComputerPort": Operation(method="POST", path="/computers/held/{id}/ports", path_params=("id",), multi_segment=(), query=(), headers=(), body=OperationBody(required=True, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
     "listComputerProviders": Operation(method="GET", path="/computers/providers", path_params=(), multi_segment=(), query=("kind", "prefer", "region", "image", "isolation", "live", "gpu_type", "gpu_count", "size", "cpus", "memory_gb", "volumes"), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
@@ -17059,6 +17126,7 @@ OPERATIONS: dict[str, Operation] = {
     "createInlineRun": Operation(method="POST", path="/runs", path_params=(), multi_segment=(), query=(), headers=("Idempotency-Key", "AgentRun-Replay-Only", "AgentRun-Fetch-Group", "AgentRun-Browser-Sends", "AgentRun-Browser-Sends-Note"), body=OperationBody(required=True, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
     "createRunComputerViewer": Operation(method="POST", path="/runs/{run_id}/computer/viewer", path_params=("run_id",), multi_segment=(), query=(), headers=(), body=OperationBody(required=False, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
     "deleteRun": Operation(method="DELETE", path="/runs/{run_id}", path_params=("run_id",), multi_segment=(), query=(), headers=(), body=None, answer="none", secret=False, public_fields=(), tagged=False),
+    "endKeptComputer": Operation(method="POST", path="/runs/{run_id}/kept-computer/end", path_params=("run_id",), multi_segment=(), query=(), headers=(), body=OperationBody(required=True, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
     "getRunExport": Operation(method="GET", path="/runs/{run_id}/export", path_params=("run_id",), multi_segment=(), query=("restore",), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "listRunFiles": Operation(method="GET", path="/runs/{run_id}/files", path_params=("run_id",), multi_segment=(), query=("cut",), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "getRun": Operation(method="GET", path="/runs/{run_id}", path_params=("run_id",), multi_segment=(), query=("claims",), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
@@ -17320,6 +17388,10 @@ class ComputersResource(Group):
     def get_held_computer_exec(self, id: str, process_id: str, *, timeout: float | None = None) -> GetHeldComputerExecResponse:
         """A command a held computer ran in the background, or its kept end (GET /computers/held/{id}/exec/{process_id})."""
         return self._call("getHeldComputerExec", (id, process_id), None, None, timeout=timeout)
+
+    def kept(self, *, timeout: float | None = None) -> ListKeptComputersResponse:
+        """List computers kept between turns (GET /kept-computers)."""
+        return self._call("listKeptComputers", (), None, None, timeout=timeout)
 
     def list(self, *, name: str | None = None, lookup_only: str | None = None, timeout: float | None = None) -> ListHeldComputersResponse:
         """The computers held for you now, and those let go in the last day (GET /computers/held)."""
@@ -17912,6 +17984,10 @@ class RunsResource(Group):
     def delete(self, run_id: str, *, timeout: float | None = None) -> None:
         """Purge a run's content and keep its cost (DELETE /runs/{run_id})."""
         return self._call("deleteRun", (run_id,), None, None, timeout=timeout)
+
+    def end_kept_computer(self, run_id: str, body: EndKeptComputerBody, *, timeout: float | None = None) -> EndKeptComputerResponse:
+        """End a kept computer (POST /runs/{run_id}/kept-computer/end)."""
+        return self._call("endKeptComputer", (run_id,), body, None, timeout=timeout)
 
     def export(self, run_id: str, *, restore: str | None = None, timeout: float | None = None) -> GetRunExportResponse:
         """An ended run as a share bundle, every string cut (GET /runs/{run_id}/export)."""
