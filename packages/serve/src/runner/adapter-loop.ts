@@ -1261,7 +1261,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
   /** The `reopen` of a CLI run parked on its question (its turn cut there: no steer reaches its idle session), while it is
    *  set: the person's answer is the claim's turn, and a trigger's message is no answer. */
   let askReopen: Placement | undefined;
-  const { steeredIn, steeredPi, placeableId, takeBackQueued, isPlaced, turnHad, takeWithdrawn, tookNow, steerCli, cliSteerAnswered, steerAfterStop, answerHeld, unreadSteers, sayUnread, steersTaken, idleTurnOf, turnOfRequest, afterTurn, sendAfterTurn } = createTurnMessages({
+  const { steeredIn, steeredPi, placeableId, lastTurnInput, takeBackQueued, isPlaced, turnHad, takeWithdrawn, tookNow, steerCli, cliSteerAnswered, steerAfterStop, answerHeld, unreadSteers, sayUnread, steersTaken, idleTurnOf, turnOfRequest, afterTurn, sendAfterTurn } = createTurnMessages({
     get gate() { return gate; },
     get context() { return context; },
     get cliRecord() { return cliRecord; },
@@ -4122,6 +4122,11 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
             const first = await journaled.commit((tx) => tx.submissionByRequest(rootId, INPUT_REQUEST), context);
             return first?.status === "unanswered" && first.reason !== "aborted";
           };
+          // A first turn that failed (its request refused at the run's cap or on its spent key) stays unanswered in pi's
+          // record, and pi's session reads it open on every later claim. Once a later message was placed it is over: that
+          // message's turn is the run's newest.
+          const newest = session!.state === "open_turn" && !inFlight && (await firstTurnFailed()) ? await lastTurnInput(root) : undefined;
+          const firstTurnOver = newest !== undefined && newest.requestId !== INPUT_REQUEST;
           if (lastInRoot?.kind === KINDS.end) endBeforeReopen = lastInRoot.data as unknown as EndData;
           // Old queued stops wrote their only end on a non-root, ownerless conversation. Remove this lookup when the
           // count of runs with that old stopped layout is zero on every store that can reopen them.
@@ -4164,7 +4169,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           // A turn still open here is one an Esc stopped before the pause: settled, never recovered.
           // pi's session reads that turn open on every later claim too, one after a woken claim lost (pausedOnce) among them.
           // One pi's record says failed on its own (its claim lost before its end was written) is recovered: its end is told.
-          if (!endsRoot && !inFlight && (spec.attached?.woken || (spec.attached?.pausedOnce && session!.state === "open_turn")) && !(await firstTurnFailed())) {
+          if (!endsRoot && !inFlight && (spec.attached?.woken || (spec.attached?.pausedOnce && session!.state === "open_turn")) && (firstTurnOver || !(await firstTurnFailed()))) {
             if (session!.state === "open_turn") await session!.settleOpenTurn();
             if (session!.state === "idle") reopen = {};
           }
@@ -4177,6 +4182,8 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
             usagePaused = pausedAt > (lastInRoot ? foundEntries.lastIndexOf(lastInRoot) : -1);
             if (usagePaused) reopen = {};
           }
+          // Settled, never recovered: the newest message's turn is this claim's, however it ended (idleTurnOf).
+          if (firstTurnOver && !endsRoot && session!.state === "open_turn") await session!.settleOpenTurn();
         }
         // A turn that ended before this claim, its runner lost before the run's end: that end is the run's, also where
         // the session still reads the turn open (its adapter halted it, or a client stopped it), so it is not recovered and
