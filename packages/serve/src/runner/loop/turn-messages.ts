@@ -208,6 +208,8 @@ export function createTurnMessages(live: {
   /** The requests to the model so far, and how many there were as each steer was handed over: its harness may write one into
    *  the conversation of a turn at work before it asks again, and until then the model has not read it. */
   let requests = 0;
+  /** The requests made that have not left yet, each with what the conversation held as it was made: it takes no other. */
+  const leaving: { readonly holds: Set<string>; left: boolean }[] = [];
   const handedAt = new Map<string, number>();
   /** The steers handed to the session (steerCli), and those of them, or of its own log, that a turn stopped with no request
    *  had (stopLeaves): no later word of the session that it has one says that the model does. */
@@ -220,13 +222,30 @@ export function createTurnMessages(live: {
   let answering: string | undefined;
   /** Those a stop left in the conversation with no request: each is the run's next turn (cliSteerAnswered). */
   const givenBack = new Set<string>();
-  /** The session said that its conversation has them (message_taken). */
-  const sessionTook = (ids: readonly string[]): void => {
+  /** The session said that its conversation has them (message_taken); `next`: only its next request does. One handed over
+   *  before a request was made is that request's. */
+  const sessionTook = (ids: readonly string[], next = false): void => {
     for (const id of ids) {
+      const handed = handedAt.get(id) ?? -1;
+      const made = leaving.at(-1);
       if (stoppedWith.has(id)) giveBack(id);
-      else if (askedNothing || (requests > 0 && handedAt.get(id) === requests)) unasked.add(id);
+      else if (!next && made && !made.left && handed < requests) {
+        made.holds.add(id);
+        unasked.add(id);
+      } else if (askedNothing || (requests > 0 && (next || handed >= requests))) unasked.add(id);
       else tookNow([id]);
     }
+  };
+  /** A request of the turn is made, and waits to be let go (takenAt "asked"). What this gives is called once it was let go,
+   *  refused, or never will leave. */
+  const requestMade = (): (() => void) => {
+    const made = { holds: new Set(unasked), left: false };
+    leaving.push(made);
+    requests += 1;
+    return () => {
+      leaving.splice(leaving.indexOf(made), 1);
+      if (!made.left) requests -= 1;
+    };
   };
   /** A person's message is given back. A trigger's, and the runner's own text, start no turn after a stop: they are in the
    *  conversation the next message goes on with. One not handed over in this claim yet is told apart once it is (steerCli). */
@@ -239,11 +258,13 @@ export function createTurnMessages(live: {
    *  no request, what is in the conversation is given back. `settles`: the session settles that turn, so one it never
    *  read is given back also where the turn had asked. */
   const takenAt = (when: "asked" | "answers" | "stopped" | "over", settles = false): readonly string[] => {
-    if (when === "asked") requests += 1;
     if (when === "answers" && !askedNothing) return [];
-    const ids = [...unasked];
+    const made = when === "asked" ? leaving.at(-1) : undefined;
+    if (made) made.left = true;
+    else if (when === "asked") requests += 1;
+    const ids = [...unasked].filter((id) => !made || made.holds.has(id));
     const left = when === "stopped" ? stopLeaves(settles) : [];
-    unasked.clear();
+    for (const id of ids) unasked.delete(id);
     askedNothing = when === "stopped" || when === "over";
     for (const id of left) stoppedWith.add(id);
     for (const id of ids) if (stoppedWith.has(id)) giveBack(id);
@@ -608,5 +629,5 @@ export function createTurnMessages(live: {
     return live.session!.turnEnd();
   };
 
-  return { steeredIn, steeredPi, placeableId, takeBackQueued, isPlaced, turnHad, takeWithdrawn, tookNow, sessionTook, takenAt, stopLeaves, answersRecorded, turnSettled, steerCli, cliSteerAnswered, steerAfterStop, answerHeld, unreadSteers, sayUnread, steersTaken, idleTurnOf, turnOfRequest, afterTurn, sendAfterTurn };
+  return { steeredIn, steeredPi, placeableId, takeBackQueued, isPlaced, turnHad, takeWithdrawn, tookNow, sessionTook, requestMade, takenAt, stopLeaves, answersRecorded, turnSettled, steerCli, cliSteerAnswered, steerAfterStop, answerHeld, unreadSteers, sayUnread, steersTaken, idleTurnOf, turnOfRequest, afterTurn, sendAfterTurn };
 }

@@ -1264,7 +1264,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
   /** The `reopen` of a CLI run parked on its question (its turn cut there: no steer reaches its idle session), while it is
    *  set: the person's answer is the claim's turn, and a trigger's message is no answer. */
   let askReopen: Placement | undefined;
-  const { steeredIn, steeredPi, placeableId, takeBackQueued, isPlaced, turnHad, takeWithdrawn, tookNow, sessionTook, takenAt, stopLeaves, answersRecorded, turnSettled, steerCli, cliSteerAnswered, steerAfterStop, answerHeld, unreadSteers, sayUnread, steersTaken, idleTurnOf, turnOfRequest, afterTurn, sendAfterTurn } = createTurnMessages({
+  const { steeredIn, steeredPi, placeableId, takeBackQueued, isPlaced, turnHad, takeWithdrawn, tookNow, sessionTook, requestMade, takenAt, stopLeaves, answersRecorded, turnSettled, steerCli, cliSteerAnswered, steerAfterStop, answerHeld, unreadSteers, sayUnread, steersTaken, idleTurnOf, turnOfRequest, afterTurn, sendAfterTurn } = createTurnMessages({
     get gate() { return gate; },
     get context() { return context; },
     get cliRecord() { return cliRecord; },
@@ -3533,6 +3533,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
               requireAdmission();
             }
             modelPass.admissionsPending += 1;
+            const made = !request.side && request.host === undefined && request.paid === undefined && !request.unanswered ? requestMade() : undefined;
             let taken: typeof carried;
             let ticket: Awaited<ReturnType<typeof port.beforeRequest>> = undefined;
             let issued = false;
@@ -3612,6 +3613,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
               if (issued) finishedBooking(modelPass);
               throw error;
             } finally {
+              made?.();
               modelPass.admissionsPending -= 1;
               if (modelPass.admissionsPending === 0) modelPass.admissionsDrained?.();
             }
@@ -3864,7 +3866,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           observation.event(event);
           if (!record) return;
           // The model took a steer: its record entry, and its row, follow (steerCli).
-          if (event.type === "message_taken") return sessionTook(event.ids);
+          if (event.type === "message_taken") return sessionTook(event.ids, event.next);
           const ofMain = !("conversation" in event) || event.conversation === undefined;
           // The model answers: it was asked, also where no request of the session's passes the host (a CLI on a plan's login).
           if (ofMain && (event.type === "text" || event.type === "tool_start")) takenAt("answers");

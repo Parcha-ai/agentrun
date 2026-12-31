@@ -19,6 +19,7 @@ import { bridgeTool, capCutOf, ChildTurns, eachResultBudget, keptCapCuts, journa
 import { type BinaryProbe, binaryIdentity, checkedOnce, checkedOnceAsync, hostHeaderProblems, keepPassed, type ModelProxyOptions, serialWriter, startModelProxy } from "@parcha/agentrun-kernel/host";
 import { AGENT_TOOLS, childIds, type SubagentsOption } from "./children.js";
 import { answerStoppedCalls } from "./resume.js";
+import { SentInto } from "./sent-into.js";
 import { anthropicPolicy, isoDay, withWebSearches } from "./host/policy.js";
 import { facts } from "./facts.js";
 import { findClaudeExecutable, platformSuffix } from "./binary.js";
@@ -544,7 +545,8 @@ export function claudeAgentAdapter(options: ClaudeAgentAdapterOptions): AgentAda
       // Set by the harness's PreCompact hook, read by the session's model proxy: a summary takes no note of the host's.
       const summary = { words: SUMMARY_NOTE, asked: false };
       // The cap's cut of the turn's last answer request, which a turn whose final answer is cut says on its end.
-      const capCuts = keptCapCuts(io.models);
+      const sentInto = new SentInto();
+      const capCuts = keptCapCuts(io.models, (request) => sentInto.before(request.conversation === undefined && !request.unanswered ? request.sentInto : undefined));
       const acquire = localMachine({
         dir,
         // The host's workspace, when it names one: the CLI works where the host's file tools write (io.cwd).
@@ -653,6 +655,7 @@ export function claudeAgentAdapter(options: ClaudeAgentAdapterOptions): AgentAda
         ...(io.gate ? { gate: (call: GateCall) => io.gate!(call) } : {}),
         ...(io.crosses ? { crosses: io.crosses } : {}),
         ...(io.hostNotes ? { hostNotes: io.hostNotes } : {}),
+        ...(provider ? { sentInto } : {}),
       });
 
       /** The calls of the CLI's own (its WebSearch, ToolSearch) opened on the host's record, by call id. */
@@ -685,7 +688,7 @@ export function claudeAgentAdapter(options: ClaudeAgentAdapterOptions): AgentAda
         if (e?.type === "text_end") io.onEvent({ type: "text_end", ...whose });
         if (e?.type === "notice" && typeof (e as { text?: unknown }).text === "string") io.onEvent({ type: "notice", text: (e as { text: string }).text, ...((e as { error?: unknown }).error === true ? { error: true as const } : {}), ...whose });
         // The CLI took these submissions (its transcript holds the message that carried them): a steer reached the model.
-        if (e?.type === "message_taken" && Array.isArray(e.ids)) io.onEvent({ type: "message_taken", ids: e.ids.filter((id): id is string => typeof id === "string") });
+        if (e?.type === "message_taken" && Array.isArray(e.ids)) io.onEvent({ type: "message_taken", ids: e.ids.filter((id): id is string => typeof id === "string"), ...((e as { next?: unknown }).next === true ? { next: true as const } : {}) });
         // The harness handed these submissions to the CLI: a steer() waiting on one returns. Not the host's to hear.
         if (e?.type === "message_sent" && Array.isArray(e.ids)) for (const id of e.ids) if (typeof id === "string") sentWaiters.get(id)?.();
         // The tool bridge's `tool_end` comes once the call's outcome is in the session's records: only then does the host

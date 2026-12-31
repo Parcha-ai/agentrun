@@ -195,6 +195,8 @@ async function play(t, harness, { when, holding = true, event = false, capped = 
   }
   if (then === "lost") {
     await followed.promise;
+    // The message goes on the record as its request leaves, a moment before the model has it.
+    if (when === "asked") await until(() => llm.seen.length === 2, "the request with the message at the model");
     opened.clock.skewMs += 2 * STEADY_LEASE.leaseMs;
     out = llm.seen.length;
     startOne(again ? 2 : 1);

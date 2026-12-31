@@ -12,6 +12,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { Harness } from "@earendil-works/pi-durable";
 import { WebSocket } from "ws";
+import { JournalSessionStore } from "../../run-adapters-claude-agent/dist/store.js";
 import { CodexAttachHub } from "../../run-adapters-codex/dist/attach.js";
 import { findCodex } from "../../run-adapters-codex/dist/binary.js";
 import { verifyCodexBinary } from "../../run-adapters-codex/dist/verify.js";
@@ -1038,8 +1039,15 @@ for (const name of ["Claude Code", "Codex"]) {
     }
   });
 
-  test(`${name}: a stop once the model was asked with a message ends the turn with it: it is not asked again`, { timeout: 300_000, skip: subject.skip }, async (t) => {
+  for (const slow of name === "Claude Code" ? [false, true] : [false]) test(`${name}: a stop once the model was asked with a message ends the turn with it${slow ? ", its log slow to be written" : ""}: it is not asked again`, { timeout: 300_000, skip: subject.skip }, async (t) => {
     const talk = await talking(t, subject);
+    if (slow) {
+      const { flush } = JournalSessionStore.prototype;
+      t.mock.method(JournalSessionStore.prototype, "flush", async function () {
+        await flush.call(this);
+        await pause(1_000);
+      });
+    }
     await takenUpWith(t, talk, ["drop 3"], name === "Codex");
     await until(async () => (await talk.asked()).at(-1) === "drop 3", "the model asked with drop 3", 60_000);
     const posted = await talk.posted();
@@ -1052,3 +1060,95 @@ for (const name of ["Claude Code", "Codex"]) {
     assert.equal(await talk.posted(), posted + 1);
   });
 }
+
+// Claude Code's request waits until the log's write of the message it holds is over.
+const claude = SUBJECTS["Claude Code"];
+/** `write` in place of each write of the log once the CLI's own line of `words` is there; what it returns is waited for. */
+function onceWritten(t, words, write) {
+  const { append, flush } = JournalSessionStore.prototype;
+  let line = false;
+  t.mock.method(JournalSessionStore.prototype, "append", async function (key, entries) {
+    line ||= JSON.stringify(entries).includes(words);
+    return append.call(this, key, entries);
+  });
+  t.mock.method(JournalSessionStore.prototype, "flush", async function () {
+    await flush.call(this);
+    if (line) await write();
+  });
+}
+test("Claude Code: a request does not leave with a message whose write failed: the turn is taken up again, and the message asked once", { timeout: 300_000, skip: claude.skip }, async (t) => {
+  const talk = await talking(t, claude);
+  let failed = 0;
+  onceWritten(t, "say 3", () => {
+    if (failed++ === 0) throw new Error("the log took no more");
+  });
+  await takenUpWith(t, talk, ["say 3"], false);
+  await talk.answered("say 3");
+  await talk.rested("say 3");
+  assert.ok(failed > 1);
+  assert.equal((await talk.asked()).filter((one) => one === "say 3").length, 1, "the model is asked for say 3 once");
+});
+
+/** A turn of Claude Code whose model calls a tool once `words` were sent into it: the turn's next request holds them.
+ *  `held`: those requests, one whose words are "drop N" left open for good. `write`: before their line is taken into the log. */
+async function sentInto(t, words, write) {
+  const go = Promise.withResolvers();
+  t.after(() => go.resolve());
+  let called = false;
+  const held = [];
+  // The CLI may hand the model a message sent into a turn as a system item.
+  const newest = ({ body }) => [...JSON.stringify(body?.messages ?? "").replaceAll("\\n", " ").matchAll(/\b(?:say|drop) \d/g)].at(-1)?.[0];
+  const model = async () => {
+    const gateway = await startFauxGateway({
+      text: (request) => `On ${newest(request)}: done.`,
+      call: (request) => (newest(request) === "say 2" && !called ? ((called = true), { name: "Glance", input: {} }) : undefined),
+      wait: async (request) => void (newest(request) === "say 2" && (await go.promise)),
+      hang: (request) => newest(request) === words && held.push(request) > 0 && words.startsWith("drop"),
+    });
+    t.after(() => gateway.close());
+    return { url: gateway.url, bodies: async () => gateway.requests.filter(({ method }) => method === "POST").map(({ body }) => body) };
+  };
+  const talk = await talking(t, { ...claude, model });
+  const { append } = JournalSessionStore.prototype;
+  t.mock.method(JournalSessionStore.prototype, "append", async function (key, entries) {
+    if (JSON.stringify(entries).includes(words)) await write();
+    return append.call(this, key, entries);
+  });
+  assert.equal(await talk.say("say 2"), undefined);
+  await until(async () => (await talk.asked()).at(-1) === "say 2", "the model asked for say 2");
+  assert.equal(await talk.say(words), undefined);
+  await pause(1_000);
+  go.resolve();
+  return { talk, held };
+}
+
+for (const slow of [false, true]) test(`Claude Code: a stop once a request of the turn left with a message sent into it ends the turn with it${slow ? ", its log slow to come" : ""}: it is not asked again`, { timeout: 300_000, skip: claude.skip }, async (t) => {
+  const { talk, held } = await sentInto(t, "drop 3", () => slow && pause(2_000));
+  await until(() => held.length === 1, "the model asked with drop 3");
+  const posted = await talk.posted();
+  assert.equal((await talk.api("POST", "/stop", {})).status, 200);
+  await talk.rested("drop 3");
+  await pause(3_000);
+  assert.equal(await talk.posted(), posted, "it is not asked again");
+  assert.equal((await talk.api("POST", "/messages", { content: "say 4" })).status, 202);
+  await talk.answered("say 4");
+  assert.equal(await talk.posted(), posted + 1);
+});
+
+test("Claude Code: a stop while a request waits for the log to have the message it holds: that request never leaves, and the message is the next turn, asked once", { timeout: 300_000, skip: claude.skip }, async (t) => {
+  const there = Promise.withResolvers();
+  t.after(() => there.resolve());
+  let waits = 0;
+  const { talk, held } = await sentInto(t, "say 3", () => ((waits += 1), there.promise));
+  await until(() => waits > 0, "the CLI's line of say 3");
+  await pause(2_000);
+  assert.equal(held.length, 0, "the request waits");
+  assert.equal((await talk.api("POST", "/stop", {})).status, 200);
+  await pause(1_000);
+  assert.equal(held.length, 0, "nor does it leave once stopped");
+  there.resolve();
+  await talk.answered("say 3");
+  await talk.rested("say 3");
+  assert.equal(held.length, 1);
+  assert.equal((await talk.texts("user_message")).filter((text) => text.includes("say 3")).length, 1, "say 3 on the timeline once");
+});

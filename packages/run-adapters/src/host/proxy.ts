@@ -146,6 +146,9 @@ export interface ProviderPolicy {
    *  turn's are: it takes no note of the host's, which waits for the next answer request. Read once for each, where its
    *  note would be placed. Absent: none is. */
   summarises?(body: Record<string, unknown>): boolean;
+  /** The messages the client sent the model while a turn ran, as `body` holds them, in their words (ModelRequest.sentInto).
+   *  Asked of an answer request alone. Absent: not told apart. */
+  sentInto?(body: Record<string, unknown>): readonly string[];
   /** The answers in a row at the end of the conversation in `body`, as its client sent it, whose tool calls all broke off
    *  (broken-calls.ts): past BROKEN_CALLS_MOST the request is refused unsent, and a turn's ends in BROKEN_CALLS. Absent:
    *  the client does not say which of its calls broke off, and none is counted. */
@@ -3061,6 +3064,7 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
     res.once("close", onLeft);
     if (res.destroyed) onLeft();
     const offered = offeredTools(body);
+    const sentInto = answering && host === undefined ? policy.sentInto?.(body) : undefined;
     try {
       if (!route.free) ticket = await hooks.beforeRequest({
         signal: left.signal,
@@ -3088,6 +3092,7 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
         ...(host === undefined ? {} : { host }),
         ...(conversation === undefined ? {} : { conversation }),
         ...(offered === undefined ? {} : { offered }),
+        ...(sentInto === undefined ? {} : { sentInto }),
         ...(options.route === undefined ? {} : { route: options.route }),
       });
     } catch (error) {

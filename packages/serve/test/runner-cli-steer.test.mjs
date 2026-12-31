@@ -80,6 +80,31 @@ test("the model can take a steer during placement, but recording waits for the l
   assert.deepEqual(claim.steeredIn, [id]);
 });
 
+test("a request takes the messages the conversation held as it was made, and only as it leaves", async () => {
+  const claim = createTurnMessages({});
+  const taken = [];
+  const hand = (one) => place(claim, async () => { taken.push(one); }, one);
+  await hand("before");
+  // The session's word can come after the request that holds the message.
+  const refused = claim.requestMade();
+  claim.sessionTook(["before"]);
+  refused();
+  await drain();
+  assert.deepEqual(taken, [], "a request that never leaves takes none");
+  const first = claim.requestMade();
+  await hand("behind");
+  claim.sessionTook(["behind"], true);
+  claim.takenAt("asked");
+  first();
+  await drain();
+  assert.deepEqual(taken, ["before"]);
+  const second = claim.requestMade();
+  claim.takenAt("asked");
+  second();
+  await drain();
+  assert.deepEqual(taken, ["before", "behind"]);
+});
+
 test("a batch wakes all waiters in receipt order and duplicates never repeat a write", async () => {
   const claim = createTurnMessages({});
   const writes = [];

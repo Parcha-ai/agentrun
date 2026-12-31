@@ -369,6 +369,9 @@ export interface ModelRequest {
   /** The names of the tools its body offers (host/offered.ts), names alone: kept on its record when they are not its
    *  conversation's last ones. Null: they cannot be said (offeredTools). Absent: not read (a paid step). */
   offered?: readonly string[] | null;
+  /** The messages its client says were sent into a turn as it ran, in the conversation it holds, in their words and order
+   *  (ProviderPolicy.sentInto): for the harness that sent them, never written on its record. */
+  sentInto?: readonly string[];
   /** Aborted when the request's client goes (a stop, a cancel, a lost claim): a request still waiting for room under the
    *  run's cap (runBooking) leaves its line then, admitted for nothing and holding nothing. */
   signal?: AbortSignal;
@@ -705,8 +708,8 @@ export type AdapterEvent =
   | { type: "turn_end"; status: TurnStatus; stopReason?: "length"; outputTokens?: number; capCut?: CapCut; planLimit?: PlanLimit }
   /** The model was given these submissions (the ids `send` or `steer` placed them under): a steer placed mid-turn reaches
    *  it at the turn's next step, after the tool calls in flight. An adapter that records nothing of its own says it, so
-   *  its host records the message where the model read it. */
-  | { type: "message_taken"; ids: readonly string[] }
+   *  its host records the message where the model read it. `next`: no request made so far holds them, the next one does. */
+  | { type: "message_taken"; ids: readonly string[]; next?: true }
   /** Something of the adapter's own the person should read on the run, in its words (the ACP mirror past its budget): a
    *  host shows it as a step of the run, never as the model's text. `error`: the words are an error the harness reported
    *  on a turn cut before it could end in it, which a host that ends the run on that cut shows as the run's error. */
