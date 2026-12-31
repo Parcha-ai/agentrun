@@ -81,7 +81,7 @@ import { ARCHIL_MAX_EXEC_S, type Hands, handsOf, MAX_EXEC_S, shellEnv } from "./
 import { policyEnv, policyPrelude } from "../bash-read-only.js";
 import { narrowing } from "./local.js";
 import { machineDisk, type MachineFolders, ownCommands } from "./machine-disk.js";
-import { placesEnv, type RunPlaces } from "./run-places.js";
+import { placesEnv, placesIn, type RunPlaces } from "./run-places.js";
 import { ownDiskWords } from "./own-disk.js";
 import { AGENTS_DIR, COMPUTER_ROOT, realOf, underAgents, workspaceRelative } from "./paths.js";
 import { bashTool, fileTools, OUTPUT_DIR, piEnv, readAnywhereInComputer } from "./pi-env.js";
@@ -442,10 +442,6 @@ export function agentsShut(workspace: Workspace, skills?: SkillTexts, at: string
     ...(at === undefined ? {} : { at }),
   }, workspace);
 }
-
-/** `places` where the computer holds them: one that mounts its folder. A copied computer has the run's folder alone. */
-const placesIn = (places: RunPlaces | undefined, mounted: { readonly check: MountCheck } | undefined): RunPlaces | undefined =>
-  mounted === undefined || mounted.check.sync ? undefined : places;
 
 /** What of a run's hands runs a program. */
 const commandsOf = ({ exec, processes }: Hands): Pick<Hands, "exec" | "processes"> => ({ exec, ...(processes ? { processes } : {}) });

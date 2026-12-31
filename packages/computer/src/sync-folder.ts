@@ -147,6 +147,12 @@ interface Known {
 	stored?: number;
 }
 
+/** A FolderSync's manifest and the meta it last wrote, for another process to go on from (known, resume). */
+export interface SyncKnown {
+	readonly entries: readonly (readonly [path: string, entry: { readonly type: "file" | "dir" | "symlink"; readonly size: number; readonly mtimeMs: number; readonly mode: number; readonly target?: string; readonly settled?: false }])[];
+	readonly meta?: string;
+}
+
 /** Why a path in the folder is no relative path a sink takes, in words, or undefined when it is one. */
 export function folderPathProblem(path: string): string | undefined {
 	if (path === "") return "is empty";
@@ -728,6 +734,34 @@ export class FolderSync {
 		this.#unsaved.clear();
 		// Known, and never what a sync writes, so the next one writes them.
 		this.#meta = meta === undefined ? undefined : "";
+	}
+
+	/** What this sync knows the sink to hold, as the computer listed it then: what resume() goes on from. */
+	known(): SyncKnown {
+		return {
+			entries: [...this.#manifest].map(([path, { type, size, mtimeMs, mode, target, settled }]) => [path, { type, size, mtimeMs, mode, ...(target === undefined ? {} : { target }), ...(settled ? {} : { settled: false as const }) }]),
+			...(this.#meta === undefined ? {} : { meta: this.#meta }),
+		};
+	}
+
+	/** Goes on from `known`, another sync's of the same computer's folder: the next sync() writes what changed since. An
+	 *  entry not settled then is read again by it. */
+	resume(known: SyncKnown): void {
+		this.#manifest = new Map(known.entries.map(([path, entry]) => [path, { ...entry, settled: entry.settled !== false }]));
+		this.#unsaved.clear();
+		this.#racy = new Map(known.entries.filter(([, entry]) => entry.settled === false).map(([path]) => [path, 0]));
+		this.#meta = known.meta;
+	}
+
+	/** The sha256 of the file at `path` by the computer's own sha256sum, or undefined where it gave none. */
+	async sumOf(path: string, entry: FileEntry, signal?: AbortSignal): Promise<string | undefined> {
+		return (await this.#summed([[path, entry]], signal)).get(path);
+	}
+
+	/** The folder as the computer lists it now, by path; nothing is written. Over a cap, it fails, kind limit. */
+	async listing(options: { signal?: AbortSignal } = {}): Promise<Result<ReadonlyMap<string, FileEntry>>> {
+		const listed = await this.#list(options.signal);
+		return listed.ok ? ok(listed.value.listing) : listed;
 	}
 
 	/**

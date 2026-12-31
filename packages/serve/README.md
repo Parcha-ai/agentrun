@@ -5727,8 +5727,15 @@ shares. The run keeps a folder of its own inside it, `runs/<run>/work`, for what
 given, its temporary files and what it hands to a person. `GET /runs/{id}/files`, a share and a delete go by that folder,
 as they do for any run. The agent is told both paths, and its commands have the second as `AGENTRUN_RUN_FOLDER`.
 
-- **What it covers.** Runs whose Docker computer mounts the folder from the server's own disk. On an Archil disk, and on a
-  computer that has a copy of the folder, a run starts in its own folder as before.
+- **What it covers.** Runs whose Docker computer mounts the folder from the server's own disk, and on an Archil disk runs
+  whose computer has a copy of the folder. A run whose computer mounts the Archil disk starts in its own folder as before.
+- **What a copy holds.** The agent's folder and the run's own folder in it, without the folders of the agent's other runs.
+  Only what the run itself changed is written back. A file that the run deleted stays on the disk if another run changed
+  it since. A file that both changed stays twice: when a run at work saves it, the run's stays under its name and the
+  other stands beside it as `name (another run's).md`. When a run comes back to its computer, it gets what others changed,
+  and of a file that both changed its own stands beside the other's as `name (this run's).md`. A file that a run writes in
+  another run's folder there is not saved, and its save says so. The limits of a copied folder
+  (20,000 entries, 2 GB) count for the agent's folder and the run's together.
 - **What it leaves out.** Workflows, terminals, media programs, runs on a computer that is there already, runs of an agent
   with a synced project, and runs a host starts for a caller of its own (`host_scope`).
 - **What it asks a person's device for.** An entry for their calendar and a yes, and nothing else: what the run writes stays
