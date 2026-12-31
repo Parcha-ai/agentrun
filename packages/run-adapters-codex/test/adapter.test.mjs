@@ -856,14 +856,7 @@ for (const act of ['stopCalls', 'settleOpenTurn', 'stopUnread']) for (const by o
       if (ms) await new Promise((resolve) => setTimeout(resolve, ms));
       return inner.append(records);
     } };
-    const { adapter: codex, provider: model } = adapter(['idle after lookup']);
-    const lookup = { name: 'lookup', description: 'Look a thing up.', inputSchema: { type: 'object', properties: {} }, replay: 'safe', call: async () => ({ text: 'found' }) };
-    let ended;
-    const looked = new Promise((resolve) => { ended = resolve; });
-    const a = await codex.open({ ...spec, tools: [lookup] }, { store, writer, models: MODELS, signal: new AbortController().signal, onEvent: (e) => { if (e.type === 'tool_end') ended(); } });
-    t.after(() => a.close());
-    await a.send('go');
-    await looked;
+    const { session: a, model } = await lookedUp(t, spec, store, writer);
     await a.interrupt();
     assert.equal((await a.turnEnd()).status, 'interrupted');
     ms = 3;
@@ -902,13 +895,24 @@ test('a stop while a second message waits for the turn: the turn ends at once, a
   await soon(session.interrupt(), 'the second stop');
 });
 
+/** A session whose first turn is at work, its one call answered. */
+async function lookedUp(t, spec, store, writer) {
+  const { adapter: codex, provider: model } = adapter(['idle after lookup']);
+  const { promise: looked, resolve: ended } = Promise.withResolvers();
+  const lookup = { name: 'lookup', description: 'Look a thing up.', inputSchema: { type: 'object', properties: {} }, replay: 'safe', call: async () => ({ text: 'found' }) };
+  const session = await codex.open({ ...spec, tools: [lookup] }, { store, writer, models: MODELS, signal: new AbortController().signal, onEvent: (e) => { if (e.type === 'tool_end') ended(); } });
+  t.after(() => session.close());
+  await session.send('go');
+  await looked;
+  return { session, model };
+}
+
 /** A session whose turn stands at a call that ends only when it is stopped, as every later turn of it does. */
 async function atWork(t) {
   const store = memorySessionStore();
   const { adapter: codex } = adapter(['call lookup {}', 'call lookup {}', 'call lookup {}']);
   const lookup = { runs: 0 };
-  let looking;
-  const looked = new Promise((resolve) => { looking = resolve; });
+  const { promise: looked, resolve: looking } = Promise.withResolvers();
   const tool = { name: 'lookup', description: 'Look a thing up.', inputSchema: { type: 'object', properties: {} }, replay: 'safe', call: (_args, { signal }) => {
     lookup.runs += 1;
     looking();
@@ -933,14 +937,7 @@ for (const settle of ['first', 'second']) test(`a message sent into a turn that 
   const store = memorySessionStore();
   // The message's own write is held until the turn is over and, `first`, its settle asked for.
   const { writer, reached, release } = holdingWriter(await store.open(spec.key), (r) => r.kind === 'kernel.submission' && r.data?.id === 'said-1');
-  const { adapter: codex, provider: model } = adapter(['idle after lookup']);
-  let ended;
-  const looked = new Promise((resolve) => { ended = resolve; });
-  const lookup = { name: 'lookup', description: 'Look a thing up.', inputSchema: { type: 'object', properties: {} }, replay: 'safe', call: async () => ({ text: 'found' }) };
-  const a = await codex.open({ ...spec, tools: [lookup] }, { store, writer, models: MODELS, signal: new AbortController().signal, onEvent: (e) => { if (e.type === 'tool_end') ended(); } });
-  t.after(() => a.close());
-  await a.send('go');
-  await looked;
+  const { session: a, model } = await lookedUp(t, spec, store, writer);
   const steered = a.steer('and this?', 'said-1');
   await reached;
   await a.interrupt();

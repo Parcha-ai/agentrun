@@ -1156,7 +1156,7 @@ export function claudeCodeHarness(options: ClaudeCodeHarnessOptions = {}): Harne
             });
             // One that could not be written ends the drive there.
             told.catch((error: unknown) => ctx.halt?.(error instanceof Error ? error : new Error(String(error))));
-            if (how.priority) options.sentInto?.sent(cliText, told);
+            options.sentInto?.sent(how.priority ? cliText : undefined, told);
           }
           if (words.length) void store.whenUser(uuid).then(() => store.flush()).then(() => options.hostNotes!.told(words)).catch(() => undefined);
           // On a login, the request this message makes is admitted before the CLI has it (loginBooking).

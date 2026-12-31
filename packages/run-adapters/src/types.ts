@@ -372,6 +372,8 @@ export interface ModelRequest {
   /** The messages its client says were sent into a turn as it ran, in the conversation it holds, in their words and order
    *  (ProviderPolicy.sentInto): for the harness that sent them, never written on its record. */
   sentInto?: readonly string[];
+  /** Its proxy says when it leaves (ModelPort.leaves): admitted, it may still wait, and never leave. */
+  leaves?: true;
   /** Aborted when the request's client goes (a stop, a cancel, a lost claim): a request still waiting for room under the
    *  run's cap (runBooking) leaves its line then, admitted for nothing and holding nothing. */
   signal?: AbortSignal;
@@ -441,6 +443,8 @@ export interface ModelPort {
   /** `ended`: how the request ended, as the model proxy saw it (booking.ts), what it is booked by; absent (a host from
    *  before it), booked as before, by `usd` and `stoppedAfterBytes`. */
   afterRequest(usage: ModelUsage, ticket?: ModelTicket, ended?: Ended): Promise<void>;
+  /** An admitted request leaves for its provider now (ModelRequest.leaves). */
+  leaves?(ticket?: ModelTicket): void;
   /** Set by a host whose run waits when the gateway refuses its own key for a spent budget (ModelProxyHooks.keySpent). */
   keySpent?(said?: string): void;
   /** What the session's answered requests have cost; null when one's price is unknown (ModelProxyHooks.spentUsd). */

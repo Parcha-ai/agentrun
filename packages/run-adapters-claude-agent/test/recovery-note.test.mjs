@@ -241,8 +241,7 @@ async function soon(work, name) {
 
 for (const settle of ['first', 'second']) test(`a message sent into a turn that is stopped before the CLI has it, the settle asked ${settle}: no turn begins by itself, and the next message carries it, once`, async (t) => {
   // The message's own write is held until the turn is over and, `first`, its settle asked for.
-  let release;
-  const held = new Promise((resolve) => { release = resolve; });
+  const { promise: held, resolve: release } = Promise.withResolvers();
   const { session, systems, users } = await atWork(t, { script: ANSWERS, before: (records) => records.some((r) => r.kind === 'kernel.submission' && r.data?.id === 'steer-1') && held });
   const steered = session.steer('and check the totals', 'steer-1');
   await session.interrupt();

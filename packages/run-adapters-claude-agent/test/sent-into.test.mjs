@@ -45,3 +45,12 @@ test('a request taken back while it waits, and sent again, waits again', async (
   at.told.resolve();
   assert.equal(await state(again), 'left');
 });
+
+test('the message that opens a turn holds the turn\'s first request until the log has it, for 10 s, and no later one', async () => {
+  const at = await waiting(undefined);
+  const wait = at.sent.before([]);
+  assert.equal(await state(wait), 'waits');
+  at.late();
+  assert.equal(await state(wait), 'left');
+  assert.equal(await state(at.sent.before([])), 'left');
+});

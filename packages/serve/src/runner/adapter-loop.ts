@@ -3521,6 +3521,8 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         const askedIn = new Map<number, string>();
         // Each admitted model request's chat span, by its turn, until its afterRequest ends it (a paid tool's step is none).
         const chats = new Map<number, ReturnType<RunTrace["request"]>>();
+        /** The requests admitted that have not left yet, by their turn: the model has a message once one with it `left`. */
+        const admitted = new Map<number, (left: boolean) => void>();
         const counted: typeof port = {
           // A run with no cap holds nothing, so its model proxy measures none of its requests (ModelProxyHooks.measures).
           measures: () => spec.runCap.turnBudget !== undefined || capNow() !== undefined,
@@ -3599,10 +3601,11 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
                 observation.markResult();
                 // The calls that come now are this request's answer's (CliRecord.requested).
                 mainAsked = true;
-                takenAt("asked", false, request);
+                if (!request.leaves) takenAt("asked", false, request);
                 cliRecord?.requested(ticket.turn);
               }
               if (ticket) {
+                if (request.leaves) admitted.set(ticket.turn, (left) => (admitted.delete(ticket!.turn), left && takenAt("asked", false, request), made()));
                 booking.requestReady(ticket.turn);
                 modelPass.openTurns.add(ticket.turn);
               }
@@ -3613,12 +3616,14 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
               if (issued) finishedBooking(modelPass);
               throw error;
             } finally {
-              made();
+              if (!ticket || !admitted.has(ticket.turn)) made();
               modelPass.admissionsPending -= 1;
               if (modelPass.admissionsPending === 0) modelPass.admissionsDrained?.();
             }
           },
+          leaves: (ticket) => ticket && admitted.get(ticket.turn)?.(true),
           afterRequest: async (usage, ticket, ended) => {
+            if (ticket) admitted.get(ticket.turn)?.(false);
             // The note this request carried: told once the model answered it, else given back. Settled before anything here
             // waits: the proxy calls this as its client has the end, so a client's retry finds the note told or on offer.
             const held = carried?.turn !== undefined && carried.turn === ticket?.turn ? carried : undefined;
