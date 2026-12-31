@@ -284,7 +284,7 @@ test("a run's process and its runner share its live row: the process posts, the 
     const { view } = await runViewOverStore(store, "run-1", { ...deps, now: () => clock.now });
     return [view.computer_silent?.since, row.read()?.partial?.text, view.last_progress_at];
   };
-  const text = (words) => () => row.posted({ tools: [], partial: { text: words } });
+  const text = (words) => () => row.posted(() => ({ tools: [], partial: { text: words } }));
   // Before the process has posted anything: nothing is held, no text is there, and neither word is progress.
   assert.deepEqual(await after(10_000, () => row.silent(T0 + 2_000)), [iso(T0 + 2_000), undefined, iso(T0)]);
   assert.deepEqual(row.read().tools, []);
@@ -294,8 +294,27 @@ test("a run's process and its runner share its live row: the process posts, the 
   assert.deepEqual(await after(95_000, text("two")), [iso(T0 + 25_000), "two", iso(T0 + 95_000)]);
   assert.deepEqual(await after(110_000, () => row.silent(undefined)), [undefined, "two", iso(T0 + 95_000)]);
   // What a process posts beside its tools and its answer is not on the row.
-  assert.deepEqual(await after(115_000, () => row.posted({ tools: [], computerSilentSince: T0, toldAt: T0 })), [undefined, undefined, iso(T0 + 115_000)]);
-  assert.deepEqual(await after(120_000, () => row.posted(undefined)), [undefined, undefined, iso(T0 + 120_000)]);
+  assert.deepEqual(await after(115_000, () => row.posted(() => ({ tools: [], computerSilentSince: T0, toldAt: T0 }))), [undefined, undefined, iso(T0 + 115_000)]);
+  assert.deepEqual(await after(120_000, () => row.posted(() => undefined)), [undefined, undefined, iso(T0 + 120_000)]);
+});
+
+test("a loop in the runner's own process and its computer share the run's live row: neither's word takes the other's away", async () => {
+  const { sharedLive } = await import("../dist/runner/live-row.js");
+  let read;
+  let writes = 0;
+  const { post, silent } = sharedLive((state) => { read = state; writes += 1; });
+  const held = { tools: [{ callId: "c", name: "shell", output: "one" }] };
+  post(() => held);
+  silent(T0);
+  assert.deepEqual([read().tools, read().computerSilentSince], [held.tools, T0]);
+  // Read at the tick: what the tool wrote since the loop posted is there.
+  held.tools[0].output = "one two";
+  assert.equal(read().tools[0].output, "one two");
+  post(() => undefined);
+  assert.deepEqual([read().tools, read().computerSilentSince], [[], T0], "the loop's end of a step does not end the silence");
+  silent(undefined);
+  assert.equal(read().computerSilentSince, undefined);
+  assert.equal(writes, 4, "each word is written");
 });
 
 test("a working CLI run's last_progress_at holds at its newest call, not its tick, after an entry that says no time", async (t) => {

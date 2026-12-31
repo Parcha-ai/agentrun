@@ -196,7 +196,13 @@ export const TOOLS: Tool[] = [
     name: "runs_get", title: "Get a run", annotations: READ,
     description: "A run's status and outcome (GET /v2/runs/{run_id}), with console_url, the run's page. pending is what it waits on while its status is input_required, by kind: {kind: \"question\", question} for a question it asked, {kind: \"budget\", cap_usd, spent_usd, needs_usd, suggested_cap_usd, said, at} for a run paused at its spend cap (it waits for its cap to be raised, PATCH /v2/runs/{run_id} {max_cost_usd}, which a person decides; suggested_cap_usd is a raise that resumes it; said is why), else null. status is queued, working, input_required, completed, failed, cancelled or paused. A completed run's answer is result.final_answer (agentic) or result.output (workflow); a failed run's reason is error; cost.usd is null while unknown, never $0.",
     inputSchema: { type: "object", required: ["run_id"], properties: { run_id: RUN_ID } },
-    run: routed((args) => ({ method: "GET", path: `/runs/${id(text(args, "run_id"))}` })),
+    run: async (args, context) => {
+      const answer = await context.call({ method: "GET", path: `/runs/${id(text(args, "run_id"))}` });
+      if (answer.status >= 300 || answer.tooBig) return resultOf(answer);
+      // That its computer isn't answering is for the run's page and its host's client: an agent can do nothing about it.
+      const run = json(answer);
+      return resultOf("computer_silent" in run ? { ...answer, bytes: Buffer.from(JSON.stringify(without(run, ["computer_silent"]))) } : answer);
+    },
   },
   {
     name: "runs_events", title: "Read a run's events", annotations: READ,

@@ -3131,7 +3131,7 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
                 // Its first model request (LoopDeps.modelAsked), told on to the runner's claim reserve.
                 return void loopDeps.modelAsked?.();
               case "live":
-                liveSaid.posted((args[0] ?? undefined) as HeldState | undefined);
+                liveSaid.posted(() => (args[0] ?? undefined) as HeldState | undefined);
                 keeps = args[1] === true;
                 return undefined;
               case "log":

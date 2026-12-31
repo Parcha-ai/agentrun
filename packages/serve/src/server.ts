@@ -4451,7 +4451,11 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   const computerHttp = computerHttpRoutes({
     attach, bodyOf, clientOf, authFailed, computersOf, boxesAgain, linkOrigin,
     // It lists by each run's computer: a run whose rows' cut is refused is listed withheld, never the whole list refused.
-    running: (origin) => runningComputers(store, (runId) => runRead(runId, origin, undefined, false), scopeOf()),
+    running: (origin) => runningComputers(store, async (runId) => {
+      // That a computer isn't answering is said on the read of the one run alone.
+      const { computer_silent: _, ...run } = (await runRead(runId, origin, undefined, false)) ?? {};
+      return "run_id" in run ? run : undefined;
+    }, scopeOf()),
   });
   const unseenMcp = (server: string) => typeof workspaceNow() === "string" && !metaPackaged().has(server);
   const validateWorkflow = workflowValidation({
