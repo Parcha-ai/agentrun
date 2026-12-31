@@ -8,7 +8,7 @@ import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context"
 import type { JsonValue } from "@earendil-works/chord/json";
 import { type Harness, ROOT_CONVERSATION_ID } from "@earendil-works/pi-durable";
 import type { CutCommand, LeftCommand, LeftEnd } from "../../workspace/open-commands.js";
-import { refusalOf } from "../computer-journal.js";
+import { refusalOf } from "../computer-refusal.js";
 import { KINDS } from "../journal-kinds.js";
 
 /** One command (KINDS.commandCut). `ended` as CutCommand says it; absent, nobody saw it end: `left` names it then, where

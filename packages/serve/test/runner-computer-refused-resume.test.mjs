@@ -30,7 +30,7 @@ const { setHeld } = await import("../dist/runner/held.js");
 const { wakeTarget } = await import("../dist/run-wakes.js");
 const { sendCommand } = await import("../dist/runner/commands.js");
 const { journalEntries } = await import("../dist/runner/journal-reader.js");
-const { refusalOf } = await import("../dist/runner/computer-journal.js");
+const { refusalOf } = await import("../dist/runner/computer-refusal.js");
 const { olderComputerKeyOf } = await import("../dist/store/older-computer-key.js");
 const { OLDER_WAIT_MS, olderPause, olderWait, waitsFor } = await import("../dist/workspace/older-computer.js");
 

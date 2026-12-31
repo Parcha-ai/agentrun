@@ -17,6 +17,7 @@ import {
 } from "../computer-commands.js";
 import type { JournalReads } from "../store/store.js";
 import type { HeldComputer, HoldEnd, HoldEvent, HoldState } from "../workspace/computer-hold.js";
+import { refusalOf } from "./computer-refusal.js";
 import { held } from "./held.js";
 import { KINDS } from "./journal-kinds.js";
 import { journalEntries } from "./journal-reader.js";
@@ -28,11 +29,6 @@ import type { Command, CommandOutcome } from "./loop-contract.js";
 export async function hadComputer(journal: JournalReads, context: Context): Promise<boolean> {
   return (await journalEntries(journal, context)).some((entry) => entry.kind === KINDS.computerMade);
 }
-
-/** What `entry` says of a computer of the run's own refused at its start for its provider's moment, before anything of the
- *  run was sent to it: why, and the tool calls that waited for it (`refused` on the phase row that says so). */
-export const refusalOf = ({ kind, data }: { readonly kind: string; readonly data?: unknown }): { readonly reason: string; readonly calls?: readonly string[] } | undefined =>
-  kind === HOST_PHASE ? (data as { refused?: { reason: string; calls?: string[] } } | undefined)?.refused : undefined;
 
 /** Whether the run was refused a computer (refusalOf) and has had none since: its claims then start one before they ask a
  *  model, so that a provider with none free costs the run no request. */
