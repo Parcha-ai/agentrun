@@ -84,7 +84,8 @@ import { notOwnedWords, ownedFor, personOf } from "./owned-computers.js";
 import { type AttachedComputers, namesPaired, pairedProvider, scopedPairedWords, withPaired } from "./attached-computers.js";
 import { computerHold, type HeldComputer, heldHands } from "./computer-hold.js";
 import { launchFields, launchResult } from "./claim-launch-result.js";
-import { endingDeletes, figuresOf, type IntervalWrites, intervalWrites, stderrLog } from "./computer-intervals.js";
+import type { Json } from "../validate.js";
+import { endingDeletes, figuresOf, type IntervalWrites, intervalWrites, keptSize, stderrLog } from "./computer-intervals.js";
 import { byProvider, noteStart, type StartNote } from "./provider-last-start.js";
 import { bookOwed, type ComputeLedger, type ComputeMeter, computeMeter, type ComputeMeterOptions, teeMeter, unsized } from "../compute-cost.js";
 import { type OwnedComputerRow, StoreLaunchMissing } from "../store/index.js";
@@ -438,6 +439,10 @@ export interface ClaimComputer {
    *  made: before, its park keeps nothing (keepRow answers false). Absent: a park lets the computer go as the run's end
    *  does. */
   readonly keeps?: KeptKind;
+  /** The computer's size as its row in the store has it now (computer-size.ts sizeEnv's shape), asked as each command
+   *  starts; null while no computer is made or its row says none. Absent where this claim makes none through a
+   *  provider. */
+  size?(): Promise<Json | null>;
   /** Books the time of every computer this claim holds up to now on the run's ledger, its holds let go, its meter
    *  stopped (compute-cost.ts): run before the run's end or park is written (the spec's lifecycle's settle,
    *  runner/final-sync.ts), so the end's cost holds it; at the run's end, after its project capture. Absent where
@@ -4082,6 +4087,7 @@ export async function computerForClaim(
     }, ending: () => meter.ending() } : {}),
     // A computer this claim made, or took back, through its provider (keepable, once a lazy sandbox is made): that
     // provider's tunnel to its port. A browser, a paired computer and --faux's open none.
+    ...(lazy || keepable ? { size: keptSize(store, launch.runId, () => keepable && { entry: keepable.entry, id: keepable.computer.ref?.id }) } : {}),
     ...(lazy || keepable ? { port: (port: number, signal?: AbortSignal): Promise<Result<PortOpen>> => portOf(keepable, outcome.reach, port, signal, deps.onSandbox) } : {}),
     release,
     ...(started.endCommands ? { endCommands: async () => {

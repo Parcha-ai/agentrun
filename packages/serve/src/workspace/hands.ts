@@ -17,6 +17,7 @@ import { noteOf, type Result } from "@parcha/agentrun-computer";
 import type { Processes } from "./attach.js";
 import { noteLine, type Stat, type Workspace, WorkspaceError } from "./workspace.js";
 import type { CommandEnv } from "../runner/operator-github.js";
+import { THREADS_LINE, threadsWithoutShell } from "../computer-size.js";
 
 export type { Hands } from "@parcha/agentrun-kernel/kernel";
 
@@ -67,7 +68,8 @@ export function processesOf(processes: Processes, commandEnv?: CommandEnv, link 
     async start(spec) {
       // A background process starts with the computer's own environment, and what `commandEnv` adds to none (a run's
       // GitHub token, which it keeps as it was when it started).
-      const env = commandEnv ? await commandEnv({}) : {};
+      const asked = commandEnv ? await commandEnv({}) : {};
+      const env = spec.argv[1] === "-c" && link.includes(THREADS_LINE) ? asked : threadsWithoutShell(asked);
       const started = await valueOf(processes.start({
         argv: spec.argv[1] === "-c" ? [spec.argv[0]!, "-c", `${own}${link}${spec.argv[2]}`, ...spec.argv.slice(3)] : [...spec.argv], cwd: spec.cwd, log: spec.log, waitGroup: spec.waitGroup, orphans: spec.orphans, ...(Object.keys(env).length ? { env: { ...env } } : {}),
         ...(spec.stdin ? { stdin: true } : {}), ...(spec.pty ? { pty: { cols: spec.pty.cols, rows: spec.pty.rows } } : {}),
