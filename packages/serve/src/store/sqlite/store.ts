@@ -5022,6 +5022,9 @@ class SqliteStore implements Store, LeaseStore {
   async take(claim: Claim, commandId: number, outcome: "taken" | "refused" = "taken", reason?: string): Promise<void> {
     // The clock is read inside the transaction, so the lease check and the write are one.
     await this.#db.transaction(async (tx) => {
+      // The run row first, as a stop of a waiting message holds it (stopWaiting), and before the command's row: the
+      // order a journal commit writes the two in.
+      await this.#holdRun(tx, claim.runId);
       const now = await underClaim(tx, claim, this.#now);
       await tx.run(`UPDATE commands SET taken_at = ?, refused = ?, ${settledBody(this.#db.dialect)} WHERE id = ? AND run_id = ? AND taken_at IS NULL`, now, outcome === "refused" ? (reason ?? "refused") : null, commandId, claim.runId);
       await tx.run(...forgetsRead(claim.runId, outcome === "refused" ? [] : [commandId]));
@@ -5031,8 +5034,9 @@ class SqliteStore implements Store, LeaseStore {
 
   async stopWaiting(claim: Claim, messageId: string): Promise<boolean> {
     return this.#db.transaction(async (tx) => {
-      // The run row first, as every write that takes one of its messages holds it: the stop or the take wins, never both.
-      await this.#db.dialect.lockRow(tx, "runs", "id", claim.runId, "update");
+      // The run row first, as every write that takes one of its messages writes it: the stop or the take wins, never both.
+      // Not "update": the stop moves no epoch.
+      await this.#holdRun(tx, claim.runId);
       await underClaim(tx, claim, this.#now);
       const waits = await tx.all<{ id: number; body: string }>("SELECT id, body FROM commands WHERE run_id = ? AND kind = 'steer' AND taken_at IS NULL AND refused IS NULL", claim.runId);
       const one = waits.map(({ id, body }) => ({ id, said: JSON.parse(body) as { message_id?: unknown } | null })).find(({ said }) => said?.message_id === messageId);
