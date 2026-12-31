@@ -9,6 +9,7 @@ import { createHash } from "node:crypto";
 import type { Extension, Failure } from "./mcp.js";
 import type { Context } from "./mcp-tool.js";
 import { sentence } from "./errors.js";
+import { asksQuestion } from "./host-pause.js";
 import { isObject, type Json } from "./validate.js";
 
 export const TASKS = "io.modelcontextprotocol/tasks";
@@ -96,7 +97,7 @@ function waitOf(run: Json, client: Json): { requests: Json; said: string } {
   const pending = isObject(run.pending) ? run.pending : undefined;
   const page = String(run.console_url ?? "");
   const can = shows(client);
-  if (pending?.kind === "question") {
+  if (pending && asksQuestion(pending) && typeof pending.asked_at === "string") {
     const requests = can.form
       ? { [questionKey(pending)]: { method: "elicitation/create", params: { mode: "form", message: String(pending.question), requestedSchema: { type: "object", properties: { answer: { type: "string", title: "Answer" } }, required: ["answer"] } } } }
       : {};
@@ -153,7 +154,7 @@ const RUNS: TaskKind = {
     const { run } = await readRun(id, context);
     const pending = isObject(run.pending) ? run.pending : undefined;
     const keys = Object.keys(responses).filter((name) => name.startsWith("question:"));
-    const current = pending?.kind === "question" ? questionKey(pending) : undefined;
+    const current = pending && asksQuestion(pending) ? questionKey(pending) : undefined;
     const key = current && responses[current] ? current : keys.length === 1 ? keys[0] : undefined;
     if (!key) return;
     const response = responses[key];

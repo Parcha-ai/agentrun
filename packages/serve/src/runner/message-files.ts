@@ -173,7 +173,7 @@ export async function placeMessageFiles(from: MessageFiles, workspace: Workspace
       const began = stepNow();
       machine.mark("computer.copy_in", began, await copyIn(into, whileCopying(machine.files, over.signal), { under: dir, signal: over.signal }));
     }
-    const line = filesLine(readable ? "Files for this message" : UNREAD_FILES, files.map((file, i) => ({ path: toldPath(machine?.files ?? {}, placed[i]!), size: file.size_bytes })))!;
+    const line = filesLine(readable ? "Files for this message" : UNREAD_FILES, files.map((file, i) => ({ path: toldPath(machine?.files ?? workspace, placed[i]!), size: file.size_bytes })))!;
     const field = command.kind === "deny" ? "note" : "text";
     return { ...command, body: { ...body, [field]: `${String(body[field] ?? "")}\n\n${line}` } } as Command;
   };

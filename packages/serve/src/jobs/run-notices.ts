@@ -3,6 +3,7 @@ import { LateReads, ReadLater } from "../late-reads.js";
 import { COMPUTER_LABEL, type computerEnd } from "../computers-held.js";
 import type { runComputerRead } from "../computer-held-routes.js";
 import { type WaitSubscriber, Waits, type WaitsDeps } from "../held-waits.js";
+import { asksQuestion } from "../host-pause.js";
 import { isShadowRun } from "../learn/audit.js";
 import { LEARNING_LABEL } from "../learning.js";
 import { loopDoing } from "../loop-doing.js";
@@ -95,18 +96,26 @@ export function createRunNotices(deps: NoticeDeps) {
   runNotices.onEnded(async (run, marker) => {
     if ((await slack.emit("run.ended", run, marker)) === "unsaved") throw new Error("its Slack run.ended is not saved yet");
   });
-  runNotices.onWaits(async (run, _wait, marker) => {
+  runNotices.onWaits(async (...told) => {
+    const [run, , marker] = await asAsked(...told);
     if ((await slack.emit("run.needs_input", run, marker)) === "unsaved") throw new Error("its Slack run.needs_input is not saved yet");
   }, () => slack.hears("run.needs_input"));
   // A phone hears of a question alone (push.ts).
-  runNotices.onWaits(async (run, wait, marker) => {
-    if ((await push.emit(run, wait, marker)) === "unsaved") throw new Error("its push notification is not saved yet");
+  runNotices.onWaits(async (...told) => {
+    if ((await push.emit(...(await asAsked(...told)))) === "unsaved") throw new Error("its push notification is not saved yet");
   }, () => push.hears());
   const { starter } = deps;
   if (starter) {
     runNotices.onEnded((run, marker) => starter.tell(run, marker));
     runNotices.onWaits((run, wait, marker) => starter.tell(run, marker, wait?.kind ?? ""), () => true);
   }
+  /** A wait as its person hears of it: a question the run was paused at is that question, under the mark it had while it was
+   *  open, so one that was told is not told again. */
+  const asAsked = async (run: RunNotice, wait: RunNotice["pending"], marker: string): Promise<[RunNotice, RunNotice["pending"], string]> => {
+    if (wait?.kind === "question" || !asksQuestion(wait)) return [run, wait, marker];
+    const pending = { kind: "question" as const };
+    return [{ ...run, pending }, pending, waitMarkerOf((await deps.timeline(run.run_id)) ?? [], pending, true, LEARNING_LABEL) ?? marker];
+  };
   /** The question run `id` waits on now, its mark and when it was asked, as the follower marks it (held-waits.ts): push
    *  drops a message whose question was answered before it was sent. */
   const asking = async (id: string): Promise<{ marker: string | undefined; askedAt: string } | "unreadable" | undefined> => {
@@ -114,8 +123,10 @@ export function createRunNotices(deps: NoticeDeps) {
     const pending = view?.pending as { kind?: unknown; asked_at?: unknown } | null | undefined;
     // A run whose words cannot be read says that it waits, not on what (store-view.ts runViewOverStore).
     if (view?.status === "input_required" && view.state === "waiting" && !pending) return "unreadable";
-    if (view?.status !== "input_required" || pending?.kind !== "question" || typeof pending.asked_at !== "string") return undefined;
-    const marker = waitMarkerOf((await deps.timeline(id)) ?? [], view.pending as Parameters<typeof waitMarkerOf>[1], view.state === "waiting", LEARNING_LABEL);
+    if (view?.status !== "input_required" || !asksQuestion(pending)) return undefined;
+    const paused = pending?.kind !== "question";
+    if (typeof pending?.asked_at !== "string") return paused ? "unreadable" : undefined;
+    const marker = waitMarkerOf((await deps.timeline(id)) ?? [], { kind: "question" }, paused || view.state === "waiting", LEARNING_LABEL);
     return { marker, askedAt: pending.asked_at };
   };
   /** The waits the follower tells (held-waits.ts), each once per ask to every wait subscriber that hears one now. A held

@@ -455,11 +455,13 @@
         "Run.folder_sync_failed",
         "Run.lost_turns",
         "Run.refused_messages",
+        "Run.computer_silent",
         "Run.approvals",
         "Run.last_progress_at",
         "Run.recordings",
         "Run.input",
         "Run.file_ids",
+        "Run.one_file_system",
         "Run.not_exportable",
         "Run.warnings",
         "Run.claim",
@@ -580,6 +582,7 @@
         "Capabilities.deployments",
         "Capabilities.sign_in",
         "Capabilities.budgets",
+        "Capabilities.runs",
         "Capabilities.learning_model",
         "Capabilities.store_schema",
         "Capabilities.learning",
@@ -616,6 +619,7 @@
         "Features.learning",
         "Features.caller",
         "Features.caller_revoke",
+        "Features.computer_silent",
         "Features.model_key_spent_wait",
         "Features.replay_only",
         "Features.tool_quotas",
@@ -2336,6 +2340,9 @@
           "401": {
             "$ref": "#/components/responses/Unauthenticated"
           },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
           "404": {
             "$ref": "#/components/responses/NotFound"
           },
@@ -2377,13 +2384,25 @@
               "type": "string",
               "minLength": 1
             }
+          },
+          {
+            "name": "pause",
+            "in": "query",
+            "required": false,
+            "description": "For the server's host alone (a server token that names no caller, `403` otherwise): the turn ends and the run waits for this, one of the capabilities' `runs.host_pause`, any other `422` with nothing stopped. Its wakes stand and its workers work on. `pending` kind `stopped` names it with the question, until the answer starts the run's next turn or somebody stops the run. A run that waits at no question, or whose turns have budgets of their own, is left as it is: `stopped` false.",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "question"
+              ]
+            }
           }
         ],
         "x-agentrun-options-second": "It shipped as (run_id, options) before it took an Idempotency-Key: a call written that way still passes its options.",
         "x-agentrun-serve-changed": {
           "description": "stoppedpending/1",
-          "parameters": "endonce/1",
-          "responses": "endonce/1"
+          "parameters": "hostpause/1",
+          "responses": "hostpause/1"
         },
         "x-agentrun-audience": "customer"
       }
@@ -66842,6 +66861,24 @@
             "description": "What this server does with a run's budgets.",
             "x-agentrun-serve": "budgets/1"
           },
+          "runs": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "host_pause"
+            ],
+            "properties": {
+              "host_pause": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                },
+                "description": "What this server's host may pause a run for (POST /runs/{run_id}/stop `pause`). An open set: send only what it holds."
+              }
+            },
+            "description": "What this server does with a run beyond the contract. Absent on an earlier server, which reads a host's pause as a stop: it puts the run's wakes to rest and ends its workers.",
+            "x-agentrun-serve": "hostpause/1"
+          },
           "learning_model": {
             "type": "object",
             "additionalProperties": false,
@@ -68383,6 +68420,11 @@
             "type": "boolean",
             "description": "Whether DELETE /caller revokes the key that carries the request (caller/1), as `agentrun logout` asks it to. Absent on an earlier server, which has no such route.",
             "x-agentrun-serve": "caller/1"
+          },
+          "computer_silent": {
+            "type": "boolean",
+            "description": "Whether GET /runs/{id} says that a run's computer isn't answering (Run `computer_silent`). Absent on an earlier server, which says nothing of it.",
+            "x-agentrun-serve": "computersilent/1"
           },
           "model_key_spent_wait": {
             "type": "boolean",
@@ -70904,7 +70946,7 @@
               "asks": {
                 "type": "integer",
                 "minimum": 0,
-                "description": "Of the runs GET /runs lists for the agent: how many wait for a person's answer to a question (`pending.kind` question). This and the fields after it are as the runs list last showed each run, so one that moved a moment ago may count as before. They are on GET /agents and GET /agents/{agent_id}, not on a write's answer.",
+                "description": "Of the runs GET /runs lists for the agent: how many wait for a person's answer to a question (`pending.kind` question, or `stopped` with `pause` `question`). This and the fields after it are as the runs list last showed each run, so one that moved a moment ago may count as before. They are on GET /agents and GET /agents/{agent_id}, not on a write's answer.",
                 "readOnly": true,
                 "x-agentrun-serve": "agentstanding/1"
               },
@@ -71382,6 +71424,96 @@
                               "by_team": {
                                 "const": true,
                                 "description": "The run is a worker of another run, and that run stopped it or was stopped itself. Absent when a person stopped the worker too, and when its turn ended by itself."
+                              },
+                              "pause": {
+                                "type": "string",
+                                "description": "The run's host ended the turn and waits for this: `question`, its person's answer, which a message gives as at the open question (`question_asked_at`, `answers`). Nobody stopped the run: its wakes stand, and a lead's workers work on. Its turn has ended, so the keys and sign-ins its launch handed it are gone: the message hands them again, as a follow-up does. An open set. Absent once somebody stops it.",
+                                "x-agentrun-serve": "hostpause/1"
+                              },
+                              "question": {
+                                "type": "string",
+                                "description": "With `pause` `question`: what the run asked, as `pending` kind `question` says it. Absent on a run whose words are withheld.",
+                                "x-agentrun-serve": "hostpause/1"
+                              },
+                              "questions": {
+                                "type": "array",
+                                "minItems": 1,
+                                "x-agentrun-serve": "hostpause/1",
+                                "description": "When pending.questions is present, the server accepts answers with question_asked_at. A waiting row carries only its call's questions. On a list only one complete single-choice question without previews is included.",
+                                "items": {
+                                  "type": "object",
+                                  "additionalProperties": false,
+                                  "required": [
+                                    "question",
+                                    "multiSelect"
+                                  ],
+                                  "properties": {
+                                    "question": {
+                                      "type": "string",
+                                      "maxLength": 2000
+                                    },
+                                    "multiSelect": {
+                                      "type": "boolean"
+                                    },
+                                    "header": {
+                                      "type": "string",
+                                      "maxLength": 60
+                                    },
+                                    "options": {
+                                      "type": "array",
+                                      "minItems": 2,
+                                      "maxItems": 4,
+                                      "items": {
+                                        "type": "object",
+                                        "additionalProperties": false,
+                                        "required": [
+                                          "label"
+                                        ],
+                                        "properties": {
+                                          "label": {
+                                            "type": "string",
+                                            "maxLength": 120
+                                          },
+                                          "description": {
+                                            "type": "string",
+                                            "maxLength": 1000
+                                          },
+                                          "preview": {
+                                            "type": "string",
+                                            "maxLength": 8000
+                                          },
+                                          "left_out": {
+                                            "type": "array",
+                                            "items": {
+                                              "enum": [
+                                                "description",
+                                                "preview"
+                                              ]
+                                            }
+                                          }
+                                        }
+                                      }
+                                    }
+                                  }
+                                }
+                              },
+                              "first_question": {
+                                "type": "string",
+                                "maxLength": 2000,
+                                "description": "The first question without numbering or choice labels.",
+                                "x-agentrun-serve": "hostpause/1"
+                              },
+                              "question_count": {
+                                "type": "integer",
+                                "minimum": 1,
+                                "description": "On lists when questions are omitted. Read the run for all questions.",
+                                "x-agentrun-serve": "hostpause/1"
+                              },
+                              "asked_at": {
+                                "type": "string",
+                                "format": "date-time",
+                                "description": "With `question`: when it was asked.",
+                                "x-agentrun-serve": "hostpause/1"
                               },
                               "broke_off": {
                                 "const": true,
@@ -74994,6 +75126,14 @@
               "reason": {
                 "type": "string",
                 "description": "Why it did not wake the run: a sentence, or the `code` the launch hook's host refused it with. Cut of every secret."
+              },
+              "workers": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                },
+                "minItems": 1,
+                "description": "Of the wake that brings a lead its workers' news: the names of the workers whose news it held."
               }
             },
             "description": "On a completed run whose newest wake came due and opened no turn. Also on one whose newest wake waited for a pull request until its `until` and heard nothing of it: `at` is that time. And, from the archive on, on one whose agent was archived while it slept. Gone once the run goes on, with a person's message or another wake. It may stand beside `wake`, when another one is still to come. Absent when none was missed: one a person removed, turned off, or ended with the run is not. Absent too on a server without AGENTRUN_RUN_WAKES=1.",
@@ -75005,7 +75145,7 @@
               true
             ],
             "x-agentrun-serve": "wakeheld/1",
-            "description": "`true` on a run whose turn was interrupted (`pending` kind `stopped`, with no `broke_off` and no `reason`) while a wake it set on itself stands: that wake opens nothing until a person writes to the run. Absent otherwise, also once that wake's time has passed."
+            "description": "`true` on a run whose turn was interrupted (`pending` kind `stopped`, with no `broke_off`, no `reason` and no `pause`) while a wake it set on itself stands: that wake opens nothing until a person writes to the run. Absent otherwise, also once that wake's time has passed."
           },
           "team": {
             "type": "object",
@@ -75016,6 +75156,11 @@
                 "type": "integer",
                 "minimum": 1,
                 "description": "On a lead: how many workers it has started that have a run, whether still open or ended. The runs themselves: GET /runs?label=started_by:<run_id>, those of them whose own `team.lead` is this run."
+              },
+              "waiting": {
+                "type": "integer",
+                "minimum": 1,
+                "description": "On a lead that is not at work: how many of its workers only their person can move on (a question, an approval, a spend cap, a sign-in). Absent while another of them is at work, starting or asleep on a wake of its own: the team goes on by itself then."
               },
               "lead": {
                 "type": "string",
@@ -75203,6 +75348,22 @@
             },
             "x-agentrun-serve": "refusedmessages/1"
           },
+          "computer_silent": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "since"
+            ],
+            "properties": {
+              "since": {
+                "type": "string",
+                "format": "date-time",
+                "description": "When the computer last answered."
+              }
+            },
+            "description": "On the run read alone, never a list's or any other answer's: the run's computer has given no sign of life for a minute, and is being tried again. There while the run is `working` and a runner holds it; gone once the computer answers, another takes its place, or the turn ends. It changes nothing else: the run goes on, and is not to be started again for it.",
+            "x-agentrun-serve": "computersilent/1"
+          },
           "approvals": {
             "enum": [
               "ask",
@@ -75277,6 +75438,15 @@
             },
             "description": "On the run read, never a list's: the uploaded files the run was started with (RunCreate `file_ids`), in order; empty for none.",
             "x-agentrun-serve": "runinput/1"
+          },
+          "one_file_system": {
+            "type": "string",
+            "examples": [
+              "agent",
+              "workspace"
+            ],
+            "description": "On the run read, never a list's: the run works on its agent's one folder, for its life (experimental, `AGENTRUN_ONE_FILE_SYSTEM`). `agent`: its computer mounts that folder; `workspace`: the disk with every agent's; `unknown`: another version of this server started it with a word this one doesn't know. A client reads a word it doesn't know as `unknown`. Absent: the run works in a folder of its own.",
+            "x-agentrun-serve": "onefilesystem/1"
           },
           "not_exportable": {
             "type": "string",
@@ -76144,6 +76314,84 @@
                   "by_team": {
                     "const": true,
                     "description": "The run is a worker of another run, and that run stopped it or was stopped itself. Absent when a person stopped the worker too, and when its turn ended by itself."
+                  },
+                  "pause": {
+                    "type": "string",
+                    "description": "The run's host ended the turn and waits for this: `question`, its person's answer, which a message gives as at the open question (`question_asked_at`, `answers`). Nobody stopped the run: its wakes stand, and a lead's workers work on. Its turn has ended, so the keys and sign-ins its launch handed it are gone: the message hands them again, as a follow-up does. An open set. Absent once somebody stops it.",
+                    "x-agentrun-serve": "hostpause/1"
+                  },
+                  "question": {
+                    "type": "string",
+                    "description": "With `pause` `question`: what the run asked, as `pending` kind `question` says it. Absent on a run whose words are withheld.",
+                    "x-agentrun-serve": "hostpause/1"
+                  },
+                  "questions": {
+                    "type": "array",
+                    "minItems": 1,
+                    "x-agentrun-serve": "hostpause/1",
+                    "description": "When pending.questions is present, the server accepts answers with question_asked_at. A waiting row carries only its call's questions. On a list only one complete single-choice question without previews is included.",
+                    "items": {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "required": [
+                        "question",
+                        "multiSelect"
+                      ],
+                      "properties": {
+                        "question": {
+                          "type": "string",
+                          "maxLength": 2000
+                        },
+                        "multiSelect": {
+                          "type": "boolean"
+                        },
+                        "header": {
+                          "type": "string",
+                          "maxLength": 60
+                        },
+                        "options": {
+                          "type": "array",
+                          "minItems": 2,
+                          "maxItems": 4,
+                          "items": {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "required": [
+                              "label"
+                            ],
+                            "properties": {
+                              "label": {
+                                "type": "string",
+                                "maxLength": 120
+                              },
+                              "description": {
+                                "type": "string",
+                                "maxLength": 1000
+                              },
+                              "preview": {
+                                "type": "string",
+                                "maxLength": 8000
+                              },
+                              "left_out": {
+                                "type": "array",
+                                "items": {
+                                  "enum": [
+                                    "description",
+                                    "preview"
+                                  ]
+                                }
+                              }
+                            }
+                          }
+                        }
+                      }
+                    }
+                  },
+                  "asked_at": {
+                    "type": "string",
+                    "format": "date-time",
+                    "description": "With `question`: when it was asked.",
+                    "x-agentrun-serve": "hostpause/1"
                   },
                   "broke_off": {
                     "const": true,
@@ -77483,6 +77731,14 @@
               "reason": {
                 "type": "string",
                 "description": "Why it did not wake the run: a sentence, or the `code` the launch hook's host refused it with. Cut of every secret."
+              },
+              "workers": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                },
+                "minItems": 1,
+                "description": "Of the wake that brings a lead its workers' news: the names of the workers whose news it held."
               }
             },
             "description": "On a completed run whose newest wake came due and opened no turn. Also on one whose newest wake waited for a pull request until its `until` and heard nothing of it: `at` is that time. And, from the archive on, on one whose agent was archived while it slept. Gone once the run goes on, with a person's message or another wake. It may stand beside `wake`, when another one is still to come. Absent when none was missed: one a person removed, turned off, or ended with the run is not. Absent too on a server without AGENTRUN_RUN_WAKES=1.",
@@ -77494,7 +77750,7 @@
               true
             ],
             "x-agentrun-serve": "wakeheld/1",
-            "description": "`true` on a run whose turn was interrupted (`pending` kind `stopped`, with no `broke_off` and no `reason`) while a wake it set on itself stands: that wake opens nothing until a person writes to the run. Absent otherwise, also once that wake's time has passed."
+            "description": "`true` on a run whose turn was interrupted (`pending` kind `stopped`, with no `broke_off`, no `reason` and no `pause`) while a wake it set on itself stands: that wake opens nothing until a person writes to the run. Absent otherwise, also once that wake's time has passed."
           },
           "team": {
             "type": "object",
@@ -77505,6 +77761,11 @@
                 "type": "integer",
                 "minimum": 1,
                 "description": "On a lead: how many workers it has started that have a run, whether still open or ended. The runs themselves: GET /runs?label=started_by:<run_id>, those of them whose own `team.lead` is this run."
+              },
+              "waiting": {
+                "type": "integer",
+                "minimum": 1,
+                "description": "On a lead that is not at work: how many of its workers only their person can move on (a question, an approval, a spend cap, a sign-in). Absent while another of them is at work, starting or asleep on a wake of its own: the team goes on by itself then."
               },
               "lead": {
                 "type": "string",
@@ -78982,6 +79243,96 @@
                     "const": true,
                     "description": "The run is a worker of another run, and that run stopped it or was stopped itself. Absent when a person stopped the worker too, and when its turn ended by itself."
                   },
+                  "pause": {
+                    "type": "string",
+                    "description": "The run's host ended the turn and waits for this: `question`, its person's answer, which a message gives as at the open question (`question_asked_at`, `answers`). Nobody stopped the run: its wakes stand, and a lead's workers work on. Its turn has ended, so the keys and sign-ins its launch handed it are gone: the message hands them again, as a follow-up does. An open set. Absent once somebody stops it.",
+                    "x-agentrun-serve": "hostpause/1"
+                  },
+                  "question": {
+                    "type": "string",
+                    "description": "With `pause` `question`: what the run asked, as `pending` kind `question` says it. Absent on a run whose words are withheld.",
+                    "x-agentrun-serve": "hostpause/1"
+                  },
+                  "questions": {
+                    "type": "array",
+                    "minItems": 1,
+                    "x-agentrun-serve": "hostpause/1",
+                    "description": "When pending.questions is present, the server accepts answers with question_asked_at. A waiting row carries only its call's questions. On a list only one complete single-choice question without previews is included.",
+                    "items": {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "required": [
+                        "question",
+                        "multiSelect"
+                      ],
+                      "properties": {
+                        "question": {
+                          "type": "string",
+                          "maxLength": 2000
+                        },
+                        "multiSelect": {
+                          "type": "boolean"
+                        },
+                        "header": {
+                          "type": "string",
+                          "maxLength": 60
+                        },
+                        "options": {
+                          "type": "array",
+                          "minItems": 2,
+                          "maxItems": 4,
+                          "items": {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "required": [
+                              "label"
+                            ],
+                            "properties": {
+                              "label": {
+                                "type": "string",
+                                "maxLength": 120
+                              },
+                              "description": {
+                                "type": "string",
+                                "maxLength": 1000
+                              },
+                              "preview": {
+                                "type": "string",
+                                "maxLength": 8000
+                              },
+                              "left_out": {
+                                "type": "array",
+                                "items": {
+                                  "enum": [
+                                    "description",
+                                    "preview"
+                                  ]
+                                }
+                              }
+                            }
+                          }
+                        }
+                      }
+                    }
+                  },
+                  "first_question": {
+                    "type": "string",
+                    "maxLength": 2000,
+                    "description": "The first question without numbering or choice labels.",
+                    "x-agentrun-serve": "hostpause/1"
+                  },
+                  "question_count": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "description": "On lists when questions are omitted. Read the run for all questions.",
+                    "x-agentrun-serve": "hostpause/1"
+                  },
+                  "asked_at": {
+                    "type": "string",
+                    "format": "date-time",
+                    "description": "With `question`: when it was asked.",
+                    "x-agentrun-serve": "hostpause/1"
+                  },
                   "broke_off": {
                     "const": true,
                     "description": "The run's turn broke off by itself, and nobody stopped it. Absent when a person or the run's team stopped it, with `reason`, and where the server doesn't know: a turn that another runner took up."
@@ -80394,7 +80745,7 @@
           "question_asked_at": {
             "type": "string",
             "minLength": 1,
-            "description": "The `asked_at` of the question this message answers, as the run's `pending` (kind `question`) read it: the message is sent only as that answer. While the run waits on another question, or on none (answered meanwhile, by this route or on its page, or it went on), it is 412 `precondition_failed` with `details.reason` `question_not_pending` and `details.question_asked_at` the question it waits on now (null for none), and nothing is written. Checked in the same turn as the message's write on this server, so two answers to one question sent to it at once write one. A client that answers a form for the question sends it, so its answer never lands as a steer or a follow-up. 422 `input_invalid` at `question_asked_at` for a value that is not a non-empty string, or beside `trigger_firing`.",
+            "description": "The `asked_at` of the question this message answers, as the run's `pending` (kind `question`, or `stopped` with `pause`) read it: the message is sent only as that answer. While the run waits on another question, or on none (answered meanwhile, by this route or on its page, or it went on), it is 412 `precondition_failed` with `details.reason` `question_not_pending` and `details.question_asked_at` the question it waits on now (null for none), and nothing is written. Checked in the same turn as the message's write on this server, so two answers to one question sent to it at once write one. A client that answers a form for the question sends it, so its answer never lands as a steer or a follow-up. 422 `input_invalid` at `question_asked_at` for a value that is not a non-empty string, or beside `trigger_firing`.",
             "x-agentrun-serve": "messagequestion/1"
           },
           "follow_up_after": {

@@ -22,6 +22,7 @@ import { cap, SONNET } from "./adapter-pi-cap-support.mjs";
 import { agentDiskStore, archilControlFetch } from "./archil-control-fake.mjs";
 import { closeOpenSessions, piAdapterSpec } from "./conformance-pi-adapter.mjs";
 import { FakeArchilDisk } from "./fixtures/archil-fake.mjs";
+import { runsOfLoops } from "./runner-support.mjs";
 
 const { createAdapterLoop } = await import("../dist/runner/adapter-loop.js");
 const { suiteTools, MAX_RESTARTS } = await import("../dist/runner/conformance/harness.js");
@@ -60,16 +61,23 @@ async function revokeRun(t, { script, extra = () => ({}), holdRelease = () => un
   const server = await openSqliteStore({ dataDir: dir, role: "server" });
   const store = await openSqliteStore({ dataDir: dir, role: "runner" });
   const runners = [];
+  const runs = runsOfLoops();
+  const { tools, slowStarted, letSlowGo } = suiteTools();
   t.after(async () => {
+    // First, so that no drain waits for the call as its runner closes, and a killed runner's run ends too.
+    letSlowGo();
     for (const runner of runners) await runner.close().catch(() => {});
-    await store.close().catch(() => {});
-    await server.close().catch(() => {});
-    rmSync(dir, { recursive: true, force: true });
+    try {
+      await runs.ended();
+    } finally {
+      await store.close().catch(() => {});
+      await server.close().catch(() => {});
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
   await server.agents.create({ id: "agent-1", name: "Mounts" }, { id: "rev-1", kind: "agentic", body: {} });
   await server.runs.create({ id: "run-1", agentId: "agent-1", revisionId: "rev-1" });
   const control = archilControlFetch();
-  const { tools, slowStarted, letSlowGo } = suiteTools();
   const spec = piAdapterSpec({ script, tools, hooks: quiet });
   /** The epoch of each claim whose spec minted a credential. */
   const minted = [];
@@ -108,7 +116,7 @@ async function revokeRun(t, { script, extra = () => ({}), holdRelease = () => un
     };
   }, { restartLimit: MAX_RESTARTS });
   const start = (timing, wrap = (s) => s, onEvent) => {
-    const runner = startRunner({ store: wrap(store), createLoop: loop, name: `runner-${runners.length}`, ...timing, ...(onEvent ? { onEvent } : {}) });
+    const runner = startRunner({ store: wrap(store), createLoop: runs.of(loop), name: `runner-${runners.length}`, ...timing, ...(onEvent ? { onEvent } : {}) });
     runners.push(runner);
     return runner;
   };
@@ -120,7 +128,7 @@ async function revokeRun(t, { script, extra = () => ({}), holdRelease = () => un
   const tokensGone = () => until(() => control.users.size === 0, "no token left with the control plane", () => JSON.stringify({ users: [...control.users.keys()], requests: control.requests.map((one) => `${one.method} ${one.path}`) }));
   /** Claim `epoch`'s release has settled, its revoke with it; or a failure named `what`. */
   const released = (epoch, what) => within(releaseOf(epoch).done, `${what}: ${JSON.stringify({ requests: control.requests.map((one) => `${one.method} ${one.query?.identifier ?? one.path}`) })}`);
-  return { server, control, minted, start, row, settled, released, tokensGone, slowStarted, letSlowGo };
+  return { server, control, minted, start, row, settled, released, tokensGone, slowStarted };
 }
 
 /** The control plane's mints so far. */
@@ -227,7 +235,9 @@ for (const held of [false, true]) {
   test(`a crash: a killed runner leaves its token; the next claim removes it once its own is mounted, and the run's end removes that${held ? " (its end landing after the row reads ended)" : ""}`, async (t) => {
     let letGo = () => {};
     const gate = held ? new Promise((resolve) => (letGo = resolve)) : undefined;
-    // The dead runner's call holds for good (its process is gone); the next claim's runs at once.
+    // Before the clean-up below, so that it runs first: a run's end still held is let go before its runs are waited for.
+    t.after(() => letGo());
+    // The dead runner's call holds until the case is over (its process is gone); the next claim's runs at once.
     const quick = { name: "slow", replaySafe: true, ask: false, run: async () => "slow done" };
     const w = await revokeRun(t, {
       script: [{ call: "slow" }, { say: "done" }],

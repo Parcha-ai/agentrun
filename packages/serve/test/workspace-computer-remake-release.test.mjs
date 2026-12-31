@@ -177,6 +177,8 @@ function hold(turn, owed = false) {
 }
 const returned = (turn) => ({ kind: "runner.turn", data: { turn, usd: 0, givenBack: true, at } });
 const rent = (n) => [hold(n), hold(n + 1, true), returned(n + 1), returned(n)];
+// One that stands only once the claim has let go: the hold before its create is given back, and nothing else is held.
+const late = (n) => [hold(n), returned(n)];
 function charge(turn, id, from, to, usd) {
   return [
     { kind: "runner.request", data: {
@@ -201,18 +203,18 @@ const bytes = (intervals, ledger, spent, owed = []) => JSON.stringify({ interval
 const snapshots = {
   healthy: bytes([first], one, 0.002),
   "never attempted": bytes([first], one, 0.002),
-  confirmed: bytes([first, second], [...one, ...rent(4)], 0.002),
-  overlap: bytes([repair, delayed], [...one, ...rent(4)], 0.002),
-  "write failed": bytes([repair, second], [...one, ...rent(4)], 0.002),
-  "not ok": bytes([repair, second], [...one, ...rent(4)], 0.002),
-  rejected: bytes([repair, second], [...one, ...rent(4)], 0.002),
+  confirmed: bytes([first, second], [...one, ...late(4)], 0.002),
+  overlap: bytes([repair, delayed], [...one, ...late(4)], 0.002),
+  "write failed": bytes([repair, second], [...one, ...late(4)], 0.002),
+  "not ok": bytes([repair, second], [...one, ...late(4)], 0.002),
+  rejected: bytes([repair, second], [...one, ...late(4)], 0.002),
   "failed remake": bytes([first], [...one, hold(4), returned(4)], 0.002),
   published: bytes([first, keptRunning], [...one, ...rent(4), ...charge(6, "c2", 1000, 2000, 0.002)], 0.004),
   "id reused": bytes([interval("c1", 0, 1000, 2000)], [...one, ...rent(4), ...charge(6, "c1", 1000, 2000, 0.002)], 0.004),
-  owed: bytes([interval("c1", 0, 1000, 0), second], [...rent(1), ...rent(3)], 0, debt),
-  "no writer": bytes([], [...one, ...rent(4)], 0.002),
-  "both rejected": bytes([interval("c1", 0, null, 1000), interval("c2", 2000, null, 0)], [...one, ...rent(4)], 0.002),
-  "end pending": bytes([repair, delayed], [...one, ...rent(4)], 0.002),
+  owed: bytes([interval("c1", 0, 1000, 0), second], [...rent(1), ...late(3)], 0, debt),
+  "no writer": bytes([], [...one, ...late(4)], 0.002),
+  "both rejected": bytes([interval("c1", 0, null, 1000), interval("c2", 2000, null, 0)], [...one, ...late(4)], 0.002),
+  "end pending": bytes([repair, delayed], [...one, ...late(4)], 0.002),
 };
 
 // Close names the connection generation. Delete and interval end name the provider id.
@@ -220,25 +222,27 @@ const snapshots = {
 const during = (ms, ...steps) => steps.map((step) => [step, ms]);
 const old = ["close 1", "delete c1"];
 const fresh = ["close 2", "delete c2", "cancel", "end c2"];
+// Late: no meter runs for it, so none is stopped.
+const freshLate = ["close 2", "delete c2", "end c2"];
 // A lost one's meter stops at its loss, before its delete is asked for, whatever that delete answers.
 const done = during(1000, "cancel", ...old, "end c1", "revoke");
 const refusedDelete = during(1000, "cancel", ...old, "revoke");
-const retry = [...refusedDelete, ...during(2000, ...old, "end c1", "revoke", ...fresh)];
+const retry = [...refusedDelete, ...during(2000, ...old, "end c1", "revoke", ...freshLate)];
 const traces = {
   healthy: during(1000, ...old, "cancel", "end c1", "revoke"),
   "never attempted": done,
-  confirmed: [...done, ...during(2000, "revoke", ...fresh)],
-  overlap: [...during(1000, "cancel", ...old), ...during(2000, ...old, "end c1", "revoke"), ...during(3000, "end c1", "revoke", ...fresh)],
-  "write failed": [...done, ...during(2000, ...old, "end c1", "revoke", ...fresh)],
+  confirmed: [...done, ...during(2000, "revoke", ...freshLate)],
+  overlap: [...during(1000, "cancel", ...old), ...during(2000, ...old, "end c1", "revoke"), ...during(3000, "end c1", "revoke", ...freshLate)],
+  "write failed": [...done, ...during(2000, ...old, "end c1", "revoke", ...freshLate)],
   "not ok": retry,
   rejected: retry,
   "failed remake": [...done, ...during(2000, "revoke")],
   published: [...done, ...during(2000, ...fresh, "revoke")],
   "id reused": [...done, ...during(2000, "close 2", "delete c1", "cancel", "end c1", "revoke")],
-  owed: [...done, ...during(2000, "revoke", ...fresh)],
-  "no writer": [...during(1000, "cancel", ...old, "revoke"), ...during(2000, ...old, "revoke", "close 2", "delete c2", "cancel")],
-  "both rejected": [...refusedDelete, ...during(2000, ...old, "revoke", "close 2", "delete c2", "cancel")],
-  "end pending": [...during(1000, "cancel", ...old, "end c1"), ...during(2000, ...old, "end c1", "revoke"), ...during(3000, "revoke", ...fresh)],
+  owed: [...done, ...during(2000, "revoke", ...freshLate)],
+  "no writer": [...during(1000, "cancel", ...old, "revoke"), ...during(2000, ...old, "revoke", "close 2", "delete c2")],
+  "both rejected": [...refusedDelete, ...during(2000, ...old, "revoke", "close 2", "delete c2")],
+  "end pending": [...during(1000, "cancel", ...old, "end c1"), ...during(2000, ...old, "end c1", "revoke"), ...during(3000, "revoke", ...freshLate)],
 };
 
 // Holds let go unused settle concurrently, so their give-backs land in either order. Every other ledger row

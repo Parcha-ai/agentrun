@@ -24,7 +24,8 @@ export const runSource = (run: string): Source => ({ kind: RUN, run });
 
 /** Whether a worker's wait of kind `waits` ("" when it names none) wakes its lead whatever the others do. A turn that broke
  *  off does: the lead can write to the worker. What the worker's person alone can settle does not (an approval, a computer,
- *  its cap, a sign-in: a stop with a `reason`): that is told once no other worker is at work (triggers.ts tellTeam). */
+ *  its cap, a sign-in, a question its host paused it for, told as it was asked: a stop with a `reason`): that is told once no
+ *  other worker is at work (triggers.ts tellTeam). */
 export const wakesLead = (waits: string, reason?: string): boolean => {
   if (waits === "question") return true;
   return waits === "stopped" && reason === undefined;
@@ -69,6 +70,13 @@ export const WAIT_ATTR = "_wait";
 export function newsOf(attrs: readonly unknown[]): RunNews[] | undefined {
   const kept = attrs.map((one) => (isObject(one) && typeof one[NEWS_ATTR] === "string" ? one[NEWS_ATTR] : undefined));
   return kept.length === 0 || kept.includes(undefined) ? undefined : (kept as string[]).map((one) => JSON.parse(one) as RunNews);
+}
+
+/** The workers whose news the firings `of` hold, each once, in the order it came: what a team's wake keeps when it ends
+ *  with no turn (store FiringChange `workers`). This server alone fires by RUN, so no name comes from outside. */
+export function workersIn(of: readonly { readonly by: string; readonly nominalAt: number; readonly at: number; readonly attrs: unknown }[]): { readonly workers?: readonly string[] } {
+  const names = [...of].sort((a, b) => a.nominalAt - b.nominalAt || a.at - b.at).flatMap(({ by, attrs }) => (by === RUN && isObject(attrs) && typeof attrs.worker === "string" ? [attrs.worker] : []));
+  return names.length ? { workers: [...new Set(names)] } : {};
 }
 
 /** The wait of worker `run`, for its person, as a field. One whose kind can't be read waits for `person`. */

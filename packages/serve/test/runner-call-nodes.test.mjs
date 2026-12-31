@@ -11,6 +11,7 @@ import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+import { runsOfLoops } from "./runner-support.mjs";
 import { responsesEndpoint } from "./support.mjs";
 import { anthropicPolicy } from "@parcha/agentrun-harness-claude";
 
@@ -84,11 +85,16 @@ async function runOn(t, { workflow, operatorSystem, providerOf: route, tools = [
   const server = await openSqliteStore({ dataDir: dir, role: "server" });
   const store = await openSqliteStore({ dataDir: dir, role: "runner" });
   let runner;
+  const runs = runsOfLoops();
   t.after(async () => {
     await runner?.close();
-    await store.close().catch(() => {});
-    await server.close().catch(() => {});
-    rmSync(dir, { recursive: true, force: true });
+    try {
+      await runs.ended();
+    } finally {
+      await store.close().catch(() => {});
+      await server.close().catch(() => {});
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
   if (serverToolSettings) await server.settings.put(TOOL_SETTINGS_KEY, serverToolSettings);
   await server.agents.create({ id: "agent-1", name: "Calls" }, { id: "rev-1", kind: "workflow", body: { workflow, tools, ...(toolSettings ? { toolSettings } : {}) } });
@@ -97,7 +103,7 @@ async function runOn(t, { workflow, operatorSystem, providerOf: route, tools = [
     modelId: "faux-priced", api: "anthropic-messages", origin: "https://faux.invalid", credential: () => `not-a-secret-${"n"}`,
     policy: anthropicPolicy({ model: "faux-priced", tools: [] }), price: (_model, usage) => (usage.output ?? 0) * 100 / 1e6, capModel: PRICED, fetch,
   });
-  runner = startRunner({ store, createLoop: createWorkflowLoop(workflowSpecOf({ store: runnerStore(store), providerOf: route ?? providerOf, ...(env ? { env } : {}) })), name: "runner-a", ...TIMING });
+  runner = startRunner({ store, createLoop: runs.of(createWorkflowLoop(workflowSpecOf({ store: runnerStore(store), providerOf: route ?? providerOf, ...(env ? { env } : {}) }))), name: "runner-a", ...TIMING });
   const from = Date.now();
   let acted = false;
   for (;;) {
@@ -356,12 +362,19 @@ test("an llm call node's hold a runner died holding, nothing sent under it, is g
   const runners = [];
   // Runner A's last write never comes back while the case runs; once it is done (runner B holds the run under a later
   // claim, so nothing A does now lands) it fails, so A's claim unwinds and its proxies close.
-  let unstick = () => {};
+  let unstick;
+  const stuck = new Promise((_, reject) => (unstick = () => reject(new Error("runner A died at this write"))));
+  stuck.catch(() => {});
+  const runs = runsOfLoops();
   t.after(async () => {
     unstick();
     for (const runner of runners) await runner.close().catch(() => {});
-    for (const store of [real, second, server]) await store.close().catch(() => {});
-    rmSync(dir, { recursive: true, force: true });
+    try {
+      await runs.ended();
+    } finally {
+      for (const store of [real, second, server]) await store.close().catch(() => {});
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
   // The call is priced (its hold, callHoldOf, reads its tier's model: armed) and the next flush is its hold's, made
   // durable before anything is sent; that flush lands and runner A dies there. What it made durable is what B finds.
@@ -376,7 +389,7 @@ test("an llm call node's hold a runner died holding, nothing sent under it, is g
       died = true;
       runners[0].kill();
       diedNow();
-      await new Promise((_, reject) => (unstick = () => reject(new Error("runner A died at this write"))));
+      await stuck;
     };
     const value = Reflect.get(target, key);
     return typeof value === "function" ? value.bind(target) : value;
@@ -390,12 +403,12 @@ test("an llm call node's hold a runner died holding, nothing sent under it, is g
   });
   await server.agents.create({ id: "agent-1", name: "Calls" }, { id: "rev-1", kind: "workflow", body: { workflow: boundedCall("CALL-ONE", 10), tools: ["llm"] } });
   await server.runs.create({ id: "run-1", agentId: "agent-1", revisionId: "rev-1" }, { body: { input: {}, title: "t", place: { mode: "runner" }, max_cost_usd: 1 } });
-  runners.push(startRunner({ store, createLoop: createWorkflowLoop(workflowSpecOf({ store, providerOf })), name: "runner-a", ...TIMING }));
+  runners.push(startRunner({ store, createLoop: runs.of(createWorkflowLoop(workflowSpecOf({ store, providerOf }))), name: "runner-a", ...TIMING }));
   await dead;
   assert.deepEqual(origin.counts, { "CALL-ONE": 0 }, "runner A died before the call was sent");
   // Runner A's claim runs out; runner B takes the run over.
   skew += TIMING.leaseMs + 60_000;
-  runners.push(startRunner({ store: second, createLoop: createWorkflowLoop(workflowSpecOf({ store: second, providerOf })), name: "runner-b", ...TIMING }));
+  runners.push(startRunner({ store: second, createLoop: runs.of(createWorkflowLoop(workflowSpecOf({ store: second, providerOf }))), name: "runner-b", ...TIMING }));
   const from = Date.now();
   let row;
   for (;;) {

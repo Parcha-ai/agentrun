@@ -26,7 +26,7 @@ const { runTimeline } = await import("../dist/store-reads/journal.js");
 const { viewOverStore } = await import("../dist/store-view.js");
 const { withPlan } = await import("../dist/chatgpt-plan.js");
 const { END_PATCH_MS } = await import("../dist/runner/loop.js");
-const { fakeClock } = await import("./runner-support.mjs");
+const { fakeClock, runsOfLoops } = await import("./runner-support.mjs");
 after(closeOpenSessions);
 
 const TIMING = { leaseMs: 30_000, renewEveryMs: 1_000, stopMarginMs: 5_000, pollMs: 20, commandPollMs: 30 };
@@ -46,11 +46,16 @@ async function endedRun(t, over = (spec) => spec, on = undefined) {
   const server = await openSqliteStore({ dataDir: dir, role: "server" });
   const store = await openSqliteStore({ dataDir: dir, role: "runner" });
   let runner;
+  const runs = runsOfLoops();
   t.after(async () => {
     await runner?.close();
-    await store.close().catch(() => {});
-    await server.close().catch(() => {});
-    rmSync(dir, { recursive: true, force: true });
+    try {
+      await runs.ended();
+    } finally {
+      await store.close().catch(() => {});
+      await server.close().catch(() => {});
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
   await server.agents.create({ id: "agent-1", name: "Agent" }, { id: "rev-1", kind: "agentic", body: { instructions: "Say done.", tools: [] } });
   await server.runs.create({ id: "run-1", agentId: "agent-1", revisionId: "rev-1" }, { body: { input: { content: "Say done." }, title: "t", place: { mode: "runner" }, harness: "pi", model: { provider: on?.provider ?? "anthropic", modelId: on?.route.model ?? MODEL } } });
@@ -66,7 +71,7 @@ async function endedRun(t, over = (spec) => spec, on = undefined) {
   };
   runner = startRunner({
     store, name: "runner-a", ...TIMING,
-    createLoop: createDispatchLoop({ launchOf: (runId) => store.runs.launch(runId), resolve: (_name, given) => createAdapterLoop(async (claim, run) => over(await adapterRunSpecFromLaunch(given, run, deps, claim))) }),
+    createLoop: runs.of(createDispatchLoop({ launchOf: (runId) => store.runs.launch(runId), resolve: (_name, given) => createAdapterLoop(async (claim, run) => over(await adapterRunSpecFromLaunch(given, run, deps, claim))) })),
   });
   const views = [];
   let row;
@@ -196,11 +201,17 @@ async function lostMidRequest(t, { model, provider, routeOf, env = () => ({}) })
   const runners = [];
   let release = () => {};
   const hung = new Promise((resolve) => (release = resolve));
+  const runs = runsOfLoops();
   t.after(async () => {
+    // A killed runner's run ends once the request it waits on is gone.
     release();
     await Promise.all(runners.map((one) => one.close()));
-    for (const one of [...stores, server]) await one.close().catch(() => {});
-    rmSync(dir, { recursive: true, force: true });
+    try {
+      await runs.ended();
+    } finally {
+      for (const one of [...stores, server]) await one.close().catch(() => {});
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
   await server.agents.create({ id: "agent-1", name: "Agent" }, { id: "rev-1", kind: "agentic", body: { instructions: "Say done.", tools: [] } });
   await server.runs.create({ id: "run-1", agentId: "agent-1", revisionId: "rev-1" }, { body: { input: { content: "Say done." }, title: "t", place: { mode: "runner" }, harness: "pi", model: { provider, modelId: model }, max_cost_usd: 5 } });
@@ -217,7 +228,7 @@ async function lostMidRequest(t, { model, provider, routeOf, env = () => ({}) })
     const deps = { env: env(), data: dir, journal: (claim) => store.journal(claim), store, sealKey: Buffer.alloc(32, 3), routeOf: async () => route, computerForClaim: async () => ({ release: async () => {} }) };
     return createDispatchLoop({ launchOf: (runId) => store.runs.launch(runId), resolve: (_name, given) => createAdapterLoop((claim, run) => adapterRunSpecFromLaunch(given, run, deps, claim)) });
   };
-  runners.push(startRunner({ store: stores[0], name: "runner-a", ...TIMING, createLoop: loopOn(stores[0]) }));
+  runners.push(startRunner({ store: stores[0], name: "runner-a", ...TIMING, createLoop: runs.of(loopOn(stores[0])) }));
   // Lost once its request has left and its record is durable (a store flush, as the runner's next write or a periodic
   // one makes): a request whose record never landed was never sent, as far as the next claim can know.
   let seen = [];
@@ -225,7 +236,7 @@ async function lostMidRequest(t, { model, provider, routeOf, env = () => ({}) })
   for (const from = Date.now(); !(sent >= 1 && (await stores[0].flush(), await recorded())); await sleep(20)) if (Date.now() - from > 30_000) assert.fail(`the first request never left: sent ${sent}, ${JSON.stringify(seen.map((e) => e.kind))}, ${JSON.stringify(await server.runs.get("run-1").then(async (one) => [one.state, one.summary, (await journalRecords(server.journal({ runId: "run-1", runner: "reader", epoch: one.epoch, until: 0, from: one.state }), ctx)).entries.map((e) => [e.kind, e.data])]))}`);
   runners[0].kill();
   clock.skewMs = TIMING.leaseMs * 2;
-  runners.push(startRunner({ store: stores[1], name: "runner-b", ...TIMING, createLoop: loopOn(stores[1]) }));
+  runners.push(startRunner({ store: stores[1], name: "runner-b", ...TIMING, createLoop: runs.of(loopOn(stores[1])) }));
   let row;
   for (const from = Date.now(); ; await sleep(25)) {
     row = await server.runs.get("run-1");

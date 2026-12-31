@@ -86,6 +86,7 @@ import { linkBelow, refuseLinkedFolders } from "../workspace/folder-links.js";
 import { mountRefused, openedAtUse, openRunWorkspace } from "../workspace/run-workspace.js";
 import { type ArchilClaim, archilClaim, archilMount, MOUNT_TTL_MS } from "../workspace/archil-claim.js";
 import { agentDirName, COMPUTER_ROOT, recordingsFolder, runFolder, scratchFolder } from "../workspace/paths.js";
+import { mountsOf, placesOf, type RunPlaces } from "../workspace/run-places.js";
 import { paneHarnessOf } from "../attach-clis.js";
 import { diskRecordings } from "../recordings-disk.js";
 import { scratchHold } from "../store/scratch-hold.js";
@@ -138,6 +139,7 @@ import { type Held, type HeldComputerAsk, type HeldEmailSend, type HeldProjectCh
 import { heardComputerHold } from "./computer-journal.js";
 import { stopGrace } from "./process-close.js";
 import { FINAL_SYNC_MAX_MS } from "../workspace/synced-folder.js";
+import { liveRow } from "./live-row.js";
 import { type Claim, type Command, type CommandOutcome, type HeldState, type Loop, type LoopDeps, type LoopEnd, type LoopFactory, RELEASE_MARGIN_MS, releaseBoundMs, type StopReason, ClaimRefused, closeMayHandBack, PlatformEnded, RunProcessDied, RunProcessGone, traceEndsAfter } from "./loop-contract.js";
 import { GUARD_CHARS } from "@parcha/agentrun-web/server";
 import type { ConnectorResultQuestion } from "../result-guard.js";
@@ -1087,6 +1089,8 @@ interface ClaimReads {
   readonly passOn?: () => Promise<boolean>;
   /** ComputerForClaimDeps.onPauseWait, for the run's own computer. */
   readonly onPauseWait?: (waiting: boolean) => void;
+  /** ComputerForClaimDeps.onComputerSilent, for the run's own computer. */
+  readonly onComputerSilent?: (since: number | undefined) => void;
   /** The Claude login the claim read for this run (staysInRunner), handed down as it was read: none, and a turn-on after
    *  its claim never moves it onto a login its claim did not check; one, and the runner reads the setting again at the
    *  run's start (claudeLogin), handing it only when both reads name the same folder. */
@@ -1358,14 +1362,19 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
   let rootMade = false;
   /** The open found the run's folder on this machine (RunWorkspace.folderFound): the claim's computer is told. */
   let folderFound = false;
+  /** What the agent calls its run's own folder, where it starts in another: once a computer mounts both. */
+  let filesAt: string | undefined;
+  let runPlaces: RunPlaces | undefined;
   const runWorkspace = async (): Promise<Workspace> => {
     const made = await archilOf();
     if (!opened) {
+      const oneFolder = mountsOf(launch, made !== undefined);
+      runPlaces = oneFolder.mounts && placesOf(run.agentId, claim.runId, oneFolder.mounts);
       const at = opened = openedAtUse(async () => {
         const began = stepNow();
         const ws = await (made === undefined
-          ? openRunWorkspace({ mode: 1, agentId: run.agentId, runId: claim.runId, data: deps.data, log })
-          : openRunWorkspace({ mode: 2, agentId: run.agentId, runId: claim.runId, archil: made, redact: cut, log, firstWrite }));
+          ? openRunWorkspace({ mode: 1, agentId: run.agentId, runId: claim.runId, data: deps.data, log, ...oneFolder })
+          : openRunWorkspace({ mode: 2, ...oneFolder, agentId: run.agentId, runId: claim.runId, archil: made, redact: cut, log, firstWrite }));
         stepMarks(claim.runId, log)("workspace.open", began, { mode: made === undefined ? 1 : 2 });
         rootMade = ws.rootMade === true;
         folderFound = ws.folderFound === true;
@@ -1622,7 +1631,8 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
       // answer files something; after the claim's release a filing opens nothing (openedAtUse). work() is read only when a
       // call's answer files something (mcp-gateway.ts textOf, fileResults). Never under .agents/, as a spec's filing is
       // (run-tools.ts agentsShut).
-      const filed = async () => agentsShut(mountedFolder ?? await runWorkspace());
+      // On its agent's one folder the agent starts elsewhere, so it's told the whole path (filesAt).
+      const filed = async () => agentsShut(mountedFolder ?? await runWorkspace(), undefined, filesAt);
       // The run's own process asks for no bound of its own: it is read here, from the facts of the revision's harness.
       const ran = launch.harness ?? (revision.body as { harness?: string }).harness;
       const resultMaxBytes = ran === undefined ? undefined : harnessOf(deps.env, ran)?.facts?.resultMaxBytes;
@@ -1953,6 +1963,7 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
           ...(typeof ask.stopRun === "function" ? { stopRun: async (words: string) => void (await ask.stopRun!(String(words))) } : {}),
           ...(reads.passOn ? { passOn: reads.passOn } : {}),
           ...(reads.onPauseWait ? { onPauseWait: reads.onPauseWait } : {}),
+          ...(reads.onComputerSilent ? { onComputerSilent: reads.onComputerSilent } : {}),
           ...(typeof ask.turnedOff === "string" ? { turnedOff: ask.turnedOff } : {}),
           ...(ask.signal instanceof AbortSignal ? { signal: ask.signal } : {}),
           // The runner's own read of its close: the signal above is the run's process's, its reason words by now.
@@ -1980,6 +1991,8 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
       // goes through it, attached here as the run's process attaches it. A failed attach leaves the MCP on the disk's file
       // API, which says in its answer that the file could not be saved. On a machine's own disk the run's own files are
       // there, in either mode.
+      const held = (got as { computer?: RunComputer } | undefined)?.computer;
+      filesAt = held && "check" in held && held.check && !held.check.sync ? runPlaces?.run : undefined;
       if (mode === 2 || launch.existingComputer) mountedFolder = await attachedIn(workspace,(got as { computer?: RunComputer } | undefined)?.computer, ask.signal instanceof AbortSignal ? ask.signal : undefined).catch((error: unknown) => {
         log(`the run's folder could not be attached for the MCP's files: ${(error as Error)?.message ?? String(error)}`);
         return undefined;
@@ -2593,7 +2606,8 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
   /** Whether its claim waits for the pause of the run's kept computer to end (ComputerForClaimDeps.onPauseWait). */
   let waitsForPause = false;
   const handable = (): boolean => heldByClients || waitsForPause;
-  let latest: HeldState | undefined;
+  /** What the run's live row says, from its process's posts and the runner's word on its computer. */
+  const liveSaid = liveRow();
   let started: Promise<LoopEnd> | undefined;
   /** Resolved once the run's process has its channel (or its start failed first): a command or a stop handed over
    *  before then waits for it, as the dispatch buffers what comes before its inner loop is chosen. */
@@ -2942,7 +2956,7 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
         // run on a sandbox), the same way (fd 6): the one address its hand-over names.
         const front = runAttachCliOf(launch.harness ?? harnessOfBody(revision.body as { harness?: string }), revision.body, launch.place, launch.existingComputer !== undefined) ? await openRunViewer(deps, claim.runId, log, "attach front") : undefined;
         mark("runner.viewer", at);
-        const heldSide = isolatedHeldFor({ ...deps, env: claimEnv, resultCheck, claimedPlane: capped.plane }, { claim, run: runRow, launch, revision, claimed: gatewayKey ? withGatewayKey(claimed, gatewayKey) : claimed, signal: loopDeps.signal, ...(loopDeps.claimGone ? { claimGone: loopDeps.claimGone } : {}), stopped: AbortSignal.any([loopDeps.signal, personStop.signal]), mailStop, login, ...(onepasswordRead ? { onepassword: onepasswordRead } : {}), ...(loopDeps.incarnation ? { incarnation: loopDeps.incarnation } : {}), ...(loopDeps.handBack ? { handBack: loopDeps.handBack } : {}), ...(loopDeps.passOn ? { passOn: loopDeps.passOn } : {}), onPauseWait: (waiting) => { waitsForPause = waiting; loopDeps.heldForClients?.(handable()); }, ...(viewer ? { viewer: viewer.at } : {}), ...(front ? { front: front.at } : {}), ...(isolation.kind === "uid" && slot !== undefined ? { slotUid: slotId(slot) } : {}), archil: archilBegun, ...claimFlushBounds(loopDeps) }, cut, log, bigs);
+        const heldSide = isolatedHeldFor({ ...deps, env: claimEnv, resultCheck, claimedPlane: capped.plane }, { claim, run: runRow, launch, revision, claimed: gatewayKey ? withGatewayKey(claimed, gatewayKey) : claimed, signal: loopDeps.signal, ...(loopDeps.claimGone ? { claimGone: loopDeps.claimGone } : {}), stopped: AbortSignal.any([loopDeps.signal, personStop.signal]), mailStop, login, ...(onepasswordRead ? { onepassword: onepasswordRead } : {}), ...(loopDeps.incarnation ? { incarnation: loopDeps.incarnation } : {}), ...(loopDeps.handBack ? { handBack: loopDeps.handBack } : {}), ...(loopDeps.passOn ? { passOn: loopDeps.passOn } : {}), onPauseWait: (waiting) => { waitsForPause = waiting; loopDeps.heldForClients?.(handable()); }, onComputerSilent: (since) => { liveSaid.silent(since); loopDeps.live?.(liveSaid.read); }, ...(viewer ? { viewer: viewer.at } : {}), ...(front ? { front: front.at } : {}), ...(isolation.kind === "uid" && slot !== undefined ? { slotUid: slotId(slot) } : {}), archil: archilBegun, ...claimFlushBounds(loopDeps) }, cut, log, bigs);
         // A run's end asks for this claim's ledger writes before it reads its late stop (LoopDeps.ledgerSettled), and its
         // end commit asks again (journalTarget): the two waits share one release margin (endLedgerWaits), so a write that
         // outlasted the first gets no second whole margin, and the end's reads between them take none of it.
@@ -3131,7 +3145,7 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
                 // Its first model request (LoopDeps.modelAsked), told on to the runner's claim reserve.
                 return void loopDeps.modelAsked?.();
               case "live":
-                latest = (args[0] ?? undefined) as HeldState | undefined;
+                liveSaid.posted(() => (args[0] ?? undefined) as HeldState | undefined);
                 keeps = args[1] === true;
                 return undefined;
               case "log":
@@ -3174,7 +3188,7 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
                 throw new ClaimRefused(`the runner has no ${method} for a run`);
             }
           });
-          loopDeps.live?.(() => latest);
+          loopDeps.live?.(liveSaid.read);
           at = stepNow();
           const reach = await mcpReachOf(deps);
           const init = {
