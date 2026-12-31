@@ -27,7 +27,8 @@
 import { logLine } from "../print.js";
 import { ByteBudget, type ComputerClient, fail, type FolderMeta, folderPathProblem, FolderSync, ok, type Release, type Result, SYNC_MAX_BYTES, SYNC_MAX_ENTRIES, SYNC_WINDOW_BYTES, type SyncAsked, syncBudget, type SyncSink, type TarEntry, type Unkept, WORKSPACE } from "@parcha/agentrun-computer";
 import { WRITE_TRIES_MS } from "./archil-disk.js";
-import { fetchTallied, SyncTally, syncTally } from "./sync-tally.js";
+import { outsideCall } from "../paid-calls.js";
+import { fetchTallied, PING_AFTER_MS, SyncTally, syncTally } from "./sync-tally.js";
 import { within } from "./computer-reconnect.js";
 import { asOwnWords, ownWords, saidAlready } from "./provider-error-words.js";
 import { openStep } from "../open-steps.js";
@@ -342,9 +343,10 @@ export async function holdSynced(store: FolderStore, client: ComputerClient, sto
  * The folder of a kept computer attached again (no manifest), pulled whole through `client`: every file the computer
  * holds put on the store, and what the store holds beyond them removed. `whole` false: some of it did not land, and is
  * sent again at the claim's next sync, as after any sync that failed: the computer still holds it, so it is not let go.
+ * `leftOut`, then: all of it did but what no save can take (lostOf).
  * Throws in words where the computer is gone or the claim's signal cut it. `moved`: told each time it got further.
  */
-export async function pullFolder(store: FolderStore, client: ComputerClient, signal?: AbortSignal, moved?: () => void): Promise<{ readonly folder: FolderSync; readonly whole: boolean }> {
+export async function pullFolder(store: FolderStore, client: ComputerClient, signal?: AbortSignal, moved?: () => void): Promise<{ readonly folder: FolderSync; readonly whole: boolean; readonly leftOut?: LostCopy }> {
   const held: [string, "file" | "dir", number][] = [];
   for await (const entry of store.entries()) {
     held.push([entry.path, entry.type, entry.size]);
@@ -355,7 +357,8 @@ export async function pullFolder(store: FolderStore, client: ComputerClient, sig
   folder.adopt(held, await store.readMeta(signal).then((meta) => meta ?? { modes: {}, links: {} }, () => undefined));
   const pulled = await folder.sync({ ...(signal ? { signal } : {}), ...(moved ? { moved } : {}) });
   if (!pulled.ok && (pulled.error.code === "gone" || signal?.aborted)) throw failedWith(`the run's folder in the kept computer could not be made durable: ${pulled.error.message}`, pulled.error);
-  return { folder, whole: pulled.ok };
+  const lost = pulled.ok ? undefined : lostOf(pulled.error);
+  return { folder, whole: pulled.ok, ...(lost?.leftOut === undefined ? {} : { leftOut: lost }) };
 }
 
 /**
@@ -505,6 +508,29 @@ export function fencedStore(store: FolderStore, holds: () => Promise<boolean>): 
   };
 }
 
+/** `store`, on which what a person did stays: the first write or remove at each path of `left` is not sent and answers as if
+ *  it had landed, the path then off `left`, since a later one is of a later change; nor is one at a path over or under one
+ *  of them. */
+export function leavingStore(store: FolderStore, left: Set<string>): FolderStore {
+  const stays = (path: string): boolean => left.delete(path) || [...left].some((one) => one.startsWith(`${path}/`) || path.startsWith(`${one}/`));
+  const { putStream } = store;
+  return {
+    entries: (onPage) => store.entries(onPage),
+    read: (path, size, signal) => store.read(path, size, signal),
+    readMeta: (signal) => store.readMeta(signal),
+    put: async (path, body) => (stays(path) ? ok(undefined) : store.put(path, body)),
+    ...(putStream === undefined ? {} : { putStream: async (path: string, size: number, chunks: AsyncIterable<Uint8Array>) => {
+      if (!stays(path)) return putStream.call(store, path, size, chunks);
+      for await (const _ of chunks);
+      return ok(undefined);
+    } }),
+    mkdir: async (path) => (stays(path) ? ok(undefined) : store.mkdir(path)),
+    // A folder's own record goes though a person's file is under it: that file is an entry of its own.
+    remove: async (path, type) => ((type === "file" ? stays(path) : left.delete(path)) ? ok(undefined) : store.remove(path, type)),
+    meta: (meta) => store.meta(meta),
+  };
+}
+
 /** How a sync is made: `last`, the folder's last before its computer is let go for good (FolderSync.sync). */
 export type SyncHow = { readonly last?: true; readonly quiet?: true };
 /** The longest a large file being written stays out of the saved copy once a sync left it, where no other sync comes. */
@@ -516,7 +542,8 @@ type FolderSyncs = (asked?: SyncAsked, how?: SyncHow & { readonly own?: true }) 
  *  (computer.sync) with the call that asked it (`why`: its computerd method; `claim`, the claim's own, asked by none), the
  *  entries the computer listed, the entries it put (files and directories), whether its answer is shared by more than
  *  one call (`coalesced`), `failed` where it failed, and how many files it left not saved (`unsaved`) where that is all, the
- *  bytes it read out of the computer with the time it waited for them, the tries of its store calls that broke off and the
+ *  bytes it read out of the computer with the time it waited for them, the files and the requests that took, how they
+ *  came and, for a sync that takes long, how long one ping took beside it, the tries of its store calls that broke off and the
  *  time its large files' checks took (SyncTally.fields). `runId`: each sync is open under it while it runs (open-steps.ts),
  *  with the bytes it has taken of its budget, for a runner's stall profile. `failed`: told the code of each sync that
  *  failed, its second try included, once. A sync that programs' starts alone asked may leave a large file being written
@@ -553,8 +580,9 @@ export function syncOf(held: HeldFolder, mark?: StepMarks, runId?: string, faile
         }
         const tally = new SyncTally(held.cut?.signal);
         const open = runId === undefined ? undefined : openStep(runId, "computer.sync");
+        const ping = mark ? setTimeout(() => tally.ping(outsideCall), PING_AFTER_MS).unref() : undefined;
         try {
-          const once = () => (left.files = 0, syncTally.run(tally, () => held.folder!.sync({ ...(redact ? { unkept: (unkept) => unkeptWords(unkept, redact) } : {}), ...(how?.last ? { last: true } : {}), ...(how?.quiet ? { quiet: true } : {}), ...(mark ? { listed: (entries) => void (listed = entries) } : {}), ...(open ? { taken: (bytes) => void (open.bytes = bytes) } : {}), ...(mayLeave ? { moving: (files, bytes) => { left.files = files; left.bytes = bytes; } } : {}), moved: () => { held.moves = (held.moves ?? 0) + 1; held.moved?.(); } })));
+          const once = () => (left.files = 0, syncTally.run(tally, () => held.folder!.sync({ ...(redact ? { unkept: (unkept) => unkeptWords(unkept, redact) } : {}), ...(how?.last ? { last: true } : {}), ...(how?.quiet ? { quiet: true } : {}), ...(mark ? { listed: (entries) => { listed = entries; tally.listed(); }, fetched: () => void (tally.files += 1) } : {}), ...(open ? { taken: (bytes) => void (open.bytes = bytes) } : {}), ...(mayLeave ? { moving: (files, bytes) => { left.files = files; left.bytes = bytes; } } : {}), moved: () => { held.moves = (held.moves ?? 0) + 1; held.moved?.(); } })));
           // One that failed is made again, once, while its computer is there: what landed is not sent again. After a
           // connection that died under it, its calls wait for the connection first (computer-for-claim.ts lostAware's
           // ownOf), and fail at once where the computer was lost. A folder over a cap, or a file refused until it changes,
@@ -574,6 +602,8 @@ export function syncOf(held: HeldFolder, mark?: StepMarks, runId?: string, faile
           mark?.("computer.sync", at, { why, listed, coalesced, failed: 1, ...tally.fields() });
           throw error;
         } finally {
+          clearTimeout(ping);
+          tally.end();
           open?.close();
         }
       })
