@@ -5620,9 +5620,10 @@ dependencies stay. A command runs for up to one hour. Start a server in the back
 its output so it survives the command and the turn. Stop interrupts the current command. A lost
 command is never replayed.
 To inspect the page on a later turn, save a screenshot and ask for it in `files`.
+Set `PAGE` first, in the same command, to the page's address there: http, localhost and the port the server listens on.
 
 ```json
-{"command":"mkdir -p .preview && firefox-esr --no-remote --profile $PWD/.preview --headless --screenshot $PWD/page.png http://127.0.0.1:3000/","keep":{"name":"preview","minutes":5,"because":"Check the page."},"files":["page.png"]}
+{"command":"mkdir -p .preview && firefox-esr --no-remote --profile $PWD/.preview --headless --screenshot $PWD/page.png $PAGE","keep":{"name":"preview","minutes":5,"because":"Check the page."},"files":["page.png"]}
 ```
 
 The step shows files the runner copied back. To show the picture in the answer, use its returned path

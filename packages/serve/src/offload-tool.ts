@@ -10,7 +10,7 @@ import { HOST_PHASE } from "./timeline/index.js";
 import type { ToolBinding, ToolHost } from "./tools.js";
 import { isObject } from "./validate.js";
 
-const KEEP_WORDS = `To keep one computer between turns, omit size and give keep: { name, minutes, because } for 2 processors and 4 GiB. A command runs for up to an hour. A background program survives the command and later turns. Redirect its output to a file. Repeat the name to copy changes and reset the time, or give { end: name } alone to end it. To see a page run export HOME="$PWD" && mkdir -p .preview && firefox-esr --no-remote --profile "$PWD/.preview" --headless --screenshot "$PWD/page.png" http://localhost:3000/ and name page.png in files.`;
+const KEEP_WORDS = `To keep one computer between turns, omit size and give keep: { name, minutes, because } for 2 processors and 4 GiB. A command runs for up to an hour. A background program survives the command and later turns. Redirect its output to a file. Repeat the name to copy changes and reset the time, or give { end: name } alone to end it. To see a page run export HOME="$PWD" && mkdir -p .preview && firefox-esr --no-remote --profile "$PWD/.preview" --headless --screenshot "$PWD/page.png" "$PAGE" and name page.png in files. Set PAGE first to the page's address there: http, localhost and the port your server listens on.`;
 const name = { type: "string", pattern: "^[a-z0-9-]{1,40}$" };
 export function offloadRegistration(keep = false): ToolRegistration {
   return defineTool({
