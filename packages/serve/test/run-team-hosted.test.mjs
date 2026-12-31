@@ -1470,6 +1470,22 @@ test("a person's message after five lost ends: the lead hears of the next end", 
   assert.equal(times(sent.input.content, " ended: "), 1, sent.input.content);
 });
 
+test("an end given up after the person wrote during its tries is told with the next worker's end", { timeout: 300_000 }, async (t) => {
+  const at = await leading(t, ["a", "b"]);
+  at.host.news = DOWN;
+  await at.end("a");
+  await until(async () => (await at.tick(), (await at.store.triggers.pending(teamWakeId(at.lead))).some((one) => one.attempts > 0)), 60_000, "a try failed");
+  assert.equal((await wakeFailed(at)).length, 0);
+  assert.equal(await at.write(), 202);
+  await lost(at, 1);
+  at.host.news = undefined;
+  await at.end("b");
+  const sent = await brought(at, at.runs.b);
+  for (const run of Object.values(at.runs)) assert.equal(times(sent.input.content, `Run ${run} ended`), 1, sent.input.content);
+  const next = await brought(at, await at.worker("c"));
+  assert.equal(times(next.input.content, " ended: "), 1, next.input.content);
+});
+
 test("a lost end of a worker that went on since is not told with the next news", { timeout: 300_000 }, async (t) => {
   const at = await leading(t, ["a", "b"]);
   at.host.news = DOWN;

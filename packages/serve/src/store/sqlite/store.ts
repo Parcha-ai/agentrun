@@ -1940,7 +1940,7 @@ class SqliteStore implements Store, LeaseStore {
             set.push(["status", status], ["retry_at", settledFiringTime(status, startBy)], ["waits_on", null], ["reason", reason ?? null], ["attempts", 0]);
             // A later release of a host receipt has its own trigger.failed notification.
             if (status === "failed") set.push(["notified", null]);
-            if (startBy === undefined) set.push(["attrs", "workers" in change && change.workers ? json({ workers: change.workers }) : null]);
+            if (startBy === undefined) set.push(["attrs", "workers" in change && change.workers ? json({ workers: change.workers, over_at: at }) : null]);
             if (startBy === undefined || !("keepsPayload" in change)) set.push(["payload", null]);
           } else if ("notified" in change) {
             set.push(["notified", 1]);

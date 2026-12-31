@@ -193,6 +193,8 @@ const unheard = (firings: readonly FiringRow[]): boolean => firings.every((one) 
 const noTurn = ({ status }: FiringRow): boolean => status === "skipped" || status === "failed";
 /** Whether `firing`, news of a team's wake, ended with no turn and nothing else tells it. */
 export const untold = (firing: FiringRow): boolean => noTurn(firing) && !elsewhere(firing);
+/** When `firing`, news of a team's wake that no turn heard, was given up; as it was written, where its row doesn't say. */
+export const overAt = ({ attrs, at }: FiringRow): number => { const over = (attrs as { over_at?: unknown } | null)?.over_at; return typeof over === "number" ? over : at; };
 /** When the last message was written to run `runId`, a person's or a wake's; 0 for none. */
 const lastSaid = (commands: Awaited<ReturnType<Store["commands"]>>): number =>
   commands.reduce((last, one) => (typeof (one.body as { message_id?: unknown } | null)?.message_id === "string" && one.refused === null ? Math.max(last, one.createdAt) : last), 0);

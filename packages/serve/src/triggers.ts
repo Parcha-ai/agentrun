@@ -48,7 +48,7 @@ import { RUN_DELETED } from "./store/trigger-firings.js";
 import { type Handed, handToHost, HookFailed, type HookFiring, type HookMessage, LAUNCH_HOOK_LATE_START_MS, LAUNCH_HOOK_SECRET_ENV, LAUNCH_HOOK_URL_ENV, type LaunchHook, RUN_ASKS } from "./trigger-launch-hook.js";
 import { API_ONLY_ENV } from "./env-switch.js";
 import { MAX_EVERY_S } from "./trigger-schedule.js";
-import { saidAt, shownReason, stands, untold } from "./run-wake-view.js";
+import { overAt, saidAt, shownReason, stands, untold } from "./run-wake-view.js";
 import type { RunCut } from "./run-cut.js";
 import { earlierFirings, hostKeptUntil, spentBefore, WAKE_AT_HOST, WAKE_HOST_KEPT_MS, WAKE_HOST_WAITS, WAKE_MAYBE_MISSED, WAKE_SPENT, WAKE_SPENT_GOES_ON, WAKE_SPENT_RESTS, WAKE_UNDELIVERED, wakeEnds } from "./run-wakes-host.js";
 import { CONNECTION_GATHER_MS, connection, type ConnectionEvent, connectionOf, connectionTold, gatherMs, heard } from "./wake-connection.js";
@@ -1369,7 +1369,7 @@ export class Triggers {
   private async endsLost(lead: string): Promise<{ readonly line: string; readonly attrs: Record<string, string> }[]> {
     const all = await this.store.triggers.firings(teamWakeId(lead));
     const said = await saidAt(this.store, lead);
-    const lost = all.filter((firing) => untold(firing) && firing.at > said);
+    const lost = all.filter((firing) => untold(firing) && overAt(firing) > said);
     if (!lost.length) return [];
     const runs = await lostEnds(this.store, lead, all, lost);
     // Where that can't be read, each is told.
