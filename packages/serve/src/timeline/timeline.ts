@@ -5,7 +5,7 @@ import { type Answer, type Offer, type Question, asCalled, questionsOf, withoutS
 import { sandboxEvent, type SandboxEvent } from "./sandbox.js";
 import { legacyCapRefusal, proxyAnswerOf, requestOutcomeOf } from "./legacy-cap-refusal.js";
 import { BROWSER_OPENERS, BROWSER_STEPS, callFailed, endsTurn, failedWith, inputPreview, isCatalogTool, labelOf, outcomeOf, resultFieldsOf, type ResultFields, runningLabelOf, refusedLabel, savedPaths, saysFailure, type LabelFn, type ToolResultView } from "./labels.js";
-import { cut, firstLine, firstSentence, json, obj, saidSummary, scrubbedCut, scrubUrls, str, utf8Bytes, type Obj } from "./util.js";
+import { answerSummary, cut, firstLine, firstSentence, json, obj, saidSummary, scrubbedCut, scrubUrls, str, utf8Bytes, type Obj } from "./util.js";
 import { BESIDE_SUFFIX, COMPUTER_NOTE, isMessageRow, isPersonShellRow, NOTE_SUFFIX, originMatcher, SERVER_REASONS, TRIGGER_LABELS, type TriggerSource } from "./origin.js";
 import type { ComputerCallRow } from "./computer.js";
 import { type FailureCause, isFailureCause } from "../runner/failure-cause.js";
@@ -1562,7 +1562,7 @@ function createProjector(options: TimelineOptions) {
           for (const row of adopt(conv, child, id, args, named)) touch(row);
           // A call answered as its child started (`details.spawnOnly`: a spawn whose child runs beside its parent) says
           // nothing of the child's end: no completion here.
-          if (obj(message.details)?.spawnOnly !== true) add(make("subagent_completed", conv, `${conv}:done:${id}`, { summary: `Subagent done: ${scrubUrls(firstLine(shown.text))}`, tool_use_id: id }));
+          if (obj(message.details)?.spawnOnly !== true) add(make("subagent_completed", conv, `${conv}:done:${id}`, { summary: `Subagent done: ${scrubUrls(redactText(answerSummary(shown.text)))}`, tool_use_id: id }));
         }
       }
     } else if (entry.kind === "pi.system") {
