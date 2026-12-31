@@ -55,6 +55,7 @@ import { runCutValues } from "./run-cut.js";
 import type { SignInReader } from "./run-view.js";
 import { folderGone, filesUnfinished, notAtRest } from "./earlier-run.js";
 import { holdsPlace } from "./given-place.js";
+import { previewImport } from "./workspace/import-preview.js";
 import { importSources } from "./workspace/import-sources.js";
 import { copyAgentSources, copyAgentFolder, importedAgentId, importAgentKey, reserveImportAgent, type RunReason } from "./workspace/disk-import.js";
 import { ArchilClaimRefused } from "./workspace/archil-claim.js";
@@ -62,7 +63,7 @@ import { type ArchilDisk, type ArchilDiskOptions, archilDisk } from "./workspace
 import { deleteDisk, diskNamed, getDisk, listOneDisk } from "./workspace/archil-disks.js";
 import { listDelegations } from "./workspace/folder-takeover.js";
 import { archilWorkspace, spillFolderOf, syncMetaOf } from "./workspace/archil.js";
-import { DiskBusy, serverFilesKey, type DiskState } from "./store/server-files.js";
+import { DiskBusy, serverFilesKey, serverFilesOn, type DiskState } from "./store/server-files.js";
 import { agentDirName, serverKey } from "./workspace/paths.js";
 import { WorkspaceError } from "./workspace/workspace.js";
 import { ARCHIL_API_KEY_ENV, type ArchilAccount, archilAccount } from "./workspace/archil-key.js";
@@ -718,13 +719,13 @@ export function createArchilRoutes(options: ArchilRoutesOptions) {
     if (settings === undefined) throw new ApiError("precondition_failed", `An import is onto a workspace's Archil disk, and ${OFF}`);
     const target = await workspaceDiskOf(store, workspace, settings.region, archilPlacementEnabled(env));
     if (target?.removing) throw new ApiError("precondition_failed", workspaceDiskDeletingWords(target.diskId));
-    if (target === undefined || target.pending) throw new ApiError("not_found", "This workspace has no disk yet: make it with POST /v2/workspace/disk.");
+    if (target?.pending || (!target && given.dry !== true)) throw new ApiError("not_found", "This workspace has no disk yet: make it with POST /v2/workspace/disk.");
     const sources = fromDisk === undefined
-      ? await importSources(store, workspace, fromAgentId, listed, settings.region, target.region, archilPlacementEnabled(env))
+      ? await importSources(store, workspace, fromAgentId, listed, settings.region, given.dry === true ? undefined : target?.region, archilPlacementEnabled(env))
       : undefined;
     if (typeof fromDisk === "string") {
       const fromDiskId = fromDisk;
-      if (fromDiskId === target.diskId) throw new ApiError("bad_request", "from_disk is this workspace's own disk: there is nothing to copy.");
+      if (fromDiskId === target?.diskId) throw new ApiError("bad_request", "from_disk is this workspace's own disk: there is nothing to copy.");
       const refuse = (why: string): never => { throw new ApiError("forbidden", `${fromAgentId}'s folder on ${fromDiskId} can't be imported here: ${why}.`); };
       if (await workspaceOfDisk(store, fromDiskId) !== undefined) refuse("the disk is a workspace's own disk");
       for (const owner of await agentsOnDisk(store, fromDiskId)) {
@@ -773,12 +774,21 @@ export function createArchilRoutes(options: ArchilRoutesOptions) {
     }
     if (issues.length) throw invalid(issues);
 
-    const region = sources ? target.region : (fromRegion as string | undefined) ?? settings.region;
-    if (region !== target.region) throw new ApiError("precondition_failed", "Import requires disks in the same region.");
-    if (noExecRegionOf(target)) throw new ApiError("precondition_failed", "This region has no disk exec for imports.");
-    const account = await accountFor(settings, region, "The disks can't be opened for import");
-    const disk = (options.control?.makeDisk ?? archilDisk)({ disk: target.diskId, region, s3BaseUrl: account.s3Url, key: account.control.key });
-    if (!disk.importExec) throw new ApiError("precondition_failed", "Import requires disk exec with two folder mounts.");
+    const region = (fromRegion as string | undefined) ?? settings.region;
+    const destination = placedDiskRegion("workspace", target?.region, settings, env);
+    const crossRegion = sources ? sources.groups.some(group => group.region !== destination) : region !== destination;
+    if (!dry && crossRegion) throw new ApiError("precondition_failed", "Import requires disks in the same region.");
+    const openDisk = async (disk: string, region: string, preview = false) => {
+      const account = await accountFor(settings, region, "The disks can't be opened for import");
+      return (options.control?.makeDisk ?? archilDisk)({ disk, region, s3BaseUrl: account.s3Url, key: account.control.key,
+        ...(preview ? { singleStreamAttempt: true } : {}) });
+    };
+    let disk: ArchilDisk | undefined;
+    if (target && !crossRegion) {
+      if (noExecRegionOf(target)) throw new ApiError("precondition_failed", "This region has no disk exec for imports.");
+      disk = await openDisk(target.diskId, target.region);
+      if (!disk.importExec) throw new ApiError("precondition_failed", "Import requires disk exec with two folder mounts.");
+    }
 
     const runReason = async (run: unknown): Promise<RunReason | undefined> => {
       if (typeof run !== "string") return;
@@ -815,10 +825,26 @@ export function createArchilRoutes(options: ArchilRoutesOptions) {
       const missing = () => new ApiError("not_found", "no agent for this external reference");
       const reserved = await importedAgentId(store.settings, refKey, workspace);
       if (!mapped && !reserved && await store.settings.get(importAgentKey(refKey)) !== undefined) throw missing();
-      const agentId = mapped?.id ?? reserved ?? uuidv7();
+      const existing = mapped?.id ?? reserved;
       const hasWake = !close && (!sources || sources.groups.length > 0) && await wakeSet();
+      if (!target || !disk) {
+        if (existing === fromAgentId && sources?.groups.some(group => group.diskId === target?.diskId)) {
+          throw new ApiError("bad_request", "The source and destination are the same agent folder.");
+        }
+        const result = await previewImport({
+          fromAgent: fromAgentId, runReason, cursor: cursor as string,
+          why: [...(!target ? ["no_workspace_disk"] : []), ...(crossRegion ? ["other_region"] : [])],
+          openDisk: async (id, region) => ({ disk: await openDisk(id, region, true), serverFiles: await serverFilesOn(store, id) }),
+          part: part as string | undefined, run: run as string | undefined,
+          sources: sources ?? { groups: [{ diskId: fromDisk as string, region, runs: [...listed], inferred: new Set() }], omitted: {} },
+          automatic: !!sources,
+        });
+        if (hasWake && !cursor) result.left_out.wake_set = 1;
+        return { agent_id: existing ?? null, disk_id: target?.diskId ?? null, ...result };
+      }
+      const agentId = existing ?? uuidv7();
       const job = {
-        disk, region, fromAgent: fromAgentId, agentId, workspace, settings: store.settings,
+        disk, region: target.region, fromAgent: fromAgentId, agentId, workspace, settings: store.settings,
         move: move as string, dry: dry === true, close: close === true, cursor: cursor as string,
         reserve: async () => {
           if (!mapped && await reserveImportAgent(store.settings, refKey, workspace, agentId) !== agentId) throw missing();

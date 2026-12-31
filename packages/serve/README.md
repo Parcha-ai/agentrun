@@ -2352,6 +2352,24 @@ the new box even when the old account's key is missing.
 Keep the original region's key in its regional environment variable when changing the default or stand-alone
 box region. If that key is missing, cleanup stays pending for a later sweep. A credential also expires at its own TTL.
 
+**Previewing a workspace disk import (experimental).** A preview of an import lists the source where nothing
+can be compared yet. Send `POST /v2/workspace/disk/import` with the server's token and `AgentRun-Workspace`.
+Include `dry: true`, `from_agent_id`, the `runs` you vouch for, the destination agent's `external` reference and
+a `move_id`. Omit `from_disk` to discover the disks and preview home, workspace and the listed runs' work folders.
+With `from_disk`, choose a `part` (`home`, `workspace` or `run` with a listed `run_id`) and give `from_region`
+if the source is outside the default region. Follow `next` as `cursor` until `done`.
+
+When `compared` is false, `why` lists `no_workspace_disk`, `other_region` or both. Serve lists the selected
+source folders without mounting them, making a disk or reserving an agent. Missing destination IDs are null.
+Both `same` flags are false and `written` is zero. Recorded links count as links. The preview asks for the
+first byte of each other zero-byte file to distinguish empty files from unrecorded links. Check `left_out`
+for unreachable disks (`not_reachable`), parts with missing or unreadable sync metadata (`no_link_record`),
+unrecorded links (`link_unrecorded`) and files with an inconclusive read (`unreadable`).
+
+A pending or deleting workspace disk still refuses previews. With both disks in one region, previews still
+require disk exec and compare contents with SHA-256. Copies and closes require a ready workspace disk in
+the same region as the sources.
+
 **Archil disks: one per agent.** In Mode 2 every agent has its own disk. It is made on the agent's first run that uses
 it, in the agent's selected region, named `agentrun-<server id>-i-<agent id>` (an id with
 characters Archil doesn't take, or past 46 of them, is `h-` with its first 21 safe characters and 24 hex digits of its
