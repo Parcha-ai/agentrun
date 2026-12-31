@@ -2748,6 +2748,21 @@ test("Archil: the mount's label records the folder's agent alone, since agentrun
 	noToken(attached.spec.mount, "the attached spec's mount");
 });
 
+test("an attach that finds everything but the run's folder as it was made says so in a field; one that finds anything else amiss does not", async () => {
+	for (const [change, folderOnly] of [
+		[(m) => (m.box.mounted = undefined), true],
+		[(m) => (m.box.mounted = { ...m.box.mounted, folder: "agents/a1/runs/r2/work" }), true],
+		[(m) => { m.box.mounted = undefined; m.box.uid = 0; }, undefined],
+		[(m) => (m.labels = {}), undefined],
+	]) {
+		const { provider, fake } = setup({}, { box: { reached: [] } });
+		const ref = made(await create(provider, ARCHIL_SPEC));
+		change(only(fake));
+		const { error } = await provider.attach({ id: ref.id });
+		assert.deepEqual([error?.standing, error?.folderOnly], ["other", folderOnly], JSON.stringify(error));
+	}
+});
+
 test("a stopped machine holding a run's folder, on a host that does not park by pause, is refused by attach, never gone: stopped can be paused or asleep there", async () => {
 	const { provider, fake } = setup({}, { box: { reached: [] } });
 	const ref = made(await create(provider, ARCHIL_SPEC));
@@ -3744,6 +3759,7 @@ for (const operation of ["attach", "second create"]) {
 		["sync exits nonzero", { syncExit: 17 }, /archil sync exited 17/i],
 		["sync returns an error", { served: false }, /no Archil sync server/],
 		["the disk is gone", { mounted: undefined, served: false }, /nothing is mounted/],
+		["another folder is read back", { mounted: "another", served: false }, /./],
 	]) test(`shared disk on ${operation} when ${what} leaves the computer and its files in place`, async () => {
 		const { folder, ...base } = MOUNT;
 		const spec = { ...ARCHIL_SPEC, mount: { ...base, shared: true, cwd: "agents/a1" } };
@@ -3752,14 +3768,16 @@ for (const operation of ["attach", "second create"]) {
 		const ref = made(await again());
 		const box = only(fake).box;
 		const original = box.mounted;
-		Object.assign(box, change);
+		Object.assign(box, change.mounted === "another" ? { ...change, mounted: { ...original, disk: "dsk-other" } } : change);
 		const before = fake.syncs.length;
 		const read = () => operation === "attach" ? provider.attach({ id: ref.id }) : again();
 		const { error } = await read();
 		const gone = "mounted" in change;
 		assert.match(error.message, words);
 		assert.equal(error.code, gone ? "stale" : "refused");
-		if (!gone && operation === "second create") assert.equal(error.left, true);
+		assert.equal(error.left, gone ? undefined : true);
+		// Neither says that the computer may be ended for its folder alone.
+		assert.equal(error.folderOnly, undefined);
 		assert.equal(fake.syncs.length - before, gone ? 0 : 1);
 		assert.deepEqual(fake.live().map(m => m.id), [ref.id]);
 		assert.deepEqual(fake.rootRuns.filter(r => r.verb === "checkin"), []);

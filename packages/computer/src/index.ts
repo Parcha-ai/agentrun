@@ -131,6 +131,7 @@ export { DAEMON_IN_COMPUTER, DEADLINE_LABEL, helloDrift, type HelloExpected, WOR
 export { drift, hostOf, inspectDrift, mountOf, networkOf, type DockerHost, type DockerInfo, type DockerInspect, type DriftExpected } from "./docker/inspect.js";
 export { type ReleasedOlder, type ReleasedUnheld, releaseOlder, type ReleaseOlderOptions, releaseUnheld, runServerMatches, sweep, type SweepOptions, type Swept, type UnheldHooks } from "./janitor.js";
 export { EPOCH_LABEL, epochOf, epochProblem, IDLE_TTL_LABEL, OWNER_LABEL, OWNER_SERVER_LABEL, ownerFilter, ownerLabels, ownerOf, RUN_HASH_LABEL, RUN_LABEL, RUN_ROLE_LABEL, RUN_START_LABEL, runHash, runHashOf, runLabels, runProblem, RUN_SERVER_LABEL } from "./labels.js";
+export { requestEnded } from "./create-requests.js";
 export { waitUntil, type WaitOptions } from "./wait.js";
 export {
 	type BuiltinProviderId,

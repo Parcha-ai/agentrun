@@ -2256,7 +2256,7 @@ export class HostedProvider implements ComputerProvider {
 		folder?: RecordedFolder,
 		reads?: DaemonReads,
 		mark?: CreateMark,
-	): Promise<Result<string[]> & { mount?: MountReadBack; user?: string; hello?: ComputerConnection["hello"] }> {
+	): Promise<Result<string[]> & { mount?: MountReadBack; user?: string; hello?: ComputerConnection["hello"]; folderOnly?: true }> {
 		let at = performance.now();
 		const ended = (part: string) => {
 			marked(mark, part, at);
@@ -2314,11 +2314,13 @@ export class HostedProvider implements ComputerProvider {
 		if (!mount.ok && mount.saveFailed && !starting) return { ok: false, error: { ...mount.error, left: true } };
 		// What the rest of the check found stands, whether or not the folder's helper answered in time.
 		if (!mount.ok) return mount.error.code === "not_ready" && drift.length > 0 ? this.#fail("refused", `it did not match its spec: ${drift.join("; ")}`) : mount;
+		// A shared disk read back elsewhere is said before folderOnly, which lets a caller end the computer.
 		const mismatch = mountDrift(folder.expected, mount.value);
 		if (!starting && folder.mount?.kind === "archil" && folder.mount.shared && mismatch.length && !drift.length) return this.#fail("stale", mismatch.join(", "));
+		const folderOnly = drift.length === 0 ? { folderOnly: true as const } : {};
 		drift.push(...mismatch);
 		const read = mount.value === undefined ? {} : { mount: mount.value };
-		return drift.length === 0 ? { ...ok(notes), ...read, ...said } : this.#fail("refused", `it did not match its spec: ${drift.join("; ")}`);
+		return drift.length === 0 ? { ...ok(notes), ...read, ...said } : { ...this.#fail("refused", `it did not match its spec: ${drift.join("; ")}`), ...folderOnly };
 	}
 
 	/** The shared Archil steps (archilMount) through root, with the takeover of this provider's lower epochs. */
@@ -3023,6 +3025,7 @@ export class HostedProvider implements ComputerProvider {
 		const ref = { id: machine.id, name };
 		const found: string[] = [];
 		let standing: ComputerError["standing"] = "other";
+		let folderOnly = false;
 		const owner = lease && ownerOf(machine.labels);
 		if (owner && (!owner.ok || !owner.value || ownerHashOfLabels(lease.entry.labels) !== ownerHashOfLabels(machine.labels))) return stood(this.#fail("refused", `${name}'s owner does not match its ledger entry`), "other");
 		if (lease && refresh && this.host.backstop) {
@@ -3060,7 +3063,10 @@ export class HostedProvider implements ComputerProvider {
 				// What was found before stands, whether or not the folder's helper answered in time.
 				if (!inside.ok && inside.error.left) return inside;
 				if (!inside.ok && inside.error.code !== "refused" && !(inside.error.code === "not_ready" && found.length > 0)) return inside;
-				if (!inside.ok) found.push(inside.error.message.replace(/^it did not match its spec: /, ""));
+				if (!inside.ok) {
+					folderOnly = inside.folderOnly === true && found.length === 0 && !lease;
+					found.push(inside.error.message.replace(/^it did not match its spec: /, ""));
+				}
 				else {
 					notes = inside.value;
 					mount = inside.mount;
@@ -3081,7 +3087,7 @@ export class HostedProvider implements ComputerProvider {
 			if (found.length === 0) standing = standingOf(machine) ?? "other";
 			found.push(`mount: ${name} is ${machine.state}, so its mount cannot be read back from inside`);
 		}
-		if (found.length > 0) return stood(this.#fail("refused", `the computer ${name} does not match this provider, so attach refuses it and it is left as it is: ${found.join("; ")}`), standing);
+		if (found.length > 0) return stood(this.#fail("refused", `the computer ${name} does not match this provider, so attach refuses it and it is left as it is: ${found.join("; ")}`), standing, folderOnly);
 		return ok({
 			...ref,
 			spec: {
@@ -3879,7 +3885,7 @@ const standingOf = (machine: Machine): ComputerError["standing"] => {
 };
 
 /** `failed`, saying what its machine is (ComputerError.standing), where that is known. */
-const stood = (failed: Result<never>, standing: ComputerError["standing"]): Result<never> => (failed.ok || standing === undefined ? failed : { ok: false, error: { ...failed.error, standing } });
+const stood = (failed: Result<never>, standing: ComputerError["standing"], folderOnly = false): Result<never> => (failed.ok || standing === undefined ? failed : { ok: false, error: { ...failed.error, standing, ...(folderOnly ? { folderOnly: true as const } : {}) } });
 
 /** Whether the vendor is deleting `machine`, or has: it reads gone with no why (a failed machine is gone with its why). */
 const goingAway = (machine: Machine): boolean => machine.state === "gone" && machine.why === undefined;
