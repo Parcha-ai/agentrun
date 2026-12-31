@@ -581,10 +581,9 @@ export class Triggers {
   private waiting = false;
   /** The triggers whose day-kept keys are at their cap, said once until they are under it again. */
   private readonly seenFull = new Set<string>();
-  /** The wake times this server's host has been handed during a pause at a turn's figure, each once. */
-  private readonly offeredAtPause = new Set<string>();
-  /** The waiting wakes read for such a pause (parkedAtFigure), each once a claim of its run. */
-  private readonly lookedAtPause = new Set<string>();
+  /** Waiting firings already checked and wake times handed to the host, scoped to one park of one run. */
+  private readonly pauseWakes = new Map<string, { epoch: number; looked: Set<string>; offered: Set<string> }>();
+  private nextPauseSweep = 0;
   /** The polled triggers whose poll is running, one at a time each: true when it is a kick's (kick), which a time come
    *  meanwhile waits for (the first poll, the watching start, is never the reason a time is lost); false for a time's own,
    *  which a time come meanwhile skips (a server slower than every_s is never polled back to back). */
@@ -1316,6 +1315,7 @@ export class Triggers {
 
   /** The wakes of run `runId`, deleted with it: the removed ones too, whose reasons are the run's own words. */
   async forgetWakes(runId: string): Promise<void> {
+    this.pauseWakes.delete(runId);
     for (const trigger of await this.all(runId)) if (wakeOf(trigger.target) && (trigger.target as { run_id: string }).run_id === runId) await this.store.triggers.remove(trigger.id);
   }
 
@@ -1448,6 +1448,15 @@ export class Triggers {
           await this.notifyFailed(firing.triggerId, firing.key);
         } else if (state.kind === "due" && state.waitsOn === null && (state.retryAt === null || state.retryAt <= now) && !this.tooSoon(firing.key, "due", now)) this.lineUp(firing.triggerId, firing.key);
       }
+      // A separate runner can resume or end the run without another firing here. Check at the ordinary
+      // look interval, not on every tick of a busy server.
+      if (this.pauseWakes.size && now >= this.nextPauseSweep) {
+        for (const [id, kept] of this.pauseWakes) {
+          const run = await this.store.runs.get(id);
+          if (this.pauseWakes.get(id) === kept && (run?.state !== "parked" || run.epoch !== kept.epoch)) this.pauseWakes.delete(id);
+        }
+        this.nextPauseSweep = now + LOOK_MS;
+      }
       const waiting = (await this.store.triggers.waiting(now)).filter((f) => !asleep.has(f.triggerId));
       this.waiting = waiting.some((f) => !f.parked);
       for (const firing of waiting) if (firing.free || (firing.parked && (await this.parkedAtFigure(firing)))) this.lineUp(firing.triggerId, firing.key);
@@ -1462,15 +1471,24 @@ export class Triggers {
     await this.arm();
   }
 
+  private wakesAtPause(runId: string, epoch: number) {
+    const kept = this.pauseWakes.get(runId);
+    if (kept?.epoch === epoch) return kept;
+    const fresh = { epoch, looked: new Set<string>(), offered: new Set<string>() };
+    this.pauseWakes.set(runId, fresh);
+    return fresh;
+  }
+
   /** Whether waiting `firing` is a wake of a run that has since parked at its turn's figure: it waits for the turn's end,
    *  but its host is handed it there (wakeRun), as one that came due during the pause. */
   private async parkedAtFigure({ key, state }: FiringRow): Promise<boolean> {
     const runId = state.kind === "due" && state.waitsOn?.startsWith("turn:") ? state.waitsOn.slice("turn:".length) : undefined;
     if (runId === undefined || !this.deps.launchHook || !this.deps.turnPauseOf) return false;
     const run = await this.store.runs.get(runId);
-    const looked = `${key}:${run?.epoch}`;
-    if (!run || this.lookedAtPause.has(looked)) return false;
-    this.lookedAtPause.add(looked);
+    if (run?.state !== "parked") return false;
+    const { looked } = this.wakesAtPause(runId, run.epoch);
+    if (looked.has(key)) return false;
+    looked.add(key);
     return (await this.deps.turnPauseOf(runId)) !== undefined;
   }
 
@@ -2058,14 +2076,17 @@ export class Triggers {
     if (!run || run.purgedAt !== null) return this.forgetWakes(runId);
     const opening = new Set<string>();
     /** This wake at the pause its run waits at, kept once its host has it. */
-    let offer: string | undefined;
+    let offer: { offered: Set<string>; key: string } | undefined;
     if (run.state !== "ended") for (const id of new Set(due.map((f) => f.triggerId))) if (await this.store.triggers.opensEnd(id, runId)) opening.add(id);
     if (!isFinalRunState(run.state) && opening.size === 0) {
       // A run paused at a turn's figure is opened by a delivery that brings one, so its host is handed the wake there:
       // once for each pause and wake time, as one it brings without a figure waits for the turn like any other.
       const pause = this.deps.launchHook && run.state === "parked" ? await this.deps.turnPauseOf?.(runId) : undefined;
-      offer = `${pause}:${own.triggerId}:${own.nominalAt}`;
-      if (pause === undefined || this.offeredAtPause.has(offer)) return behind();
+      if (pause === undefined) return behind();
+      const { offered } = this.wakesAtPause(runId, run.epoch);
+      const offerKey = `${pause}:${own.triggerId}:${own.nominalAt}`;
+      if (offered.has(offerKey)) return behind();
+      offer = { offered, key: offerKey };
     }
     if (run.outcome === "cancelled") return rest(WAKE_CANCELLED);
     if (run.state !== "ended" && isFinalRunState(run.state)) {
@@ -2175,7 +2196,7 @@ export class Triggers {
       const startBy = Math.min(this.clock.now() + (handed.openMs ?? LAUNCH_HOOK_LATE_START_MS), untilOf(lead));
       await later(others, startBy + 1, with_);
       await this.store.triggers.settle(lead.triggerId, lead.key, { status: "sent", runId, startBy, keepsPayload: true }, { reset: true });
-      if (offer !== undefined) this.offeredAtPause.add(offer);
+      offer?.offered.add(offer.key);
       this.deps.say({ condition: "trigger_handed", trigger: lead.triggerId, firing: lead.key, run: runId });
       return;
     }

@@ -4100,8 +4100,15 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           // What the turn may cost, as the newest row said it, kept before any request of this claim; and what it held.
           const rows = (await spec.cap.figureRows?.()) ?? [];
           const due = turnFigureDue(rows, entries);
+          const kept = turnFigureOf(entries);
           if (due) {
             await takeFigure!(due);
+            entries = await entriesOf(gate.journal, root.id, context);
+          } else if (kept && rows.some((row) => row.id === kept.command && row.refused)) {
+            // A stop can withdraw the message after its figure was kept but before placement. Clear it once,
+            // even when the run opens its own next turn and no message brings a replacement or a clear.
+            const rootId = root.id;
+            await harness.commit((tx) => tx.appendEntry(rootId, { kind: KINDS.turnFigure, data: { command: kept.command } }), context);
             entries = await entriesOf(gate.journal, root.id, context);
           }
           figureNow = turnFigureOf(entries);

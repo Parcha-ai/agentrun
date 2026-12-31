@@ -353,7 +353,27 @@ export class JournalSessionStore {
 
   async load(key: SessionKey): Promise<TranscriptLine[] | null> {
     const entries = this.loaded.get(streamOf(key));
-    return entries?.length ? entries : null;
+    if (!entries?.length) return null;
+    if (key.subpath) return entries;
+    // The CLI renders queued commands after the next prompt. When the request that would have read
+    // them failed (including a turn limit), restore those words as user lines in their original positions.
+    // Keep the journal and its source ids intact for placement, attachment and recovery.
+    let restored: TranscriptLine[] | undefined;
+    for (let i = 0; i < entries.length; i++) {
+      const end = entries[i]!;
+      if (end.type !== 'assistant' || end.isApiErrorMessage !== true || end.isSidechain) continue;
+      for (let j = i - 1; j >= 0; j--) {
+        const { attachment, ...line } = entries[j]!;
+        if (line.type !== 'attachment') break;
+        // CLI notes can separate the queued messages from the error. Leave them in place and keep looking.
+        if (line.isMeta || line.isSidechain) continue;
+        const queued = attachment as { type?: unknown; source_uuid?: unknown; prompt?: unknown; isMeta?: unknown; origin?: unknown } | undefined;
+        if (queued?.type !== 'queued_command' || queued.isMeta || queued.origin || typeof queued.source_uuid !== 'string') continue;
+        if (typeof queued.prompt !== 'string' && !Array.isArray(queued.prompt)) continue;
+        (restored ??= entries.slice())[j] = { ...line, type: 'user', message: { role: 'user', content: queued.prompt } };
+      }
+    }
+    return restored ?? entries;
   }
 
   async listSubkeys(_key: { projectKey: string; sessionId: string }): Promise<string[]> {

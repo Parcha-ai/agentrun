@@ -1,17 +1,25 @@
 // A message may say what the turn it opens may cost (max_turn_cost_usd), beside the run's cap: a step goes out only if it
 // fits both, at the figure the run waits, and the figure counts from the message that carries it. The model is a loopback
-// gateway whose every answer reports 100,000 input tokens, $0.10 a request at $1 a million.
+// gateway whose answers by default report 100,000 input tokens, $0.10 a request at $1 a million.
 import assert from "node:assert/strict";
 import { existsSync } from "node:fs";
 import { test } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
 import { startFauxGateway } from "./fixtures/faux-gateway.mjs";
 import { onPostgres, serverStoreOnTarget } from "./store-target.mjs";
-import { agent, follow, responsesEndpoint, serve, withEnv } from "./support.mjs";
+import { queued, storeOn } from "./store-helpers.mjs";
+import { IDLE_PAUSED_WORDS } from "../dist/idle-pause.js";
+import { WITHDRAWN_BY_STOP } from "../dist/store/store.js";
+import { WebSocket } from "ws";
+import { streamingSandbox } from "./fixtures/streaming-sandbox.mjs";
+import { runFolder } from "../dist/workspace/index.js";
+import { agent, FAST_BEATS, follow, responsesEndpoint, serve, withEnv } from "./support.mjs";
+import { runEntries } from "./goes-on-support.mjs";
 import { hostedOn, keep, TAKEN } from "./run-wake-host-support.mjs";
 import { armed, fakeClock, LOOK_MS, until } from "./trigger-support.mjs";
+import { momentOverStore } from "../dist/store-view.js";
 import { windDownOf } from "../dist/end-evidence.js";
-import { raiseCap, WAITS_ON_A_PERSON } from "../dist/runs-over-store.js";
+import { message, raiseCap, WAITS_ON_A_PERSON } from "../dist/runs-over-store.js";
 import { KINDS } from "../dist/runner/journal-kinds.js";
 import { teamCall } from "../dist/runner/team-rows.js";
 import { teamWakeId } from "../dist/team-workers.js";
@@ -27,23 +35,23 @@ const ONE = 0.1, TURN = 0.102, NONE = 0.000001;
 
 /** The gateway: `state.call` names a tool to answer the next request with, once; `state.hang` holds every request;
  *  `state.wait` is what a request waits for before it is answered. */
-async function gatewayFor(t, { harness = "pi" } = {}) {
-  const state = { call: undefined, hang: false, wait: undefined };
+async function gatewayFor(t, { harness = "pi", price = "1,2" } = {}) {
+  const state = { call: undefined, hang: false, wait: undefined, usage: { input: 100_000, output: 2 } };
   const gw = await startFauxGateway({
-    text: "Answered.", usage: { input: 100_000, output: 2 }, hang: () => state.hang, wait: () => state.wait,
+    text: "Answered.", usage: state.usage, hang: () => state.hang, wait: () => state.wait,
     call: () => { const call = state.call; state.call = undefined; return call; },
   });
   t.after(() => gw.close());
   const model = harness === "claude-agent" ? "claude-sonnet-5-5" : onPostgres && harness === "codex" ? "gpt-5.4-mini" : "gpt-6.1-terra";
-  withEnv(t, { AGENT_MODEL_BASE_URL: gw.url, AGENT_MODEL: model, AGENT_MODEL_PRICE: "1,2", AGENT_MODEL_API_KEY: "not-a-secret" }, NAMES);
+  withEnv(t, { AGENT_MODEL_BASE_URL: gw.url, AGENT_MODEL: model, AGENT_MODEL_PRICE: price, AGENT_MODEL_API_KEY: "not-a-secret" }, NAMES);
   return { gw, state, posts: () => gw.requests.filter((request) => request.method === "POST").length };
 }
 
-async function behindGateway(t, { harness = "pi", definition = {}, cap = 5 } = {}) {
+async function behindGateway(t, { harness = "pi", definition = {}, cap = 5, price, ...options } = {}) {
   await serverStoreOnTarget();
   withEnv(t, { AGENTRUN_SERVE_HARNESSES: "pi,claude-agent,codex,opencode" }, ["AGENTRUN_SERVE_HARNESSES"]);
-  const gateway = await gatewayFor(t, { harness });
-  const server = await serve(t, { faux: undefined });
+  const gateway = await gatewayFor(t, { harness, price });
+  const server = await serve(t, { faux: undefined, ...options });
   const made = await server.api("POST", "/agents", agent("spender", { harness, max_cost_usd: cap, ...definition }));
   assert.equal(made.status, 201, JSON.stringify(made.body));
   return { ...server, ...gateway, ...acts(server.api, () => server.store) };
@@ -171,6 +179,289 @@ test("two messages sent at once with a figure: one opens the turn, the other nev
   assert.equal((await at.rows(runId)).length, 1);
 });
 
+for (const paused of [true, false]) {
+  test(`a message without a figure racing a new turn at ${paused ? "a turn pause" : "a completed run"} leaves the winning figure alone`, { timeout: 300_000 }, async (t) => {
+    const entered = Promise.withResolvers(), write = Promise.withResolvers(), answer = Promise.withResolvers();
+    const first = "Count the blue cups.", second = "Include the red cups.";
+    const at = await behindGateway(t, { price: "10,2", beforeSubmit: (_id, content) => {
+      if (content === second) { entered.resolve(); return write.promise; }
+    } });
+    const runId = await at.start();
+    if (paused) {
+      at.state.usage.input = 99_900;
+      at.state.call = UNKNOWN_TOOL;
+    }
+    assert.equal((await at.send(runId, { max_turn_cost_usd: 1 })).status, 202);
+    const rest = await at.settle(runId);
+    if (paused) waitsAtTurn(rest, 1);
+    else assert.equal(rest.status, "completed");
+    await until(async () => (await at.store.runs.get(runId)).runner === null, 60_000, "at rest");
+    at.state.usage.input = 10_000;
+
+    // Write as another server would, outside this one's per-run queue, after both saw the same rest.
+    const late = at.send(runId, { content: second });
+    const before = at.posts();
+    at.state.wait = answer.promise;
+    at.state.call = UNKNOWN_TOOL;
+    try {
+      await Promise.race([entered.promise, late.then((r) => assert.fail(JSON.stringify(r.body)))]);
+      const mark = await at.store.runs.listMark(runId);
+      const moment = await momentOverStore(at.store, runId);
+      await message(at.store, moment, first, { turnCost: 0.5, beside: at.beside, ...(!moment.terminal ? { turnMark: mark } : {}) });
+      await until(() => at.posts() > before, 60_000, "the winning message started its turn");
+      write.resolve();
+      assert.equal((await late).status, 202);
+    } finally {
+      write.resolve();
+      at.state.wait = undefined;
+      answer.resolve();
+    }
+    const finished = await at.settle(runId);
+    assert.equal(finished.status, "completed", JSON.stringify(finished));
+    const bodies = at.gw.requests.filter((request) => request.method === "POST").slice(before);
+    for (const words of [first, second]) assert.ok(bodies.some((r) => r.raw.includes(words)), words);
+    const rows = await at.rows(runId);
+    assert.deepEqual(rows.slice(-2).map((row) => [row.text, row.max_turn_cost_usd]), [[first, 0.5], [second, undefined]]);
+    assert.equal((await runEntries(at.store, runId)).findLast((entry) => entry.kind === KINDS.turnFigure).data.usd, 0.5);
+  });
+}
+
+/** Another server accepted these words at the read, but has yet to write their steer. */
+async function holdMessage(at, runId) {
+  const entered = Promise.withResolvers(), write = Promise.withResolvers();
+  const content = "Count the green cups.";
+  const late = message(at.store, await momentOverStore(at.store, runId), content, {
+    beside: at.beside, beforeSubmit: () => { entered.resolve(); return write.promise; },
+  });
+  await Promise.race([entered.promise, late]);
+  return async () => {
+    write.resolve();
+    await late;
+    return content;
+  };
+}
+
+for (const working of [false, true]) {
+  test(`a message read ${working ? "at work" : "at a turn pause"} and written at a new turn pause clears the spent figure`, { timeout: 300_000 }, async (t) => {
+    const at = await behindGateway(t);
+    const runId = await at.start();
+    let send;
+    if (!working) {
+      assert.equal((await at.send(runId, { max_turn_cost_usd: NONE })).status, 202);
+      waitsAtTurn(await at.settle(runId), NONE);
+      await until(async () => (await at.store.runs.get(runId)).runner === null, 60_000, "the parking claim released");
+      send = await holdMessage(at, runId);
+    }
+    const answer = Promise.withResolvers();
+    at.state.wait = answer.promise;
+    at.state.call = UNKNOWN_TOOL;
+    try {
+      assert.equal((await at.send(runId, { max_turn_cost_usd: TURN })).status, 202);
+      await until(() => at.posts() === 2, 60_000, "the new turn at work");
+      if (working) send = await holdMessage(at, runId);
+    } finally {
+      answer.resolve();
+    }
+    waitsAtTurn(await at.settle(runId), TURN);
+    await until(async () => (await at.store.runs.get(runId)).runner === null, 60_000, "the parking claim released");
+    const words = await send();
+    assert.equal((await at.rows(runId)).at(-1).max_turn_cost_usd, null);
+    assert.equal((await at.settle(runId, () => at.posts() === 3)).status, "completed");
+    assert.equal(at.gw.requests.filter((r) => r.method === "POST").map((r) => r.raw).join("").split(words).length - 1, 1);
+    assert.equal(at.posts(), 3);
+  });
+}
+
+test("a late message joins an untaken opener at a turn pause without clearing its figure", { timeout: 300_000 }, async (t) => {
+  const at = await behindGateway(t);
+  const runId = await at.start();
+  assert.equal((await at.send(runId, { max_turn_cost_usd: NONE })).status, 202);
+  waitsAtTurn(await at.settle(runId), NONE);
+  await at.closeRunner();
+  const send = await holdMessage(at, runId);
+  assert.equal((await at.send(runId, { max_turn_cost_usd: TURN })).status, 202);
+  const words = await send();
+  const [opener, late] = (await at.store.commands(runId, 0)).slice(-2);
+  assert.deepEqual([opener.takenAt, opener.body.max_turn_cost_usd], [null, TURN]);
+  assert.equal(late.body.text, words);
+  assert.equal("max_turn_cost_usd" in late.body, false);
+});
+
+// A terminal holds the runner between turns until its idle timeout parks the run.
+async function terminalRun(t, park) {
+  await serverStoreOnTarget();
+  let data;
+  const server = await serve(t, {
+    fauxDocker: true,
+    computerForClaim: async (launch) => streamingSandbox(runFolder(data, launch.agentId, launch.runId)),
+    envWith: { AGENTRUN_SERVE_CODEX_STANDIN: JSON.stringify({ attachIdleMs: park ? 1_500 : 60_000, attachGraceMs: 1_000 }) },
+    runnerTiming: { ...FAST_BEATS, commandPollMs: 50 },
+  });
+  data = server.data;
+  const at = { ...server, ...acts(server.api, () => server.store, { key: null }) };
+  const made = await at.api("POST", "/agents", agent("spender", { max_cost_usd: 5, computer: { kind: "sandbox", provider: "docker" } }));
+  assert.equal(made.status, 201, JSON.stringify(made.body));
+  const started = await at.api("POST", "/agents/spender/runs", { input: { content: "" } });
+  assert.equal(started.status, 202, JSON.stringify(started.body));
+  const runId = started.body.run_id;
+  await until(async () => (await at.store.agentAttaches.of(runId)).some((row) => row.cli === "pi"), 60_000, "the pi front");
+  const ws = new WebSocket(`${at.url.replace(/^http/, "ws")}/v2/runs/${runId}/attach/pi`, { headers: { authorization: `Bearer ${at.token}` } });
+  t.after(() => ws.terminate());
+  await new Promise((resolve, reject) => {
+    ws.once("error", reject);
+    ws.on("message", (data) => { if (Array.isArray(JSON.parse(String(data)).history)) resolve(); });
+  });
+  const answers = async (words) => (await runEntries(at.store, runId)).filter((entry) => JSON.stringify(entry).includes(`On ${words}: done.`)).length;
+  const turn = async (content) => {
+    const sent = await at.send(runId, { content, max_turn_cost_usd: TURN });
+    assert.equal(sent.status, 202, JSON.stringify(sent.body));
+    await until(() => answers(content), 60_000, "the turn answered");
+  };
+  ws.send(JSON.stringify({ event: { type: "prompt", message: "Ready" }, ack: "start" }));
+  await until(async () => (await answers("Ready")) && (await momentOverStore(at.store, runId)).heldIdle, 60_000, "the terminal holds the run");
+  const paused = () => until(async () => {
+    const run = await at.read(runId);
+    return run.idle_paused && run.claim === null;
+  }, 60_000, "paused idle");
+  return { at, runId, answers, turn, paused };
+}
+
+test("a plain message at an idle pause without any figure writes no field or figure entry", { timeout: 300_000, skip: noSetpriv }, async (t) => {
+  const { at, runId, answers, paused } = await terminalRun(t, true);
+  await paused();
+  const content = "Count the plates.";
+  assert.equal((await at.send(runId, { content })).status, 202);
+  await until(() => answers(content), 60_000, "the message answered");
+  await paused();
+  const row = (await at.rows(runId)).at(-1);
+  assert.equal(row.text, content);
+  const figures = (await runEntries(at.store, runId)).filter((entry) => entry.kind === KINDS.turnFigure);
+  assert.deepEqual(["max_turn_cost_usd" in row, figures.length], [false, 0]);
+});
+
+test("at an idle pause a plain message withdrawn by a stop leaves the figure for the next plain message to clear", async (t) => {
+  const { store } = await storeOn(t);
+  const runId = "run-1";
+  await queued(store, runId);
+  const claim = () => store.claim(runId, "runner-a", { leaseMs: 30_000 });
+  const parkAfter = async (command) => {
+    const by = await claim();
+    await store.take(by, command.id);
+    await store.runs.update(by, { state: "parked", summary: IDLE_PAUSED_WORDS });
+    await store.release(by);
+  };
+  const plain = (text) => store.command(runId, { kind: "steer", body: { text, message_id: text } }, { plainMessage: true });
+  await parkAfter(await store.command(runId, { kind: "steer", body: { text: "First", max_turn_cost_usd: TURN } }));
+  const withdrawn = await plain("Withdrawn");
+  assert.equal(withdrawn.body.max_turn_cost_usd, null);
+  await store.command(runId, { kind: "stop" });
+  await store.runs.update(await claim(), { state: "stopped", outcome: "stopped" });
+  assert.equal((await store.commands(runId, 0)).find((row) => row.id === withdrawn.id).refused, WITHDRAWN_BY_STOP);
+  // Return to idle without a new figure or clear between the two plain messages.
+  await parkAfter(await store.runs.reopen(runId, { kind: "steer", body: { text: "Wake", answers: false } }));
+  assert.equal((await plain("Next")).body.max_turn_cost_usd, null);
+});
+
+for (const park of [true, false]) {
+  test(`a message written ${park ? "after a second idle pause" : "between turns held by a terminal"} clears the spent figure`, { timeout: 300_000, skip: noSetpriv }, async (t) => {
+    const { at, runId, answers, turn, paused } = await terminalRun(t, park);
+    await turn("First turn");
+    if (park) await paused();
+    else await until(async () => (await momentOverStore(at.store, runId)).heldIdle, 60_000, "the terminal holds the run");
+    const send = await holdMessage(at, runId);
+    if (park) {
+      await turn("Another turn");
+      await paused();
+    }
+    const words = await send();
+    assert.equal((await at.rows(runId)).at(-1).max_turn_cost_usd, null);
+    await until(() => answers(words), 60_000, "the late words answered");
+    if (park) await paused();
+    else await until(async () => (await momentOverStore(at.store, runId)).heldIdle, 60_000, "back between turns");
+    assert.equal(await answers(words), 1);
+    const figures = (await runEntries(at.store, runId)).filter((entry) => entry.kind === KINDS.turnFigure);
+    assert.deepEqual(figures.slice(-2).map((entry) => entry.data.usd), [TURN, undefined]);
+  });
+}
+
+for (const approval of [false, true]) {
+  test(`a plain answer at a parked ${approval ? "approval" : "question"} clears the previous figure`, { timeout: 300_000 }, async (t) => {
+    const at = await behindGateway(t, approval
+      ? { accounts: true, openSetup: true, definition: { tools: ["read"], tool_settings: { read: { permission: "ask" } } } }
+      : { definition: { tools: ["ask_person"] } });
+    const runId = await at.start();
+    at.state.call = approval ? { name: "read", input: { path: "notes.txt" } } : { name: "ask_person", input: { question: "Which bird?" } };
+    assert.equal((await at.send(runId, { max_turn_cost_usd: 1 })).status, 202);
+    assert.equal((await at.settle(runId)).pending?.kind, approval ? "approval" : "question");
+    await until(async () => (await at.store.runs.get(runId)).runner === null, 60_000, "the parking claim released");
+    const sent = await at.send(runId, { content: "A heron." });
+    assert.deepEqual([sent.status, sent.body.mode], [202, "answer"]);
+    const row = (await at.store.commands(runId, 0)).at(-1);
+    assert.deepEqual([row.kind, row.body.max_turn_cost_usd], [approval ? "deny" : "steer", null]);
+    assert.equal((await at.settle(runId, () => at.posts() === 3)).status, "completed");
+  });
+}
+
+for (const opening of ["the next message", "a delivery", "the run's own turn"]) {
+  test(`a figure kept for a message withdrawn by a stop does not bind ${opening}`, { timeout: 300_000 }, async (t) => {
+    const release = Promise.withResolvers();
+    let stopped = false;
+    const at = await behindGateway(t, {
+      price: "10,2",
+      watchRunnerStore(store) {
+        const journal = store.journal.bind(store);
+        store.journal = (...args) => {
+          const opened = journal(...args);
+          const commit = opened.commit.bind(opened);
+          opened.commit = async (batches, ...rest) => {
+            const result = await commit(batches, ...rest);
+            if (batches.flat().some((w) => w.type === "entry" && w.value.kind === KINDS.turnFigure && w.value.data.usd === 0.5)) await release.promise;
+            return result;
+          };
+          return opened;
+        };
+      },
+      watchRunnerLoop(loop) {
+        // Delay placement while allowing the stop through to the loop.
+        const command = loop.command.bind(loop), stop = loop.stop.bind(loop);
+        loop.command = async (row) => row.kind === "steer" && row.body.max_turn_cost_usd === 0.5
+          ? { later: "not placed yet" } : command(row);
+        loop.stop = (reason) => {
+          const result = stop(reason);
+          stopped = true;
+          return result;
+        };
+      },
+    });
+    const runId = await at.start();
+    try {
+      assert.equal((await at.send(runId, { max_turn_cost_usd: 0.5 })).status, 202);
+      await until(async () => (await runEntries(at.store, runId)).some((e) => e.kind === KINDS.turnFigure && e.data.usd === 0.5),
+        20_000, "the figure was committed before the message");
+      const stop = await at.api("POST", `/runs/${runId}/stop`, {});
+      assert.ok([200, 202].includes(stop.status), JSON.stringify(stop.body));
+      await until(() => stopped, 20_000, "the runner received the stop");
+    } finally {
+      release.resolve();
+    }
+    await until(async () => (await at.store.runs.get(runId)).state === "stopped", 20_000, "stopped before placement");
+    const refused = (await at.store.commands(runId, 0)).find((row) => row.kind === "steer");
+    assert.ok(refused.refused);
+    assert.equal(at.posts(), 1);
+    // Exercise the runner's restore path too: the run's own message carries no clear.
+    at.state.usage.input = 49_900;
+    at.state.call = UNKNOWN_TOOL;
+    if (opening === "the next message") assert.equal((await at.send(runId)).status, 202);
+    else await message(at.store, await momentOverStore(at.store, runId), "Count the bowls.", {
+      answers: false, ...(opening === "the run's own turn" ? { own: true } : {}),
+    });
+    const done = await at.settle(runId);
+    assert.equal(done.status, "completed", JSON.stringify(done.pending ?? done.error));
+    assert.equal(at.posts(), 3, "the second request fits the run cap alone");
+    assert.equal((await runEntries(at.store, runId)).findLast((e) => e.kind === KINDS.turnFigure).data.usd, undefined);
+  });
+}
+
 test("a raise at the run's cap keeps the turn's figure and what the turn has spent", { timeout: 300_000 }, async (t) => {
   const at = await behindGateway(t);
   const cap = ONE + TURN;
@@ -290,6 +581,50 @@ for (const harness of ["pi", "claude-agent", "codex", "opencode"]) {
     assert.equal((await at.send(runId)).status, 202);
     const done = await at.settle(runId, () => at.posts() > before);
     assert.equal(done.status, "completed", JSON.stringify(done));
+  });
+}
+
+for (const harness of ["pi", "claude-agent"]) {
+  test(`${harness}: a person's message during the turn waits at its figure and reaches the model once before the next message`, { timeout: 400_000, skip: harness !== "pi" && noSetpriv }, async (t) => {
+    const at = await behindGateway(t, { harness });
+    const runId = await at.start();
+    const earlier = "Count the copper spoons", later = "Count the silver forks";
+    const words = new RegExp(`${earlier}|${later}`, "g");
+    // One list per request, including both messages if the harness sends them together.
+    const asked = () => at.gw.requests.filter((r) => r.method === "POST")
+      .map(({ body }) => JSON.stringify(body.input ?? body.messages).match(words) ?? []);
+    const before = at.posts();
+    const answer = Promise.withResolvers();
+    at.state.wait = answer.promise;
+    at.state.call = UNKNOWN_TOOL;
+    try {
+      assert.equal((await at.send(runId, { max_turn_cost_usd: TURN })).status, 202);
+      await until(() => at.posts() === before + 1, 60_000, "the turn's first request is out");
+      assert.equal((await at.read(runId)).status, "working");
+      assert.equal((await at.send(runId, { content: earlier })).status, 202);
+    } finally {
+      at.state.wait = undefined;
+      answer.resolve();
+    }
+
+    // The pause can be visible before release marks the messages still in the queue as unable to wake it.
+    await until(async () => (await at.store.runs.get(runId)).runner === null, 60_000, "the parking claim released the run");
+    waitsAtTurn(await at.read(runId), TURN);
+    const queued = (await at.store.commands(runId, 0)).find((row) => row.body.text === earlier);
+    assert.ok(queued);
+    if (queued.takenAt === null) assert.equal(queued.body.wakes, false);
+    await sleep(1_500);
+    waitsAtTurn(await at.read(runId), TURN);
+    assert.equal(at.posts(), before + 1, "the tool's follow-up did not fit");
+    assert.deepEqual(asked().flat(), [], "the model has not read the waiting message");
+
+    assert.equal((await at.send(runId, { content: later })).status, 202);
+    const done = await at.settle(runId, () => at.posts() > before + 1);
+    assert.equal(done.status, "completed");
+    const rows = await at.rows(runId);
+    assert.deepEqual(rows.map((body) => body.text).filter((text) => text === earlier || text === later), [earlier, later]);
+    const requests = asked();
+    assert.deepEqual(requests.flat(), [earlier, later], JSON.stringify(requests));
   });
 }
 
@@ -430,6 +765,28 @@ test("a wake that came due while the turn was at work is handed to the host once
   const brought = await at.bring(at.hands()[0], { max_turn_cost_usd: TURN });
   assert.equal(brought.status, 202, JSON.stringify(brought.body));
   assert.equal((await at.settle(at.runId, () => at.posts() === 3)).status, "completed");
+});
+
+test("the same wake goes to the host once at each turn pause", { timeout: 300_000 }, async (t) => {
+  const at = await asleep(t);
+  const pause = async () => {
+    const epoch = (await at.store().runs.get(at.runId)).epoch;
+    assert.equal((await at.send(at.runId, { max_turn_cost_usd: NONE })).status, 202);
+    await until(async () => {
+      const run = await at.store().runs.get(at.runId);
+      return run.epoch > epoch && run.state === "parked" && run.runner === null;
+    }, 60_000, "parked at a fresh pause");
+    waitsAtTurn(await at.read(at.runId), NONE);
+  };
+  await pause();
+  const wake = await at.hand();
+  await until(async () => (await at.fired(wake.trigger_id))[0]?.startBy != null, 10_000, "handed to host");
+  await at.on((await at.fired(wake.trigger_id))[0].startBy + 1);
+  await at.on(at.clock.now() + LOOK_MS);
+  assert.equal(at.hands().length, 1, "expiry does not repeat the offer at this pause");
+  await pause();
+  await at.on(at.clock.now() + LOOK_MS, 2);
+  assert.deepEqual(at.hands().map((hand) => hand.firing_id), [wake.firing_id, wake.firing_id]);
 });
 
 test("a host that could not take the wake at a wait at the figure is asked again", { timeout: 300_000 }, async (t) => {

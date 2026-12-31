@@ -764,6 +764,8 @@ export type WaitsFor = { readonly kind?: "approval" | "budget" | "browser" | "co
  *  server builds this from its live Run; the store-backed view builds it from the run's row and journal (momentOverStore),
  *  so the acceptance and words an act answers with stay the same. */
 export interface RunMoment {
+  /** Last command in this read, for a message that would clear a turn figure. */
+  readonly lastCommandId?: number;
   readonly id: string;
   readonly agentId: string;
   readonly kind: "agentic" | "workflow";

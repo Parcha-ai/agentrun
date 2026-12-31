@@ -11,7 +11,7 @@ import { setTimeout as wait } from "node:timers/promises";
 import { type BrowserWaitRow, endsBrowserWait } from "../run-life.js";
 import { REFLECT_PREFIX } from "../../runner/end-of-run.js";
 import { WAKE_BEHIND_TURN } from "../../run-wakes.js";
-import { KINDS } from "../../runner/journal-kinds.js";
+import { type BudgetData, KINDS, TURN_FIGURE_FIELD } from "../../runner/journal-kinds.js";
 import { modelLoginKeyOf } from "../../model-access.js";
 import { samePerson } from "../../workspace/owned-computers.js";
 import { jevAllowanceKey } from "../../runner/jev-allowance.js";
@@ -344,6 +344,45 @@ async function waitsOfOther(tx: Tx, runId: string, by: string | undefined): Prom
 /** Which untaken rows wake a parked run, over `commands`; `summary` reads that run's (claimableIn tells the rule). Binds IDLE_PAUSED_WORDS. */
 const wakesPark = (d: Dialect, summary: string): string =>
   `(((${d.jsonNotFalse(readableJson(d, "commands.body"), ["answers"])} OR ${d.jsonNumber(readableJson(d, "commands.body"), ["max_turn_cost_usd"])} IS NOT NULL) AND ${d.jsonNotFalse(readableJson(d, "commands.body"), ["wakes"])}) OR (${summary} = ? AND commands.kind = 'steer' AND commands.refused IS NULL))`;
+
+/** Under lockCommandsOf, after any substitution of the message body. Lock the run too: pauseAtCap writes
+ *  its budget and the run's summary together. A turn can have both begun and parked since the sender read it. */
+async function messageAtWrite(tx: Tx, runId: string, body: unknown, after: number | undefined): Promise<unknown> {
+  const d = tx.dialect;
+  const run = await tx.get<{ state: string; summary: string | null }>(`SELECT state, summary FROM runs WHERE id = ?${d.claimOneLock}`, runId);
+  const { [TURN_FIGURE_FIELD]: clear, ...words } = body as Record<string, unknown>;
+  const openers = "run_id = ? AND refused IS NULL AND kind IN ('steer', 'approve', 'deny', 'raise', 'resume')";
+  if (run?.state !== "parked") {
+    // If a whole turn passed since a paused or held read, a write while held can still wait for the next message.
+    if (after === undefined) return words;
+    const opened = await tx.get(`SELECT 1 FROM commands WHERE ${openers} AND id > ?
+      AND (taken_at IS NOT NULL OR ${wakesPark(d, "?")}) LIMIT 1`, runId, after, run?.summary ?? null, IDLE_PAUSED_WORDS);
+    return opened ? words : body;
+  }
+
+  const idle = run.summary === IDLE_PAUSED_WORDS;
+  if (idle) {
+    // As heldToFigure reads it, under both locks. A written null ends the figure unless the message was withdrawn.
+    const field = d.jsonValue(readableJson(d, "body"), [TURN_FIGURE_FIELD]);
+    const latest = await tx.get<{ usd: string }>(`SELECT ${field} AS usd FROM commands
+      WHERE run_id = ? AND kind IN ('steer', 'deny', 'raise') AND refused IS NULL AND ${field} IS NOT NULL
+      ORDER BY id DESC LIMIT 1`, runId);
+    if (!latest || typeof JSON.parse(latest.usd) !== "number") return words;
+  }
+  const budget = !idle && await tx.get<{ record: string }>(`SELECT record FROM pi_entries WHERE run_id = ? AND conversation_id = 1
+    AND ${d.jsonText(readableJson(d, "record"), ["kind"])} = ? ORDER BY id DESC LIMIT 1`, runId, KINDS.budget);
+  const pause = budget ? (JSON.parse(budget.record) as { data: BudgetData }).data : undefined;
+  const turn = pause?.pending?.limit === "turn" && pause.words === run.summary;
+  // A delivery that cannot answer never opens a turn pause. At a question or approval keep the answer's own decision.
+  if (turn && words.answers === false) return words;
+  if (!turn && !idle && clear !== null) return body;
+  // Before release marks it wakes: false, a steer left from the refused turn has no field. A new
+  // opener has a number or JSON null (jsonValue returns SQL NULL only for an absent field).
+  const opener = turn ? ` AND (kind <> 'steer' OR ${d.jsonValue(readableJson(d, "commands.body"), [TURN_FIGURE_FIELD])} IS NOT NULL)` : "";
+  const opens = await tx.get(`SELECT 1 FROM commands WHERE ${openers} AND taken_at IS NULL
+    AND ${wakesPark(d, "?")}${opener} LIMIT 1`, runId, run.summary, IDLE_PAUSED_WORDS);
+  return opens ? words : { ...words, [TURN_FIGURE_FIELD]: null };
+}
 
 /** The runs a runner may claim, at the deadlines' clock `n` (fence.ts storeNow), read five times: queued; running with no runner (released) or
  *  its claim run out, once its backoff (an interrupted run's) has passed; parked, once no claim holds it (a run parks
@@ -1974,9 +2013,10 @@ class SqliteStore implements Store, LeaseStore {
           if (firing.atPause && !(await opensAt(tx, triggerId, runId))) return { skipped: WAKE_BEHIND_TURN };
           if (neverReopens(command.kind, command.body) && (await isClosing(tx, runId))) throw new RunFinal(runId);
           await endLiveOfOther(tx, runId, undefined);
-          const row = await tx.get<{ id: number }>(`INSERT INTO commands (run_id, kind, body, created_at) SELECT id, ?, ?, ? FROM runs WHERE id = ? AND state NOT IN (${FINAL_SQL})${d.shareLock} RETURNING id`, command.kind, json(command.body), at, runId);
+          const body = command.plainMessage ? await messageAtWrite(tx, runId, command.body, command.clearTurnAfter) : command.body;
+          const row = await tx.get<{ id: number }>(`INSERT INTO commands (run_id, kind, body, created_at) SELECT id, ?, ?, ? FROM runs WHERE id = ? AND state NOT IN (${FINAL_SQL})${d.shareLock} RETURNING id`, command.kind, json(body), at, runId);
           if (!row) throw new RunFinal(runId);
-          await this.#waitForNewRunner(tx, runId, { kind: command.kind, body: command.body });
+          await this.#waitForNewRunner(tx, runId, { kind: command.kind, body });
           // A host's delivery's launch secrets, in the message's own write, as command() writes a message's.
           if (launchSealed) await writeLaunchSealed(tx, runId, launchSealed, d.claimOneLock);
           await writeDelivery(tx, firing, runId, admittedAt);
@@ -4847,7 +4887,7 @@ class SqliteStore implements Store, LeaseStore {
     });
   }
 
-  async command(runId: string, { kind, body = null }: { kind: string; body?: unknown }, { launchSealed, after, receipt, wakesParked, turnRaise, questionMark, settings = {}, unshared, by, afterMessageId }: CommandWrite = {}) {
+  async command(runId: string, { kind, body = null }: { kind: string; body?: unknown }, { launchSealed, after, receipt, wakesParked, turnRaise, questionMark, plainMessage, clearTurnAfter, settings = {}, unshared, by, afterMessageId }: CommandWrite = {}) {
     if (turnRaise && (kind !== "raise" || receipt)) throw new TurnConflict();
     const slot = turnRaise?.key ?? receipt;
     const result = await this.#db.transaction(async (tx) => {
@@ -4899,6 +4939,7 @@ class SqliteStore implements Store, LeaseStore {
       }
       // A keyed steer is for a run that is going: none lands on a parked one, save a run paused idle (idle-pause.ts),
       // which any message wakes. One sent as whatever the run takes (wakesParked) answers a parked run.
+      if (plainMessage) body = await messageAtWrite(tx, runId, body, clearTurnAfter);
       const unparked = receipt && !wakesParked && kind !== "raise" && questionMark === undefined;
       const inserted = await tx.step({
         // The run row read under the share lock: a command never lands while the run's end is in flight, to be left untaken

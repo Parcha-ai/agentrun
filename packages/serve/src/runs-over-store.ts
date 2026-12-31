@@ -433,6 +433,12 @@ export async function message(
   // outside, opens a turn without one. Absent: the figure stays as it is.
   const figure = turnCost ?? (!own && !moment.working && (await heldToFigure(store, moment.id)) ? null : undefined);
   const costs = figure === undefined ? {} : { [TURN_FIGURE_FIELD]: figure };
+  // A successful reopen opens its own turn atomically. On every other path the store checks the pause
+  // at the write, even for a message that saw the run at work and brought no clear.
+  const clear = own || turnCost !== undefined ? {} : {
+    plainMessage: true as const,
+    ...(figure === null && moment.heldIdle ? { clearTurnAfter: moment.lastCommandId } : {}),
+  };
   // Asked before anything is written here, and again before a reopen: the run may have ended or begun to wait since `moment`
   // was read.
   const refuseReopen = async (): Promise<void> => {
@@ -455,7 +461,7 @@ export async function message(
     const messageId = newMessageId();
     await files?.keep();
     // Its id kept on its row as a steer's is: a cancel that wins the run refuses the deny, and the run read lists it.
-    const declined = await sendCommand(store, moment.id, { kind: "deny", body: { approval: moment.waitingApprovalId, note: content, by: "message", message_id: messageId, ...(newKey ? KEY_BROUGHT : {}), ...costs, ...fileIds, ...(personDay !== undefined ? { person_day: personDay.day, ...(personDay.changed ? { person_day_changed: true } : {}) } : {}), ...(said !== undefined ? { said } : {}), ...(learn === false ? { learn } : {}) } }, receipt ? { by, receipt: receipt("answer", messageId), wakesParked: true, ...(launchSealed ? { launchSealed } : {}), ...(afterMessageId === undefined ? {} : { afterMessageId }) } : { by, ...(launchSealed ? { launchSealed } : {}), ...(afterMessageId === undefined ? {} : { afterMessageId }) }).then(
+    const declined = await sendCommand(store, moment.id, { kind: "deny", body: { approval: moment.waitingApprovalId, note: content, by: "message", message_id: messageId, ...(newKey ? KEY_BROUGHT : {}), ...costs, ...fileIds, ...(personDay !== undefined ? { person_day: personDay.day, ...(personDay.changed ? { person_day_changed: true } : {}) } : {}), ...(said !== undefined ? { said } : {}), ...(learn === false ? { learn } : {}) } }, receipt ? { ...clear, by, receipt: receipt("answer", messageId), wakesParked: true, ...(launchSealed ? { launchSealed } : {}), ...(afterMessageId === undefined ? {} : { afterMessageId }) } : { ...clear, by, ...(launchSealed ? { launchSealed } : {}), ...(afterMessageId === undefined ? {} : { afterMessageId }) }).then(
       () => true,
       (error: unknown) => {
         if (error instanceof AnswerTaken) return false;
@@ -564,11 +570,11 @@ export async function message(
     }
   }
   if (queue && !firing) {
-    const queued = await queue({ kind: "steer", body });
+    const queued = await queue({ kind: "steer", body, ...clear });
     return { mode, messageId, ...(queued ? { skipped: queued.skipped } : {}) };
   }
   // Answered as what happened: a steer whose run had ended since `moment` was read opened it again, a follow-up.
-  const { skipped, reopened } = await steerOrReopen(store, moment, { kind: "steer", body }, launchSealed, firing, queue, steerOnly, receipt && ((as) => receipt(as ?? mode, messageId)), questionMark, anyMode, afterMessageId, env, refuseReopen, turnMark, settings, by, unshared && { ...body, text: unshared.content, answers: unshared.answers });
+  const { skipped, reopened } = await steerOrReopen(store, moment, { kind: "steer", body, ...clear }, launchSealed, firing, queue, steerOnly, receipt && ((as) => receipt(as ?? mode, messageId)), questionMark, anyMode, afterMessageId, env, refuseReopen, turnMark, settings, by, unshared && { ...body, text: unshared.content, answers: unshared.answers });
   return { mode: reopened ? "follow_up" : mode, messageId, ...(skipped !== undefined ? { skipped } : {}) };
 }
 
@@ -650,7 +656,7 @@ async function refuseNeverFits(store: RunsStore, moment: RunMoment, env?: NodeJS
 }
 
 /** A steer command row, as message() writes it. */
-export type SteerCommand = { kind: "steer"; body: Record<string, unknown> };
+export type SteerCommand = { kind: "steer"; body: Record<string, unknown> } & Pick<CommandWrite, "plainMessage" | "clearTurnAfter">;
 
 /** The message's steer row: one door. A run the store holds final takes no new row (RunFinal); the message then goes
  *  through runs.reopen, which opens the run again with the steer in one transaction when the store says it may
@@ -668,7 +674,8 @@ async function steerOrReopen(store: RunsStore, moment: RunMoment, command: Steer
   const sealed = receipt && anyMode ? { ...sealedAs(), wakesParked: true as const } : sealedAs();
   const sent = async (): Promise<{ skipped?: string }> => {
     const fence = questionMark ?? turnMark;
-    const skipped = queue ? (await queue(command))?.skipped : void (await sendCommand(store, moment.id, command, fence === undefined ? { ...sealed, by } : { ...sealed, by, questionMark: fence, ...(settings ? { settings, unshared } : {}) }));
+    const options = { ...sealed, by, ...(command.plainMessage ? { plainMessage: true as const } : {}), ...(command.clearTurnAfter === undefined ? {} : { clearTurnAfter: command.clearTurnAfter }) };
+    const skipped = queue ? (await queue(command))?.skipped : void (await sendCommand(store, moment.id, command, fence === undefined ? options : { ...options, questionMark: fence, ...(settings ? { settings, unshared } : {}) }));
     return skipped === undefined ? {} : { skipped };
   };
   try {
