@@ -9,13 +9,11 @@
 // the agent; its hold asks no recompile and it is not tried again for that revision. Promoted, it serves only runs that
 // can be audited, every one of its first STEP_DOWN_AUDITED served runs is audited, and one disagreement among them holds
 // it (runner/audit.ts). A run's receipt says when it served, was checked or fell back.
+import { agentDigest } from "../dist/learn/promote.js";
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { storeOn } from "./store-helpers.mjs";
 import { test } from "node:test";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
-import { openSqliteStore } from "../dist/store/index.js";
 import { putPromotions } from "./learned-workflow-seed-support.mjs";
 import { schemaProblems } from "./schema-support.mjs";
 import { agent, serve } from "./support.mjs";
@@ -68,12 +66,7 @@ function memorySettings() {
  *  own (own-0 is the oldest) on inputs P takes, each with its `calls` (metrics.workflow_calls) and `paths`, each graded
  *  as `grades` says (none: ungraded). */
 async function worldOf(t, { learning = ON, tools = ["web_fetch"], runs = 4, calls = {}, paths = {}, grades = {} } = {}) {
-  const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "agentrun-step-down-"));
-  const db = await openSqliteStore({ dataDir: dir, role: "server" });
-  t.after(async () => {
-    await db.close().catch(() => {});
-    rmSync(dir, { recursive: true, force: true });
-  });
+  const { store: db, dir } = await storeOn(t);
   await db.agents.create({ id: "a", name: "Learns" }, { id: "rev", kind: "agentic", body: { instructions: "Answer.", tools, learning } });
   await seedOf(dir, db, "a");
   const landed = await learningCommit(learningOf(db, "a"), { runId: "run-compile", reason: "compiled", files: [{ path: JSON_PATH, text: P }, { path: `workflows/${NAME}/README.md`, text: README }] });
@@ -117,7 +110,8 @@ async function worldOf(t, { learning = ON, tools = ["web_fetch"], runs = 4, call
   /** The workflows a run seeded now lays (the agent's newest save). */
   const laid = async () => workflowsAt({ store, agentId: "a", shown }, await main());
   /** P's promotion, as its check writes it: at the save that landed it. */
-  const promote = async (at = 1_000) => assert.equal((await recordPromotion(db.learning, "a", { workflow: NAME, digest: P_DIGEST, at: iso(at), decided: "promote", reason: "checked on 4 of the agent's inputs: promoted", commit: landed.commit, check: { ...BAR, n: 4, agreed: 4, alone: 4, agent_agreed: 4, joint: true, of: [] } }, () => true)).won, true);
+  const agent_digest = agentDigest(await db.agents.revision("rev"));
+  const promote = async (at = 1_000) => assert.equal((await recordPromotion(db.learning, "a", { workflow: NAME, digest: P_DIGEST, agent_digest, at: iso(at), decided: "promote", reason: "checked on 4 of the agent's inputs: promoted", commit: landed.commit, check: { ...BAR, n: 4, agreed: 4, alone: 4, agent_agreed: 4, joint: true, of: [] } }, () => true)).won, true);
   /** The claim's gate, as a run's claim makes it (runner/learned-first.ts), for `launch`, the host's fast model `fastModel`. */
   const gateOf = (launch = AUDITABLE, extra = { fastModel: FAST }) => promotionGate(claimPromotion({ store, agentId: "a", runId: "now", revisionId: "rev", launch, context: ctx, log: (line) => logs.push(line), shown, ...extra }));
   /** The claim's choice on the workflow its seed lays now. */
@@ -126,7 +120,7 @@ async function worldOf(t, { learning = ON, tools = ["web_fetch"], runs = 4, call
     return (await gateOf(launch, extra)(flow, workflowDigest(flow)))?.workflow;
   };
   const saves = async () => (await db.learning.saves("a", { limit: 50 })).saves.length;
-  return { db, store, logs, created, main, text, laid, promote, gateOf, claim, saves, landed, records: () => promotionsOf(db.learning, "a") };
+  return { db, agent_digest, store, logs, created, main, text, laid, promote, gateOf, claim, saves, landed, records: () => promotionsOf(db.learning, "a") };
 }
 
 const S = typeof stepDown.stepDownText === "function" ? stepDown.stepDownText(P) : undefined;
@@ -262,7 +256,7 @@ test("promoted, then held by its audits, the revision it stepped down from serve
   await w.promote();
   await w.claim();
   const derived = await w.main();
-  await recordPromotion(w.db.learning, "a", { workflow: NAME, digest: S_DIGEST, at: iso(2_000), decided: "promote", reason: "promoted", commit: derived, step_down: { from: P_DIGEST }, check: { ...BAR, n: 4, agreed: 4, alone: 4 } }, () => true);
+  await recordPromotion(w.db.learning, "a", { workflow: NAME, digest: S_DIGEST, agent_digest: w.agent_digest, at: iso(2_000), decided: "promote", reason: "promoted", commit: derived, step_down: { from: P_DIGEST }, check: { ...BAR, n: 4, agreed: 4, alone: 4 } }, () => true);
   assert.equal(championOf(await w.records(), NAME)?.digest, S_DIGEST, "promoted, it is the champion");
   assert.equal((await w.claim())?.workflow, S, "it serves an auditable run");
   assert.equal((await w.claim({ ...AUDITABLE, trigger: { id: "trg-1", kind: "webhook" } }))?.workflow, P, `a run its audit can't rebuild gets the revision on the agent's model\n${w.logs.join("\n")}`);
@@ -319,7 +313,7 @@ test("its audits: every one of its first served runs is drawn, and one disagreem
   await w.promote();
   await w.claim();
   const derived = await w.main();
-  await recordPromotion(w.db.learning, "a", { workflow: NAME, digest: S_DIGEST, at: iso(2_000), decided: "promote", reason: "promoted", commit: derived, step_down: { from: P_DIGEST }, check: { ...BAR, n: 4, agreed: 4, alone: 4 } }, () => true);
+  await recordPromotion(w.db.learning, "a", { workflow: NAME, digest: S_DIGEST, agent_digest: w.agent_digest, at: iso(2_000), decided: "promote", reason: "promoted", commit: derived, step_down: { from: P_DIGEST }, check: { ...BAR, n: 4, agreed: 4, alone: 4 } }, () => true);
   // A run id the default 1 in 10 never draws.
   const id = Array.from({ length: 50 }, (_, i) => `served-${i}`).find((one) => !auditDrawn(one, 10));
   const auditDeps = { store: w.store, agentId: "a", revisionId: "rev", context: ctx, shown: async () => secretsShown([]), log: (line) => w.logs.push(line) };
@@ -348,7 +342,7 @@ test("its first served runs are the ones its audits began on: a disagreement on 
   const w = await worldOf(t);
   await w.promote();
   await w.claim();
-  await recordPromotion(w.db.learning, "a", { workflow: NAME, digest: S_DIGEST, at: iso(2_000), decided: "promote", reason: "promoted", commit: await w.main(), step_down: { from: P_DIGEST }, check: { ...BAR, n: 4, agreed: 4, alone: 4 } }, () => true);
+  await recordPromotion(w.db.learning, "a", { workflow: NAME, digest: S_DIGEST, agent_digest: w.agent_digest, at: iso(2_000), decided: "promote", reason: "promoted", commit: await w.main(), step_down: { from: P_DIGEST }, check: { ...BAR, n: 4, agreed: 4, alone: 4 } }, () => true);
   const auditDeps = { store: w.store, agentId: "a", revisionId: "rev", context: ctx, shown: async () => secretsShown([]), log: (line) => w.logs.push(line) };
   const rows = new Map();
   const store = { ...w.store, runs: { ...w.store.runs, get: async (one) => rows.get(one) ?? (await w.store.runs.get(one)) } };
@@ -424,4 +418,14 @@ test("a run's receipt says, only when opted in, that its fast-answer revision se
     assert.deepEqual(said(back), opted ? [{ kind: "answer_step_down", workflow: "answer", state: "fell_back" }] : [], JSON.stringify(back));
     if (opted) assert.match(back.text, /The fast-answer revision of my workflow `answer` is held, so the one that answers on my own model served\./);
   }
+});
+
+test("a step back also requires a check under the current instructions", async t => {
+  const w = await worldOf(t);
+  await w.promote();
+  await w.claim();
+  await recordPromotion(w.db.learning, "a", { workflow: NAME, digest: S_DIGEST, agent_digest: w.agent_digest, at: iso(2000), decided: "promote", reason: "Checked.", commit: await w.main(), step_down: { from: P_DIGEST } }, () => true);
+  await recordPromotion(w.db.learning, "a", { workflow: NAME, digest: P_DIGEST, at: iso(3000), decided: "promote", reason: "Earlier check.", commit: w.landed.commit }, () => true);
+  await recordPromotion(w.db.learning, "a", { workflow: NAME, digest: S_DIGEST, agent_digest: w.agent_digest, at: iso(4000), decided: "promote", reason: "Checked.", commit: await w.main(), step_down: { from: P_DIGEST } }, () => true);
+  assert.equal(await w.claim({ ...AUDITABLE, trigger: { id: "hook", kind: "webhook" } }), undefined);
 });

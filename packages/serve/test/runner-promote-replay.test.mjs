@@ -27,7 +27,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { startFauxGateway } from "./fixtures/faux-gateway.mjs";
-import { landWorkflows, readmeOf, startAt } from "./learned-workflow-seed-support.mjs";
+import { currentDigest, landWorkflows, readmeOf, startAt } from "./learned-workflow-seed-support.mjs";
 import { raw } from "./store-target.mjs";
 
 const { openSqliteStore } = await import("../dist/store/sqlite/store.js");
@@ -551,7 +551,7 @@ async function landRevision(w, runId, flow, seed) {
  *  is checked on the agent's six earlier runs. */
 async function championWorld(t, opts = {}) {
   const w = await world(t, opts);
-  await recordPromotion(w.server.learning, "agent-1", { workflow: "answer", digest: DIGEST, at: new Date().toISOString(), decided: "promote", reason: "promoted", commit: w.seed }, (was) => was === undefined);
+  await recordPromotion(w.server.learning, "agent-1", { workflow: "answer", digest: DIGEST, at: new Date().toISOString(), decided: "promote", agent_digest: await currentDigest(w.server, "agent-1"), reason: "promoted", commit: w.seed }, (was) => was === undefined);
   const served = await w.start("run-1", "What is six times seven");
   assert.deepEqual([served.metrics?.path, served.metrics?.workflow_digest], ["workflow", DIGEST], "the champion serves");
   await landRevision(w, "compile-1", revisedFlow, w.seed);
@@ -732,7 +732,7 @@ test("a run pinned to an older revision, launched after the newest one's check s
 test("a revision that adds a required input field leaves its champion serving the inputs the champion takes", { timeout: 180_000 }, async (t) => {
   const w = await world(t, { prior: 0 });
   const { server, start, seed } = w;
-  await recordPromotion(server.learning, "agent-1", { workflow: "answer", digest: DIGEST, at: new Date().toISOString(), decided: "promote", reason: "promoted", commit: seed }, (was) => was === undefined);
+  await recordPromotion(server.learning, "agent-1", { workflow: "answer", digest: DIGEST, at: new Date().toISOString(), decided: "promote", agent_digest: await currentDigest(server, "agent-1"), reason: "promoted", commit: seed }, (was) => was === undefined);
   // The revision asks for a locale too: a run with a question alone does not fit it, and does fit the champion.
   const wide = { ...answerFlow, schemas: { ...answerFlow.schemas, In: { type: "object", required: ["question", "locale"], properties: { question: { type: "string" }, locale: { type: "string" } } } } };
   await landRevision(w, "compile-1", wide, seed);
@@ -743,7 +743,7 @@ test("a revision that adds a required input field leaves its champion serving th
 test("a held revision whose input the champion does not take: the agent takes the run, and its learned_workflow tool runs the champion, never the held revision", { timeout: 180_000 }, async (t) => {
   const w = await world(t, { prior: 0 });
   const { server, gw, logs, seed, dir, ended, launchOf } = w;
-  await recordPromotion(server.learning, "agent-1", { workflow: "answer", digest: DIGEST, at: new Date().toISOString(), decided: "promote", reason: "promoted", commit: seed }, (was) => was === undefined);
+  await recordPromotion(server.learning, "agent-1", { workflow: "answer", digest: DIGEST, at: new Date().toISOString(), decided: "promote", agent_digest: await currentDigest(server, "agent-1"), reason: "promoted", commit: seed }, (was) => was === undefined);
   // The revision on the folder's main takes a `query` where the champion takes a `question`; its check held it.
   const renamed = { ...answerFlow, schemas: { ...answerFlow.schemas, In: { type: "object", required: ["query"], properties: { query: { type: "string" } } } } };
   await landRevision(w, "compile-1", renamed, seed);

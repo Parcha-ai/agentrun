@@ -23,7 +23,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { startFauxGateway } from "./fixtures/faux-gateway.mjs";
-import { landWorkflows, putPromotions, readmeOf, startAt } from "./learned-workflow-seed-support.mjs";
+import { currentDigest, landWorkflows, putPromotions, readmeOf, startAt } from "./learned-workflow-seed-support.mjs";
 import { hookServer } from "./trigger-support.mjs";
 import { CORRECTED_HOLD } from "../dist/runner/promotion.js";
 import { runLearningEnd } from "../dist/store-reads/learning.js";
@@ -459,7 +459,7 @@ for (const [name, champion, heldText, refusing, keeping] of HELD_CASES) for (con
   if (champion) {
     // Promoted at the save that landed it (the record's commit, where its champion's text is read), then main revised.
     const landed = (await w.server.learning.seed("agent-1")).save.id;
-    await recordPromotion(w.server.learning, "agent-1", { workflow: "answer", digest: DIGEST, commit: landed, at: at(), decided: "promote", reason: "promoted", check: { ...bar, attempt: 1, n: 5, alone: 5, agreed: 5 } }, () => true);
+    await recordPromotion(w.server.learning, "agent-1", { workflow: "answer", digest: DIGEST, commit: landed, at: at(), decided: "promote", agent_digest: await currentDigest(w.server, "agent-1"), reason: "promoted", check: { ...bar, attempt: 1, n: 5, alone: 5, agreed: 5 } }, () => true);
     await landRevision(w.server, answerFlow(REVISED), "land-revision");
   }
   await recordPromotion(w.server.learning, "agent-1", { workflow: "answer", digest: champion ? DIGEST_2 : DIGEST, at: at(), decided: "hold", reason: "held", check: { ...bar, attempt: 1, n: 5, alone: 4, agreed: 2 } }, () => true);

@@ -1384,7 +1384,7 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
   const firstChoice = learned.choice;
   // A replay run's call nodes: reads live through a cache seeded from the graded run's recorded calls, writes only ever
   // answered from that recording (runner/promotion.ts replayCallsOver, learn/replay-calls.ts).
-  const replay = learned.recorded ? await replayCallsOver(deps.store, claim.runId, new Map(learned.recorded)) : undefined;
+  const replay = learned.recorded === undefined ? undefined : await replayCallsOver(deps.store, claim.runId, learned.recorded && new Map(learned.recorded));
   const { serve: workflowFirst, revise: workflowRevise } = firstChoice;
   // The tool runs what serves, never a revision not promoted (runner/promotion.ts toolFlowsFor).
   const workflows = learned.workflows;

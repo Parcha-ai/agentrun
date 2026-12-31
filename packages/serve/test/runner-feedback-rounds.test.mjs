@@ -14,7 +14,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { startFauxGateway } from "./fixtures/faux-gateway.mjs";
-import { landWorkflows, startAt } from "./learned-workflow-seed-support.mjs";
+import { currentDigest, landWorkflows, startAt } from "./learned-workflow-seed-support.mjs";
 
 /** Who each run here was started for (run-caller.ts): one caller, so each run learns from the others. */
 const CALLER = "token:default";
@@ -114,7 +114,7 @@ async function world(t, { wrong = new Set(), calls = new Set(), reads = new Set(
   const seed = await landWorkflows(dir, "agent-1", learned ? FLOWS : []);
   // `answer` passed its check when it landed (runner/promotion.ts): the stream reads its grades, never a check of its own.
   const digest = workflowDigest({ workflow: JSON.stringify(answerFlow) });
-  const promote = () => recordPromotion(server.learning, "agent-1", { workflow: "answer", digest, at: new Date().toISOString(), decided: "promote", reason: "checked before the stream", check: { compile_after: 20, agree_min: 0.8, alone_min: 0.7, attempt: 1, n: 5, agreed: 5, alone: 5 } }, () => true);
+  const promote = async () => recordPromotion(server.learning, "agent-1", { workflow: "answer", digest, at: new Date().toISOString(), decided: "promote", agent_digest: await currentDigest(server, "agent-1"), reason: "checked before the stream", check: { compile_after: 20, agree_min: 0.8, alone_min: 0.7, attempt: 1, n: 5, agreed: 5, alone: 5 } }, () => true);
   if (learned && promoted) await promote();
   const price =(_model, usage) => ((usage.input ?? 0) * 3 + (usage.output ?? 0) * 15) / 1e6;
   const deps = { env: {}, data: dir, journal: (claim) => store.journal(claim), store, sealKey: SEAL_KEY, computerForClaim: async () => ({ release: async () => {} }), log: () => {} };

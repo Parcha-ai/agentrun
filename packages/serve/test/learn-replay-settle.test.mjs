@@ -18,7 +18,8 @@ import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { commitWrites } from "@earendil-works/pi-durable/testing";
 import { landWorkflows, startAt } from "./learned-workflow-seed-support.mjs";
 
-const { openSqliteStore } = await import("../dist/store/sqlite/store.js");
+import { serverStoreOnTarget } from "./store-target.mjs";
+const { openStore } = await import("../dist/store/index.js");
 const { askReplay, promotionGate, replayView } = await import("../dist/runner/promotion.js");
 const { launchBody } = await import("../dist/run-launch.js");
 const { sealRunMcpAuth } = await import("../dist/store/seal.js");
@@ -46,7 +47,9 @@ const FIXED = () => "42";
  *  test sets (`replayRun`): rows and launches the read reads, never run. `now` moves with `clock.at`. */
 async function world(t, { graded = 5, denied = [] } = {}) {
   const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "learn-replay-settle-"));
-  let store = await openSqliteStore({ dataDir: dir, role: "server" });
+  await serverStoreOnTarget();
+  const open = () => openStore({ dataDir: dir, role: "server" });
+  let store = await open();
   t.after(async () => {
     await store.close().catch(() => {});
     rmSync(dir, { recursive: true, force: true });
@@ -62,7 +65,7 @@ async function world(t, { graded = 5, denied = [] } = {}) {
   const creates = { left: undefined };
   /** Replay run `id` of graded run `of`: `state` (ended: its `outcome`), what it cost (`costUsd`, null: unknown), its
    *  answer step's guard p, read record-only (`p`; none: no guard row). */
-  const replayRun = (id, of, { state = "ended", outcome = "answered", costUsd = 0.01, p } = {}) => fake.set(id, { of, state, outcome, costUsd, guards: p === undefined ? [] : [{ node: "answer", signal: "self", self: p, p, threshold: 0.8, escalated: false }] });
+  const replayRun = (id, of, { state = "ended", outcome = "answered", costUsd = 0.01, p, actions, skipped } = {}) => fake.set(id, { of, state, outcome, costUsd, actions, skipped, guards: p === undefined ? [] : [{ node: "answer", signal: "self", self: p, p, threshold: 0.8, escalated: false }] });
   const runsOf = (inner) => {
     const runs = Object.create(inner.runs);
     for (const key of Object.getOwnPropertyNames(Object.getPrototypeOf(inner.runs) ?? {})) if (typeof inner.runs[key] === "function" && key !== "constructor") runs[key] = inner.runs[key].bind(inner.runs);
@@ -74,7 +77,7 @@ async function world(t, { graded = 5, denied = [] } = {}) {
       }
       if (old.has(id)) return { id, agentId: "agent-1", revisionId: "rev-1", state: "ended", outcome: null, metrics: { path: "agent" }, archivedAt: null, importedFrom: null, costUsd: 0.01, startedAt: 1, endedAt: 2 };
       const one = fake.get(id);
-      return one ? { id, agentId: "agent-1", revisionId: "rev-1", state: one.state, metrics: { path: "replay", replay: { outcome: one.outcome }, guards: one.guards }, archivedAt: null, importedFrom: null, costUsd: one.costUsd, startedAt: 1, endedAt: 2 } : inner.runs.get(id);
+      return one ? { id, agentId: "agent-1", revisionId: "rev-1", state: one.state, metrics: { path: "replay", replay: { outcome: one.outcome, actions: one.actions, skipped: one.skipped }, guards: one.guards }, archivedAt: null, importedFrom: null, costUsd: one.costUsd, startedAt: 1, endedAt: 2 } : inner.runs.get(id);
     };
     runs.launch = async (id) => {
       if (old.has(id)) return { runId: id, body: old.get(id), sealed: null, createdAt: 1 };
@@ -128,7 +131,7 @@ async function world(t, { graded = 5, denied = [] } = {}) {
   }, (was) => was?.decided !== "replaying");
   const reopen = async () => {
     await store.close();
-    store = await openSqliteStore({ dataDir: dir, role: "server" });
+    store = await open();
   };
   const records = async () => promotionsOf(store.learning, "agent-1");
   const read = (id) => replayView(ask(), "answer", DIGEST, id);
@@ -289,4 +292,68 @@ test("an owner's replay skips the inputs of runs whose start denied tools; with 
   await recordPromotion(held.store().learning, "agent-1", { workflow: "answer", digest: DIGEST, at: "t1", decided: "hold", reason: "r", inputs: ["graded-0", "graded-1", "graded-2", "graded-3", "graded-4"] }, () => true);
   assert.equal((await askReplay(held.ask(), "answer", DIGEST, "held")).inputs, 3, "graded-1 and graded-3, named by the last check, are passed over");
   assert.deepEqual([...(await held.records()).at(-1).inputs].sort(), ["graded-0", "graded-2", "graded-4"]);
+});
+
+const sent = { matched: ["email_send"], missing: [] };
+const omitted = { missing: ["email_send"], matched: [] };
+const skipped = { outcome: "skipped_write", skipped: { tool: "email_send", step: "send" } };
+
+async function decision(t, inputs, attempt = 1) {
+  const w = await world(t, { graded: inputs.length });
+  const runs = [];
+  for (const [i, input] of inputs.entries()) {
+    const id = `check-${i}`;
+    runs.push(id);
+    w.replayRun(id, w.gradedRuns[i], input);
+    await w.said(w.gradedRuns[i], FIXED());
+    await w.said(id, FIXED());
+  }
+  await w.reserve("check", runs, { check: { compile_after: inputs.length, agree_min: 0.8, alone_min: 0.7, attempt } });
+  return w.read("check");
+}
+
+test("every answered input must account for its recorded actions", async t => {
+  const view = await decision(t, [...Array(19).fill({ actions: sent }), { actions: omitted }]);
+  assert.equal(view.decided, "hold");
+  assert.match(view.reason, /email_send/);
+  assert.equal((await decision(t, [{ actions: sent }])).decided, "promote");
+});
+
+test("a skipped write needs a matching call on another judged input", async t => {
+  assert.equal((await decision(t, [skipped, { actions: { matched: ["other"], missing: [] } }])).decided, "hold");
+  assert.equal((await decision(t, [skipped, { actions: sent }])).decided, "promote");
+});
+
+test("a revision after a hand-back still needs to make the recorded call", async t => {
+  assert.equal((await decision(t, [{ outcome: "handed_back", actions: omitted }])).decided, "hold");
+  const view = await decision(t, [{ actions: omitted }], 2);
+  assert.equal(view.decided, "hold");
+  assert.match(view.reason, /email_send/);
+});
+
+test("an unreadable recording holds a check for an agent that can act", async t => {
+  const view = await decision(t, [{ actions: { unreadable: true, matched: [], missing: [] } }]);
+  assert.equal(view.decided, "hold");
+  assert.match(view.reason, /recording/);
+});
+
+test("the check counts each successful send and excludes failed calls and reads", async t => {
+  const { recordedCalls, replayCalls, toolClassOf } = await import("../dist/learn/replay-calls.js");
+  const journal = names => names.flatMap((name, index) => [
+    { kind: "pi.assistant", model: [{ content: [{ type: "toolCall", name, id: String(index), arguments: {} }] }] },
+    { kind: "pi.tool-result", model: [{ toolCallId: String(index), isError: index === 2, details: {} }] },
+  ]);
+  const calls = journal(["email_send", "email_send", "email_send", "web_fetch"]);
+  const replay = replayCalls(recordedCalls(calls), toolClassOf);
+  const send = () => replay.call({ tool: "email_send", label: "send" }, {}, assert.fail);
+  await send();
+  assert.equal((await decision(t, [{ actions: replay.actions }])).decided, "hold");
+  await send();
+  assert.equal((await decision(t, [{ actions: replay.actions }])).decided, "promote");
+  const other = replayCalls(recordedCalls(journal(["mcp:mail/send", "computer_click"])),
+    tool => toolClassOf(tool, () => ({})), new Map([["mcp__mail__send", "mcp:mail/send"]]));
+  const view = await decision(t, [{ actions: other.actions }]);
+  assert.equal(view.decided, "hold");
+  assert.match(view.reason, /send/);
+  assert.match(view.reason, /computer_click/);
 });

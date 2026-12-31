@@ -69,8 +69,8 @@ async function codexSpec(t, { toolSettings, toolQuotas }) {
     rmSync(dir, { recursive: true, force: true });
   });
   const sha = await landWorkflows(dir, AGENT, FLOWS);
-  await promoteChecked(server, AGENT, FLOWS);
   await server.agents.create({ id: AGENT, name: "Agent" }, { id: "rev-1", kind: "agentic", body: { instructions: "Answer.", harness: "codex", tools: GRANTED, learning: true, toolSettings } });
+  await promoteChecked(server, AGENT, FLOWS);
   const launch = { input: { content: "Fetch it." }, title: "t", place: { mode: "runner" }, harness: "codex", model: { provider: "openai", modelId: "gpt-6.1-sol" }, learning: startAt(sha), ...(toolQuotas ? { toolQuotas } : {}) };
   await server.runs.create({ id: "run-1", agentId: AGENT, revisionId: "rev-1" }, { body: launch });
   await server.flush?.();

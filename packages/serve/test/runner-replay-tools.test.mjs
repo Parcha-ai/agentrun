@@ -21,12 +21,13 @@ import { landWorkflows, startAt } from "./learned-workflow-seed-support.mjs";
 /** Who each run here was started for (run-caller.ts): one caller, so each run learns from the others. */
 const CALLER = "token:default";
 
-const { openSqliteStore, sealRunMcpAuth } = await import("../dist/store/index.js");
+import { serverStoreOnTarget } from "./store-target.mjs";
+const { openStore, sealRunMcpAuth } = await import("../dist/store/index.js");
 const { startRunner } = await import("../dist/runner/runner.js");
 const { createAdapterLoop } = await import("../dist/runner/adapter-loop.js");
 const { adapterRunSpecFromLaunch } = await import("../dist/runner/adapter-run-spec.js");
 const { readLaunchBody } = await import("../dist/run-launch.js");
-const { promotionsOf } = await import("../dist/learn/promote.js");
+const { promotionsOf, recordPromotion } = await import("../dist/learn/promote.js");
 const { seedOf } = await import("../dist/learning.js");
 
 const SEAL_KEY = Buffer.alloc(32, 9);
@@ -79,11 +80,12 @@ function captureLines(t) {
 
 /** An agent granted the fake server's add and delete_thing (per_run: every call needs the token a run is handed), that
  *  learned `tidy`; `prior` real runs of it before, each deleting a thing (`deletes` of the one its job names). */
-async function world(t, { prior = 5, deletes = (id) => id, tools = [ADD, DELETE] } = {}) {
+async function world(t, { prior = 5, deletes = (id) => id, tools = [ADD, DELETE], workflow = flow, learning = true } = {}) {
   const lines = captureLines(t);
   const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "runner-replay-tools-"));
-  const server = await openSqliteStore({ dataDir: dir, role: "server" });
-  const store = await openSqliteStore({ dataDir: dir, role: "runner" });
+  await serverStoreOnTarget();
+  const server = await openStore({ dataDir: dir, role: "server" });
+  const store = await openStore({ dataDir: dir, role: "runner" });
   const fake = await startFakeMcp({ token: TOKEN });
   // The agent's model: a job names its thing (`job <n>: delete <id>`); it deletes `deletes(id)` once, then says the sum.
   const gw = await startFauxGateway({
@@ -105,8 +107,8 @@ async function world(t, { prior = 5, deletes = (id) => id, tools = [ADD, DELETE]
     rmSync(dir, { recursive: true, force: true });
   });
   await server.mcp.put({ name: "fake", url: fake.url, auth: "per_run", tools, sealed: null });
-  await server.agents.create({ id: "agent-1", name: "Tidies" }, { id: "rev-1", kind: "agentic", body: { instructions: "Delete the thing, say the sum.", tools: ["mcp:fake/add", "mcp:fake/delete_thing"], toolSettings: { "mcp:fake/*": { permission: "allow" } }, learning: true } });
-  const seed = await landWorkflows(dir, "agent-1", FLOWS);
+  await server.agents.create({ id: "agent-1", name: "Tidies" }, { id: "rev-1", kind: "agentic", body: { instructions: "Delete the thing, say the sum.", tools: ["mcp:fake/add", "mcp:fake/delete_thing"], toolSettings: { "mcp:fake/*": { permission: "allow" } }, learning } });
+  const seed = await landWorkflows(server, "agent-1", [{ ...FLOWS[0], workflow }]);
   const handed = (id) => sealRunMcpAuth(SEAL_KEY, id, { fake: { headers: { authorization: `Bearer ${TOKEN}` }, origin: new URL(fake.url).origin } });
   const inputOf = (n, id) => ({ content: `job ${n}: delete ${id}, then say the sum ${n + n + 1}`, a: n, b: n + 1, id });
   const launchOf = (n, id, learning) => ({ input: inputOf(n, id), title: `job ${n}`, place: { mode: "runner" }, caller: CALLER, model: { provider: "anthropic", modelId: MODEL }, ...(learning ? { learning: startAt(learning) } : {}) });
@@ -202,4 +204,32 @@ test("an MCP tool its server lists with no annotations stops every input: held, 
   const decided = (await promotionsOf(server.learning, "agent-1")).at(-1);
   assert.deepEqual({ decided: decided.decided, n: decided.check.n, skipped_write: decided.check.outcomes.skipped_write, skipped_tools: decided.check.skipped_tools, stopped: decided.check.stopped }, { decided: "hold", n: 0, skipped_write: 5, skipped_tools: [{ tool: "mcp:fake/add", inputs: 5, no_read_only_hint: true }], stopped: true });
   assert.equal(decided.reason, "nothing to check it on: 5 inputs skipped because add has no readOnlyHint, so replay can't run it: if it only reads, mark it read-only in the MCP server. It is not promoted, and it stops: nothing compiles again until a correction or compile_after new runs of the agent's own restart it");
+});
+
+test("the check requires the recorded action even when the sum agrees", async t => {
+  const workflow = { ...flow, root: { ...flow.root, steps: flow.root.steps.slice(0, 2) } };
+  const { server, start, replaysEnded } = await world(t, { prior: 1, workflow });
+  await start("run-1", 7, "thing-7");
+  const [row] = await replaysEnded(1);
+  assert.equal(row.metrics.replay.outcome, "answered");
+  const second = await start("run-2", 8, "thing-8");
+  assert.equal(second.metrics.path, "agent");
+  const held = (await promotionsOf(server.learning, "agent-1")).find(one => one.decided === "hold");
+  assert.match(held.reason, /delete_thing/);
+  assert.deepEqual(row.metrics.replay.actions.missing, ["mcp:fake/delete_thing"]);
+});
+
+test("one fresh replay restores an earlier promotion without compiling", async t => {
+  const { workflowDigest } = await import("../dist/runner/workflow-first.js");
+  const { server, seed, start, replaysEnded } = await world(t, { prior: 1, learning: { serve_after: 1 } });
+  const digest = workflowDigest({ workflow: JSON.stringify(flow) });
+  await recordPromotion(server.learning, "agent-1", { workflow: flow.name, digest, commit: seed, at: new Date(0).toISOString(), decided: "promote", reason: "Checked." }, () => true);
+  assert.equal((await start("run-1", 7, "thing-7")).metrics.path, "agent");
+  const [replay] = await replaysEnded(1);
+  assert.deepEqual(replay.metrics.replay.actions.matched, ["mcp:fake/delete_thing"]);
+  assert.equal((await start("run-2", 8, "thing-8")).metrics.path, "workflow");
+  assert.equal((await start("run-3", 9, "thing-9")).metrics.path, "workflow");
+  const records = await promotionsOf(server.learning, "agent-1");
+  assert.deepEqual(records.map(one => one.decided), ["promote", "replaying", "promote"]);
+  assert.match(records.at(-1).agent_digest, /^[a-f0-9]{64}$/);
 });

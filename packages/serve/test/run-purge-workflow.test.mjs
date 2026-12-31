@@ -15,7 +15,8 @@ import { learningOf } from "../dist/learn/rows.js";
 import { settleAudits } from "../dist/runner/audit.js";
 import { launchBody } from "../dist/run-launch.js";
 import { ended, learningAt, learningText, putLearning, started } from "./learn-support.mjs";
-import { putPromotions } from "./learned-workflow-seed-support.mjs";
+import { sdkDigest } from "../dist/learn/promote.js";
+import { currentDigest, putPromotions } from "./learned-workflow-seed-support.mjs";
 import { until } from "./runner-support.mjs";
 import { storeOn } from "./store-helpers.mjs";
 import { atTestEnd, dropSchema, freshSchema, PG_URL, raw } from "./store-target.mjs";
@@ -70,6 +71,10 @@ async function endedRuns(api, store, agentId, runIds, make = true) {
 }
 
 /** A promotion record of `workflow` at `digest`, decided `decided`, read at save `commit`. */
+async function putChecked(store, id, items, start) {
+  const agent_digest = start ? sdkDigest(start) : await currentDigest(store, id);
+  return putPromotions(store, id, items.map(item => ({ ...item, agent_digest })));
+}
 const recordOf = (workflow, digest, decided, commit, extra = {}) => ({ workflow, digest, at: new Date().toISOString(), decided, reason: `checked: ${decided === "promote" ? "promoted" : decided}`, ...(commit ? { commit } : {}), ...extra });
 
 /** Waits for the shadow audit of served run `runId`: it writes its result row after the run has ended, so a snapshot
@@ -118,7 +123,7 @@ test("a purge takes the purged run's workflow out of the learning: both its file
   } finally {
     await db.close();
   }
-  await putPromotions(store, "keeper", [recordOf("answer", digestOf(v1), "promote", merge), recordOf("solo", digestOf(solo), "promote", merge)]);
+  await putChecked(store, "keeper", [recordOf("answer", digestOf(v1), "promote", merge), recordOf("solo", digestOf(solo), "promote", merge)]);
 
   /** A run of the agent on an input solo takes: the learned workflow it was served first (its digest), or null. */
   const nextRun = async (question) => {
@@ -209,7 +214,7 @@ test("a purge leaves the version another run wrote before the purged run's held 
   // ask reads the learning as that merge read it, its parent, where answer was `gone`'s v2.
   await learned(store, "holder", (learning) => learningCommit(learning, { runId: replayed, round: 3, reason: "It learned other.", files: [{ path: "workflows/other/workflow.json", text: JSON.stringify(topicFlow("Answer by topic.")) }, readmeOf("other")] }));
   const check = { compile_after: 5, agree_min: 0.8, alone_min: 0.7, attempt: 1, n: 5, alone: 4, agreed: 2 };
-  await putPromotions(store, "holder", [recordOf("answer", digestOf(v1[path]), "promote", champion), recordOf("answer", digestOf(v2[path]), "hold", revised, { check })]);
+  await putChecked(store, "holder", [recordOf("answer", digestOf(v1[path]), "promote", champion), recordOf("answer", digestOf(v2[path]), "hold", revised, { check })]);
 
   const { compileAskOf } = await import("../dist/runner/learning-end.js");
   /** The compile ask run Q builds at its end, the one `replayed` builds again for its round, and the champion the
@@ -263,7 +268,7 @@ async function pendingAudit(t) {
   const commit = await learned(store, agentId, (learning) => learningCommit(learning, { runId: "writer", reason: "Learn answer.", files: filesOf("in whole numbers") }));
   const digest = digestOf(answerAt("in whole numbers")["workflows/answer/workflow.json"]);
   const promotion = recordOf("answer", digest, "promote", commit);
-  await putPromotions(store, agentId, [promotion]);
+  await putChecked(store, agentId, [promotion]);
   const common = { workflow: "answer", digest, promoted_at: promotion.at, at: promotion.at };
   await addAuditLines(store.learning, agentId, [
     { ...common, run: "neighbor", source: "shadow", shadow_run: "audit.neighbor", agreed: null, served_cost: 0.1, shadow_cost: 0.1 },
@@ -358,7 +363,7 @@ test("a purge of a run that put a workflow's earlier bytes back leaves the earli
   const champion = await learned(store, "undone", (learning) => learningCommit(learning, { runId: first, reason: "It learned answer.", files: filesOf("in whole numbers") }));
   await learned(store, "undone", (learning) => learningCommit(learning, { runId: gone, round: 1, reason: "It revised answer.", files: filesOf(mark) }));
   await learned(store, "undone", (learning) => learningCommit(learning, { runId: gone, round: 2, reason: "It put answer back.", files: filesOf("in whole numbers") }));
-  await putPromotions(store, "undone", [recordOf("answer", digestOf(v1[path]), "promote", champion)]);
+  await putChecked(store, "undone", [recordOf("answer", digestOf(v1[path]), "promote", champion)]);
   const reads = async (question) => {
     const file = await api("GET", `/agents/undone/learning/files/${encodeURIComponent(path)}`);
     const now = await servedNow(api, store, "undone", question, { audited: true });
@@ -395,7 +400,7 @@ test("a purge of the champion's run leaves the version before it, and the earlie
   const crowned = await learned(store, "crowned", (learning) => learningCommit(learning, { runId: gone, reason: "It revised answer.", files: filesOf(mark) }));
   // Each promotion's check, on its own number of inputs, so the cost read names whose it reads.
   const checked = (n) => ({ compile_after: 5, agree_min: 0.8, alone_min: 0.7, attempt: 1, n, alone: n, agreed: n - 1 });
-  await putPromotions(store, "crowned", [recordOf("answer", digestOf(v1[path]), "promote", kept, { check: checked(10) }), recordOf("answer", digestOf(v2[path]), "promote", crowned, { check: checked(20) })]);
+  await putChecked(store, "crowned", [recordOf("answer", digestOf(v1[path]), "promote", kept, { check: checked(10) }), recordOf("answer", digestOf(v2[path]), "promote", crowned, { check: checked(20) })]);
   const { compileAskOf } = await import("../dist/runner/learning-end.js");
   const reads = async (question) => {
     const view = (await api("GET", "/agents/crowned/learning")).body;
@@ -419,7 +424,7 @@ test("a purge of the champion's run leaves the version before it, and the earlie
   // A revision `later` promotes after the purge is the champion over v1.
   const v3 = answerAt("in tens");
   const promoted = await learned(store, "crowned", (learning) => learningCommit(learning, { runId: later, reason: "It revised answer.", files: filesOf("in tens") }));
-  await store.learning.addRecord("crowned", "promotion", { runId: null, workflow: "answer", digest: digestOf(v3[path]), data: recordOf("answer", digestOf(v3[path]), "promote", promoted) });
+  await store.learning.addRecord("crowned", "promotion", { runId: null, workflow: "answer", digest: digestOf(v3[path]), data: recordOf("answer", digestOf(v3[path]), "promote", promoted, { agent_digest: await currentDigest(store, "crowned") }) });
   assert.deepEqual(await reads("What is six times six?"), { holds: false, champion: promoted, served: digestOf(v3[path]) }, "a revision promoted after the purge is the champion and serves, not v1");
 });
 
@@ -442,7 +447,7 @@ test("a check that outlives the purge of its revision's run lands no promote for
   const { secretsShown } = await import("../dist/learning.js");
   const bar = { compile_after: 5, agree_min: 0.8, alone_min: 0.7, attempt: 1 };
   const replay = { commit: revised, runs: ["late-replay-1"], replay_id: "late-replay" };
-  await putPromotions(store, "late", [recordOf("answer", digestOf(v1[path]), "promote", kept), { ...recordOf("answer", digestOf(v2[path]), "replaying", null, { check: bar, ...replay }), reason: "checking" }]);
+  await putChecked(store, "late", [recordOf("answer", digestOf(v1[path]), "promote", kept), { ...recordOf("answer", digestOf(v2[path]), "replaying", null, { check: bar, ...replay }), reason: "checking" }]);
   assert.equal((await api("DELETE", `/runs/${gone}`)).status, 204);
 
   // v2's check lands now, every input answered alone and agreed.
@@ -468,7 +473,7 @@ test("a purge of a champion's run that was held since leaves the earlier champio
   const kept = await learned(store, "reheld", (learning) => learningCommit(learning, { runId: first, reason: "It learned answer.", files: filesOf("in whole numbers") }));
   const crowned = await learned(store, "reheld", (learning) => learningCommit(learning, { runId: gone, reason: "It revised answer.", files: filesOf(mark) }));
   const { DSL_REFUSES } = await import("../dist/runner/promotion.js");
-  await putPromotions(store, "reheld", [
+  await putChecked(store, "reheld", [
     recordOf("answer", digestOf(v1[path]), "promote", kept),
     recordOf("answer", digestOf(v2[path]), "promote", crowned),
     { ...recordOf("answer", digestOf(v2[path]), "hold", crowned), reason: `${DSL_REFUSES}: a node it names is gone` },
@@ -513,7 +518,7 @@ test("a hold a check decides after its revision's run is purged writes nothing a
   const revised = await learned(store, "rehold", (learning) => learningCommit(learning, { runId: "rehold-gone", reason: "It revised answer.", files: filesOf("in words") }));
   const bar = { compile_after: 5, agree_min: 0.8, alone_min: 0.7, attempt: 1 };
   const replay = { commit: revised, runs: ["rehold-replay-1"], replay_id: "rehold-replay" };
-  await putPromotions(store, "rehold", [recordOf("answer", digestOf(v1[path]), "promote", kept), { ...recordOf("answer", digestOf(v2[path]), "replaying", null, { check: bar, ...replay }), reason: "checking" }]);
+  await putChecked(store, "rehold", [recordOf("answer", digestOf(v1[path]), "promote", kept), { ...recordOf("answer", digestOf(v2[path]), "replaying", null, { check: bar, ...replay }), reason: "checking" }]);
   assert.equal((await api("DELETE", "/runs/rehold-gone")).status, 204);
   assert.deepEqual((await onMain(store, "rehold")).files, v1, "the learning holds answer v1");
 
@@ -580,7 +585,7 @@ test("a run's DELETE takes its learning from its own agent's alone: another agen
   await learned(store, "scope-mine", (learning) => learningCommit(learning, { runId: "scope-run", reason: "It learned answer.", files: filesOf("MINEWORD"), correction: "MINEWORD line." }));
   await learned(store, "scope-theirs", (learning) => learningCommit(learning, { runId: "scope-run", reason: "It learned answer.", files: filesOf("THEIRWORD"), correction: "THEIRWORD line." }));
   const digest = digestOf(answerAt("THEIRWORD")["workflows/answer/workflow.json"]);
-  await putPromotions(store, "scope-theirs", [recordOf("answer", digest, "promote", null)]);
+  await putChecked(store, "scope-theirs", [recordOf("answer", digest, "promote", null)]);
   const theirs = await heldOf(store, "scope-theirs");
   assert.equal((await api("DELETE", "/runs/scope-run")).status, 204);
   assert.doesNotMatch(await learningText(store, "scope-mine"), /MINEWORD/);
@@ -664,7 +669,7 @@ test("an SDK start sent again never answers a workflow a purged run wrote: its r
   await endedRuns(api, store, id, [writer, "sdk-other"], false);
   const merge = await learned(store, id, (learning) => learningCommit(learning, { runId: writer, reason: "It learned status.", files: [{ path: "workflows/status/workflow.json", text: v1 }, { path: "workflows/status/README.md", text: "---\nname: status\ndescription: Read release status.\n---\n" }] }));
   const next = await learned(store, id, (learning) => learningCommit(learning, { runId: "sdk-other", reason: "It waits longer.", files: [{ path: "workflows/status/workflow.json", text: v2 }, { path: "workflows/status/README.md", text: "---\nname: status\ndescription: Read release status.\n---\n" }] }));
-  await putPromotions(store, id, [recordOf("status", digestOf(v1), "promote", merge), recordOf("status", digestOf(v2), "hold", next)]);
+  await putChecked(store, id, [recordOf("status", digestOf(v1), "promote", merge), recordOf("status", digestOf(v2), "hold", next)], body);
   const start = async (key) => {
     const res = await api("POST", `/agents/${id}/sdk-runs`, body, { "Idempotency-Key": key });
     return res.status === 201 ? { status: 201, workflows: res.body.learning.workflows.map(({ workflow }) => digestOf(workflow)) } : { status: res.status, code: res.body?.error?.code, run: res.body?.error?.details?.run_id };
@@ -693,7 +698,7 @@ test("an SDK start whose champion's writer is purged between its text read and i
   const readme = { path: "workflows/status/README.md", text: "---\nname: status\ndescription: Read release status.\n---\n" };
   const merge = await learned(store, id, (learning) => learningCommit(learning, { runId: writer, reason: "It learned status.", files: [{ path: "workflows/status/workflow.json", text: v1 }, readme] }));
   const next = await learned(store, id, (learning) => learningCommit(learning, { runId: "sdk-racing-other", reason: "It waits longer.", files: [{ path: "workflows/status/workflow.json", text: v2 }, readme] }));
-  await putPromotions(store, id, [recordOf("status", digestOf(v1), "promote", merge), recordOf("status", digestOf(v2), "hold", next)]);
+  await putChecked(store, id, [recordOf("status", digestOf(v1), "promote", merge), recordOf("status", digestOf(v2), "hold", next)], body);
   // The purge lands right after the selection's first read at the champion's save: its text read, its writer not yet.
   // SdkRuns over this store, whose itemsAt purges the writer at that read (the start's selection, as the route calls it).
   const { SdkRuns } = await import("../dist/sdk/runs.js");
@@ -708,7 +713,7 @@ test("an SDK start whose champion's writer is purged between its text read and i
     return at;
   } } });
   const sdk = new SdkRuns(Object.create(store, { learning: { value: learning } }), data, "sdk-secret");
-  const selected = await sdk.selectedWorkflows(id, next, sdkWorkflowManifest([tool], undefined));
+  const selected = await sdk.selectedWorkflows(id, next, sdkWorkflowManifest([tool], undefined), sdkDigest(body));
   assert.ok(purged, "the purge ran inside the selection's reads");
   const delivered = selected.workflows.map((flow) => [digestOf(typeof flow.workflow === "string" ? flow.workflow : JSON.stringify(flow.workflow)), selected.writers.get(flow) ?? null]);
   assert.deepEqual(delivered.filter(([digest]) => digest === digestOf(v1)), [], `the purged run's v1 is not delivered, as no run's or any: ${JSON.stringify(delivered)}`);
@@ -727,7 +732,7 @@ test("an SDK start whose selection sees a normal save land during every read is 
   await endedRuns(api, store, id, ["busy-writer"], false);
   const readme = { path: "workflows/status/README.md", text: "---\nname: status\ndescription: Read release status.\n---\n" };
   const merge = await learned(store, id, (learning) => learningCommit(learning, { runId: "busy-writer", reason: "It learned status.", files: [{ path: "workflows/status/workflow.json", text: v1 }, readme] }));
-  await putPromotions(store, id, [recordOf("status", digestOf(v1), "promote", merge)]);
+  await putChecked(store, id, [recordOf("status", digestOf(v1), "promote", merge)], body);
   const { SdkRuns } = await import("../dist/sdk/runs.js");
   const { sdkWorkflowManifest } = await import("../dist/sdk/workflows.js");
   let saves = 0;
@@ -738,7 +743,7 @@ test("an SDK start whose selection sees a normal save land during every read is 
     return at;
   } } });
   const sdk = new SdkRuns(Object.create(store, { learning: { value: learning } }), data, "sdk-secret");
-  const selected = await sdk.selectedWorkflows(id, merge, sdkWorkflowManifest([tool], undefined));
+  const selected = await sdk.selectedWorkflows(id, merge, sdkWorkflowManifest([tool], undefined), sdkDigest(body));
   assert.ok(saves > 0, "a save landed during the selection");
   assert.deepEqual(selected.workflows.map((flow) => digestOf(typeof flow.workflow === "string" ? flow.workflow : JSON.stringify(flow.workflow))), [digestOf(v1)], "the start is given the champion");
 });
@@ -832,7 +837,7 @@ test("a DELETE of a run empties every SDK run's inbox of the workflow text it wr
     await endedRuns(api, store, id, [writer], false);
     const text = JSON.stringify(flowOf(5, label));
     const merge = await learned(store, id, (learning) => learningCommit(learning, { runId: writer, reason: "It learned status.", files: [{ path: "workflows/status/workflow.json", text }, readme] }));
-    await putPromotions(store, id, [recordOf("status", digestOf(text), "promote", merge)]);
+    await putChecked(store, id, [recordOf("status", digestOf(text), "promote", merge)], body);
   };
   const inboxes = async () => JSON.stringify((await store.settings.all({ prefix: "sdk-run:" })).map((row) => row.value));
   await promoted("inbox-writer", "INBOXWORD");
@@ -880,7 +885,7 @@ test("an SDK start names every run whose file it delivers: a DELETE of the run t
   const readme = { path: "workflows/status/README.md", text: "---\nname: status\ndescription: Read release status, READMEWORD.\n---\n" };
   await learned(store, id, (learning) => learningCommit(learning, { runId: "readme-writer", reason: "It learned status.", files: [{ path: "workflows/status/workflow.json", text: v1 }, readme] }));
   const merge = await learned(store, id, (learning) => learningCommit(learning, { runId: "json-writer", reason: "It waits longer.", files: [{ path: "workflows/status/workflow.json", text: v2 }, readme] }));
-  await putPromotions(store, id, [recordOf("status", digestOf(v2), "promote", merge)]);
+  await putChecked(store, id, [recordOf("status", digestOf(v2), "promote", merge)], body);
   const inboxes = async () => JSON.stringify((await store.settings.all({ prefix: "sdk-run:" })).map((row) => row.value));
   const pinned = await api("POST", `/agents/${id}/sdk-runs`, body, { "Idempotency-Key": "pinned" });
   assert.equal(pinned.status, 201, JSON.stringify(pinned.body));
@@ -908,7 +913,7 @@ test("an SDK start pinned before learning rows (its inbox names no writers) neve
   assert.equal((await api("POST", `/agents/${id}/sdk-runs`, body, { "Idempotency-Key": "first" })).status, 201);
   await endedRuns(api, store, id, ["legacy-writer", "bystander"], false);
   const merge = await learned(store, id, (learning) => learningCommit(learning, { runId: "legacy-writer", reason: "It learned status.", files: [{ path: "workflows/status/workflow.json", text: flow }, { path: "workflows/status/README.md", text: "---\nname: status\ndescription: Read release status.\n---\n" }] }));
-  await putPromotions(store, id, [recordOf("status", digestOf(flow), "promote", merge)]);
+  await putChecked(store, id, [recordOf("status", digestOf(flow), "promote", merge)], body);
   const inboxes = async () => JSON.stringify((await store.settings.all({ prefix: "sdk-run:" })).map((row) => row.value));
   const pinned = await api("POST", `/agents/${id}/sdk-runs`, body, { "Idempotency-Key": "pinned" });
   assert.equal(pinned.status, 201, JSON.stringify(pinned.body));

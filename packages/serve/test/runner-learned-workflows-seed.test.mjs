@@ -62,11 +62,11 @@ function listsAnswerOnly(spec) {
 
 /** pi's spec for a learning run whose seed holds FLOWS (`seed`: "landed", or "none": no learning start), of a revision of
  *  `kind` whose definition's `learning` is `learning`. */
-async function piSpec(t, { seed = "landed", kind, promoted = true, learning = true } = {}) {
+async function piSpec(t, { seed = "landed", kind, promoted = true, learning = true, tools = GRANTED } = {}) {
   const launch = {};
   return specFor(t, {
     ...(kind ? { kind } : {}),
-    body: { learning, tools: GRANTED },
+    body: { learning, tools },
     keys: { [SAVED.name]: SAVED.value },
     launch,
     ledger,
@@ -79,7 +79,7 @@ async function piSpec(t, { seed = "landed", kind, promoted = true, learning = tr
 
 /** A CLI harness's spec for a learning run whose seed holds FLOWS, built for its claim as the dispatch builds it (no
  *  session opened), as runner-learning-seed-lay's cliSpec builds it. `log`: the spec's log lines. */
-async function cliSpec(t, harness, { seed = "landed", promoted = true, learning = true } = {}) {
+async function cliSpec(t, harness, { seed = "landed", promoted = true, learning = true, tools = GRANTED } = {}) {
   const dir = scratch("runner-learned-workflows-seed-");
   const server = await openSqliteStore({ dataDir: dir, role: "server" });
   const store = await openSqliteStore({ dataDir: dir, role: "runner" });
@@ -93,9 +93,9 @@ async function cliSpec(t, harness, { seed = "landed", promoted = true, learning 
     rmSync(dir, { recursive: true, force: true });
   });
   const sha = seed === "landed" ? await landWorkflows(dir, AGENT, FLOWS) : undefined;
-  if (seed === "landed" && promoted) await promoteChecked(server, AGENT, FLOWS.filter(({ status }) => !status));
   const model = harness === "claude-agent" ? { provider: "anthropic", modelId: "claude-haiku-5-5" } : { provider: "openai", modelId: "gpt-6.1-sol" };
-  await server.agents.create({ id: AGENT, name: "Agent" }, { id: "rev-1", kind: "agentic", body: { instructions: "Answer.", harness, tools: GRANTED, learning } });
+  await server.agents.create({ id: AGENT, name: "Agent" }, { id: "rev-1", kind: "agentic", body: { instructions: "Answer.", harness, tools, learning } });
+  if (seed === "landed" && promoted) await promoteChecked(server, AGENT, FLOWS.filter(({ status }) => !status));
   const launch = { input: { content: "Run what you learned." }, title: "t", place: { mode: "runner" }, harness, model, ...(sha !== undefined ? { learning: startAt(sha) } : {}) };
   await server.runs.create({ id: RUN, agentId: AGENT, revisionId: "rev-1" }, { body: launch });
   await putSealedKey(server, SEAL_KEY, SAVED.name, SAVED.value);
@@ -154,8 +154,13 @@ test("with draft_after under serve_after, active drafts with no check promotion 
     for (const name of ["later", "old-flow", "leaky"]) assert.equal(tool.description.includes(name), false, `${harness}: ${name} is not the run's`);
     assert.deepEqual(tool.inputSchema?.properties?.name?.enum, ["answer"], harness);
   };
-  drafted((await piSpec(t, { promoted: false, learning })).spec, "pi");
-  for (const harness of ["claude-agent", "codex"]) drafted((await cliSpec(t, harness, { promoted: false, learning })).spec, harness);
+  const reads = { promoted: false, learning, tools: ["web_fetch"] };
+  drafted((await piSpec(t, reads)).spec, "pi");
+  assert.equal(learnedOf((await piSpec(t, { promoted: false, learning })).spec), undefined);
+  for (const harness of ["claude-agent", "codex"]) {
+    drafted((await cliSpec(t, harness, reads)).spec, harness);
+    assert.equal(learnedOf((await cliSpec(t, harness, { promoted: false, learning })).spec), undefined, harness);
+  }
 });
 
 test("a seed read whose secrets read fails starts the run with no learned workflow and says so: it never stops the run", async () => {

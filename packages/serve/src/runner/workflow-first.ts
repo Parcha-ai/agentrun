@@ -41,9 +41,9 @@ import { auditableLaunch } from "../learn/audit.js";
 export { COST_WINDOW };
 import { type CallEndData, KINDS } from "./journal-kinds.js";
 import { inputIssues, isObject, type Json } from "../validate.js";
-import { endedIn, type LoopRow, loopsOf, replaySkippedIn } from "../learned-nodes.js";
+import { endedIn, type LoopRow, loopsOf, replayActionsIn, replaySkippedIn } from "../learned-nodes.js";
 import { type Compared, comparedOf, type CostStop, sameAnswer } from "../learn/promote.js";
-import type { Skipped } from "../learn/replay-calls.js";
+import type { ReplayActions, Skipped } from "../learn/replay-calls.js";
 
 /** The root entry a run served workflow-first keeps, once the workflow's call ended: which workflow, at which learned
  *  revision, under which call, and how it ended. A later claim that finds it never runs the workflow again. */
@@ -499,8 +499,9 @@ export function pathMetrics(launch: RunLaunch, classified: { path: RunPath; work
     // (a credential or tool the replay ran without, a step's output off its schema), or was refused, is failed: no
     // evidence. Skipped when a write it needed is not in the graded run's recording (learn/replay-calls.ts): never run.
     const skipped = replaySkippedIn(entries);
+    const actions = replayActionsIn(entries);
     const outcome = skipped ? "skipped_write" : path === "workflow" && workflow === name ? "answered" : path === "handed_back" && workflow === name && endedIn(entries, name) === "escalated" ? "handed_back" : "failed";
-    return { path: "replay", ...(launch.learning.seed ? { learned_revision: launch.learning.seed } : {}), workflow: name, workflow_digest: at, ...rows, ...chose, replay: { of, ...(paidBy ? { paid_by: paidBy } : {}), outcome, ...(skipped ? { skipped } : {}), ...verdict } };
+    return { path: "replay", ...(launch.learning.seed ? { learned_revision: launch.learning.seed } : {}), workflow: name, workflow_digest: at, ...rows, ...chose, replay: { of, ...(paidBy ? { paid_by: paidBy } : {}), outcome, ...(skipped ? { skipped } : {}), ...(actions ? { actions } : {}), ...verdict } };
   }
   // A served run its shadow can't run again (learn/audit.ts auditableLaunch: a trigger whose context is more than its
   // input started it, or it was handed files) is never audited: counted on the promotions read.
@@ -512,7 +513,7 @@ export function pathMetrics(launch: RunLaunch, classified: { path: RunPath; work
 }
 
 /** A replay run's record (metrics.replay): the graded run it replayed and how its workflow ended there. */
-export type ReplayMetrics = { readonly of: string; readonly outcome: ReplayOutcome; readonly skipped?: Skipped; readonly compared?: Compared };
+export type ReplayMetrics = { readonly of: string; readonly outcome: ReplayOutcome; readonly skipped?: Skipped; readonly actions?: ReplayActions; readonly compared?: Compared };
 /** How a replay run's workflow ended on its input: `skipped_write`, stopped at a write the graded run's recording does not
  *  have (learn/replay-calls.ts SKIPPED_WRITE), never run. */
 export type ReplayOutcome = "answered" | "handed_back" | "failed" | "skipped_write";

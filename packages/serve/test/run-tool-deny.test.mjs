@@ -438,7 +438,7 @@ test("a live pane's own settings hold a start's deny as its gate reads them: exa
 test("through the API: on an agent that learns, a run that denies anything is outside learning; one with none is served and audited", { timeout: 300_000 }, async (t) => {
   withEnv(t, {}, ["AGENTRUN_TEST_FAUX_GRADE_HOLD", "AGENTRUN_TEST_FAUX_CALLS", "TYPESAFE_API_KEY", "OPENROUTER_API_KEY", "AGENT_MODEL_STRONG", "AGENTRUN_SERVE_GRADE_MODEL"]);
   const { keptProposal, putLearning, mergesOf } = await import("./learn-support.mjs");
-  const { putPromotions } = await import("./learned-workflow-seed-support.mjs");
+  const { currentDigest, putPromotions } = await import("./learned-workflow-seed-support.mjs");
   const { lastOwnRuns } = await import("../dist/learn/compile.js");
   const { createHash } = await import("node:crypto");
   const HAND_BACK = "Hand this one back.";
@@ -456,7 +456,7 @@ test("through the API: on an agent that learns, a run that denies anything is ou
   await runnerAtFloor(store);
   assert.equal((await api("POST", "/agents", agent("source", { learning: { audit_every: 1 }, tools: [] }))).status, 201);
   const main = await putLearning(store, "source", { "workflows/answer/workflow.json": text, "workflows/answer/README.md": "---\nname: answer\ndescription: Answers a question as a number; use when the person asks for the answer\n---\n" });
-  await putPromotions(store, "source", [{ workflow: "answer", digest, at: new Date().toISOString(), decided: "promote", reason: "checked: promoted", check: { compile_after: 5, agree_min: 0.8, alone_min: 0.7, attempt: 1, n: 5, agreed: 5, alone: 5, of: [] }, commit: main }]);
+  await putPromotions(store, "source", [{ workflow: "answer", digest, at: new Date().toISOString(), decided: "promote", agent_digest: await currentDigest(store, "source"), reason: "checked: promoted", check: { compile_after: 5, agree_min: 0.8, alone_min: 0.7, attempt: 1, n: 5, agreed: 5, alone: 5, of: [] }, commit: main }]);
   const run = async (input, extra = {}) => {
     const started = await api("POST", "/agents/source/runs", { input, learning: "use", ...extra });
     assert.equal(started.status, 202, JSON.stringify(started.body));

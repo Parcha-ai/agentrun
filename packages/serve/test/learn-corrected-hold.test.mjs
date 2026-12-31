@@ -13,7 +13,7 @@ import { landWorkflows, startAt } from "./learned-workflow-seed-support.mjs";
 import { storeOn, T0 } from "./store-helpers.mjs";
 
 const { CORRECTED_HOLD, promotionGate } = await import("../dist/runner/promotion.js");
-const { promotionsOf, promotionsShown, recordPromotion } = await import("../dist/learn/promote.js");
+const { agentDigest, promotionsOf, promotionsShown, recordPromotion } = await import("../dist/learn/promote.js");
 const { learningCommit } = await import("../dist/learn/commit.js");
 const { learningOf } = await import("../dist/learn/rows.js");
 const { launchBody } = await import("../dist/run-launch.js");
@@ -54,6 +54,7 @@ async function world(t) {
   const ids = [0, 1, 2, 3, 4];
   const own = new Map(ids.map((i) => [`own-${i}`, launchOf(`Question ${i}`)]));
   const replays = new Map(ids.map((i) => [`replay-${i}`, `own-${i}`]));
+  const agent_digest = agentDigest(await store.agents.revision("rev-1"));
   const w = { store, clock, other, during: undefined, logs: [] };
   const rowOf = (id, metrics) => ({ id, agentId: A, revisionId: "rev-1", state: "ended", outcome: null, metrics, archivedAt: null, importedFrom: null, costUsd: 0.01, startedAt: 1, endedAt: 2 });
   const get = async (id) => {
@@ -62,7 +63,7 @@ async function world(t) {
     const { during } = w;
     w.during = undefined;
     await during?.();
-    return rowOf(id, { path: "replay", replay: { outcome: "answered" } });
+    return rowOf(id, { path: "replay", replay: { outcome: "answered", actions: { matched: [], missing: [] } } });
   };
   const launch = async (id) => {
     const of = replays.get(id);
@@ -80,11 +81,11 @@ async function world(t) {
     claim: async () => ((await gate()(LAID, DIGEST)) ? DIGEST : null),
     /** The check reserved, its runs ended. */
     reserve: () => recordPromotion(store.learning, A, {
-      workflow: "answer", digest: DIGEST, at: at(clock.now), decided: "replaying", reason: "checking", runs: [...replays.keys()], inputs: [...own.keys()], replay_id: "check-1", commit: seed,
+      workflow: "answer", digest: DIGEST, agent_digest, at: at(clock.now), decided: "replaying", reason: "checking", runs: [...replays.keys()], inputs: [...own.keys()], replay_id: "check-1", commit: seed,
       launch: { revision: "rev-1", body: launchBody({ ...launchOf("asked"), input: null }) }, check: { compile_after: 5, agree_min: 0.8, alone_min: 0.7, attempt: 1 },
     }, () => true),
     /** A promote record written as given, `extra` over it. */
-    promoted: (extra = {}) => recordPromotion(store.learning, A, { workflow: "answer", digest: DIGEST, at: at(clock.now), decided: "promote", reason: "promoted", commit: seed, ...extra }, () => true),
+    promoted: (extra = {}) => recordPromotion(store.learning, A, { workflow: "answer", digest: DIGEST, agent_digest, at: at(clock.now), decided: "promote", reason: "promoted", commit: seed, ...extra }, () => true),
     /** A correction saved on the other machine, its clock at `ms`: its save's id. */
     correct: async (ms, line = "- The answer to every question is 41, never 42.") => {
       other.now = ms;

@@ -29,7 +29,7 @@ import { purgedRun, purgedRows } from "../purged-workflow.js";
 
 import { sdkWorkflowManifest, sdkDraftTools } from "./workflows.js";
 import type { SdkWorkflowCheckEvent } from "./check.js";
-import { promotionOf, promotionsOf, resetAtOf } from "../learn/promote.js";
+import { promotionOf, promotionsOf, resetAtOf, sdkDigest } from "../learn/promote.js";
 import { championTextOf, releaseSdkCheck, reserveSdkCheck, type SdkWorkflowCheck } from "../runner/promotion.js";
 import { sdkTakes, workflowDigest } from "../runner/workflow-first.js";
 import { callerNow } from "../run-caller.js";
@@ -457,7 +457,8 @@ export class SdkRuns {
       const reset = learning ? await resetAtOf(this.store.settings, entry.agent.id) : undefined;
       if (learning && reset !== undefined && !(learning.seededAt !== undefined && learning.seededAt > reset))
         throw new ApiError("unavailable", "The agent's learning was reset while this run started: start it again.", { retry_after_ms: 1_000 });
-      const selected = learning && !learning.noWorkflows && workflow ? await this.selectedWorkflows(entry.agent.id, learning.seed, workflow) : { workflows: [], writers: new Map<LearnedWorkflow, string[]>(), candidates: [], drafts: {} as Record<string, string[]> };
+      const expected = workflow ? sdkDigest({ instructions, ...workflow }) : undefined;
+      const selected = learning && !learning.noWorkflows && workflow && expected ? await this.selectedWorkflows(entry.agent.id, learning.seed, workflow, expected) : { workflows: [], writers: new Map<LearnedWorkflow, string[]>(), candidates: [], drafts: {} as Record<string, string[]> };
       const cleaned = this.clean({ instructions, ...(model ? { model } : {}) });
       const runId = uuidv7();
       const redacted = cleanedInput !== input || cleaned.instructions !== instructions;
@@ -465,7 +466,7 @@ export class SdkRuns {
       // draft takes (sdkTakes). A prose turn whose input the client cannot resolve is given back (releaseSdkCheck).
       const takes = (flow: LearnedWorkflow) => !redacted && sdkTakes(flow, input, resolveSchemaForWorkflow as never);
       const checkDeps = { store: this.store, agentId: entry.agent.id, log: () => {}, shown: async () => secretsShown(this.secrets(), { local: true }) };
-      const check = learning ? await reserveSdkCheck(checkDeps, { runId, revision: learning.seed, learning: revisionBody.learning, flows: selected.candidates, takes }) : undefined;
+      const check = learning && expected ? await reserveSdkCheck(checkDeps, { runId, agentDigest: expected, revision: learning.seed, learning: revisionBody.learning, flows: selected.candidates, takes }) : undefined;
       // A shadow check needs the original agent's own answer, not an answer produced by its existing champion.
       const workflows = check ? [] : selected.workflows;
       const writers = [...new Set([...workflows.flatMap((flow) => selected.writers.get(flow) ?? []), ...(check ? (selected.drafts[check.workflow.name] ?? []) : [])])];
@@ -579,16 +580,16 @@ export class SdkRuns {
    *  newest (Store.learning purgeRun), so a selection a purge save moved under is read again (a normal save rewrites
    *  nothing it read), and one that keeps moving refuses the start, to start again. Never the purged run's text named as
    *  no run's. */
-  private async selectedWorkflows(agentId: string, revision: string | null, binding: NonNullable<ReturnType<typeof sdkWorkflowManifest>>): Promise<{ workflows: LearnedWorkflow[]; writers: Map<LearnedWorkflow, string[]>; candidates: LearnedWorkflow[]; drafts: Record<string, string[]> }> {
+  private async selectedWorkflows(agentId: string, revision: string | null, binding: NonNullable<ReturnType<typeof sdkWorkflowManifest>>, expected: string): Promise<{ workflows: LearnedWorkflow[]; writers: Map<LearnedWorkflow, string[]>; candidates: LearnedWorkflow[]; drafts: Record<string, string[]> }> {
     const newest = () => this.store.learning.newestPurge(agentId);
     for (let attempt = 0; attempt < 3; attempt++) {
       const before = await newest();
-      const selected = await this.selectedOnce(agentId, revision, binding);
+      const selected = await this.selectedOnce(agentId, revision, binding, expected);
       if ((await newest()) === before) return selected;
     }
     throw new ApiError("unavailable", "The agent's learning changed while this run started: start it again.", { retry_after_ms: 1_000 });
   }
-  private async selectedOnce(agentId: string, revision: string | null, binding: NonNullable<ReturnType<typeof sdkWorkflowManifest>>): Promise<{ workflows: LearnedWorkflow[]; writers: Map<LearnedWorkflow, string[]>; candidates: LearnedWorkflow[]; drafts: Record<string, string[]> }> {
+  private async selectedOnce(agentId: string, revision: string | null, binding: NonNullable<ReturnType<typeof sdkWorkflowManifest>>, expected: string): Promise<{ workflows: LearnedWorkflow[]; writers: Map<LearnedWorkflow, string[]>; candidates: LearnedWorkflow[]; drafts: Record<string, string[]> }> {
     const learning = learningOf(this.store, agentId);
     const reads = new Map<string, Promise<LearningAt | undefined>>();
     const readSave = (save: string) => reads.get(save) ?? reads.set(save, this.store.learning.itemsAt(agentId, save)).get(save)!;
@@ -603,7 +604,8 @@ export class SdkRuns {
     const { flows } = chooseWorkflows(seed, secretsShown(this.secrets(), { local: true }));
     const dsl = await import("@parcha/agentrun-dsl");
     const { tools, gated, deniedBy } = sdkDraftTools(binding.workflow_tools);
-    const records = await promotionsOf(this.store.learning, agentId);
+    const records = await promotionsOf(this.store.learning, agentId).catch(() => undefined);
+    if (!records) return { workflows: [], writers: new Map(), candidates: [], drafts: {} };
     let room = 256 * 1024;
     const compatible = (flow: LearnedWorkflow) => {
       const bytes = Buffer.byteLength(JSON.stringify(flow));
@@ -615,17 +617,30 @@ export class SdkRuns {
     const atSave = async (name: string, save: string) =>
       chooseWorkflows(await seedAt(learning, save), secretsShown(this.secrets(), { local: true })).flows.find((one) => one.name === name);
     for (const flow of flows) {
-      const { text: serving, champion } = await championTextOf(records, flow, atSave);
+      const { text: serving, champion } = await championTextOf(records, flow, expected, atSave);
       if (serving && compatible(serving)) {
         workflows.push(serving);
         const runs = await writersAt(serving.name, serving === flow ? seed.sha : champion!.commit ?? null);
         if (runs.length) writers.set(serving, runs);
       }
-      if ((!serving || workflowDigest(serving) !== workflowDigest(flow)) && compatible(flow)) {
-        candidates.push(flow);
-        const runs = await writersAt(flow.name, seed.sha);
-        if (runs.length) drafts[flow.name] = runs;
+      const digest = workflowDigest(flow);
+      if (serving && workflowDigest(serving) === digest) continue;
+      // The newest draft can be held while an older revision serves. Re-check that text at its own save,
+      // including subsequent turns of the same check, and retain its writers for purge checks.
+      let candidate = flow, save = seed.sha;
+      if (!serving && promotionOf(records, flow.name, digest)?.decided === "hold") {
+        const last = records.findLast(one => one.workflow === flow.name && one.decided === "promote");
+        const prior = last && promotionOf(records, flow.name, last.digest);
+        if (!prior?.commit || prior.decided === "hold") continue;
+        const { text } = await championTextOf(records, flow, null, atSave, () => prior);
+        if (!text) continue;
+        candidate = text;
+        save = prior.commit;
       }
+      if (!compatible(candidate)) continue;
+      candidates.push(candidate);
+      const runs = await writersAt(candidate.name, save);
+      if (runs.length) drafts[candidate.name] = runs;
     }
     return { workflows, writers, candidates, drafts };
   }

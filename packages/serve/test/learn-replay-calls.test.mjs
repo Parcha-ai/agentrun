@@ -41,7 +41,7 @@ test("the recording: each call by wire name and canonical arguments, its first a
     { id: "c3", name: "web_search", args: { query: "q" }, text: "1. a result", details: { provider: "exa", results: [] } },
     { id: "c4", name: "mcp__fake__delete_thing", args: { id: "t-9" }, text: "denied", isError: true, details: { [CALL_REFUSED]: true } },
   ]));
-  assert.deepEqual(recorded.get(callKey("mcp:fake/delete_thing", { id: "t-1" })), { text: "deleted t-1", isError: false });
+  assert.deepEqual(recorded.get(callKey("mcp:fake/delete_thing", { id: "t-1" })), { text: "deleted t-1", isError: false, more: [{ text: "already gone", isError: false }] });
   assert.deepEqual(recorded.get(callKey("web_search", { query: "q" }))?.details, { provider: "exa", results: [] });
   assert.equal(recorded.has(callKey("mcp:fake/delete_thing", { id: "t-9" })), false, "a refused call never ran: no answer");
   assert.equal(recorded.size, 2);
@@ -150,4 +150,20 @@ test("a read joining another's in-flight read runs it again the moment that one 
   late("LATE");
   assert.equal(waited, "OWN", "the joiner ran the read itself once the starter was cut");
   assert.equal(await first, "LATE", "the cut starter still settles for its own caller");
+});
+
+test("replay counts equal actions separately and ignores reads, errors and refusals", async () => {
+  const send = { name: "mcp:mail/send", args: { to: "inbox" }, text: "sent" };
+  const recorded = recordedCalls(journal([
+    { ...send, id: "first" }, { ...send, id: "second" },
+    { ...send, id: "failed", isError: true }, { ...send, id: "refused", details: { [CALL_REFUSED]: true } },
+    { id: "screen", name: "computer_click", details: {} }, { id: "read", name: "web_fetch" },
+  ]));
+  const replay = replayCalls(new Map(structuredClone([...recorded])), name => toolClassOf(name, () => ({})), new Map([["mcp__mail__send", send.name]]));
+  const call = () => replay.call({ tool: send.name, label: "send" }, send.args, assert.fail);
+  await call();
+  assert.deepEqual(replay.actions.missing, [send.name, "computer_click"]);
+  await call();
+  assert.deepEqual(replay.actions.missing, ["computer_click"]);
+  assert.deepEqual(replay.actions.matched, [send.name]);
 });

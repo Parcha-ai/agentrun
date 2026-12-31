@@ -9,7 +9,7 @@ import { overStore } from "./learn-support.mjs";
 const { learningCommit } = await import("../dist/learn/commit.js");
 const { learningOf, readView } = await import("../dist/learn/rows.js");
 const { changeWorkflow, etagOf } = await import("../dist/learning-routes.js");
-const { recordPromotion } = await import("../dist/learn/promote.js");
+const { agentDigest, sdkDigest, recordPromotion } = await import("../dist/learn/promote.js");
 const { workflowDigest } = await import("../dist/runner/workflow-first.js");
 
 /** The promotion records of `flows` (each `{ name, workflow }`) as their one check promoted them (runner/promotion.ts
@@ -20,10 +20,17 @@ export const checkedOf = (flows) => flows.map(({ name, workflow }) => ({
   reason: "checked on 1 of the agent's inputs: promoted", check: { compile_after: 20, agree_min: 0.8, alone_min: 0.7, attempt: 1, n: 1, agreed: 1, alone: 1, agent_agreed: 1, joint: true, of: [] },
 }));
 
+/** The definition under which the fixture checked a workflow. */
+export async function currentDigest(store, agentId) {
+  const agent = await store.agents.get(agentId);
+  return agentDigest(await store.agents.revision(agent.currentRevision));
+}
+
 /** Records `flows` promoted by their checks (checkedOf) as agent `agentId`'s promotion records. */
-export async function promoteChecked(target, agentId, flows) {
+export async function promoteChecked(target, agentId, flows, start) {
   await overStore(target, async (store) => {
-    for (const record of checkedOf(flows)) assert.equal((await recordPromotion(store.learning, agentId, record, () => true)).won, true);
+    const agent_digest = start ? sdkDigest(start) : await currentDigest(store, agentId);
+    for (const record of checkedOf(flows)) assert.equal((await recordPromotion(store.learning, agentId, { ...record, agent_digest }, () => true)).won, true);
   });
 }
 

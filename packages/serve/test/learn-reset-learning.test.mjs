@@ -33,7 +33,7 @@ import { startRunner } from "../dist/runner/runner.js";
 import { openSqliteStore, RunFinal } from "../dist/store/index.js";
 import { closeOpenSessions, piAdapterSpec } from "./conformance-pi-adapter.mjs";
 import { startFauxGateway } from "./fixtures/faux-gateway.mjs";
-import { landWorkflows, putPromotions, startAt } from "./learned-workflow-seed-support.mjs";
+import { landWorkflows, currentDigest, putPromotions, startAt } from "./learned-workflow-seed-support.mjs";
 import { learningAt, putLearning } from "./learn-support.mjs";
 import { raw } from "./store-target.mjs";
 import { agent, cookieOf, follow, serve, withEnv } from "./support.mjs";
@@ -73,7 +73,7 @@ const GRADE = { run: "r1", correct: true, source: "feedback", at: new Date(0).to
 async function learned(store, id) {
   const files = { "corrections.md": CORRECTION, "workflows/answer/workflow.json": TEXT, "workflows/answer/README.md": "---\nname: answer\ndescription: Answers a question as a number; use when the person asks for the answer\n---\n" };
   const main = await putLearning(store, id, files, { runId: "run-learned", reason: "learned" });
-  await putPromotions(store, id, [{ workflow: "answer", digest: DIGEST, at: new Date().toISOString(), decided: "promote", reason: "checked: promoted", check: { compile_after: 5, agree_min: 0.8, alone_min: 0.7, attempt: 1, n: 5, agreed: 5, alone: 5, of: [] }, commit: main }]);
+  await putPromotions(store, id, [{ workflow: "answer", digest: DIGEST, at: new Date().toISOString(), decided: "promote", agent_digest: await currentDigest(store, id), reason: "checked: promoted", check: { compile_after: 5, agree_min: 0.8, alone_min: 0.7, attempt: 1, n: 5, agreed: 5, alone: 5, of: [] }, commit: main }]);
   await store.learning.addRecord(id, "grade", { runId: "r1", workflow: null, digest: null, data: GRADE });
   return main;
 }

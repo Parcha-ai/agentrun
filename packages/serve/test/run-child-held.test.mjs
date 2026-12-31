@@ -215,6 +215,7 @@ test("a run that sends no model key (a --faux runner's, a faux-pinned one, a hel
   const subagent = { kind: "agentic", body: { tools: ["subagent"], modelTiers: { fast: "openai/gpt-6.1-sol" } } };
   const data = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "run-child-held-faux-"));
   t.after(() => rmSync(data, { recursive: true, force: true }));
+  await agentWithRevision(store, "agent-own", "rev-own");
   const sha = await landWorkflows(store, "agent-own", [{ name: "on-strong", description: "Answers a question", workflow: strongFlow }]);
   await promoteChecked(store, "agent-own", [{ name: "on-strong", workflow: strongFlow }]);
   const learning = { input: { content: "Hello." }, learning: startAt(sha) };
@@ -255,6 +256,7 @@ test("in a run's own process, the claim's plan reader and a learned workflow tie
   await stopRenewals(store);
   const data = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "run-child-held-handback-"));
   t.after(() => rmSync(data, { recursive: true, force: true }));
+  await agentWithRevision(store, "agent-own", "rev-own");
   const sha = await landWorkflows(store, "agent-own", [{ name: "on-strong", description: "Answers a question", workflow: strongFlow }]);
   await promoteChecked(store, "agent-own", [{ name: "on-strong", workflow: strongFlow }]);
   const refusing = { state: "signed_in", models: ["gpt-6-luna"], token: async () => { throw new PlanStopping("try again in a moment"); }, refused: async () => undefined, watch: () => () => undefined };
@@ -289,6 +291,7 @@ test("a run's process gets no decision or tier key its claim's learned workflows
   const data = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "run-child-held-"));
   t.after(() => rmSync(data, { recursive: true, force: true }));
   const flow = judgeFlow("on-parallel", "parallel");
+  await agentWithRevision(store, "agent-own", "rev-own");
   const sha = await landWorkflows(store, "agent-own", [{ name: "on-parallel", description: "Checks a certificate", workflow: flow }]);
   await promoteChecked(store, "agent-own", [{ name: "on-parallel", workflow: flow }]);
   const learning = heldOf(store, { env, data, launch: { input: { content: "Hello." }, learning: startAt(sha) } });

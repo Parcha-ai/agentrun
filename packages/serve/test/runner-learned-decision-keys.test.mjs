@@ -154,8 +154,8 @@ async function codexHeld(t, flows) {
     rmSync(dir, { recursive: true, force: true });
   });
   const sha = flows.length ? await landWorkflows(dir, "agent-1", flows) : undefined;
-  await promoteChecked(server, "agent-1", flows);
   await server.agents.create({ id: "agent-1", name: "Agent" }, { id: "rev-1", kind: "agentic", body: { instructions: "Answer.", harness: "codex", tools: ["read"], learning: true } });
+  await promoteChecked(server, "agent-1", flows);
   const launch = { input: { content: "Check it." }, title: "t", place: { mode: "runner" }, harness: "codex", model: { provider: "openai", modelId: "gpt-6.1-sol" }, ...(sha !== undefined ? { learning: startAt(sha) } : {}) };
   await server.runs.create({ id: "run-1", agentId: "agent-1", revisionId: "rev-1" }, { body: launch });
   await server.flush?.();

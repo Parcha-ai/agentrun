@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import { serverStoreOnTarget } from './store-target.mjs';
 import { serve, client, follow } from './support.mjs';
 import { landWorkflows, promoteChecked } from './learned-workflow-seed-support.mjs';
 import { promotionsOf, promotionOf, championOf, recordPromotion } from '../dist/learn/promote.js';
@@ -19,12 +20,13 @@ const RELEASES = 5;
 // compile_after 1 unless a test sets it: the check decides on one native turn, as a managed check of such an agent
 // decides on its one input. The workflow is landed, so no compile is due either way.
 async function setup(t, runtime = 'eve', runner = true, learning = { compile_after: 1 }) {
+  await serverStoreOnTarget();
   const server = await serve(t, { runner });
   const id = `shadow-${runtime}`;
   assert.equal((await server.api('POST', '/agents', { definition: { id, name: id, instructions: 'Report readiness.', sdk: { runtime }, learning, tools: [] } })).status, 201);
   await landWorkflows(server, id, [flow]);
-  const start = async (key, input = TASK) => {
-    const response = await server.api('POST', `/agents/${id}/sdk-runs`, { runtime, input, instructions: 'Report readiness.', workflow_tools: [tool] }, { 'Idempotency-Key': key });
+  const start = async (key, input = TASK, changes = {}) => {
+    const response = await server.api('POST', `/agents/${id}/sdk-runs`, { runtime, input, instructions: 'Report readiness.', workflow_tools: [tool], ...changes }, { 'Idempotency-Key': key });
     assert.equal(response.status, 201, JSON.stringify(response.body));
     return response.body;
   };
@@ -35,8 +37,8 @@ async function setup(t, runtime = 'eve', runner = true, learning = { compile_aft
 }
 const report = (receipt, patch = {}) => ({ type: 'workflow_check', id: receipt.learning.check.id, digest: receipt.learning.check.digest, outcome: 'answered', answer: '{"ready":true}', ...patch });
 const evidence = [
-  { type: 'tool', id: 'native', name: tool.name, status: 'started', input: {} },
-  { type: 'tool', id: 'native', name: tool.name, status: 'completed', output: { ready: true } },
+  { type: 'tool', id: 'native', name: 'web_fetch', status: 'started', input: {} },
+  { type: 'tool', id: 'native', name: 'web_fetch', status: 'completed', output: { ready: true } },
 ];
 const assisted = [
   { type: 'tool', id: 'existing-workflow', name: 'learned_workflow', status: 'started', input: { name: flow.name } },
@@ -554,7 +556,7 @@ test('shadow report is bound to one run, candidate, and immutable event sequence
 test('server-native learned_workflow tool also withholds drafts without promotion records', async t => {
   const server = await setup(t, 'eve', false);
   const laid = [{ ...flow, workflow: JSON.stringify(flow.workflow) }];
-  const deps = { store: server.store, agentId: server.id, log() {} };
+  const deps = { store: server.store, agentId: server.id, revisionId: (await server.store.agents.get(server.id)).currentRevision, log() {} };
   assert.deepEqual(await toolFlowsFor(deps, {}, laid, {}), []);
   await promoteChecked(server.store, server.id, [flow]);
   assert.deepEqual(await toolFlowsFor(deps, {}, laid, {}), laid);
@@ -607,4 +609,83 @@ test('a delayed report cannot replace a reservation already given back', async t
   assert.equal(waiting.check.released, 1);
   await settleSdkCheck({ ...deps, inbox: { ...deps.inbox, batches: [{ sequence: 1, events: [...evidence, report(receipt)] }] } });
   assert.deepEqual(await server.latest(flow.name), waiting, 'a delayed check cannot replace the record kept');
+});
+
+test('a completed native action holds the shadow even on a matching answer', async t => {
+  const server = await setup(t);
+  const first = await server.start('act');
+  await finish(server, first, report(first), {}, [{ type: 'tool', name: 'email_send', id: 'send', status: 'completed' }]);
+  const record = await server.latest(flow.name);
+  assert.equal(record.decided, 'hold');
+  assert.match(record.reason, /email_send/);
+});
+
+for (const [part, changed] of Object.entries({
+  instructions: { instructions: 'Read current readiness.' },
+  tools: { workflow_tools: [{ ...tool, description: 'Read current status.' }] },
+  adapters: { workflow_adapters: ['runNode'] },
+})) test(`a change to SDK start ${part} requires a fresh check`, async t => {
+  const server = await setup(t);
+  const first = await server.start('original');
+  await finish(server, first, report(first));
+  assert.equal((await server.latest(flow.name)).decided, 'promote');
+  const next = await server.start('changed', TASK, changed);
+  assert.deepEqual(next.learning.workflows, []);
+  assert.equal(next.learning.check.digest, first.learning.check.digest);
+  await finish(server, next, report(next));
+  assert.equal((await server.start('checked', TASK, changed)).learning.workflows.length, 1);
+});
+
+test('a connected agent checks an earlier promotion once before serving', async t => {
+  const server = await setup(t);
+  const digest = workflowDigest({ workflow: JSON.stringify(flow.workflow) });
+  await recordPromotion(server.store.learning, server.id, { workflow: flow.name, digest, at: new Date().toISOString(), decided: 'promote', reason: 'Checked.' }, () => true);
+  const first = await server.start('first');
+  assert.deepEqual(first.learning.workflows, []);
+  assert.equal(first.learning.check.digest, digest);
+  assert.equal((await server.start('second')).learning.check, undefined);
+  await finish(server, first, report(first));
+  assert.equal((await server.start('third')).learning.workflows.length, 1);
+});
+
+test('a change of start during a check collects a new set of native turns', async t => {
+  const server = await setup(t, 'eve', true, { compile_after: 2 });
+  const first = await server.start('first');
+  await finish(server, first, report(first));
+  const changed = { instructions: 'Check readiness now.' };
+  const second = await server.start('second', TASK, changed);
+  await finish(server, second, report(second));
+  const record = await server.latest(flow.name);
+  assert.equal(record.decided, 'replaying');
+  assert.deepEqual(record.check.turns.of, [second.run_id]);
+  const third = await server.start('third', TASK, changed);
+  await finish(server, third, report(third));
+  assert.deepEqual((await server.latest(flow.name)).check.of, [third.run_id, second.run_id]);
+});
+
+test('a changed start rechecks the serving text at its own save when a newer draft is held', async t => {
+  const server = await setup(t);
+  const first = await server.start('original');
+  await finish(server, first, report(first));
+  await land(server);
+  const newer = await server.start('newer');
+  await finish(server, newer, report(newer, { answer: '{"ready":false}' }));
+  const changed = { instructions: 'Report current readiness.' };
+  const next = await server.start('changed', TASK, changed);
+  assert.deepEqual(next.learning.workflows, []);
+  assert.equal(next.learning.check?.digest, first.learning.check.digest);
+  assert.equal(next.learning.check.revision, first.learning.check.revision);
+  await finish(server, next, report(next));
+  const checked = await server.start('checked', TASK, changed);
+  assert.deepEqual(checked.learning.workflows, [first.learning.check.workflow]);
+});
+
+test('a native action holds the draft even when the shadow skips a different call', async t => {
+  const server = await setup(t, 'eve', true, { compile_after: 2 });
+  const first = await server.start('act');
+  const shadow = report(first, { outcome: 'skipped_write', answer: undefined, skipped: { tool: 'mcp:backend/send' } });
+  await finish(server, first, shadow, {}, [{ type: 'tool', name: tool.name, id: 'native-action', status: 'completed' }]);
+  const record = await server.latest(flow.name);
+  assert.equal(record.decided, 'hold');
+  assert.match(record.reason, /status/);
 });

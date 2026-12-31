@@ -9,6 +9,8 @@
 // through the very revision checked (it would agree with itself), unless graded. A draft is off the tool once a
 // correction merged after it was written, and while it is held, as today.
 import assert from "node:assert/strict";
+import { storeOn } from "./store-helpers.mjs";
+import { landWorkflows } from "./learned-workflow-seed-support.mjs";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -155,31 +157,32 @@ test("with draft_after under serve_after, the learned_workflow tool offers a dra
   const draft = { name: "answer", description: "Answers", workflow: text };
   const wrote = { id: "save-draft", at: 1_000, by: { run: "run-3" }, files: ["workflows/answer/workflow.json", "workflows/answer/README.md"] };
   const fresh = learningRowsOf({ saves: [wrote], versions: [versionOf("answer", text, wrote)] });
-  const offered = await toolFlowsFor({ store: { learning: fresh }, agentId: "a", log() {} }, { learning: EARLY }, [draft], { reason: "not_promoted" });
+  const revisions = { revision: async () => ({ body: { instructions: "Answer.", learning: true } }) };
+  const deps = learning => ({ store: { learning, agents: revisions }, revisionId: "rev", agentId: "a", log() {} });
+  const offered = await toolFlowsFor(deps(fresh), { learning: EARLY }, [draft], { reason: "not_promoted" });
   assert.deepEqual(offered, [{ ...draft, draft: true }], "a draft is offered, marked");
   // draft_after left out (or equal to serve_after): no draft is offered, as before draft_after; read off the start's
   // settings, else the revision's definition.
   for (const settings of [undefined, { serve_after: 6 }, { draft_after: 6, serve_after: 6 }]) {
     const launch = { learning: { ...LEARNING, ...(settings ? { settings } : {}) } };
-    const revisions = { revision: async () => ({ body: { learning: true } }) };
     assert.deepEqual(await toolFlowsFor({ store: { learning: fresh, agents: revisions }, agentId: "a", revisionId: "rev", log() {} }, launch, [draft], { reason: "not_promoted" }), [], JSON.stringify(settings));
   }
-  const early = { revision: async () => ({ body: { learning: { draft_after: 2, serve_after: 4 } } }) };
+  const early = { revision: async () => ({ body: { instructions: "Answer.", learning: { draft_after: 2, serve_after: 4 } } }) };
   assert.deepEqual(await toolFlowsFor({ store: { learning: fresh, agents: early }, agentId: "a", revisionId: "rev", log() {} }, { learning: LEARNING }, [draft], { reason: "not_promoted" }), [{ ...draft, draft: true }], "the revision's draft_after under its serve_after");
   // A correction merged after the draft was written: the draft does not follow it, and is off the tool.
   const corrected = { id: "save-fix", at: 2_000, by: { run: "run-4" }, files: ["corrections.md"] };
   const stale = learningRowsOf({ saves: [corrected, wrote], versions: [versionOf("answer", text, wrote)] });
-  assert.deepEqual(await toolFlowsFor({ store: { learning: stale }, agentId: "a", log() {} }, { learning: EARLY }, [draft], { reason: "not_promoted" }), []);
+  assert.deepEqual(await toolFlowsFor(deps(stale), { learning: EARLY }, [draft], { reason: "not_promoted" }), []);
   // A later save that changed only its README (a retire and restore, say) leaves its text dated by the save that wrote it:
   // still older than the correction, still off the tool (review on #5182).
   const restored = { id: "save-restore", at: 3_000, by: { person: "owner" }, files: ["workflows/answer/README.md"] };
   const readme = { ...versionOf("answer", text, restored), body: JSON.stringify({ "workflows/answer/workflow.json": text, "workflows/answer/README.md": "---\nname: answer\ndescription: Answers, restored\n---\n" }) };
   const relabeled = learningRowsOf({ saves: [restored, corrected, wrote], versions: [readme, versionOf("answer", text, wrote)] });
-  assert.deepEqual(await toolFlowsFor({ store: { learning: relabeled }, agentId: "a", log() {} }, { learning: EARLY }, [draft], { reason: "not_promoted" }), []);
+  assert.deepEqual(await toolFlowsFor(deps(relabeled), { learning: EARLY }, [draft], { reason: "not_promoted" }), []);
   // Held at its check: off the tool, as today.
   const held = learningRowsOf({ saves: [wrote], versions: [versionOf("answer", text, wrote)] });
   await recordPromotion(held, "a", { workflow: "answer", digest: workflowDigest(draft), at: new Date().toISOString(), decided: "hold", reason: "held", check: { compile_after: 20, agree_min: 0.8, alone_min: 0.7, attempt: 1, n: 4, agreed: 1, alone: 4 } }, () => true);
-  assert.deepEqual(await toolFlowsFor({ store: { learning: held }, agentId: "a", log() {} }, { learning: EARLY }, [draft], { reason: "held" }), []);
+  assert.deepEqual(await toolFlowsFor(deps(held), { learning: EARLY }, [draft], { reason: "held" }), []);
 });
 
 test("the tool's description tells the agent a draft is unchecked and to check its output before it uses it", () => {
@@ -349,4 +352,20 @@ test("a run its agent's draft call answered alone is the agent's own; one the pl
   const entry = (data) => ({ kind: "agentrun.learned_nodes", data: { workflow: "answer", digest: "d", nodes: [{ label: "a", kind: "agent", status: "ok", duration_ms: 1 }], ended: "complete", ...data } });
   const calls = workflowCallsOf([entry({ call: "c1", caller: "agent", draft: true }), entry({ call: "c2", caller: "agent" })]);
   assert.deepEqual(calls.map((one) => [one.caller, one.outcome, one.draft]), [["agent", "answered", true], ["agent", "answered", undefined]]);
+});
+
+test("only agents whose tools read can call a draft", async t => {
+  const flow = { name: "answer", workflow: flowOf() };
+  const { store } = await storeOn(t);
+  await store.agents.create({ id: "a", name: "Agent" }, { id: "initial", kind: "agentic", body: { instructions: "Answer." } });
+  await landWorkflows(store, "a", [{ ...flow, description: "Answer.", workflow: JSON.parse(flow.workflow) }]);
+  let revision = 0;
+  const offered = async body => {
+    const revisionId = `rev-${++revision}`;
+    await store.agents.addRevision({ id: revisionId, agentId: "a", kind: "agentic", body });
+    return toolFlowsFor({ store, revisionId, agentId: "a", log() {} }, { learning: EARLY }, [flow], {});
+  };
+  assert.deepEqual(await offered({ instructions: "Read.", tools: ["web_fetch"] }), [{ ...flow, draft: true }]);
+  for (const extra of [{ tools: ["email_send"] }, { tools: ["mcp:mail/send"] }, { computer: { kind: "desktop" } }])
+    assert.deepEqual(await offered({ instructions: "Work.", ...extra }), []);
 });

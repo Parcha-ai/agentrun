@@ -25,7 +25,8 @@ async function setup(t, runtime = "claude-agent-sdk") {
   const server = await serve(t, { runner: false });
   assert.equal((await server.api("POST", "/agents", { definition: { id: "sdk-path", name: "SDK path", instructions: "Read release status.", sdk: { runtime }, learning: true, tools: [] } })).status, 201);
   await landWorkflows(server.data, "sdk-path", [{ name: "release", description: "Read release status.", workflow }]);
-  await promoteChecked(server.store, "sdk-path", [{ name: "release", workflow }]);
+  const definition = { instructions: "Read release status.", workflow_tools: [{ name: tool, description: "Read release status.", input_schema: { type: "object" }, permission: "allow", price_usd: 0 }] };
+  await promoteChecked(server.store, "sdk-path", [{ name: "release", workflow }], definition);
   let n = 0;
   const settle = async id => {
     const claim = await server.store.claim(id, "sdk-path-proof", { leaseMs: 60_000 });
@@ -35,7 +36,7 @@ async function setup(t, runtime = "claude-agent-sdk") {
     assert.equal((await loop.start(claim)).state, "ended");
   };
   const start = async () => {
-    const started = await server.api("POST", "/agents/sdk-path/sdk-runs", { runtime, input: "Read release status.", instructions: "Read release status.", workflow_tools: [{ name: tool, description: "Read release status.", input_schema: { type: "object" }, permission: "allow", price_usd: 0 }] }, { "Idempotency-Key": `path-${++n}` });
+    const started = await server.api("POST", "/agents/sdk-path/sdk-runs", { runtime, input: "Read release status.", ...definition }, { "Idempotency-Key": `path-${++n}` });
     assert.equal(started.status, 201, JSON.stringify(started.body));
     assert.deepEqual(started.body.learning.workflows.map(flow => flow.name), ["release"]);
     const { run_id: id, token } = started.body;

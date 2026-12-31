@@ -12,7 +12,7 @@ import { schemaProblems } from "./schema-support.mjs";
 // These tests isolate callback and schema admission after a workflow has passed its independent check.
 async function landPromoted(data, store, id, flows) {
   await landWorkflows(data, id, flows);
-  await promoteChecked(store, id, flows);
+  await promoteChecked(store, id, flows, body);
 }
 
 const tool = { name: "mcp:backend/status", description: "Read release status.", input_schema: { type: "object" }, permission: "allow", price_usd: 0 };
@@ -88,21 +88,24 @@ test("SDK workflow selection combines scoped labels, declared callbacks and retr
   const scoped = labels => ({ ...toolFlow, root: { node: "chain", steps: labels.map(child) } });
   const judged = { ...modelFlow, schemas: { ...modelFlow.schemas, Check: { type: "object", properties: { right: { type: "boolean", description: "Is the answer correct?" } }, required: ["right"] } }, root: { node: "chain", steps: [modelFlow.root, { node: "judge", label: "check", state: { answer: "{answer}" }, out: "Check", as: "check" }] } };
   // Include active snapshots made before these admission checks existed; delivery must independently validate them.
-  await landPromoted(data, store, id, [
+  const flows = [
     { name: "scoped-distinct", description: "Distinct parents may each have a status step.", workflow: scoped(["left", "right"]) },
     { name: "scoped-repeated", description: "The same scoped step is repeated.", workflow: scoped(["same", "same"]) },
     { name: "needs-node", description: "Needs the backend model callback.", workflow: modelFlow },
     { name: "needs-judge", description: "Needs both backend callbacks.", workflow: judged },
     { name: "automatic-retry", description: "Needs unsupported automatic retry.", workflow: { ...toolFlow, root: { ...toolFlow.root, retry: { attempts: 2 } } } },
     { name: "single-call", description: "One delegated tool call.", workflow: toolFlow },
-  ]);
+  ];
+  await landWorkflows(data, id, flows);
   for (const [index, [adapters, expected]] of [
     [[], ["scoped-distinct", "single-call"]],
     [["runNode"], ["needs-node", "scoped-distinct", "single-call"]],
     [["runNode", "runJudge"], ["needs-judge", "needs-node", "scoped-distinct", "single-call"]],
   ].entries()) {
     await t.test(`declared callbacks: ${adapters.join(", ") || "none"}`, async () => {
-      const started = await api("POST", `/agents/${id}/sdk-runs`, { ...body, workflow_adapters: adapters }, { "Idempotency-Key": `main5a-${index}` });
+      const start = { ...body, workflow_adapters: adapters };
+      await promoteChecked(store, id, flows, start);
+      const started = await api("POST", `/agents/${id}/sdk-runs`, start, { "Idempotency-Key": `main5a-${index}` });
       assert.equal(started.status, 201, JSON.stringify(started.body));
       assert.deepEqual(started.body.learning.workflows.map(flow => flow.name).sort(), expected);
       assert.deepEqual((await store.runs.launch(started.body.run_id)).body.learning.workflows.toSorted(), expected, "durable launch and delivered bridge agree");
@@ -299,8 +302,8 @@ for (const [runtime, priced] of [["claude-agent-sdk", true], ["codex-sdk", true]
     assert.equal(checking.body.learning.check?.workflow.name, "release-status", `turn ${turn} checks the draft`);
     const shadowSdk = client(server.baseUrl, checking.body.token), shadowPath = `/sdk-runs/${checking.body.run_id}`;
     assert.equal((await shadowSdk("POST", `${shadowPath}/events`, { sequence: 1, events: [
-      { type: "tool", id: "fresh-status", name: tool.name, status: "started", input: { release: "current" } },
-      { type: "tool", id: "fresh-status", name: tool.name, status: "completed", output: { ready: true } },
+      { type: "tool", id: "fresh-status", name: "web_fetch", status: "started", input: { release: "current" } },
+      { type: "tool", id: "fresh-status", name: "web_fetch", status: "completed", output: { ready: true } },
       { type: "workflow_check", id: checking.body.learning.check.id, digest: checking.body.learning.check.digest, outcome: "answered", answer: '{"ready":true}' },
     ] })).status, 200);
     assert.equal((await shadowSdk("POST", `${shadowPath}/complete`, { status: "completed", answer: '{"ready":true}' })).status, 200);

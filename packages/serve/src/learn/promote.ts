@@ -14,7 +14,9 @@ import type { LearningRecord, LearningRecordWrite, Settings, Store } from "../st
 import { answerJson } from "../answer-json.js";
 import { pathSegments } from "../learning-setting.js";
 import { isObject } from "../validate.js";
-import type { Skipped } from "./replay-calls.js";
+import type { AgenticBody } from "../store/agent-body.js";
+import type { RevisionRow } from "../store/store.js";
+import { canonical, type Skipped } from "./replay-calls.js";
 import { type CheckTally, type FieldVerdict, sameValue } from "./field-check.js";
 import { blankCheck, forgetRunIn } from "./forget-run.js";
 import { type ResetRevision, resetLedgerKey, resetRevisionKey, withKept } from "./reset-ledger.js";
@@ -67,11 +69,27 @@ export interface ReplayScore {
   readonly handed_back: number;
 }
 
+/** Change the version whenever the evidence needed to serve changes. */
+const checkedDigest = (definition: unknown) => createHash("sha256").update(canonical({ rule: 1, definition })).digest("hex");
+
+export function agentDigest(revision: Pick<RevisionRow, "body" | "skills" | "mcpPin">): string {
+  const body = revision.body as AgenticBody;
+  if (typeof body?.instructions !== "string") throw new Error("Missing agent instructions");
+  const { instructions, tools, toolSettings, approvals, skills, computer } = body;
+  return checkedDigest({ instructions, tools, toolSettings, approvals, skills, files: revision.skills, mcp: revision.mcpPin, computer: !!computer });
+}
+
+/** A connected revision binds a runtime. The start supplies the definition checked on this turn. */
+export const sdkDigest = ({ instructions, workflow_tools, workflow_adapters }: { instructions: string; workflow_tools: readonly unknown[]; workflow_adapters?: readonly string[] }) =>
+  checkedDigest({ instructions, workflow_tools, workflow_adapters: workflow_adapters ?? [] });
+
 /** A learned workflow's promotion record at one digest. `decided`: `promote` (it serves first), `hold` (it does not: the
  *  champion, championOf, takes its runs, else the agent, until a new revision) or `replaying` (its check's replay runs,
  *  `runs`, are at work; the champion serves meanwhile, else the agent). `check`: the bar it was checked at and the
  *  numbers it was decided on. */
 export interface PromotionRecord {
+  /** Internal. Bound at reservation, carried to the verdict even when another claim settles it. */
+  readonly agent_digest?: string;
   readonly workflow: string;
   readonly digest: string;
   readonly at: string;
@@ -494,7 +512,7 @@ export function servingStateOf(records: readonly PromotionRecord[], workflow: st
  *  launch: its notes, model and plane) never leaves: aggregates only; nor does a promote's `decided_save`, which the hold
  *  rule alone reads. */
 export function promotionsShown(records: readonly PromotionRecord[], shown: { readonly text: (text: string) => string; readonly name: (name: string) => string }): { promotions: PromotionRecord[]; serving: ReturnType<typeof servingOf> } {
-  return { promotions: records.map(({ launch: _, decided_save: _save, ...one }) => shownDeep(one, shown) as PromotionRecord), serving: servingOf(records).map((one) => shownDeep(one, shown) as ReturnType<typeof servingOf>[number]) };
+  return { promotions: records.map(({ launch: _, decided_save: _save, agent_digest: _agent, ...one }) => shownDeep(one, shown) as PromotionRecord), serving: servingOf(records).map((one) => shownDeep(one, shown) as ReturnType<typeof servingOf>[number]) };
 }
 
 /** `value` cut as the promotions read cuts its records (promotionsShown), at any depth and under any field: a workflow's
