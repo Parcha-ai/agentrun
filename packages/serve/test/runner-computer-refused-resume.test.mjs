@@ -18,7 +18,7 @@ import { fakeComputer } from "./workspace-fake-computer.mjs";
 import { KINDS } from "./workspace-kinds-fixture.mjs";
 
 const { openSqliteStore } = await import("../dist/store/index.js");
-const { NEVER_DELIVERED } = await import("../dist/store/store.js");
+const { endedReason, NEVER_DELIVERED, TOLD_AT_NEXT_OPENING } = await import("../dist/store/store.js");
 const { startRunner } = await import("../dist/runner/runner.js");
 const { createAdapterLoop } = await import("../dist/runner/adapter-loop.js");
 const { adapterRunSpecFromLaunch } = await import("../dist/runner/adapter-run-spec.js");
@@ -365,12 +365,18 @@ for (const [what, end, said] of [["stop", stop, "stopped"], ["cancel", cancel, "
     assert.equal(run.docker.asked.length, 1);
   });
 
-/** Wake `n` of the run's own opens it. */
-const wake = async (run, n) => {
-  const id = `own-${n}`, at = Date.now();
-  await run.server.triggers.create({ id, agentId: "agent-1", name: id, enabled: true, source: { kind: "schedule", at: new Date(at).toISOString() }, target: wakeTarget(RUN, { by: "run", reason: "Look again." }), nextAt: at, catchupWindowS: 3_600 });
-  await run.server.triggers.record(id, [{ key: id, by: "schedule", nominalAt: at, status: "due", attrs: {} }], { patch: { enabled: false, nextAt: null } });
-  await run.server.runs.reopen(RUN, { kind: "steer", body: { text: `Wake ${n}.`, message_id: id, origin: { kind: "trigger", trigger_id: id, key: id } } }, { firing: { triggerId: id, key: id, completedOnly: true } });
+/** What the row of wake `n`'s firing says. */
+const firingOf = async (run, n, id = `own-${n}`) => {
+  const { status, reason } = await run.server.triggers.firing(id, `own-${n}`);
+  return [status, reason];
+};
+
+/** Wake `n` of the run's own opens it: a one-time wake, or one more time of the wake `id`. */
+const wake = async (run, n, id = `own-${n}`) => {
+  const key = `own-${n}`, at = Date.now();
+  if (!(await run.server.triggers.get(id))) await run.server.triggers.create({ id, agentId: "agent-1", name: id, enabled: true, source: { kind: "schedule", at: new Date(at).toISOString() }, target: wakeTarget(RUN, { by: "run", reason: "Look again." }), nextAt: at, catchupWindowS: 3_600 });
+  await run.server.triggers.record(id, [{ key, by: "schedule", nominalAt: at, status: "due", attrs: {} }], { patch: { enabled: false, nextAt: null } });
+  await run.server.runs.reopen(RUN, { kind: "steer", body: { text: `Wake ${n}.`, message_id: key, origin: { kind: "trigger", trigger_id: id, key } } }, { firing: { triggerId: id, key, completedOnly: true } });
 };
 
 test("a wake whose turn is refused its computer twice is told once and answered once", { timeout: 120_000 }, async (t) => {
@@ -420,7 +426,8 @@ test("a message sent while the turn waits for a computer is answered once, after
   assert.deepEqual([run.docker.refused, run.docker.made], [1, ["c1"]]);
 });
 
-test("a run that wakes itself rests once its computer stays refused; its wakes in that outage ask no model, and the first with a computer goes on", { timeout: 120_000 }, async (t) => {
+/** A run that set a wake on itself and rests, its computer refused past the turn's tries. Its model says `script` from there. */
+async function restingRun(t, script) {
   // The wake tool asks the runner that holds the run, which is no process of its own here: this one answers its call.
   withEnv(t, { AGENTRUN_RUN_WAKES: "1" });
   t.after(() => setHeld(undefined));
@@ -428,7 +435,7 @@ test("a run that wakes itself rests once its computer stays refused; its wakes i
   run.docker.refuse = 1_000;
   const requests = [];
   const WAKE = { call: "wake", args: { action: "set", reason: "Look again.", in_s: 3_600 } };
-  const origin = scriptedOrigin([WAKE, BASH, { say: "looked" }, { say: "looked again" }], requests);
+  const origin = scriptedOrigin([WAKE, BASH, ...script], requests);
   await run.start("runner-b", (url, init) => {
     setHeld(requests.length === 0 ? { wakeCall: async () => ({ content: [{ type: "text", text: "Set." }] }) } : undefined);
     return origin(url, init);
@@ -437,6 +444,11 @@ test("a run that wakes itself rests once its computer stays refused; its wakes i
   assert.equal(requests.length, 2, "the wake's call and the computer's");
   const rests = await served(run);
   assert.deepEqual([rests.status, rests.pending], ["input_required", { kind: "stopped", broke_off: true }], JSON.stringify(rests.error));
+  return { run, requests };
+}
+
+test("a run that wakes itself rests once its computer stays refused; its wakes in that outage ask no model, and the first with a computer goes on", { timeout: 120_000 }, async (t) => {
+  const { run, requests } = await restingRun(t, [{ say: "looked" }, { say: "looked again" }]);
   for (let n = 1; n <= 5; n += 1) {
     const asked = run.docker.asked.length;
     await wake(run, n);
@@ -449,14 +461,36 @@ test("a run that wakes itself rests once its computer stays refused; its wakes i
   await run.settled("stopped");
   await new Promise((resolve) => setTimeout(resolve, 300));
   assert.equal((await run.server.runs.get(RUN)).state, "stopped");
-  assert.deepEqual(await refusedOf(), [...[1, 2, 3, 4, 5].map((n) => `own-${n}`), "person-1"].map((id) => [id, NEVER_DELIVERED]));
+  assert.deepEqual(await refusedOf(), [...[1, 2, 3, 4, 5].map((n) => [`own-${n}`, TOLD_AT_NEXT_OPENING]), ["person-1", NEVER_DELIVERED]]);
+  assert.deepEqual((await served(run)).refused_messages.map((one) => one.message_id), ["person-1"], "a wake that waits is no message to send again");
+  assert.deepEqual(await firingOf(run, 1), ["skipped", TOLD_AT_NEXT_OPENING], "the wake's own row says that the run was not told");
   run.docker.refuse = 0;
   await wake(run, 6);
   await run.settled("ended");
   assert.equal((await served(run)).status, "completed");
   assert.equal(requests.length, 3, "one request once the computer was there");
-  assert.equal(JSON.stringify(requests[2].messages).split("Wake 6.").length - 1, 1, "the wake is told once");
-  assert.doesNotMatch(JSON.stringify(requests[2].messages), /Wake [1-5]\.|And now/, "one that was refused is not told later");
+  const told = JSON.stringify(requests[2].messages);
+  assert.deepEqual([...told.matchAll(/Wake (\d)\./g)].map(([, n]) => n), ["1", "2", "3", "4", "5", "6"], "each wake is told once, in order");
+  assert.doesNotMatch(told, /And now/, "a message that was refused is not told later");
+  assert.deepEqual(await firingOf(run, 1), ["sent", null]);
+});
+
+test("of a wake by the clock only the newest waits for the run's next opening, and one put to rest meanwhile is told no more", { timeout: 120_000 }, async (t) => {
+  const { run, requests } = await restingRun(t, [{ say: "looked" }]);
+  const refusedAgain = async (n, of) => {
+    const asked = run.docker.asked.length;
+    await wake(run, n, of);
+    await until(async () => run.docker.asked.length === asked + RUN_COMPUTER_REFUSED_RESUMES + 1 && (await run.server.runs.get(RUN)).state === "stopped", `wake ${n} was refused its computer and the run rests`);
+  };
+  await refusedAgain(1, "own-beat");
+  await refusedAgain(2, "own-beat");
+  await refusedAgain(3);
+  await run.server.triggers.update("own-3", { disabled: { at: new Date().toISOString(), reason: "run_ended" } });
+  run.docker.refuse = 0;
+  await wake(run, 4);
+  await run.settled("ended");
+  assert.deepEqual([...JSON.stringify(requests.at(-1).messages).matchAll(/Wake (\d)\./g)].map(([, n]) => n), ["2", "4"]);
+  assert.deepEqual([await firingOf(run, 1, "own-beat"), await firingOf(run, 2, "own-beat"), await firingOf(run, 3)], [["skipped", NEVER_DELIVERED], ["sent", null], ["skipped", endedReason("stopped")]]);
 });
 
 /** The words of a run that waits for its last computer, and of its end once that one is still there after its time. */

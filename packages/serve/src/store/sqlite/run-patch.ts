@@ -4,7 +4,7 @@
 // transaction: the run's end and its outbox rows commit with the journal's last entry, or none of them do. The fence is
 // the first statement: `WHERE id = ? AND epoch = ?` changing no row throws Fenced, and the caller's transaction rolls back.
 import { endsLive, forgetsRead } from "../live-place-keys.js";
-import { CapFenced, CENSUS_UNSCANNED, endedReason, Fenced, lastMessageId, NEVER_DELIVERED, RUNNER_STALE_MS, STOPPED_WHILE_SENDING, UNANSWERED_AT_CANCEL, WAKE_OPENS, WITHDRAWN_BY_STOP, type AlsoRow, type Claim, type ImportedFrom, type RunOutcome, type RunLabels, type RunPatch, type RunRow, type RunState } from "../store.js";
+import { CapFenced, CENSUS_UNSCANNED, endedReason, Fenced, lastMessageId, NEVER_DELIVERED, RUNNER_STALE_MS, STOPPED_WHILE_SENDING, TOLD_AT_NEXT_OPENING, UNANSWERED_AT_CANCEL, WAKE_OPENS, WITHDRAWN_BY_STOP, type AlsoRow, type Claim, type ImportedFrom, type RunOutcome, type RunLabels, type RunPatch, type RunRow, type RunState } from "../store.js";
 import { machineFailed, NOT_A_LEARNING_RUN, openableRun, reopenableRun } from "../run-life-sql.js";
 import { FINAL_SQL, isFinalRunState } from "../run-states.js";
 import { type Dialect, settledBody, SQLITE } from "../dialect.js";
@@ -421,10 +421,12 @@ export async function refuseLeftovers(tx: Pick<SqliteExecutor, "run" | "get" | "
   if (state === "stopped") await withdrawBeforeTurn(tx, runId, now, dialect, endEntry, takes);
   if (state === "stopped") await nameUntaken(tx, runId, now);
   // A run that rests since no computer could be started (EndData.noComputer) has tried as long as it may for the messages
-  // waiting here: each is refused, and none starts those tries again.
+  // waiting here: none starts those tries again. Its own wakes and its team's messages wait for its next opening; any other
+  // message is refused.
   if (state === "stopped" && endEntry !== undefined) {
     const end = await tx.get<{ record: string }>("SELECT record FROM pi_entries WHERE run_id = ? AND id = ?", runId, endEntry);
     if (end && (JSON.parse(end.record) as { data?: { noComputer?: unknown } | null }).data?.noComputer === true) {
+      await holdWakes(tx, runId, now, dialect);
       await tx.run("UPDATE commands SET taken_at = ?, refused = ? WHERE run_id = ? AND taken_at IS NULL AND refused IS NULL AND kind = 'steer'", now, NEVER_DELIVERED, runId);
     }
   }
@@ -463,6 +465,43 @@ export async function refuseLeftovers(tx: Pick<SqliteExecutor, "run" | "get" | "
   // The run is over: the secrets its launch held for its life go with this same commit. A message that opens it again
   // hands its own (runs.reopen).
   await eraseLaunchSecrets(tx, runId, census);
+}
+
+/** The firing that brought a wake's or a team's message, by its row's `body`. */
+const firingOf = (body: string): readonly [string, string] | undefined => {
+  const { origin } = JSON.parse(body) as { origin?: { trigger_id?: unknown; key?: unknown } | null };
+  return typeof origin?.trigger_id === "string" && typeof origin.key === "string" ? [origin.trigger_id, origin.key] : undefined;
+};
+
+/** The untaken messages of the run's own wakes, and its team's, kept for its next opening (tellHeld): each one's firing says
+ *  that the run was not told. Of a wake that comes by the clock only the newest is kept, however long the run rests. */
+async function holdWakes(tx: Pick<SqliteExecutor, "run" | "all">, runId: string, now: number, dialect: Dialect): Promise<void> {
+  for (const { id, body } of await tx.all<{ id: number; body: string }>(`SELECT id, body FROM commands WHERE run_id = ? AND taken_at IS NULL AND refused IS NULL AND kind = 'steer' AND ${wakeOrTeamMessage(dialect)} ORDER BY id`, runId, WAKE_OPENS)) {
+    await tx.run("UPDATE commands SET taken_at = ?, refused = ? WHERE id = ? AND run_id = ?", now, TOLD_AT_NEXT_OPENING, id, runId);
+    const firing = firingOf(body);
+    if (!firing) continue;
+    await tx.run("UPDATE trigger_firings SET status = 'skipped', reason = ? WHERE trigger_id = ? AND key = ? AND status = 'sent'", TOLD_AT_NEXT_OPENING, ...firing);
+    const source = await tx.get<{ source: string }>("SELECT source FROM triggers WHERE id = ?", firing[0]);
+    if (!source || (JSON.parse(source.source) as { kind?: unknown }).kind !== "schedule") continue;
+    await tx.run(`UPDATE commands SET refused = ? WHERE run_id = ? AND id < ? AND refused = ? AND ${dialect.jsonText(readableJson(dialect, "commands.body"), ["origin", "trigger_id"])} = ?`, NEVER_DELIVERED, runId, id, TOLD_AT_NEXT_OPENING, firing[0]);
+    await tx.run("UPDATE trigger_firings SET reason = ? WHERE trigger_id = ? AND key <> ? AND status = 'skipped' AND reason = ?", NEVER_DELIVERED, ...firing, TOLD_AT_NEXT_OPENING);
+  }
+}
+
+/** The run goes on: the messages kept for it (holdWakes) wait untaken again, before the one that opens it. One whose wake was
+ *  put to rest or removed meanwhile (a person's stop, a removal) is told no more. */
+export async function tellHeld(tx: Pick<SqliteExecutor, "run" | "get" | "all">, runId: string): Promise<void> {
+  for (const { id, body } of await tx.all<{ id: number; body: string }>("SELECT id, body FROM commands WHERE run_id = ? AND refused = ? ORDER BY id", runId, TOLD_AT_NEXT_OPENING)) {
+    const firing = firingOf(body);
+    const stands = firing && (await tx.get("SELECT 1 AS there FROM triggers WHERE id = ? AND disabled IS NULL", firing[0]));
+    if (!stands) {
+      await tx.run("UPDATE commands SET refused = ? WHERE id = ? AND run_id = ?", endedReason("stopped"), id, runId);
+      if (firing) await tx.run("UPDATE trigger_firings SET reason = ? WHERE trigger_id = ? AND key = ? AND status = 'skipped' AND reason = ?", endedReason("stopped"), ...firing, TOLD_AT_NEXT_OPENING);
+      continue;
+    }
+    await tx.run("UPDATE commands SET taken_at = NULL, refused = NULL, tries = 0 WHERE id = ? AND run_id = ?", id, runId);
+    await tx.run("UPDATE trigger_firings SET status = 'sent', reason = NULL WHERE trigger_id = ? AND key = ? AND status = 'skipped' AND reason = ?", ...firing, TOLD_AT_NEXT_OPENING);
+  }
 }
 
 /** The messages no one took before a person's cancel ended the run, refused in the words of one it took and never answered
