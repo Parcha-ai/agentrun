@@ -33,9 +33,9 @@ const failed = (extra: object = {}) => ({
 type HttpRequest = { method: string; path: string; body: unknown; key?: string };
 
 /** The real App/client over a loopback HTTP peer; only the browser origin is forwarded, never v2 methods mocked. */
-async function open(input: unknown, kind = "agentic") {
+async function open(input: unknown, kind = "agentic", { labels, zones = false }: { labels?: Record<string, string>; zones?: boolean } = {}) {
   const requests: HttpRequest[] = [];
-  const listed = failed({ kind }); // A list deliberately carries neither the whole input nor file ids.
+  const listed = failed({ kind, ...(labels ? { labels } : {}) }); // A list deliberately carries neither the whole input nor file ids.
   const whole = { ...listed, ...(input !== undefined ? { input } : {}), file_ids: ["file-second", "file-first"], effort: "high", cost: { usd: null, cap_usd: 0.75 } };
   server = createServer((request, response) => {
     void (async () => {
@@ -47,7 +47,7 @@ async function open(input: unknown, kind = "agentic") {
       requests.push({ method, path: url.pathname, body: text ? JSON.parse(text) : undefined, key: request.headers["idempotency-key"] as string | undefined });
       const send = (status: number, body: unknown) => { response.writeHead(status, { "content-type": "application/json" }); response.end(JSON.stringify(body)); };
       if (url.pathname === "/v2/auth/session") return send(200, { password_set: true, signed_in: true });
-      if (url.pathname === "/v2/capabilities") return send(200, CAPS);
+      if (url.pathname === "/v2/capabilities") return send(200, zones ? { ...CAPS, features: { messages: { ...CAPS.features.messages, time_zone: true } } } : CAPS);
       if (url.pathname === "/v2/health") return send(200, { status: "ok" });
       if (url.pathname === "/v2/stats") return send(200, { agents: 1, runs: { total: 1, active: 0, needs_input: 0, failed: 1, status_unknown: 0, needs_review: 0 }, per_agent: [], cost: { usd: null, basis: null, unknown_runs: 1 }, archived: { agents: 0, runs: 0 }, analytics: ANALYTICS });
       if (url.pathname === "/v2/agents") return send(200, { agents: [], next_cursor: null });
@@ -92,6 +92,13 @@ describe("App Run again over HTTP", () => {
     expect(app.starts()[0].key).toBeTruthy();
     expect(app.requests.filter(request => request.path === "/v2/runs/failed-1")).toHaveLength(1);
     expect(app.requests.some(request => request.path.endsWith("/timeline"))).toBe(false);
+  });
+
+  it.each([["a person's task", undefined, true], ["a race's judge", { role: "judge" }, false]] as const)("starts %s again with the person's time zone: only where a person wrote it", async (_, labels, zoned) => {
+    const app = await open({ content: "What happens today?" }, "agentic", { labels, zones: true });
+    await act(async () => app.again().click());
+    await wait(() => app.starts().length > 0, "the App sends a new start");
+    expect(Object.hasOwn(app.starts()[0].body as object, "time_zone")).toBe(zoned);
   });
 
   it.each([null, undefined])("refuses withheld or absent input (%s) without a POST or timeline fallback", async input => {
