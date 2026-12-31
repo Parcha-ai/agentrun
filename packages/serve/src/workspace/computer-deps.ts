@@ -1,3 +1,4 @@
+import { missedCommands } from "./command-watch.js";
 // A run's computer, composed once per process: the runner (runner/main.ts) and the server both take computerForClaim and
 // its process-wide deps from computerDepsFrom, so nothing composes them a second time. A spec builder adds only the
 // claim's own (its mode, its Workspace, the seal key, the Archil mount's revoke). The computerForClaim it gives
@@ -466,7 +467,8 @@ export const claimComputer = async (
   let claimDeps: ComputerForClaimDeps = deps;
   const beside = async (own: ClaimLaunch) => {
     second = offloadComputers(own, store, deps);
-    return withOffload(await computerForClaim(own, store, besideOffload(claimDeps, () => second)), second);
+    const got = await computerForClaim({ ...own, commandSeconds: named?.commandSeconds }, store, besideOffload(claimDeps, () => second));
+    return withOffload(missed?.length ? { ...got, missed: [...got.missed ?? [], ...missed] } : got, second);
   };
   const row = await store.runs.get(launch.runId);
   if (!row) throw new Error(`run ${launch.runId}: its row is gone from the store, so no computer is made for it`);
@@ -475,6 +477,8 @@ export const claimComputer = async (
   // A machine somebody else made, in place of the agent's own setting, and with no second computer beside it (offload).
   // A launch that names one this server can't read gets no computer: never another in its place.
   const named = readLaunchBody(kept);
+  const missed = named?.commandSeconds && launch.epoch > 1
+    ? await missedCommands(store as Store, row.agentId, launch.runId) : undefined;
   if (named?.existingComputer) {
     const revision = await store.agents.revision(row.revisionId);
     if (!revision) throw new Error(`run ${launch.runId}: its revision is gone from the store, so its computer is not opened`);

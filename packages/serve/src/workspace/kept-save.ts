@@ -6,6 +6,7 @@ import type { Redact } from "../runner/redact.js";
 import { FINAL_STATES, KEEP_FOR, RUNNER_STALE_MS, type RunRow, type Store } from "../store/store.js";
 import type { CopyLostNote } from "../store/journal/storage.js";
 import { bounded, deleteKept, dropUnsaved, endedOrRevoked, endingSave, endKept, type Kept, KEPT_DELETE_MS, KEPT_METHODS, keptBy, type KeptHolder, type KeptMountRevoke, type KeptSettings, keptPastEnd, leftPaths, ownUntil, readKept, recordedDaemon, savedByRunner, stillKept, takeForSave, type UnsavedNote, unsavedKeepKeyOf, unsavedKeepOver, unsavedRuns, unsavedSealed, unsavedSince, untakeKept } from "./computer-kept.js";
+import { commandWake } from "./command-watch.js";
 import { heldFolderStore } from "./held-files.js";
 import { UnreadableFolderLaunch } from "./server-run-workspace.js";
 import { folderBack } from "./shared-copy.js";
@@ -32,7 +33,8 @@ async function wakeDue({ triggers, sealedKeys }: KeptSaveDeps["store"], run: Run
   if (!triggers) return false;
   const wakes = (await triggers.list(run.agentId)).filter(({ target, disabled }) => {
     const wake = wakeOf(target);
-    return disabled === null && wake && !wake.goal && (target as { run_id: string }).run_id === run.id;
+    // A command notice reports the lost watch. It does not reserve that computer again.
+    return disabled === null && wake && !wake.goal && !commandWake(target) && (target as { run_id: string }).run_id === run.id;
   });
   if (!wakes.length) return false;
   if (wakes.some(row => row.enabled && row.nextAt !== null && row.nextAt <= now)) return true;
@@ -62,7 +64,8 @@ async function saveKept(deps: KeptSaveDeps, runId: string, bounds: Bounds, of: (
   let waited: { readonly epoch: number; readonly until: number } | undefined;
   for (;;) {
     const [run, kept] = await Promise.all([runs.get(runId), readKept(settings, runId)]);
-    if (gone(run)) return "none";
+    // Its watching runner owns the last copy until it hands the row back.
+    if (gone(run) || kept?.commands) return "none";
     if (!over(run) || (waited && run.epoch !== waited.epoch)) return kept || waited ? "taken_back" : "none";
     const now = await sealedKeys.clock(), stay = kept && await keptPastEnd(settings, run, runId, kept, now);
     if (!kept || !stay?.files) {
