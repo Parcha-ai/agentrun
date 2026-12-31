@@ -1471,7 +1471,9 @@ async function adapterSpec(launch: RunLaunch, run: AdapterRun, given: AdapterSpe
   // written (final-sync.ts, compute-cost.ts): under the live claim, so a failed sync is said on the run, and the end's cost
   // holds the time; at the end, the booking comes after the project capture, so the capture's time is the run's too. The
   // release that deletes them comes after the end.
-  registerComputerRelease(life.register, computer, { runId: claim.runId, log, redact: cut });
+  registerComputerRelease(life.register, computer, { runId: claim.runId, log, redact: cut }, async () => {
+    if (await holds.stillHolds()) await tools.endPrograms();
+  });
   if (tools.machine && computer.computer?.kind === "sandbox") {
     registerMachineOutputs(life.register, outputsOf({ client: computer.computer.computer.client, files: tools.machine.files }, ws.workspace, { ...OUTPUT_BOUNDS, ms: MACHINE_OUTPUTS_MS }), { provider: existing!.provider, redact: cut, log, mark, ...(run.signal ? { signal: run.signal } : {}) });
   }

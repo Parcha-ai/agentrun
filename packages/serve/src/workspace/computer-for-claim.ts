@@ -497,8 +497,9 @@ export interface ClaimComputer {
    *  computer that holds the folder, so the claim that takes it back can take back a note that it did not land.
    *  `keepUnsaved`: asked at the run's end where that final sync failed, before the end is written: every program in the
    *  computer is ended, and the computer kept KEEP_MS for the run's next message, which takes it back and saves the
-   *  folder (`parkUnsaved`). True when it is; false, said on the log with why, and it goes with the run's end. */
-  readonly finalSync?: { readonly provider: string; sync(how?: SyncHow): Promise<Result<void> | undefined>; copy(): Promise<Result<void> | undefined>; copyLeft?(): void; open?(): Promise<void>; moves?(): number | Promise<number>; lostAtKeep(): Promise<LostCopy | undefined>; computer?(): Promise<string | undefined>; keepUnsaved?(): Promise<boolean> };
+   *  folder (`parkUnsaved`). True when it is; false, said on the log with why, and it goes with the run's end.
+   *  `mounted`: the folder is mounted in the computer, not copied out of it. */
+  readonly finalSync?: { readonly provider: string; readonly mounted?: true; sync(how?: SyncHow): Promise<Result<void> | undefined>; copy(): Promise<Result<void> | undefined>; copyLeft?(): void; open?(): Promise<void>; moves?(): number | Promise<number>; lostAtKeep(): Promise<LostCopy | undefined>; computer?(): Promise<string | undefined>; keepUnsaved?(): Promise<boolean> };
   /** The id of the kept computer this claim took back, its synced folder pulled whole at the claim's start: a note that a
    *  copy out of that computer did not land holds no longer (runner/final-sync.ts landedNote). */
   readonly savedWhole?: string;
@@ -4395,6 +4396,7 @@ function finalSyncOf({ final, copy, copyLeft, open, moves, lostAtKeep, computer,
   let made: FinalTaken | undefined;
   return {
     provider,
+    ...(mounted ? { mounted: true as const } : {}),
     async sync(how) {
       if (!closing.available(final)) return undefined;
       if (!made) {
