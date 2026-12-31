@@ -1513,6 +1513,13 @@ test("a cut turn reads completed to a later hub from the run's log; a stopped on
       for (const byPerson of each) q.hub.stopping(byPerson);
       assert.deepEqual(q.hub.stoppedTurn(), { turn: 't1', stopped: true, byPerson: true }, String(each));
     }
+    // With a person's stop, the messages that no request had: as they were at the stop, less one a request took since.
+    if (stopped) for (const [first, later, kept] of [[['m1', 'm2'], ['m1', 'm2'], ['m1', 'm2']], [['m1', 'm2'], ['m2'], ['m2']], [['m1'], [], undefined], [['m1'], ['m1', 'm3'], ['m1']]]) {
+      const unasked = [first, later];
+      q.hub.stopping(true, () => unasked.shift());
+      q.hub.stopping(false, () => ['of the host']);
+      assert.deepEqual(q.hub.stoppedTurn(), { turn: 't1', stopped: true, byPerson: true, ...(kept ? { unasked: kept } : {}) });
+    }
     if (stopped) q.kept.push(stopped);
     q.interrupted();
     assert.deepEqual(live.ended(), [status], end);

@@ -875,11 +875,14 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
           // A batch whose writer was lost before its outcome counts too: the stop was made.
           const marks = (step: EffectRecord) => (step.name === JOURNAL ? (step.input as Partial<JournalBatch> | undefined)?.streams?.[QUESTION_STREAM]?.entries : undefined);
           const at = state.effectOrder.findLastIndex((step) => marks(step) !== undefined);
-          if (!open?.placed.length || at <= open.since || (marks(state.effectOrder[at]!)?.at(-1)?.data as QuestionTurn | undefined)?.byPerson !== true) return undefined;
+          const mark = at < 0 ? undefined : (marks(state.effectOrder[at]!)?.at(-1)?.data as QuestionTurn | undefined);
+          if (!open?.placed.length || at <= open.since || mark?.byPerson !== true) return undefined;
           if (state.effectOrder.slice(at + 1).some((step) => step.placed.length > 0 || step.name.startsWith("tool."))) return undefined;
           const rollout = await resumedRollout(new NativeJournal(drive), spec);
           const unread = owedSubmissions(state, open.placed, summarizeRollout(rollout)).filter(({ kind }) => kind === "steer");
-          return { turn: open.placed, givenBack: [...unread, ...pendingSubmissions(state)].map(({ id }) => id) };
+          // One that Codex has on its thread may still have been in no request: the stop's own note says so.
+          const unasked = open.placed.filter((id) => mark.unasked?.includes(asGiven(id)));
+          return { turn: open.placed, givenBack: [...new Set([...unasked, ...[...unread, ...pendingSubmissions(state)].map(({ id }) => id)])] };
         },
         stoppedUnread: (id) => stoppedUnread(drive.state(), id),
         async stopUnread(ids) {
@@ -902,7 +905,7 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
         // As close: a held drive's cleanup is in before the interrupt returns (the drive it halted, not one a client wakes after).
         async interrupt(interruptOptions = {}) {
           const held = driving;
-          hub?.stopping(interruptOptions.byPerson);
+          hub?.stopping(interruptOptions.byPerson, interruptOptions.unasked);
           await session.interrupt();
           await held?.done.catch(() => {});
         },

@@ -1207,7 +1207,7 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
           hub = await piAttachHub(await run.harness.root(context), context, undefined, { model: chosen.model.modelId });
           Object.assign(session, { attach: hub.attach, background: hub.background });
         }
-        closeFront = attached && attachable(session) ? await openFront(session, () => session.interrupt({ byPerson: true })) : undefined;
+        closeFront = attached && attachable(session) ? await openFront(session, () => session.interrupt({ byPerson: true, unasked: run.unasked })) : undefined;
       } catch (error) {
         await hub?.close().catch(() => undefined);
         await tiers.close().catch(() => undefined);

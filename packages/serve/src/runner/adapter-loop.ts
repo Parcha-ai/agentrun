@@ -699,6 +699,8 @@ export type AdapterRun = PiRun & {
   readonly computerRefused?: (words: string, reason: PassingRefusal, calls: readonly string[]) => Promise<void>;
   /** A client's own stop of the turn under way (Esc), told before the turn is stopped. */
   readonly escape: () => Promise<void>;
+  /** The person's messages of the turn under way that no request of it had: a stop of the turn leaves each to be a turn of its own. */
+  readonly unasked: () => readonly string[];
 };
 
 /** What the adapter loop hands a run's tool host: the run's decisions, paid calls and proxied models, on its one cap. */
@@ -2257,7 +2259,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
   const stopIfStopped = (id: string | undefined): (() => Promise<void>) | undefined => {
     if (id === undefined || !begun(id)) return undefined;
     stoppedUnbegun = true;
-    const stopped = session!.interrupt({ byPerson: true });
+    const stopped = session!.interrupt({ byPerson: true, unasked: () => stopLeaves(true).filter((one) => one !== id) });
     // Its failure is the caller's, who waits for it below.
     stopped.catch(() => undefined);
     return async () => {
@@ -2578,7 +2580,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
             await deps.flush();
           },
         });
-        const runOf: AdapterRun = { harness, escape, falDelivery, registry, setModels: (given) => void ([models, modelsSet] = [given, true]), summariseAll: (all) => void (summariseAll = all), ledger, redact: deps.redact, signal: deps.signal, stopped: AbortSignal.any([deps.signal, stopAbort.signal]), phase, sandbox, computerMade, computerRefused, rowSummaryOn,...(deps.incarnation ? { incarnation: deps.incarnation } : {}), ...(deps.handBack ? { handBack: deps.handBack } : {}), ...(deps.passOn ? { passOn: deps.passOn } : {}), ...(deps.waitForComputer ? { waitForComputer: deps.waitForComputer } : {}), ...(liveSaid ? { computerSilent: liveSaid.silent } : {}), ...(deps.stillHolds ? { stillHolds: deps.stillHolds } : {}), ...(deps.claimLost ? { claimLost: deps.claimLost } : {}), ...(deps.claimGone ? { claimGone: deps.claimGone } : {}), shutDown: () => shutDown() || closingUnder(), ...(deps.heldForClients ? { clientsAttached: (attached: boolean) => { clientOn = attached; tellHeld(); } } : {}), endCut, letGoCut, letGoAskMs };
+        const runOf: AdapterRun = { harness, escape, unasked: () => stopLeaves(true), falDelivery, registry, setModels: (given) => void ([models, modelsSet] = [given, true]), summariseAll: (all) => void (summariseAll = all), ledger, redact: deps.redact, signal: deps.signal, stopped: AbortSignal.any([deps.signal, stopAbort.signal]), phase, sandbox, computerMade, computerRefused, rowSummaryOn,...(deps.incarnation ? { incarnation: deps.incarnation } : {}), ...(deps.handBack ? { handBack: deps.handBack } : {}), ...(deps.passOn ? { passOn: deps.passOn } : {}), ...(deps.waitForComputer ? { waitForComputer: deps.waitForComputer } : {}), ...(liveSaid ? { computerSilent: liveSaid.silent } : {}), ...(deps.stillHolds ? { stillHolds: deps.stillHolds } : {}), ...(deps.claimLost ? { claimLost: deps.claimLost } : {}), ...(deps.claimGone ? { claimGone: deps.claimGone } : {}), shutDown: () => shutDown() || closingUnder(), ...(deps.heldForClients ? { clientsAttached: (attached: boolean) => { clientOn = attached; tellHeld(); } } : {}), endCut, letGoCut, letGoAskMs };
         // The spec, its MCP claim step among it (mcpForClaim, before the session opens). A refusal there ends the run in its
         // words with nothing sent; a claim lost during its refresh ends the loop with nothing more written. A claim the spec
         // refuses (ClaimRefused: a handed sign-in that won't read back) ends the run in its words too.

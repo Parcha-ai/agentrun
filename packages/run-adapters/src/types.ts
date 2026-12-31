@@ -801,8 +801,9 @@ export interface AdapterSession {
    *  once, as with no `drainMs`. It only stops the turn: the turn stays open in the session's records, and an adapter
    *  whose session can tell reads `open_turn` after it while it does, so a host that is done with the turn (a person's
    *  stop) settles it with `settleOpenTurn()`, and one that is not (a pause) leaves it for the next process. `byPerson`: the
-   *  stop is a person's own, which a session that keeps stops on its record says there (stopMarked). */
-  interrupt(options?: { drainMs?: number; byPerson?: boolean }): Promise<void>;
+   *  stop is a person's own, which a session that keeps stops on its record says there (stopMarked), with the turn's
+   *  messages that no request of it had (`unasked`, asked at the stop and again as it is written). */
+  interrupt(options?: { drainMs?: number; byPerson?: boolean; unasked?: () => readonly string[] }): Promise<void>;
   /** Stop the harness's processes and let go of the session. */
   close(): Promise<void>;
   /** A person's message placed in the turn in flight, at its next boundary, for a harness that takes one mid-turn (pi).
