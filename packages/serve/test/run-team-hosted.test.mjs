@@ -61,7 +61,8 @@ async function hosted(t, { env = {}, faux = FAUX_TEAM, tools: its = ["ask_person
   };
   const clock = fakeClock(new Date().toISOString());
   const data = join(dir, "agents");
-  const server = await (up = serve(t, { data, openStore, runKeys, triggerClock: clock, faux: faux ?? undefined, childRuns: {}, apiOnly: workspace, launchHook: { url: hook.url, secret: mintSecret() }, tokens: [{ id: "host", token }], workspaceTokens: workspace ? ["host"] : [] }));
+  const options = { data, openStore, runKeys, triggerClock: clock, faux: faux ?? undefined, childRuns: {}, apiOnly: workspace, launchHook: { url: hook.url, secret: mintSecret() }, tokens: [{ id: "host", token }], workspaceTokens: workspace ? ["host"] : [] };
+  let server = await (up = serve(t, options));
   const api = (method, path, body, extra) => server.api(method, path, body, { ...headers, ...extra });
   for (const [id, tools, agents] of [["w1", [...its, ...more]], ["lead", ["team", "wake", "ask_person", ...more], ["w1"]]]) {
     const made = await api("POST", "/agents", agent(id, { tools, ...(agents ? { tool_settings: { team: { agents } } } : {}) }));
@@ -71,7 +72,12 @@ async function hosted(t, { env = {}, faux = FAUX_TEAM, tools: its = ["ask_person
   assert.equal(run.status, 202, JSON.stringify(run.body));
   const lead = run.body.run_id;
   await follow(api, lead, ["completed"], { deadlineMs: 60_000 });
-  const store = server.store;
+  let store = server.store;
+  const restart = async () => {
+    await server.stop();
+    server = await (up = serve(t, options));
+    store = server.store;
+  };
   const call = async (args, of = lead, cap = undefined, rate = 1) => {
     const row = await store.runs.get(of);
     const answer = await teamCall({ store, env: process.env, data, sealKey }, { runId: of, agentId: row.agentId, labels: row.labels, money: { ...(cap ? { most: cap } : {}), rate } }, args, randomBytes(8).toString("hex"), Math.max(clock.now(), Date.now()));
@@ -98,7 +104,7 @@ async function hosted(t, { env = {}, faux = FAUX_TEAM, tools: its = ["ask_person
   const listed = async (name) => (await call({ action: "list" })).workers.find((one) => one.name === name);
   /** What the lead's own wakes told the host, as one text. */
   const news = () => hook.got.map((one) => one.sent).filter((one) => one.made_by_run && one.run_id === lead).map((one) => one.input.content).join("\n");
-  return { api, call, clock, data, dir, headers, hook, host, lead, listed, news, sent, server, store, take: (one, extra) => take(server, one, extra), tick, told, worker };
+  return { api, call, clock, data, dir, headers, hook, host, lead, listed, news, sent, restart, get server() { return server; }, get store() { return store; }, take: (one, extra) => take(server, one, extra), tick, told, worker };
 }
 
 const sends = (value) => ({ "agentrun-browser-sends": value });
@@ -1139,4 +1145,92 @@ test("a lead whose person writes while its only open worker's key is spent hears
   assert.equal((await at.listed("a")).state, "waits", "list says it");
   // Its lead, too, spends only its caller's keys: a message brings one.
   await writesWhileOneWaits(at, a, false, async () => assert.equal((await at.api("POST", `/runs/${a}/messages`, { content: "Go on.", model_key: "not-a-secret-new" })).status, 202), { model_key: "not-a-secret-lead" });
+});
+
+const leadHands = (at) => at.hook.got.map(({ sent }) => sent).filter((sent) => sent.trigger_id === teamWakeId(at.lead));
+const receipt = (at, sent) => at.store.triggers.firing(sent.trigger_id, sent.firing_id);
+
+async function pastWindow(at, sent, team) {
+  const { startBy } = await receipt(at, sent);
+  await armed(at.clock, startBy);
+  at.clock.to(new Date(startBy).toISOString());
+  await until(() => at.clock.timer, 10_000, "looked at the last instant");
+  assert.deepEqual(leadHands(at), []);
+  at.clock.to(new Date(startBy + 1).toISOString());
+  await until(() => at.clock.timer, 10_000, "looked again");
+  const news = await at.store.triggers.firings(teamWakeId(at.lead));
+  assert.equal(news.length, 1, "one wake as soon as the window passed");
+  const hand = await until(async () => (await at.tick(), leadHands(at)[0]), 60_000, "news of the missed window");
+  assert.deepEqual(hand.news, [{ team }]);
+  assert.ok(hand.input.content.includes(team === "not_started"
+    ? "A worker you started did not start: list of the team tool says why."
+    : "A message in your team was not delivered: list of the team tool says why."));
+  assert.equal((await at.take(hand)).status, 202);
+  await follow(at.api, at.lead, ["completed"], { deadlineMs: 60_000 });
+  await at.tick();
+  await until(() => at.clock.timer, 10_000, "a second look");
+  assert.equal((await at.store.triggers.firings(teamWakeId(at.lead))).length, 1);
+  assert.equal(leadHands(at).length, 1);
+}
+
+for (const restart of [false, true]) {
+  test(`host window: a start with no run wakes the lead once${restart ? " across a restart" : ""}`, { timeout: 200_000 }, async (t) => {
+    const at = await hosted(t);
+    const sent = await handedWorker(at, "missing");
+    if (restart) await at.restart();
+    await pastWindow(at, sent, "not_started");
+    assert.equal((await at.listed("missing")).state, "ended: did not start: its host took it and started no run in time");
+  });
+}
+
+test("host window: a missing start wakes the lead before another worker ends", { timeout: 200_000 }, async (t) => {
+  const at = await leading(t, ["busy"]);
+  await pastWindow(at, await handedWorker(at, "missing"), "not_started");
+  await at.end("busy");
+  await until(async () => (await at.tick(), at.handed("busy") === 1), 60_000, "the other worker ended");
+  assert.deepEqual(leadHands(at)[1].news, [{ run_id: at.runs.busy, ended: "completed" }]);
+});
+
+test("host window: a message never delivered wakes the lead once", { timeout: 200_000 }, async (t) => {
+  const at = await leading(t, ["busy"]);
+  at.host.hold = true;
+  await at.call({ action: "message", name: "busy", content: "More." });
+  const sent = await until(async () => {
+    await at.tick();
+    const [one] = at.sent("message");
+    return one && (await receipt(at, one)).state.kind === "awaiting_host_delivery" && one;
+  }, 60_000, "message taken");
+  await pastWindow(at, sent, "not_delivered");
+  await at.end("busy");
+});
+
+async function lastSecond(at) {
+  const sent = await handedWorker(at, "late");
+  const { startBy } = await receipt(at, sent);
+  await armed(at.clock, startBy - 500);
+  at.clock.to(new Date(startBy - 500).toISOString());
+  await until(() => at.clock.timer, 10_000, "the next look");
+  assert.equal(at.clock.timer.at, startBy + 1, "look again just after the window closes");
+  return sent;
+}
+
+test("host window: a run made in the last second tells only its end", { timeout: 200_000 }, async (t) => {
+  const at = await hosted(t);
+  const made = await at.take(await lastSecond(at));
+  assert.equal(made.status, 202);
+  const id = made.body.run_id;
+  await follow(at.api, id, ["completed"], { deadlineMs: 60_000 });
+  await until(async () => (await at.tick(), at.news().includes(id)), 60_000, "the end");
+  assert.deepEqual(leadHands(at).flatMap((hand) => hand.news), [{ run_id: id, ended: "completed" }]);
+});
+
+test("host window: a stopped lead hears nothing", { timeout: 200_000 }, async (t) => {
+  const at = await hosted(t);
+  await lastSecond(at);
+  assert.equal((await at.api("POST", `/runs/${at.lead}/stop`)).status, 200);
+  await at.tick();
+  await until(() => at.clock.timer, 10_000, "past the window");
+  assert.equal((await at.store.triggers.get(teamWakeId(at.lead))).disabled.reason, WAKE_RESTS);
+  assert.deepEqual(await at.store.triggers.firings(teamWakeId(at.lead)), []);
+  assert.deepEqual(leadHands(at), []);
 });

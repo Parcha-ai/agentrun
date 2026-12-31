@@ -455,7 +455,8 @@ export function downloadingConnection(
 		async call<M extends DaemonMethod>(method: M, params: DaemonMethods[M]["params"], options?: { signal?: AbortSignal }): Promise<Result<DaemonMethods[M]["result"]>> {
 			if (!closed && (method === "tar.pull.begin" || method === "tar.pull.read" || method === "tar.pull.end")) return pullCall(method, params, options);
 			if (method !== "files.read" || closed) {
-				letAllGo();
+				// A ping changes no file, so the copies are still theirs.
+				if (method !== "ping") letAllGo();
 				const answer = await client.call(method, params, options);
 				return method === "files.list" && !closed ? byCopies(answer) : answer;
 			}

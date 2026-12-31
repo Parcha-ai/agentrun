@@ -148,12 +148,15 @@ export const otherwiseOf = (q: Question): string | undefined => (q.wants ? kindS
 const FILES_AFTER = /^\n\nFiles (?:for this message|attached to this run)/;
 
 /** A message as its writer wrote it: without those lines of the server's. Only where the server writes one: a line of its own in the
- *  text that hands on answers, whose words are all quoted there, and else once, as the last paragraph before the names of files. */
+ *  text that hands on answers, whose words are all quoted there, and else once, as the last paragraph before the names of files,
+ *  with its reasons under it (question-answers.ts plainOtherwise). */
 export const withoutOtherwise = (text: string): string => DEVICE_KINDS.reduce((left, kind) => {
   const { otherwise } = kindSpec(kind);
   if (!otherwise) return left;
   if (left.startsWith(ANSWERED)) return left.split("\n").filter(part => part !== otherwise).join("\n");
-  const at = left.lastIndexOf(`\n\n${otherwise}`), after = left.slice(at + 2 + otherwise.length);
+  const at = left.lastIndexOf(`\n\n${otherwise}`);
+  let after = left.slice(at + 2 + otherwise.length);
+  for (let why: string | undefined; (why = [...SERVER_LINES].find(line => after.startsWith(`\n${line}`)));) after = after.slice(1 + why.length);
   return at >= 0 && (after === "" || FILES_AFTER.test(after)) ? left.slice(0, at) + after : left;
 }, text);
 

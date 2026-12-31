@@ -104,10 +104,17 @@ const quote = (text: string) => JSON.stringify(text).replace(/[\p{Zl}\p{Zp}\p{Cf
  *  after another start. */
 const GIVEN = "Given: ";
 
-/** What goes to the agent after a message in plain words that answers these questions: the same line as under an answer of theirs. */
+/** What goes to the agent after a message in plain words that answers these questions: the same line as under an answer of
+ *  theirs, and under it why a question went out in words, so that the agent can ask in a way that doesn't. */
 export const plainOtherwise = (questions: readonly Question[] | undefined): string => {
-  const lines = new Set((questions ?? []).flatMap((q) => otherwiseOf(q) ?? []));
-  return [...lines].map((line) => `\n\n${line}`).join("");
+  const reasons = new Map<string, Set<string>>();
+  for (const q of questions ?? []) {
+    const line = otherwiseOf(q), why = serverLine(q);
+    if (!line) continue;
+    const under = reasons.get(line) ?? new Set();
+    reasons.set(line, why ? under.add(why) : under);
+  }
+  return [...reasons].map(([line, under]) => `\n\n${[line, ...under].join("\n")}`).join("");
 };
 
 export function answerText(questions: Question[], answers: Answer[]): string {

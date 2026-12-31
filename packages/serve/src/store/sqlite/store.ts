@@ -30,7 +30,7 @@ import { AGENT_CREATES, claimCreate, commitReceipt, messageScope, turnScope, typ
 import { CLOSING, isClosing, messageWaits, neverReopens, stopWaits } from "../closing.js";
 import { claimFence, storeNow, type StoreNow } from "../fence.js";
 import { endMarks, opensAt, pauseOpens, wakeNeedsKey } from "../own-wake.js";
-import { JOURNAL_FIRST_ID, type JournalLanding, newLanding, RunStorage, writeCopyLostAfterEnd } from "../journal/storage.js";
+import { JOURNAL_FIRST_ID, type JournalLanding, newLanding, RunStorage, writeCopyLostAfterEnd, writeFolderSavedAfterEnd } from "../journal/storage.js";
 import { RUNNER_RECORDS } from "@parcha/agentrun-kernel";
 import { recordCustody, requireTimeSample, dropTimeEvidence } from "../time-evidence.js";
 import { requireFinalUsage, usageSnapshots } from "../usage-snapshots.js";
@@ -1869,6 +1869,8 @@ class SqliteStore implements Store, LeaseStore {
             const startBy = status === "sent" ? change.startBy : undefined;
             const reason = "reason" in change ? change.reason : undefined;
             set.push(["status", status], ["retry_at", settledFiringTime(status, startBy)], ["waits_on", null], ["reason", reason ?? null], ["attempts", 0]);
+            // A later release of a host receipt has its own trigger.failed notification.
+            if (status === "failed") set.push(["notified", null]);
             if (startBy === undefined) set.push(["attrs", null]);
             if (startBy === undefined || !("keepsPayload" in change)) set.push(["payload", null]);
           } else if ("notified" in change) {
@@ -1924,6 +1926,14 @@ class SqliteStore implements Store, LeaseStore {
              AND trigger_id IN (${ownWakes}) ORDER BY retry_at, ${d.firingOrder}`,
           ...(runId === undefined ? [] : [runId]),
         )).map(firingOf),
+      teamAtHost: async () =>
+        (await db.all<FiringRecord>(
+          `SELECT ${FIRING_COLUMNS} FROM trigger_firings WHERE status = 'sent' AND retry_at IS NOT NULL AND COALESCE(notified, 0) = 0
+             AND trigger_id IN (SELECT t.id FROM triggers t WHERE ${startLead} IS NOT NULL) ORDER BY retry_at, ${d.firingOrder}`,
+        )).map(firingOf),
+      teamWindowSeen: (triggerId, key, startBy) =>
+        db.write([{ sql: `UPDATE trigger_firings SET notified = 1 WHERE trigger_id = ? AND key = ? AND status = 'sent' AND retry_at = ?`,
+          params: [triggerId, key, startBy] }]).then(() => undefined),
       wakesBack: (clockNow) =>
         db.write([{ sql: `UPDATE trigger_firings SET status = 'due', run_id = NULL, retry_at = NULL WHERE status = 'sent' AND retry_at < ? AND run_id IS NOT NULL
              AND trigger_id IN (${ownWakes})`, params: [clockNow] }]).then(() => undefined),
@@ -2749,6 +2759,7 @@ class SqliteStore implements Store, LeaseStore {
         });
       },
       copyLostAfterEnd: (claim, note) => db.transaction((tx) => writeCopyLostAfterEnd(tx, claim, note)),
+      folderSavedAfterEnd: (claim, note, left) => db.transaction((tx) => writeFolderSavedAfterEnd(tx, claim, note, left)),
       // The runs healCost may write that the heal's rule (store-view.ts bookedCostOf, healOf) does not refuse by its
       // columns alone, so the start sweep never reads one that cannot heal again at each start: left out are a person's
       // stop of an agentic run (it reads running, stoppedByPerson), an agentic run whose launch names a native connection
