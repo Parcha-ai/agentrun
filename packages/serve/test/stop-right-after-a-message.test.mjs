@@ -885,6 +885,36 @@ for (const after of ["and that runner is lost", "and that runner writes its end"
   assert.ok((await talk.asked()).filter((one) => one === "drop 2").length <= 1, "never asked twice");
 });
 
+// The claim goes with the write that puts the stop on the record, so the turn's end is never that runner's to write.
+for (const by of ["its terminal", "the run's page"]) for (const waiting of [["say 3"], ["say 3", "say 4"]]) {
+  test(`pi: ${waiting.length === 1 ? "a message that waits" : "two messages that wait"} as a person stops the turn from ${by}: the next runner answers each once`, { timeout: 300_000 }, async (t) => {
+    const talk = await talking(t, SUBJECTS.pi);
+    const { store, data } = talk.server;
+    await talk.begins("drop 2");
+    for (const content of waiting) assert.equal((await talk.api("POST", "/messages", { content })).status, 202);
+    const posted = await talk.posted();
+    const { epoch } = await store.runs.get(talk.id);
+    const [table, stop] = by === "its terminal" ? ["pi_entries", "json_extract(NEW.record, '$.kind') = 'agentrun.phase' AND NEW.record LIKE '%the turn was stopped%'"] : ["commands", "NEW.kind = 'stop'"];
+    const db = await raw(join(data, "store.sqlite"));
+    await db.exec(`CREATE TRIGGER lose_claim AFTER INSERT ON ${table} WHEN NEW.run_id = '${talk.id}' AND ${stop}
+      BEGIN UPDATE runs SET runner = NULL, claimed_until = 0, epoch = epoch + 1 WHERE id = NEW.run_id AND epoch = ${epoch}; END`);
+    await db.close();
+    if (by === "its terminal") void talk.stop().catch(() => {});
+    else await talk.api("POST", "/stop", {});
+    await until(async () => (await store.runs.get(talk.id)).epoch > epoch + 1, "the next runner has the run", 90_000);
+    await talk.over(waiting.at(-1));
+    for (const words of waiting) {
+      await once2(talk, words);
+      assert.equal((await talk.texts("final_answer")).filter((text) => text.includes(words)).length, 1, `${words} has one answer`);
+    }
+    assert.equal((await talk.asked()).filter((one) => one === "drop 2").length, 1, "the stopped one is not asked again");
+    assert.equal((await talk.posted()) - posted, waiting.length, "one request for each message");
+    const turns = (await journalRecords(store.readJournal(talk.id), BACKGROUND_CONTEXT)).entries.filter(({ kind }) => kind === "runner.turn").map((one) => one.data.turn);
+    assert.equal(new Set(turns).size, turns.length, "no request is booked twice");
+    t.diagnostic(`${turns.length} bookings, ${await talk.posted()} requests`);
+  });
+}
+
 test("pi: a message's turn that began after a person stopped the run goes on with the next runner", { timeout: 300_000 }, async (t) => {
   const talk = await talking(t, SUBJECTS.pi);
   await talk.begins("drop 2");
@@ -1036,36 +1066,6 @@ for (const name of ["Claude Code", "Codex"]) {
       await once2(talk, "say 3");
       assert.deepEqual([(await talk.asked()).filter((one) => one !== "drop 2"), await talk.posted()], [["say 1", "say 3"], posted + 1], "one request more, the message's");
       assert.equal(once1(await talk.last(), "drop 2"), 1, "the stopped words stand before it once");
-    });
-  }
-
-  // The claim goes with the write that puts the stop on the record, so the turn's end is never that runner's to write.
-  if (name === "pi") for (const by of ["its terminal", "the run's page"]) for (const waiting of [["say 3"], ["say 3", "say 4"]]) {
-    test(`${name}: ${waiting.length === 1 ? "a message that waits" : "two messages that wait"} as a person stops the turn from ${by}: the next runner answers each once`, { timeout: 300_000, skip: subject.skip }, async (t) => {
-      const talk = await talking(t, subject);
-      const { store, data } = talk.server;
-      await talk.begins("drop 2");
-      for (const content of waiting) assert.equal((await talk.api("POST", "/messages", { content })).status, 202);
-      const posted = await talk.posted();
-      const { epoch } = await store.runs.get(talk.id);
-      const [table, stop] = by === "its terminal" ? ["pi_entries", "json_extract(NEW.record, '$.kind') = 'agentrun.phase' AND NEW.record LIKE '%the turn was stopped%'"] : ["commands", "NEW.kind = 'stop'"];
-      const db = await raw(join(data, "store.sqlite"));
-      await db.exec(`CREATE TRIGGER lose_claim AFTER INSERT ON ${table} WHEN NEW.run_id = '${talk.id}' AND ${stop}
-        BEGIN UPDATE runs SET runner = NULL, claimed_until = 0, epoch = epoch + 1 WHERE id = NEW.run_id AND epoch = ${epoch}; END`);
-      await db.close();
-      if (by === "its terminal") void talk.stop().catch(() => {});
-      else await talk.api("POST", "/stop", {});
-      await until(async () => (await store.runs.get(talk.id)).epoch > epoch + 1, "the next runner has the run", 90_000);
-      await talk.over(waiting.at(-1));
-      for (const words of waiting) {
-        await once2(talk, words);
-        assert.equal((await talk.texts("final_answer")).filter((text) => text.includes(words)).length, 1, `${words} has one answer`);
-      }
-      assert.equal((await talk.asked()).filter((one) => one === "drop 2").length, 1, "the stopped one is not asked again");
-      assert.equal((await talk.posted()) - posted, waiting.length, "one request for each message");
-      const turns = (await journalRecords(store.readJournal(talk.id), BACKGROUND_CONTEXT)).entries.filter(({ kind }) => kind === "runner.turn").map((one) => one.data.turn);
-      assert.equal(new Set(turns).size, turns.length, "no request is booked twice");
-      t.diagnostic(`${turns.length} bookings, ${await talk.posted()} requests`);
     });
   }
 
