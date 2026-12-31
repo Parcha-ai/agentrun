@@ -60,12 +60,22 @@ async function probe(store: FolderStore, path: string, signal: AbortSignal) {
   }
 }
 
+type Walk = { deadline: number; signal: AbortSignal; reads: number; last: string };
+
+function pause(result: Page, walk: Walk) {
+  if (!walk.last) throw importUnknown();
+  result.done = false;
+  result.next = walk.last;
+}
+
 async function tree(store: FolderStore, root: string, present: boolean, inferred: boolean, cursor: string,
-    result: Page, deadline: number, signal: AbortSignal) {
+    result: Page, walk: Walk) {
+  const { signal, deadline } = walk;
   const meta = await store.readMeta(signal).catch(error => {
     if (unreachable(error) || signal.aborted) throw error;
     return undefined;
   });
+  if (Date.now() >= deadline - 5000) return pause(result, walk);
   const links = new Map(Object.entries(meta?.links ?? {}).filter(([name]) => !folderPathProblem(name)));
   const { folder, file, link } = result.counts;
   const addFile = (path: string, size: number) => {
@@ -85,14 +95,17 @@ async function tree(store: FolderStore, root: string, present: boolean, inferred
   // A recorded link may have no object. Visit those after the listed names.
   async function* entries() {
     for await (const entry of store.entries()) {
-      const target = links.get(entry.path);
+      const target = entry.type === "file" && entry.size === 0 ? links.get(entry.path) : undefined;
       links.delete(entry.path);
       yield { ...entry, target };
     }
     for (const [path, target] of links) yield { path, type: "file", size: 0, target };
   }
-  let after = cursor === root ? "" : cursor, last = root, visited = 0, any = false, sawFile = false;
-  if (!cursor && present) folder.count++;
+  let after = cursor === root ? "" : cursor, any = false, sawFile = false;
+  if (!cursor && present) {
+    folder.count++;
+    walk.last = root;
+  }
   for await (const { path, type, size, target } of entries()) {
     any = true;
     const full = root + "/" + path;
@@ -104,13 +117,12 @@ async function tree(store: FolderStore, root: string, present: boolean, inferred
       if (full === after) after = "";
       continue;
     }
-    if (visited >= 200 || (visited && Date.now() >= deadline - 5000)) {
-      result.done = false;
-      result.next = last;
+    const needsRead = !skip && target === undefined && type === "file" && size === 0;
+    if ((needsRead && walk.reads >= 200) || Date.now() >= deadline - 5000) {
+      pause(result, walk);
       break;
     }
-    visited++;
-    last = full;
+    walk.last = full;
     if (skip) count(result.left_out, skip);
     else if (target !== undefined) {
       link.count++;
@@ -118,7 +130,8 @@ async function tree(store: FolderStore, root: string, present: boolean, inferred
     } else if (type === "dir") folder.count++;
     else {
       if (!meta && firstFile) count(result.left_out, "no_link_record");
-      if (size === 0) {
+      if (needsRead) {
+        walk.reads++;
         pending.push(path);
         if (pending.length === 32) await flush();
       } else addFile(path, size);
@@ -149,7 +162,6 @@ export async function previewImport(job: Preview) {
   if (!automatic && run && reasons.has(run)) return page(why, reasons.get(run));
   const roots = new Set<string>();
   const scans = [];
-  const lost = () => { if (!job.cursor) count(total.left_out, "not_reachable"); };
   for (const group of groups) {
     const ids = part && part !== "run" ? [] : group.runs.filter(id => !run || run === id);
     const source: Source = { disk_id: group.diskId, parts: [] };
@@ -178,15 +190,34 @@ export async function previewImport(job: Preview) {
       for (const id of ids) tasks.push({ path: "runs/" + id + "/work", id });
       scans.push({ ...opened, source, group, names, tasks });
     } catch (error) {
-      if (unreachable(error) || answeredStatus(error) === 404 || (error instanceof ApiError && error.code === "unavailable")) lost();
-      else throw importUnknown();
+      if (!unreachable(error) && answeredStatus(error) !== 404 && !(error instanceof ApiError && error.code === "unavailable")) throw importUnknown();
+      // Keep the disk in order until we know which page reaches it.
+      scans.push({ ids });
     }
   }
   if (total.left_out.ambiguous_home || total.left_out.ambiguous_workspace) return total;
   if (sources.length === groups.length && sources.length && sources.every(s => s.source_absent)) Object.assign(total, { source_absent: true });
-  let cursor = job.cursor;
-  for (const { disk, serverFiles, source, group, names, tasks } of scans) {
+  const walk = { deadline, signal, reads: 0, last: "" };
+  const lostAfter: string[] = [];
+  let cursor = job.cursor, missingCursorDisk = false;
+  for (const scan of scans) {
+    if (!cursor && Date.now() >= deadline - 5000) {
+      pause(total, walk);
+      break;
+    }
+    if (scan.ids) {
+      if (!cursor) lostAfter.push(walk.last);
+      else {
+        // A shared root may still turn up on a later disk. Runs have a known owner.
+        const path = cursor.replace(/^start:/, "");
+        missingCursorDisk ||= ["home", "workspace", ...scan.ids.map(id => "runs/" + id + "/work")]
+          .some(root => path === root || path.startsWith(root + "/"));
+      }
+      continue;
+    }
+    const { disk, serverFiles, source, group, names, tasks } = scan;
     const subtotal = page(why);
+    const before = walk.last;
     try {
       // A disk's summary belongs to its first page, even when an earlier disk used a whole page.
       if (!cursor) {
@@ -199,10 +230,8 @@ export async function previewImport(job: Preview) {
       for (const { path, id } of tasks) {
         if (cursor === "start:" + path) cursor = "";
         if (cursor && cursor !== path && !cursor.startsWith(path + "/")) continue;
-        if (automatic && Date.now() >= deadline - 5000) {
-          subtotal.done = false;
-          subtotal.next = cursor || "start:" + path;
-          cursor = "";
+        if (Date.now() >= deadline - 5000) {
+          pause(subtotal, walk);
           break;
         }
         const reason = id ? reasons.get(id) : undefined;
@@ -215,22 +244,30 @@ export async function previewImport(job: Preview) {
           if (id && !cursor) for (const name of parent) if (name && !importNames.run.includes(name)) count(result.left_out, name);
           const store = archilWorkspace(disk, base + path, { serverFiles }).syncStore();
           await withinImportDeadline(deadline, () => tree(store, path, parent.has(id ? "work" : path),
-            !!id && group.inferred.has(id), cursor, result, deadline, signal));
+            !!id && group.inferred.has(id), cursor, result, walk));
         }
         cursor = "";
         source.parts.push({ part: id ? "run" : path, ...(id ? { run_id: id } : {}), ...result });
         combineImportPage(subtotal, result);
         if (!result.done) break;
       }
+      if (!subtotal.done && walk.last === before) {
+        // This disk's summary belongs with its first counted path on the next page.
+        pause(total, walk);
+        break;
+      }
       combineImportPage(total, subtotal);
       if (!total.done) break;
     } catch (error) {
       if (error instanceof ApiError) throw error;
-      if (!unreachable(error)) throw importUnknown();
+      if (!unreachable(error) || job.cursor) throw importUnknown();
       sources.splice(sources.indexOf(source), 1);
-      lost();
+      walk.last = before;
+      lostAfter.push(before);
     }
   }
-  if (cursor) throw badCursor();
+  if (cursor) throw missingCursorDisk ? importUnknown() : badCursor();
+  // If time ran out before the next path, the next page will visit that lost disk again.
+  for (const path of lostAfter) if (total.done || path !== total.next) count(total.left_out, "not_reachable");
   return total;
 }

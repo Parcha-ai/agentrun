@@ -2361,8 +2361,9 @@ if the source is outside the default region. Follow `next` as `cursor` until `do
 
 When `compared` is false, `why` lists `no_workspace_disk`, `other_region` or both. Serve lists the selected
 source folders without mounting them, making a disk or reserving an agent. Missing destination IDs are null.
-Both `same` flags are false and `written` is zero. Recorded links count as links. The preview asks for the
-first byte of each other zero-byte file to distinguish empty files from unrecorded links. Check `left_out`
+Both `same` flags are false and `written` is zero. A listed folder or nonempty file takes precedence over a recorded
+link. The preview asks for the first byte of each zero-byte file without a link record to distinguish empty
+files from unrecorded links. Check `left_out`
 for unreachable disks (`not_reachable`), parts with missing or unreadable sync metadata (`no_link_record`),
 unrecorded links (`link_unrecorded`) and files with an inconclusive read (`unreadable`).
 

@@ -1627,6 +1627,19 @@ test("a preview counts recorded links and empty files and probes each other zero
   assert.ok(seen.every(([path, range]) => path !== "home/recorded" && path !== "home/file" && range === "bytes=0-0"));
 });
 
+for (const folder of [false, true]) {
+  test(`a preview counts a listed ${folder ? "folder" : "file"} in place of a stale recorded link`, async (t) => {
+    const { send, put } = await preview(t);
+    await put("home.sync.json", JSON.stringify({ links: { name: "old" } }));
+    await put(folder ? "home/name/child" : "home/name", "hello");
+    const reply = await send();
+    assert.equal(reply.status, 200, reply.text);
+    assert.deepEqual(reply.body.counts.file, { count: 1, bytes: 5 });
+    assert.equal(reply.body.counts.folder.count, folder ? 2 : 1);
+    assert.deepEqual(reply.body.counts.link, { count: 0, bytes: 0 });
+  });
+}
+
 for (const broken of [false, true]) {
   test(`a preview counts one missing link record for a folder with ${broken ? "unreadable" : "no"} sync metadata`, async (t) => {
     const { send, put } = await preview(t);
@@ -1655,7 +1668,7 @@ test("a preview leaves out sign-in files before reading any of them", async (t) 
 test("two preview pages count every selected entry and omission once across parts", async (t) => {
   const { send, disk, base, run, store } = await preview(t);
   disk.pageSize = 37;
-  for (let i = 0; i < 230; i++) disk.files.set(base + "home/file-" + i, Buffer.from("x"));
+  for (let i = 0; i < 230; i++) disk.files.set(base + "home/file-" + i, Buffer.alloc(i < 207 ? 0 : 10));
   disk.files.set(base + "workspace/file", Buffer.from("ab"));
   disk.files.set(base + `runs/${run}/work/out`, Buffer.from("abc"));
   const before = await store.settings.all();
@@ -1675,13 +1688,114 @@ test("two preview pages count every selected entry and omission once across part
   assert.equal((await send({ ...automatic, cursor: "runs/other/work" })).status, 400);
 });
 
-test("a preview spanning two disks counts the second disk's omissions once", async (t) => {
+function fillEmpty(disk, prefix, n) {
+  disk.pageSize = 2000;
+  for (let i = 0; i < n; i++) disk.files.set(prefix + String(i).padStart(3, "0"), Buffer.alloc(0));
+}
+
+test("a preview limits only zero-byte reads to 200 per page across parts", async (t) => {
+  const { disk, base, send } = await preview(t);
+  for (let i = 0; i < 1000; i++) disk.files.set(base + "home/file-" + i, Buffer.from("x"));
+  fillEmpty(disk, base + "home/empty-", 10);
+  const single = await send();
+  assert.equal(single.body.done, true, single.text);
+  assert.deepEqual(single.body.counts.file, { count: 1010, bytes: 1000 });
+  disk.files.clear();
+  fillEmpty(disk, base + "home/file-", 150);
+  fillEmpty(disk, base + "workspace/file-", 300);
+  let cursor;
+  for (const [count, next] of [[200, "workspace/file-049"], [200, "workspace/file-249"], [50, null]]) {
+    const reply = await send({ ...automatic, cursor });
+    assert.equal(reply.status, 200, reply.text);
+    assert.deepEqual(reply.body.counts.file, { count, bytes: 0 });
+    assert.equal(reply.body.next, next);
+    assert.equal(reply.body.done, next === null);
+    cursor = next;
+  }
+});
+
+test("a preview finishes the current group of reads and resumes after its last path when time runs out", async (t) => {
+  const { disk, base, send } = await preview(t);
+  for (const part of ["home", "workspace"]) fillEmpty(disk, base + part + "/file-", 32);
+  const now = Date.now, seen = [];
+  let elapsed = 0;
+  t.mock.method(Date, "now", () => now() + elapsed);
+  disk.getRangeStream = async function* (key) {
+    seen.push(key);
+    if (seen.length === 32) elapsed = 111_000;
+    await new Promise(resolve => setImmediate(resolve));
+  };
+  const first = await send(automatic);
+  elapsed = 0;
+  assert.equal(first.body.done, false, first.text);
+  assert.equal(first.body.next, "home/file-031");
+  assert.equal(first.body.counts.file.count, 32);
+  assert.equal(seen.length, 32);
+  const last = await send({ ...automatic, cursor: first.body.next });
+  assert.equal(last.body.done, true, last.text);
+  assert.equal(last.body.counts.file.count, 32);
+  assert.equal(first.body.counts.folder.count + last.body.counts.folder.count, 2);
+  assert.equal(seen.length, 64);
+  assert.deepEqual(new Set(seen), new Set(disk.files.keys()));
+});
+
+function retryablePreview(reply) {
+  assert.deepEqual([reply.status, reply.body.error?.code, reply.body.error?.retryable], [424, "upstream_failed", true], reply.text);
+}
+
+test("a preview retries a page when time runs out before the first new path", async (t) => {
+  const { disk, base, send } = await preview(t);
+  fillEmpty(disk, base + "home/file-", 201);
+  const first = await send(automatic);
+  assert.equal(first.body.done, false, first.text);
+  const now = Date.now, list = disk.listPage.bind(disk);
+  let elapsed = 0;
+  t.mock.method(Date, "now", () => now() + elapsed);
+  disk.listPage = async (...args) => {
+    elapsed = 111_000;
+    return list(...args);
+  };
+  retryablePreview(await send({ ...automatic, cursor: first.body.next }));
+});
+
+async function splitPreview(t) {
   withEnv(t, { ARCHIL_API_KEY_AWS_US_WEST_2: KEY + "-other" });
-  const { send, request, source, old, pinned, store, put, own } = await splitAgent(t);
+  const env = await splitAgent(t);
+  const { source, old, pinned, store } = env;
   await store.settings.put(runDiskKey(pinned), { diskId: OWN, region: otherRegion });
-  const base = agentFolderKey(old);
-  source().pageSize = 1000;
-  for (let i = 0; i < 220; i++) source().files.set(base + "/home/f" + i, Buffer.from("x"));
+  fillEmpty(source(), agentFolderKey(old) + "/home/f", 220);
+  return env;
+}
+
+for (const [failure, outcome] of [
+  ["later", "counts a later disk that becomes unreachable after the first page"],
+  ["run", "retries a resumed disk that becomes unreachable at a run"],
+  ["cursor", "retries when the disk holding the cursor becomes unreachable"],
+]) {
+  test("a preview " + outcome, async (t) => {
+    const { send, request, source, put, src, own, run } = await splitPreview(t);
+    put(src, `runs/${run}/work/file`, "a");
+    put(own, "workspace/file", "b");
+    const first = await send({ ...request, dry: true });
+    assert.equal(first.body.done, false, first.text);
+    assert.match(first.body.next, /^home\//);
+    const disk = failure === "later" ? source(OWN) : source();
+    const list = disk.listPage.bind(disk);
+    disk.listPage = async (prefix, options) => {
+      if (failure === "run" && !prefix.endsWith(`/runs/${run}/`)) return list(prefix, options);
+      throw Object.assign(new Error("unreachable"), { status: 403 });
+    };
+    const last = await send({ ...request, dry: true, cursor: first.body.next });
+    if (failure !== "later") return retryablePreview(last);
+    assert.equal(last.body.done, true, last.text);
+    assert.equal(last.body.left_out.not_reachable, 1);
+    assert.equal(last.body.counts.file.count, 21);
+    assert.deepEqual(last.body.sources.map(s => s.disk_id), [SOURCE]);
+  });
+}
+
+test("a preview spanning two disks counts the second disk's omissions once", async (t) => {
+  const { send, request, put, own } = await splitPreview(t);
   put(own, "notes", "omitted");
   put(own, "workspace/file", "one");
   const first = await send({ ...request, dry: true });
