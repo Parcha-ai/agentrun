@@ -14,8 +14,8 @@
 import { randomUUID } from "node:crypto";
 import { setTimeout as sleep } from "node:timers/promises";
 import { attachOf, refusal, refusedClose } from "./claude.mjs";
-import { endedFirst } from "./codex.mjs";
-import { printable } from "./follow.mjs";
+import { endedFirst, runsEnd } from "./codex.mjs";
+import { printable, questionOf } from "./follow.mjs";
 import { AGENT_ID, againCommand, atCap, attachPath, call, endOf, endReason, endRead, goOn, ID, joinRun, keepLastRun, notYet, paneUp, PAUSED_POLL_MS, QUIET, READY_MS, REFUSED, refusedMessages, startPaneRun, targetFlags, waitingOn, waitProgress, WATCH_MS } from "./pane.mjs";
 
 /** The model of the agent this command makes on AgentRun cloud when there is none to run, by its provider there: the
@@ -296,7 +296,8 @@ export const PI = {
     };
     const talk = (signal) => talkOf(async (after) => (await call(cli, target, QUIET, "GET", `/runs/${encodeURIComponent(runId)}/timeline?after=${after}&wait_ms=0`, undefined, { signal }).catch(() => undefined))?.answer, signal);
     const back = againCommand(say, values, runId, agent);
-    const running = runPiTui({ runId, back, attach, post, ended, talk, talkMs: watchMs, pausing: (tui) => (pausing = tui) });
+    const asks = async ({ code, reason }) => runsEnd(code, reason) && questionOf(await endRead(async (signal) => (await readRun(signal))?.answer, true))?.pause;
+    const running = runPiTui({ runId, back, attach, post, ended, talk, talkMs: watchMs, asks, pausing: (tui) => (pausing = tui) });
     // The TUI's own handlers are in place (SIGTERM and SIGHUP leave it): the start's are off.
     starting?.off();
     const how = await running;

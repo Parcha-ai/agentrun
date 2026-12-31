@@ -1226,7 +1226,7 @@ class ArchilWorkspace implements Workspace {
 }
 
 /** The most bytes a folder's sync.json is read of. */
-const SYNC_META_MAX = 32 * 1024 * 1024;
+export const SYNC_META_MAX = 32 * 1024 * 1024;
 
 /** Where a synced folder's modes and links are kept: beside its root, never inside it, as its spill folder is. A run's
  *  ".../runs/<run>/work" keeps them in ".../runs/<run>/sync.json"; any other root in "<root>.sync.json". */
