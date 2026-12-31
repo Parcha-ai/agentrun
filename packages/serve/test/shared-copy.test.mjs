@@ -3,7 +3,7 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
@@ -188,6 +188,53 @@ test("a file written just as it was listed is told by its bytes where another ru
   await run.back();
   assert.deepEqual(run.names(), ["mine (this run's).md", "mine.md", "theirs.md"]);
   assert.deepEqual([run.here("mine (this run's).md"), run.here("mine.md"), run.here("theirs.md")], ["two", "another's", "another's"]);
+});
+
+test("a folder one side worked in and the other replaced by a file: both stand, whoever did which", async () => {
+  const run = await copied({ "draft/notes.md": "notes", "draft/old.md": "old", "plans/a.md": "a" });
+  run.write("draft/notes.md", "notes by this run");
+  rmSync(join(run.root, "plans"), { recursive: true });
+  run.write("plans", "a file by this run");
+  for (const path of ["draft/notes.md", "draft/old.md", "draft/"]) run.gone(path);
+  run.put("draft", "a file by another");
+  run.put("plans/a.md", "a, by another");
+  await run.back();
+  assert.equal(run.there("draft"), "a file by another");
+  assert.equal(run.there("draft (this run's)/notes.md"), "notes by this run");
+  assert.equal(run.there("plans/a.md"), "a, by another");
+  assert.equal(run.there("plans (this run's)"), "a file by this run");
+  for (const path of ["draft", "draft (this run's)/notes.md", "plans/a.md", "plans (this run's)"]) assert.equal(run.here(path), run.there(path), path);
+});
+
+test("a file another run made a folder of, untouched here: the folder comes in, and the file stands nowhere", async () => {
+  const run = await copied({ "x": "x" });
+  run.gone("x");
+  run.put("x/a", "a by another");
+  await run.back();
+  assert.deepEqual(run.names(), ["x/a"]);
+  assert.equal(run.here("x/a"), "a by another");
+  assert.equal(run.here("x (this run's)"), undefined);
+});
+
+test("a folder's mode that another run changed comes in, and one this run changed is saved", async () => {
+  const run = await copied({ "theirs/a.txt": "a", "mine/b.txt": "b" });
+  const record = `${AGENT}/agent.sync.json`;
+  run.disk.files.set(record, Buffer.from(JSON.stringify({ modes: { theirs: 0o700 }, links: {} })));
+  chmodSync(join(run.root, "mine"), 0o750);
+  await run.back();
+  assert.equal(statSync(join(run.root, "theirs")).mode & 0o777, 0o700);
+  assert.deepEqual(JSON.parse(Buffer.from(run.disk.files.get(record)).toString()).modes, { mine: 0o750, theirs: 0o700 });
+  assert.equal(run.here("theirs/a.txt"), "a");
+});
+
+test("a link at a name the server keeps for itself leaves the run its list", async () => {
+  const run = await copied({ "a.txt": "a" });
+  symlinkSync("a.txt", join(run.root, "source-snapshots"));
+  await run.save();
+  assert.notEqual(readList(run.kept.list, takes), undefined);
+  run.gone("a.txt");
+  await run.back();
+  assert.equal(run.here("a.txt"), undefined, "what another run deleted goes");
 });
 
 test("the same bytes on both sides are one file", async () => {

@@ -85,10 +85,13 @@ const said = (what: string, error: { readonly code?: string; readonly message: s
 
 /** `folder` with its list written now and after each of its saves that changed it. One that is not written leaves the last:
  *  it tells less of the run's own changes, so the next claim compares more by the bytes and deletes less. */
-async function recorded(folder: FolderSync, { had, list }: Shared): Promise<FolderSync> {
+async function recorded(folder: FolderSync, { had, list, takes }: Shared): Promise<FolderSync> {
   let stands: string | undefined;
   const record = async (): Promise<void> => {
-    const now = JSON.stringify({ v: 1, known: folder.known(), files: [...had.files], dirs: [...had.dirs], meta: had.meta } satisfies Listed);
+    const known = folder.known();
+    const ours = <T>(record: Readonly<Record<string, T>>): Record<string, T> => Object.fromEntries(Object.entries(record).filter(([path]) => takes(path)));
+    // A link or a mode at a name outside the run's part is saved nowhere, so it is no part of what the disk has.
+    const now = JSON.stringify({ v: 1, known: { ...known, entries: known.entries.filter(([path]) => takes(path)) }, files: [...had.files], dirs: [...had.dirs], meta: { modes: ours(had.meta.modes), links: ours(had.meta.links) } } satisfies Listed);
     if (now !== stands) await list.write(now).then(() => (stands = now), () => undefined);
   };
   const sync = folder.sync.bind(folder);
@@ -200,12 +203,12 @@ export async function comeBack(store: FolderStore, shared: Shared, client: Compu
   const disk = new Map<string, OnDisk>();
   const mode = (meta: Had["meta"], path: string): string => String(Object.hasOwn(meta.modes, path) ? meta.modes[path] : "");
   for (const entry of stored.entries) {
-    if (entry.type === "dir") disk.set(entry.path, { type: "dir", version: "" });
+    if (entry.type === "dir") disk.set(entry.path, { type: "dir", version: mode(stored.meta, entry.path) });
     else disk.set(entry.path, { type: "file", version: `${await asKnown(entry) ? "" : "other"} ${mode(stored.meta, entry.path)}` });
   }
   for (const [path, target] of Object.entries(stored.meta.links)) disk.set(path, { type: "symlink", version: target });
   for (const [path, entry] of knownHere) {
-    const version = entry.type === "dir" ? (had.dirs.has(path) ? "" : undefined) : entry.type === "symlink" ? had.meta.links[path] : had.files.has(path) ? ` ${mode(had.meta, path)}` : undefined;
+    const version = entry.type === "dir" ? (had.dirs.has(path) ? mode(had.meta, path) : undefined) : entry.type === "symlink" ? had.meta.links[path] : had.files.has(path) ? ` ${mode(had.meta, path)}` : undefined;
     if (version !== undefined) known.set(path, { here: entry, disk: { type: entry.type, version } });
   }
   /** Whether the disk's file is the one this run last had: by the listing's word for it where it has one, else its bytes. */

@@ -36,7 +36,8 @@ const depth = (path: string): number => path.split("/").length;
 
 /** What a computer that comes back is given and what stands twice, before anything of it is saved. Everything else is the
  *  run's own change, or none. A folder is brought and dropped as its own entry, never with what is in it; two folders at one
- *  path are the same folder, whoever made them. */
+ *  path are the same folder, whoever made them, and only its mode comes in. Where one side has a folder and the other put
+ *  something else in its place, the path stands twice once both have work there. */
 export function backOf(known: ReadonlyMap<string, Shared>, here: ReadonlyMap<string, Here>, disk: ReadonlyMap<string, OnDisk>): Back {
   const bring: string[] = [];
   const drop: string[] = [];
@@ -44,7 +45,7 @@ export function backOf(known: ReadonlyMap<string, Shared>, here: ReadonlyMap<str
   for (const path of new Set([...known.keys(), ...here.keys(), ...disk.keys()])) {
     const [was, mine, theirs] = [known.get(path), here.get(path), disk.get(path)];
     if (!changedThere(was?.disk, theirs)) continue;
-    if (mine?.type === "dir" && theirs?.type === "dir") continue;
+    if (mine?.type === "dir" && theirs?.type === "dir" && changedHere(was?.here, mine)) continue;
     if (!changedHere(was?.here, mine)) {
       if (theirs) bring.push(path);
       else if (mine) drop.push(path);
@@ -56,6 +57,11 @@ export function backOf(known: ReadonlyMap<string, Shared>, here: ReadonlyMap<str
   const stays = new Set<string>();
   const dropping = new Set(drop);
   for (const path of here.keys()) if (!dropping.has(path)) for (let up = posix.dirname(path); up !== "."; up = posix.dirname(up)) stays.add(up);
+  for (const path of [...bring]) {
+    // What the run has in a folder would go with it, and what comes in needs the folder the run's own entry stands in for.
+    if (disk.get(path)!.type !== "dir" && here.get(path)?.type === "dir" && stays.has(path)) both.push(...bring.splice(bring.indexOf(path), 1));
+    for (let up = posix.dirname(path); up !== "."; up = posix.dirname(up)) if (disk.get(up)?.type === "dir" && here.has(up) && here.get(up)!.type !== "dir" && !bring.includes(up) && !both.includes(up)) both.push(up);
+  }
   return { bring: bring.sort(), drop: drop.filter((path) => !stays.has(path)).sort((a, b) => depth(b) - depth(a) || (a < b ? -1 : 1)), both: both.sort() };
 }
 
