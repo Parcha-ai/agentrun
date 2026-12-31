@@ -94,6 +94,7 @@ export const ERROR_STATUS = {
   agent_not_archived: 409,
   // DELETE /runs/{id} and /agents/{id} (agent-delete.ts purgeRun): a run, or a run made from it, that is live (not final,
   // or held by a runner). Nothing is purged.
+  kept_computer_changed: 409,
   run_not_final: 409,
   // PUT /runs/{id}/grade on a run that reads ended while it still learns from that end (its look-back: a fresh run's
   // end-of-run step, or a grade's round): graded once that ends. The same grade sent then is taken.

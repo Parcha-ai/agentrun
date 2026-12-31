@@ -6,6 +6,8 @@
 // It is set once per process, at the run's start, and read by the few functions that would open a sealed value: with no
 // seal key (a run's process) they ask it; with one (a runner, a test's in-process runner) they never do.
 import type { Web } from "@parcha/agentrun-web";
+import type { KeepNote } from "../workspace/keep-computer.js";
+import { KEEP_ENV } from "../env-switch.js";
 import type { HeldStateSeed } from "@parcha/agentrun-harness-codex";
 import type { PlanReader } from "../chatgpt-plan.js";
 import type { Tier } from "../model.js";
@@ -257,6 +259,9 @@ export interface Held {
   personLocation(ask?: LiveAsk, signal?: AbortSignal): Promise<string>;
   /** Whether the claim's own run may take a second computer (offload-names.ts). */
   offloadOffered(): Promise<boolean>;
+  keepOffered(): Promise<boolean>;
+  keepNote(): Promise<KeepNote | undefined>;
+  keepNoted(note: KeepNote): Promise<void>;
   /** One command on the claim's own run's second computer (workspace/offload-run.ts); `say`: told what it waits for. */
   offloadCall(args: Record<string, unknown>, callId?: string, signal?: AbortSignal, say?: (words: string) => void): Promise<ToolExecutionResult>;
   /** Whether the claim's own run has a wake standing (wake-rows.ts wakeStands). */
@@ -357,3 +362,20 @@ export function heldEndOfRun(): EndOfRunTurn {
  *  alone crosses; the runner reads its entry, folder and pins itself. */
 export const heldInstall = async (entry: HarnessInstallEntry, _dir: string, _pins: () => Promise<HarnessPins>, given: { signal?: AbortSignal } = {}): Promise<void> =>
   heldOrThrow("a harness's install").install(entry.id, given.signal);
+
+export function keepNotesFor(env: NodeJS.ProcessEnv | undefined, store: Pick<import("../store/store.js").Store, "settings">,
+  run: string, cut: (words: string) => string, log: (line: string) => void): Pick<Held, "keepNote" | "keepNoted"> {
+  return {
+    async keepNote() {
+      if (env?.[KEEP_ENV] !== "1") return;
+      try {
+        const note = await (await import("../workspace/keep-computer.js")).keepNote(store.settings, run);
+        return note && { ...note, words: cut(note.words) };
+      } catch { log("Could not read the kept computer."); }
+    },
+    async keepNoted(note) {
+      if (env?.[KEEP_ENV] !== "1") return;
+      try { await (await import("../workspace/keep-computer.js")).keepNoted(store.settings, run, note); } catch { log("Could not record the kept computer notice."); }
+    },
+  };
+}
