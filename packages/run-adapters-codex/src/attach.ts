@@ -94,7 +94,7 @@ export const RUNNER_ID = /^(recover:|harness:|agentrun:(?!input$|command:))/;
 /** The run's log of how turns were ended early, so a later drive reads them as they were. */
 export const QUESTION_STREAM = 'codex.question';
 /** `stopped`: a stop that was not the question's cut. */
-export type QuestionTurn = { turn: string; stopped?: true };
+export type QuestionTurn = { turn: string; stopped?: true; byPerson?: true };
 
 /** How long a session holds app-server after its last client left. */
 export const ATTACH_GRACE_MS = 30_000;
@@ -500,13 +500,15 @@ export class CodexAttachHub implements AttachPoint {
     await this.keep({ turn });
   }
 
-  /** The session is about to be interrupted: unless that is the question's cut, the running turn was stopped. Nothing is
-   *  written here: a write the stop cuts off would end the drive's log before its last lines are kept. */
-  stopping(): void {
+  /** The session is about to be interrupted: unless that is the question's cut, the running turn was stopped, by a person
+   *  or by the host (`byPerson`). Nothing is written here: a write the stop cuts off would end the drive's log before its last lines are kept. */
+  stopping(byPerson = false): void {
     const turn = this.turnId;
     if (turn === undefined || this.cuts.has(turn)) return;
     this.stops.add(turn);
-    this.stoppedNow = { turn, stopped: true };
+    // A person's stop stays one where the host stops the same turn beside it.
+    const person = byPerson || (this.stoppedNow?.turn === turn && this.stoppedNow.byPerson === true);
+    this.stoppedNow = { turn, stopped: true, ...(person ? { byPerson: true } : {}) };
   }
 
   stoppedTurn(): QuestionTurn | undefined {

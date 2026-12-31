@@ -784,6 +784,10 @@ export interface AdapterSession {
   /** Whether a client stopped the open turn, by the session's own record and in whichever process: a host that takes the run
    *  over leaves that turn stopped. Absent: its record doesn't say. */
   readonly stoppedOnRecord?: boolean;
+  /** Where the program's own log says a person stopped the open turn (interrupt's `byPerson`) and nothing of it ran since: the turn's messages (`turn`),
+   *  by which the host knows a turn of its own, and those it had not read (`givenBack`), each the next turn's. The host
+   *  settles that turn (settleOpenTurn). Undefined where the log says no such stop. Absent: the program keeps none. */
+  stopMarked?(): Promise<{ readonly turn: readonly string[]; readonly givenBack: readonly string[] } | undefined>;
   /** Resolves when the turn in flight ends. `reason`: its engine's own word for a failed end, for the host's log alone:
    *  it is no error of the turn's, so the run's end never reads it. */
   turnEnd(): Promise<{ status: TurnStatus; error?: string; reason?: string }>;
@@ -796,8 +800,9 @@ export interface AdapterSession {
    *  refuses new calls and paid requests meanwhile (the runner's `stop` does). An adapter that cannot drain stops at
    *  once, as with no `drainMs`. It only stops the turn: the turn stays open in the session's records, and an adapter
    *  whose session can tell reads `open_turn` after it while it does, so a host that is done with the turn (a person's
-   *  stop) settles it with `settleOpenTurn()`, and one that is not (a pause) leaves it for the next process. */
-  interrupt(options?: { drainMs?: number }): Promise<void>;
+   *  stop) settles it with `settleOpenTurn()`, and one that is not (a pause) leaves it for the next process. `byPerson`: the
+   *  stop is a person's own, which a session that keeps stops on its record says there (stopMarked). */
+  interrupt(options?: { drainMs?: number; byPerson?: boolean }): Promise<void>;
   /** Stop the harness's processes and let go of the session. */
   close(): Promise<void>;
   /** A person's message placed in the turn in flight, at its next boundary, for a harness that takes one mid-turn (pi).

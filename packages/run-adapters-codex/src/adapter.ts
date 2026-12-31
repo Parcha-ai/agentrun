@@ -14,9 +14,9 @@ import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { join } from "node:path";
 import { HOST_RESULT_MAX_CHARS, READ_SKILL_FILE, hostedTool, readSkillFileTool, skillProblems, toolArgumentProblems, startsOver, TURN_UNANSWERED, type HostSkill } from "@parcha/agentrun-kernel";
 import type { AdapterEvent, AdapterSession, AgentAdapter, CapCut, ChildEvent, GateCall, HostTool, PlanLimit, SessionIO, SessionSpec, TurnStatus } from "@parcha/agentrun-kernel";
-import { abortedOutcome, createSessionController, openDrive, Restart, SessionHalt, type Drive } from "@parcha/agentrun-kernel/kernel";
+import { abortedOutcome, createSessionController, type EffectRecord, openDrive, Restart, SessionHalt, type Drive } from "@parcha/agentrun-kernel/kernel";
 import { holdsSubmission, pendingSubmissions, stoppedLine, stoppedUnread } from "@parcha/agentrun-kernel/kernel";
-import { bridgeTool, eachResultBudget, journalRecords, NativeJournal, recoveryNote, settleTurn, settleUnread, stoppedOpen, transcriptOf, TurnBudget, withdrawStopped } from "@parcha/agentrun-kernel/process";
+import { bridgeTool, eachResultBudget, JOURNAL, type JournalBatch, journalRecords, NativeJournal, openTurn, recoveryNote, settleTurn, settleUnread, stoppedOpen, transcriptOf, TurnBudget, withdrawStopped } from "@parcha/agentrun-kernel/process";
 import { codexOffered, codexToolSchemaProblems, describedDescription, needsArgumentCheck } from "./schema.js";
 import { markParked, NESTED_CALL } from "./scripts.js";
 import type { SilenceClock } from "./code-mode.js";
@@ -877,6 +877,18 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
           const state = drive.state();
           return stoppedOpen(state) !== undefined && pendingSubmissions(state).length === 0;
         },
+        async stopMarked() {
+          const state = drive.state();
+          const open = openTurn(state);
+          // A batch whose writer was lost before its outcome counts too: the stop was made.
+          const marks = (step: EffectRecord) => (step.name === JOURNAL ? (step.input as Partial<JournalBatch> | undefined)?.streams?.[QUESTION_STREAM]?.entries : undefined);
+          const at = state.effectOrder.findLastIndex((step) => marks(step) !== undefined);
+          if (!open?.placed.length || at <= open.since || (marks(state.effectOrder[at]!)?.at(-1)?.data as QuestionTurn | undefined)?.byPerson !== true) return undefined;
+          if (state.effectOrder.slice(at + 1).some((step) => step.placed.length > 0 || step.name.startsWith("tool."))) return undefined;
+          const rollout = await resumedRollout(new NativeJournal(drive), spec);
+          const unread = owedSubmissions(state, open.placed, summarizeRollout(rollout)).filter(({ kind }) => kind === "steer");
+          return { turn: open.placed, givenBack: [...unread, ...pendingSubmissions(state)].map(({ id }) => id) };
+        },
         stoppedUnread: (id) => stoppedUnread(drive.state(), id),
         async stopUnread(ids) {
           return session.inLine(async () => {
@@ -896,9 +908,9 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
           return run(watchTurn);
         },
         // As close: a held drive's cleanup is in before the interrupt returns (the drive it halted, not one a client wakes after).
-        async interrupt() {
+        async interrupt(interruptOptions = {}) {
           const held = driving;
-          hub?.stopping();
+          hub?.stopping(interruptOptions.byPerson);
           await session.interrupt();
           await held?.done.catch(() => {});
         },

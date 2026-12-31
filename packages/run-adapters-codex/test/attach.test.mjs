@@ -1508,6 +1508,11 @@ test("a cut turn reads completed to a later hub from the run's log; a stopped on
     const stopped = q.hub.stoppedTurn();
     assert.deepEqual(stopped, end === 'stopping' ? { turn: 't1', stopped: true } : undefined);
     assert.equal(q.hub.stoppedTurn(), undefined);
+    // A person's stop says so, and stays one where the host stops the same turn beside it, before or after.
+    if (stopped) for (const each of [[true], [true, false], [false, true]]) {
+      for (const byPerson of each) q.hub.stopping(byPerson);
+      assert.deepEqual(q.hub.stoppedTurn(), { turn: 't1', stopped: true, byPerson: true }, String(each));
+    }
     if (stopped) q.kept.push(stopped);
     q.interrupted();
     assert.deepEqual(live.ended(), [status], end);

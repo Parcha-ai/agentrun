@@ -163,7 +163,7 @@ import { CHILD_ASKS_NOBODY, CHILD_NEVER, CALLS_CUT_BY_STOP, deniedText as setToD
 import { ADAPTER_API } from "../turn-end.js";
 import { providerStatus } from "../key-refusal.js";
 import { endedOnModelLogin, MODEL_LOGIN_FAILURES, modelLoginStop } from "../model-access.js";
-import { answerText, reflectRequestId } from "./end-of-run.js";
+import { answerText, REFLECT_PREFIX, reflectRequestId } from "./end-of-run.js";
 import { END_CUT_FIELD } from "./metrics.js";
 import { createSessionIO } from "./loop/session-io.js";
 import { agentEntriesOf, approvalOf, asksWords, BOOKING_WRITE_MS, CLOSE_MS, END_PATCH_MS, END_SIBLINGS_MS, END_PATCH_UNKNOWN, endRepairMs, REAL_TIMER, type BoundTimer, readAgain, settleRace, STOP_SETTLE_MS, commandRequest, cutOf, cutWords, DEFAULT_RESTART_LIMIT, entriesOf, findData, Gate, heldReporter, INPUT_REQUEST, Interrupted, joinedTurn, KernelFault, lastAnswerText, Parked, placesSubmission, plainStop, quiet, restartLimited, saidNothing, cutBlank, writesEntry, writesSubmission } from "./loop.js";
@@ -2232,6 +2232,8 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
   let leftByStop = (_id: string): boolean => false;
   /** Whether the message of this id went with a turn that a person stopped before this claim, which this claim settled. */
   let stoppedWithTurn = (_id: string): boolean => false;
+  /** A person's stop that this claim read in the session's own record alone: said at that turn's end. */
+  let stopFound = false;
   const pressedNow = (): boolean => pressedIn !== undefined && pressedIn === turnNow;
   /** A client's own stop of the turn under way: kept in mind for that turn's end, however late it comes (EndData.brokeOff),
    *  one that arrives once the turn is over too: a client sends none while it shows no turn. */
@@ -2248,7 +2250,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
   const stopIfStopped = (id: string | undefined): (() => Promise<void>) | undefined => {
     if (id === undefined || !begun(id)) return undefined;
     stoppedUnbegun = true;
-    const stopped = session!.interrupt();
+    const stopped = session!.interrupt({ byPerson: true });
     // Its failure is the caller's, who waits for it below.
     stopped.catch(() => undefined);
     return async () => {
@@ -4339,10 +4341,15 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         // its session recovers that turn as any open turn.
         let endBeforeReopen: EndData | undefined;
         let stoppedTurn = false;
+        stopFound = false;
         // Woken from a pause for fresh usage: with no message placed, the run ends on the turn that was refused.
         let usagePaused = false;
+        // The session's own record of a person's stop whose runner was lost before the run's had it. A stop of the run still
+        // waits as its row and was read first (stopFirst). The end-of-run step's turn is the server's own.
+        const marked = record && restarts === 0 && claim.from === "running" && sessionOpened.state === "open_turn" ? await sessionOpened.stopMarked?.() : undefined;
+        const markedStop = marked?.turn.some((id) => id.startsWith(REFLECT_PREFIX)) ? undefined : marked;
         takeoverPrompt = record && spec.facts?.promptFromSession
-          ? await codexPromptAtTakeover(atOpen, spec.session.key, sessionOpened, gate.journal, context)
+          ? await codexPromptAtTakeover(atOpen, spec.session.key, sessionOpened, gate.journal, context, markedStop !== undefined)
           : undefined;
         let inFlight = takeoverPrompt !== undefined;
         if (restarts === 0) {
@@ -4379,11 +4386,13 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           const [stoppedBefore, given] = [endBeforeReopen !== undefined && stoppedByPerson(endBeforeReopen), new Set(foundEntries.flatMap(({ kind, data }) => (kind === KINDS.turnEnd || kind === HOST_PHASE ? ((data as unknown as TurnRecordData | undefined)?.givenBack ?? []) : [])))];
           const hadBefore = session!;
           leftByStop = (id) => given.has(id) || (stoppedBefore && hadBefore.holds?.(id) === true);
-          // A turn a person stopped is never taken up again. The record says it first (below, at the turn's end), so a
-          // runner lost right after may leave the turn open in its session: settled here, before anything is sent.
-          // So is one whose message was stopped before its turn, its runner lost as that turn began.
+          // A turn that is on record as stopped by a person is not taken up again: settled here, before anything is sent. The
+          // record is the run's (below, at the turn's end), or the session's own (stopMarked). So is one whose message was
+          // stopped before its turn.
           const stoppedAsItBegan = async () => { const id = openMessageOf(foundEntries); return id !== undefined && (await spec.stoppedMessage?.(id)) === true; };
-          if (record && !endsRoot && session!.state === "open_turn" && session!.stopUnread && (turnStoppedByPerson(foundEntries) || (await stoppedAsItBegan()))) {
+          if (record && !endsRoot && session!.state === "open_turn" && session!.stopUnread && (turnStoppedByPerson(foundEntries) || (await stoppedAsItBegan()) || markedStop)) {
+            for (const id of markedStop?.givenBack ?? []) given.add(id);
+            stopFound = markedStop !== undefined;
             await session!.settleOpenTurn({ stopped: true, givenBack: [...given] });
             stoppedTurn = true;
             stoppedWithTurn = (id) => !given.has(id) && hadBefore.holds?.(id) === true;
@@ -5036,7 +5045,8 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           spentKey = undefined;
           // A person's stop cut this turn: a client's Esc, or a stop of the run that reached the turn's end first. pi's cut
           // answer is told at once, before anything can send its next message.
-          const byPerson = outcome.status === "interrupted" && !outcome.error?.trim() && (escapedNow() || loopStop.snapshot.reason?.kind === "command");
+          const byPerson = outcome.status === "interrupted" && !outcome.error?.trim() && (escapedNow() || stopFound || loopStop.snapshot.reason?.kind === "command");
+          stopFound = false;
           if (byPerson && !record) await tellPiStopped(root);
           // A client's stop: the turn is over in its session too, before anything more is sent.
           const settles = Boolean(record && clientStopped && !loopStop.snapshot.reason && !deps.signal.aborted && session!.state === "open_turn");
