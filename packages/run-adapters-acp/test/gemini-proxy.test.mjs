@@ -1494,3 +1494,13 @@ for (const [what, words] of [['step', 'go on'], ["conversation's summary", 'Writ
     for (let n = 0; n < STEP_TRIES_MOST + 2; n += 1) await post(turn, body).catch(() => undefined);
     assert.deepEqual(asked, { count: STEP_TRIES_MOST, model: STEP_TRIES_MOST });
   });
+
+test("a turn cut stays marked in the pane's words and report when asked again", async () => {
+  const seen = [];
+  const policy = geminiPolicy({ model: MODEL, tools: [], capCutWords: (cut) => (seen.push(cut), "cut") });
+  const reply = { candidates: [{ content: { role: "model", parts: [{ text: "partial" }] }, finishReason: "MAX_TOKENS" }] };
+  const cut = { capUsd: 1, raiseToUsd: 2, limit: "turn", again: () => 3 };
+  await policy.capCutAnswer(new Response(JSON.stringify(reply), { headers: { "content-type": "application/json" } }), cut,
+    { path: "/generateContent", cutSaid: (value) => seen.push(value) }).text();
+  assert.deepEqual(seen.map((value) => value.limit), ["turn", "turn"]);
+});

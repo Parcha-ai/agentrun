@@ -1,7 +1,7 @@
 import type { Context } from "@earendil-works/chord/context";
 import type { JsonValue } from "@earendil-works/chord/json";
 import type { ConversationId, EntryId, Harness } from "@earendil-works/pi-durable";
-import type { PlanLimit } from "@parcha/agentrun-kernel";
+import type { CapCut, PlanLimit } from "@parcha/agentrun-kernel";
 import { HOST_PHASE, type MessageOrigin } from "../../timeline/index.js";
 import type { PiSessionIO } from "../adapters/pi.js";
 import { type CallEndData, type CallStartData, type CallStatus, type ChildData, KINDS, MESSAGE_SENT_AGAIN, type MessageData, type TurnRecordData, type TurnStop } from "../journal-kinds.js";
@@ -303,14 +303,15 @@ export async function openCliRecord(harness: Harness, journal: Gate["journal"], 
   let turnCut = false;
   /** What the turn in flight's cut said of itself (its turn_end's outputTokens and capCut), kept on the turn's end beside the
    *  cut: a turn cut before it said anything has no model message to carry them, and its cut may be the cap's. */
-  let turnCutSaid: { outputTokens?: number; capCut?: { capUsd: number; raiseToUsd: number } } = {};
+  const cutFigures = ({ capUsd, raiseToUsd, limit }: CapCut): CapCut => ({ capUsd, raiseToUsd, ...(limit === "turn" ? { limit } : {}) });
+  let turnCutSaid: { outputTokens?: number; capCut?: CapCut } = {};
   /** Where the plan of the turn in flight stands (its turn_end's planLimit), kept on the turn's end. */
   let turnPlan: PlanLimit | undefined;
   // One write at a time, in the order they were asked for, a failed one never stopping the next.
   let chain: Promise<void> = Promise.resolve();
   const inTurn = (work: () => Promise<void>): Promise<void> => (chain = chain.then(work, work));
   /** What was said since the last boundary as a model message; at a turn's end, with the cut its adapter reported. */
-  const flushText = (cut?: { stopReason?: "length"; outputTokens?: number; capCut?: { capUsd: number; raiseToUsd: number } }, atRequest = false) => {
+  const flushText = (cut?: { stopReason?: "length"; outputTokens?: number; capCut?: CapCut }, atRequest = false) => {
     // Taken at the boundary, not when its write's turn comes: text said after it is the next message's.
     const said = text;
     text = "";
@@ -324,7 +325,7 @@ export async function openCliRecord(harness: Harness, journal: Gate["journal"], 
       if (joined) return;
       // Words cut at a request or a message, and those that go on after them: a held value may run over that place.
       const words = atRequest || goesOn ? endsCut(held())(said) : said;
-      const length = cut?.stopReason === "length" ? { stopReason: "length" as const, ...(cut.outputTokens === undefined ? {} : { outputTokens: cut.outputTokens }), ...(cut.capCut === undefined ? {} : { capCut: { capUsd: cut.capCut.capUsd, raiseToUsd: cut.capCut.raiseToUsd } }) } : {};
+      const length = cut?.stopReason === "length" ? { stopReason: "length" as const, ...(cut.outputTokens === undefined ? {} : { outputTokens: cut.outputTokens }), ...(cut.capCut === undefined ? {} : { capCut: cutFigures(cut.capCut) }) } : {};
       await append(KINDS.message, { role: "model", text: words, ...length });
     });
   };
@@ -383,7 +384,7 @@ export async function openCliRecord(harness: Harness, journal: Gate["journal"], 
         cutNow = false;
         turnPlan = event.planLimit;
         turnCut = event.stopReason === "length";
-        turnCutSaid = turnCut ? { ...(event.outputTokens === undefined ? {} : { outputTokens: event.outputTokens }), ...(event.capCut === undefined ? {} : { capCut: { capUsd: event.capCut.capUsd, raiseToUsd: event.capCut.raiseToUsd } }) } : {};
+        turnCutSaid = turnCut ? { ...(event.outputTokens === undefined ? {} : { outputTokens: event.outputTokens }), ...(event.capCut === undefined ? {} : { capCut: cutFigures(event.capCut) }) } : {};
         void flushText(event).catch(() => undefined);
       }
       else if (event.type === "notice" && event.error) {
