@@ -157,9 +157,7 @@ for (const late of [true, false]) test(`a message a person stops once the CLI re
   assert.equal(users.at(-1), late ? `${words}\n\n(The message above was stopped before any work on it began.)\n\nwhat is new` : 'what is new');
 });
 
-// Between turns two may write at once: what settles the stopped turn, and the message that starts the next. The store is
-// slow, so that each is in the middle of its write when the other comes. A steer there before settleOpenTurn belongs to the
-// turn that is settled, and goes with it.
+// Two may write at once between turns, on a slow store. A steer before settleOpenTurn goes with the turn that is settled.
 for (const act of ['stopCalls', 'settleOpenTurn', 'stopUnread']) for (const by of ['steer', 'send']) for (const first of act === 'settleOpenTurn' && by === 'steer' ? ['the stop'] : ['the stop', 'the message']) test(`${act} and a message (${by}) together after a stop, ${first} first: the message has its turn, once`, async (t) => {
   let ms = 0;
   const { session, systems, users } = await atWork(t, { script: ANSWERS, before: () => ms && new Promise((resolve) => setTimeout(resolve, ms)) });
@@ -219,9 +217,7 @@ test('a message that comes once a stop has ended the turn starts nothing in it: 
 
 /** Every turn but that of "what is new" stands at a call. */
 const ANSWERS = (text) => (text.includes('what is new') ? 'say ok' : 'call search {"q":"x"}');
-
-/** A session whose turn stands at a call that ends only when it is stopped, as every later turn of it does unless `script`
- *  says another. `before`: what each write to its store waits for. */
+/** A session whose turns stand at a call until stopped, unless `script` says another; `before`: each store write waits for it. */
 async function atWork(t, { script = () => 'call search {"q":"x"}', before = () => {} } = {}) {
   const store = memorySessionStore();
   const search = paidSearch(60_000);

@@ -60,8 +60,7 @@ test('three messages sent while the model answers: the CLI joins them into one, 
   assert.equal(provider.messages().length, 2, 'nothing was sent again');
 });
 
-// The CLI's line of a message sent into a turn reaches the log after the request that holds it was made: that request
-// waits for it, however the CLI hands the messages to that model.
+// A request that holds a message sent into its turn waits for the CLI's line of it to reach the log, whatever the model.
 for (const model of ['claude-haiku-4-5', 'claude-sonnet-5-6']) test(`${model}: a request leaves once the host was told of each message sent into its turn that it holds, two in the same words too`, { skip: problem && !required ? problem : false, timeout: 120_000 }, async (t) => {
   const root = mkdtempSync(join(tmpdir(), 'agentrun-claude-into-real-'));
   t.after(() => rmSync(root, { recursive: true, force: true }));
