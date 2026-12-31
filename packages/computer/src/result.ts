@@ -155,6 +155,14 @@ export interface ComputerError {
 	 * log the error's code and words, never the result.
 	 */
 	readonly answer?: unknown;
+	/** With a releaseOlder that is incomplete: the run's computers whose delete failed, none of them an agent's own. */
+	readonly undeleted?: readonly Undeleted[];
+}
+
+/** A computer whose delete failed, with `code`. */
+export interface Undeleted {
+	readonly ref: ComputerRef;
+	readonly code: ComputerErrorCode;
 }
 
 export const ok = <T>(value: T): Result<T, never> => ({ ok: true, value });
