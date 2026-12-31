@@ -10,7 +10,8 @@ export type ImportSource = { diskId: string; region: string; runs: string[]; inf
 export type ImportSources = { groups: ImportSource[]; omitted: Record<string, number>; noted?: Record<string, number> };
 
 // A caller's disk is held by the workspace of the launch. For older launches
-// without a binding, check the same history as launchDiskHolder, read-only.
+// without a binding, the agent's own launches on the disk decide, each by its workspace, else the account its start
+// named (Runs.fetchScope). launchDiskHolder asks every launch on it, for its workspace alone: the two differ on purpose.
 async function belongs(store: Records, disk: string, workspace: string, agent: string) {
   if (!ARCHIL_DISK_ID.test(disk)) return false;
   const owner = await workspaceOfDisk(store, disk);
@@ -20,9 +21,9 @@ async function belongs(store: Records, disk: string, workspace: string, agent: s
   const hold = await store.settings.get(launchDiskKey(disk)) as { workspace?: unknown; shared?: unknown } | undefined;
   if (hold !== undefined && (!hold || hold.shared || hold.workspace !== workspace)) return false;
   if (owner === workspace || agents.includes(agent) || hold) return true;
-  const launches = await store.runs.list({ disk, purged: true });
+  const launches = await store.runs.list({ disk, agentId: agent, purged: true });
   if (!launches.length) return false;
-  for (const row of launches) if (await store.runs.workspace(row.id) !== workspace) return false;
+  for (const row of launches) if ((await store.runs.fetchScope(row.id))?.name !== workspace) return false;
   return true;
 }
 

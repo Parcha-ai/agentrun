@@ -92,6 +92,8 @@ export type Agent = {
           resets_at?: string;
         };
         by_team?: true;
+        at_computer?: true;
+        at?: string;
         pause?: string;
         question?: string;
         questions?: Array<{
@@ -806,6 +808,8 @@ export type RunSummary = {
       resets_at?: string;
     };
     by_team?: true;
+    at_computer?: true;
+    at?: string;
     pause?: string;
     question?: string;
     questions?: Array<{
@@ -1367,6 +1371,8 @@ export type Run = {
       resets_at?: string;
     };
     by_team?: true;
+    at_computer?: true;
+    at?: string;
     pause?: string;
     question?: string;
     questions?: Array<{
