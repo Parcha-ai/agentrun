@@ -8932,8 +8932,11 @@ left out: 2 sessions still being written: they come in next time
      told to wrap up near its cap is asked for its answer alone, with no new work, while the cap has room for one more
      step and an answer; with no room, or when it says nothing again, it ends `completed`, `stopped_for` `budget`. A turn
      whose cap leaves no room to ask, one a person stopped or cancelled, one its harness halted or failed, and a run a person or a
-     trigger has written in since its input (a follow-up, a steer, an answer to its question, a trigger's message: a
-     CLI's `/compact` shows nothing by design) are not asked, and end as they did. A run is asked once: a later claim
+     trigger has written in since its input (a follow-up, an answer to its question, a trigger's message: a
+     CLI's `/compact` shows nothing by design) are not asked, and end as they did. A person's message that joined a turn
+     while it ran leaves that turn asked as any: what it said before the message is no answer to it. With nothing again,
+     such a run ends as it is: `completed`, with the files and the output it made and its wakes standing, no
+     `no_answer`, and a line on its timeline that says the message has no answer. A run is asked once: a later claim
      that finds the continue's turn ended on the record never asks again, nor does one that finds the run told to wrap up. A host that bills a run on what it delivered maps this end to no
      delivery. A run whose `max_cost_usd` cannot buy its next request is paused, `input_required` and `waiting`
      with `pending.kind` `budget`; one its cap refuses for a reason no cap fixes ends `failed` (`spend_cap_reached`,
