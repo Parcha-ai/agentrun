@@ -20,7 +20,7 @@ import { streamingSandbox } from "./fixtures/streaming-sandbox.mjs";
 import { loseClaim, raw, releasedRunners } from "./store-target.mjs";
 import { dueWake, runEntries, wakeAtPause } from "./goes-on-support.mjs";
 import { notedRequests, REQUESTS_ENV } from "./fixtures/faux-requests.mjs";
-import { agent, FAST_BEATS, follow, serve, withEnv } from "./support.mjs";
+import { agent, FAST_BEATS, follow, scratch, serve, withEnv } from "./support.mjs";
 import { RUN_ATTACH_CLIS, runAttachCliOf, runAttachHarnessOf } from "../dist/attach-clis.js";
 import { putAgentAttach, readAgentAttach } from "../dist/agent-attach.js";
 import { launchBody } from "../dist/run-launch.js";
@@ -1214,7 +1214,8 @@ for (const [stopped, lost] of [[false, false], [true, false], [true, true]]) tes
 });
 
 test("a pi run whose first request its cap refused, raised with a terminal, then paused idle with a wake set: a further raise pauses it again with nothing asked, a message opens one turn, and the wake one", { timeout: 300_000, skip: !existsSync("/usr/bin/setpriv") && "no setpriv here" }, async (t) => {
-  withEnv(t, { AGENTRUN_RUN_WAKES: "1" });
+  const hold = join(await scratch(t), "hold");
+  withEnv(t, { AGENTRUN_RUN_WAKES: "1", FAUX_HOLD: hold });
   const served = await sandboxServe(t, { childRuns: {}, faux: new URL("./fixtures/faux-wake-ask-priced.mjs", import.meta.url).pathname, envWith: { AGENTRUN_SERVE_CODEX_STANDIN: JSON.stringify(PAUSE_BOUNDS) } });
   await releasedRunners(served);
   const { api, store, url, token } = served;
@@ -1224,7 +1225,9 @@ test("a pi run whose first request its cap refused, raised with a terminal, then
   const id = made.body.run_id;
   await until(async () => { const run = await read(api, id); return run.pending?.kind === "budget" && run.claim === null; }, "paused at its cap", 120_000);
   assert.equal((await api("PATCH", `/runs/${id}`, { max_cost_usd: 3 })).body.resumed, true);
+  // The raised turn's request waits for the terminal: a turn over with none attached ends the run, never pauses it.
   const tui = await attachPi(t, url, token, id, WAKE);
+  await writeFile(hold, "");
   await until(() => answered(tui, "Turn 2 over."), "the raised turn", 120_000);
   await paused(api, id);
   const asked = async () => (await runEntries(store, id)).filter((entry) => entry.kind === "runner.request").length;
