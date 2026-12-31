@@ -9,6 +9,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { test } from "node:test";
 import { givePlace, holdsPlace } from "../dist/given-place.js";
 import { givenUntold } from "../dist/given-untold.js";
+import { pointerHash, saveSignIn } from "../dist/sign-ins-store.js";
 import { saidIn, teamCall } from "../dist/runner/team-rows.js";
 import { sendCommand } from "../dist/runner/commands.js";
 import { WAKE_KEPT_PAST_MS, WAKE_KEPT_TOO_LONG, WAKE_RESTS, wakeTarget } from "../dist/run-wakes.js";
@@ -968,6 +969,21 @@ test("a worker's name never holds a value its lead's run holds: refused before a
   assert.deepEqual((await one.call({ action: "list" }, { run: boss })).workers, []);
   assert.equal((await start("fix the key")).name, "fix the key");
   writeFileSync(go, "");
+});
+
+test("a lead that was handed a browser sign-in starts a worker, by any name that does not hold it", { timeout: 120_000 }, async (t) => {
+  const one = await teamed(t);
+  const pointer = "ctx-the-lead-was-handed-1";
+  const store = one.store();
+  await saveSignIn(store, one.sealKey, { agentId: "lead", name: "site", provider: "browserbase", pointer });
+  const over = (of, own) => new Proxy(of, { get: (_, key) => own[key] ?? (typeof of[key] === "function" ? of[key].bind(of) : of[key]) });
+  const runs = over(store.runs, {
+    get: async (id) => ({ ...(await store.runs.get(id)), ...(id === one.lead ? { signInHanded: [pointerHash(pointer)] } : {}) }),
+    launchWithCensusDigest: async (id) => { const row = await store.runs.launchWithCensusDigest(id); return { ...row, body: { ...row.body, plane: { ...row.body.plane, browser: "browserbase" } } }; },
+  });
+  const start = (name) => one.call({ action: "start", agent_id: "w1", name, content: "Hello." }, { deps: { store: over(store, { runs }) } });
+  assert.match(await start(`use ${pointer}`), /not started: that name holds a value that is kept secret/);
+  assert.equal((await start("look it up")).name, "look it up");
 });
 
 test("a worker's file is read and saved cut of a key the worker was handed, while it works and once its end erased the key", { timeout: 240_000 }, async (t) => {

@@ -28,6 +28,7 @@ import { teamListOf } from "../team-list.js";
 import { moreThan } from "../team-rights.js";
 import { loadToolSettings } from "../tool-plane.js";
 import { permissionOf, type PermissionSettings } from "../tool-gate.js";
+import { signInReads } from "../sign-ins-store.js";
 import { endWorker, teamRows } from "../team-stop.js";
 import { workerOf } from "../team-proof.js";
 import { isObject, type Json } from "../validate.js";
@@ -113,7 +114,7 @@ export function saidIn(record: readonly EntryLike[]): Said {
 /** Run `runId`'s cut: its own secrets and this server's, as every read of that run is cut of. */
 async function heldOf(deps: TeamDeps, runId: string): Promise<RunCut> {
   const secrets = await storeSecrets(deps.store, deps.sealKey, deps.data);
-  return runCutValues({ serverSecrets: () => secrets, sealKey: deps.sealKey }, deps.store, runId);
+  return runCutValues({ serverSecrets: () => secrets, sealKey: deps.sealKey, ...(deps.sealKey ? { signIns: signInReads(deps.store, deps.sealKey) } : {}) }, deps.store, runId);
 }
 
 /** What cuts words and names of run `runId`; a file's text is cut by fileUnderCut. */
