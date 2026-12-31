@@ -650,7 +650,8 @@ export class PiScreen {
   /** Stops the screen, as pi's own quit does: the keyboard protocol off first and the key events still on their way read
    *  and dropped (up to 1 s), so a leave's own key release (Ctrl+D's `CSI 100;5:3u`) never reaches the shell after. */
   async stop() {
-    this.clearShells();
+    this.clearShells("The terminal closed before the result came.");
+    this.ui.requestRender(); // Drawn while the input drains: a stopped screen draws nothing more.
     await this.ui.terminal.drainInput?.(1000);
     this.ui.stop();
   }
@@ -986,11 +987,12 @@ export class PiScreen {
     }
   }
 
-  clearShells() {
+  /** The commands still running here are let go: `why` is said in the box of each, whose result did not come. */
+  clearShells(why = "The connection was lost. The result is not known here yet.") {
     clearImmediate(this.shellNotice);
     for (const { component, command, recordId, before } of this.shells.values()) {
       this.lostShells.push({ command, recordId, before });
-      component.appendOutput("The connection was lost. The result is not known here yet.");
+      component.appendOutput(why);
       component.setComplete(undefined, false);
     }
     this.shells.clear();

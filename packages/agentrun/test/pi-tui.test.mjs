@@ -3234,3 +3234,28 @@ test("a shell ended by a signal is marked separately from an unknown exit", () =
   screen.frame({ history: [message] });
   assert.equal(count(chatText(screen), "[ended by a signal]"), 1);
 });
+
+test("leaving while a command runs doesn't say that the connection was lost", async () => {
+  const screen = new PiScreen({ terminal: terminal(), runId: "run-1", send: () => new Promise(() => {}) });
+  screen.start();
+  screen.frame({ history: [] });
+  screen.submit("!npm test");
+  await screen.stop();
+  assert.match(chatText(screen), /\$ npm test\n.*The terminal closed before the result came\./s);
+  assert.doesNotMatch(chatText(screen), /connection was lost/);
+});
+
+test("the words about a command left running are drawn before the screen stops", async () => {
+  const term = { ...terminal(), drainInput: () => new Promise((resolve) => setTimeout(resolve, 50)) };
+  let raw = "";
+  const write = term.write;
+  term.write = (data) => { raw += data; write(data); };
+  const screen = new PiScreen({ terminal: term, runId: "run-1", send: () => new Promise(() => {}) });
+  screen.start();
+  screen.frame({ history: [] });
+  screen.submit("!npm test");
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  assert.match(raw, /npm test/);
+  await screen.stop();
+  assert.match(raw, /The terminal closed before the result came\./);
+});
