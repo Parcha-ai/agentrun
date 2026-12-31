@@ -335,6 +335,30 @@ test("a worker whose turn broke off sleeps while a wake of its own is to open it
   assert.equal(await told(run), 1, "once, over a restart");
 });
 
+for (const stopped of [false, true]) test(`a lead whose turn broke off ${stopped ? "and that a person stopped then is opened by no news of its worker" : "is opened by its worker's end, once"}`, { timeout: 240_000 }, async (t) => {
+  const hold = join(await scratch(t), "gate");
+  // Every turn of this lead breaks off; it can start a worker of one name once.
+  const instructions = `${calls([team({ action: "start", agent_id: "w1", name: "a", content: "Hello." })])}\nEnd interrupted.\nEvery turn so.`;
+  const one = await teamed(t, { options: { harnessTable: fauxTable(new URL("./fixtures/faux-goes-on.mjs", import.meta.url).pathname) }, agents: {
+    other: { harness: "claude-agent", tools: ["team", "wake", "ask_person"], tool_settings: { team: { agents: ["w1"] } }, instructions },
+    w1: { harness: "claude-agent", instructions: `Wait for ${hold}` },
+  } });
+  const lead = await one.start("other");
+  await stoppedOf(one, lead);
+  assert.deepEqual(await pendingOf(one, lead), { kind: "stopped", broke_off: true });
+  const worker = await one.started("a", lead);
+  if (stopped) assert.equal((await one.api("POST", `/runs/${lead}/stop`)).body.stopped, true);
+  const told = async () => (await one.messages(lead)).filter((text) => text.includes(`Run ${worker}`)).length;
+  await writeFile(hold, "");
+  await (stopped ? stoppedOf(one, worker) : one.is(worker));
+  if (!stopped) await until(async () => (await one.tick(), (await told()) > 0), 60_000, "the lead hears of it");
+  for (let n = 0; n < 3; n++) await one.tick();
+  // The last worker is told, so the turn that broke off again waits for the person, as any run's.
+  await stoppedOf(one, lead);
+  assert.deepEqual([await told(), (await one.workers(lead)).length], [stopped ? 0 : 1, 1]);
+  if (stopped) assert.deepEqual(await pendingOf(one, lead), { kind: "stopped" });
+});
+
 test("a worker whose turn broke off is cancelled as it sleeps: its lead hears that once, and not that it waits", { timeout: 240_000 }, async (t) => {
   const instructions = `${calls([["wake", { action: "set", reason: "Look again.", in_s: 36_000 }]])}\nEnd interrupted.`;
   const one = await teamed(t, { options: { harnessTable: fauxTable(new URL("./fixtures/faux-goes-on.mjs", import.meta.url).pathname) }, agents: { lead: { harness: "claude-agent" }, w2: { harness: "claude-agent", tools: ["wake"], instructions } } });

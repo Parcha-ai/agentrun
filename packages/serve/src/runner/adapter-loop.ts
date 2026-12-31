@@ -167,7 +167,7 @@ import type { ScriptComputer } from "../workspace/run-tools.js";
 import { journalSessions } from "./sessions.js";
 import { saidInMoney } from "../host-cap.js";
 import { SERVER_NOTE_LABEL, allowanceRefusal, allowanceRoomOf, CAP_TOLERANCE, capReachOf, centsMoney, DECISION_SESSION, EndReports, FIT_TOLERANCE, freeLimitNearest, freeRequestsIn, freeWrapUpDue, freeWrapUpWords, localRequestsIn, noteFor, OVER_CAP_END, overCapEnd, overCapOf, paidRefusal, type PricedRequest, requestFigures, roomLeftUsd, runCap, SPEND_CAP_REACHED, typicalCost, typicalForWork, workNeedsFor, wrapUpWords, type RunCap, type RunCapOptions, type RunDecisions, type RunTools, TOOL_SESSION } from "@parcha/agentrun-kernel/kernel/cap";
-import { everWoke, goesOnAfter, mayOpenAgain, pauseTakesWakes, startsTurn, wokenInVain } from "../going-on.js";
+import { everLed, everWoke, goesOnAfter, mayOpenAgain, pauseTakesWakes, startsTurn, wokenInVain } from "../going-on.js";
 import { PORT_PROVIDER, portModels, type PortModels, refusedForItsWindow, tierProvider } from "../port-models.js";
 
 /** The run's cap's config, as its spec gives it: the kernel runCap's options but its sessions (the loop's own), and
@@ -2208,10 +2208,10 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
     };
   };
 
-  /** `end`, of a turn that broke off, as one that the run's own wakes may open, where the run ever set any; or as one that
-   *  they opened in vain too often, which says so. */
+  /** `end`, of a turn that broke off, as one that the run's own wakes may open, where the run ever set any or started a
+   *  worker, whose news is such a wake; or as one that they opened in vain too often, which says so. */
   const leftToWakes = (end: EndData, entries: Awaited<ReturnType<typeof entriesOf>>): EndData =>
-    !everWoke(entries) ? end : mayOpenAgain(entries) ? { ...end, brokeOff: true } : { ...end, summary: wokenInVain(end.summary ?? "") };
+    !everWoke(entries) && !everLed(entries) ? end : mayOpenAgain(entries) ? { ...end, brokeOff: true } : { ...end, summary: wokenInVain(end.summary ?? "") };
 
   async function run(claim: Claim): Promise<LoopEnd> {
     const claimedAt = Date.now();
