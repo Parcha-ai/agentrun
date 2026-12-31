@@ -1114,6 +1114,15 @@ describe("pi: a call whose turn was stopped before it began", { concurrency: 4 }
     assert.deepEqual(after.calls, ["read:failed", "write:failed"]);
     bookedOnce(await run.recordOf());
   });
+  for (const [beside, atWork] of [[[], undefined], [["write-1"], true]]) test(`at its cap with a sub-agent${atWork ? " and a call that runs" : ""}: ${atWork ? "stopped at work" : "stopped at rest"}`, { timeout: 120_000 }, async (t) => {
+    const run = await open(t, "pi", ["sub-1", ...beside], { cap: true, stopped: true, lose: true });
+    await run.untilSeen(async () => (await run.state()) === "parked" && (await run.now()).view.pending?.kind === "budget", "at its cap");
+    if (atWork) assert.equal(run.ran.length, 1, "the other call running");
+    await run.loseRunner(undefined, async () => void (await run.command("stop", {})));
+    await run.look("stopped");
+    const { data } = (await run.recordOf()).findLast((one) => one.kind === "agentrun.end");
+    assert.deepEqual([data.outcome, data.atWork], ["stopped", atWork]);
+  });
   test("stopped by an earlier version, both calls are answered as not run with the next message", { timeout: 120_000 }, async (t) => {
     const run = await open_(t, behindThePark(["write-1", "write-2"]), { lose: true, oldEnd: true });
     await run.look("asked");

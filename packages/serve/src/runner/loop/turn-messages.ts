@@ -49,25 +49,16 @@ const endsOnPause = (entries: readonly EntryRecord[]): EntryRecord | undefined =
   return undefined;
 };
 
-/** Whether the run rests, by its record: it ends on a pause, and no call of pi's has begun and not ended, but one that
- *  waits for the sub-agent the pause, or an approval, is of. */
+/** Whether the run rests, by its record: it ends on a pause, and no call of pi's has begun and not ended. At its cap, a
+ *  sub-agent waits as its run does, and so does the call it is of. */
 export async function restsAtPause(journal: JournalReads, context: Context): Promise<boolean> {
   const { entries, tasks } = await journalRecords(journal, context);
   const pause = endsOnPause(entries);
   if (!pause) return false;
-  const begun = tasks.filter(({ kind, state }) => kind === "pi.tool" && (state as { checkpoint?: { phase?: unknown } }).checkpoint?.phase === "execute" && state.status !== "terminal" && state.status !== "completing");
-  if (begun.length === 0) return true;
-  const conversations = new Map((await journalConversations(journal, context)).map((one) => [Number(one.id), one]));
-  const byId = new Map(tasks.map((task) => [Number(task.id), task]));
-  const waiting = new Set<number>();
-  for (const { kind, conversationId } of entries) {
-    if (kind !== KINDS.ask && conversationId !== pause.conversationId) continue;
-    for (let owner = conversations.get(Number(conversationId))?.owner; owner; owner = conversations.get(Number(byId.get(Number(owner.taskId))?.conversationId))?.owner) {
-      if (waiting.has(Number(owner.taskId))) break;
-      waiting.add(Number(owner.taskId));
-    }
-  }
-  return begun.every(({ id }) => waiting.has(Number(id)));
+  const begun = tasks.filter(({ kind, state }) => kind === "pi.tool" && state.status !== "terminal" && state.status !== "completing" && (state as { checkpoint?: { phase?: unknown } }).checkpoint?.phase === "execute");
+  if (begun.length === 0 || (pause.kind !== KINDS.budget && !isUsagePause(pause))) return begun.length === 0;
+  const waits = new Set((await journalConversations(journal, context)).map(({ owner }) => Number(owner?.taskId)));
+  return begun.every(({ id }) => waits.has(Number(id)));
 }
 
 /** How long a turn's end waits for the runner to hand on the rows it has not yet (LoopDeps.deliverNow). */
