@@ -580,8 +580,9 @@ export interface HostNotes {
  *  harness's own stream holds (the call's id, its input, its output), never a made-up id. */
 export interface OwnCalls {
   /** A live exec or wait and the part it returned to the model. A missing byte count on an end
-   *  means the output was absent or included non-text content. Independent of the script's one recorded row. */
-  scriptPart?(exec: string, callId: string, part: "start" | { bytes?: number }): void;
+   *  means the output was absent or included non-text content. An extra output shares a call id
+   *  but has unknown size and answers no script. Independent of the script's one recorded row. */
+  scriptPart?(...args: [exec: string, callId: string, part: "start" | { bytes?: number }] | [exec: undefined, callId: string, part: "extra"]): void;
   /** The call started, `input` what it was given (once per call id: a second says nothing). `conversation`: the sub-agent
    *  whose call it is, when it is one's. */
   opened(callId: string, name: string, input: unknown, conversation?: string): Promise<void>;

@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import { bridgeTool } from "@parcha/agentrun-kernel/process";
 import { sessionSpendOf } from "@parcha/agentrun-kernel";
@@ -324,18 +325,24 @@ for (const [name, options, report, allowed] of [
 
 // Feed the live Codex rollout through its own reader. Only the inner call reaches the host's gate.
 const inner = "exec-00000000-0000-4000-8000-000000000001";
+function rollout(io) {
+  return codeMode({ machine: {}, journal: { read: async () => [] }, ownCalls: io.ownCalls, lines: [], log() {} });
+}
+
 function script(io) {
-  const mode = codeMode({ machine: {}, journal: { read: async () => [] }, ownCalls: io.ownCalls, lines: [], log() {} });
+  const mode = rollout(io);
   const line = (payload) => mode.readLine(JSON.stringify({ type: "response_item", payload }));
   line({ type: "custom_tool_call", call_id: "outer", name: "exec", input: "text(await tools.read({}))" });
   let waits = 0;
   return {
+    notify: (output) => line({ type: "custom_tool_call_output", call_id: "outer", name: "exec", output }),
     output: (output) => line({ type: "custom_tool_call_output", call_id: "outer", output }),
     wait: (output) => {
       const id = "wait-" + ++waits;
       line({ type: "function_call", name: "wait", call_id: id, arguments: '{"cell_id":"1"}' });
       line({ type: "function_call_output", call_id: id, output });
     },
+    line,
     done: () => mode.waitForEnds(),
   };
 }
@@ -424,4 +431,88 @@ test("a yielded exec keeps the admitted reserve until its inner read ends and wa
   const got = await run(t, { capUsd: 1, beforeCommand, reading });
   for (const verdict of got.gates.slice(1, 3)) assert.match(verdict.deny, /about \$1\.84\.$/);
   assert.deepEqual(got.calls, ["read", "command"]);
+});
+
+for (const when of ["before the exec answer", "before wait", "after wait"]) {
+  test("a large notification " + when + " keeps the admitted reserve", async (t) => {
+    const beforeCommand = async ({ io }) => {
+      const exec = script(io);
+      const notify = () => exec.notify("x".repeat(10_000));
+      if (when === "before the exec answer") {
+        notify();
+        exec.output("Script completed\nOK");
+      } else {
+        exec.output("Script running with cell ID 1\n");
+        if (when === "before wait") notify();
+        exec.wait("Script completed\nOK");
+        if (when === "after wait") notify();
+      }
+      await exec.done();
+    };
+    const got = await run(t, { capUsd: 1, beforeCommand });
+    assert.deepEqual(got.calls, []);
+    assert.match(got.gates[0].deny, /about \$1\.84\.$/);
+  });
+}
+
+test("the recorded exec notifications keep the admitted reserve through the final wait", async (t) => {
+  const beforeCommand = async ({ io }) => {
+    const mode = rollout(io);
+    const file = new URL("../../run-adapters-codex/test/fixtures/code-mode-notify-rollout.jsonl", import.meta.url);
+    for (const line of readFileSync(file, "utf8").trim().split("\n")) mode.readLine(line);
+    await mode.waitForEnds();
+  };
+  const got = await run(t, { capUsd: 1, beforeCommand });
+  assert.deepEqual(got.calls, []);
+  assert.match(got.gates[0].deny, /about \$1\.84\.$/);
+});
+
+test("a notification during a read leaves the exec awaiting its own answer on the next request", async (t) => {
+  let exec;
+  const reading = () => exec.notify("Reading");
+  const beforeCommand = async ({ io, gate, read, end }) => {
+    if (!exec) {
+      exec = script(io);
+      io.ownCalls.nestedIn(inner, "outer");
+      assert.equal(await gate(inner), "allow");
+      end(inner, { result: (await read(inner, { bytes: 39_000 })).text });
+      exec.notify("Read");
+      return;
+    }
+    // The new bill covers the notifications. Only the missing answer still holds the reserve.
+    await gate("before-answer", "command");
+    exec.output("Script completed\nOK");
+    await exec.done();
+  };
+  const actions = [start, { ...step, say: "Reading." }, command, finish()];
+  const got = await run(t, { capUsd: 1.25, actions, reading, beforeCommand });
+  assert.match(got.gates[1].deny, /about \$1\.83\.$/);
+  assert.deepEqual(got.calls, ["read", "command"]);
+});
+
+test("an extra output of a wait without a script status keeps the admitted reserve", async (t) => {
+  const beforeCommand = async ({ io }) => {
+    const exec = script(io);
+    exec.output("Script running with cell ID 1\n");
+    exec.wait("Script completed\nOK");
+    exec.line({ type: "function_call_output", call_id: "wait-1", output: "more" });
+    await exec.done();
+  };
+  const got = await run(t, { capUsd: 1, beforeCommand });
+  assert.deepEqual(got.calls, []);
+  assert.match(got.gates[0].deny, /about \$1\.84\.$/);
+});
+
+test("without notifications a short exec and wait keep the billed estimate", async (t) => {
+  const beforeCommand = async ({ io }) => {
+    const exec = script(io);
+    exec.output("Script running with cell ID 1\n");
+    exec.wait("Script completed\nOK");
+    exec.line({ type: "function_call_output", call_id: "unrelated", output: "other tool" });
+    await exec.done();
+  };
+  const tight = await run(t, { capUsd: 0.90, beforeCommand });
+  assert.match(tight.gates[0].deny, /about \$1\.23\.$/);
+  const room = await run(t, { capUsd: 1, beforeCommand });
+  assert.deepEqual(room.calls, ["command"]);
 });

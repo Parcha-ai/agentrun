@@ -388,7 +388,17 @@ export function codeMode(deps: CodeModeDeps) {
   // recovery ran or found cut off, failed as the recovery recorded (RECOVERED_END_STREAM).
   const readLine = (line: string): void => {
     const said = scripts.note(line);
-    if (!said) return;
+    if (!said) {
+      // A notification shares the exec's id but is neither its status nor a wait's answer.
+      if (deps.ownCalls?.scriptPart && line.includes("_call_output")) {
+        const entry = parseLine(line);
+        const item = entry?.payload;
+        if (entry?.type === "response_item" && typeof item?.call_id === "string" && scripts.isScriptOutput(item.call_id, item)) {
+          deps.ownCalls.scriptPart(undefined, item.call_id, "extra");
+        }
+      }
+      return;
+    }
     // The recorded row ends once, with only the final output. Report each live answer separately,
     // before the record flattens images or replaces a recovered answer with its display text.
     if (deps.ownCalls?.scriptPart) {

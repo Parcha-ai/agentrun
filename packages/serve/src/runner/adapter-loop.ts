@@ -3936,7 +3936,12 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
             scriptParents.set(id, parent);
             rows.nestedIn(id, parent);
           },
-          scriptPart: (exec, id, part) => {
+          scriptPart: (...[exec, id, part]) => {
+            // Extra output can precede or follow the answer with this id. Only the answer settles it.
+            if (part === "extra") {
+              if (lastRequest) lastRequest.unknownResultSize = true;
+              return;
+            }
             if (seenParts.has(id)) return;
             if (part === "start") {
               awaitingPart.add(exec);
