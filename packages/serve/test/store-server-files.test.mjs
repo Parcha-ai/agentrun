@@ -300,6 +300,7 @@ test(title, async t => {
   await store.settings.remove("archil.agent.two");
   await start("b", "two");
   await store.runners.put({ runner: "earlier", incarnation: "first", version: "0.1.0-beta.1", refused: null });
+  assert.deepEqual(await store.runs.claimable({ runner: "earlier", limit: 1 }), ["b"]);
   assert.deepEqual((await store.runs.claimMany("earlier", 1)).map(c => c.runId), ["b"]);
 });
 
@@ -719,4 +720,18 @@ sys.addaudithook(interrupt)
   assert.equal(String(await f.read("server/" + blob)), "data");
   await f.absent(blob);
   await f.absent(staging);
+});
+
+for (const held of [true, false]) test(title, async t => {
+  const { store, start } = await fixture(t);
+  await store.settings.put("archil.agent.two", { diskId: "dsk-2222222222222222" });
+  await start("a", "two");
+  for (let i = 0; i < 270; i++) await start("b" + String(i).padStart(3, "0"));
+  await start("c", "two");
+  if (held) await store.settings.put(key, { holder: "copy", until: Number.MAX_SAFE_INTEGER });
+  const page = () => store.runs.claimable({ runner: "worker", limit: 2 });
+  assert.deepEqual(await store.runs.claimable({ limit: 2 }), ["a", "b000"]);
+  assert.deepEqual(await page(), held ? ["a", "c"] : ["a", "b000"]);
+  if (held) await store.settings.remove(key);
+  assert.deepEqual(await page(), ["a", "b000"]);
 });

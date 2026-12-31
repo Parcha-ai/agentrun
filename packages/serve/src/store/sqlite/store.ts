@@ -3072,6 +3072,30 @@ class SqliteStore implements Store, LeaseStore {
           ? { sql: `state = 'parked' AND (runner IS NULL OR claimed_until < ${n.sql}) AND EXISTS (SELECT 1 FROM commands WHERE commands.run_id = runs.id AND commands.taken_at IS NULL AND commands.kind IN ('stop', 'cancel'))`, params: [...n.params] }
           : claimableIn(d, n, runner);
         const bounded = typeof limit === "number" && Number.isSafeInteger(limit) && limit >= 0;
+        if (bounded && runner !== undefined && !parkedStops) {
+          // A memory poll weighs only runs this runner could take. Start with its
+          // requested page, then scan in batches even when just one slot is free.
+          type Candidate = { id: string; started_at: number | string };
+          const ids: string[] = [];
+          let cursor: Candidate | undefined;
+          while (ids.length < limit) {
+            const size = cursor ? 256 : Math.min(limit, 256);
+            const after = cursor ? " AND (started_at, id) > (?, ?)" : "";
+            const batch: Candidate[] = await db.all<Candidate>(
+              `SELECT id, started_at FROM runs WHERE ${claimable.sql}${after} ORDER BY started_at, id LIMIT ?`,
+              ...claimable.params, ...(cursor ? [cursor.started_at, cursor.id] : []), size);
+            if (!batch.length) break;
+            // Release the shared disk locks between batches. The claim checks again.
+            const blocked = await db.transaction(tx => blockedRuns(tx, clock, batch.map(row => row.id), runner));
+            for (const { id } of batch) {
+              if (!blocked.has(id)) ids.push(id);
+              if (ids.length === limit) return ids;
+            }
+            if (batch.length < size) break;
+            cursor = batch.at(-1);
+          }
+          return ids;
+        }
         const rows = await db.all<{ id: string }>(`SELECT id FROM runs WHERE ${claimable.sql} ORDER BY started_at, id${bounded ? " LIMIT ?" : ""}`, ...claimable.params, ...(bounded ? [limit] : []));
         return rows.map((row) => row.id);
       },
