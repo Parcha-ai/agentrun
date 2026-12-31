@@ -596,6 +596,8 @@ interface Held {
   answers: Set<number>;
   /** A hand-back under way (LoopDeps.handBack): its read of the run's untaken stop rows, then its stop. */
   handingBack?: Promise<void>;
+  /** Its hand-back is for a computer its provider refused at the run's first call of it (LoopDeps.waitForComputer). */
+  computerRefused?: string;
   /** Its hand-back is for a runner of another daemon (LoopDeps.passOn): its release says so. */
   passedOn?: true;
   /** Its computer was refused for its daemon after a runner of this build passed the run on already: its end is that
@@ -1944,12 +1946,12 @@ export function startRunner(options: RunnerOptions): Runner {
    *  (Held.passedOnBefore). A stop asked of the loop, a lost claim or a killed runner keeps its own end. */
   const computerRefusedBack = (held: Held, end: LoopEnd, threw: boolean): { end: LoopEnd; threw: boolean } => {
     const { claim } = held;
-    if (threw || end.state !== "interrupted" || end.computerRefused === undefined) {
+    const words = end.state === "interrupted" ? end.computerRefused ?? held.computerRefused : undefined;
+    if (threw || end.state !== "interrupted" || words === undefined) {
       if (end.state !== "interrupted") computerRefusals.lived(claim.runId);
       return { end, threw };
     }
-    const words = end.computerRefused;
-    if (shutdown.killed || held.fence.state.lost || held.fence.state.stopping) return { end: { state: "interrupted" }, threw };
+    if (shutdown.killed || held.fence.state.lost || (held.fence.state.stopping && held.computerRefused === undefined)) return { end: { state: "interrupted" }, threw };
     // The computer of an earlier claim has not ended (workspace/older-computer.ts): a wait, never a refused start, so it is
     // cut drain and counts for nothing. Its own time ends it.
     if (held.olderPauseMs !== undefined) {
@@ -1960,7 +1962,8 @@ export function startRunner(options: RunnerOptions): Runner {
     }
     const count = turnCount(claim.selfCloses, computerRefusals.died(claim.runId));
     if (count <= RUN_COMPUTER_REFUSED_RESUMES && !held.passedOnBefore) {
-      const waitMs = computerBackoffMs * 2 ** (count - 1);
+      // Spread by chance, so that runs refused in one second don't all ask again in one.
+      const waitMs = Math.round(computerBackoffMs * 2 ** (count - 1) * (1 + Math.random() / 4));
       emit({ type: "error", runId: claim.runId, step: "computer refused", message: `handed back to start its computer again in ${Math.round(waitMs / 1000)} s (try ${count} of ${RUN_COMPUTER_REFUSED_RESUMES} this turn): ${words}` });
       held.computerBackoffMs = waitMs;
       return { end, threw };
@@ -2092,7 +2095,7 @@ export function startRunner(options: RunnerOptions): Runner {
       // with neither a death nor a store fault is a Session that closed itself alone, which the turn's next claim counts
       // (selfClosed).
       const died = end.state === "interrupted" ? end.died : undefined;
-      const cut = end.state !== "interrupted" ? undefined : died !== undefined ? "retry" as const : closedItself ? (held.givenBack ? "drain" as const : "retry" as const) : held.fence.state.stoppedFor === "shutdown" ? "drain" as const : undefined;
+      const cut = end.state !== "interrupted" ? undefined : died !== undefined || (held.computerBackoffMs !== undefined && held.olderPauseMs === undefined) ? "retry" as const : closedItself ? (held.givenBack ? "drain" as const : "retry" as const) : held.fence.state.stoppedFor === "shutdown" ? "drain" as const : undefined;
       if (end.state === "parked") {
         // Renewal replaces held.claim. The binding registered its queue with the object passed to loop.start.
         const wait = waitForBrowserWait(loopClaim, releaseBoundMs(cleanupMs, releaseMarginMs));
@@ -2107,7 +2110,7 @@ export function startRunner(options: RunnerOptions): Runner {
         ...(end.state === "parked" && end.forMessage ? { forMessage: true as const } : {}),
         ...(wakeAt !== undefined ? { wakeAt }
         : held.passedOn && end.state === "interrupted" ? { passOn: true as const }
-        : held.computerBackoffMs !== undefined && end.state === "interrupted" ? { backoffUntil: now() + held.computerBackoffMs }
+        : held.computerBackoffMs !== undefined && end.state === "interrupted" ? { backoffUntil: now() + held.computerBackoffMs, unlessStopped: true as const }
         : inARow > 0 ? { backoffUntil: now() + interruptBackoffMs * 2 ** Math.min(inARow - 1, 6) }
         : {}),
         ...(cut ? { cut } : {}),
@@ -2303,6 +2306,13 @@ export function startRunner(options: RunnerOptions): Runner {
         }
         if (!now.passedOn) emit({ type: "error", runId: now.claim.runId, step: "computer daemon", message: "the server serves another daemon than this runner's, so the run is handed back for a runner that has it" });
         now.passedOn = true;
+        await handBackNow(now);
+        return true;
+      },
+      waitForComputer: async () => {
+        const now = heldNow;
+        if (!now || shutdown.closed || now.passedOnBefore || (now.claim.selfCloses ?? 0) >= RUN_COMPUTER_REFUSED_RESUMES) return false;
+        now.computerRefused = "refused at the run's first call of it";
         await handBackNow(now);
         return true;
       },

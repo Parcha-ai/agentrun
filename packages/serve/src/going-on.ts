@@ -54,11 +54,11 @@ const OPENED_IN_VAIN_MAX = 3;
 /** The summary of the end after those, `summary` the turn's own. */
 export const wokenInVain = (summary: string): string => `${summary.replace(/\.$/, "")}. It woke three times and gave no answer, so it waits for you.`;
 /** Whether a wake may open the run after one more turn that broke off: not once OPENED_IN_VAIN_MAX did in a row, since the
- *  person's newest word or the last turn that ended well. */
+ *  person's newest word or the last turn that ended well. One that was refused its computer is none of those. */
 export function mayOpenAgain(entries: readonly Row[]): boolean {
   const well = entries.findLastIndex(({ kind, data }) => (kind === KINDS.turnEnd && (data as { status?: unknown }).status === "completed") || (kind === KINDS.end && (data as unknown as EndData).state === "ended"));
   const from = Math.max(well, lastPersonsWord(entries));
-  return entries.slice(from + 1).filter(({ kind, data }) => kind === KINDS.end && (data as unknown as EndData).brokeOff === true).length < OPENED_IN_VAIN_MAX;
+  return entries.slice(from + 1).filter(({ kind, data }) => kind === KINDS.end && (data as unknown as EndData).brokeOff === true && (data as unknown as EndData).noComputer !== true).length < OPENED_IN_VAIN_MAX;
 }
 
 /** Whether a run goes on after a turn that failed so. THE LIST, and nothing else: the model gave no answer, its service did

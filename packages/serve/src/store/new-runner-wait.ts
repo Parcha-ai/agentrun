@@ -53,6 +53,11 @@ export const newRunnerWait = (d: Dialect, n: StoreNow, column: "backoff_until" |
   };
 };
 
+/** The run waits for a runner of the server's build: its backoff is the time its row names. An earlier build's runner goes by
+ *  that backoff alone, so a stop leaves it. */
+export const waitsForNewRunner = (d: Dialect): string =>
+  `EXISTS (SELECT 1 FROM settings waits WHERE waits.key = '${NEW_RUNNER_PREFIX}' || runs.id AND ${d.jsonNumber(readableJson(d, "waits.value"), ["until"])} = runs.backoff_until)`;
+
 /** In the release `tx` that hands run `runId` back since the server serves another daemon than this build's: any runner of
  *  another daemon takes it at once, one of this daemon only once NEW_RUNNER_WAIT_MS passed. */
 export async function passOnToNewRunner(tx: Tx, n: StoreNow, runId: string): Promise<void> {

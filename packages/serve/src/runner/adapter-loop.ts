@@ -38,8 +38,10 @@ import { CAP_REFUSED, CAP_WRAPUP, COMPUTER_NOTE, PAID_CALL_REFUSED, endsTurn, ty
 import { proxyAnswerOf } from "../timeline/legacy-cap-refusal.js";
 import { raiseFollowUpId, windDownOf } from "../run-view.js";
 import { saysCause } from "../end-evidence.js";
-import { olderWaits } from "../computer-lost.js";
+import { type PassingRefusal, passingRefusal } from "../computer-capacity.js";
+import { olderStaysEndMessage, olderWaits } from "../computer-lost.js";
 import { computerStartRefused, errorOfRow } from "../run-failure.js";
+import { RUN_COMPUTER_REFUSED_RESUMES } from "./run-death.js";
 import { raisedAllowancesOf, runLimitsOf, type RunLimits } from "../run-limits.js";
 import { claimAbsorbed } from "../absorbed.js";
 import { absorbedOffKey, capAbsorbs } from "../prices.js";
@@ -174,7 +176,7 @@ import type { PiRun, PiSessionIO, PreIntentAnswer, PreIntentCall } from "./adapt
 import { HAND_BACK } from "./hand-back.js";
 import { type ChannelPass, createClaimCommands } from "./loop/claim-commands.js";
 import { isComputerCommand, type JournalHold, journalHold } from "./computer-journal.js";
-import { endsOn, type HeldSpec, isHeldCommand, type JournalHeld, journalHeld, runningOn } from "./held-run.js";
+import { endsOn, type HeldSpec, heldStartFailed, isHeldCommand, type JournalHeld, journalHeld, runningOn } from "./held-run.js";
 import { HELD_KIND, heldWords } from "../computer-held.js";
 import { CALL_KIND, COMPUTER_CALL, PROCESS_WATCH } from "../computer-channel.js";
 import { COMPUTER_CALLS, type ComputerCallRecord, recordingCalls } from "../computer-calls.js";
@@ -672,6 +674,8 @@ export type AdapterRun = PiRun & {
   readonly handBack?: () => Promise<void>;
   /** LoopDeps.passOn. Absent where no loop gave one. */
   readonly passOn?: () => Promise<boolean>;
+  /** LoopDeps.waitForComputer. Absent where no loop gave one. */
+  readonly waitForComputer?: () => Promise<boolean>;
   /** ComputerForClaimDeps.onComputerSilent, for the run's own computer: said on its live row. Absent where no loop gave one. */
   readonly computerSilent?: (since: number | undefined) => void;
   /** Stages the run row's `summary` on the next commit of this pass that writes a root entry of `kind` whose data `test`
@@ -690,6 +694,9 @@ export type AdapterRun = PiRun & {
    *  it is written in the root's creating commit, before any request of the claim; told after (a sandbox made at the
    *  run's first call of it), at once. Absent where no loop gave one. */
   readonly computerMade?: (kind: string) => Promise<void>;
+  /** Says on the run's timeline, in `words`, that its own computer was refused at its start for its provider's moment, and
+   *  records it there (computer-journal.ts refusalOf). */
+  readonly computerRefused?: (words: string, reason: PassingRefusal, calls: readonly string[]) => Promise<void>;
   /** A client's own stop of the turn under way (Esc), told before the turn is stopped. */
   readonly escape: () => Promise<void>;
 };
@@ -2264,6 +2271,12 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
   const leftToWakes = (end: EndData, entries: Awaited<ReturnType<typeof entriesOf>>): EndData =>
     !everWoke(entries) && !everLed(entries) ? end : mayOpenAgain(entries) ? { ...end, brokeOff: true } : { ...end, summary: wokenInVain(end.summary ?? "") };
 
+  /** Whether the turn's tries for a refused computer are used up before this claim (runner.ts computerRefusedBack). */
+  const triesUsed = (claim: Claim): boolean => (claim.selfCloses ?? 0) >= RUN_COMPUTER_REFUSED_RESUMES;
+  /** The end of a turn whose computer was refused past those tries, in a run that wakes itself. */
+  const noComputerEnd = (summary: string, entries: Awaited<ReturnType<typeof entriesOf>>): EndData =>
+    ({ ...leftToWakes({ state: "stopped", outcome: "stopped", summary }, entries), byItself: true, noComputer: true });
+
   async function run(claim: Claim): Promise<LoopEnd> {
     const claimedAt = Date.now();
     runnerNow = claim.runner;
@@ -2536,7 +2549,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         };
         // In a run's own process, its runner's learning room reads what this ledger's paid steps hold open (held.ts).
         if (heldSeam()) setProcessHolds(() => ({ heldUsd: ledger.paid.capHeldUsd() }));
-        const { phase, computerMade } = opening.bind(harness);
+        const { phase, computerMade, computerRefused } = opening.bind(harness);
         phaseNow = phase;
         leftForNextTurn = false;
         const rowSummaryOn = (kind: string, test: (data: Record<string, unknown>) => boolean, summary: string | null): void => {
@@ -2565,7 +2578,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
             await deps.flush();
           },
         });
-        const runOf: AdapterRun = { harness, escape, falDelivery, registry, setModels: (given) => void ([models, modelsSet] = [given, true]), summariseAll: (all) => void (summariseAll = all), ledger, redact: deps.redact, signal: deps.signal, stopped: AbortSignal.any([deps.signal, stopAbort.signal]), phase, sandbox, computerMade, rowSummaryOn,...(deps.incarnation ? { incarnation: deps.incarnation } : {}), ...(deps.handBack ? { handBack: deps.handBack } : {}), ...(deps.passOn ? { passOn: deps.passOn } : {}), ...(liveSaid ? { computerSilent: liveSaid.silent } : {}), ...(deps.stillHolds ? { stillHolds: deps.stillHolds } : {}), ...(deps.claimLost ? { claimLost: deps.claimLost } : {}), ...(deps.claimGone ? { claimGone: deps.claimGone } : {}), shutDown: () => shutDown() || closingUnder(), ...(deps.heldForClients ? { clientsAttached: (attached: boolean) => { clientOn = attached; tellHeld(); } } : {}), endCut, letGoCut, letGoAskMs };
+        const runOf: AdapterRun = { harness, escape, falDelivery, registry, setModels: (given) => void ([models, modelsSet] = [given, true]), summariseAll: (all) => void (summariseAll = all), ledger, redact: deps.redact, signal: deps.signal, stopped: AbortSignal.any([deps.signal, stopAbort.signal]), phase, sandbox, computerMade, computerRefused, rowSummaryOn,...(deps.incarnation ? { incarnation: deps.incarnation } : {}), ...(deps.handBack ? { handBack: deps.handBack } : {}), ...(deps.passOn ? { passOn: deps.passOn } : {}), ...(deps.waitForComputer ? { waitForComputer: deps.waitForComputer } : {}), ...(liveSaid ? { computerSilent: liveSaid.silent } : {}), ...(deps.stillHolds ? { stillHolds: deps.stillHolds } : {}), ...(deps.claimLost ? { claimLost: deps.claimLost } : {}), ...(deps.claimGone ? { claimGone: deps.claimGone } : {}), shutDown: () => shutDown() || closingUnder(), ...(deps.heldForClients ? { clientsAttached: (attached: boolean) => { clientOn = attached; tellHeld(); } } : {}), endCut, letGoCut, letGoAskMs };
         // The spec, its MCP claim step among it (mcpForClaim, before the session opens). A refusal there ends the run in its
         // words with nothing sent; a claim lost during its refresh ends the loop with nothing more written. A claim the spec
         // refuses (ClaimRefused: a handed sign-in that won't read back) ends the run in its words too.
@@ -2597,14 +2610,24 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           // A person's stop while the spec was built (it waited on a harness's install): the run ends stopped, in the stop's
           // words, its row taken; the work it waited on goes on for the next run. A stop wins over the build's own failure.
           if (stopReason?.kind === "command") return await writeEnd(harness, await harness.root(context), gate, stopEnd(stopReason.cancel), [stopReason.commandId]);
-          // A computer its provider would not start now, on a claim that resumes a cut turn (taken over from a lost runner,
-          // or handed back), whose run had it before (computer-for-claim.ts starts such a run's sandbox at the claim):
-          // nothing of the turn ran on this claim, so the run is handed back with nothing written, for its runner to try
-          // again later under the turn's budget (runner.ts computerRefusedBack), never failed for a provider's moment.
+          // A computer its provider would not start now: nothing of the turn ran on this claim, so the run is handed back,
+          // for its runner to try again later under the turn's budget (runner.ts computerRefusedBack), never failed for a
+          // provider's moment. On a claim that resumes a cut turn (taken over from a lost runner, or handed back) so is a
+          // start refused for any other reason, since the run had its computer before. A held computer's start is its
+          // owner's to try again (heldStartFailed): it ends the run at once.
+          const passing = heldStartFailed(error) ? undefined : passingRefusal(said(error));
           // So too, whatever woke the run, while the computer of an earlier claim has not ended (computer-lost.ts
           // olderWaits): the run waits for it.
           const waits = olderWaits(said(error));
-          if ((waits || (claim.from === "running" && computerStartRefused(said(error)))) && !stopReason && !gate.sealed && !deps.signal.aborted) {
+          // Past the time of that wait, or the tries for a refused one, a run that wakes itself rests, and its next wake
+          // asks again.
+          const over = passing !== undefined ? triesUsed(claim) : olderStaysEndMessage(said(error)) !== undefined;
+          if (over && !stopReason && !gate.sealed && !deps.signal.aborted) {
+            await Promise.all([...opening.phaseWrites]);
+            const entries = await entriesOf(gate.journal, ROOT_CONVERSATION_ID, context);
+            if (everWoke(entries)) return await writeEnd(harness, await harness.root(context), gate, noComputerEnd(said(error), entries), []);
+          }
+          if (!stopReason && !gate.sealed && !deps.signal.aborted && (waits || passing !== undefined || (claim.from === "running" && computerStartRefused(said(error))))) {
             await Promise.all([...opening.phaseWrites]);
             await interrupted(waits ? "its last computer has not ended yet" : "its computer could not be started");
             return { state: "interrupted", computerRefused: said(error) };
@@ -5131,6 +5154,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           }
           if (cutOff) data = { state: "failed", summary: `a tool call faulted on every restart: ${cutOff}`, cause: "internal" };
           else if (over) data = { state: "failed", summary: over, cause: "limit" };
+          else if (stoppedBy && passingRefusal(stoppedBy.refuse) !== undefined && everWoke(settledEntries)) data = noComputerEnd(stoppedBy.refuse, settledEntries);
           else if (stoppedBy) data = { state: "failed", summary: stoppedBy.refuse, cause: stoppedBy.ends === "platform" ? "platform" : "refused" };
           else if (keyRefused && !refused && !loopStop.snapshot.reason) {
             // The turn is over and the run is not, as after a person's stop: the next message, with its new key, goes on.

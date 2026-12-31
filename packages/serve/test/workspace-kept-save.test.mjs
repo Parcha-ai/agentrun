@@ -587,6 +587,23 @@ for (const switched of [false, true]) for (const [owner, path, how] of [
     assert.deepEqual([...disk.files.keys()].filter(key => /runs\/run-1\/(sync|copy)\.json$/.test(key)), []);
   }
 });
+for (const shared of [false, true]) test(`a late write that lies beside a folder is undone too, ${shared ? "in a shared copy" : "in the run's own folder"}`, async t => {
+  const path = shared ? "runs/run-1/work/plan.txt" : "last.txt", key = (shared ? AGENT : ROOT + "/") + path;
+  const one = shared ? await sharedKeep(t, { [path]: "before" }) : await keptRun(t), { disk, store } = one;
+  const beside = key.replace(".txt", " (this run's).txt");
+  one.account.plant.file("/workspace/" + path, "landed");
+  let landed;
+  for (const [write, put] of ["putObject", "createObject"].map(name => [name, disk[name].bind(disk)])) t.mock.method(disk, write, async (at, bytes) => {
+    if (at === key) { disk.dirs.add(key); disk.files.delete(key); disk.files.set(key + "/theirs.txt", Buffer.from("theirs")); }
+    if (at === beside) await store.runs.remove("run-1");
+    const answer = await put(at, bytes);
+    if (at === beside) landed = Buffer.from(disk.files.get(at)).toString();
+    return answer;
+  });
+  await one.save();
+  assert.equal(landed, "landed", "the write landed beside the folder after the delete");
+  assert.deepEqual([disk.files.has(beside), Buffer.from(disk.files.get(key + "/theirs.txt")).toString()], [false, "theirs"]);
+});
 test("a refused list cleanup cannot block undoing a late run file", async t => {
   const path = "runs/run-1/work/plan.txt", one = await sharedKeep(t, { [path]: "before" }), { disk, store } = one, put = disk.putObject.bind(disk), remove = disk.deleteObject.bind(disk);
   one.account.plant.file("/workspace/" + path, "landed");
