@@ -8,14 +8,14 @@ import { WAKE_NOT_ITS_OWN, RUN_STOPPED, WAKE_RESTS, wakeTarget } from "../dist/r
 import { openStore } from "../dist/store/index.js";
 import { runEntries, server } from "./goes-on-support.mjs";
 import { serverStoreOnTarget } from "./store-target.mjs";
-import { until } from "./trigger-support.mjs";
+import { quickClock, until } from "./trigger-support.mjs";
 
 const SETS = `Calls ${JSON.stringify([["wake", { action: "set", reason: "Look again.", in_s: 3600 }]])}`;
 
 /** A run whose every turn sets a wake an hour off and ends as `more` says. `up`: told the server before the run starts. */
 async function broken(t, harness, more, { up, ...options } = {}) {
   await serverStoreOnTarget();
-  const at = await server(t, options);
+  const at = await server(t, { triggerClock: quickClock, ...options });
   up?.(at);
   const run = await at.start("keeper", { harness, more: `\n${SETS}\nEvery turn so.\n${more}` });
   const { api, store, lines } = at;
