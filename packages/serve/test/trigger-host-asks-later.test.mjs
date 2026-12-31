@@ -73,6 +73,16 @@ async function hosted(t) {
       await until(async () => (clock.to(iso(ms)), check(await at.firing(id))), 10_000).catch(() => undefined);
       return at.once(id, check, what);
     },
+    /** Until no server has `id`'s firing `key` in hand: one that closes sooner leaves its mark on it, which the next server
+     *  waits out by the clock. Asked as a holder of its own, which lets go at once. */
+    letGo: async (id, key) => {
+      const mine = { key, holder: "the test", kind: "drive" }, now = clock.now();
+      await until(async () => {
+        const others = await server.store.triggers.hold(id, mine, { now, until: now });
+        await server.store.triggers.letGo(id, mine);
+        return !others.some((one) => one.key === key);
+      }, 10_000, `the server's mark on ${key} gone`);
+    },
     again: async () => {
       await server.close();
       server = await serve(t, options);
@@ -117,6 +127,7 @@ test("the server restarts during the wait: the firing is asked again at its time
   at.host.say = () => LATER;
   await at.hand(FIRST, 1);
   const before = await at.waits(id, FIRST + 30 * SECOND);
+  await at.letGo(id, before.key);
   await at.again();
   assert.equal((await at.firing(id)).retryAt, before.retryAt, "kept over the restart");
   await at.hand(FIRST + 30 * SECOND, 2);
