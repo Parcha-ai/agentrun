@@ -1,19 +1,107 @@
 // What stands on a run's record as a person stops a turn at work (runner/adapter-loop.ts): the stop at once, however long the
-// turn's command runs on, whether its runner goes on, closes or loses the run. On Claude Code and Codex, with the sessions,
-// the model and the runners of stop-right-after-a-message.test.mjs (stop-after-message-support.mjs).
+// turn's command runs on, whether its runner goes on, closes or loses the run, and a message that is on the record as its
+// runner closes, taken with its row (runner/loop.ts). On Claude Code and Codex, with the sessions, the model and the runners
+// of stop-right-after-a-message.test.mjs (stop-after-message-support.mjs).
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
+import { Harness } from "@earendil-works/pi-durable";
 import { streamingSandbox } from "./fixtures/streaming-sandbox.mjs";
 import { dueWake } from "./goes-on-support.mjs";
+import { quickClock } from "./trigger-support.mjs";
 import { launchBody } from "../dist/run-launch.js";
-import { HELD_FOR_CLIENTS } from "../dist/runner/journal-kinds.js";
+import { HELD_FOR_CLIENTS, KINDS } from "../dist/runner/journal-kinds.js";
+import { Gate } from "../dist/runner/loop.js";
 import { runFolder } from "../dist/workspace/index.js";
 // Named so the Postgres job runs this file too (scripts/test-pg-files.mjs).
 import {} from "./store-target.mjs";
 import { AS_CODEX, claude, heldIn, lost, modelFor, onRunners, pause, settledOnce, SUBJECTS, talking, until, wordsIn } from "./stop-after-message-support.mjs";
+
+/** The run's runner closes while the row of `words` is being written; the close ends once the row is in. Fulfilled as the row
+ *  waits. */
+const heldUntilLetGo = (t, words) => {
+  const [waits, letsGo, landed] = [Promise.withResolvers(), Promise.withResolvers(), Promise.withResolvers()];
+  const { open } = Harness;
+  t.mock.method(Harness, "open", async function (...args) {
+    const harness = await open.apply(this, args);
+    const commit = harness.commit.bind(harness);
+    t.mock.method(harness, "commit", async (work, ...rest) => {
+      let mine = false;
+      try {
+        return await commit(async (tx, ...more) => {
+          const append = tx.appendEntry;
+          tx.appendEntry = function (...entry) {
+            mine ||= entry.some((one) => one?.kind === KINDS.message && one.data?.role === "person" && one.data.text === words);
+            return append.apply(this, entry);
+          };
+          const done = await work(tx, ...more);
+          if (mine) waits.resolve();
+          if (mine) await letsGo.promise;
+          return done;
+        }, ...rest);
+      } finally {
+        if (mine) landed.resolve();
+      }
+    });
+    return harness;
+  });
+  const { through } = Gate.prototype;
+  t.mock.method(Gate.prototype, "through", function (write, ...rest) {
+    return through.call(this, async () => {
+      letsGo.resolve();
+      const done = await write();
+      await landed.promise;
+      return done;
+    }, ...rest);
+  });
+  return waits.promise;
+};
+
+for (const [name, more] of [["Codex", AS_CODEX], ["Claude Code", {}]]) test(`${name}: a message is taken with its row as its runner closes: the next runner asks the model with it once, and it is answered once`, { timeout: 300_000, skip: SUBJECTS["Claude Code"].skip }, async (t) => {
+  const waits = heldUntilLetGo(t, "say 3");
+  const [subject, runner] = [SUBJECTS[name], { childRuns: undefined, runnerTiming: { drainMs: 0 } }];
+  // The kept message's turn sets a wake, on the next runner. A run here pauses soon after its turn.
+  const sets = (body) => (wordsIn(body).at(-1) === "say 3" && !/"(tool_result|function_call_output)"/.test(JSON.stringify((body.messages ?? body.input).at(-1))) ? body.tools?.map((tool) => tool.name).find((tool) => /(^|__)wake$/.test(tool ?? "")) : undefined);
+  const on = onRunners(t, {
+    ...subject,
+    agent: { ...subject.agent, tools: ["wake"] },
+    model: (t) => modelFor(t, undefined, { call: ({ body }) => (sets(body) ? { name: sets(body), id: "call_wake", input: { action: "set", reason: "Look again.", in_s: 36_000 } } : undefined) }),
+    env: async (...given) => {
+      const env = await subject.env(...given);
+      return { ...env, AGENTRUN_RUN_WAKES: "1", AGENTRUN_SERVE_CODEX_STANDIN: JSON.stringify({ command: process.execPath, ...JSON.parse(env.AGENTRUN_SERVE_CODEX_STANDIN ?? "{}"), attachGraceMs: 5_000, attachIdleMs: 500 }) };
+    },
+  }, more, runner);
+  const talk = await talking(t, on.subject, { runner: false, triggerClock: quickClock });
+  await talk.begins("drop 2");
+  assert.equal((await talk.api("POST", "/messages", { content: "say 3" })).status, 202);
+  const posted = await talk.posted();
+  void talk.stop().catch(() => {});
+  await waits;
+  await on.closes();
+  t.mock.restoreAll();
+  const { takenAt } = (await talk.server.store.commands(talk.id, 0)).find(({ body }) => body?.text === "say 3");
+  assert.deepEqual([takenAt !== null, (await talk.texts("user_message")).filter((text) => text.includes("say 3")).length, await talk.posted()], [true, 1, posted], "on the record, taken, and the model not asked");
+  delete runner.childRuns;
+  await on.next();
+  await talk.over("say 3");
+  // Its turn is two requests: the wake it sets, and the answer.
+  assert.deepEqual([await talk.asked(), await talk.posted()], [["say 1", "drop 2", "say 3", "say 3"], posted + 2], "asked once");
+  await until(async () => (await talk.server.store.runs.get(talk.id)).state === "parked", "the run paused, at rest");
+  assert.equal(await talk.posted(), posted + 2, "nothing more is asked at rest");
+  // The next message has its turn, and the wake opens the pause after it.
+  assert.equal((await talk.api("POST", "/messages", { content: "say 4" })).status, 202);
+  await talk.over("say 4");
+  await until(async () => (await talk.server.store.runs.get(talk.id)).state === "parked", "paused after the next message");
+  const became = await dueWake(talk.server, "one", talk.id);
+  await until(async () => (await became())[0] === "sent", "the wake", 60_000);
+  await until(async () => (await talk.posted()) === posted + 4, "the wake's turn", 60_000);
+  await until(async () => (await talk.server.store.runs.get(talk.id)).state === "parked", "paused after the wake");
+  assert.equal(await talk.posted(), posted + 4, "the next message is asked once, and the wake comes once");
+  assert.deepEqual([(await talk.texts("user_message")).filter((text) => text.includes("say 3")).length, (await talk.texts("final_answer")).filter((text) => text === "On say 3: done.").length], [1, 1], "there once, and answered once");
+  await settledOnce(talk);
+});
 
 /** A program at work in a command of "drop 2", on runners of the test's own. The run's computer ends that command once
  *  `obeys` is called, and no sooner. `idleMs`: how long the run waits for its terminal before it pauses. `wakes`: it set a

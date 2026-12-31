@@ -3180,7 +3180,7 @@
   "packages/serve/test/stop-before-turn.test.mjs": 8.6,
   "packages/serve/test/stop-count-six-rows.test.mjs": 2.1,
   "packages/serve/test/stop-ends-while-copying.test.mjs": 140.3,
-  "packages/serve/test/stop-on-record.test.mjs": 193,
+  "packages/serve/test/stop-on-record.test.mjs": 263,
   "packages/serve/test/stop-past-message.test.mjs": 204,
   "packages/serve/test/stop-pending.test.mjs": 12.5,
   "packages/serve/test/stop-right-after-a-message.test.mjs": 784,
