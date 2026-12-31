@@ -1029,7 +1029,11 @@ const settledOnce = async (talk) => {
 
 /** A turn from the page or a terminal that has `waiting` on its thread, its model not asked with them yet. */
 const notAskedWith = async (t, from, waiting) => {
-  const on = onRunners(t, SUBJECTS.Codex, { ...AS_CODEX, FAKE_CODEX_THINK_MS: "4000" });
+  // The model is asked with them once the next runner is there.
+  const asks = join(await scratch(t), "asks");
+  const on = onRunners(t, SUBJECTS.Codex, { ...AS_CODEX, FAKE_CODEX_ASKS: asks });
+  const { next } = on;
+  on.next = async () => { await writeFile(asks, ""); await next(); };
   const talk = await talking(t, on.subject, { runner: false });
   if (from === "the page") {
     assert.equal((await talk.api("POST", "/messages", { content: "drop 2" })).status, 202);
