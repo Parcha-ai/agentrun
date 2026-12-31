@@ -1107,6 +1107,8 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
           if (ended) journal.append(QUESTION_STREAM, ended);
           await bound(children?.syncAll() ?? Promise.resolve());
           children?.flushPending();
+          // The lines written below are each thread's last.
+          children?.close();
           await bound(journal.flush());
           // A host call whose line Codex wrote before the stop, never asked of the host (no intent in the log): the person
           // stopped it. Answered as not run in the thread the next drive resumes, so that drive never runs it (as it runs a
@@ -1573,7 +1575,7 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
         if (n.method === 'item/completed' && p.item?.type === 'userMessage' && untaken.delete(p.item.clientId)) {
           // Recorded after the turn's last error: the turn asks nothing more, so no request holds it yet (`turn`).
           if (active?.error !== undefined) active.unasked = true;
-          ctx.live({ type: 'message_taken', ids: [p.item.clientId] });
+          ctx.live({ type: 'message_taken', ids: [p.item.clientId], next: true });
         }
         if (n.method === 'item/started' && p.item) void beginItem(p.item, typeof p.turnId === 'string' ? p.turnId : undefined);
         else if (n.method === 'item/completed' && p.item?.type === 'webSearch') {

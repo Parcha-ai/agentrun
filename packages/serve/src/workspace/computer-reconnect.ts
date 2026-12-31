@@ -26,7 +26,8 @@ export const LOST_STAYS: LostStays = { pausesMs: [5_000, 10_000, 20_000, 40_000]
 /** What one try found. back: connected to the same computer again. again: not reached now, so asked again. paused: there,
  *  and an attach runs it again. lost: its vendor no longer has it, says it failed, or stopped it; or it started again,
  *  or can't show that it did not. foreign: not this claim's, so never deleted by it; one that is, and whose folder alone
- *  does not read back, is asked again. `unsaid`: it answered, but not
+ *  does not read back, is asked again. One whose folder could not save (error.left) is asked again too, and never deleted
+ *  while it can't. `unsaid`: it answered, but not
  *  whether it started again. */
 export type Tried = { readonly is: "back" } | { readonly is: "again" | "paused" | "lost" | "foreign"; readonly error: ComputerError; readonly unsaid?: true };
 
@@ -35,6 +36,8 @@ export function triedOf(error: ComputerError): Tried {
   // Before not_connected: its connections are taken no more, so no later try reaches it.
   if (error.goneReason === "provider_deleted" || (error.unasked && error.standing === "failed")) return { is: "lost", error };
   if (error.goneReason === "not_connected") return { is: "again", error };
+  // A shared disk that is not mounted in it as it was: no later try finds it there again.
+  if (error.code === "stale") return { is: "lost", error };
   switch (error.standing) {
     case "failed":
     case "stopped":

@@ -106,8 +106,6 @@ export const EXISTING_COMPUTER_TOKENS_ENV = "AGENTRUN_EXISTING_COMPUTER_TOKENS";
  *  server and every runner of the store is of a build that knows it: an earlier one knows no such computer and refuses it. */
 export const OWNED_COMPUTERS_ENV = "AGENTRUN_OWNED_COMPUTERS";
 
-/** A run's sandbox stays for ten minutes past the end of a turn whose last save failed, for its next message
- *  (workspace/computer-kept.ts noteUnsaved). Off, it goes with the run's end. */
 export const KEEP_UNSAVED_ENV = "AGENTRUN_KEEP_UNSAVED_FILES";
 /** A run works on its agent's one folder (workspace/run-places.ts), read by the server at the run's start. */
 export const ONE_FILE_SYSTEM_ENV = "AGENTRUN_ONE_FILE_SYSTEM";
@@ -131,7 +129,7 @@ const SWITCHES = {
   [DIAL_HANDOVER_ENV]: ["a run's next runner takes over its computer that dials this server when its runner stops", "the run goes on on a new computer"],
   [OWNED_COMPUTERS_ENV]: ["a person pairs a computer of their own, for what they start alone; only when every server and runner of the store is new", "none is paired, dials in or runs anything; those paired stay in the store until their backend removes them"],
   [ONE_FILE_SYSTEM_ENV]: ["a new run starts in its agent's folder, with a folder of its own in it", "a new run starts in its own folder"],
-  [KEEP_UNSAVED_ENV]: ["a run whose folder's last save failed keeps its sandbox ten minutes for its next message", "that sandbox goes with the run's end"],
+  [KEEP_UNSAVED_ENV]: ["a run whose folder's last save failed keeps its sandbox until its files are saved, ten minutes at most", "that sandbox goes with the run's end"],
   [WORKSPACE_MCP_PUBLIC_HTTPS_ENV]: ["a workspace saves a per_run MCP server at any public https origin", "at the operator's MCP origins alone"],
 } as const satisfies Record<string, readonly [string, string?]>;
 

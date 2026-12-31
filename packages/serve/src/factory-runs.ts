@@ -31,14 +31,16 @@ function cursorOf(text: string | null, filter: Filters): Cursor["before"] | unde
 }
 
 /** A wait in the served summary. A stopped turn needs action only when it broke off or lost its login.
- *  A wake that can still open the run takes precedence over every reason to show it. */
+ *  A wake that can still open the run takes precedence over every reason to show it but a spent model key: that wake opens
+ *  the run only once somebody brought a new one. */
 function needsPerson(run: Record<string, unknown>): boolean {
+  const pending = run.pending as Pending;
+  if (run.status === "input_required" && pending?.kind === "model_key_spent") return true;
   if (run.wake || interrupted(run)) return false;
   if (run.status === "completed") return !!(run.review || run.wake_missed);
   if (run.status === "failed" || run.status === "paused") return true;
   if (run.status !== "input_required") return false;
-  const pending = run.pending as Pending;
-  return run.state === "waiting" || pending?.kind === "model_key_spent" || pending?.kind === "stopped";
+  return run.state === "waiting" || pending?.kind === "stopped";
 }
 
 /** `filter.workspace`: a scoped request's (workspace-scope.ts), its runs alone, selected in the query before the page is
@@ -50,6 +52,7 @@ export async function factoryRunsPage(
   summarize: (rows: readonly RunRow[]) => Promise<Record<string, unknown>[]>,
   now: () => number = Date.now,
   cut: false | ((id: string) => Promise<RunCut>) = async () => "unreadable",
+  hooked = false,
 ) {
   const scope = url.searchParams.get("scope");
   if (scope !== "active" && scope !== "review" && scope !== "needs_person" && scope !== "wake_missed") throw new ApiError("bad_request", "scope is active, review, needs_person or wake_missed");
@@ -79,7 +82,7 @@ export async function factoryRunsPage(
 
   // A wake can change without moving its run. Read it once for selection and display. Look ahead to the
   // next match when possible. Leave that match for the next page, even in the final batch.
-  const wake = cut && await pageWakes(store, cut);
+  const wake = cut && await pageWakes(store, cut, hooked);
   const unreadable: string[] = [];
   const runs: Record<string, unknown>[] = [];
   let next_cursor: string | null = null;

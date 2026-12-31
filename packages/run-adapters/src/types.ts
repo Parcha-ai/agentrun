@@ -372,6 +372,11 @@ export interface ModelRequest {
   /** The names of the tools its body offers (host/offered.ts), names alone: kept on its record when they are not its
    *  conversation's last ones. Null: they cannot be said (offeredTools). Absent: not read (a paid step). */
   offered?: readonly string[] | null;
+  /** The messages its client says were sent into a turn as it ran, in the conversation it holds, in their words and order
+   *  (ProviderPolicy.sentInto): for the harness that sent them, never written on its record. */
+  sentInto?: readonly string[];
+  /** Its proxy says when it leaves (ModelPort.leaves): admitted, it may still wait, and never leave. */
+  leaves?: true;
   /** Aborted when the request's client goes (a stop, a cancel, a lost claim): a request still waiting for room under the
    *  run's cap (runBooking) leaves its line then, admitted for nothing and holding nothing. */
   signal?: AbortSignal;
@@ -441,6 +446,8 @@ export interface ModelPort {
   /** `ended`: how the request ended, as the model proxy saw it (booking.ts), what it is booked by; absent (a host from
    *  before it), booked as before, by `usd` and `stoppedAfterBytes`. */
   afterRequest(usage: ModelUsage, ticket?: ModelTicket, ended?: Ended): Promise<void>;
+  /** An admitted request leaves for its provider now (ModelRequest.leaves). */
+  leaves?(ticket?: ModelTicket): void;
   /** Set by a host whose run waits when the gateway refuses its own key for a spent budget (ModelProxyHooks.keySpent). */
   keySpent?(said?: string): void;
   /** What the session's answered requests have cost; null when one's price is unknown (ModelProxyHooks.spentUsd). */
@@ -484,7 +491,9 @@ export interface ModelPort {
 export type NoteRequest = { inputByProvider?: true; inputTokensMax?: number; inputTokensCached?: number; inputTokensCachedUntil?: number; outputTokensAsked?: number; outputTokensLeast?: number; inputSize?: import("./booking.js").InputSize; conversation?: string; thread?: string; inputTokensCounted?: number; cachedByRecord?: RecordedCache };
 
 /** What a cut answer says when the run's cap limited its output: the cap, and the least cap that sends its request with
- *  all the output it asked (its whole input uncached and that output, beside what the run had spent and held), in USD. */
+ *  all the output it asked (its whole input uncached and that output, beside what the run had spent and held), in USD.
+ *  Where the turn's figure limited it (kernel/cap TurnFigure), both are that figure's, on the turn's own spend: the host
+ *  that gave the figure knows which of the two left less room, and says so in its own words. */
 export type CapCut = { capUsd: number; raiseToUsd: number };
 
 /** A cap's cut figure (CapCut.raiseToUsd) for its step asked again with `tokens` more input than it had (agy keeps the
@@ -712,9 +721,9 @@ export type AdapterEvent =
   | { type: "turn_end"; status: TurnStatus; stopReason?: "length"; outputTokens?: number; capCut?: CapCut; planLimit?: PlanLimit }
   /** The model was given these submissions (the ids `send` or `steer` placed them under): a steer placed mid-turn reaches
    *  it at the turn's next step, after the tool calls in flight. An adapter that records nothing of its own says it, so
-   *  its host records the message where the model read it. `inOrder`: said among the model's words where it took them, so
-   *  every word before it was said before the message. */
-  | { type: "message_taken"; ids: readonly string[]; inOrder?: true }
+   *  its host records the message where the model read it. `next`: no request made so far holds them, the next one does.
+   *  `inOrder`: said among the model's words where it took them, so every word before it was said before the message. */
+  | { type: "message_taken"; ids: readonly string[]; next?: true; inOrder?: true }
   /** Something of the adapter's own the person should read on the run, in its words (the ACP mirror past its budget): a
    *  host shows it as a step of the run, never as the model's text. `error`: the words are an error the harness reported
    *  on a turn cut before it could end in it, which a host that ends the run on that cut shows as the run's error. */
@@ -753,8 +762,10 @@ export interface AdapterSession {
    *  prompt names it (`opening`): that one is withdrawn and never carried, and the rest is left as it is. `stopped`: a
    *  person stopped the run, so each call the turn left with no answer is answered as stopped before the turn's end is
    *  written, its sub-agents' too, and the next turn runs none of them. An adapter whose next turn never runs a call an
-   *  ended turn left has nothing to do for it. */
-  settleOpenTurn(options?: { opening?: string; stopped?: boolean }): Promise<void>;
+   *  ended turn left has nothing to do for it. `givenBack`: the messages of the turn (steer) that the host sends again, each
+   *  as a turn of its own. They leave the turn, and every other one its harness never had is carried by the next prompt, told
+   *  as stopped. Read by an adapter that has `stopUnread`. */
+  settleOpenTurn(options?: { opening?: string; stopped?: boolean; givenBack?: readonly string[] }): Promise<void>;
   /** Answer as stopped each call the open turn left with no answer, its sub-agents' too, and leave the turn open: a person
    *  stopped the turn and the session goes on, so what comes next runs none of them. A call whose end is recorded keeps it.
    *  A turn stopped before its harness had the person's message is settled instead, the session `idle` after: the message

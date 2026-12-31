@@ -350,6 +350,15 @@ export function personOn(gates: DrivingGates, tag: string): DrivingGate | null {
   return null;
 }
 
+/** The session's gate while a person's hands are on the browser (they drive it, or hold it), else null. One who only watches
+ *  has none on it. */
+export function handsOn(gates: DrivingGates, tag: string): DrivingGate | null {
+  const gate = gates(tag);
+  if (isHeld(gate) || gate.state() === "person") return gate;
+  gate.onChange(() => {})();
+  return null;
+}
+
 /** Why custody must not release a session on its own, or null: a session held for a person is theirs, and so is one a person drives or
  *  watches through the live view. */
 export function keptReason(record: { state: string; tag: string }, gates: DrivingGates): "held" | "person_driving" | "viewing" | null {

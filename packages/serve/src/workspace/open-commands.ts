@@ -14,6 +14,7 @@ import type { CallOptions, ComputerClient, DaemonMethods, ProcessExit, Result } 
 import { END_LEFT } from "@parcha/agentrun-computer";
 import { paidCallId } from "../paid-calls.js";
 import { RunnerClosing } from "./archil-claim.js";
+import { COMMANDS_END_MS } from "./synced-folder.js";
 
 /** What a claim's computer asks of the runner that holds it. `closing`: the runner itself closes, the claim still its own:
  *  the run goes on at a later claim, on this computer where it is kept. `gone`: aborted once the claim is lost, or the
@@ -26,8 +27,7 @@ export const runnerCloseOf = (signal: AbortSignal | undefined, gone?: AbortSigna
  *  command of the claim's. Every client laid over the computer's hands a call's options on, the run's channel too. */
 export type OwnersOptions = { readonly signal?: AbortSignal; readonly owners?: true };
 
-/** How long a closing runner has to end its claim's commands and see them ended, all of them together, once a claim. */
-export const COMMANDS_END_MS = 5_000;
+export { COMMANDS_END_MS };
 
 /** What became of a command that was running as its runner closed. `ended`: "stopped", this runner ended it; "itself", it
  *  had ended before that, with `exitCode`; absent, nothing said it ended within the time. `ranMs`: from its start until it

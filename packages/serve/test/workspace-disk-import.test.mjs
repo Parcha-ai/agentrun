@@ -8,7 +8,8 @@ import { agentDiskKey, launchDiskKey, runDiskKey, saveArchilSettings } from "../
 import { archilWorkspace } from "../dist/workspace/archil.js";
 import { holdSynced, pullFolder, storedFolder } from "../dist/workspace/synced-folder.js";
 import { fakeComputer } from "./workspace-fake-computer.mjs";
-import { importAgentKey } from "../dist/workspace/disk-import.js";
+import { copyAgentFolder, importAgentKey } from "../dist/workspace/disk-import.js";
+import { openCopyPage } from "../dist/workspace/run-copies.js";
 import { pointerHash, saveSignIn } from "../dist/sign-ins-store.js";
 import { agentFolderKey } from "../dist/workspace/workspace-disk.js";
 import { archilControlFetch } from "./archil-control-fake.mjs";
@@ -26,7 +27,7 @@ const SOURCE = "dsk-00000000000000a1";
 const WRITES = new Set(["putObject", "createObject", "appendObject", "createUpload", "uploadPart", "completeUpload", "abortUpload", "deleteObject", "deleteObjects", "exec"]);
 const md5 = (bytes) => createHash("md5").update(bytes).digest("hex");
 
-async function setup(t, { archil = true } = {}) {
+async function setup(t, { archil = true, deleteAt } = {}) {
   withEnv(t, { ARCHIL_API_KEY: KEY }, ["ARCHIL_API_KEY", "AGENTRUN_ARCHIL_REGION", "AGENTRUN_ARCHIL_S3_URL", "AGENTRUN_ARCHIL_IMAGE", "AGENTRUN_ARCHIL_PLACEMENT"]);
   const control = archilControlFetch({ region: REGION, strict: true });
   const disks = new Map();
@@ -36,7 +37,7 @@ async function setup(t, { archil = true } = {}) {
     if (!disks.has(options.disk)) disks.set(options.disk, new ImportDisk(t, disks, options.disk));
     return disks.get(options.disk);
   };
-  const server = await serve(t, { runner: false, apiOnly: true, tokens: [{ id: "v2", token: SCOPED }, { id: "ops", token: OPERATOR }], workspaceTokens: ["v2"],
+  const server = await serve(t, { runner: false, apiOnly: true, tokens: [{ id: "v2", token: SCOPED }, { id: "ops", token: OPERATOR }], workspaceTokens: ["v2"], ...(deleteAt ? { agentDeleteAt: deleteAt } : {}),
     archilControl: { baseUrl: control.baseUrl, fetch: control.fetch, makeDisk } });
   if (archil) await saveArchilSettings(server.store, { region: REGION, s3Url: "https://s3.green.us-east-1.aws.prod.archil.com" });
   const send = async (method, path, { workspace, token = SCOPED, body, headers = {} } = {}) => {
@@ -79,7 +80,7 @@ async function setup(t, { archil = true } = {}) {
     const runs = body.runs ?? [(await runsOf(body.from_agent_id, body.from_disk)), (await runsOf(body.from_agent_id))].find((ids) => ids.length) ?? ["run-none"];
     return send("POST", "/v2/workspace/disk/import", { workspace, body: { part: "home", move_id: "move", ...body, runs }, ...options });
   };
-  return { ...server, disks, made, send, diskOf, agentWithRunOn, runOn, runsOf, source, importInto };
+  return { ...server, control, disks, made, send, diskOf, agentWithRunOn, runOn, runsOf, source, importInto };
 }
 
 const modeOf = (path) => (statSync(path).mode & 0o7777).toString(8);
@@ -354,8 +355,8 @@ test("two workspaces importing one reference at once: one copies, the reservatio
   assert.deepEqual(env.disks.get(into[loser]).requests, []);
 });
 
-async function folders(t, agentId = randomUUID()) {
-  const env = await setup(t);
+async function folders(t, agentId = randomUUID(), options = {}) {
+  const env = await setup(t, options);
   const to = env.disks.get(await env.diskOf(W1));
   const old = await env.agentWithRunOn(SOURCE, undefined);
   const [run] = await env.runsOf(old);
@@ -368,7 +369,7 @@ async function folders(t, agentId = randomUUID()) {
     writeFileSync(join(root, path), content);
   };
   const send = (options) => env.importInto(W1, { from_disk: SOURCE, from_agent_id: old, external: { source: "crm", kind: "agent", id: "move" }, ...options });
-  return { ...env, old, to, run, ref, reserve, src, dest, put, send };
+  return { ...env, call: env.send, old, to, run, ref, reserve, src, dest, put, send };
 }
 
 test("links, executable modes, times, empty folders and unusual names survive and the run user can edit the files", async (t) => {
@@ -1677,4 +1678,314 @@ test("automatic import counts an empty fallback work folder without binding a de
   assert.equal(reply.body.left_out.fallback_missing, 1, reply.text);
   assert.equal(reply.body.same, false);
   assert.equal(await store.settings.get(importAgentKey("crm:agent:move")), undefined);
+});
+
+const copiesOf = async (store, run) => (await store.settings.all({ prefix: `run_folder_copy:${run}:` })).map(({ value }) => value);
+
+/** One agent with two runs, `run` and `neighbour`, each run's folder copied to the workspace's disk. */
+async function copied(t) {
+  const env = await folders(t);
+  const { old, store, runOn, reserve, put, src, dest, send, run } = env;
+  await reserve();
+  const neighbour = await runOn(SOURCE, old, (await store.agents.get(old)).currentRevision, W1);
+  const copy = async (id, options = {}) => send({ part: "run", run_id: id, runs: [run, neighbour], ...options });
+  for (const id of [run, neighbour]) {
+    put(src, `runs/${id}/work/a/out.txt`, id);
+    symlinkSync("a/out.txt", join(src, `runs/${id}/work/link`));
+    const reply = await copy(id);
+    assert.equal(reply.status, 200, reply.text);
+    assert.equal(readFileSync(join(dest, `runs/${id}/work/a/out.txt`), "utf8"), id);
+  }
+  const remove = (path, said = "?copies=delete") => env.call("DELETE", path + said, { token: OPERATOR });
+  const again = (reply) => {
+    assert.deepEqual([reply.status, reply.body?.error?.code, reply.body?.error?.retryable], [503, "unavailable", true], reply.text);
+    assert.match(reply.body.error.message, /send the DELETE again/);
+  };
+  const noFolder = (id, ...roots) => { for (const root of [src, dest, ...roots]) assert.equal(existsSync(join(root, "runs", id)), false, root); };
+  return { ...env, neighbour, copy, remove, again, noFolder };
+}
+
+test("a deleted run leaves no copy, and its neighbour's stay", async (t) => {
+  const { run, neighbour, store, src, dest, put, remove, noFolder, copy } = await copied(t);
+  put(dest, `runs/${run}/work/later.txt`, "made on the copy");
+  const [row] = await copiesOf(store, run);
+  assert.equal(row.until, 0, "no page is under way");
+  const reply = await remove(`/v2/runs/${run}`);
+  assert.equal(reply.status, 204, reply.text);
+  noFolder(run);
+  for (const root of [src, dest]) assert.equal(readFileSync(join(root, `runs/${neighbour}/work/a/out.txt`), "utf8"), neighbour);
+  assert.deepEqual(await copiesOf(store, run), []);
+  assert.equal((await copiesOf(store, neighbour)).length, 1);
+  // The same move goes on, and takes the run no more.
+  const later = await copy(run);
+  assert.deepEqual(later.body.run_reason, { kind: "for_good", reason: "removed" }, later.text);
+  noFolder(run);
+  assert.deepEqual(await copiesOf(store, run), []);
+});
+
+const refusedFor = (reply, id) => assert.deepEqual([reply.status, reply.body?.error?.code, reply.body?.error?.details], [409, "run_has_copies", { runs: [id] }], reply.text);
+
+for (const whole of [false, true]) {
+  test(`${whole ? "an agent" : "a run"} with a copy is deleted once the DELETE says that the copies go too`, async (t) => {
+    const { old, run, neighbour, store, src, dest, call, remove, noFolder } = await copied(t);
+    const path = whole ? `/v2/agents/${old}` : `/v2/runs/${run}`;
+    if (whole) assert.equal((await call("POST", `/v2/agents/${old}/archive`, { token: OPERATOR })).status, 200);
+    const reply = await remove(path, "");
+    refusedFor(reply, reply.body?.error?.details?.runs?.[0] === neighbour && whole ? neighbour : run);
+    assert.equal((await remove(path, "?copies=keep")).status, 400);
+    for (const id of [run, neighbour]) {
+      for (const root of [src, dest]) assert.equal(readFileSync(join(root, `runs/${id}/work/a/out.txt`), "utf8"), id);
+      assert.equal((await store.runs.get(id)).purgedAt, null);
+      assert.equal((await copiesOf(store, id)).length, 1);
+      assert.equal(await store.settings.get(`run_folder_going:${id}`), undefined);
+    }
+    assert.equal((await store.agents.get(old)).purgedAt, null);
+    const done = await remove(path);
+    assert.equal(done.status, 204, done.text);
+    noFolder(run);
+    assert.equal((await remove(path, "")).status, 204, "deleted before");
+  });
+}
+
+test("a run with no copy is deleted with no word of copies", async (t) => {
+  const { run, src, put, call } = await folders(t);
+  put(src, `runs/${run}/work/a`, "x");
+  assert.equal((await call("DELETE", `/v2/runs/${run}`, { token: OPERATOR })).status, 204);
+  assert.equal(existsSync(join(src, "runs", run)), false);
+});
+
+for (const written of [true, false]) test(`a run ${written ? "copied" : "whose copy began"} after its delete looked keeps its folder and its computer`, async (t) => {
+  const { run, store, src, put, call } = await folders(t, undefined, { deleteAt: async (step, id) => {
+    if (step !== "run_made_from_gone") return;
+    const page = await openCopyPage(store.settings, id, { diskId: SOURCE, region: REGION, agentId: "a" }, Date.now());
+    if (written) await page.over();
+  } });
+  put(src, `runs/${run}/work/a`, "x");
+  const until = Date.now() + 600_000;
+  const kept = { id: `keep_${"c".repeat(26)}`, run, name: "preview", because: "Test the page.", workspace: null, made_at: Date.now(), state: "living", latest: until, paid_to: until, until, computer: "second", provider: "modal" };
+  await store.settings.putIfAbsent(`offload_keep:${run}`, kept);
+  refusedFor(await call("DELETE", `/v2/runs/${run}`, { token: OPERATOR }), run);
+  assert.equal(readFileSync(join(src, `runs/${run}/work/a`), "utf8"), "x");
+  assert.deepEqual(await store.settings.get(`offload_keep:${run}`), kept);
+  assert.equal((await store.runs.get(run)).purgedAt, null);
+  assert.equal(await store.settings.get(`run_folder_going:${run}`), undefined);
+});
+
+for (const again of ["move", "another"]) {
+  test(`a run's copy with no row is on record once the import runs again as ${again === "move" ? "the same move" : "a new one"}, which writes no file, and the run's delete then removes both copies`, async (t) => {
+    const { run, neighbour, store, dest, remove, noFolder, copy } = await copied(t);
+    const [{ key, value: before }] = await store.settings.all({ prefix: `run_folder_copy:${run}:` });
+    await store.settings.remove(key);
+    assert.deepEqual(await copiesOf(store, run), []);
+    const file = join(dest, `runs/${run}/work/a/out.txt`);
+    const { ino, ctimeMs } = lstatSync(file);
+    const reply = await copy(run, { move_id: again });
+    assert.equal(reply.status, 200, reply.text);
+    assert.deepEqual([reply.body.written, reply.body.done, reply.body.same], [0, true, true], reply.text);
+    assert.deepEqual([lstatSync(file).ino, lstatSync(file).ctimeMs], [ino, ctimeMs]);
+    assert.deepEqual((await copiesOf(store, run)).map((row) => ({ ...row, page: "" })), [{ ...before, page: "" }]);
+    const done = await remove(`/v2/runs/${run}`);
+    assert.equal(done.status, 204, done.text);
+    noFolder(run);
+    assert.deepEqual(await copiesOf(store, run), []);
+    assert.equal(existsSync(join(dest, `runs/${neighbour}/work/a/out.txt`)), true);
+  });
+}
+
+test("a preview and a part that is no run keep no row of a copy", async (t) => {
+  const { store, run, put, src, send, reserve } = await folders(t);
+  await reserve();
+  put(src, "home/a", "x");
+  put(src, `runs/${run}/work/a`, "x");
+  assert.equal((await send({})).body.written, 1);
+  assert.equal((await send({ part: "run", run_id: run, dry: true })).status, 200);
+  assert.deepEqual(await store.settings.all({ prefix: "run_folder_copy:" }), []);
+});
+
+test("a run's delete is not done while the copy's disk doesn't answer, and is done once that disk is gone", async (t) => {
+  const { run, neighbour, store, to, dest, remove, again, noFolder, control, copy } = await copied(t);
+  const { listPage } = to;
+  to.listPage = async () => { throw new Error("no answer"); };
+  again(await remove(`/v2/runs/${run}`));
+  assert.equal((await store.runs.get(run)).purgedAt, null);
+  assert.equal((await copiesOf(store, run)).length, 1);
+  assert.equal(existsSync(join(dest, "runs", run)), true);
+  // Begun and not done: no page writes the run again.
+  assert.deepEqual((await copy(run)).body.run_reason, { kind: "for_good", reason: "removed" });
+  to.listPage = listPage;
+  const done = await remove(`/v2/runs/${run}`);
+  assert.equal(done.status, 204, done.text);
+  noFolder(run);
+
+  to.listPage = async () => { throw new Error("no such disk"); };
+  again(await remove(`/v2/runs/${neighbour}`));
+  assert.equal((await control.fetch(`${control.baseUrl}/api/disks/${to.id}`, { method: "DELETE", headers: { authorization: `key-${KEY}` } })).status, 200);
+  const gone = await remove(`/v2/runs/${neighbour}`);
+  assert.equal(gone.status, 204, gone.text);
+  assert.deepEqual(await store.settings.all({ prefix: "run_folder_copy:" }), []);
+});
+
+for (const whole of [false, true]) {
+  test(`${whole ? "an agent" : "a run"} deleted in the middle of a page is not done until the page has ended, and then leaves no copy`, async (t) => {
+    const { old, run, neighbour, store, call, to, src, put, remove, again, noFolder, copy } = await copied(t);
+    put(src, `runs/${run}/work/new.txt`, "new");
+    const path = whole ? `/v2/agents/${old}` : `/v2/runs/${run}`;
+    if (whole) assert.equal((await call("POST", `/v2/agents/${old}/archive`, { token: OPERATOR })).status, 200);
+    const { importExec } = ImportDisk.prototype;
+    let calls = 0;
+    to.importExec = async function (request) {
+      // The plan is the first call, the write the second.
+      if (++calls === 2) again(await remove(path));
+      return importExec.call(this, request);
+    };
+    const page = await copy(run);
+    assert.equal(page.status, 200, page.text);
+    assert.equal(calls, 2);
+    assert.equal(existsSync(join(to.root, to.requests.at(-1).disks.target.subdirectory, `runs/${run}/work/new.txt`)), true);
+    const done = await remove(path);
+    assert.equal(done.status, 204, done.text);
+    noFolder(run);
+    if (whole) noFolder(neighbour);
+    assert.equal((await store.settings.all({ prefix: "run_folder_copy:" })).length, whole ? 0 : 1);
+  });
+}
+
+test("a page whose run's delete begins as it opens writes nothing and leaves the row as it was", async (t) => {
+  const { old, run, store, to, src, dest, put } = await folders(t);
+  put(src, `runs/${run}/work/a`, "x");
+  const removed = { kind: "for_good", reason: "removed" };
+  const agentId = dest.split("/").at(-1);
+  const page = async () => {
+    let asked = 0;
+    return copyAgentFolder({ disk: to, region: REGION, fromDisk: SOURCE, fromAgent: old, agentId, workspace: W1, settings: store.settings, part: `runs/${run}/work`,
+      runs: [run], move: "move", cursor: "", dry: false, close: false, reserve: async () => {},
+      runReason: async () => {
+        if (++asked < 3) return undefined;
+        assert.ok((await copiesOf(store, run))[0].until > Date.now(), "asked once the row is there");
+        return removed;
+      } });
+  };
+  assert.deepEqual((await page()).run_reason, removed);
+  assert.deepEqual(await copiesOf(store, run), []);
+  await (await openCopyPage(store.settings, run, { diskId: to.id, region: REGION, agentId }, Date.now())).over();
+  const before = await copiesOf(store, run);
+  assert.deepEqual((await page()).run_reason, removed);
+  assert.deepEqual(await copiesOf(store, run), before);
+  assert.equal(existsSync(dest), false);
+});
+
+test("a page no server waits for any more still holds the delete until its time has passed", async (t) => {
+  const { run, store, to, remove, again, noFolder, copy, put, src } = await copied(t);
+  // The answer of a write is lost: its program may still be at work.
+  const { importExec } = ImportDisk.prototype;
+  put(src, `runs/${run}/work/new.txt`, "new");
+  let calls = 0;
+  to.importExec = async function (request) {
+    if (++calls === 2) throw new Error("connection lost");
+    return importExec.call(this, request);
+  };
+  assert.equal((await copy(run)).status, 424);
+  again(await remove(`/v2/runs/${run}`));
+  // The time is in the row alone, written here by a second handle on the store.
+  const [{ key, value }] = await store.settings.all({ prefix: `run_folder_copy:${run}:` });
+  assert.ok(value.until > Date.now() + 60_000 && value.until <= Date.now() + 125_000);
+  await store.settings.put(key, { ...value, until: Date.now() - 1 });
+  const done = await remove(`/v2/runs/${run}`);
+  assert.equal(done.status, 204, done.text);
+  noFolder(run);
+});
+
+test("of two pages on one copy, the end of one does not end the other's time", async (t) => {
+  const { run, store } = await folders(t);
+  const place = { diskId: SOURCE, region: REGION, agentId: "a" };
+  const at = Date.now();
+  const first = await openCopyPage(store.settings, run, place, at + 60_000);
+  const second = await openCopyPage(store.settings, run, place, at + 1_000);
+  await first.over();
+  await second.over();
+  assert.equal((await copiesOf(store, run))[0].until, at + 70_000);
+});
+
+test("a run copied to two disks is deleted from both", async (t) => {
+  const env = await setup(t);
+  const old = await env.agentWithRunOn(SOURCE, undefined, null);
+  const [run] = await env.runsOf(old);
+  await env.source().putObject(`${agentFolderKey(old)}/runs/${run}/work/a`, Buffer.from("x"));
+  const copies = [];
+  for (const workspace of [W1, W2]) {
+    const to = env.disks.get(await env.diskOf(workspace)) ?? env.source(await env.diskOf(workspace));
+    const reply = await env.importInto(workspace, { from_disk: SOURCE, from_agent_id: old, part: "run", run_id: run, external: { source: "crm", kind: "agent", id: workspace } });
+    assert.equal(reply.status, 200, reply.text);
+    copies.push(join(to.root, agentFolderKey(reply.body.agent_id), "runs", run));
+  }
+  for (const path of copies) assert.equal(existsSync(join(path, "work/a")), true);
+  assert.equal((await copiesOf(env.store, run)).length, 2);
+  const done = await env.send("DELETE", `/v2/runs/${run}?copies=delete`, { token: OPERATOR });
+  assert.equal(done.status, 204, done.text);
+  for (const path of copies) assert.equal(existsSync(path), false);
+  assert.deepEqual(await copiesOf(env.store, run), []);
+});
+
+for (const external of [false, true]) {
+  test(`every ${external ? "external " : ""}agent of a workspace deleted: not done while the copies' disk doesn't answer, then no copy is left`, async (t) => {
+    const env = await setup(t);
+    const { store, runOn, send, source } = env;
+    const to = env.disks.get(await env.diskOf(W1)) ?? source(await env.diskOf(W1));
+    const agents = [];
+    for (const n of [1, 2]) {
+      const id = `old-${n}`, revisionId = `rev-${n}`;
+      if (external) {
+        await store.runs.createInline({ agent: { id, name: id, ref: `host:expert:${id}`, workspace: W1 }, revision: { id: revisionId, version: "1", kind: "agentic", body: { instructions: "Answer." } },
+          run: { id: `first-${n}`, workspace: W1 }, launch: { body: { input: { content: "Hi" } } } });
+        const claim = await store.claim(`first-${n}`, "runner", { leaseMs: 60_000 });
+        await store.runs.update(claim, { state: "ended", endedAt: Date.now() });
+      } else {
+        await store.agents.create({ id, name: id, workspace: W1 }, { id: revisionId, kind: "agentic", body: { version: 1, name: id, instructions: "Answer.", skills: [], tools: [] } });
+        assert.equal((await send("POST", `/v2/agents/${id}/archive`, { token: OPERATOR })).status, 200);
+      }
+      const run = await runOn(SOURCE, id, revisionId, W1);
+      await source().putObject(`${agentFolderKey(id)}/runs/${run}/work/a`, Buffer.from("x"));
+      const reply = await env.importInto(W1, { from_disk: SOURCE, from_agent_id: id, part: "run", run_id: run, runs: [run], external: { source: "crm", kind: "agent", id } });
+      assert.equal(reply.status, 200, reply.text);
+      agents.push({ id, run, copy: join(to.root, agentFolderKey(reply.body.agent_id), "runs", run) });
+    }
+    const { listPage } = to;
+    to.listPage = async () => { throw new Error("no answer"); };
+    for (const { id, run, copy } of agents) {
+      const refused = await send("DELETE", `/v2/agents/${id}?copies=delete`, { token: OPERATOR });
+      assert.deepEqual([refused.status, refused.body?.error?.code], [503, "unavailable"], refused.text);
+      assert.ok(await store.agents.get(id));
+      assert.equal((await store.runs.get(run)).purgedAt, null);
+      assert.equal(existsSync(copy), true);
+      assert.notEqual(await store.settings.get(`run_folder_going:${run}`), undefined);
+    }
+    to.listPage = listPage;
+    for (const { id, run, copy } of agents) {
+      const done = await send("DELETE", `/v2/agents/${id}?copies=delete`, { token: OPERATOR });
+      assert.equal(done.status, 204, done.text);
+      assert.equal(existsSync(copy), false);
+      assert.equal(await store.settings.get(`run_folder_going:${run}`), undefined);
+    }
+    assert.deepEqual(await store.settings.all({ prefix: "run_folder_copy:" }), []);
+  });
+}
+
+test("a run's delete is done where the agent its copy went to was deleted first, with its folder", async (t) => {
+  withEnv(t, { AGENTRUN_WORKSPACE_DISK_DELETE_AGENT_FOLDERS: "1" });
+  const { run, neighbour, store, to, ref, src, dest, call, remove } = await copied(t);
+  const { agentId } = await store.settings.get(importAgentKey(ref));
+  await store.agents.create({ id: agentId, name: "New", workspace: W1 }, { id: "rev-new", kind: "agentic", body: { version: 1, name: "New", instructions: "Answer.", skills: [], tools: [] } });
+  assert.equal((await call("POST", `/v2/agents/${agentId}/archive`, { token: OPERATOR })).status, 200);
+  const first = await remove(`/v2/agents/${agentId}`);
+  assert.equal(first.status, 204, first.text);
+  assert.equal(existsSync(dest), false);
+  assert.equal(existsSync(join(src, "runs", run)), true);
+  for (const id of [run, neighbour]) {
+    const done = await remove(`/v2/runs/${id}`);
+    assert.equal(done.status, 204, done.text);
+    assert.equal(existsSync(join(src, "runs", id)), false);
+    assert.deepEqual(await copiesOf(store, id), []);
+  }
+  assert.equal(existsSync(dest), false);
+  assert.equal(existsSync(to.root), true);
 });

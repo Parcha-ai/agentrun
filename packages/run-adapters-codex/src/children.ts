@@ -654,8 +654,12 @@ export class Children {
     for (const child of this.known.values()) child.code.turnEnded();
   }
 
+  /** No sub-agent's file is read from here on: what the log holds of each is what its next runner goes on from. */
   close(): void {
-    for (const child of this.known.values()) child.tail?.close();
+    for (const child of this.known.values()) {
+      child.tail?.close();
+      child.tail = undefined;
+    }
   }
 }
 

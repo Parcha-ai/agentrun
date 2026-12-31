@@ -5,6 +5,7 @@
 // disk that ignores start-after, where reading it through would cost more, the folders are listed one at a time.
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { packagesLast } from "./fixtures/packages-last.mjs";
 import { listFiles, WALK_DEPTH } from "../dist/run-files.js";
 import { listRunFiles, readRunFile } from "../dist/run-reads-over-store.js";
 import { archilWorkspace } from "../dist/workspace/archil.js";
@@ -313,4 +314,26 @@ test("a list of a run's files logs what it cost: its pages and time, no path", a
   assert.equal(files.length, 1);
   assert.equal(lines.length, 1);
   assert.match(lines[0], /^at=\S+ event=run_files_list run=r1 pages=1 ms=\d+$/);
+});
+
+packagesLast((paths, fail) => {
+  const disk = diskOf(paths);
+  if (fail) {
+    const list = disk.listPage.bind(disk);
+    disk.listPage = async (prefix, options) => {
+      if (prefix === `${ROOT}/node_modules/`) throw new FakeDiskError(500, "InternalError", "unavailable");
+      return list(prefix, options);
+    };
+  }
+  return { workspace: archilWorkspace(disk, ROOT), calls: () => listings(disk).map(({ prefix }) => prefix.slice(ROOT.length + 1, -1)) };
+});
+
+test("a flat list starts past packages and visits them in turn with either cursor behavior", async () => {
+  for (const ignores of [false, true]) {
+    const disk = diskOf([...many(40, (i) => `a/node_modules/p${i}`), "b/out"], { pageSize: 4 });
+    disk.ignoresStartAfter = ignores;
+    const { files } = await listFiles(archilWorkspace(disk, ROOT), 2);
+    assert.deepEqual(files.map((file) => file.path), ["b/out", "a/node_modules/p00000", "a/node_modules/p00001"]);
+    assert.ok(listings(disk).some((call) => call.startAfter?.startsWith(`${ROOT}/a/node_modules/`)));
+  }
 });

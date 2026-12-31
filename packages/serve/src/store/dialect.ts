@@ -81,7 +81,7 @@ export interface Dialect {
    *  holds the writer lock and returns undefined. */
   lockRows(tx: LockExecutor, table: string, column: string, values: readonly string[]): Promise<ReadonlyMap<string, boolean> | undefined>;
   /** Holds the named lock until the transaction ends: two transactions that each check, then write what the other checks. */
-  lockKey(tx: LockExecutor, key: string): Promise<void>;
+  lockKey(tx: LockExecutor, key: string, mode?: "shared"): Promise<void>;
 }
 
 /** Text as both stores write it: a NUL (which Postgres's TEXT cannot hold) becomes U+FFFD, a visible mark, so a model's stray

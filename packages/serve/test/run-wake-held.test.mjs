@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { test } from "node:test";
-import { RUN_STOPPED, WAKE_CANCELLED, WAKE_KEPT_PAST_MS, WAKE_KEPT_TOO_LONG, WAKE_RESTS, wakeTarget } from "../dist/run-wakes.js";
+import { RUN_STOPPED, WAKE_CANCELLED, WAKE_KEPT_PAST_MS, WAKE_KEPT_TOO_LONG, WAKE_RESTS, wakeTarget, wakeToldWith } from "../dist/run-wakes.js";
 import { mintSecret } from "../dist/standard-webhooks.js";
 import { openStore } from "../dist/store/index.js";
 import { fauxTable } from "./fixtures/faux-table.mjs";
@@ -144,7 +144,10 @@ async function toldAfter(at, { first, second }) {
   assert.deepEqual([said, told[0], more], [["person", "Go on."], "trigger", []]);
   assert.ok(told[1].includes(`(Wake once, set for ${named(first)}.)`), told[1]);
   assert.ok(told[1].includes(`(Wake hourly, set for ${named(first)}, ${named(second)}.)`), told[1]);
-  assert.equal((await at.fired("once"))[0][0], "sent");
+  // The two go in one message, under whichever firing's key sorts first: that one is sent, the other says it went with it.
+  const atFirst = (await Promise.all(["once", "hourly"].map((id) => at.store().triggers.firings(id)))).flat().filter((f) => f.nominalAt === first);
+  const lead = atFirst.find((f) => f.status === "sent");
+  assert.deepEqual(atFirst.filter((f) => f !== lead).map((f) => [f.status, f.reason]), [["skipped", wakeToldWith(lead?.key)]]);
   await at.to(second + HOUR);
   await at.lookFor(async () => (await at.messages()).length === 6, "the hourly wake's next time");
   const next = (await at.messages())[5][1];
@@ -234,6 +237,39 @@ test("with a launch hook, the host is asked about a held run's wake only after t
   assert.ok(sent.input.content.includes("(Wake once") && sent.input.content.includes("(Wake hourly"), sent.input.content);
   assert.equal((await at.api("POST", `/runs/${at.run}/messages`, { content: sent.input.content, trigger_firing: { trigger_id: sent.trigger_id, firing_id: sent.firing_id } })).status, 202);
   await at.over(6);
+});
+
+test("a held run that its host has paused too keeps its due wake waiting, its host not asked: after the person's turn it is told once, in one turn", { timeout: 240_000 }, async (t) => {
+  const at = await held(t);
+  const hook = await hookServer(t, (res) => res.writeHead(202, { "content-type": "application/json" }).end("{}"));
+  await at.again({ launchHook: { url: hook.url, secret: mintSecret() } });
+  const paused = await at.api("POST", `/runs/${at.run}/stop?by_host=true`);
+  assert.equal(paused.body.stopped, true, JSON.stringify(paused.body));
+  const kept = (await at.store().commands(at.run, 0)).findLast(({ kind }) => kind === "stop");
+  assert.equal(kept?.body.by_host, true, "the run keeps the stop as its host's");
+
+  const due = at.clock.now() + 60_000;
+  await at.wake("once", { due });
+  await at.to(due);
+  await at.look();
+  await at.look();
+  assert.deepEqual(await at.fired("once"), [["due", "The run is at work, or waits for a person: it is woken once its turn is over."]]);
+  assert.deepEqual([hook.got.length, (await at.messages()).length, (await at.row("once")).disabled], [0, 3, null], "the host is not asked, and nothing opens");
+  const view = await at.view();
+  const row = (await at.api("GET", "/triggers")).body.triggers.find((one) => one.id === "once");
+  assert.deepEqual([view.wake_held, view.wake, row.wake_held], [true, undefined, true]);
+
+  await at.say("Go on.");
+  await at.over(5);
+  await at.lookFor(async () => hook.got.length === 1, "asked after the person's turn");
+  const [{ sent }] = hook.got;
+  assert.equal((await at.api("POST", `/runs/${at.run}/messages`, { content: sent.input.content, trigger_firing: { trigger_id: sent.trigger_id, firing_id: sent.firing_id } })).status, 202);
+  await at.over(6);
+  await at.look();
+  await at.look();
+  assert.equal(sent.input.content.split(`(Wake once, set for ${named(due)}.)`).length, 2, sent.input.content);
+  assert.deepEqual([hook.got.length, (await at.messages()).slice(3).map(([who]) => who), (await at.ends()).length], [1, ["person", "trigger"], 6], "told once, in one turn");
+  assert.equal((await at.fired("once"))[0][0], "sent");
 });
 
 test("a wake its host delivers to a run that is held by now waits too, under a new firing", { timeout: 240_000 }, async (t) => {

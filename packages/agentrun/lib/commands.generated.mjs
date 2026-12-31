@@ -157,7 +157,17 @@ export const COMMANDS = [
       "agent_id"
     ],
     "multiSegment": [],
-    "query": [],
+    "query": [
+      {
+        "name": "copies",
+        "type": "string",
+        "enum": [
+          "delete"
+        ],
+        "required": false,
+        "description": "`delete`: the copies an import made of the deleted runs' folders on other disks are deleted too. Left out, a run with such a copy is `409 run_has_copies`, the run in `details.runs`."
+      }
+    ],
     "headers": [],
     "bodyFlags": [],
     "hasBody": false,
@@ -4020,6 +4030,12 @@ export const COMMANDS = [
         "type": "string",
         "required": false,
         "description": "The id of the newest message you know the run holds, or `none` when it has taken no message since its start. When the run holds a newer one, nothing is sent to it: `412 precondition_failed` with `details.reason` `newer_message` and `details.last_message_id`. So a request that arrives late never ends a turn you have not seen."
+      },
+      {
+        "name": "at_once",
+        "type": "boolean",
+        "required": false,
+        "description": "Set `true` to release the sandbox immediately, including after the run ends. With `features.cancel_at_once` enabled, a plain cancel lets a runner finish saving files for up to ten minutes. Only the server's own token sent without a caller can request immediate release. Other callers receive `403 forbidden`."
       }
     ],
     "headers": [
@@ -4437,7 +4453,17 @@ export const COMMANDS = [
       "run_id"
     ],
     "multiSegment": [],
-    "query": [],
+    "query": [
+      {
+        "name": "copies",
+        "type": "string",
+        "enum": [
+          "delete"
+        ],
+        "required": false,
+        "description": "`delete`: the copies an import made of the deleted runs' folders on other disks are deleted too. Left out, a run with such a copy is `409 run_has_copies`, the run in `details.runs`."
+      }
+    ],
     "headers": [],
     "bodyFlags": [],
     "hasBody": false,
@@ -5445,6 +5471,12 @@ export const COMMANDS = [
         "type": "string",
         "required": false,
         "description": "The id of the newest message you know the run holds, or `none` when it has taken no message since its start. When the run holds a newer one, nothing is sent to it: `412 precondition_failed` with `details.reason` `newer_message` and `details.last_message_id`. So a request that arrives late never ends a turn you have not seen."
+      },
+      {
+        "name": "by_host",
+        "type": "boolean",
+        "required": false,
+        "description": "The launch hook's host pauses the run, and no person stopped it: the wakes the run set stay, and the host is asked of each as it comes due. Read only from a server token with no `AgentRun-Caller`, on a server whose `features.host_stop` is true; without effect otherwise. A stop without it ends them."
       },
       {
         "name": "pause",

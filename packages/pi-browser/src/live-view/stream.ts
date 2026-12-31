@@ -5,7 +5,9 @@
 // and it writes nothing anywhere: it imports no module, only the platform's WebSocket, Buffer and URL, so there is no file, no recorder sink and no log for a frame to reach.
 //
 // The page followed is the one in use: the browser lists its pages in no order that says which the agent is on, so the page most recently opened or moved to an address is
-// the one shown (a blank one only when no other exists), and the stream moves with it.
+// the one shown (a blank one only when no other exists), and the stream moves with it. Where the run's sub-agents have tabs of
+// their own in the browser, only the tabs the handlers' `shows` answers for are chosen among, and the page followed stays while
+// a person's hands are on the browser or a hand-over holds it: only a page it opens (a sign-in's pop-up) takes its place.
 import type { DialogAnswer, InputMessage, NavMessage, Stream, StreamFactory, StreamHandlers } from "./protocol.js";
 
 const QUALITY = 60;
@@ -41,8 +43,20 @@ export const openStream: StreamFactory = (cdpUrl: string, handlers: StreamHandle
   let closing = false;
   let current: { targetId: string; sessionId: string | null } | null = null;
   /** Every page the browser has: its address and title, and when it was last opened or moved (an arrival counter, not a clock). */
-  const pages = new Map<string, { url: string; title: string; moved: number }>();
+  const pages = new Map<string, { url: string; title: string; moved: number; born: number; openerId?: string }>();
+  const openerOf = (info: { openerId?: unknown }) => (typeof info.openerId === "string" ? { openerId: info.openerId } : {});
+  const viewed = () => handlers.shows?.(Array.from(pages, ([targetId, { url, openerId }]) => ({ targetId, url, ...(openerId === undefined ? {} : { openerId }) })));
   let moves = 0;
+  /** The page last shown, and when another took its place (Stream.changedAt). */
+  let shownLast: string | undefined;
+  let changed: number | undefined;
+  let heldOver = false;
+  /** `moves` when the page followed was taken up: a page it opened since is one of its pop-ups. */
+  let followedAt = 0;
+  /** The page an earlier stream followed, until it is taken up again or the view need not stay. */
+  let earlier = handlers.last?.();
+  /** The browser's pages are all listed: until then the view is not held to the first one heard of. */
+  let listed = false;
   const waiting = new Map<number, { resolve(value: any): void; reject(error: Error): void; timer: NodeJS.Timeout }>();
   let announced = "";
   /** The frames each session has sent (screencast frames and stand-ins): Chrome sends a screencast frame only when the page changes, so a still page followed later, or a document navigated to, may stay silent. */
@@ -73,6 +87,9 @@ export const openStream: StreamFactory = (cdpUrl: string, handlers: StreamHandle
   const page = (): string => {
     const sessionId = current?.sessionId;
     if (!sessionId) throw new StreamRefusal("no_page");
+    // A person acting on the page is shown that one, whatever else is still being listed.
+    listed = true;
+    earlier = undefined;
     return sessionId;
   };
   /** The viewer is told of the page shown when its address or title changes, and at every change of page. */
@@ -110,12 +127,17 @@ export const openStream: StreamFactory = (cdpUrl: string, handlers: StreamHandle
     }, tries === 0 ? FIRST_FRAME_MS : STAND_IN_RETRY_MS);
     timer.unref?.();
   };
-  const follow = (targetId: string): void => {
-    if (current?.targetId === targetId) return;
+  const leave = (): void => {
     if (current?.sessionId) { post("Page.stopScreencast", {}, current.sessionId); post("Target.detachFromTarget", { sessionId: current.sessionId }); }
     // A dialog of the page left is not the new page's.
     if (current) handlers.dialog(null);
+  };
+  const follow = (targetId: string): void => {
+    if (current?.targetId === targetId) return;
+    leave();
     current = { targetId, sessionId: null };
+    followedAt = moves;
+    handlers.following?.(targetId);
     post("Target.attachToTarget", { targetId, flatten: true });
     announce();
   };
@@ -136,19 +158,54 @@ export const openStream: StreamFactory = (cdpUrl: string, handlers: StreamHandle
   const poll = setInterval(refreshTitle, TITLE_POLL_MS);
   poll.unref?.();
   const choose = (): void => {
+    const view = viewed();
+    const shows = (targetId: string): boolean => view?.of.has(targetId) ?? true;
+    const kept = view && !view.held ? handlers.kept?.() : undefined;
+    // A hand-over over, the view is back on the page it stays for.
+    if (heldOver && kept !== undefined && pages.has(kept)) follow(kept);
+    heldOver = view?.held === true;
+    const hands = view !== undefined && ((handlers.hands?.() ?? false) || kept !== undefined);
+    if (view && listed && (hands || view.held)) {
+      if (earlier !== undefined && pages.has(earlier) && (hands || shows(earlier))) {
+        follow(earlier);
+        earlier = undefined;
+        return;
+      }
+      const at = current?.targetId;
+      if (at !== undefined && pages.has(at) && (hands || shows(at))) {
+        let popup: { id: string; born: number } | undefined;
+        for (const [id, shown] of pages) if (shown.openerId === at && shown.born > followedAt && shown.born > (popup?.born ?? 0)) popup = { id, born: shown.born };
+        if (popup) follow(popup.id);
+        return;
+      }
+    }
     let best: { id: string; moved: number; blank: boolean } | null = null;
     for (const [id, shown] of pages) {
+      if (!shows(id)) continue;
       const blank = shown.url === "about:blank" || shown.url === "";
       if (best === null || (best.blank && !blank) || (best.blank === blank && shown.moved > best.moved)) best = { id, moved: shown.moved, blank };
     }
     if (best) follow(best.id);
+    // The page followed is no longer one to show, and no other is: nothing is.
+    else if (current && !shows(current.targetId)) {
+      leave();
+      current = null;
+      announced = "";
+      handlers.noPage?.();
+    }
   };
 
   // A browser with no page once its pages are listed (a headless one that starts with none) has none to show yet. The list may come just before or just after
   // the answer, so the stream looks a moment after the answer.
   socket.onopen = () => {
     void request("Target.setDiscoverTargets", { discover: true }).then(() => {
-      const look = setTimeout(() => { if (!current && !closing) handlers.noPage?.(); }, NO_PAGE_LOOK_MS);
+      const look = setTimeout(() => {
+        if (closing) return;
+        listed = true;
+        choose();
+        earlier = undefined;
+        if (!current) handlers.noPage?.();
+      }, NO_PAGE_LOOK_MS);
       look.unref?.();
     }, () => {});
   };
@@ -167,13 +224,14 @@ export const openStream: StreamFactory = (cdpUrl: string, handlers: StreamHandle
     if (!method) return;
     try {
       if (method === "Target.targetCreated" && params.targetInfo?.type === "page") {
-        pages.set(params.targetInfo.targetId, { url: String(params.targetInfo.url ?? ""), title: String(params.targetInfo.title ?? ""), moved: (moves += 1) });
+        moves += 1;
+        pages.set(params.targetInfo.targetId, { url: String(params.targetInfo.url ?? ""), title: String(params.targetInfo.title ?? ""), moved: moves, born: moves, ...openerOf(params.targetInfo) });
         choose();
       } else if (method === "Target.targetInfoChanged" && params.targetInfo?.type === "page") {
         const info = params.targetInfo;
         const known = pages.get(info.targetId);
         // A page that moved to a new address is the one in use; a new title on the same address is not a move.
-        if (!known) pages.set(info.targetId, { url: String(info.url ?? ""), title: String(info.title ?? ""), moved: (moves += 1) });
+        if (!known) { moves += 1; pages.set(info.targetId, { url: String(info.url ?? ""), title: String(info.title ?? ""), moved: moves, born: moves, ...openerOf(info) }); }
         else { if (known.url !== info.url) known.moved = (moves += 1); known.url = String(info.url ?? ""); known.title = String(info.title ?? ""); }
         choose();
         announce();
@@ -181,6 +239,9 @@ export const openStream: StreamFactory = (cdpUrl: string, handlers: StreamHandle
         const shown = current;
         if (!shown || params.targetInfo?.targetId !== shown.targetId) { post("Target.detachFromTarget", { sessionId: params.sessionId }); return; }
         shown.sessionId = params.sessionId;
+        // Counted where sub-agents have tabs (`shows` answers then, whatever it is asked of).
+        if (shownLast !== undefined && shownLast !== shown.targetId && handlers.shows?.([]) !== undefined) changed = Date.now();
+        shownLast = shown.targetId;
         post("Page.enable", {}, params.sessionId);
         post("Page.startScreencast", { format: "jpeg", quality: QUALITY, maxWidth: MAX_WIDTH, maxHeight: MAX_HEIGHT, everyNthFrame: 1 }, params.sessionId);
         const attached = String(params.sessionId);
@@ -207,8 +268,15 @@ export const openStream: StreamFactory = (cdpUrl: string, handlers: StreamHandle
       } else if (method === "Page.javascriptDialogClosed" && sessionId === current?.sessionId) {
         handlers.dialog(null);
       } else if (method === "Target.targetDestroyed") {
+        const opener = pages.get(params.targetId)?.openerId;
         pages.delete(params.targetId);
-        if (params.targetId === current?.targetId) { current = null; handlers.dialog(null); }
+        if (params.targetId === current?.targetId) {
+          current = null;
+          handlers.dialog(null);
+          // A pop-up that closes under a person's hands, or in a hand-over, gives the view back to the page that opened it.
+          const view = opener !== undefined && pages.has(opener) ? viewed() : undefined;
+          if (view && (view.held || handlers.hands?.() || handlers.kept?.() !== undefined)) follow(opener!);
+        }
         choose();
         if (!current) handlers.noPage?.();
       }
@@ -223,6 +291,7 @@ export const openStream: StreamFactory = (cdpUrl: string, handlers: StreamHandle
   };
 
   const stream: Stream = {
+    changedAt: () => changed,
     async input(message: InputMessage): Promise<void> {
       const sessionId = page();
       if (message === null || typeof message !== "object") return bad();
@@ -288,6 +357,10 @@ export const openStream: StreamFactory = (cdpUrl: string, handlers: StreamHandle
       if (answer === null || typeof answer !== "object" || answer.type !== "dialog" || typeof answer.accept !== "boolean") return bad();
       if (answer.promptText !== undefined && (typeof answer.promptText !== "string" || answer.promptText.length > MAX_TEXT)) return bad();
       await request("Page.handleJavaScriptDialog", { accept: answer.accept, ...(answer.promptText !== undefined ? { promptText: answer.promptText } : {}) }, sessionId);
+    },
+
+    refresh(): void {
+      if (!closing) choose();
     },
 
     close(): void {

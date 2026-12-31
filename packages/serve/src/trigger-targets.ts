@@ -345,8 +345,12 @@ export function triggerTargets(store: Store & RunsStore, deps: TriggerTargetDeps
     };
     // But a wake of the run's own may open a turn that broke off, and a run paused idle (store.triggers.opensEnd); the write asks again.
     const opens = wake !== undefined && (await store.triggers.opensEnd(triggerId, run.id));
-    // Its wake that finds it held waits for that person's turn, as one that finds it at work does.
-    const refused = async (reason: string) => (wake && (await store.triggers.heldBack(run.id)) ? { skipped: WAKE_BEHIND_TURN, working: true as const } : { skipped: reason });
+    // Its wake that finds it held waits for that person's turn, as one that finds it at work does. Else one its host
+    // stopped is its host's to go on with: brought too early, the wake is kept.
+    const refused = async (why: string) => {
+      if (wake && (await store.triggers.heldBack(run.id))) return { skipped: WAKE_BEHIND_TURN, working: true as const };
+      return { skipped: why, ...(wake && why === RUN_STOPPED && (await store.triggers.hostSays(run.id)) ? { working: true as const } : {}) };
+    };
     const skipped = opens ? undefined : await shut();
     if (skipped) return refused(skipped);
     // Its version is moved between two turns alone. It works on, or ended since it was read: brought again after that turn.

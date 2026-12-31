@@ -141,6 +141,8 @@ async function stopAgent(f) {
 }
 
 const cancelled = { state: "stopped", summary: "cancelled", outcome: "cancelled" };
+// The journal's end also says a stop or a cancel made it; the run's own record does not.
+const cancelledEnd = { ...cancelled, stopped: true };
 const kept = ["open", "waiting", "sample", "abort", "ended"];
 const releasing = ["deadline", "release"];
 const closed = ["close", "closed", "spec released"];
@@ -164,7 +166,7 @@ test("the first distinct cancel cuts the hold and owns the second command take",
   assert.deepEqual(f.calls, [
     ...kept, ...releasing, "deadline", "released",
     ["stage", { run: cancelled, effect: 19, take: [{ command: 1, effect: 19 }, { command: 3, effect: 19 }] }],
-    ["end", cancelled],
+    ["end", cancelledEnd],
     ...closed,
   ]);
   const row = await f.store.runs.get("run-1");
@@ -242,7 +244,7 @@ test("a cancel repeated by identity cannot become its own escalation", async t =
   assert.deepEqual(f.calls, [
     "open", "waiting", "abort", ...releasing, "released",
     ["stage", { run: cancelled, effect: 17, take: [{ command: 1, effect: 17 }] }],
-    ["end", cancelled],
+    ["end", cancelledEnd],
     ...closed,
   ]);
 });

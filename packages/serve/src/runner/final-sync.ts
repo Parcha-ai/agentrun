@@ -13,8 +13,7 @@ import type { ClaimComputer } from "../workspace/computer-for-claim.js";
 import { type StepMarks, stepNow } from "../step-marks.js";
 import { keepCutCommands } from "./loop/cut-commands.js";
 import type { ReleaseRoom, SettleHook } from "./loop/release.js";
-import { COMMANDS_END_MS } from "../workspace/open-commands.js";
-import { FINAL_SYNC_MAX_MS, FINAL_SYNC_MS, finalSyncFailedLine, LATE, type LostCopy, lostOf, MOVED_EVERY_MS, unkeptWords } from "../workspace/synced-folder.js";
+import { COMMANDS_END_MS, FINAL_SYNC_MAX_MS, FINAL_SYNC_MS, finalSyncFailedLine, LATE, type LostCopy, lostOf, MOVED_EVERY_MS, unkeptWords } from "../workspace/synced-folder.js";
 import { leftOutLine, type outputsOf } from "./machine-files.js";
 
 /** How long the final sync may stand still, and the most it waits while it moves (workspace/synced-folder.ts, where a

@@ -5554,7 +5554,8 @@ Approvals, budgets and hand-overs hold a run with or without a wake.
 no answer, say), only a person goes on with it, and it says `wake_held`. A wake that comes due meanwhile waits, its time
 kept as `due`: after the person's turn the run is woken once, with every time that came, and a repeating wake goes on. It
 is kept as long as any waiting wake, then dropped, and the run says it missed it (`wake_missed`). A run that a person
-stopped or cancelled, or that failed, is not held.
+stopped or cancelled, or that failed, is not held. A host's stop (`by_host`) leaves a held run held: its host is asked
+about the wake only after the person's turn.
 
 **What ends a wake.** Stopping, cancelling, archiving or deleting the run. After a person removes one, the run sets none
 like it until a person writes to it again.
@@ -5746,7 +5747,8 @@ it started with, in its refusals and in its tool's text: a change of a setting r
 restart, and no runner needs the setting. A runner of an earlier version holds a run to 5, 20 and 200.
 
 A lead with a spend cap gives each worker a cap that fits in what is left of it. A worker may list its team and message it,
-and starts nobody. A person's stop of the lead ends its workers. When a person messages a stopped worker, the lead can
+and starts nobody. A person's stop of the lead ends its workers. A lead that its host has paused keeps them
+(`features.host_stop_team`). When a person messages a stopped worker, the lead can
 message it again. A stopped lead hears only about workers that finish after a person messages the lead again.
 The lead's run says how many workers it started, as `team: {workers}`, and a
 worker's whose it is, as `team: {lead, name}`, on its own read and in the runs lists; a shared run says neither. A lead
@@ -5776,16 +5778,14 @@ runner that token is for, in one step with the run's own record, so two runners 
 Off by default: a run's sandbox goes with the run's end, and where the last save of its folder failed, the run says that
 files may be missing (`folder_sync_failed`).
 
-With the switch on, that sandbox stays for ten minutes instead, after a turn that completed or one a person stopped. The
-run's next message goes on in it at once, and its files are saved while it works; until they are, the run goes on saying
-that files may be missing. The turn's end waits for them as for any save.
+A runner can finish saving a sandbox folder after a turn completes, fails, stops, is cancelled or pauses. The turn settles immediately. Time spent solely on saving is excluded from usage and charges. The single run read shows `saving` until the save ends. A successful save clears `folder_sync_failed`.
 
-- **What it doesn't cover.** A sandbox that does not answer, or whose programs can't all be ended, goes as ever, and so
-  does one no message comes for in the ten minutes. An agent's runs keep three at once at most. A save that left
-  out only what is over the folder's limits, or can't be saved (`left_out` in `folder_sync_failed`), keeps none.
-- **What it costs.** The provider bills the kept time to its account; it is counted to no run.
-- **Turning it on and off.** Set it on every runner. One that is kept when it is turned off is still taken back, or
-  ended at its time.
+- A message or due wake can take the sandbox back. After workspace edits, the runner saves the copy before work starts. While the wake waits, the runner saves once and leaves the sandbox available until its deadline. A wake first due later starts with the saved files in a new sandbox.
+- Workspace disk edits take precedence. A private copy saves the other files. An edited mount waits for pickup or expiry without showing `saving`. Both report `changed_on_disk` once. Retry a disk edit that returns 409 `home_busy` after the save.
+- The server's own token without a caller can request immediate release with `POST /v2/runs/{run_id}/cancel?at_once=true`. Check `features.cancel_at_once` for support.
+- For a copy of the agent's shared folder, the background save and a message taking the sandbox back use the same rules. Only this run's changes are saved. A file removed through the workspace stays removed. When both versions changed, the disk version keeps its name and the run's version is saved beside it.
+- Each agent can keep three sandboxes for saves and each workspace ten, for ten minutes each or two with a GPU or no computer interval. Each runner saves two at a time. Runs with `live_usage_v1` keep none. The sandbox must respond and its programs must end. If its time cannot be priced separately, a failed final save leaves the sandbox for the next message until the deadline. A save with only unsupported or oversized entries left keeps none.
+- The runner logs the decision, each save and the elapsed seconds. Enable runners first and disable servers first. A cancel with the switch off releases an existing keep.
 
 #### Runs that start in their agent's folder: `AGENTRUN_ONE_FILE_SYSTEM=1`
 
@@ -7223,6 +7223,9 @@ with 409 `not_continuable`, `details.reason` `run_working`, no failure is counte
 `firing_id` once that turn is over. So is one delivered to a run that is held by then: the new one waits for a person's
 turn, and the host is not asked before it. On a server without `AGENTRUN_RUN_WAKES` it is refused with `wakes_off` and stays
 as it was: the same firing goes in once the setting is on, while its time lasts.
+
+A run that its host has paused keeps the wakes it set. The host pauses one with
+`POST /v2/runs/{run_id}/stop?by_host=true`, on a server whose `features.host_stop` is true.
 
 A lead's wake that tells of its workers has `news` beside its `input`, one entry for each thing its text tells, so a
 host needn't read the text: `{"run_id": "...", "ended": "completed"}` (or `failed`, `cancelled`), with `"capped":
@@ -8784,6 +8787,10 @@ An agent made here is purged the same way once archived: `DELETE /v2/agents/{id}
 description, learning, triggers, saved sign-ins, own computer, disk and folders go, and each of its runs is purged.
 Its row stays as its tombstone (id, archive and purge times): every route of it is `410 purged`, and no list shows it.
 Not archived: `409 agent_not_archived`. A live run of it: `409 run_not_final`. Purging one agent touches no other.
+
+A run whose folder an import copied to another disk keeps that copy on record. The `DELETE` of the run, or of its agent,
+is `409 run_has_copies` until it is sent with `?copies=delete`, which deletes the copy too.
+
 An unarchive or a write to it sent while its `DELETE` runs waits for it, then is `410 purged`; after a purge stopped
 part way, each is `409 agent_not_runnable` until a `DELETE` finishes it.
 

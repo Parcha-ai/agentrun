@@ -11,6 +11,9 @@ export interface SettleOptions {
   /** The submission of a host's own prompt (`AdapterSession.settleOpenTurn`'s `opening`): withdrawn
    *  while pending, never carried, and the only one withdrawn. */
   readonly host?: string;
+  /** The host sends these again, each as a turn of its own: they leave this one. Every other message of the turn that its
+   *  harness never had, a steer too, is then carried (`AdapterSession.settleOpenTurn`'s `givenBack`). */
+  readonly givenBack?: readonly string[];
   /** Leaves the steers still pending: the session goes on, and they are its next turn's (`settleUnread`). */
   readonly keepSteers?: boolean;
 }
@@ -32,7 +35,8 @@ export async function settleTurn(drive: Drive, options: SettleOptions = {}): Pro
   // it) is carried too, first, as it came first. It stays placed, so nothing sends it on its own. A host's is not.
   for (const id of options.unsent ?? []) {
     const submission = state.submissions.find((s) => s.id === id);
-    if (id === options.host || !state.placed.has(id) || (submission?.kind !== "prompt" && submission?.kind !== "followUp")) continue;
+    if (id === options.host || !state.placed.has(id) || options.givenBack?.includes(id)) continue;
+    if (submission?.kind !== "prompt" && submission?.kind !== "followUp" && !(options.givenBack && submission?.kind === "steer")) continue;
     await drive.submit({ id: `withdraw:${id}`, kind: "withdraw", target: id, carry: true, unsent: true });
   }
   // A host's settle of its own prompt names it (`host`): that one is withdrawn and never carried, and the rest is left
@@ -41,7 +45,7 @@ export async function settleTurn(drive: Drive, options: SettleOptions = {}): Pro
   for (const submission of pending) {
     // A prompt or follow-up the person stopped stays in the conversation: its text is carried into the next one
     // (pendingSubmissions). A stopped steer is dropped, and so is a host's prompt: one that never ran is not sent.
-    const carry = submission.kind !== "steer" && submission.id !== options.host;
+    const carry = (options.givenBack ? !options.givenBack.includes(submission.id) : submission.kind !== "steer") && submission.id !== options.host;
     await drive.submit({ id: `withdraw:${submission.id}`, kind: "withdraw", target: submission.id, ...(carry ? { carry: true as const } : {}) });
   }
   const { status, error } = abortedOutcome(AbortSignal.abort(new SessionHalt("interrupted")));
