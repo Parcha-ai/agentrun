@@ -78,6 +78,11 @@ export interface ComputerError {
 	 */
 	readonly standing?: "failed" | "stopped" | "paused" | "starting" | "other";
 	/**
+	 * With standing other: the run's folder alone did not read back in it as its create recorded; its id, labels, deadline,
+	 * daemon and network did. So it is the computer that was asked for, and a caller that made it may end it.
+	 */
+	readonly folderOnly?: true;
+	/**
 	 * How the way to a computer its vendor says runs turned a connect away. connection: nothing took the connection.
 	 * device: it was taken, and no device showed on it. locked: the device did not open. For a log line, and for a caller
 	 * that may ask for a new way (ComputerProvider.renewLine).

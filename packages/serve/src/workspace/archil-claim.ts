@@ -303,6 +303,8 @@ export async function archilClaim(options: ArchilClaimOptions): Promise<ArchilCl
     };
     wait();
     clearInterval(ownWait);
+    // A claim that has ended leaves the row to lapse.
+    if (released || options.signal.aborted) return;
     ownWait = setInterval(wait, olderMs / 3);
     ownWait.unref?.();
   };
