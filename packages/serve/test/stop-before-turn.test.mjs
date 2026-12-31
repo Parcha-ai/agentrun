@@ -326,6 +326,7 @@ for (const [name, questions, answers, said, content] of [
   ["words alone", [room], [words], words.text, words.text],
   ["a pick alone", [{ ...room, options: [{ label: "North" }, { label: "South" }] }, room], [{ question: 0, picked: ["North"] }], undefined, "North"],
   ["words kept from learning", [room], [{ question: 0, text: "North.", note: "By noon." }], undefined, "North.\nBy noon."],
+  ["words out of order", [room, room], [{ question: 1, text: "South." }, { question: 0, text: "North." }], undefined, "North.\nSouth."],
 ]) {
   test(`a withdrawn answer with ${name} ${content ? "includes content" : "omits content"}`, async (t) => {
     const body = { answers, text: answerText(questions, answers), said, reopens: false };

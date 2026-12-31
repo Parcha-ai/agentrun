@@ -1882,7 +1882,7 @@ export function refusedMessagesOf(commands: readonly Command[], words: (text: st
  *  or the server after it (`added`) or between its answers. Of answers to questions, what they picked and wrote alone. */
 function ownWords({ text, said, added, answers }: { readonly text?: unknown; readonly said?: unknown; readonly added?: unknown; readonly answers?: unknown }): string {
   if (typeof said === "string") return said;
-  if (Array.isArray(answers)) return (answers as Partial<Answer>[]).flatMap((one) => [...(one.picked ?? []), one.text?.trim(), one.note?.trim()]).filter(Boolean).join("\n");
+  if (Array.isArray(answers)) return [...(answers as Answer[])].sort((a, b) => a.question - b.question).flatMap((one) => [...(one.picked ?? []), one.text?.trim(), one.note?.trim()]).filter(Boolean).join("\n");
   if (typeof text !== "string") return "";
   return typeof added === "string" && added && text.endsWith(added) ? text.slice(0, -added.length) : withoutServerLines(text);
 }
