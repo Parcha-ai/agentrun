@@ -317,28 +317,54 @@ test("a run started to wait asks its person: the answer brings no model_key and 
   assert.ok(at.posts().length === 2 && at.posts().every((post) => post.headers.authorization === `Bearer ${KEY_ONE}`), "the run's own key, both turns");
 });
 
-for (const later of [false, true]) {
-  test(`pi: a run that waited on its key at its first request, given a new key${later ? ", finished and sent a message" : ""}, asks its person: the answer alone finishes it, asked and charged once`, { timeout: 200_000 }, async (t) => {
+/** Ways to the message that asks the person, each through one request that was refused. `at`: the server and its gateway,
+ *  `start` the run's first request, `rests` its next rest, `say` a message to it, with a new key unless told otherwise. */
+const waited = async ({ at, start, rests }) => {
+  at.state.refusal = SPENT;
+  await start({ on_model_key_spent: "wait" });
+  await rests((run) => run.pending?.kind === "model_key_spent", "waiting on its key");
+  at.state.refusal = undefined;
+};
+const finishes = async ({ rests, say }) => { await say("Go on."); await rests((run) => run.status === "completed", "finished"); };
+const REFUSED_ONCE = {
+  "that waited on its key at its first request, given a new key": waited,
+  "that waited on its key at its first request, given a new key, finished and sent a message": async (run) => { await waited(run); await finishes(run); },
+  "its cap paused at its first request, stopped, sent a message with a new key and raised, finished and sent a message": async (run) => {
+    await run.start({ max_cost_usd: 0.00001, on_model_key_spent: "wait" });
+    await run.rests((now) => now.pending?.kind === "budget", "paused at its cap");
+    assert.equal((await run.call("POST", "/stop", {})).body.stopped, true);
+    await run.rests((now) => now.pending?.kind === "stopped", "stopped");
+    await run.say("Go on.");
+    assert.equal((await run.call("PATCH", "", { max_cost_usd: 3 })).status, 200);
+    await run.rests((now) => now.status === "completed", "finished");
+  },
+  "that waited on its key at a later message, given a new key": async (run) => {
+    await run.start({ on_model_key_spent: "wait" });
+    await run.rests((now) => now.status === "completed", "finished");
+    run.at.state.refusal = SPENT;
+    await run.say("Go on.", { model_key: KEY_ONE });
+    await run.rests((now) => now.pending?.kind === "model_key_spent", "waiting on its key");
+    run.at.state.refusal = undefined;
+  },
+};
+for (const [how, reach] of Object.entries(REFUSED_ONCE)) {
+  test(`pi: a run ${how}, asks its person: the answer alone finishes it, asked and charged once`, { timeout: 200_000 }, async (t) => {
     // The question comes on the message that says so; each other request is answered in text.
     const asks = (request) => { const last = JSON.parse(request.raw).input?.at(-1); return last?.role === "user" && JSON.stringify(last).includes("Which bird, ask me."); };
     const at = await behindGateway(t, "pi", { definition: { tools: ["ask_person"] }, gateway: { call: (request) => (asks(request) ? { name: "ask_person", input: { question: "Which bird?" } } : undefined) } });
-    at.state.refusal = SPENT;
-    const runId = await at.start({ on_model_key_spent: "wait" });
-    assert.equal((await at.settle(runId)).pending?.kind, "model_key_spent");
-    at.state.refusal = undefined;
+    let runId;
+    const start = async (extra) => { runId = await at.start(extra); };
+    const call = (method, path, body) => at.api(method, `/runs/${runId}${path}`, body);
     const rests = async (done, what) => {
       let run;
-      await until(async () => done(run = (await at.api("GET", `/runs/${runId}`)).body) && (await at.store.runs.get(runId)).runner === null, 60_000, what);
+      await until(async () => done(run = (await call("GET", "")).body) && (await at.store.runs.get(runId)).runner === null && (await at.store.commands(runId, 0)).every((one) => one.takenAt !== null), 60_000, what);
       return run;
     };
     const say = async (content, more = { model_key: KEY_TWO }) => {
-      const sent = await at.api("POST", `/runs/${runId}/messages`, { content, ...more });
+      const sent = await call("POST", "/messages", { content, ...more });
       assert.equal(sent.status, 202, JSON.stringify(sent.body));
     };
-    if (later) {
-      await say("Go on.");
-      await rests((run) => run.status === "completed", "finished");
-    }
+    await reach({ at, start, call, rests, say });
     await say("Which bird, ask me.");
     const asking = await rests((run) => run.pending?.kind === "question", "the question");
     const asked = at.posts().length;
