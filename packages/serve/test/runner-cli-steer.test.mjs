@@ -86,23 +86,41 @@ test("a request takes the messages the conversation held as it was made, and onl
   const hand = (one) => place(claim, async () => { taken.push(one); }, one);
   await hand("before");
   // The session's word can come after the request that holds the message.
-  const refused = claim.requestMade();
+  const refused = claim.requestMade({});
   claim.sessionTook(["before"]);
   refused();
   await drain();
   assert.deepEqual(taken, [], "a request that never leaves takes none");
-  const first = claim.requestMade();
+  const first = claim.requestMade({});
   await hand("behind");
   claim.sessionTook(["behind"], true);
   claim.takenAt("asked");
   first();
   await drain();
   assert.deepEqual(taken, ["before"]);
-  const second = claim.requestMade();
+  const second = claim.requestMade({});
   claim.takenAt("asked");
   second();
   await drain();
   assert.deepEqual(taken, ["before", "behind"]);
+});
+
+test("a request of a sub-agent, or another of the run's own, that leaves while one waits takes none of what that one holds", async () => {
+  const claim = createTurnMessages({ cliRecord: {} });
+  const taken = [];
+  // Each is told apart by its signal, on a copy of it too.
+  const [own, later, child] = [{}, {}, { conversation: "helper" }].map((one) => ({ ...one, signal: new AbortController().signal }));
+  const leaves = async (request) => { claim.takenAt("asked", false, { ...request }); await drain(); return taken; };
+  await place(claim, async () => { taken.push("held"); }, "held");
+  claim.sessionTook(["held"]);
+  claim.requestMade(own);
+  claim.requestMade(child);
+  assert.deepEqual(await leaves(child), []);
+  await place(claim, async () => { taken.push("next"); }, "next");
+  claim.sessionTook(["next"], true);
+  claim.requestMade(later);
+  assert.deepEqual(await leaves(own), ["held"]);
+  assert.deepEqual(await leaves(later), ["held", "next"]);
 });
 
 test("a batch wakes all waiters in receipt order and duplicates never repeat a write", async () => {

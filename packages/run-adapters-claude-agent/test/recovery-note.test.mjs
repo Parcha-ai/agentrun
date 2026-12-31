@@ -157,20 +157,8 @@ for (const late of [true, false]) test(`a message a person stops once the CLI re
 // slow, so that each is in the middle of its write when the other comes. A steer there before settleOpenTurn belongs to the
 // turn that is settled, and goes with it.
 for (const act of ['stopCalls', 'settleOpenTurn', 'stopUnread']) for (const by of ['steer', 'send']) for (const first of act === 'settleOpenTurn' && by === 'steer' ? ['the stop'] : ['the stop', 'the message']) test(`${act} and a message (${by}) together after a stop, ${first} first: the message has its turn, once`, async (t) => {
-  const store = memorySessionStore();
-  const search = paidSearch(60_000);
-  const { adapter, systems, users } = await claude(t, { script: (text) => (text.includes('what is new') ? 'say ok' : 'call search {"q":"x"}'), sessionsDir: join(mkdtempSync(join(ROOT, 't-')), 'sessions') });
-  const spec = { key: 'chat:both', label: 'chat', system: [], tools: [search.tool], context: 'fresh' };
-  const inner = await store.open(spec.key);
   let ms = 0;
-  const writer = { key: inner.key, sync: () => inner.sync(), read: () => inner.read(), append: async (records) => {
-    if (ms) await new Promise((resolve) => setTimeout(resolve, ms));
-    return inner.append(records);
-  } };
-  const session = await adapter.open(spec, { store, writer, models: { beforeRequest: async () => {}, afterRequest: async () => {} }, signal: new AbortController().signal, onEvent: () => {} });
-  t.after(() => session.close());
-  await session.send('go');
-  await search.started;
+  const { session, systems, users } = await atWork(t, { script: ANSWERS, before: () => ms && new Promise((resolve) => setTimeout(resolve, ms)) });
   await session.interrupt();
   assert.equal((await session.turnEnd()).status, 'interrupted');
   ms = 3;
@@ -225,17 +213,23 @@ test('a message that comes once a stop has ended the turn starts nothing in it: 
   assert.deepEqual(['mine', 'from a trigger'].map((words) => users.join('\n').split(words).length - 1), [1, 1]);
 });
 
-/** A session whose turn stands at a call that ends only when it is stopped, as every later turn of it does. */
-async function atWork(t) {
+/** Every turn but that of "what is new" stands at a call. */
+const ANSWERS = (text) => (text.includes('what is new') ? 'say ok' : 'call search {"q":"x"}');
+
+/** A session whose turn stands at a call that ends only when it is stopped, as every later turn of it does unless `script`
+ *  says another. `before`: what each write to its store waits for. */
+async function atWork(t, { script = () => 'call search {"q":"x"}', before = () => {} } = {}) {
   const store = memorySessionStore();
   const search = paidSearch(60_000);
-  const { adapter, users } = await claude(t, { script: () => 'call search {"q":"x"}', sessionsDir: join(mkdtempSync(join(ROOT, 't-')), 'sessions') });
+  const { adapter, systems, users } = await claude(t, { script, sessionsDir: join(mkdtempSync(join(ROOT, 't-')), 'sessions') });
   const spec = { key: 'chat:behind', label: 'chat', system: [], tools: [search.tool], context: 'fresh' };
-  const session = await adapter.open(spec, { store, writer: await store.open(spec.key), models: { beforeRequest: async () => {}, afterRequest: async () => {} }, signal: new AbortController().signal, onEvent: () => {} });
+  const inner = await store.open(spec.key);
+  const writer = { key: inner.key, sync: () => inner.sync(), read: () => inner.read(), append: async (records) => (await before(records), inner.append(records)) };
+  const session = await adapter.open(spec, { store, writer, models: { beforeRequest: async () => {}, afterRequest: async () => {} }, signal: new AbortController().signal, onEvent: () => {} });
   t.after(() => session.close());
   await session.send('go');
   await search.started;
-  return { session, search, users };
+  return { session, search, systems, users };
 }
 
 /** `work` within seconds: long before a turn at work ends by itself. */
@@ -246,22 +240,10 @@ async function soon(work, name) {
 }
 
 for (const settle of ['first', 'second']) test(`a message sent into a turn that is stopped before the CLI has it, the settle asked ${settle}: no turn begins by itself, and the next message carries it, once`, async (t) => {
-  const store = memorySessionStore();
-  const search = paidSearch(60_000);
-  const { adapter, systems, users } = await claude(t, { script: (text) => (text.includes('what is new') ? 'say ok' : 'call search {"q":"x"}'), sessionsDir: join(mkdtempSync(join(ROOT, 't-')), 'sessions') });
-  const spec = { key: 'chat:into-stopped', label: 'chat', system: [], tools: [search.tool], context: 'fresh' };
   // The message's own write is held until the turn is over and, `first`, its settle asked for.
-  const inner = await store.open(spec.key);
   let release;
   const held = new Promise((resolve) => { release = resolve; });
-  const writer = { key: inner.key, sync: () => inner.sync(), read: () => inner.read(), append: async (records) => {
-    if (records.some((r) => r.kind === 'kernel.submission' && r.data?.id === 'steer-1')) await held;
-    return inner.append(records);
-  } };
-  const session = await adapter.open(spec, { store, writer, models: { beforeRequest: async () => {}, afterRequest: async () => {} }, signal: new AbortController().signal, onEvent: () => {} });
-  t.after(() => session.close());
-  await session.send('go');
-  await search.started;
+  const { session, systems, users } = await atWork(t, { script: ANSWERS, before: (records) => records.some((r) => r.kind === 'kernel.submission' && r.data?.id === 'steer-1') && held });
   const steered = session.steer('and check the totals', 'steer-1');
   await session.interrupt();
   const settled = settle === 'first' ? session.stopCalls() : undefined;
@@ -278,14 +260,7 @@ for (const settle of ['first', 'second']) test(`a message sent into a turn that 
 });
 
 for (const settle of ['first', 'second']) test(`a message that comes while its turn is being stopped is refused, the settle asked ${settle}: no turn begins, and sent again it has its turn, once`, async (t) => {
-  const store = memorySessionStore();
-  const search = paidSearch(60_000);
-  const { adapter, systems, users } = await claude(t, { script: (text) => (text.includes('what is new') ? 'say ok' : 'call search {"q":"x"}'), sessionsDir: join(mkdtempSync(join(ROOT, 't-')), 'sessions') });
-  const spec = { key: 'chat:while-stopping', label: 'chat', system: [], tools: [search.tool], context: 'fresh' };
-  const session = await adapter.open(spec, { store, writer: await store.open(spec.key), models: { beforeRequest: async () => {}, afterRequest: async () => {} }, signal: new AbortController().signal, onEvent: () => {} });
-  t.after(() => session.close());
-  await session.send('go');
-  await search.started;
+  const { session, systems, users } = await atWork(t, { script: ANSWERS });
   const over = session.turnEnd();
   const settled = settle === 'first' ? over.then(() => session.stopCalls()) : undefined;
   const stopping = session.interrupt();

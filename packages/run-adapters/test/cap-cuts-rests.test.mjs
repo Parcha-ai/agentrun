@@ -15,6 +15,13 @@ const asks = () => {
     return kept.rests();
   } };
 };
+test("the words of messages sent into a turn go to what waits for them, never on to the host", async () => {
+  const got = [];
+  const kept = keptCapCuts({ beforeRequest: async (request) => void got.push(request) }, async (request) => void got.push(request));
+  await kept.hooks.beforeRequest({ model: "m", sentInto: ["words"] });
+  assert.deepEqual(got, [{ model: "m", sentInto: ["words"] }, { model: "m" }]);
+});
+
 const cap = new CapRefused("no room", { forGood: false, spentUsd: 1 });
 
 test("the cap, a park, an end and a stop rest the run; any other refusal does not", async () => {

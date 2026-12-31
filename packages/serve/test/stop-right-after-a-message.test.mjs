@@ -1090,7 +1090,7 @@ test("Claude Code: a request does not leave with a message whose write failed: t
 });
 
 /** A turn of Claude Code whose model calls a tool once `words` were sent into it: the turn's next request holds them.
- *  `held`: those requests, one whose words are "drop N" left open for good. `write`: before their line is taken into the log. */
+ *  `held`: those requests, one whose words are "drop N" left open for good. `write`: before their line is taken into the log; "lost": it never is. */
 async function sentInto(t, words, write) {
   const go = Promise.withResolvers();
   t.after(() => go.resolve());
@@ -1111,7 +1111,7 @@ async function sentInto(t, words, write) {
   const talk = await talking(t, { ...claude, model });
   const { append } = JournalSessionStore.prototype;
   t.mock.method(JournalSessionStore.prototype, "append", async function (key, entries) {
-    if (JSON.stringify(entries).includes(words)) await write();
+    if (JSON.stringify(entries).includes(words) && (await write()) === "lost") entries = entries.filter((entry) => !JSON.stringify(entry).includes(words));
     return append.call(this, key, entries);
   });
   assert.equal(await talk.say("say 2"), undefined);
@@ -1133,6 +1133,14 @@ for (const slow of [false, true]) test(`Claude Code: a stop once a request of th
   assert.equal((await talk.api("POST", "/messages", { content: "say 4" })).status, 202);
   await talk.answered("say 4");
   assert.equal(await talk.posted(), posted + 1);
+});
+
+test("Claude Code: a request whose message's line never reaches the log leaves all the same, and its turn is answered", { timeout: 300_000, skip: claude.skip }, async (t) => {
+  const { talk } = await sentInto(t, "say 3", () => "lost");
+  await talk.answered("say 3");
+  await until(async () => (await talk.api("GET", "")).body.state === "idle", "the run between turns");
+  assert.equal(await talk.say("say 4"), undefined);
+  await talk.answered("say 4");
 });
 
 test("Claude Code: a stop while a request waits for the log to have the message it holds: that request never leaves, and the message is the next turn, asked once", { timeout: 300_000, skip: claude.skip }, async (t) => {

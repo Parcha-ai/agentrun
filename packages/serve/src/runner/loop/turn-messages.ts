@@ -1,6 +1,6 @@
 import type { Context } from "@earendil-works/chord/context";
 import type { Conversation, Harness, SubmissionRecord } from "@earendil-works/pi-durable";
-import type { AdapterSession } from "@parcha/agentrun-kernel";
+import type { AdapterSession, ModelRequest } from "@parcha/agentrun-kernel";
 import type { MessageOrigin } from "../../timeline/index.js";
 import { durableWait } from "../../workflow/pi-versions.js";
 import { type AnswerData, type AskData, KINDS } from "../journal-kinds.js";
@@ -9,6 +9,8 @@ import type { Command, CommandOutcome } from "../loop-contract.js";
 
 /** The request ids of the person's messages placed as turns (loop.ts commandRequest). */
 const COMMAND_REQUEST_PREFIX = commandRequest(0).replace(/0$/, "");
+/** What tells a request to the model from another: `signal` is each one's own, kept where it is handed on as a copy. */
+type Asked = Pick<ModelRequest, "side" | "host" | "paid" | "unanswered" | "conversation" | "signal">;
 /** How a session's turn ended (AdapterSession.turnEnd). */
 export type TurnEnd = Awaited<ReturnType<AdapterSession["turnEnd"]>>;
 
@@ -204,12 +206,14 @@ export function createTurnMessages(live: {
    *  that no request has carried. Such a message is counted as taken once one does (takenAt), so a stop, or a runner lost,
    *  before it leaves the message's row untaken. */
   let askedNothing = true;
+  /** Whether a request holds the run's own conversation: a side call, the host's own and a CLI's sub-agent's do not. */
+  const ofRun = (request: Asked): boolean => !request.side && request.host === undefined && request.paid === undefined && !request.unanswered && (live.cliRecord === undefined || request.conversation === undefined);
   const unasked = new Set<string>();
   /** The requests to the model so far, and how many there were as each steer was handed over: its harness may write one into
    *  the conversation of a turn at work before it asks again, and until then the model has not read it. */
   let requests = 0;
   /** The requests made that have not left yet, each with what the conversation held as it was made: it takes no other. */
-  const leaving: { readonly holds: Set<string>; left: boolean }[] = [];
+  const leaving: { readonly holds: Set<string>; readonly signal: AbortSignal | undefined; left: boolean }[] = [];
   const handedAt = new Map<string, number>();
   /** The steers handed to the session (steerCli), and those of them, or of its own log, that a turn stopped with no request
    *  had (stopLeaves): no later word of the session that it has one says that the model does. */
@@ -238,8 +242,9 @@ export function createTurnMessages(live: {
   };
   /** A request of the turn is made, and waits to be let go (takenAt "asked"). What this gives is called once it was let go,
    *  refused, or never will leave. */
-  const requestMade = (): (() => void) => {
-    const made = { holds: new Set(unasked), left: false };
+  const requestMade = (request: Asked): (() => void) => {
+    if (!ofRun(request)) return () => {};
+    const made = { holds: new Set(unasked), signal: request.signal, left: false };
     leaving.push(made);
     requests += 1;
     return () => {
@@ -256,10 +261,11 @@ export function createTurnMessages(live: {
   };
   /** A request leaves, or is refused (`asked`), or the model answers where none was seen (`answers`), or the turn is over: `stopped` with
    *  no request, what is in the conversation is given back. `settles`: the session settles that turn, so one it never
-   *  read is given back also where the turn had asked. */
-  const takenAt = (when: "asked" | "answers" | "stopped" | "over", settles = false): readonly string[] => {
+   *  read is given back also where the turn had asked. `request`: the one that leaves. */
+  const takenAt = (when: "asked" | "answers" | "stopped" | "over", settles = false, request?: Asked): readonly string[] => {
+    if (request && !ofRun(request)) return [];
     if (when === "answers" && !askedNothing) return [];
-    const made = when === "asked" ? leaving.at(-1) : undefined;
+    const made = when === "asked" ? (leaving.find(({ signal }) => signal !== undefined && signal === request?.signal) ?? leaving.at(-1)) : undefined;
     if (made) made.left = true;
     else if (when === "asked") requests += 1;
     const ids = [...unasked].filter((id) => !made || made.holds.has(id));

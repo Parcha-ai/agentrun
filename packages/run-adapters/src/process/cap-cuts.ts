@@ -60,14 +60,16 @@ export function keptCapCuts(hooks: ModelPort, first?: (request: ModelRequest) =>
   let asked = 0;
   let last: CapCut | undefined;
   let rests = false;
-  const beforeRequest: ModelPort["beforeRequest"] = async (request) => {
+  const beforeRequest: ModelPort["beforeRequest"] = async (whole) => {
     asked += 1;
+    // The messages' words are for `first` alone.
+    const { sentInto: _words, ...request } = whole;
     // A client that goes while its request waits here takes it back.
     if (first) await new Promise<void>((resolve, reject) => {
       const gone = () => reject(request.signal!.reason);
       if (request.signal?.aborted) return gone();
       request.signal?.addEventListener("abort", gone, { once: true });
-      first(request).then(() => resolve(), reject).finally(() => request.signal?.removeEventListener("abort", gone));
+      first(whole).then(() => resolve(), reject).finally(() => request.signal?.removeEventListener("abort", gone));
     });
     const main = !request.side && request.host === undefined && request.conversation === undefined;
     let ticket: Awaited<ReturnType<ModelPort["beforeRequest"]>>;

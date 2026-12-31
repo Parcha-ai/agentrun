@@ -545,8 +545,8 @@ export function claudeAgentAdapter(options: ClaudeAgentAdapterOptions): AgentAda
       // Set by the harness's PreCompact hook, read by the session's model proxy: a summary takes no note of the host's.
       const summary = { words: SUMMARY_NOTE, asked: false };
       // The cap's cut of the turn's last answer request, which a turn whose final answer is cut says on its end.
-      const sentInto = new SentInto();
-      const capCuts = keptCapCuts(io.models, (request) => sentInto.before(request.conversation === undefined && !request.unanswered ? request.sentInto : undefined));
+      const sentInto = new SentInto(options.log, options.barrierTimers);
+      const capCuts = keptCapCuts(io.models, (request) => sentInto.before(request.conversation === undefined && !request.unanswered ? request.sentInto : undefined, request.signal));
       const acquire = localMachine({
         dir,
         // The host's workspace, when it names one: the CLI works where the host's file tools write (io.cwd).

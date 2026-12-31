@@ -2843,7 +2843,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
             // (overCap) is the cap's too.
             if (!request.side && !request.unanswered && request.host === undefined && (cliRecord === undefined || request.conversation === undefined)) {
               refusedOwn = true;
-              takenAt("asked");
+              takenAt("asked", false, request);
               await cliRecord?.refusedRequest(turnStopOf(answer, over ? SPEND_CAP_REACHED : undefined));
             }
             await pauseAt(answer);
@@ -3533,7 +3533,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
               requireAdmission();
             }
             modelPass.admissionsPending += 1;
-            const made = !request.side && request.host === undefined && request.paid === undefined && !request.unanswered ? requestMade() : undefined;
+            const made = requestMade(request);
             let taken: typeof carried;
             let ticket: Awaited<ReturnType<typeof port.beforeRequest>> = undefined;
             let issued = false;
@@ -3599,7 +3599,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
                 observation.markResult();
                 // The calls that come now are this request's answer's (CliRecord.requested).
                 mainAsked = true;
-                takenAt("asked");
+                takenAt("asked", false, request);
                 cliRecord?.requested(ticket.turn);
               }
               if (ticket) {
@@ -3613,7 +3613,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
               if (issued) finishedBooking(modelPass);
               throw error;
             } finally {
-              made?.();
+              made();
               modelPass.admissionsPending -= 1;
               if (modelPass.admissionsPending === 0) modelPass.admissionsDrained?.();
             }
