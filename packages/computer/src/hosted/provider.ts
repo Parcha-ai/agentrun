@@ -3542,7 +3542,7 @@ export class HostedProvider implements ComputerProvider {
 	 * is not deleted before its deadline (#standsUnsaved). Where the host parks by pause, stop parks a run's
 	 * computer and detach keeps an agent's own.
 	 */
-	async release(ref: ComputerRef, how: ReleaseHow, { signal, claim }: ReleaseContext = {}): Promise<Result<void>> {
+	async release(ref: ComputerRef, how: ReleaseHow, { signal, claim, discardUnsaved }: ReleaseContext = {}): Promise<Result<void>> {
 		const problem = this.#refProblem(ref);
 		if (problem) return this.#fail("invalid", problem);
 		if (this.#ledger && (how === "detach" || how === "stop")) {
@@ -3585,7 +3585,7 @@ export class HostedProvider implements ComputerProvider {
 				return this.#delete(ref, machine, signal);
 			});
 		}
-		const done = await this.#delete(ref, found.value, signal);
+		const done = await this.#delete(ref, found.value, signal, discardUnsaved === true && found.value.labels[OWNER_LABEL] === undefined);
 		if (done.ok && this.#ledger && found.value.labels[OWNER_LABEL] !== undefined) await this.#forget(ref);
 		return done;
 	}
@@ -3609,9 +3609,9 @@ export class HostedProvider implements ComputerProvider {
 		return done.ok ? this.#settle(ref, signal) : done;
 	}
 
-	async #delete(ref: ComputerRef, machine: Machine, signal?: AbortSignal): Promise<Result<void>> {
+	async #delete(ref: ComputerRef, machine: Machine, signal?: AbortSignal, discard = false): Promise<Result<void>> {
 		// Never signalled, as the delete: a release after an abort still saves.
-		const saved = sharesDisk(machine) ? await this.#letGoOf(ref, machine) : undefined;
+		const saved = sharesDisk(machine) ? (discard ? ok(undefined) : await this.#letGoOf(ref, machine)) : undefined;
 		if (saved && !saved.ok) {
 			const stands = await this.#standsUnsaved(ref, machine, saved.error);
 			if (stands) return stands;

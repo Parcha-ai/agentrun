@@ -21,6 +21,7 @@ function fakeHost({ runs = { r1: "ended", r2: "working" }, cannot = [], busy = f
       return this;
     },
     settings: { all: async ({ prefix }) => {
+      if (prefix === "computer_kept:") return [];
       assert.match(prefix, /^source-sync\.io\.[a-f0-9]{64}\.$/);
       calls.push('source-io');
       return sourceWriting ? [{ key: prefix + 'fixture', value: { kind: 'snapshot' } }] : [];

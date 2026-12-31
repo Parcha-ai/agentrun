@@ -8597,6 +8597,8 @@ class Run(_RunRequired, total=False):
     waiting: RunWaiting
     paid_calls_refused: list[RunPaidCallsRefusedItem]
     after_message_id: str | None
+    folder_wait: str
+    folder_warning: str
     saving: RunSaving
     folder_sync_failed: RunFolderSyncFailed
     refused_messages: list[RunRefusedMessagesItem]

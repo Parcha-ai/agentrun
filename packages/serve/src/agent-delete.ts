@@ -31,6 +31,9 @@ import { learningChildrenOf } from "./learning-work.js";
 import { sendCommand } from "./runner/commands.js";
 import { FINAL_STATES, type PurgeKept, RunFinal, type RunState, RunsMadeFromLeft, type Store, StoreConstraint, TriggersLeft } from "./store/index.js";
 import { forgetServed } from "./store-view.js";
+import { endingSave, intersect, keptOf } from "./workspace/computer-kept.js";
+import { KEPT_PREFIX } from "./store/store.js";
+import { runKey } from "./workspace/paths.js";
 import { folderGoingKey } from "./workspace/earlier-folder-row.js";
 import { requireSourceIOIdle } from "./source-sync/io.js";
 
@@ -293,6 +296,7 @@ async function checkUsage(host: AgentDeleteHost, runs: string[]): Promise<void> 
  *  it) is 409 run_not_final, as a run read live is (`purged`: the run or agent the DELETE names; `alone`: its agent's disk
  *  stays, AgentDeleteHost.forgetRun). */
 async function purgeOneOrRefuse(host: AgentDeleteHost, agentId: string, runId: string, purged: string, alone: boolean): Promise<void> {
+  await waitForMountedFolders(host.store, agentId, runId);
   const kept = await host.kept(runId);
   await host.forgetRun(agentId, runId, alone);
   await host.at?.("run_forgotten", runId);
@@ -372,10 +376,23 @@ async function learningGone(host: AgentDeleteHost, agentId: string): Promise<voi
   }
 }
 
+async function waitForMountedFolders({ settings }: Store, agent: string, runId?: string) {
+  let pending = false;
+  for (const { key, value } of await settings.all({ prefix: KEPT_PREFIX })) {
+    const kept = keptOf(value);
+    if (!kept?.mountSave || kept.ended || kept.mountSave.agent !== agent) continue;
+    if (runId && key !== KEPT_PREFIX + runId && !intersect(kept.mountSave.path, runKey(agent, runId))) continue;
+    pending = true;
+    if (!kept.ending && (!runId || key === KEPT_PREFIX + runId)) await settings.replaceIf(key, value, endingSave(kept));
+  }
+  if (pending) throw new ApiError("unavailable", "The computer kept for this folder has not ended yet. Send the DELETE again to finish it.", { retry_after_ms: 5_000 });
+}
+
 /** An agent's things outside the store's rows: its triggers through the trigger engine (each one's registration upstream
  *  first, then its settings, then its row: the row names what is left to remove until each is gone), its saved sign-ins,
  *  its own computer, its Archil disk. */
 async function thingsGone(host: AgentDeleteHost, agentId: string): Promise<void> {
+  await waitForMountedFolders(host.store, agentId);
   for (const trigger of await host.store.triggers.list(agentId)) {
     await host.removeTriggerThere(trigger.id);
     await host.at?.("in_step_3_trigger", agentId);

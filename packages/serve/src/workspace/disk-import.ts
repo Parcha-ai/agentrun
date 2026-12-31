@@ -10,6 +10,7 @@ import type { ArchilDisk } from "./archil-disk.js";
 import type { ImportSources } from "./import-sources.js";
 import { importCommand } from "./import-command.js";
 import { openCopyPage } from "./run-copies.js";
+import { requireFreeFolder } from "./computer-kept.js";
 import { serverKey } from "./paths.js";
 import { agentFolderKey } from "./workspace-disk.js";
 
@@ -265,6 +266,7 @@ export async function copyAgentFolder(job: Import, options: PageOptions = {}) {
   const { inferred, skipSummary } = options;
   const deadline = job.page?.deadline ?? Date.now() + 115_000;
   const { settings, disk, fromDisk, fromAgent, agentId, workspace, move } = job;
+  if (!job.dry && !job.close) await requireFreeFolder(settings, disk.id, agentFolderKey(agentId) + "/" + job.part);
   const key = "archil.import-move." + hash(JSON.stringify([workspace, disk.id, agentId, fromDisk, fromAgent, move]));
   const previous = await settings.get(key) as Journal | undefined;
   if (job.close) {

@@ -1201,6 +1201,8 @@ export type Run = {
     calls: number;
   }>;
   after_message_id?: string | null;
+  folder_wait?: string;
+  folder_warning?: string;
   saving?: {
     state: "saving";
     since: string;

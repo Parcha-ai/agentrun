@@ -1378,6 +1378,8 @@ async function eraseSaveLaunch(tx: Tx, runId: string): Promise<void> {
  *  (Runs.remove) both drop. A table added for a run's content goes here, so neither path leaves it behind. */
 async function dropRunContent(tx: Tx, runId: string, at: number, purge = false): Promise<void> {
   await eraseSaveLaunch(tx, runId);
+  await tx.run("DELETE FROM settings WHERE key = ? OR key = (SELECT ? || agent_id || ':' || id FROM runs WHERE id = ?)",
+    "computer_mount_warning:" + runId, "computer_mounted:", runId);
   await tx.run("DELETE FROM settings WHERE key IN (?, ?, ?, ?)", KEEP_FOR + runId, KEEP_END + runId, SAVE_TIME + runId, atOnceKey(runId));
   await dropToolContent(tx, runId, purge);
   for (const table of PI_TABLES) await tx.run(`DELETE FROM ${table} WHERE run_id = ?`, runId);

@@ -2634,7 +2634,7 @@ export const KEPT_PREFIX = "computer_kept:";
 export const KEEP_FOR = "computer_keep_for:", KEEP_END = "computer_keep_end:", SAVE_TIME = "computer_save_time:";
 export type KeepReasons = { id: string; epoch: number; for: Record<string, number> };
 export type KeepEnd = "stop" | "cancel";
-export type SaveTime = { id: string; provider: string; since: number; resumed?: number };
+export type SaveTime = { id: string; provider: string; since: number; resumed?: number; wait?: true };
 export const remaining = (note: KeepReasons, at: number, early: boolean) =>
   Object.fromEntries(Object.entries(note.for).filter(([name, until]) => (!early || name === "files") && Number.isSafeInteger(until) && until > at));
 export const UNSAVED_PREFIX = "computer_unsaved_keep:";

@@ -257,6 +257,8 @@ export interface Workspace {
   readonly process: Processes;
   /** What a computer mounts at /workspace to hold this Workspace's folder: the caller puts it in the computer's spec. */
   mountSpec(): Promise<MountSpec>;
+  /** The folder on a mounted disk, available before requesting a mount. */
+  readonly mountPath?: string;
   /** This Workspace inside `computer`, once the computer's read-back shows it mounts mountSpec() at /workspace: file
    *  calls and exec go to its computerd client, and `process` is the computer's (attach.ts). */
   attach(computer: AttachableComputer, check: MountCheck): Promise<Workspace>;

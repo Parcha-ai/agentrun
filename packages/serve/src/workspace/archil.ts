@@ -1047,12 +1047,14 @@ class ArchilWorkspace implements Workspace {
   /** No computer: every background call is REFUSED, cause no-computer. */
   readonly process = noProcesses;
 
+  get mountPath(): string { return this.#mounts?.key ?? this.#root; }
+
   /** The Archil mount of the root with `token` (and the view's `viewToken`): refused without a region and a token
    *  function, and a view without its own token function. */
   #mount(token: string, viewToken: string): MountSpec {
     if (this.#region === undefined || this.#mountToken === undefined) throw new WorkspaceError("REFUSED", NOT_IN_A_COMPUTER);
     if (this.#view && this.#viewToken === undefined) throw new WorkspaceError("REFUSED", "the workspace view mounts with a read-only disk user of its own, and this workspace has none to mint");
-    return { kind: "archil", disk: this.#disk.id, region: this.#region, folder: this.#mounts?.key ?? this.#root, token, ...(this.#view ? { view: true, viewToken } : {}) };
+    return { kind: "archil", disk: this.#disk.id, region: this.#region, folder: this.mountPath, token, ...(this.#view ? { view: true, viewToken } : {}) };
   }
 
   /** The Archil mount a computer makes of this folder: the disk, its region, the root as the folder, and the token; with

@@ -6579,6 +6579,8 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
       "x-agentrun-serve": "paidrefused/1",
     },
     after_message_id: { type: ["string", "null"], description: "The `message_id` of the newest message that continued or joined the run, null while its start alone has opened its turns. Send it back as `after_message_id` with a message or a raise of the cap, so one written for an earlier turn is refused.", "x-agentrun-serve": "lowercap/1" },
+    folder_wait: { type: "string", description: "The turn waits for the computer kept for its folder to end.", "x-agentrun-serve": "runsaving/1" },
+    folder_warning: { type: "string", description: "A late save may have replaced files in this run’s folder.", "x-agentrun-serve": "runsaving/1" },
     saving: {
       ...closed({
         state: { const: "saving", description: "`saving`: files are still being copied out of the run's sandbox." },

@@ -121,6 +121,7 @@ export const olderWaits = (summary: string | null | undefined): boolean => summa
 /** The run's end once that computer is still there after its time. */
 const OLDER_STAYS_WORDS = "The computer from before did not end, so no new one was started. Try again in a few minutes, and check your files then: what was written last may not have been saved.";
 export const olderStaysEnd = `${COMPUTER_UNAVAILABLE_CODE}: ${OLDER_STAYS_WORDS}`;
+export const mountedStaysEnd = `${COMPUTER_UNAVAILABLE_CODE}: The computer kept for this folder did not end. Try again in a few minutes.`;
 export const olderStaysEndMessage = (summary: string | null | undefined): string | undefined => (summary === olderStaysEnd ? OLDER_STAYS_WORDS : undefined);
 
 /** The message of a run's end in lostEnd's words: what follows its code; undefined for any other summary. */

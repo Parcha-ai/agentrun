@@ -3769,6 +3769,23 @@ async function onShared(save, more = {}) {
 const SAVED = { exitCode: 0, output: "" };
 const NOT_SAVED = { exitCode: 5, output: "sync failed" };
 
+test("discard on a private mount still checks in the folder and deletes after a failure", async () => {
+	const { provider, fake } = setup({}, { box: { reached: [], accepted: [] }, archil: { checkin: NOT_SAVED } });
+	const ref = made(await create(provider, ARCHIL_SPEC));
+	made(await provider.release(ref, "delete", { discardUnsaved: true }));
+	await nothingLeft(fake, "a private folder");
+	assert.equal(fake.rootRuns.filter(r => r.verb === "checkin").length, 1);
+});
+
+test("a delete told to discard unsaved files ends a mounted computer without asking for another save", async () => {
+	let available = true;
+	const { provider, fake, ref } = await onShared(() => available ? SAVED : NOT_SAVED);
+	available = false;
+	made(await provider.release(ref, "delete", { discardUnsaved: true }));
+	await nothingLeft(fake, "discarded");
+	assert.equal(fake.rootRuns.filter(r => r.verb === "checkin").length, 0);
+});
+
 test("a computer on a shared disk whose last save fails is not deleted: it stands with its request until its deadline, said in words, and the next delete saves first", async () => {
 	let save = NOT_SAVED;
 	const { provider, fake, notes, again, ref } = await onShared(() => save);

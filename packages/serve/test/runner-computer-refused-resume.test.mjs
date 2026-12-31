@@ -24,7 +24,7 @@ const { createAdapterLoop } = await import("../dist/runner/adapter-loop.js");
 const { adapterRunSpecFromLaunch } = await import("../dist/runner/adapter-run-spec.js");
 const { RUN_COMPUTER_REFUSED_RESUMES } = await import("../dist/runner/run-death.js");
 const { claimComputer } = await import("../dist/workspace/index.js");
-const { refusedMessagesOf, viewOverStore } = await import("../dist/store-view.js");
+const { refusedMessagesOf, summaryOverStore, viewOverStore } = await import("../dist/store-view.js");
 const { cancel, stop } = await import("../dist/runs-over-store.js");
 const { setHeld } = await import("../dist/runner/held.js");
 const { wakeTarget } = await import("../dist/run-wakes.js");
@@ -132,7 +132,7 @@ async function sandboxRun(t, computer = {}, timing = {}, tools = ["bash"], { pro
     const release = store.release.bind(store);
     store.release = async (...args) => { await hooks.beforeRelease?.(); return await release(...args); };
     const route = { model: "claude-sonnet-5.5", provider: { api: "anthropic-messages", origin: "https://route.invalid", credential: () => "not-a-secret" }, fetch };
-    const deps = { env: { ...(tools.includes("wake") ? { AGENTRUN_RUN_WAKES: "1" } : {}) }, data: dir, journal: (claim) => store.journal(claim), store, sealKey: SEAL_KEY, routeOf: async () => route, computerForClaim: (of, over, given) => claimComputer(of, over, { ...given, ...claimed }), computerDeps };
+    const deps = { env: { ...(tools.includes("wake") ? { AGENTRUN_RUN_WAKES: "1" } : {}) }, data: dir, journal: (claim) => store.journal(claim), store, sealKey: SEAL_KEY, routeOf: async () => route, computerForClaim: (of, over, given) => (hooks.computerForClaim ?? claimComputer)(of, over, { ...given, ...claimed }), computerDeps };
     const onEvent = (event) => events.push({ ...event, runner: name });
     const runner = startRunner({ store, name, ...TIMING, ...timing, ...times, onEvent, createLoop: createAdapterLoop((claim, run) => adapterRunSpecFromLaunch(launch, run, deps, claim)) });
     runners.push(runner);
@@ -687,4 +687,49 @@ test("a message to a run at rest waits for its last computer too, and is answere
   run.docker.stuck = () => false;
   await until(async () => run.docker.made.length === 3 && (await run.server.runs.get(RUN)).state === "ended", "the second turn's end");
   assert.deepEqual(run.docker.made, ["c1", "c2", "c3"]);
+});
+
+test("a refused end with unsaved files rests the turn and the next message continues the run", { timeout: 120_000 }, async t => {
+  const { sayLost } = await import("./workspace-unsaved-run.mjs");
+  const { mountedStaysEnd, olderStaysEnd } = await import("../dist/computer-lost.js");
+  const run = await sandboxRun(t), asked = [];
+  const first = await run.server.claim(RUN, "first");
+  await sayLost(run.server, first);
+  await run.server.runs.update(first, { state: "ended", outcome: "completed" });
+  await run.server.runs.reopen(RUN, { kind: "steer", body: { text: "Continue.", message_id: "one" } });
+  run.hooks.computerForClaim = () => { throw new Error(mountedStaysEnd ?? olderStaysEnd); };
+  await run.start("runner-b", scriptedOrigin([{ say: "done" }], asked));
+  await until(async () => ["stopped", "failed"].includes((await run.server.runs.get(RUN)).state), "a terminal row");
+  assert.equal((await run.server.runs.get(RUN)).state, "stopped");
+  await run.settled("stopped");
+  assert.equal(asked.length, 0);
+  assert.deepEqual((await run.server.commands(RUN, 0)).map(row => row.refused), [NEVER_DELIVERED]);
+  delete run.hooks.computerForClaim;
+  await run.server.runs.reopen(RUN, { kind: "steer", body: { text: "Again.", message_id: "two" } });
+  await run.settled("ended");
+  assert.equal(asked.length, 1);
+  assert.equal((await served(run)).status, "completed");
+});
+
+test("one wake whose mounted computer cannot end is heard once with the next message", { timeout: 120_000 }, async t => {
+  const { mountedStaysEnd } = await import("../dist/computer-lost.js");
+  const run = await sandboxRun(t, { needs: ["git"] }), asked = [];
+  await run.start("runner-b", scriptedOrigin([{ say: "ready" }, { say: "woke" }, { say: "continued" }], asked));
+  await run.settled("ended");
+  run.hooks.computerForClaim = () => { throw new Error(mountedStaysEnd); };
+  await wake(run, 1);
+  await run.settled("stopped");
+  assert.equal(asked.length, 1);
+  assert.deepEqual(await firingOf(run, 1), ["skipped", TOLD_AT_NEXT_OPENING]);
+  const { factoryRunsPage } = await import("../dist/factory-runs.js");
+  const page = await factoryRunsPage(run.server, new URL("https://run.test/v2/runs?scope=needs_person"), {},
+    rows => Promise.all(rows.map(({ id }) => summaryOverStore(run.server, id, { origin: "https://run.test", serverSecrets: () => [] }))));
+  assert.deepEqual(page.runs.map(row => row.run_id), [RUN]);
+  delete run.hooks.computerForClaim;
+  await run.server.runs.reopen(RUN, { kind: "steer", body: { text: "Continue.", message_id: "after-wake" } });
+  await run.settled("ended");
+  assert.equal(asked.length, 3, "the opening, the waiting wake, and the message");
+  assert.deepEqual(asked.map(call => JSON.stringify(call.messages).split("Wake 1.").length - 1), [0, 1, 1]);
+  assert.match(JSON.stringify(asked.at(-1).messages), /Continue\./);
+  assert.deepEqual(await firingOf(run, 1), ["sent", null]);
 });

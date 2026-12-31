@@ -1279,7 +1279,7 @@ async function usageReadsAhead(store: Store, runId: string): Promise<void> {
   await operatorDecisions(store, runId);
   // Read whether the build asks for them or not: a read the build makes and this did not is a miss.
   await decisionsOverStore(store, runId, BACKGROUND_CONTEXT).catch(() => undefined);
-  if (store.computerIntervals && (await store.computerIntervals.forRun(runId)).some(row => row.kept && row.kind === "sandbox")) await store.settings.get(SAVE_TIME + runId);
+  if (store.computerIntervals && (await store.computerIntervals.forRun(runId)).some(row => row.kind === "sandbox")) await store.settings.get(SAVE_TIME + runId);
   if (store.runAttempts) await store.runAttempts.forRun(runId);
 }
 
@@ -1495,7 +1495,7 @@ async function usageIn(snapshot: Store, runId: string, boundaries?: readonly Usa
   // Its claims' attempts in the same snapshot; a store that keeps none (a test's) reads as a run of no attempts.
   const attempts = snapshot.runAttempts ? await snapshot.runAttempts.forRun(runId) : [];
   // Exclude saves from usage while retaining provider timestamps.
-  const saves = rows.some(row => row.kept && row.kind === "sandbox") && await snapshot.settings.get(SAVE_TIME + runId) as SaveTime[] | undefined;
+  const saves = rows.some(row => row.kind === "sandbox") && await snapshot.settings.get(SAVE_TIME + runId) as SaveTime[] | undefined;
   const measured = !saves ? rows : rows.flatMap(row => {
     const spans: ComputerIntervalRow[] = [];
     let start = row.startedAt, booked = row.bookedMs;

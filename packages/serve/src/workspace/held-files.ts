@@ -305,6 +305,7 @@ export function heldFilesWorkspace(ws: Workspace, redact: Redact, shared: HeldFo
     get process() {
       return ws.process;
     },
+    ...(ws.mountPath === undefined ? {} : { mountPath: ws.mountPath }),
     mountSpec: () => ws.mountSpec(),
     ...(ws.around ? { around: { root: heldFilesWorkspace(ws.around.root, redact, undefined, said), cwd: heldFilesWorkspace(ws.around.cwd, redact, undefined, said) } } : {}),
     // The computer mounts the same folder: its Workspace reads and keeps the same files' tails and turns.

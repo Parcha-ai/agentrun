@@ -28,16 +28,19 @@ const sinceOf = (kept: unknown, turn: number | undefined): number | undefined =>
   return of === turn && typeof since === "number" && Number.isFinite(since) ? since : undefined;
 };
 
-type Waiting = { readonly runId: string; readonly turn: number | undefined; readonly now: number };
+type Waiting = { readonly runId: string; readonly turn: number | undefined; readonly now: number; readonly mounted?: true };
 
 /** What a run fails its start with while its last computer stands: the words of a wait, or of the run's end once the turn
  *  has waited its time. `first`: this try began the wait. */
-export async function olderWait(settings: Pick<Settings, "get" | "put">, { runId, turn, now }: Waiting): Promise<{ readonly words: string; readonly first: boolean }> {
+export async function olderWait(settings: Pick<Settings, "get" | "put">, { runId, turn, now, mounted }: Waiting): Promise<{ readonly words: string; readonly first: boolean; readonly leftMs: number }> {
   const key = olderComputerKeyOf(runId);
   const since = sinceOf(await settings.get(key), turn);
-  if (since !== undefined) return { words: now - since >= OLDER_WAIT_MS ? olderStaysEnd : olderWaitsEnd, first: false };
-  await settings.put(key, { since: now, ...(turn === undefined ? {} : { turn }) });
-  return { words: olderWaitsEnd, first: true };
+  if (since !== undefined) {
+    const leftMs = Math.max(0, since + OLDER_WAIT_MS - now);
+    return { words: leftMs ? olderWaitsEnd : olderStaysEnd, first: false, leftMs };
+  }
+  await settings.put(key, { since: now, ...(mounted && { mounted }), ...(turn === undefined ? {} : { turn }) });
+  return { words: olderWaitsEnd, first: true, leftMs: OLDER_WAIT_MS };
 }
 
 /** How long the run waits before its next try: half as long as it has waited already, `leastMs` at least, and never past

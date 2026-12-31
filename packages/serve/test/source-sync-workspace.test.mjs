@@ -236,3 +236,20 @@ test("What the server keeps for an agent lies in a folder of its own.", async t 
     await after.end();
   }
 });
+
+test("source publication and placement wait for a kept mount covering their destination", async t => {
+  const p = await fixture(t), disk = "dsk-1111111111111111", region = "aws-us-east-1", agentId = "agent-one";
+  await saveArchilSettings(p.store, { region, s3Url: "https://s3.example.test" });
+  await storeAgentDisk(p.store, agentId, { diskId: disk });
+  const control = archilControlFetch({ strict: true, disks: [{ id: disk }] });
+  const options = { ...p, env: { ARCHIL_API_KEY: "fake-test-key" }, control: { ...control, makeDisk: () => new FakeArchilDisk() } };
+  const { keptKeyOf } = await import("../dist/workspace/computer-kept.js");
+  const { agentKey } = await import("../dist/workspace/paths.js");
+  const key = keptKeyOf("other");
+  await p.store.settings.put(key, { provider: "daytona", kind: "sandbox", id: "c1", name: "c1", epoch: 1, until: Date.now() + 60_000,
+    folder: "archil", disk, mountSave: { agent: agentId, workspace: null, path: agentKey(agentId), since: Date.now(), next: Date.now() } });
+  await assert.rejects(sourceWorkspace(p.store, agentId, options), { code: "home_busy" });
+  await assert.rejects(openRunPlacement(p.store, { agentId, runId: "next", launch: {} }, options), { code: "home_busy" });
+  await p.store.settings.remove(key);
+  await (await sourceWorkspace(p.store, agentId, options)).end();
+});

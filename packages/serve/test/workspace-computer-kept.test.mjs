@@ -4422,13 +4422,15 @@ test("the time a computer is kept past its run's end for files that end could no
 });
 
 for (const [how, last] of [["the run ends", true], ["the run parks", false]])
-  test(`a sandbox that mounts the folder, kept for files the last save left and taken back by the next message, answers that the folder is saved only where a save was made: ${how}`, async (t) => {
+  test(`a fresh sandbox follows the last save of a kept mount: ${how}`, async (t) => {
     const { withArchilRegion } = await import("../dist/archil-settings.js");
     const { runnerCloseOf } = await import("../dist/workspace/open-commands.js");
     const { one, computer, claim, workspace, providers } = await regionalBox(t);
     await computer.release();
     const { client } = one.account.computer;
     const call = client.call;
+    const caps = one.account.provider.capabilities();
+    one.account.provider.capabilities = () => ({ ...caps, lifetime: "vendor" });
     let [away, saves] = [true, 0];
     one.store.runs.launch = NO_SECRETS;
     client.call = (method, ...rest) => (method === "mount.sync" ? (saves++, Promise.resolve({ ok: true, value: { exitCode: away ? 1 : 0 } })) : call.call(client, method, ...rest));
@@ -4441,7 +4443,9 @@ for (const [how, last] of [["the run ends", true], ["the run parks", false]])
     await a.release();
     [away, saves] = [false, 0];
     const b = await turn(7);
-    assert.deepEqual([creates(one.account).at(-1), b.savedBeside, b.savedWhole], ["c2", "c2", undefined], "the same one, its note standing until a save landed");
+    assert.deepEqual([creates(one.account).at(-1), b.savedBeside, b.savedWhole, saves], ["c3", undefined, "c2", 1]);
+    assert.ok(deletes(one.account).includes("c2"));
+    saves = 0;
     assert.deepEqual([await b.finalSync.sync(last ? { last: true } : undefined), saves], last ? [{ ok: true, value: undefined }, 1] : [undefined, 0]);
     await b.release();
   });

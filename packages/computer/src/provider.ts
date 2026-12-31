@@ -663,6 +663,8 @@ export type ReleaseHow = "stop" | "delete" | "detach";
  * deletes it only where no later claim has taken it. A provider with no persistence has no agent's computer to fence.
  */
 export interface ReleaseContext extends CallContext {
+	/** End a run's computer without another save of its shared disk. Applies to delete alone. */
+	readonly discardUnsaved?: boolean;
 	claim?: ComputerClaim;
 	/** Scoped recovery can make one release request under its current terminal-run check. */
 	oneAttempt?: boolean;

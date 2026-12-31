@@ -1,11 +1,15 @@
-import type { ComputerClient, ComputerProvider } from "@parcha/agentrun-computer";
+import { randomUUID } from "node:crypto";
+import { type ComputerClient, type ComputerProvider, RUN_LABEL } from "@parcha/agentrun-computer";
+import { workspaceDiskKey } from "../archil-settings.js";
+import { MOUNT_TTL_MS } from "./archil-claim.js";
+import { leaveMountRevoke } from "./mount-revoke-left.js";
 import { wakeOf } from "../run-wakes.js";
 import { logLine } from "../print.js";
 import { lostNote } from "../runner/final-sync.js";
 import type { Redact } from "../runner/redact.js";
 import { FINAL_STATES, KEEP_FOR, RUNNER_STALE_MS, type RunRow, type Store } from "../store/store.js";
 import type { CopyLostNote } from "../store/journal/storage.js";
-import { bounded, deleteKept, dropUnsaved, endedOrRevoked, endingSave, endKept, type Kept, KEPT_DELETE_MS, KEPT_METHODS, keptBy, type KeptHolder, type KeptMountRevoke, type KeptSettings, keptPastEnd, leftPaths, ownUntil, readKept, recordedDaemon, savedByRunner, stillKept, takeForSave, type UnsavedNote, unsavedKeepKeyOf, unsavedKeepOver, unsavedRuns, unsavedSealed, unsavedSince, untakeKept } from "./computer-kept.js";
+import { bounded, deleteKept, dropUnsaved, endedOrRevoked, endingSave, endKept, type Kept, KEPT_DELETE_MS, KEPT_METHODS, keptBy, keptKeyOf, type sweepKept, type KeptHolder, type KeptMountRevoke, type KeptSettings, keptPastEnd, leftPaths, ownUntil, readKept, recordedDaemon, savedByRunner, stillKept, takeForSave, type UnsavedNote, unsavedKeepKeyOf, unsavedKeepOver, unsavedRuns, unsavedSealed, unsavedSince, untakeKept } from "./computer-kept.js";
 import { heldFolderStore } from "./held-files.js";
 import { UnreadableFolderLaunch } from "./server-run-workspace.js";
 import { folderBack } from "./shared-copy.js";
@@ -62,6 +66,13 @@ async function saveKept(deps: KeptSaveDeps, runId: string, bounds: Bounds, of: (
   let waited: { readonly epoch: number; readonly until: number } | undefined;
   for (;;) {
     const [run, kept] = await Promise.all([runs.get(runId), readKept(settings, runId)]);
+    if (kept?.mountSave && !kept.ended) {
+      of(kept);
+      const result = await mountedSave({ ...deps, settings, runs, now: await sealedKeys.clock() }, runId, kept, run, "retry", bounds);
+      if (result === "edited") why("changed_on_disk");
+      if (result === "busy") why("another_saves");
+      return result === "saved" ? "saved" : result === "none" ? "none" : "not_saved";
+    }
     if (gone(run)) return "none";
     if (!over(run) || (waited && run.epoch !== waited.epoch)) return kept || waited ? "taken_back" : "none";
     const now = await sealedKeys.clock(), stay = kept && await keptPastEnd(settings, run, runId, kept, now);
@@ -148,8 +159,7 @@ async function saveOut(deps: KeptSaveDeps, run: RunRow, kept: Kept, withinMs: nu
     bounds.signal?.removeEventListener("abort", stopped);
   }
 }
-async function copied(deps: KeptSaveDeps, run: RunRow, kept: Kept, provider: ComputerProvider, disk: FolderStore | undefined, { signal, moved, deleted }: { readonly deleted: ReadonlySet<string>; readonly signal: AbortSignal; readonly moved: () => void }, late: (rest: Promise<unknown>) => void): Promise<string | CopyLostNote | undefined> {
-  const { runs, settings } = deps.store;
+async function copied(deps: KeptSaveDeps | undefined, run: RunRow, kept: Kept, provider: ComputerProvider, disk: FolderStore | undefined, { signal, moved, deleted }: { readonly deleted: ReadonlySet<string>; readonly signal: AbortSignal; readonly moved: () => void }, late: (rest: Promise<unknown>) => void): Promise<string | CopyLostNote | undefined> {
   const cut = new Promise<"time">((resolve) => (signal.aborted ? resolve("time") : signal.addEventListener("abort", () => resolve("time"), { once: true })));
   const found = await Promise.race([cut, provider.attach({ id: kept.id }, { signal })]);
   if (found === "time" || !found.ok) return found === "time" ? "time" : "no_computer";
@@ -165,6 +175,8 @@ async function copied(deps: KeptSaveDeps, run: RunRow, kept: Kept, provider: Com
       const synced = await client.call("mount.sync", {}, { signal });
       return synced.ok && synced.value.exitCode === 0 ? undefined : signal.aborted ? "time" : "sync_failed";
     }
+    if (!deps) return "no_disk";
+    const { runs, settings } = deps.store;
     const sealed = await unsavedSealed(settings, unsavedKeepKeyOf(run.agentId, run.id));
     const redact = sealed === undefined ? undefined : await deps.redactFor(run.id, sealed);
     if (!redact) return "held_unknown";
@@ -235,9 +247,13 @@ export function startKeptSaves(deps: KeptSavesDeps): { look(): Promise<void>; cl
       if (cut.signal.aborted) return;
       // A purge clears the reasons even during a save. A pickup-only keep also lacks them, so check the run.
       if (!await settings.get(KEEP_FOR + runId) && gone(await deps.store.runs.get(runId))) { await deps.sweep(runId); continue; }
-      if (under.has(runId)) continue;
       const kept = await readKept(settings, runId);
-      if (kept && (kept.ending || kept.until <= await deps.store.sealedKeys.clock())) await deps.sweep(runId);
+      if (kept?.mountSave) {
+        const now = await deps.store.sealedKeys.clock();
+        if (kept.ended || kept.ending || kept.until <= now || await locked(settings, kept)) await deps.sweep(runId);
+        else if (!under.has(runId) && !edited && under.size < atOnce && kept.mountSave.next <= now) begin(runId);
+      } else if (under.has(runId)) continue;
+      else if (kept && (kept.ending || kept.until <= await deps.store.sealedKeys.clock())) await deps.sweep(runId);
       else if (kept && !edited && under.size < atOnce && (again.get(runId) ?? 0) <= Date.now() && (kept.taking === undefined || (await saverGone(deps, kept)))) begin(runId);
     }
   };
@@ -249,4 +265,140 @@ export function startKeptSaves(deps: KeptSavesDeps): { look(): Promise<void>; cl
     await bounded(SAVES_CLOSE_MS, Promise.all([looking, ...under.values()]).then(() => {})).catch(() => undefined);
   }
   return { look, close };
+}
+
+type MountedDeps = Parameters<typeof sweepKept>[0];
+const MINUTE = 60_000;
+async function locked(settings: KeptSettings, kept: Kept) {
+  const disk = await settings.get(workspaceDiskKey(kept.mountSave!.workspace)) as { diskId?: string; removing?: boolean } | undefined;
+  return disk?.removing === true && disk.diskId === kept.disk;
+}
+
+const nextSave = (since: number, now: number) => {
+  const minutes = (now - since) / MINUTE;
+  return since + MINUTE * (minutes < 1 ? 1 : minutes < 2 ? 2 : minutes < 5 ? 5 : 15 + 10 * Math.floor((minutes - 5) / 10));
+};
+
+export async function sweepMounted(deps: MountedDeps, runId: string, kept: Kept, run: RunRow | undefined) {
+  if (!kept.ending && !gone(run) && run.startedAt === kept.started && deps.now < kept.until && !await locked(deps.settings, kept))
+    return kept.until;
+  const result = await mountedSave(deps, runId, kept, run, "sweep");
+  return result === "busy" ? deps.now + 1000 : result === "saved" ? "ended" : result;
+}
+
+async function within<T>(ms: number, work: (signal: AbortSignal) => Promise<T>, stop?: AbortSignal): Promise<T | undefined> {
+  const cut = new AbortController();
+  let value: T | undefined;
+  try {
+    await bounded(Math.max(1, ms), work(cut.signal).then(found => { value = found; }), stop);
+    return value;
+  } catch {
+    return undefined;
+  } finally {
+    cut.abort();
+  }
+}
+
+/** A folder is mounted again once the computer kept for it has ended. */
+async function endedAtProvider(provider: ComputerProvider, runId: string, kept: Kept, signal: AbortSignal) {
+  const result = provider.gone
+    ? await provider.gone({ id: kept.id, name: kept.name }, { signal })
+    : await provider.list({ [RUN_LABEL]: runId }, { signal, starting: true });
+  if (!result.ok) {
+    if (result.error.code === "refused") return "refused" as const;
+    return result.error.code === "gone" || result.error.code === "not_found" ? true : undefined;
+  }
+  return typeof result.value === "boolean" ? result.value : !result.value.some(one => one.ref.id === kept.id);
+}
+
+type Purpose = "retry" | "sweep" | "message" | "another_run";
+export async function mountedSave(deps: MountedDeps, runId: string, kept: Kept, run: RunRow | undefined, purpose: Purpose, bounds?: Bounds) {
+  const { settings, now } = deps, key = keptKeyOf(runId), save = kept.mountSave!;
+  const began = Date.now();
+  const note = unsavedKeepKeyOf(save.agent, runId);
+  const discard = gone(run) || run.startedAt !== kept.started || await locked(settings, kept) || kept.ending && !save.how;
+  const how = save.how ?? (discard ? "deleted" : now >= kept.until ? "expired" : purpose === "message" || purpose === "another_run" ? purpose : undefined);
+  if (!how && (!over(run) || purpose === "sweep")) return "none";
+  if ((save.busyUntil ?? 0) > now && !(discard && !save.how)) return "busy";
+  const provider = await within(5000, () => deps.providerOf(kept.provider, kept.region));
+  const bound = Math.min(deps.deleteMs ?? 5000, 5000);
+  const owner = randomUUID();
+  let row = kept;
+  const write = async (next: Kept) => {
+    if (!await settings.replaceIf(key, row, next)) return false;
+    row = next;
+    return true;
+  };
+  const hasDeadline = typeof save.deadline === "number" && Number.isFinite(save.deadline) && save.deadline > 0;
+  const busy = { ...save, owner, busyUntil: now + 90_000, ...(!hasDeadline && { warned: true as const }), ...(discard && { how: "deleted" as const }) };
+  if (!await write({ ...kept, mountSave: busy })) return "busy";
+  if (!hasDeadline && !save.warned) deps.log?.(logLine("unsaved_files_no_deadline", { level: "warn", run: runId, provider: kept.provider }));
+  const wait = async (why: string) => {
+    const { busyUntil, owner: _owner, ...rest } = row.mountSave!;
+    await write({ ...row, mountSave: { ...rest, next: nextSave(save.since, now) } });
+    return why;
+  };
+  if (!provider && !how) return wait("unreachable");
+  let saved = save.saved;
+  if (provider && !discard && !kept.ending && run) {
+    const was = await settings.get(note) as UnsavedNote | undefined;
+    if (was?.edited && !how) return wait("none");
+    const left = await leftPaths(settings, runId, "pickup");
+    if (left.size || was?.edited) {
+      if (was && !was.edited) await settings.replaceIf(note, was, { ...was, edited: true });
+      if (!how) return wait("edited");
+    } else {
+      const max = Math.min(MINUTE, (bounds?.deadline ?? Infinity) - Date.now(), how ? MINUTE : kept.until - now);
+      if (max <= 0 || bounds?.signal?.aborted) return wait("not_saved");
+      const made = recordedDaemon(provider, kept.id, kept.methods === KEPT_METHODS ? kept.daemon : undefined);
+      saved = await within(max, async signal => {
+        if (!await stillKept(settings, runId, row) || signal.aborted || gone(await deps.runs.get(runId)) || await locked(settings, row)) return false;
+        return await copied(undefined, run, row, made, undefined, { signal, moved() {}, deleted: new Set() }, () => {}) === undefined;
+      }, bounds?.signal) || undefined;
+      if (!saved && !how) return wait("not_saved");
+    }
+  }
+  const reason = how ?? "saved";
+  if (!await write(endingSave({ ...row, mountSave: { ...busy, how: reason, ...(saved && { saved: true }) } }))) return "busy";
+  let revoked = save.revoked || (now >= save.since + MOUNT_TTL_MS ? true as const : undefined);
+  if (!revoked && deps.revokeMount) {
+    revoked = await within(bound, async signal => { await deps.revokeMount!(runId, kept, signal); return true as const; });
+    if (revoked && !await write({ ...row, mountSave: { ...row.mountSave!, revoked } })) return "busy";
+  }
+  let retryRevoke = false;
+  if (!revoked) {
+    await leaveMountRevoke(settings, runId, { disk: kept.disk!, epoch: kept.epoch, until: now, ...(kept.region && { region: kept.region }) })
+      .catch(() => {
+        retryRevoke = true;
+        deps.log?.(logLine("unsaved_files_revoke_failed", { level: "warn", run: runId }));
+      });
+  }
+  let goneAtHost = !provider ? undefined : save.released ? await within(bound, signal => endedAtProvider(provider, runId, kept, signal)) : false;
+  if (provider && goneAtHost === false) {
+    const released = await within(bound, signal => provider.release({ id: kept.id, name: kept.name }, "delete",
+      { signal, discardUnsaved: true }));
+    if (!released?.ok && released?.error.code === "refused") {
+      const absent = await within(bound, signal => endedAtProvider(provider, runId, kept, signal));
+      goneAtHost = absent === true ? true : "refused";
+    } else {
+      if (!await write({ ...row, mountSave: { ...row.mountSave!, released: true } })) return "busy";
+      goneAtHost = released && !released.ok && (released.error.code === "not_found" || released.error.code === "gone")
+        || await within(bound, signal => endedAtProvider(provider, runId, kept, signal));
+    }
+  }
+  if (goneAtHost !== true) {
+    if (!revoked || !hasDeadline || now < save.deadline! + 5 * MINUTE)
+      return wait(goneAtHost === "refused" ? "refused" : "unconfirmed");
+    saved = undefined;
+  }
+  if (retryRevoke) return wait("revoke_pending");
+  if (saved && over(run)) await deps.runs.folderSavedAfterEnd?.({ runId, epoch: run.epoch - 1 },
+    { words: "The run's folder is saved.", computer: kept.id, at: Date.now(), parked: run.state === "parked" });
+  const { ending, ...rest } = row;
+  if (!await write({ ...rest, mountSave: { ...rest.mountSave!, saved }, ended: true })) return "busy";
+  deps.log?.(logLine("unsaved_files_keep_over", { run: runId, provider: kept.provider, how: goneAtHost === true ? reason : "not_confirmed",
+    seconds: Math.max(0, Math.round((now - save.since + (Date.now() - began)) / 1000)), ...(save.overlap && { overlap: "yes" }), ...(!revoked && { key_left: "yes" }) }));
+  await deps.deleted?.(kept.provider, kept.id);
+  await dropUnsaved(settings, runId, note, kept);
+  return goneAtHost !== true ? "not_confirmed" : saved ? "saved" : "ended";
 }

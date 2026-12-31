@@ -392,6 +392,7 @@ function thisServers(provider: ComputerProvider, store: JanitorDeps["store"], ou
     if (!settings) return false;
     const row = keptOf(await settings.get(keptKeyOf(run.id)));
     if (!row || row.id !== info.ref.id) return false;
+    if (row.mountSave && !row.ended) return true;
     const now = await store.sealedKeys.clock();
     return (await keptPastEnd(settings, run, run.id, row, now)).until > now;
   };
@@ -431,6 +432,7 @@ function thisServers(provider: ComputerProvider, store: JanitorDeps["store"], ou
        *  (finishedKept). */
       let finished: (() => Promise<unknown>) | undefined;
       if (keep && keeps) {
+        if (keptOf(keep.value)?.mountSave) return fail("refused", "The mounted computer is still kept.");
         const { runId, value } = keep;
         if (candidate && !(await stillTerminal(store, candidate))) return fail("refused", "its run could no longer be confirmed terminal and unheld, so the keep was left");
         // A later park can reuse the same id in a different account between listing and marking.
@@ -647,7 +649,7 @@ export async function sweepServerComputers(deps: Pick<JanitorDeps, "store" | "co
  *  by name, on the disk its row names (the park's), with this server's Archil key read as the claims read it
  *  (archil-key.ts): no run lookup, so a run deleted since, or an agent whose disk changed, still has it removed. A row
  *  that names no disk has none removed, said on `log`, and its credential ends at its ttl. Past its keep's time plus
- *  MOUNT_TTL_MS, by `now` (the store's clock, the one `until` was stamped on), no remove is asked: the credential was
+ *  MOUNT_TTL_MS, by `now` (the store's clock, the one `until` was stamped on), only verified removes are asked. The credential was
  *  minted before the park, so it has ended at its ttl. `signal` cuts its calls to Archil (the janitor's bound passed).
  *  Throws where the remove failed, or this server's Archil settings are gone. */
 export function keptMountRevoke(deps: {
@@ -658,14 +660,15 @@ export function keptMountRevoke(deps: {
   readonly sealKey: Buffer | undefined;
   readonly mountControl?: JanitorDeps["mountControl"];
   readonly log?: (line: string) => void;
-}, now: () => Promise<number>, secrets?: Set<string>): (runId: string, kept: Pick<Kept, "epoch" | "until" | "disk" | "region">, signal?: AbortSignal) => Promise<void> {
+}, now: () => Promise<number>, secrets?: Set<string>): (runId: string, kept: Pick<Kept, "epoch" | "until" | "disk" | "region" | "mountSave">, signal?: AbortSignal) => Promise<void> {
   return async (runId, kept, signal) => {
     const { disk } = kept;
     if (disk === undefined) {
       deps.log?.(`the computer janitor removed no mount credential of run ${runId}: its kept computer held the run's folder on Archil, but its row names no disk, so the credential lapses at its ttl`);
       return;
     }
-    if ((await now()) >= kept.until + MOUNT_TTL_MS) return;
+    const verify = deps.verify || !!kept.mountSave;
+    if (!verify && (await now()) >= kept.until + MOUNT_TTL_MS) return;
     const archil = await loadArchilSettings({ settings: deps.settings }, deps.env);
     if (!archil) throw new Error("its mount credential was not removed: this server's Archil settings are gone");
     const account = await archilAccount(kept.region ?? archil.region, {
@@ -675,7 +678,7 @@ export function keptMountRevoke(deps: {
     const options = { ...account.control, disk }, context = signal ? { signal } : {};
     const removed = await removeRunMountTokens(options, runId, kept.epoch, context);
     const listed = async () => (await listTokenUsers(options, context)).some(user => removed.includes(user.identifier));
-    if (deps.verify && removed.length && await listed()) {
+    if (verify && removed.length && await listed()) {
       await timers.setTimeout(3000, undefined, context);
       if (await listed()) throw new Error("The disk still lists the removed mount credential.");
     }
@@ -954,7 +957,7 @@ export function startJanitor(deps: JanitorDeps): { readonly first: Promise<void>
       await importKeepers();
     });
   const first = once();
-  const saving = deps.computers.keepsUnsaved ? keptSaveDeps(deps) : undefined;
+  const saving = keptSaveDeps(deps);
   const saves = saving && startKeptSaves({ ...saving, sweep: (runId) => sweepKeptComputers({ ...deps, leftStart, only: runId }, new Set()) });
   void saves?.look();
   const timer = setInterval(() => void (cut.signal.aborted || running || once()), deps.everyMs ?? JANITOR_EVERY_MS);

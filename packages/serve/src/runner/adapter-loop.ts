@@ -39,7 +39,7 @@ import { proxyAnswerOf } from "../timeline/legacy-cap-refusal.js";
 import { raiseFollowUpId, windDownOf } from "../run-view.js";
 import { saysCause } from "../end-evidence.js";
 import { type PassingRefusal, passingRefusal } from "../computer-capacity.js";
-import { olderStaysEndMessage, olderWaits } from "../computer-lost.js";
+import { mountedStaysEnd, olderStaysEndMessage, olderWaits } from "../computer-lost.js";
 import { computerStartRefused, errorOfRow } from "../run-failure.js";
 import { RUN_COMPUTER_REFUSED_RESUMES } from "./run-death.js";
 import { raisedAllowancesOf, runLimitsOf, type RunLimits } from "../run-limits.js";
@@ -2659,11 +2659,12 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           const waits = olderWaits(said(error));
           // Past the time of that wait, or the tries for a refused one, a run that wakes itself rests, and its next wake
           // asks again.
-          const over = passing !== undefined ? triesUsed(claim) : olderStaysEndMessage(said(error)) !== undefined;
+          const mountStayed = said(error) === mountedStaysEnd;
+          const over = passing !== undefined ? triesUsed(claim) : mountStayed || olderStaysEndMessage(said(error)) !== undefined;
           if (over && !stopReason && !gate.sealed && !deps.signal.aborted) {
             await Promise.all([...opening.phaseWrites]);
             const entries = await entriesOf(gate.journal, ROOT_CONVERSATION_ID, context);
-            if (everWoke(entries)) return await writeEnd(harness, await harness.root(context), gate, noComputerEnd(said(error), entries), []);
+            if (everWoke(entries) || mountStayed) return await writeEnd(harness, await harness.root(context), gate, noComputerEnd(said(error), entries), []);
           }
           if (!stopReason && !gate.sealed && !deps.signal.aborted && (waits || passing !== undefined || (claim.from === "running" && computerStartRefused(said(error))))) {
             await Promise.all([...opening.phaseWrites]);

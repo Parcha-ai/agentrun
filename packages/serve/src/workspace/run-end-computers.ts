@@ -326,6 +326,11 @@ export function runEndComputers(deps: RunEndComputersDeps): (claim: Pick<Claim, 
   const leftForRaise = async (runId: string, epoch: number): Promise<{ readonly id: string; readonly leftMs: number } | false | undefined> => {
     try {
       const kept = await readKept(store.settings, runId);
+      if (kept?.mountSave && !kept.ended && kept.epoch <= epoch) {
+        const leftMs = kept.until - await store.sealedKeys.clock();
+        if (kept.ending || leftMs <= 0) await endPurged(runId);
+        return { id: kept.id, leftMs };
+      }
       if (!kept || kept.ending || kept.ended || (kept.taking !== undefined && !savedByRunner(kept)) || kept.epoch > epoch) return undefined;
       const now = await store.sealedKeys.clock();
       const leftMs = (await keptPastEnd(store.settings, await store.runs.get(runId), runId, kept, now)).until - now;
@@ -412,9 +417,9 @@ export function runEndComputers(deps: RunEndComputersDeps): (claim: Pick<Claim, 
     // could not even be read names no machine, so none of the run's is deleted here, and the janitor's sweep ends them.
     const held = await leftForRaise(runId, epoch);
     if (held === false) return;
-    if (held) watchForCancel({ runId, epoch, startedAt }, held.leftMs);
+    if (held && held.leftMs > 0) watchForCancel({ runId, epoch, startedAt }, held.leftMs);
     // The note names one keep, so one left behind matches no other: a failed remove holds up nothing.
-    else await Promise.resolve().then(() => store.settings.remove(capKeepKeyOf(runId))).catch(() => undefined);
+    if (!held) await Promise.resolve().then(() => store.settings.remove(capKeepKeyOf(runId))).catch(() => undefined);
     const marked = held ? { kind: "left" as const, id: held.id } : await endingKept(store.settings, runId, epoch, startedAt);
     if (marked.kind === "unmarked") {
       log(`run ${runId} is over, but its kept computer's row could not be marked ending (${marked.why}): ${marked.id === undefined ? "no computer of the run is let go here, and the computer janitor's next sweep ends them" : `${marked.id} is left for its row's time, which ends it`}`);

@@ -9,6 +9,7 @@ import type { Store } from "../store/store.js";
 import { archilDisk, type ArchilDiskOptions, type ArchilDisk } from "../workspace/archil-disk.js";
 import { archilAccount } from "../workspace/archil-key.js";
 import { archilWorkspace } from "../workspace/archil.js";
+import { requireFreeFolder } from "../workspace/computer-kept.js";
 import { openBeneath } from "../workspace/beneath.js";
 import { localWorkspace } from "../workspace/local.js";
 import { serverFilesOn } from "../store/server-files.js";
@@ -124,7 +125,9 @@ async function backend(store: SourceStore, agentId: string, options: SourceWorks
  * resolver's closure; no secret or large snapshot is written to settings. Mode 2 never falls back to local files. */
 export async function sourceWorkspace(store: SourceStore, agentId: string, options: SourceWorkspaceOptions, target: RunTarget = {}): Promise<SourceWorkspace> {
   const place = await backend(store, agentId, options, target);
-  const workspace = place.open(serverKey(sourceSnapshotsKey(agentId), place.serverFiles));
+  const key = serverKey(sourceSnapshotsKey(agentId), place.serverFiles);
+  if (!target.readOnly && place.launchDisk) await requireFreeFolder(store.settings, place.launchDisk.diskId, key);
+  const workspace = place.open(key);
   return { mode: place.mode, workspace: target.readOnly ? readOnlyWorkspace(workspace) : workspace,
     ...(place.launchDisk ? { launchDisk: place.launchDisk } : {}), end: place.end };
 }
@@ -294,6 +297,7 @@ export async function openRunPlacement(store: SourceStore & Pick<Store, "runs">,
   if (await store.runs.get(target.runId)) throw new SnapshotError("unsafe_resume", "An admitted run's project cannot be prepared again.");
   const place = await backend(store, target.agentId, options, target), key = runKey(target.agentId, target.runId);
   const controlKey = serverKey(sourceRunControlKey(target.agentId, target.runId), place.serverFiles);
+  if (place.launchDisk) await requireFreeFolder(store.settings, place.launchDisk.diskId, key);
   const workspace = place.open(key), control = place.open(controlKey);
   const existing = await workspace.list("").catch(error => { if (error instanceof WorkspaceError && error.code === "NOT_FOUND") return []; throw error; });
   if (existing.length && (!target.launch.filesPlaced || existing.some(entry => entry.name !== "inputs" || entry.kind !== "dir"))) {

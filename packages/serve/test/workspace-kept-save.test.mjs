@@ -1,3 +1,4 @@
+import { besideNoteOf } from "../dist/store/store.js";
 import { SERVER_FILES_FLOOR } from "../dist/runner/presence.js";
 import { serverFilesKey } from "../dist/store/server-files.js";
 import { serverStoreOnTarget } from "./store-target.mjs";
@@ -152,7 +153,10 @@ async function editedMount(t, one, edit) {
 }
 test("an edited mount stays without another sync until expiry", async t => {
   const one = await keptRun(t, { mount: new FakeArchilDisk() });
-  await editedMount(t, one, () => byPerson(one, "last.txt", "edited"));
+  await editedMount(t, one, async () => {
+    one.disk.files.set(ROOT + "/last.txt", Buffer.from("edited"));
+    await one.store.settings.put(besideNoteOf("run-1") + "left:edit", "last.txt");
+  });
   assert.equal(one.text("last.txt"), "edited");
   await sweepAt(one, one.clock.now + 1);
   assert.deepEqual(one.account.calls, [["create", "c1"], ["delete", "c1"]]);
@@ -230,9 +234,23 @@ for (const how of ["question with saves off", "question with saves on", "wake", 
     await check(false);
     await one.end(next);
   });
+test("a mounted folder refuses writes and deletes until the computer ends", async t => {
+  const { one, api } = await diskRun(t, true), file = "/workspace/disk/files/" + ROOT + "/";
+  one.disk.files.set(ROOT + "/draft", Buffer.from("old"));
+  refused(await api("PUT", file + "draft", { content: "edit" }));
+  refused(await api("PUT", file + "moved", { content: "old" }));
+  refused(await api("DELETE", file + "draft"));
+  assert.equal(one.text("draft"), "old");
+  assert.equal(await one.save(), "saved");
+  assert.equal((await api("PUT", file + "moved", { content: "new" })).status, 200);
+  assert.equal((await api("DELETE", file + "draft")).status, 204);
+  await one.sweep();
+  assert.equal(one.text("moved"), "new");
+  assert.equal(one.text("draft"), undefined);
+});
 test("an uncertain mount edit stops showing saving when no sync will be tried", async t => {
   const { one, api } = await diskRun(t, true), read = async () => (await api("GET", "/runs/run-1")).body;
-  assert.equal(typeof await reserve(one, "other.txt"), "function");
+  await one.store.settings.put(besideNoteOf("run-1") + "left:edit", { path: "other.txt" });
   assert.equal((await read()).saving.state, "saving");
   const now = await one.store.sealedKeys.clock();
   t.mock.method(one.store.sealedKeys, "clock", async () => now + 60_001);
@@ -266,16 +284,16 @@ test("an unconfirmed disk edit blocks a background save across runners", async t
   assert.equal((await edit).status, 200);
   assert.deepEqual([result, (await one.row())?.id, one.account.calls.length, one.text("last.txt")], ["not_saved", "c1", 1, "edited"]);
 });
-test("a message takes back two unsaved mounted files beside a file edited through the API", async t => {
+test("a message mounts a fresh folder after a recorded edit rules out a save", async t => {
   const { one, api } = await diskRun(t, true), file = "/workspace/disk/files/" + ROOT + "/third.txt";
-  await editedMount(t, one, async () => assert.equal((await api("PUT", file, { content: "edited" })).status, 200));
+  await editedMount(t, one, async () => {
+    one.disk.files.set(ROOT + "/third.txt", Buffer.from("edited"));
+    await one.store.settings.put(besideNoteOf("run-1") + "left:edit", "third.txt");
+  });
   assert.equal((await api("POST", "/runs/run-1/messages", { content: "Continue." })).status, 202);
   const next = await one.turn("runner-b", "run-1", "acme");
-  assert.equal(next.got.savedBeside, "c1");
-  for (const [name, text] of [["last.txt", "made up, last\n"], ["other.txt", "other"]]) {
-    const read = await next.got.computer.computer.client.call("files.read", { path: "/workspace/" + name });
-    assert.equal(Buffer.from(read.value.data, "base64").toString(), text);
-  }
+  assert.deepEqual([next.got.savedBeside, next.got.savedWhole, one.asked, await one.lost()], [undefined, undefined, [], true]);
+  assert.deepEqual(one.account.calls, [["create", "c1"], ["delete", "c1"], ["create", "c2"]]);
   assert.equal((await api("GET", file)).body, "edited");
   await one.end(next);
   assert.equal((await api("GET", file)).body, "edited");
@@ -639,4 +657,31 @@ test("a refused list cleanup cannot block undoing a late run file", async t => {
   await one.save();
   assert.ok(file && refused);
   assert.equal(disk.files.has(file), false);
+});
+
+for (const scope of ["run erasure", "agent erasure", "external agent deletion"]) test(scope + " waits for the mounted computer and leaves no folder", async t => {
+  const { runDiskKey } = await import("../dist/archil-settings.js");
+  const { withEnv } = await import("./support.mjs");
+  withEnv(t, { AGENTRUN_WORKSPACE_DISK_DELETE_AGENT_FOLDERS: "1" });
+  const { api, target } = await diskTarget(t);
+  if (scope === "external agent deletion") await target.store.runs.createInline({
+    agent: { id: "acme", name: "Acme", description: null, ref: "fixture:agent:one" },
+    revision: { id: "acme-rev", version: "1", kind: "agentic", body: { instructions: "Answer." }, skills: {} },
+    run: { id: "run-1" }, launch: { body: { input: { content: "Answer." }, title: "Answer", place: { mode: "runner" } } },
+  });
+  const one = await keptRun(t, { mount: target.disk, target });
+  const path = scope === "run erasure" ? "/runs/run-1" : "/agents/acme";
+  await one.store.settings.put(runDiskKey("run-1"), { diskId: one.disk.id, region: "aws-us-east-1", kind: "workspace" });
+  one.disk.files.set(ROOT + "/last.txt", Buffer.from("old"));
+  if (scope === "agent erasure") assert.equal((await api("POST", path + "/archive")).status, 200);
+  const pending = await api("DELETE", path);
+  assert.equal(pending.status, 503, JSON.stringify(pending.body));
+  assert.equal(one.text("last.txt"), "old");
+  await one.sweep();
+  assert.deepEqual(one.account.calls, [["create", "c1"], ["delete", "c1"]]);
+  assert.deepEqual(one.asked, []);
+  const done = await api("DELETE", path);
+  assert.equal(done.status, 204, JSON.stringify(done.body));
+  await one.sweep();
+  assert.equal(one.text("last.txt"), undefined);
 });

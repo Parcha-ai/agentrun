@@ -91,7 +91,7 @@ export async function sayLost(store, claim, computer = "c1") {
 /** A run on a synced sandbox over the store, handed `key` for its tools where given, whose disk refuses every write while `disk.away`. `turn(runner)`: a claim of
  *  the run and its computer, with `run` its row's changes; `end(turn, patch)`: its last save, what a run's end does next
  *  where that failed (final-sync.ts, spec-holds.ts), the end's commit, and the runner's work after it. */
-export async function unsavedRun(t, { programs, keepsUnsaved = true, watchMs, prices = PRICES, key, gpu, target, liveUsage, ledger, mount, copies } = {}) {
+export async function unsavedRun(t, { programs, keepsUnsaved = true, watchMs, prices = PRICES, key, gpu, target, liveUsage, ledger, mount, copies, folder, mounted = {} } = {}) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "agentrun-unsaved-")));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   mkdirSync(join(root, "work"));
@@ -103,6 +103,7 @@ export async function unsavedRun(t, { programs, keepsUnsaved = true, watchMs, pr
     await putSealedKey(store, sealKey, "AGENTRUN_DAYTONA_SNAPSHOT", "agentrun-box-archil");
   }
   const account = vendor(join(root, "work"), programs, copies);
+  if (mount) account.provider.capabilities = () => ({ lifetime: "vendor", maxLifetimeMs: 86_400_000 });
   const disk = mount ?? target?.disk ?? new FakeArchilDisk();
   const put = disk.putObject;
   disk.putObject = async (...args) => {
@@ -125,8 +126,8 @@ export async function unsavedRun(t, { programs, keepsUnsaved = true, watchMs, pr
     const got = await computerForClaim({ runId, agentId, claim, epoch: claim.epoch, server, startedAt, computer: { kind: "sandbox", provider: "daytona" }, holder: { runner, incarnation: `${runner}-1` } }, store, {
       mode: 2, kinds: KINDS, sealKey, providers, spec: () => ({ image: "agentrun/computer:test", lifetimeMs: MINUTE, network: "none" }),
       workspace: copies ? (await openRunWorkspace({ mode: 2, copies, agentId, runId, redact: heldRedactorOf([], []), archil: { disk, serverFiles: await serverFilesOn(store, disk.id), region: "aws-us-east-1" }, log: line => log.push(line) })).workspace
-        : archilWorkspace(disk, runKey("acme", runId), mount && { region: "aws-us-east-1", mountToken: () => "fake-mount" }),
-      ...(mount && { mountDisk: () => disk.id }), check: { readBackOf, epoch: claim.epoch }, revokeMount: async () => void revoked.push(runId), inheritMount: () => {}, startNow: true, now: () => clock.now, log: (line) => log.push(line), hadComputer: async () => claim.epoch > 1, close: runnerCloseOf(new AbortController().signal), keepsUnsaved: keep,
+        : archilWorkspace(disk, folder ?? runKey("acme", runId), mount && { region: "aws-us-east-1", mountToken: () => "fake-mount" }),
+      ...(mount && { mountDisk: () => disk.id }), check: { readBackOf, epoch: claim.epoch }, revokeMount: async () => void revoked.push(runId), inheritMount: () => {}, startNow: true, now: () => clock.now, log: (line) => log.push(line), hadComputer: async () => claim.epoch > 1, close: runnerCloseOf(new AbortController().signal), keepsUnsaved: keep, ...mounted,
       ...(prices ? { spec: () => ({ image: "agentrun/computer:test", lifetimeMs: MINUTE, network: "none", cpus: 2, memoryMb: 4096, ...(gpu ? { gpu } : {}) }), compute: { ledger: ledger ?? ledgerOf(admitted), env: prices } } : {}),
     });
     return { claim, got, startedAt };
