@@ -304,8 +304,10 @@ export function openRound(entries: readonly EntryLike[]): { request: number; ask
  *  listed, one under `cwd`, where its harness works, by its name there, any other as given. */
 const inWorkspace = (runId: string, cwd = "") => (path: string): string => {
   const own = `/runs/${runId}/work/`;
-  const at = path.startsWith("/") ? path.indexOf(own) : -1;
-  if (at >= 0 && path.length > at + own.length) return path.slice(at + own.length);
+  // A relative one is written from the agent's folder, which the run's own is in.
+  const from = path.startsWith("/") ? path : `/${path.replace(/^(?:\.\/)+/, "")}`;
+  const at = from.indexOf(own);
+  if ((path.startsWith("/") ? at >= 0 : at === 0) && from.length > at + own.length) return from.slice(at + own.length);
   const root = cwd.replace(/\/+$/, "");
   return root && path.startsWith(`${root}/`) && path.length > root.length + 1 ? path.slice(root.length + 1) : path;
 };

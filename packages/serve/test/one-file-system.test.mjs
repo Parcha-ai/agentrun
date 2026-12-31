@@ -10,13 +10,16 @@ import { dirname, join } from "node:path";
 import { after, test } from "node:test";
 import { BACKGROUND_CONTEXT as ctx } from "@earendil-works/chord/context";
 import { readBackOf } from "@parcha/agentrun-computer";
+import { fetchDownloads } from "@parcha/pi-browser";
 import { environmentLine, subagentFolderNote } from "../dist/environment.js";
 import { launchBody, readLaunchBody } from "../dist/run-launch.js";
 import { KINDS } from "../dist/runner/journal-kinds.js";
 import { openSqliteStore } from "../dist/store/sqlite/store.js";
 import { runTimeline } from "../dist/store-reads/journal.js";
+import { downloadsInto, uploadsFrom } from "../dist/tools.js";
 import { agentFolder, runFolder, sourceSnapshotsFolder } from "../dist/workspace/paths.js";
 import { mountedKey, mountsOf, placed, placesEnv, placesOf } from "../dist/workspace/run-places.js";
+import { localWorkspace } from "../dist/workspace/index.js";
 import { openRunWorkspace } from "../dist/workspace/run-workspace.js";
 import { answerText } from "../dist/workspace/executors.js";
 import { runHands } from "../dist/workspace/run-tools.js";
@@ -261,11 +264,23 @@ test("a run's rows name a file in its own folder as its files are listed, and on
   await store.agents.create({ id: "helper", name: "Helper" }, { id: "rev-1", kind: "agentic", body: {} });
   await store.runs.create({ id: "r1", agentId: "helper", revisionId: "rev-1" }, { body: { input: { content: "Save it" } } });
   const own = "/workspace/runs/r1/work/media/cat.png";
-  const saves = [own, "/workspace/shared/cat.png", "/workspace/runs/r2/work/cat.png", "media/cat.png"];
+  const saves = [own, "runs/r1/work/media/cat.png", "./runs/r1/work/media/cat.png", "/workspace/shared/cat.png", "/workspace/runs/r2/work/cat.png", "media/cat.png"];
   const entries = saves.flatMap((path, at) => [
     { id: 2 * at + 1, conversationId: 1, kind: KINDS.callStart, data: { callId: `c${at}`, tool: "web_save", input: { url: "https://example.com/cat.png", path }, cwd: "/scratch/r1", at: 1000 * at } },
     { id: 2 * at + 2, conversationId: 1, kind: KINDS.callEnd, data: { callId: `c${at}`, status: "done", output: JSON.stringify({ ok: true, path }), at: 1000 * at + 1 } },
   ]);
   const rows = await runTimeline(store, "r1", ctx, { settled: true }, { entries });
-  assert.deepEqual(rows.filter((row) => row.kind === "phase").map((row) => row.path), ["media/cat.png", ...saves.slice(1)]);
+  assert.deepEqual(rows.filter((row) => row.kind === "phase").map((row) => row.path), ["media/cat.png", "media/cat.png", "media/cat.png", ...saves.slice(3)]);
+});
+
+test("the browser names a file it saves by the path the run's file tools open it at, and takes that path for an upload", async (t) => {
+  const work = Object.assign(localWorkspace(dataDir()), { at: "/workspace/runs/r1/work" });
+  const file = { name: "report.pdf", sizeBytes: 3, modifiedAt: null };
+  const provider = { downloads: { list: async () => [file], read: async () => (async function* () { yield Buffer.from("one"); })() } };
+  const fetched = await fetchDownloads({ provider, ref: { id: "s1", tag: "t" }, session: "s1", workspace: downloadsInto(work) });
+  assert.deepEqual([fetched.fetched.map((one) => one.path), fetched.manifest], [["/workspace/runs/r1/work/downloads/report.pdf"], "/workspace/runs/r1/work/downloads/manifest.json"]);
+  const files = uploadsFrom(work, 100, () => "application/pdf");
+  for (const path of [fetched.fetched[0].path, "downloads/report.pdf"]) assert.equal(Buffer.from((await files.resolve(path)).bytes).toString(), "one", path);
+  assert.deepEqual(await files.write("shots/home.png", Buffer.from("two")), { path: "/workspace/runs/r1/work/shots/home.png" });
+  for (const path of ["/workspace/runs/r2/work/downloads/report.pdf", "/workspace/runs/r1/work/../x"]) assert.ok("refused" in (await files.resolve(path)), path);
 });
