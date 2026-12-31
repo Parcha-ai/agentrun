@@ -4,6 +4,7 @@
 // nothing here: a run's runner binds them from its workspace's registry (workspace/run-tools.ts), each call made on the
 // run's folder or its computer. `bash` and the background tools may be named only by an agent whose place is a box
 // (runnable.ts).
+import type { TeamBounds } from "./env-switch.js";
 import { adapterBinds, blurbOf } from "./tool-list.js";
 import { EMAIL_DESCRIPTIONS, EMAIL_DRAFT, EMAIL_FILE, EMAIL_READ, EMAIL_SEARCH, EMAIL_SEND, fileSummary, sendSummary } from "./email/names.js";
 // The email tools' timeline lines (registerLabel), registered as this module loads.
@@ -11,13 +12,13 @@ import "./email/labels.js";
 import { CALENDAR_EVENTS, CALENDAR_SUMMARY } from "./calendar/names.js";
 // calendar_events' timeline line (registerLabel), registered as this module loads.
 import "./calendar/labels.js";
-import { RUN_WAKES_ENV, runTeams, runWakes } from "./env-switch.js";
+import { RUN_WAKES_ENV, runTeams, runWakes, teamBoundsFrom } from "./env-switch.js";
 import { ASK_WITH_WAKE, WAKE_SUMMARY, WAKE_TOOL } from "./wake-names.js";
 import "./wake-label.js";
 import "./team-label.js";
 import "./offload-label.js";
 import { OFFLOAD_ENV, OFFLOAD_SUMMARY, OFFLOAD_TOOL, offloadOn } from "./offload-names.js";
-import { RUN_TEAMS_ENV, TEAM_SUMMARY, TEAM_TOOL } from "./team.js";
+import { RUN_TEAMS_ENV, TEAM_SUMMARY, TEAM_TOOL, teamSummary } from "./team.js";
 import { mcpNameOf } from "./tool-names.js";
 import type { TSchema } from "typebox";
 import { isUtf8 } from "node:buffer";
@@ -216,6 +217,8 @@ export type ToolHost = {
   /** The trigger that started the run, and its source's kind (run-launch.ts trigger, inputOrigin): an email's run reads
    *  its thread alone (email/tools.ts). Absent: a person's run, or one no trigger started. */
   startedBy?: { readonly trigger: { readonly id: string; readonly firing_key: string; readonly attrs?: Readonly<Record<string, string>> }; readonly source: string };
+  /** The team's numbers the run started with (RunLaunch.teamBounds), which team's text says. Absent: the usual ones. */
+  teamBounds?: TeamBounds;
   /** The agent's own tool settings (its revision's tool_settings), as its gate reads them: an email read tool's `scope`. */
   toolSettings?: unknown;
   /** The claim this run is held under: the live-viewer rows are written under it (its epoch fences them), and the run's
@@ -307,6 +310,8 @@ export type ToolEntry = {
   readonly off?: (env: NodeJS.ProcessEnv) => string | undefined;
   /** One line, for capabilities. */
   summary: string;
+  /** `summary` under the server's `env`, where its words hold a number the server sets (team's). */
+  summaryOf?(env: NodeJS.ProcessEnv): string;
   /** The same line for a caller who can't change this server's keys (capability-words.ts), where `summary` names a
    *  variable or an address: what the tool does, with no word of how the server is set up. */
   callerSummary?: string;
@@ -1156,6 +1161,7 @@ export const TOOLS: Readonly<Record<string, ToolEntry>> = Object.freeze({
   // A lead's workers, and a worker's half (team-tool.ts); offered where AGENTRUN_RUN_TEAMS is on.
   [TEAM_TOOL]: {
     summary: TEAM_SUMMARY,
+    summaryOf: (env) => teamSummary(teamBoundsFrom(env)),
     needs: [],
     off: (env) => (runTeams(env) ? undefined : `Needs ${RUN_TEAMS_ENV}=1 and ${RUN_WAKES_ENV}=1 on the server`),
     nodes: false,
@@ -1340,7 +1346,7 @@ export const toolsView = (env: NodeJS.ProcessEnv, settings: ToolSettingsMap = {}
     // Unavailable says why: a sandbox-only tool no box here can run, why none can (`noBox`); on a tool a user picks a
     // provider for, the resolutions' own words (`web_search is turned off in settings`); else the variables it needs.
     const reason = available ? undefined : off ?? refusal ?? boxless ?? (plane ? [...new Set(Object.values(plane).filter(isUnavailable).map(whyUnavailable))].join("; ") : `Needs ${needsWords(entry, missing)}`);
-    return { name, summary: entry.summary, ...(blurbOf(name) ? { blurb: blurbOf(name) } : {}), nodes: entry.nodes, calls: entry.effect !== undefined, effect: builtInEffect(name), ...(entry.outputSchema ? { output_schema: entry.outputSchema } : {}), ...(entry.inputSchema ? { input_schema: entry.inputSchema } : {}), ...(entry.callOnly ? { call_only: true } : {}), ...(entry.sandboxOnly ? { sandbox_only: true } : {}), ...(entry.runnerOnly ? { runner_only: true } : {}), ...(entry.byDefault ? { by_default: true } : {}), available, ...(reason ? { reason } : {}), ...(missing.length ? { missing } : {}), harnesses: adapterBinds(name) ? [...everyHarness] : [...generalSpec], ...serverGate(name, settings), ...(plane ? { providers: [...PROVIDERS[name as Pickable]], provider: picked[name as Pickable].provider, default_provider: PROVIDERS[name as Pickable][0], resolves: plane, why: view!.why } : {}) };
+    return { name, summary: entry.summaryOf?.(env) ?? entry.summary, ...(blurbOf(name) ? { blurb: blurbOf(name) } : {}), nodes: entry.nodes, calls: entry.effect !== undefined, effect: builtInEffect(name), ...(entry.outputSchema ? { output_schema: entry.outputSchema } : {}), ...(entry.inputSchema ? { input_schema: entry.inputSchema } : {}), ...(entry.callOnly ? { call_only: true } : {}), ...(entry.sandboxOnly ? { sandbox_only: true } : {}), ...(entry.runnerOnly ? { runner_only: true } : {}), ...(entry.byDefault ? { by_default: true } : {}), available, ...(reason ? { reason } : {}), ...(missing.length ? { missing } : {}), harnesses: adapterBinds(name) ? [...everyHarness] : [...generalSpec], ...serverGate(name, settings), ...(plane ? { providers: [...PROVIDERS[name as Pickable]], provider: picked[name as Pickable].provider, default_provider: PROVIDERS[name as Pickable][0], resolves: plane, why: view!.why } : {}) };
   });
   // The host tools over a run's own tools (META_TOOLS): not in the table, never granted or named by a node (`meta`), listed
   // so the owner sees them and their setting (allow or deny; a deny is not offered at all).

@@ -5650,10 +5650,22 @@ lasting refusal put it to rest, a person's message to the lead (`POST /runs/{run
 typed in the lead's open terminal doesn't. A worker's file is copied into
 the lead's folder under `team/<worker>/`, at a place the server chooses, over nothing and through no link.
 
-At most 5 workers are open at once, 20 are started in all, and a team sends 200 messages. A lead with a spend cap gives
-each worker a cap that fits in what is left of it. A worker may list its team and message it, and starts nobody. A
-person's stop of the lead ends its workers. When a person messages a stopped worker, the lead can message it again.
-A stopped lead hears only about workers that finish after a person messages the lead again.
+**How large a team may be.** At most 5 workers are open at once, 20 are started in all, and a team sends 200 messages.
+Two settings of the server change the first two:
+
+| Setting | Most workers | Unset or empty | Allowed |
+|---|---|---|---|
+| `AGENTRUN_TEAM_OPEN` | open at once | 5 | a whole number from 1 to 30 |
+| `AGENTRUN_TEAM_STARTS` | started in all | 20 | a whole number from 1 to 60 |
+
+A team sends ten messages for each start it may make. With any other value the server starts with the usual number, and
+one line in its log (`event=team_setting`) names the setting, its bounds and the number in force. A run keeps the numbers
+it started with, in its refusals and in its tool's text: a change of a setting reaches runs started after the server's
+restart, and no runner needs the setting. A runner of an earlier version holds a run to 5, 20 and 200.
+
+A lead with a spend cap gives each worker a cap that fits in what is left of it. A worker may list its team and message it,
+and starts nobody. A person's stop of the lead ends its workers. When a person messages a stopped worker, the lead can
+message it again. A stopped lead hears only about workers that finish after a person messages the lead again.
 The lead's run says how many workers it started, as `team: {workers}`, and a
 worker's whose it is, as `team: {lead, name}`, on its own read and in the runs lists; a shared run says neither. A lead
 at rest says `waiting` beside `workers`: how many of them only their person can move on, once no other is at work.
@@ -8932,8 +8944,11 @@ left out: 2 sessions still being written: they come in next time
      told to wrap up near its cap is asked for its answer alone, with no new work, while the cap has room for one more
      step and an answer; with no room, or when it says nothing again, it ends `completed`, `stopped_for` `budget`. A turn
      whose cap leaves no room to ask, one a person stopped or cancelled, one its harness halted or failed, and a run a person or a
-     trigger has written in since its input (a follow-up, a steer, an answer to its question, a trigger's message: a
-     CLI's `/compact` shows nothing by design) are not asked, and end as they did. A run is asked once: a later claim
+     trigger has written in since its input (a follow-up, an answer to its question, a trigger's message: a
+     CLI's `/compact` shows nothing by design) are not asked, and end as they did. A person's message that joined a turn
+     while it ran leaves that turn asked as any: what it said before the message is no answer to it. With nothing again,
+     such a run ends as it is: `completed`, with the files and the output it made and its wakes standing, no
+     `no_answer`, and a line on its timeline that says the message has no answer. A run is asked once: a later claim
      that finds the continue's turn ended on the record never asks again, nor does one that finds the run told to wrap up. A host that bills a run on what it delivered maps this end to no
      delivery. A run whose `max_cost_usd` cannot buy its next request is paused, `input_required` and `waiting`
      with `pending.kind` `budget`; one its cap refuses for a reason no cap fixes ends `failed` (`spend_cap_reached`,
