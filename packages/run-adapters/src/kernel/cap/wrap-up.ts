@@ -106,10 +106,11 @@ export const SERVER_NOTE_LABEL = "AgentRun server note: ";
 export const BUDGET_NOT_A_REASON =
   "Don't decline the task because of the budget: give the most useful short answer you can, and if the full task needs more, say what raising the run's budget would add.";
 
-/** The note's words, what is left to the cent; before any priced request, the budget and a short answer. Each ends with
- *  BUDGET_NOT_A_REASON. */
-export const wrapUpWords = (leftUsd: number, nonePriced = false): string => {
+/** The note's words, what is left to the cent; before any priced request, the budget and a short answer. `turn`: what is
+ *  left is of the turn's figure (TurnFigure), and the words say so. Each ends with BUDGET_NOT_A_REASON. */
+export const wrapUpWords = (leftUsd: number, nonePriced = false, turn = false): string => {
   const left = centsMoney(Math.max(0, leftUsd));
-  const told = nonePriced ? `This run's budget is about ${left}, enough for little work: answer as soon as you can.` : `About ${left} left of this run's budget: finish now with your answer.`;
+  const whose = turn ? "turn's" : "run's";
+  const told = nonePriced ? `This ${whose} budget is about ${left}, enough for little work: answer as soon as you can.` : `About ${left} left of this ${whose} budget: finish now with your answer.`;
   return `${SERVER_NOTE_LABEL}${told} ${BUDGET_NOT_A_REASON}`;
 };
