@@ -59,6 +59,7 @@ export const hostedOn = (storeOnTarget) => async function hosted(t, { wakes = tr
     },
     row: (id) => server.store.triggers.get(id),
     store: () => server.store,
+    server: () => server,
     /** The trigger's firings, oldest first. */
     fired: async (id) => (await server.store.triggers.firings(id)).sort((a, b) => a.nominalAt - b.nominalAt || a.at - b.at),
     /** The clock moved to `ms` once the last hand is over and the timer is armed, and what falls due by then driven: until

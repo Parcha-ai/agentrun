@@ -52,6 +52,7 @@ import { posix } from "node:path";
 import { type FolderMeta, folderPathProblem, type MountSpec, type Result } from "@parcha/agentrun-computer";
 import { type ArchilDisk, ArchilDiskMissing, type ArchilImage, type ArchilListPage, DENY_EGRESS, pinnedImage, type UploadedPart } from "./archil-disk.js";
 import { archilExec, COMMAND_MAX_MS, DEFAULT_QUEUE_MS, EXEC_MOUNT, type ExecJob, INLINE_STDIN_MAX, MAX_EXEC_MS, SPILL_MOUNT, spillKeys, spillName } from "./archil-exec.js";
+import { type Beside, besideStore } from "./beside.js";
 import { type AttachableComputer, attachedWorkspace, checkReadBack, type MountCheck, noProcesses } from "./attach.js";
 import { foldedBelow } from "./folded.js";
 import { GLOB_MAX, globMatcher } from "./glob.js";
@@ -187,6 +188,12 @@ const sortedAs = new WeakMap<WorkspaceError, ProviderErrorClass>();
 
 /** What a write or an append to a link an exec made fails with, naming no path. */
 const LINK_IN_THE_WAY = "a symbolic link an exec made is in the way: Archil's file API neither writes one nor writes through it";
+/** Whether Archil refused a put (409) in its words for an entry at the name or on the way to it: nobody holds the folder.
+ *  The words are the error's message or, as the call was made, its body. */
+const standsInTheWay = (error: unknown): boolean => {
+  const { message, raw, body } = error as { readonly message?: unknown; readonly raw?: unknown; readonly body?: unknown };
+  return [message, raw, body].some((words) => typeof words === "string" && /names an existing directory|an existing object at .* blocks the path/.test(words));
+};
 /** What a read of a link says. */
 const LINK_NOT_READ = "it is a symbolic link, and a read follows none: read the file it points to";
 
@@ -320,14 +327,15 @@ class ArchilWorkspace implements Workspace {
 
   /** `call`, again while another client holds the path checked out (409), for up to queueMs; a hold that outlasts it
    *  fails FolderHeld. A 409 because a file is on the way to `rel` is no hold, and neither is one for a put (`put`) to a
-   *  link an exec made at `rel`: each is thrown at once. A delete of a link is allowed, so its 409 is a hold. */
+   *  link an exec made at `rel` or to a name where the disk says that an entry stands (standsInTheWay): each is thrown at
+   *  once. A delete of a link is allowed, so its 409 is a hold. */
   async #settle<T>(rel: string, call: () => Promise<T>, put = false, wait = this.#queueMs): Promise<T> {
     const deadline = Date.now() + wait;
     for (let first = true; ; first = false) {
       try {
         return await call();
       } catch (error) {
-        if (statusOf(error) !== 409) throw error;
+        if (statusOf(error) !== 409 || (put && standsInTheWay(error))) throw error;
         if (first && ((await this.#fileOnTheWay(rel).catch(() => undefined)) !== undefined || (put && (await this.#isLink(rel))))) throw error;
         if (Date.now() >= deadline) throw new FolderHeld(wait, error);
         await pause(200);
@@ -1072,7 +1080,10 @@ class ArchilWorkspace implements Workspace {
    *  sync.json beside it (syncMetaOf). A failed write answers in words, kind limit where the disk took too much. */
   syncStore(): FolderStore {
     const own = this.#syncStore();
-    if (this.#copies === undefined) return own;
+    if (this.#copies === undefined) {
+      const beside: Beside = new Map();
+      return besideStore(own, () => beside, { kind: (path) => this.#kindAt(path), empty: (path) => this.#isEmpty(path) });
+    }
     const { key, runId, places } = this.#copies;
     const agents = new ArchilWorkspace(this.#disk, key, { serverFiles: this.#serverFiles, queueMs: this.#queueMs, tell: this.#tell });
     const at = posix.relative(places.cwd, places.run);
@@ -1114,6 +1125,14 @@ class ArchilWorkspace implements Workspace {
       return await this.#put(key, () => this.#disk.createObject(key, body));
     } catch (error) {
       throw this.#failed(error, path, "put");
+    }
+  }
+
+  async #kindAt(path: string): Promise<"file" | "dir" | undefined> {
+    try {
+      return await this.#kind(relativeSegments(path).join("/"));
+    } catch (error) {
+      throw this.#failed(error, path, "list");
     }
   }
 

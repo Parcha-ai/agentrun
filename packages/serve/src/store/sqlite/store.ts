@@ -29,7 +29,7 @@ import { JournalPositionChanged, RevisionMovedOn, TurnConflict } from "../store.
 import { AGENT_CREATES, claimCreate, commitReceipt, messageScope, turnScope, type MutationKey, readReceipt, reserveReceipt } from "../mutation-receipt.js";
 import { CLOSING, isClosing, messageWaits, neverReopens, stopWaits } from "../closing.js";
 import { claimFence, storeNow, type StoreNow } from "../fence.js";
-import { endMarks, opensAt, pauseOpens, wakeNeedsKey } from "../own-wake.js";
+import { endMarks, hostSays, opensAt, pauseOpens, wakeNeedsKey } from "../own-wake.js";
 import { pausedFor } from "../../host-pause.js";
 import { JOURNAL_FIRST_ID, type JournalLanding, newLanding, RunStorage, writeCopyLostAfterEnd, writeFolderSavedAfterEnd } from "../journal/storage.js";
 import { RUNNER_RECORDS } from "@parcha/agentrun-kernel";
@@ -1970,6 +1970,7 @@ class SqliteStore implements Store, LeaseStore {
           ...(triggerId === undefined ? [] : [triggerId]),
         )).map(firingOf),
       opensEnd: async (id, runId) => opensAt(db, id, runId),
+      hostSays: async (runId) => hostSays(db, runId, () => waitsOnKey(db, db.dialect, runId)),
       wakesAtHost: async (runId) =>
         (await db.all<FiringRecord>(
           `SELECT ${FIRING_COLUMNS} FROM trigger_firings WHERE status = 'sent' AND retry_at IS NOT NULL AND run_id ${runId === undefined ? "IS NOT NULL" : "= ?"}
