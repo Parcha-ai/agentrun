@@ -3,11 +3,11 @@
 // (adapters/pi-attach.ts) speaks Claude's envelope with pi's own shapes inside: pi-ai messages, pi's RPC events and
 // commands.
 //
-// Out, a history of user, assistant and tool result messages, pi's six live events and the run's background commands, each built again from the fields
+// Out, a history of messages and bash executions, pi's live events and the run's background commands, each built again from the fields
 // its type has, never the hub's event as it is; the message in a message_end or a history goes with every field it has,
 // redacted whole on its own, and one the redactor leaves no longer JSON in its shape,
 // keeping only what places it. In, a turn (`prompt`, `steer`, `follow_up`, with an ack) of its
-// text alone and no longer than the run's door takes, and `abort`; any other command reaches the hub as its name alone,
+// text alone and no longer than the door takes, abort, and named shell commands and stops. Other commands reach the hub by name,
 // to be refused there in its words. The hub bounds neither a client's turns waiting at the door nor a frame's size: the
 // screen's code does (askedMax, frameMax), and a turn past the door's bound is refused here, before it waits there.
 import { NOT_OFFERED, TEXT_ONLY } from "./adapters/pi-attach.js";
@@ -20,6 +20,8 @@ const strings = (value: unknown): string[] => (Array.isArray(value) ? value.filt
 
 /** The messages a client is shown, by role: pi-ai's user, assistant and tool result messages. */
 const ROLES = new Set(["user", "assistant", "toolResult"]);
+const execution = (message: Frame) => message.role === "bashExecution" && typeof message.id === "string" && typeof message.command === "string" && typeof message.output === "string";
+const shown = (message: Frame) => ROLES.has(message.role as string) || execution(message);
 /** A client's turns: the run's next message, whichever it is (the run decides when it goes in). */
 const TURNS = new Set(["prompt", "steer", "follow_up"]);
 /** A command's name as the hub reads it. */
@@ -37,8 +39,13 @@ function live(event: Frame): Frame | undefined {
   switch (event.type) {
     case "agent_start":
       return { type: "agent_start" };
+    case "shell_started":
+      return typeof event.request === "string" && typeof event.id === "string" ? { type: "shell_started", request: event.request, id: event.id } : undefined;
+    case "shell_result":
+      return typeof event.request === "string" && isObject(event.message) && execution(event.message)
+        ? { type: "shell_result", request: event.request, message: event.message, ...(typeof event.warning === "string" ? { warning: event.warning } : {}) } : undefined;
     case "message_end":
-      return isObject(event.message) && ROLES.has(event.message.role as string) ? { type: "message_end", message: event.message } : undefined;
+      return isObject(event.message) && shown(event.message) ? { type: "message_end", message: event.message } : undefined;
     case "tool_execution_start":
       return call ? { type: "tool_execution_start", ...call, args: isObject(event.args) ? event.args : {} } : undefined;
     case "tool_execution_end": {
@@ -57,7 +64,7 @@ function live(event: Frame): Frame | undefined {
 }
 
 /** A client's command as the hub takes it: a turn with an ack, its text alone and within the door's bound (TEXT_ONLY and
- *  TOO_LONG refused here); `abort`, with an ack or none; any other command with an ack, its name alone (the hub answers
+ *  TOO_LONG refused here), a named shell command or stop, or abort with or without an ack. Other commands by name (the hub answers
  *  it), refused here when its name is no word. A turn with no ack, and any other command with none, is dropped. */
 function take(event: Frame, ack: string | undefined): FrameIn {
   const type = event.type;
@@ -66,6 +73,15 @@ function take(event: Frame, ack: string | undefined): FrameIn {
     if (typeof event.message !== "string" || Object.keys(event).some((key) => key !== "type" && key !== "message")) return { refused: ack, words: TEXT_ONLY };
     if (event.message.length > PI_TURN_MAX) return { refused: ack, words: TOO_LONG };
     return { event: { type, message: event.message }, ack };
+  }
+  if (type === "user_shell" || type === "abort_shell") {
+    if (ack === undefined) return undefined;
+    const { id, command } = event;
+    if (typeof id !== "string" || !/^[A-Za-z0-9_-]{1,64}$/.test(id)) return { refused: ack, words: NOT_OFFERED };
+    if (type === "abort_shell") return { event: { type, id }, ack };
+    if (typeof command !== "string" || Object.keys(event).some((key) => !["type", "id", "command"].includes(key))) return { refused: ack, words: TEXT_ONLY };
+    if (command.length > PI_TURN_MAX) return { refused: ack, words: TOO_LONG };
+    return { event: { type, id, command }, ack };
   }
   if (type === "abort") return { event: { type }, ...(ack !== undefined ? { ack } : {}) };
   if (ack === undefined) return undefined;
@@ -76,7 +92,7 @@ function take(event: Frame, ack: string | undefined): FrameIn {
  *  role, a tool call's id and its tool's name, a content part's id, its stop reason and whether it is an error. */
 export const PI_SCREEN: ScreenRules = {
   name: "pi-run-front",
-  past: (message) => ROLES.has(message.role as string),
+  past: shown,
   live,
   kept: new Set(["type", "role", "toolCallId", "toolName", "id", "stopReason", "isError"]),
   frameMax: CLAUDE_FRAME_MAX,

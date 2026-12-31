@@ -50,7 +50,10 @@ const SCREENS: Record<"codex" | "claude" | "pi", ScreenRules | undefined> = { co
 export interface AttachableSession {
   attach(client: { send(message: RpcMessage): void }, door: AttachDoor): { receive(message: RpcMessage): void; close(): void };
   /** A person's command's record (`<user_shell_command>`) put into the run's thread for the model (CodexAttachHub.record). */
-  record?(text: string): Promise<void>;
+  record?(text: string, row: UserShellRow, id: string): Promise<void>;
+  /** Pi persists intent before exec so a lost runner never causes a retry. */
+  shellStarted?(id: string, command: string): Promise<void>;
+  readonly interruptedShells?: readonly { id: string; command: string; at: number }[];
   /** The session's folders on the runner, each with the name a client is shown for it (CodexAttachHub.folders). */
   folders?(): ReadonlyMap<string, string>;
   /** Whether a turn of the session runs now and no stop has reached it (AdapterSession.turning). */
@@ -84,6 +87,8 @@ export interface AttachDoor {
   check?(text: string, caller?: AttachCaller): Promise<string>;
   /** The record of `caller`'s `!command` goes to the model next (attachWrote). */
   wrote?(caller?: AttachCaller): Promise<void>;
+  /** Only a Pi session receives this callback. The hub owns the command id and cancellation. */
+  shell?(id: string, command: string, stop: AbortController): Promise<{ refused: string } | { row: UserShellRow; warning?: string }>;
 }
 
 /** The run's shell in its computer, for a person's `!command`: the run's folder there (`cwd`), and a command run in it
@@ -212,6 +217,8 @@ export interface RunFrontOptions {
   /** The run's shell in its computer, for a person's `!command`; absent for a run with no computer, or not granted bash,
    *  where none runs. */
   readonly shell?: RunShell;
+  readonly shellStop?: AbortSignal;
+  readonly shellRefusal?: string;
   /** Whose protocol its clients speak: Codex's JSON-RPC (the default), Claude Code's attach frames (claude-run-screen.ts)
    *  for a claude-agent session's hub, or pi's (pi-run-screen.ts) for a pi session's. */
   readonly screen?: "codex" | "claude" | "pi";
@@ -296,6 +303,19 @@ export const ATTACH_ASKED_MAX = 256;
 const digest = (text: string) => createHash("sha256").update(text).digest();
 
 export async function startRunFront(opts: RunFrontOptions): Promise<RunFront> {
+  const recordFailed = (error: unknown) => opts.log?.(`codex-run-front: a person's command's record did not reach the thread: ${error instanceof Error ? error.name : "failure"}`);
+  // Recover only the record, before accepting another input. Nobody can infer the command's outcome.
+  for (const { id, command, at } of opts.session.interruptedShells ?? []) {
+    try {
+      const row = { command: opts.redact(command), durationMs: Math.max(0, Date.now() - at), exitCode: undefined,
+        output: "[interrupted: the runner was lost. Check what the command did before repeating it.]\n" };
+      await opts.door.wrote?.();
+      await opts.session.record!(opts.redact(userShellRecord(row.command, row.exitCode, row.durationMs, row.output)), row, id);
+    } catch (error) {
+      // A failed write leaves its intent for the next claim. Other commands can still recover.
+      recordFailed(error);
+    }
+  }
   // A stop of the run's turn that failed is told each client in plain words (STOP_FAILED), on either screen.
   const given = opts.door;
   const unbegun = unbegunMessages();
@@ -590,15 +610,9 @@ export async function startRunFront(opts: RunFrontOptions): Promise<RunFront> {
       const params = (raw && typeof raw === "object" && !Array.isArray(raw) ? raw : {}) as { threadId?: unknown; command?: unknown; timeoutMs?: unknown };
       const { threadId, command } = params;
       if (typeof threadId !== "string" || typeof command !== "string" || !command.trim()) return void toClient({ id, error: { code: -32602, message: "thread/shellCommand takes a threadId and a command" } });
-      const asked = typeof params.timeoutMs === "number" && params.timeoutMs > 0 ? Math.min(params.timeoutMs, SHELL_MS) : SHELL_MS;
-      // Cut at what one exec runs in the computer, so the timeout said is the one that cut it.
-      const timeoutMs = Math.min(asked, opts.shell?.maxMs ?? asked);
       const { shell } = opts;
       const turnId = randomUUID();
       const itemId = randomUUID();
-      // One past the client's bound is answered, runs nothing, and says so: its item ends at once.
-      const over = active.size >= USER_SHELLS_MAX;
-      if (!over) active.add(turnId);
       const startedAt = Date.now();
       const item = { type: "commandExecution", id: itemId, pluginId: null, scriptPath: null, command: `/bin/bash -lc ${quoted(command)}`, cwd: shell?.cwd ?? RUN_FOLDER, processId: null, source: "userShell", commandActions: [{ type: "unknown", command }] };
       const turn = (status: string, completedAt: number | null) => ({ id: turnId, rootTurnId: turnId, items: [], itemsView: "notLoaded", status, error: null, startedAt: Math.floor(startedAt / 1000), completedAt: completedAt === null ? null : Math.floor(completedAt / 1000), durationMs: completedAt === null ? null : completedAt - startedAt });
@@ -606,9 +620,43 @@ export async function startRunFront(opts: RunFrontOptions): Promise<RunFront> {
       toClient({ method: "thread/status/changed", params: { threadId, status: { type: "active", activeFlags: [] } }, emittedAtMs: Date.now() });
       toClient({ method: "turn/started", params: { threadId, turn: turn("inProgress", null) }, emittedAtMs: Date.now() });
       toClient({ method: "item/started", params: { item: { ...item, status: "inProgress", aggregatedOutput: null, exitCode: null, durationMs: null, startedAtMs: startedAt, completedAtMs: null }, threadId, turnId, startedAtMs: startedAt }, emittedAtMs: Date.now() });
-      usedAt = Date.now();
       const stop = new AbortController();
-      shells.set(turnId, stop);
+      await runUserShell(active, caller, turnId, command, stop, startedAt, params.timeoutMs,
+        ({ toRun, output, exitCode, completedAt }) => {
+          if (output) toClient({ method: "item/commandExecution/outputDelta", params: { threadId, turnId, itemId, delta: output }, emittedAtMs: Date.now() });
+          // The item as it ended names the command as the checks read it (cut), never the client's raw words.
+          const ended = toRun === command ? item : { ...item, command: `/bin/bash -lc ${quoted(toRun)}`, commandActions: [{ type: "unknown", command: toRun }] };
+          toClient({ method: "item/completed", params: { item: { ...ended, status: exitCode === 0 ? "completed" : "failed", aggregatedOutput: output, exitCode: exitCode ?? null, durationMs: completedAt - startedAt, startedAtMs: startedAt, completedAtMs: completedAt }, threadId, turnId, contentTokenCount: null, completedAtMs: completedAt }, emittedAtMs: Date.now() });
+          toClient({ method: "thread/status/changed", params: { threadId, status: { type: "idle" } }, emittedAtMs: Date.now() });
+          toClient({ method: "turn/completed", params: { threadId, turn: turn(stop.signal.aborted ? "interrupted" : "completed", completedAt) }, emittedAtMs: Date.now() });
+        },
+        (message, sent) => toClient({ method: "warning", params: { threadId, message }, emittedAtMs: Date.now() }, sent));
+    }
+  }
+
+  /** A slot belongs to this client from before the first check. Only the wire notifications differ. */
+  async function runUserShell(
+    active: Set<string>, caller: AttachCaller | undefined, turnId: string, command: string, stop: AbortController,
+    startedAt: number, requested?: unknown,
+    ended?: (result: { toRun: string; output: string; exitCode: number | null | undefined; completedAt: number }) => void,
+    warn?: (message: string, sent?: () => void) => void,
+  ): Promise<{ refused: string } | { row: UserShellRow; warning?: string }> {
+    const asked = typeof requested === "number" && requested > 0 ? Math.min(requested, SHELL_MS) : SHELL_MS;
+    // Cut at what one exec runs in the computer, so the timeout said is the one that cut it.
+    const timeoutMs = Math.min(asked, opts.shell?.maxMs ?? asked);
+    const { shell } = opts;
+    // One past the client's bound is answered, runs nothing, and says so: its item ends at once.
+    const over = active.size >= USER_SHELLS_MAX;
+    if (!over) active.add(turnId);
+    usedAt = Date.now();
+    const signal = opts.shellStop ? AbortSignal.any([stop.signal, opts.shellStop]) : stop.signal;
+    shells.set(turnId, stop);
+    const finished = () => {
+      shells.delete(turnId);
+      active.delete(turnId);
+      usedAt = Date.now();
+    };
+    try {
       let exitCode: number | null | undefined;
       let output = "";
       let ran = false;
@@ -618,10 +666,12 @@ export async function startRunFront(opts: RunFrontOptions): Promise<RunFront> {
       let toRun = command;
       try {
         // A door with no check runs nothing: the front fails closed.
-        const checked: { text: string } | { refused: string } = over
+        const checked: { text: string } | { refused: string } = signal.aborted
+          ? { refused: "agentrun: the run stopped before the command could start." }
+          : over
           ? { refused: `agentrun: the command was not run: at most ${USER_SHELLS_MAX} ! commands run at once; send it again once one ends` }
           : !shell
-          ? { refused: NO_COMPUTER }
+          ? { refused: opts.shellRefusal ?? NO_COMPUTER }
           : opts.door.check
             ? await opts.door.check(command, caller).then((text) => ({ text }), (error: unknown) => ({ refused: `agentrun: the command was not run: ${wordsOf(error, opts.redact)}` }))
             : { refused: "agentrun: the command was not run: this session checks no command" };
@@ -629,69 +679,73 @@ export async function startRunFront(opts: RunFrontOptions): Promise<RunFront> {
         // in it is live shell (a glob), and a cut that took punctuation with a long token can pair a quote anew. What is
         // shown is the cut text alone.
         if (!("refused" in checked) && checked.text !== command) toRun = checked.text;
-        const admitted = "refused" in checked ? checked : checked.text !== command ? { refused: ALTERED } : shell ? await shell.admit(checked.text) : { refused: NO_COMPUTER };
+        const admitted = "refused" in checked ? checked : checked.text !== command ? { refused: ALTERED } : shell ? await shell.admit(checked.text) : { refused: opts.shellRefusal ?? NO_COMPUTER };
         if ("refused" in admitted) output = `${admitted.refused}\n`;
         else if (shell && !("refused" in checked)) {
           toRun = checked.text;
-          ran = true;
           // A command whose exec fails or is stopped never ran to its end: the quota slot its admission took is given back.
           release = admitted.release;
-          const done = await shell.run(toRun, { timeoutMs, signal: stop.signal });
+          signal.throwIfAborted();
+          if (opts.session.shellStarted) await opts.session.shellStarted(turnId, opts.redact(toRun));
+          ran = true;
+          signal.throwIfAborted();
+          const done = await shell.run(toRun, { timeoutMs, signal });
+          if (opts.screen === "pi") signal.throwIfAborted();
           release = undefined;
           exitCode = done.exitCode;
           output = done.timedOut ? `${done.output}${done.output.endsWith("\n") || !done.output ? "" : "\n"}[timed out after ${Math.round(timeoutMs / 1000)} s]\n` : done.output;
         }
       } catch (error) {
-        output = stop.signal.aborted ? "[interrupted: the command was stopped in the box]\n" : `agentrun: the command's result did not come back from the box (check what it did before running it again): ${wordsOf(error, opts.redact)}\n`;
+        output = signal.aborted ? "[interrupted: the command was stopped in the box]\n" : `agentrun: the command's result did not come back from the box (check what it did before running it again): ${wordsOf(error, opts.redact)}\n`;
         release?.();
       } finally {
-        shells.delete(turnId);
-        active.delete(turnId);
-        usedAt = Date.now();
+        // Codex releases its slot when exec ends. Pi waits through the durable write.
+        if (!opts.session.shellStarted) finished();
       }
       const completedAt = Date.now();
-      if (output) toClient({ method: "item/commandExecution/outputDelta", params: { threadId, turnId, itemId, delta: output }, emittedAtMs: Date.now() });
-      // The item as it ended names the command as the checks read it (cut), never the client's raw words.
-      const ended = toRun === command ? item : { ...item, command: `/bin/bash -lc ${quoted(toRun)}`, commandActions: [{ type: "unknown", command: toRun }] };
-      toClient({ method: "item/completed", params: { item: { ...ended, status: exitCode === 0 ? "completed" : "failed", aggregatedOutput: output, exitCode: exitCode ?? null, durationMs: completedAt - startedAt, startedAtMs: startedAt, completedAtMs: completedAt }, threadId, turnId, contentTokenCount: null, completedAtMs: completedAt }, emittedAtMs: Date.now() });
-      toClient({ method: "thread/status/changed", params: { threadId, status: { type: "idle" } }, emittedAtMs: Date.now() });
-      toClient({ method: "turn/completed", params: { threadId, turn: turn(stop.signal.aborted ? "interrupted" : "completed", completedAt) }, emittedAtMs: Date.now() });
-      // What ran is the model's to know at its next turn, and every client's to read on the run's timeline; a command that
-      // never ran is neither, as a refused message is written nowhere.
-      if (ran) {
-        // Cut by the run's redactor before the record keeps its first RECORD_CHARS, so no held value is cut in two there.
-        const shown = opts.redact(output);
-        const ms = completedAt - startedAt;
-        // The thread is the harness's own, not the store's: what the record ends is written just before it, or it is not given.
-        if (opts.session.record) await (async () => {
-          await opts.door.wrote?.(caller);
-          await opts.session.record!(opts.redact(userShellRecord(toRun, exitCode, ms, shown)));
-        })().catch((error: unknown) => {
-          opts.log?.(`codex-run-front: a person's command's record did not reach the thread: ${error instanceof Error ? error.name : "failure"}`);
-          toClient({ method: "warning", params: { threadId, message: SHELL_NOT_READ }, emittedAtMs: Date.now() });
-        });
-        // The row takes the record's own parts, cut as the record is: never the output as it came.
-        const onTimeline = opts.shellRow
-          ? await opts.shellRow({ command: opts.redact(toRun), exitCode, durationMs: ms, output: opts.redact(recordOutput(shown)) }).then(() => true, (error: unknown) => (opts.log?.(`codex-run-front: a person's command's row did not reach the run's timeline: ${error instanceof Error ? error.name : "failure"}`), false))
-          : false;
-        // Its person is told, once, that it is there for every reader of the run: this client's line alone.
-        const person = caller?.caller ?? "";
-        // Told only once a client of theirs was sent it: one gone before its row landed tells them at their next.
-        if (onTimeline && !toldTimeline.has(person)) toClient({ method: "warning", params: { threadId, message: SHELL_TIMELINE_NOTICE }, emittedAtMs: Date.now() }, () => toldTimeline.add(person));
-      }
+      ended?.({ toRun, output, exitCode, completedAt });
       opts.log?.(ran ? `codex-run-front: a person's command ran in the computer (exit ${exitCode === undefined ? "unknown" : (exitCode ?? "signal")}, ${completedAt - startedAt} ms)` : "codex-run-front: a person's command was not run");
+      if (!ran) return { refused: opts.redact(output).trim() };
+
+      // Cut before shortening the record. Pi's durable write is also its timeline row.
+      const shown = opts.redact(output);
+      const ms = completedAt - startedAt;
+      const row = { command: opts.redact(toRun), exitCode, durationMs: ms, output: opts.redact(recordOutput(shown)) };
+      let warning: string | undefined;
+      if (opts.session.record) {
+        try {
+          await opts.door.wrote?.(caller);
+          await opts.session.record(opts.redact(userShellRecord(toRun, exitCode, ms, shown)), row, turnId);
+        } catch (error) {
+          recordFailed(error);
+          warning = SHELL_NOT_READ;
+          warn?.(warning);
+        }
+      }
+      if (opts.shellRow) {
+        const onTimeline = await opts.shellRow(row).then(() => true, (error: unknown) => (opts.log?.(`codex-run-front: a person's command's row did not reach the run's timeline: ${error instanceof Error ? error.name : "failure"}`), false));
+        const person = caller?.caller ?? "";
+        if (onTimeline && !toldTimeline.has(person)) warn?.(SHELL_TIMELINE_NOTICE, () => toldTimeline.add(person));
+      }
+      return { row, ...(warning ? { warning } : {}) };
+    } finally {
+      if (opts.session.shellStarted) finished();
     }
   }
 
-  /** A Claude Code or pi client (claude-run-screen.ts): the same token, caller, liveness and hold as Codex's, its frames
-   *  screened by its screen's rules (`rules`). No `!command`: the Claude Code TUI refuses one itself, and pi's terminal UI
-   *  sends none (its screen takes it as a command the hub refuses). */
+  /** Claude and record-backed clients have no user shell. */
   function joinScreened(ws: WebSocket, caller: AttachCaller | undefined, rules: ScreenRules): void {
+    const active = new Set<string>();
+    const shell: AttachDoor["shell"] = (id, command, stop) => {
+      const work = runUserShell(active, caller, id, command, stop, Date.now());
+      answering(work.then(() => undefined));
+      return work;
+    };
     const client = screenClient({
       rules,
       session: opts.session,
       // The hub names no caller: the front's is put in its place.
-      door: { submit: (text, id, _, again, asked) => asked !== undefined ? opts.door.submit(text, id, caller, again, asked) : again ? opts.door.submit(text, id, caller, true) : caller === undefined ? opts.door.submit(text, id) : opts.door.submit(text, id, caller), ...(opts.door.question ? { question: opts.door.question } : {}), interrupt: () => opts.door.interrupt(), ...(opts.door.stopTask ? { stopTask: opts.door.stopTask } : {}), ...(opts.door.files ? { files: opts.door.files } : {}), ...(opts.door.diff ? { diff: opts.door.diff } : {}) },
+      door: { ...(rules === PI_SCREEN && opts.session.record ? { shell } : {}), submit: (text, id, _, again, asked) => asked !== undefined ? opts.door.submit(text, id, caller, again, asked) : again ? opts.door.submit(text, id, caller, true) : caller === undefined ? opts.door.submit(text, id) : opts.door.submit(text, id, caller), ...(opts.door.question ? { question: opts.door.question } : {}), interrupt: () => opts.door.interrupt(), ...(opts.door.stopTask ? { stopTask: opts.door.stopTask } : {}), ...(opts.door.files ? { files: opts.door.files } : {}), ...(opts.door.diff ? { diff: opts.door.diff } : {}) },
       redact: opts.redact,
       ...(opts.held ? { held: opts.held } : {}),
       ...(opts.ahead ? { ahead: opts.ahead } : {}),

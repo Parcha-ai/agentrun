@@ -18,6 +18,7 @@ import { computerShell } from "../dist/runner/cli-run-spec.js";
 import { ALTERED, attachCheck, NO_COMPUTER, startRunFront } from "../dist/runner/codex-run-front.js";
 import { isMessageRow } from "../dist/timeline/index.js";
 import { runFolder } from "../dist/workspace/index.js";
+import { meteredShell } from "./fixtures/metered-shell.mjs";
 import { streamingSandbox } from "./fixtures/streaming-sandbox.mjs";
 import { stranger } from "./fixtures/stranger.mjs";
 import { agent, scratch, serve, withEnv } from "./support.mjs";
@@ -782,7 +783,7 @@ test("the pinned Codex TUI: a !command runs in the run's computer, its output on
 
 // A served Codex run (the stand-in app-server, a sandbox computer whose commands run for real in the run's folder, the
 // message check on and allowing), its TUI attached: what a person's `!command` does under the agent's tool settings.
-async function servedShell(t, { body = { tools: ["bash"] }, runBody = {}, computer = true, more = {}, envWith, host = () => ({ verdict: "allow" }), bound = 2_000 } = {}) {
+async function servedShell(t, { metered, body = { tools: ["bash"] }, runBody = {}, computer = true, more = {}, envWith, host = () => ({ verdict: "allow" }), bound = 2_000 } = {}) {
   const { mintSecret } = await import("../dist/standard-webhooks.js");
   const dir = await scratch(t);
   const standIn = join(dir, "codex-stand-in.mjs");
@@ -803,6 +804,7 @@ async function servedShell(t, { body = { tools: ["bash"] }, runBody = {}, comput
     if (said !== undefined) res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify(said));
   });
   const data = join(dir, "agents");
+  if (metered) more = { ...more, computerForClaim: metered.at(data) };
   const server = await serve(t, { faux: undefined, data, launchHook: { url: hook.url, secret: mintSecret(), bound: () => AbortSignal.timeout(bound) }, messageCheck: true, ...(envWith ? { envWith } : {}), ...(computer ? { computerForClaim: async (launch) => streamingSandbox(runFolder(data, launch.agentId, launch.runId)) } : {}), ...more });
   // Its revision and run written as the store keeps them (a start's own check asks a server box for bash, which a test
   // server has none of): on the runner's place, its claim handed the test's sandbox, so bash runs in that computer.
@@ -842,7 +844,7 @@ async function servedShell(t, { body = { tools: ["bash"] }, runBody = {}, comput
     await until(() => got.some((m) => m.method === "turn/completed"), `${command}'s turn ends`, 30_000);
     return got.find((m) => m.method === "item/completed").params.item;
   };
-  return { id, folder, dir, hook, shell, got, ask, server };
+  return { id, folder, dir, hook, shell, got, ask, server, ws };
 }
 
 for (const [name, body, said] of [
@@ -1316,3 +1318,12 @@ for (const [where, more] of [["in the runner", {}], ["in a run's own process", {
     assert.match(text, /\[redacted:credential-file/);
   });
 }
+
+test("Codex shell on a metered sandbox at rest until disconnect", async (t) => {
+  const metered = meteredShell();
+  const { shell, server, id, ws } = await servedShell(t, { metered, runBody: { max_cost_usd: 20 } });
+  const item = await shell("echo measured");
+  assert.equal(item.aggregatedOutput, "measured\n");
+  ws.close();
+  await metered.settled(server.store, id);
+});

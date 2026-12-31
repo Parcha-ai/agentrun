@@ -48,12 +48,12 @@ function heldBash(name = "bash") {
 /** A pi run on `script`, its adapter made with `attach` (unless `attach: false`). `onOpen(session, run)` runs as its
  *  session opens, before the loop places the input. With attach, the run holds after its turn as it does for a front's
  *  clients (spec.attached), until `ended()` lets it go and waits for its end. */
-async function piRun(t, { script, tools = [], attach = true, onOpen = () => {} }) {
+async function piRun(t, { script, requests, tools = [], attach = true, onOpen = () => {} }) {
   const { server, runners: [store] } = await stores({ runners: 1 });
   await queue(server, "run-1");
   let holding = attach;
   const createLoop = createAdapterLoop((_claim, run) => {
-    const adapter = piAdapter({ run, redact: run.redact, model: MODEL, provider: { api: "anthropic-messages", origin: "https://faux.invalid", credential: () => "not-a-secret" }, fetch: scriptedOrigin(script), price: () => 0, ...(attach ? { attach: true } : {}) });
+    const adapter = piAdapter({ run, redact: run.redact, model: MODEL, provider: { api: "anthropic-messages", origin: "https://faux.invalid", credential: () => "not-a-secret" }, fetch: scriptedOrigin(script, requests), price: () => 0, ...(attach ? { attach: true } : {}) });
     const open = async (spec, io) => {
       const session = await adapter.open(spec, io);
       await onOpen(session, run);
@@ -1112,4 +1112,94 @@ test("a joining client whose kept frames outgrow their bound is told so, and sen
   assert.deepEqual(late.frames, [{ history: [], open: true, error: UNREAD }], "no piece without the text before it");
   await root.emit(writing(["Another answer. "], 2));
   assert.deepEqual(drawn(piecesOf(late)), [[1, "Another answer. "]], "the next answer streams");
+});
+
+const row = { command: "pwd", output: "shell-proof\n", durationMs: 20, exitCode: 0 };
+const shellText = "<user_shell_command>\n<command>\npwd\n</command>\n<result>\nExit code: 0\nDuration: 0.0200 seconds\nOutput:\nshell-proof\n\n</result>\n</user_shell_command>";
+const shellsOf = (one) => one.events().map((event) => event.message).filter((message) => message?.role === "bashExecution");
+
+test("an idle Pi write starts no turn, reaches each terminal once and precedes the next input once", async (t) => {
+  const requests = [], first = client(), second = client();
+  let session;
+  const run = await piRun(t, { requests, script: [{ say: "ready" }, { say: "done" }], onOpen(opened) {
+    session = opened;
+    session.attach(first, door());
+    session.attach(second, door());
+  } });
+  await until(() => first.saw("agent_settled"), "idle");
+  await session.record(shellText, row, "command-1");
+  await session.record(shellText, row, "command-1");
+  await until(() => shellsOf(second).length, "second saw the write");
+  assert.deepEqual(shellsOf(first), shellsOf(second));
+  assert.equal(shellsOf(first).length, 1);
+  assert.equal(shellsOf(first)[0].id, "command-1");
+  assert.equal(requests.length, 1);
+  assert.equal(first.types().filter((type) => type === "agent_start").length, 1);
+  const late = client();
+  session.attach(late, door());
+  await until(() => late.frames.length, "joined");
+  assert.deepEqual(late.frames[0].history.at(-1), shellsOf(first)[0]);
+  await sendCommand(run.server, "run-1", { kind: "steer", body: { text: "next question" } });
+  await until(() => requests.length === 2, "next request");
+  const text = JSON.stringify(requests[1].messages);
+  assert.equal(text.split("shell-proof").length, 2);
+  assert.ok(text.indexOf("shell-proof") < text.indexOf("next question"));
+  assert.ok(text.includes(JSON.stringify(shellText).slice(1, -1)));
+  await run.ended();
+});
+
+for (const abort of [false, true]) test("a shell write waits behind a tool result" + (abort ? " and survives Esc" : ""), async (t) => {
+  const bash = heldBash(), requests = [], one = client();
+  let session;
+  const run = await piRun(t, { requests, script: [{ call: "bash", args: { command: "ls" } }, { say: "done" }], tools: [bash.tool], onOpen(opened) {
+    session = opened;
+    session.attach(one, door());
+  } });
+  await bash.started;
+  try {
+    await session.record(shellText, row, "command-2");
+    assert.deepEqual(shellsOf(one), []);
+    if (abort) await session.interrupt();
+  } finally { bash.release(); }
+  if (abort) {
+    await until(() => one.saw("agent_settled"), "stopped");
+    await sendCommand(run.server, "run-1", { kind: "steer", body: { text: "after stop" } });
+  }
+  await until(() => requests.length >= 2, "next request");
+  const text = JSON.stringify(requests[1].messages);
+  assert.equal(text.split("shell-proof").length, 2);
+  assert.ok(text.indexOf("tool_use") >= 0 && text.indexOf("tool_use") < text.indexOf("tool_result") && text.indexOf("tool_result") < text.indexOf("shell-proof"), text);
+  if (abort) assert.ok(text.indexOf("shell-proof") < text.indexOf("after stop"));
+  await run.ended();
+});
+
+test("a Pi shell record leaves a well formed request after manual compaction", async (t) => {
+  const requests = [], one = client();
+  let session, harness, summariseAll;
+  const run = await piRun(t, { requests, script: [{ say: "ready" }, { say: "summary" }, { say: "done" }], onOpen(opened, run) {
+    session = opened;
+    harness = run.harness;
+    summariseAll = run.summariseAll;
+    session.attach(one, door());
+  } });
+  await until(() => one.saw("agent_settled"), "idle");
+  await session.record(shellText, row, "before-compaction");
+  const root = await harness.root(ctx);
+  // Use the runner's full summary mode to trigger a real cut on a short transcript.
+  summariseAll(true);
+  const task = await root.compact(undefined, ctx);
+  const { outcome } = (await harness.waitForTask(task, ctx)).state;
+  assert.equal(outcome.status, "completed");
+  assert.ok(outcome.result.submissionId, JSON.stringify(outcome.result));
+  const placed = await (await harness.submission(outcome.result.submissionId, ctx)).wait(ctx);
+  assert.equal(placed.status, "done");
+  const before = requests.length;
+  await sendCommand(run.server, "run-1", { kind: "steer", body: { text: "after compacting" } });
+  await until(() => requests.length > before, "request after compaction");
+  const messages = requests[before].messages;
+  assert.ok(messages.every((m) => ["user", "assistant"].includes(m.role) && m.content.length));
+  assert.equal(messages.at(-1).role, "user");
+  assert.match(JSON.stringify(messages.at(-1)), /after compacting/);
+  assert.match(JSON.stringify(messages), /summary|shell-proof/);
+  await run.ended();
 });

@@ -37,10 +37,13 @@ import { NESTED_TOO_DEEPLY, omitNestedArguments, omittedArguments } from "../too
 import { type HeldRedact, mustHold } from "../redact.js";
 import type { KeyWatch } from "../../key-refusals.js";
 import { preparedEdit } from "../../workspace/pi-env.js";
+import type { UserShellRow } from "../codex-run-front.js";
 import { piAttachHub } from "./pi-attach.js";
 
 /** What the adapter loop lends pi for one claim: the run's Harness, its registry, and where pi's models go. */
 export interface PiRun {
+  /** Make a command's intent durable before the computer can see it. */
+  readonly ledger?: { flush(): Promise<void> };
   readonly harness: Harness;
   readonly registry: Registry;
   /** The Harness reads its models through this (HarnessOptions.models as a function): the adapter sets them at open. */
@@ -482,6 +485,13 @@ function withSummaryCopyNote(context: SimpleContext): SimpleContext {
   };
 }
 
+/** Only starts without a durable result. Even a result queued behind a tool call is durable. */
+type ShellIntent = { id: string; command: string; at: number };
+const PendingShellsDoc = defineDoc<{ commands: Record<string, ShellIntent> }>({
+  kind: "agentrun.pending_shells", version: 1, scope: "conversation", history: "latest", fork: "initial",
+  initial: () => ({ commands: {} }), checkpointWhen: () => true,
+});
+
 /** The most dropped thinking blocks a line has said of a conversation (sayDropped). */
 const DroppedThinkingDoc = defineDoc<{ dropped: number }>({ kind: "agentrun.dropped_thinking", version: 1, scope: "conversation", history: "latest", fork: "initial", initial: () => ({ dropped: 0 }), checkpointWhen: () => true });
 
@@ -915,6 +925,30 @@ async function sessionOn(proxy: ModelProxy, options: PiAdapterOptions, spec: Ses
   // The session's attach point (options.attach), following the root from here, before the loop places any input of this
   // open: a client is sent the conversation up to where the hub stands, and every commit after it. It ends with the session.
   const hub = options.attach ? await piAttachHub(root, context) : undefined;
+  const interruptedShells = hub ? Object.values((await run.harness.snapshot(PendingShellsDoc, root.id, context))?.commands ?? {}) : [];
+  // admit is submit inside the caller's transaction. The command and its recovery state
+  // commit together, including when Pi queues the model write for the next boundary.
+  const shellStarted = async (id: string, command: string) => {
+    const data = { id, command, at: Date.now() };
+    await root.commit(async (tx) => {
+      const pending = await tx.doc(PendingShellsDoc, root.id);
+      await root.admit(tx, { type: "write", requestId: "user-shell-start:" + id, entry: { kind: KINDS.shellStart, data } });
+      pending.commands[id] = data;
+    }, context);
+    await run.ledger?.flush();
+  };
+  const record = async (text: string, row: UserShellRow, id: string) => {
+    const at = Date.now();
+    const data = { id, command: row.command, output: row.output, ...(row.exitCode !== undefined ? { exit_code: row.exitCode } : {}), duration_ms: row.durationMs, at };
+    await root.commit(async (tx) => {
+      const pending = await tx.doc(PendingShellsDoc, root.id);
+      await root.admit(tx, { type: "write", requestId: "user-shell-result:" + id, entry: {
+        kind: KINDS.userShell, data, model: [{ role: "user", content: text, timestamp: at }],
+      } });
+      delete pending.commands[id];
+    }, context);
+    await run.ledger?.flush();
+  };
 
   /** A message for this session: the broken tool calls before it do not count, on any of its proxies. */
   const messaged = () => {
@@ -931,7 +965,7 @@ async function sessionOn(proxy: ModelProxy, options: PiAdapterOptions, spec: Ses
     get turning() {
       return state === "open_turn" && !stopping;
     },
-    ...(hub ? { attach: hub.attach, background: hub.background } : {}),
+    ...(hub ? { attach: hub.attach, background: hub.background, shellStarted, record, interruptedShells } : {}),
     async send(text, options) {
       stopping = false;
       messaged();

@@ -14,7 +14,8 @@
 //   and a client that joins meanwhile is sent each block's text so far after its history, then the same pieces. A user
 //   message from a trigger or the server also names that kind of origin.
 // - A client's `prompt`, `steer` and `follow_up` are the run's next message through the door, its text alone; its `abort`
-//   is the door's stop of the run's turn. Every other command is refused in words, to that client alone.
+//   is the door's stop of the run's turn. A native Pi client can also send user_shell and abort_shell, each
+//   with its own id. The resulting bashExecution is shared by every terminal, live and on join.
 // - The run's background commands alive now (`background`) go to every client when the list changes, and to a new client
 //   after its history when there are any: a client counts none from its history until it is told.
 // A run whose record the loop keeps (record-attach.ts) is served the same way, its entries read as pi's messages.
@@ -132,6 +133,10 @@ function shown(message: Frame): Frame {
  *  request of a message stopped before its turn began is shown as pi keeps an answer that was stopped, never its words. */
 function piMessagesOf(entry: EntryRecord): Frame[] {
   if (entry.kind === HOST_PHASE && entry.model?.length) return [{ role: "assistant", content: [], stopReason: "aborted" }];
+  if (entry.kind === KINDS.userShell && isObject(entry.data)) {
+    const { id, command, output, exit_code: exitCode } = entry.data;
+    return [{ role: "bashExecution", id, command, output, exitCode }];
+  }
   const role = SHOWN.get(entry.kind);
   if (role === undefined) return [];
   return ((entry.model ?? []) as readonly unknown[])
@@ -495,6 +500,8 @@ export async function piAttachHub(root: Conversation, context: Context, window?:
       let turns: Promise<void> = Promise.resolve();
       let waiting = 0;
       let taken = 0;
+      // Only this socket can stop its commands. Leaving the terminal does not stop one.
+      const commands = new Map<string, AbortController>();
       return {
         receive(frame) {
           if (member.gone || closed || !isObject(frame)) return;
@@ -504,6 +511,28 @@ export async function piAttachHub(root: Conversation, context: Context, window?:
           const answer = (refusal?: unknown) => void (ack !== undefined && toMember(member, refusal === undefined ? { ack } : { ack, error: refusalOf(refusal) }));
           const refused = (error: unknown) => answer(error ?? new Error("the message was not sent"));
           const type = event.type as string;
+          if (!record && door.shell && (type === "user_shell" || type === "abort_shell")) {
+            const request = event.id;
+            if (ack === undefined || typeof request !== "string" || !ACK.test(request)) return answer(NOT_OFFERED);
+            if (type === "abort_shell") {
+              commands.get(request)?.abort();
+              return answer();
+            }
+            if (commands.has(request) || typeof event.command !== "string" || !event.command.trim()) return answer(NOT_OFFERED);
+            const id = randomUUID();
+            const stop = new AbortController();
+            commands.set(request, stop);
+            // The server's id identifies this result on every screen. It also identifies the durable write.
+            toMember(member, { message: { type: "shell_started", request, id } });
+            void door.shell(id, event.command, stop).then((done) => {
+              if ("refused" in done) return answer(done.refused);
+              const { command, output, exitCode } = done.row;
+              // The requester sees the result now even if the transcript waits behind an open tool call.
+              toMember(member, { message: { type: "shell_result", request, message: { role: "bashExecution", id, command, output, exitCode }, warning: done.warning } });
+              answer();
+            }, () => answer("The command's result is unknown. Check before repeating it.")).finally(() => commands.delete(request));
+            return;
+          }
           if (TURNS.has(type)) {
             // A turn is answered: one with no ack is dropped. Its text alone: an image, or any other field, names the
             // client's machine or asks what a run does not take from a terminal.
