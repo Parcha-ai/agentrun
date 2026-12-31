@@ -622,6 +622,42 @@ test("a folder that a run makes a file of leaves another run's link in it standi
   assert.equal(linkAt(join((await run.elsewhere()).root, "d/x")), "../a.txt");
 });
 
+for (const where of ["the same computer", "a new one"]) test(`the folder a displaced link stands in is in the copy alone, and goes from it with the link, in ${where}`, async () => {
+  const run = await copied({ "a.txt": "a" });
+  run.disk.files.set(`${AGENT}/agent.sync.json`, Buffer.from(JSON.stringify({ modes: {}, links: { "d/x": "../a.txt" } })));
+  run.put("d", "theirs");
+  const saved = () => [...run.disk.dirs, ...run.disk.files.keys()].filter((key) => key.includes("another run's"));
+  if (where === "a new one") run.folder = await holdFolder(run.store, run.computer.client, await storedFolder(run.store));
+  else await run.back();
+  assert.equal(linkAt(join(run.root, "d (another run's)/x")), "../a.txt");
+  run.write("own.txt", "own");
+  await run.save();
+  assert.deepEqual(saved(), []);
+  run.gone("d");
+  await run.back();
+  assert.deepEqual([linkAt(join(run.root, "d/x")), existsSync(join(run.root, "d (another run's)")), saved()], ["../a.txt", false, []]);
+  assert.deepEqual(links(run), { "d/x": "../a.txt" });
+});
+
+test("a file saved in a folder that only a link stood in is there in the next computer, its link gone", async () => {
+  const run = await copied({ "a.txt": "a" });
+  run.disk.files.set(`${AGENT}/agent.sync.json`, Buffer.from(JSON.stringify({ modes: {}, links: { "d/x": "../a.txt" } })));
+  await run.back();
+  rmSync(join(run.root, "d/x"));
+  run.write("d/own.txt", "own");
+  await run.save();
+  assert.deepEqual([run.there("d/own.txt"), links(run)], ["own", {}]);
+  assert.equal((await run.elsewhere()).here("d/own.txt"), "own");
+  await run.back();
+  assert.equal(run.here("d/own.txt"), "own");
+});
+
+test("a link has any name a path may have", async () => {
+  const run = await copied({ "a.txt": "a" });
+  const { links: shown } = await run.store.shared.linksOf([], JSON.parse('{"__proto__":"a.txt"}'));
+  assert.deepEqual(Object.entries(shown), [["__proto__", "a.txt"]]);
+});
+
 test("a file saved at the name of another run's link stands with it", async () => {
   const run = await copied({ "a.txt": "a" });
   run.disk.files.set(`${AGENT}/agent.sync.json`, Buffer.from(JSON.stringify({ modes: {}, links: { x: "a.txt" } })));
