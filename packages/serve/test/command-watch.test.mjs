@@ -275,6 +275,76 @@ test("a later exit cannot repeat the first one", async t => {
   one.gone();
 });
 
+for (const race of ["a message taking the computer", "a failed wake write"]) {
+  test("the first of two exits survives " + race, async t => {
+    const one = await world(t, { count: 2 });
+    const { settings, triggers } = one.store;
+    let turn, hit = false;
+    if (race.startsWith("a message")) {
+      const replace = settings.replaceIf.bind(settings);
+      settings.replaceIf = async (key, was, next, ...args) => {
+        const ok = await replace(key, was, next, ...args);
+        if (ok && was.commands?.items.length === 2 && next.commands?.items.length === 1) {
+          hit = true;
+          turn = await message(one);
+        }
+        return ok;
+      };
+    } else {
+      const create = triggers.create.bind(triggers);
+      triggers.create = async (...args) => {
+        if (!hit) { hit = true; throw new Error("wake write interrupted"); }
+        return create(...args);
+      };
+    }
+    Object.assign(one.list[0], { running: false, exitCode: 7 });
+    await one.look();
+    assert.ok(hit);
+    if (turn) {
+      assert.equal(one.account.calls.length, 1);
+      assert.ok(await one.finish(turn));
+    }
+    await one.look();
+    one.end();
+    await one.look();
+    const words = [...(await one.wakes()).map(w => w.target.wake.reason), ...(turn?.got.missed ?? []).map(n => n.words)].join("\n");
+    for (const [n, code] of [[1, 7], [2, 0]]) assert.equal(words.split("process " + n + " ended: exited with code " + code).length, 2, words);
+    one.gone();
+  });
+}
+
+for (const carried of [false, true]) {
+  test("the first timer saves the last write " + (carried ? "with three seconds left on a carried command" : "on a five second grant"), async t => {
+    const one = await world(t, { seconds: carried ? 60 : 5 });
+    if (carried) {
+      for (let i = 0; i < 11; i++) await one.look();
+      one.clock.now += 2000;
+      assert.ok(await one.finish(await message(one)));
+    }
+    const deadline = (await one.row()).until;
+    const left = deadline - one.clock.now;
+    assert.equal(left, carried ? 3000 : 5000);
+    const signal = one.account.overrides["process.signal"];
+    let stopped;
+    one.account.overrides["process.signal"] = args => {
+      stopped = one.clock.now;
+      one.write();
+      return signal(args);
+    };
+    // Let the first timer itself run, including a little dispatch delay.
+    const start = Date.now(), at = one.clock.now;
+    Object.defineProperty(one.clock, "now", { get: () => at + Date.now() - start + 30 });
+    while (Date.now() - start < left + 1200 && !(await one.wakes()).length) await pause(25);
+    assert.deepEqual(one.signals, ["p0"]);
+    assert.ok(stopped >= deadline);
+    assert.equal(one.text("report.txt"), "last report");
+    one.gone();
+    const wakes = await one.wakes();
+    assert.equal(wakes.length, 1);
+    assert.match(wakes[0].target.wake.reason, /process 1 .*time limit/);
+  });
+}
+
 test("a command keeps its original deadline during a new claim", async t => {
   const one = await world(t, { seconds: 60 });
   for (let n = 0; n < 11; n++) await one.look();
@@ -504,8 +574,40 @@ async function mounted(t, { fail = false, checkin, noDisk } = {}) {
   steps.length = 0;
   one.write();
   steps.push("write");
-  return { ...one, steps };
+  return { ...one, steps, cleanup: mount.cleanup };
 }
+
+test("a lost follow-up releases its mounted command after the claim expires", async t => {
+  const { takeKept, sweepKept } = await import("../dist/workspace/computer-kept.js");
+  const { keptMountRevoke } = await import("../dist/workspace/computer-janitor.js");
+  const one = await mounted(t);
+  const { store, clock, steps } = one;
+  const revokeMount = keptMountRevoke({ ...one.cleanup(), settings: store.settings, sealedKeys: store.sealedKeys, sealKey: one.sealKey }, async () => clock.now);
+  const sweep = () => sweepKept({ store, settings: store.settings, runs: store.runs, now: clock.now, providerOf: async () => one.account.provider, revokeMount });
+  await store.runs.reopen(id, { kind: "steer", body: { text: "continue" } });
+  const claim = await store.claim(id, "runner-b", { leaseMs: 60000 });
+  const taking = await takeKept(store.settings, id, await one.row(), claim.epoch, claim);
+  clock.now = taking.until + 1;
+  await one.look(0);
+  await sweep();
+  assert.deepEqual(steps, ["write"]);
+  clock.now = (await store.runs.get(id)).claimedUntil + 1;
+  await Promise.all([sweep(), sweep()]);
+  await sweep();
+  one.gone();
+  assert.equal(await one.row(), undefined);
+  assert.deepEqual(one.signals, ["p0"]);
+  assert.deepEqual(steps.slice(0, 3), ["write", "sync", "checkin"]);
+  assert.ok(steps.indexOf("DELETE") > steps.indexOf("checkin"));
+  assert.ok(steps.lastIndexOf("GET") > steps.indexOf("DELETE"));
+  assert.equal(steps.at(-1), "delete");
+  const next = await one.turn("runner-c");
+  assert.deepEqual(await one.wakes(), []);
+  assert.equal(next.got.missed.length, 1);
+  assert.match(next.got.missed[0].words, /process 1 was cut off/);
+  assert.doesNotMatch(next.got.missed[0].words, /missing/);
+  await next.got.release();
+});
 
 for (const fail of [false, true]) test("a mounted command syncs late bytes before deletion " + (fail ? "and reports a failed sync" : "and saves them"), async t => {
   const one = await mounted(t, { fail });
