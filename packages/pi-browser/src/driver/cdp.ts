@@ -9,7 +9,9 @@
 // navigateToHistoryEntry, stopLoading, frame tree, screenshot, layout, dialogs), Runtime (enable, evaluate and
 // callFunctionOn of this package's own functions, releaseObject), Accessibility (the trees), DOM (resolveNode,
 // scrollIntoViewIfNeeded, focus, getNodeForLocation, getBoxModel), Input (mouse and key events, insertText) and
-// Network.enable (to wait for a page to settle). A host that fences the DevTools socket allows these.
+// Network.enable (to wait for a page to settle). Where callers share the browser, also Browser.getWindowForTarget (a new
+// window's size). A host that fences the DevTools socket allows these.
+import type { CallerTabs } from "../core/caller-tabs.js";
 import type { DriverFactory } from "../core/custody.js";
 import { refusedError } from "../core/custody.js";
 import { openDial } from "../core/dial.js";
@@ -77,10 +79,49 @@ async function tabsOf(cdp: CDP): Promise<Tab[]> {
   return targetInfos.filter((t) => t.type === "page" && !t.url.startsWith("devtools://"));
 }
 
-/** A blank tab opened for the driver, when the browser has none. */
-async function blankTab(cdp: CDP): Promise<string> {
-  return (await cdp.send<{ targetId: string }>("Target.createTarget", { url: "about:blank" })).targetId;
+/** A blank tab opened for the driver, when it has none. `beside`: a tab of another caller's browser; the new one then has a
+ *  window of its own, so it is drawn and takes input beside that tab, not behind it, and the window has that one's size, so
+ *  its page is the size the provider opened the browser with. */
+async function blankTab(cdp: CDP, beside?: string): Promise<string> {
+  let window = {};
+  if (beside !== undefined) {
+    // A browser that does not say its window's size gives the new window its own.
+    const bounds = await cdp.send<{ bounds?: { width?: number; height?: number } }>("Browser.getWindowForTarget", { targetId: beside }).then((found) => found?.bounds, () => undefined);
+    window = { newWindow: true, ...(bounds?.width && bounds.height ? { width: bounds.width, height: bounds.height } : {}) };
+  }
+  return (await cdp.send<{ targetId: string }>("Target.createTarget", { url: "about:blank", ...window })).targetId;
 }
+
+/** Of the browser's tabs, the ones the driver may take, and a blank one opened for it. */
+const reach = async (cdp: CDP, callers: CallerTabs | undefined) => {
+  const listed = await tabsOf(cdp);
+  const own = callers ? await callers.own(listed) : listed;
+  const open = () => {
+    if (!callers) return blankTab(cdp);
+    const beside = callers.sub || own.length < listed.length ? listed.at(-1)?.targetId : undefined;
+    return callers.open(() => blankTab(cdp, beside));
+  };
+  return { listed, own, open };
+};
+
+/** Closes the tabs `pick` chooses; a blank one is opened first when they are all there is, since a browser with no tab may
+ *  end. */
+const closeTabs: NonNullable<DriverFactory["tabs"]>["close"] = async (target, pick) => {
+  const cdp = await CDP.open(openDial(target), COMMAND_MS);
+  try {
+    const listed = await tabsOf(cdp);
+    const picked = pick(listed);
+    if (picked.length && picked.length === listed.length) await blankTab(cdp);
+    for (const { targetId } of picked) {
+      await cdp.send("Target.closeTarget", { targetId }).catch(async (error: unknown) => {
+        // One that closed meanwhile is closed.
+        if ((await tabsOf(cdp)).some((t) => t.targetId === targetId)) throw error;
+      });
+    }
+  } finally {
+    cdp.close();
+  }
+};
 
 /** The raw-CDP driver's own type: a page driver whose `run` also takes scroll, wait and back. */
 export type CdpPageDriver = PageDriver & { run(input: Omit<Parameters<PageDriver["run"]>[0], "actions"> & { actions?: PageAction[] }): Promise<unknown> };
@@ -97,12 +138,16 @@ export function cdpDriver(): DriverFactory<CdpPageDriver> {
     const openers = new Map<string, { targetId: string; url: string | undefined }>();
     /** Whether the last run moved to another tab (movedTab). */
     let movedTab = false;
+    const callers = options?.tabs;
     try {
-      const tabs = await tabsOf(cdp);
-      for (const t of tabs) seen.add(t.targetId);
-      // The browser's first tab, or a blank one opened for the driver when it has none.
-      page = await Page.attach(cdp, tabs[0]?.targetId ?? (await blankTab(cdp)));
+      const { listed, own, open: openTab } = await reach(cdp, callers);
+      for (const t of listed) seen.add(t.targetId);
+      // The lead takes the browser's first tab of its own, a sub-agent the one it was on; a blank one is opened for a
+      // caller that has none.
+      const kept = callers?.sub ? (own.find((t) => t.targetId === callers.current()) ?? own.at(-1)) : own[0];
+      page = await Page.attach(cdp, kept?.targetId ?? (await openTab()));
       seen.add(page.targetId);
+      callers?.drives(page.targetId);
     } catch (error) {
       cdp.close();
       throw error;
@@ -112,23 +157,25 @@ export function cdpDriver(): DriverFactory<CdpPageDriver> {
 
     /**
      * Drives the tab the driven tab opened (a popup, or a link that opens a new tab), or, when the driven tab has closed,
-     * the tab that opened it (else the browser's last, else a blank one). The old tab's snapshot ids are dropped, so an
+     * the tab that opened it (else the last of the caller's own, else a blank one). The old tab's snapshot ids are dropped, so an
      * action by id fails as a stale snapshot until the next snapshot. Answers the line that says so, or nothing when
      * the driven tab stays.
      */
     const follow = async (): Promise<string | undefined> => {
-      const tabs = await tabsOf(cdp);
+      const { listed: tabs, own, open: openTab } = await reach(cdp, callers);
+      // A tab the driven one opened is the caller's own.
       const opened = tabs.filter((t) => !seen.has(t.targetId) && t.openerId === page.targetId).at(-1);
       for (const t of tabs) seen.add(t.targetId);
       let next = opened?.targetId;
       if (!next && !tabs.some((t) => t.targetId === page.targetId)) {
         const opener = openers.get(page.targetId)?.targetId;
-        next = tabs.find((t) => t.targetId === opener)?.targetId ?? tabs.at(-1)?.targetId ?? (await blankTab(cdp));
+        next = own.find((t) => t.targetId === opener)?.targetId ?? own.at(-1)?.targetId ?? (await openTab());
         seen.add(next);
       }
       if (!next) return undefined;
       const old = page;
       page = await Page.attach(cdp, next);
+      callers?.drives(next);
       if (opened) openers.set(next, { targetId: old.targetId, url: tabs.find((t) => t.targetId === old.targetId)?.url });
       ax.forget();
       await cdp.send("Target.detachFromTarget", { sessionId: old.sessionId }).catch(() => undefined);
@@ -312,5 +359,5 @@ export function cdpDriver(): DriverFactory<CdpPageDriver> {
       },
     };
   };
-  return Object.assign(open, { actionsOnly: true as const });
+  return Object.assign(open, { actionsOnly: true as const, tabs: { close: closeTabs } });
 }

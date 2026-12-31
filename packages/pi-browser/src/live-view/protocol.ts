@@ -93,12 +93,16 @@ export type StreamHandlers = {
   dialog(dialog: { kind: "alert" | "confirm" | "prompt" | "beforeunload"; message: string; defaultPrompt?: string } | null): void;
   /** The browser's socket ended and was not asked to. */
   closed(): void;
+  /** Which tabs may be shown, for a browser the run's sub-agents have tabs of their own in (LiveViewHost.shows); absent: any. */
+  shows?(tab: { targetId: string; openerId?: string }): boolean;
 };
 export type Stream = {
   input(message: InputMessage): Promise<void>;
   /** `live` is false once the command was let go (handed back, and the agent's call went on): a nav of several steps checks it before each. */
   nav(message: NavMessage, live?: () => boolean): Promise<void>;
   dialog(answer: DialogAnswer): Promise<void>;
+  /** Chooses the page again: what `shows` answers has changed. */
+  refresh?(): void;
   close(): void;
 };
 /** Starts a stream on the browser at `cdpUrl` (its browser-level DevTools WebSocket). It follows the active page. `connect`

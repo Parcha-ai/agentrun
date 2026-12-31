@@ -21,6 +21,8 @@ const { groupTimeline, timelineOf } = await import("../dist/timeline/index.js");
 const { traceSpans } = await import("../dist/run-trace.js");
 const { CHILD_ASKS_NOBODY, STOPPED_WHILE_WAITING } = await import("../dist/refusal-words.js");
 const { ASK_TOOL } = await import("../dist/tools.js");
+const { callConversation } = await import("../dist/paid-calls.js");
+const { hostLifecycle } = await import("../dist/runner/adapter-loop.js");
 const { momentOverStore } = await import("../dist/store-view.js");
 
 const STEADY = { ...STEADY_LEASE, pollMs: 20, commandPollMs: 30 };
@@ -97,7 +99,7 @@ function toolWithChildren(seen, late, searches, asks, own) {
 /** A run of it under `gate`; `during(server, view)` once it parks. What ran, what each child read, and the run's record.
  *  `ending(server)`: called once in the run's end, at its read of what a stop left unanswered, or (one that ends by
  *  itself reads none) at its patch. The store answers each write made meanwhile 300 ms after it is on the record. */
-async function runOf(t, { gate = () => "allow", hooks = {}, state = "ended", during, working, late, searches, asks, turn, options, ending } = {}) {
+async function runOf(t, { gate = () => "allow", hooks = {}, state = "ended", during, working, late, searches, asks, turn, options, ending, lifecycle } = {}) {
   const opened = await stores({ runners: 1 });
   await queue(opened.server, "run-1");
   const [ran, seen] = [[], []];
@@ -118,6 +120,7 @@ async function runOf(t, { gate = () => "allow", hooks = {}, state = "ended", dur
     return name !== "scanConversations" ? value.bind(journal) : async (...asked) => (reading && (await atEnd()), value.apply(journal, asked));
   } }) });
   const createLoop = createAdapterLoop(() => ({
+    ...(lifecycle ? { lifecycle } : {}),
     ...(ending ? { endPatch: async () => ((reading = true), state === "ended" && (await atEnd()), {}) } : {}),
     adapter: toolWithChildren(seen, late, searches, asks, turn),
     session: { key: "root", label: "root", system: [], tools: turn ? [lookup, ...[ASK_TOOL, "wake", "team"].map((name) => ({ ...lookup, name }))] : [lookup], context: "fresh" },
@@ -158,6 +161,15 @@ test("each child is kept on its own conversation, with its facts, its words and 
     assert.deepEqual(of(id), [`${id} looks.`, `start call-${id}`, `done call-${id}`, `${id} ends.`]);
   }
   assert.equal(counted.filter((entry) => entry.kind === KINDS.callStart).length, 3, "their calls count among the run's (its tool quotas, its metrics)");
+});
+
+test("a tool host knows whose each call is, and hears of each child that finished its work", async (t) => {
+  const [ended, whose] = [[], []];
+  const lifecycle = hostLifecycle();
+  lifecycle.register.childEnded((_harness, child) => void ended.push(child));
+  await runOf(t, { lifecycle, working: async () => void whose.push(callConversation()) });
+  assert.deepEqual([...whose].sort(), CHILDREN, "each child's call is booked under its own id");
+  assert.deepEqual([...ended].sort(), CHILDREN, "and each is named by that id as it ends");
 });
 
 test("a child's own call, one its harness ran itself, is on that child's conversation", async (t) => {

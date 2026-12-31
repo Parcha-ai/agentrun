@@ -5,7 +5,8 @@
 // and it writes nothing anywhere: it imports no module, only the platform's WebSocket, Buffer and URL, so there is no file, no recorder sink and no log for a frame to reach.
 //
 // The page followed is the one in use: the browser lists its pages in no order that says which the agent is on, so the page most recently opened or moved to an address is
-// the one shown (a blank one only when no other exists), and the stream moves with it.
+// the one shown (a blank one only when no other exists), and the stream moves with it. Where the run's sub-agents have tabs of
+// their own in the browser, only the tabs the handlers' `shows` answers for are chosen among.
 import type { DialogAnswer, InputMessage, NavMessage, Stream, StreamFactory, StreamHandlers } from "./protocol.js";
 
 const QUALITY = 60;
@@ -41,7 +42,12 @@ export const openStream: StreamFactory = (cdpUrl: string, handlers: StreamHandle
   let closing = false;
   let current: { targetId: string; sessionId: string | null } | null = null;
   /** Every page the browser has: its address and title, and when it was last opened or moved (an arrival counter, not a clock). */
-  const pages = new Map<string, { url: string; title: string; moved: number }>();
+  const pages = new Map<string, { url: string; title: string; moved: number; openerId?: string }>();
+  const openerOf = (info: { openerId?: unknown }) => (typeof info.openerId === "string" ? { openerId: info.openerId } : {});
+  const shows = (targetId: string): boolean => {
+    const openerId = pages.get(targetId)?.openerId;
+    return handlers.shows?.({ targetId, ...(openerId === undefined ? {} : { openerId }) }) ?? true;
+  };
   let moves = 0;
   const waiting = new Map<number, { resolve(value: any): void; reject(error: Error): void; timer: NodeJS.Timeout }>();
   let announced = "";
@@ -110,11 +116,14 @@ export const openStream: StreamFactory = (cdpUrl: string, handlers: StreamHandle
     }, tries === 0 ? FIRST_FRAME_MS : STAND_IN_RETRY_MS);
     timer.unref?.();
   };
-  const follow = (targetId: string): void => {
-    if (current?.targetId === targetId) return;
+  const leave = (): void => {
     if (current?.sessionId) { post("Page.stopScreencast", {}, current.sessionId); post("Target.detachFromTarget", { sessionId: current.sessionId }); }
     // A dialog of the page left is not the new page's.
     if (current) handlers.dialog(null);
+  };
+  const follow = (targetId: string): void => {
+    if (current?.targetId === targetId) return;
+    leave();
     current = { targetId, sessionId: null };
     post("Target.attachToTarget", { targetId, flatten: true });
     announce();
@@ -138,10 +147,18 @@ export const openStream: StreamFactory = (cdpUrl: string, handlers: StreamHandle
   const choose = (): void => {
     let best: { id: string; moved: number; blank: boolean } | null = null;
     for (const [id, shown] of pages) {
+      if (!shows(id)) continue;
       const blank = shown.url === "about:blank" || shown.url === "";
       if (best === null || (best.blank && !blank) || (best.blank === blank && shown.moved > best.moved)) best = { id, moved: shown.moved, blank };
     }
     if (best) follow(best.id);
+    // The page followed is no longer one to show, and no other is: nothing is.
+    else if (current && !shows(current.targetId)) {
+      leave();
+      current = null;
+      announced = "";
+      handlers.noPage?.();
+    }
   };
 
   // A browser with no page once its pages are listed (a headless one that starts with none) has none to show yet. The list may come just before or just after
@@ -167,13 +184,13 @@ export const openStream: StreamFactory = (cdpUrl: string, handlers: StreamHandle
     if (!method) return;
     try {
       if (method === "Target.targetCreated" && params.targetInfo?.type === "page") {
-        pages.set(params.targetInfo.targetId, { url: String(params.targetInfo.url ?? ""), title: String(params.targetInfo.title ?? ""), moved: (moves += 1) });
+        pages.set(params.targetInfo.targetId, { url: String(params.targetInfo.url ?? ""), title: String(params.targetInfo.title ?? ""), moved: (moves += 1), ...openerOf(params.targetInfo) });
         choose();
       } else if (method === "Target.targetInfoChanged" && params.targetInfo?.type === "page") {
         const info = params.targetInfo;
         const known = pages.get(info.targetId);
         // A page that moved to a new address is the one in use; a new title on the same address is not a move.
-        if (!known) pages.set(info.targetId, { url: String(info.url ?? ""), title: String(info.title ?? ""), moved: (moves += 1) });
+        if (!known) pages.set(info.targetId, { url: String(info.url ?? ""), title: String(info.title ?? ""), moved: (moves += 1), ...openerOf(info) });
         else { if (known.url !== info.url) known.moved = (moves += 1); known.url = String(info.url ?? ""); known.title = String(info.title ?? ""); }
         choose();
         announce();
@@ -288,6 +305,10 @@ export const openStream: StreamFactory = (cdpUrl: string, handlers: StreamHandle
       if (answer === null || typeof answer !== "object" || answer.type !== "dialog" || typeof answer.accept !== "boolean") return bad();
       if (answer.promptText !== undefined && (typeof answer.promptText !== "string" || answer.promptText.length > MAX_TEXT)) return bad();
       await request("Page.handleJavaScriptDialog", { accept: answer.accept, ...(answer.promptText !== undefined ? { promptText: answer.promptText } : {}) }, sessionId);
+    },
+
+    refresh(): void {
+      if (!closing) choose();
     },
 
     close(): void {

@@ -1,6 +1,7 @@
 import { browserFailure, type BrowserFailure } from "./failures.js";
 import type { EffectObserver } from "./effects.js";
 import type { SendWatch } from "./sends.js";
+import type { CallerTabs, TabInfo } from "./caller-tabs.js";
 import type { AttachTarget, BrowserConfig, BrowserProvider, Geo, HandoffOutcome, ProviderCaps, ReleaseReason, SentEffect, SessionRecord, SessionSpec, SessionsState } from "./host.js";
 import { isLeaseTransition, type LeaseState } from "./lease.js";
 import { startSpent } from "./usage.js";
@@ -31,12 +32,18 @@ export type DriverOptions = {
    *  select), and its answer as that action ends: the host's send watch (sends.ts) counts what the action sends. A driver
    *  that never calls it has no sends counted. */
   input?: () => () => void;
+  /** Whose tabs the driver may take, in a session a run's sub-agents browse beside its lead (caller-tabs.ts). Given to a
+   *  factory that says `tabs` of itself. Absent: the browser's tabs are all the driver's. */
+  tabs?: CallerTabs;
 };
 export interface DriverFactory<D extends BrowserDriver = BrowserDriver> {
   (target: AttachTarget, signal?: AbortSignal, options?: DriverOptions): Promise<D>;
   /** Its drivers run no code, and take scroll, wait and back beside the other actions. The factory says it of itself, and
    *  `run`'s schema, the tool text and the prompt section follow from it. */
   readonly actionsOnly?: true;
+  /** Its drivers keep to the tabs DriverOptions.tabs names, so several callers can share one session, each with a driver of
+   *  its own. `close` closes the tabs `pick` chooses of the browser's, never leaving the browser with none. */
+  readonly tabs?: { close(target: AttachTarget, pick: (listed: TabInfo[]) => TabInfo[]): Promise<void> };
 }
 /** What a driver factory says of its drivers: the one mark the model-facing text reads. */
 export type DriverMark = Pick<DriverFactory, "actionsOnly">;
@@ -78,6 +85,8 @@ export type AttachedSession<D> = {
   /** The session this one replaced after a release the model did not ask for (idle, close): by what and when (null while
    *  that release is in flight) and its last page. Present while this session has loaded no page. */
   replaced?: { reason: ReleaseReason; at: string | null; lastUrl: string | null } | null;
+  /** A sub-agent's relaunch gave it a new tab in the same session. */
+  ownTab?: true;
 };
 
 export interface CustodyPort<D extends BrowserDriver = BrowserDriver> {
@@ -88,9 +97,13 @@ export interface CustodyPort<D extends BrowserDriver = BrowserDriver> {
   relaunch(overrides: Overrides): Promise<AttachedSession<D>>;
   /** No session, or one already released, is not an error.
    *  `ended`: the session was released, or is being released, before this call: by what and when (null while in flight). */
-  release(): Promise<{ released: boolean; sessionId: string | null; ended?: { reason: ReleaseReason; at: string | null } }>;
+  release(): Promise<{ released: boolean; sessionId: string | null; ended?: { reason: ReleaseReason; at: string | null };
+    /** A sub-agent's release, which ends its own tab alone: closed, or it had none. */
+    tab?: "closed" | "none" }>;
   /** The lease tag of the conversation's attached live session, or null: what `browser_release` and `browser_relaunch` are checked against (the live view's driving gate) before they act. */
   current?(): Promise<string | null>;
+  /** Runs a page action when no other caller's is running, in a session callers share. */
+  exclusive?<T>(work: () => Promise<T>): Promise<T>;
   /** Committed before a replay-unsafe action (`run`, `browser_upload`) is dispatched. */
   dispatching(effect: { callId: string; tool?: "run" | "browser_upload"; codeSha: string; url: string | null; observed: boolean; watched: boolean }): Promise<void>;
   journal(row: SentEffect): Promise<void>;
@@ -110,7 +123,7 @@ export interface CustodyPort<D extends BrowserDriver = BrowserDriver> {
   /** The provider still runs the session but every reconnect within the budget failed: custody releases it as `lost` (so a
    *  stuck session stops billing) and tells the next call, which opens a fresh one. `kept`: a person holds or drives it, so
    *  it stays. `reconnected`: another call restored the connection, so this call leaves it open. */
-  unreachable(): Promise<{ released: boolean; lastUrl: string | null; kept?: "held" | "viewing" | "person_driving"; reconnected?: boolean }>;
+  unreachable(): Promise<{ released: boolean; lastUrl: string | null; kept?: "held" | "viewing" | "person_driving"; reconnected?: boolean; tabClosed?: true }>;
   /** Holds the session, asks the host's handoff port for a person, and waits for its answer; a rerun waits on the same
    *  request. */
   handoff(ask: { requestId: string; instruction: string; completionCondition: string }, signal?: AbortSignal): Promise<{ outcome: HandoffOutcome; reason?: string } | { refused: string }>;
@@ -192,6 +205,8 @@ export const notices = {
   handedBack: (outcome: HandoffOutcome, condition: string) => outcome === "done"
     ? `A person finished your handoff: verify on the page that ${condition} before acting.`
     : `Your handoff ended ${outcome} before the person finished it. Take a snapshot to see the page before acting.`,
+  replaced: (url: string | null) => `The browser session your tab was in was replaced, so this call runs in a new blank tab with none of its page state${url ? `; your last page was ${url}, so navigate there again to continue` : ""}.`,
+  tabClosed: (url: string | null) => `Your browser tab was closed when you stopped working, so this call runs in a new blank one${url ? `; your last page was ${url}, so navigate there again to continue` : ""}.`,
   released: (reason: "idle" | "close", url: string | null, idleS: number) => `Your previous browser session was released ${reason === "idle" ? `after ${idleS} seconds without a browser call` : "when the host closed it"}, so this call runs in a fresh session that starts on a blank page with no cookies or page state${url ? `; the last page was ${url}, so navigate there again to continue` : ""}.`,
 };
 
@@ -225,7 +240,10 @@ export function moveRecord(record: SessionRecord, next: { state: LeaseState; res
   if (record.state === next.state && next.resourceId === undefined) return;
   if (!isLeaseTransition(record.state, next.state)) throw new Error(`session ${record.tag}: ${record.state} cannot become ${next.state}`);
   if (next.state === "held" || (record.state === "held" && next.state === "live")) record.fence = (record.fence ?? 0) + 1;
-  if (record.state === "held") delete record.handoff;
+  if (record.state === "held") {
+    delete record.handoff;
+    delete record.handoffBy;
+  }
   if (next.handoff !== undefined) record.handoff = next.handoff;
   record.state = next.state;
   if (next.resourceId !== undefined) record.resourceId = next.resourceId;
@@ -300,6 +318,9 @@ export function normalizeGeolocation(raw: unknown): Geo | null {
   return out;
 }
 
+const OWN_TAB_ONLY = "Only your own browser tab was closed: the browser session stays open for the run's other agents, and your next browser call opens a new blank tab in it.";
+const NO_OWN_TAB = "You had no browser tab of your own to close; the browser session stays open for the run's other agents.";
+const NEW_OWN_TAB = "Your own browser tab was replaced with a new blank one. The browser session is the run's, shared with its other agents, so its cookies, sign-ins and settings are unchanged.";
 const VERIFIED_KEPT = "This run's sessions are Verified, so the new one is too: a relaunch can ask for Verified with verified: true but never drop it.";
 const text = (value: unknown, isError = false): ToolOutput => ({ content: [{ type: "text", text: JSON.stringify(value) }], ...(isError ? { isError } : {}) });
 const failed = (error: unknown): ToolOutput => {
@@ -310,7 +331,8 @@ const failed = (error: unknown): ToolOutput => {
 export const custodyTools = {
   async browser_release(_args: unknown, port: CustodyPort): Promise<ToolOutput> {
     try {
-      const { released, sessionId, ended } = await port.release();
+      const { released, sessionId, ended, tab } = await port.release();
+      if (tab) return text({ ok: true, released, session_id: sessionId, note: tab === "closed" ? OWN_TAB_ONLY : NO_OWN_TAB });
       const note = ended
         ? `The session was already ${ended.at ? `released (${ended.reason}, at ${ended.at})` : `being released (${ended.reason})`} before this call; there was nothing more to release.`
         : sessionId === null ? "no open browser session" : null;
@@ -322,9 +344,10 @@ export const custodyTools = {
     if (geolocation === null) return text(browserFailure("refused", 'browser_relaunch: geolocation needs a two-letter ISO country code (e.g. {country: "GB"}).'), true);
     try {
       // The route's model fills every optional property, so a false is no instruction: only true is passed on.
-      const { sessionId, record } = await port.relaunch({ ...(args.verified === true ? { verified: true } : {}), ...(geolocation ? { geolocation } : {}) });
+      const { sessionId, record, ownTab } = await port.relaunch({ ...(args.verified === true ? { verified: true } : {}), ...(geolocation ? { geolocation } : {}) });
       const kept = args.verified === false && record.settings.verified;
-      return text({ ok: true, session: sessionId, verified: record.settings.verified, proxies: record.settings.proxies, geolocation: record.settings.geolocation, ...(kept ? { note: VERIFIED_KEPT } : {}) });
+      const note = ownTab ? NEW_OWN_TAB : kept ? VERIFIED_KEPT : null;
+      return text({ ok: true, session: sessionId, verified: record.settings.verified, proxies: record.settings.proxies, geolocation: record.settings.geolocation, ...(note ? { note } : {}) });
     } catch (error) { return failed(error); }
   },
   async browser_request_handoff(args: { request_id: string; instruction: string; completion_condition: string }, port: CustodyPort, call?: { signal?: AbortSignal }): Promise<ToolOutput> {

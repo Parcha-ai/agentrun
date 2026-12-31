@@ -125,11 +125,20 @@ Lease semantics in endpoint mode:
 
 A host passes the provider it wants; see [For hosts](#for-hosts).
 
+## Sub-agents
+
+With the `caller` option, a run's sub-agents browse beside its lead in one session, each in its own tab: what one opens, reads
+or clicks is never another's. Cookies and sign-ins are the browser's, so all of them have them. A driver takes only the tabs
+of its own caller, and a tab a page opens is its opener's. The lead keeps the browser's first tab. A sub-agent's
+`browser_release` closes its own tab, its `browser_relaunch` gives it a new one, and neither ends the session (a relaunch that
+asks for `verified` or a `geolocation` the session lacks is refused). Page actions take turns: one caller's `run` or upload at
+a time, so the send watch and the observer, one each for the session, follow one action.
+
 ## Take over and hand back
 
 A person and the agent never drive the browser together. There are two ways for a person to come in.
 
-**The person drives, from a live view.** The live view shows the session's page and sends the person's mouse, keys, paste, address bar, back and reload to it. While a person has driven within the last 3 seconds, every browser call from the agent is refused before it does anything (`refused`, `person_driving`, and it can be retried). While an agent call runs, the person's input is discarded with a notice. A call that waited while the person used the browser is told that the page may have changed, and the agent takes a snapshot before it acts.
+**The person drives, from a live view.** The live view shows the session's page (with sub-agents, the lead's tab, or the asking sub-agent's while its hand-over holds the session) and sends the person's mouse, keys, paste, address bar, back and reload to it. While a person has driven within the last 3 seconds, every browser call from the agent is refused before it does anything (`refused`, `person_driving`, and it can be retried). While an agent call runs, the person's input is discarded with a notice. A call that waited while the person used the browser is told that the page may have changed, and the agent takes a snapshot before it acts.
 
 **The agent asks for a person.** The tool `browser_request_handoff` takes an instruction (what the person should do) and a completion condition (what the page shows when it is done). It waits until the person finishes, cancels or the request expires. While the person has the browser, every other browser call answers `waiting_for_human`. Afterwards the agent takes a snapshot and checks the condition on the page. The tool is listed only when the host gives a `HandoffPort`, which is how the host reaches the person.
 
@@ -432,6 +441,11 @@ await browser.reconcile(harness, () => true, context);   // settles what a dead 
   per id. `madeAt`, by id, is when the provider made each, where its tag lookup said (`LeaseRef.madeAt`): saved on the
   row (`made`) with the id before its stop is sent, so a later process, whose lookups no longer list a stopped session,
   hands it on too; absent when the lookup said for none. A throw here never fails the release.
+
+- `caller(api)`: for a host whose sub-agents' calls reach these tools under their lead's conversation. It answers the
+  calling sub-agent's name, or `undefined` for the lead. Each sub-agent then has a tab of its own in the run's one session,
+  when the `DriverFactory` says `tabs` of itself (`cdpDriver()` does; with any other, all callers share one driver). See
+  "Sub-agents" below, and call `handle.endCaller(conversation, name, ctx)` when a sub-agent has done its work.
 
 Per conversation, the host writes a `BrowserConfig` (`label`, `run`, and the policy: proxies, verified, captcha, geolocation,
 region, a raw context id, the session timeout, the idle release and the batch timeout; `DEFAULT_BROWSER_POLICY` holds the

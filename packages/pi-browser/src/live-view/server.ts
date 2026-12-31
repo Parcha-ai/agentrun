@@ -81,6 +81,9 @@ export type LiveViewHost = {
    *  or at once with none; `ended` once if the browser's socket ends unasked (a release ends the watch with no call). The
    *  answer stops watching; null when the session has no view. */
   watch(tag: string, watcher: Watcher): (() => void) | null;
+  /** Which tabs the session's screen may be of, when its browser's tabs belong to different callers (BrowserProvider.liveViewShows).
+   *  Told again when that changes; kept until the tag's release. */
+  shows(tag: string, shows: (tab: { targetId: string; openerId?: string }) => boolean): void;
   /** The token is dead, the viewer's socket closed, the stream and the gate ended. Idempotent. */
   release(tag: string): Promise<void>;
   /** What the host holds, for diagnostics and tests: the sessions with a viewer URL and the opens in flight. Neither grows with the sessions it once released. */
@@ -148,6 +151,8 @@ export function createLiveView(options: LiveViewOptions): LiveViewHost {
   const maxPending = options.maxPending ?? 8;
   const byTag = new Map<string, Entry>();
   const byId = new Map<string, Entry>();
+  /** By tag, which tabs may be shown: said before or after the tag's view is opened. */
+  const showing = new Map<string, Parameters<LiveViewHost["shows"]>[1]>();
   const mounted = options.baseUrl ? new URL(options.baseUrl) : null;
   let origin = mounted?.origin ?? null;
   const prefix = mounted ? mounted.pathname.replace(/\/+$/, "") : "";
@@ -276,6 +281,7 @@ export function createLiveView(options: LiveViewOptions): LiveViewHost {
       tell(entry, "page", { type: "no_page" });
     },
     dialog: (dialog) => tell(entry, "dialog", dialog ? { type: "dialog", ...dialog } : { type: "dialog_closed" }),
+    shows: (tab) => showing.get(entry.tag)?.(tab) ?? true,
     closed: () => {
       const conn = entry.viewer?.conn;
       entry.stream = null;
@@ -449,6 +455,7 @@ export function createLiveView(options: LiveViewOptions): LiveViewHost {
 
   const release = async (tag: string): Promise<void> => {
     for (const mark of opening.get(tag) ?? []) mark.cancelled = true;
+    showing.delete(tag);
     const entry = byTag.get(tag);
     if (!entry) return;
     byTag.delete(tag);
@@ -502,6 +509,10 @@ export function createLiveView(options: LiveViewOptions): LiveViewHost {
       entry.watchers.add(watcher);
       try { streamOf(entry); } catch { entry.watchers.delete(watcher); return null; }
       return () => { if (entry.watchers.delete(watcher)) unused(entry); };
+    },
+    shows(tag, shows) {
+      showing.set(tag, shows);
+      byTag.get(tag)?.stream?.refresh?.();
     },
     tracked: () => ({ sessions: byTag.size, opening: [...opening.values()].reduce((n, marks) => n + marks.size, 0) }),
     release,

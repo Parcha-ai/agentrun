@@ -40,7 +40,7 @@ import type { DownloadsWorkspace } from "@parcha/pi-browser";
 import { type Complete, LLM_INPUT_SCHEMA, LLM_OUTPUT_SCHEMA, LLM_TOOL } from "./llm.js";
 import { DOCUMENTS_ENV, PDF_PAGES_INPUT_SCHEMA, PDF_PAGES_OUTPUT_SCHEMA, PDF_PAGES_TOOL, pdfPages } from "./pdf-pages.js";
 import { FAUX_ENV, workflowNodes } from "./model.js";
-import { bookedIn, booking, type Ledger, type PaidBooking, type PaidCallRefused } from "./paid-calls.js";
+import { bookedIn, booking, callConversation, type Ledger, type PaidBooking, type PaidCallRefused } from "./paid-calls.js";
 import type { Refusal } from "@parcha/agentrun-kernel";
 import { BACKGROUND_LOG_BYTES, BACKGROUND_MAX, BACKGROUND_PAGE_BYTES, hostToolDefs, type ShellPlace } from "@parcha/agentrun-kernel/kernel";
 import { browserPrice, browserSpend } from "./browser-cost.js";
@@ -190,6 +190,10 @@ export type ToolHost = {
   /** Runs when the run's process stops waiting on beforeRelease (its bound passed), while the Harness is still open: what
    *  a binding books of the time it knows so far, for what its release has not let go yet. Absent: none is asked. */
   releaseCut?(book: (harness: Harness) => void | Promise<void>): void;
+  /** Runs when a sub-agent the run's harness started has finished its work (adapter-loop HostLifecycle.childEnded), by
+   *  the harness's id for it, the one its calls are booked under (paid-calls.ts callConversation): what a binding holds for
+   *  that sub-agent alone is let go. Absent: the run has no such sub-agents to hear of. */
+  childEnded?(ended: (harness: Harness, child: string) => void | Promise<void>): void;
   /** On the runner: asked when the run's turn ends on its question to the person (ask_person, call `callId`), before the
    *  run parks. A binding that keeps something open the person may still use while they answer holds the person's time for
    *  it and answers a hold, and the run waits in its claim instead (adapter-loop.ts HostLifecycle.personWait); `lapsed`
@@ -902,7 +906,10 @@ const browserTool: ToolEntry = {
     });
     const browser = createBrowserExtension({ provider, decisions: {
       guardRead: (page, signal) => webOf(host.env).guardRead(page, signal),
-    }, driver: parts.driver as never, evidence: evidenceIn(work) as never, ...files, gates, handoff: hands.handoff, onSession: onSessions as never, signIns: kept !== undefined, beforeCreate: spend.opening, redact: { values: heldHere, page: host.redact }, prices: { sessionUsdPerHour: price.usdPerHour, sessionMinimumS: price.minimumS }, onCharge: spend.onCharge, onRaceReleased: raceReleased, sends: sends.meter });
+    }, driver: parts.driver as never, evidence: evidenceIn(work) as never, ...files, gates, handoff: hands.handoff, onSession: onSessions as never, signIns: kept !== undefined, beforeCreate: spend.opening, redact: { values: heldHere, page: host.redact }, prices: { sessionUsdPerHour: price.usdPerHour, sessionMinimumS: price.minimumS }, onCharge: spend.onCharge, onRaceReleased: raceReleased, sends: sends.meter,
+      // A Codex or Claude Code sub-agent's calls run on the root conversation, so its session: each is told apart by the
+      // sub-agent its booking names, and browses in a tab of its own. pi's own sub-agents have conversations of their own.
+      caller: () => callConversation() });
     // On the runner, every answer the browser's tools give passes the run's one redactor inside the call, so what pi stores
     // (its result record) and what the model reads hold no value the runner or the claim holds.
     const tools = (browser.tools as unknown as ToolRegistration[]).map(spend.capped).map((tool) => answersCutInside(tool, host.redact));
@@ -1045,6 +1052,12 @@ const browserTool: ToolEntry = {
         // opens its own): one left open would keep the process from exiting.
         if ("browser" in made) await closeHeldSockets(made.browser);
       }
+    });
+    // A sub-agent that has done its work leaves no tab behind it in the run's browser.
+    host.childEnded?.(async (harness, child) => {
+      if (refused) return;
+      const root = await harness.conversation(ROOT_CONVERSATION_ID, context);
+      if (root) await browser.endCaller(root, child, context).catch((error: unknown) => runLog(`a sub-agent's browser tab could not be closed: ${error instanceof Error ? error.message : String(error)}`));
     });
     // The release did not finish within its bound (a vendor's release that does not answer): each session still open is
     // charged through now, its watermark moved with the charge, so the release's own charge, when it lands (here, or at
