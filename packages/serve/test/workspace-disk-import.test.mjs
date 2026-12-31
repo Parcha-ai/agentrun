@@ -4,7 +4,7 @@ import { readFileSync, readdirSync, existsSync, symlinkSync, readlinkSync, lstat
 import assert from "node:assert/strict";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { test } from "node:test";
-import { agentDiskKey, launchDiskKey, saveArchilSettings } from "../dist/archil-settings.js";
+import { agentDiskKey, launchDiskKey, runDiskKey, saveArchilSettings } from "../dist/archil-settings.js";
 import { archilWorkspace } from "../dist/workspace/archil.js";
 import { holdSynced, pullFolder, storedFolder } from "../dist/workspace/synced-folder.js";
 import { fakeComputer } from "./workspace-fake-computer.mjs";
@@ -60,7 +60,7 @@ async function setup(t, { archil = true } = {}) {
   const runOn = async (disk, agentId, revisionId, ran, withheld = false) => {
     const id = `run-${randomUUID()}`;
     await server.store.runs.create({ id, agentId, revisionId, ...(ran === null ? {} : { workspace: ran }) },
-      { body: { place: { mode: "runner" }, input: { content: "Hi" }, archil_disk: { disk_id: disk, kind: "launch", region: REGION } } });
+      { body: { place: { mode: "runner" }, input: { content: "Hi" }, ...(disk ? { archil_disk: { disk_id: disk, kind: "launch", region: REGION } } : {}) } });
     const claim = await server.store.claim(id, "runner", { leaseMs: 60_000 });
     if (withheld === "working") return id;
     if (withheld) await server.store.runs.update(claim, { signInHanded: ["a".repeat(64)] });
@@ -805,7 +805,10 @@ test("record and verify the caller's workspace import answers", async (t) => {
   assert.equal(page.written + last.written, 250);
   const close = await request({ close: true, part: undefined });
   assert.equal(close.closed, true);
-  const record = { dry, page, refused, unavailable, last, close, absent };
+  assert.equal(Object.hasOwn(dry, "sources"), false);
+  const discovered = await request({ from_disk: undefined, dry: true });
+  assert.equal(discovered.sources[0].disk_id, SOURCE);
+  const record = { dry, page, refused, unavailable, last, close, absent, discovered };
   const fixture = new URL("./imr-answers.json", import.meta.url);
   if (process.env.WRITE_IMPORT_ANSWERS === "1") writeFileSync(fixture, JSON.stringify(record, null, 2) + "\n");
   assert.deepEqual(record, JSON.parse(readFileSync(fixture, "utf8")));
@@ -1302,4 +1305,157 @@ test("move journal lets an interrupted page retry over the limit and remove its 
   assert.ok(retrySize > journalLimit);
   assert.equal(existsSync(join(dest, staged)), false);
   assert.equal(readFileSync(join(dest, journalFile), "utf8"), "data");
+});
+
+const OWN = "dsk-00000000000000e1";
+const automatic = { from_disk: undefined, part: undefined };
+
+async function splitAgent(t) {
+  const env = await folders(t);
+  const { old, store, runOn, source, run } = env;
+  const revision = (await store.agents.get(old)).currentRevision;
+  await store.settings.put(launchDiskKey(SOURCE), { workspace: W1 });
+  await store.settings.put(agentDiskKey(old), { diskId: OWN, region: REGION });
+  const pinned = await runOn(undefined, old, revision, W1);
+  await store.settings.put(runDiskKey(pinned), { diskId: OWN, region: REGION });
+  const own = join(source(OWN).root, agentFolderKey(old));
+  return { ...env, revision, own, pinned, request: { ...automatic, runs: [run, pinned] } };
+}
+
+test("automatic import groups a person's launch disk and the agent pin and copies each unique root", async (t) => {
+  const { send, put, src, own, to, run, pinned, store, request } = await splitAgent(t);
+  await store.settings.put(runDiskKey(run), { diskId: OWN, region: "aws-us-west-2" });
+  const a = `runs/${run}/work/out`, b = `runs/${pinned}/work/out`;
+  put(src, a, "first");
+  put(own, b, "second");
+  put(src, b, "wrong");
+  put(own, a, "wrong");
+  put(src, "home/file", "home");
+  put(own, "workspace/file", "workspace");
+  const preview = await send({ ...request, dry: true });
+  assert.equal(preview.status, 200, preview.text);
+  assert.equal(preview.body.written, 0);
+  assert.equal(await store.settings.get(importAgentKey("crm:agent:move")), undefined);
+  const reply = await send(request);
+  assert.equal(reply.status, 200, reply.text);
+  assert.equal(reply.body.same, true);
+  assert.equal(reply.body.written, 4);
+  assert.deepEqual(reply.body.sources.map(s => [s.disk_id, s.parts.map(p => p.run_id ?? p.part)]),
+    [[SOURCE, ["home", run]], [OWN, ["workspace", pinned]]]);
+  const dest = join(to.root, agentFolderKey(reply.body.agent_id));
+  for (const [path, text] of [[a, "first"], [b, "second"], ["home/file", "home"], ["workspace/file", "workspace"]]) {
+    assert.equal(readFileSync(join(dest, path), "utf8"), text);
+  }
+  assert.equal((await store.settings.all({ prefix: "archil.import-move." })).length, 2);
+  assert.equal((await send({ ...request, close: true })).body.closed, true);
+  assert.equal((await store.settings.all({ prefix: "archil.import-move." })).length, 0);
+});
+
+for (const part of ["home", "workspace"]) {
+  test(`automatic import refuses two ${part} roots before reserving or copying any part`, async (t) => {
+    const { send, put, src, own, run, store, to, request } = await splitAgent(t);
+    put(src, part + "/file", "one");
+    put(own, part + "/file", "two");
+    put(src, `runs/${run}/work/out`, "run");
+    for (const dry of [true, false]) {
+      const reply = await send({ ...request, runs: [run], dry });
+      assert.equal(reply.status, 200, reply.text);
+      assert.equal(reply.body.left_out["ambiguous_" + part], 1);
+      assert.equal(reply.body.same, false);
+      assert.equal(reply.body.written, 0);
+      assert.equal(existsSync(join(to.root, agentFolderKey(reply.body.agent_id))), false);
+    }
+    assert.equal(await store.settings.get(importAgentKey("crm:agent:move")), undefined);
+    assert.equal(readFileSync(join(src, part, "file"), "utf8"), "one");
+    assert.equal(readFileSync(join(own, part, "file"), "utf8"), "two");
+  });
+}
+
+test("automatic import counts foreign disks and runs before any disk read", async (t) => {
+  const { send, to, run, store, agentWithRunOn, runsOf } = await folders(t);
+  const other = await agentWithRunOn(OWN, W2);
+  const [stranger] = await runsOf(other);
+  await store.settings.put(launchDiskKey(SOURCE), { workspace: W2 });
+  for (const [id, reason] of [[run, "foreign_disk"], [stranger, "foreign_run"]]) {
+    const reply = await send({ ...automatic, runs: [id] });
+    assert.equal(reply.status, 200, reply.text);
+    assert.equal(reply.body.left_out[reason], 1);
+    assert.equal(reply.body.same, false);
+    assert.deepEqual(reply.body.sources, []);
+    assert.deepEqual(to.requests, []);
+    assert.equal(await store.settings.get(importAgentKey("crm:agent:move")), undefined);
+  }
+});
+
+test("automatic import uses the agent fallback only for a run found there", async (t) => {
+  const { send, put, own, runOn, old, revision, to } = await splitAgent(t);
+  const found = await runOn(undefined, old, revision, W1);
+  const absent = await runOn(undefined, old, revision, W1);
+  const path = `runs/${found}/work/file`;
+  put(own, path, "found");
+  put(own, `runs/${absent}/recordings/file`, "ignored");
+  const reply = await send({ ...automatic, part: "run", runs: [found, absent] });
+  assert.equal(reply.status, 200, reply.text);
+  assert.equal(reply.body.left_out.fallback_missing, 1);
+  assert.equal(reply.body.same, false);
+  assert.equal(reply.body.written, 1);
+  assert.equal(readFileSync(join(to.root, agentFolderKey(reply.body.agent_id), path), "utf8"), "found");
+  assert.equal(reply.body.sources[0].parts.find(p => p.run_id === absent).same, false);
+});
+
+test("automatic import counts a run without any disk without opening a mount", async (t) => {
+  const { send, old, store, runOn, to } = await folders(t);
+  const run = await runOn(undefined, old, (await store.agents.get(old)).currentRevision, W1);
+  const reply = await send({ ...automatic, runs: [run], part: "run" });
+  assert.equal(reply.status, 200, reply.text);
+  assert.equal(reply.body.left_out.no_disk, 1);
+  assert.equal(reply.body.same, false);
+  assert.deepEqual(to.requests, []);
+});
+
+test("automatic import keeps the pin's region and refuses a cross-region move before reading", async (t) => {
+  const { send, pinned, store, request, to } = await splitAgent(t);
+  await store.settings.put(runDiskKey(pinned), { diskId: OWN, region: "aws-us-west-2" });
+  const reply = await send(request);
+  assert.equal(reply.status, 412, reply.text);
+  assert.match(reply.body.error.message, /same region/);
+  assert.deepEqual(to.requests, []);
+});
+
+test("automatic import resumes in a run and continues to the next disk", async (t) => {
+  const { send, put, src, own, run, pinned, request } = await splitAgent(t);
+  for (let i = 0; i < 210; i++) mkdirSync(join(src, `runs/${run}/work/dir-${i}`), { recursive: true });
+  put(own, `runs/${pinned}/work/later`, "second");
+  const first = await send({ ...request, part: "run" });
+  assert.equal(first.status, 200, first.text);
+  assert.equal(first.body.done, false);
+  assert.ok(first.body.next.startsWith(`runs/${run}/work/`));
+  const last = await send({ ...request, part: "run", cursor: first.body.next });
+  assert.equal(last.body.done, true, last.text);
+  assert.equal(last.body.same, true);
+  assert.equal(first.body.counts.folder.count + last.body.counts.folder.count, 212);
+  assert.equal(last.body.written, 1);
+});
+
+test("automatic import copies a workspace-owned source into a separate agent folder", async (t) => {
+  const { old, store, to, runOn, put, send } = await folders(t);
+  const run = await runOn(to.id, old, (await store.agents.get(old)).currentRevision, W1);
+  const path = `runs/${run}/work/file`;
+  const original = join(to.root, agentFolderKey(old));
+  put(original, path, "workspace");
+  const reply = await send({ ...automatic, part: "run", runs: [run] });
+  assert.equal(reply.body.same, true, reply.text);
+  assert.equal(reply.body.sources.find(source => source.disk_id === to.id).parts[0].run_id, run);
+  assert.equal(readFileSync(join(original, path), "utf8"), "workspace");
+  assert.equal(readFileSync(join(to.root, agentFolderKey(reply.body.agent_id), path), "utf8"), "workspace");
+});
+
+test("automatic import counts an empty fallback work folder without binding a destination", async (t) => {
+  const { send, own, runOn, old, revision, store } = await splitAgent(t);
+  const id = await runOn(undefined, old, revision, W1);
+  mkdirSync(join(own, `runs/${id}/work`), { recursive: true });
+  const reply = await send({ ...automatic, part: "run", runs: [id] });
+  assert.equal(reply.body.left_out.fallback_missing, 1, reply.text);
+  assert.equal(reply.body.same, false);
+  assert.equal(await store.settings.get(importAgentKey("crm:agent:move")), undefined);
 });

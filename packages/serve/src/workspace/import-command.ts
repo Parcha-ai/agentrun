@@ -31,7 +31,7 @@ def encode(path):
 
 after = decode(cursor).split("/") if cursor else []
 left = collections.Counter()
-cleanup = set(args["cleanup"])
+cleanup = set(args.get("cleanup", []))
 counts = {k: dict(count=0, bytes=0) for k in ("file", "link", "folder")}
 start = time.monotonic()
 seconds = min(args["budget"] / 1000, args["until"] / 1000 - time.time())
@@ -82,6 +82,23 @@ def parents(root, path, create=False):
         elif kind(s) != "folder":
             return False
     return True
+
+if args.get("probe"):
+    answer(roots=[root for root in ("home", "workspace")
+                  if info(src + "/" + root) or info(src + "/" + root + ".sync.json")])
+
+if args.get("inferred"):
+    # A run sibling alone is no evidence of a saved work tree.
+    if not parents(src, part):
+        answer(missing=True)
+    if not info(src + "/" + sync):
+        tree = info(src + "/" + part)
+        if not tree:
+            answer(missing=True)
+        if kind(tree) == "folder":
+            with os.scandir(src + "/" + part) as entries:
+                if next(entries, None) is None:
+                    answer(missing=True)
 
 def names(path):
     s = info(path)
@@ -284,13 +301,14 @@ if write:
                 os.unlink(tmp)
 
 if not apply and not cursor:
-    for name in names(src):
-        if name not in ("home", "workspace", "runs", "home.sync.json", "workspace.sync.json"):
-            left[encode(name)] += 1
-    listed = set(args["runs"])
-    for run in names(src + "/runs"):
-        if hashlib.sha256(os.fsencode(run)).hexdigest()[:24] not in listed:
-            left["unlisted"] += 1
+    if not args.get("skipSummary"):
+        for name in names(src):
+            if name not in ("home", "workspace", "runs", "home.sync.json", "workspace.sync.json"):
+                left[encode(name)] += 1
+        listed = set(args["runs"])
+        for run in names(src + "/runs"):
+            if hashlib.sha256(os.fsencode(run)).hexdigest()[:24] not in listed:
+                left["unlisted"] += 1
     if part.startswith("runs/") and parents(src, part):
         for name in names(src + "/" + os.path.dirname(part)):
             if name not in ("work", "sync.json"):

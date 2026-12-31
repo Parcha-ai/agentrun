@@ -3303,6 +3303,30 @@ const LIVE_USAGE = closedWith({
   }) },
 }, { claim_epoch: LIVE_REVISION, purged_at: DATE_TIME });
 
+const IMPORT_PAGE = {
+  counts: closed({
+    file: closed({ count: { type: "integer" }, bytes: { type: "integer" } }),
+    folder: closed({ count: { type: "integer" }, bytes: { type: "integer" } }),
+    link: closed({ count: { type: "integer" }, bytes: { type: "integer" } }),
+  }),
+  programs: { type: "integer" }, written: { type: "integer" },
+  left_out: { type: "object", additionalProperties: { type: "integer" } },
+  same: { type: "boolean", description: "Paths, kinds, modes, sizes and SHA-256 of contents or link text match on this page." },
+  extra: { type: "integer" },
+  overlap: closed({ count: { type: "integer" }, same: { type: "boolean" } }, "Entries present on both sides before copying."),
+  different: { type: "array", maxItems: 20, items: { type: "string" } },
+  refused: closed({ count: { type: "integer" }, paths: { type: "array", maxItems: 20, items: { type: "string" } } }),
+  done: { type: "boolean" }, next: { type: ["string", "null"] },
+};
+const IMPORT_PAGE_OPTIONS = {
+  source_absent: { const: true, description: "The source agent folder does not exist on the disk." },
+  closed: { const: true, description: "The journal for this source is closed." },
+  run_reason: closed({
+    kind: { enum: ["for_now", "for_good"] },
+    reason: { enum: ["working", "saving", "unreadable", "removed", "holds_place"] },
+  }, "Why the run part was left out."),
+};
+
 const EXTENSIONS: Record<string, Record<string, Json>> = {
   "/agents/{agent_id}": {
     delete: {
@@ -4447,16 +4471,16 @@ const EXTENSIONS: Record<string, Record<string, Json>> = {
   "/workspace/disk/import": {
     post: {
       operationId: "importWorkspaceDiskFolder", tags: ["agents"], summary: "EXPERIMENTAL: copy an agent's folder from another disk onto the workspace's own",
-      description: "Import one part of an agent folder between disks in the same region. Copy home, workspace or one listed run's work folder with modes, times, links and empty folders. The source mount is read-only. Use the same move_id for every part and retry. Send the last path returned in next as cursor until done, then close the move separately for each source. A missing source agent folder returns a completed empty page with source_absent true in previews and writes. An existing empty folder omits this field. A missing destination is empty in a preview. A write creates a missing destination and gives a root-owned target folder to the run user. Counts and comparisons cover the current page. Omissions and extra target entries are counted by page. An agent with a live wake has left_out.wake_set. An unavailable run returns same false and run_reason. A file that cannot be copied appears in refused and the page continues. Only an open move can replace its own earlier writes, including saved modes and links. If a new page would exceed the 8 MiB move record limit, HTTP 412 with error.details.reason import_move_full asks you to close the move and continue with a new move_id and the same cursor. Interrupted pages may retry over the limit. A preview reserves no agent id. A copy uses the workspace agent named by external or reserves its id for the first run. Only this server's own token, sent in a workspace (`AgentRun-Workspace`) and for no person: anything else is 403. Also 403 when `from_disk` is a workspace's own disk, another workspace's agent's own disk or a launch disk another workspace holds, when `from_agent_id` is no agent or another workspace's, when no run of `from_agent_id` ever named `from_disk`, when a run in `runs` is not a run of `from_agent_id`, is another workspace's, or never named `from_disk`, or when any run of `from_agent_id` is another workspace's. A missing disk returns 404. Unsupported imports return 412. Retry an unknown result with the same move and cursor.",
-      requestBody: { required: true, content: { "application/json": { schema: { type: "object", additionalProperties: false, required: ["from_disk", "from_agent_id", "runs", "external", "move_id"], properties: {
-        from_disk: { type: "string", pattern: "^dsk-[0-9a-f]{16}$", description: "The disk the folder is copied from." },
+      description: "Import agent folders between disks in the same region. With from_disk, select one part and close each source separately. Without from_disk, the server groups the listed runs by launch disk, run pin or agent disk, in that order, using the region recorded with each disk. Omit part to copy all selected runs and both shared roots. The sources array gives the disk id and part results. The top level combines the current page. Check left_out for foreign_agent, foreign_run, foreign_disk, no_disk and fallback_missing. A home or workspace on multiple disks returns ambiguous_home or ambiguous_workspace in left_out without writing or reserving an agent id. Close once for all discovered sources. Copy home, workspace or one listed run's work folder with modes, times, links and empty folders. The source mount is read-only. Use the same move_id for every part and retry. Return next unchanged as cursor until done, then close the move. A missing source agent folder returns a completed empty page with source_absent true in previews and writes. An existing empty folder omits this field. A missing destination is empty in a preview. A write creates a missing destination and gives a root-owned target folder to the run user. Counts and comparisons cover the current page. Omissions and extra target entries are counted by page. An agent with a live wake has left_out.wake_set. An unavailable run returns same false and run_reason. A file that cannot be copied appears in refused and the page continues. Only an open move can replace its own earlier writes, including saved modes and links. If a new page would exceed the 8 MiB move record limit, HTTP 412 with error.details.reason import_move_full asks you to close the move and continue with a new move_id and the same cursor. Interrupted pages may retry over the limit. A preview reserves no agent id. A copy uses the workspace agent named by external or reserves its id for the first run. Only this server's own token, sent in a workspace (`AgentRun-Workspace`) and for no person: anything else is 403. With an explicit disk, also 403 when `from_disk` is a workspace's own disk, another workspace's agent's own disk or a launch disk another workspace holds, when `from_agent_id` is no agent or another workspace's, when no run of `from_agent_id` ever named `from_disk`, when a run in `runs` is not a run of `from_agent_id`, is another workspace's, or never named `from_disk`, or when any run of `from_agent_id` is another workspace's. A missing disk returns 404. Unsupported imports return 412. Retry an unknown result with the same move and cursor.",
+      requestBody: { required: true, content: { "application/json": { schema: { type: "object", additionalProperties: false, required: ["from_agent_id", "runs", "external", "move_id"], properties: {
+        from_disk: { type: "string", pattern: "^dsk-[0-9a-f]{16}$", description: "Omit to discover the source disks from the run records." },
         from_region: { type: "string", description: "The region of `from_disk`, one of the Archil regions; this server's own when left out." },
         from_agent_id: { type: "string", description: "The agent of this server whose folder is copied." },
         runs: { type: "array", minItems: 1, maxItems: 1000, items: { type: "string" }, description: "Runs of the source agent vouched for by the workspace." },
         move_id: { type: "string", description: "Caller supplied id for the move." },
-        part: { enum: ["home", "workspace", "run"], description: "Required unless closing the move." },
-        run_id: { type: "string", description: "Required for a run part only. Must appear in runs." },
-        cursor: { type: "string", description: "The previous page’s last path for this part, as returned in next." },
+        part: { enum: ["home", "workspace", "run"], description: "With an explicit disk, required unless closing the move." },
+        run_id: { type: "string", description: "Only for a run part. Must appear in runs. Omit with automatic discovery to select all listed runs." },
+        cursor: { type: "string", description: "The previous page’s next value for this request." },
         dry: { type: "boolean", description: "Preview without copying or recording writes." },
         close: { type: "boolean", description: "Forget the move's journal without copying." },
         external: closed({ source: { type: "string" }, kind: { type: "string" }, id: { type: "string" } }),
@@ -4465,26 +4489,14 @@ const EXTENSIONS: Record<string, Record<string, Json>> = {
         "200": json(closedWith({
           agent_id: { type: "string", description: "The workspace's agent the folder was copied to." },
           disk_id: { type: "string", description: "The workspace's disk." },
-          counts: closed({
-            file: closed({ count: { type: "integer" }, bytes: { type: "integer" } }),
-            folder: closed({ count: { type: "integer" }, bytes: { type: "integer" } }),
-            link: closed({ count: { type: "integer" }, bytes: { type: "integer" } }),
-          }),
-          programs: { type: "integer" }, written: { type: "integer" },
-          left_out: { type: "object", additionalProperties: { type: "integer" } },
-          same: { type: "boolean", description: "Paths, kinds, modes, sizes and SHA-256 of contents or link text match on this page." },
-          extra: { type: "integer" },
-          overlap: closed({ count: { type: "integer" }, same: { type: "boolean" } }, "Entries present on both sides before copying."),
-          different: { type: "array", maxItems: 20, items: { type: "string" } },
-          refused: closed({ count: { type: "integer" }, paths: { type: "array", maxItems: 20, items: { type: "string" } } }),
-          done: { type: "boolean" }, next: { type: ["string", "null"] },
+          ...IMPORT_PAGE,
         }, {
-          source_absent: { const: true, description: "The source agent folder does not exist on the disk." },
-          closed: { const: true, description: "The journal for this source is closed." },
-          run_reason: closed({
-            kind: { enum: ["for_now", "for_good"] },
-            reason: { enum: ["working", "saving", "unreadable", "removed", "holds_place"] },
-          }, "Why the run part was left out."),
+          ...IMPORT_PAGE_OPTIONS,
+          sources: { type: "array", description: "Only when from_disk is omitted. Each source lists the parts processed on this page.", items: closedWith({
+            disk_id: { type: "string" },
+            parts: { type: "array", items: closedWith({ part: { enum: ["home", "workspace", "run"] }, ...IMPORT_PAGE },
+              { run_id: { type: "string" }, ...IMPORT_PAGE_OPTIONS }) },
+          }, { source_absent: { const: true }, closed: { const: true } }) },
         }), "The part's comparison, omissions and conflicts."),
         ...errors(400, 401, 403, 404, 412, 422, 429, 500, 503),
         "424": { description: "The folder is in use or the import result is unknown. Try the same move and cursor again.", content: { "application/json": { schema: ref("schemas/Error") } } },
