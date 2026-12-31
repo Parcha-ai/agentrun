@@ -1,0 +1,47 @@
+// Whether a run rests, read from its record alone: its last pause has nothing of a turn after it, and no call is at work.
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import { IDLE_PAUSED_WORDS } from "../dist/idle-pause.js";
+import { restsAtPause, STALE_USAGE } from "../dist/runner/loop/turn-messages.js";
+
+const REQUEST = ["agentrun.request_started", {}];
+const ASK = ["agentrun.ask", { callId: "a" }];
+const CAP = ["agentrun.budget", { pending: {} }];
+const STALE = ["agentrun.phase", { summary: STALE_USAGE }];
+const QUESTION = ["agentrun.person.asked", { callId: "q" }];
+const call = (id, phase, status = "running") => ({ id, kind: "pi.tool", conversationId: 1, state: { status, checkpoint: { phase } } });
+/** A run's record: the root's entries in order, pi's tasks, and the task whose sub-agent has a conversation. */
+const record = ({ entries, tasks = [], childOf }) => {
+  const all = (items) => async () => ({ items });
+  return {
+    scanConversations: all([{ id: 1 }, ...(childOf === undefined ? [] : [{ id: 2, owner: { taskId: childOf } }])]),
+    scanEntries: async ({ conversationId }) => ({ items: conversationId === 1 ? entries.map(([kind, data], at) => ({ id: at + 1, conversationId: 1, kind, data })) : [] }),
+    scanTasks: all(tasks),
+    scanSubmissions: all([]),
+  };
+};
+
+for (const [what, given, rests] of [
+  ["an approval", { entries: [REQUEST, ASK] }, true],
+  ["a question", { entries: [REQUEST, QUESTION] }, true],
+  ["its cap", { entries: [REQUEST, CAP] }, true],
+  ["stale usage", { entries: [REQUEST, STALE] }, true],
+  ["a message placed since", { entries: [REQUEST, ASK, ["pi.user"]] }, true],
+  ["an approval given", { entries: [REQUEST, ASK, ["agentrun.answer", { callId: "a", approved: true }]] }, false],
+  ["a question answered", { entries: [REQUEST, QUESTION, ["agentrun.person.asked", { callId: "q", inClaim: true, answered: true }]] }, false],
+  ["a cap raised", { entries: [REQUEST, CAP, ["agentrun.raise", { capUsd: 50 }]] }, false],
+  ["a cap lowered", { entries: [REQUEST, CAP, ["agentrun.raise", { capUsd: 1, lowers: true }]] }, true],
+  ["a request since", { entries: [REQUEST, ASK, REQUEST] }, false],
+  ["an end since", { entries: [REQUEST, ASK, ["agentrun.end", { state: "stopped" }]] }, false],
+  ["no pause", { entries: [REQUEST] }, false],
+  ["nothing to do", { entries: [REQUEST, ["agentrun.phase", { summary: IDLE_PAUSED_WORDS }]] }, false],
+  ["an approval, a call at its gate beside it", { entries: [REQUEST, ASK], tasks: [call(5, "call")] }, true],
+  ["an approval, a call that ended beside it", { entries: [REQUEST, ASK], tasks: [call(5, "execute", "terminal")] }, true],
+  ["an approval, a call that runs beside it", { entries: [REQUEST, ASK], tasks: [call(5, "call"), call(6, "execute")] }, false],
+  ["an approval, a sub-agent at work beside it", { entries: [REQUEST, ASK], tasks: [call(6, "execute")], childOf: 6 }, false],
+  ["its cap, its sub-agent waiting too", { entries: [REQUEST, CAP], tasks: [call(6, "execute")], childOf: 6 }, true],
+  ["its cap, a call that runs beside its sub-agent", { entries: [REQUEST, CAP], tasks: [call(6, "execute"), call(7, "execute")], childOf: 6 }, false],
+]) test(`${what}: ${rests ? "at rest" : "not at rest"}`, async () => {
+  assert.equal(await restsAtPause(record(given), BACKGROUND_CONTEXT), rests);
+});
