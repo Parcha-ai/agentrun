@@ -31,6 +31,7 @@ const { runTimeline } = await import("../dist/store-reads/journal.js");
 const { endedReason, STOPPED_WHILE_SENDING, UNANSWERED_AT_CANCEL, WITHDRAWN_BY_STOP } = await import("../dist/store/store.js");
 const { Fenced } = await import("../dist/store/index.js");
 const { BACKGROUND_CONTEXT: ctx } = await import("@earendil-works/chord/context");
+const { unbegunMessages } = await import("../dist/runner/unbegun-messages.js");
 after(closeOpenSessions);
 
 const RUN = "run-1";
@@ -44,19 +45,21 @@ const until = async (done, what, ms = 60_000) => {
 
 async function responsesGateway(t, text) {
   const seen = [];
+  let held;
   const server = createServer(async (req, res) => {
     // Another program's probe of the fresh port is no request of the run's.
     if (stranger(req, res, { own: (path, method) => method === "POST" && path === "/v1/responses" })) return;
     let body = "";
     for await (const chunk of req) body += chunk;
     seen.push(body);
+    if (seen.length === held) return; // The lost runner never gets this answer.
     const events = [{ type: "response.output_text.delta", delta: text }, { type: "response.completed", response: { usage: { input_tokens: 10, output_tokens: 5 } } }];
     res.writeHead(200, { "content-type": "text/event-stream" });
     res.end(`${events.map((event) => `data: ${JSON.stringify(event)}\n\n`).join("")}data: [DONE]\n\n`);
   });
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
   t.after(() => new Promise((resolve) => server.close(resolve)));
-  return { seen, origin: `http://127.0.0.1:${server.address().port}` };
+  return { seen, holdNext: () => { held = seen.length + 1; }, origin: `http://127.0.0.1:${server.address().port}` };
 }
 
 /** Each tool: its model, env, what it was asked (a count and the texts), and the spec its loop runs. */
@@ -79,7 +82,7 @@ const TOOLS = {
     const gateway = await responsesGateway(t, "Answered.");
     const standIn = join(dir, "codex-stand-in.mjs");
     await copyStandIn(standIn);
-    return { model: { provider: "openai", modelId: "gpt-test" }, env: { [CODEX_STANDIN_ENV]: JSON.stringify({ command: process.execPath, args: [standIn], env: { FAKE_CODEX_MODEL: "remote" } }), AGENT_MODEL_BASE_URL: gateway.origin, AGENT_MODEL: "gpt-test", AGENT_MODEL_API_KEY: `not-a-secret-${"gateway"}`, AGENT_MODEL_PRICE: "1,2,0.5" }, requests: () => gateway.seen.length, asked: () => [...gateway.seen], spec: cliRunSpecFromLaunch };
+    return { model: { provider: "openai", modelId: "gpt-test" }, env: { [CODEX_STANDIN_ENV]: JSON.stringify({ command: process.execPath, args: [standIn], env: { FAKE_CODEX_MODEL: "remote" } }), AGENT_MODEL_BASE_URL: gateway.origin, AGENT_MODEL: "gpt-test", AGENT_MODEL_API_KEY: `not-a-secret-${"gateway"}`, AGENT_MODEL_PRICE: "1,2,0.5" }, holdNext: gateway.holdNext, requests: () => gateway.seen.length, asked: () => [...gateway.seen], spec: cliRunSpecFromLaunch };
   },
 };
 
@@ -438,29 +441,171 @@ export default (context, faux) => (appendFileSync(${JSON.stringify(asked)}, "x")
   assert.deepEqual([after.pending?.kind, after.cost.cap_usd, requests()], ["budget", 0.05, 0], "the next message is held to the cap the run shows");
 });
 
-for (const harness of ["claude-agent", "codex"]) {
-  test(`${harness}: a runner lost after the send was marked and before its row was taken: the next claim sends the message again, once, and says so`, { timeout: 240_000 }, async (t) => {
+// A prompt's receipt is in the saved rollout only once the journal batch containing it has committed.
+function receipts(records) {
+  const found = [];
+  for (const { kind, data } of records) {
+    if (kind !== "kernel.start" || data.name !== "journal") continue;
+    for (const [name, stream] of Object.entries(data.input.streams)) {
+      if (!name.startsWith("rollout:")) continue;
+      for (const entry of stream.entries) {
+        const item = entry.data && JSON.parse(entry.data).payload?.item;
+        if (item?.type === "UserMessage") found.push({ step: data.stepId, id: item.client_id });
+      }
+    }
+  }
+  return found;
+}
+
+function savedPrompt(records) {
+  const prompts = records.filter((one) => one.kind === "kernel.submission" && one.data.kind === "prompt");
+  const id = prompts[1]?.data.id;
+  if (!id) return;
+  const saved = new Set(records.filter((one) => one.kind === "kernel.end" && one.data.status === "completed").map((one) => one.data.stepId));
+  return {
+    placed: records.some((one) => one.kind === "kernel.start" && one.data.placed.includes(id)),
+    receipt: receipts(records).some((one) => one.id === id && saved.has(one.step)),
+  };
+}
+
+// Keep the sender from taking its row until the gateway has the request. For a lost receipt, hold the
+// session writer just before its rollout append. Read what survived when the next runner opens the session.
+function loseCodexSend(w, placed, receipt) {
+  const spec = w.tool.spec;
+  if (placed) w.tool.holdNext();
+  w.tool.spec = async (...args) => {
+    const run = await spec(...args);
+    const open = run.adapter.open.bind(run.adapter);
+    run.adapter.open = async (sessionSpec, io) => {
+      const writer = io.writer;
+      if (w.state.lost) w.state.saved = savedPrompt(await writer.read());
+      if (!receipt && w.state.losing) {
+        const append = writer.append.bind(writer);
+        writer.append = async (records) => {
+          const hold = placed ? receipts(records).length > 0 : records.some((one) => one.kind === "kernel.start" && one.data.placed.length);
+          if (!hold) return append(records);
+          await until(() => w.state.lost, "the runner is lost before the session write");
+          throw new Fenced(RUN);
+        };
+      }
+      const session = await open(sessionSpec, io);
+      if (w.state.lost) {
+        const recover = session.recover.bind(session);
+        session.recover = async () => {
+          const rows = await runTimeline(w.server, RUN, ctx);
+          w.state.noticesBeforeRecovery = rows.filter((one) => one.summary?.includes(SENT_AGAIN)).length;
+          await recover();
+        };
+      }
+      if (placed && w.state.losing) {
+        const send = session.send.bind(session);
+        session.send = async (...args) => {
+          const before = w.tool.requests();
+          await send(...args);
+          await until(() => w.tool.requests() > before, "the follow-up reaches the model");
+          if (receipt) await until(async () => savedPrompt(await writer.read())?.receipt, "the follow-up receipt is saved");
+        };
+      }
+      return session;
+    };
+    return run;
+  };
+}
+
+for (const [harness, title, placed, receipt] of [
+  ["claude-agent", "a runner lost after the send was marked and before its row was taken: the next claim sends the message again, once, and says so"],
+  ["codex", "a saved but unplaced message reaches the model for the first time after takeover, without a resend notice", false, false],
+  ["codex", "a placed message with a saved receipt is not sent again after takeover and has no resend notice", true, true],
+  ["codex", "a placed message without a saved receipt is sent again after takeover with one resend notice", true, false],
+]) {
+  test(`${harness}: ${title}`, { timeout: 240_000 }, async (t) => {
     const w = await world(t, harness, { lose: true });
     const runnerA = w.start("runner-a");
     const first = await w.settled("the first turn's end");
     const asked = w.tool.requests();
     await runnerA.close();
+    if (harness === "codex") loseCodexSend(w, placed, receipt);
     w.state.losing = true;
     const message = await w.server.runs.reopen(RUN, { kind: "steer", body: { text: "Say it again.", message_id: "m1" } });
     await w.server.flush?.();
     w.start("runner-b", 2_000);
     await until(() => w.state.lost === 1, "the take is lost with the runner");
+    const before = w.tool.requests();
     w.start("runner-c", 2_000);
     const second = await w.settled("the message's end", first.endedAt ?? 0);
     assert.equal(second.state, "ended", JSON.stringify(second));
     const row = await w.rowOf(message.id);
     assert.ok(row.takenAt !== null && row.refused === null, JSON.stringify(row));
     const said = (await runTimeline(w.server, RUN, ctx)).map((one) => `${one.kind}:${one.text ?? one.summary ?? ""}`);
-    assert.ok(said.some((line) => line.includes(SENT_AGAIN)), `the run says it was sent again: ${JSON.stringify(said)}`);
     assert.equal(said.filter((line) => line === "user_message:Say it again.").length, 1, "its words once on the timeline");
     assert.ok(w.tool.requests() > asked, "the message was answered");
+    if (harness === "codex") {
+      assert.deepEqual(w.state.saved, { placed, receipt });
+      const counts = w.tool.asked().map((body) => body.split("Say it again.").length - 1);
+      assert.deepEqual(counts.slice(asked, before), placed ? [1] : [], "occurrences per request before takeover");
+      assert.deepEqual(counts.slice(before), receipt ? [0] : [1], "occurrences per request after takeover");
+      const notices = placed && !receipt ? 1 : 0;
+      assert.equal(said.filter((line) => line.includes(SENT_AGAIN)).length, notices, "resend notices");
+      assert.equal(w.state.noticesBeforeRecovery, notices, "the notice is on the timeline before recovery sends");
+    } else {
+      assert.ok(said.some((line) => line.includes(SENT_AGAIN)), `the run says it was sent again: ${JSON.stringify(said)}`);
+    }
   });
+}
 
+test("codex: a message stopped while the resend notice is being flushed stays stopped and a later message is answered once", { timeout: 120_000 }, async (t) => {
+  const w = await world(t, "codex", { lose: true });
+  const runnerA = w.start("runner-a");
+  const first = await w.settled("the first turn's end");
+  await runnerA.close();
+  loseCodexSend(w, true, false);
+  w.state.losing = true;
+  const waiting = unbegunMessages();
+  await waiting.took("m1", () => w.server.runs.reopen(RUN, { kind: "steer", body: { text: "Say it again.", message_id: "m1" } }));
+  await w.server.flush();
+  w.start("runner-b", 2_000);
+  await until(() => w.state.lost === 1, "the take is lost with the runner");
+  const before = w.tool.requests();
+  assert.equal(w.tool.asked().at(-1).split("Say it again.").length - 1, 1);
+
+  // The attached client's stop reaches both the live loop and the waiting command row.
+  const spec = w.tool.spec;
+  w.tool.spec = async (...args) => {
+    const run = await spec(...args);
+    Object.assign(run.attached, { stopped: waiting.stopped, begun: waiting.begun });
+    return run;
+  };
+  const flush = w.store.flush.bind(w.store);
+  const release = Promise.withResolvers();
+  let held;
+  t.mock.method(w.store, "flush", async (claim) => {
+    if (claim && !held && (await runTimeline(w.server, RUN, ctx)).some((one) => one.summary?.includes(SENT_AGAIN))) {
+      held = claim;
+      await release.promise;
+    }
+    return flush(claim);
+  });
+  w.start("runner-c");
+  try {
+    await until(() => held, "the flush of the resend notice");
+    assert.deepEqual(w.state.saved, { placed: true, receipt: false });
+    const stop = waiting.stopNext();
+    assert.equal(stop.id, "m1");
+    assert.equal(await w.server.stopWaiting(held, stop.id), true);
+  } finally {
+    release.resolve();
+  }
+  const stopped = await w.settled("the stopped message's end", first.endedAt);
+  assert.equal(w.tool.requests(), before, "no request for the stopped message after takeover");
+  assert.deepEqual([stopped.state, stopped.outcome], ["stopped", "stopped"]);
+  assert.equal((await runTimeline(w.server, RUN, ctx)).filter((one) => one.summary?.includes(SENT_AGAIN)).length, 1);
+  await answeredOnce(w, stopped, before, false);
+  assert.equal(w.tool.asked().at(-1).split("This one.").length - 1, 1);
+  const answers = (await runTimeline(w.server, RUN, ctx)).filter((one) => one.kind === "final_answer");
+  assert.equal(answers.length, 2, "only the first and the later message were answered");
+});
+
+for (const harness of ["claude-agent", "codex"]) {
   // The Stop in that window, on the field path: the runner lost after the mark, the next claim's start cut by the Stop.
   test(`${harness}: a Stop that cuts the next claim's computer start after a send was marked and lost: refused as possibly started, never sent again`, { timeout: 240_000 }, async (t) => {
     const w = await world(t, harness, { lose: true });

@@ -6,7 +6,7 @@
 // bound: the input bound stays as it is. No network: the provider is a scripted fetch.
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { CACHE_WARM_MS, messagesCachedAfter, messagesInputAfter, responsesCachedAfter, responsesReportedCachedAfter, startModelProxy } from '@parcha/agentrun-kernel/host';
+import { CACHE_WARM_MS, messagesCachedAfter, messagesInputAfter, responsesCachedAfter, responsesCachedAfterRecord, responsesReportedCachedAfter, startModelProxy } from '@parcha/agentrun-kernel/host';
 
 const KEY = 'session-key-for-tests';
 const tools = [{ name: 'lookup', description: 'Look a thing up.', input_schema: { type: 'object', properties: { q: { type: 'string' } } } }];
@@ -145,4 +145,12 @@ test('the expected cache is read from the last answer of the same conversation a
   assert.equal(asked[3].inputTokensCached, undefined, 'another model, the same messages');
   await send({ ...second, messages: [...second.messages, { role: 'assistant', content: 'Paris.' }, { role: 'user', content: 'Thanks.' }] });
   assert.equal(asked[4].inputTokensCached, 896, 'its own conversation and model, past the other model between them');
+});
+
+test('an OpenAI request known by its record alone left its whole input in the cache, whatever it read itself; with a note, what it read', () => {
+  const after = (inputTokens, mark = {}) => responsesCachedAfterRecord({ mark: { items: 1, hash: 'h', ...mark }, inputTokens, cached: 640 });
+  assert.equal(after(20_000), 19_968, 'in steps of 128');
+  assert.equal(after(1_024), 1_024, 'the shortest it caches');
+  assert.equal(after(1_023), undefined, 'too short to be cached');
+  assert.equal(after(20_000, { noted: true }), 640);
 });

@@ -16,12 +16,11 @@
 //                                                a run's scratch folder moved aside whole, in one rename under the
 //                                                scratch's hold, and removed after the hold is let go
 //                                                (scratchAsideFolder; runner/cli-run-spec.ts setAside)
-//   <data>/disk/agents/<agent>/runs/<run>/recordings
-//                                                a run's screen recordings (recordingsFolder): beside work/, never in
-//                                                its Workspace, so the agent neither reads nor changes them; on this
-//                                                machine in either mode, as the runner records them
-//                                                (computer-record.ts). In Mode 2 each finished file then goes to the
-//                                                run's disk at the same key (recordingsKey) and leaves this machine
+//   <data>/recordings/<agent>/<run>              a run's screen recordings (recordingsFolder): in no agent's folder, so
+//                                                no agent reads or changes them; on this machine in either mode, as
+//                                                the runner records them (computer-record.ts). In Mode 2 each finished
+//                                                file then goes to the run's disk (recordingsKey, beside work/) and
+//                                                leaves this machine
 //                                                (recordings-disk.ts), so a server apart from its runner reads it
 // <agent> is the id in lower case, a dash, and 16 hex digits of the id's SHA-256, so ids that differ only in case never
 // share a folder on a disk that folds case.
@@ -61,11 +60,15 @@ export const runKey = (agentId: string, runId: string): string => `agents/${agen
 /** Run `runId`'s folder, the root of its Workspace: `<data>/disk/agents/<agent>/runs/<run>/work`. */
 export const runFolder = (dataDir: string, agentId: string, runId: string): string => join(dataDir, DISK_DIR, runKey(agentId, runId));
 
-/** The recordings folder's name: beside a run's folder on this machine, and the run files route's path to it. */
+/** The recordings folder's name: the data folder's, the one beside a run's folder on a disk, and the run files route's
+ *  path to a run's. */
 export const RECORDINGS = "recordings";
 
-/** Run `runId`'s recordings on this machine, beside its folder: `<data>/disk/agents/<agent>/runs/<run>/recordings`. */
-export const recordingsFolder = (dataDir: string, agentId: string, runId: string): string => join(dirname(runFolder(dataDir, agentId, runId)), RECORDINGS);
+/** Run `runId`'s recordings on this machine: `<data>/recordings/<agent>/<run>`. */
+export const recordingsFolder = (dataDir: string, agentId: string, runId: string): string => join(agentRecordingsFolder(dataDir, agentId), checkId(runId, "run"));
+
+/** The recordings of every run of agent `agentId` on this machine. */
+export const agentRecordingsFolder = (dataDir: string, agentId: string): string => join(dataDir, RECORDINGS, agentDirName(agentId));
 
 /** Run `runId`'s recordings as a key from a disk's root, beside its folder: `agents/<agent>/runs/<run>/recordings`. */
 export const recordingsKey = (agentId: string, runId: string): string => `${posix.dirname(runKey(agentId, runId))}/${RECORDINGS}`;

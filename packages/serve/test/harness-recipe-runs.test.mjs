@@ -1,7 +1,7 @@
 // Recipe-backed runs, from the runner's claim and choice of keys to triggers and follow-ups.
 import assert from "node:assert/strict";
 import { randomBytes, randomUUID } from "node:crypto";
-import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 import { agent, call, claimsAfterRow, clientOwnerSession, FAST_BEATS, FAUX, follow, scratch, serve, startInProcessRunner, startRun, storeBytes, withEnv } from "./support.mjs";
@@ -599,7 +599,9 @@ async function planClaim(t, { over = {}, installed = true, perRunProcess = false
     import("../dist/harness-table.js"), import("../dist/runner/cli-run-spec.js"), import("../dist/runner/run-child-host.js"), import("../dist/runner/held.js"), import("../dist/store/index.js"),
     import("@earendil-works/chord/context"), import("@earendil-works/pi-ai/models"), import("@earendil-works/pi-durable"),
   ]);
+  // The data folder stands before any run is claimed, a recipe installed in it or not.
   const data = join(await scratch(t), "agents");
+  mkdirSync(data, { mode: 0o700 });
   const built = await release(t);
   const plan = planOn({ url: "http://127.0.0.1:9" }, over);
   const file = await recipeFile(t, { ...plan, release: { ...plan.release, archives: { [PLATFORM]: { ...plan.release.archives[PLATFORM], sha256: built.archiveSha } } } });

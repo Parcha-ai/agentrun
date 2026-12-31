@@ -644,7 +644,13 @@ export const COMMANDS = [
           "needs_person"
         ],
         "required": false,
-        "description": "active includes nonterminal executions and continuable stopped turns, including archived runs. review selects unarchived escalations and failures. needs_person lists unarchived waits for input, broken turns, paused workflows, failures, escalations and completed runs with a missed wake. It excludes deliberate stops and runs a wake can still open. All scopes exclude imports and use keyset cursors bound to scope, agent, revision and label. Cannot combine with status or archived. Page limit defaults to 50 (maximum 100). Omit scope for the ordinary history listing."
+        "description": "active includes nonterminal executions and continuable stopped turns, including archived runs. review selects unarchived escalations and failures. needs_person lists unarchived waits for input, broken turns, paused workflows, failures, escalations and completed runs with a missed wake. It excludes deliberate stops and runs a wake can still open. With needs_person, `failed_since` leaves out failures from before a time. All scopes exclude imports and use keyset cursors bound to scope, agent, revision, label and `failed_since`. Cannot combine with status or archived. Page limit defaults to 50 (maximum 100). Omit scope for the ordinary history listing."
+      },
+      {
+        "name": "failed_since",
+        "type": "string",
+        "required": false,
+        "description": "With `scope=needs_person` only: leaves out failed runs that ended before this instant (one with no end time: that were created before it); a run that ended at it is listed. Everything else in the scope stays, whatever its age. An RFC 3339 date-time with its zone, read as `from` is (an offset's `+` sent as `%2B`), to the millisecond. A cursor holds it: send the same instant with each page. Once per request; a second `failed_since`, one that is no instant with its zone, or one with another scope or none, is 400. A server without it ignores it in this scope and lists every failure."
       },
       {
         "name": "label",
@@ -4213,7 +4219,7 @@ export const COMMANDS = [
         "name": "time_zone",
         "type": "string",
         "required": false,
-        "description": "The IANA time zone of the person who writes (`America/New_York`). When it is another day for them than the day the run's agent is told, the agent reads their words with one sentence after them that names their day; from then on it reads one with each later message of the run that names a zone. Only the day is kept with the run, never the zone, and the sentence is in no timeline row. The day is reckoned as the request arrives. A zone this server does not know is passed over, and so is one on a trigger's firing and on a run whose first message no agent reads (a workflow, a pane, a media program). Not part of what an Idempotency-Key compares: a repeat that names another zone is the same request. Send it only where `features.messages.time_zone` is true."
+        "description": "The IANA time zone of the person who writes (`America/New_York`). Where the agent would take another day for theirs as it gets the words, it reads them with one sentence after them that names the day they were written on; so it does where that day is another than the one of the words before. Only the day is kept with the run, never the zone, and the sentence is in no timeline row. The day is reckoned as the request arrives, however long the words then wait. A zone this server does not know is passed over, and so is one on a trigger's firing and on a run whose first message no agent reads (a workflow, a pane, a media program). Not part of what an Idempotency-Key compares: a repeat that names another zone is the same request. Send it only where `features.messages.time_zone` is true."
       },
       {
         "name": "operator_system",
@@ -4720,7 +4726,13 @@ export const COMMANDS = [
           "needs_person"
         ],
         "required": false,
-        "description": "active includes nonterminal executions and continuable stopped turns, including archived runs. review selects unarchived escalations and failures. needs_person lists unarchived waits for input, broken turns, paused workflows, failures, escalations and completed runs with a missed wake. It excludes deliberate stops and runs a wake can still open. All scopes exclude imports and use keyset cursors bound to scope, agent, revision and label. Cannot combine with status or archived. Page limit defaults to 50 (maximum 100). Omit scope for the ordinary history listing."
+        "description": "active includes nonterminal executions and continuable stopped turns, including archived runs. review selects unarchived escalations and failures. needs_person lists unarchived waits for input, broken turns, paused workflows, failures, escalations and completed runs with a missed wake. It excludes deliberate stops and runs a wake can still open. With needs_person, `failed_since` leaves out failures from before a time. All scopes exclude imports and use keyset cursors bound to scope, agent, revision, label and `failed_since`. Cannot combine with status or archived. Page limit defaults to 50 (maximum 100). Omit scope for the ordinary history listing."
+      },
+      {
+        "name": "failed_since",
+        "type": "string",
+        "required": false,
+        "description": "With `scope=needs_person` only: leaves out failed runs that ended before this instant (one with no end time: that were created before it); a run that ended at it is listed. Everything else in the scope stays, whatever its age. An RFC 3339 date-time with its zone, read as `from` is (an offset's `+` sent as `%2B`), to the millisecond. A cursor holds it: send the same instant with each page. Once per request; a second `failed_since`, one that is no instant with its zone, or one with another scope or none, is 400. A server without it ignores it in this scope and lists every failure."
       },
       {
         "name": "archived",
@@ -4818,7 +4830,7 @@ export const COMMANDS = [
         "name": "time_zone",
         "type": "string",
         "required": false,
-        "description": "The IANA time zone of the person who writes (`America/New_York`). When it is another day for them than the day the run's agent is told, the agent reads their words with one sentence after them that names their day; from then on it reads one with each later message of the run that names a zone. Only the day is kept with the run, never the zone, and the sentence is in no timeline row. The day is reckoned as the request arrives. A zone this server does not know is passed over, and so is one on a trigger's firing and on a run whose first message no agent reads (a workflow, a pane, a media program). Not part of what an Idempotency-Key compares: a repeat that names another zone is the same request. Send it only where `features.messages.time_zone` is true."
+        "description": "The IANA time zone of the person who writes (`America/New_York`). Where the agent would take another day for theirs as it gets the words, it reads them with one sentence after them that names the day they were written on; so it does where that day is another than the one of the words before. Only the day is kept with the run, never the zone, and the sentence is in no timeline row. The day is reckoned as the request arrives, however long the words then wait. A zone this server does not know is passed over, and so is one on a trigger's firing and on a run whose first message no agent reads (a workflow, a pane, a media program). Not part of what an Idempotency-Key compares: a repeat that names another zone is the same request. Send it only where `features.messages.time_zone` is true."
       },
       {
         "name": "max_cost_usd",
@@ -5185,7 +5197,7 @@ export const COMMANDS = [
         "name": "time_zone",
         "type": "string",
         "required": false,
-        "description": "The IANA time zone of the person who writes (`America/New_York`). When it is another day for them than the day the run's agent is told, the agent reads their words with one sentence after them that names their day; from then on it reads one with each later message of the run that names a zone. Only the day is kept with the run, never the zone, and the sentence is in no timeline row. The day is reckoned as the request arrives. A zone this server does not know is passed over, and so is one on a trigger's firing and on a run whose first message no agent reads (a workflow, a pane, a media program). Not part of what an Idempotency-Key compares: a repeat that names another zone is the same request. Send it only where `features.messages.time_zone` is true."
+        "description": "The IANA time zone of the person who writes (`America/New_York`). Where the agent would take another day for theirs as it gets the words, it reads them with one sentence after them that names the day they were written on; so it does where that day is another than the one of the words before. Only the day is kept with the run, never the zone, and the sentence is in no timeline row. The day is reckoned as the request arrives, however long the words then wait. A zone this server does not know is passed over, and so is one on a trigger's firing and on a run whose first message no agent reads (a workflow, a pane, a media program). Not part of what an Idempotency-Key compares: a repeat that names another zone is the same request. Send it only where `features.messages.time_zone` is true."
       },
       {
         "name": "operator_system",

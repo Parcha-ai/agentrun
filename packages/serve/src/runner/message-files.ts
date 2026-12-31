@@ -8,7 +8,7 @@
 // again by a later claim, and its files then land where they were, never beside themselves under a second name.
 import { ApiError } from "../errors.js";
 import { filesLine, UNREAD_FILES } from "../run-manifest.js";
-import { personDayOf, withPersonDay } from "../person-day.js";
+import { dayToSay, personDayOf, withPersonDay } from "../person-day.js";
 import type { Command, Store } from "../store/index.js";
 import { type StepMarks, stepNow } from "../step-marks.js";
 import { CONTENT_PIECE, copyFilesInto, INPUTS_DIR, UPLOADS_DIR, type UploadedFile, Uploads, uploadTestHooks } from "../uploads.js";
@@ -50,14 +50,15 @@ export function messageFileIds(command: Pick<Command, "kind" | "body">): readonl
   return Array.isArray(ids) ? ids.filter((id): id is string => typeof id === "string") : [];
 }
 
-/** `command` as the agent is to read it, with the day it was for the person who wrote it (person-day.ts), which is then no
- *  longer beside its words: a command handed on twice says it once. */
-export function sayPersonDay(command: Command): Command {
-  const { person_day: stored, ...body } = (command.body ?? {}) as Record<string, unknown>;
+/** `command` as the agent is to read it as it is handed over: with the day it was for the person who wrote it where that has
+ *  to be said (person-day.ts dayToSay, with the run's days), which is then no longer beside its words: a command handed on
+ *  twice says it once. */
+export function sayPersonDay(command: Command, runs: readonly string[] | undefined): Command {
+  const { person_day: stored, person_day_changed: changed, ...body } = (command.body ?? {}) as Record<string, unknown>;
   const day = command.kind === "steer" || command.kind === "deny" ? personDayOf(stored) : undefined;
   if (day === undefined) return command;
   const field = command.kind === "deny" ? "note" : "text";
-  return { ...command, body: { ...body, [field]: withPersonDay(String(body[field] ?? ""), day) } } as Command;
+  return { ...command, body: { ...body, [field]: withPersonDay(String(body[field] ?? ""), dayToSay(day, runs, changed === true)) } } as Command;
 }
 
 type Control = NonNullable<ArchilUploadsOptions["control"]>;

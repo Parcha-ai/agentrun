@@ -79,11 +79,12 @@ async function record(dialect, last = { state: "parked", wakeAt: T0 + 42 }) {
 // holding a drain hand-back has no drain mark for its incarnation, and takes a released run whose stop or cancel waits beside
 // a message tried before (its clause), and leaves a run opened again to the runner that keeps its computer (its clause).
 // It reads the run's labels in the same SELECT. A release that parks the run ends a place shared with it: one UPDATE of
-// settings, right after the move of the epoch and under the same row lock. Include SQL whitespace, locks, parameters in
+// settings, right after the move of the epoch and under the same row lock. A release settles the drain its runner's close
+// wrote: one that names a cut writes over it, any other clears it. Include SQL whitespace, locks, parameters in
 // bind order, fence expectations and transaction options.
 for (const [dialect, expected] of [
-  [SQLITE, "a37e59463b2044a727e4ac1b60d0039bbff7f052dd1e40e0a48cd91a9cdc35dd"],
-  [postgresDialect("ownership"), "bbb1d41659760cf4ec4947e35e67212b49117f6fed3ad1a6d04273cc454c0acd"],
+  [SQLITE, "87baec56fe5c9487babd97d940392e8f76f06a34f400d08075578874242e24d4"],
+  [postgresDialect("ownership"), "14dd2a9cdbb546c6cb9f4f42e4de86a359b8a8d5e02914c430a591c5086092d5"],
 ]) {
   test(`${dialect.name} claim and release keep the recorded locks, SQL and binds`, async () => {
     const calls = await record(dialect);
@@ -94,7 +95,8 @@ for (const [dialect, expected] of [
     const calls = await record(dialect);
     const ends = ["run", ...endsLive("run-2", "other")];
     const at = calls.findIndex(([, sql]) => sql === ends[1]);
-    assert.deepEqual(calls.slice(at), [ends, ["commit"]], "in the park's own transaction, its last write");
+    const drained = ["run", "UPDATE run_attempts SET cut = NULL WHERE run_id = ? AND epoch = ? AND cut = 'drain'", "run-2", 7];
+    assert.deepEqual(calls.slice(at), [ends, drained, ["commit"]], "in the park's own transaction, beside the attempt it settles");
     assert.match(calls[at - 1][1].sql, /^UPDATE runs SET epoch = epoch \+ 1/, "right after the move of the epoch");
     // The claims and the release for another try before it write no settings, nor does a release that parks nothing or says
     // that the sharing goes on.

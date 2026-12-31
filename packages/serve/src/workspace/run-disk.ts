@@ -41,6 +41,8 @@ export interface RunDiskOptions {
   readonly signal?: AbortSignal;
   /** A runner prefetching the disk waits here before creating it or changing a binding. */
   readonly beforeDiskUse?: () => Promise<void>;
+  /** Whether the run was given something its giver was not told may stay in files (given-untold.ts): it gets no first disk. */
+  readonly untold?: () => Promise<boolean>;
   /** How long a disk just made may read `creating` before the run is refused (default 120 s). */
   readonly availableMs?: number;
   /** The workspace a start is made in, read when neither its run's row nor its agent's says one yet (a scoped first
@@ -142,6 +144,7 @@ export async function runDiskOf(options: RunDiskOptions): Promise<RunDisk> {
     if (beforeDiskUse) await beforeDiskUse();
     return { diskId: bound, kind: "agent", ...pin };
   }
+  if (await options.untold?.()) throw new ArchilClaimRefused("This run was given something from a person's device before its files were kept on a disk, and they were not told that it may stay there: start a new run.");
   const keep = async (diskId: string): Promise<RunDisk> => {
     if (beforeDiskUse) await beforeDiskUse();
     if (options.runId !== undefined) await keepRunDisk(options.store, options.claim ?? options.runId, diskId, pin.region);

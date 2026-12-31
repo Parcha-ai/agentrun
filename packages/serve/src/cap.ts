@@ -447,9 +447,9 @@ export function money(usd: number): string {
  *  words after it hold. The words after it are the ones a person reads. */
 export const CAP_REFUSAL_CODE = `${SPEND_CAP_REACHED} (out of budget): `;
 /** A refusal for room's figures, beside its words: what the cap counted as taken (spent, and held for requests still
- *  answering), the least the refused request needs, and the least cap that sends it (`leastCapUsd`: the very figure its
- *  words name, "Raise the cap to at least $X", from the one call that wrote them: the request's figure there is what
- *  admission prices it at, its worst case, so a cap at it admits the request). Kept on the refusal's own start mark
+ *  answering), the least the refused request needs, and the least cap that sends it (`leastCapUsd`: the request's figure
+ *  there is what admission prices it at, its worst case, so a cap at it admits the request). All in the units of
+ *  `max_cost_usd`: under a `host_cap` its words say the host's dollars, or no sum. Kept on the refusal's own start mark
  *  (`spentUsd`, `needsUsd`, `leastCapUsd`), so a run paused at its cap says them (runs.ts pending), and its cap's raise is
  *  checked against them. */
 export type RefusalFigures = { spentUsd: number; needsUsd: number; leastCapUsd: number };

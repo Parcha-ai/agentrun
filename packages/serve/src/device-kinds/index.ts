@@ -13,8 +13,13 @@ export type Asks = { exact?: true; live?: true; fields?: ("phone" | "email")[] }
 /** That a question may ask for the person's place while the agent works (live-place.ts). It stands beside the kinds, in
  *  what the server and a run's launch offer, and is none of them: nothing `wants` it. */
 export const LIVE = "live_location";
-/** What a run's questions may ask for: the kinds, and whether a place may be shared live. */
-export type Offer = DeviceKind | typeof LIVE;
+/** That a kind whose answer stays with its run is asked for with the word that the answer may stay in files: a question
+ *  is read by it on a run whose files outlast it (offeredTo). No server offers it, and no launch keeps it among its kinds. */
+export const TOLD = "answers_told";
+/** What such a question says in `stays`, and the answer that gives something says back in `told`. */
+export const IN_FILES = "workspace_files";
+/** What a run's questions may ask for: the kinds, whether a place may be shared live, and whether the person is told. */
+export type Offer = DeviceKind | typeof LIVE | typeof TOLD;
 /** What a person hands over, as its kind's `given` says. */
 export type Given = Record<string, unknown>;
 
@@ -37,7 +42,7 @@ export const asksOf = (kind: DeviceKind, item: Record<string, unknown>, offers: 
 export const STAYING: readonly DeviceKind[] = DEVICE_KINDS.filter((kind) => kindSpec(kind).stays !== undefined);
 
 /** Whether what is given to a question that `offer` allows stays with the run: a place shared while it works does too. */
-export const stays = (offer: Offer): boolean => offer === LIVE || STAYING.includes(offer);
+export const stays = (offer: Offer): boolean => offer === LIVE || (STAYING as readonly Offer[]).includes(offer);
 
 /** The kinds a run on its agent's one folder may ask for, where its agent's other runs read what it is given: each is
  *  named here, so a kind made later is not asked for there until somebody has said that it may be. */

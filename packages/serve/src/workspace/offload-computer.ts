@@ -8,7 +8,7 @@
 // BEFORE the create under a name of its own, so the run's next claim, its end or the janitor asks the provider for the
 // run's computers with the label (letGoLeft), whichever provider the run's own computer is on. The provider ends it by
 // itself at OFFLOAD_LIFE_MS whatever happens here.
-import { type ComputerClient, type ComputerConnection, type ComputerProvider, epochOf, fail, ok, type ProviderEntry, type Result, RUN_LABEL, RUN_ROLE_LABEL, RUN_SERVER_LABEL, RUN_START_LABEL, runLabels } from "@parcha/agentrun-computer";
+import { boxDevImageRef, type ComputerClient, type ComputerConnection, type ComputerProvider, epochOf, fail, ok, type ProviderEntry, type Result, RUN_LABEL, RUN_ROLE_LABEL, RUN_SERVER_LABEL, RUN_START_LABEL, runLabels } from "@parcha/agentrun-computer";
 import { type ComputeLedger, computeMeter, ComputeRefused, pricedOf, teeMeter } from "../compute-cost.js";
 import { OFFLOAD_YES_MS, type OffloadCheck } from "../offload-check.js";
 import { heldMsOf, OFFLOAD, OFFLOAD_LIFE_MS, OFFLOAD_MAKING } from "../offload-names.js";
@@ -217,11 +217,15 @@ export async function sweepOffload(deps: LeftDeps & { readonly store: LeftDeps["
   }
 }
 
+/** What the answer of a command on one from the plain box image says. */
+const PLAIN_IMAGE = "The image with the build tools could not be had, so the second computer started from the plain one: it has Node, npm, Python and git, and no compilers, Go, pnpm, bun, uv, tmux, PostgreSQL or Valkey.";
 /** The run's second computer while its one command runs. */
 export interface OffloadComputer {
   readonly client: ComputerClient;
   /** Aborted, its reason why, once the computer is let go or lost to the claim. */
   readonly gone: AbortSignal;
+  /** What its command's answer says of it. */
+  readonly note?: string;
 }
 export interface OffloadComputers {
   /** A second computer of `size`, once `check` allows it; its words where there is none to have. One at a time. */
@@ -325,8 +329,8 @@ export function offloadComputers(launch: ClaimLaunch, store: ClaimStore, deps: C
       lifetimeMs: OFFLOAD_LIFE_MS,
       labels: { ...runLabels(runId, epoch, launch.server, startedAt), [RUN_ROLE_LABEL]: OFFLOAD },
     };
-    const image = spec.image ?? (await provider.prepareImage?.().then((made) => (made?.ok ? made.value : undefined)));
-    if (image === undefined) return "No image is ready for a second computer here.";
+    // The box image a coding agent builds and tests with: compilers, pnpm, Go, PostgreSQL and tmux on top of the plain one.
+    const image = spec.image ?? boxDevImageRef();
 
     const written = intervalWrites(store, log, now, (launch.claim ?? { runId, epoch }) as Claim);
     // Its own meter on the run's ledger: a next stretch the cap has no room for lets it go, and the run goes on.
@@ -362,9 +366,27 @@ export function offloadComputers(launch: ClaimLaunch, store: ClaimStore, deps: C
     if (!ahead && priced.some((resource) => resource.usdPerSecond > 0)) return none("The run's spend cap can't judge a second computer yet, so none was made. Try again.");
     if (signal.aborted || !(await holds())) return none("The run was stopped before its second computer was made.");
     if (now() - allowedAt >= OFFLOAD_YES_MS) return none("The second computer took too long to be allowed, so none was made. Try again.");
-    const created = await provider.create({ ...spec, image }, { requestId: request, signal: AbortSignal.any([signal, AbortSignal.timeout(OFFLOAD_CREATE_MS)]) }).catch((error: unknown) => fail("unreachable", error instanceof Error ? error.message : String(error)));
+    // One bound for both tries and what is between them, so its row says until when either may land.
+    const until = AbortSignal.any([signal, AbortSignal.timeout(OFFLOAD_CREATE_MS)]);
+    const createFrom = (from: string) => provider.create({ ...spec, image: from }, { requestId: request, signal: until }).catch((error: unknown) => fail("unreachable", error instanceof Error ? error.message : String(error)));
+    let created = await createFrom(image);
+    let note: string | undefined;
+    // A release publishes the dev box image last, so a server can be there before it: the plain one then, which the
+    // provider's own computers start from. The first try made nothing (noImage), so its row and its hold stand for this one.
+    if (!created.ok && created.error.noImage && spec.image === undefined) {
+      // Never waited for past that bound or a stop, whether its provider hears either.
+      const over = new Promise<undefined>((resolve) => (until.aborted ? resolve(undefined) : until.addEventListener("abort", () => resolve(undefined), { once: true })));
+      const plain = await Promise.race([over, provider.prepareImage?.({ signal: until }).catch(() => undefined)]);
+      if (signal.aborted || !(await holds())) return none("The run was stopped before its second computer was made.");
+      if (plain?.ok && now() - allowedAt < OFFLOAD_YES_MS) {
+        log(`run ${runId}'s second computer starts from the plain box image: ${redactedProviderText(created.error, secrets)}`);
+        note = PLAIN_IMAGE;
+        created = await createFrom(plain.value);
+      }
+    }
     if (!created.ok) {
       log(`run ${runId}'s second computer was not made: ${redactedProviderText(created.error, secrets)}`);
+      if (created.error.noImage) return none("The provider could not get the image a second computer starts from, so none was made.");
       // Only an answer that made nothing closes the row: a create cut or lost may still land.
       return none("The provider could not start a second computer.", created.error.left !== true && ["refused", "invalid", "unsupported", "denied", "limit", "unauthorized", "no_daemon"].includes(created.error.code));
     }
@@ -417,7 +439,7 @@ export function offloadComputers(launch: ClaimLaunch, store: ClaimStore, deps: C
     one.pay = pay;
     await meter.start(entry.id, ref.id, figures, ahead, madeAt);
     await written.connected(entry.id, ref.id);
-    return { client: connected.value.client, gone: one.stop.signal };
+    return { client: connected.value.client, gone: one.stop.signal, ...(note ? { note } : {}) };
   };
 
   return {

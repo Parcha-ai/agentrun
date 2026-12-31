@@ -1,7 +1,7 @@
 // The pinned OpenCode, through the adapter, reads no config from above its working directory, and no plant made in any
 // folder above it, before the drive or between the drive's checks and OpenCode's start, ever runs. Each drive runs
 // OpenCode in a fresh folder of its own (project-root.ts): an unpredictable name (mkdtemp, 0700) in the session's folder
-// with an empty repository in it, which OpenCode takes as its project, so its walks (core/src/config.ts:177-184@v1.19.5)
+// with an empty repository in it, which OpenCode takes as its project, so its walks (core/src/config.ts:177-184@v1.19.6)
 // stop there. The layout is a run's (runner/cli-run-spec.ts): the host's working directory is the run's scratch,
 // <data>/scratch/<agentDir>/<run>, and the session's folder <scratch>/harness/<epoch>; OpenCode's folder is made there,
 // whatever TMPDIR says. The upward check refuses a drive while any folder above OpenCode's, up to "/", holds config

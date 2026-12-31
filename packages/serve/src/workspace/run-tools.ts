@@ -203,7 +203,7 @@ export type RunHold = (ports: Pick<Hands, "computer">) => Pick<Hands, "computer"
  *  whole window, while its end (RunTools.end) runs past the claim's signal, cut by the end's own (`then`: at the close's
  *  releaseBy), so the claim's release after it lands in the close's window. As it is with no signal, and for a browser,
  *  whose tool holds no computer client. */
-function claimCut(claimed: RunComputer | undefined, signal: AbortSignal | undefined): { readonly computer: RunComputer | undefined; release(then?: AbortSignal): void; unanswered(): Unanswered | undefined; waiting(): boolean } {
+function claimCut(claimed: RunComputer | undefined, signal: AbortSignal | undefined): { readonly computer: RunComputer | undefined; release(then?: AbortSignal, givenUp?: AbortSignal): void; unanswered(): Unanswered | undefined; waiting(): boolean } {
   if (signal === undefined || claimed === undefined || claimed.kind === "browser") return { computer: claimed, release: () => {}, unanswered: () => undefined, waiting: () => false };
   const cut = claimCutClient(claimed.computer.client, signal);
   const own = claimed.computer;
@@ -493,8 +493,8 @@ export type RunHands = {
   /** The run's end begins: from here no call of its computer is cut by the claim's signal (claimCut), one in flight
    *  included; each is cut by `cut` instead (the end's own, RunTools' endCut), so ending its background processes and
    *  the sweep on a daemon that never answers end then, and the claim's release after them lands in the close's window.
-   *  With no `cut`, none is cut. */
-  ending(cut?: AbortSignal): void;
+   *  With no `cut`, none is cut. Once `givenUp` aborts, none is made at all (claimCutClient). */
+  ending(cut?: AbortSignal, givenUp?: AbortSignal): void;
   /** What the run's end found of a call the computer did not answer, and whether one is still out (computer-calls.ts
    *  claimCutClient). Absent: it asks through no such client, as on a machine's own disk. */
   unanswered?(): Unanswered | undefined;
@@ -790,8 +790,9 @@ export type RunTools = {
    *  before each delete, answers true that the claim still holds the run's folder (a lost claim's may be a later claim's by now). Not given, an answer
    *  other than true or a throw: nothing is swept. Its computer calls are cut by the end's cut (endCut). On a machine's
    *  own disk nothing is asked of the machine: its background processes run on, until its next holder ends them. `cut`:
-   *  the caller's own cut of the end's calls, beside endCut. */
-  end(options?: { readonly sweep?: () => boolean | Promise<boolean>; readonly cut?: AbortSignal }): Promise<void>;
+   *  the caller's own cut of the end's calls, beside endCut. `givenUp`: aborted once the caller no longer waits for the
+   *  end, it cuts them too, and no call is made for the end after that. */
+  end(options?: { readonly sweep?: () => boolean | Promise<boolean>; readonly cut?: AbortSignal; readonly givenUp?: AbortSignal }): Promise<void>;
   /** RunHands.unanswered and waiting, of the end's calls. */
   unanswered?(): Unanswered | undefined;
   waiting?(): boolean;
@@ -863,8 +864,8 @@ export async function runTools(workspace: Workspace, computer: RunComputer | und
     waiting: () => run.waiting?.() === true,
     async end(endOptions) {
       // The end's own cut, and the caller's beside it (the step before a computer is let go gives up sooner).
-      const cuts = [options.endCut?.(), endOptions?.cut].filter((one) => one !== undefined);
-      run.ending(cuts.length > 1 ? AbortSignal.any(cuts) : cuts[0]);
+      const cuts = [options.endCut?.(), endOptions?.cut, endOptions?.givenUp].filter((one) => one !== undefined);
+      run.ending(cuts.length > 1 ? AbortSignal.any(cuts) : cuts[0], endOptions?.givenUp);
       if (run.machine) return;
       endedBackground += await endBackground(run.hands);
       // Asked only now: a claim lost while its background processes were ending is seen.

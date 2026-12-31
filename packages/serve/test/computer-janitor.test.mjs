@@ -191,11 +191,11 @@ test("the stand-alone Archil sweep finds an unparked box in the previous region 
   assert.ok(result.every(entry => entry.swept.ok));
 });
 
-test("a sweep of unmarked computers needs no server identity without an agents store", async (t) => {
+test("a sweep leaves a computer with no server label, and makes no server identity for it without an agents store", async (t) => {
   const server = await sweptStore(t);
   const account = provider("orgo", [{ name: "legacy", labels: { "agentrun.run": "run-mine", "agentrun.epoch": "1" }, deadline: SKEWED_PAST }]);
   await sweepServerComputers({ store: over(server, { agents: undefined, runs: store().runs }), computers: computers([account], { ORGO_KEY: "k" }), now: () => NOW });
-  assert.deepEqual(account.released, [["legacy", "delete"]]);
+  assert.deepEqual(account.released, []);
   assert.equal(await server.settings.get(SERVER_ID_KEY), undefined);
 });
 
@@ -299,11 +299,9 @@ test("a provider that keeps only the run's hash (Orgo's names) is swept by it: t
   assert.deepEqual(orgo.released, [["mine-by-hash", "delete"]]);
 });
 
-// Two servers on one vendor account, each with a run of the same id: each server's sweep holds to its own computer, and
-// the one exception is a deadline passed by more than the clocks' skew, which any server's sweep ends (no run uses that
-// computer any more). Within the skew it is left: its deadline was set on its maker's clock, which may be behind this one,
-// so a claim of its own server may hold it still.
-test("another server's computer, or one with no server label, is ended by this server's sweep only once its deadline has passed by more than the clocks' skew: by its run label or its hash", async () => {
+// Two servers on one vendor account, each with a run of the same id: each server's sweep holds to its own computers. Only
+// the other server knows whether a run of its own still holds one, so no deadline ends it here; it is counted instead.
+test("a sweep never ends another server's computer, one with no server label or one whose hash is of no run here, however late, and counts them; one that names this server and a run it no longer has goes past its deadline and the clocks' skew", async () => {
   const docker = provider("docker", [
     { name: "other-late", labels: labels("run-live", 3, ANOTHER_SERVER), deadline: SKEWED_PAST },
     { name: "other-ahead", labels: labels("run-mine", 1, ANOTHER_SERVER), deadline: AHEAD },
@@ -321,13 +319,20 @@ test("another server's computer, or one with no server label, is ended by this s
     { name: "earlier-ahead", labels: labels("run-mine", 1, SERVER, EARLIER), deadline: AHEAD },
     { name: "earlier-just-late", labels: labels("run-live", 3, SERVER, EARLIER), deadline: PAST },
     { name: "no-start-ahead", labels: { "agentrun.run": "run-mine", "agentrun.epoch": "1", "agentrun.run.server": SERVER }, deadline: AHEAD },
+    // A run of this server's that its store no longer has: no other server would end its computer.
+    { name: "gone-late", labels: labels("run-gone", 1), deadline: SKEWED_PAST },
+    { name: "gone-just-late", labels: labels("run-gone", 1), deadline: PAST },
   ]);
-  const swept = await sweepServerComputers({ store: store(), computers: computers([docker], { DOCKER_KEY: "k" }), now: () => NOW });
-  assert.deepEqual(swept, [{ provider: "docker", swept: { ok: true, value: { deleted: ["other-late", "unlabelled-late", "other-hash-late", "earlier-late"], kept: 0 } } }]);
-  assert.deepEqual(docker.computers.map((one) => one.name), ["other-ahead", "other-just-late", "unlabelled-ahead", "unlabelled-just-late", "other-hash-just-late", "no-deadline", "live-held", "earlier-ahead", "earlier-just-late", "no-start-ahead"]);
+  const lines = [];
+  const swept = await sweepServerComputers({ store: store(), computers: computers([docker], { DOCKER_KEY: "k" }), now: () => NOW, log: (line) => lines.push(line) });
+  assert.deepEqual(swept, [{ provider: "docker", swept: { ok: true, value: { deleted: ["earlier-late", "gone-late"], kept: 0 } } }]);
+  assert.deepEqual(docker.computers.map((one) => one.name), ["other-late", "other-ahead", "other-just-late", "unlabelled-late", "unlabelled-ahead", "unlabelled-just-late", "other-hash-late", "other-hash-just-late", "no-deadline", "live-held", "earlier-ahead", "earlier-just-late", "no-start-ahead", "gone-just-late"]);
+  const left = lines.filter((line) => line.includes("computers_left"));
+  assert.equal(left.length, 1, left.join());
+  assert.ok(left[0].endsWith("computers_left provider=docker other_server=1 no_run_known=1"), left[0]);
 });
 
-test("the margin past a deadline before another server's computer is ended is 15 minutes (DEADLINE_SKEW_MS)", async () => {
+test("the margin past a deadline before a computer of a run this server no longer has is ended is 15 minutes (DEADLINE_SKEW_MS)", async () => {
   const { DEADLINE_SKEW_MS } = await import("../dist/workspace/computer-janitor.js");
   assert.equal(DEADLINE_SKEW_MS, SKEW_MS);
 });
