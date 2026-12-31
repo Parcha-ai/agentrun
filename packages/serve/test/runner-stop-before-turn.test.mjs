@@ -15,9 +15,10 @@ import { copyStandIn } from "../../run-adapters-codex/test/stand-in.mjs";
 import { closeOpenSessions, scriptedOrigin } from "./conformance-pi-adapter.mjs";
 import { stranger } from "./fixtures/stranger.mjs";
 import { streamingSandbox } from "./fixtures/streaming-sandbox.mjs";
+import { atTestEnd, dropSchema, freshSchema, onPostgres, PG_URL, serverStoreOnTarget } from "./store-target.mjs";
 import { agent, linkHarnesses, serve, whenFree } from "./support.mjs";
 
-const { openSqliteStore } = await import("../dist/store/sqlite/store.js");
+const { openPostgresStore, openSqliteStore } = await import("../dist/store/index.js");
 const { startRunner } = await import("../dist/runner/runner.js");
 const { sendCommand } = await import("../dist/runner/commands.js");
 const { createDispatchLoop } = await import("../dist/runner/dispatch.js");
@@ -95,8 +96,11 @@ const SENT_AGAIN = "Your message was sent again after the runner restarted";
  *  how many messages are handed over before the loop is chosen, without `chosen`. */
 async function world(t, harness, { lose = false, chosen = false, before = 1 } = {}) {
   const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "stop-before-turn-"));
-  const server = await openSqliteStore({ dataDir: dir, role: "server" });
-  const store = await openSqliteStore({ dataDir: dir, role: "runner" });
+  const schema = onPostgres ? await freshSchema() : undefined;
+  if (schema) atTestEnd(() => dropSchema(schema));
+  const open = (role) => (schema ? openPostgresStore({ url: PG_URL, schema, role }) : openSqliteStore({ dataDir: dir, role }));
+  const server = await open("server");
+  const store = await open("runner");
   const runners = [];
   t.after(async () => {
     for (const one of runners) await one.close().catch(() => {});
@@ -387,6 +391,7 @@ for (const harness of Object.keys(TOOLS)) {
 // A CLI's follow-up on a reopened run is marked before it is sent and taken after (the record's message entry). A runner lost
 // between the two leaves the mark and the row untaken.
 test("a run paused at its cap, two raises and then a Stop while its computer starts: no raise is applied, nothing is sent, and the next message runs under the cap the run shows", { timeout: 120_000 }, async (t) => {
+  await serverStoreOnTarget();
   const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "stop-before-raise-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   // The priced faux model, each request it is asked noted in a file.
