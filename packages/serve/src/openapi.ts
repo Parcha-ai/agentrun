@@ -6487,6 +6487,12 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
     cli_learning: CLI_LEARNING_RUN,
     native: NATIVE_RUN,
     ...RUN_FIELDS,
+    archived_with: {
+      type: "string",
+      enum: ["run", "agent", "both"],
+      description: "On the run read alone, never a list's: whose archive holds the run while `archived_at` is set (`run`, the run alone; `agent`, its agent alone; `both`, the run and its agent). Unarchive the run when `run`, the agent when `agent`, and both when `both`. Absent when neither is archived.",
+      "x-agentrun-serve": "archivedwith/1",
+    },
     tool_quotas: {
       type: "array",
       items: {

@@ -8577,6 +8577,7 @@ class Run(_RunRequired, total=False):
     labels: dict[str, str]
     stopped_for: Literal["budget"] | None
     budget_refused_calls: int
+    archived_with: Literal["run", "agent", "both"]
     tool_quotas: list[RunToolQuotasItem]
     tool_settings: dict[str, RunToolSettingsValue]
     web_ranking: RunWebRanking
