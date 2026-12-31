@@ -94,7 +94,7 @@ import { catalogSessionNames, claimMetering, type ClaimMcp, mcpWhereHeld, result
 import { claimPlaneBrowsers } from "./plane-browser.js";
 import { runRevision } from "../default-tools.js";
 import { saysWorker, teamGrant } from "../team.js";
-import { held as runnerSeam, heldOrThrow, heldSignInReads } from "./held.js";
+import { keepNotesFor, held as runnerSeam, heldOrThrow, heldSignInReads } from "./held.js";
 import { scratchHold } from "../store/scratch-hold.js";
 import { type AdapterLoopOptions, type AdapterRun, type AdapterRunSpec, hostLifecycle, type RunCapConfig } from "./adapter-loop.js";
 import { RUNNER_HARNESSES, type RunnerHarness } from "./adapters/index.js";
@@ -1105,7 +1105,7 @@ async function adapterSpec(launch: RunLaunch, run: AdapterRun, given: AdapterSpe
   const onepassword = await onepasswordAtClaim;
   // None on a machine somebody else made, whose owner reads every command's environment.
   const commandEnv = commandGrants && !existing ? withRunToken(github?.commandEnv, onepassword) : undefined;
-  const tools = await runTools(ws.workspace, computer.computer, { mode, noExec, context, ...(ws.places ? { places: ws.places } : {}), skills: skillTexts, mark, ...(commandEnv ? { commandEnv } : {}), ...(agentless ? { agentless: true } : {}), ...(run.signal ? { signal: run.signal } : {}), ...(claimSignal ? { stopped: claimSignal } : {}), ...(run.endCut ? { endCut: run.endCut } : {}), ...(computer.hold ? { hold: computer.hold } : {}), ...(bashPolicy === undefined ? {} : { bashPolicy }), ...(computer.replaced ? { replaced: true } : {}) });
+  const tools = await runTools(ws.workspace, computer.computer, { mode, noExec, context, ...(ws.places ? { places: ws.places } : {}), skills: skillTexts, mark, ...(commandEnv ? { commandEnv } : {}), ...(computer.size ? { size: computer.size } : {}), ...(agentless ? { agentless: true } : {}), ...(run.signal ? { signal: run.signal } : {}), ...(claimSignal ? { stopped: claimSignal } : {}), ...(run.endCut ? { endCut: run.endCut } : {}), ...(computer.hold ? { hold: computer.hold } : {}), ...(bashPolicy === undefined ? {} : { bashPolicy }), ...(computer.replaced ? { replaced: true } : {}) });
   lost = () => backgroundLost(tools.hands);
   // A bash at the disk gets no 1Password token (workspace/run-tools.ts): a run with nothing else to hand hands nothing.
   const tokenHanded = tools.shell !== "local" || computerRuns(tools.computer);
@@ -1471,7 +1471,9 @@ async function adapterSpec(launch: RunLaunch, run: AdapterRun, given: AdapterSpe
   // written (final-sync.ts, compute-cost.ts): under the live claim, so a failed sync is said on the run, and the end's cost
   // holds the time; at the end, the booking comes after the project capture, so the capture's time is the run's too. The
   // release that deletes them comes after the end.
-  registerComputerRelease(life.register, computer, { runId: claim.runId, log, redact: cut });
+  registerComputerRelease(life.register, computer, { runId: claim.runId, log, redact: cut }, async () => {
+    if (await holds.stillHolds()) await tools.endPrograms();
+  });
   if (tools.machine && computer.computer?.kind === "sandbox") {
     registerMachineOutputs(life.register, outputsOf({ client: computer.computer.computer.client, files: tools.machine.files }, ws.workspace, { ...OUTPUT_BOUNDS, ms: MACHINE_OUTPUTS_MS }), { provider: existing!.provider, redact: cut, log, mark, ...(run.signal ? { signal: run.signal } : {}) });
   }
@@ -1692,6 +1694,7 @@ async function adapterSpec(launch: RunLaunch, run: AdapterRun, given: AdapterSpe
     // declarations without the ops the gate refuses whatever their arguments.
     ...(tools.computer ? { scriptComputer: { ...tools.computer, opsRefused: gate.opsRefused() } } : {}),
     // A computer that replaced an earlier claim's: the model is told once, on its next request (the loop's computer note).
+    keepNotes: runnerSeam() ?? keepNotesFor(deps.env, deps.store, claim.runId, cut, log),
     ...(computer.replaced ? { computerNote: computerReplacedNote(computer.replaced, tools.places) } : {}),
     ...(computer.savedWhole === undefined ? {} : { savedWhole: computer.savedWhole }),
     ...(computer.lookAtLeft ? { lookAtLeft: computer.lookAtLeft } : {}),

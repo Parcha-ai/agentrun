@@ -167,15 +167,15 @@ export function runCommandRoutes<Handed extends Parameters<typeof handedSecretVa
   /** Ends `run`'s turn and its wakes, for the person who asked. A host's pause ends the turn alone: the run goes on later,
    *  so its wakes stand and its workers work on. */
   async function stopRun(run: RunMoment, request: EndRequest) {
-    if (request.pause !== undefined) return pauseFor(run.id, request);
+    if (request.pause !== undefined) return { ...(await pauseFor(run.id, request)), wakesEnded: 0 };
     let { stopped, replayed } = await stopRunOverStore(store, run, request);
     // The run may be asleep, completed until a wake of its own: a person's stop ends those too. Sent again, it ends the
     // ones a try that broke off left, and none set since.
-    await triggers.restWakes(run.agentId, run.id, RUN_STOPPED, replayed?.sentAt);
+    const wakesEnded = await triggers.restWakes(run.agentId, run.id, RUN_STOPPED, replayed?.sentAt);
     // A lead's workers end with it (team-stop.ts).
     await endTeam(store, run.id, Date.now(), sealKey, replayed?.sentAt);
     if (!stopped) ({ stopped, replayed } = (await endWoken(run, request, (now, asked) => stopRunOverStore(store, now, asked))) ?? { stopped, replayed });
-    return { stopped, replayed };
+    return { stopped, replayed, wakesEnded };
   }
 
   /** A host's pause of a run that waits at its question. One at work, one that waits for anything else and one whose turns
@@ -207,9 +207,9 @@ export function runCommandRoutes<Handed extends Parameters<typeof handedSecretVa
   async function stop(req: IncomingMessage, res: ServerResponse, url: URL, id: string) {
     const run = await needRun(id);
     return endOnce(req, res, url, run, "stop", async (request) => {
-      const { stopped, replayed } = await stopRun(run, request);
+      const { stopped, replayed, wakesEnded } = await stopRun(run, request);
       const { status, state } = await runStatusState(run.id);
-      return { status: 200, body: { run_id: run.id, stopped, status, state }, replayed };
+      return { status: 200, body: { run_id: run.id, stopped, status, state, ...(wakesEnded > 0 ? { wakes_ended: wakesEnded } : {}) }, replayed };
     });
   }
 
@@ -235,6 +235,7 @@ export function runCommandRoutes<Handed extends Parameters<typeof handedSecretVa
   async function archive(req: IncomingMessage, res: ServerResponse, id: string, operation: "archiveRun" | "unarchiveRun") {
     const run = await needRun(id);
     await archiveRun(store, run.id, operation === "archiveRun");
+    if (operation === "archiveRun") await (await import("../workspace/keep-computer.js")).requestEnd(store.settings, run.id, "archived");
     if (operation === "archiveRun") await triggers.restWakes(run.agentId, run.id, WAKE_ARCHIVED);
     return send(res, 200, await readView(req, run.id));
   }

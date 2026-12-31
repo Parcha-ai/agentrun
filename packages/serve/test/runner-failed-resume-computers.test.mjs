@@ -114,9 +114,15 @@ function sandboxes() {
       return { ok: true, value: undefined };
     },
   });
+  /** `given` as a runner's process reaches it: once `gone()`, no call of it reaches a sandbox, since a lost runner's process
+   *  asks Docker for nothing more, while its loop here lives on in the test's process and closes once its claim is fenced. */
+  const reached = (given, gone) => {
+    const cut = (call) => async (...args) => (gone() ? { ok: false, error: { code: "unreachable", message: "the runner's process is gone" } } : call(...args));
+    return { ...given, ...Object.fromEntries(["prepareImage", "list", "create", "connect", "attach", "release"].map((name) => [name, cut(given[name])])) };
+  };
   /** The run's sandboxes still held, as "<id>@<epoch>". */
   const left = () => [...held.values()].filter((one) => one.labels["agentrun.run"] === RUN).map((one) => `${one.ref.id}@${one.labels["agentrun.epoch"]}`);
-  return { provider, made, held, left, waits, down, hung, unblock };
+  return { provider, reached, made, held, left, waits, down, hung, unblock };
 }
 
 async function opened(t) {
@@ -139,6 +145,7 @@ async function opened(t) {
       await runs.ended();
     } finally {
       for (const store of stores.reverse()) await store.close().catch(() => {});
+      docker.held.clear();
       rmSync(dir, { recursive: true, force: true });
     }
   });
@@ -158,8 +165,9 @@ async function opened(t) {
   const start = async (name, { fetch = scriptedOrigin([BASH, BASH, { say: "done" }]), prepare = "ok", hostWhy, harness = true, endMs } = {}) => {
     const store = await openSqliteStore({ dataDir: dir, role: "runner" });
     stores.push(store);
+    let killed = false;
     const route = { model: "claude-sonnet-5.5", provider: { api: "anthropic-messages", origin: "https://route.invalid", credential: () => "not-a-secret" }, fetch };
-    const computerDeps = { kinds: KINDS, providers: { docker: () => docker.provider(prepare) }, spec: () => ({ image: "agentrun/computer:test", lifetimeMs: 60_000, network: "none" }), check: { readBackOf }, ...(hostWhy ? { hostWhy: () => hostWhy } : {}) };
+    const computerDeps = { kinds: KINDS, providers: { docker: () => docker.reached(docker.provider(prepare), () => killed) }, spec: () => ({ image: "agentrun/computer:test", lifetimeMs: 60_000, network: "none" }), check: { readBackOf }, ...(hostWhy ? { hostWhy: () => hostWhy } : {}) };
     const deps = { env: {}, data: dir, journal: (claim) => store.journal(claim), store, sealKey: SEAL_KEY, routeOf: async () => route, computerForClaim: claimComputer, computerDeps };
     const createLoop = createDispatchLoop({ launchOf: (runId) => store.runs.launch(runId), resolve: (given, body) => (harness && given === "pi" ? createAdapterLoop((claim, run) => adapterRunSpecFromLaunch(body, run, deps, claim)) : undefined) });
     const runner = startRunner({
@@ -171,7 +179,7 @@ async function opened(t) {
       },
     });
     runners.push(runner);
-    return runner;
+    return { ...runner, kill: () => ((killed = true), runner.kill()) };
   };
   /** Runner a takes the run and makes its sandbox (epoch 1) at its first tool call (a bash); with its next model request
    *  in flight, it is killed: nothing of its claim is stopped or let go, so its sandbox runs on, as a lost runner's does. */

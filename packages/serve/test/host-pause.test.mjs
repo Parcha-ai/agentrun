@@ -198,6 +198,20 @@ test("a paused run waits with no process: its due wake starts nothing and is tol
   assert.deepEqual((await at.told(run)).slice(0, 2), [ASK, "Blue."], "after the answer");
 });
 
+test("a pause takes no wake away: the run's wake stands and the answer names none, where a stop for good counts it", { timeout: 180_000 }, async (t) => {
+  const at = await hosting(t);
+  const run = await at.start("w1", ASK);
+  await at.is(run, "input_required");
+  const wake = await at.wake(run);
+  const paused = await at.api("POST", `/runs/${run}/stop?pause=question`);
+  assert.deepEqual([paused.status, paused.body.stopped, "wakes_ended" in paused.body], [200, true, false], JSON.stringify(paused.body));
+  await until(async () => (await at.row(run)).state === "stopped", MIN, "the run has ended its turn");
+  assert.equal((await at.store.triggers.get(wake)).enabled, true, "its wake stands");
+  const ended = await at.api("POST", `/runs/${run}/stop`);
+  assert.equal(ended.body.wakes_ended, 1, JSON.stringify(ended.body));
+  assert.equal((await at.store.triggers.get(wake)).enabled, false);
+});
+
 test("a wake that came due days before the answer to a paused question is kept, and told after it", { timeout: 300_000 }, async (t) => {
   const at = await hosting(t);
   const run = await at.start("w1", ASK);

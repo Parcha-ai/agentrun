@@ -183,7 +183,7 @@ Route: `GET /agents/{agent_id}/runs`.
 - `--limit INTEGER` (integer)
 - `--cursor STRING` (string): `next_cursor` from the previous page.
 - `--status queued|working|paused|input_required|completed|failed|cancelled` (string, one of these): Only runs with this status.
-- `--scope active|review|needs_person` (string, one of these): active includes nonterminal executions and continuable stopped turns, including archived runs. review selects unarchived escalations and failures. needs_person lists unarchived waits for input, broken turns, paused workflows, failures, escalations and completed runs with a missed wake. It excludes deliberate stops and runs a wake can still open. With needs_person, `failed_since` leaves out failures from before a time. All scopes exclude imports and use keyset cursors bound to scope, agent, revision, label and `failed_since`. Cannot combine with status or archived. Page limit defaults to 50 (maximum 100). Omit scope for the ordinary history listing.
+- `--scope active|review|needs_person|wake_missed` (string, one of these): active includes nonterminal executions and continuable stopped turns, including archived runs. review selects unarchived escalations and failures. needs_person lists unarchived waits for input, broken turns, paused workflows, failures, escalations and completed runs with a missed wake. It excludes deliberate stops and runs a wake can still open. wake_missed lists the unarchived completed runs whose latest wake was missed (`wake_missed`), and that no wake can still open. needs_person and wake_missed can answer a short or empty page with a `next_cursor`: read on until it is null. With needs_person, `failed_since` leaves out failures from before a time. A server without a scope refuses it with 400. All scopes exclude imports and use keyset cursors bound to scope, agent, revision, label and `failed_since`. Cannot combine with status or archived. Page limit defaults to 50 (maximum 100). Omit scope for the ordinary history listing.
 - `--failed-since STRING` (string): With `scope=needs_person` only: leaves out failed runs that ended before this instant (one with no end time: that were created before it); a run that ended at it is listed. Everything else in the scope stays, whatever its age. An RFC 3339 date-time with its zone, read as `from` is (an offset's `+` sent as `%2B`), to the millisecond. A cursor holds it: send the same instant with each page. Once per request; a second `failed_since`, one that is no instant with its zone, or one with another scope or none, is 400. A server without it ignores it in this scope and lists every failure.
 - `--label STRING` (string): Only runs holding this label: `<key>:<value>`, split at the first `:` (a key holds none). Once per request; a second `label`, or one that does not read as a label, is 400.
 - `--all` (boolean, this CLI's own): every page: follows next_cursor and prints one list, its next_cursor null; stops past 1000 pages, exit 1
@@ -393,6 +393,12 @@ Route: `GET /computers/held/{id}`.
 A command a held computer ran in the background, or its kept end.
 
 Route: `GET /computers/held/{id}/exec/{process_id}`.
+
+### `agentrun computers kept`
+
+List computers kept between turns.
+
+Route: `GET /kept-computers`.
 
 ### `agentrun computers list`
 
@@ -1451,6 +1457,16 @@ Purge a run's content and keep its cost.
 
 Route: `DELETE /runs/{run_id}`.
 
+### `agentrun runs end-kept-computer RUN_ID`
+
+End a kept computer.
+
+Route: `POST /runs/{run_id}/kept-computer/end`.
+
+- `--id STRING` (string, required)
+- `--body JSON|@FILE|-` (application/json, required): The whole body: inline, from a file or from stdin. The flags above win over a JSON body's fields.
+- `--body-type TYPE` (string): The body's type, one of application/json.
+
 ### `agentrun runs export RUN_ID`
 
 An ended run as a share bundle, every string cut.
@@ -1526,7 +1542,7 @@ Route: `GET /runs`.
 - `--agent STRING` (string): Only this agent's runs.
 - `--revision STRING` (string): Only runs of this revision.
 - `--status queued|working|paused|input_required|completed|failed|cancelled` (string, one of these): Only runs with this status.
-- `--scope active|review|needs_person` (string, one of these): active includes nonterminal executions and continuable stopped turns, including archived runs. review selects unarchived escalations and failures. needs_person lists unarchived waits for input, broken turns, paused workflows, failures, escalations and completed runs with a missed wake. It excludes deliberate stops and runs a wake can still open. With needs_person, `failed_since` leaves out failures from before a time. All scopes exclude imports and use keyset cursors bound to scope, agent, revision, label and `failed_since`. Cannot combine with status or archived. Page limit defaults to 50 (maximum 100). Omit scope for the ordinary history listing.
+- `--scope active|review|needs_person|wake_missed` (string, one of these): active includes nonterminal executions and continuable stopped turns, including archived runs. review selects unarchived escalations and failures. needs_person lists unarchived waits for input, broken turns, paused workflows, failures, escalations and completed runs with a missed wake. It excludes deliberate stops and runs a wake can still open. wake_missed lists the unarchived completed runs whose latest wake was missed (`wake_missed`), and that no wake can still open. needs_person and wake_missed can answer a short or empty page with a `next_cursor`: read on until it is null. With needs_person, `failed_since` leaves out failures from before a time. A server without a scope refuses it with 400. All scopes exclude imports and use keyset cursors bound to scope, agent, revision, label and `failed_since`. Cannot combine with status or archived. Page limit defaults to 50 (maximum 100). Omit scope for the ordinary history listing.
 - `--failed-since STRING` (string): With `scope=needs_person` only: leaves out failed runs that ended before this instant (one with no end time: that were created before it); a run that ended at it is listed. Everything else in the scope stays, whatever its age. An RFC 3339 date-time with its zone, read as `from` is (an offset's `+` sent as `%2B`), to the millisecond. A cursor holds it: send the same instant with each page. Once per request; a second `failed_since`, one that is no instant with its zone, or one with another scope or none, is 400. A server without it ignores it in this scope and lists every failure.
 - `--archived` (boolean): true lists only archived runs; false, the default, the others.
 - `--label STRING` (string): Only runs holding this label: `<key>:<value>`, split at the first `:` (a key holds none). Once per request; a second `label`, or one that does not read as a label, is 400.

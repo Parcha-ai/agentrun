@@ -8,8 +8,9 @@ import type { Gate } from "../loop.js";
 type PassRelease = (how: { readonly parked?: ParkCause }) => Promise<void>;
 /** What a hook that waits on a last copy is lent: `extend`, `ms` more on the bound it runs under, for work that still gets
  *  further; `leaving`, whether it should stop waiting, for one whose work the release takes on; `ending`: this is the
- *  run's end, so its computer goes for good, not a park or a hand-over. */
-export type ReleaseRoom = { extend(ms: number): void; leaving?(): boolean; readonly ending?: true };
+ *  run's end, so its computer goes for good, not a park or a hand-over; `left`, the ms left before a close's cut, which no
+ *  `extend` moves (Infinity with no close). */
+export type ReleaseRoom = { extend(ms: number): void; leaving?(): boolean; readonly ending?: true; left?(): number };
 type ReleaseHook = (harness: Harness, room?: ReleaseRoom) => void | Promise<void>;
 /** A computer's settle (runner/final-sync.ts registerComputerRelease): its time booked up to now. At a park, a shutdown
  *  or a lost claim it runs among the beforeRelease hooks, where it was registered (hostLifecycle); at the run's end it is
@@ -121,6 +122,7 @@ export function createReleaseWindow(deps: Pick<LoopDeps, "releaseBy" | "releaseB
         extended += ms;
         deps.releaseHeld?.(ms);
       },
+      left: () => (deps.releaseBy?.() ?? Infinity) - Date.now(),
     };
     const boundMs = (): number => Math.max(0, Math.min(bound() + extended, (deps.releaseBy?.() ?? Infinity) - began));
     /** What is left before the cut as the wall clock reads now: the release's bound from when it began, or the close's
