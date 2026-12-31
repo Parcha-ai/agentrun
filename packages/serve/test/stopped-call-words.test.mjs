@@ -220,7 +220,7 @@ async function endAgent() {
 }
 
 const linux = process.platform === "linux" ? false : "reads /proc (Linux)";
-const AGENT_STOPPED = "The agent stopped before the answer.";
+const AGENT_STOPPED = "The agent stopped before this call was answered. It may have taken effect: check before you run it again.";
 
 for (const harness of ["acp", "acp over stdio"]) {
   for (const [what, call] of [["a command", COMMAND], ["a command a script runs", SCRIPT]]) {

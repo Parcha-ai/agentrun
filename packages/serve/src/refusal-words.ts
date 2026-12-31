@@ -21,7 +21,7 @@ export const CALLS_CUT_BY_STOP = "This was interrupted because the server stoppe
 /** A call that a person's stop or cancel cut while it ran (runner/loop.ts plainStop). */
 export const STOPPED_BEFORE_FINISHED = "Stopped before it finished.";
 /** A call whose agent stopped before it was answered, with its runner staying (runner/loop.ts plainCut). */
-export const AGENT_STOPPED_BEFORE_ANSWER = "The agent stopped before the answer.";
+export const AGENT_STOPPED_BEFORE_ANSWER = "The agent stopped before this call was answered. It may have taken effect: check before you run it again.";
 /** A call that waited for approval when its run was stopped: withdrawn, never sent (its row's words, and its end's). */
 export const STOPPED_WHILE_WAITING = "Not run: the run was stopped while it waited";
 /** A call that waited when its run ended (completed or failed) without anyone stopping it: never sent. */
