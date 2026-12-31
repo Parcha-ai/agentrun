@@ -364,9 +364,9 @@ export class JournalSessionStore {
       if (end.type !== 'assistant' || end.isApiErrorMessage !== true || end.isSidechain) continue;
       for (let j = i - 1; j >= 0; j--) {
         const { attachment, ...line } = entries[j]!;
-        if (line.type !== 'attachment') break;
+        if (line.type === 'user' || line.type === 'assistant') break;
         // CLI notes can separate the queued messages from the error. Leave them in place and keep looking.
-        if (line.isMeta || line.isSidechain) continue;
+        if (line.type !== 'attachment' || line.isMeta || line.isSidechain) continue;
         const queued = attachment as { type?: unknown; source_uuid?: unknown; prompt?: unknown; isMeta?: unknown; origin?: unknown } | undefined;
         if (queued?.type !== 'queued_command' || queued.isMeta || queued.origin || typeof queued.source_uuid !== 'string') continue;
         if (typeof queued.prompt !== 'string' && !Array.isArray(queued.prompt)) continue;

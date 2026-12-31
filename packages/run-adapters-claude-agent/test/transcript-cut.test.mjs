@@ -172,7 +172,9 @@ test('a resume keeps messages queued just before an API error ahead of the next 
   const queued = (id) => ({ type: 'attachment', uuid: id, attachment: { type: 'queued_command', source_uuid: 'source-' + id, prompt: id } });
   const entries = [
     queued('answered'), { type: 'assistant' },
-    queued('first'), queued('second'),
+    { type: 'queue-operation' }, queued('first'),
+    { type: 'queue-operation' }, queued('second'),
+    { type: 'tools-used' },
     { type: 'attachment', attachment: { type: 'edited_text_file', filename: 'notes.txt' } },
     { type: 'attachment', attachment: { ...queued('notice').attachment, origin: { type: 'task-notification' } } },
     { type: 'attachment', attachment: { ...queued('internal').attachment, isMeta: true } },
@@ -180,10 +182,10 @@ test('a resume keeps messages queued just before an API error ahead of the next 
   ];
   const store = new JournalSessionStore({}, { records: entries.map((data) => ({ stream: 'claude', data })) });
   const loaded = await store.load({ projectKey: 'project', sessionId: 'session' });
-  assert.deepEqual(loaded.slice(0, 4).map((line) => line.message?.content), [undefined, undefined, 'first', 'second']);
-  assert.deepEqual(loaded.slice(4), entries.slice(4));
+  assert.deepEqual(loaded.map((line) => line.type === 'user' ? line.message.content : line),
+    entries.map((line, i) => i === 3 ? 'first' : i === 5 ? 'second' : line));
   assert.deepEqual(loaded.map((line) => line.uuid), entries.map((line) => line.uuid));
   assert.deepEqual(loaded[0], queued('answered'));
-  assert.deepEqual(store.lines()[2], queued('first'));
+  assert.deepEqual(store.lines()[3], queued('first'));
   assert.equal(store.hasUser('source-first'), true);
 });
