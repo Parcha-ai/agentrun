@@ -99,7 +99,8 @@ test("the amd64 image carries adb from Android platform-tools r35.0.2, its zip p
   assert.match(stage, /^ARG PLATFORM_TOOLS_SHA256=acfdcccb123a8718c46c46c059b2f621140194e5ec1ac9d81715be3d6ab6cd0a$/m, "the zip's sha256");
   const at = (text) => stage.indexOf(text);
   assert.ok(at('if [ "$TARGETARCH" = amd64 ]') >= 0 && at('if [ "$TARGETARCH" = amd64 ]') < at("curl"), "fetched for amd64 alone");
-  assert.ok(at("sha256sum -c") > at("curl") && at("sha256sum -c") < at("unzip -q"), "the zip is checked before anything in it is unpacked");
+  const fetched = at('sh /usr/local/sbin/fetch-pinned.sh "$PLATFORM_TOOLS_ZIP" /tmp/platform-tools.zip "$PLATFORM_TOOLS_SHA256" \\\n');
+  assert.ok(fetched > at("curl") && fetched < at("unzip -q"), "the zip is fetched and checked before anything in it is unpacked");
   assert.ok(at("adb version") > at("unzip -q"), "the build runs the adb it unpacked, and holds it to 35.0.2");
   const runtime = dockerfile.slice(dockerfile.lastIndexOf("\nFROM "));
   assert.match(runtime, /^COPY --from=adb \/opt\/adb\/ \/usr\/local\/bin\/$/m, "the runtime has it on PATH");
@@ -113,8 +114,9 @@ test("the image's Docker client is Docker's static 29.10.1, each architecture's 
   assert.match(stage, /^ARG DOCKER_SHA256_AMD64=[0-9a-f]{64}$/m, "the amd64 tarball's sha256");
   assert.match(stage, /^ARG DOCKER_SHA256_ARM64=[0-9a-f]{64}$/m, "the arm64 tarball's sha256");
   const at = (text) => stage.indexOf(text);
-  assert.ok(at("https://download.docker.com/linux/static/stable/") >= 0, "from Docker's own static builds");
-  assert.ok(at("sha256sum -c") > at("curl") && at("sha256sum -c") < at("tar -xzf"), "the tarball is checked before anything in it is unpacked");
+  const fetched = at('sh /usr/local/sbin/fetch-pinned.sh "https://download.docker.com/linux/static/stable/$a/docker-$DOCKER_VERSION.tgz" /tmp/docker.tgz "$s" \\\n');
+  assert.ok(fetched >= 0, "from Docker's own static builds, by the architecture's sha256");
+  assert.ok(fetched > at("curl") && fetched < at("tar -xzf"), "the tarball is checked before anything in it is unpacked");
   assert.ok(at("docker/docker --version") > at("tar -xzf"), "the build runs the client it unpacked, and holds it to its version");
   const runtime = dockerfile.slice(dockerfile.lastIndexOf("\nFROM "));
   assert.doesNotMatch(/apt-get install [^\n]*/.exec(runtime)?.[0] ?? "", /\sdocker-cli(\s|$)/, "no Debian docker-cli (built with Go 1.24)");
@@ -131,7 +133,7 @@ test("the image's Go builds use Go 1.26.11, the version both go.mod files name, 
   for (const mod of ["packages/computer/daemon/go.mod", "packages/serve/runas/go.mod"])
     assert.match(await readFile(join(ROOT, mod), "utf8"), /^go 1\.26\.11$/m, `${mod} names the image's Go, which CI's setup-go installs`);
   const [, node] = dockerfile.split(/^FROM /m);
-  assert.match(node, /^ADD --checksum=sha256:[0-9a-f]{64} https:\/\/registry\.npmjs\.org\/npm\/-\/npm-11\.21\.3\.tgz \/tmp\/npm\.tgz$/m, "npm 11.21.3, by sha256");
+  assert.match(node, /^RUN sh \/usr\/local\/sbin\/fetch-pinned\.sh https:\/\/registry\.npmjs\.org\/npm\/-\/npm-11\.21\.3\.tgz \/tmp\/npm\.tgz [0-9a-f]{64}$/m, "npm 11.21.3, by sha256");
   assert.match(node, /npm install --global --prefix \/opt\/node --offline [^\n]*\/tmp\/npm\.tgz/, "installed from that tarball alone");
   assert.match(node, /\[ "\$\(PATH="\/opt\/node\/bin:\$PATH" npm --version\)" = 11\.21\.3 \]/, "and held to 11.21.3");
 });
@@ -140,8 +142,8 @@ test("the image's ffmpeg is the recorder's alone: built from FFmpeg, x264 and zl
   const dockerfile = await readFile(join(ROOT, "packages/serve/docker/Dockerfile"), "utf8");
   const stage = /^FROM --platform=\$BUILDPLATFORM \S+ AS ffmpeg\n([\s\S]*?)\n\nFROM /m.exec(dockerfile)?.[1] ?? "";
   for (const source of [/https:\/\/snapshot\.debian\.org\/archive\/debian\/\d{8}T\d{6}Z\/pool\/main\/x\/x264\/\S+\.orig\.tar\.xz \/tmp\/x264\.tar\.xz/, /https:\/\/github\.com\/madler\/zlib\/releases\/download\/\S+\.tar\.xz \/tmp\/zlib\.tar\.xz/])
-    assert.match(stage, new RegExp(`^ADD --checksum=sha256:[0-9a-f]{64} ${source.source}$`, "m"), `${source.source}, by sha256`);
-  assert.match(stage, /^ && curl -fsSL --proto '=https' --proto-redir '=https' --retry 4 [^\n]*\\\n +-o \/tmp\/ffmpeg\.tar\.xz https:\/\/ffmpeg\.org\/releases\/ffmpeg-[\d.]+\.tar\.xz \\\n && echo "[0-9a-f]{64}  \/tmp\/ffmpeg\.tar\.xz" \| sha256sum -c - \\$/m, "ffmpeg.org's, tried again when its server drops it, by sha256");
+    assert.match(stage, new RegExp(`^RUN sh /usr/local/sbin/fetch-pinned\\.sh ${source.source} [0-9a-f]{64}$`, "m"), `${source.source}, by sha256`);
+  assert.match(stage, /^RUN sh \/usr\/local\/sbin\/fetch-pinned\.sh https:\/\/ffmpeg\.org\/releases\/ffmpeg-[\d.]+\.tar\.xz \/tmp\/ffmpeg\.tar\.xz [0-9a-f]{64}$/m, "ffmpeg.org's, tried again when its server drops it, by sha256");
   assert.match(stage, /--disable-everything /, "nothing but what the recorder names");
   for (const part of ["--enable-protocol=pipe,file", "--enable-demuxer=image2pipe", "--enable-parser=png,mjpeg", "--enable-decoder=png,mjpeg", "--enable-filter=scale,pad,format", "--enable-encoder=libx264", "--enable-muxer=mp4"])
     assert.ok(stage.includes(` ${part} `), `the recorder's ${part}`);
@@ -238,8 +240,8 @@ test("phoned, the daemon and the run helper build in stages of their own, from t
   const dockerfile = await readFile(DOCKERFILE, "utf8");
   const stage = stageOf(dockerfile, "android");
   assert.match(stage, /^COPY --from=eclipse-temurin:17\.\S+@sha256:[0-9a-f]{64} \/opt\/java\/openjdk \/opt\/jdk-17$/m, "Temurin 17, pinned by digest");
-  assert.match(stage, /^ADD --checksum=sha256:[0-9a-f]{64} https:\/\/dl\.google\.com\/android\/repository\/platform-35_r02\.zip \/tmp\/platform\.zip$/m, "platforms;android-35, from Google, by sha256");
-  assert.match(stage, /^ADD --checksum=sha256:[0-9a-f]{64} https:\/\/dl\.google\.com\/android\/repository\/build-tools_r35_linux\.zip \/tmp\/build-tools\.zip$/m, "build-tools;35.0.0, from Google, by sha256");
+  assert.match(stage, /^RUN sh \/usr\/local\/sbin\/fetch-pinned\.sh https:\/\/dl\.google\.com\/android\/repository\/platform-35_r02\.zip \/tmp\/platform\.zip [0-9a-f]{64}$/m, "platforms;android-35, from Google, by sha256");
+  assert.match(stage, /^RUN sh \/usr\/local\/sbin\/fetch-pinned\.sh https:\/\/dl\.google\.com\/android\/repository\/build-tools_r35_linux\.zip \/tmp\/build-tools\.zip [0-9a-f]{64}$/m, "build-tools;35.0.0, from Google, by sha256");
   const phoned = stageOf(dockerfile, "phoned");
   assert.match(phoned, /^COPY --from=android \/opt\/jdk-17 \/opt\/jdk-17$/m);
   assert.match(phoned, /^COPY --from=android \/opt\/android-sdk \/opt\/android-sdk$/m);
@@ -281,7 +283,7 @@ test("phoned, the daemon and the run helper build in stages of their own, from t
   // CI's phoned job lays out the same SDK files from the same zips: one pair of pins.
   const action = await readFile(join(ROOT, ".github/actions/android-toolchain/action.yml"), "utf8");
   const pins = (text) => [...new Set(text.match(/\b[0-9a-f]{64}\b/g))].sort();
-  assert.deepEqual(pins(action), pins(stage.split("\n").filter((line) => line.startsWith("ADD ")).join("\n")), "the action's zips are the Dockerfile's");
+  assert.deepEqual(pins(action), pins(stage.split("\n").filter((line) => line.startsWith("RUN sh /usr/local/sbin/fetch-pinned.sh https://")).join("\n")), "the action's zips are the Dockerfile's");
 });
 
 test("the deps stage installs the pinned pnpm and then the workspace, each from the inputs stage alone, with pnpm's store beside the tree and never on a cache mount", async () => {

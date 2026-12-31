@@ -1617,12 +1617,19 @@ export function startRunner(options: RunnerOptions): Runner {
     }
   };
 
+  /** By claim (`runId:epoch`), the rows already refused when it was taken. The write that refused each one was to report
+   *  it, so this claim's end does not. */
+  const refusedBefore = new Map<string, ReadonlySet<number>>();
+  const keepRefused = (claim: Claim, rows: readonly Command[]) =>
+    refusedBefore.set(`${claim.runId}:${claim.epoch}`, new Set(rows.filter((row) => row.refused !== null).map((row) => row.id)));
+  const wasRefused = (claim: Claim, commandId: number) => refusedBefore.get(`${claim.runId}:${claim.epoch}`)?.has(commandId) === true;
+
   /** A stopped run's end, written (its stop row taken) or written row-only at the give-up: every other untaken row was
    *  refused in that same write, which released the run (the store's rule for a write that makes a run final), said here
    *  from what the end refused. Nothing is taken after it (its claim is spent). */
   const releaseStopped = async (claim: Claim, stop: Command) => {
     for (const row of await store.commands(claim.runId, 0)) {
-      if (row.id !== stop.id && row.refused !== null && refusedByEnd(row.refused, "stopped")) emit({ type: "refused", runId: claim.runId, commandId: row.id, reason: row.refused });
+      if (row.id !== stop.id && row.refused !== null && !wasRefused(claim, row.id) && refusedByEnd(row.refused, "stopped")) emit({ type: "refused", runId: claim.runId, commandId: row.id, reason: row.refused });
     }
     await store.flush();
     await release(claim, {});
@@ -2046,7 +2053,7 @@ export function startRunner(options: RunnerOptions): Runner {
         // The write that made the run final refused its untaken rows itself, in that transaction (the store's rule), and
         // released the run: said here as the runner always said them. Nothing is taken after it (its claim is spent).
         for (const row of await store.commands(claim.runId, 0)) {
-          if (row.refused !== null && refusedByEnd(row.refused, end.state)) emit({ type: "refused", runId: claim.runId, commandId: row.id, reason: row.refused });
+          if (row.refused !== null && !wasRefused(claim, row.id) && refusedByEnd(row.refused, end.state)) emit({ type: "refused", runId: claim.runId, commandId: row.id, reason: row.refused });
         }
         // The run's end (a normal completion among them) leaves no browser-released message behind for a follow-up (browser-wait-ended.ts).
         if (store.settings) await clearWaitEnded(store.settings, claim.runId, claim.epoch).catch(() => undefined);
@@ -2398,6 +2405,7 @@ export function startRunner(options: RunnerOptions): Runner {
         if (!threw && !shutdown.killed && "endRepair" in end && end.endRepair) repairs.start({ runId: claim.runId, epoch: claim.epoch + 1 }, end.endRepair);
       } finally {
         handing.delete(claim.runId);
+        refusedBefore.delete(`${claim.runId}:${claim.epoch}`);
         // Finish may have committed an end, parked, or released the claim.
         // All three need a new read under the epoch left by the transition.
         if (sampling) await within(sampling.then(sampler => sampler?.finish()), 1000);
@@ -2431,7 +2439,9 @@ export function startRunner(options: RunnerOptions): Runner {
    *  sweep must not take them for claims nothing holds. */
   const endingClaims = new Set<string>();
   /** store.release, but a release answered Unanswered (it may or may not have landed) is read back: a claim still held at
-   *  its epoch is released again (fenced on that epoch, as every write is), one gone is done, what it refused unread. */
+   *  its epoch is released again (fenced on that epoch, as every write is), one gone is done. What that one refused went
+   *  unread with its answer, so a park for a message reads it back from the rows. Its release again, if fenced, is read
+   *  back too: the first may have landed since the claims were read. */
   const release = async (claim: Claim, options?: Parameters<RunnerStore["release"]>[1]): Promise<readonly number[]> => {
     try {
       return await store.release(claim, options);
@@ -2440,11 +2450,19 @@ export function startRunner(options: RunnerOptions): Runner {
       for (let attempt = 0; attempt < UNKNOWN_READS; attempt++) {
         const mine = await readClaims();
         if (!mine) throw error;
-        if (!mine.some((held) => held.runId === claim.runId && held.epoch === claim.epoch)) return [];
+        if (!mine.some((held) => held.runId === claim.runId && held.epoch === claim.epoch)) {
+          if (!options?.forMessage) return [];
+          // The release is done: a failed read here must not fail the finish.
+          const rows = await store.commands(claim.runId, 0).catch((unread: unknown) => {
+            emit({ type: "error", runId: claim.runId, step: "release", message: message(unread) });
+            return [];
+          });
+          return rows.filter((row) => row.refused === NEVER_DELIVERED && !wasRefused(claim, row.id)).map((row) => row.id);
+        }
         try {
           return await store.release(claim, options);
         } catch (again) {
-          if (!(again instanceof Unanswered)) throw again;
+          if (!(again instanceof Unanswered) && !(options?.forMessage && isFenced(again))) throw again;
         }
       }
       throw error;
@@ -2710,11 +2728,13 @@ export function startRunner(options: RunnerOptions): Runner {
         if (stop && endsOnly && !closed && !killed && !runs.has(claim.runId)) {
           const key = `${claim.runId}:${claim.epoch}`;
           endingClaims.add(key);
+          keepRefused(claim, rows.get(claim.runId) ?? []);
           const ending = endRetried(claim, stop, overdue, liveUsage.has(claim.runId));
           endings.add(ending);
           void ending.finally(() => {
             endings.delete(ending);
             endingClaims.delete(key);
+            refusedBefore.delete(key);
           });
           continue;
         }
@@ -2749,6 +2769,8 @@ export function startRunner(options: RunnerOptions): Runner {
             void before.done.finally(() => replaced.delete(before));
           }
           hold(claim, leaseFrom, weights.get(claim.runId) ?? 0, deadline, before?.done, liveUsage.has(claim.runId));
+          // After hold, which throws when no loop can be made: its end, which drops the entry, then never runs.
+          keepRefused(claim, rows.get(claim.runId) ?? []);
           const held = runs.get(claim.runId);
           if (held && shutdown.draining) heldInDrain.set(claim.runId, held);
         } catch (error) {
@@ -3170,6 +3192,14 @@ export function startRunner(options: RunnerOptions): Runner {
       // the loops' stop, their tool hosts' release included, share it, so the close is never longer than a deployment's
       // stop grace allows for.
       const stopBy = shutdown.beginStop(closedAt, Date.now(), leaseMs, stopMarginMs, cleanupMs, releaseMarginMs);
+      // A stop in a command may outlive the runner. Start one write before even the stop-row read,
+      // alongside the loops' shutdown and within its single window. A crash during the drain says nothing.
+      const markDrained = async () => {
+        if (shutdown.killed || !store.runAttempts?.drained) return;
+        const claims = live.filter(held => !held.fence.state.ending).map(held => held.claim);
+        if (claims.length) await store.runAttempts.drained(claims);
+      };
+      const marking = markDrained().catch(error => emit({ type: "error", step: "drain", message: message(error) }));
       // A stop or cancel a person sent before the close is the run's end, never a resume: one no delivery has handed on
       // yet (the command poll's tick had not come) is read here, once, for every run still going, and stops its loop as
       // its delivery would. Its end is in the store when the close is done, and the next start never resumes the turn.
@@ -3202,7 +3232,7 @@ export function startRunner(options: RunnerOptions): Runner {
       // Claims are renewed while the loops stop; a loop that never stops is given up at the end of the window the read
       // above began (runnerStopBy). A claim still in flight is waited for up to claimBy, inside that window.
       // One the drain began has the stop's own window: its time began later than the close's.
-      await stopWithin(Promise.all([...live.map((held) => held.done), ...endings, drainClaimsUntil > closedAt ? claiming : until(claimBy, claiming)]));
+      await stopWithin(Promise.all([marking, ...live.map((held) => held.done), ...endings, drainClaimsUntil > closedAt ? claiming : until(claimBy, claiming)]));
       // Nothing of a run outlives its runner: every run's processes still alive at the window's end are killed now, at once.
       // So are those of an earlier hold of a run claimed again, kept beside its new hold until it settles (`replaced`: a
       // lost claim's loop still cleaning up), which leaves that set once it has.

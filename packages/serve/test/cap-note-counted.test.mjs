@@ -71,8 +71,8 @@ const ANSWERS = {
  *  done yet, and answers at once when it is told to finish, as real models do. `resultBytes`, `output`: the size of a
  *  step's result, and the output tokens its answer is billed. `laterMs`: how much later the second runner's clock is.
  *  `cacheLost`: the provider reads nothing of the cache for the second runner's first request. `missesAt`: the request that finds nothing in the cache, and leaves itself there. `ignores`: the model goes on
- *  with its steps though told to finish. */
-async function sixSteps(t, program, { capUsd, capPricing, laterMs, cacheLost, missesAt, ignores, lostAt, during, resultBytes = SIZES, output = () => 150 }) {
+ *  with its steps though told to finish. `dense`: the bytes a token takes, as the provider counts. */
+async function sixSteps(t, program, { capUsd, capPricing, laterMs, cacheLost, missesAt, ignores, dense, lostAt, during, resultBytes = SIZES, output = () => 150 }) {
   const { model, tool, adapter: adapterOf } = PROGRAMS[program];
   const price = priceOf(model);
   const dir = mkdtempSync(join(tmpdir(), "agentrun-cap-counted-"));
@@ -95,7 +95,7 @@ async function sixSteps(t, program, { capUsd, capPricing, laterMs, cacheLost, mi
     const told = NOTE.test(words);
     if (told) seen.noted += 1;
     // What the provider bills: its own count, a part of the bytes, what an earlier request had read from the cache.
-    const whole = Math.ceil(Buffer.byteLength(text) / (model === MESSAGES ? 3.2 : 4.6));
+    const whole = Math.ceil(Buffer.byteLength(text) / (dense ?? (model === MESSAGES ? 3.2 : 4.6)));
     const read = (lost && cacheLost && !missed) || n === missesAt ? 0 : Math.min(cached, whole);
     missed ||= lost;
     cached = whole;
@@ -182,7 +182,8 @@ async function sixSteps(t, program, { capUsd, capPricing, laterMs, cacheLost, mi
     if (Date.now() > ends) break;
   }
   const entries = await rootEntries(store);
-  return { ...seen, row, entries, told: entries.filter((e) => e.kind === "agentrun.cap_wrapup").map((e) => e.data), refused: entries.filter((e) => e.kind === "agentrun.cap_refused").map((e) => e.data), all: JSON.stringify(entries) };
+  const said = JSON.stringify(await rootEntries(store, undefined, "root"));
+  return { ...seen, row, entries, told: entries.filter((e) => e.kind === "agentrun.cap_wrapup").map((e) => e.data), refused: entries.filter((e) => e.kind === "agentrun.cap_refused").map((e) => e.data), all: JSON.stringify(entries), said };
 }
 
 /** What a row's figures were, for whoever reads a red. */
@@ -256,18 +257,53 @@ rows("a run that gave one long answer before a second runner took it up may be t
 }, ["Codex"]);
 });
 
+// One large result since the last answer: the bound counts each of its bytes as a token, the bill about one in three.
+const LARGE = (n) => (n === 4 ? 400_000 : n < 4 ? 30_000 : 1_500);
+const last = (got) => got.asked.at(-1);
+const spent = (got) => got.bills.reduce((sum, usd) => sum + usd, 0);
+rows("a run far from its cap goes on after one large result", { capUsd: 1.2, capPricing: "expected", resultBytes: LARGE }, wholeTask, ["Pi", "Claude Code"]);
+rows("a run whose large result leaves room for its next request alone is told to finish, and has its last words", { capUsd: 0.83, capPricing: "expected", resultBytes: LARGE }, (got) => {
+  assert.equal(got.row.state, "ended", JSON.stringify(got.row));
+  assert.equal(got.noted, 1, "one request told the model to finish");
+  assert.ok(last(got).answer.holdUsd > 0, "and it was sent");
+  assert.ok(spent(got) <= 0.83, "within the cap");
+}, ["Pi"]);
+// Text with fewer than two bytes a token bills more than it counts at here: its hold, at every byte, still bounds it.
+const DENSE = { capPricing: "expected", resultBytes: (n) => (n === 4 ? 400_000 : 1_500), dense: 1.3 };
+rows("a run whose large result has more tokens than half its bytes stays within its cap", { ...DENSE, capUsd: 0.75 }, (got) => {
+  assert.equal(got.row.state, "ended", JSON.stringify(got.row));
+  assert.ok(spent(got) <= 0.75, "within the cap");
+}, ["Pi"]);
+rows("a run with no room for such a result at every byte waits at its cap and says so", { ...DENSE, capUsd: 0.62 }, (got) => {
+  assert.equal(got.row.state, "parked", JSON.stringify(got.row));
+  assert.match(got.row.summary, /^Not sent: .*Raise the cap to at least \$[\d.]+ to continue\.$/);
+  assert.equal(got.sent, 4, "the request it had no room for was not sent");
+}, ["Pi"]);
+
 // A run whose cap counts what its provider reads from the cache (`capPricing` "expected"), with less left than twice its
 // conversation costs uncached: whether the second runner's first request counts as cached decides what it is told.
 const LONG = (n) => (n <= 5 ? 30_000 : 1_500);
 const TIGHT = { capUsd: 0.66, capPricing: "expected", resultBytes: LONG };
 const second = (got) => got.asked.find(({ claim }) => claim === 2);
-// Claude Code tells of the interruption in its system prompt, ahead of the whole conversation: none of it is cached then.
 rows("a run a second runner takes up with its conversation still cached does all its steps, its first request held as if nothing were cached", { ...TIGHT, lostAt: 6, during: "command" }, (got, program) => {
   wholeTask(got);
   const { request, answer } = second(got);
   assert.equal(request.inputTokensCached, undefined, "its admission is told of no cache");
   assert.ok(answer.holdUsd >= (request.inputTokensMax * 5 + 1_024 * PROGRAMS[program].model.price.output) / 1e6, `held at $${answer.holdUsd}`);
-}, ["Codex", "Pi"]);
+});
+// Its conversation is still short: a longer one, held as if nothing were cached, has no room for the request that would tell it.
+rows("a run near its cap that a second runner takes up is told to finish in the message that tells of the interruption, and has its last words", { capPricing: "expected", output: DEAR, lostAt: 3, during: "command" }, (got) => {
+  assert.equal(got.row.state, "ended", JSON.stringify(got.row));
+  assert.equal(got.noted, 1, "one request told the model to finish");
+  const { body } = got.bodies.find(({ claim }) => claim === 2);
+  const lastSent = JSON.stringify(body.messages.findLast(({ role }) => role === "user"));
+  assert.match(lastSent, /\[Recovery\]/);
+  assert.match(lastSent, NOTE);
+  assert.equal(got.told.length, 1, "and the run's record has it");
+  assert.deepEqual(got.ran, [1, 2], "no step was begun after it");
+  assert.ok(got.said.includes("STOPPED EARLY"), "its last words are kept");
+  assert.ok(got.bills.reduce((sum, usd) => sum + usd, 0) <= PROGRAMS["Claude Code"].capUsd, "within the cap");
+}, ["Claude Code"]);
 // A Responses answer reports no write: what its request left in the cache is its whole input, though it read none itself.
 rows("a run a second runner takes up right after a request that missed the cache does all its steps", { ...TIGHT, capUsd: 0.8, lostAt: 6, during: "command", missesAt: 6 }, wholeTask, ["Codex"]);
 rows("a run far from its cap that a second runner takes up is held at its first request's whole price uncached", { ...TIGHT, capUsd: 3, lostAt: 6, during: "command" }, (got, program) => {

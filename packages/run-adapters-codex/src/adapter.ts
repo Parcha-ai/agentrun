@@ -208,7 +208,7 @@ function adapterEvent(event: unknown, hostName: (name: string) => string): Adapt
   if (e?.type === "notice" && typeof (e as { text?: unknown }).text === "string") return { type: "notice", text: (e as { text: string }).text };
   // A steer the model has (harness.ts): the host's record of it follows.
   const ids = (e as { ids?: unknown }).ids;
-  if (e?.type === "message_taken" && Array.isArray(ids)) return { type: "message_taken", ids: ids.filter((id): id is string => typeof id === "string").map(asGiven), ...((e as { next?: unknown }).next === true ? { next: true as const } : {}) };
+  if (e?.type === "message_taken" && Array.isArray(ids)) return { type: "message_taken", ids: ids.filter((id): id is string => typeof id === "string").map(asGiven), inOrder: true, ...((e as { next?: unknown }).next === true ? { next: true as const } : {}) };
   return undefined;
 }
 

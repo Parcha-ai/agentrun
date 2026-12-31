@@ -870,6 +870,7 @@ export interface components {
     learning?: "on" | "off";
     caller?: boolean;
     caller_revoke?: boolean;
+    computer_silent?: boolean;
     model_key_spent_wait?: boolean;
     replay_only?: boolean;
     tool_quotas?: boolean;
@@ -1407,10 +1408,12 @@ export interface components {
     wake_missed?: {
       at: string;
       reason: string;
+      workers?: string[];
     };
     wake_held?: true;
     team?: {
       workers?: number;
+      waiting?: number;
       lead?: string;
       name?: string;
     };
@@ -1436,6 +1439,9 @@ export interface components {
       reason: string;
       refused_at: string;
     }[];
+    computer_silent?: {
+      since: string;
+    };
     approvals?: "ask" | "never";
     last_progress_at?: string | null;
     recordings?: {
@@ -1984,6 +1990,12 @@ export interface components {
     files: components["RunFile"][];
     complete: boolean;
     truncated: boolean;
+    folder_sync_failed?: {
+      reason: "timeout" | "computer_gone" | "failed";
+      message?: string;
+      at: string | null;
+      left_out?: number;
+    };
   };
   RunList: {
     runs: components["RunSummary"][];
@@ -2081,10 +2093,12 @@ export interface components {
     wake_missed?: {
       at: string;
       reason: string;
+      workers?: string[];
     };
     wake_held?: true;
     team?: {
       workers?: number;
+      waiting?: number;
       lead?: string;
       name?: string;
     };

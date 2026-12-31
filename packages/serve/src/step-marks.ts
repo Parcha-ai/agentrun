@@ -34,6 +34,13 @@ export function stepLine(run: string, step: string, ms: number, fields: StepFiel
   return logLineAt(new Date(endedAt), "step", { run, step, ms: Math.max(0, Math.round(ms)), ...fields });
 }
 
+/** Run `run`'s step `computer.mount_distance` (how far a mounted computer is from its files), a figure rather than a
+ *  step's length: `ms` is what was measured, and a line of one that could not be has no `ms`, only its `why` among
+ *  `fields`. */
+export function distanceLine(run: string, ms: number | undefined, fields: StepFields): string {
+  return logLineAt(new Date(), "step", { run, step: "computer.mount_distance", ...(ms === undefined ? {} : { ms }), ...fields });
+}
+
 /** Says run `run`'s steps on `log`: mark(step, startedAt) says step `step`, begun at `startedAt` (stepNow()) and ended
  *  now, or at `endedAt` (stepNow()) when given. A point passes the one reading it took as both, so the clock is read once
  *  for it. No log, no line. */

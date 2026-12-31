@@ -1,4 +1,6 @@
 import { drainReportsFor } from "./end-reports.js";
+import { offersOfRun } from "../device-answers.js";
+import { givenUntold, launchNow } from "../given-untold.js";
 import { turnAdmission, turnLedgerReads, turnPolicy } from "./turn-limits.js";
 // The runner builds the spec for a Claude Agent, Codex or OpenCode run from its launch record and revision. Dispatch
 // passes the CLI spec builder to the kernel's adapter loop, alongside the corresponding builder for pi in
@@ -23,7 +25,7 @@ import { widestForm } from "../held-form.js";
 import { basename, dirname, join } from "node:path";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { ROOT_CONVERSATION_ID } from "@earendil-works/pi-durable";
-import { raisedWords } from "../host-cap.js";
+import { raisedWords, refusalMoney } from "../host-cap.js";
 import { type CapModel, type CapRefused, checkRaise, freeRequestLimitOf, maxRequestsOf, parkOf, planCapModel } from "@parcha/agentrun-kernel/kernel/cap";
 import { type AdapterFacts, type HarnessWire, type HostTool, PLAN_LIMIT_WORDS, type Refusal, type SessionIO, type SessionSpec, TURN_UNANSWERED, type TurnStatus } from "@parcha/agentrun-kernel";
 import { backgroundLost, backgroundWatched, exitCodeOf, stopBackground } from "@parcha/agentrun-kernel/kernel";
@@ -805,7 +807,7 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
     // computerForClaim (a mounting computer only), with the ttl the run's lifetime bound (not this fixed figure). As pi does.
     // The disk is the run's (run-disk.ts): its launch record's, else its agent's, made on its first run that needs one,
     // and read at Archil at every claim.
-    : await archilWhereHeld({ settings: archilSettings, keys: deps.store.sealedKeys, sealKey: deps.sealKey, signal: run.signal ?? new AbortController().signal, ...(run.claimGone ? { claimGone: run.claimGone } : {}), leftAtLoss: () => leaves && (run.claimLost?.() === true || run.shutDown?.() === true), env: deps.env, mount: { runId: claim.runId, epoch: claim.epoch, ttlMs: MOUNT_TTL_MS }, ...(deps.mountControl ? { control: deps.mountControl } : {}), run: { claim, agentId: runRow.agentId, ...(launch.archilDisk ? { launch: launch.archilDisk } : {}), store: deps.store }, ...(deps.makeArchilDisk ? { makeDisk: deps.makeArchilDisk } : {}) });
+    : await archilWhereHeld({ settings: archilSettings, keys: deps.store.sealedKeys, sealKey: deps.sealKey, signal: run.signal ?? new AbortController().signal, ...(run.claimGone ? { claimGone: run.claimGone } : {}), leftAtLoss: () => leaves && (run.claimLost?.() === true || run.shutDown?.() === true), env: deps.env, mount: { runId: claim.runId, epoch: claim.epoch, ttlMs: MOUNT_TTL_MS }, ...(deps.mountControl ? { control: deps.mountControl } : {}), run: { claim, agentId: runRow.agentId, ...(launch.archilDisk ? { launch: launch.archilDisk } : {}), untold: () => givenUntold(deps.store, claim.runId), store: deps.store }, ...(deps.makeArchilDisk ? { makeDisk: deps.makeArchilDisk } : {}) });
   const noExec = noExecRegionOf(archil);
   // Each resource is held the moment it exists (spec-holds.ts): a throw after it lets it go. The claim's Archil keys go
   // from memory last, once nothing more reads the disk.
@@ -913,7 +915,7 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
     // row names the disk that credential is on (mountDisk). Its screen's recording (computer.record) goes in the run's
     // recordings folder, as the pi spec's does. A sandbox starts at the run's first call of it, as the pi spec's does,
     // unless the run's hold or its checkout needs it at the claim (startNow); its making is the journal's (onMade).
-    { ...deps.computerDeps, mode, noExec, settings: withArchilRegion(deps.computerDeps?.settings, archil ?? archilSettings, claimArchilEnv(deps.env)), workspace: ws.workspace, sealKey: deps.sealKey, redact: namesCut, ...(offAlready ? { turnedOff: offAlready } : {}), ...(launch.hold || (body.checkout && noExec !== undefined) ? { startNow: true as const } : {}), ...(agentless ? { noFolder: true as const } : {}), ...(ws.folderFound ? { folderFound: true as const } : {}), onMade: (kind) => run.computerMade?.(kind), onSandboxLost: () => lost(), recordings: { folder: recordingsFolder(deps.data, runRow.agentId, claim.runId), say: (words) => run.phase?.(words), ...(archil ? { keep: diskRecordings(() => archil.disk, runRow.agentId, claim.runId) } : {}) }, hadComputer: () => hadComputer(deps.journal(claim), context), stopRun: stopRunWith((refusal) => run.ledger.pause(refusal)), ...(run.passOn ? { passOn: run.passOn } : {}), ...(run.ledger ? { compute: { ledger: { paid: run.ledger.paid, pause: (refusal: Refusal) => run.ledger.pause(refusal), judges: () => run.ledger.judges?.() ?? true, judged: () => run.ledger.judged?.() ?? Promise.resolve() }, env: deps.env } } : {}), ...(startSignal ? { signal: startSignal } : {}), close: runnerCloseOf(run.signal, run.claimGone), ...(archil ? { revokeMount: () => archil.revoke(), inheritMount: () => archil.inherit(), ...archilMount(archil) } : {}), ...(run.sandbox ? { onSandbox: run.sandbox } : {}), ...(run.phase ? { onImageWait: (making, image) => run.phase?.(imageWaitWords(making, image)), onStarting: (said) => run.phase?.(computerStartingWords(said), undefined, "computer_starting"), onComputerNote: (words) => run.phase?.(words) } : {}), onConnected: (said) => {
+    { ...deps.computerDeps, mode, noExec, settings: withArchilRegion(deps.computerDeps?.settings, archil ?? archilSettings, claimArchilEnv(deps.env)), workspace: ws.workspace, sealKey: deps.sealKey, redact: namesCut, ...(offAlready ? { turnedOff: offAlready } : {}), ...(launch.hold || (body.checkout && noExec !== undefined) ? { startNow: true as const } : {}), ...(agentless ? { noFolder: true as const } : {}), ...(ws.folderFound ? { folderFound: true as const } : {}), onMade: (kind) => run.computerMade?.(kind), onSandboxLost: () => lost(), recordings: { folder: recordingsFolder(deps.data, runRow.agentId, claim.runId), say: (words) => run.phase?.(words), ...(archil ? { keep: diskRecordings(() => archil.disk, runRow.agentId, claim.runId) } : {}) }, hadComputer: () => hadComputer(deps.journal(claim), context), stopRun: stopRunWith((refusal) => run.ledger.pause(refusal)), ...(run.passOn ? { passOn: run.passOn } : {}), ...(run.computerSilent ? { onComputerSilent: run.computerSilent } : {}), ...(run.ledger ? { compute: { ledger: { paid: run.ledger.paid, pause: (refusal: Refusal) => run.ledger.pause(refusal), judges: () => run.ledger.judges?.() ?? true, judged: () => run.ledger.judged?.() ?? Promise.resolve() }, env: deps.env } } : {}), ...(startSignal ? { signal: startSignal } : {}), close: runnerCloseOf(run.signal, run.claimGone), ...(archil ? { revokeMount: () => archil.revoke(), inheritMount: () => archil.inherit(), ...archilMount(archil) } : {}), ...(run.sandbox ? { onSandbox: run.sandbox } : {}), ...(run.phase ? { onImageWait: (making, image) => run.phase?.(imageWaitWords(making, image)), onStarting: (said) => run.phase?.(computerStartingWords(said), undefined, "computer_starting"), onComputerNote: (words) => run.phase?.(words) } : {}), onConnected: (said) => {
       run.phase?.(computerReadyWords(said), undefined, computerReadyTells(said));
       if (!said.kept && !said.replaced) return;
       computerLine.say(computerReadyWords(said));
@@ -1242,6 +1244,7 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
   // kernel runCap from these over the run's own sessions; the spec carries no beforeRequest of its own.
   const besideOf = spentBesideOf(launch, deps.store, claim.runId);
   const runCap: RunCapConfig = {
+    refusalMoney: refusalMoney(launch, deps.store, claim.runId),
     drainReports: drainReportsFor(launch.features),
     capUsd: () => launch.maxCostUsd,
     // Its model requests priced at what their cache is expected to make them cost, where its start said so
@@ -1448,8 +1451,9 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
   // and no question asks for it: one place is all a person can give. So too on a runner not told that its server offers it.
   const ownScripts = facts.ownCodemode === true && (built.ownCodemode?.({ key: `run:${claim.runId}`, label: runRow.agentId, system: [], tools: [], context: "fresh" }) ?? true);
   const follows = !ownScripts && !children?.enabled && facts.wire !== "plan" && deps.serverFacts?.()?.livePlaces === true;
-  const askTool = granted.includes(ASK_TOOL) ? hostToolOf(ASK_TOOL, askPersonWith(launch.deviceAnswers ?? [], follows) as never, ctx) : undefined;
-  const liveTool = follows && readsLive(launch, granted) ? hostToolOf(LIVE_TOOL, liveRegistration(), ctx) : undefined;
+  const asks = await launchNow(deps.store, claim.runId, launch, deps.env ?? {});
+  const askTool = granted.includes(ASK_TOOL) ? hostToolOf(ASK_TOOL, askPersonWith(offersOfRun(asks), follows) as never, ctx) : undefined;
+  const liveTool = follows && readsLive(asks, granted) ? hostToolOf(LIVE_TOOL, liveRegistration(), ctx) : undefined;
   /** What this claim gives the run's thread of what its agent learned, by digest (servedDigests): its corrections, and each
    *  workflow its learned_workflow tool runs, which the tool's description names and describes. For every claim of a run
    *  that learns, whatever this claim's read of its seed found: none when it gives nothing (nothing learned, its read

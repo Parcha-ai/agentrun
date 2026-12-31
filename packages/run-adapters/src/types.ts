@@ -338,6 +338,9 @@ export interface ModelRequest {
    *  kind, for a stop's own cost. */
   inputSize?: import("./booking.js").InputSize;
   inputSizeWithoutNote?: import("./booking.js").InputSize;
+  /** Its provider counted this request's input: that count stands, and none is taken from an earlier answer's bill
+   *  (BeforeRequest.inputTokensCounted). */
+  inputByProvider?: true;
   /** What tells a later request that carries this one's input whole (ProviderPolicy.inputMark): kept on its record. */
   inputMark?: import("./host/overhead.js").InputMark;
   /** The conversation the proxy's policy tells it apart by, where the client names none (ProviderPolicy.conversationOf). */
@@ -484,8 +487,8 @@ export interface ModelPort {
  *  count where the proxy took one, else its bytes) and the output it asks for and needs at least, as the model proxy reads
  *  them: ModelRequest's figures without the note (its `inputTokensMaxWithoutNote`), the same ones the cap admits it by.
  *  `inputSize`, `conversation` and `thread` as its record would keep them; `inputTokensCounted` as BeforeRequest's, which
- *  the booking adds; `cachedByRecord` as ModelRequest's. */
-export type NoteRequest = { inputTokensMax?: number; inputTokensCached?: number; inputTokensCachedUntil?: number; outputTokensAsked?: number; outputTokensLeast?: number; inputSize?: import("./booking.js").InputSize; conversation?: string; thread?: string; inputTokensCounted?: number; cachedByRecord?: RecordedCache };
+ *  the booking adds; `cachedByRecord` and `inputByProvider` as ModelRequest's. */
+export type NoteRequest = { inputByProvider?: true; inputTokensMax?: number; inputTokensCached?: number; inputTokensCachedUntil?: number; outputTokensAsked?: number; outputTokensLeast?: number; inputSize?: import("./booking.js").InputSize; conversation?: string; thread?: string; inputTokensCounted?: number; cachedByRecord?: RecordedCache };
 
 /** What a cut answer says when the run's cap limited its output: the cap, and the least cap that sends its request with
  *  all the output it asked (its whole input uncached and that output, beside what the run had spent and held), in USD. */
@@ -712,8 +715,9 @@ export type AdapterEvent =
   | { type: "turn_end"; status: TurnStatus; stopReason?: "length"; outputTokens?: number; capCut?: CapCut; planLimit?: PlanLimit }
   /** The model was given these submissions (the ids `send` or `steer` placed them under): a steer placed mid-turn reaches
    *  it at the turn's next step, after the tool calls in flight. An adapter that records nothing of its own says it, so
-   *  its host records the message where the model read it. `next`: no request made so far holds them, the next one does. */
-  | { type: "message_taken"; ids: readonly string[]; next?: true }
+   *  its host records the message where the model read it. `next`: no request made so far holds them, the next one does.
+   *  `inOrder`: said among the model's words where it took them, so every word before it was said before the message. */
+  | { type: "message_taken"; ids: readonly string[]; next?: true; inOrder?: true }
   /** Something of the adapter's own the person should read on the run, in its words (the ACP mirror past its budget): a
    *  host shows it as a step of the run, never as the model's text. `error`: the words are an error the harness reported
    *  on a turn cut before it could end in it, which a host that ends the run on that cut shows as the run's error. */

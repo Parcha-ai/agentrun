@@ -88,7 +88,7 @@ export function cutHeld(state: HeldState, values: readonly string[]): HeldState 
       ...(tool.output !== undefined ? { output: redactedLive(tool.output, values) } : {}),
     };
   });
-  return { tools, ...(state.partial ? { partial: { text: redactedLive(state.partial.text, values) } } : {}) };
+  return { tools, ...(state.partial ? { partial: { text: redactedLive(state.partial.text, values) } } : {}), ...(state.computerSilentSince === undefined ? {} : { computerSilentSince: state.computerSilentSince }), ...(state.toldAt === undefined ? {} : { toldAt: state.toldAt }) };
 }
 
 /** A run's held state as cutHeld shows it; nothing held when the cut fails, so a state that could not be cut is never

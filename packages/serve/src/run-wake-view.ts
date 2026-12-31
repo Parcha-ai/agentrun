@@ -6,16 +6,17 @@
 import type { Json } from "./validate.js";
 import type { RunCut } from "./run-cut.js";
 import { redacted } from "./key-refusal.js";
-import { AGENT_ARCHIVED, lastOf, OFF_BY_PERSON, offReason, REMOVED_BY_PERSON, RUN_STOPPED, WAKE_AGENT_ARCHIVED, WAKE_ARCHIVED, WAKE_CANCELLED, WAKE_KEPT_TOO_LONG, WAKE_MOVED, WAKE_REMOVED, WAKE_TURNED_OFF, WAKE_UNHEARD, wakeEndedAt, wakeOf, WAKES_SPENT_KEPT, wakeToldWith } from "./run-wakes.js";
+import { AGENT_ARCHIVED, lastOf, OFF_BY_PERSON, offReason, REMOVED_BY_PERSON, RUN_STOPPED, WAKE_AGENT_ARCHIVED, WAKE_ARCHIVED, WAKE_CANCELLED, WAKE_KEPT_TOO_LONG, WAKE_MOVED, WAKE_REMOVED, WAKE_TURNED_OFF, WAKE_UNHEARD, wakeEndedAt, wakeOf, WAKES_SPENT_KEPT, wakeToldWith, WAKE_WAITS_OVER } from "./run-wakes.js";
 import { hostKeptUntil, WAKE_UNDELIVERED } from "./run-wakes-host.js";
 import type { Store } from "./store/index.js";
 import type { FiringRow, TriggerRow } from "./store/store.js";
+import { teamWakeId } from "./team-workers.js";
 import { connectionOf } from "./wake-connection.js";
 import { type WatchedPull, watchedPull } from "./wake-pull-request.js";
 
 export type NextWake = { trigger_id: string; why: string; /** When it comes; null for one that waits on an event. */ at: string | null; /** Every pull request its live wakes wait for, the next one's or not. */ pull_requests?: WatchedPull[] };
 /** `at`: when the wake was due, or, for one its agent's archive turned off that had no one time, that archive. `reason`: why it did not wake the run, as its firing keeps it: a sentence, or its host's code. */
-export type MissedWake = { at: string; reason: string };
+export type MissedWake = { at: string; reason: string; /** The workers whose news it was to bring. */ workers?: string[] };
 /** What a wake's reason reads as while this server can't read back what to cut from it. */
 const WHY_WITHHELD = "Its reason is withheld: this server can't read now what has to be cut from it.";
 
@@ -133,14 +134,14 @@ async function nextWakes(rows: readonly TriggerRow[], waiting: readonly FiringRo
 /** What a person did to a wake: one ended so is not missed. */
 const BY_PERSON: ReadonlySet<unknown> = new Set([WAKE_REMOVED, WAKE_TURNED_OFF, RUN_STOPPED, WAKE_CANCELLED, WAKE_ARCHIVED]);
 const TOLD_WITH = wakeToldWith("").slice(0, -1);
-const endedByPerson = (row: TriggerRow): boolean => {
+export const endedByPerson = (row: TriggerRow): boolean => {
   const why = offReason(row.disabled);
   return why === REMOVED_BY_PERSON || why === OFF_BY_PERSON || BY_PERSON.has((row.disabled as { detail?: unknown } | null)?.detail);
 };
 /** Whether `firing` says nothing of its own: a person ended it, another firing told it or was fired in its place, or it is
  *  no news any more. */
 const elsewhere = ({ status, reason }: FiringRow): boolean =>
-  status === "missed" || status === "ignored" || (status === "skipped" && (BY_PERSON.has(reason) || reason === WAKE_UNDELIVERED || reason === WAKE_MOVED || (reason?.startsWith(TOLD_WITH) ?? false)));
+  status === "missed" || status === "ignored" || (status === "skipped" && (BY_PERSON.has(reason) || reason === WAKE_UNDELIVERED || reason === WAKE_MOVED || reason === WAKE_WAITS_OVER || (reason?.startsWith(TOLD_WITH) ?? false)));
 
 /** The ended wakes of a run whose firings are read for the one it missed, the newest to end: as many as
  *  a run keeps once it sets another. */
@@ -178,7 +179,15 @@ function waitedOut(row: TriggerRow, now: number): boolean {
 /** Whether none of `firings` is news of the pull request. */
 const unheard = (firings: readonly FiringRow[]): boolean => firings.every((one) => one.status === "skipped" && one.reason === WAKE_MOVED);
 
-type Came = { row: TriggerRow; at: number; firing?: FiringRow; /** When it ended, where that is not `at`. */ endedAt?: number; reason?: string };
+const noTurn = ({ status }: FiringRow): boolean => status === "skipped" || status === "failed";
+/** The workers whose news `firing` of a team's wake held as it ended with no turn, with all that ended with it (triggers.ts
+ *  workersIn). Another wake's firings may keep what came from outside, so nobody is read from them. */
+const workersOf = ({ attrs }: FiringRow): string[] => {
+  const kept = (attrs as { workers?: unknown } | null)?.workers;
+  return Array.isArray(kept) ? kept.filter((name) => typeof name === "string") : [];
+};
+
+type Came = { row: TriggerRow; at: number; firing?: FiringRow; /** Of a team's wake: all of its that ended with no turn. */ unheard?: readonly FiringRow[]; /** When it ended, where that is not `at`. */ endedAt?: number; reason?: string };
 /** Whether `one` came after `other`. An archived agent's wake came with the archive, whatever time it was set for; of
  *  two of those, the one set for later. */
 function newer(one: Came, other: Came | undefined): boolean {
@@ -188,7 +197,8 @@ function newer(one: Came, other: Came | undefined): boolean {
 }
 
 /** Each run's newest wake, of `rows`, whose time came and that ended with no turn, while nothing has gone on since: no
- *  message, a person's or another wake's, is newer than its end. One that waited for a pull request and heard nothing has
+ *  message, a person's or another wake's, is newer than its end. A team's names every worker whose news came since the
+ *  last message, whichever of its firings held it. One that waited for a pull request and heard nothing has
  *  no firing: its time, and its end, are its last time. One its agent's archive turned off ended with that
  *  archive, unless its wait was over by then. */
 async function missedWakes(store: Pick<Store, "triggers" | "commands">, rows: readonly TriggerRow[], waiting: readonly FiringRow[], cut: (runId: string) => Promise<RunCut>): Promise<Map<string, MissedWake>> {
@@ -198,15 +208,16 @@ async function missedWakes(store: Pick<Store, "triggers" | "commands">, rows: re
     const runId = (row.target as { run_id: string }).run_id;
     const firings = await store.triggers.firings(row.id);
     const out = waitedOut(row, now);
+    const lost = row.id === teamWakeId(runId) ? firings.filter((one) => noTurn(one) && !elsewhere(one)) : undefined;
     const came: Came[] = out && unheard(firings) ? [{ row, at: lastOf(wakeOf(row.target)!), reason: WAKE_UNHEARD }]
       : agentArchived(row) && !out ? [{ row, at: archivedDue(row), endedAt: wakeEndedAt(row), reason: WAKE_AGENT_ARCHIVED }]
-      : firings.filter((firing) => !elsewhere(firing)).map((firing) => ({ row, at: firing.nominalAt, firing }));
+      : firings.filter((firing) => !elsewhere(firing)).map((firing) => ({ row, at: firing.nominalAt, firing, ...(lost ? { unheard: lost } : {}) }));
     for (const one of came) if (newer(one, newest.get(runId))) newest.set(runId, one);
   }));
   const missed = new Map<string, MissedWake>();
-  await Promise.all([...newest].map(async ([runId, { row, at, firing, endedAt = at, reason = "" }]) => {
+  await Promise.all([...newest].map(async ([runId, { row, at, firing, unheard: lost = [], endedAt = at, reason = "" }]) => {
     if (firing) {
-      if (firing.status !== "skipped" && firing.status !== "failed") return;
+      if (!noTurn(firing)) return;
       // No row keeps when it ended: its trigger says when it was put to rest, its own bound when it was given up.
       // An agent's archive put none of these to rest.
       const restedAt = agentArchived(row) ? NaN : Date.parse(String((row.disabled as { at?: unknown } | null)?.at));
@@ -214,8 +225,10 @@ async function missedWakes(store: Pick<Store, "triggers" | "commands">, rows: re
       endedAt = Math.max(firing.at, ...[restedAt, keptUntil].filter(Number.isFinite));
       reason = firing.reason ?? firing.error?.message ?? "";
     }
-    if ((await store.commands(runId, 0)).some((one) => typeof (one.body as { message_id?: unknown } | null)?.message_id === "string" && one.refused === null && one.createdAt > endedAt)) return;
-    missed.set(runId, { at: new Date(at).toISOString(), reason: await shownReason(reason, runId, cut) });
+    const said = (await store.commands(runId, 0)).reduce((last, one) => (typeof (one.body as { message_id?: unknown } | null)?.message_id === "string" && one.refused === null ? Math.max(last, one.createdAt) : last), 0);
+    if (said > endedAt) return;
+    const workers = [...new Set(lost.filter((one) => one.key === firing?.key || one.at > said).sort((a, b) => a.nominalAt - b.nominalAt || a.at - b.at).flatMap(workersOf))];
+    missed.set(runId, { at: new Date(at).toISOString(), reason: await shownReason(reason, runId, cut), ...(workers.length ? { workers } : {}) });
   }));
   return missed;
 }

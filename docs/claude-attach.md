@@ -204,7 +204,8 @@ says so once.
   `{"diff":null,"noDiffReason":"no-repository"}`; if the command fails, takes over ten seconds or prints too much, the
   reason is `"diff-failed"`, and the terminal asks again.
   At most 200 files and 2,000 lines per file are shown, with 512 KiB for lines in all. The response counts omitted
-  files and names files with capped lines or patches too large to show. The runner checks each side of a file's diff
+  files and names files with capped lines or patches too large to show. Above 200 files, the file count in the heading
+  is that of all changed files, not only the listed ones. The runner checks each side of a file's diff
   as a whole before trimming it. A private key or a covered value over several lines, whole or
   in part, leaves only the name and counts in the list, with the file marked as restricted; so does anything covered in
   a file with more than 2,000 lines to show. A control character other than a tab is shown as a sign.

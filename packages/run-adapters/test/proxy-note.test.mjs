@@ -271,6 +271,7 @@ test('the note is asked for on the provider\'s count where its admission reads o
   const counter = { origin: 'https://provider.invalid', path: '/count', body: (body) => body, headers: (sent) => sent, tokensOf: (answer) => answer.input_tokens };
   const provider = { ...withNote, countInput: counter, countInputLocally: () => ((localCounts += 1), 35) };
   const { takenWith, asked } = await counting(t, provider);
-  assert.deepEqual(takenWith, [{ inputTokensMax: 40, inputSize: asked[0].inputSizeWithoutNote }], 'the note is asked for with the provider\'s count');
+  assert.deepEqual(takenWith, [{ inputTokensMax: 40, inputByProvider: true, inputSize: asked[0].inputSizeWithoutNote }], 'the note is asked for with the provider\'s count, named as such');
+  assert.equal(asked[0].inputByProvider, true, 'the admission is told so too');
   assert.deepEqual([asked[0].inputTokensMaxWithoutNote, localCounts], [40, 0], 'the admission\'s figure without the note; no local count');
 });

@@ -11,6 +11,7 @@ import { type Dialect, settledBody, SQLITE } from "../dialect.js";
 import type { SqliteExecutor, SqliteValue, StoreConnection } from "./connection.js";
 import { enqueueChannelPostForRun, recordChannelTold } from "../channel-outbox.js";
 import { claimFence, storeNow, type StoreNow } from "../fence.js";
+import { personSteer, restoreWorkerStart } from "./team-start.js";
 import { readableJson, readLaunch, writeLaunch } from "./run-launch.js";
 import { record, runEndOfLaunch } from "../../learn/ledger.js";
 import { logLine } from "../../print.js";
@@ -98,6 +99,11 @@ export async function applyRunPatch(tx: Pick<SqliteExecutor, "run" | "get" | "al
   if (patch.signInHanded !== undefined) await dialect.lockKey(tx, SIGN_IN_HANDED_LOCK);
   const row = await tx.get<RunRecord>(`UPDATE runs SET ${assignments} WHERE ${fence.where} RETURNING ${RUN_COLUMNS}`, ...params, ...fence.params);
   if (!row) throw new Fenced(claim.runId, claim.epoch);
+  // The turn finished during shutdown. A final commit releases the claim itself, so no later
+  // release can clear the provisional drain. A park can likewise outlive its runner.
+  if (ending || patch.state === "parked") {
+    await tx.run("UPDATE run_attempts SET cut = NULL WHERE run_id = ? AND epoch = ? AND cut = 'drain'", claim.runId, claim.epoch);
+  }
   // Released, the run holds nothing a runner showed: its run_live row goes in the same transaction, so a run read ended
   // never shows a running tool or a partial answer beside it.
   if (ending) await tx.run("DELETE FROM run_live WHERE run_id = ?", claim.runId);
@@ -428,6 +434,9 @@ export async function refuseLeftovers(tx: Pick<SqliteExecutor, "run" | "get" | "
     if (reopened) {
       if (wait) await tx.run("UPDATE runs SET backoff_until = ? WHERE id = ?", now + wait, runId);
       await tx.run(`UPDATE commands SET taken_at = ?, refused = ?, ${settledBody(dialect)} WHERE run_id = ? AND taken_at IS NULL AND kind <> 'steer'`, now, endedReason(state), runId);
+      // A message already waiting as the stop arrived opens the worker here, after withdrawn messages are gone.
+      const waiting = await tx.all<{ body: string }>("SELECT body FROM commands WHERE run_id = ? AND kind = 'steer' AND taken_at IS NULL AND refused IS NULL", runId);
+      if (waiting.some(({ body }) => personSteer("steer", JSON.parse(body)))) await restoreWorkerStart(tx, dialect, runId, now);
       // The run goes on after every stop it had, though the message's row is older than the last one's (team.ts stoppedByTeam).
       for (const { id, body } of await tx.all<{ id: number; body: string }>("SELECT id, body FROM commands WHERE run_id = ? AND kind = 'stop'", runId)) {
         await tx.run("UPDATE commands SET body = ? WHERE id = ? AND run_id = ?", JSON.stringify({ ...(JSON.parse(body) as object | null), went_on: true }), id, runId);

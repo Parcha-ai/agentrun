@@ -164,7 +164,7 @@ const line = (value) => `${JSON.stringify(value)}\n`;
 const LINES = {
   pi: { says: (text) => line({ type: "message", message: { role: "assistant", content: [{ type: "text", text }] } }), ran: line({ type: "message", message: { role: "toolResult", toolCallId: "c", content: [{ type: "text", text: "ran" }] } }) },
   "claude-code": { says: (text) => line({ type: "assistant", isSidechain: false, message: { id: text, role: "assistant", content: [{ type: "text", text }] } }), ran: line({ type: "user", message: { role: "user", content: [{ type: "tool_result", tool_use_id: "c", content: "ran" }] } }) },
-  codex: { says: (text) => line({ type: "event_msg", payload: { type: "agent_message", message: text } }) + line({ type: "response_item", payload: { type: "message", role: "assistant", content: [{ type: "output_text", text }] } }), ran: line({ type: "response_item", payload: { type: "function_call_output", call_id: "c", output: "ran" } }) },
+  codex: { says: (text) => line({ type: "event_msg", payload: { type: "agent_message", message: text } }) + line({ type: "response_item", payload: { type: "message", role: "assistant", content: [{ type: "output_text", text }] } }) + line({ type: "event_msg", payload: { type: "item_completed", item: { type: "AgentMessage", id: "m", content: [{ type: "Text", text }] } } }), ran: line({ type: "response_item", payload: { type: "function_call_output", call_id: "c", output: "ran" } }) },
 };
 /** Every page of run `runId`'s pieces, `limit` to a page. */
 async function pagesOf(store, runId, limit, after) {
@@ -235,11 +235,11 @@ test("a turn's end repeats its last message as that one reads", async (t) => {
   const more = " and more plain words".repeat(40);
   await append(store, "p1", [says(`It is ${ONE}`), says(`${TWO}${THREE}${more}`), done(`${TWO}${THREE}${more}`)].map((text) => ({ path: "b.jsonl", text })));
   assert.ok((await pagesOf(store, "p1", 1)).text.endsWith(says(`It is ${COVER}`) + says(`${COVER}${more}`) + done(`${COVER}${more}`)));
-  // And where the file holds its messages in one of Codex's two forms, each piece on a page of its own, with a long message
+  // And where the file holds its messages in one of Codex's three forms, each piece on a page of its own, with a long message
   // of the other form or none between them.
-  for (const [n, form] of [0, 1, 0, 1].entries()) {
+  for (const [n, form] of [0, 1, 2, 0, 1, 2].entries()) {
     const one = (text, of = form) => `${says(text).split("\n")[of]}\n`;
-    const between = n < 2 ? [] : [one("Plain words. ".repeat(100), 1 - form)];
+    const between = n < 3 ? [] : [one("Plain words. ".repeat(100), (form + 1) % 3)];
     const pieces = [one(`It is ${ONE}`), ...between, one(`${TWO}${THREE}${more}`), done(`${TWO}${THREE}${more}`)];
     await append(store, "p1", pieces.map((text) => ({ path: `c${n}.jsonl`, text })));
     assert.ok((await pagesOf(store, "p1", 1)).text.endsWith([one(`It is ${COVER}`), ...between, one(`${COVER}${more}`), done(`${COVER}${more}`)].join("")), `file ${n}`);

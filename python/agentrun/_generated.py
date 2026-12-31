@@ -1356,6 +1356,7 @@ __all__ = [
     "RunComputerGpu",
     "RunComputerHeld",
     "RunComputerImage",
+    "RunComputerSilent",
     "RunCreate",
     "RunCreateArchilDisk",
     "RunCreateComputer",
@@ -1396,6 +1397,7 @@ __all__ = [
     "RunFactoryObservation",
     "RunFile",
     "RunFileList",
+    "RunFileListFolderSyncFailed",
     "RunFolderSyncFailed",
     "RunHostScope",
     "RunImportedFrom",
@@ -4524,13 +4526,18 @@ class RunSummaryWakePullRequestsItem(TypedDict):
     number: int
 
 
-class RunSummaryWakeMissed(TypedDict):
+class _RunSummaryWakeMissedRequired(TypedDict):
     at: str
     reason: str
 
 
+class RunSummaryWakeMissed(_RunSummaryWakeMissedRequired, total=False):
+    workers: list[str]
+
+
 class RunSummaryTeam(TypedDict, total=False):
     workers: int
+    waiting: int
     lead: str
     name: str
 
@@ -8470,6 +8477,7 @@ class Run(_RunRequired, total=False):
     after_message_id: str | None
     folder_sync_failed: RunFolderSyncFailed
     refused_messages: list[RunRefusedMessagesItem]
+    computer_silent: RunComputerSilent
     approvals: Literal["ask", "never"]
     last_progress_at: str | None
     recordings: list[RunRecordingsItem]
@@ -8743,13 +8751,18 @@ class RunWakePullRequestsItem(TypedDict):
     number: int
 
 
-class RunWakeMissed(TypedDict):
+class _RunWakeMissedRequired(TypedDict):
     at: str
     reason: str
 
 
+class RunWakeMissed(_RunWakeMissedRequired, total=False):
+    workers: list[str]
+
+
 class RunTeam(TypedDict, total=False):
     workers: int
+    waiting: int
     lead: str
     name: str
 
@@ -8777,6 +8790,10 @@ class RunRefusedMessagesItem(TypedDict):
     message_id: str
     reason: str
     refused_at: str
+
+
+class RunComputerSilent(TypedDict):
+    since: str
 
 
 class RunRecordingsItem(TypedDict):
@@ -11150,11 +11167,15 @@ class GetRunExportResponseRestoredItem(TypedDict):
 ListRunFilesResponse: TypeAlias = "RunFileList"
 
 
-class RunFileList(TypedDict):
+class _RunFileListRequired(TypedDict):
     run_id: Id
     files: list[RunFile]
     complete: bool
     truncated: bool
+
+
+class RunFileList(_RunFileListRequired, total=False):
+    folder_sync_failed: RunFileListFolderSyncFailed
 
 
 class _RunFileRequired(TypedDict):
@@ -11167,6 +11188,16 @@ class RunFile(_RunFileRequired, total=False):
     content_type: str | None
     unreadable: Literal[True]
     name: str
+
+
+class _RunFileListFolderSyncFailedRequired(TypedDict):
+    reason: Literal["timeout", "computer_gone", "failed"]
+    at: str | None
+
+
+class RunFileListFolderSyncFailed(_RunFileListFolderSyncFailedRequired, total=False):
+    message: str
+    left_out: int
 
 
 GetRunResponse: TypeAlias = "Run"
@@ -12619,6 +12650,7 @@ class Features(_FeaturesRequired, total=False):
     learning: Literal["on", "off"]
     caller: bool
     caller_revoke: bool
+    computer_silent: bool
     model_key_spent_wait: bool
     replay_only: bool
     tool_quotas: bool

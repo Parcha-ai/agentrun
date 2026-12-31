@@ -221,10 +221,12 @@ for (const [kind, thinking] of [["with text", "I should read the file first."], 
   test(`another runner takes the run up between the two, thinking ${kind}`, { skip, timeout: 120_000 }, async (t) => {
     const ran = await play(t, { thinking, handover: "tool" });
     refusedThenStripped(ran);
-    // The second runner also says in the system prompt that the turn was interrupted: a change of its own, and its proxy
-    // never sent the note, so the line says none came before.
-    assert.equal(ran.failed[0].at, "system");
-    assert.match(JSON.stringify(ran.bodies[1].system), /\[Recovery\]/);
+    // The note in the first message is all that differs: that the turn was interrupted is said at the conversation's end.
+    // The second runner's proxy never sent the note, so the line says none came before.
+    assert.equal(ran.failed[0].at, 0);
+    assert.doesNotMatch(JSON.stringify(ran.bodies[1].system), /\[Recovery\]/);
+    assert.match(JSON.stringify(ran.bodies[1].messages.findLast((m) => m.role === "user")), /\[Recovery\]/);
+    assert.doesNotMatch(JSON.stringify(ran.entries), /\[Recovery\]|system-reminder/, "the run's record says nothing of it");
     assert.deepEqual(ran.lines.map((line) => line.noteBefore), [false]);
   });
 }
@@ -234,9 +236,9 @@ test("the bound on a large result, the run taken up by another runner with its n
   t.diagnostic(JSON.stringify({ carried: results.length, lengths: results.map((r) => r.length) }));
   assert.ok(results.length >= 2 && results[0].length < 400_000);
   assert.equal(new Set(results).size, 1);
-  // No note on this run: the second runner's [Recovery] words in the system prompt alone have the block refused.
-  assert.deepEqual(ran.sent.map((s) => [s.status, s.note]), [[200, false], [200, false], [400, false], [200, false]]);
-  assert.equal(ran.failed[0].at, "system");
+  // No note on this run, and nothing before the block differs, so none is refused.
+  assert.deepEqual(ran.sent.map((s) => [s.status, s.note]), [[200, false], [200, false], [200, false]]);
+  assert.deepEqual(ran.failed, []);
 });
 test("a cap far from reached: no note, and nothing is refused", { skip, timeout: 120_000 }, async (t) => {
   const ran = await play(t, { capUsd: 50 });
