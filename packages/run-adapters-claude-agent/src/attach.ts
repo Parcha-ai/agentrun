@@ -245,6 +245,22 @@ function shortLarge(message: Frame): Frame {
   return { ...message, message: { ...inner, content } };
 }
 
+const bytesTogether = (message: Frame, under: Stopped[]): number => under.reduce((all, answer) => all + wireBytes(answer as unknown as Frame), wireBytes(message));
+
+/** `message` and the stopped answers under it, which a history holds together or not at all, for the `room` it has left:
+ *  where they are past it, the message's long texts as their size, else the answers as theirs, else both. A message with no
+ *  such answer has its long texts so only where it alone is past HISTORY_MAX. No text is cut. */
+function shortTogether(message: Frame, under: Stopped[], room: number): [Frame, Stopped[]] {
+  if (bytesTogether(message, under) <= (under.length > 0 ? room : HISTORY_MAX)) return [message, under];
+  const short = shortLarge(message);
+  if (under.length === 0 || bytesTogether(short, under) <= room) return [short, under];
+  const sizes = under.map((answer) => {
+    const size = omitted(answer.text.length);
+    return size.length < answer.text.length ? { ...answer, text: size } : answer;
+  });
+  return [bytesTogether(message, sizes) <= room ? message : short, sizes];
+}
+
 /** `message` as a history holds it: each tool result past HISTORY_RESULT_MAX as its size, with the CLI's own copy of it. */
 function shortResults(message: Frame): Frame {
   const inner = message.message as { content?: unknown } | undefined;
@@ -730,11 +746,10 @@ export class ClaudeAttachHub implements AttachTap {
       while (from > 0) {
         const at = from - 1;
         const one = past[at]!;
-        if (wireBytes(one.message) > HISTORY_MAX) one.message = shortLarge(one.message);
-        // A stopped answer too long for a history is said as its size, never cut.
-        const under = stopped.get(at)?.map((answer) => (wireBytes(answer as unknown as Frame) > HISTORY_MAX ? { ...answer, text: omitted(answer.text.length) } : answer));
-        if (under) stopped.set(at, under);
-        if ((bytes += wireBytes(one.message) + (under ?? []).reduce((all, answer) => all + wireBytes(answer as unknown as Frame), 0)) > HISTORY_MAX) break;
+        const [message, under] = shortTogether(one.message, stopped.get(at) ?? [], HISTORY_MAX - bytes);
+        one.message = message;
+        if (under.length > 0) stopped.set(at, under);
+        if ((bytes += bytesTogether(message, under)) > HISTORY_MAX) break;
         from = at;
       }
       const messages = past.map((one) => one.message);

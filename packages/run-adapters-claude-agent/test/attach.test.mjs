@@ -1773,13 +1773,31 @@ test('what the turn holds whole since its last call is no part of a stopped answ
 });
 
 test('a stopped answer counts against the history\'s size, and one too long for it is said as its size', async () => {
-  const lines = [said('u1', 'one'), said('u2', 'two'), said('u3', 'three')];
   const half = 'x'.repeat(CLAUDE_ATTACH_HISTORY_MAX / 2 + 100);
+  const lines = [said('u0', half), said('u1', 'one'), said('u2', 'two'), said('u3', 'three')];
   const frame = await historyOf(lines, [{ submission: 'sub-u1', text: half }, { submission: 'sub-u3', text: half }]);
-  assert.deepEqual([frame.history.map((m) => m.uuid), frame.truncated, frame.stopped.map(({ id, place }) => [id, place])], [['u2', 'u3'], true, [['u3', 2]]], 'its place in what is sent');
+  assert.deepEqual([frame.history.map((m) => m.uuid), frame.truncated, frame.stopped.map(({ id, place, text }) => [id, place, text.length])], [['u1', 'u2', 'u3'], true, [['u1', 1, 66], ['u3', 3, half.length]]], 'its place in what is sent');
   const long = 'y'.repeat(CLAUDE_ATTACH_HISTORY_MAX + 1);
   const [only] = (await historyOf(lines, [{ submission: 'sub-u3', text: long }])).stopped;
   assert.match(only.text, /^\[131073 characters, not shown again here/);
+});
+
+test('a message and the stopped answer under it, too long for a history only together, are both in it, whatever came after: the message as its size, else the answer, else both', async () => {
+  const size = (text) => `[${text.length} characters, not shown again here: read them in the console]`;
+  const [half, long] = ['x'.repeat(CLAUDE_ATTACH_HISTORY_MAX / 2 + 100), 'y'.repeat(CLAUDE_ATTACH_HISTORY_MAX - 100)];
+  const called = [modelSaid('a2', { type: 'tool_use', id: 't1', name: 'Read', input: { path: 'p'.repeat(6_000) } }), said('r2', [{ type: 'tool_result', tool_use_id: 't1', content: 'ok' }])];
+  const [most, less] = ['p'.repeat(66_000), 'a'.repeat(60_000)];
+  // Two that fit while nothing came after them.
+  const alone = await historyOf([said('u1', 'one'), said('u2', most)], [{ submission: 'sub-u2', text: less }]);
+  assert.deepEqual([alone.history[1].message.content, alone.stopped[0].text], [most, less]);
+  assert.deepEqual((await historyOf([said('u1', 'one'), said('u2', most), ...called], [{ submission: 'sub-u2', text: less }])).stopped.map((one) => one.text), [less]);
+  for (const [asked, text, shown] of [[half, half, [size(half), half]], ['explain', long, ['explain', size(long)]], [long, long, [size(long), size(long)]], [long, 'It is', [size(long), 'It is']]]) {
+    for (const after of [[], called, [said('u3', 'go on'), modelSaid('a3', textBlock('Done.'))]]) {
+      const frame = await historyOf([said('u1', 'one'), said('u2', asked), ...after], [{ submission: 'sub-u2', text }]);
+      assert.deepEqual([frame.history.slice(0, 2).map((m) => m.message.content), frame.stopped?.map((one) => one.text), frame.truncated], [['one', shown[0]], [shown[1]], undefined], `${after.length} after it`);
+      assert.ok(Buffer.byteLength(JSON.stringify(frame)) <= CLAUDE_ATTACH_HISTORY_MAX + 100);
+    }
+  }
 });
 
 test('a record that cannot be read, or that does not answer, holds no history up: it goes without the field', async (t) => {
