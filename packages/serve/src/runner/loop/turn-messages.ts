@@ -642,5 +642,5 @@ export function createTurnMessages(live: {
     return live.session!.turnEnd();
   };
 
-  return { steeredIn, steeredPi, placeableId, takeBackQueued, isPlaced, turnHad, takeWithdrawn, tookNow, sessionTook, requestMade, takenAt, stopLeaves, answersRecorded, turnSettled, steerCli, cliSteerAnswered, steerAfterStop, answerHeld, unreadSteers, sayUnread, steersTaken, idleTurnOf, turnOfRequest, afterTurn, sendAfterTurn };
+  return { steeredIn, steeredPi, placeableId, lastTurnInput, takeBackQueued, isPlaced, turnHad, takeWithdrawn, tookNow, sessionTook, requestMade, takenAt, stopLeaves, answersRecorded, turnSettled, steerCli, cliSteerAnswered, steerAfterStop, answerHeld, unreadSteers, sayUnread, steersTaken, idleTurnOf, turnOfRequest, afterTurn, sendAfterTurn };
 }

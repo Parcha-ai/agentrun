@@ -102,7 +102,9 @@
  *   calls, each asked `after` ms after the one before it, their lines written
  *   together (`line: false`: that one's never). `at` asks a call that many ms
  *   after the answer instead, `asked: false` never, and `raw` is its line's
- *   arguments as they stand;
+ *   arguments as they stand. With `FAKE_CODEX_LINES_HELD=<path>` the lines are
+ *   written once that file exists, whenever a test makes it, and at no time of
+ *   their own;
  * - `escalate <command>` asks for its approval with `additionalPermissions`;
  * - `tamper shrink` / `tamper replace` truncates or replaces the rollout
  *   file mid-turn (`FAKE_CODEX_TAMPER` does it in every turn);
@@ -698,7 +700,10 @@ async function runTurn(turnId, clientId, text) {
     // One answer's calls: each asked `after` ms after the one before it, their lines written together, in the answer's
     // order, `FAKE_CODEX_LAG_MS` after the first was asked. A call with `line: false` never gets its line.
     const calls = JSON.parse(together[1]).map((one) => ({ ...one, args: one.args ?? {}, callId: `call_${randomUUID().replaceAll('-', '').slice(0, 20)}` }));
-    lineOf(() => { for (const one of calls) if (one.line !== false) write('response_item', { type: 'function_call', name: one.tool, arguments: one.raw ?? JSON.stringify(one.args), call_id: one.callId }); });
+    const lines = () => { for (const one of calls) if (one.line !== false) write('response_item', { type: 'function_call', name: one.tool, arguments: one.raw ?? JSON.stringify(one.args), call_id: one.callId }); };
+    const held = process.env.FAKE_CODEX_LINES_HELD;
+    if (held) void (async () => { while (!existsSync(held)) await sleep(20); lines(); })();
+    else lineOf(lines);
     const answers = [];
     for (const one of calls) {
       const ask = () => request('item/tool/call', { threadId: thread.id, turnId, callId: one.callId, namespace: null, tool: one.tool, arguments: one.args });
