@@ -123,6 +123,13 @@ async function handedWorker(at, name) {
   }, 60_000, name);
 }
 
+test("behind a launch hook the server writes its team numbers on the lead's launch, and none on its worker's", { timeout: 200_000 }, async (t) => {
+  const at = await hosted(t, { env: { AGENTRUN_TEAM_OPEN: "7", AGENTRUN_TEAM_STARTS: "9" } });
+  const worker = await at.worker("a");
+  const bounds = async (run) => (await at.store.runs.launch(run)).body.team_bounds;
+  assert.deepEqual([await bounds(at.lead), await bounds(worker)], [{ open: 7, starts: 9 }, undefined]);
+});
+
 test("a new browser send limit cannot be discarded when checking a worker", () => {
   assert.equal(knownWorkerLimits({ browser_sends: { per_day: 7, per_run: 3, note: "Ask." } }), true);
   assert.equal(knownWorkerLimits({ browser_sends: { per_day: 7, per_week: 15 } }), false);
