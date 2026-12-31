@@ -753,6 +753,11 @@ export class FolderSync {
 		this.#meta = known.meta;
 	}
 
+	/** The sha256 of the file at `path` by the computer's own sha256sum, or undefined where it gave none. */
+	async sumOf(path: string, entry: FileEntry, signal?: AbortSignal): Promise<string | undefined> {
+		return (await this.#summed([[path, entry]], signal)).get(path);
+	}
+
 	/** The folder as the computer lists it now, by path; nothing is written. Over a cap, it fails, kind limit. */
 	async listing(options: { signal?: AbortSignal } = {}): Promise<Result<ReadonlyMap<string, FileEntry>>> {
 		const listed = await this.#list(options.signal);

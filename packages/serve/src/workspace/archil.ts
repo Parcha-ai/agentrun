@@ -1203,7 +1203,7 @@ class ArchilWorkspace implements Workspace {
       if (next.done) return;
       onPage?.();
       const page = next.value;
-      for (const [key, size] of [...page.objects.map((object) => [object.key, object.size] as const), ...page.commonPrefixes.map((common) => [common, 0] as const)]) {
+      for (const [key, size, mark] of [...page.objects.map((object) => [object.key, object.size, markOf(object)] as const), ...page.commonPrefixes.map((common) => [common, 0, undefined] as const)]) {
         if (!key.startsWith(prefix)) continue;
         const dir = key.endsWith("/");
         const path = key.slice(prefix.length, dir ? -1 : undefined);
@@ -1219,11 +1219,14 @@ class ArchilWorkspace implements Workspace {
         }
         if (seen.has(path)) continue;
         seen.add(path);
-        yield { path, type: dir ? "dir" : "file", size: dir ? 0 : size };
+        yield { path, type: dir ? "dir" : "file", size: dir ? 0 : size, ...(dir || mark === undefined ? {} : { mark }) };
       }
     }
   }
 }
+
+/** What a listing says of a file's version (StoredEntry.mark): its ETag and its time, where it gave both. */
+const markOf = ({ etag, mtimeMs }: { readonly etag?: string; readonly mtimeMs?: number }): string | undefined => (etag === undefined || mtimeMs === undefined ? undefined : `${etag} ${mtimeMs}`);
 
 /** The most bytes a folder's sync.json is read of. */
 const SYNC_META_MAX = 32 * 1024 * 1024;

@@ -7,11 +7,11 @@
 // its path, the run's beside it under a name of its own (besideName).
 import { createHash } from "node:crypto";
 import { posix } from "node:path";
-import { fail, type FolderMeta, ok, type Result } from "@parcha/agentrun-computer";
+import { fail, type FileEntry, type FolderMeta, ok, type Result } from "@parcha/agentrun-computer";
 import type { FolderStore } from "./synced-folder.js";
 
 /** An entry of the computer's copy, as its listing gives it. */
-export type Here = { readonly type: "file" | "dir" | "symlink"; readonly size: number; readonly mtimeMs: number; readonly mode: number; readonly target?: string };
+export type Here = { readonly type: FileEntry["type"]; readonly size: number; readonly mtimeMs: number; readonly mode: number; readonly target?: string };
 /** An entry on the disk: `version` moves whenever what the entry holds does. */
 export type OnDisk = { readonly type: "file" | "dir" | "symlink"; readonly version: string };
 /** One path both had alike. */
@@ -71,7 +71,7 @@ export function besideName(path: string, taken: (path: string) => boolean): stri
  *  (`mark`), where one has listed it since. */
 export type Held = { readonly size: number; readonly sum: string; readonly mark?: string };
 /** What the disk holds of the folder for this run: files by path, the folders, and the modes and links. */
-export type Had = { readonly files: Map<string, Held>; readonly dirs: Set<string>; meta: FolderMeta };
+export type Had = { files: Map<string, Held>; dirs: Set<string>; meta: FolderMeta };
 export const nothingHad = (): Had => ({ files: new Map(), dirs: new Set(), meta: { modes: {}, links: {} } });
 
 const sumOf = (body: Uint8Array): string => createHash("sha256").update(body).digest("hex");
