@@ -9826,8 +9826,9 @@ server's words. One that did rests instead: its turn reads as broken off, its wa
 opens it. That end is not one of the three wakes in a row that gave no answer. The messages still waiting at it are
 refused, so none of them starts the tries again. A wake of the run's own that waits then, and a team's message, are told
 with the message or wake that opens the run next, and until then the wake's own row says that the run was not told. Of a
-wake that comes by the clock only the newest is kept, and none that was put to rest or removed meanwhile. A stop or a cancel takes the wait away, so the next claim comes at once
-and ends the turn. While the turn waits, the run's read says so in `computer_wait`.
+wake that comes by the clock only the newest message is kept, besides one that tells of other wakes too. A message is
+dropped once every wake it tells of was put to rest or removed. A stop or a cancel takes the wait away, so the next claim
+comes at once and ends the turn. While the turn waits, the run's read says so in `computer_wait`.
 
 A claim that resumes a cut turn (a takeover from a lost runner, or a hand-back) of a run that had a sandbox starts the
 sandbox at the claim too, after letting the earlier claims' machines go. There a start refused for any other reason, its

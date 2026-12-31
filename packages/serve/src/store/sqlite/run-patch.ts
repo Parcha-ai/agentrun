@@ -474,6 +474,10 @@ const broughtBy = (body: string): readonly [trigger: string, key: string] => {
   return [origin?.trigger_id ?? "", key ?? ""];
 };
 
+/** Whether the message that firing `key` brought tells the run of another of its wakes too; `standing`: of one that is on. */
+const tellsOfAnother = async (tx: Pick<SqliteExecutor, "get">, dialect: Dialect, runId: string, key: string, standing = false): Promise<boolean> =>
+  (await tx.get(`SELECT 1 AS there FROM trigger_firings f JOIN triggers t ON t.id = f.trigger_id WHERE ${dialect.jsonText("t.target", ["run_id"])} = ? AND f.status = 'skipped' AND f.reason = ?${standing ? " AND t.disabled IS NULL" : ""} LIMIT 1`, runId, wakeToldWith(key))) !== undefined;
+
 /** The untaken messages of the run's own wakes, and its team's, kept for its next opening (tellHeld): each one's firing says
  *  that the run was not told. Of a wake that comes by the clock only the newest is kept, however long the run rests, but for
  *  one that tells of other wakes too. */
@@ -489,9 +493,7 @@ async function holdWakes(tx: Pick<SqliteExecutor, "run" | "get" | "all">, runId:
     const [trigger, key] = broughtBy(body);
     const source = await tx.get<{ source: string }>("SELECT source FROM triggers WHERE id = ?", trigger);
     if (!source || (JSON.parse(source.source) as { kind?: unknown }).kind !== "schedule") continue;
-    if (newest.has(trigger) && !(await tx.get(`SELECT 1 AS there FROM trigger_firings f JOIN triggers t ON t.id = f.trigger_id WHERE ${dialect.jsonText("t.target", ["run_id"])} = ? AND f.status = 'skipped' AND f.reason = ? LIMIT 1`, runId, wakeToldWith(key)))) {
-      await dropHeld(tx, runId, id, [trigger, key], NEVER_DELIVERED);
-    }
+    if (newest.has(trigger) && !(await tellsOfAnother(tx, dialect, runId, key))) await dropHeld(tx, runId, id, [trigger, key], NEVER_DELIVERED);
     newest.add(trigger);
   }
 }
@@ -503,11 +505,11 @@ async function dropHeld(tx: Pick<SqliteExecutor, "run">, runId: string, id: numb
 }
 
 /** The run goes on: the messages kept for it (holdWakes) wait untaken again, before the one that opens it. One whose wake was
- *  put to rest meanwhile (a person's stop) or removed is told no more. */
-export async function tellHeld(tx: Pick<SqliteExecutor, "run" | "get" | "all">, runId: string): Promise<void> {
+ *  put to rest meanwhile (a person's stop) or removed is told no more, unless it tells of another wake that is on. */
+export async function tellHeld(tx: Pick<SqliteExecutor, "run" | "get" | "all"> & { readonly dialect: Dialect }, runId: string): Promise<void> {
   for (const { id, body } of await tx.all<{ id: number; body: string }>("SELECT id, body FROM commands WHERE run_id = ? AND refused = ? ORDER BY id", runId, TOLD_AT_NEXT_OPENING)) {
     const firing = broughtBy(body);
-    if (!(await tx.get("SELECT 1 AS there FROM triggers WHERE id = ? AND disabled IS NULL", firing[0]))) {
+    if (!(await tx.get("SELECT 1 AS there FROM triggers WHERE id = ? AND disabled IS NULL", firing[0])) && !(await tellsOfAnother(tx, tx.dialect, runId, firing[1], true))) {
       await dropHeld(tx, runId, id, firing, endedReason("stopped"));
       continue;
     }

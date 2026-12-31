@@ -132,3 +132,24 @@ test("two wakes told in one message while the computer is refused are both told 
   const said = await messages(api, run, 4);
   assert.deepEqual(["Look at the first.", "Look at the second."].map((words) => said.slice(1).filter((text) => text.includes(words)).length), [2, 1], JSON.stringify(said));
 });
+
+for (const [what, gone, told] of [["the wake that leads it is removed", ["first"], 1], ["both its wakes are removed", ["first", "second"], 0]]) {
+  test(`one message kept for a run's next opening tells of two wakes, and ${what}: it is told ${told ? "once" : "no more"}`, { timeout: 240_000 }, async (t) => {
+    const { api, asked, on, store } = await refusing(t, 0, 5, { usd: "0.000001" });
+    const run = await asleep(api, "desk", [setIn(3_600, "Look at the first."), setIn(3_601, "Look at the second.")], { computer: DESKTOP, say: "\nAwake at length." });
+    const wakes = await store.triggers.list("desk");
+    const [first, second] = ["first", "second"].map((which) => wakes.find(({ target }) => JSON.stringify(target).includes(which)).id);
+    const kept = async (id) => (await store.triggers.firings(id)).map(({ status, reason }) => [status, reason]);
+    asked.refuse = 1_000;
+    await on(3_700);
+    await until(async () => (await kept(first)).some(([status, reason]) => status === "skipped" && reason === TOLD_AT_NEXT_OPENING), 90_000, "both wait as the run rests");
+    const [{ key }] = await store.triggers.firings(first);
+    assert.deepEqual(await kept(second), [["skipped", wakeToldWith(key)]], "in one message, which the first leads");
+    for (const which of gone) assert.ok((await api("DELETE", `/triggers/${which === "first" ? first : second}`)).status < 300);
+    asked.refuse = 0;
+    assert.equal((await api("POST", `/runs/${run}/messages`, { content: "How is it going?" })).status, 202);
+    await until(async () => (await read(api, run)).status === "completed", 90_000, "the run goes on");
+    const said = (await messages(api, run, 2 + told)).slice(1);
+    assert.deepEqual(["Look at the second.", "How is it going?"].map((words) => said.filter((text) => text.includes(words)).length), [told, 1], JSON.stringify(said));
+  });
+}
