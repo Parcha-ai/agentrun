@@ -44985,7 +44985,7 @@
                           "failures_in_a_row": {
                             "type": "integer",
                             "minimum": 0,
-                            "description": "Failed firings since the last that started a run; at 5 the trigger turns itself off (`disabled`). A firing its host was too busy to take is not counted. Turned on again, it counts from 0."
+                            "description": "Failed firings since the last that started a run; at 5 the trigger turns itself off (`disabled`), but a wake a run set for itself, which stays on. A firing its host was too busy to take is not counted. Turned on again, it counts from 0."
                           },
                           "disabled": {
                             "oneOf": [
@@ -47559,7 +47559,7 @@
                     "failures_in_a_row": {
                       "type": "integer",
                       "minimum": 0,
-                      "description": "Failed firings since the last that started a run; at 5 the trigger turns itself off (`disabled`). A firing its host was too busy to take is not counted. Turned on again, it counts from 0."
+                      "description": "Failed firings since the last that started a run; at 5 the trigger turns itself off (`disabled`), but a wake a run set for itself, which stays on. A firing its host was too busy to take is not counted. Turned on again, it counts from 0."
                     },
                     "disabled": {
                       "oneOf": [
@@ -49108,7 +49108,7 @@
                     "failures_in_a_row": {
                       "type": "integer",
                       "minimum": 0,
-                      "description": "Failed firings since the last that started a run; at 5 the trigger turns itself off (`disabled`). A firing its host was too busy to take is not counted. Turned on again, it counts from 0."
+                      "description": "Failed firings since the last that started a run; at 5 the trigger turns itself off (`disabled`), but a wake a run set for itself, which stays on. A firing its host was too busy to take is not counted. Turned on again, it counts from 0."
                     },
                     "disabled": {
                       "oneOf": [
@@ -51664,7 +51664,7 @@
                     "failures_in_a_row": {
                       "type": "integer",
                       "minimum": 0,
-                      "description": "Failed firings since the last that started a run; at 5 the trigger turns itself off (`disabled`). A firing its host was too busy to take is not counted. Turned on again, it counts from 0."
+                      "description": "Failed firings since the last that started a run; at 5 the trigger turns itself off (`disabled`), but a wake a run set for itself, which stays on. A firing its host was too busy to take is not counted. Turned on again, it counts from 0."
                     },
                     "disabled": {
                       "oneOf": [

@@ -10,7 +10,7 @@ import { DatabaseSync } from "node:sqlite";
 import { setTimeout as wait } from "node:timers/promises";
 import { type BrowserWaitRow, endsBrowserWait } from "../run-life.js";
 import { REFLECT_PREFIX } from "../../runner/end-of-run.js";
-import { WAKE_BEHIND_TURN } from "../../run-wakes.js";
+import { WAKE_BEHIND_TURN, wakeOf } from "../../run-wakes.js";
 import { KINDS } from "../../runner/journal-kinds.js";
 import { modelLoginKeyOf } from "../../model-access.js";
 import { samePerson } from "../../workspace/owned-computers.js";
@@ -1940,7 +1940,7 @@ class SqliteStore implements Store, LeaseStore {
             set.push(["status", status], ["retry_at", settledFiringTime(status, startBy)], ["waits_on", null], ["reason", reason ?? null], ["attempts", 0]);
             // A later release of a host receipt has its own trigger.failed notification.
             if (status === "failed") set.push(["notified", null]);
-            if (startBy === undefined) set.push(["attrs", "workers" in change && change.workers ? json({ workers: change.workers }) : null]);
+            if (startBy === undefined) set.push(["attrs", "workers" in change && change.workers ? json({ workers: change.workers, over_at: at }) : null]);
             if (startBy === undefined || !("keepsPayload" in change)) set.push(["payload", null]);
           } else if ("notified" in change) {
             set.push(["notified", 1]);
@@ -1955,6 +1955,7 @@ class SqliteStore implements Store, LeaseStore {
           // A conversation's firing started with its run: the conversation's run, in this write, from the attrs it clears.
           if (status === "started") await linkConversation(tx, triggerId, key, was.attrs, change.runId, at);
           let paused = false;
+          let failures: number | undefined;
           const trigger = await tx.get<{ failures_in_a_row: number; enabled: number; last_run_id: string | null; target: string }>(
             "SELECT failures_in_a_row, enabled, last_run_id, target FROM triggers WHERE id = ?", triggerId,
           );
@@ -1966,9 +1967,10 @@ class SqliteStore implements Store, LeaseStore {
           }
           if (streak && "reset" in streak) triggerSets.push(["failures_in_a_row", 0]);
           if (streak && "failure" in streak && trigger) {
-            const failures = trigger.failures_in_a_row + 1;
+            failures = trigger.failures_in_a_row + 1;
             triggerSets.push(["failures_in_a_row", failures]);
-            if (failures >= streak.pauseAt && trigger.enabled === 1) {
+            // A wake is never turned off so: nothing would wake its run again.
+            if (failures >= streak.pauseAt && trigger.enabled === 1 && !wakeOf(JSON.parse(trigger.target))) {
               paused = true;
               triggerSets.push(["enabled", 0], ["next_at", null], ["disabled", json({ at: new Date(at).toISOString(), reason: "auto_paused" })]);
               set.push(["paused", 1]);
@@ -1982,7 +1984,7 @@ class SqliteStore implements Store, LeaseStore {
           if (paused) await turnOff(tx, triggerId);
           else if (status !== undefined && trigger?.enabled && trigger.target.includes('"wake"')) await finishScheduledWakes(tx, at, triggerId);
           const row = await tx.get<FiringRecord>(`SELECT ${FIRING_COLUMNS} FROM trigger_firings WHERE trigger_id = ? AND key = ?`, triggerId, key);
-          return { firing: firingOf(row!), paused };
+          return { firing: firingOf(row!), paused, ...(failures === undefined ? {} : { failures }) };
         }),
       pending: async (triggerId) =>
         (await db.all<FiringRecord>(
