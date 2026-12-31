@@ -2,6 +2,7 @@
 // the wakes it set: each asks the host as it comes due, and a kept one reaches the run once somebody went on with it. A
 // person's stop ends them, also while the run waits, and its host is never asked.
 import assert from "node:assert/strict";
+import { existsSync } from "node:fs";
 import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -32,11 +33,17 @@ const NONE = { wake: undefined, missed: undefined, held: undefined };
 const WAKES = { ...NONE, wake: "w" };
 
 const stop = (at, { query = "?by_host=true", api = at.api, headers = {} } = {}) => api("POST", `/runs/${at.run}/stop${query}`, undefined, headers);
+/** The run at work on a message: its model was asked, and answers once the file given back is there. */
+async function atWorkOn(t, at) {
+  const dir = await scratch(t);
+  const [asked, gate] = [join(dir, "asked"), join(dir, "gate")];
+  assert.ok((await at.api("POST", `/runs/${at.run}/messages`, { content: `Take your time, and mark ${asked} as you start, until ${gate}.` })).status < 300);
+  await until(() => existsSync(asked), 20_000, "the message's turn has begun");
+  return gate;
+}
 /** The run at work on a message, stopped in the middle of it, and idle. */
 async function stoppedAtWork(t, at, how) {
-  const gate = join(await scratch(t), "gate");
-  assert.ok((await at.api("POST", `/runs/${at.run}/messages`, { content: `Hold the answer until ${gate}.` })).status < 300);
-  await until(async () => (await at.api("GET", `/runs/${at.run}/timeline`)).body.rows.some((row) => row.summary?.includes(gate)), 20_000, "the message's turn has begun");
+  const gate = await atWorkOn(t, at);
   const { status, body } = await stop(at, how);
   assert.deepEqual([status, body.stopped], [200, true], JSON.stringify(body));
   await writeFile(gate, "");
@@ -91,12 +98,7 @@ for (const [what, atWork] of [["while the run is still stopped", false], ["while
     await at.wake("w");
     await stoppedAtWork(t, at);
     await at.on(DUE - 3_000);
-    const gate = join(await scratch(t), "going-on");
-    const goes = async () => {
-      assert.ok((await at.api("POST", `/runs/${at.run}/messages`, { content: `Hold the answer until ${gate}.` })).status < 300);
-      await until(async () => (await at.api("GET", `/runs/${at.run}/timeline`)).body.rows.some((row) => row.summary?.includes(gate)), 20_000, "the turn has begun");
-    };
-    if (atWork) await goes();
+    let gate = atWork ? await atWorkOn(t, at) : undefined;
     // Each hand its host has, brought to the run at once.
     const came = [];
     const brought = async (n) => {
@@ -105,7 +107,7 @@ for (const [what, atWork] of [["while the run is still stopped", false], ["while
     };
     await at.on(DUE);
     await brought(atWork ? 0 : 1);
-    if (!atWork) await goes();
+    gate ??= await atWorkOn(t, at);
     await writeFile(gate, "");
     await at.messages(3);
     for (let look = 1; look <= 4; look += 1) {
