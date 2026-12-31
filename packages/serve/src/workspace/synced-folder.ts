@@ -37,8 +37,8 @@ import type { Behind, LandedOptions } from "./attach.js";
 import type { Shared } from "./shared-copy.js";
 import type { Workspace } from "./workspace.js";
 
-/** A file or a directory of the folder as the store holds it, by its path relative to the folder. */
-/** `mark`: the listing's own word for a file's version, where the store gives one: one that differs is another version, and
+/** A file or a directory of the folder as the store holds it, by its path relative to the folder.
+ *  `mark`: the listing's own word for a file's version, where the store gives one: one that differs is another version, and
  *  one that is the same proves nothing (a write in place can leave it as it was). */
 export type StoredEntry = { readonly path: string; readonly type: "file" | "dir"; readonly size: number; readonly mark?: string };
 
@@ -526,7 +526,7 @@ export function fencedStore(store: FolderStore, holds: () => Promise<boolean>): 
     read: (path, size, signal) => store.read(path, size, signal),
     readMeta: (signal) => store.readMeta(signal),
     // The list is the claim's as the folder is.
-    ...(store.shared ? { shared: { ...store.shared, own: fencedStore(store.shared.own, holds), list: { read: store.shared.list.read, write: async (list: unknown) => (await holds()) ? store.shared!.list.write(list) : undefined } } } : {}),
+    ...(store.shared ? { shared: { ...store.shared, own: fencedStore(store.shared.own, holds), list: { read: store.shared.list.read, write: async (list: string) => (await holds()) ? store.shared!.list.write(list) : undefined } } } : {}),
     put: (path, body) => fenced(() => store.put(path, body)),
     ...(putStream === undefined ? {} : { putStream: (path: string, size: number, chunks: AsyncIterable<Uint8Array>) => fenced(() => putStream.call(store, path, size, chunks)) }),
     mkdir: (path) => fenced(() => store.mkdir(path)),

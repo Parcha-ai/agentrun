@@ -2,31 +2,30 @@
 // is copied (runPart), the copy begun in a new computer (copyIn), gone on with in one the run comes back to (comeBack),
 // and the list of what the run last had in common with the disk, kept after every save so that it is at hand at the next
 // claim. The list is the server's own: read back, it is taken whole or not at all, and with none the run deletes nothing.
-import { type ComputerClient, type FileEntry, folderPathProblem, FolderSync, ok, type Result, type SyncKnown, WORKSPACE } from "@parcha/agentrun-computer";
+import { type ComputerClient, fail, type FileEntry, folderPathProblem, FolderSync, ok, type Result, type SyncKnown, WORKSPACE } from "@parcha/agentrun-computer";
 import { ownWords } from "./provider-error-words.js";
 import { backOf, besideName, type Had, type Held, type Here, nothingHad, type OnDisk, ownChangesStore, sameBytes, type Shared as SharedEntry } from "./own-changes.js";
 import { type FolderStore, holdSynced, type Pulled, pulledBy, pullFolder, type PushFigures, putInto, type StoredEntry, type StoredFolder, storedFolder } from "./synced-folder.js";
 
 const RUNS = "runs";
-/** What the server keeps in an agent's folder beside the agents' own files: neither copied nor deleted by a run. */
-export const SERVERS_NAMES: readonly string[] = ["source-snapshots", "learning", "server", ".model-logins"];
+/** What the server keeps in an agent's folder beside the agent's own files: neither copied nor changed by a run. */
+export const SERVERS_NAMES: ReadonlySet<string> = new Set(["source-snapshots", ...["source-snapshots", "learning", "workspace"].flatMap((name) => [`${name}.exec-out`, `${name}.sync.json`])]);
 
 /** Whether `path` of its agent's folder is copied for run `runId`: all but the server's own and what is another run's. */
 export const partOf = (runId: string) => (path: string): boolean => {
   const [first = "", run, own] = path.split("/");
   if (first === RUNS) return run === undefined || (run === runId && (own === undefined || own === "work"));
-  return !SERVERS_NAMES.some((name) => first === name || first.startsWith(`${name}.`));
+  return !SERVERS_NAMES.has(first);
 };
 
-/** `store`, an agent's folder, as run `runId` has it copied: the rest is neither listed nor written. `leftOut`: told a
- *  path the run made where it saves nothing. */
-export function runPart(store: FolderStore, runId: string, leftOut?: (path: string) => void): FolderStore {
+/** `store`, an agent's folder, as run `runId` has it copied: the rest is neither listed nor written, and a file the run
+ *  makes there is refused, so its save says that the file is kept nowhere. */
+export function runPart(store: FolderStore, runId: string): FolderStore {
   const takes = partOf(runId);
   const { putStream } = store;
   const only = async (path: string, write: () => Promise<Result<void>>): Promise<Result<void>> => {
     if (takes(path)) return write();
-    leftOut?.(path);
-    return ok(undefined);
+    return fail("refused", `${path} is another run's, or a name this server keeps for itself: nothing is saved there`);
   };
   const pick = <T>(record: Readonly<Record<string, T>>, keep: (path: string) => boolean): Record<string, T> => Object.fromEntries(Object.entries(record).filter(([path]) => keep(path)));
   return {
@@ -42,8 +41,7 @@ export function runPart(store: FolderStore, runId: string, leftOut?: (path: stri
     ...(putStream === undefined ? {} : { putStream: async (path: string, size: number, chunks: AsyncIterable<Uint8Array>) => {
       if (takes(path)) return putStream.call(store, path, size, chunks);
       for await (const _ of chunks);
-      leftOut?.(path);
-      return ok(undefined);
+      return only(path, async () => ok(undefined));
     } }),
     mkdir: (path) => only(path, () => store.mkdir(path)),
     remove: (path, type) => only(path, () => store.remove(path, type)),
@@ -59,7 +57,7 @@ export function runPart(store: FolderStore, runId: string, leftOut?: (path: stri
 /** Where the list is kept: the server's alone. */
 export interface HadList {
   read(): Promise<unknown>;
-  write(list: unknown): Promise<void>;
+  write(list: string): Promise<void>;
 }
 type Listed = { readonly v: 1; readonly known: SyncKnown; readonly files: readonly (readonly [string, Held])[]; readonly dirs: readonly string[]; readonly meta: Had["meta"] };
 
@@ -81,10 +79,14 @@ export function readList(value: unknown, takes: (path: string) => boolean): { re
 
 const said = (what: string, error: { readonly code?: string; readonly message: string }): Error => Object.assign(ownWords(`the agent's folder ${what}: ${error.message}`), error.code ? { code: error.code } : {});
 
-/** `folder` with its list written now and after each of its saves. One that is not written leaves the last: it tells less
- *  of the run's own changes, so the next claim compares more by the bytes and deletes less. */
+/** `folder` with its list written now and after each of its saves that changed it. One that is not written leaves the last:
+ *  it tells less of the run's own changes, so the next claim compares more by the bytes and deletes less. */
 async function recorded(folder: FolderSync, { had, list }: Shared): Promise<FolderSync> {
-  const record = (): Promise<void> => list.write({ v: 1, known: folder.known(), files: [...had.files], dirs: [...had.dirs], meta: had.meta } satisfies Listed).catch(() => undefined);
+  let stands: string | undefined;
+  const record = async (): Promise<void> => {
+    const now = JSON.stringify({ v: 1, known: folder.known(), files: [...had.files], dirs: [...had.dirs], meta: had.meta } satisfies Listed);
+    if (now !== stands) await list.write(now).then(() => (stands = now), () => undefined);
+  };
   const sync = folder.sync.bind(folder);
   folder.sync = async (options) => {
     const synced = await sync(options);
@@ -138,8 +140,8 @@ export function withOwnMeta(store: FolderStore, own: FolderStore, at: string): F
 
 /** `store`, an agent's folder on the disk, as run `runId`'s computer keeps a copy of it: its part, and of that the run's
  *  own changes. Every other layer goes over this one, so what is known of a file is what landed. */
-export function sharedStore(store: FolderStore, runId: string, { list, isGone, own, leftOut }: Pick<Shared, "list" | "isGone" | "own"> & { readonly leftOut?: (path: string) => void }): FolderStore & { readonly shared: Shared } {
-  const part = runPart(store, runId, leftOut);
+export function sharedStore(store: FolderStore, runId: string, { list, isGone, own }: Pick<Shared, "list" | "isGone" | "own">): FolderStore & { readonly shared: Shared } {
+  const part = runPart(store, runId);
   const had = nothingHad();
   const empty = async (path: string): Promise<boolean> => {
     for await (const entry of store.entries()) if (entry.path.startsWith(`${path}/`)) return false;

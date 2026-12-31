@@ -37,12 +37,12 @@ async function copied(files) {
     return { exitCode: ran.status, stdout: ran.stdout, stderr: ran.stderr, timedOut: false, truncated: false };
   } });
   const { call } = computer.client;
-  // A new folder is pulled as a tar.
+  // A new folder is pulled as a tar, its names from that folder.
   computer.client.call = async (method, params, options) => {
     if (method === "tar.pull.begin") return { ok: true, value: { id: params.path } };
     if (method === "tar.pull.end") return { ok: true, value: {} };
     if (method !== "tar.pull.read") return call(method, params, options);
-    return { ok: true, value: { data: spawnSync("tar", ["-cf", "-", "-C", root, params.id.slice("/workspace/".length)]).stdout.toString("base64"), eof: true } };
+    return { ok: true, value: { data: spawnSync("tar", ["-cf", "-", "-C", computer.plant.at(params.id), "."]).stdout.toString("base64"), eof: true } };
   };
   const LIST = `${AGENT}/runs/${RUN}/copy.json`;
   const kept = {
@@ -73,15 +73,20 @@ async function copied(files) {
 }
 
 test("a run's copy holds its agent's files and its own folder, never another run's or the server's, and saves nothing there", async () => {
-  const run = await copied({ "plan.md": "plan", "runs/r1/work/own.txt": "own", "runs/r2/work/theirs.txt": "theirs", "source-snapshots/a": "s", "source-snapshots.exec-out/b": "s", "server/c": "s" });
-  assert.deepEqual(["plan.md", "runs/r1/work/own.txt", "runs/r2/work/theirs.txt", "source-snapshots/a", "source-snapshots.exec-out/b", "server/c"].map((path) => run.here(path) !== undefined), [true, true, false, false, false, false]);
+  const run = await copied({ "plan.md": "plan", "runs/r1/work/own.txt": "own", "runs/r2/work/theirs.txt": "theirs", "source-snapshots/a": "s", "source-snapshots.exec-out/b": "s", "server/c": "agent's" });
+  assert.deepEqual(["plan.md", "runs/r1/work/own.txt", "runs/r2/work/theirs.txt", "source-snapshots/a", "source-snapshots.exec-out/b", "server/c"].map((path) => run.here(path) !== undefined), [true, true, false, false, false, true]);
   const before = run.names();
   run.write("runs/r2/work/theirs.txt", "mine");
-  run.write("server/c", "mine");
-  await run.save();
+  run.write("source-snapshots/a", "mine");
+  run.write("server/c", "agent's, changed");
+  // What is saved nowhere is said, and the rest is saved.
+  const saved = await run.folder.sync();
+  assert.equal(saved.ok, false);
+  for (const name of ["runs/r2", "source-snapshots"]) assert.ok(saved.error.message.includes(name), saved.error.message);
   assert.deepEqual(run.names(), before);
   assert.equal(run.there("runs/r2/work/theirs.txt"), "theirs");
-  assert.equal(run.there("server/c"), "s");
+  assert.equal(run.there("source-snapshots/a"), "s");
+  assert.equal(run.there("server/c"), "agent's, changed");
 });
 
 test("a save writes and deletes what this run changed, and leaves what others wrote and changed meanwhile", async () => {
@@ -170,7 +175,7 @@ test("a list naming another run's folder, the server's, or a path outside is no 
   const listOf = (path) => ({ v: 1, known: { entries: [[path, { type: "file", size: 1, mtimeMs: 1, mode: 0o644 }]] }, files: [[path, { size: 1, sum: createHash("sha256").update("a").digest("hex") }]], dirs: [], meta: { modes: {}, links: {} } });
   assert.notEqual(readList(listOf("d/a.txt"), takes), undefined);
   assert.notEqual(readList(listOf("runs/r1/work/a.txt"), takes), undefined);
-  for (const path of ["runs/r2/work/a.txt", "runs/r1/sync.json", "server/a", "source-snapshots/a", "../a", "/a", "a/../../b"]) assert.equal(readList(listOf(path), takes), undefined, path);
+  for (const path of ["runs/r2/work/a.txt", "runs/r1/sync.json", "runs/r1/copy.json", "source-snapshots/a", "../a", "/a", "a/../../b"]) assert.equal(readList(listOf(path), takes), undefined, path);
 });
 
 test("links and modes: the run's own below its folder are kept with it, the agent's in the agent's record, and another run's stay", async () => {
@@ -188,4 +193,14 @@ test("links and modes: the run's own below its folder are kept with it, the agen
 test("the disk is asked for the run's part alone: no listing of another run's folder, and a name there that can't be copied stops nobody", async () => {
   const run = await copied({ "a.txt": "a", "d/b.txt": "b", "runs/r1/work/own.txt": "own", "runs/r2/work/bad\\name": "x" });
   assert.deepEqual([run.here("a.txt"), run.here("d/b.txt"), run.here("runs/r1/work/own.txt")], ["a", "b", "own"]);
+});
+
+test("the list is written after a save that changed something, and by no other", async () => {
+  const run = await copied({ "a.txt": "a" });
+  run.disk.files.delete(`${AGENT}/runs/r1/copy.json`);
+  await run.save();
+  assert.equal(run.disk.files.has(`${AGENT}/runs/r1/copy.json`), false);
+  run.write("own.txt", "own");
+  await run.save();
+  assert.equal(run.disk.files.has(`${AGENT}/runs/r1/copy.json`), true);
 });

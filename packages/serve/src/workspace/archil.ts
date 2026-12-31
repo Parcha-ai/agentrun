@@ -48,6 +48,7 @@
 // A computer that takes no Archil mount holds the root as a synced folder (synced-folder.ts): syncStore() is the root
 // through the file API as the runner keeps it, its files and `dir/` markers, and its modes and links in sync.json beside
 // the root (syncMetaOf), and attach() with check.sync reads back a synced folder under the claim's epoch instead.
+import { posix } from "node:path";
 import { type FolderMeta, folderPathProblem, type MountSpec, type Result } from "@parcha/agentrun-computer";
 import { type ArchilDisk, ArchilDiskMissing, type ArchilImage, type ArchilListPage, DENY_EGRESS, pinnedImage, type UploadedPart } from "./archil-disk.js";
 import { archilExec, COMMAND_MAX_MS, DEFAULT_QUEUE_MS, EXEC_MOUNT, type ExecJob, INLINE_STDIN_MAX, MAX_EXEC_MS, SPILL_MOUNT, spillKeys, spillName } from "./archil-exec.js";
@@ -56,7 +57,6 @@ import { foldedBelow } from "./folded.js";
 import { GLOB_MAX, globMatcher } from "./glob.js";
 import { GrepPatternRefused } from "./archil-grep.js";
 import { stderrLog } from "./computer-intervals.js";
-import { posix } from "node:path";
 import { relativeSegments, skipSegments } from "./paths.js";
 import { partOf, sharedStore, withOwnMeta } from "./shared-copy.js";
 import type { RunPlaces } from "./run-places.js";
@@ -1071,7 +1071,7 @@ class ArchilWorkspace implements Workspace {
       isGone: (error) => error instanceof WorkspaceError && error.code === "NOT_FOUND",
       list: {
         read: async () => JSON.parse(Buffer.from((await this.#disk.getRange(list, `bytes=0-${COPY_LIST_MAX - 1}`)).body).toString("utf8")),
-        write: async (what) => void (await this.#put(list, () => this.#disk.putObject(list, Buffer.from(JSON.stringify(what))))),
+        write: async (what) => void (await this.#put(list, () => this.#disk.putObject(list, Buffer.from(what)))),
       },
     });
   }
