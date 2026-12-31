@@ -38,6 +38,7 @@ import { CAP_REFUSED, CAP_WRAPUP, COMPUTER_NOTE, PAID_CALL_REFUSED, endsTurn, ty
 import { proxyAnswerOf } from "../timeline/legacy-cap-refusal.js";
 import { raiseFollowUpId, windDownOf } from "../run-view.js";
 import { saysCause } from "../end-evidence.js";
+import { olderWaits } from "../computer-lost.js";
 import { computerStartRefused, errorOfRow } from "../run-failure.js";
 import { raisedAllowancesOf, runLimitsOf, type RunLimits } from "../run-limits.js";
 import { claimAbsorbed } from "../absorbed.js";
@@ -2520,9 +2521,12 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           // or handed back), whose run had it before (computer-for-claim.ts starts such a run's sandbox at the claim):
           // nothing of the turn ran on this claim, so the run is handed back with nothing written, for its runner to try
           // again later under the turn's budget (runner.ts computerRefusedBack), never failed for a provider's moment.
-          if (claim.from === "running" && !stopReason && !gate.sealed && !deps.signal.aborted && computerStartRefused(said(error))) {
+          // So too, whatever woke the run, while the computer of an earlier claim has not ended (computer-lost.ts
+          // olderWaits): the run waits for it.
+          const waits = olderWaits(said(error));
+          if ((waits || (claim.from === "running" && computerStartRefused(said(error)))) && !stopReason && !gate.sealed && !deps.signal.aborted) {
             await Promise.all([...opening.phaseWrites]);
-            await interrupted("its computer could not be started");
+            await interrupted(waits ? "its last computer has not ended yet" : "its computer could not be started");
             return { state: "interrupted", computerRefused: said(error) };
           }
           // A spec that failed after a phase made the run's root (its computer's image build failed): the end goes on that
