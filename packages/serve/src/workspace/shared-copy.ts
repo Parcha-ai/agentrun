@@ -236,6 +236,8 @@ export async function comeBack(store: FolderStore, shared: Shared, client: Compu
   const entryOf = new Map(stored.entries.map((entry) => [entry.path, entry]));
   /** Paths whose copy here is the disk's now, though the list said otherwise. */
   const alike = new Set<string>();
+  // First, so that a folder of the run's set beside another's file holds nothing that others deleted.
+  for (const path of back.drop) await call("could not lose what others deleted", client.call("files.remove", { path: inside(path) }, context));
   for (const path of back.both) {
     const [mine, theirs] = [here.get(path)!, disk.get(path)!];
     if (mine.type === theirs.type && (mine.type === "symlink" ? mine.target === stored.meta.links[path] : await sameFile(path, mine, entryOf.get(path)!))) {
@@ -256,7 +258,6 @@ export async function comeBack(store: FolderStore, shared: Shared, client: Compu
     had.files.set(path, held);
     return true;
   }
-  for (const path of back.drop) await call("could not lose what others deleted", client.call("files.remove", { path: inside(path) }, context));
   // Another kind of entry in the place of one brought in goes first.
   for (const path of bring) {
     const mine = here.get(path);

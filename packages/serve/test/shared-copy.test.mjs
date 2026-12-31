@@ -191,11 +191,11 @@ test("a file written just as it was listed is told by its bytes where another ru
 });
 
 test("a folder one side worked in and the other replaced by a file: both stand, whoever did which", async () => {
-  const run = await copied({ "draft/notes.md": "notes", "draft/old.md": "old", "plans/a.md": "a" });
+  const run = await copied({ "draft/notes.md": "notes", "draft/old.md": "old", "draft/more/old.md": "old", "plans/a.md": "a" });
   run.write("draft/notes.md", "notes by this run");
   rmSync(join(run.root, "plans"), { recursive: true });
   run.write("plans", "a file by this run");
-  for (const path of ["draft/notes.md", "draft/old.md", "draft/"]) run.gone(path);
+  for (const path of ["draft/notes.md", "draft/old.md", "draft/more/old.md", "draft/more/", "draft/"]) run.gone(path);
   run.put("draft", "a file by another");
   run.put("plans/a.md", "a, by another");
   await run.back();
@@ -203,6 +203,8 @@ test("a folder one side worked in and the other replaced by a file: both stand, 
   assert.equal(run.there("draft (this run's)/notes.md"), "notes by this run");
   assert.equal(run.there("plans/a.md"), "a, by another");
   assert.equal(run.there("plans (this run's)"), "a file by this run");
+  assert.deepEqual(run.names(), ["draft", "draft (this run's)/notes.md", "plans (this run's)", "plans/a.md"], "what the other deleted and this run left alone is gone");
+  assert.equal(existsSync(join(run.root, "draft (this run's)/more")), false);
   for (const path of ["draft", "draft (this run's)/notes.md", "plans/a.md", "plans (this run's)"]) assert.equal(run.here(path), run.there(path), path);
 });
 
