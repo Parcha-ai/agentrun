@@ -130,7 +130,7 @@ async function echoTurn(t, answers, result, { path = process.env.PATH, more = 0,
   await session.send('CALL_ECHO please');
   const end = await session.turnEnd();
   assert.equal(end.status, 'completed', end.error);
-  return { asked: origin.messages().map((r) => r.body), booked: booking.turns() };
+  return { session, asked: origin.messages().map((r) => r.body), booked: booking.turns() };
 }
 
 test("a host's own PATH, a window, and a result past what Grok hands its model: git there is Grok's helper, and the model gets each result cut, never a file's path", async (t) => {
@@ -148,9 +148,12 @@ test("a tool list too long for one answer: Grok asks git for its work folder's o
   const sessionsDir = join(scratch(), 'sessions');
   // Git reads its settings from a pipe nobody writes to, so that it is still there when the watch looks: let go once seen.
   const seen = [];
-  let pipe;
+  let pipe, files;
   const answers = (body) => {
-    if (pipe) return { text: 'DONE' };
+    if (pipe) {
+      files = readdirSync(dirname(pipe), { recursive: true }).filter((path) => path.includes('agent-tools/'));
+      return { text: 'DONE' };
+    }
     const [session] = readdirSync(sessionsDir);
     pipe = join(sessionsDir, session, 'home', '.gitconfig');
     execFileSync('mkfifo', [pipe]);
@@ -163,9 +166,22 @@ test("a tool list too long for one answer: Grok asks git for its work folder's o
       });
     return { tool: 'GetMcpTools', input: { server: step(body).input.server } };
   };
-  const { asked } = await echoTurn(t, { step: answers }, 'never called', { sessionsDir, more: 12 });
+  const { asked, session } = await echoTurn(t, { step: answers }, 'never called', { sessionsDir, more: 12 });
   assert.deepEqual(seen[0], ['git', '-C', join(dirname(dirname(pipe)), 'work'), 'remote', 'get-url', 'origin']);
-  assert.match(JSON.stringify(asked.at(-1).messages.at(-1)), /agent-tools/, 'the list was filed');
+  assert.ok(files.length, 'the list was filed in the private home');
+  const result = JSON.stringify(asked.at(-1).messages.at(-1));
+  assert.doesNotMatch(result, /agent-tools/);
+  assert.match(result, /Echo the text back/);
+  for (let i = 0; i < 12; i++) assert.match(result, new RegExp(`echo_${i}\\b`));
+  await session.close();
+  for (const file of files) assert.equal(existsSync(join(dirname(pipe), file)), false);
+});
+
+test('a list of 300 tools: the model is handed every name, and no file', async (t) => {
+  const { asked } = await echoTurn(t, { step: (body) => (body.messages.length > 2 ? { text: 'DONE' } : { tool: 'GetMcpTools', input: { server: step(body).input.server } }) }, 'never called', { more: 300 });
+  const result = JSON.stringify(asked.at(-1).messages.at(-1));
+  assert.doesNotMatch(result, /agent-tools/);
+  for (let i = 0; i < 300; i++) assert.match(result, new RegExp(`echo_${i}\\b`));
 });
 
 test("a turn that nears its model's window goes on from its model's own summary, asked through the proxy and booked", async (t) => {

@@ -8,7 +8,7 @@ import { createHash } from "node:crypto";
 import { parentPort } from "node:worker_threads";
 import { OOM_SCORE_MAX, raiseOomScore } from "../runner/oom-score.js";
 import { heldRedactorOf, type Redact } from "../runner/redact.js";
-import { heldCuts } from "./held-files.js";
+import { heldCuts } from "./held-cuts.js";
 
 /** The redactor the worker makes again: the runner's (heldRedactor over a base of `base` with `held` held). */
 export type HeldCutSpec = { readonly base: readonly string[]; readonly held: readonly string[] };

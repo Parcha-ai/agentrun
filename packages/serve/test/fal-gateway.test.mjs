@@ -785,3 +785,61 @@ test("a page in place of an FBX is refused and a ZIP stays at its URL", async ()
   assert.deepEqual(net.dialled.map((d) => d.url), [url]);
   assert.equal(await ws.stat(`media/fal-${REQ}-1.fbx`), undefined);
 });
+
+const CAP_WORDS = "This job costs at least $2.40. The run's limit is $2.00: a limit of $2.45 would do.";
+const SPENT_SENTENCE = "refused: the model gateway refused this run's model key, whose budget is spent: no job was made and nothing was charged. No other key is tried.";
+const KEY_SPENT_WORDS = "Budget has been exceeded! Current cost: 1.2, Max budget: 1.0";
+const MARKED = { "x-fal-refused": "cap", "x-litellm-response-cost": "0" };
+/** One submit answered 400 with `message`, `type` and `headers`, on the gateway or on fal's own queue. */
+async function refusedSubmit({ message = CAP_WORDS, type = "budget_exceeded", headers = MARKED, direct = false } = {}) {
+  const url = direct ? `${FAL_QUEUE_DIRECT}/${MODEL}` : `${BASE}/fal-submit/${MODEL}`;
+  const gw = gateway({ [`POST ${url}`]: () => new Response(JSON.stringify({ error: { message, type } }), { status: 400, headers: { "content-type": "application/json", ...headers } }) });
+  const book = ledger();
+  const answer = await run(book, { model: MODEL, input: { prompt: "x" } }, deps({ fetch: gw.fetch, work: work().ws, guard: png().guard, ...(direct ? { route: "direct", base: FAL_QUEUE_DIRECT } : {}) }));
+  assert.equal(answer.ok, false);
+  return { answer, gw, book };
+}
+
+test("a refusal marked as the run's limit, at no cost and budget_exceeded: the gateway's words, one submit, nothing booked", async () => {
+  const { answer, gw, book } = await refusedSubmit();
+  assert.equal(answer.refused, `refused: ${CAP_WORDS}`);
+  assert.equal(gw.calls.length, 1);
+  assert.deepEqual(book.settles.map(([, usd]) => usd), [0]);
+});
+
+test("budget_exceeded without the mark: the fixed sentence, none of the key's figures", async () => {
+  const { answer } = await refusedSubmit({ message: KEY_SPENT_WORDS, headers: { "x-litellm-response-cost": "0" } });
+  assert.equal(answer.refused, SPENT_SENTENCE);
+});
+
+test("the mark without a stated cost of 0, or with another type: the gateway's words are not passed on as the refusal", async () => {
+  for (const cost of [{}, { "x-litellm-response-cost": "0.1" }]) {
+    const { answer } = await refusedSubmit({ message: KEY_SPENT_WORDS, headers: { "x-fal-refused": "cap", ...cost } });
+    assert.equal(answer.refused, SPENT_SENTENCE);
+  }
+  const spent = await refusedSubmit({ message: KEY_SPENT_WORDS, type: "invalid_request_error" });
+  assert.equal(spent.answer.refused, SPENT_SENTENCE);
+  const other = await refusedSubmit({ type: "invalid_request_error" });
+  assert.equal(other.answer.refused, undefined);
+  assert.ok(other.answer.error.startsWith(`the gateway answered 400: ${CAP_WORDS.replace(/\.$/, "")}.`), other.answer.error);
+});
+
+test("the run's key inside the limit's words is cut out, also across the clip", async () => {
+  const inside = await refusedSubmit({ message: `Key ${KEY} is limited.` });
+  assert.equal(inside.answer.refused, "refused: Key [the run's key] is limited.");
+  const across = await refusedSubmit({ message: `${"a".repeat(1_995)}${KEY} and more` });
+  assert.ok(across.answer.refused.startsWith(`refused: ${"a".repeat(1_995)}[`), across.answer.refused.slice(-60));
+  assert.ok(!across.answer.refused.includes(KEY.slice(0, 4)), across.answer.refused.slice(-60));
+});
+
+test("over-long words of the limit are clipped", async () => {
+  const { answer } = await refusedSubmit({ message: "b".repeat(10_000) });
+  assert.ok(answer.refused.startsWith(`refused: ${"b".repeat(1_000)}`));
+  assert.ok(answer.refused.length <= "refused: ".length + 2_000, String(answer.refused.length));
+});
+
+test("on fal's own queue the mark says nothing", async () => {
+  const { answer } = await refusedSubmit({ direct: true });
+  assert.equal(answer.refused, undefined);
+  assert.match(answer.error, /^fal answered 400: /);
+});

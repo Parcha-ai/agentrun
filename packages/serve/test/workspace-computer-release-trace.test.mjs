@@ -35,6 +35,8 @@ async function running(t) {
 const cut = [["stat", "c1"], ["connect", "c1"], ["attach", "c1"], ["close", "c1"]];
 const retired = [["close", "c1"], ["delete", "c1"]];
 const retry = [["starting", { provider: "Modal", kind: "sandbox" }], ["revoke"], ["create", request]];
+// The same request asked again mounts under the credential it had: none is taken back between.
+const again = [["starting", { provider: "Modal", kind: "sandbox" }], ["create", request]];
 const ready = [["connect", "c2"], ["attach", "c2"], ["note", "Its computer was lost; started a new one (c2)."]];
 const served = ["stat", "c2"];
 const ended = [["close", "c2"], ["delete", "c2"], ["revoke"]];
@@ -85,7 +87,7 @@ test("a failed start leaves the one replacement and its request available", asyn
   delete hooks.create;
   assert.equal((await call()).ok, true);
   await release();
-  assert.deepEqual(events, [...cut, ...retired, ...retry, ...retry, ...ready, served, ...ended]);
+  assert.deepEqual(events, [...cut, ...retired, ...retry, ...again, ...ready, served, ...ended]);
 });
 
 test("release during a remake does not delete the lost computer again and discards the late replacement", async (t) => {

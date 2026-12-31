@@ -659,7 +659,7 @@ export function bridgeTool(tool: AdapterTool, hooks: BridgeHooks = {}): HostTool
       const attempt = Number(/#(\d+)$/.exec(io.stepId ?? '')?.[1] ?? 0);
       hooks.start?.({ callId, attempt, args: input });
       const nested = io.nested && hooks.nestedName ? { call: (name: string, args: Record<string, unknown>, key: string, signal?: AbortSignal) => io.nested!.call(hooks.nestedName!(name), args, key, signal), memo: io.nested.memo } : io.nested;
-      const result = await tool.call(input, { callId, signal: io.signal, attempt, ...(nested ? { nested } : {}) });
+      const result = await tool.call(input, { callId, signal: io.signal, reportsModelText: true, attempt, ...(nested ? { nested } : {}) });
       if (result.parked && hooks.parked) await hooks.parked(io.ctx, callId);
       if (result.isError) throw new Error(result.text);
       const beside = { ...(result.structured !== undefined ? { structured: result.structured } : {}), ...(result.hunks ? { hunks: result.hunks } : {}) };
