@@ -7,7 +7,7 @@ import { createHash } from "node:crypto";
 import { connect, createServer } from "node:net";
 import { basename, join } from "node:path";
 import { beforeEach } from "node:test";
-import { Worker } from "node:worker_threads";
+import { isMainThread, Worker } from "node:worker_threads";
 
 export const PG_URL = process.env.AGENTRUN_TEST_PG_URL || undefined;
 /** Whether this run's stores are on Postgres. */
@@ -42,8 +42,18 @@ let swept;
 /** int8 as a number, as the store reads it. */
 const types = onPostgres ? { getTypeParser: (oid, format) => (oid === 20 ? Number : pg.types.getTypeParser(oid, format)) } : undefined;
 
+/** Whether this process has asked for the test database. */
+let asked = false;
+// A file of the Postgres job whose stores are all somewhere else would say nothing about Postgres: it fails, by name.
+if (process.env.AGENTRUN_TEST_PG_OPENS === "1" && isMainThread && /\.test\.mjs$/.test(process.argv[1] ?? "")) process.once("exit", () => {
+  if (asked) return;
+  console.error(`test-pg: ${basename(process.argv[1])} opened no store on Postgres. Open it with serverStoreOnTarget(), storeOn() or stores(), or name the file in NONE_OPENED (scripts/test-pg-files.mjs)`);
+  process.exitCode = 1;
+});
+
 /** A client of its own on the test database, in `schema` when one is named. */
 export async function client(schema) {
+  asked = true;
   // Named after its schema, so the schema's drop ends it first (a test that failed with its transaction open).
   const c = new pg.Client({ connectionString: PG_URL, types, application_name: schema ? `agentrun-test:${schema}` : "agentrun-test", ...(schema ? { options: `-c search_path=${schema}` } : {}) });
   c.on("error", () => undefined);
