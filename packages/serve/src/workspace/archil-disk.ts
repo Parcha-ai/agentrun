@@ -928,7 +928,7 @@ class SdkArchilDisk implements ArchilDisk {
       // The network's one field, picked by name, as the image's are.
       ...(request.network === undefined ? {} : { network: { egress: { default: request.network.egress.default } } }),
       command: request.command,
-      disks: Object.fromEntries(Object.entries(request.mounts).map(([name, subdirectory]) => [name, { disk: this.id, subdirectory, queueMs: request.queues?.[name] ?? request.queueMs }])),
+      disks: Object.fromEntries(Object.entries(request.mounts).map(([name, subdirectory]) => [name, { disk: this.id, ...(subdirectory === "" ? {} : { subdirectory }), queueMs: request.queues?.[name] ?? request.queueMs }])),
     }).catch((error: unknown) => this.#after(error));
     return { exitCode: answer.exitCode, stdout: answer.stdout, stderr: answer.stderr };
   }

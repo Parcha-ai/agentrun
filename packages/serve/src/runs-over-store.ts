@@ -177,13 +177,15 @@ export interface EndRequest {
   readonly key?: string;
   /** The run is a worker that its lead stops, or that stops with its lead (team-stop.ts). No request says so. */
   readonly byTeam?: true;
+  /** The run's host stops it, and no person (`by_host`): its own wakes stay, for the host to say if they go on with it. */
+  readonly byHost?: true;
   readonly lastMessageId?: string;
   /** Its host pauses the run for this (host-pause.ts): its turn ends, and nobody stopped it. */
   readonly pause?: PausedFor;
 }
 
 /** The body of the stop or the cancel that `request` asks for. */
-const endBody = ({ key, byTeam, pause }: EndRequest) => ({ ...(key === undefined ? {} : { key }), ...(byTeam ? BY_TEAM : {}), ...(pause === undefined ? {} : { pause }) });
+const endBody = ({ key, byTeam, byHost, pause }: EndRequest) => ({ ...(key === undefined ? {} : { key }), ...(byTeam ? BY_TEAM : {}), ...(byHost ? { by_host: true } : {}), ...(pause === undefined ? {} : { pause }) });
 
 /** When a stop or a cancel under `key` was written, if a repeat of it is still one: an older one's key asks anew. */
 export function sentUnder(commands: Awaited<ReturnType<RunsStore["commands"]>>, kind: "stop" | "cancel", key: string | undefined, now = Date.now()): { readonly sentAt: number } | undefined {

@@ -4,10 +4,11 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { saveArchilSettings } from "../dist/archil-settings.js";
-import { agentInstructionsKey, DESK_SEED } from "../dist/workspace/workspace-disk.js";
+import { agentFolderKey, agentInstructionsKey, DESK_SEED } from "../dist/workspace/workspace-disk.js";
 import { archilControlFetch } from "./archil-control-fake.mjs";
 import { FakeArchilDisk } from "./fixtures/archil-fake.mjs";
 import { serve, withEnv } from "./support.mjs";
+import { serverStoreOnTarget } from "./store-target.mjs";
 
 const KEY = "fake-archil-account-key-0004";
 
@@ -277,4 +278,67 @@ test("DELETE /v2/workspace/disk: 412 while an agent is there, archived or not; u
   env.control.disks.delete = real;
   const removed = await env.api("DELETE", "/workspace/disk");
   assert.deepEqual([removed.status, removed.body], [200, { on: true, workspace_disk: null, removed: { disk_id: diskId } }]);
+});
+
+async function makeAgentFolder(api) {
+  const made = await api("POST", "/agents", { definition: { version: 1, name: "Notes", instructions: "Answer.", skills: [], tools: [] } });
+  assert.equal(made.status, 201);
+  return agentFolderKey(made.body.agent_id);
+}
+
+test("What the server keeps for an agent lies in a folder of its own.", async t => {
+  const { store, raw, api, disks } = await setup(t);
+  const folder = await makeAgentFolder(api);
+  const { disk_id: id } = (await api("POST", "/workspace/disk")).body.workspace_disk;
+  const path = "/workspace/disk/files/" + folder + "/source-snapshots/file";
+  const step = name => store.runs.diskStep(id, "copy", name, 60_000);
+  const refuse = async () => {
+    for (const method of ["PUT", "DELETE"]) {
+      const result = await raw(method, path, method === "PUT" ? "other" : undefined);
+      assert.equal(result.status, 503, result.text);
+      assert.match(result.json.error.message, /try again shortly/i);
+    }
+    assert.equal((await raw("GET", path)).text, "original");
+  };
+  assert.equal((await raw("PUT", path, "original")).status, 200);
+  await step("begin");
+  await refuse();
+  await step("own");
+  await step("switch");
+  await step("release");
+  await refuse();
+  await step("begin");
+  await step("done");
+  assert.equal((await raw("PUT", path, "mine")).status, 200);
+  const { takeServerFiles } = await import("../dist/workspace/server-files.js");
+  assert.equal((await takeServerFiles(store, disks.get(id), 60_000)).done, true);
+  assert.equal((await raw("GET", path)).text, "mine");
+  assert.equal((await raw("DELETE", path)).status, 204);
+});
+
+test("What the server keeps for an agent lies in a folder of its own.", async t => {
+  const { mkdir, readFile, writeFile } = await import("node:fs/promises");
+  const { join } = await import("node:path");
+  const { volumeDisk } = await import("./fixtures/server-files-volume.mjs");
+  const { takeServerFiles } = await import("../dist/workspace/server-files.js");
+  await serverStoreOnTarget();
+  const { api, raw, store, data } = await setup(t);
+  const folder = await makeAgentFolder(api);
+  const { disk_id: id } = (await api("POST", "/workspace/disk")).body.workspace_disk;
+  const volume = join(data, "volume"), path = folder + "/source-snapshots/mine";
+  await mkdir(volume);
+  const disk = volumeDisk(volume, id), exec = disk.exec;
+  disk.exec = async request => {
+    if (request.command.split("\n", 1)[0].includes("'clean'")) {
+      await mkdir(join(volume, path, ".."), { recursive: true });
+      await writeFile(join(volume, path), "mine");
+    }
+    return exec(request);
+  };
+  const result = await takeServerFiles(store, disk, 60_000);
+  assert.equal(result.done, true);
+  assert.deepEqual(result.left, [path]);
+  assert.equal(result.leftCount, 1);
+  assert.equal(await readFile(join(volume, path), "utf8"), "mine");
+  assert.equal((await raw("PUT", "/workspace/disk/files/desk/note", "open")).status, 200);
 });

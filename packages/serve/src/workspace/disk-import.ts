@@ -7,6 +7,7 @@ import { SYNC_META_MAX, syncMetaOf } from "./archil.js";
 import type { ArchilDisk } from "./archil-disk.js";
 import type { ImportSources } from "./import-sources.js";
 import { importCommand } from "./import-command.js";
+import { openCopyPage } from "./run-copies.js";
 import { agentFolderKey } from "./workspace-disk.js";
 
 /** The settings key of the agent id reserved for external reference `ref` ("<source>:<kind>:<id>") by an import. */
@@ -37,6 +38,8 @@ export type RunReason =
 
 type Import = {
   disk: ArchilDisk;
+  /** The region of `disk`. */
+  region: string;
   fromDisk: string;
   fromAgent: string;
   agentId: string;
@@ -248,9 +251,12 @@ export async function copyAgentFolder(job: Import, options: PageOptions = {}) {
     allow[path] = [wanted, old, prior?.[2] ?? ".import-" + randomUUID()];
   }
 
+  // A run's part is on record before its first file, and the run is asked about after (run-copies.ts).
+  const run = /^runs\/([^/]+)\/work$/.exec(job.part)?.[1];
   const changed = await job.runReason();
   if (changed) return empty(changed);
   const pending = { held, pending: allow, cleanup: [...cleanup] };
+  let copying;
   if (!job.dry) {
     // An interrupted page still needs its staging names for cleanup.
     if (previous?.pending === undefined && Buffer.byteLength(JSON.stringify(pending)) > JOURNAL_MAX) {
@@ -259,6 +265,15 @@ export async function copyAgentFolder(job: Import, options: PageOptions = {}) {
       });
     }
     await job.reserve();
+    if (run !== undefined) {
+      copying = await openCopyPage(settings, run, { diskId: disk.id, region: job.region, agentId }, deadline);
+      if (!copying) throw busy();
+      const late = await job.runReason();
+      if (late) {
+        await copying.undo();
+        return empty(late);
+      }
+    }
     if (missing) {
       await withinDeadline(deadline, () => disk.createObject(agentFolderKey(agentId) + "/", new Uint8Array(0))).catch(diskFailure);
     }
@@ -268,6 +283,7 @@ export async function copyAgentFolder(job: Import, options: PageOptions = {}) {
   // Recheck both identities under the write hold and verify each installed file.
   const step = { allow, cleanup: pending.cleanup, last, more, failed };
   const report = await execute(job, deadline, step, missing && job.dry ? "source" : undefined) as Report;
+  await copying?.over();
   if (!Array.isArray(report.written) || !Array.isArray(report.unverified) || typeof report.done !== "boolean") throw unknown();
   if (!job.dry) {
     const saved = { ...held };
