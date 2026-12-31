@@ -10,6 +10,17 @@ import { agent } from "./support.mjs";
 export const LOOK_MS = 30_000;
 export const onlyLooks = (clock) => clock.timer?.at === clock.now() + LOOK_MS;
 
+/** A real clock for a server's `triggerClock`, whose timer sleeps 100 ms at most: the engine then sees soon what a test
+ *  writes into the store itself, which no server is told of. An early look changes nothing but when the timer looks. */
+export const quickClock = {
+  now: Date.now,
+  arm(fire, ms) {
+    const timer = setTimeout(fire, Math.min(ms, 100));
+    timer.unref();
+    return { clear: () => clearTimeout(timer) };
+  },
+};
+
 /** The triggers' clock: `to(time)` moves it, and fires the one timer the engine holds once its time has come. */
 export function fakeClock(start) {
   const clock = {
