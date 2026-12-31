@@ -3,6 +3,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { ApiError } from "../errors.js";
 import type { Settings } from "../store/index.js";
+import { SYNC_META_MAX, syncMetaOf } from "./archil.js";
 import type { ArchilDisk } from "./archil-disk.js";
 import { importCommand } from "./import-command.js";
 import { agentFolderKey } from "./workspace-disk.js";
@@ -67,6 +68,7 @@ type Report = {
   next: string | null;
 };
 
+const JOURNAL_MAX = 8 * 1024 * 1024;
 const hash = (text: string) => createHash("sha256").update(text).digest("hex");
 const shortHash = (text: string) => hash(text).slice(0, 16);
 const unknown = () => new ApiError("upstream_failed", "The import result is not known. Try again with the same part and move.", { retryable: true });
@@ -105,6 +107,7 @@ async function execute(job: Import, deadline: number, step: object, sourceOnly =
   const marker = randomUUID();
   const budget = deadline - Date.now();
   const command = importCommand({
+    sync: syncMetaOf(job.part), syncMax: SYNC_META_MAX,
     marker, part: job.part, cursor: job.cursor, dry: job.dry, sourceOnly, budget, until: deadline - 3000, ...step,
   });
   if (!job.disk.importExec) throw unsupported();
@@ -197,6 +200,7 @@ export async function copyAgentFolder(job: Import) {
   const { plan, last, more, failed, omitted } = inventory;
   if (!Array.isArray(plan)) throw unknown();
   const allow: Record<string, Permit> = {};
+  const sync = syncMetaOf(job.part);
   for (const [path, wanted, old] of plan) {
     const prior = previous?.pending?.[path];
     const pathHash = shortHash(path);
@@ -214,6 +218,12 @@ export async function copyAgentFolder(job: Import) {
   if (changed) return empty(changed);
   const pending = { held, pending: allow, cleanup: [...cleanup] };
   if (!job.dry) {
+    // An interrupted page still needs its staging names for cleanup.
+    if (previous?.pending === undefined && Buffer.byteLength(JSON.stringify(pending)) > JOURNAL_MAX) {
+      throw new ApiError("precondition_failed", "The import move record is full. Close this move, then continue with a new move_id and the same cursor.", {
+        details: { reason: "import_move_full" },
+      });
+    }
     await job.reserve();
     if (missing) {
       await withinDeadline(deadline, () => disk.createObject(agentFolderKey(agentId) + "/", new Uint8Array(0))).catch(diskFailure);
@@ -233,5 +243,5 @@ export async function copyAgentFolder(job: Import) {
   const { counts, programs, same, different, extra, overlap, refused, written, done, next } = report;
   const left_out = { ...omitted };
   for (const [name, count] of Object.entries(report.left_out)) left_out[name] = (Object.hasOwn(left_out, name) ? left_out[name] : 0) + count;
-  return { counts, programs, left_out, same, different, extra, overlap, refused, written: written.length, done, next };
+  return { counts, programs, left_out, same, different, extra, overlap, refused, written: written.filter(path => path !== sync).length, done, next };
 }

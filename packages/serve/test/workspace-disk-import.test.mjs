@@ -1,10 +1,13 @@
 // Workspace disk import through the operator route and local exec mounts.
 import { join } from "node:path";
-import { readFileSync, readdirSync, existsSync, symlinkSync, readlinkSync, lstatSync, chmodSync, mkdirSync, writeFileSync, utimesSync, statSync } from "node:fs";
+import { readFileSync, readdirSync, existsSync, symlinkSync, readlinkSync, lstatSync, chmodSync, mkdirSync, truncateSync, writeFileSync, utimesSync, statSync } from "node:fs";
 import assert from "node:assert/strict";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { test } from "node:test";
 import { agentDiskKey, launchDiskKey, saveArchilSettings } from "../dist/archil-settings.js";
+import { archilWorkspace } from "../dist/workspace/archil.js";
+import { holdSynced, pullFolder, storedFolder } from "../dist/workspace/synced-folder.js";
+import { fakeComputer } from "./workspace-fake-computer.mjs";
 import { importAgentKey } from "../dist/workspace/disk-import.js";
 import { agentFolderKey } from "../dist/workspace/workspace-disk.js";
 import { archilControlFetch } from "./archil-control-fake.mjs";
@@ -1025,3 +1028,278 @@ import base64,`);
     assert.equal(readFileSync(join(dest, "home/z"), "utf8"), "payload");
   });
 }
+
+test("sync metadata restores a copied run's program and link on a fresh computer and is unchanged on retry", async (t) => {
+  const { src, dest, put, send, reserve, old, run, source, to } = await folders(t);
+  await reserve();
+  const part = `runs/${run}/work`, meta = `runs/${run}/sync.json`;
+  const request = { part: "run", run_id: run };
+  const before = join(source().root, "before");
+  put(before, "tool", "program");
+  chmodSync(join(before, "tool"), 0o750);
+  symlinkSync("tool", join(before, "go"));
+  const from = archilWorkspace(source(), agentFolderKey(old) + "/" + part).syncStore();
+  assert.equal((await pullFolder(from, fakeComputer(before).client)).whole, true);
+  assert.deepEqual(await from.readMeta(), { modes: { tool: 0o750 }, links: { go: "tool" } });
+  assert.equal(existsSync(join(src, part, "go")), false);
+  assert.equal(statSync(join(src, part, "tool")).mode & 0o111, 0);
+
+  const moved = await send(request);
+  assert.equal(moved.body.same, true, moved.text);
+  assert.equal(moved.body.left_out["sync.json"], undefined);
+  assert.equal(moved.body.counts.file.count, 1);
+  const file = join(dest, meta);
+  assert.deepEqual(readFileSync(file), readFileSync(join(src, meta)));
+  const inode = statSync(file).ino;
+  const again = await send(request);
+  assert.equal(again.body.same, true, again.text);
+  assert.equal(again.body.written, 0);
+  assert.equal(statSync(file).ino, inode);
+
+  // Expose the files written through the local mounts to the fake disk's file API.
+  const agent = agentFolderKey(moved.body.agent_id);
+  for (const path of [part + "/tool", meta]) to.files.set(agent + "/" + path, readFileSync(join(dest, path)));
+  const restored = archilWorkspace(to, agent + "/" + part).syncStore();
+  const after = join(to.root, "after");
+  mkdirSync(after);
+  await holdSynced(restored, fakeComputer(after).client, await storedFolder(restored));
+  assert.equal(statSync(join(after, "tool")).mode & 0o777, 0o750);
+  assert.equal(readlinkSync(join(after, "go")), "tool");
+  assert.equal(readFileSync(join(after, "go"), "utf8"), "program");
+});
+
+test("sync metadata belongs to the selected root and leaves a preexisting sidecar alone", async (t) => {
+  const { src, dest, put, send, reserve } = await folders(t);
+  await reserve();
+  const incoming = JSON.stringify({ modes: { tool: 0o755 }, links: {} });
+  const existing = JSON.stringify({ modes: { tool: 0o700 }, links: {} });
+  for (const part of ["home", "workspace"]) {
+    put(src, part + "/tool", "program");
+    put(src, part + ".sync.json", incoming);
+  }
+  put(dest, "workspace.sync.json", existing);
+  const home = await send({});
+  assert.equal(home.body.same, true, home.text);
+  assert.equal(home.body.left_out["home.sync.json"], undefined);
+  assert.equal(home.body.left_out["workspace.sync.json"], undefined);
+  assert.equal(readFileSync(join(dest, "home.sync.json"), "utf8"), incoming);
+  for (const dry of [true, false]) {
+    const reply = await send({ part: "workspace", dry });
+    assert.equal(reply.body.same, false, reply.text);
+    assert.deepEqual(reply.body.refused, { count: 1, paths: ['"workspace.sync.json"'] });
+    assert.ok(reply.body.different.includes('"workspace.sync.json"'));
+    assert.equal(readFileSync(join(dest, "workspace.sync.json"), "utf8"), existing);
+  }
+  assert.equal(readFileSync(join(dest, "workspace/tool"), "utf8"), "program");
+});
+
+test("sync metadata preserves absolute and parent link targets verbatim", async (t) => {
+  const { src, dest, put, send, reserve, to } = await folders(t);
+  await reserve();
+  const links = { "bin/python3": "/usr/local/bin/python3", elsewhere: "../../elsewhere" };
+  put(src, "workspace.sync.json", JSON.stringify({ links, modes: {} }));
+  const reply = await send({ part: "workspace" });
+  assert.equal(reply.body.same, true, reply.text);
+  assert.equal(reply.body.refused.count, 0);
+  assert.deepEqual(JSON.parse(readFileSync(join(dest, "workspace.sync.json"), "utf8")).links, links);
+  assert.ok(!reply.text.includes("/usr/local/bin/python3"));
+
+  const root = agentFolderKey(reply.body.agent_id) + "/workspace";
+  to.files.set(root + ".sync.json", readFileSync(join(dest, "workspace.sync.json")));
+  const restored = archilWorkspace(to, root).syncStore();
+  const after = join(to.root, "after");
+  mkdirSync(after);
+  await holdSynced(restored, fakeComputer(after).client, await storedFolder(restored));
+  for (const [name, target] of Object.entries(links)) assert.equal(readlinkSync(join(after, name)), target);
+});
+
+test("sync metadata refuses names below recorded links and invalid names while retaining other entries", async (t) => {
+  const { src, dest, put, send, reserve } = await folders(t);
+  await reserve();
+  put(src, "home/tool", "program");
+  put(src, "home.sync.json", JSON.stringify({
+    modes: { tool: 0o6755, "go/sub/file": 0o600, ".codex/auth.json": 0o600 },
+    links: { "go/child": "tool", go: "tool", "bin/use": "../tool", "../bad": "tool", ".model-logins/a": "tool" },
+  }));
+  for (const dry of [true, false]) {
+    const reply = await send({ dry });
+    assert.equal(reply.body.same, false, reply.text);
+    assert.equal(reply.body.refused.count, 3);
+    for (const name of ["go/sub/file", "go/child", "../bad"]) {
+      assert.ok(reply.body.refused.paths.includes(JSON.stringify("home/" + name)), reply.text);
+    }
+    if (dry) assert.equal(existsSync(dest), false);
+  }
+  assert.equal(readFileSync(join(dest, "home/tool"), "utf8"), "program");
+  assert.deepEqual(JSON.parse(readFileSync(join(dest, "home.sync.json"), "utf8")),
+    { modes: { tool: 0o755 }, links: { go: "tool", "bin/use": "../tool" } });
+});
+
+for (const problem of ["oversized", "malformed", "symlink"]) {
+  test(`sync metadata that is ${problem} is refused while the files arrive`, async (t) => {
+    const { src, dest, put, send, reserve } = await folders(t);
+    await reserve();
+    put(src, "home/tool", "program");
+    const meta = join(src, "home.sync.json");
+    if (problem === "symlink") symlinkSync("home/tool", meta);
+    else if (problem === "malformed") writeFileSync(meta, "invalid metadata");
+    else {
+      writeFileSync(meta, "{}");
+      truncateSync(meta, 32 * 1024 * 1024 + 1);
+    }
+    const reply = await send({});
+    assert.equal(reply.status, 200, reply.text);
+    assert.equal(reply.body.same, false, reply.text);
+    assert.deepEqual(reply.body.refused, { count: 1, paths: ['"home.sync.json"'] });
+    assert.ok(reply.body.different.includes('"home.sync.json"'));
+    assert.equal(existsSync(join(dest, "home.sync.json")), false);
+    assert.equal(readFileSync(join(dest, "home/tool"), "utf8"), "program");
+  });
+}
+
+test("sync metadata follows the last page of a run and never becomes a cursor", async (t) => {
+  const { src, dest, put, send, reserve, run } = await folders(t);
+  await reserve();
+  const root = `runs/${run}/work`, meta = `runs/${run}/sync.json`;
+  for (let i = 0; i < 230; i++) mkdirSync(join(src, root, "folder-" + i), { recursive: true });
+  const bytes = JSON.stringify({ links: { go: "folder-1" }, modes: {} });
+  put(src, meta, bytes);
+  const request = { part: "run", run_id: run };
+  const first = await send(request);
+  assert.equal(first.body.done, false, first.text);
+  assert.ok(first.body.next.startsWith(root + "/"));
+  assert.equal(existsSync(join(dest, meta)), false);
+  const last = await send({ ...request, cursor: first.body.next });
+  assert.equal(last.body.done, true, last.text);
+  assert.equal(last.body.same, true);
+  assert.equal(last.body.counts.file.count, 0);
+  assert.equal(readFileSync(join(dest, meta), "utf8"), bytes);
+});
+
+test("sync metadata never follows or replaces a destination link", async (t) => {
+  const { src, dest, put, send, reserve, to } = await folders(t);
+  await reserve();
+  put(src, "workspace.sync.json", JSON.stringify({ links: { go: "missing" }, modes: {} }));
+  put(src, "workspace/file", "ordinary");
+  mkdirSync(dest, { recursive: true });
+  const outside = join(to.root, "outside");
+  writeFileSync(outside, "untouched");
+  symlinkSync(outside, join(dest, "workspace.sync.json"));
+  const reply = await send({ part: "workspace" });
+  assert.deepEqual(reply.body.refused, { count: 1, paths: ['"workspace.sync.json"'] });
+  assert.equal(readlinkSync(join(dest, "workspace.sync.json")), outside);
+  assert.equal(readFileSync(outside, "utf8"), "untouched");
+  assert.equal(readFileSync(join(dest, "workspace/file"), "utf8"), "ordinary");
+});
+
+test("sync metadata written by the move follows a source change without adding to page totals", async (t) => {
+  const { src, dest, put, send, reserve } = await folders(t);
+  await reserve();
+  const path = "home.sync.json";
+  const first = JSON.stringify({ links: { go: "first" } });
+  const second = JSON.stringify({ links: { go: "second" } });
+  put(src, path, first);
+  const initial = await send({});
+  assert.equal(initial.body.same, true, initial.text);
+  assert.equal(initial.body.written, 0);
+  put(src, path, second);
+  assert.equal((await send({ move_id: "other" })).body.refused.count, 1);
+  const preview = await send({ dry: true });
+  assert.equal(preview.body.refused.count, 0, preview.text);
+  assert.equal(preview.body.same, false);
+  assert.equal(readFileSync(join(dest, path), "utf8"), first);
+  const changed = await send({});
+  assert.equal(changed.body.same, true, changed.text);
+  assert.equal(changed.body.written, 0);
+  assert.equal(changed.body.overlap.count, 0);
+  assert.deepEqual(changed.body.counts, initial.body.counts);
+  assert.equal(readFileSync(join(dest, path), "utf8"), second);
+});
+
+test("sync metadata edited at the destination is refused even by the original move", async (t) => {
+  const { src, dest, put, send, reserve, run } = await folders(t);
+  await reserve();
+  const path = `runs/${run}/sync.json`;
+  const request = { part: "run", run_id: run };
+  put(src, path, JSON.stringify({ modes: { tool: 0o755 } }));
+  assert.equal((await send(request)).body.same, true);
+  const edited = JSON.stringify({ modes: { tool: 0o700 } });
+  put(dest, path, edited);
+  const reply = await send(request);
+  assert.equal(reply.body.same, false);
+  assert.deepEqual(reply.body.refused, { count: 1, paths: [JSON.stringify(path)] });
+  assert.equal(readFileSync(join(dest, path), "utf8"), edited);
+});
+
+const journalLimit = 8 * 1024 * 1024;
+const journalFile = "home/café";
+async function sizedJournal(t, excess = 0) {
+  const agent = randomUUID();
+  const env = await folders(t, agent);
+  await env.reserve();
+  env.put(env.src, journalFile, "data");
+  const hash = (text) => createHash("sha256").update(text).digest("hex");
+  const key = "archil.import-move." + hash(JSON.stringify([W1, env.to.id, agent, SOURCE, env.old, "move"]));
+  const pending = { [journalFile]: ["file:" + hash("data"), null, ".import-" + randomUUID()] };
+  // Pad an unrelated entry to size the serialized page without materializing a large tree.
+  const held = { unrelated: "" };
+  const bytes = Buffer.byteLength(JSON.stringify({ held, pending, cleanup: [] }));
+  held.unrelated = "a".repeat(journalLimit + excess - bytes);
+  await env.store.settings.put(key, { held });
+  return { ...env, key };
+}
+
+test("move journal accepts a pending page exactly at the serialized byte limit", async (t) => {
+  const { send, to, store, key } = await sizedJournal(t);
+  const exec = to.importExec.bind(to);
+  let size;
+  to.importExec = async (request) => {
+    const row = await store.settings.get(key);
+    if (row.pending) size = Buffer.byteLength(JSON.stringify(row));
+    return exec(request);
+  };
+  const reply = await send({});
+  assert.equal(reply.body.same, true, reply.text);
+  assert.equal(size, journalLimit);
+});
+
+test("move journal one byte over the limit refuses before writing and allows close and continuation", async (t) => {
+  const { send, dest, store, key } = await sizedJournal(t, 1);
+  const cursor = "home";
+  const original = JSON.stringify(await store.settings.get(key));
+  assert.equal((await send({ cursor, dry: true })).status, 200);
+  const reply = await send({ cursor });
+  assert.equal(reply.status, 412, reply.text);
+  assert.equal(reply.body.error.details.reason, "import_move_full");
+  assert.match(reply.body.error.message, /close this move.*new move_id.*same cursor/i);
+  assert.equal(existsSync(dest), false);
+  assert.ok(JSON.stringify(await store.settings.get(key)) === original);
+  assert.equal((await send({ close: true })).body.closed, true);
+  assert.equal(await store.settings.get(key), undefined);
+  const resumed = await send({ cursor, move_id: "next" });
+  assert.equal(resumed.body.same, true, resumed.text);
+  assert.equal(readFileSync(join(dest, journalFile), "utf8"), "data");
+});
+
+test("move journal lets an interrupted page retry over the limit and remove its staging file", async (t) => {
+  const { send, put, dest, to, store, key } = await sizedJournal(t);
+  const exec = to.importExec.bind(to);
+  let staged, retrySize;
+  to.importExec = async (request) => {
+    const row = await store.settings.get(key);
+    if (row.pending && !staged) {
+      staged = "home/" + row.pending[journalFile][2];
+      put(dest, staged, "da");
+      return { exitCode: 137, stdout: "", stderr: "" };
+    }
+    if (row.cleanup?.includes(staged)) retrySize = Buffer.byteLength(JSON.stringify(row));
+    return exec(request);
+  };
+  assert.equal((await send({})).status, 424);
+  assert.ok(existsSync(join(dest, staged)));
+  const retry = await send({});
+  assert.equal(retry.body.same, true, retry.text);
+  assert.ok(retrySize > journalLimit);
+  assert.equal(existsSync(join(dest, staged)), false);
+  assert.equal(readFileSync(join(dest, journalFile), "utf8"), "data");
+});

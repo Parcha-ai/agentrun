@@ -15,7 +15,7 @@ import base64, bisect, collections, hashlib, json, os, signal, stat, subprocess,
 src, dst = "/mnt/archil/source", "/mnt/archil/target"
 uid = int(sys.argv[1])
 args = json.loads(zlib.decompress(base64.b64decode(sys.argv[2])))
-part, cursor = args["part"], args["cursor"]
+part, cursor, sync = args["part"], args["cursor"], args["sync"]
 apply = "allow" in args
 write = apply and not args["dry"]
 assert not (write and args["sourceOnly"])
@@ -138,7 +138,16 @@ def inventory():
                 b = next(target, None)
             a = next(source, None)
 
-def fingerprint(full, s, source=False):
+    # The sidecar is last, outside the tree. A continuation always names a path in the tree.
+    if parents(src, sync):
+        try:
+            s = info(src + "/" + sync)
+            if s:
+                yield sync, s if kind(s) == "file" else "invalid", False
+        except OSError:
+            yield sync, "invalid", False
+
+def fingerprint(full, s, source=False, body=None):
     if not s:
         return None
     k = kind(s)
@@ -146,6 +155,9 @@ def fingerprint(full, s, source=False):
     h = hashlib.sha256()
     if k == "link":
         h.update(os.fsencode(os.readlink(full)))
+    if body is not None:
+        h.update(body)
+        return [k, mode, len(body), h.hexdigest()]
     if k == "file":
         with os.fdopen(os.open(full, os.O_RDONLY | os.O_NOFOLLOW), "rb") as stream:
             for chunk in iter(lambda: stream.read(1024 * 1024), b""):
@@ -159,7 +171,10 @@ def target(path):
     if not parents(dst, path):
         return ["blocked", 0, 0, ""]
     full = dst + "/" + path
-    return fingerprint(full, info(full))
+    s = info(full)
+    if path == sync and s and (kind(s) != "file" or s.st_size > args["syncMax"]):
+        return ["blocked", 0, 0, ""]
+    return fingerprint(full, s)
 
 def identity(f):
     return f[0] + ":" + f[3] if f else None
@@ -170,7 +185,70 @@ def metadata(path, s):
         os.chmod(path, stat.S_IMODE(s.st_mode) & 0o1777)
     os.utime(path, ns=(s.st_atime_ns, s.st_mtime_ns), follow_symlinks=False)
 
-def install(path, s, wanted, temporary):
+# Validate names against every recorded link, independent of entry order.
+def valid_name(name, links):
+    if "\x00" in name or "\\" in name:
+        return False
+    try:
+        name.encode("utf8")
+    except UnicodeEncodeError:
+        return False
+    parts = name.split("/")
+    return (all(segment not in ("", ".", "..") for segment in parts)
+            and not any("/".join(parts[:i]) in links for i in range(1, len(parts))))
+
+def invalid_json(value):
+    raise ValueError()
+
+def sync_body(s, report=False):
+    maximum = args["syncMax"]
+    if not s or kind(s) != "file" or s.st_size > maximum:
+        raise ValueError()
+    with os.fdopen(os.open(src + "/" + sync, os.O_RDONLY | os.O_NOFOLLOW), "rb") as stream:
+        raw = stream.read(maximum + 1)
+    if len(raw) > maximum:
+        raise ValueError()
+    data = json.loads(raw.decode("utf8"), parse_constant=invalid_json)
+    if not isinstance(data, dict):
+        raise ValueError()
+    links = data.get("links", {})
+    if not isinstance(links, dict):
+        raise ValueError()
+    clean = {}
+    changed = False
+    for field in ("modes", "links"):
+        values = data.get(field, {})
+        if not isinstance(values, dict):
+            raise ValueError()
+        kept = {}
+        for name, value in values.items():
+            path = part + "/" + name
+            if path in logins or path == "home/.model-logins" or path.startswith("home/.model-logins/"):
+                changed = True
+                continue
+            valid = valid_name(name, links)
+            if field == "links":
+                valid = valid and isinstance(value, str) and "\x00" not in value
+            else:
+                valid = valid and type(value) == int and 0 <= value <= 0o7777
+            if not valid:
+                if report:
+                    refuse(path)
+                changed = True
+                continue
+            if field == "modes" and value & 0o6000:
+                value &= 0o1777
+                changed = True
+            kept[name] = value
+        clean[field] = kept
+    if not changed:
+        return raw
+    body = json.dumps(clean, ensure_ascii=False, separators=(",", ":")).encode("utf8")
+    if len(body) > maximum:
+        raise ValueError()
+    return body
+
+def install(path, s, wanted, temporary, body):
     if not parents(dst, path, True):
         return False
     source, final = src + "/" + path, dst + "/" + path
@@ -178,10 +256,16 @@ def install(path, s, wanted, temporary):
     if info(tmp):
         return False
     try:
-        subprocess.run(["cp", "-a", "--no-preserve=ownership,mode,xattr", "--", source, tmp],
-                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True, timeout=remaining())
+        if body is not None:
+            with open(tmp, "xb") as stream:
+                stream.write(body)
+        else:
+            subprocess.run(["cp", "-a", "--no-preserve=ownership,mode,xattr", "--", source, tmp],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True, timeout=remaining())
         metadata(tmp, s)
         if fingerprint(tmp, info(tmp)) != wanted:
+            return False
+        if path == sync and identity(target(path)) != args["allow"][path][1]:
             return False
         os.replace(tmp, final)
         return True
@@ -201,7 +285,7 @@ if write:
 
 if not apply and not cursor:
     for name in names(src):
-        if name not in ("home", "workspace", "runs"):
+        if name not in ("home", "workspace", "runs", "home.sync.json", "workspace.sync.json"):
             left[encode(name)] += 1
     listed = set(args["runs"])
     for run in names(src + "/runs"):
@@ -209,7 +293,7 @@ if not apply and not cursor:
             left["unlisted"] += 1
     if part.startswith("runs/") and parents(src, part):
         for name in names(src + "/" + os.path.dirname(part)):
-            if name != "work":
+            if name not in ("work", "sync.json"):
                 left[encode(name)] += 1
 
 # Budget the uncompressed JSON of the write command, including prior temporary
@@ -228,14 +312,14 @@ if not apply:
             continue
         try:
             signal.setitimer(signal.ITIMER_REAL, remaining())
-            wanted = fingerprint(src + "/" + path, s, True)
+            wanted = fingerprint(src + "/" + path, s, True, sync_body(s) if path == sync else None)
             plan.append([path, identity(wanted), identity(target(path))])
         except TimeoutError:
             if last != cursor:
                 more = True
                 break
             failed[path] = "timeout"
-        except OSError:
+        except (OSError, ValueError, RecursionError):
             failed[path] = "read"
         finally:
             signal.setitimer(signal.ITIMER_REAL, 0)
@@ -257,9 +341,10 @@ def refuse(path, timed_out=False):
 
 def copy(path, s):
     full = src + "/" + path
-    wanted = fingerprint(full, s, True)
+    body = sync_body(s, True) if path == sync else None
+    wanted = fingerprint(full, s, True, body)
     old = target(path)
-    if old and old[0] != "blocked":
+    if old and old[0] != "blocked" and path != sync:
         overlap["count"] += 1
         overlap["same"] &= old == wanted
     if wanted[0] == "folder":
@@ -280,15 +365,16 @@ def copy(path, s):
             refuse(path)
             return
         if write:
-            if not install(path, s, wanted, permit[2]):
+            if not install(path, s, wanted, permit[2], body):
                 refuse(path)
                 return
             written.append(path)
-    if fingerprint(full, info(full), True) != target(path):
+    current = info(full)
+    if fingerprint(full, current, True, sync_body(current) if path == sync else None) != target(path):
         different[path] = True
 
 for path, s, both in inventory():
-    if path.split("/") > limit:
+    if args["last"] != sync and (path == sync or path.split("/") > limit):
         last = args["last"]
         break
     if last != cursor and time.monotonic() >= deadline - 2:
@@ -318,10 +404,12 @@ for path, s, both in inventory():
                 last, more, overlap = previous, True, before
                 break
             refuse(path, True)
-        except (OSError, subprocess.CalledProcessError):
+        except (OSError, subprocess.CalledProcessError, ValueError, RecursionError):
             refuse(path)
         finally:
             signal.setitimer(signal.ITIMER_REAL, 0)
+    if path == sync:
+        continue
     counts[k]["count"] += 1
     counts[k]["bytes"] += s.st_size if k != "folder" else 0
     programs += int(k == "file" and bool(s.st_mode & 0o111))
