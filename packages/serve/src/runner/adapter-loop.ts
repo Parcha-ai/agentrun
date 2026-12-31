@@ -158,7 +158,7 @@ import type { PiRun, PiSessionIO, PreIntentAnswer, PreIntentCall } from "./adapt
 import { HAND_BACK } from "./hand-back.js";
 import { type ChannelPass, createClaimCommands } from "./loop/claim-commands.js";
 import { isComputerCommand, type JournalHold, journalHold } from "./computer-journal.js";
-import { endsOn, type HeldSpec, isHeldCommand, type JournalHeld, journalHeld, runningOn } from "./held-run.js";
+import { endsOn, type HeldSpec, heldStartFailed, isHeldCommand, type JournalHeld, journalHeld, runningOn } from "./held-run.js";
 import { HELD_KIND, heldWords } from "../computer-held.js";
 import { CALL_KIND, COMPUTER_CALL, PROCESS_WATCH } from "../computer-channel.js";
 import { COMPUTER_CALLS, type ComputerCallRecord, recordingCalls } from "../computer-calls.js";
@@ -2571,8 +2571,9 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           // A computer its provider would not start now: nothing of the turn ran on this claim, so the run is handed back,
           // for its runner to try again later under the turn's budget (runner.ts computerRefusedBack), never failed for a
           // provider's moment. On a claim that resumes a cut turn (taken over from a lost runner, or handed back) so is a
-          // start refused for any other reason, since the run had its computer before.
-          const passing = passingRefusal(said(error));
+          // start refused for any other reason, since the run had its computer before. A held computer's start is its
+          // owner's to try again (heldStartFailed): it ends the run at once.
+          const passing = heldStartFailed(error) ? undefined : passingRefusal(said(error));
           // So too, whatever woke the run, while the computer of an earlier claim has not ended (computer-lost.ts
           // olderWaits): the run waits for it.
           const waits = olderWaits(said(error));

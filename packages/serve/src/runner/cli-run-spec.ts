@@ -134,7 +134,7 @@ import { planBeforeRun, PLAN_PROVIDER, withPlan } from "../chatgpt-plan.js";
 import { GO_HOST_LOGIN, GO_LOGIN_PROVIDER, withGoPlan } from "../opencode-go.js";
 import { CLAUDE_LOGIN_PROVIDER, loginBeforeRun, loginByToken, loginCli, loginForRun, type RunLogin, withClaudeLogin } from "../claude-login.js";
 import { heldTokenLogin } from "../claude-login-token.js";
-import { heldSpecOf, startWithinCap } from "./held-run.js";
+import { heldSpecOf, startFor, startWithinCap } from "./held-run.js";
 import { loopComputerOf } from "./computer-channel.js";
 import { githubAppAccess } from "./github-app.js";
 import { type Checkout, checkoutWhereNoExec, prCheckoutForClaim } from "./pr-checkout.js";
@@ -904,7 +904,7 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
   // The names a save that left entries out says (synced-folder.ts unkeptWords), cut as the run's own words are.
   const namesCut = (text: string) => run.redact(cut(text));
   // Made only before a held computer's lifetime cap, and cut at it while still coming up (held-run.ts startWithinCap).
-  const computer = await startWithinCap(launch.hold?.cap, claimSignal, (startSignal) => deps.computerForClaim(
+  const computer = await startFor(launch.hold !== undefined, () => startWithinCap(launch.hold?.cap, claimSignal, (startSignal) => deps.computerForClaim(
     // The runner holding the claim, as the pi spec hands it: a computer kept that only it can reach again is pinned to it.
     { runId: claim.runId, epoch: claim.epoch, claim, agentId: runRow.agentId, revisionId: runRow.revisionId, ...(launch.toolSettings ? { toolSettings: launch.toolSettings } : {}), place: launch.place, ...(run.incarnation ? { holder: { runner: claim.runner, incarnation: run.incarnation } } : {}) },
     deps.store,
@@ -923,7 +923,7 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
       if (!said.kept && !said.replaced) return;
       computerLine.say(computerReadyWords(said));
     } },
-  ));
+  )));
   holds.hold({ computer });
   leaves = computer.keeps !== undefined;
   const loopComputer = loopComputerOf(computer.computer, computer.held, computer.port?.bind(computer));
