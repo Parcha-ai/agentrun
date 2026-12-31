@@ -2106,7 +2106,7 @@ export function startRunner(options: RunnerOptions): Runner {
         ...(end.state === "parked" && end.forMessage ? { forMessage: true as const } : {}),
         ...(wakeAt !== undefined ? { wakeAt }
         : held.passedOn && end.state === "interrupted" ? { passOn: true as const }
-        : held.computerBackoffMs !== undefined && end.state === "interrupted" ? { backoffUntil: now() + held.computerBackoffMs }
+        : held.computerBackoffMs !== undefined && end.state === "interrupted" ? { backoffUntil: now() + held.computerBackoffMs, unlessStopped: true as const }
         : inARow > 0 ? { backoffUntil: now() + interruptBackoffMs * 2 ** Math.min(inARow - 1, 6) }
         : {}),
         ...(cut ? { cut } : {}),

@@ -9814,8 +9814,8 @@ A turn whose computer its provider will not start just now waits for it. That is
 past the launch's tries, or one that keeps rate-limiting the start. The refusal comes either as the claim starts the
 computer or at the run's first tool call that uses it, and always before anything was sent to the computer. The run is
 handed back as a `retry` cut and is claimable again 30 s later, then 60 s, then 120 s, each up to a quarter longer by
-chance. The refusal is on the run's journal (`agentrun.computer.refused`), so the claims after it start the computer
-before they ask the model: a refusal costs no further model request. The turn then goes on from what is written, and the
+chance. The timeline line that says so also records the refusal, so the claims after it start the computer before they ask
+the model: a refusal costs no further model request. The turn then goes on from what is written, and the
 call that waited is told that nothing of it was done.
 
 The fourth refused start in a turn ends it. A run that never set a wake on itself fails, `computer_unavailable` in the

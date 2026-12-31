@@ -107,7 +107,7 @@ export interface HeldComputerAsk {
   /** The claim made the run's own computer, of this kind (ComputerForClaimDeps.onMade): the run's journal records it. */
   readonly onMade?: (kind: string) => Promise<void>;
   /** ComputerForClaimDeps.onRefused and refusedLast: the run's journal records a refused start, and says of one before. */
-  readonly onRefused?: (reason: import("../computer-capacity.js").PassingRefusal, calls: readonly string[]) => Promise<void>;
+  readonly onRefused?: (words: string, reason: import("../computer-capacity.js").PassingRefusal, calls: readonly string[]) => Promise<void>;
   readonly refusedLast?: () => Promise<boolean>;
   /** The claim's sandbox was found lost (ComputerForClaimDeps.onSandboxLost): its background commands end with it. */
   readonly onSandboxLost?: () => void;

@@ -8,6 +8,7 @@ import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context"
 import type { JsonValue } from "@earendil-works/chord/json";
 import { type Harness, ROOT_CONVERSATION_ID } from "@earendil-works/pi-durable";
 import type { CutCommand, LeftCommand, LeftEnd } from "../../workspace/open-commands.js";
+import { refusalOf } from "../computer-journal.js";
 import { KINDS } from "../journal-kinds.js";
 
 /** One command (KINDS.commandCut). `ended` as CutCommand says it; absent, nobody saw it end: `left` names it then, where
@@ -81,7 +82,7 @@ const seconds = (ms: number): string => {
 export function cutWordsOf(entries: Entries): (callId: string) => string | undefined {
   const commands = commandsOf(entries);
   // A call that waited for a computer no provider had: none was made, so none of its steps there was sent.
-  const refused = new Set(entries.flatMap(({ kind, data }) => (kind === KINDS.computerRefused ? ((data as { calls?: readonly string[] }).calls ?? []) : [])));
+  const refused = new Set(entries.flatMap((entry) => refusalOf(entry)?.calls ?? []));
   return (callId) => {
     const its = commands.filter((one) => one.callId === callId);
     if (its.length === 0 && refused.has(callId)) return "interrupted: no computer could be started for this call then, so nothing it was to do in the computer was done. Run it again if it is still needed.";

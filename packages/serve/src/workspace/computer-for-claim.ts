@@ -355,9 +355,9 @@ export interface ComputerForClaimDeps {
    *  the start at the run's first call is refused for its provider's moment (computer-capacity.ts passingRefusal). True: the
    *  run is handed back, or ends for a stop sent before, and the call answers as one the claim's signal cut. */
   readonly waitForComputer?: () => Promise<boolean>;
-  /** Told that a start was refused for its provider's moment, before the run is handed back or ended for it. `calls`: the
-   *  run's tool calls that waited for it, none of which reached a computer. */
-  readonly onRefused?: (reason: PassingRefusal, calls: readonly string[]) => Promise<void> | void;
+  /** Told in place of onComputerNote, in its `words`, that a start was refused for its provider's moment, before the run is
+   *  handed back or ended for it. `calls`: the run's tool calls that waited for it, none of which reached a computer. */
+  readonly onRefused?: (words: string, reason: PassingRefusal, calls: readonly string[]) => Promise<void> | void;
   /** Whether the run was refused a computer and has had none since (computer-journal.ts refusedLast): a sandbox is then
    *  started at the claim, before any model is asked, never at its first call. Asked at a later claim only. */
   readonly refusedLast?: () => Promise<boolean>;
@@ -3260,9 +3260,9 @@ export async function computerForClaim(
     const message = (error as Error | null)?.message;
     const said = capacityEndMessage(message) ?? unreachedEndMessage(message) ?? startRefusedEndMessage(message);
     if (said === undefined || deps.signal?.aborted || startCut.signal.aborted) return;
-    deps.onComputerNote?.(said);
     const passing = passingRefusal(message);
-    if (passing !== undefined) await deps.onRefused?.(passing, [...waiting]);
+    if (passing !== undefined && deps.onRefused) await deps.onRefused(said, passing, [...waiting]);
+    else deps.onComputerNote?.(said);
   };
   /** What a new `kind` computer that holds the run's folder as `folder` is said to have of it (Replaced.folder). A folder on
    *  the run's disk (Mode 2) outlives every computer. One bound from this machine is said only of a sandbox, and only where

@@ -138,9 +138,10 @@ export function createClaimOpen(live: {
         if (!rootMade && queueIfMissing(await phasing.conversation(ROOT_CONVERSATION_ID, live.context), entry)) return;
         await phasing.commit((tx) => tx.appendEntry(ROOT_CONVERSATION_ID, entry), live.context);
       };
-      /** The claim's computer was refused at its start, for its provider's moment (AdapterRun.computerRefused). */
-      const computerRefused = async (reason: PassingRefusal, calls: readonly string[]): Promise<void> => {
-        const entry = { kind: KINDS.computerRefused, data: { reason, at: Date.now(), ...(calls.length > 0 ? { calls: [...calls] } : {}) } };
+      /** The claim's computer was refused at its start, for its provider's moment (AdapterRun.computerRefused): a phase row,
+       *  which every runner reads past. */
+      const computerRefused = async (summary: string, reason: PassingRefusal, calls: readonly string[]): Promise<void> => {
+        const entry = { kind: HOST_PHASE, data: { summary, at: Date.now(), refused: { reason, ...(calls.length > 0 ? { calls: [...calls] } : {}) } } };
         if (!rootMade && queueIfMissing(await phasing.conversation(ROOT_CONVERSATION_ID, live.context), entry)) {
           rootMaking = phasing.root(live.context);
           await rootMaking;

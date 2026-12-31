@@ -1979,7 +1979,7 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
           ...(reads.passOn ? { passOn: reads.passOn } : {}),
           ...(reads.waitForComputer ? { waitForComputer: reads.waitForComputer } : {}),
           ...(typeof ask.refusedLast === "function" ? { refusedLast: async () => (await ask.refusedLast!()) === true } : {}),
-          ...(typeof ask.onRefused === "function" ? { onRefused: async (reason: PassingRefusal, calls: readonly string[]) => void (await ask.onRefused!(reason, calls)) } : {}),
+          ...(typeof ask.onRefused === "function" ? { onRefused: async (words: string, reason: PassingRefusal, calls: readonly string[]) => void (await ask.onRefused!(words, reason, calls)) } : {}),
           ...(reads.onPauseWait ? { onPauseWait: reads.onPauseWait } : {}),
           ...(reads.onComputerSilent ? { onComputerSilent: reads.onComputerSilent } : {}),
           ...(typeof ask.turnedOff === "string" ? { turnedOff: ask.turnedOff } : {}),
