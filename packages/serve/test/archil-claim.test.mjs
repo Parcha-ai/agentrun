@@ -62,14 +62,14 @@ const settingsOn = (rows) => ({
 /** A claim over `rows`, with the disk it makes captured instead of made (no call leaves the process). The claim reads its
  *  disk at the control plane once (run-disk.ts); that read is checked here and left out of the fake's record, so a test
  *  counts the mount credential's requests alone. */
-async function claimOf({ rows = rowsOf(), settings = SETTINGS, sealKey = KEY, signal = new AbortController().signal, mount, env, disk, claimGone, leftAtLoss, olderMs, settingsRows = new Map() } = {}) {
+async function claimOf({ rows = rowsOf(), settings = SETTINGS, sealKey = KEY, signal = new AbortController().signal, mount, env, disk, claimGone, leftAtLoss, olderMs, settingsRows = new Map(), clock = () => CLOCK } = {}) {
   const asked = [];
   const made = [];
   const { fake = await shared(), ...run } = mount ?? {};
   const from = fake.requests.length;
   const claim = await archilClaim({
     settings,
-    keys: { get: async (name) => { asked.push(name); return rows.get(name); }, clock: async () => CLOCK },
+    keys: { get: async (name) => { asked.push(name); return rows.get(name); }, clock: async () => clock() },
     sealKey,
     signal,
     ...(claimGone ? { claimGone } : {}),
@@ -370,6 +370,29 @@ test("archil claim: a sandbox made again keeps the lost one's credential until t
   await until(() => fake.users.size === 1, "the lost sandbox's credential stayed");
   assert.deepEqual([...fake.users.keys()], ["tok-2"]);
   await claim.revoke();
+  assert.equal(fake.users.size, 0);
+});
+
+test("archil claim: a sandbox still being made again keeps its credential however long that takes, and one whose claim has ended is the janitor's", async (t) => {
+  const { fake, mount } = await controlOn(t);
+  const settingsRows = new Map();
+  let now = CLOCK;
+  const kept = setInterval(() => {}, 1000);
+  t.after(() => clearInterval(kept));
+  const { claim } = await claimOf({ mount, olderMs: 300, settingsRows, clock: () => now });
+  await claim.token();
+  claim.mounted();
+  claim.renew();
+  const token = await claim.token();
+  await until(() => settingsRows.size === 1, "no waiting remove was written");
+  now += 10_000;
+  await until(() => [...settingsRows.values()].some((row) => row.until > now), "the waiting remove's time stayed");
+  assert.deepEqual((await janitorAt(settingsRows, fake, now)).failed, []);
+  assert.ok(fake.users.has("tok-2"), "the next start mounts under a credential that stands");
+  assert.equal(await claim.token(), token, "the one it had");
+  claim.release();
+  await until(() => settingsRows.size === 1, "the waiting remove went with the claim");
+  assert.deepEqual((await janitorAt(settingsRows, fake, now + 10_000)).failed, []);
   assert.equal(fake.users.size, 0);
 });
 
