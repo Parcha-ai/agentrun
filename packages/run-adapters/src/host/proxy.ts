@@ -359,8 +359,9 @@ export interface ProviderPolicy {
 }
 
 /** A cut answer's figures as its policy ended it in the cut's words (ProviderPolicy.capCutAnswer): the output it
- *  reported at the cut, when it did, the run's cap, and the cap the words name. */
+ *  reported at the cut, when it did, and the limit and amounts named. */
 export interface CapCutSaid {
+  readonly limit?: "turn";
   readonly outputTokens?: number;
   readonly capUsd: number;
   readonly raiseToUsd: number;
@@ -3311,7 +3312,7 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
       // Sent with less output than it asked, limited to what the run's cap left: the cut is the cap's.
       const capCut = limit !== undefined && typeof ticket === "object" && ticket !== null ? capCutOf((ticket as { capCut?: unknown }).capCut) : undefined;
       if (capCut) stop = { ...stop, capCut };
-      say(`model proxy (${policy.id}): the provider cut the answer at its output limit${capCut ? " the run's cap limited it to" : ""}`);
+      say(`model proxy (${policy.id}): the provider cut the answer at its output limit${capCut?.limit === "turn" ? " the turn limited it to" : capCut ? " the run's cap limited it to" : ""}`);
       // The harness ends the turn: until it opens its next, the session's answer requests are refused.
       stopTold = "cut at the model's output limit";
       try {
@@ -3516,7 +3517,7 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
           // the cap and the cap the words name.
           const cutSaid = (said: CapCutSaid) => {
             const figure = (value: unknown): value is number => typeof value === "number" && Number.isFinite(value);
-            say(`model proxy (${policy.id}): cut`, { request: ownIndex, limit, ...(figure(said?.outputTokens) ? { outputTokens: said.outputTokens } : {}), ...(figure(said?.capUsd) ? { capUsd: said.capUsd } : {}), ...(figure(said?.raiseToUsd) ? { raiseToUsd: said.raiseToUsd } : {}) });
+            say(`model proxy (${policy.id}): cut`, { request: ownIndex, limit, ...(said?.limit === "turn" ? { cutLimit: said.limit } : {}), ...(figure(said?.outputTokens) ? { outputTokens: said.outputTokens } : {}), ...(figure(said?.capUsd) ? { capUsd: said.capUsd } : {}), ...(figure(said?.raiseToUsd) ? { raiseToUsd: said.raiseToUsd } : {}) });
           };
           upstream = policy.capCutAnswer(upstream, capCut, { path: route.path, body: plainPair?.body ?? body, cutSaid });
         } catch (error) {

@@ -215,8 +215,8 @@ function adapterEvent(event: unknown, hostName: (name: string) => string): Adapt
 /** A turn entry's `capCut` when it is one (two money figures), as `{ capCut }`. */
 const capCutOf = (value: unknown): { capCut: CapCut } | undefined => {
   if (typeof value !== "object" || value === null) return undefined;
-  const { capUsd, raiseToUsd } = value as { capUsd?: unknown; raiseToUsd?: unknown };
-  return typeof capUsd === "number" && Number.isFinite(capUsd) && typeof raiseToUsd === "number" && Number.isFinite(raiseToUsd) ? { capCut: { capUsd, raiseToUsd } } : undefined;
+  const { capUsd, raiseToUsd, limit } = value as Partial<CapCut>;
+  return typeof capUsd === "number" && Number.isFinite(capUsd) && typeof raiseToUsd === "number" && Number.isFinite(raiseToUsd) ? { capCut: { capUsd, raiseToUsd, ...(limit === "turn" ? { limit } : {}) } } : undefined;
 };
 const turnsIn = (drive: Drive) => transcriptOf(drive.state()).filter((r) => r.data?.type === "turn");
 

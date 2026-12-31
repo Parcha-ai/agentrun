@@ -8,9 +8,9 @@ import type { CapCut, CapCutAgain, ModelPort, ModelRequest } from "../types.js";
 /** A ticket's or a turn entry's `capCut` (ModelTicket.capCut) when it is one: two money figures of 0 or more. */
 export function capCutOf(value: unknown): CapCut | undefined {
   if (typeof value !== "object" || value === null) return undefined;
-  const { capUsd, raiseToUsd } = value as { capUsd?: unknown; raiseToUsd?: unknown };
+  const { capUsd, raiseToUsd, limit } = value as Partial<CapCut>;
   const money = (usd: unknown): usd is number => typeof usd === "number" && Number.isFinite(usd) && usd >= 0;
-  return money(capUsd) && money(raiseToUsd) ? { capUsd, raiseToUsd } : undefined;
+  return money(capUsd) && money(raiseToUsd) ? { capUsd, raiseToUsd, ...(limit === "turn" ? { limit } : {}) } : undefined;
 }
 
 /** A ticket's `capCut` (ModelTicket.capCut) when it is one, with its figure for the step asked again (CapCutAgain). */
@@ -26,14 +26,15 @@ export function capCutTicketOf(value: unknown): (CapCut & { again?: CapCutAgain 
  *  figure it had. A cut with no `again`, no tokens, or a figure that is none: as it was. */
 export function capCutAgain(cut: CapCut & { again?: CapCutAgain }, tokens: number): CapCut {
   const { capUsd, raiseToUsd, again } = cut;
-  if (!again || !Number.isSafeInteger(tokens) || tokens <= 0) return { capUsd, raiseToUsd };
+  const figures: CapCut = { capUsd, raiseToUsd, ...(cut.limit === "turn" ? { limit: cut.limit } : {}) };
+  if (!again || !Number.isSafeInteger(tokens) || tokens <= 0) return figures;
   let grown: number | undefined;
   try {
     grown = again(tokens);
   } catch {
     grown = undefined;
   }
-  return typeof grown === "number" && Number.isFinite(grown) && grown >= 0 ? { capUsd, raiseToUsd: Math.max(raiseToUsd, raiseFigure(capUsd, grown)) } : { capUsd, raiseToUsd };
+  return typeof grown === "number" && Number.isFinite(grown) && grown >= 0 ? { ...figures, raiseToUsd: Math.max(raiseToUsd, raiseFigure(capUsd, grown)) } : figures;
 }
 
 /** Whether a request's admission refused it for the run's spend cap, read from the error's fields alone: the cap's own

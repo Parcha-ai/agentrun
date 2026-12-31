@@ -2,6 +2,7 @@
 // claims, renews, delivers command rows and releases; the loop runs the harness on the run's journal. B2's loop.ts
 // implements `Loop` for pi and the CLI adapters; the runner knows nothing about harnesses.
 
+import type { CapCut } from "@parcha/agentrun-kernel";
 import { RECOVER_MS, recoveriesInFlight } from "@parcha/agentrun-computer";
 import { money } from "@parcha/agentrun-kernel/kernel/cap";
 import { refusedText } from "../refusal-words.js";
@@ -33,7 +34,7 @@ export const cutNote = (tokens?: number): string =>
 
 /** Why a run ends failed when the answer it would end on was cut at the output its cap limited it to (a CLI's turn_end
  *  capCut): the cap stopped it, not the model, so the words name the cap and the least cap that lets it finish. */
-export const cutByCap = (cut: { capUsd: number; raiseToUsd: number }, tokens?: number): string =>
+export const cutByCap = (cut: CapCut, tokens?: number): string =>
   `the run's ${money(cut.capUsd)} cap stopped the model${tokens !== undefined && Number.isSafeInteger(tokens) && tokens > 0 ? ` at ${tokens} tokens` : ""} before it finished its answer: raise the cap to at least $${cut.raiseToUsd.toFixed(2)} to let it finish`;
 
 /** That the answer a run would end on was cut at the output its cap limited it to (loop.ts cutOf `cap`), read from the
