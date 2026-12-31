@@ -9855,15 +9855,29 @@ closed on a store fault was handed back for ever, fatal faults too. A hand-back 
 died, `died` is set and `fault` is not. Postgres gets the column from migration `0042_run_attempts_fault.sql`, additive
 in the same way as 0041; a SQLite store gets it at the server's open, and a runner waits for that server.
 
+A turn whose computer its provider will not start just now waits for it. That is a provider at capacity, one not reached
+past the launch's tries, or one that keeps rate-limiting the start. The refusal comes either as the claim starts the
+computer or at the run's first tool call that uses it, and always before anything was sent to the computer. The run is
+handed back as a `retry` cut and is claimable again 30 s later, then 60 s, then 120 s, each up to a quarter longer by
+chance. The timeline line that says so also records the refusal, so the claims after it start the computer before they ask
+the model: a refusal costs no further model request. The turn then goes on from what is written, and the
+call that waited is told that nothing of it was done.
+
+The fourth refused start in a turn ends it. A run that never set a wake on itself fails, `computer_unavailable` in the
+server's words. One that did rests instead: its turn reads as broken off, its wakes stand, and its next wake or message
+opens it. That end is not one of the three wakes in a row that gave no answer. The messages still waiting at it are
+refused, so none of them starts the tries again. A wake of the run's own that waits then, and a team's message, are told
+with the message or wake that opens the run next, and until then the wake's own row says that the run was not told. Of a
+wake that comes by the clock only the newest message is kept, besides one that tells of other wakes too. A message is
+dropped once every wake it tells of was put to rest or removed. A stop or a cancel takes the wait away, so the next claim
+comes at once and ends the turn. While the turn waits, the run's read says so in `computer_wait`.
+
 A claim that resumes a cut turn (a takeover from a lost runner, or a hand-back) of a run that had a sandbox starts the
-sandbox at the claim, not at the run's first tool call that uses it, after letting the earlier claims' machines go. When
-the provider refuses that start, the run is handed back as a `retry` cut with nothing of the turn written on the claim.
-A refusal here means the provider was at capacity, could not be reached past the launch's tries, kept rate-limiting it,
-or refused it for any other reason, its image included. The run is claimable again 30 s later, then 60 s, then 120 s.
-The fourth refused start in a turn ends the run failed, `computer_unavailable` in the server's words, as a first claim's
-refused start ends it. These hand-backs count with a turn's self-closed Sessions, in the store's count of `retry` cuts
-with neither `died` nor `fault`, so no new column is needed. A computer this server can't offer, or one lost past its
-recreates, still ends the run at once. A runner's `computerBackoffMs` option sets the first wait.
+sandbox at the claim too, after letting the earlier claims' machines go. There a start refused for any other reason, its
+image included, waits the same way. On any other claim such a refusal ends the run at once. The hand-backs count with a
+turn's self-closed Sessions, in the store's count of `retry` cuts with neither `died` nor `fault`, so no new column is
+needed. A computer this server can't offer, or one lost past its recreates, ends the run at once. A runner's
+`computerBackoffMs` option sets the first wait.
 
 A turn is the work one claim starts afresh: the run's first, a follow-up's, or a resume after a park. A claim is a redo
 only of the claim it takes over, and only when that claim wrote its row. A runner of an earlier build, running beside
