@@ -528,6 +528,11 @@ export interface HostLifecycle {
   /** Run when the claim stops waiting on its beforeRelease (the release's bound passed), with the Harness still open and
    *  their writes still taken: what a host books of the time it knows so far, for what it could not let go. */
   readonly releaseCut?: readonly ((harness: Harness) => void | Promise<void>)[];
+  /** Run when a sub-agent of the harness's own says it is between turns (ChildEvent `idle`), its work done: a tool host lets
+   *  go of what it holds for that sub-agent alone (the browser's tab). Not awaited, and its failure is the hook's own. */
+  readonly childEnded?: readonly ((harness: Harness, child: string) => void | Promise<void>)[];
+  /** Hears of each sub-agent that works, at its start and again when it takes new work after it ended (the same id). */
+  readonly childBegan?: readonly ((harness: Harness, child: string) => void)[];
   /** Each computer's time booked up to now (runner/final-sync.ts registerComputerRelease): among the beforeRelease hooks
    *  at a park, a shutdown or a lost claim (register.settle places it there too); at the run's end after its project
    *  capture, still before its cost is read, so the capture's time is in the run's cost. Its `ending` runs when the end
@@ -560,7 +565,7 @@ const WAITS_ON: Readonly<Record<ParkCause, string>> = {
 
 /** A HostLifecycle and the ToolHost members that fill it: what a spec's ToolHost takes, and hands the loop. */
 export function hostLifecycle(): HostLifecycle & {
-  register: { beforeEnd(wait: NonNullable<HostLifecycle["beforeEnd"]>[number]): void; onConversation(write: HostLifecycle["onConversation"][number]): void; beforeResume(settle: HostLifecycle["beforeResume"][number]): void; beforeRelease(stop: HostLifecycle["beforeRelease"][number]): void; beforeJobEnd(copy: NonNullable<HostLifecycle["beforeJobEnd"]>[number]): void; releaseCut(book: NonNullable<HostLifecycle["releaseCut"]>[number]): void; personWait(hold: NonNullable<HostLifecycle["personWait"]>[number]): void; settle(hook: SettleHook): void };
+  register: { beforeEnd(wait: NonNullable<HostLifecycle["beforeEnd"]>[number]): void; onConversation(write: HostLifecycle["onConversation"][number]): void; beforeResume(settle: HostLifecycle["beforeResume"][number]): void; beforeRelease(stop: HostLifecycle["beforeRelease"][number]): void; beforeJobEnd(copy: NonNullable<HostLifecycle["beforeJobEnd"]>[number]): void; releaseCut(book: NonNullable<HostLifecycle["releaseCut"]>[number]): void; childEnded(ended: NonNullable<HostLifecycle["childEnded"]>[number]): void; childBegan(began: NonNullable<HostLifecycle["childBegan"]>[number]): void; personWait(hold: NonNullable<HostLifecycle["personWait"]>[number]): void; settle(hook: SettleHook): void };
 } {
   const onConversation: HostLifecycle["onConversation"][number][] = [];
   const beforeResume: HostLifecycle["beforeResume"][number][] = [];
@@ -569,9 +574,11 @@ export function hostLifecycle(): HostLifecycle & {
   const beforeJobEnd: NonNullable<HostLifecycle["beforeJobEnd"]>[number][] = [];
   const personWait: NonNullable<HostLifecycle["personWait"]>[number][] = [];
   const releaseCut: NonNullable<HostLifecycle["releaseCut"]>[number][] = [];
+  const childEnded: NonNullable<HostLifecycle["childEnded"]>[number][] = [];
+  const childBegan: NonNullable<HostLifecycle["childBegan"]>[number][] = [];
   const settle: SettleHook[] = [];
   return {
-    onConversation, beforeResume, beforeRelease, beforeEnd, beforeJobEnd, releaseCut, personWait, settle,
+    onConversation, beforeResume, beforeRelease, beforeEnd, beforeJobEnd, releaseCut, childEnded, childBegan, personWait, settle,
     register: {
       onConversation: (write) => void onConversation.push(write),
       beforeResume: (settle) => void beforeResume.push(settle),
@@ -579,6 +586,8 @@ export function hostLifecycle(): HostLifecycle & {
       beforeEnd: (wait) => void beforeEnd.push(wait),
       beforeJobEnd: (copy) => void beforeJobEnd.push(copy),
       releaseCut: (book) => void releaseCut.push(book),
+      childEnded: (ended) => void childEnded.push(ended),
+      childBegan: (began) => void childBegan.push(began),
       personWait: (hold) => void personWait.push(hold),
       // A computer's settle runs among the beforeRelease hooks, where it was registered (after its final sync, before
       // the tool hosts registered later), at a park, a shutdown or a lost claim; once the run's end began (its `ending`),
@@ -3987,6 +3996,11 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           if (askCut.armed && ofMain && event.type === "text") return;
           if (askCut.armed && ofMain && event.type === "tool_start" && !mainAsked) askCut.disarm();
           record.onEvent(event);
+          const on = harness;
+          // Each hook in a microtask of its own, so a child's work and its end are heard in the order they were said.
+          if (on && event.type === "child" && event.state !== "unknown") {
+            for (const heard of (event.state === "idle" ? spec.lifecycle?.childEnded : spec.lifecycle?.childBegan) ?? []) void Promise.resolve().then(() => heard(on, event.id)).catch(() => undefined);
+          }
         };
         const rows = ownCallsOf(record, unlessSealed);
         const ownCalls: OwnCalls | undefined = !rows || !spec.runCap ? rows : {
