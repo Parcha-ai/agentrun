@@ -84,7 +84,7 @@ import { folderUnsavedKey } from "../folder-unsaved-mark.js";
 import { blockedRuns, DiskBusy, diskStep } from "../server-files.js";
 import { lostStartsKeyOf } from "../lost-starts-key.js";
 import { OLDER_COMPUTER_PREFIX, olderComputerKeyOf } from "../older-computer-key.js";
-import { NEW_RUNNER_PREFIX, newRunnerWait, newRunnerWaitsOver, passedOnKey, passOnToNewRunner, waitForNewRunner } from "../new-runner-wait.js";
+import { NEW_RUNNER_PREFIX, newRunnerWait, newRunnerWaitsOver, passedOnKey, passOnToNewRunner, waitForNewRunner, waitsForNewRunner } from "../new-runner-wait.js";
 import { activeRun, costAgentic, costPersonStop, followableTurn, idleStoppedTurn, liveRun, NOT_A_LEARNING_RUN, NOT_A_SHADOW_RUN } from "../run-life-sql.js";
 import { personSteer, restoreWorkerStart, teamStarts } from "./team-start.js";
 import { applyRunPatch, BY_HAND_BEFORE, EXACT_COST_USD, ledgerPasses, nameUnanswered, opensAfterStop, recordLedger, refuseLeftovers, refuseMovedOn, RUN_COLUMNS, runOf, SIGN_IN_HANDED_LOCK, type RunRecord, waitAtPark } from "./run-patch.js";
@@ -5037,8 +5037,8 @@ class SqliteStore implements Store, LeaseStore {
         await tx.dialect.lockRow(tx, "runs", "id", runId);
         await tx.run(...endsLive(runId, "stop"));
         // A run that waits for its next try with no runner is ended now, not after that wait. Once for each stop: a claim
-        // that could not end it sets a wait of its own.
-        await tx.run("UPDATE runs SET backoff_until = NULL WHERE id = ? AND state = 'running' AND runner IS NULL AND backoff_until IS NOT NULL", runId);
+        // that could not end it sets a wait of its own. One that waits for a runner of this build goes on waiting for it.
+        await tx.run(`UPDATE runs SET backoff_until = NULL WHERE id = ? AND state = 'running' AND runner IS NULL AND backoff_until IS NOT NULL AND NOT ${waitsForNewRunner(tx.dialect)}`, runId);
       }
       if (isWords(kind, body)) await endLiveOfOther(tx, runId, by, afterMessageId !== undefined);
       [body, settings] = await sharedOrNot(tx, runId, by, body, unshared, settings);
