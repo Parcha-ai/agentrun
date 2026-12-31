@@ -1224,6 +1224,8 @@ function capabilitiesWith(env: NodeJS.ProcessEnv, maxRuns: number, harnesses: Ha
       /** A stop its launch hook's host sends with `by_host=true` leaves the run's own wakes (hoststopwakes/1,
        *  routes/run-commands.ts): only on a server with a launch hook that wakes runs; false here. */
       host_stop: false as boolean,
+      /** Such a stop of a lead leaves its workers too, and what the team sends waits (hoststopteam/1); false here. */
+      host_stop_team: false as boolean,
       /** A run's start takes `model_access` (modellogin/1, model-access.ts): its model requests go on a model login its host
        *  supplies. Only on a server with a launch hook whose runs are each a user of their own, which its answer says (the
        *  capabilities route); false here. */
@@ -1973,7 +1975,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   const resultMode = options.launchHook ? resultGuardFrom(env) : "off";
   const hookSaid = (made: ReturnType<typeof capabilitiesWith>): ReturnType<typeof capabilitiesWith> => ({ ...made,
     result_guard: { mode: resultMode, injection: resultMode === "off" ? "off" : resultInjectionRoute(env) },
-    tools: options.emailHook ? emailHookTools(made.tools) : made.tools, features: { ...made.features, launch_hook: options.launchHook !== undefined, host_stop: options.launchHook !== undefined && runWakes(env), email: { mode: options.emailHook ? "host" : "account" } } });
+    tools: options.emailHook ? emailHookTools(made.tools) : made.tools, features: { ...made.features, launch_hook: options.launchHook !== undefined, host_stop: options.launchHook !== undefined && runWakes(env), host_stop_team: options.launchHook !== undefined && runWakes(env) && runTeams(env), email: { mode: options.emailHook ? "host" : "account" } } });
   const compose = (runner: RunnerShell = false) => hookSaid(askNeeds(offeredOnly(capabilitiesWith(env, maxRuns, offers, learning, needs, settings.get(), boxOffers, toolKeys.refused(), runner, isolation, switched))));
   const recompose = () => void (caps = compose());
   // What the offers held now were made from (offersInputs), and the latest probe: one a later probe overtook is dropped.

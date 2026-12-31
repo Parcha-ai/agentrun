@@ -58,7 +58,7 @@ import { newestRootEntryOf } from "./runner/journal-reader.js";
 import { type EndData, KINDS } from "./runner/journal-kinds.js";
 import { sleeps, wakeStands } from "./runner/wake-rows.js";
 import { type RunNotice, stopMarkerOf } from "./webhooks.js";
-import { fromAgent, LEAD, startRowId, type Team, TEAM_STOPPED, teamOf, WorkerLimitsRefused, WORKER_STOPPED } from "./team.js";
+import { fromAgent, LEAD, LEAD_PAUSED, startRowId, type Team, TEAM_STOPPED, teamOf, WorkerLimitsRefused, WORKER_STOPPED } from "./team.js";
 import { workerOf } from "./team-proof.js";
 import { anyOpen, endsShown, onlyWaiting, teamWake, teamWakeGoesOn, teamWakeId, waitingWorkers, type Waiting, waitOf } from "./team-workers.js";
 import { WAITS_ON_A_PERSON } from "./runs-over-store.js";
@@ -1855,6 +1855,10 @@ export class Triggers {
       // A host start since the reads above owns the firing: still writing here, or done (past due, so the store refuses a due event).
       if (this.starting.has(key)) return;
       if (archived) return void (await this.store.triggers.settle(triggerId, key, { status: "skipped", reason: archived }));
+      // What a team sends waits while its lead's host has the lead paused, looked at again as a message is whose run asks its
+      // person. A person's stop meanwhile calls it off (team-stop.ts).
+      const team = this.deps.launchHook ? teamOf(trigger.target) : undefined;
+      if (team && (await this.store.triggers.hostSays(team.lead))) return void (await this.store.triggers.settle(triggerId, key, { retryAt: this.clock.now() + runAsksAgain(this.clock.now() - firing.nominalAt), reason: LEAD_PAUSED }));
       if (trigger.target.kind === "message_run") return void (await this.send(trigger, firing));
       // An event of a conversation, by its conversation's state read now: the row's opener starts its run as any firing
       // does (the run's write links it); on open, it is a message to the conversation's run; on opening, it waits behind

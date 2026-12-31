@@ -5740,7 +5740,8 @@ it started with, in its refusals and in its tool's text: a change of a setting r
 restart, and no runner needs the setting. A runner of an earlier version holds a run to 5, 20 and 200.
 
 A lead with a spend cap gives each worker a cap that fits in what is left of it. A worker may list its team and message it,
-and starts nobody. A person's stop of the lead ends its workers. When a person messages a stopped worker, the lead can
+and starts nobody. A person's stop of the lead ends its workers. A lead that its host has paused keeps them
+(`features.host_stop_team`). When a person messages a stopped worker, the lead can
 message it again. A stopped lead hears only about workers that finish after a person messages the lead again.
 The lead's run says how many workers it started, as `team: {workers}`, and a
 worker's whose it is, as `team: {lead, name}`, on its own read and in the runs lists; a shared run says neither. A lead
