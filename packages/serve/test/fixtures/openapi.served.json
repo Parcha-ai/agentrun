@@ -454,6 +454,7 @@
         "Run.after_message_id",
         "Run.folder_sync_failed",
         "Run.refused_messages",
+        "Run.computer_silent",
         "Run.approvals",
         "Run.last_progress_at",
         "Run.recordings",
@@ -615,6 +616,7 @@
         "Features.learning",
         "Features.caller",
         "Features.caller_revoke",
+        "Features.computer_silent",
         "Features.model_key_spent_wait",
         "Features.replay_only",
         "Features.tool_quotas",
@@ -68382,6 +68384,11 @@
             "description": "Whether DELETE /caller revokes the key that carries the request (caller/1), as `agentrun logout` asks it to. Absent on an earlier server, which has no such route.",
             "x-agentrun-serve": "caller/1"
           },
+          "computer_silent": {
+            "type": "boolean",
+            "description": "Whether GET /runs/{id} says that a run's computer isn't answering (Run `computer_silent`). Absent on an earlier server, which says nothing of it.",
+            "x-agentrun-serve": "computersilent/1"
+          },
           "model_key_spent_wait": {
             "type": "boolean",
             "description": "Whether POST /agents/{agent_id}/runs and POST /runs take `on_model_key_spent` (RunCreate `on_model_key_spent`). Absent on an earlier server, which refuses the field (422).",
@@ -75162,6 +75169,22 @@
               }
             },
             "x-agentrun-serve": "refusedmessages/1"
+          },
+          "computer_silent": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "since"
+            ],
+            "properties": {
+              "since": {
+                "type": "string",
+                "format": "date-time",
+                "description": "When the computer last answered."
+              }
+            },
+            "description": "On the run read alone, never a list's or any other answer's: the run's computer has given no sign of life for a minute, and is being tried again. There while the run is `working` and a runner holds it; gone once the computer answers, another takes its place, or the turn ends. It changes nothing else: the run goes on, and is not to be started again for it.",
+            "x-agentrun-serve": "computersilent/1"
           },
           "approvals": {
             "enum": [

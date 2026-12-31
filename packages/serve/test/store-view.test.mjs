@@ -220,6 +220,103 @@ test("a working run reads working/working and live, its updated_at and last_prog
   assert.equal(moment.terminal, false);
 });
 
+test("a working run whose computer gives no sign of life says since when, on the run read alone, while a runner holds it", async (t) => {
+  const { factsOverStore, listingOverStore, momentOverStore, runViewOverStore, summaryOverStore, timelineOverStore, viewOverStore } = await import("../dist/store-view.js");
+  const { store, clock } = await storeOn(t);
+  await agent(store);
+  await store.runs.create({ id: "run-1", agentId: "agent-1", revisionId: "rev-1" }, { body: { input: { message: "Do it." }, title: "Working run", place: { mode: "runner" } } });
+  const claim = await store.claim("run-1", "runner-a", { leaseMs: 200_000 });
+  const liveDeps = { ...deps, now: () => clock.now };
+  const read = async () => (await runViewOverStore(store, "run-1", liveDeps)).view;
+  const journal = store.journal(claim);
+  const userId = await journal.mintId();
+  await commitWrites(journal, [
+    { type: "conversation", value: { id: ROOT } },
+    { type: "entry", value: { id: userId, conversationId: ROOT, kind: "pi.user", model: [{ role: "user", content: "Do it." }] } },
+    { type: "submission", value: { type: "input", id: await journal.mintId(), conversationId: ROOT, status: "placed", entry: userId } },
+  ], context);
+  clock.now = T0 + 20_000;
+  await store.live.put([{ claim, state: { tools: [] } }]);
+  const before = await read();
+  assert.ok(!("computer_silent" in before), "a computer that answers");
+  clock.now = T0 + 90_000;
+  await store.live.put([{ claim, state: { tools: [], computerSilentSince: T0 + 20_000, toldAt: T0 + 20_000 } }]);
+  const said = await read();
+  assert.deepEqual([said.status, said.computer_silent], ["working", { since: iso(T0 + 20_000) }]);
+  assert.equal(before.last_progress_at, iso(T0 + 20_000));
+  assert.equal(said.last_progress_at, before.last_progress_at, "its silence is no progress of the turn");
+  clock.now = T0 + 100_000;
+  await store.live.put([{ claim, state: { tools: [], toldAt: T0 + 20_000 } }]);
+  const over = await read();
+  assert.deepEqual([over.computer_silent, over.last_progress_at], [undefined, before.last_progress_at], "nor is its end");
+  await store.live.put([{ claim, state: { tools: [], computerSilentSince: T0 + 20_000, toldAt: T0 + 20_000 } }]);
+  // The export, a start's answer and a share read the first; the list's rows are the summary's and the listing's.
+  for (const other of [viewOverStore, summaryOverStore, listingOverStore, factsOverStore, timelineOverStore, momentOverStore]) {
+    const answer = await other(store, "run-1", liveDeps);
+    assert.ok(answer, other.name);
+    assert.doesNotMatch(JSON.stringify(answer), /computer_?silent/i, `${other.name} says nothing of it`);
+  }
+  // Its runner is gone: nobody tries the computer again, so nothing is said of it.
+  clock.now = T0 + 300_000;
+  assert.ok(!("computer_silent" in (await read())), "no runner holds the run");
+});
+
+test("a run's process and its runner share its live row: the process posts, the runner says silent, the process posts again, the runner says over", async (t) => {
+  const { runViewOverStore } = await import("../dist/store-view.js");
+  const { liveRow } = await import("../dist/runner/live-row.js");
+  const { store, clock } = await storeOn(t);
+  await agent(store);
+  await store.runs.create({ id: "run-1", agentId: "agent-1", revisionId: "rev-1" }, { body: { input: { message: "Do it." }, title: "Working run", place: { mode: "runner" } } });
+  const claim = await store.claim("run-1", "runner-a", { leaseMs: 200_000 });
+  const journal = store.journal(claim);
+  const userId = await journal.mintId();
+  await commitWrites(journal, [
+    { type: "conversation", value: { id: ROOT } },
+    { type: "entry", value: { id: userId, conversationId: ROOT, kind: "pi.user", model: [{ role: "user", content: "Do it." }] } },
+    { type: "submission", value: { type: "input", id: await journal.mintId(), conversationId: ROOT, status: "placed", entry: userId } },
+  ], context);
+  const row = liveRow(() => clock.now);
+  // One word on the row at `ms`: the silence, the last text and the progress the run's read then says.
+  const after = async (ms, word) => {
+    clock.now = T0 + ms;
+    word();
+    await store.live.put([{ claim, state: row.read() ?? { tools: [] } }]);
+    const { view } = await runViewOverStore(store, "run-1", { ...deps, now: () => clock.now });
+    return [view.computer_silent?.since, row.read()?.partial?.text, view.last_progress_at];
+  };
+  const text = (words) => () => row.posted(() => ({ tools: [], partial: { text: words } }));
+  // Before the process has posted anything: nothing is held, no text is there, and neither word is progress.
+  assert.deepEqual(await after(10_000, () => row.silent(T0 + 2_000)), [iso(T0 + 2_000), undefined, iso(T0)]);
+  assert.deepEqual(row.read().tools, []);
+  assert.deepEqual(await after(15_000, () => row.silent(undefined)), [undefined, undefined, iso(T0)]);
+  assert.deepEqual(await after(20_000, text("one")), [undefined, "one", iso(T0 + 20_000)]);
+  assert.deepEqual(await after(90_000, () => row.silent(T0 + 25_000)), [iso(T0 + 25_000), "one", iso(T0 + 20_000)]);
+  assert.deepEqual(await after(95_000, text("two")), [iso(T0 + 25_000), "two", iso(T0 + 95_000)]);
+  assert.deepEqual(await after(110_000, () => row.silent(undefined)), [undefined, "two", iso(T0 + 95_000)]);
+  // What a process posts beside its tools and its answer is not on the row.
+  assert.deepEqual(await after(115_000, () => row.posted(() => ({ tools: [], computerSilentSince: T0, toldAt: T0 }))), [undefined, undefined, iso(T0 + 115_000)]);
+  assert.deepEqual(await after(120_000, () => row.posted(() => undefined)), [undefined, undefined, iso(T0 + 120_000)]);
+});
+
+test("a loop in the runner's own process and its computer share the run's live row: neither's word takes the other's away", async () => {
+  const { sharedLive } = await import("../dist/runner/live-row.js");
+  let read;
+  let writes = 0;
+  const { post, silent } = sharedLive((state) => { read = state; writes += 1; });
+  const held = { tools: [{ callId: "c", name: "shell", output: "one" }] };
+  post(() => held);
+  silent(T0);
+  assert.deepEqual([read().tools, read().computerSilentSince], [held.tools, T0]);
+  // Read at the tick: what the tool wrote since the loop posted is there.
+  held.tools[0].output = "one two";
+  assert.equal(read().tools[0].output, "one two");
+  post(() => undefined);
+  assert.deepEqual([read().tools, read().computerSilentSince], [[], T0], "the loop's end of a step does not end the silence");
+  silent(undefined);
+  assert.equal(read().computerSilentSince, undefined);
+  assert.equal(writes, 4, "each word is written");
+});
+
 test("a working CLI run's last_progress_at holds at its newest call, not its tick, after an entry that says no time", async (t) => {
   const { KINDS } = await import("../dist/runner/journal-kinds.js");
   const { COMPUTER_CALLS } = await import("../dist/computer-calls.js");
