@@ -194,6 +194,20 @@ test("a raised pi run with a wake set: a further raise at its approval leaves th
   assert.equal((await run.read()).wake, undefined);
 });
 
+test("a raised pi run that finished with a wake set, whose wake asks a question, the answer alone: the run finishes again, that turn made and charged once", { timeout: 240_000 }, async (t) => {
+  withEnv(t, { AGENTRUN_RUN_WAKES: "1" });
+  const clock = fakeClock(new Date().toISOString());
+  const run = await raisedOnce(t, [[WAKE], [ask()]], { status: "completed", childRuns: {}, triggerClock: clock });
+  assert.equal((await run.read()).wake?.why, "Look again.");
+  const at = Math.max(clock.now(), Date.now()) + 75_000;
+  await armed(clock, at, 30_000);
+  clock.to(new Date(at).toISOString());
+  await run.asks();
+  await run.answers();
+  const [status, answer, , , charged] = await run.ended();
+  assert.deepEqual([status, answer, charged], ["completed", "Turn 4 over.", 0.0003]);
+});
+
 for (const harness of ["claude-agent", "codex"]) {
   test(`a raised ${harness} run that rests on a question: a further raise leaves the question standing, and its answer goes on with it`, { timeout: 180_000 }, async (t) => {
     const run = await raisedOnce(t, [[[...ask(), "holds"]]], { harness, harnessTable: fauxTable(new URL("./fixtures/faux-wake-ask.mjs", import.meta.url).pathname) });

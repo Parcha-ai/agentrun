@@ -4109,9 +4109,9 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
             const first = await journaled.commit((tx) => tx.submissionByRequest(rootId, INPUT_REQUEST), context);
             return first?.status === "unanswered" && first.reason !== "aborted";
           };
-          // A first turn that failed (its request refused at the run's cap) stays unanswered in pi's record, and pi's session
-          // reads it open on every later claim. Once a later message was placed it is over: that message's turn is the
-          // run's newest.
+          // A first turn that failed (its request refused at the run's cap or on its spent key) stays unanswered in pi's
+          // record, and pi's session reads it open on every later claim. Once a later message was placed it is over: that
+          // message's turn is the run's newest.
           const newest = session!.state === "open_turn" && !inFlight && (await firstTurnFailed()) ? await lastTurnInput(root) : undefined;
           const firstTurnOver = newest !== undefined && newest.requestId !== INPUT_REQUEST;
           if (lastInRoot?.kind === KINDS.end) endBeforeReopen = lastInRoot.data as unknown as EndData;
