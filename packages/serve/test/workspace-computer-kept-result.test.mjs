@@ -56,6 +56,7 @@ async function resume(t, options) {
       }
       return rows.delete(k);
     },
+    remove: async (k) => void rows.delete(k),
   };
   const store = {
     settings,
