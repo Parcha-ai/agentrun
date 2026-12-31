@@ -19,6 +19,8 @@ import { putSealedKey } from "../dist/server-keys.js";
 import { accountOf, imageKey } from "../dist/image-builds.js";
 import { archilWorkspace, computerForClaim, localWorkspace, runKey } from "../dist/workspace/index.js";
 import { KEEP_MS, keptKeyOf, readKept } from "../dist/workspace/computer-kept.js";
+import { RunnerClosing } from "../dist/workspace/archil-claim.js";
+import { runnerCloseOf } from "../dist/workspace/open-commands.js";
 import { FINAL_SYNC_MS } from "../dist/workspace/synced-folder.js";
 import { bookedIn } from "../dist/paid-calls.js";
 import { runHands } from "../dist/workspace/run-tools.js";
@@ -248,7 +250,7 @@ async function claim({ signal, runs, recreates, kept = false, synced, archil, ke
     ...(recreates === undefined ? {} : { recreates }),
     launchRetry: { pausesMs: [1, 1], leastMs: 1, totalMs: 60_000 },
     ...(noExec === undefined ? {} : { noExec }),
-    ...(signal === undefined || epoch !== 3 ? {} : { signal }),
+    ...(signal === undefined || epoch !== 3 ? {} : { signal, close: runnerCloseOf(signal) }),
     ...(onLost === undefined ? {} : { onLost }),
     ...(onSandboxLost === undefined ? {} : { onSandboxLost }),
   });
@@ -1290,10 +1292,13 @@ for (const where of ["at the run's first call", "in a lost one's place"]) for (c
     const half = filesUnder(run.held.get(target).root);
     assert.ok(Object.keys(half).length > 0, "some of it arrived");
     assert.notDeepEqual(half, before, "and not all of it");
-    stop.abort(new Error("cut"));
+    const closes = how === "its runner's close";
+    stop.abort(closes ? new RunnerClosing() : new Error("cut"));
+    // A runner that closes ends the run's commands first, while the folder is still on its way.
+    if (closes) await run.answer.endCommands?.();
     await filling;
     await run.answer.finalSync?.sync();
-    if (how === "its runner's close") assert.notEqual(await run.answer.park("shutdown"), true, "nothing is kept");
+    if (closes) assert.notEqual(await run.answer.park("shutdown"), true, "nothing is kept");
     await run.answer.release();
     assert.ok(run.record.released.some(([id]) => id === target), "it is let go");
     assert.equal(await readKept(run.store.settings, "run-1"), undefined);
