@@ -353,6 +353,58 @@ for (const [whose, found, runs] of [
   assert.deepEqual([w.said.made, w.said.ended], [["c1"], []]);
 });
 
+/** The claim's own row, a later claim's, and the row after the run's own end. */
+const HOLDER = { own: { epoch: 3, runner: "this" }, later: { epoch: 4, runner: "another" }, ended: { epoch: 4, runner: null } };
+/** The first look at the sandbox finds its folder unread, every later one no answer. */
+const unreadThenSilent = (nth) => (nth === 1 ? UNREAD : no("timeout", "no answer"));
+for (const [whose, row, ended] of [["a later claim holds the run", HOLDER.later, []], ["the claim holds the run", HOLDER.own, ["c1"]]]) {
+  test(`mounted: a sandbox whose folder did not read back once and that gives no answer after, and ${whose}: ${ended.length ? "ended once" : "left as it is"}`, async (t) => {
+    const w = await world(t, "mounted");
+    const looks = cutOnce(w.said, unreadThenSilent);
+    w.store.runs = { get: async () => row };
+    const { answer, call } = await w.claim(3, 1, SHORT);
+    assert.equal((await call()).ok, false);
+    assert.ok(looks.length > 1, "asked again");
+    await answer.release().catch(() => undefined);
+    assert.deepEqual([w.said.made, w.said.ended], [["c1"], ended]);
+  });
+}
+
+for (const [whose, row, ended] of [["a later claim holds the run", HOLDER.later, []], ["the claim holds the run", HOLDER.own, ["c1"]], ["the run has ended by itself", HOLDER.ended, ["c1"]]]) {
+  for (const [last, attach] of [["its folder unread", () => UNREAD], ["no answer", unreadThenSilent]]) {
+    test(`mounted: the claim released while it waits for a sandbox whose folder did not read back, ${last} at the last look, and ${whose}: ${ended.length ? "ended once" : "left as it is"}`, async (t) => {
+      const w = await world(t, "mounted");
+      let looked;
+      const twice = new Promise((resolve) => (looked = resolve));
+      cutOnce(w.said, (nth) => (nth === 3 && looked(), attach(nth)));
+      w.store.runs = { get: async () => row };
+      const { answer, call } = await w.claim(3, 1, { reconnect: { ...SHORT.reconnect, withinMs: 20_000 } });
+      const cut = call();
+      await twice;
+      await answer.release();
+      assert.equal((await cut).ok, false);
+      assert.deepEqual([w.said.made, w.said.ended], [["c1"], ended]);
+    });
+  }
+}
+
+test("mounted: a delete that failed is asked for again only while the claim holds the run", async (t) => {
+  for (const [row, ended] of [[HOLDER.later, []], [HOLDER.own, ["c1"]]]) {
+    const w = await world(t, "mounted");
+    cutOnce(w.said, () => UNREAD);
+    let down = true;
+    w.said.releases = (id) => (id === "c1" && down ? no("vendor", "busy") : undefined);
+    let now = HOLDER.own;
+    w.store.runs = { get: async () => now };
+    const { answer, call } = await w.claim(3, 1, SHORT);
+    await call();
+    assert.match((await call()).error.message, /has not ended yet/);
+    [down, now] = [false, row];
+    await answer.release().catch(() => undefined);
+    assert.deepEqual([w.said.made, w.said.ended], [["c1"], ended]);
+  }
+});
+
 test("mounted: a tool call that had sent something to a sandbox that is somebody else's by then is told that it may have run in part, and that no new one starts", async (t) => {
   const w = await world(t, "mounted");
   cutOnce(w.said, () => no("refused", "labels", { standing: "other" }));
