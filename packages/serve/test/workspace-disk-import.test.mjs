@@ -1422,6 +1422,41 @@ test("automatic import keeps the pin's region and refuses a cross-region move be
   assert.deepEqual(to.requests, []);
 });
 
+for (const part of ["home", "workspace"]) {
+  test(`automatic import of ${part} from a disk whose agent folder has none is complete with no part`, async (t) => {
+    const { send, put, src, run, store } = await folders(t);
+    put(src, `runs/${run}/work/out`, "run");
+    for (const dry of [true, false]) {
+      const reply = await send({ ...automatic, runs: [run], part, dry });
+      assert.equal(reply.status, 200, reply.text);
+      assert.equal(reply.body.done, true);
+      assert.equal(reply.body.next, null);
+      assert.equal(reply.body.same, true);
+      assert.equal(reply.body.written, 0);
+      assert.deepEqual(reply.body.left_out, {});
+      assert.deepEqual(reply.body.sources, [{ disk_id: SOURCE, parts: [] }]);
+      for (const key of ["source_absent", "run_reason"]) assert.equal(Object.hasOwn(reply.body, key), false, key);
+    }
+    assert.equal(await store.settings.get(importAgentKey("crm:agent:move")), undefined);
+  });
+}
+
+test("automatic import of a named run whose folder is absent beside its agent's is complete and counts nothing", async (t) => {
+  const { send, put, src, run } = await folders(t);
+  put(src, "home/file", "home");
+  for (const dry of [true, false]) {
+    const reply = await send({ ...automatic, runs: [run], part: "run", run_id: run, dry });
+    assert.equal(reply.status, 200, reply.text);
+    assert.equal(reply.body.done, true);
+    assert.equal(reply.body.next, null);
+    assert.equal(reply.body.same, true);
+    assert.equal(reply.body.written, 0);
+    for (const kind of ["file", "link", "folder"]) assert.deepEqual(reply.body.counts[kind], { count: 0, bytes: 0 });
+    assert.deepEqual(reply.body.sources.map(source => [source.disk_id, source.parts.map(one => one.run_id)]), [[SOURCE, [run]]]);
+    assert.equal(reply.body.sources[0].parts[0].same, true);
+  }
+});
+
 test("automatic import resumes in a run and continues to the next disk", async (t) => {
   const { send, put, src, own, run, pinned, request } = await splitAgent(t);
   for (let i = 0; i < 210; i++) mkdirSync(join(src, `runs/${run}/work/dir-${i}`), { recursive: true });
