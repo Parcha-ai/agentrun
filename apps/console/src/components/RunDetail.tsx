@@ -141,7 +141,7 @@ function closedWords(run: Run, cause: RunView["cause"]): string {
   // An archived run shows no wake, so whether a failed one would go on is not known here.
   if (run.archived_at) return ARCHIVED;
   if (run.status === "failed" && !goesOn) return NO_MORE;
-  if (run.pending?.kind === "budget") return "It takes a message again once its cap is raised.";
+  if (run.pending?.kind === "budget") return atTurnFigure(run.pending) ? NOT_NOW : "It takes a message again once its cap is raised.";
   return runEnded(run.status) && !goesOn ? NO_MORE : NOT_NOW;
 }
 /** Each CLI a pane runs as a person says it, and the command that attaches to its pane (serve's attach-clis.ts
@@ -176,8 +176,8 @@ function beforeAnswer(run: Pick<Run, "status" | "state" | "pending" | "pane">, v
     const capped = typeof cap === "number" && Number.isFinite(cap);
     const holding = typeof held === "number" && held > 0 ? `, and holds ${capWords(held)} for steps still running` : "";
     if (atTurnFigure(run.pending)) {
-      const turn = capped && typeof spent === "number" ? `This turn has spent ${capWords(spent)} of the ${capWords(cap)} it may cost${holding}. ` : "";
-      return { title: "Paused at what this turn may cost", note: `${turn}Send a message below to go on.`, spin: false };
+      const turn = capped && typeof spent === "number" ? `This turn has spent ${capWords(spent)} of the ${capWords(cap)} it may cost${holding}.` : "";
+      return { title: "Paused at what this turn may cost", note: [turn, view.canMessage && "Send a message below to go on."].filter(Boolean).join(" "), spin: false };
     }
     const words = capped && typeof spent === "number" ? `It has spent ${capWords(spent)} of its ${capWords(cap)} cap${holding}.` : capped ? `Its ${capWords(cap)} cap is reached.` : "Its spend cap is reached.";
     return { title: "Paused at its spend cap", note: `${words} Raise the cap above to continue.`, spin: false };
@@ -293,6 +293,7 @@ export function RunDetail({ run, agentName, inFlight = [], decisionAt, messages,
   // The run can still open its computer while it is queued or working, waits on its question with its process held, or is
   // a paused workflow (a pause blocks new work; its session can stay open). It is read until the run is over (completed,
   // failed, cancelled): an ended run has nothing to watch.
+  const waitsFor = run.status !== "input_required" || run.pending?.kind === "stopped" ? undefined : atTurnFigure(budget) ? "message" : run.pending?.kind;
   const screenOpens = view.live || (run.status === "input_required" && run.state === "waiting") || run.status === "paused";
   const machine = run.computer;
   // A queued run's claim is starting its turn (and its desktop or phone), and a desktop or phone kept at a park (its
@@ -456,7 +457,7 @@ export function RunDetail({ run, agentName, inFlight = [], decisionAt, messages,
           {approval ? <div key={approval.id} data-still={approval.id}><ApprovalCard pending={approval} onAnswer={(decision, note, confirmed) => (confirmed ? approve(approval.id, decision, note, confirmed) : approve(approval.id, decision, note))} /></div>
             : ask ? <div key={askKey} data-still={askKey!}><ComputerAskCard ask={ask} onAnswer={onHandBack ? answerAsk : undefined}
                 open={tab !== "screen" ? <Button size="sm" variant="primary" onClick={() => setTab("screen")}>Open the screen</Button> : null} /></div>
-            : !native && view.needsYou && (budget ? <BudgetPaused pending={budget} /> : <NeedsYou waiting={waiting} state={state} why={stateWords(run)} unwritable={!!noBox} />)}
+            : !native && view.needsYou && (budget ? <BudgetPaused pending={budget} unwritable={!view.canMessage} /> : <NeedsYou waiting={waiting} state={state} why={stateWords(run)} unwritable={!!noBox} />)}
           {/* With no served cap the banner names none to raise above; the run header's raise reads the run's own cap. */}
           {bannerRaise && <div ref={bannerRaiseRef} data-still={`${run.run_id} ${budget!.at}`}><RaiseCap key={`${run.run_id}:${budget!.at}`} cap={budget!.cap_usd!} suggested={suggestedCap(budget)} least={leastCap(budget)} paused onRaise={actions!.onRaiseCap!} /></div>}
           {tab === "report" && <RunResult run={run} rows={rows} files={files} onOpen={show} schema={outputSchema} readFile={readFile} fileUrl={fileUrl} />}
@@ -477,7 +478,7 @@ export function RunDetail({ run, agentName, inFlight = [], decisionAt, messages,
           {tab === "learning" && <RunLearningResult key={run.run_id} run={run} read={readLearningResult} onViewChanges={changes ? () => setTab("report") : undefined} />}
           {tab === "files" && <RunFiles files={files} onOpen={show} showHidden={showHidden} onShowHidden={setShowHidden} pane={run.pane ? { name: pane?.name ?? run.pane, agent: agentName ?? run.agent_id, ...(paneFolder ? { folder: paneFolder } : {}) } : undefined} />}
         </div>
-          {tab === "screen" && hasScreen && <ScreenPanel runId={run.run_id} screen={screen} machine={machine} opens={screenOpens} followUp={view.canMessage && view.messageMode === "follow_up"} metered={metered} waitsFor={run.status === "input_required" && run.pending?.kind !== "stopped" ? run.pending?.kind : undefined} keptUntil={run.status === "input_required" ? keptUntil : undefined}
+          {tab === "screen" && hasScreen && <ScreenPanel runId={run.run_id} screen={screen} machine={machine} opens={screenOpens} followUp={view.canMessage && view.messageMode === "follow_up"} metered={metered} waitsFor={waitsFor} keptUntil={run.status === "input_required" ? keptUntil : undefined}
             onTake={onTakeOver ? take : undefined} onHand={onHandBack ? () => hand() : undefined} recordings={run.recordings} fileUrl={fileUrl} rows={rows} working={view.live} onOpenCall={openInTrace} seek={seek} />}
         </div>
       </div>}

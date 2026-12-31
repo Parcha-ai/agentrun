@@ -98,6 +98,18 @@ describe("RunDetail, a run paused at what its turn may cost", () => {
     expect(shown).not.toContain("Paused at its");
   });
 
+  it("shows the archive notice once and keeps both sets of amounts without inviting a message", () => {
+    const run = { ...paused, archived_at: "2026-11-05T09:00:00Z" };
+    const shown = renderToStaticMarkup(createElement(RunDetail, { run, tab: "report", agentName: "invoice-checker", messages: messageFeatures, harnessSteers: true, rows: f.page.rows, files: [], actions: {}, onMessage: () => {} }));
+    expect(times(shown, "It is archived and takes no message.")).toBe(1);
+    expect(shown).toContain("Paused at the $0.05 this turn may cost");
+    expect(shown).toContain(said);
+    expect(shown).toContain("This turn has spent $0.04 of the $0.05 it may cost.");
+    expect(shown).not.toContain("<textarea");
+    expect.soft(shown).not.toContain("It waits for your next message");
+    expect.soft(shown).not.toContain("Send a message below to go on.");
+  });
+
   it("the report names the turn's figure and points at the box below", () => {
     const shown = markup("report");
     expect(shown).toContain("This turn has spent $0.04 of the $0.05 it may cost. Send a message below to go on.");
@@ -449,6 +461,20 @@ describe("RunDetail, a run that spends only its caller's model keys", () => {
       expect(times(said(), NO_MORE)).toBe(1);
       enter();
       expect(sent).toEqual([]);
+    });
+  });
+
+  it.each(["turn", "run"] as const)("explains a read-only draft at the %s limit without follow-ups", (limit) => {
+    writing(({ show, box, write, said, tab }) => {
+      show(atWork);
+      write(WRITTEN);
+      show({ ...atCap, state: "waiting", pending: { ...atCap.pending, limit } } as Run, { messages: { ...messageFeatures, follow_up: false } });
+      tab("Report");
+      expect(box()?.readOnly).toBe(true);
+      expect(times(said(), limit === "turn" ? NOT_NOW : RAISE)).toBe(1);
+      expect(said()).not.toContain(limit === "turn" ? RAISE : NOT_NOW);
+      expect(said()).not.toContain("It waits for your next message");
+      expect(said()).not.toContain("Send a message below");
     });
   });
 

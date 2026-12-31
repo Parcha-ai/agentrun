@@ -494,6 +494,18 @@ describe("the Screen tab for every kind, and the agent's ask", () => {
     expect(p.panel()!.textContent).toContain("Waiting for the desktop. Its screen shows here once it is up.");
   });
 
+  it.each([
+    ["turn", "Waiting for your next message."],
+    ["run", "Waiting for you to raise the spend cap."],
+  ] as const)("says why a desktop waits at the %s limit and until when it is kept", async (limit, words) => {
+    const timestamp = "2026-11-05T09:10:00Z";
+    const at = new Date("2026-11-05T09:20:00Z").toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+    const rows = [{ kind: "phase", summary: "The desktop is kept for 10 minutes while you decide.", timestamp }] as TimelineRow[];
+    const run = { ...desktop, status: "input_required", state: "waiting", pending: { kind: "budget", limit, at: timestamp, said: "Not sent." } } as Run;
+    const p = await screen(async () => ({ state: "none", kind: "desktop", hold: "agent", session: "closed" }), run, { tab: "screen", rows });
+    expect(p.panel()!.textContent).toContain(`${words} The desktop is kept until ${at}.`);
+  });
+
   it("a desktop kept at the run's park says what the run waits for and until when (its park's row's time and minutes), never released or ended; past that time, that it wasn't kept", async () => {
     const PARKED = "2026-11-05T09:10:00Z";
     const UNTIL = "2026-11-05T09:20:00Z";

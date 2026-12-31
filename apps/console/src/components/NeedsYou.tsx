@@ -28,12 +28,13 @@ export const pausedWords = (pending: BudgetPending): string => {
 
 /** A run paused at its spend cap: why, in the cap's own words. It takes no message (409 budget_reached) until its cap is
  *  raised, so it offers no answer. One paused at what its turn may cost goes on with its next message. */
-export function BudgetPaused({ pending }: { pending: BudgetPending }) {
+export function BudgetPaused({ pending, unwritable }: { pending: BudgetPending; unwritable: boolean }) {
+  const turn = atTurnFigure(pending);
   return (
-    <section className="border border-warning/50 bg-warning/5 p-4" aria-label={atTurnFigure(pending) ? "Paused at what this turn may cost" : "Paused at its spend cap"}>
+    <section className="border border-warning/50 bg-warning/5 p-4" aria-label={turn ? "Paused at what this turn may cost" : "Paused at its spend cap"}>
       <p className="caps flex items-center gap-2 text-label text-warning-text"><CircleDollarSign className="size-3.5" aria-hidden /> {pausedWords(pending)}</p>
       {typeof pending.said === "string" && <p className="mt-2 text-prose leading-relaxed">{pending.said}</p>}
-      <p className="mt-1 text-body text-muted-foreground">{atTurnFigure(pending) ? "It waits for your next message, which goes on." : "It waits for its cap to be raised; a message can't go on until then."}</p>
+      {(!turn || !unwritable) && <p className="mt-1 text-body text-muted-foreground">{turn ? "It waits for your next message, which goes on." : "It waits for its cap to be raised; a message can't go on until then."}</p>}
     </section>
   );
 }
