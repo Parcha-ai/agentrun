@@ -1185,6 +1185,9 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
   let channelNow: ChannelPass | undefined;
   /** This claim's spec, once known: a raise is checked by its cap's rule, and the end's patch is read from it. */
   let specNow: AdapterRunSpec | undefined;
+  /** The last entry of a parked run's root as this claim found it: a stop with nothing of a turn after it finds the run
+   *  at rest (EndData.atRest). */
+  let parkedAt: number | undefined;
   /** The claim `specNow` was made for. */
   let claimNow: Claim | undefined;
   /** The providers this run's cap absorbs: the server's (AGENTRUN_ABSORBED_PROVIDERS) less every name the claim's own MCP
@@ -4169,6 +4172,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         // has kept none, so it is never taken for one.
         const rootFound = await harness.conversation(ROOT_CONVERSATION_ID, context);
         const rootEntries = rootFound ? await entriesOf(gate.journal, rootFound.id, context) : undefined;
+        if (claim.from === "parked" && restarts === 0) parkedAt = rootEntries?.at(-1)?.id;
         knownOfCut = cutWordsOf(rootEntries ?? []);
         const { jobKept, pending: pendingLookBack } = lookBackAtOpen(lookingBackOpen, rootEntries);
         claimPhase.move({ type: "recovery", pending: pendingLookBack });
@@ -4230,10 +4234,11 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           // records are let through and the open turn is held for the next claim (leftForNextClaim).
         }
         // The end of a run that a person stopped is its last step, and pi's record still holds a turn open: placed before
-        // that end, it is over, its message said and not answered. A turn placed since stands after the end, and goes on.
+        // that end, it is over, its message said and not answered. A turn placed since stands after the end, and goes on, and
+        // so does what stood in a run that was at rest when it was stopped.
         if (restarts === 0 && spec.record !== "loop" && rootFound && rootEntries) {
           const end = lastRootStep(rootEntries);
-          if (end?.kind === KINDS.end && stoppedByPerson(end.data as unknown as EndData)
+          if (end?.kind === KINDS.end && stoppedByPerson(end.data as unknown as EndData) && !(end.data as unknown as EndData).atRest
             && (await harness.inspect(context)).submissions.some((one) => one.conversationId === rootFound.id && one.status === "placed")) {
             const uncut = await cutOpenTurn(rootFound);
             if (uncut) return uncut;
@@ -6431,7 +6436,9 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
     // (neverWaits): the ask its park wrote is withdrawn with it.
     const byPerson = data.state === "stopped" || loopStop.snapshot.reason?.kind === "command" || specNow?.neverWaits !== undefined;
     // A cancel's calls read cancelled with their run; a stop's, withdrawn.
-    const unfinished = byPerson ? withdrawnAnswers(await entriesOf(theGate.journal, conversation.id, context), isoNow(), loopStop.snapshot.reason?.kind === "command" && loopStop.snapshot.reason.cancel ? "canceled" : "withdrawn") : [];
+    const rootNow = byPerson ? await entriesOf(theGate.journal, conversation.id, context) : [];
+    const atRest = parkedAt !== undefined && !rootNow.some(({ id, kind }) => id > parkedAt! && (kind === REQUEST_STARTED || kind === KINDS.callStart || kind === KINDS.answer));
+    const unfinished = byPerson ? withdrawnAnswers(rootNow, isoNow(), loopStop.snapshot.reason?.kind === "command" && loopStop.snapshot.reason.cancel ? "canceled" : "withdrawn") : [];
     // A CLI's call on the record from its gate and never sent (parked, or its runner gone before its send): its record ends
     // with the run's, in the same commit, saying it was not run (never interrupted: it never left). pi's nested calls
     // (nestedGate) are on a record of their own, read here from the journal: a stop can end a parked run before this claim
@@ -6456,7 +6463,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
     /** A stop or a cancel of the run ends it here, so what this end cuts, it cut. */
     const { reason: endedOn } = loopStop.snapshot;
     const cutByAsk = data.state === "stopped" && endedOn?.kind === "command";
-    if (cutByAsk) data = { ...data, stopped: true, ...(!cliRecord && stoppedByPerson(data) && !endedOn.notByPerson ? { byPerson: true } : {}) };
+    if (cutByAsk) data = { ...data, stopped: true, ...(!cliRecord && stoppedByPerson(data) && !endedOn.notByPerson ? { byPerson: true } : {}), ...(!cliRecord && atRest ? { atRest: true } : {}) };
     if ((data.brokeOff || data.byItself) && (late?.kind === "command" || pressedNow())) data = { ...data, brokeOff: undefined, byItself: undefined };
     const ended = theGate.expect(writesEntry(KINDS.end), { run, ...(also.length ? { also } : {}), ...(take.length ? { take } : {}) });
     // A seal while the end is committed fails it before it is awaited: handled here, read by the await below.

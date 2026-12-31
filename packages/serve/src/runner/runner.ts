@@ -1564,7 +1564,7 @@ export function startRunner(options: RunnerOptions): Runner {
    * in its journal, a reopen would find no turn to follow (its next claim would read the run as never started), so it
    * reads as a stop that is over (cancelled), as it read before a stop and a cancel were told apart.
    */
-  const endRun = async (claim: Claim, given: { state: "stopped" | "failed"; summary: string; outcome?: "stopped" | "cancelled"; byPerson?: true; cause?: FailureCause; runnerLost?: true }, take: readonly number[], withdrawnAs: "withdrawn" | "canceled" = "withdrawn", landed: () => void = () => {}, cost?: EndCost) => {
+  const endRun = async (claim: Claim, given: { state: "stopped" | "failed"; summary: string; outcome?: "stopped" | "cancelled"; byPerson?: true; atRest?: true; cause?: FailureCause; runnerLost?: true }, take: readonly number[], withdrawnAs: "withdrawn" | "canceled" = "withdrawn", landed: () => void = () => {}, cost?: EndCost) => {
     // Why the run ended, as its end and its row say it: cut of every secret the runner holds (an error's text may echo one).
     // A failed end always keeps a class: the one given, else internal, the class its run_ended line says for it
     // (announceEnd), so its served error names one (details.reason) as that line does.
@@ -1615,11 +1615,12 @@ export function startRunner(options: RunnerOptions): Runner {
   };
 
   /** Ends the run under `claim` stopped on its untaken `stop` (or cancel) row (endRun). False when that end may withdraw a
-   *  call and the journal would not take it or could not be read: the refusal is then the run's (endRefused). */
-  const endStopped = async (claim: Claim, stop: Command, landed: () => void, cost: EndCost): Promise<boolean> => {
+   *  call and the journal would not take it or could not be read: the refusal is then the run's (endRefused). `wentOn`: this
+   *  claim's loop took a parked run further before it stopped. */
+  const endStopped = async (claim: Claim, stop: Command, landed: () => void, cost: EndCost, wentOn = false): Promise<boolean> => {
     try {
       const { cancel, notByPerson } = stopOf(stop) as Extract<StopReason, { kind: "command" }>;
-      await endRun(claim, { ...stopEnd(cancel), ...(cancel || notByPerson ? {} : { byPerson: true }) }, [stop.id], stop.kind === "cancel" ? "canceled" : "withdrawn", landed, cost);
+      await endRun(claim, { ...stopEnd(cancel), ...(cancel || notByPerson ? {} : { byPerson: true }), ...(claim.from === "parked" && !wentOn ? { atRest: true } : {}) }, [stop.id], stop.kind === "cancel" ? "canceled" : "withdrawn", landed, cost);
       return true;
     } catch (error) {
       if (!(error instanceof EndNotWithdrawn)) throw error;
@@ -2046,7 +2047,7 @@ export function startRunner(options: RunnerOptions): Runner {
         const stop = endingRow((await store.commands(claim.runId, 0)).filter((row) => row.takenAt === null));
         const platform = end.error.code === PLATFORM_ENDED;
         if (stop) {
-          if (!(await endStopped(claim, stop, landed, cost))) return;
+          if (!(await endStopped(claim, stop, landed, cost, await wentOn(held)))) return;
           end = { state: "stopped" };
           if (platform) held.platformEnded = stop.kind === "cancel" ? "cancelled" : "stopped";
         } else {
@@ -2060,7 +2061,7 @@ export function startRunner(options: RunnerOptions): Runner {
       // next claim books what the process left out, so this end books it and keeps the run's booking as its cost
       // (bookedOf), as every end with no loop does.
       if (!threw && end.state === "interrupted" && held.closeStop) {
-        if (!(await endStopped(claim, held.closeStop, landed, await bookedOf(claim)))) return;
+        if (!(await endStopped(claim, held.closeStop, landed, await bookedOf(claim), await wentOn(held)))) return;
         end = { state: "stopped" };
       }
       // A stopped run whose open turn was never cut (selfClosed): what it owes is booked, and it ends on its row alone, as
@@ -2158,6 +2159,10 @@ export function startRunner(options: RunnerOptions): Runner {
   const parkedWake = (held: Held, wakeAt: number | undefined): number | undefined =>
     held.learningDeadline === undefined ? wakeAt : wakeAt === undefined ? held.learningDeadline : Math.min(wakeAt, held.learningDeadline);
 
+  /** Whether the loop of `held` took a row that answers the pause its run was parked on. */
+  const tookAnswer = (held: Held, rows: readonly Command[]): boolean => rows.some((row) => held.answers.has(row.id) && row.takenAt !== null && row.refused === null);
+  const wentOn = async (held: Held): Promise<boolean> => held.claim.from === "parked" && tookAnswer(held, await store.commands(held.claim.runId, 0));
+
   /** A parked run's resume that threw. Once its loop took a row that answers the pause (ANSWERS_A_PAUSE), the run is no
    *  longer waiting on anyone, and nothing untaken is left to wake it: it is released running, cut retry with a backoff, for
    *  the next claim to go on from its journal as after any claim that was lost. That claim's own fault is a running run's
@@ -2172,12 +2177,12 @@ export function startRunner(options: RunnerOptions): Runner {
     const untaken = rows.filter((row) => row.takenAt === null);
     const stop = endingRow(untaken);
     const woke = untaken[0];
-    const taken = rows.some((row) => held.answers.has(row.id) && row.takenAt !== null && row.refused === null);
+    const taken = tookAnswer(held, rows);
     if (stop) {
       // A stop never waits on a loop that cannot start: the run ends stopped here, its stop row taken, and every other
       // untaken row refused as a stopped run's.
       // One write: the run ends stopped with its stop row taken, or neither (a final run never keeps its stop untaken).
-      if (await endStopped(claim, stop, () => advance(held.fence, { type: "land" }), await readEndCost(claim, "failure"))) await releaseStopped(claim, stop);
+      if (await endStopped(claim, stop, () => advance(held.fence, { type: "land" }), await readEndCost(claim, "failure"), taken)) await releaseStopped(claim, stop);
       return;
     }
     if (taken) {
