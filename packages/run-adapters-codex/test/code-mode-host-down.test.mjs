@@ -22,6 +22,8 @@
 //  - The stand-in app-server (fake-app-server.mjs): Codex's answer when the host is turned off ("code-mode host is
 //    disabled"), which the adapter's own config never does; such an answer to an exec whose nested call ran, which fails the
 //    turn all the same; and a nested call that runs past the host's allowed silence.
+// A host gone silent ends its script once in a turn, not the run (code-mode-silent-host.test.mjs): each row here that fails a
+// turn for silence goes silent twice.
 // No network. Without the binary its tests skip; with AGENTRUN_CODEX_REQUIRE_BINARY=1 (CI) a missing one fails.
 import assert from 'node:assert/strict';
 import { chmodSync, copyFileSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
@@ -496,7 +498,9 @@ function manualClock() {
   let now = Date.now();
   const timers = new Set();
   let waiting = Promise.withResolvers();
+  let fired = 0;
   const clock = {
+    fired: () => fired,
     now: () => now,
     setTimeout(fire, ms) {
       const timer = { fire, at: clock.now() + ms };
@@ -515,6 +519,7 @@ function manualClock() {
       for (const timer of [...timers]) {
         if (timer.at > clock.now() || !timers.delete(timer)) continue;
         if (!timers.size) waiting = Promise.withResolvers();
+        fired += 1;
         timer.fire();
       }
     },
@@ -868,16 +873,22 @@ describe('live', { concurrency: true }, () => {
         const marker = join(ROOT, name, 'quiet');
         const body = host?.sh?.replaceAll('$REAL_HOST', join(dirname(binary.path), 'codex-code-mode-host')).replaceAll('$QUIET', marker);
         const clock = host?.quiet || host?.waits ? manualClock() : undefined;
-        const ending = turn({ model: 'gpt-6-sol', script: host?.script ?? LOOKUP_JS, run: { ...binDir(name, body), ...(clock ? { clock } : {}) }, ...(host?.waitOn ? { waitOn: host.waitOn } : {}) });
-        if (host?.quiet) {
+        // A silent host's model writes its script again, for the second silence. Where Codex gives up by itself it asks once
+        // more before the harness ends it, so that answer may be spent on the app-server that goes.
+        const silent = host?.quiet || what.startsWith('a host that never');
+        const script = host?.script ?? LOOKUP_JS;
+        const ending = turn({ model: 'gpt-6-sol', script, ...(silent ? { more: [script, script] } : {}), run: { ...binDir(name, body), ...(clock ? { clock } : {}) }, ...(host?.waitOn ? { waitOn: host.waitOn } : {}) });
+        for (let silence = 0; host?.quiet && silence < 2; silence++) {
           // Once the stand-in has gone quiet and the adapter times its silence, the clock moves past the check's bound.
           const settled = ending.then(() => true, () => true);
-          while (!existsSync(marker) && !(await Promise.race([settled, new Promise((r) => setTimeout(r, 50, false))])));
+          let over = false;
+          while (!existsSync(marker) && !over) over = await Promise.race([settled, new Promise((r) => setTimeout(r, 50, false))]);
+          assert.ok(existsSync(marker), 'setup: the stand-in went quiet before the turn ended');
+          rmSync(marker);
           await Promise.race([clock.armed(), settled]);
           clock.advance(1_000 + HOST_SILENCE_MS);
         }
         const r = await ending;
-        if (host?.quiet) assert.ok(existsSync(marker), 'setup: the stand-in went quiet before the turn ended');
         failedForTheHost(r, why, host?.ran);
       });
     }
@@ -890,10 +901,14 @@ describe('live', { concurrency: true }, () => {
   describe('the stand-in app-server', { concurrency: true }, () => {
     // The adapter's own bound on a quiet host, on a clock the test moves: an exec Codex never answers fails the turn when
     // the clock reaches HOST_SILENCE_MS past the script's yield, and not a millisecond before.
-    test("an exec Codex leaves unanswered fails the turn once the adapter's clock is HOST_SILENCE_MS past its yield, never before", { timeout: STAND_IN_LIMIT_MS }, async () => {
+    test("execs Codex leaves unanswered fail the turn once the adapter's clock is HOST_SILENCE_MS past the second one's yield, never before", { timeout: STAND_IN_LIMIT_MS }, async () => {
       const clock = manualClock();
       const yieldMs = 1_000;
-      const ending = turn({ model: 'luna-test', script: `// @exec: {"yield_time_ms": ${yieldMs}}\n${JSON.stringify([{ hang: true }])}`, run: { ...STAND_IN, clock } });
+      const script = `// @exec: {"yield_time_ms": ${yieldMs}}\n${JSON.stringify([{ hang: true }])}`;
+      const ending = turn({ model: 'luna-test', script, more: [script], run: { ...STAND_IN, clock } });
+      await clock.armed();
+      // The first silence: app-server is started anew, and the model's next exec is timed the same.
+      clock.advance(yieldMs + HOST_SILENCE_MS);
       await clock.armed();
       clock.advance(yieldMs + HOST_SILENCE_MS - 1);
       const early = await Promise.race([ending.then(() => 'ended'), new Promise((r) => setTimeout(r, 1_000, 'open'))]);
@@ -908,14 +923,20 @@ describe('live', { concurrency: true }, () => {
       const clock = manualClock();
       const idleClock = manualClock();
       const yieldMs = CODEX_IDLE_MS;
-      const ending = turn({ model: 'luna-test', script: `// @exec: {"yield_time_ms": ${yieldMs}}\n${JSON.stringify([{ hang: true }])}`, run: { ...STAND_IN, clock, idleClock } });
+      const script = `// @exec: {"yield_time_ms": ${yieldMs}}\n${JSON.stringify([{ hang: true }])}`;
+      // The second silent script yields at once: the clock has moved through the invocation's time by then.
+      const short = `// @exec: {"yield_time_ms": 0}\n${JSON.stringify([{ hang: true }])}`;
+      const ending = turn({ model: 'luna-test', script, more: [short], run: { ...STAND_IN, clock, idleClock } });
       await clock.armed();
       const both = (ms) => (idleClock.advance(ms), clock.advance(ms));
       both(yieldMs + HOST_SILENCE_MS - 1);
       const early = await Promise.race([ending.then((r) => `ended: ${r.error ?? r.status}`), new Promise((r) => setTimeout(r, 1_000, 'open'))]);
       assert.equal(early, 'open', "the turn ended before the host's allowed silence, on Codex's quiet bound");
+      assert.equal(clock.fired(), 0, "the host's silence passed a millisecond early");
       both(1);
-      failedForTheHost(await ending, new RegExp(`^codex-code-mode-host did not run the model's script: the host left it unanswered for ${Math.round((yieldMs + HOST_SILENCE_MS) / 1000)} s$`));
+      await clock.armed();
+      both(HOST_SILENCE_MS);
+      failedForTheHost(await ending, new RegExp(`^codex-code-mode-host did not run the model's script: the host left it unanswered for ${Math.round(HOST_SILENCE_MS / 1000)} s$`));
     });
 
     test('the code-mode host turned off: the exec Codex answers "code-mode host is disabled" fails the turn, naming the host', { timeout: STAND_IN_LIMIT_MS }, async () => {
@@ -968,7 +989,7 @@ test('the binary these tests need is here', { skip: env.AGENTRUN_CODEX_REQUIRE_B
 
 // Pure: what the host said, read off app-server's stderr as Codex logs it (CODEX_LOG_FILTER): its last distinct lines, capped.
 test("hostSaid reads the host's stderr lines off Codex's log, its last distinct ones, capped; nothing when it said nothing", () => {
-  assert.equal(CODEX_LOG_FILTER, 'error,codex_core::code_mode_host=debug', "Codex's own default (errors), and the host's stderr");
+  assert.equal(CODEX_LOG_FILTER, 'error,codex_core::code_mode_host=debug,codex_otel.trace_safe=info,codex_code_mode::timing=info', "Codex's own default (errors), the host's stderr, and the lines that name a call's cell");
   const line = (words) => `2026-12-11T14:13:29.582182Z DEBUG codex_core::code_mode_host: code-mode host stderr: ${words}`;
   const err = '2026-12-11T14:13:29.597948Z ERROR codex_core::tools::router: error=gRPC code-mode session opening failed';
   assert.equal(hostSaid(''), undefined);

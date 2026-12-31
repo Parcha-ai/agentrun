@@ -703,6 +703,27 @@ test("on Codex, a script that failed reads failed on its exec's result row, as a
   assert.equal(nested?.tool_status, "success", "the call that ran before the error still reads ok");
 });
 
+test("on Codex, a code-mode host gone silent ends its script, not the run: the script's computer call is not made again, the model is told of it, and the run ends well", async (t) => {
+  const usage = { input_tokens: 100, output_tokens: 10, input_tokens_details: { cached_tokens: 0 } };
+  const sse = (item) => new Response([item, { type: "response.completed", response: { id: "resp", object: "response", status: "completed", usage } }].map((event) => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join(""), { status: 200, headers: { "content-type": "text/event-stream" } });
+  const asked = [];
+  const calls = [{ tool: "computer_op", args: { op: "apps.list", args: {} } }, { answer: "gRPC code-mode host timed out waiting for execution response" }];
+  const fetch = async (_url, init = {}) => {
+    const input = JSON.stringify(JSON.parse(String(init.body ?? "{}")).input ?? []);
+    asked.push(input);
+    if (!input.includes("custom_tool_call")) return sse({ type: "response.output_item.done", output_index: 0, item: { type: "custom_tool_call", id: "ctc_1", call_id: "call_exec", name: "exec", input: JSON.stringify(calls), status: "completed" } });
+    // Codex gave up on the host by itself and asked again at once; the harness ends it while the model is still on that request.
+    if (!input.includes("did not finish")) return new Promise((_, no) => init.signal?.addEventListener("abort", () => no(init.signal.reason), { once: true }));
+    return sse({ type: "response.output_text.delta", item_id: "m_2", output_index: 0, content_index: 0, delta: "done" });
+  };
+  const { computer, server } = await codexRun(t, [], { fetch });
+  assert.deepEqual(methodsOf(computer).filter((method) => method === "apps.list"), ["apps.list"], "the call reached the computer once");
+  assert.match(asked.at(-1), /did not finish: its runtime stopped answering and was started anew.*1\. computer_op completed/, "the model is told, with what ran");
+  const rows = await runTimeline(server, "run-1", ctx);
+  const result = rows.find((row) => row.kind === "tool_result" && row.tool_use_id === "call_exec");
+  assert.equal(result?.tool_status, "failed", `the silent script's row reads failed: ${rowsSeen(rows)}`);
+});
+
 test("on Codex, a script whose shell.run parked on a person's approval and ran once allowed: the exec ends after its call's rows, read as stopped and resumed, never failed, as a codemode script that parked reads on pi", async (t) => {
   const { runners } = await stores({ runners: 1 });
   const folder = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "codemode-computer-codex-gate-"));

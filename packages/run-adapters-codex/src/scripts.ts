@@ -2,16 +2,19 @@
 //
 // A host tool a code-mode model's script calls arrives on the app-server's stream as a call under an id of Codex's own
 // (`exec-<uuid>`) that carries no parent, no cell and no `exec` id, and the rollout holds no line for it until after it is
-// answered. So the call is tied to the one script that can be running, and that is read from two places that cannot be
-// ahead of Codex:
+// answered. So the call is tied to the one script that can be running, and that is read from places that cannot be ahead of
+// Codex:
 //  - the rollout: an `exec` call line opens a script, and it stays open until Codex's answer says it finished: its own, or,
 //    when that says "Script running with cell ID N" (it yielded and went on), the output of the `wait` that finishes cell N.
 //    What the script's `notify()` puts under the exec's call id (NOTIFIED) is the script's own words, never Codex's answer;
 //  - the model proxy: the `exec` the latest answer carried, which it read before Codex had that part of the answer, so
 //    before the `exec`'s line could be in the rollout.
-// One script is live at a time: the proxy asks for no parallel calls, and an `exec` the model writes while a cell still runs
-// reaches Codex as heldScript's words alone, so the script the model wrote never starts. Were two live all the same, a nested
-// call could not be told from the other's.
+// One script is live at a time, as a rule: the proxy asks for no parallel calls, and an `exec` the model writes once a cell
+// has yielded reaches Codex as heldScript's words alone, so the script the model wrote never starts. Two can still be live
+// (an answer carried two `exec`s, and one yielded). Which of them made a call is then read from a third place, Codex's log
+// on app-server's stderr (codexCellLine): it names the cell of each nested call before it asks for it, and the cell of each
+// `exec` once that yields or ends, as the rollout's "Script running with cell ID N" does. Where those do not settle it, the
+// call is declined, never guessed.
 import { HOST_RESULT_MAX_CHARS } from "@parcha/agentrun-kernel";
 import type { DriveContext } from "@parcha/agentrun-kernel/kernel";
 import type { CutSpan } from "@parcha/agentrun-kernel";
@@ -25,9 +28,26 @@ export const NESTED_CALL = /^exec-[0-9a-f-]{36}$/;
  *  no script can be told from it. It counts as a script of its own, one that is never in the log. */
 export const UNWATCHED = "(unwatched answer)";
 
-/** What to do with a nested call: run it under `exec`; hold it until `exec`'s line is in the rollout; refuse it, as two scripts
- *  are live; or hold it, as no script is known yet. */
-export type Tie = { kind: "tied"; exec: string } | { kind: "held"; exec: string } | { kind: "ambiguous"; live: string[] } | { kind: "none" };
+/** What to do with a nested call: run it under `exec`; hold it until `exec`'s line is in the rollout; refuse it, as more than
+ *  one live script could have made it (`open`: the cells of those that yielded and still run, as the model knows them); or hold
+ *  it, as no script is known yet. */
+export type Tie = { kind: "tied"; exec: string } | { kind: "held"; exec: string } | { kind: "ambiguous"; live: string[]; open: string[] } | { kind: "none" };
+
+/** The app-server log targets that name a call's cell, added to its log filter (harness.ts CODEX_LOG_FILTER). Their lines are
+ *  read for that and kept out of what app-server's stderr says (host/machine.ts). */
+export const CODEX_CELL_LOG = "codex_otel.trace_safe=info,codex_code_mode::timing=info";
+const CELL_TARGET = /^\d{4}-\d\d-\d\dT\S+\s+(?:TRACE|DEBUG|INFO|WARN|ERROR) codex_(?:otel\.trace_safe|code_mode::timing): /;
+const NESTED_CELL = / call_id="(exec-[0-9a-f-]{36})" .*?tool_source="code_mode" cell\.id="([^"]+)"/;
+const EXEC_CELL = / call_id=(\S+) cell_id="([^"]+)" tool_name="exec" /;
+
+/** What a line of app-server's stderr names, as Codex 0.180.0 writes it: a call and its cell (a nested call's, or an `exec`'s);
+ *  null for any other line of those targets; undefined for a line that is not of them. test/code-mode-open-script.test.mjs
+ *  runs the pinned binary, so a release that rewords them fails there. */
+export function codexCellLine(line: string): { id: string; cell: string } | null | undefined {
+  if (!CELL_TARGET.test(line)) return undefined;
+  const said = NESTED_CELL.exec(line) ?? EXEC_CELL.exec(line);
+  return said ? { id: said[1]!, cell: said[2]! } : null;
+}
 
 /** What a rollout line says of a script: its `exec` line opened it (`input`, the script; `yieldMs`, how long Codex waits on
  *  it before it yields); it yielded (`cell`: its exec's output, or a `wait`'s, said "Script running with cell ID N"); a `wait`
@@ -97,6 +117,11 @@ export const scriptStatusSaid = (status: string): boolean =>
 const HOST_ENDED = /^(?:gRPC code-mode (?:execution(?: starting event)? failed: .*(?:transport|h2 protocol|connection)|(?:execution outcome|wait|session lease|tool subscription) failed: |(?:session lease|tool subscription) closed unexpectedly|session closed)|exec runtime ended unexpectedly)/;
 /** Codex's answer to the first exec or wait after the host's process ended: nothing of it ran, and the next exec has a new host. */
 const HOST_REPLACED = /^The exec runtime was replaced\./;
+/** Codex's answers when it gave up on a host that left it unanswered (0.180.0): the script did not finish, and the next one
+ *  has a new runtime. The harness treats it as its own bound on a silent host passing (CodeModeDeps.hostFailed). */
+const HOST_QUIET = /^gRPC code-mode host timed out waiting for /;
+/** Whether Codex's answer is that it gave up on a silent host (HOST_QUIET). */
+export const silentHost = (answer: string): boolean => HOST_QUIET.test(answer);
 /** Codex's answers to an exec whose stream ended before the host said anything of it: a host that exited right there, or one that
  *  runs on and answered badly. The words are the same, so they count as a lost script only once the host is known to be gone
  *  (CodeModeDeps' machine, SessionMachine.hostGone). */
@@ -157,6 +182,8 @@ export class Scripts {
   private readonly done = new Set<string>();
   /** The cell each `wait` call in the rollout resumes. */
   private readonly waitsOn = new Map<string, string>();
+  /** The cell each `exec` of this Codex yielded on, kept once it has finished. */
+  private readonly cells = new Map<string, string>();
 
   /** `gone`: whether the host of the answer with this call id is known to have exited (UNCLEAR_END); undefined, not looked at yet. */
   constructor(private readonly gone: (answer: string) => boolean | undefined = () => false) {}
@@ -185,6 +212,7 @@ export class Scripts {
       if (at < 0) return undefined;
       if (!running) return this.finish(at, p.output, id);
       this.open[at]!.cell = running[1]!;
+      this.cells.set(id, running[1]!);
       return { kind: "yielded", exec: id, cell: running[1]! };
     } else if (p.type === "function_call" && p.name === "wait") {
       try {
@@ -216,7 +244,7 @@ export class Scripts {
     const known = unclearEnd(status) ? this.gone(answer) : undefined;
     const words = known ? LOST_SCRIPT : lostScript(status);
     if (words !== undefined && this.lostOne()) return { kind: "finished", exec, output: words, failed: true };
-    return { kind: "finished", exec, output: textOf(output), failed: false, unrun: status, ...(unclearEnd(status) && known === undefined ? { unclear: answer } : {}) };
+    return { kind: "finished", exec, output: textOf(output), failed: silentHost(status), unrun: status, ...(unclearEnd(status) && known === undefined ? { unclear: answer } : {}) };
   }
 
   /** One more script lost with its host: whether the turn may go on (LOST_IN_A_ROW). */
@@ -227,6 +255,8 @@ export class Scripts {
   /** The lines read so far are an earlier Codex's: a script that yielded there runs no more, so no nested call is its, though
    *  its end is still to be told (a `wait` finds its cell gone). One that never yielded is answered by the recovery. */
   restored(): void {
+    // The next Codex counts its cells from 1 again.
+    this.cells.clear();
     for (const script of this.open) if (script.cell !== undefined) script.gone = true;
   }
 
@@ -239,6 +269,11 @@ export class Scripts {
   /** The unfinished `exec` that yielded on cell `cell`, if any: the last one, as each Codex counts its cells from 1. */
   execOn(cell: string): string | undefined {
     return this.open.findLast((x) => x.cell === cell)?.exec;
+  }
+
+  /** The cell this Codex's `exec` yielded on, if it did. */
+  yieldedOn(exec: string): string | undefined {
+    return this.cells.get(exec);
   }
 
   /** The script of an unfinished `exec` whose line the rollout holds; none for any other. */
@@ -254,12 +289,22 @@ export class Scripts {
     return live;
   }
 
-  /** What to do with a nested call now, given the exec the proxy announced and whether a call id is in the rollout. */
-  tie(announced: string | undefined, logged: (callId: string) => boolean): Tie {
+  /** What to do with a nested call now, given the exec the proxy announced, whether a call id is in the rollout, and, when
+   *  `call` is the nested call's id, the cell Codex has named for it or for an `exec` (`cellOf`). A call with a cell is the
+   *  script's on that cell; with none known there, the only live script that has no cell yet. */
+  tie(announced: string | undefined, logged: (callId: string) => boolean, call?: string, cellOf?: (id: string) => string | undefined): Tie {
     const live = this.live(announced);
-    if (live.length > 1) return { kind: "ambiguous", live };
-    if (live.length === 0) return { kind: "none" };
-    return logged(live[0]!) ? { kind: "tied", exec: live[0]! } : { kind: "held", exec: live[0]! };
+    const known = (exec: string) => this.cells.get(exec) ?? cellOf?.(exec);
+    const to = (exec: string): Tie => (logged(exec) ? { kind: "tied", exec } : { kind: "held", exec });
+    const ambiguous = (): Tie => ({ kind: "ambiguous", live, open: this.open.flatMap(({ cell, gone }) => (cell !== undefined && !gone ? [cell] : [])) });
+    const cell = call === undefined ? undefined : cellOf?.(call);
+    if (cell === undefined) return live.length > 1 ? ambiguous() : live.length === 0 ? { kind: "none" } : to(live[0]!);
+    const named = [...new Set([...live, ...this.done])].filter((exec) => known(exec) === cell);
+    if (named.length) return named.length === 1 ? to(named[0]!) : ambiguous();
+    const untold = live.filter((exec) => known(exec) === undefined);
+    if (untold.length === 0) return { kind: "none" };
+    // An answer not watched to its end (UNWATCHED) may have carried the script that called.
+    return untold.length === 1 && (live.length === 1 || !live.includes(UNWATCHED)) ? to(untold[0]!) : ambiguous();
   }
 }
 
@@ -566,6 +611,36 @@ export function cutOffText(scripts: readonly { cell: string; facts: readonly Nes
     ...each.map(({ cell, told }) => `The script you left running in cell ${cell} is not running now, and wait cannot reach it. ${told.length ? `The tool calls it had made, in order:\n${told.map((t) => lineOf(t, cap, budget?.crosses)).join("\n")}\nNo later call of it was made.` : "No tool call it made is on record."}`),
     "What those calls answered is not shown here. If something of the work is still to be done, send a new exec for that part alone, and never make a completed call again that changed something.",
   ].join("\n\n"), budget).output;
+}
+
+/** What the model reads of a script whose runtime stopped answering (CodeModeDeps.hostFailed), `cell` the cell it yielded on,
+ *  if it did: that it did not finish, and its calls on record, each with what it came to. None is made again. `loose`: as
+ *  execRecovery's. */
+export function silentScript(cell: string | undefined, facts: readonly NestedFact[], loose: readonly NestedFact[] = [], budget?: CutBudget): Recovered {
+  const told = [...facts, ...loose].map((fact, i) => describeCall(fact, `${i + 1}. ${fact.tool}`, budget));
+  return fitted(told, (cap) => (told.length
+    ? `${silentOpener(cell)} Its tool calls on record, in order:\n${told.map((t) => lineOf(t, cap, budget?.crosses)).join("\n")}\nNever make a completed call again if it changed something. To go on, send a new exec for what is left.`
+    : `${silentOpener(cell)} No tool call of it is on record. To go on, send a new exec for what is left.`), budget);
+}
+const silentOpener = (cell: string | undefined): string =>
+  `The script${cell === undefined ? "" : ` in cell ${cell}`} did not finish: its runtime stopped answering and was started anew. Stored values and running cells are gone, and nothing was run again.`;
+
+/** The same, for a script Codex had already answered in its own words: in the harness's, with no result or error quoted
+ *  (cutOffText). */
+export function silentText(scripts: readonly { cell?: string; facts: readonly NestedFact[] }[], budget?: CutBudget): string {
+  const each = scripts.map(({ cell, facts }) => ({ cell, told: facts.map((fact, i) => withoutText(describeCall(fact, `${i + 1}. ${fact.tool}`))) }));
+  return fitted(each.flatMap((one) => one.told), (cap) => [
+    ...each.map(({ cell, told }) => `${silentOpener(cell)} ${told.length ? `Its tool calls on record, in order:\n${told.map((t) => lineOf(t, cap, budget?.crosses)).join("\n")}` : "No tool call of it is on record."}`),
+    "Never make a completed call again if it changed something. To go on, send a new exec for what is left.",
+  ].join("\n\n"), budget).output;
+}
+
+/** What the model is answered for a nested call that could not be tied while scripts it knows by cell stay open: the call did
+ *  not run, and ending them leaves one script, whose calls can be told. */
+export function openScriptText(cells: readonly string[]): string {
+  const names = cells.map((cell) => JSON.stringify(cell));
+  const [which, them] = cells.length > 1 ? [`the scripts in cells ${cells.join(" and ")} are`, "them"] : [`the script in cell ${cells[0]} is`, "it"];
+  return `Not run: ${which} still open, and which script made this call cannot be told, so nothing of it happened. End the open ${cells.length > 1 ? "scripts" : "script"} first: call wait with cell_id ${names.join(", then ")} until ${cells.length > 1 ? "each ends" : "it ends"}, or with terminate set to true to stop ${them}. Then make this call again.`;
 }
 
 /** The text of a tool's recorded output (a string, or `{ text }` with images). */

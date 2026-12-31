@@ -30,7 +30,7 @@ import type { CapCut } from "@parcha/agentrun-kernel";
 import { type CodexEgress, EgressRefused, endInJail, jailed, jailRefused } from "./egress.js";
 import { type Announce, codexPolicy, withWebSearches } from "./policy.js";
 import type { TomlValue } from "../config.js";
-import { UNWATCHED } from "../scripts.js";
+import { codexCellLine, UNWATCHED } from "../scripts.js";
 import { type CodexCommand, MODEL_CATALOG_FILE, patchlessCatalog } from "../catalog.js";
 import { readStateSeed } from "../state-seed.js";
 
@@ -38,6 +38,35 @@ import { readStateSeed } from "../state-seed.js";
 export const INHERITED_ENV = Object.freeze(["PATH", "LANG", "TZ"] as const);
 const DIRS: readonly CacheDir[] = ["home", "config", "codex-home", "tmp", "cache"];
 const STDERR_TAIL = 8 * 1024;
+/** The most calls whose cell is kept (MachineCells): the oldest go first. */
+const CELLS_KEPT = 65_536;
+
+/** app-server's stderr as its lines come: the tail of what it says, and, apart from it, the call and cell each line of
+ *  Codex's cell log names (scripts.ts codexCellLine), which `named` is told. */
+function stderrReader(named: (id: string, cell: string) => void) {
+  let tail = "";
+  let part = "";
+  const say = (text: string) => void (tail = (tail + text).slice(-STDERR_TAIL));
+  return {
+    push(chunk: string): void {
+      const lines = (part + chunk).split("\n");
+      part = lines.pop()!;
+      for (const line of lines) {
+        const said = codexCellLine(line);
+        if (said === undefined) say(`${line}\n`);
+        else if (said) named(said.id, said.cell);
+      }
+      // A line with no end in sight is none of the cell log's.
+      if (part.length > STDERR_TAIL) {
+        say(part);
+        part = "";
+      }
+    },
+    /** What was said apart from the cell log, a line still being written included. */
+    tail: (): string => (codexCellLine(part) === undefined ? (tail + part).slice(-STDERR_TAIL) : tail),
+    add: say,
+  };
+}
 
 /** One of a session's private directories under its own directory `dir`, where the local machine makes it. */
 export const sessionDir = (dir: string, which: CacheDir): string => join(normalize(dir), which);
@@ -180,7 +209,7 @@ const holdsStops = () => (canHoldStops ??= process.platform === "linux" && spawn
 
 /** Start a child of the session, ended when this process ends. Its git stops at `ceiling` (the session's directory): it never looks for a repository
  *  above the session, in a parent the model could write, whose branch and remote would otherwise reach the records. */
-function start(options: MachineSpawn, from: Readonly<Record<string, string | undefined>>, cwd: string, ceiling: string, { confine, parentWatch: watch, egress }: Pick<LocalMachineOptions, "confine" | "parentWatch" | "egress">, admit?: (pid: number | Promise<number | undefined>) => void, port?: number): SessionProcess {
+function start(options: MachineSpawn, from: Readonly<Record<string, string | undefined>>, cwd: string, ceiling: string, { confine, parentWatch: watch, egress }: Pick<LocalMachineOptions, "confine" | "parentWatch" | "egress">, admit?: (pid: number | Promise<number | undefined>) => void, port?: number, named: (id: string, cell: string) => void = () => {}): SessionProcess {
   // The watch is inside the confinement, so it is set after any switch of user the prefix makes.
   const held = Boolean(options.holdStops) && holdsStops();
   const own = { command: options.command, args: options.args ?? [] };
@@ -198,16 +227,14 @@ function start(options: MachineSpawn, from: Readonly<Record<string, string | und
   // process Codex runs in, under the parent watch (watchedProcessOf: the same pid under setpriv, the shim's child under
   // the shim), or the jail's child.
   if (child.pid !== undefined) admit?.(egress ? childRunning(child.pid, own.command) : watchedProcessOf(child.pid, watch));
-  let stderr = "";
+  const stderr = stderrReader(named);
   child.stderr!.setEncoding("utf8");
-  child.stderr!.on("data", (chunk: string) => {
-    stderr = (stderr + chunk).slice(-STDERR_TAIL);
-  });
+  child.stderr!.on("data", (chunk: string) => stderr.push(chunk));
   child.stdin!.on("error", () => {});
   let done = false;
   const exited = new Promise<{ code: number | null; signal: string | null }>((resolve) => {
     child.once("error", (err) => {
-      stderr = (stderr + `\n${String(err.message)}`).slice(-STDERR_TAIL);
+      stderr.add(`\n${String(err.message)}`);
       done = true;
       resolve({ code: null, signal: null });
     });
@@ -245,7 +272,7 @@ function start(options: MachineSpawn, from: Readonly<Record<string, string | und
     end: () => child.stdin!.end(),
     lines: () => reader[Symbol.asyncIterator]() as unknown as AsyncIterable<string> & AsyncIterator<string>,
     exited,
-    stderrTail: () => stderr,
+    stderrTail: () => stderr.tail(),
     alive: () => !done,
     kill,
   };
@@ -596,6 +623,12 @@ export function localMachine(options: LocalMachineOptions): AcquireMachine {
     let closed = false;
     // The process of the app-server spawned last, whose child the code-mode host is.
     let codexPid: number | Promise<number | undefined> | undefined;
+    /** The cell of each call Codex's log has named (SessionMachine.cellOf). */
+    const cells = new Map<string, string>();
+    const named = (id: string, cell: string) => {
+      cells.set(id, cell);
+      if (cells.size > CELLS_KEPT) cells.delete(cells.keys().next().value!);
+    };
 
     const machine: SessionMachine = {
       sessionId: ctx.runId,
@@ -608,6 +641,7 @@ export function localMachine(options: LocalMachineOptions): AcquireMachine {
       ...(options.subagents ? { thread: (id: string) => ({ ...machine, ...threadOf(id).reads }) } : {}),
       onCut: (listener) => void cutListeners.push(listener),
       onModelInflight: (listener) => void inflightListeners.push(listener),
+      cellOf: (id) => cells.get(id),
       hostGone: async () => {
         const pid = await codexPid;
         const child = pid === undefined ? "unknown" : await childOf(pid);
@@ -631,7 +665,7 @@ export function localMachine(options: LocalMachineOptions): AcquireMachine {
           proxy.admitProcess(pid);
           // app-server alone runs the turns: never the sandbox's self-test.
           if (spawnOptions.args?.includes("app-server")) codexPid = pid;
-        }, Number(new URL(proxy.url).port)), ctx.signal);
+        }, Number(new URL(proxy.url).port), named), ctx.signal);
         children.add(proc);
         void proc.exited.then((exit) => {
           children.delete(proc);
