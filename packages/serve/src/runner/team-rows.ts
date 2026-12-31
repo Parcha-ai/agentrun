@@ -28,6 +28,7 @@ import { teamListOf } from "../team-list.js";
 import { moreThan } from "../team-rights.js";
 import { loadToolSettings } from "../tool-plane.js";
 import { permissionOf, type PermissionSettings } from "../tool-gate.js";
+import { signInReads } from "../sign-ins-store.js";
 import { endWorker, teamRows } from "../team-stop.js";
 import { workerOf } from "../team-proof.js";
 import { isObject, type Json } from "../validate.js";
@@ -113,7 +114,7 @@ export function saidIn(record: readonly EntryLike[]): Said {
 /** Run `runId`'s cut: its own secrets and this server's, as every read of that run is cut of. */
 async function heldOf(deps: TeamDeps, runId: string): Promise<RunCut> {
   const secrets = await storeSecrets(deps.store, deps.sealKey, deps.data);
-  return runCutValues({ serverSecrets: () => secrets, sealKey: deps.sealKey }, deps.store, runId);
+  return runCutValues({ serverSecrets: () => secrets, sealKey: deps.sealKey, ...(deps.sealKey ? { signIns: signInReads(deps.store, deps.sealKey) } : {}) }, deps.store, runId);
 }
 
 /** What cuts words and names of run `runId`; a file's text is cut by fileUnderCut. */
@@ -298,6 +299,10 @@ async function start(deps: TeamDeps, run: TeamRun, args: Record<string, unknown>
     const over = await overCap(store, run.runId, run.money, limit, workers, now);
     if (over) return refuse(over);
   }
+  // The name is shown on both runs and to the whole team.
+  const held = await heldOf(deps, run.runId);
+  if (held === "unreadable") return refuse("not started: what has to stay out of a worker's name can't be read just now.");
+  if (cutFileText(name, held.values) !== name) return refuse("not started: that name holds a value that is kept secret. Give the worker another name.");
   if (await stopping(store, run.runId, now)) return refuse("you are being stopped: nothing starts.");
   const woken = await ensureTeamWake(store, run);
   const target = { kind: "start_run", agent_id: agentId, input: { content }, ...(limit != null ? { max_cost_usd: limit } : {}), team: { lead: run.runId, name, revision_id: theirs.id, ...(launch.raises === "never" ? { raises: "never" } : {}), ...(launch.subagents?.enabled === false ? { subagents: "off" } : {}) } };
