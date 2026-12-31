@@ -11,7 +11,7 @@ on a separate board after a crossing.
 
 Use Node 24.22.3 or newer. Follow the [checkout and pnpm setup](../../docs/examples.md#run-the-support-example) through
 `pnpm install --frozen-lockfile`. To use just the example in an empty private
-folder, copy `bridge.mjs` there and run `npm install ws@8.23.1`. Skip the `cd` below in that case.
+folder, copy `bridge.mjs` there and run `npm install ws@8.23.4`. Skip the `cd` below in that case.
 
 1. Ask the installation operator to enable a `thermometer.v1` reservation
    as described in [the server guide](../../packages/serve/README.md#multiple-reservations-and-event-only-devices).
