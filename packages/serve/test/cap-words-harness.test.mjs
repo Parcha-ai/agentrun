@@ -22,7 +22,7 @@ import { sendCommand } from "../dist/runner/commands.js";
 import { openSqliteStore } from "../dist/store/index.js";
 import { timelineOf } from "../dist/timeline/index.js";
 import { rootEntries } from "./adapter-pi-cap-support.mjs";
-import { STEADY_LEASE, until } from "./runner-support.mjs";
+import { runsOfLoops, STEADY_LEASE, until } from "./runner-support.mjs";
 
 const { AGENTRUN_TEST_GROK: GROK, AGENTRUN_TEST_MUSE: MUSE } = process.env;
 const echo = { name: "echo", description: "Echo the text back.", inputSchema: { type: "object", properties: { text: { type: "string" } } }, replay: "never", call: async () => ({ text: "ECHOED" }) };
@@ -75,15 +75,24 @@ async function serverOf(t, agent, { rates, capUsd, step, within = 60_000 }) {
   const server = await openSqliteStore({ dataDir: dir, role: "server", now });
   const store = await openSqliteStore({ dataDir: dir, role: "runner", now });
   const runners = [];
+  const runs = runsOfLoops();
+  // The loops the runner at work has made, and those of the runners lost: stopped at the end, as a process's death would.
+  let made = [];
+  const dead = [];
   t.after(async () => {
     await Promise.all(runners.map((runner) => runner.close().catch(() => {})));
     await origin.close();
-    await store.close().catch(() => {});
-    await server.close().catch(() => {});
-    // A lost runner leaves its work folder sealed.
-    execFileSync("chmod", ["-R", "u+rwX", dir]);
-    // Its program may still write there for a moment.
-    rmSync(dir, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
+    await Promise.all(dead.map((loop) => loop.stop({ kind: "shutdown" }).catch(() => {})));
+    try {
+      await runs.ended();
+    } finally {
+      await store.close().catch(() => {});
+      await server.close().catch(() => {});
+      // A lost runner leaves its work folder sealed.
+      execFileSync("chmod", ["-R", "u+rwX", dir]);
+      // Its program may still write there for a moment.
+      rmSync(dir, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
+    }
   });
   await server.agents.create({ id: "agent-1", name: "Cap" }, { id: "rev-1", kind: "agentic", body: {} });
   const start = (id) => server.runs.create({ id, agentId: "agent-1", revisionId: "rev-1" });
@@ -96,11 +105,18 @@ async function serverOf(t, agent, { rates, capUsd, step, within = 60_000 }) {
     cap: { capUsd, park: (refusal, now) => cap.parkOf(refusal, now), checkRaise: cap.checkRaise, followUpOf: cap.followUpOf },
     runCap: { capUsd: () => capUsd, modelOf: (id) => ({ id, api: agent.api, price: rates, outputCeiling: 4_000, reasoning: true }) },
   }));
-  const run = () => runners.push(startRunner({ store, createLoop: loopOf(adapterOf(runners.length + 1)), name: `runner-${runners.length + 1}`, ...STEADY_LEASE, pollMs: 20, commandPollMs: 30 }));
+  const tracked = (createLoop) => (deps) => {
+    const loop = createLoop(deps);
+    made.push(loop);
+    return loop;
+  };
+  const run = () => runners.push(startRunner({ store, createLoop: runs.of(tracked(loopOf(adapterOf(runners.length + 1)))), name: `runner-${runners.length + 1}`, ...STEADY_LEASE, pollMs: 20, commandPollMs: 30 }));
   run();
   /** The run's runner is lost, its lease over at once, and another takes the run. */
   const lose = () => {
     runners.at(-1).kill();
+    dead.push(...made);
+    made = [];
     clock.skewMs += STEADY_LEASE.leaseMs * 2;
     run();
   };

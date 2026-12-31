@@ -2086,9 +2086,11 @@ const WAKE_HELD: Json = { type: "boolean", enum: [true], "x-agentrun-serve": "wa
 const RUN_WAKE_HELD: Json = { ...(WAKE_HELD as object), description: "`true` on a run whose turn was interrupted (`pending` kind `stopped`, with no `broke_off` and no `reason`) while a wake it set on itself stands: that wake opens nothing until a person writes to the run. Absent otherwise, also once that wake's time has passed." };
 /** runwake/1: on Run and on RunSummary alike (run-wake-view.ts). */
 const RUN_WAKE_MISSED: Json = {
-  ...closed({
+  ...closedWith({
     at: { type: "string", format: "date-time", description: "When the wake was due; for one turned off with its agent's archive that had no one time, when that was." },
     reason: { type: "string", description: "Why it did not wake the run: a sentence, or the `code` the launch hook's host refused it with. Cut of every secret." },
+  }, {
+    workers: { type: "array", items: { type: "string" }, minItems: 1, description: "Of the wake that brings a lead its workers' news: the names of the workers whose news it held." },
   }),
   description: "On a completed run whose newest wake came due and opened no turn. Also on one whose newest wake waited for a pull request until its `until` and heard nothing of it: `at` is that time. And, from the archive on, on one whose agent was archived while it slept. Gone once the run goes on, with a person's message or another wake. It may stand beside `wake`, when another one is still to come. Absent when none was missed: one a person removed, turned off, or ended with the run is not. Absent too on a server without AGENTRUN_RUN_WAKES=1.",
   "x-agentrun-serve": "runwake/1",
@@ -2100,6 +2102,7 @@ const RUN_TEAM: Json = {
   minProperties: 1,
   properties: {
     workers: { type: "integer", minimum: 1, description: "On a lead: how many workers it has started that have a run, whether still open or ended. The runs themselves: GET /runs?label=started_by:<run_id>, those of them whose own `team.lead` is this run." },
+    waiting: { type: "integer", minimum: 1, description: "On a lead that is not at work: how many of its workers only their person can move on (a question, an approval, a spend cap, a sign-in). Absent while another of them is at work, starting or asleep on a wake of its own: the team goes on by itself then." },
     lead: { type: "string", description: "On a worker, with `name`: the run that started it." },
     name: { type: "string", description: "On a worker, with `lead`: its name in its lead's team." },
   },
@@ -6515,6 +6518,13 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
       }),
       "x-agentrun-serve": "refusedmessages/1",
     },
+    computer_silent: {
+      ...closed({
+        since: { type: "string", format: "date-time", description: "When the computer last answered." },
+      }),
+      description: "On the run read alone, never a list's or any other answer's: the run's computer has given no sign of life for a minute, and is being tried again. There while the run is `working` and a runner holds it; gone once the computer answers, another takes its place, or the turn ends. It changes nothing else: the run goes on, and is not to be started again for it.",
+      "x-agentrun-serve": "computersilent/1",
+    },
     approvals: { enum: ["ask", "never"], description: "Whether the run runs unattended: its revision's approvals, as it started (a run keeps the revision it started on). never: each tool that would ask was allowed at its gate, a deny still refused; ask: a tool set to ask parks it for an approval.", "x-agentrun-serve": "unattended/1" },
     last_progress_at: {
       type: ["string", "null"],
@@ -7245,6 +7255,7 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
     learning: { enum: [...LEARNING_MODES], description: "This server's learning switch (`--learning`): `on`, a run of an agent whose definition says `learning: true` starts from what its agent learned and adds to it; `off`, no run this server starts does, whatever its agent says, and its `learning` is null.", "x-agentrun-serve": "learning/1" },
     caller: { type: "boolean", description: "Whether GET /caller answers who opened a request (caller/1). Absent on an earlier server, which has no such route.", "x-agentrun-serve": "caller/1" },
     caller_revoke: { type: "boolean", description: "Whether DELETE /caller revokes the key that carries the request (caller/1), as `agentrun logout` asks it to. Absent on an earlier server, which has no such route.", "x-agentrun-serve": "caller/1" },
+    computer_silent: { type: "boolean", description: "Whether GET /runs/{id} says that a run's computer isn't answering (Run `computer_silent`). Absent on an earlier server, which says nothing of it.", "x-agentrun-serve": "computersilent/1" },
     model_key_spent_wait: { type: "boolean", description: "Whether POST /agents/{agent_id}/runs and POST /runs take `on_model_key_spent` (RunCreate `on_model_key_spent`). Absent on an earlier server, which refuses the field (422).", "x-agentrun-serve": "keyspent/1" },
     replay_only: { type: "boolean", description: "Whether POST /agents/{agent_id}/runs and POST /runs take `AgentRun-Replay-Only: true`: the create reads the answer its `Idempotency-Key` holds and starts nothing (replayonly/1). Absent on an earlier server, which ignores the header and treats the request as a create: check this before sending it.", "x-agentrun-serve": "replayonly/1" },
     tool_quotas: { type: "boolean", description: "Whether POST /agents/{agent_id}/runs and POST /runs take `tool_quotas` (RunCreate `tool_quotas`): an operator's limits on some of the run's tools, kept by its gate, served with `used` on the run read. Absent on an earlier server, which refuses the field (422).", "x-agentrun-serve": "toolquotas/1" },
