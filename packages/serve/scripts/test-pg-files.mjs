@@ -2,7 +2,7 @@
 import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 
-const HELPERS = /from (["'])\.\/(?:store-helpers|store-support|runner-support|store-target)\.mjs\1/;
+const HELPERS = /(?:from |import\()(["'])\.\/(?:store-helpers|store-support|runner-support|store-target)\.mjs\1/;
 
 /** Files that take something else from those helpers and open no store on Postgres: the job leaves them out. One that comes
  *  to open it leaves this list. A file that opens none and isn't here fails the job (test/store-target.mjs). */
@@ -12,20 +12,22 @@ export const NONE_OPENED = new Set([
   "background-end-final-sync", "cap-note-counted", "cap-unknown", "cap-words-harness", "cap-wrap-up",
   "checks-apart-run", "claude-run-attach", "client-hang-up", "codex-run-attach", "codex-run-wakes",
   "codex-seed-same-user", "composio-config-seal", "computer-held", "computer-janitor", "computer-live-http",
-  "computer-takeover-store", "final-sync-early-answer", "graph-redact", "host-model-login", "journal-big-writes",
+  "computer-takeover-store", "final-sync-early-answer", "graph-redact",
+  "held-computer-routes-contract", "held-live-usage", "host-model-login", "host-scope", "journal-big-writes",
   "learn-follow-up-cli", "learn-replay-api", "learn-reset-learning", "listener-takeover-contract", "mcp-allow-reads",
   "mcp-listing-fan-out", "mcp-meta", "mcp-pin-at-save", "mcp-shared-schema-harness", "native-end-controls",
   "operator-github", "otel-agent-name", "otel-endpoint-refused", "otel-request-spans", "output-limit-answer",
   "owned-computers", "pane-loop-layers", "parse-apart", "person-day", "pi-summary-copy-note", "planted-run-reads",
   "question-record", "remote-script", "replaced-process-cap", "run-allowances-used", "run-child-end-ledger-stop",
-  "run-egress", "run-end-repair", "run-end-teardown", "run-files-during-purge", "run-process-stop-signals",
+  "run-egress", "run-end-cost", "run-end-repair", "run-end-teardown", "run-files-during-purge", "run-process-stop-signals",
   "run-purge", "run-purge-bytes", "run-purge-usage", "run-recordings-read", "run-tools-cost",
   "runner-browser-computer", "runner-call-nodes", "runner-claim-affinity", "runner-close-hung-computer",
   "runner-failed-resume-computers", "runner-floor-hint", "runner-github-app-cli", "runner-keyed-learning",
   "runner-learning-claim-lost", "runner-learning-end-custody", "runner-live-redact", "runner-loop-flush",
-  "runner-loop-listeners", "runner-mcp-cli", "runner-mcp-real-gate", "runner-passes-run-on", "runner-process",
+  "runner-loop-listeners", "runner-mcp-cli", "runner-mcp-real-gate",
+  "runner-mode2-left-mount", "runner-passes-run-on", "runner-process",
   "runner-promote-replay", "runner-revoke-every-outcome", "runner-steer-before-ask", "runner-stop-supersede-paid",
-  "runner-support-within", "script-jail", "sdk-inbox-terminal", "sdk-usage", "sentry-dsn", "server-close-background",
+  "runner-support-within", "runner-wf-pause", "script-jail", "sdk-inbox-terminal", "sdk-usage", "sentry-dsn", "server-close-background",
   "server-reads-contract", "sign-ins-reads", "spend-cap", "sqlite-guard", "stats", "stop-ends-while-copying",
   "stop-signal-run", "stop-store-closed", "stopped-answer-told", "stopped-command-ends", "stopped-copy-run",
   "store-busy", "store-connection", "store-earlier-version", "store-flush", "store-gpu-deadlines",
