@@ -641,10 +641,11 @@ export const COMMANDS = [
         "enum": [
           "active",
           "review",
-          "needs_person"
+          "needs_person",
+          "wake_missed"
         ],
         "required": false,
-        "description": "active includes nonterminal executions and continuable stopped turns, including archived runs. review selects unarchived escalations and failures. needs_person lists unarchived waits for input, broken turns, paused workflows, failures, escalations and completed runs with a missed wake. It excludes deliberate stops and runs a wake can still open. With needs_person, `failed_since` leaves out failures from before a time. All scopes exclude imports and use keyset cursors bound to scope, agent, revision, label and `failed_since`. Cannot combine with status or archived. Page limit defaults to 50 (maximum 100). Omit scope for the ordinary history listing."
+        "description": "active includes nonterminal executions and continuable stopped turns, including archived runs. review selects unarchived escalations and failures. needs_person lists unarchived waits for input, broken turns, paused workflows, failures, escalations and completed runs with a missed wake. It excludes deliberate stops and runs a wake can still open. wake_missed lists the unarchived completed runs whose latest wake was missed (`wake_missed`), and that no wake can still open. needs_person and wake_missed can answer a short or empty page with a `next_cursor`: read on until it is null. With needs_person, `failed_since` leaves out failures from before a time. A server without a scope refuses it with 400. All scopes exclude imports and use keyset cursors bound to scope, agent, revision, label and `failed_since`. Cannot combine with status or archived. Page limit defaults to 50 (maximum 100). Omit scope for the ordinary history listing."
       },
       {
         "name": "failed_since",
@@ -4723,10 +4724,11 @@ export const COMMANDS = [
         "enum": [
           "active",
           "review",
-          "needs_person"
+          "needs_person",
+          "wake_missed"
         ],
         "required": false,
-        "description": "active includes nonterminal executions and continuable stopped turns, including archived runs. review selects unarchived escalations and failures. needs_person lists unarchived waits for input, broken turns, paused workflows, failures, escalations and completed runs with a missed wake. It excludes deliberate stops and runs a wake can still open. With needs_person, `failed_since` leaves out failures from before a time. All scopes exclude imports and use keyset cursors bound to scope, agent, revision, label and `failed_since`. Cannot combine with status or archived. Page limit defaults to 50 (maximum 100). Omit scope for the ordinary history listing."
+        "description": "active includes nonterminal executions and continuable stopped turns, including archived runs. review selects unarchived escalations and failures. needs_person lists unarchived waits for input, broken turns, paused workflows, failures, escalations and completed runs with a missed wake. It excludes deliberate stops and runs a wake can still open. wake_missed lists the unarchived completed runs whose latest wake was missed (`wake_missed`), and that no wake can still open. needs_person and wake_missed can answer a short or empty page with a `next_cursor`: read on until it is null. With needs_person, `failed_since` leaves out failures from before a time. A server without a scope refuses it with 400. All scopes exclude imports and use keyset cursors bound to scope, agent, revision, label and `failed_since`. Cannot combine with status or archived. Page limit defaults to 50 (maximum 100). Omit scope for the ordinary history listing."
       },
       {
         "name": "failed_since",
@@ -4848,7 +4850,7 @@ export const COMMANDS = [
         "name": "question_asked_at",
         "type": "string",
         "required": false,
-        "description": "The `asked_at` of the question this message answers, as the run's `pending` (kind `question`) read it: the message is sent only as that answer. While the run waits on another question, or on none (answered meanwhile, by this route or on its page, or it went on), it is 412 `precondition_failed` with `details.reason` `question_not_pending` and `details.question_asked_at` the question it waits on now (null for none), and nothing is written. Checked in the same turn as the message's write on this server, so two answers to one question sent to it at once write one. A client that answers a form for the question sends it, so its answer never lands as a steer or a follow-up. 422 `input_invalid` at `question_asked_at` for a value that is not a non-empty string, or beside `trigger_firing`."
+        "description": "The `asked_at` of the question this message answers, as the run's `pending` (kind `question`, or `stopped` with `pause`) read it: the message is sent only as that answer. While the run waits on another question, or on none (answered meanwhile, by this route or on its page, or it went on), it is 412 `precondition_failed` with `details.reason` `question_not_pending` and `details.question_asked_at` the question it waits on now (null for none), and nothing is written. Checked in the same turn as the message's write on this server, so two answers to one question sent to it at once write one. A client that answers a form for the question sends it, so its answer never lands as a steer or a follow-up. 422 `input_invalid` at `question_asked_at` for a value that is not a non-empty string, or beside `trigger_firing`."
       },
       {
         "name": "follow_up_after",
@@ -5392,6 +5394,15 @@ export const COMMANDS = [
         "type": "string",
         "required": false,
         "description": "The id of the newest message you know the run holds, or `none` when it has taken no message since its start. When the run holds a newer one, nothing is sent to it: `412 precondition_failed` with `details.reason` `newer_message` and `details.last_message_id`. So a request that arrives late never ends a turn you have not seen."
+      },
+      {
+        "name": "pause",
+        "type": "string",
+        "enum": [
+          "question"
+        ],
+        "required": false,
+        "description": "For the server's host alone (a server token that names no caller, `403` otherwise): the turn ends and the run waits for this, one of the capabilities' `runs.host_pause`, any other `422` with nothing stopped. Its wakes stand and its workers work on. `pending` kind `stopped` names it with the question, until the answer starts the run's next turn or somebody stops the run. A run that waits at no question, or whose turns have budgets of their own, is left as it is: `stopped` false."
       }
     ],
     "headers": [

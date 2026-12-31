@@ -27,7 +27,7 @@ import { releaseOlder, runServerMatches } from "../janitor.js";
 import type { KindCapabilities } from "../kinds.js";
 import { EPOCH_LABEL, epochOf, IDLE_TTL_LABEL, OWNER_LABEL, OWNER_SERVER_LABEL, ownerLabels, ownerOf, RUN_LABEL, RUN_SERVER_LABEL, RUN_START_LABEL, serverRequestId } from "../labels.js";
 import type { LastingState } from "../lasting.js";
-import { checkMount, type MountKind, type MountReadBack, type Unmounted } from "../mount.js";
+import { checkMount, type SharedDisk, type MountKind, type MountReadBack, type Unmounted } from "../mount.js";
 import {
 	ARCHIL_TOOL_UID,
 	type ArchilEgress,
@@ -55,6 +55,7 @@ import {
 	recordedFolder as recordedFolderOf,
 	recordedMount,
 	SYNC_LABELS,
+	sharedCommands,
 	syncingClient,
 } from "../mount-archil.js";
 import { type EntryLease, type OrgoLedger, type OrgoLedgerEntry, orgoMemoryLedger, ownerHashOfLabels, ownerReadBack, renewEntry, settleEntry, takeEntry } from "../orgo-names.js";
@@ -307,6 +308,8 @@ export interface HostedOptions {
 	 * Given to the helper's mount and revoke. Unset or empty, the client reaches Archil as the machine's network allows.
 	 */
 	archilEgress?: string;
+	/** Experimental. Allow a whole Archil disk on a provider verified for shared mounts. Off by default. */
+	sharedMount?: boolean;
 	/**
 	 * The relay a dial machine reaches this server through, `<IPv4 relay>:<port>` such as 192.0.2.40:18443
 	 * (attachEgressOf): for a vendor whose machines reach only addresses the operator allows. A dial machine is booted with
@@ -597,6 +600,7 @@ export class HostedProvider implements ComputerProvider {
 	readonly #timeouts: HostedTimeouts;
 	readonly #probeTargets: string[];
 	readonly #onNote: ProviderNote | undefined;
+	readonly #sharedMount: boolean;
 	readonly #archilEgress: ArchilEgress | undefined;
 	readonly #attachEgress: string | undefined;
 	readonly #publicEgress: string;
@@ -616,7 +620,7 @@ export class HostedProvider implements ComputerProvider {
 	 * tripwire probe. Closed, and gone from here, once every lease is closed, or when the machine is deleted (#kill) or
 	 * released. untaken: the timer that closes the first lease no connect took within KEPT_UNTAKEN_MS.
 	 */
-	readonly #kept = new Map<string, { name: string; held: Shared; first: ComputerConnection | undefined; archil: boolean; untaken: ReturnType<typeof setTimeout> }>();
+	readonly #kept = new Map<string, { name: string; held: Shared; first: ComputerConnection | undefined; archil: boolean | SharedDisk; untaken: ReturnType<typeof setTimeout> }>();
 	/** Network none's outside-address probe on a computer just started (#start), by machine id, from its start beside the
 	 *  rest of create until the create answers with its tripwire (#createOnce). Never rejects. */
 	readonly #wires = new Map<string, Promise<Result<ProbeReport>>>();
@@ -686,6 +690,7 @@ export class HostedProvider implements ComputerProvider {
 							onNote(note);
 						} catch {}
 					};
+		this.#sharedMount = options.sharedMount === true && host.descriptor.sharedMount === true && host.facts.arch === "amd64" && host.facts.connect !== "dial";
 		this.#archilEgress = archilEgress === undefined || archilEgress === "" ? undefined : archilEgressOf(archilEgress);
 		this.#attachEgress = attachEgress === undefined || attachEgress === "" ? undefined : attachEgressOf(attachEgress);
 		this.#publicEgress = publicEgress === undefined || publicEgress === "" ? "" : publicEgressOf(publicEgress);
@@ -781,8 +786,14 @@ export class HostedProvider implements ComputerProvider {
 		const capabilities = this.capabilities();
 		const label = this.#label;
 		// An Archil mount's own rules hold only where the provider takes one; elsewhere checkMount's refusal says why alone.
-		const archil = (mount as { kind?: unknown } | undefined)?.kind === "archil" && (capabilities.mount ?? []).includes("archil");
-		refusals.push(...checkMount(mount, capabilities.mount ?? [], this.#mounts.unmounted), ...(archil ? archilRefusals(given as unknown as ComputerSpec) : []));
+		const disk = mount as { kind?: unknown; shared?: unknown } | undefined;
+		const shared = disk?.kind === "archil" && disk.shared === true;
+		const archil = disk?.kind === "archil" && (shared ? this.#sharedMount : (capabilities.mount ?? []).includes("archil"));
+		if (shared && !archil) refuse("mount", "Shared Archil disks require sharedMount on a supported amd64 provider using exec.");
+		else {
+			if (!shared) refusals.push(...checkMount(mount, capabilities.mount, this.#mounts.unmounted));
+			if (archil) refusals.push(...archilRefusals(given as unknown as ComputerSpec));
+		}
 		// A synced folder reads back under the run's claim epoch, as an Archil mount does: nothing in the computer holds one.
 		if ((mount as { kind?: unknown } | undefined)?.kind === "sync" && (capabilities.mount ?? []).includes("sync")) {
 			const epoch = epochOf(typeof labels === "object" && labels !== null ? (labels as Record<string, string>) : undefined);
@@ -819,7 +830,7 @@ export class HostedProvider implements ComputerProvider {
 		const bad = entries === undefined ? "labels must map names to strings" : entries.map(([key, value]) => labelProblem(key, value)).find(Boolean);
 		if (bad) refuse("labels", bad);
 		else if (this.#ledger && entries?.some(([key]) => OWNER_KEYS.has(key))) refuse("labels", "the provider labels the computer with its owner: give spec.owner instead");
-		else if (typeof image === "string" && (!archil || ["disk", "region", "folder"].every((key) => typeof (mount as Record<string, unknown>)[key] === "string"))) {
+		else if (typeof image === "string" && (shared ? !refusals.length : !archil || ["disk", "region", "folder"].every((key) => typeof (mount as Record<string, unknown>)[key] === "string"))) {
 			const over = this.#labelsOver(given as unknown as ComputerSpec);
 			if (over) refuse(archil && over.bytes ? "mount" : "labels", over.why);
 		}
@@ -1372,7 +1383,7 @@ export class HostedProvider implements ComputerProvider {
 				// What the vendor gave it, from this read of it running, as a fresh create answers it (#prepare): a retry, or
 				// another instance's computer adopted, is priced by the same figures.
 				if (attached.ok) return ok({ id: attached.value.id, name: attached.value.name, ...(attached.value.notes ? { notes: attached.value.notes } : {}), ...(machine.resources ? { resources: machine.resources } : {}) });
-				if (attached.error.code === "aborted") return attached;
+				if (attached.error.left || attached.error.code === "aborted" || attached.error.code === "stale") return attached;
 				// Its daemon is not up yet, or not yet as declared (a desktop whose display the first create is still
 				// starting): the first create is still making it. A refusal that holds past createMs is exists.
 				last = attached.error;
@@ -1932,12 +1943,12 @@ export class HostedProvider implements ComputerProvider {
 			// The entrypoint waits for this gate as well as the daemon: init starts once the folder is there.
 			const gated = await root.run(["sh", "-c", 'touch "$1"', "sh", ARCHIL_GATE], { timeoutMs: execMs, ...(signal ? { signal } : {}) });
 			if (!gated.ok || gated.value.exitCode !== 0) {
-				await archilRelease({ root, client: undefined, timeoutMs: this.#timeouts.mountMs });
+				await archilRelease({ root, client: undefined, ...(spec.mount.shared ? { shared: true } : {}), timeoutMs: this.#timeouts.mountMs });
 				return gated.ok ? this.#fail("refused", `the Archil gate was not made (exit ${gated.value.exitCode}): ${gated.value.output.trim().slice(0, 300)}`) : gated;
 			}
 		}
 		const done = await started();
-		if (!done.ok || signal?.aborted) await archilRelease({ root, client: undefined, timeoutMs: this.#timeouts.mountMs });
+		if (!done.ok || signal?.aborted) await archilRelease({ root, client: undefined, ...(spec.mount.shared ? { shared: true } : {}), timeoutMs: this.#timeouts.mountMs });
 		else {
 			// Mounted and read back: measured beside what the caller does next, never waited for.
 			const told = this.#distances.get(ref.name);
@@ -2178,7 +2189,8 @@ export class HostedProvider implements ComputerProvider {
 			this.#ahead.set(ref.id, this.#attachedById(ref.id, { ...(signal ? { signal } : {}) }, checks).catch((error: unknown) => this.#fail("vendor", `reading ${ref.name} back failed: ${words(error)}`)));
 		}
 		try {
-			const mount = spec.mount?.kind === "archil" ? { kind: "archil" as const, disk: spec.mount.disk, region: spec.mount.region, folder: spec.mount.folder, ...(spec.mount.view === true ? { view: true } : {}) } : spec.mount?.kind === "sync" ? spec.mount : undefined;
+			const mount = spec.mount?.kind === "archil" ? recordedMount({ ...spec.labels, ...archilLabels(spec.mount) }) : spec.mount?.kind === "sync" ? spec.mount : undefined;
+			if (spec.mount?.kind === "archil" && !mount) return this.#fail("refused", "The Archil mount label is invalid.");
 			const expected = mount === undefined ? undefined : recordedFolderOf(spec.labels, { mount });
 			at = performance.now();
 			const inside = await this.#checkInside(opened.value, ref.name, network, true, want, signal, expected, reads, mark);
@@ -2189,7 +2201,7 @@ export class HostedProvider implements ComputerProvider {
 			// Over a bridge, this connection, its daemon just checked, is kept for the computer's first connect (#kept), with
 			// the hello read last (a desktop's, once its display answered), until its bridge ends. A dial machine's is the hub's
 			// socket: closed.
-			const held = this.#dialing ? undefined : this.#keep(ref, { ...opened.value, hello: inside.hello ?? opened.value.hello }, spec.mount?.kind === "archil", opened.ended);
+			const held = this.#dialing ? undefined : this.#keep(ref, { ...opened.value, hello: inside.hello ?? opened.value.hello }, mount?.kind === "archil" && (mount.shared ? mount : true), opened.ended);
 			kept = held !== undefined;
 			// Network none passed its gate (#checkInside): the outside addresses are tried now, on this connection, beside the
 			// rest of create and the caller's first call, never under create's signal; its lease closes once they end. On a
@@ -2244,7 +2256,7 @@ export class HostedProvider implements ComputerProvider {
 		folder?: RecordedFolder,
 		reads?: DaemonReads,
 		mark?: CreateMark,
-	): Promise<Result<string[]> & { mount?: MountReadBack; user?: string; hello?: ComputerConnection["hello"] }> {
+	): Promise<Result<string[]> & { mount?: MountReadBack; user?: string; hello?: ComputerConnection["hello"]; folderOnly?: true }> {
 		let at = performance.now();
 		const ended = (part: string) => {
 			marked(mark, part, at);
@@ -2297,17 +2309,25 @@ export class HostedProvider implements ComputerProvider {
 		if (folder === undefined) return drift.length === 0 ? { ...ok(notes), ...said } : this.#fail("refused", `it did not match its spec: ${drift.join("; ")}`);
 		const mount = await readMount(current.client, folder, { name, timeoutMs: this.#timeouts.helloMs, ...(signal ? { signal } : {}) });
 		ended("inside.mount");
+		// An existing computer may still have unsaved writes. Pass the save failure straight
+		// through attach and a repeated create, leaving the machine in place for its caller.
+		if (!mount.ok && mount.saveFailed && !starting) return { ok: false, error: { ...mount.error, left: true } };
 		// What the rest of the check found stands, whether or not the folder's helper answered in time.
 		if (!mount.ok) return mount.error.code === "not_ready" && drift.length > 0 ? this.#fail("refused", `it did not match its spec: ${drift.join("; ")}`) : mount;
-		drift.push(...mountDrift(folder.expected, mount.value));
+		// A shared disk read back elsewhere is said before folderOnly, which lets a caller end the computer.
+		const mismatch = mountDrift(folder.expected, mount.value);
+		if (!starting && folder.mount?.kind === "archil" && folder.mount.shared && mismatch.length && !drift.length) return this.#fail("stale", mismatch.join(", "));
+		const folderOnly = drift.length === 0 ? { folderOnly: true as const } : {};
+		drift.push(...mismatch);
 		const read = mount.value === undefined ? {} : { mount: mount.value };
-		return drift.length === 0 ? { ...ok(notes), ...read, ...said } : this.#fail("refused", `it did not match its spec: ${drift.join("; ")}`);
+		return drift.length === 0 ? { ...ok(notes), ...read, ...said } : { ...this.#fail("refused", `it did not match its spec: ${drift.join("; ")}`), ...folderOnly };
 	}
 
 	/** The shared Archil steps (archilMount) through root, with the takeover of this provider's lower epochs. */
 	#mountArchil(root: ArchilRoot, computer: ComputerRef, { mount, run, epoch, serverId, startedAt }: { mount: ArchilMount; run: string; epoch: number; serverId?: string | undefined; startedAt?: string | undefined }, signal?: AbortSignal): Promise<Result<void>> {
 		// A computer of the same folder holds it with or without the view at /ws.
 		const folderHolders = async (): Promise<Result<ComputerInfo[]>> => {
+			if (mount.shared) return ok([]);
 			const { view: _view, ...bare } = mount;
 			const infos = new Map<string, ComputerInfo>();
 			for (const one of [bare, { ...bare, view: true }]) {
@@ -2350,6 +2370,7 @@ export class HostedProvider implements ComputerProvider {
 	 * a time or the same one (oldestFirst); where one has none, it is not said, so it counts as older.
 	 */
 	async #boxesOf(mount: ArchilMount, mounting: string, signal?: AbortSignal): Promise<Result<FolderHolder[]>> {
+		if (mount.shared) return ok([]);
 		const { view: _view, ...bare } = mount;
 		const machines = new Map<string, Machine>();
 		for (const one of [bare, { ...bare, view: true }]) {
@@ -2775,7 +2796,7 @@ export class HostedProvider implements ComputerProvider {
 	 * the bridge is closed with it unless network none's probe still holds a lease, and then once the probe ends. Its
 	 * timer never holds the process open.
 	 */
-	#keep(ref: ComputerRef, connection: ComputerConnection, archil: boolean, ended?: Promise<void>): Shared {
+	#keep(ref: ComputerRef, connection: ComputerConnection, archil: boolean | SharedDisk, ended?: Promise<void>): Shared {
 		const held = shared(connection, () => {
 			clearTimeout(entry.untaken);
 			if (this.#kept.get(ref.id)?.held === held) this.#kept.delete(ref.id);
@@ -2811,7 +2832,7 @@ export class HostedProvider implements ComputerProvider {
 	}
 
 	/** The first lease of the connection kept for ref, once, where it is kept for ref's machine id under ref's name. */
-	#takeKept(ref: ComputerRef): { connection: ComputerConnection; archil: boolean } | undefined {
+	#takeKept(ref: ComputerRef): { connection: ComputerConnection; archil: boolean | SharedDisk } | undefined {
 		const entry = this.#kept.get(ref.id);
 		if (entry?.name !== ref.name || entry.first === undefined) return undefined;
 		const connection = entry.first;
@@ -2853,9 +2874,13 @@ export class HostedProvider implements ComputerProvider {
 			// A machine on its way out (past its deadline or released, the vendor still deleting it) is gone, not merely stopped.
 			if (found.value.state === "gone") return notRunning(this.#fail("gone", `${ref.name} passed its deadline or was released: it is going`), found.value);
 			if (found.value.state !== "running") return stood(this.#fail("refused", `${ref.name} is ${found.value.state}, not running: its daemon does not run`), standingOf(found.value));
+			const folder = recordedFolder(found.value.labels);
+			if (folder && "other" in folder.expected) return this.#fail("refused", folder.expected.other);
+			const mount = folder?.mount;
+			if (mount?.kind === "archil" && mount.shared && !this.#sharedMount) return this.#fail("refused", "Shared Archil mounts are disabled.");
 			const fresh = await this.#open(ref);
 			if (!fresh.ok) return fresh;
-			opened = { connection: fresh.value, archil: recordedFolder(found.value.labels)?.mount?.kind === "archil" };
+			opened = { connection: fresh.value, archil: mount?.kind === "archil" && (mount.shared ? mount : true) };
 		}
 		const { connection, archil } = opened;
 		const { kind, groups } = this.capabilities();
@@ -2863,7 +2888,11 @@ export class HostedProvider implements ComputerProvider {
 		const drifted = helloDrift(connection.hello, { version: daemonVersion, kind, groups, arch: this.host.facts.arch, fence: true });
 		// An Archil computer's client syncs the run's folder after every call that may change it, before it answers. A synced
 		// folder's sync is its runner's (the sink is serve's), which wraps the client itself.
-		if (drifted.length === 0) return ok(archil ? { ...connection, client: syncingClient(connection.client, archilSync(connection.client, onSaveFailed)) } : connection);
+		if (drifted.length === 0) {
+			if (!archil) return ok(connection);
+			const synced = syncingClient(connection.client, archilSync(connection.client, onSaveFailed));
+			return ok({ ...connection, client: archil === true ? synced : sharedCommands(synced, archil, this.#timeouts.helloMs) });
+		}
 		await connection.close();
 		return stood(this.#fail("refused", `the daemon in ${ref.name} does not match this provider: ${drifted.join("; ")}`), "other");
 	}
@@ -2996,6 +3025,7 @@ export class HostedProvider implements ComputerProvider {
 		const ref = { id: machine.id, name };
 		const found: string[] = [];
 		let standing: ComputerError["standing"] = "other";
+		let folderOnly = false;
 		const owner = lease && ownerOf(machine.labels);
 		if (owner && (!owner.ok || !owner.value || ownerHashOfLabels(lease.entry.labels) !== ownerHashOfLabels(machine.labels))) return stood(this.#fail("refused", `${name}'s owner does not match its ledger entry`), "other");
 		if (lease && refresh && this.host.backstop) {
@@ -3006,6 +3036,7 @@ export class HostedProvider implements ComputerProvider {
 		const deadline = deadlineOf(machine);
 		if (!lease && deadline === undefined) found.push(`deadline: the label ${DEADLINE_LABEL} reads ${show(machine.labels[DEADLINE_LABEL])}, not the ISO time create writes`);
 		const folder = recordedFolder(machine.labels);
+		if (folder?.mount?.kind === "archil" && folder.mount.shared && !this.#sharedMount) return this.#fail("refused", "Shared Archil mounts are disabled.");
 		// Its tools' network as create recorded it, read from inside (#checkInside: the probe, and the proxy's policy):
 		// no vendor's read of it is taken.
 		const network = networkOfForm(machine.labels[NETWORK_LABEL]);
@@ -3030,8 +3061,12 @@ export class HostedProvider implements ComputerProvider {
 				const want = { ...runsAs, ...(daemonVersion === undefined ? {} : { daemonVersion }) };
 				const inside = await this.#checkInside(opened.value, name, network, false, want, signal, folder);
 				// What was found before stands, whether or not the folder's helper answered in time.
+				if (!inside.ok && inside.error.left) return inside;
 				if (!inside.ok && inside.error.code !== "refused" && !(inside.error.code === "not_ready" && found.length > 0)) return inside;
-				if (!inside.ok) found.push(inside.error.message.replace(/^it did not match its spec: /, ""));
+				if (!inside.ok) {
+					folderOnly = inside.folderOnly === true && found.length === 0 && !lease;
+					found.push(inside.error.message.replace(/^it did not match its spec: /, ""));
+				}
 				else {
 					notes = inside.value;
 					mount = inside.mount;
@@ -3052,7 +3087,7 @@ export class HostedProvider implements ComputerProvider {
 			if (found.length === 0) standing = standingOf(machine) ?? "other";
 			found.push(`mount: ${name} is ${machine.state}, so its mount cannot be read back from inside`);
 		}
-		if (found.length > 0) return stood(this.#fail("refused", `the computer ${name} does not match this provider, so attach refuses it and it is left as it is: ${found.join("; ")}`), standing);
+		if (found.length > 0) return stood(this.#fail("refused", `the computer ${name} does not match this provider, so attach refuses it and it is left as it is: ${found.join("; ")}`), standing, folderOnly);
 		return ok({
 			...ref,
 			spec: {
@@ -3602,9 +3637,18 @@ export class HostedProvider implements ComputerProvider {
 		if (this.#ledger && machine.labels[OWNER_LABEL] !== undefined) this.#closeKept(ref.id, ref.name);
 		if (machine.state === "stopped" && machine.parked) return ok(undefined);
 		if (machine.state !== "running") return this.#fail("refused", `${ref.name} is ${machine.state}, so it cannot be parked`);
-		// Only Archil pauses a computer with a folder of an Archil disk mounted.
+		// A shared disk is let go before sleep. Only Archil pauses an exclusive folder while mounted.
 		const folder = recordedFolder(machine.labels);
-		if (folder !== undefined && folder.mount?.kind !== "sync" && this.id !== ARCHIL_VENDOR) return this.#fail("refused", `${ref.name} mounts a folder of an Archil disk, so ${this.#label} does not pause it: only Archil does`);
+		if (folder?.mount?.kind === "archil" && folder.mount.shared) {
+			const tell = (note: string) => this.#onNote?.({ computer: ref.name, note });
+			const ended = await this.#letGoShared(ref, signal, tell);
+			if (!ended.ok) {
+				const deadline = deadlineOf(machine);
+				const message = deadline ? `${ended.error.message}. The computer stays awake until its deadline at ${deadline.toISOString()} unless released earlier.` : ended.error.message;
+				tell(message);
+				return this.#failAs(ended.error, message);
+			}
+		} else if (folder !== undefined && folder.mount?.kind !== "sync" && this.id !== ARCHIL_VENDOR) return this.#fail("refused", `${ref.name} mounts a folder of an Archil disk, so ${this.#label} does not pause it: only Archil does`);
 		this.#measuring.get(ref.id)?.abort();
 		const paused = await this.#call(`the pause of ${ref.name}`, (ctx) => this.host.pause!(ref.id, ctx), this.#timeouts.requestMs, signal);
 		if (paused.ok) return ok(undefined);
@@ -3685,6 +3729,9 @@ export class HostedProvider implements ComputerProvider {
 	#letGoOf(ref: ComputerRef, machine: Machine | undefined, signal?: AbortSignal): Promise<Result<void>> {
 		const folder = machine === undefined ? undefined : recordedFolder(machine.labels);
 		if (machine === undefined || folder === undefined || folder.mount?.kind === "sync") return Promise.resolve(ok(undefined));
+		if (folder.mount?.kind === "archil" && folder.mount.shared) {
+			return machine.state === "running" ? this.#letGoShared(ref, signal) : Promise.resolve(ok(undefined));
+		}
 		if (machine.state === "running") return this.#letGo(ref, signal);
 		return machine.state === "stopped" && machine.parked && this.#parks ? this.#letGoParked(ref, machine, signal) : Promise.resolve(ok(undefined));
 	}
@@ -3719,6 +3766,10 @@ export class HostedProvider implements ComputerProvider {
 		} finally {
 			clearTimeout(timer);
 		}
+	}
+
+	#letGoShared(ref: ComputerRef, signal?: AbortSignal, onNote?: (note: string) => void): Promise<Result<void>> {
+		return archilRelease({ root: rootOf(this.host, ref.id, ref.name), shared: true, client: undefined, timeoutMs: this.#timeouts.mountMs, ...(onNote ? { onNote } : {}), ...(signal ? { signal } : {}) });
 	}
 
 	/** A running Archil computer's folder let go: the final sync through a connection when it answers, then checkin as root. */
@@ -3834,7 +3885,7 @@ const standingOf = (machine: Machine): ComputerError["standing"] => {
 };
 
 /** `failed`, saying what its machine is (ComputerError.standing), where that is known. */
-const stood = (failed: Result<never>, standing: ComputerError["standing"]): Result<never> => (failed.ok || standing === undefined ? failed : { ok: false, error: { ...failed.error, standing } });
+const stood = (failed: Result<never>, standing: ComputerError["standing"], folderOnly = false): Result<never> => (failed.ok || standing === undefined ? failed : { ok: false, error: { ...failed.error, standing, ...(folderOnly ? { folderOnly: true as const } : {}) } });
 
 /** Whether the vendor is deleting `machine`, or has: it reads gone with no why (a failed machine is gone with its why). */
 const goingAway = (machine: Machine): boolean => machine.state === "gone" && machine.why === undefined;

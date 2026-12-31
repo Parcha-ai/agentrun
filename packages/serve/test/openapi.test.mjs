@@ -270,7 +270,7 @@ test("the contract's operations are as vendored; this server's own are added and
       assert.match(op.description, /dedupe by `run_id`/);
       assert.deepEqual(op.parameters.slice(0, -3), original.parameters);
       assert.deepEqual(op.parameters.slice(-3).map((p) => [p.name, p.in, p.required]), [["scope", "query", false], ["failed_since", "query", false], ["label", "query", false]]);
-      assert.deepEqual(op.parameters.at(-3).schema, { enum: ["active", "review", "needs_person"] });
+      assert.deepEqual(op.parameters.at(-3).schema, { enum: ["active", "review", "needs_person", "wake_missed"] });
       assert.deepEqual(doc.paths["/runs"].get.parameters.find((p) => p.name === "scope").schema, op.parameters.at(-3).schema);
       assert.deepEqual(doc.components.schemas.RunList.properties.scope.enum, op.parameters.at(-3).schema.enum);
       const failedSince = op.parameters.at(-2);
@@ -391,10 +391,13 @@ test("the contract's operations are as vendored; this server's own are added and
       assert.deepEqual(Object.keys(changes), ["description", "parameters", "responses"]);
       assert.ok(op.description.startsWith(original.description.trimEnd()), "the contract's description comes first");
       // endonce/1: sent once under a key, and refused once a message newer than the one it names has arrived.
-      assert.deepEqual(op.parameters.map((p) => p.$ref ?? p.name), ["#/components/parameters/IdempotencyKey", "last_message_id"]);
+      // hostpause/1: a stop also takes what the server's host pauses the run for.
+      const pauses = op.operationId === "stopRun";
+      assert.deepEqual(op.parameters.map((p) => p.$ref ?? p.name), ["#/components/parameters/IdempotencyKey", "last_message_id", ...(pauses ? ["pause"] : [])]);
       assert.ok(op.parameters.every((p) => !p.required), "a call that sends none of them is as it was");
       const { 409: _409, 412: _412, 422: _422, ...answers } = op.responses;
-      assert.deepEqual(answers, original.responses, "the contract's answers, and the key's and the message's refusals");
+      if (pauses) delete answers["403"];
+      assert.deepEqual(answers, original.responses, "the contract's answers, and the key's, the message's and the pause's refusals");
       const { description: _a, parameters: _p, responses: _r, "x-agentrun-options-second": _o, ...same } = rest;
       const { description: _b, responses: _s, ...vendoredSame } = original;
       assert.ok(isDeepStrictEqual(same, vendoredSame), `${op.operationId} is the contract's but for these`);

@@ -3,11 +3,11 @@
 import { createHash } from "node:crypto";
 import { defineExtension, defineTool, type ToolExecutionResult, type ToolRegistration } from "@earendil-works/pi-durable";
 import type { TSchema } from "typebox";
-import { runTeams } from "./env-switch.js";
+import { runTeams, type TeamBounds, TEAM_USUAL } from "./env-switch.js";
 import { forModel } from "./result.js";
 import { held } from "./runner/held.js";
 import { FILE_LIST_CAP, listFiles } from "./run-files.js";
-import { TEAM_DESCRIPTION, TEAM_DIR, TEAM_FILES_MAX, TEAM_TOOL } from "./team.js";
+import { TEAM_DIR, TEAM_FILES_MAX, TEAM_TOOL, teamDescription } from "./team.js";
 import type { ToolBinding, ToolHost } from "./tools.js";
 import { isObject } from "./validate.js";
 import { isWorkspaceError, localWorkspace, type Workspace, workspaceErrorWords } from "./workspace/index.js";
@@ -54,10 +54,10 @@ export async function saved(workspace: Workspace, answer: ToolExecutionResult): 
   return forModel(JSON.stringify({ saved: place, bytes: bytes.length, sha256: createHash("sha256").update(bytes).digest("hex"), ...changed, first_lines: first }));
 }
 
-export function teamRegistration(workspace: () => Workspace): ToolRegistration {
+export function teamRegistration(workspace: () => Workspace, bounds: TeamBounds = TEAM_USUAL): ToolRegistration {
   return defineTool({
     name: TEAM_TOOL,
-    description: TEAM_DESCRIPTION,
+    description: teamDescription(bounds),
     parameters: {
       type: "object",
       additionalProperties: false,
@@ -89,7 +89,7 @@ export function teamRegistration(workspace: () => Workspace): ToolRegistration {
 /** team bound for the run `host` serves; nothing where this server names no team. */
 export async function bindTeam(host: ToolHost): Promise<ToolBinding> {
   if (!runTeams(host.env)) return { tools: [], extensions: [] };
-  const registration = teamRegistration(() => host.workspace ?? localWorkspace(host.where.work));
+  const registration = teamRegistration(() => host.workspace ?? localWorkspace(host.where.work), host.teamBounds);
   const extension = defineExtension({ name: "team", tools: [registration] });
   host.install(extension);
   return { tools: [registration], extensions: [extension] };

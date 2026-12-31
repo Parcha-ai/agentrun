@@ -13,6 +13,7 @@
 // A write never fails or holds up the run: each is caught and said on the log, and the claim goes on.
 import type { ComputerProvider, ComputerResources, ComputerSpec } from "@parcha/agentrun-computer";
 import type { ComputeFigures } from "../compute-cost.js";
+import type { Json } from "../validate.js";
 import { errLine } from "../line-out.js";
 import { logLine } from "../print.js";
 import type { Claim, ComputerIntervals, OwedPrice } from "../store/index.js";
@@ -94,6 +95,30 @@ export function intervalWrites(store: IntervalsStore | undefined, log: (line: st
         if (!to.owe || (await to.owe(provider, providerId, from, until, priced))) return;
         log(logLine("compute_spend_unbooked", { said: `${(until - from) / 1000} s of ${provider} ${providerId}'s time was not kept owed: its run has ended, and no claim of it books anything again` }));
       }),
+  };
+}
+
+/** What the row of run `runId`'s computer `of` says of its size, as sizeEnv takes it (computer-size.ts); null where
+ *  that computer has no row, or its row says no figure. Picked by the computer's id: an earlier computer's row is not it. */
+export async function sizeOfRow(store: IntervalsStore, runId: string, of: { readonly entry: string; readonly id: string }): Promise<Json | null> {
+  const row = (await store.computerIntervals?.forRun(runId))?.find((one) => one.provider === of.entry && one.providerId === of.id);
+  if (!row || (row.cpus === null && row.memoryMb === null && row.diskGb === null)) return null;
+  return { ...(row.cpus === null ? {} : { cpus: row.cpus }), ...(row.memoryMb === null ? {} : { memory_gb: row.memoryMb / 1024 }), ...(row.diskGb === null ? {} : { disk_gb: row.diskGb }) };
+}
+
+/** sizeOfRow of the computer `now` names, for each command that starts: once its row says something the answer is kept
+ *  under its id, so a slow store holds up no later command. Read again for another id, after a read that failed, and
+ *  while no row says anything. */
+export function keptSize(store: IntervalsStore, runId: string, now: () => { readonly entry: string; readonly id: string | undefined } | undefined): () => Promise<Json | null> {
+  let kept: { readonly id: string; readonly said: Promise<Json | null> } | undefined;
+  return async () => {
+    const { entry, id } = now() ?? {};
+    if (entry === undefined || id === undefined) return null;
+    if (kept?.id === id) return kept.said;
+    const mine = (kept = { id, said: sizeOfRow(store, runId, { entry, id }) });
+    const drop = (): void => void (kept === mine && (kept = undefined));
+    mine.said.then((said) => said === null && drop(), drop);
+    return mine.said;
   };
 }
 

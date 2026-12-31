@@ -77,7 +77,7 @@ for (const [provider, keys, url] of [
     mkdirSync(root);
     const sealed = new Map();
     const store = {
-      settings: { putIfAbsent: async () => ({ v: 1, id: SERVER }) },
+      settings: { putIfAbsent: async () => ({ v: 1, id: SERVER }), remove: async () => {} },
       agents: { revision: async () => undefined },
       sealedKeys: { get: async (name) => sealed.get(name), put: async (name, value) => void sealed.set(name, value), remove: async (name) => void sealed.delete(name), all: async () => [...sealed].map(([name]) => ({ name })) },
       computerLedger: { put: async () => {}, get: async () => undefined, list: async () => [], remove: async () => {} },

@@ -1,42 +1,13 @@
-// EXPERIMENTAL: one agent's folder copied from another Archil disk onto the request's workspace's own disk (POST
-// /v2/workspace/disk/import), so an agent whose runs kept their files on a disk of their own moves onto its workspace's.
-// The disk read from is opened through ReadOnlyDisk, which can list and read and nothing else: nothing is written to it,
-// renamed on it or deleted from it, so it stays as it was and can be used again. Under agents/<from agent>/, every
-// regular file in home/, workspace/ and runs/<run>/ for each run the caller lists is copied, at any depth and whatever its
-// name (a dot-name too), to the same path under agents/<to agent>/; folders are made by the files in them. Any other file
-// is named in not_copied with why: a run not listed is not this workspace's to take. Each file is read once as a stream, its MD5 taken as it
-// goes, and written whole (one PUT up to 16 MiB, else a multipart upload of 16 MiB parts); then the copy is listed once
-// and each file read back, so the answer gives, per file, its size and etag as the source listed it, the MD5 of the
-// bytes read, and the size, etag and MD5 of what the destination holds. A caller compares them: this module says what
-// happened and never decides the copy is good. A file that can't be read or written is named with why, and the rest go
-// on. The destination agent's id: the agent its external reference names in the workspace, else one reserved for that
-// reference (reserveImportAgent), which the reference's first start takes (runs-over-store.ts startInline).
-import { createHash } from "node:crypto";
+// EXPERIMENTAL. The server keeps the move journal outside both agent folders.
+// Only an open page keeps names. Completed writes keep hashes of the path and the kind-qualified identity.
+import { createHash, randomUUID } from "node:crypto";
+import { ApiError } from "../errors.js";
 import type { Settings } from "../store/index.js";
-import type { ArchilDisk, ArchilObject } from "./archil-disk.js";
+import { SYNC_META_MAX, syncMetaOf } from "./archil.js";
+import type { ArchilDisk } from "./archil-disk.js";
+import type { ImportSources } from "./import-sources.js";
+import { importCommand } from "./import-command.js";
 import { agentFolderKey } from "./workspace-disk.js";
-
-/** What the copy may do on the disk it reads: list and read. */
-export type ReadOnlyDisk = Pick<ArchilDisk, "id" | "listPage" | "getRangeStream">;
-
-/** `disk` as the copy reads it: its list and read calls alone, so no write can reach it. */
-export const readOnly = (disk: ArchilDisk): ReadOnlyDisk => ({
-  id: disk.id,
-  listPage: (prefix, options) => disk.listPage(prefix, options),
-  getRangeStream: (key, range) => disk.getRangeStream(key, range),
-});
-
-export type CopiedFile = {
-  readonly path: string;
-  readonly size: number;
-  readonly source_etag: string | null;
-  readonly md5: string;
-  readonly written: { readonly size: number; readonly etag: string | null; readonly md5: string };
-};
-export type NotCopied = { readonly path: string; readonly reason: string };
-
-/** The largest file written in one PUT, and each part of a larger one. */
-export const PART_BYTES = 16 * 1024 * 1024;
 
 /** The settings key of the agent id reserved for external reference `ref` ("<source>:<kind>:<id>") by an import. */
 export const importAgentKey = (ref: string): string => `archil.import-agent.${ref}`;
@@ -60,117 +31,372 @@ export async function reserveImportAgent(settings: Pick<Settings, "putIfAbsent">
   return held.workspace === workspace ? held.agentId : undefined;
 }
 
-async function listAll(disk: ReadOnlyDisk, prefix: string): Promise<ArchilObject[]> {
-  const found: ArchilObject[] = [];
-  let token: string | undefined;
-  do {
-    const page = await disk.listPage(prefix, { recursive: true, ...(token === undefined ? {} : { token }) });
-    found.push(...page.objects.filter((object) => !object.key.endsWith("/")));
-    token = page.next;
-  } while (token !== undefined);
-  return found;
+export type RunReason =
+  | { kind: "for_now"; reason: "working" | "saving" | "unreadable" }
+  | { kind: "for_good"; reason: "removed" | "holds_place" };
+
+type Import = {
+  disk: ArchilDisk;
+  fromDisk: string;
+  fromAgent: string;
+  agentId: string;
+  workspace: string;
+  settings: Settings;
+  part: string;
+  runs: string[];
+  move: string;
+  cursor: string;
+  dry: boolean;
+  close: boolean;
+  reserve(): Promise<void>;
+  runReason(): Promise<RunReason | undefined>;
+};
+
+type Plan = [path: string, wanted: string, existing: string | null][];
+type Permit = [wanted: string, existing: string | null, temporary: string];
+type Journal = { held: Record<string, string | [string, string]>; pending?: Record<string, Permit>; cleanup?: string[] };
+type Report = {
+  counts: Record<string, { count: number; bytes: number }>;
+  programs: number;
+  left_out: Record<string, number>;
+  same: boolean;
+  different: string[];
+  extra: number;
+  overlap: { count: number; same: boolean };
+  refused: { count: number; paths: string[] };
+  written: string[];
+  /** Installed, but the page ended before the read-back. */
+  unverified: string[];
+  done: boolean;
+  next: string | null;
+};
+
+const JOURNAL_MAX = 8 * 1024 * 1024;
+const hash = (text: string) => createHash("sha256").update(text).digest("hex");
+const shortHash = (text: string) => hash(text).slice(0, 16);
+const unknown = () => new ApiError("upstream_failed", "The import result is not known. Try again with the same part and move.", { retryable: true });
+const unsupported = () => new ApiError("precondition_failed", "Import requires disk exec with two folder mounts.");
+const busy = () => new ApiError("upstream_failed", "The folder is in use, try again.", { retryable: true });
+class MissingMount extends Error {}
+
+function diskMessage(error: unknown): string {
+  const message = (error as { message?: unknown })?.message;
+  return typeof message === "string" ? message : "";
 }
 
-/** The whole object at `key`, of `size` bytes, as it streams; refused when the disk gives another length. */
-async function* whole(disk: ReadOnlyDisk, key: string, size: number): AsyncIterable<Uint8Array> {
-  let read = 0;
-  if (size > 0) {
-    for await (const chunk of disk.getRangeStream(key, `bytes=0-${size - 1}`)) {
-      read += chunk.length;
-      yield chunk;
-    }
-  }
-  if (read !== size) throw new Error(`read ${read} bytes of ${size}`);
+function diskFailure(error: unknown): never {
+  const status = (error as { status?: number })?.status;
+  const message = diskMessage(error);
+  if (/queued for the root delegation/i.test(message)) throw busy();
+  if (status === 501 || /(?:mounts?|exec).*(?:not supported|unsupported|not implemented)|(?:unsupported|does not support).*(?:mounts?|exec)/i.test(message)) throw unsupported();
+  throw unknown();
 }
 
-async function md5Of(chunks: AsyncIterable<Uint8Array>): Promise<string> {
-  const hash = createHash("md5");
-  for await (const chunk of chunks) hash.update(chunk);
-  return hash.digest("hex");
-}
-
-/** `chunks` written whole at `key`, and their MD5. */
-async function writeWhole(to: ArchilDisk, key: string, chunks: AsyncIterable<Uint8Array>): Promise<string> {
-  const hash = createHash("md5");
-  let pending: Uint8Array[] = [];
-  let pendingBytes = 0;
-  let upload: string | undefined;
-  const parts: { partNumber: number; etag: string }[] = [];
-  const flush = async (): Promise<void> => {
-    upload ??= await to.createUpload(key);
-    parts.push(await to.uploadPart(key, upload, parts.length + 1, Buffer.concat(pending)));
-    pending = [];
-    pendingBytes = 0;
-  };
+async function withinDeadline<T>(deadline: number, operation: () => Promise<T>): Promise<T> {
+  const budget = deadline - Date.now();
+  if (budget < 1000) throw unknown();
+  let timer: NodeJS.Timeout | undefined;
   try {
-    for await (const chunk of chunks) {
-      hash.update(chunk);
-      pending.push(chunk);
-      pendingBytes += chunk.length;
-      if (pendingBytes >= PART_BYTES) await flush();
-    }
-    if (upload === undefined) await to.putObject(key, Buffer.concat(pending));
-    else {
-      if (pendingBytes > 0) await flush();
-      await to.completeUpload(key, upload, parts);
-    }
+    const limit = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => reject(unknown()), budget);
+    });
+    return await Promise.race([limit, operation()]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function execute(job: Import, deadline: number, step: object, only?: "source" | "target") {
+  const marker = randomUUID();
+  const budget = deadline - Date.now();
+  const command = importCommand({
+    sync: syncMetaOf(job.part), syncMax: SYNC_META_MAX,
+    marker, part: job.part, cursor: job.cursor, dry: job.dry, sourceOnly: only === "source", budget, until: deadline - 3000, ...step,
+  });
+  if (!job.disk.importExec) throw unsupported();
+  if (Buffer.byteLength(command) >= 80_000) throw unknown();
+  const target = { disk: job.disk.id, subdirectory: agentFolderKey(job.agentId), readOnly: false, queueMs: 10000 } as const;
+  let result;
+  try {
+    result = await withinDeadline(deadline, () => job.disk.importExec!({
+      command,
+      disks: {
+        ...(only === "target" ? {} : { source: { disk: job.fromDisk, subdirectory: agentFolderKey(job.fromAgent), readOnly: true } }),
+        ...(only === "source" ? {} : { target }),
+      },
+    }));
   } catch (error) {
-    if (upload !== undefined) await to.abortUpload(key, upload).catch(() => undefined);
-    throw error;
+    if (!("allow" in step) && /configured subdirectory does not exist/i.test(diskMessage(error))) {
+      throw new MissingMount();
+    }
+    diskFailure(error);
   }
-  return hash.digest("hex");
+  if (result?.exitCode !== 0 || !result.stdout) throw unknown();
+  let reply;
+  try {
+    reply = JSON.parse(result.stdout);
+  } catch {
+    throw unknown();
+  }
+  if (reply?.marker !== marker) throw unknown();
+  return reply;
 }
 
-const words = (error: unknown): string => String((error as Error)?.message ?? error).slice(0, 300);
-
-/** Why `path` (in an agent's folder) is not copied for runs `runs`, or undefined when it is. */
-function notTaken(path: string, runs: ReadonlySet<string>): string | undefined {
-  const [top, run, ...rest] = path.split("/");
-  if (top === "runs") return run !== undefined && rest.length > 0 && runs.has(run) ? undefined : "not a listed run";
-  return (top === "home" || top === "workspace") && run !== undefined ? undefined : "not under home/, workspace/ or a listed run";
+function empty(run_reason?: RunReason) {
+  const none = () => ({ count: 0, bytes: 0 });
+  const left_out: Record<string, number> = {};
+  if (run_reason) left_out.unexportable = 1;
+  return { counts: { folder: none(), link: none(), file: none() }, programs: 0, left_out, same: !run_reason,
+    different: [] as string[], extra: 0, overlap: { count: 0, same: !run_reason }, refused: { count: 0, paths: [] as string[] }, written: 0, done: true, next: null as string | null,
+    ...(run_reason ? { run_reason } : {}) };
 }
 
-/** Agent `fromAgent`'s folder on `from` copied to agent `toAgent`'s folder on `to`, its runs/ for `runs` alone (this
- *  module's header). */
-export async function copyAgentFolder(from: ReadOnlyDisk, fromAgent: string, to: ArchilDisk, toAgent: string, runs: ReadonlySet<string>): Promise<{ files: CopiedFile[]; not_copied: NotCopied[] }> {
-  const source = `${agentFolderKey(fromAgent)}/`;
-  const target = `${agentFolderKey(toAgent)}/`;
-  const sent: { path: string; size: number; etag: string | null; md5: string }[] = [];
-  const notCopied: NotCopied[] = [];
-  for (const object of await listAll(from, source)) {
-    // A key the listing gives outside the agent's folder, or with an empty, "." or ".." segment, is not copied: every
-    // write stays under the destination agent's folder.
-    const inside = object.key.startsWith(source);
-    const path = inside ? object.key.slice(source.length) : object.key;
-    if (!inside || path.split("/").some((part) => part === "" || part === "." || part === "..")) {
-      notCopied.push({ path, reason: "outside the agent's folder" });
-      continue;
-    }
-    const why = notTaken(path, runs);
-    if (why !== undefined) {
-      notCopied.push({ path, reason: why });
-      continue;
-    }
+type Inventory = {
+  plan: Plan;
+  last: string | null;
+  more: boolean;
+  failed: Record<string, string>;
+  omitted: Record<string, number>;
+};
+
+function missingFallback() {
+  const page = empty();
+  page.same = page.overlap.same = false;
+  page.left_out.fallback_missing = 1;
+  return page;
+}
+
+/** What the destination can hold at a path whose write was begun and not confirmed: either side of its rename. */
+function eitherSide(known: string | [string, string] | undefined, wanted: string): string | [string, string] {
+  const earlier = Array.isArray(known) ? known[1] : known;
+  const candidate = shortHash(wanted);
+  return earlier && earlier !== candidate ? [earlier, candidate] : candidate;
+}
+
+const stagedAt = (path: string, temporary: string) => path.slice(0, path.lastIndexOf("/") + 1) + temporary;
+
+/** The staging files an interrupted page may have left. The journal alone names them, so they go before it does. */
+async function removeStaged(job: Import, deadline: number, previous: Journal) {
+  const cleanup = new Set(previous.cleanup);
+  for (const [path, [, , temporary]] of Object.entries(previous.pending ?? {})) cleanup.add(stagedAt(path, temporary));
+  if (!cleanup.size) return;
+  try {
+    const reply = await execute({ ...job, part: "home", cursor: "" }, deadline, { clean: true, cleanup: [...cleanup] }, "target");
+    if (reply.cleaned !== true) throw unknown();
+  } catch (error) {
+    // No destination folder holds no staging file.
+    if (!(error instanceof MissingMount)) throw error;
+  }
+}
+
+type PageOptions = { deadline?: number; inferred?: boolean; skipSummary?: boolean };
+
+export async function copyAgentFolder(job: Import, options: PageOptions = {}) {
+  const { deadline = Date.now() + 115_000, inferred, skipSummary } = options;
+  const { settings, disk, fromDisk, fromAgent, agentId, workspace, move } = job;
+  const key = "archil.import-move." + hash(JSON.stringify([workspace, disk.id, agentId, fromDisk, fromAgent, move]));
+  const previous = await settings.get(key) as Journal | undefined;
+  if (job.close) {
+    if (previous) await removeStaged(job, deadline, previous);
+    if (previous && !(await settings.removeIf(key, previous))) throw busy();
+    return { ...empty(), closed: true };
+  }
+  const reason = await job.runReason();
+  if (reason) return empty(reason);
+
+  // A restart can visit earlier pages before it reaches the interrupted writes.
+  // The destination can still hold either side of each pending rename.
+  const held = { ...previous?.held };
+  const cleanup = new Set(previous?.cleanup);
+  for (const [path, [wanted, , temp]] of Object.entries(previous?.pending ?? {})) {
+    const pathHash = shortHash(path);
+    held[pathHash] = eitherSide(held[pathHash], wanted);
+    cleanup.add(stagedAt(path, temp));
+  }
+
+  // Try both mounts first. A source-only plan confirms that the missing folder is the target.
+  const read = { inferred, skipSummary, cleanup: [...cleanup], runs: job.cursor ? [] : job.runs.map((id) => hash(id).slice(0, 24)) };
+  let missing = false;
+  let inventory: Inventory;
+  try {
+    inventory = await execute(job, deadline, read);
+  } catch (error) {
+    if (!(error instanceof MissingMount)) throw error;
+    missing = true;
     try {
-      sent.push({ path, size: object.size, etag: object.etag ?? null, md5: await writeWhole(to, target + path, whole(from, object.key, object.size)) });
-    } catch (error) {
-      notCopied.push({ path, reason: words(error) });
+      inventory = await execute(job, deadline, read, "source");
+    } catch (sourceError) {
+      if (sourceError instanceof MissingMount) return inferred ? missingFallback() : { ...empty(), source_absent: true };
+      throw sourceError;
     }
   }
-  const held = new Map((await listAll(to, target)).map((object) => [object.key.slice(target.length), object]));
-  const files: CopiedFile[] = [];
-  for (const file of sent) {
-    const written = held.get(file.path);
-    if (written === undefined) {
-      notCopied.push({ path: file.path, reason: "not listed on the destination after it was written" });
+  if (inferred && "missing" in inventory && inventory.missing) return missingFallback();
+  const { plan, last, more, failed, omitted } = inventory;
+  if (!Array.isArray(plan)) throw unknown();
+  const allow: Record<string, Permit> = {};
+  const sync = syncMetaOf(job.part);
+  for (const [path, wanted, old] of plan) {
+    const prior = previous?.pending?.[path];
+    const pathHash = shortHash(path);
+    if (old !== null) {
+      const known = held[pathHash];
+      const observed = shortHash(old);
+      if (Array.isArray(known) ? !known.includes(observed) : known !== observed) continue;
+      held[pathHash] = observed;
+    }
+    if (wanted === old) continue;
+    allow[path] = [wanted, old, prior?.[2] ?? ".import-" + randomUUID()];
+  }
+
+  const changed = await job.runReason();
+  if (changed) return empty(changed);
+  const pending = { held, pending: allow, cleanup: [...cleanup] };
+  if (!job.dry) {
+    // An interrupted page still needs its staging names for cleanup.
+    if (previous?.pending === undefined && Buffer.byteLength(JSON.stringify(pending)) > JOURNAL_MAX) {
+      throw new ApiError("precondition_failed", "The import move record is full. Close this move, then continue with a new move_id and the same cursor.", {
+        details: { reason: "import_move_full" },
+      });
+    }
+    await job.reserve();
+    if (missing) {
+      await withinDeadline(deadline, () => disk.createObject(agentFolderKey(agentId) + "/", new Uint8Array(0))).catch(diskFailure);
+    }
+    if (!await settings.replaceManyIf([{ key, was: previous, value: pending }])) throw busy();
+  }
+
+  // Recheck both identities under the write hold and verify each installed file.
+  const step = { allow, cleanup: pending.cleanup, last, more, failed };
+  const report = await execute(job, deadline, step, missing && job.dry ? "source" : undefined) as Report;
+  if (!Array.isArray(report.written) || !Array.isArray(report.unverified) || typeof report.done !== "boolean") throw unknown();
+  if (!job.dry) {
+    const saved = { ...held };
+    for (const path of report.written) saved[shortHash(path)] = shortHash(allow[path]![0]);
+    for (const path of report.unverified) saved[shortHash(path)] = eitherSide(saved[shortHash(path)], allow[path]![0]);
+    if (!await settings.replaceIf(key, pending, { held: saved })) throw busy();
+  }
+  const { counts, programs, same, different, extra, overlap, refused, written, done, next } = report;
+  const left_out = { ...omitted };
+  for (const [name, count] of Object.entries(report.left_out)) left_out[name] = (Object.hasOwn(left_out, name) ? left_out[name] : 0) + count;
+  return { counts, programs, left_out, same, different, extra, overlap, refused, written: written.filter(path => path !== sync).length, done, next };
+}
+
+type Page = Awaited<ReturnType<typeof copyAgentFolder>>;
+type SourceReport = { disk_id: string; parts: (Page & { part: string; run_id?: string })[]; closed?: boolean; source_absent?: boolean };
+
+function combine(total: ReturnType<typeof empty>, page: Page) {
+  for (const kind of ["file", "folder", "link"] as const) {
+    total.counts[kind].count += page.counts[kind].count;
+    total.counts[kind].bytes += page.counts[kind].bytes;
+  }
+  for (const [name, count] of Object.entries(page.left_out)) {
+    total.left_out[name] = (Object.hasOwn(total.left_out, name) ? total.left_out[name] : 0) + count;
+  }
+  total.programs += page.programs;
+  total.extra += page.extra;
+  total.written += page.written;
+  total.same &&= page.same && !("source_absent" in page);
+  total.overlap.count += page.overlap.count;
+  total.overlap.same &&= page.overlap.same;
+  total.refused.count += page.refused.count;
+  total.refused.paths.push(...page.refused.paths.slice(0, 20 - total.refused.paths.length));
+  total.different.push(...page.different.slice(0, 20 - total.different.length));
+  total.done = page.done;
+  total.next = page.next;
+}
+
+type Common = Omit<Import, "fromDisk" | "part" | "runs" | "runReason">;
+
+export async function copyAgentSources(job: Common, { groups, omitted, noted }: ImportSources, part: string | undefined,
+    run: string | undefined, reason: (id?: string) => Promise<RunReason | undefined>) {
+  const deadline = Date.now() + 115_000;
+  const sources: SourceReport[] = [];
+  const total = { ...empty(), sources, left_out: { ...omitted, ...(job.close ? {} : noted) } };
+  if (Object.keys(omitted).length) total.same = false;
+  if (!groups.length) return total;
+  const roots = new Map<string, string>();
+  const jobs = groups.map(group => ({
+    ...job, fromDisk: group.diskId, runs: group.runs, part: "home", runReason: () => reason(),
+  }));
+  if (job.close) {
+    for (const source of jobs) {
+      await copyAgentFolder(source, { deadline });
+      sources.push({ disk_id: source.fromDisk, parts: [], closed: true });
+    }
+    return { ...total, closed: true };
+  }
+  if (part === "run" && !groups.some(group => group.runs.length)) return total;
+  if (job.agentId === job.fromAgent && groups.some(group => group.diskId === job.disk.id)) {
+    throw new ApiError("bad_request", "The source and destination are the same agent folder.");
+  }
+
+  // Discover both shared roots, including metadata-only roots, before reserving
+  // an agent or starting any part. Never use the destination for discovery.
+  for (const source of jobs) {
+    const report: SourceReport = { disk_id: source.fromDisk, parts: [] };
+    sources.push(report);
+    let found;
+    try {
+      found = await execute(source, deadline, { probe: true }, "source");
+    } catch (error) {
+      if (!(error instanceof MissingMount)) throw error;
+      report.source_absent = true;
       continue;
     }
-    try {
-      const md5 = await md5Of(whole(to, written.key, written.size));
-      files.push({ path: file.path, size: file.size, source_etag: file.etag, md5: file.md5, written: { size: written.size, etag: written.etag ?? null, md5 } });
-    } catch (error) {
-      notCopied.push({ path: file.path, reason: `written, but not read back: ${words(error)}` });
+    if (!Array.isArray(found.roots)) throw unknown();
+    for (const root of found.roots) {
+      if (root !== "home" && root !== "workspace") throw unknown();
+      if (roots.has(root)) {
+        total.same = false;
+        total.left_out["ambiguous_" + root] = 1;
+      }
+      roots.set(root, source.fromDisk);
     }
   }
-  return { files, not_copied: notCopied };
+  if (total.left_out.ambiguous_home || total.left_out.ambiguous_workspace) return total;
+  if (sources.every(source => source.source_absent)) {
+    total.same = false;
+    Object.assign(total, { source_absent: true });
+  }
+
+  const tasks: { index: number; path: string; id?: string }[] = [];
+  for (const [index, group] of groups.entries()) {
+    for (const [path, disk] of roots) {
+      if (disk === group.diskId && (!part || part === path)) tasks.push({ index, path });
+    }
+    if (!part || part === "run") {
+      for (const id of group.runs) if (!run || id === run) tasks.push({ index, path: `runs/${id}/work`, id });
+    }
+  }
+
+  // A normal continuation names the last path. At a boundary between parts,
+  // start the next part at its first entry. Only server-selected roots qualify.
+  let cursor = job.cursor;
+  let start = 0;
+  if (cursor) {
+    const path = cursor.startsWith("bytes:") ? Buffer.from(cursor.slice(6), "hex").toString() : cursor;
+    start = tasks.findIndex(task => path === "start:" + task.path || path === task.path || path.startsWith(task.path + "/"));
+    if (start < 0 || (cursor.startsWith("bytes:") && !/^bytes:(?:[a-f0-9]{2})+$/.test(cursor)) ||
+        path.split("/").some(name => !name || name === ".." || name === "." || name.includes("\0"))) {
+      throw new ApiError("bad_request", "Supply the last path returned for this import.");
+    }
+    if (cursor.startsWith("start:")) cursor = "";
+  }
+  const summarized = new Set<number>();
+  for (const { index, path, id } of tasks.slice(start)) {
+    if (Date.now() >= deadline - 5000) {
+      total.done = false;
+      total.next = cursor || "start:" + path;
+      break;
+    }
+    const source = jobs[index];
+    const page = await copyAgentFolder({ ...source, cursor, part: path, runReason: () => reason(id) },
+      { deadline, inferred: !!id && groups[index].inferred.has(id), skipSummary: summarized.has(index) });
+    sources[index].parts.push({ part: id ? "run" : path, ...(id ? { run_id: id } : {}), ...page });
+    combine(total, page);
+    if (!page.done) break;
+    summarized.add(index);
+    cursor = "";
+  }
+  return total;
 }

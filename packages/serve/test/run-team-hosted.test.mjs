@@ -123,6 +123,13 @@ async function handedWorker(at, name) {
   }, 60_000, name);
 }
 
+test("behind a launch hook the server writes its team numbers on the lead's launch, and none on its worker's", { timeout: 200_000 }, async (t) => {
+  const at = await hosted(t, { env: { AGENTRUN_TEAM_OPEN: "7", AGENTRUN_TEAM_STARTS: "9" } });
+  const worker = await at.worker("a");
+  const bounds = async (run) => (await at.store.runs.launch(run)).body.team_bounds;
+  assert.deepEqual([await bounds(at.lead), await bounds(worker)], [{ open: 7, starts: 9 }, undefined]);
+});
+
 test("a new browser send limit cannot be discarded when checking a worker", () => {
   assert.equal(knownWorkerLimits({ browser_sends: { per_day: 7, per_run: 3, note: "Ask." } }), true);
   assert.equal(knownWorkerLimits({ browser_sends: { per_day: 7, per_week: 15 } }), false);
@@ -913,7 +920,10 @@ async function leading(t, names) {
     ...at, runs, end, wake,
     /** On or off, and why. */
     stands: async () => { const { enabled, disabled } = await wake(); return [enabled, disabled?.reason ?? null]; },
-    rests: () => until(async () => (await at.tick(), (await wake()).disabled?.reason === WAKE_RESTS), 60_000, "the lead's wake rests"),
+    /** Until its wake rests and none of its news is still to come. */
+    rests: () => until(async () => (await at.tick(), (await wake()).disabled?.reason === WAKE_RESTS && (await at.store.triggers.pending(teamWakeId(at.lead))).every((one) => one.status !== "due")), 60_000, "the lead's wake rests"),
+    /** The workers whose news the lead's own read says no turn heard. */
+    missed: async () => (await at.api("GET", `/runs/${at.lead}`)).body.wake_missed?.workers,
     write: async (extra = {}) => { const { status } = await at.api("POST", `/runs/${at.lead}/messages`, { content: "Calls []", ...extra }); await follow(at.api, at.lead, ["completed"], { deadlineMs: 60_000 }); return status; },
     /** The hands of the lead's own wake that name worker `name`'s run. */
     handed: (name) => new Set(at.hook.got.map((one) => one.sent).filter((one) => one.made_by_run && one.run_id === at.lead && one.input.content.includes(runs[name])).map((one) => one.firing_id)).size,
@@ -964,16 +974,17 @@ test("a lead whose host refused its wake for good hears of its workers again onc
   at.host.news = REST;
   await at.end("a");
   await at.rests();
+  assert.deepEqual(await at.missed(), ["a"]);
   // Nobody wrote: another agent's message is told nobody, and does not bring the wake back.
   await at.call({ action: "message", to: "lead", content: "Mine is ready." }, at.runs.b);
   for (let n = 0; n < 2; n++) await at.tick();
   assert.deepEqual([at.handed("a"), at.handed("b"), await at.stands()], [1, 0, [false, WAKE_RESTS]]);
   // The person writes and the cause still stands: one more hand, refused, and it rests again.
   assert.equal(await at.write(), 202);
-  assert.deepEqual(await at.stands(), [true, null]);
+  assert.deepEqual([await at.stands(), await at.missed()], [[true, null], undefined]);
   await at.end("b");
   await at.rests();
-  assert.deepEqual([at.handed("a"), at.handed("b")], [1, 1]);
+  assert.deepEqual([at.handed("a"), at.handed("b"), await at.missed()], [1, 1, ["b"]]);
   // They write once more and the host brings wakes again.
   at.host.news = undefined;
   assert.equal(await at.write(), 202);
@@ -981,6 +992,35 @@ test("a lead whose host refused its wake for good hears of its workers again onc
   await until(async () => (await at.tick(), at.handed("c") > 0), 60_000, "the lead hears of the last");
   assert.deepEqual([at.handed("a"), at.handed("b"), at.handed("c")], [1, 1, 1]);
   assert.doesNotMatch(at.news(), /wrote to you/, "what was skipped is not told later");
+});
+
+test("a lead names every worker whose news no turn heard since the last message: tried to the end, refused together after it, or come since its host took the wake the run then refused", { timeout: 280_000 }, async (t) => {
+  const at = await leading(t, ["a", "b", "c", "d", "e"]);
+  at.host.news = answers(503, {});
+  await at.end("a");
+  assert.deepEqual(await until(async () => (await at.tick(), await at.missed()), 60_000, "its tries are over"), ["a"]);
+  at.host.news = REST;
+  await at.end("b");
+  await at.end("c");
+  await until(async () => (await at.store.triggers.pending(teamWakeId(at.lead))).filter((one) => one.status === "due").length === 2, 60_000, "both to come");
+  await at.rests();
+  assert.deepEqual([at.handed("b"), at.handed("c"), await at.missed()], [1, 1, ["a", "b", "c"]]);
+  assert.equal(await at.write(), 202);
+  assert.equal(await at.missed(), undefined);
+  // Its host takes the next one, and brings it as a version the run can't go on with.
+  at.host.news = undefined;
+  await at.end("d");
+  await until(async () => (await at.tick(), at.handed("d") > 0), 60_000, "the host takes it");
+  await at.end("e");
+  // News that comes once the wake rests is nobody's: the last one's is here before the run refuses the one before it.
+  await until(async () => (await at.store.triggers.firings(teamWakeId(at.lead))).length === 5, 60_000, "the last one's news");
+  const { trigger_id, firing_id, input } = at.hook.got.map((one) => one.sent).findLast((one) => one.made_by_run && one.run_id === at.lead);
+  const brought = await at.api("POST", `/runs/${at.lead}/messages`, { content: input.content, revision: "none", trigger_firing: { trigger_id, firing_id } });
+  assert.ok(brought.status >= 400 && brought.status < 500, JSON.stringify(brought));
+  await at.rests();
+  assert.deepEqual(await at.missed(), ["d", "e"]);
+  assert.equal(await at.write(), 202);
+  assert.equal(await at.missed(), undefined);
 });
 
 test("a person's message leaves a team's wake off that a person turned off, and one whose workers have all ended takes news without the lead being asleep", { timeout: 200_000 }, async (t) => {

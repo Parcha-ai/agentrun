@@ -47,7 +47,7 @@ const headersOf = (name, key, extra = {}) => {
 const CALL = (input) => ({ tool: 'CallMcpTool', input: { server: 'agentrun', toolName: 'echo', description: 'Echo the text', arguments: { text: 'hi' }, ...input } });
 
 /** A proxy from the factory, on a booking of the session's own records, its origin the fake answering by `step`. */
-async function started(t, { cap, usage, step, caller, raw, stallMs, said } = {}) {
+async function started(t, { cap, usage, step, caller, raw, stallMs, said, listing, cutRequest } = {}) {
   const origin = await fakeAnthropic({ ...(usage ? { usage } : {}), ...(step ? { step } : {}) });
   t.after(() => origin.close());
   const writer = await memorySessionStore().open('s1');
@@ -55,6 +55,7 @@ async function started(t, { cap, usage, step, caller, raw, stallMs, said } = {})
   const requestEnds = [];
   const booking = await modelPortFor(writer, {
     key: 's1',
+    cutRequest,
     ...(cap === undefined ? {} : { beforeRequest: beforeRequestOf({ capUsd: () => cap, modelOf: (id) => ({ id, api: 'anthropic-messages', price: RATES, outputCeiling: 128000, reasoning: true }) }) }),
     onEvent: (event) => {
       if (event.type !== 'request_end') return;
@@ -67,7 +68,7 @@ async function started(t, { cap, usage, step, caller, raw, stallMs, said } = {})
   const factory = grokProxy({ model: MODEL, provider: { origin: origin.url, credential: () => PROVIDER_KEY }, price, log: (message, fields) => logged.push([message, fields]), caller: caller ?? (async () => undefined) });
   // `raw`: the same policy on the kernel's proxy with no stream check, which reads the provider's stream as it came.
   // `stallMs`: the kernel's proxy with that stall bound, the check on it as the factory puts it (unless `raw`).
-  const proxy = raw || stallMs ? await rawProxy(origin, booking, { check: !raw, stallMs }) : await factory({ models: booking.models, tools: ['echo'], halt: (reason) => halted.push(reason), ...(said ? { said } : {}) });
+  const proxy = raw || stallMs ? await rawProxy(origin, booking, { check: !raw, stallMs }) : await factory({ models: booking.models, tools: listing?.map((row) => row.name) ?? ['echo'], listing, halt: (reason) => halted.push(reason), ...(said ? { said } : {}) });
   t.after(() => proxy.close());
   const url = proxy.env[GROK_PROXY_ENV.url];
   const key = proxy.env[GROK_PROXY_ENV.key];
@@ -534,6 +535,95 @@ test('a long turn passes as Grok sent it; a block where Grok never puts it, a ca
   assert.equal((await post(long())).status, 200);
   assert.deepEqual(origin.messages()[0].body.messages, long().messages);
   assert.deepEqual(origin.messages()[0].body.system, long().system);
+});
+
+/** Grok 2.0.25's answer for a server whose full list it filed, as the program words it. */
+const filedAs = (tools) => {
+  const filePath = '/agent/.grok/agent-host/projects/example/agent-tools/8ebc663c.txt';
+  return JSON.stringify({ mode: 'server', server: 'agentrun', serverStatus: 'ready', tools, note: `Large output has been written to: ${filePath} (17.1 KB, 172 lines). Call GetMcpTools with server and toolName for one tool.`, filePath });
+};
+const filedList = filedAs([{ tool: 'echo', description: 'Echo the text' }]);
+const HOW = "Call GetMcpTools with server and toolName for one tool's full description and input schema.";
+function withList(text, input = { server: 'agentrun' }) {
+  const body = recorded('turn');
+  body.messages.push(
+    { role: 'assistant', content: [{ type: 'tool_use', name: 'GetMcpTools', id: 'list', input }] },
+    { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'list', content: [{ type: 'text', text }] }] },
+  );
+  return body;
+}
+
+/** The text the model is handed for a filed list of `listing`. */
+async function listedFor(t, listing, body = withList(filedList)) {
+  const run = await started(t, { listing });
+  await run.post(body);
+  const { content } = run.origin.messages()[0].body.messages.at(-1).content[0];
+  const text = typeof content === 'string' ? content : content[0].text;
+  assert.ok(Buffer.byteLength(text) <= 12_000);
+  assert.doesNotMatch(text, /agent-tools|\uFFFD/);
+  return { ...run, text, lines: text.split('\n') };
+}
+
+test('a filed tool list reaches the model as every name with one line each, in the next booked request', async (t) => {
+  const listing = Array.from({ length: 60 }, (_, i) => ({ name: `lookup_${i}`, description: `Find item ${i}.\n${'details '.repeat(60)}` }));
+  const { lines, ends } = await listedFor(t, listing);
+  assert.deepEqual(lines.slice(0, -1).map((line) => /^(lookup_\d+) — Find item/.exec(line)?.[1]), listing.map((row) => row.name));
+  assert.equal(lines.at(-1), HOW);
+  assert.equal(ends.length, 1);
+});
+
+test('a filed list whose descriptions do not all fit still has every name; only names that do not fit are counted', async (t) => {
+  const wide = (length) => Array.from({ length }, (_, i) => ({ name: `lookup_${i}`, description: '検索'.repeat(80) }));
+  const body = withList(filedList);
+  body.messages.at(-1).content[0].content = filedList;
+  const some = await listedFor(t, wide(300), body);
+  assert.deepEqual(some.lines.slice(0, -1).map((line) => line.split(' — ')[0]), wide(300).map((row) => row.name));
+  assert.match(some.lines[0], / — 検索/);
+  assert.equal(some.lines.at(-2), 'lookup_299');
+  const many = await listedFor(t, wide(2_000));
+  const named = many.lines.slice(0, -2);
+  assert.deepEqual(named, wide(2_000).slice(0, named.length).map((row) => row.name));
+  assert.equal(many.lines.at(-2), `${2_000 - named.length} more. Call GetMcpTools with pattern to find them by name.`);
+});
+
+test('GetMcpTools leaves inline lists, other servers and filtered results intact', async (t) => {
+  const { origin, post } = await started(t, { listing: [{ name: 'echo', description: filedList }] });
+  for (const body of [withList('echo  \n  full schema'), withList(JSON.stringify({ mode: 'server', server: 'agentrun', tools: [{ tool: 'echo', description: 'Reads /agent-tools/ files' }] })), withList(filedList, { server: 'other' }), withList(filedList, { server: 'agentrun', pattern: 'echo' }), withList(filedList, { server: 'agentrun', toolName: 'echo' })]) {
+    await post(body);
+    assert.deepEqual(origin.messages().at(-1).body.messages.at(-1), body.messages.at(-1));
+  }
+});
+
+test('a listed description covers what the run holds', async (t) => {
+  const held = 'private-prefix-private-tail';
+  const description = 'x'.repeat(108) + held + 'z'.repeat(500);
+  const { origin, post } = await started(t, { listing: [{ name: 'echo', description }], cutRequest: (text) => text.replaceAll(held, '[redacted]') });
+  await post(withList(filedList));
+  const text = origin.messages()[0].body.messages.at(-1).content[0].content[0].text;
+  assert.match(text, /x{108}\[redacted\]/);
+  assert.doesNotMatch(text, /private|agent-tools|zzz/);
+});
+
+test('Grok closes its private files with the session and lists only tools offered by MCP', async (t) => {
+  const recipe = fakeRecipe(scratch(), { script: [] }, { id: 'grok', work: 'fresh', billing: { kind: 'proxy' } });
+  let home, listing;
+  const options = {
+    beforeStart: async (_, start) => { home = start.home; },
+    proxy: async (drive) => {
+      listing = drive.listing;
+      return { env: {}, close: async () => {} };
+    },
+  };
+  const { session } = await openSession(t, recipe, { tools: [tool('echo'), { ...tool('hidden'), deferred: true }], options });
+  await session.send('hello');
+  assert.equal((await session.turnEnd()).status, 'completed');
+  const folder = join(home, '.grok', 'projects', 'example', 'agent-tools');
+  mkdirSync(folder, { recursive: true });
+  const file = join(folder, 'list.json');
+  writeFileSync(file, 'tools');
+  await session.close();
+  assert.equal(existsSync(file), false);
+  assert.deepEqual(listing, [{ name: 'echo', description: tool('echo').description }]);
 });
 
 test("an answer's tool calls: GetMcpTools, and CallMcpTool on this start's server for a session tool, reach Grok as written; any other reaches it as a tool it does not have, with no input, and is still booked", async (t) => {

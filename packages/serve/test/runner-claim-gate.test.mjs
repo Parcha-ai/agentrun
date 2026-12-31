@@ -11,7 +11,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { startRunner } from "../dist/runner/runner.js";
 import { keepPresence, runnersRefused } from "../dist/runner/presence.js";
-import { queue, stores, until } from "./runner-support.mjs";
+import { observed, queue, recorder, stores, until } from "./runner-support.mjs";
 
 const TIMING = { leaseMs: 60_000, renewEveryMs: 50, stopMarginMs: 5_000, pollMs: 20, commandPollMs: 20 };
 const WORDS = "a test's gate: this runner can't serve these runs";
@@ -67,12 +67,15 @@ test("a gate that closes between a poll's claim and its loops gives the claimed 
   const { server, runners: [store] } = await stores();
   await queue(server, "run-raced");
   const loops = heldLoops();
-  const asked = [];
+  const record = recorder();
   // Open before the claim (cached), closed when asked fresh after it: the change landed between the two.
-  const runner = startRunner({ store, createLoop: loops.createLoop, name: "runner-raced", claimGate: async (fresh) => (asked.push(fresh), fresh ? WORDS : undefined), ...TIMING });
+  const runner = startRunner({ store: observed(store, record), createLoop: loops.createLoop, name: "runner-raced", claimGate: async (fresh) => (fresh ? WORDS : undefined), ...TIMING });
   t.after(() => runner.close());
-  await until(async () => asked.includes(true), "the gate is asked fresh after a claim");
-  await until(async () => (await server.runs.get("run-raced"))?.runner === null, "the claim is released");
+  // Before any close, so the gate gave it back. Every later poll claims it and gives it back again.
+  await until(async () => record.ops.includes("release run-raced"), "the claim is released");
+  // Closed, the runner claims nothing more, and the batch in flight is over: what is read now stays.
+  await runner.close();
+  assert.equal((await server.runs.get("run-raced"))?.runner, null, "no runner holds the run");
   assert.ok((await server.runs.claimable({ limit: 10 })).includes("run-raced"), "the run is claimable again, for a runner that can serve it");
   assert.equal(loops.started.size, 0, "no loop started on it");
 });

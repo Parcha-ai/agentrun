@@ -298,6 +298,25 @@ test("a worker's wait takes no turn of the lead while another is at work; the ne
   assert.equal((await one.firings()).length, 4);
 });
 
+test("a worker its host paused at its question keeps no other worker's wait from the lead, and is told as asking once", { timeout: 300_000 }, async (t) => {
+  const one = await leading(t, asking);
+  const asks = await one.worker([["ask_person", { question: "Which colour?" }]], { tools: ["ask_person"] });
+  await follow(one.api, asks, ["input_required"], { deadlineMs: 60_000 });
+  await one.heard(1);
+  await one.settle();
+  assert.ok((await one.messages(2))[1].includes(`Run ${asks} asks a question.`));
+  const paused = await one.api("POST", `/runs/${asks}/stop?pause=question`);
+  assert.deepEqual([paused.status, paused.body.stopped], [200, true], JSON.stringify(paused.body));
+  await until(async () => (await one.store().runs.get(asks)).state === "stopped", 60_000, "its turn is over");
+  const waits = await one.worker([list], { tools: ["wake"] });
+  await pendingOf(one, waits);
+  await one.heard(2);
+  await one.settle();
+  const [, , told] = await one.messages(3);
+  assert.ok(told.includes("agent-3 waits for its person: a tool call waits for approval.") && !told.includes(`Run ${asks} `) && !told.includes("stopped"), told);
+  assert.equal((await one.firings()).length, 2, "the pause itself is no news");
+});
+
 test("two workers that wait one after the other are one turn of the lead and two lines; one that goes on and ends is told beside the other", { timeout: 300_000 }, async (t) => {
   const one = await leading(t, asking);
   const gate = join(await scratch(t), "go");
@@ -503,6 +522,29 @@ test("a worker its person stopped is told as that, once; the wait of the last on
   const [, , second, ...more] = await one.messages(3);
   assert.ok(more.length === 0 && second.includes("agent-3 waits for its person: a tool call waits for approval.") && !second.includes("agent-2"), second);
   assert.equal((await one.firings()).length, 2, "each once");
+});
+
+test("a lead at rest says how many workers wait for their person, once none is at work, on its own read and in the lists alike", { timeout: 200_000 }, async (t) => {
+  const one = await leading(t, asking);
+  const gate = join(await scratch(t), "go");
+  await one.worker([], { tools: ["ask_person"], hold: gate });
+  const asks = await one.worker([list], { tools: ["wake"] });
+  const card = await pendingOf(one, asks);
+  /** `team` of a run, the same on its own read and in both lists. */
+  const shown = async (run = one.lead) => {
+    const { team, agent_id } = await one.read(run);
+    for (const path of ["/runs", `/agents/${agent_id}/runs`]) assert.deepEqual((await one.api("GET", path)).body.runs.find((row) => row.run_id === run).team, team, path);
+    return team;
+  };
+  assert.deepEqual(await shown(), { workers: 2 }, "one is at work: the team goes on by itself");
+  await writeFile(gate, "");
+  await until(async () => (await one.read()).team.waiting !== undefined, 60_000, "the other's end leaves one that waits");
+  assert.deepEqual(await shown(), { workers: 2, waiting: 1 });
+  assert.deepEqual(await shown(asks), { lead: one.lead, name: "agent-3" }, "a worker says whose it is, no more");
+  await allow(one, asks, card);
+  await until(async () => (await one.read()).team.waiting === undefined, 60_000, "its person settled it");
+  await until(async () => (await one.read(asks)).status === "completed", 60_000, "it ended");
+  assert.deepEqual(await shown(), { workers: 2 });
 });
 
 test("a worker stopped as it stands at its spend cap is told as that wait, once, and its list says it waits", { timeout: 300_000 }, async (t) => {
