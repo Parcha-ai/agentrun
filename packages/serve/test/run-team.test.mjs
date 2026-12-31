@@ -9,6 +9,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { test } from "node:test";
 import { givePlace, holdsPlace } from "../dist/given-place.js";
 import { givenUntold } from "../dist/given-untold.js";
+import { pointerHash, saveSignIn } from "../dist/sign-ins-store.js";
 import { saidIn, teamCall } from "../dist/runner/team-rows.js";
 import { sendCommand } from "../dist/runner/commands.js";
 import { WAKE_KEPT_PAST_MS, WAKE_KEPT_TOO_LONG, WAKE_RESTS, wakeTarget } from "../dist/run-wakes.js";
@@ -951,6 +952,40 @@ async function handedWorker(t) {
   return { ...one, run, put, hand, row, end: () => writeFileSync(go, ""), ended, read, saved };
 }
 
+test("a worker's name never holds a value its lead's run holds: refused before anything is written, and another name starts", { timeout: 240_000 }, async (t) => {
+  const one = await teamed(t);
+  const go = join(one.dir, "go");
+  const boss = await one.start("lead", `Hold second until ${go}.\n${calls([["write", { path: "first.txt", content: "x" }], ["write", { path: "second.txt", content: "x" }]])}`);
+  await until(async () => (await one.store().runs.get(boss)).state === "running", 60_000, "it works");
+  const start = (name) => one.call({ action: "start", agent_id: "w1", name, content: "Hello." }, { run: boss });
+  const before = (await one.store().triggers.all()).length;
+  await sendCommand(one.store(), boss, { kind: "steer", body: { text: "Go on." } }, { launchSealed: () => sealRunLaunch(one.sealKey, boss, { keys: { TOOL_KEY: HANDED } }) });
+  for (const name of [HANDED, `fix ${HANDED}`]) {
+    const said = await start(name);
+    assert.match(said, /not started: that name holds a value that is kept secret/);
+    assert.ok(!said.includes(HANDED), "nor is it said again");
+  }
+  assert.equal((await one.store().triggers.all()).length, before, "no start, and no wake of the team");
+  assert.deepEqual((await one.call({ action: "list" }, { run: boss })).workers, []);
+  assert.equal((await start("fix the key")).name, "fix the key");
+  writeFileSync(go, "");
+});
+
+test("a lead that was handed a browser sign-in starts a worker, by any name that does not hold it", { timeout: 120_000 }, async (t) => {
+  const one = await teamed(t);
+  const pointer = "ctx-the-lead-was-handed-1";
+  const store = one.store();
+  await saveSignIn(store, one.sealKey, { agentId: "lead", name: "site", provider: "browserbase", pointer });
+  const over = (of, own) => new Proxy(of, { get: (_, key) => own[key] ?? (typeof of[key] === "function" ? of[key].bind(of) : of[key]) });
+  const runs = over(store.runs, {
+    get: async (id) => ({ ...(await store.runs.get(id)), ...(id === one.lead ? { signInHanded: [pointerHash(pointer)] } : {}) }),
+    launchWithCensusDigest: async (id) => { const row = await store.runs.launchWithCensusDigest(id); return { ...row, body: { ...row.body, plane: { ...row.body.plane, browser: "browserbase" } } }; },
+  });
+  const start = (name) => one.call({ action: "start", agent_id: "w1", name, content: "Hello." }, { deps: { store: over(store, { runs }) } });
+  assert.match(await start(`use ${pointer}`), /not started: that name holds a value that is kept secret/);
+  assert.equal((await start("look it up")).name, "look it up");
+});
+
 test("a worker's file is read and saved cut of a key the worker was handed, while it works and once its end erased the key", { timeout: 240_000 }, async (t) => {
   const one = await handedWorker(t);
   await one.put("notes.txt", `# ñandú\nseen ${HANDED} here\n`);
@@ -1198,7 +1233,7 @@ test("a run says how many workers it started, and a worker whose it is, on its o
   const asked = [];
   const counting = async (...args) => {
     const store = await openStore(...args);
-    for (const name of ["workersOf", "leadsOf"]) {
+    for (const name of ["workersOf", "leadsOf", "mayWait"]) {
       const read = store.triggers[name];
       store.triggers[name] = (...of) => (asked.push(name), read.apply(store.triggers, of));
     }
@@ -1219,7 +1254,7 @@ test("a run says how many workers it started, and a worker whose it is, on its o
   await one.store().triggers.create({ id: startRowId("another-run", "odd"), agentId: "w1", name: "odd", enabled: false, source: { kind: "schedule", at: "2030-01-01T00:00:00.000Z" }, target: { kind: "start_run", agent_id: "w1", input: { content: "a\u0000b\ud800c" }, team: { lead: "another-run", name: "odd" } }, nextAt: null, catchupWindowS: 3600 });
   asked.length = 0;
   const page = await listed();
-  assert.deepEqual([page.size, asked.sort()], [4, ["leadsOf", "workersOf"]], "each read once for the page");
+  assert.deepEqual([page.size, asked.sort()], [4, ["leadsOf", "mayWait", "workersOf"]], "each read once for the page");
   assert.deepEqual([one.lead, a, b, alone].map((run) => page.get(run)), [{ workers: 2 }, { lead: one.lead, name: "a" }, { lead: one.lead, name: "b" }, undefined]);
   assert.deepEqual([(await read(a)).team, (await read(b)).team], [{ lead: one.lead, name: "a" }, { lead: one.lead, name: "b" }]);
   assert.ok(!("team" in (await read(alone))));

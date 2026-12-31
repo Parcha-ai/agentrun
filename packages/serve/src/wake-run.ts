@@ -71,6 +71,13 @@ export function newsOf(attrs: readonly unknown[]): RunNews[] | undefined {
   return kept.length === 0 || kept.includes(undefined) ? undefined : (kept as string[]).map((one) => JSON.parse(one) as RunNews);
 }
 
+/** The workers whose news the firings `of` hold, each once, in the order it came: what a team's wake keeps when it ends
+ *  with no turn (store FiringChange `workers`). This server alone fires by RUN, so no name comes from outside. */
+export function workersIn(of: readonly { readonly by: string; readonly nominalAt: number; readonly at: number; readonly attrs: unknown }[]): { readonly workers?: readonly string[] } {
+  const names = [...of].sort((a, b) => a.nominalAt - b.nominalAt || a.at - b.at).flatMap(({ by, attrs }) => (by === RUN && isObject(attrs) && typeof attrs.worker === "string" ? [attrs.worker] : []));
+  return names.length ? { workers: [...new Set(names)] } : {};
+}
+
 /** The wait of worker `run`, for its person, as a field. One whose kind can't be read waits for `person`. */
 export const workerWaitsNews = (run: string, kind?: WaitsFor["kind"]): RunNews => ({ run_id: run, waits: kind ?? "person" });
 /** newsOf as the text says it: the workers that wait for their person are `waiting`, as they stand now, whichever of them
