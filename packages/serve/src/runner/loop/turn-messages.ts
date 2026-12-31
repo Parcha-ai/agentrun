@@ -383,7 +383,7 @@ export function createTurnMessages(live: {
     const leftUnread = () => !live.stopped && !takenIds.has(steerId) && theSession.state === "open_turn" && steer.origin?.kind !== "server";
     const stopping = takenIds.has(steerId) ? undefined : live.stopIfStopped(steerId);
     if (stopping) {
-      await theSession.interrupt();
+      await theSession.interrupt({ byPerson: true, unasked: () => stopLeaves(true).filter((id) => id !== steerId) });
       if (leftUnread()) return stoppedUnread(theSession, [steerId]);
       await stopping();
     }

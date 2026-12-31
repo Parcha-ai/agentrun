@@ -144,7 +144,7 @@ test("active drafts with no check promotion are not offered to pi, Claude or Cod
   assert.equal(learnedOf((await piSpec(t, { promoted: false, learning: { draft_after: 6, serve_after: 6 } })).spec), undefined);
 });
 
-test("with draft_after under serve_after, active drafts with no check promotion are offered to pi, Claude and Codex as learned_workflow marked unchecked drafts, never a pending, retired or secret-holding one", async (t) => {
+test("only a read-only Pi run is offered an early draft, marked unchecked, never a pending, retired or secret-holding one", async (t) => {
   const learning = { draft_after: 3, serve_after: 6 };
   const drafted = (spec, harness) => {
     const tool = learnedOf(spec);
@@ -154,11 +154,12 @@ test("with draft_after under serve_after, active drafts with no check promotion 
     for (const name of ["later", "old-flow", "leaky"]) assert.equal(tool.description.includes(name), false, `${harness}: ${name} is not the run's`);
     assert.deepEqual(tool.inputSchema?.properties?.name?.enum, ["answer"], harness);
   };
+  process.env.AGENTRUN_OPENCODE_STANDIN = "1";
   const reads = { promoted: false, learning, tools: ["web_fetch"] };
   drafted((await piSpec(t, reads)).spec, "pi");
   assert.equal(learnedOf((await piSpec(t, { promoted: false, learning })).spec), undefined);
-  for (const harness of ["claude-agent", "codex"]) {
-    drafted((await cliSpec(t, harness, reads)).spec, harness);
+  for (const harness of ["claude-agent", "codex", "opencode"]) {
+    assert.equal(learnedOf((await cliSpec(t, harness, reads)).spec), undefined, harness);
     assert.equal(learnedOf((await cliSpec(t, harness, { promoted: false, learning })).spec), undefined, harness);
   }
 });

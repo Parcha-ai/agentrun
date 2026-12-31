@@ -152,7 +152,7 @@ async function piRun(t, { operatorSystem, input = { content: `${QUESTION}?`, que
   // each landed workflow as its check promoted it (no run of the agent's to check it on here, so it would stop unchecked).
   // Laid down as they were left: a digest no version holds yet (main's, landed by beforeRun; a failed draft's) is exempt
   // from the store's check (anyDigest).
-  for (const record of promotions ?? (learned ? checkedOf(flows) : [])) await recordPromotion(server.learning, "agent-1", { ...record, agent_digest: await currentDigest(server, "agent-1") }, () => true, { anyDigest: true });
+  for (const record of promotions ?? (learned ? checkedOf(flows) : [])) await recordPromotion(server.learning, "agent-1", { ...record, agent_digest: await currentDigest(server, "agent-1", { operatorSystem }) }, () => true, { anyDigest: true });
   // `saved`: keys saved on the server after the learning landed (a value in a workflow that became a secret).
   for (const [name, value] of Object.entries(saved)) await putSealedKey(server, SEAL_KEY, name, value);
   // `beforeRun(dir)`: what changes on the agent's main after the run's seed was pinned, before the run starts.

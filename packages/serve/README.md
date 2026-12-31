@@ -5575,6 +5575,13 @@ person's message is the answer. The run doesn't read `input_required` meanwhile,
 no wake set the run waits on its question, and so it does when the model asks and sets its first wake in one answer.
 Approvals, budgets and hand-overs hold a run with or without a wake.
 
+**A held run.** When a turn breaks off by itself and the run's wakes may not open it any more (after three openings with
+no answer, say), only a person goes on with it, and it says `wake_held`. A wake that comes due meanwhile waits, its time
+kept as `due`: after the person's turn the run is woken once, with every time that came, and a repeating wake goes on. It
+is kept as long as any waiting wake, then dropped, and the run says it missed it (`wake_missed`). A run that a person
+stopped or cancelled, or that failed, is not held. A host's stop (`by_host`) leaves a held run held: its host is asked
+about the wake only after the person's turn.
+
 **What ends a wake.** Stopping, cancelling, archiving or deleting the run. After a person removes one, the run sets none
 like it until a person writes to it again.
 
@@ -7252,7 +7259,8 @@ came due, or a day after its own last time when that is sooner. An answer withou
 trigger's message, and they mean nothing in the answer to any other trigger's firing. A new `firing_id` names the newest
 three before it in `earlier_firing_ids`, oldest first. A wake never lands in a turn under way: its delivery is refused
 with 409 `not_continuable`, `details.reason` `run_working`, no failure is counted, and it is fired again under a new
-`firing_id` once that turn is over. On a server without `AGENTRUN_RUN_WAKES` it is refused with `wakes_off` and stays
+`firing_id` once that turn is over. So is one delivered to a run that is held by then: the new one waits for a person's
+turn, and the host is not asked before it. On a server without `AGENTRUN_RUN_WAKES` it is refused with `wakes_off` and stays
 as it was: the same firing goes in once the setting is on, while its time lasts.
 
 A run that its host has paused keeps the wakes it set. The host pauses one with

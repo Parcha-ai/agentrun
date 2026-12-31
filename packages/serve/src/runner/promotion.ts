@@ -80,6 +80,7 @@ import { runDiskKept } from "../archil-settings.js";
 import { type ReplayActions, pinAnnotations, type Recorded, recordedCalls, type ReplayCalls, replayCalls, type Skipped, SKIPPED_WRITE, toolClassOf, toolWord, unmarkedWords } from "../learn/replay-calls.js";
 import { listed } from "../learning-words.js";
 import { isObject, type Json } from "../validate.js";
+import { builtinHarness } from "../harness-table.js";
 import { settingOfDefinition } from "../computer-setting.js";
 import type { AgenticBody, RevisionRow } from "../store/index.js";
 import { holdsPlace } from "../given-place.js";
@@ -360,7 +361,7 @@ async function checkedRevision(deps: Pick<PromotionDeps, "store"> & { revisionId
 function actionSurface(body: AgenticBody, launch: RunLaunch) {
   const computer = settingOfDefinition({ place: launch.place, ...body })?.computer;
   const harness = launch.harness ?? body.harness;
-  return { computer, acts: !!launch.existingComputer || (!!computer && computer.kind !== "none") || harness === "claude-agent" || harness === "codex" };
+  return { computer, acts: !!launch.existingComputer || (!!computer && computer.kind !== "none") || !builtinHarness(harness)?.namedToolsOnly };
 }
 
 /** Unchecked draft delivery and missing replay recordings retain the narrower live-read policy.

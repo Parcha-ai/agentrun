@@ -60,7 +60,7 @@ async function learnedRun(server, id, tools, flows, content, run = {}, definitio
   assert.equal((await retried(api)("POST", "/agents",agent(id, { learning: true, tools, ...definition }))).status, 201);
   await putLearning(server.store, id, Object.fromEntries(flows.flatMap((flow) => [[`workflows/${flow.name}/workflow.json`, JSON.stringify(flow)], [`workflows/${flow.name}/README.md`, `---\nname: ${flow.name}\ndescription: Runs ${flow.name}\n---\n`]])));
   // Execution permissions and recovery are rechecked even for a previously promoted revision.
-  await promoteChecked(server.store, id, flows.map((workflow) => ({ name: workflow.name, workflow })));
+  await promoteChecked(server.store, id, flows.map((workflow) => ({ name: workflow.name, workflow })), { toolQuotas: run.tool_quotas });
   const started = await retried(api)("POST", `/agents/${id}/runs`,{ input: { content }, ...run });
   assert.equal(started.status, 202, JSON.stringify(started.body));
   return started.body.run_id;

@@ -63,8 +63,8 @@ test("served first, an MCP node a run's tool quota asks about is refused in word
   assert.equal((await api("PUT", "/settings/tools", { "mcp:fake/*": { permission: "allow" }, "mcp:fake/add": { permission: "ask" }, learned_workflow: { permission: "allow" } })).status, 200);
   assert.equal((await retried(api)("POST", "/agents", agent("adder", { learning: true, tools: ["mcp:fake/add"] }))).status, 201);
   await putLearning(server.store, "adder", { "workflows/add-two/workflow.json": JSON.stringify(ADD_FLOW), "workflows/add-two/README.md": "---\nname: add-two\ndescription: Adds two numbers\n---\n" });
-  await promoteChecked(server.store, "adder", [{ name: "add-two", workflow: ADD_FLOW }]);
   const quota = { tools: ["mcp:fake/add"], ask: true, reason: "a person reads every sum first" };
+  await promoteChecked(server.store, "adder", [{ name: "add-two", workflow: ADD_FLOW }], { toolQuotas: [quota] });
   const started = await retried(api)("POST", "/agents/adder/runs", { input: { content: "Add two and three", a: 2, b: 3 }, tool_quotas: [quota] });
   assert.equal(started.status, 202, JSON.stringify(started.body));
   const runId = started.body.run_id;

@@ -72,7 +72,7 @@ export interface TriggerTargetDeps {
   cutHeld(runId: string, text: string, handed?: readonly string[]): Promise<string>;
   /** A run's v2 status, or null for an unknown run (the run view): the trigger engine's overlap and active-run checks. */
   runStatus(runId: string): Promise<string | null>;
-  /** Whether the turn the run waits after was interrupted (run-wake-view.ts). */
+  /** Whether the turn the run waits after was interrupted or broke off (run-wake-view.ts holdsWakes). */
   interrupted(runId: string): Promise<boolean>;
   /** A completed run's result.output as GET /runs/{id} serves it (cut of the secrets it holds; null when it has none), and
    *  when it ended; undefined for a run that is unknown or did not complete (the run view). `carried`: the top-level
@@ -345,10 +345,14 @@ export function triggerTargets(store: Store & RunsStore, deps: TriggerTargetDeps
     };
     // But a wake of the run's own may open a turn that broke off, and a run paused idle (store.triggers.opensEnd); the write asks again.
     const opens = wake !== undefined && (await store.triggers.opensEnd(triggerId, run.id));
-    // One its host stopped is its host's to go on with: brought too early, the wake is kept.
-    const kept = async (why: string) => (wake && why === RUN_STOPPED && (await store.triggers.hostSays(run.id)) ? { working: true as const } : {});
+    // Its wake that finds it held waits for that person's turn, as one that finds it at work does. Else one its host
+    // stopped is its host's to go on with: brought too early, the wake is kept.
+    const refused = async (why: string) => {
+      if (wake && (await store.triggers.heldBack(run.id))) return { skipped: WAKE_BEHIND_TURN, working: true as const };
+      return { skipped: why, ...(wake && why === RUN_STOPPED && (await store.triggers.hostSays(run.id)) ? { working: true as const } : {}) };
+    };
     const skipped = opens ? undefined : await shut();
-    if (skipped) return { skipped, ...(await kept(skipped)) };
+    if (skipped) return refused(skipped);
     // Its version is moved between two turns alone. It works on, or ended since it was read: brought again after that turn.
     if (move === null && (!run.terminal || run.terminalKind === "completed")) {
       if (wake) return { skipped: WAKE_BEHIND_TURN, working: true };
@@ -386,7 +390,7 @@ export function triggerTargets(store: Store & RunsStore, deps: TriggerTargetDeps
       if (error instanceof ApiError && error.message === WAITS_ON_A_PERSON) return { skipped: WAITS_ON_A_PERSON };
       if (error instanceof ApiError && error.message === WITHHELD_MESSAGE) return { skipped: WITHHELD_MESSAGE };
       const since = error instanceof RunFinal || (error instanceof ApiError && error.code === "not_continuable") ? await shut() : undefined;
-      if (since) return { skipped: since, ...(await kept(since)) };
+      if (since) return refused(since);
       // Somebody stopped the run its host had paused, before its conversation's event was written.
       if (seen.pausedFor !== undefined && (error instanceof RunFinal || (error instanceof ApiError && error.code === "not_continuable")) && (await store.runs.get(run.id))?.state === "stopped" && !(await deps.momentOf(run.id))?.terminal) return { skipped: RUN_STOPPED };
       if (wake && (error instanceof RunFinal || (error instanceof ApiError && error.code === "not_continuable")) && !(await deps.momentOf(run.id))?.terminal) return { skipped: WAKE_BEHIND_TURN, working: true };

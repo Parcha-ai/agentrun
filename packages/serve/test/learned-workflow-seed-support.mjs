@@ -21,15 +21,16 @@ export const checkedOf = (flows) => flows.map(({ name, workflow }) => ({
 }));
 
 /** The definition under which the fixture checked a workflow. */
-export async function currentDigest(store, agentId) {
+export async function currentDigest(store, agentId, start) {
+  if (start?.workflow_tools) return sdkDigest(start);
   const agent = await store.agents.get(agentId);
-  return agentDigest(await store.agents.revision(agent.currentRevision));
+  return agentDigest(await store.agents.revision(agent.currentRevision), start);
 }
 
 /** Records `flows` promoted by their checks (checkedOf) as agent `agentId`'s promotion records. */
 export async function promoteChecked(target, agentId, flows, start) {
   await overStore(target, async (store) => {
-    const agent_digest = start ? sdkDigest(start) : await currentDigest(store, agentId);
+    const agent_digest = await currentDigest(store, agentId, start);
     for (const record of checkedOf(flows)) assert.equal((await recordPromotion(store.learning, agentId, { ...record, agent_digest }, () => true)).won, true);
   });
 }
@@ -45,6 +46,12 @@ export const putPromotions = (target, agentId, items) => overStore(target, async
     }), { anyDigest: record.digest });
   }
 });
+
+/** The given records checked under the agent's current definition. */
+export async function putChecked(store, id, items, start) {
+  const agent_digest = await currentDigest(store, id, start);
+  return putPromotions(store, id, items.map(item => ({ ...item, agent_digest })));
+}
 
 /** A learned workflow's README.md, as a merge keeps it: its name and the line its tool's description says it with. */
 export const readmeOf = (name, description, extra = "") => `---\nname: ${name}\ndescription: ${description}\n${extra}---\n`;

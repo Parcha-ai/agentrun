@@ -20,7 +20,8 @@ import { landWorkflows, startAt } from "./learned-workflow-seed-support.mjs";
 
 import { serverStoreOnTarget } from "./store-target.mjs";
 const { openStore } = await import("../dist/store/index.js");
-const { askReplay, promotionGate, replayView } = await import("../dist/runner/promotion.js");
+const { askReplay, promotionGate, replayView, replayRecordedFor, replayCallsOver } = await import("../dist/runner/promotion.js");
+const { callKey, recordedCalls, replayCalls, toolClassOf } = await import("../dist/learn/replay-calls.js");
 const { launchBody } = await import("../dist/run-launch.js");
 const { sealRunMcpAuth } = await import("../dist/store/seal.js");
 const { REPLAY_DEADLINE_MS, REPLAY_LAUNCH_GRACE_MS } = await import("../dist/runner/promotion.js");
@@ -308,47 +309,38 @@ const sent = { matched: ["email_send"], missing: [] };
 const omitted = { missing: ["email_send"], matched: [] };
 const skipped = { outcome: "skipped_write", skipped: { tool: "email_send", step: "send" } };
 
+async function answered(w, id, of, input) {
+  w.replayRun(id, of, input);
+  await w.said(of, FIXED());
+  await w.said(id, FIXED());
+}
+
 async function decision(t, inputs, attempt = 1) {
   const w = await world(t, { graded: inputs.length });
-  const runs = [];
-  for (const [i, input] of inputs.entries()) {
-    const id = `check-${i}`;
-    runs.push(id);
-    w.replayRun(id, w.gradedRuns[i], input);
-    await w.said(w.gradedRuns[i], FIXED());
-    await w.said(id, FIXED());
-  }
+  const runs = inputs.map((_, i) => `check-${i}`);
+  for (const [i, input] of inputs.entries()) await answered(w, runs[i], w.gradedRuns[i], input);
   await w.reserve("check", runs, { check: { compile_after: inputs.length, agree_min: 0.8, alone_min: 0.7, attempt } });
   return w.read("check");
 }
 
-test("every answered input must account for its recorded actions", async t => {
-  const view = await decision(t, [...Array(19).fill({ actions: sent }), { actions: omitted }]);
+for (const [name, inputs, reason, attempt] of [
+  ["every answered input must account for its recorded actions", [...Array(19).fill({ actions: sent }), { actions: omitted }], /email_send/],
+  ["a revision after a hand-back still needs the recorded call", [{ actions: omitted }], /email_send/, 2],
+  ["an unreadable recording holds an agent that can act", [{ actions: { unreadable: true, matched: [], missing: [] } }], /recording/],
+]) test(name, async t => {
+  const view = await decision(t, inputs, attempt);
   assert.equal(view.decided, "hold");
-  assert.match(view.reason, /email_send/);
-  assert.equal((await decision(t, [{ actions: sent }])).decided, "promote");
+  assert.match(view.reason, reason);
 });
 
 test("a skipped write needs a matching call on another judged input", async t => {
+  assert.equal((await decision(t, [{ actions: sent }])).decided, "promote");
+  assert.equal((await decision(t, [{ outcome: "handed_back", actions: omitted }])).decided, "hold");
   assert.equal((await decision(t, [skipped, { actions: { matched: ["other"], missing: [] } }])).decided, "hold");
   assert.equal((await decision(t, [skipped, { actions: sent }])).decided, "promote");
 });
 
-test("a revision after a hand-back still needs to make the recorded call", async t => {
-  assert.equal((await decision(t, [{ outcome: "handed_back", actions: omitted }])).decided, "hold");
-  const view = await decision(t, [{ actions: omitted }], 2);
-  assert.equal(view.decided, "hold");
-  assert.match(view.reason, /email_send/);
-});
-
-test("an unreadable recording holds a check for an agent that can act", async t => {
-  const view = await decision(t, [{ actions: { unreadable: true, matched: [], missing: [] } }]);
-  assert.equal(view.decided, "hold");
-  assert.match(view.reason, /recording/);
-});
-
 test("the check counts each successful send and excludes failed calls after the draft reads the page", async t => {
-  const { recordedCalls, replayCalls, toolClassOf } = await import("../dist/learn/replay-calls.js");
   const journal = names => names.flatMap((name, index) => [
     { kind: "pi.assistant", model: [{ content: [{ type: "toolCall", name, id: String(index), arguments: {} }] }] },
     { kind: "pi.tool-result", model: [{ toolCallId: String(index), isError: index === 2, details: {} }] },
@@ -370,7 +362,6 @@ test("the check counts each successful send and excludes failed calls after the 
 });
 
 test("omitting an answered ask_person question holds a matching answer", async t => {
-  const { replayRecordedFor, replayCallsOver } = await import("../dist/runner/promotion.js");
   const w = await world(t, { graded: 1 });
   const [of] = w.gradedRuns;
   await w.said(of, FIXED(), "Should I use the revised total?");
@@ -387,8 +378,6 @@ test("omitting an answered ask_person question holds a matching answer", async t
 });
 
 async function lookup(name, isError = false) {
-  const { replayCallsOver } = await import("../dist/runner/promotion.js");
-  const { recordedCalls } = await import("../dist/learn/replay-calls.js");
   const pin = { pages: { tools: [{ name: "find", annotations: { readOnlyHint: true } }] } };
   const recorded = recordedCalls(name ? [
     { kind: "pi.assistant", model: [{ content: [{ type: "toolCall", name, id: "read", arguments: { q: "before" } }] }] },
@@ -397,29 +386,17 @@ async function lookup(name, isError = false) {
   return replayCallsOver({ mcp: { pin: async () => ({ body: pin }) } }, "check", recorded);
 }
 
-test("an equal answer without the recorded page read is held and names the tool", async t => {
-  const replay = await lookup("web_fetch");
-  const view = await decision(t, [{ actions: replay.actions }]);
-  assert.equal(view.decided, "hold");
-  assert.match(view.reason, /web_fetch/);
-});
-
-test("a page read with different arguments counts by tool name", async t => {
-  const replay = await lookup("web_fetch");
-  await replay.call({ tool: "web_fetch", label: "read" }, { q: "now" }, async () => ({ value: 42 }));
-  assert.equal(replay.live, 1);
-  assert.deepEqual(replay.actions.reads, ["web_fetch"]);
-  assert.equal((await decision(t, [{ actions: replay.actions }])).decided, "promote");
-});
-
-test("a read-only MCP tool must be called and its recorded answer counts", async t => {
-  const replay = await lookup("mcp__pages__find");
+for (const [name, tool, reason, live] of [
+  ["web_fetch", "web_fetch", /web_fetch/, 1],
+  ["mcp__pages__find", "mcp:pages/find", /find/, 0],
+]) test(`an equal answer needs the recorded ${tool} read`, async t => {
+  const replay = await lookup(name);
   const held = await decision(t, [{ actions: replay.actions }]);
   assert.equal(held.decided, "hold");
-  assert.match(held.reason, /find/);
-  await replay.call({ tool: "mcp:pages/find", label: "read" }, { q: "before" }, assert.fail);
-  assert.equal(replay.live, 0);
-  assert.deepEqual(replay.actions.reads, ["mcp:pages/find"]);
+  assert.match(held.reason, reason);
+  await replay.call({ tool, label: "read" }, { q: live ? "now" : "before" }, live ? async () => ({ value: 42 }) : assert.fail);
+  assert.equal(replay.live, live);
+  assert.deepEqual(replay.actions.reads, [tool]);
   assert.equal((await decision(t, [{ actions: replay.actions }])).decided, "promote");
 });
 
@@ -431,7 +408,6 @@ for (const [what, name, failed] of [["no reads", undefined], ["a failed page rea
 }
 
 test("an unreadable recording holds a run whose start supplied a send tool", async t => {
-  const { replayRecordedFor, replayCallsOver } = await import("../dist/runner/promotion.js");
   const store = { readJournal() { throw new Error("unavailable"); }, mcp: { pin: async () => undefined },
     agents: { revision: async () => ({ body: { tools: ["web_fetch"] } }) } };
   const paneMcpPin = { mail: { url: "https://mail.example/mcp", tools: [{ name: "send", inputSchema: {} }] } };
@@ -453,100 +429,59 @@ async function examples(t, { tools, computer, definition, start, calls = [], res
     await w.reopen();
     await w.store().agents.addRevision({ agentId: "agent-1", id: "rev-2", kind: "agentic", body: { instructions: "Changed.", tools: [], learning: true } });
   }
-  const { replayCallsOver } = await import("../dist/runner/promotion.js");
-  const { callKey } = await import("../dist/learn/replay-calls.js");
   for (const [i, id] of booked.runs.entries()) {
     const of = booked.inputs[i], names = calls[i] ?? [];
     const recorded = new Map(names.map(name => [callKey(name, {}), { details: { ok: true }, text: "{}", isError: false }]));
     const checked = await replayCallsOver(w.store(), id, recorded);
     for (const name of names) if (name !== omit)
       await checked.call({ tool: name, label: name }, {}, () => assert.fail("a recorded call must not run live"));
-    w.replayRun(id, of, { actions: checked.actions });
-    await w.said(of, FIXED());
-    await w.said(id, FIXED());
+    await answered(w, id, of, { actions: checked.actions });
   }
   const view = await w.read(replay);
   return { ...view, required: booked.required };
 }
 
 const privateFolder = { archilDisk: { kind: "agent", diskId: "dsk-0123456789abcdef" } };
-for (const [name, grant, start] of [
-  ["ask_person", ["ask_person"]],
-  ["write", ["write"], privateFolder],
-  ["edit", ["edit"], privateFolder],
-  ["browser", [], { defaultTools: ["browser"] }],
-]) {
-  test(`comparison alone — a matched ${name} cannot stand in for a send`, async t => {
-    const held = await examples(t, { tools: [...grant, "email_send"], start, calls: [[name]], restart: name === "write" });
-    assert.equal(held.decided, "hold", held.reason);
-    assert.match(held.reason, /recorded action/);
-  });
-  test(`comparison alone — one send alongside ${name} is enough even with another action grant`, async t => {
-    const view = await examples(t, { tools: [...grant, "email_send", "email_draft"], start, calls: [[name], ["email_send"]] });
-    assert.equal(view.decided, "promote", view.reason);
-  });
-}
-
-test("comparison alone — a question alone requires its own example", async t => {
-  const tools = ["ask_person"];
-  assert.equal((await examples(t, { tools })).decided, "hold");
-  assert.equal((await examples(t, { tools, calls: [["ask_person"]] })).decided, "promote");
-});
-
-test("a workspace write and a computer's own call count", async t => {
-  const start = { archilDisk: { kind: "workspace", diskId: "dsk-0123456789abcdef", region: "west" } };
-  assert.equal((await examples(t, { tools: ["write"], start })).decided, "hold");
-  assert.equal((await examples(t, { tools: ["write"], start, calls: [["write"]] })).decided, "promote");
-  const computer = { kind: "desktop" };
-  assert.equal((await examples(t, { tools: [], computer })).decided, "hold");
-  assert.equal((await examples(t, { tools: [], computer, calls: [["computer_click"]] })).decided, "promote");
-});
-
-test("a connected server call without a hint counts as an action", async t => {
-  const tools = ["mcp:mail/send"];
-  assert.equal((await examples(t, { tools })).decided, "hold");
-  assert.equal((await examples(t, { tools, calls: [tools] })).decided, "promote");
-});
-
 const workspace = { archilDisk: { kind: "workspace", diskId: "dsk-0123456789abcdef", region: "west" } };
-test("workspace reads and listings require no action example", async t => {
-  const tools = ["read", "ls", "find", "glob", "grep"];
-  const view = await examples(t, { tools, start: workspace });
-  assert.equal(view.decided, "promote", view.reason);
-  assert.equal(view.required.action, false);
-  for (const name of tools) assert.ok(view.required.excluded.includes(name), name);
+const reads = ["read", "ls", "find", "glob", "grep", "email_read", "calendar_events"];
+for (const [name, start, count = 1, restart = false] of [
+  ["ask_person"], ["write", privateFolder, 1, true], ["edit", privateFolder], ["browser", { defaultTools: ["browser"] }],
+  ...reads.map(name => [name, workspace, 3]), ["read", privateFolder, 3, true],
+]) test(`comparison alone — ${name} cannot demonstrate a send${restart ? " after restart" : ""}`, async t => {
+  const tools = name === "browser" ? ["email_send"] : [name, "email_send"];
+  const held = await examples(t, { tools, start, calls: Array(count).fill([name]), restart });
+  assert.equal(held.decided, "hold", held.reason);
+  assert.match(held.reason, /recorded action/);
+  assert.equal(held.required.action, true);
+  assert.ok(held.required.excluded.includes(name));
+  if (count === 1) {
+    const view = await examples(t, { tools: [...tools, "email_draft"], start, calls: [[name], ["email_send"]] });
+    assert.equal(view.decided, "promote", view.reason);
+  }
 });
 
-for (const name of ["read", "ls", "find", "glob", "grep", "email_read", "calendar_events"]) {
-  test(`comparison alone — three matched ${name} calls cannot demonstrate a send`, async t => {
-    const tools = [name, "email_send"], calls = [[name], [name], [name]];
-    const view = await examples(t, { tools, start: workspace, calls });
-    assert.equal(view.decided, "hold", view.reason);
-    assert.match(view.reason, /recorded action/);
-    assert.ok(view.required.excluded.includes(name));
+for (const [name, grant] of [
+  ["ask_person", { tools: ["ask_person"] }],
+  ["write", { tools: ["write"], start: workspace }],
+  ["computer_click", { tools: [], computer: { kind: "desktop" } }],
+  ["mcp:mail/send", { tools: ["mcp:mail/send"] }],
+]) test(`comparison alone — a draft needs an example of ${name}`, async t => {
+  assert.equal((await examples(t, grant)).decided, "hold");
+  assert.equal((await examples(t, { ...grant, calls: [[name]] })).decided, "promote");
+});
+
+for (const [tools, start] of [[["read", "ls", "find", "glob", "grep"], workspace], [["email_search"]]]) {
+  test(`${tools.join(", ")} require no action example`, async t => {
+    const view = await examples(t, { tools, start });
+    assert.equal(view.decided, "promote", view.reason);
+    assert.equal(view.required.action, false);
+    for (const name of tools) assert.ok(view.required.excluded.includes(name), name);
   });
 }
 
-test("comparison alone — one matched send alongside file reads suffices", async t => {
-  const view = await examples(t, { tools: ["read", "email_send"], start: workspace, calls: [["read"], ["read", "email_send"], ["read"]] });
-  assert.equal(view.decided, "promote", view.reason);
-});
-
-test("comparison alone — the reservation excludes reads even when another claim settles after reopening the store", async t => {
-  const view = await examples(t, { tools: ["read", "email_send"], start: privateFolder, calls: [["read"], ["read"], ["read"]], restart: true });
-  assert.equal(view.decided, "hold", view.reason);
-  assert.equal(view.required.action, true);
-  assert.ok(view.required.excluded.includes("read"));
-});
-
-test("email_search alone needs no example", async t => {
-  const view = await examples(t, { tools: ["email_search"] });
-  assert.equal(view.decided, "promote", view.reason);
-  assert.equal(view.required.action, false);
-});
-
-test("comparison alone — a read that did happen still needs replay even with a matched send", async t => {
+test("comparison alone — a send beside file reads suffices only if the draft repeats the reads", async t => {
   const tools = ["read", "email_send"];
+  assert.equal((await examples(t, { tools, start: workspace, calls: [["read"], tools, ["read"]] })).decided, "promote");
   const view = await examples(t, { tools, start: workspace, calls: [tools], omit: "read" });
   assert.equal(view.decided, "hold");
   assert.match(view.reason, /recorded calls to read/);
@@ -557,6 +492,7 @@ for (const [name, definition, tools, acts] of [
   ["runner place", { place: { mode: "runner" } }, ["web_fetch"], false],
   ["send", {}, ["email_send"], true], ["runner shell", {}, ["bash"], true],
   ["Claude Code", { harness: "claude-agent" }, [], true], ["Codex", { harness: "codex" }, [], true],
+  ...["pi", "opencode", "custom-harness"].map(harness => [harness, { harness }, [], harness !== "pi"]),
   ["sandbox place", { place: { mode: "sandbox", box: "box" } }, [], true],
 ]) test(`a read alone ${acts ? "holds" : "promotes"} a draft with ${name}`, async t => {
   const body = definition.place ? definition : { computer: { kind: "none" }, ...definition };
@@ -572,8 +508,8 @@ async function changed(t) {
   const ask = w.ask(), base = await ask.launchOf({ question: "Now?" });
   const launch = { ...base.launch, caller: "token:default" };
   for (const value of w.old.values()) value.caller = launch.caller;
-  const gate = promotionGate({ ...ask, revisionId: "current", launch, runId: "now" });
-  return { ...w, claim: () => gate({ name: "answer", workflow: JSON.stringify(FLOW) }, DIGEST),
+  const gate = harness => promotionGate({ ...ask, revisionId: "current", launch: { ...launch, harness }, runId: "now" });
+  return { ...w, claim: harness => gate(harness)({ name: "answer", workflow: JSON.stringify(FLOW) }, DIGEST),
     current: i => w.versions.set(w.gradedRuns[i], "current"),
     replay: inputs => askReplay({ ...ask, launchOf: async input => ({ revisionId: "current", launch: { ...launch, input } }) }, "answer", DIGEST, inputs) };
 }
@@ -590,13 +526,31 @@ test("the first check waits for the current instructions and promotes on matchin
   await w.claim();
   const booked = (await w.records()).at(-1);
   assert.deepEqual(booked.inputs, ["graded-3", "graded-2"]);
-  for (const [i, id] of booked.runs.entries()) {
-    w.replayRun(id, booked.inputs[i], { actions: { matched: [], missing: [] } });
-    await w.said(booked.inputs[i], FIXED());
-    await w.said(id, FIXED());
-  }
-  assert.equal((await w.read(booked.replay_id)).decided, "promote");
+  await promote(w, booked, { matched: [], missing: [] });
   assert.ok(await w.claim());
+});
+
+async function promote(w, booked, actions) {
+  for (const [i, id] of booked.runs.entries()) await answered(w, id, booked.inputs[i], { actions });
+  assert.equal((await w.read(booked.replay_id)).decided, "promote");
+}
+
+test("alternating harness starts check each harness once and serve only the current champion", async t => {
+  const w = await changed(t), kinds = ["codex", "claude-agent"];
+  for (const [i, harness] of kinds.entries()) {
+    const inputs = w.gradedRuns.slice(2 * i, 2 * i + 2);
+    for (const id of inputs) { w.versions.set(id, "current"); w.old.get(id).harness = harness; }
+    assert.equal(await w.claim(harness), undefined);
+    const booked = (await w.records()).at(-1);
+    assert.deepEqual(booked.inputs, inputs.toReversed());
+    await promote(w, booked, sent);
+    assert.ok(await w.claim(harness));
+  }
+  for (let i = 0; i < 8; i++) assert.equal(!!await w.claim(kinds[i % 2]), i % 2 === 1);
+  const checks = (await w.records()).filter(record => record.decided === "replaying");
+  assert.deepEqual(checks.map(check => [check.launch.body.harness, check.runs.length]), kinds.map(harness => [harness, 2]));
+  for (const check of checks) for (const run of check.runs)
+    assert.equal((await w.store().runs.launch(run)).body.harness, check.launch.body.harness);
 });
 
 for (const mode of ["claim", 2, "held"]) test(`a check selects matching definitions before limiting inputs (${mode})`, async t => {

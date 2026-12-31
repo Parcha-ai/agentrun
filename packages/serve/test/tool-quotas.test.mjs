@@ -384,11 +384,11 @@ const ADD_FLOW = {
   root: { node: "call", label: "mcp", via: "tool", tool: "mcp:fake/add", args: { a: "{a}", b: "{b}" }, out: "Out", as: "result", deadline_s: 60 },
 };
 /** Agent `id`, learning, granted `tools`, with `flows` learned and promoted. */
-async function learner(server, id, tools, flows) {
+async function learner(server, id, tools, flows, quota) {
   const made = await whenFree(() => server.api("POST", "/agents", agent(id, { harness: "pi", learning: true, tools })));
   assert.equal(made.status, 201, JSON.stringify(made.body));
   await putLearning(server.store, id, Object.fromEntries(flows.flatMap((flow) => [[`workflows/${flow.name}/workflow.json`, JSON.stringify(flow)], [`workflows/${flow.name}/README.md`, `---\nname: ${flow.name}\ndescription: Runs ${flow.name}\n---\n`]])));
-  await promoteChecked(server.store, id, flows.map((workflow) => ({ name: workflow.name, workflow })));
+  await promoteChecked(server.store, id, flows.map((workflow) => ({ name: workflow.name, workflow })), { toolQuotas: [quota] });
 }
 
 for (const [where, childRuns] of [["in the server's process", undefined], ["in a run process of its own", {}]]) {
@@ -396,8 +396,8 @@ for (const [where, childRuns] of [["in the server's process", undefined], ["in a
     const { server, api, fake } = await served(t, { accounts: true, childRuns });
     // The tool asks, so the learned_workflow call's card names it and the person's allow of that card runs each nested call.
     assert.equal((await api("PUT", "/settings/tools", { "mcp:fake/*": { permission: "allow" }, "mcp:fake/slow_note": { permission: "ask" }, [LEARNED_WORKFLOW_TOOL]: { permission: "allow" } })).status, 200);
-    await learner(server, "both", ["mcp:fake/slow_note"], [bothAtOnce("mcp:fake/slow_note")]);
     const quota = { tools: ["mcp:fake/slow_note"], most: 1 };
+    await learner(server, "both", ["mcp:fake/slow_note"], [bothAtOnce("mcp:fake/slow_note")], quota);
     const run = await whenFree(() => api("POST", "/agents/both/runs", { input: { content: listed([[LEARNED_WORKFLOW_TOOL, { name: "both-at-once", input: { items: ["left", "right"] } }]]) }, tool_quotas: [quota] }));
     assert.equal(run.status, 202, JSON.stringify(run.body));
     const { view } = await settled(api, run.body.run_id);
@@ -417,8 +417,8 @@ for (const [where, childRuns] of [["in the server's process", undefined], ["in a
 
   test(`${where}: a learned workflow served first has its MCP calls on the run's record: the run read counts them`, { timeout: 150_000 }, async (t) => {
     const { server, api, fake } = await served(t, { accounts: false, childRuns });
-    await learner(server, "adder", ["mcp:fake/add"], [ADD_FLOW]);
     const quota = { tools: ["mcp:fake/add"], most: 3 };
+    await learner(server, "adder", ["mcp:fake/add"], [ADD_FLOW], quota);
     const run = await whenFree(() => api("POST", "/agents/adder/runs", { input: { content: "Add two and three", a: 2, b: 3 }, tool_quotas: [quota] }));
     assert.equal(run.status, 202, JSON.stringify(run.body));
     await follow(api, run.body.run_id, ["completed", "failed"], { deadlineMs: 90_000 });

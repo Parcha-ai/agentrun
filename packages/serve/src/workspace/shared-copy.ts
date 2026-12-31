@@ -13,7 +13,7 @@ const RUNS = "runs";
 /** The record of the modes and links of an agent's folder, in that folder: it goes where the folder goes. */
 export const AGENT_META = "agent.sync.json";
 /** What the server keeps in an agent's folder beside the agent's own files: neither copied nor changed by a run. */
-export const SERVERS_NAMES: ReadonlySet<string> = new Set(["source-snapshots", AGENT_META, ...["source-snapshots", "learning", "workspace"].flatMap((name) => [`${name}.exec-out`, `${name}.sync.json`])]);
+export const SERVERS_NAMES: ReadonlySet<string> = new Set(["source-snapshots", AGENT_META, ...["source-snapshots", "learning", "workspace", "home"].flatMap((name) => [`${name}.exec-out`, `${name}.sync.json`])]);
 
 /** Whether `path` of its agent's folder is copied for run `runId`: all but the server's own and what is another run's. */
 export const partOf = (runId: string) => (path: string): boolean => {
@@ -118,7 +118,14 @@ export interface Shared {
   readonly isGone: (error: unknown) => boolean;
   /** The run's own folder alone, as a run that shares none has it. */
   readonly own: FolderStore;
+  /** The folder's links as each of its runs has them. One whose name another run's file or folder has, or whose folder's
+   *  name another's file or link has, stands beside it. A link on the disk that no record names (`nameless`) can't be read
+   *  there, so no copy has it, nor a file in its place. */
+  linksOf(listed: readonly StoredEntry[], recorded: Readonly<Record<string, string>>, signal?: AbortSignal): Promise<{ readonly links: Record<string, string>; readonly nameless: ReadonlySet<string> }>;
 }
+
+/** How many of a listing's empty files are looked at at once: each is one short request. */
+const LOOKS = 32;
 
 /** `store`, an agent's folder, with the modes and links below `at`, a run's own folder in it, kept where any run's are:
  *  in the record of `own`, that folder's store. A record that stands as it was read is not written again. */
@@ -151,11 +158,54 @@ export function withOwnMeta(store: FolderStore, own: FolderStore, at: string): F
 
 /** `store`, an agent's folder on the disk, as run `runId`'s computer keeps a copy of it: its part, and of that the run's
  *  own changes. Every other layer goes over this one, so what is known of a file is what landed. */
-export function sharedStore(store: FolderStore, runId: string, { list, own, ...now }: Pick<Shared, "list" | "own"> & DiskNow): FolderStore & { readonly shared: Shared } {
+export function sharedStore(store: FolderStore, runId: string, { list, own, isLink, leftOut, ...now }: Pick<Shared, "list" | "own"> & DiskNow & {
+  /** Whether the file the disk lists at `path` is a link there. */
+  isLink(path: string): Promise<boolean>;
+  /** Told how many links no record names, where there are any. */
+  leftOut(count: number): void;
+}): FolderStore & { readonly shared: Shared } {
   const part = runPart(store, runId);
   const had = nothingHad();
   const takes = partOf(runId);
-  const mine = besideStore(ownChangesStore(part, had, now), () => had.beside, now);
+  // A link the disk lists as a file takes no file's bytes.
+  const kind = async (path: string): Promise<"file" | "dir" | "link" | undefined> => {
+    const there = await now.kind(path);
+    return there === "file" && (await isLink(path)) ? "link" : there;
+  };
+  const mine = besideStore(ownChangesStore(part, had, now), () => had.beside, { ...now, kind });
+  const linksOf: Shared["linksOf"] = async (listed, recorded, signal) => {
+    // A link is listed as an empty file, and so is a file with nothing in it.
+    const empty = listed.filter(({ type, size, path, mark }) => type === "file" && size === 0 && (mark === undefined || had.files.get(path)?.mark !== mark));
+    const onDisk = new Set<string>();
+    await Promise.all(Array.from({ length: Math.min(LOOKS, empty.length) }, async () => {
+      for (let one = empty.pop(); one; one = empty.pop()) {
+        signal?.throwIfAborted();
+        if (await isLink(one.path)) onDisk.add(one.path);
+      }
+    }));
+    const there = new Map(listed.filter(({ path }) => !onDisk.has(path)).map(({ path, type }) => [path, type]));
+    const links = new Map<string, string>();
+    // The folders a link or a listed entry stands in.
+    const folders = new Set<string>();
+    const holds = (path: string): void => { for (let up = posix.dirname(path); up !== "." && !folders.has(up); up = posix.dirname(up)) folders.add(up); };
+    for (const [path, type] of there) holds(type === "dir" ? `${path}/in` : path);
+    // Nothing stands below a file or a link.
+    const closed = (path: string): boolean => links.has(path) || (there.has(path) && there.get(path) !== "dir");
+    const reserved = (path: string): boolean => Object.hasOwn(recorded, path) || onDisk.has(path);
+    const beside = (path: string, taken: (path: string) => boolean): string => (taken(path) ? besideName(path, (name) => taken(name) || reserved(name), "another run's") : path);
+    // By name, so that a link comes before what is on record below it. Each folder on a link's way is looked at where the
+    // one above it came to stand, and the link itself last.
+    for (const [path, target] of Object.entries(recorded).sort(([a], [b]) => (a < b ? -1 : 1))) {
+      if (folderPathProblem(path) !== undefined) continue;
+      const at = path.split("/").reduce((up, name, i, { length }) =>
+        beside(up === "" ? name : `${up}/${name}`, i < length - 1 ? closed : (one) => closed(one) || folders.has(one)), "");
+      links.set(at, target);
+      holds(at);
+    }
+    const nameless = new Set([...onDisk].filter((path) => !Object.hasOwn(recorded, path)));
+    if (nameless.size > 0) leftOut(nameless.size);
+    return { links: Object.fromEntries(links), nameless };
+  };
   // Outside the part nothing is asked of the disk either: the part refuses it.
   const { putStream } = mine;
   return {
@@ -164,14 +214,21 @@ export function sharedStore(store: FolderStore, runId: string, { list, own, ...n
     put: (path, body) => (takes(path) ? mine : part).put(path, body),
     ...(putStream === undefined ? {} : { putStream: (path: string, size: number, chunks: AsyncIterable<Uint8Array>) => (takes(path) ? putStream : part.putStream!).call(part, path, size, chunks) }),
     remove: (path, type) => (takes(path) ? mine : part).remove(path, type),
-    shared: { had, list, takes, isGone: now.isGone, own },
+    shared: { had, list, takes, isGone: now.isGone, own, linksOf },
   };
 }
+
+/** The folders of `stored`: the listed ones, and each that a link stands in, which the disk may have none of. */
+const dirsOf = ({ entries, meta }: StoredFolder): Set<string> => {
+  const dirs = new Set(entries.filter((one) => one.type === "dir").map((one) => one.path));
+  for (const path of Object.keys(meta.links)) for (let up = posix.dirname(path); up !== "."; up = posix.dirname(up)) dirs.add(up);
+  return dirs;
+};
 
 /** The folder's part copied into a new computer, `stored` as listed: from here on the run's own changes alone are saved. */
 export async function copyIn(store: FolderStore, shared: Shared, client: ComputerClient, stored: StoredFolder, signal?: AbortSignal, told?: (figures: PushFigures) => void): Promise<FolderSync> {
   const { had } = shared;
-  Object.assign(had, nothingHad(), { dirs: new Set(stored.entries.filter((one) => one.type === "dir").map((one) => one.path)), meta: stored.meta });
+  Object.assign(had, nothingHad(), { dirs: dirsOf(stored), meta: stored.meta });
   const folder = await holdSynced(store, client, { ...stored, linkObjects: [] }, signal, told);
   marked(had, stored.entries);
   return recorded(folder, shared);
@@ -233,9 +290,9 @@ export async function folderBack(store: FolderStore, client: ComputerClient, sig
   const disk = new Map<string, OnDisk>();
   const mode = (meta: Had["meta"], path: string): string => String(Object.hasOwn(meta.modes, path) ? meta.modes[path] : "");
   for (const entry of stored.entries) {
-    if (entry.type === "dir") disk.set(entry.path, { type: "dir", version: mode(stored.meta, entry.path) });
-    else disk.set(entry.path, { type: "file", version: `${await asKnown(entry) ? "" : "other"} ${mode(stored.meta, entry.path)}` });
+    if (entry.type === "file") disk.set(entry.path, { type: "file", version: `${await asKnown(entry) ? "" : "other"} ${mode(stored.meta, entry.path)}` });
   }
+  for (const path of dirsOf(stored)) disk.set(path, { type: "dir", version: mode(stored.meta, path) });
   for (const [path, target] of Object.entries(stored.meta.links)) disk.set(path, { type: "symlink", version: target });
   for (const [path, entry] of knownHere) {
     const version = entry.type === "dir" ? (had.dirs.has(path) ? mode(had.meta, path) : undefined) : entry.type === "symlink" ? had.meta.links[path] : had.files.has(path) ? ` ${mode(had.meta, path)}` : undefined;

@@ -80,6 +80,8 @@ export interface HarnessEntry {
   readonly worksOnExisting?: true;
   /** A managed run's own admitted requests reach the runner's first-model-request hook. */
   readonly observesFirstModelRequest?: true;
+  /** All its tools come from the agent's grants. */
+  readonly namedToolsOnly?: true;
   /** What one of its runs reserves in memory while its process lives, in MiB (host.ts). */
   readonly runMib: number;
   /** A server too small for even one of its runs still runs one at a time (pi's, as before runs were admitted by memory). */
@@ -242,6 +244,7 @@ export type HarnessTableModule = { entries(builtins: Readonly<Record<string, Har
 const PI: HarnessEntry = Object.freeze({
   id: DEFAULT_HARNESS,
   label: "Pi",
+  namedToolsOnly: true,
   steer: true,
   movesRevision: true,
   worksOnExisting: true,

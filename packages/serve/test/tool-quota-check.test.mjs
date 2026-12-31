@@ -157,8 +157,8 @@ for (const [where, split] of [["", false], [" (a run in a process of its own)", 
   const made = await whenFree(() => api("POST", "/agents", agent("noter", { harness: "pi", learning: true, tools: ["mcp:fake/note"] })));
   assert.equal(made.status, 201, JSON.stringify(made.body));
   await putLearning(server.store, "noter", { "workflows/note-it/workflow.json": JSON.stringify(NOTE_FLOW), "workflows/note-it/README.md": "---\nname: note-it\ndescription: Writes a note\n---\n" });
-  await promoteChecked(server.store, "noter", [{ name: "note-it", workflow: NOTE_FLOW }]);
   const quota = { tools: ["mcp:fake/note"], check: true };
+  await promoteChecked(server.store, "noter", [{ name: "note-it", workflow: NOTE_FLOW }], { toolQuotas: [quota] });
   const run = await whenFree(() => api("POST", "/agents/noter/runs", { input: { content: `Email calls: ${JSON.stringify([[LEARNED_WORKFLOW_TOOL, { name: "note-it", input: { text: "the merger" } }]])}` }, tool_quotas: [quota] }));
   assert.equal(run.status, 202, JSON.stringify(run.body));
   const { view } = await settled(api, run.body.run_id);
@@ -185,7 +185,7 @@ for (const [what, quota] of [["most", { tools: [LEARNED_WORKFLOW_TOOL], most: 1 
   const made = await whenFree(() => api("POST", "/agents", agent("first", { harness: "pi", learning: true, tools: ["mcp:fake/note"] })));
   assert.equal(made.status, 201, JSON.stringify(made.body));
   await putLearning(server.store, "first", { "workflows/note-it/workflow.json": JSON.stringify(NOTE_FLOW), "workflows/note-it/README.md": "---\nname: note-it\ndescription: Writes a note\n---\n" });
-  await promoteChecked(server.store, "first", [{ name: "note-it", workflow: NOTE_FLOW }]);
+  await promoteChecked(server.store, "first", [{ name: "note-it", workflow: NOTE_FLOW }], { toolQuotas: [quota] });
   const run = await whenFree(() => api("POST", "/agents/first/runs", { input: { content: "Note it", text: "hello" }, tool_quotas: [quota] }));
   assert.equal(run.status, 202, JSON.stringify(run.body));
   const runId = run.body.run_id;

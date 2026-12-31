@@ -264,7 +264,11 @@ for (const model of [CODE, CLASSIC]) test(`${model}: a turn does not wait for a 
 for (const model of [CODE, CLASSIC]) test(`${model}: a sub-agent that has begun may be slow, in its request and in its call, past the time it had to begin`, { skip, timeout: 60_000 }, async (t) => {
   const slow = () => new Promise((r) => setTimeout(r, 2_500));
   const w = world(t, model, async (who, k) => {
-    if (who === ROOT) return k === 0 ? [spawn('child_a')] : [words(`main ${k}`)];
+    // The main thread rests only once the sub-agent has asked its model: the time to begin is not what this row is about.
+    if (who === ROOT) {
+      if (k === 1) await until(() => children(w).length === 1);
+      return k === 0 ? [spawn('child_a')] : [words(`main ${k}`)];
+    }
     if (k > 0) return [words('answer')];
     await slow();
     return [lookupBy(model, 'x')];

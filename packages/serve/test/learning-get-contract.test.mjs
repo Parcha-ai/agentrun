@@ -5,7 +5,7 @@ import { openStore } from "../dist/store/index.js";
 import { saveSignIn } from "../dist/sign-ins-store.js";
 import { randomBytes } from "node:crypto";
 import { call, serve, serverLog, withEnv } from "./support.mjs";
-import { checkedOf, landWorkflows, putPromotions } from "./learned-workflow-seed-support.mjs";
+import { checkedOf, landWorkflows, putChecked } from "./learned-workflow-seed-support.mjs";
 
 const modelKey = "synthetic-openai-learning-value";
 const pointer = "ctx/synthetic-learning-browser";
@@ -100,7 +100,7 @@ test("the champion is the checked revision, and ten served runs stop it without 
   const [record] = checkedOf([answer]);
   const checked = await landWorkflows(store, "read", [answer]);
   await landWorkflows(store, "read", [answer, flow("draft", "wait")]);
-  await putPromotions(store, "read", [record]);
+  await putChecked(store, "read", [record]);
   const view = (await read(base)).json;
   assert.deepEqual(view.workflows.map(({ name, status, needs_runs }) => [name, status, needs_runs]), [
     ["answer", "serving", undefined], ["draft", "checking", 5],

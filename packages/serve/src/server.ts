@@ -221,7 +221,7 @@ import { exportOffLoop } from "./export-pool.js";
 import { shareHost } from "./share-host.js";
 import { fixedOperationsOf, templatesOf } from "./otel/request-spans.js";
 import { requestReporting } from "./request-reporting.js";
-import { interrupted } from "./run-wake-view.js";
+import { holdsWakes } from "./run-wake-view.js";
 import { triggerTargets, type TriggerTargetDeps } from "./trigger-targets.js";
 import { labelsIssues } from "./run-labels.js";
 import { STARTED_BY, STARTED_BY_REFUSED } from "./wake-run.js";
@@ -1745,7 +1745,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     ...(options.attachTiming ? { timing: options.attachTiming } : {}),
     log: attachLog,
     // Read at the call: the run commands are made below, before this server listens.
-    onPersonStop: (run, held) => runCommands.stopAtComputer(run, held),
+    onPersonStop: (run, held, pressedAt) => runCommands.stopAtComputer(run, held, pressedAt),
   });
   // An API-only host with a reserved device hands off its socket when a runner claims the job.
   const attachTicks = startAttachTicks(attach, options.apiOnly === true && embeddedGrant === undefined && !servesOwned, attachLog);
@@ -3078,7 +3078,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     cutHeld: (runId, text, handed) => cutHeld(runId, text, handed),
     runStatus: async (runId: string) => ((await viewOverStore(store, runId, viewDepsFor(ownOriginOf())))?.status as string | undefined) ?? null,
     // Its row first: a run that is no stopped one needs no view built.
-    interrupted: async (runId: string) => (await store.runs.get(runId))?.state === "stopped" && interrupted((await viewOverStore(store, runId, viewDepsFor(ownOriginOf()))) ?? {}),
+    interrupted: async (runId: string) => (await store.runs.get(runId))?.state === "stopped" && holdsWakes((await viewOverStore(store, runId, viewDepsFor(ownOriginOf()))) ?? {}),
     completedOutput: async (runId: string) => {
       // Its rows' cut refused is a 503, so the firing is tried again: never a run started with nothing handed to it.
       const view = await viewOverStore(store, runId, viewDepsFor(ownOriginOf()), true);

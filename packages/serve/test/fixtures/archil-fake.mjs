@@ -470,7 +470,8 @@ export class FakeArchilDisk {
     const next = start + this.pageSize < entries.length ? String(start + this.pageSize) : undefined;
     return {
       objects: page.filter((e) => e.key !== undefined).map(({ key }) => {
-        const size = this.files.get(key)?.length ?? this.links.get(key)?.length ?? 0;
+        // A link is listed with no bytes.
+        const size = this.files.get(key)?.length ?? 0;
         // A file's etag is its MD5, as S3 gives an object put in one request.
         const bytes = this.files.get(key);
         const etag = bytes === undefined ? {} : { etag: createHash("md5").update(bytes).digest("hex") };

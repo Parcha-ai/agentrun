@@ -7,7 +7,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { workflow } from "./learn-format-support.mjs";
 import { learner, made, putLearning } from "./learn-support.mjs";
-import { putPromotions } from "./learned-workflow-seed-support.mjs";
+import { putChecked } from "./learned-workflow-seed-support.mjs";
 import { schemaProblems } from "./schema-support.mjs";
 import { serve } from "./support.mjs";
 
@@ -21,7 +21,7 @@ test("each workflow's status says whether it serves: promoted serving, held twic
   await made(api, learner("viewer"));
   const files = { ...draft("promoted"), ...draft("stopped"), ...draft("held"), ...draft("fresh"), ...draft("waits", "status: pending\n"), ...draft("replays") };
   await putLearning(store, "viewer", files);
-  await putPromotions(store, "viewer", [
+  await putChecked(store, "viewer", [
     { workflow: "promoted", digest: "a".repeat(16), at: at(1), decided: "promote", reason: "checked: promoted", check: { ...CHECK, attempt: 1, agreed: 5, alone: 5 } },
     // The live demo's: its check held, its recompile's check held too, and it stopped.
     { workflow: "stopped", digest: "b".repeat(16), at: at(2), decided: "hold", reason: "checked: held", check: { ...CHECK, attempt: 1, agreed: 1, alone: 2 } },
@@ -55,7 +55,7 @@ test("a promoted workflow the money rule stopped reads stopped, never serving, i
   const files = { ...draft("dear"), ...draft("cheap") };
   await putLearning(store, "costly", files);
   const promoted = (workflow, digest, minutes) => ({ workflow, digest, at: at(minutes), decided: "promote", reason: "checked: promoted", check: { ...CHECK, attempt: 1, agreed: 5, alone: 5 } });
-  await putPromotions(store, "costly", [promoted("dear", "f".repeat(16), 1), promoted("cheap", "9".repeat(16), 2)]);
+  await putChecked(store, "costly", [promoted("dear", "f".repeat(16), 1), promoted("cheap", "9".repeat(16), 2)]);
 
   const revisionId = (await store.agents.get("costly")).currentRevision;
   const body = { input: { content: "Go." }, title: "t", place: { mode: "runner" }, learning: { seed: "a".repeat(40), section: "" } };

@@ -130,7 +130,7 @@ async function holdingFront(t, origin, held) {
  *  store the runner is handed, made of its own (a spy, a fault). `restart(clock)` kills the runner (a crash: it writes nothing more, its
  *  claims lapse at their lease) and starts another on the same store, `clock` its learning clock; the killed runner's
  *  loops are stopped at the test's end, as its process's death would have stopped them, and each must have ended. */
-async function world(t, { learning = true, prior = 0, promoted = false, hold, learningClock, usage, pollMs, lease, call, wrap, priced } = {}) {
+async function world(t, { learning = { serve_after: 6 }, prior = 0, promoted = false, hold, learningClock, usage, pollMs, lease, call, wrap, priced } = {}) {
   const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "runner-keyed-learning-"));
   const server = await openSqliteStore({ dataDir: dir, role: "server" });
   const store = await openSqliteStore({ dataDir: dir, role: "runner" });

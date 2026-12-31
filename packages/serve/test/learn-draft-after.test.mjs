@@ -371,6 +371,8 @@ test("only agents whose tools read can call a draft", async t => {
     assert.deepEqual(await offered({ instructions: "Read.", tools: ["web_fetch"], ...computer }), [{ ...flow, draft: true }]);
   for (const extra of [{ place: { mode: "sandbox", box: "box" } }, { tools: ["email_send"] }, { tools: ["mcp:mail/send"] }, { tools: ["browser"] }, { tools: ["bash"] }, { tools: ["unknown"] }, { computer: { kind: "desktop" } }])
     assert.deepEqual(await offered({ instructions: "Work.", ...extra }), []);
+  for (const harness of ["pi", "opencode", "goose", "cursor", "agy", "muse", "grok", "custom-harness"])
+    assert.deepEqual(await offered({ instructions: "Work.", tools: [] }, { harness }), harness === "pi" ? [{ ...flow, draft: true }] : [], harness);
   const files = { instructions: "Save.", tools: ["write", "edit"] };
   const diskId = "dsk-0123456789abcdef";
   assert.deepEqual(await offered(files, { archilDisk: { kind: "agent", diskId } }), [{ ...flow, draft: true }]);

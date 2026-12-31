@@ -614,29 +614,37 @@ test('a delayed report cannot replace a reservation already given back', async t
   assert.deepEqual(await server.latest(flow.name), waiting, 'a delayed check cannot replace the record kept');
 });
 
-for (const status of ['started', 'failed', 'completed']) test(`a native action holds the shadow even on a matching answer (${status})`, async t => {
-  const server = await setup(t);
+for (const status of ['started', 'failed', 'completed', 'skipped_write']) test(`a native action holds the shadow (${status})`, async t => {
+  const skipped = status === 'skipped_write';
+  const server = await setup(t, 'eve', true, { compile_after: skipped ? 2 : 1 });
   const first = await server.start('act');
-  await finish(server, first, report(first), {}, [{ type: 'tool', name: 'email_send', id: 'send', status }]);
+  const shadow = skipped ? { outcome: status, answer: undefined, skipped: { tool: 'mcp:backend/send' } } : {};
+  await finish(server, first, report(first, shadow), {}, [{ type: 'tool', name: skipped ? tool.name : 'email_send', id: 'send', status: skipped ? 'completed' : status }]);
   const record = await server.latest(flow.name);
   assert.equal(record.decided, 'hold');
-  assert.match(record.reason, /email_send/);
+  assert.match(record.reason, skipped ? /status/ : /email_send/);
 });
 
 for (const [part, changed] of Object.entries({
   instructions: { instructions: 'Read current readiness.' },
   tools: { workflow_tools: [{ ...tool, description: 'Read current status.' }] },
   adapters: { workflow_adapters: ['runNode'] },
-})) test(`a change to SDK start ${part} requires a fresh check`, async t => {
+  'instructions with a held successor': { instructions: 'Report current readiness.' },
+})) test(`a change to SDK start ${part} rechecks the serving text at its own save`, async t => {
   const server = await setup(t);
-  const first = await server.start('original');
-  await finish(server, first, report(first));
+  const first = await checkTurn(server, 'original');
   assert.equal((await server.latest(flow.name)).decided, 'promote');
+  if (part === 'instructions with a held successor') {
+    await land(server);
+    const newer = await server.start('newer');
+    await finish(server, newer, report(newer, { answer: '{"ready":false}' }));
+  }
   const next = await server.start('changed', TASK, changed);
   assert.deepEqual(next.learning.workflows, []);
   assert.equal(next.learning.check.digest, first.learning.check.digest);
+  assert.equal(next.learning.check.revision, first.learning.check.revision);
   await finish(server, next, report(next));
-  assert.equal((await server.start('checked', TASK, changed)).learning.workflows.length, 1);
+  assert.deepEqual((await server.start('checked', TASK, changed)).learning.workflows, [first.learning.check.workflow]);
 });
 
 test('a connected agent checks an earlier promotion once before serving', async t => {
@@ -653,8 +661,7 @@ test('a connected agent checks an earlier promotion once before serving', async 
 
 test('a change of start during a check collects a new set of native turns', async t => {
   const server = await setup(t, 'eve', true, { compile_after: 2 });
-  const first = await server.start('first');
-  await finish(server, first, report(first));
+  await checkTurn(server, 'first');
   const changed = { instructions: 'Check readiness now.' };
   const second = await server.start('second', TASK, changed);
   await finish(server, second, report(second));
@@ -664,33 +671,6 @@ test('a change of start during a check collects a new set of native turns', asyn
   const third = await server.start('third', TASK, changed);
   await finish(server, third, report(third));
   assert.deepEqual((await server.latest(flow.name)).check.of, [third.run_id, second.run_id]);
-});
-
-test('a changed start rechecks the serving text at its own save when a newer draft is held', async t => {
-  const server = await setup(t);
-  const first = await server.start('original');
-  await finish(server, first, report(first));
-  await land(server);
-  const newer = await server.start('newer');
-  await finish(server, newer, report(newer, { answer: '{"ready":false}' }));
-  const changed = { instructions: 'Report current readiness.' };
-  const next = await server.start('changed', TASK, changed);
-  assert.deepEqual(next.learning.workflows, []);
-  assert.equal(next.learning.check?.digest, first.learning.check.digest);
-  assert.equal(next.learning.check.revision, first.learning.check.revision);
-  await finish(server, next, report(next));
-  const checked = await server.start('checked', TASK, changed);
-  assert.deepEqual(checked.learning.workflows, [first.learning.check.workflow]);
-});
-
-test('a native action holds the draft even when the shadow skips a different call', async t => {
-  const server = await setup(t, 'eve', true, { compile_after: 2 });
-  const first = await server.start('act');
-  const shadow = report(first, { outcome: 'skipped_write', answer: undefined, skipped: { tool: 'mcp:backend/send' } });
-  await finish(server, first, shadow, {}, [{ type: 'tool', name: tool.name, id: 'native-action', status: 'completed' }]);
-  const record = await server.latest(flow.name);
-  assert.equal(record.decided, 'hold');
-  assert.match(record.reason, /status/);
 });
 
 test('a connected start remembers each checked definition for the same workflow text', async t => {
@@ -715,61 +695,31 @@ test('a connected start remembers each checked definition for the same workflow 
   }
 });
 
-test('a completed action in a draft source holds it without reserving a native turn', async t => {
-  const server = await setup(t);
-  await sdkWriter(server.store, 'run-learned-1', tool.name);
-  const first = await server.start('source-action');
-  assert.equal(first.learning.check, undefined);
-  assert.deepEqual(first.learning.workflows, []);
+for (const status of ['completed', 'failed', 'unreadable', 'promoted']) test(`a source with ${status} evidence holds before reservation`, async t => {
+  const server = await setup(t), promoted = status === 'promoted';
+  if (status === 'unreadable') await server.store.settings.remove('sdk-run:run-learned-1');
+  else await sdkWriter(server.store, 'run-learned-1', promoted ? 'email_send' : tool.name, promoted ? 'completed' : status);
+  if (promoted) {
+    await promoteChecked(server.store, server.id, [flow], { instructions: 'Report readiness.', workflow_tools: [tool] });
+    const original = await server.start('original');
+    assert.deepEqual(original.learning.workflows.map(one => one.name), [flow.name]);
+    await cancel(server, original);
+  }
+  const next = await server.start('changed', TASK, promoted ? { instructions: 'Check again.' } : {});
+  assert.equal(next.learning.check, undefined);
+  assert.deepEqual(next.learning.workflows, []);
+  if (promoted) await finish(server, next);
   const held = await server.latest(flow.name);
   assert.equal(held.decided, 'hold');
-  assert.match(held.reason, /source run.*status/);
+  assert.match(held.reason, promoted ? /source run.*email_send/ : status === 'unreadable' ? /source run.*could not be read/ : /source run.*status/);
   assert.equal(heldNamesOf(await server.records()).has(flow.name), false);
-  await cancel(server, first);
-});
-
-test('a failed action in a draft source holds the draft', async t => {
-  const server = await setup(t);
-  await sdkWriter(server.store, 'run-learned-1', tool.name, 'failed');
-  const receipt = await server.start('failed-call');
-  assert.equal(receipt.learning.check, undefined);
-  assert.match((await server.latest(flow.name)).reason, /source run.*status/);
-  await cancel(server, receipt);
-});
-
-test('unreadable source evidence holds a connected draft without a reservation', async t => {
-  const server = await setup(t);
-  await server.store.settings.remove('sdk-run:run-learned-1');
-  const receipt = await server.start('missing-source');
-  assert.equal(receipt.learning.check, undefined);
-  const held = await server.latest(flow.name);
-  assert.equal(held.decided, 'hold');
-  assert.match(held.reason, /source run.*could not be read/);
-  await cancel(server, receipt);
-});
-
-test('changed instructions leave a promoted workflow with an acting source to the native agent', async t => {
-  const server = await setup(t);
-  await sdkWriter(server.store, 'run-learned-1', 'email_send');
-  await promoteChecked(server.store, server.id, [flow], { instructions: 'Report readiness.', workflow_tools: [tool] });
-  const original = await server.start('original');
-  assert.deepEqual(original.learning.workflows.map(one => one.name), [flow.name]);
-  await cancel(server, original);
-  const changed = await server.start('changed', TASK, { instructions: 'Check again.' });
-  assert.deepEqual(changed.learning.workflows, []);
-  assert.equal(changed.learning.check, undefined);
-  await finish(server, changed);
-  const held = await server.latest(flow.name);
-  assert.equal(held.decided, 'hold');
-  assert.match(held.reason, /source run.*email_send/);
   assert.equal(championOf(await server.records(), flow.name), undefined);
+  if (!promoted) await cancel(server, next);
 });
 
 test('a connected draft held on its source asks for no compile or revision', async t => {
-  const server = await setup(t, 'eve', true, { compile_after: 1 }, new URL('./fixtures/sdk-workflow-model.mjs', import.meta.url).pathname);
+  const { server, requests } = await countingRequests(t);
   await sdkWriter(server.store, 'run-learned-1', tool.name);
-  const requests = globalThis.sdkModelRequests = [];
-  t.after(() => { delete globalThis.sdkModelRequests; });
   const checks = [];
   for (let i = 0; i < 3; i++) {
     const receipt = await server.start(`held-${i}`);
@@ -791,34 +741,31 @@ async function countingRequests(t) {
   return { server, requests };
 }
 
-for (const promoted of [false, true]) test(`a read-only writer with an earlier acting trace holds a saved ${promoted ? 'promotion without a definition digest' : 'draft'} without a check or request`, async t => {
+for (const source of ['acting', 'acting before promotion', 'unknown', 'quiet']) test(`a saved draft checks its writer's earlier runs (${source})`, async t => {
   const { server, requests } = await countingRequests(t);
-  await sdkWriter(server.store, 'earlier', 'email_send');
-  const writer = await server.store.settings.get('sdk-run:run-learned-1');
-  await server.store.settings.put('sdk-run:run-learned-1', { ...writer, compile_sources: [writer.run_id, 'earlier'], compile_traces: 1 });
-  if (promoted) await recordPromotion(server.store.learning, server.id, {
+  const key = 'sdk-run:run-learned-1', { compile_sources, ...writer } = await server.store.settings.get(key);
+  if (source !== 'unknown') {
+    await sdkWriter(server.store, 'earlier', source === 'quiet' ? 'web_search' : 'email_send');
+    Object.assign(writer, { compile_sources: [writer.run_id, 'earlier'], compile_traces: 1 });
+  }
+  await server.store.settings.put(key, writer);
+  if (source === 'acting before promotion') await recordPromotion(server.store.learning, server.id, {
     workflow: flow.name, digest: DIGEST, at: new Date().toISOString(), decided: 'promote', reason: 'Checked.',
   }, () => true);
   const receipt = await server.start('saved');
   assert.deepEqual(receipt.learning.workflows, []);
-  assert.equal(receipt.learning.check, undefined);
-  await finish(server, receipt);
-  const held = await server.latest(flow.name);
-  assert.equal(held.decided, 'hold');
-  assert.match(held.reason, /source run.*email_send/);
-  assert.equal(requests.length, 0);
-});
-
-test('a saved draft with no record of which earlier runs its writer read stays held', async t => {
-  const { server, requests } = await countingRequests(t);
-  const { compile_sources, ...writer } = await server.store.settings.get('sdk-run:run-learned-1');
-  await server.store.settings.put('sdk-run:run-learned-1', writer);
-  const receipt = await server.start('unknown');
-  assert.deepEqual(receipt.learning.workflows, []);
-  assert.equal(receipt.learning.check, undefined);
-  await finish(server, receipt);
-  assert.match((await server.latest(flow.name)).reason, /source run.*could not be read/);
-  assert.equal(requests.length, 0);
+  if (source === 'quiet') {
+    assert.equal(receipt.learning.check.digest, DIGEST);
+    await finish(server, receipt, report(receipt));
+    assert.equal(championOf(await server.records(), flow.name)?.digest, DIGEST);
+  } else {
+    assert.equal(receipt.learning.check, undefined);
+    await finish(server, receipt);
+    const held = await server.latest(flow.name);
+    assert.equal(held.decided, 'hold');
+    assert.match(held.reason, source === 'unknown' ? /source run.*could not be read/ : /source run.*email_send/);
+    assert.equal(requests.length, 0);
+  }
 });
 
 test('an action in a held check prevents revision even when recent turns only read', async t => {
@@ -852,17 +799,4 @@ test('a draft without a known writer is held before reservation', async t => {
   const held = await server.latest(flow.name);
   assert.equal(held.decided, 'hold');
   assert.match(held.reason, /source run.*could not be read/);
-});
-
-test('quiet sources including the writer allow a reservation and promotion', async t => {
-  const server = await setup(t);
-  await sdkWriter(server.store, 'earlier');
-  const writer = await server.store.settings.get('sdk-run:run-learned-1');
-  await server.store.settings.put('sdk-run:run-learned-1', {
-    ...writer, compile_sources: [writer.run_id, 'earlier'], compile_traces: 1,
-  });
-  const receipt = await server.start('quiet');
-  assert.equal(receipt.learning.check.digest, DIGEST);
-  await finish(server, receipt, report(receipt));
-  assert.equal(championOf(await server.records(), flow.name)?.digest, DIGEST);
 });
