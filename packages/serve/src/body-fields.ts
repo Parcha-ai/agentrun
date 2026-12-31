@@ -46,7 +46,7 @@ export const BODY_FIELDS = {
   createMediaRun: [...MEDIA_REQUIRED, "host_scope", "turn_rates", "labels", "limits", "ceiling_usd", "cap_pricing", "raises"],
   createAgent: DEFINITION_BODY_FIELDS,
   writeWorkspaceDiskFile: ["content"],
-  importWorkspaceDiskFolder: ["from_disk", "from_region", "from_agent_id", "runs", "external"],
+  importWorkspaceDiskFolder: ["from_disk", "from_region", "from_agent_id", "runs", "external", "part", "run_id", "move_id", "dry", "close", "cursor"],
   // A firing's run (trigger_firing) and the launch secrets are taken off the body before RUN_FIELDS check the rest.
   createRun: [...RUN_FIELDS, ...HANDED_SECRET_FIELDS, ...ZONE_FIELDS, "trigger_firing"],
   // An inline run refuses `revision` in words of its own: it runs its external version's revision.
@@ -74,6 +74,8 @@ export const BODY_FIELDS = {
   startRun: NONE,
   callRunComputer: ["method", "params", "sealed_as"],
   releaseRunComputer: NONE,
+  endKeptComputer: ["id"],
+  extendKeptComputer: ["id", "until"],
   // A held computer's start (computers-held.ts startAsk) and its call (POST /runs/{run_id}/computer/call's handler).
   startHeldComputer: ["kind", "provider", "needs", "prefer", "region", "hold_minutes", "wait", "name", "limits"],
   callHeldComputer: ["method", "params", "sealed_as"],

@@ -1,5 +1,6 @@
 // The run reads behind dispatch. Scope, purge and access checks stay in the router.
 import type { ServerResponse } from "node:http";
+import { keptRead } from "../workspace/keep-computer.js";
 import { send, sendJson } from "../http-reply.js";
 import type { Context } from "@earendil-works/chord/context";
 import { waitingForRunner } from "../capacity.js";
@@ -158,7 +159,8 @@ export function runReadRoutes({
   /** Whether the read `run` shows it ended or stopped (a stopped run's `pending` says so, or that its model key was spent). */
   const atRest = (run: Record<string, unknown>) => run.poll_after_ms === 0 || ["stopped", "model_key_spent"].includes(String((run.pending as { kind?: unknown } | null | undefined)?.kind));
 
-  async function getRun(res: ServerResponse, url: URL, id: string, origin: string, ended: boolean, trusted: boolean) {
+  async function getRun(res: ServerResponse, url: URL, id: string, origin: string, ended: boolean, trusted: boolean, showKeep: boolean) {
+    const kept_computer = showKeep ? await keptRead(readSources.store.settings, id).catch(() => void log?.("Could not read the kept computer.")) ?? undefined : undefined;
     const shape = url.searchParams.get("claims");
     if (shape !== null && shape !== "whole") throw new ApiError("bad_request", "claims is whole, or absent");
     // The run may have ended or stopped since `ended` was read; one at work pays no read for its claims.
@@ -193,7 +195,7 @@ export function runReadRoutes({
               } }
             : turnBudget(current, cost.cap_usd ?? undefined, runLimitsOf(cost.limits));
           if ((await usage.head(id))?.sequence !== head.sequence) throw usageUnavailable();
-          return send(res, 200, { ...(await withWaiting(run)), ...budget, ...privateBudget(run.pending), ...(await teamNow(run)), ...(await claimsAsked(run)) });
+          return send(res, 200, { ...(await withWaiting(run)), kept_computer, ...budget, ...privateBudget(run.pending), ...(await teamNow(run)), ...(await claimsAsked(run)) });
         }
       } catch (error) {
         if (error instanceof UsageCutUnavailable) throw usageUnavailable();
@@ -210,12 +212,13 @@ export function runReadRoutes({
       const wake = wakes && (await wakeNow(JSON.parse(kept.toString()) as Record<string, unknown>));
       const team = teams ? await teamNow(JSON.parse(kept.toString()) as Record<string, unknown>) : undefined;
       const claims = shape === "whole" ? await claimsAsked(JSON.parse(kept.toString()) as Record<string, unknown>) : undefined;
-      return host_scope || wake || team || claims ? send(res, 200, { ...JSON.parse(kept.toString()), ...(host_scope ? { host_scope } : {}), ...(wake || {}), ...team, ...claims }) : sendJson(res, 200, kept);
+      if (!kept_computer && !host_scope && !wake && !team && !claims) return sendJson(res, 200, kept);
+      return send(res, 200, { ...JSON.parse(kept.toString()), kept_computer, ...(host_scope ? { host_scope } : {}), ...(wake || {}), ...team, ...claims });
     }
     const read = await runRead(id, origin);
     if (!read) throw new ApiError("not_found", `no run ${id}`);
     const wake = wakes && (await wakeNow(read));
-    const run = { ...(await withWaiting(read)), ...(wake || {}), ...(await teamNow(read)), ...(await claimsAsked(read)) };
+    const run = { ...(await withWaiting(read)), kept_computer, ...(wake || {}), ...(await teamNow(read)), ...(await claimsAsked(read)) };
     return send(res, 200, host_scope ? { ...run, host_scope } : run);
   }
 

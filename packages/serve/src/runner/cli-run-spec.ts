@@ -106,7 +106,7 @@ import { claimMetering, mcpWhereHeld, resultGuardForClaim } from "./mcp-run.js";
 import { claimPlaneBrowsers } from "./plane-browser.js";
 import { runRevision } from "../default-tools.js";
 import { saysWorker, teamGrant } from "../team.js";
-import { held as runnerSeam, heldOrThrow, heldSignInReads } from "./held.js";
+import { keepNotesFor, held as runnerSeam, heldOrThrow, heldSignInReads } from "./held.js";
 import { hostModelLogin, type HostModelLogin, hostPlanOf } from "./host-model-login.js";
 import { loginEgressOf, missetEgress } from "./login-egress.js";
 import { endedOnLoginEgress, endedOnModelLogin, withHostModelLogin } from "../model-access.js";
@@ -946,7 +946,7 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
   holds.hold({ github });
   const onepassword = await onepasswordAtClaim;
   const commandEnv = commandGrants ? withRunToken(github?.commandEnv, onepassword) : undefined;
-  const tools = await runTools(ws.workspace, computer.computer, { mode, noExec, context, ...(ws.places ? { places: ws.places } : {}), skills: skillTexts, ...(commandEnv ? { commandEnv } : {}), ...(agentless ? { agentless: true } : {}), ...(run.signal ? { signal: run.signal } : {}), ...(run.endCut ? { endCut: run.endCut } : {}), aliases: [scratch], ...(computer.hold ? { hold: computer.hold } : {}), ...(bashPolicy === undefined ? {} : { bashPolicy }), ...(computer.replaced ? { replaced: true } : {}) });
+  const tools = await runTools(ws.workspace, computer.computer, { mode, noExec, context, ...(ws.places ? { places: ws.places } : {}), skills: skillTexts, ...(commandEnv ? { commandEnv } : {}), ...(computer.size ? { size: computer.size } : {}), ...(agentless ? { agentless: true } : {}), ...(run.signal ? { signal: run.signal } : {}), ...(run.endCut ? { endCut: run.endCut } : {}), aliases: [scratch], ...(computer.hold ? { hold: computer.hold } : {}), ...(bashPolicy === undefined ? {} : { bashPolicy }), ...(computer.replaced ? { replaced: true } : {}) });
   lost = () => backgroundLost(tools.hands);
   // A bash at the disk gets no 1Password token (workspace/run-tools.ts): a run with nothing else to hand hands nothing.
   const tokenHanded = tools.shell !== "local" || computerRuns(tools.computer);
@@ -1579,6 +1579,7 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
     // A run on its host's model login holds the login's token in this process: no script of the model's runs in it.
     ...(launch.modelAccess ? { jailedOnly: true as const } : {}),
     // A computer that replaced an earlier claim's: the model is told once, on its next request (the loop's computer note).
+    keepNotes: runnerSeam() ?? keepNotesFor(deps.env, deps.store, claim.runId, cut, log),
     ...(computer.replaced ? { computerNote: computerReplacedNote(computer.replaced, tools.places) } : {}),
     ...(computer.savedWhole === undefined ? {} : { savedWhole: computer.savedWhole }),
     ...(computer.lookAtLeft ? { lookAtLeft: computer.lookAtLeft } : {}),

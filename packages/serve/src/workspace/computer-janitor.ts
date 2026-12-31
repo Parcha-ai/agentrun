@@ -48,7 +48,7 @@
 // persistent on that provider), never by a deadline. Without the store's settings and agents, none is this server's.
 import { createHash } from "node:crypto";
 // Without the store's settings this server has no id, so no run's computer is this server's either, and none is ended.
-import { type ComputerInfo, type ComputerProvider, DEADLINE_LABEL, epochOf, fail, ok, OWNER_LABEL, ownerOf, RUN_HASH_LABEL, RUN_LABEL, RUN_START_LABEL, type Result, runHashOf, RUN_SERVER_LABEL, sweep, type Swept } from "@parcha/agentrun-computer";
+import { type ComputerInfo, type ComputerProvider, DEADLINE_LABEL, epochOf, fail, ok, OWNER_LABEL, ownerOf, RUN_HASH_LABEL, RUN_LABEL, RUN_ROLE_LABEL, RUN_START_LABEL, type Result, runHashOf, RUN_SERVER_LABEL, sweep, type Swept } from "@parcha/agentrun-computer";
 import { ARCHIL_S3_URLS, archilBoxRegion, archilRegionsEnabled, checkDeletedDisk, loadArchilSettings, providerSettingsNow, UNUSED_DISK_PREFIX, unusedDiskOf, withArchilRegion } from "../archil-settings.js";
 import { KEY_TABLE, type KeyTable, type ProviderSettings, providerOptions } from "../computer-keys.js";
 import { envValue } from "../key-meta.js";
@@ -389,6 +389,7 @@ function thisServers(provider: ComputerProvider, store: JanitorDeps["store"], ou
     return (await store.sealedKeys.clock()) < row.until;
   };
   const recoverTerminal = terminalRecovery ? async (info: ComputerInfo): Promise<boolean> => {
+    if (info.labels[RUN_ROLE_LABEL] === "keep") return false;
     if (scopedList && candidates.size > 0) return false;
     const owner = ownerOf(info.labels);
     const epoch = epochOf(info.labels);
@@ -460,6 +461,7 @@ function thisServers(provider: ComputerProvider, store: JanitorDeps["store"], ou
       const kept: ComputerInfo[] = [];
       const left: Left[] = [];
       for (const info of listed.value) {
+        if (info.labels[RUN_ROLE_LABEL] === "keep") continue;
         const mine = await sweepable(store, info, ours, ownerServer, at);
         if (isLeft(mine)) left.push(mine);
         if (!mine || isLeft(mine)) continue;

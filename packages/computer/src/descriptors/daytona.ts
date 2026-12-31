@@ -21,7 +21,7 @@ export const DAYTONA_ATTACH_EGRESS = "DAYTONA_ATTACH_EGRESS";
 export const DAYTONA_PUBLIC_EGRESS = "DAYTONA_PUBLIC_EGRESS";
 
 /** Why a Daytona computer made with no Archil egress takes no Archil mount: check() refuses one in these words. */
-export const DAYTONA_NO_ARCHIL = `Archil mounts don't work on Daytona's hosted cloud, where Archil's client hangs on its sandboxes; a self-hosted Daytona target takes one once its operator sets ${DAYTONA_ARCHIL_EGRESS}`;
+export const DAYTONA_NO_ARCHIL = `Daytona uses a synced folder by default. To mount an Archil folder, set ${DAYTONA_ARCHIL_EGRESS}`;
 
 /** The image a Daytona computer starts from when its spec names "default": Daytona's own default snapshot. */
 export const DAYTONA_DEFAULT_SNAPSHOT = "default";
@@ -148,11 +148,8 @@ export const DAYTONA = defineProvider({
 	// A port through its preview link (daytona.ts port), the sandbox made not public, so Daytona's proxy takes only
 	// requests with the link's token.
 	ports: "provider_token",
-	// No mount by default: on Daytona's hosted cloud, Archil's client (0.10.1) mounts on its container sandboxes, but
-	// nothing reads its /dev/fuse after, so the first statx of the folder hangs, on every kernel and mount shape tried
-	// (live, 11-14). An Archil mount is refused in these words, before any request. A self-hosted Daytona target whose
-	// sandboxes reach Archil through the operator's egress relay mounts it (live, 11-14): the operator sets
-	// DAYTONA_ARCHIL_EGRESS, and a provider made with it takes an Archil mount (mountsOf).
+	// Folder mounts require the egress relay. Shared mounts have their own opt-in.
+	sharedMount: true,
 	mounts: [],
 	unmounted: { archil: DAYTONA_NO_ARCHIL },
 	mountsWith: { archil: DAYTONA_ARCHIL_EGRESS },

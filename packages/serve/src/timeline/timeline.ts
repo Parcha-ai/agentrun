@@ -1582,10 +1582,13 @@ function createProjector(options: TimelineOptions) {
     } else if (entry.kind === "pi.compaction") {
       add(make("phase", conv, base, { summary: "Summarized older context", text: redactText(textOf(message)) || null }));
     } else if (entry.kind === HOST_PHASE) {
-      // A step the host stamped (`at`, ms) shows at that time: written as it happened, it can sit after a message whose time
-      // is earlier (a model request's start), and the time of the log before it would not be its own.
+      // Stamp a phase with the host's time even if the next model request already began.
       const at = obj(entry.data)?.at;
       if (typeof at === "number" && Math.abs(at) <= 8.64e15) stamp = at;
+      if (obj(entry.data)?.offloadSaved) savedPaths("offload", {}, { text: "", details: entry.data, isError: false }).forEach((saved, i) => {
+        const path = options.path ? options.path(saved) : saved;
+        add(make("phase", conv, base + ":saved:" + i, { summary: "Saved " + path, path, tool_use_id: str(obj(entry.data)?.callId) }));
+      });
       const summary = str(obj(entry.data)?.summary);
       // A step can carry a harness's own words (a notice): redacted as an answer is, before the first line is taken of it.
       // A step that is a turn's error says so: a reader of `error` rows alone would pass it by.

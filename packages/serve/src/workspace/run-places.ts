@@ -4,11 +4,12 @@
 //   cwd   the agent's folder, where its shell starts and its relative paths are
 //   run   the run's own folder: its inputs, skills, temporary files and logs, and what is listed, shared and deleted
 //         with it. The server keeps it where it keeps any run's (paths.ts runKey).
-// A copied computer holds the run's folder alone, so it has no such places and works as any run does.
+// A computer that copies its folder has them too, its copy kept to what the agent's folder has (shared-copy.ts), where the
+// folder is on an Archil disk.
 import { posix } from "node:path";
 import { COMPUTER_ROOT, agentKey, portPath, runKey } from "./paths.js";
 
-export type RunPlaces = { readonly root: string; readonly cwd: string; readonly run: string };
+export type RunPlaces = { readonly root: string; readonly cwd: string; readonly run: string; /** In a computer that copies the folder, and in no other. */ readonly copied?: true };
 
 /** What a computer mounts for such a run: its agent's folder alone, or the disk with every agent's. */
 export type Mounts = "agent" | "workspace";
@@ -17,9 +18,20 @@ export const isMounts = (value: unknown): value is Mounts => value === "agent" |
 /** The disk key of what is mounted ("" for the whole disk). */
 export const mountedKey = (agentId: string, mounts: Mounts): string => (mounts === "workspace" ? "" : agentKey(agentId));
 
-/** openRunWorkspace's `mounts` for the run launched as `launch`. None on an Archil disk (`archil`), whose box image mounts
- *  one run's folder alone: such a run starts in its own folder, as any run does. */
-export const mountsOf = (launch: { readonly oneFileSystem?: Mounts }, archil: boolean): { readonly mounts?: Mounts } => (launch.oneFileSystem && !archil ? { mounts: launch.oneFileSystem } : {});
+/** openRunWorkspace's `mounts` and `copies` for the run launched as `launch`. On an Archil disk (`archil`) it copies: its
+ *  box image mounts one run's folder alone, so a run whose computer mounts starts in its own folder, as any run does. */
+export const mountsOf = (launch: { readonly oneFileSystem?: Mounts }, archil: boolean): { readonly mounts?: Mounts; readonly copies?: true } => (!launch.oneFileSystem ? {} : archil ? { copies: true } : { mounts: launch.oneFileSystem });
+
+/** Where such a run's files are in a computer that copies its agent's folder. */
+export const copiedPlaces = (agentId: string, runId: string): RunPlaces => ({ ...placesOf(agentId, runId, "agent"), copied: true });
+
+/** The run's places by what mountsOf gave it. */
+export const placesBy = (agentId: string, runId: string, { mounts, copies }: ReturnType<typeof mountsOf>): RunPlaces | undefined =>
+  mounts ? placesOf(agentId, runId, mounts) : copies ? copiedPlaces(agentId, runId) : undefined;
+
+/** `places` where the computer holds them: one that mounts its folder, or one that copies it, as they say. */
+export const placesIn = (places: RunPlaces | undefined, mounted: { readonly check: { readonly sync?: boolean } } | undefined): RunPlaces | undefined =>
+  mounted !== undefined && (mounted.check.sync === true) === (places?.copied === true) ? places : undefined;
 
 export function placesOf(agentId: string, runId: string, mounts: Mounts): RunPlaces {
   const under = mountedKey(agentId, mounts);

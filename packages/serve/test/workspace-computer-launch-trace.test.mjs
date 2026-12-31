@@ -5,7 +5,7 @@ import { traceClaim } from "./workspace-computer-trace.mjs";
 const request = "0123456789ab:1764547200000:run#3";
 const tail = ["release", "syncProject", "keepRow", "leave", "park"];
 const desktop = ["computer", "hold", "held"];
-const fresh = ["computer", "fresh", "keeps", "port", ...tail];
+const fresh = ["computer", "fresh", "keeps", "size", "port", ...tail];
 const shared = [...desktop, "outlives", ...tail];
 const linux = { os: "linux", arch: "amd64" };
 const start = [["list"], ["create", request], ["connect", "c1"]];
@@ -50,7 +50,7 @@ for (const path of ["left", "kept"]) {
     assert.deepEqual(events, [...launched, ["close", "c1"]]);
     assert.deepEqual(await intervals(), [["modal", "c1", 0, true, null, 0]]);
     const next = await claim(4, { startNow: true });
-    assert.deepEqual(Object.keys(next), ["computer", "keeps", "port", ...tail]);
+    assert.deepEqual(Object.keys(next), ["computer", "keeps", "size", "port", ...tail]);
     t.mock.timers.tick(10);
     await next.release();
     const ready = { ...modal, hello: linux, ...(path === "kept" ? { kept: true } : {}) };
@@ -73,7 +73,7 @@ test("release closes the live view before the person's hold and then deletes the
       return { ok: true, view: { close: (why) => mark("closed", why, hold.state()) } };
     },
   });
-  assert.deepEqual(Object.keys(answer), [...desktop, "fresh", "keeps", "port", ...tail]);
+  assert.deepEqual(Object.keys(answer), [...desktop, "fresh", "keeps", "size", "port", ...tail]);
   t.mock.timers.tick(10);
   await answer.release();
   assert.deepEqual(events, [...opened, ["made", "desktop"], ["closed", "released", "person"], ["hold", "agent", false], ...end]);

@@ -52,7 +52,7 @@ export async function factoryRunsPage(
   cut: false | ((id: string) => Promise<RunCut>) = async () => "unreadable",
 ) {
   const scope = url.searchParams.get("scope");
-  if (scope !== "active" && scope !== "review" && scope !== "needs_person") throw new ApiError("bad_request", "scope is active, review or needs_person");
+  if (scope !== "active" && scope !== "review" && scope !== "needs_person" && scope !== "wake_missed") throw new ApiError("bad_request", "scope is active, review, needs_person or wake_missed");
   if (url.searchParams.has("status") || url.searchParams.has("archived")) throw new ApiError("bad_request", "scope cannot be combined with status or archived: active includes archived executions; review lists terminal reviews separately");
   const { workspace, ...ids } = filter;
   for (const [key, value] of Object.entries(ids)) if (value !== undefined && !ID.test(value)) throw new ApiError("bad_request", `${key} is an id`);
@@ -69,7 +69,7 @@ export async function factoryRunsPage(
   });
   const cursor = ({ startedAt, id }: RunRow) =>
     `factory.${Buffer.from(JSON.stringify({ version: 1, ...bound, before: { startedAt, id } } satisfies Cursor)).toString("base64url")}`;
-  if (scope !== "needs_person") {
+  if (scope !== "needs_person" && scope !== "wake_missed") {
     const rows = await list(before);
     const page = rows.slice(0, limit);
     const runs = await summarize(page);
@@ -97,7 +97,8 @@ export async function factoryRunsPage(
         try { run = { ...summary, ...await wake(summary) }; }
         catch { unreadable.push(id); continue; }
       }
-      if (!needsPerson(run)) continue;
+      // wake_missed: the completed runs needs_person lists for their wake.
+      if (!needsPerson(run) || (scope === "wake_missed" && !(run.status === "completed" && run.wake_missed))) continue;
       if (runs.length === limit) { next_cursor = cursor(last!); break; }
       runs.push(run);
       last = row;
