@@ -283,17 +283,30 @@ export async function archilClaim(options: ArchilClaimOptions): Promise<ArchilCl
   };
   let takeOlder: (() => Promise<void>) | undefined;
   let takeOwn: (() => Promise<void>) | undefined;
+  /** Moves that row's time on while the claim lives and none is mounted: a start asked for again mounts under the
+   *  credential it had, however long after. */
+  let ownWait: NodeJS.Timeout | undefined;
   const ownStands = (): void => {
+    clearInterval(ownWait);
     void takeOwn?.();
     takeOwn = undefined;
   };
   /** The last credential's computer is to be replaced: the next token() mints another. Until that one is mounted, this
-   *  claim's are left for the janitor too, counted from now, so a runner that ends between two starts leaves none. */
+   *  claim's are left for the janitor too, counted from when the claim last was there, so a runner that ends between two
+   *  starts leaves none. */
   const replace = (): void => {
     if (live !== undefined) replaced.add(live);
     live = undefined;
     minted = undefined;
-    takeOwn = leaveAfter(options.mount?.epoch ?? 0, takeOwn?.());
+    const wait = (): void => {
+      takeOwn = leaveAfter(options.mount?.epoch ?? 0, takeOwn?.());
+    };
+    wait();
+    clearInterval(ownWait);
+    // A claim that has ended leaves the row to lapse.
+    if (released || options.signal.aborted) return;
+    ownWait = setInterval(wait, olderMs / 3);
+    ownWait.unref?.();
   };
   const olderGone = (): void => {
     void takeOlder?.();
@@ -343,6 +356,7 @@ export async function archilClaim(options: ArchilClaimOptions): Promise<ArchilCl
     leave().catch((error: unknown) => (options.log ?? stderrLog)(`run ${options.mount?.runId}'s Archil mount credential remove could not be left for the janitor, so it lapses at its ttl: ${error instanceof Error ? error.message : String(error)}`));
   const release = (): void => {
     released = true;
+    clearInterval(ownWait);
     held.clear();
     void leaveSaid();
   };
@@ -414,6 +428,7 @@ export async function archilClaim(options: ArchilClaimOptions): Promise<ArchilCl
   // for the runner's next claim (leftAtLoss), its mount keeps it, and whatever
   // becomes of that computer removes it (its release, its left drop, or the next claim's revoke once it took it on).
   const lost = (): void => {
+    clearInterval(ownWait);
     const left = options.leftAtLoss?.() === true;
     const gone = options.claimGone;
     // The runner's own close, with a computer it keeps: the park still writes the run's folder and asks its provider for

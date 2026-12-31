@@ -4,6 +4,7 @@
 import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 import type { ClaudeAgentSdk } from '../harness.js';
+import { RESULT_NAMES_MOST } from '../transcript.js';
 
 /**
  * A scripted stand-in for the Agent SDK, for tests that need no network: it
@@ -377,6 +378,8 @@ export function fakeSdk(fake: FakeSdkOptions = {}): FakeSdk {
         while (!inbox.length && !ended && !signal?.aborted) await new Promise<void>((r) => (wake = r));
         return inbox.shift();
       };
+      // A stop ends the wait too, as it ends the CLI.
+      signal?.addEventListener('abort', () => wake?.(), { once: true });
 
       const delta = (text: string) => ({ type: 'stream_event', parent_tool_use_id: null, event: { type: 'content_block_delta', delta: { type: 'text_delta', text } } });
       /** Say `text`: one delta, or (remote) a model request whose pieces stream in. */
@@ -404,6 +407,9 @@ export function fakeSdk(fake: FakeSdkOptions = {}): FakeSdk {
         if (over.error) throw over.error;
       }
 
+      // The CLI says of each message when it takes it, before that turn's result.
+      const took = (uuid: string) => ({ type: 'command_lifecycle', command_uuid: uuid, state: 'started', uuid: randomUUID(), session_id: sessionId });
+
       async function* run(): AsyncGenerator<any> {
         yield { type: 'system', subtype: 'init', tools: [...(await tools).keys()].map((t) => `mcp__hands__${t}`), session_id: sessionId };
         if (options.resume) {
@@ -429,6 +435,7 @@ export function fakeSdk(fake: FakeSdkOptions = {}): FakeSdk {
           const waiting = [first, ...inbox.splice(0)];
           const m = waiting.at(-1);
           const consumed: string[] = waiting.map((one) => one.uuid);
+          for (const uuid of consumed) yield took(uuid);
           const words = waiting.map((one) => (typeof one.message.content === 'string' ? one.message.content : one.message.content.map((block: any) => block?.text ?? '').join('\n\n')));
           const text = words.join('\n');
           waiting.forEach((one, i) => fake.onMessage?.({ uuid: one.uuid, text: words[i]!, ...(one.priority ? { priority: one.priority } : {}) }));
@@ -464,7 +471,7 @@ export function fakeSdk(fake: FakeSdkOptions = {}): FakeSdk {
             const b = entry('assistant', { message: { role: 'assistant', content: [{ type: 'text', text: reply }] } });
             await mirror([b]);
             yield { type: 'assistant', parent_tool_use_id: null, uuid: b.uuid, session_id: sessionId, message: b.message };
-            yield { type: 'result', subtype: 'success', is_error: false, result: 'ok', session_id: sessionId, user_message_uuids: consumed, queued_turn_count: 0 };
+            yield { type: 'result', subtype: 'success', is_error: false, result: 'ok', session_id: sessionId, user_message_uuids: consumed.slice(0, RESULT_NAMES_MOST), queued_turn_count: 0 };
             await mirror([{ type: 'last-prompt' }]);
             continue;
           }
@@ -490,7 +497,7 @@ export function fakeSdk(fake: FakeSdkOptions = {}): FakeSdk {
             gone.abort();
             await handled;
             await mirror([entry('user', { message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: id, is_error: true, content: 'Cancelled.' }] } })]);
-            yield { type: 'result', subtype: 'success', is_error: false, result: 'ok', stop_reason: 'end_turn', usage: { output_tokens: 1 }, session_id: sessionId, user_message_uuids: consumed, queued_turn_count: 0 };
+            yield { type: 'result', subtype: 'success', is_error: false, result: 'ok', stop_reason: 'end_turn', usage: { output_tokens: 1 }, session_id: sessionId, user_message_uuids: consumed.slice(0, RESULT_NAMES_MOST), queued_turn_count: 0 };
             await mirror([{ type: 'last-prompt' }]);
             continue;
           }
@@ -515,7 +522,7 @@ export function fakeSdk(fake: FakeSdkOptions = {}): FakeSdk {
               recovered++;
               await mirror([entry('user', { isMeta: true, message: { role: 'user', content: RECOVERY_NOTE } })]);
             }
-            yield { type: 'result', subtype: 'success', is_error: false, result: 'ok', stop_reason: stop, usage: { output_tokens: 12 }, session_id: sessionId, user_message_uuids: consumed, queued_turn_count: 0 };
+            yield { type: 'result', subtype: 'success', is_error: false, result: 'ok', stop_reason: stop, usage: { output_tokens: 12 }, session_id: sessionId, user_message_uuids: consumed.slice(0, RESULT_NAMES_MOST), queued_turn_count: 0 };
             await mirror([{ type: 'last-prompt' }]);
             continue;
           }
@@ -547,7 +554,7 @@ export function fakeSdk(fake: FakeSdkOptions = {}): FakeSdk {
             const b = entry('assistant', { message: { role: 'assistant', content: [{ type: 'text', text: reply }] } });
             await mirror([b]);
             yield { type: 'assistant', parent_tool_use_id: null, uuid: b.uuid, session_id: sessionId, message: b.message };
-            yield { type: 'result', subtype: 'success', is_error: false, result: 'ok', session_id: sessionId, user_message_uuids: consumed, queued_turn_count: 0 };
+            yield { type: 'result', subtype: 'success', is_error: false, result: 'ok', session_id: sessionId, user_message_uuids: consumed.slice(0, RESULT_NAMES_MOST), queued_turn_count: 0 };
             await mirror([{ type: 'last-prompt' }]);
             continue;
           }
@@ -560,7 +567,7 @@ export function fakeSdk(fake: FakeSdkOptions = {}): FakeSdk {
             const b = entry('assistant', { message: { id, model: '<synthetic>', role: 'assistant', content: [block], stop_reason: 'stop_sequence' } });
             if (!unread) await mirror([b]);
             yield { type: 'assistant', parent_tool_use_id: null, uuid: b.uuid, session_id: sessionId, message: { id, model: '<synthetic>', role: 'assistant', content: [block] } };
-            yield { type: 'result', subtype: 'success', is_error: true, result: refuse[1]!, session_id: sessionId, user_message_uuids: consumed, queued_turn_count: 0 };
+            yield { type: 'result', subtype: 'success', is_error: true, result: refuse[1]!, session_id: sessionId, user_message_uuids: consumed.slice(0, RESULT_NAMES_MOST), queued_turn_count: 0 };
             if (!unread) await mirror([{ type: 'last-prompt' }]);
             continue;
           }
@@ -576,7 +583,7 @@ export function fakeSdk(fake: FakeSdkOptions = {}): FakeSdk {
             const b = entry('assistant', { message: { id, role: 'assistant', content: blocks, stop_reason: 'end_turn' } });
             await mirror([b]);
             for (const block of blocks) yield { type: 'assistant', parent_tool_use_id: null, uuid: b.uuid, session_id: sessionId, message: { id, role: 'assistant', content: [block] } };
-            yield { type: 'result', subtype: 'success', is_error: false, result: answer.text, session_id: sessionId, user_message_uuids: consumed, queued_turn_count: 0 };
+            yield { type: 'result', subtype: 'success', is_error: false, result: answer.text, session_id: sessionId, user_message_uuids: consumed.slice(0, RESULT_NAMES_MOST), queued_turn_count: 0 };
             await mirror([{ type: 'last-prompt' }]);
             continue;
           }
@@ -640,7 +647,7 @@ export function fakeSdk(fake: FakeSdkOptions = {}): FakeSdk {
             const b = entry('assistant', { message: { role: 'assistant', content: [{ type: 'text', text: reply }] } });
             await mirror([b]);
             yield { type: 'assistant', parent_tool_use_id: null, uuid: b.uuid, session_id: sessionId, message: b.message };
-            yield { type: 'result', subtype: 'success', is_error: false, result: 'ok', session_id: sessionId, user_message_uuids: consumed, queued_turn_count: 0 };
+            yield { type: 'result', subtype: 'success', is_error: false, result: 'ok', session_id: sessionId, user_message_uuids: consumed.slice(0, RESULT_NAMES_MOST), queued_turn_count: 0 };
             await mirror([{ type: 'last-prompt' }]);
             continue;
           }
@@ -671,6 +678,7 @@ export function fakeSdk(fake: FakeSdkOptions = {}): FakeSdk {
             for (let i = inbox.findIndex((x) => x.priority === 'next'); i >= 0; i = inbox.findIndex((x) => x.priority === 'next')) {
               const s = inbox.splice(i, 1)[0];
               consumed.push(s.uuid);
+              yield took(s.uuid);
               steers.push(s.message.content);
               fake.onMessage?.({ uuid: s.uuid, text: s.message.content, priority: s.priority });
               // As the CLI does: a message taken in mid-turn is a queued_command attachment naming it, not a user entry.
@@ -696,7 +704,7 @@ export function fakeSdk(fake: FakeSdkOptions = {}): FakeSdk {
             await mirror([b]);
             yield { type: 'assistant', parent_tool_use_id: null, uuid: b.uuid, session_id: sessionId, message: b.message };
           }
-          yield { type: 'result', subtype: 'success', is_error: false, result: 'ok', session_id: sessionId, user_message_uuids: consumed, queued_turn_count: 0 };
+          yield { type: 'result', subtype: 'success', is_error: false, result: 'ok', session_id: sessionId, user_message_uuids: consumed.slice(0, RESULT_NAMES_MOST), queued_turn_count: 0 };
           await mirror([{ type: 'last-prompt' }]);
         }
       }

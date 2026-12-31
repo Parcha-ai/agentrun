@@ -28,6 +28,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { startFauxGateway } from "./fixtures/faux-gateway.mjs";
 import { landWorkflows, putPromotions, startAt } from "./learned-workflow-seed-support.mjs";
+import { runsOfLoops } from "./runner-support.mjs";
 import { storeBytes } from "./support.mjs";
 
 /** Who each run here was started for (run-caller.ts): one caller, so each run learns from the others. */
@@ -143,15 +144,20 @@ async function world(t, { learning = true, prior = 0, promoted = false, hold, le
   let runner;
   // The loops of each runner `restart` killed, one list a runner, each loop with whether it was started and has ended.
   const dead = [];
+  const runs = runsOfLoops();
   t.after(async () => {
     try {
       await bury();
     } finally {
       await runner?.close().catch(() => {});
       await gw.close();
-      await store.close().catch(() => {});
-      await server.close().catch(() => {});
-      rmSync(dir, { recursive: true, force: true });
+      try {
+        await runs.ended();
+      } finally {
+        await store.close().catch(() => {});
+        await server.close().catch(() => {});
+        rmSync(dir, { recursive: true, force: true });
+      }
     }
   });
   /** A killed runner's loops end with the test, as its process's death would have ended them: each one left (a learning
@@ -199,7 +205,7 @@ async function world(t, { learning = true, prior = 0, promoted = false, hold, le
     return adapterRunSpecFromLaunch(readLaunchBody((await store.runs.launch(claim.runId)).body), run, deps, claim);
   };
   let made = [];
-  const startOne = (name, clock) => startRunner({ store: wrap ? wrap(store) : store, name, ...TIMING, ...lease, ...(pollMs ? { pollMs } : {}), ...(clock ? { learningClock: clock } : {}), createLoop: kept(made) });
+  const startOne = (name, clock) => startRunner({ store: wrap ? wrap(store) : store, name, ...TIMING, ...lease, ...(pollMs ? { pollMs } : {}), ...(clock ? { learningClock: clock } : {}), createLoop: runs.of(kept(made)) });
   runner = startOne("runner-a", learningClock);
   const restart = (clock) => {
     runner.kill();

@@ -136,7 +136,7 @@ export function writesCliMessage(origin: MessageOrigin | undefined, requestId: s
  *  `textNow`: its words as they are handed over, where that hangs on when (sayPersonDay). */
 type QueuedMessage = { commandId?: number; text: string; textNow?: () => string; requestId: string; sendId?: string; client?: string; origin?: MessageOrigin; heldBack?: true; answersNothing?: true; takeExpected?: true };
 
-type SteerRecord = { steered(text: string, requestId: string, origin?: MessageOrigin): Promise<void> };
+type SteerRecord = { steered(text: string, requestId: string, origin?: MessageOrigin): Promise<void>; joins?(): void };
 
 export function createTurnMessages(live: {
   readonly gate: Gate | undefined;
@@ -188,8 +188,14 @@ export function createTurnMessages(live: {
   const takenWaiters = new Map<string, (() => void)[]>();
   const modelTook = (id: string): Promise<void> =>
     takenIds.has(id) ? Promise.resolve() : new Promise<void>((resolve) => takenWaiters.set(id, [...(takenWaiters.get(id) ?? []), resolve]));
-  const tookNow = (ids: readonly string[]): void => {
+  /** The record each CLI steer goes to, by steer id, until the model took it. */
+  const joining = new Map<string, SteerRecord>();
+  const tookNow = (ids: readonly string[], inOrder?: true): void => {
     for (const id of ids) {
+      // Told among the model's words where it was taken: what the model says from here on stands after the message, however
+      // late its record entry is written. Else the words may be its answer already, and are cut at each request's start.
+      if (inOrder) joining.get(id)?.joins?.();
+      joining.delete(id);
       takenIds.add(id);
       live.begun(id);
       for (const resolve of takenWaiters.get(id) ?? []) resolve();
@@ -212,6 +218,7 @@ export function createTurnMessages(live: {
     if (commandId !== undefined) theGate.expect(writesCliMessage(origin, requestId), { take: [commandId] }).catch(() => undefined);
     // Waited on before it is placed: the model may take it before steer() resolves.
     const took = modelTook(steerId);
+    if (!takenIds.has(steerId)) joining.set(steerId, theRecord);
     const attempt: Attempt = async () => {
       if (theGate.sealed) return { later: "the run is parking: the steer waits for its resume" };
       if (live.stopped || live.turnsOver) return deferUntilRunEnd();

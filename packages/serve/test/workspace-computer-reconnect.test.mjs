@@ -739,22 +739,41 @@ test("two calls on a connection that answers nothing, one that looks and one tha
 });
 
 test("a computer that answers on no second connection either is not given up for its silence: nothing is lost or deleted, and the call has its answer when it comes", { timeout: 20_000 }, async (t) => {
-  const { seen, answer, call, pass, machine } = await claim(t, { reconnect: SILENT });
+  const silent = [];
+  const { seen, answer, call, pass, machine } = await claim(t, { reconnect: SILENT, deps: { onComputerSilent: (since) => silent.push(since) } });
   let free;
   const never = new Promise((resolve) => (free = resolve));
   machine.hold = () => never;
   const long = call(...RUN);
   await until(() => sentAs(seen, "true") === 1);
+  pass(3_000);
+  await until(() => seen.connects >= 2);
+  assert.deepEqual(silent, [], "not said before a minute without a sign of life");
   pass(400_000);
-  await until(() => seen.connects >= 3);
+  await until(() => seen.connects >= 3 && silent.length > 0);
   assert.deepEqual([seen.created, seen.released, seen.notes], [["c1"], [], []]);
+  assert.equal(silent.length, 1, "said once, however often it is tried again");
+  assert.ok(Date.now() - silent[0] >= 400_000, "since its last answer");
   machine.hold = undefined;
   free();
   const said = await long;
   assert.ok(said.ok || /may have run to its end/.test(said.error.message), said.error?.message);
   assert.equal(sentAs(seen, "true"), 1);
   assert.deepEqual([seen.created, seen.released], [["c1"], []]);
+  await until(() => silent.length === 2);
+  assert.equal(silent[1], undefined, "over once it answers");
   await answer.release();
+});
+
+test("a computer told as silent is told no more once the claim lets go of it", { timeout: 20_000 }, async (t) => {
+  const silent = [];
+  const { answer, call, pass, machine } = await claim(t, { reconnect: SILENT, deps: { onComputerSilent: (since) => silent.push(since) } });
+  machine.hold = () => new Promise(() => {});
+  void call(...RUN);
+  pass(400_000);
+  await until(() => silent.length > 0);
+  await answer.release();
+  assert.deepEqual(silent.slice(1), [undefined]);
 });
 
 test("a computer under heavy load that answers each ask too late is left alone: no second connection, and the command ends as it would", { timeout: 20_000 }, async (t) => {

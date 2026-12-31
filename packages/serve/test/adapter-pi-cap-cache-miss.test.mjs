@@ -17,6 +17,7 @@ import { createRegistry, Harness } from "@earendil-works/pi-durable";
 import { sessionSpendOf } from "@parcha/agentrun-kernel";
 import { closeOpenSessions, hostTools, MODEL } from "./conformance-pi-adapter.mjs";
 import { cap, capRun, quiet, SONNET, sleep, specCap, STEADY } from "./adapter-pi-cap-support.mjs";
+import { runsOfLoops } from "./runner-support.mjs";
 
 const { piAdapter } = await import("../dist/runner/adapters/pi.js");
 const { heldRedactor } = await import("../dist/runner/redact.js");
@@ -112,12 +113,18 @@ test("a request cut with no usage (its runner lost while it is out) is booked cu
   const runners = [];
   let release = () => {};
   const held = new Promise((resolve) => (release = resolve));
+  const runs = runsOfLoops();
   t.after(async () => {
+    // A killed runner's run ends once the request it waits on is gone.
     release();
     for (const runner of runners) await runner.close().catch(() => {});
-    for (const store of stores) await store.close().catch(() => {});
-    await server.close().catch(() => {});
-    rmSync(dir, { recursive: true, force: true });
+    try {
+      await runs.ended();
+    } finally {
+      for (const store of stores) await store.close().catch(() => {});
+      await server.close().catch(() => {});
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
   await server.agents.create({ id: "agent-1", name: "Cut" }, { id: "rev-1", kind: "agentic", body: {} });
   await server.runs.create({ id: "run-1", agentId: "agent-1", revisionId: "rev-1" });
@@ -135,12 +142,12 @@ test("a request cut with no usage (its runner lost while it is out) is booked cu
   const sent = [];
   const parkRule = { capUsd: CAP, park: (refusal) => cap.parkOf(refusal, CAP), checkRaise: cap.checkRaise, followUpOf: cap.followUpOf };
   const loop = createAdapterLoop(async (claim, run) => ({ ...specOf(origin(sent, later))(claim, run), cap: parkRule, runCap: { capUsd: () => CAP, modelOf: () => SONNET } }), { restartLimit: MAX_RESTARTS });
-  runners.push(startRunner({ store: stores[0], createLoop: loop, name: "runner-a", ...STEADY }));
+  runners.push(startRunner({ store: stores[0], createLoop: runs.of(loop), name: "runner-a", ...STEADY }));
   await isOut;
   // Lost while request 1 is out: killed, its claim run out on the stores' clock; the next runner books it cut.
   runners[0].kill();
   clock.skewMs += STEADY.leaseMs * 2;
-  runners.push(startRunner({ store: stores[1], createLoop: loop, name: "runner-b", ...STEADY }));
+  runners.push(startRunner({ store: stores[1], createLoop: runs.of(loop), name: "runner-b", ...STEADY }));
   for (const from = Date.now(); (await server.runs.get("run-1")).runner !== "runner-b"; await sleep(20)) {
     if (Date.now() - from > 20_000) throw new Error("the second runner did not take the run within 20 s");
   }
