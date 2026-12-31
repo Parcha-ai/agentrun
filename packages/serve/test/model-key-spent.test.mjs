@@ -18,6 +18,7 @@ import { openStore } from "../dist/store/index.js";
 import { StoreBusy } from "../dist/store/store.js";
 import { ended, entriesOf } from "./learn-support.mjs";
 import { startFauxGateway } from "./fixtures/faux-gateway.mjs";
+import { gate, holds, LOST } from "./held-runner-support.mjs";
 import { onPostgres, serverStoreOnTarget } from "./store-target.mjs";
 import { agent, FAST_BEATS, follow, scratch, serve, withEnv } from "./support.mjs";
 import { hookServer, until } from "./trigger-support.mjs";
@@ -373,6 +374,46 @@ for (const [how, reach] of Object.entries(REFUSED_ONCE)) {
     assert.deepEqual([done.status, done.result?.final_answer, at.posts().length], ["completed", "Answered.", asked + 1], JSON.stringify(done));
     // One answer of the gateway's 10 tokens in and 2 out, at this server's price.
     assert.equal(Number((done.cost.usd - asking.cost.usd).toFixed(7)), 0.000014);
+  });
+}
+
+for (const wait of [true, false]) {
+  test(`pi: a turn that took a message, its next request refused for a spent key, its runner lost before the run's end is written: the next claim ${wait ? "leaves the run waiting on its key, and the new key finishes it, the message had once" : "ends the run in the gateway's words"}`, { timeout: 200_000 }, async (t) => {
+    const [held, first, timing] = [holds(t), gate(), { ...LOST }];
+    held.after = (writes) => ['"stopReason":"error"', "Budget has been exceeded"].every((part) => JSON.stringify(writes).includes(part));
+    const at = await behindGateway(t, "pi", { definition: { tools: ["write"] }, server: { watchRunnerStore: held.watchRunnerStore, runnerTiming: timing }, gateway: {
+      call: () => (at.posts().length === 1 ? { name: "write", input: { path: "a.md", content: "a" } } : undefined),
+      refuse: () => (at.posts().length === 2 ? SPENT : undefined),
+      wait: () => first.opened,
+    } });
+    const runId = await at.start(wait ? { on_model_key_spent: "wait" } : {});
+    const rests = async (statuses) => {
+      let run;
+      await until(async () => statuses.includes((run = (await at.api("GET", `/runs/${runId}`)).body).status) && (await at.store.runs.get(runId)).runner === null, 90_000, `the run ${statuses}`);
+      return run;
+    };
+    await until(() => at.posts().length === 1, 60_000, "the first request out");
+    const sent = await at.api("POST", `/runs/${runId}/messages`, { content: "Mind the birds.", ...(wait ? { model_key: KEY_ONE } : {}) });
+    assert.deepEqual([sent.status, sent.body.mode], [202, "steer"], JSON.stringify(sent.body));
+    first.open();
+    await held.reached.opened;
+    // The next runner is the server's own too: a build with no release's version takes a new key beside no other.
+    Object.assign(timing, { name: at.beside.runner, incarnation: at.beside.incarnation });
+    await at.crashRunner();
+    held.release();
+    const run = await rests(["input_required", "completed", "failed"]);
+    assert.equal(at.posts().length, 2, "the refused request is not asked again");
+    if (!wait) {
+      assert.equal(run.status, "failed", JSON.stringify(run));
+      assert.match(run.error?.message, /Budget has been exceeded/);
+      return;
+    }
+    assert.equal(run.pending?.kind, "model_key_spent", JSON.stringify(run));
+    const more = await at.api("POST", `/runs/${runId}/messages`, { content: "Go on.", model_key: KEY_TWO });
+    assert.equal(more.status, 202, JSON.stringify(more.body));
+    const done = await rests(["completed", "failed"]);
+    assert.deepEqual([done.status, done.result?.final_answer, at.posts().length], ["completed", "Answered.", 3], JSON.stringify(done));
+    assert.equal(at.posts()[2].raw.split("Mind the birds.").length - 1, 1);
   });
 }
 
