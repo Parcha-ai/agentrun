@@ -1,0 +1,107 @@
+// What a copied computer that comes back brings in, drops and keeps twice (workspace/own-changes.ts), by three listings.
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { ok } from "@parcha/agentrun-computer";
+import { backOf, besideName, nothingHad, ownChangesStore } from "../dist/workspace/own-changes.js";
+
+const file = (mtimeMs, size = 1) => ({ type: "file", size, mtimeMs, mode: 0o644 });
+const dir = { type: "dir", size: 0, mtimeMs: 1, mode: 0o755 };
+const on = (version, type = "file") => ({ type, version });
+const map = (entries) => new Map(Object.entries(entries));
+const known = map({
+  d: { here: dir, disk: on("", "dir") },
+  "d/same": { here: file(1), disk: on("a") },
+  "d/mine": { here: file(1), disk: on("a") },
+  "d/theirs": { here: file(1), disk: on("a") },
+  "d/both": { here: file(1), disk: on("a") },
+});
+
+test("an entry others changed comes in, one the run changed stays its own, and one that both changed stands twice", () => {
+  const here = map({ d: { ...dir, mtimeMs: 9 }, "d/same": file(1), "d/mine": file(2), "d/theirs": file(1), "d/both": file(2), "d/new-here": file(3), "d/twice": file(3) });
+  const disk = map({ d: on("", "dir"), "d/same": on("a"), "d/mine": on("a"), "d/theirs": on("b"), "d/both": on("b"), "d/new-there": on("c"), "d/twice": on("c") });
+  assert.deepEqual(backOf(known, here, disk), { bring: ["d/new-there", "d/theirs"], drop: [], both: ["d/both", "d/twice"] });
+});
+
+test("what others deleted goes, unless the run changed it; what the run deleted comes back only where others changed it", () => {
+  const here = map({ d: dir, "d/same": file(1), "d/mine": file(2) });
+  const disk = map({ d: on("", "dir"), "d/both": on("b"), "d/theirs": on("a") });
+  assert.deepEqual(backOf(known, here, disk), { bring: ["d/both"], drop: ["d/same"], both: [] });
+});
+
+test("a folder others deleted goes with what was in it, and stays where the run put a file into it", () => {
+  const here = map({ d: dir, "d/same": file(1), "d/mine": file(1), "d/theirs": file(1), "d/both": file(1) });
+  assert.deepEqual(backOf(known, here, map({})).drop, ["d/both", "d/mine", "d/same", "d/theirs", "d"]);
+  assert.equal(backOf(known, map({ ...Object.fromEntries(here), "d/new": file(5) }), map({})).drop.includes("d"), false);
+});
+
+test("with nothing known, nothing is dropped, and an entry on both sides stands twice", () => {
+  assert.deepEqual(backOf(map({}), map({ a: file(1), b: file(1) }), map({ b: on("x"), c: on("y") })), { bring: ["c"], drop: [], both: ["b"] });
+});
+
+test("the run's version gets a free name beside the other, its ending kept", () => {
+  assert.equal(besideName("d/plan.md", () => false), "d/plan (this run's).md");
+  assert.equal(besideName("d/plan.md", (path) => path === "d/plan (this run's).md"), "d/plan (this run's 2).md");
+});
+
+/** A disk in memory that others write to as well. */
+function disk(files, meta = { modes: {}, links: {} }) {
+  const at = new Map(Object.entries(files).map(([path, body]) => [path, Buffer.from(body)]));
+  const one = { at, meta };
+  one.store = {
+    async *entries() { for (const [path, body] of at) yield { path, type: "file", size: body.length }; },
+    async *read(path, size) { if (!at.has(path)) throw new Error("gone"); yield at.get(path).subarray(0, size); },
+    readMeta: async () => structuredClone(one.meta),
+    put: async (path, body) => (at.set(path, Buffer.from(body)), ok(undefined)),
+    mkdir: async () => ok(undefined),
+    remove: async (path) => (at.delete(path), ok(undefined)),
+    meta: async (next) => ((one.meta = structuredClone(next)), one.beside?.(), ok(undefined)),
+  };
+  one.own = (had) => ownChangesStore(one.store, had, { empty: async (path) => ![...at.keys()].some((key) => key.startsWith(`${path}/`)), isGone: (error) => error.message === "gone" });
+  one.bytes = () => Object.fromEntries([...at].map(([path, body]) => [path, body.toString()]));
+  return one;
+}
+const readAll = async (store, path) => { for await (const _ of store.read(path, 100)); };
+
+test("a file is deleted only while the disk has the bytes the run knew, one rewritten in place at the same size included", async () => {
+  const on = disk({ mine: "one", theirs: "one", grown: "one", put: "old" });
+  const own = on.own(nothingHad());
+  for (const path of ["mine", "theirs", "grown"]) await readAll(own, path);
+  await own.put("put", Buffer.from("new"));
+  on.at.set("theirs", Buffer.from("two"));
+  on.at.set("grown", Buffer.from("one more"));
+  for (const path of ["mine", "theirs", "grown", "put", "never-known"]) assert.equal((await own.remove(path, "file")).ok, true, path);
+  assert.deepEqual(on.bytes(), { theirs: "two", grown: "one more" });
+});
+
+test("a folder that holds another's file stays", async () => {
+  const removed = [];
+  const on = disk({ "full/theirs": "x" });
+  on.store.remove = async (path) => (removed.push(path), ok(undefined));
+  const own = on.own(nothingHad());
+  await own.remove("full", "dir");
+  await own.remove("empty", "dir");
+  assert.deepEqual(removed, ["empty"]);
+});
+
+test("a disk that can't be read deletes nothing, and the delete is made again at the next save", async () => {
+  const on = disk({ mine: "one" });
+  const own = on.own(nothingHad());
+  await readAll(own, "mine");
+  const { read } = on.store;
+  on.store.read = async function* () { throw new Error("no answer"); };
+  assert.equal((await own.remove("mine", "file")).ok, false);
+  assert.deepEqual(on.bytes(), { mine: "one" });
+  on.store.read = read;
+  assert.equal((await own.remove("mine", "file")).ok, true);
+  assert.deepEqual(on.bytes(), {});
+});
+
+test("of the modes and links only the run's own changes are written, and once more where a write beside them took them out", async () => {
+  const on = disk({}, { modes: { "run.sh": 0o755, theirs: 0o700 }, links: { old: "a" } });
+  const had = nothingHad();
+  had.meta = { modes: { "run.sh": 0o755 }, links: { old: "a" } };
+  const own = on.own(had);
+  on.beside = () => { on.beside = undefined; on.meta = { modes: { theirs: 0o700 }, links: { old: "a", other: "b" } }; };
+  assert.equal((await own.meta({ modes: {}, links: { mine: "c" } })).ok, true);
+  assert.deepEqual(on.meta, { modes: { theirs: 0o700 }, links: { mine: "c", other: "b" } });
+});
