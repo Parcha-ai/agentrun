@@ -82,14 +82,15 @@ export interface TranscriptToolCall {
  * - `message` / `user` with `synthetic`: a message the harness sent itself,
  *   such as a recovery note;
  * - `turn`: a turn boundary. A turn is open from the first placement after
- *   the last `turn` entry until the next one;
+ *   the last `turn` entry until the next one. `stopped`: a person stopped it,
+ *   and how many messages it held (`heldAtStop`);
  * - `stopped`: a person stopped the open turn, which stays open for their next
  *   message to go on in (`stoppedOpen`).
  */
 export type TranscriptEntry =
   | { type: 'message'; role: 'assistant'; text: string; toolCalls?: TranscriptToolCall[] }
   | { type: 'message'; role: 'user'; text: string; synthetic: string }
-  | { type: 'turn'; status: 'completed' | 'failed' | 'interrupted'; error?: string }
+  | { type: 'turn'; status: 'completed' | 'failed' | 'interrupted'; error?: string; stopped?: number }
   | { type: 'stopped' };
 
 export interface BatchRef {
@@ -269,6 +270,12 @@ export function openTurn(state: SessionState): OpenTurn | undefined {
   const entries = tail.filter((r) => r.at > failed).map((r) => ({ ...r }));
   if (placed.length === 0 && calls.length === 0 && entries.length === 0) return undefined;
   return { since, placed, calls, entries };
+}
+
+/** How many messages the last turn held, when a person stopped it; 0 when it ended any other way. */
+export function heldAtStop(state: SessionState): number {
+  const end = transcriptIndex(state).end?.data;
+  return end?.type === 'turn' ? (end.stopped ?? 0) : 0;
 }
 
 /** Where a person stopped the open turn, when nothing of it ran since: no process was lost, so no recovery note is due.

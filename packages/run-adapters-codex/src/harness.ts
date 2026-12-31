@@ -5,7 +5,7 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomUUID } from 'node:crypto';
 import { dirname } from 'node:path';
 import { type CapCut, type GateAnswer, type GateCall, HOST_CALL_STOP_MS, type HostNotes, type OwnCalls, type CutSpan, startsOver, withdrawnSince } from '@parcha/agentrun-kernel';
-import { type DriveContext, EffectFailure, type EffectRecord, type Harness, type HostTool, type ReplayPolicy, Restart, type SessionState, type Submission, Unavailable, UNAVAILABLE_STEP, stoppedUnread } from './host/kernel.js';
+import { type DriveContext, EffectFailure, type EffectRecord, type Harness, type HostTool, type ReplayPolicy, Restart, type SessionState, type Submission, Unavailable, UNAVAILABLE_STEP, stoppedLine, stoppedUnread } from './host/kernel.js';
 import {
   type AcquireMachine,
   BuiltinCalls,
@@ -15,6 +15,7 @@ import {
   hostNoteEntry,
   hostNoteText,
   failureText,
+  heldAtStop,
   gatewayCredential,
   gatewayHandler,
   gatewayUrl,
@@ -32,6 +33,7 @@ import {
   type ResultBudget,
   type TurnBudget,
   resumeUnstartedCalls,
+  STOPPED_ANSWER,
   STOPPED_CALL,
   type SessionMachine,
   type SessionProcess,
@@ -70,6 +72,7 @@ import {
   summarizeRollout,
   THREAD_STREAM,
   type ThreadRecord,
+  unworkedAtEnd,
 } from './rollout.js';
 import { PAYER_STREAM, payerAt, type PayerRecord, type SessionPayer } from './payer.js';
 
@@ -2002,6 +2005,8 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
         approvalPolicy: 'untrusted',
         ...(options.effort ? { effort: options.effort } : {}),
       });
+      /** The messages above that a person stopped before any work on them began, until the next turn says so. */
+      let stoppedAbove = 0;
       /** Whether the last Codex turn failed with a steer on the thread that no request held. */
       let unasked = false;
       /** One Codex turn, to its end line. The session's turn ends in `turn`. */
@@ -2024,14 +2029,17 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
         }
         // The host's notes, in the thread before the turn as items of their own: a client draws none, and Codex's summary
         // keeps a user's items. In the log before they count as told: a crash between the two says one again, never none.
-        const words = options.hostNotes?.due() ?? [];
+        const due = options.hostNotes?.due() ?? [];
+        // A half-written answer has the host's own note of the stop.
+        const words = stoppedAbove && !due.some((said) => said.includes(STOPPED_ANSWER)) ? [stoppedLine(stoppedAbove), ...due] : due;
+        stoppedAbove = 0;
         if (words.length) {
           for (const said of words) journal.message(hostNoteEntry(said));
           await guard(rpc.request('thread/inject_items', { threadId, items: words.map((said) => ({ type: 'message', role: 'user', content: [{ type: 'input_text', text: hostNoteText(said) }] })) }));
           await guard(synced());
           rollout.flush();
           await guard(journal.flush());
-          await guard(options.hostNotes!.told(words));
+          if (due.length) await guard(options.hostNotes!.told(due));
         }
         active = t;
         itemsOut.clear();
@@ -2281,6 +2289,7 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
         await code.tellCutOff(lines);
         await notice?.tell(lines, synced);
       }
+      if (!note && resume) stoppedAbove = unworkedAtEnd(lines, heldAtStop(ctx.state()));
       if (note) {
         const summary = summarizeRollout(lines);
         const owed = owedSubmissions(ctx.state(), note.turn.placed, summary);

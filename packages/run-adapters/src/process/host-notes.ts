@@ -11,6 +11,9 @@ export const hostNoteEntry = (words: string): TranscriptEntry => ({ type: "messa
 /** A host's note as the model reads it: a block of its own beside the message, never the person's words. */
 export const hostNoteText = (words: string): string => `<system-reminder>${words}</system-reminder>`;
 
+/** What opens the quote in the host's note of an answer a person stopped half written. No other note holds it. */
+export const STOPPED_ANSWER = "<stopped-answer>";
+
 /** How the blocks begin that are not the person's: a host's note, and the harness's own account of an interruption
  *  (recoverySystemNote and the note on sub-agents, in the Claude harness). */
 const NOTE_HEADS = [SERVER_NOTE_LABEL, "The harness, not the user, adds this about the "].map((head) => `<system-reminder>${head}`);

@@ -943,6 +943,50 @@ for (const settle of ['first', 'second']) test(`a message sent into a turn that 
   assert.equal(seenBy(model).at(-1).split('and this?').length - 1, 1);
 });
 
+const TOLD = '(The message above was stopped before any work on it began.)';
+
+/** The person's messages and the notes in the last request of a session that was sent `turns`, in order. By how it begins,
+ *  a message is stopped by the person ("stop") or cut by its host ("pause") with nothing of the model's behind it, or its
+ *  turn fails ("fail"); of a pair, the second goes into the first's turn. */
+async function askedAtLast(t, turns) {
+  const requests = [];
+  const said = (input) => input.filter((item) => item.role === 'user').map((item) => item.content.map((part) => part.text).join(''));
+  const fetch = async (_url, { body, signal }) => {
+    const now = said(JSON.parse(body).input);
+    requests.push(now);
+    if (/^(stop|pause)/.test(now.at(-1))) return new Promise((_, reject) => signal.addEventListener('abort', () => reject(signal.reason), { once: true }));
+    if (now.at(-1).startsWith('fail')) return new Response('{"error":{"message":"no"}}', { status: 400, headers: { 'content-type': 'application/json' } });
+    if (now.at(-1).startsWith('slow')) await new Promise((resolve) => setTimeout(resolve, 500));
+    const events = [{ type: 'response.output_text.delta', delta: 'Done.' }, { type: 'response.completed', response: { usage: { input_tokens: 12, output_tokens: 3 } } }];
+    return new Response(`${events.map((e) => `data: ${JSON.stringify(e)}\n\n`).join('')}data: [DONE]\n\n`, { status: 200, headers: { 'content-type': 'text/event-stream' } });
+  };
+  const { adapter: codex } = adapter([], { fetch, standInEnv: { FAKE_CODEX_MODEL: 'responses', FAKE_CODEX_CUT: 'drop' } });
+  const store = memorySessionStore();
+  const session = await codex.open({ key: 'step:told', label: 'told', system: [], tools: [], context: 'fresh' }, { store, writer: await store.open('step:told'), models: MODELS, signal: new AbortController().signal, onEvent: () => {} });
+  t.after(() => session.close());
+  for (const [words, into] of turns.map((turn) => [turn].flat())) {
+    const before = requests.length;
+    await session.send(words);
+    while (requests.length === before) await new Promise((resolve) => setTimeout(resolve, 20));
+    if (into) await session.steer(into, 'said-into');
+    if (/^(stop|pause)/.test(words)) await session.interrupt();
+    assert.equal((await session.turnEnd()).status, { stop: 'interrupted', pause: 'interrupted', fail: 'failed' }[words.split(' ')[0]] ?? 'completed');
+    if (session.state === 'open_turn') await session.settleOpenTurn(words.startsWith('stop') ? { stopped: true } : {});
+  }
+  return requests.at(-1);
+}
+
+for (const [name, turns, asked] of [
+  ['once, where it stands', ['stop one', 'two', 'three'], ['stop one', TOLD, 'two', 'three']],
+  ['two of them, each once', ['stop one', 'stop two', 'three'], ['stop one', TOLD, 'stop two', TOLD, 'three']],
+  ['it alone, behind one whose turn failed and one its host cut', ['fail one', 'pause two', 'stop three', 'four'], ['fail one', 'pause two', 'stop three', TOLD, 'four']],
+  ['not one its host cut', ['pause one', 'two'], ['pause one', 'two']],
+  ['not one that a message sent into its turn follows', [['slow one', 'and this'], 'two'], ['slow one', 'and this', 'two']],
+]) test(`a message a person stopped is told as stopped: ${name}`, { timeout: 60_000 }, async (t) => {
+  const last = await askedAtLast(t, turns);
+  assert.deepEqual(last.map((words) => words.replace(/<\/?system-reminder>/g, '')), asked);
+});
+
 test('a message sent again after settling the stopped turn reaches the model once', { timeout: 30_000 }, async (t) => {
   const spec = { key: 'step:while-stopping-settled', label: 'stopping', system: [], tools: [], context: 'fresh' };
   const store = memorySessionStore();
