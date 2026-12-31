@@ -2703,6 +2703,21 @@ test("Archil: the mount's label records the folder's agent alone, since agentrun
 	noToken(attached.spec.mount, "the attached spec's mount");
 });
 
+test("an attach that finds everything but the run's folder as it was made says so in a field; one that finds anything else amiss does not", async () => {
+	for (const [change, folderOnly] of [
+		[(m) => (m.box.mounted = undefined), true],
+		[(m) => (m.box.mounted = { ...m.box.mounted, folder: "agents/a1/runs/r2/work" }), true],
+		[(m) => { m.box.mounted = undefined; m.box.uid = 0; }, undefined],
+		[(m) => (m.labels = {}), undefined],
+	]) {
+		const { provider, fake } = setup({}, { box: { reached: [] } });
+		const ref = made(await create(provider, ARCHIL_SPEC));
+		change(only(fake));
+		const { error } = await provider.attach({ id: ref.id });
+		assert.deepEqual([error?.standing, error?.folderOnly], ["other", folderOnly], JSON.stringify(error));
+	}
+});
+
 test("a stopped machine holding a run's folder, on a host that does not park by pause, is refused by attach, never gone: stopped can be paused or asleep there", async () => {
 	const { provider, fake } = setup({}, { box: { reached: [] } });
 	const ref = made(await create(provider, ARCHIL_SPEC));

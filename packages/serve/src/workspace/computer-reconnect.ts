@@ -18,7 +18,8 @@ export const RECONNECT: ReconnectBounds = { withinMs: 90_000, pausesMs: [500, 1_
 
 /** What one try found. back: connected to the same computer again. again: not reached now, so asked again. paused: there,
  *  and an attach runs it again. lost: its vendor no longer has it, says it failed, or stopped it; or it started again,
- *  or can't show that it did not. foreign: not this claim's, so never deleted by it. `unsaid`: it answered, but not
+ *  or can't show that it did not. foreign: not this claim's, so never deleted by it; one that is, and whose folder alone
+ *  does not read back, is asked again. `unsaid`: it answered, but not
  *  whether it started again. */
 export type Tried = { readonly is: "back" } | { readonly is: "again" | "paused" | "lost" | "foreign"; readonly error: ComputerError; readonly unsaid?: true };
 
@@ -34,7 +35,8 @@ export function triedOf(error: ComputerError): Tried {
     case "paused":
       return { is: "paused", error };
     case "other":
-      return { is: "foreign", error };
+      // This computer, whose folder does not read back now: asked again to the end of the wait, then lost.
+      return { is: error.folderOnly ? "again" : "foreign", error };
     case "starting":
       return { is: "again", error };
   }

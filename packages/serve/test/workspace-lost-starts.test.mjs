@@ -15,6 +15,7 @@ import { ARCHIL_API_KEY_ROW, archilClaim, archilWorkspace, computerForClaim, loc
 import { archilMount } from "../dist/workspace/archil-claim.js";
 import { lostStartsKeyOf } from "../dist/store/lost-starts-key.js";
 import { sweepMountRevokes } from "../dist/workspace/mount-revoke-left.js";
+import { SpecHolds } from "../dist/runner/spec-holds.js";
 import { removeRunMountTokens } from "../dist/workspace/archil-mount-credential.js";
 import { sealColumn, sealedAt } from "../dist/store/seal.js";
 import { bookedIn } from "../dist/paid-calls.js";
@@ -124,7 +125,7 @@ async function world(t, how, { control: controlOptions } = {}) {
   };
   const local = localWorkspace(dir);
   /** The run's claim `epoch`; `attempt` 1 begins a turn, a later one takes up the turn before it. */
-  const claim = async (epoch = 3, attempt = 1) => {
+  const claim = async (epoch = 3, attempt = 1, more = {}) => {
     const signal = new AbortController();
     const seal = randomBytes(32);
     const archil = await archilClaim({
@@ -145,12 +146,13 @@ async function world(t, how, { control: controlOptions } = {}) {
         env: { AGENTRUN_COMPUTE_USD_PER_VCPU_SECOND_MODAL: "0.001" }, every: () => () => {},
         ledger: { paid: { admit: async ({ id, hold }) => void (hold && held.add(id)), settle: async (id) => void held.delete(id) } },
       },
+      ...more,
     });
     let calls = 0;
     const call = () => bookedIn({ call: `call-${++calls}`, pause: async () => {} }, () => answer.computer.computer.client.call(...STAT));
     return { answer, archil, call };
   };
-  return { said, held, control, live, settings, clock, claim, intervals };
+  return { said, held, control, live, store, settings, clock, claim, intervals };
 }
 const broken = (id) => (id === "c1" ? undefined : no("vendor", "the mount failed"));
 
@@ -278,6 +280,114 @@ test("mounted: no new sandbox before the lost one's delete answered ok; copied: 
     assert.equal((await call()).ok, true);
     assert.deepEqual(w.said.requests, ["#3", "#3#lost-1"]);
   }
+});
+
+/** The first sandbox's connection is cut once, and `attach` says what each look at it finds then. */
+function cutOnce(said, attach) {
+  let cut = false;
+  const looks = [];
+  said.lose = () => false;
+  said.fails = (id, method) => {
+    if (id !== "c1") return undefined;
+    if (method === "files.stat" && !cut) return (cut = true), no("gone", "cut", { goneReason: "not_connected" });
+    if (method !== "attach" || !cut) return undefined;
+    looks.push(said.ended.length);
+    return attach(looks.length);
+  };
+  return looks;
+}
+const UNREAD = no("refused", "mount: not there", { standing: "other", folderOnly: true });
+const SHORT = { reconnect: { withinMs: 300, pausesMs: [20], sayMs: 200, stepMs: 200, quietMs: 60_000, pingMs: 50 } };
+
+test("mounted: a sandbox that comes back with its folder unreadable is asked for the whole wait, then ended by its own run, and only then a new one starts", async (t) => {
+  const w = await world(t, "mounted");
+  const looks = cutOnce(w.said, () => UNREAD);
+  const { archil, call } = await w.claim(3, 1, SHORT);
+  const first = await call();
+  assert.match(first.error.message, /the run's folder could not be read in it/);
+  assert.ok(looks.length > 1, "asked again");
+  assert.equal((await call()).ok, true);
+  assert.deepEqual([w.said.made, w.said.ended], [["c1", "c2"], ["c1"]]);
+  await archil.revoke();
+  assert.equal(w.control.users.size, 0);
+});
+
+test("mounted: a sandbox whose folder is unreadable for a moment goes on, and none is ended or made", async (t) => {
+  const w = await world(t, "mounted");
+  cutOnce(w.said, (nth) => (nth < 3 ? UNREAD : undefined));
+  const { call } = await w.claim(3, 1, SHORT);
+  await call();
+  assert.equal((await call()).ok, true);
+  assert.deepEqual([w.said.made, w.said.ended], [["c1"], []]);
+});
+
+test("mounted: a sandbox with its folder unreadable whose delete is not confirmed: no second one, and the call says so until it is", async (t) => {
+  const w = await world(t, "mounted");
+  cutOnce(w.said, () => UNREAD);
+  let down = true;
+  w.said.releases = (id) => (id === "c1" && down ? no("vendor", "busy") : undefined);
+  const { call } = await w.claim(3, 1, SHORT);
+  await call();
+  assert.match((await call()).error.message, /has not ended yet/);
+  assert.deepEqual([w.said.made, w.control.users.size], [["c1"], 1]);
+  down = false;
+  assert.equal((await call()).ok, true);
+  assert.deepEqual([w.said.made, w.said.ended], [["c1", "c2"], ["c1"]]);
+});
+
+for (const [whose, found, runs] of [
+  ["somebody else's", no("refused", "labels", { standing: "other" })],
+  ["the run's, and a later claim holds the run", UNREAD, { get: async () => ({ epoch: 4, runner: "another" }) }],
+  ["the run's, and whether the claim holds the run can't be read", UNREAD, { get: async () => { throw new Error("offline"); } }],
+]) test(`mounted: a sandbox that is ${whose}: left as it is, no new one in this turn, and each call says so`, async (t) => {
+  const w = await world(t, "mounted");
+  cutOnce(w.said, () => found);
+  if (runs) w.store.runs = runs;
+  const { answer, call } = await w.claim(3, 1, SHORT);
+  const first = (await call()).error.message;
+  assert.match(first, /no longer this run's, so it was left as it is\. The folder is used by one computer at a time, so no new one starts in this turn/);
+  assert.doesNotMatch(first, /gets a new computer|a new one starts\.$|is gone/);
+  for (let i = 0; i < 2; i++) assert.match((await call()).error.message, /no longer this run's, so it was left as it is\. .*no new one starts in this turn/);
+  await answer.release().catch(() => undefined);
+  assert.deepEqual([w.said.made, w.said.ended], [["c1"], []]);
+});
+
+test("mounted: a tool call that had sent something to a sandbox that is somebody else's by then is told that it may have run in part, and that no new one starts", async (t) => {
+  const w = await world(t, "mounted");
+  cutOnce(w.said, () => no("refused", "labels", { standing: "other" }));
+  const { answer } = await w.claim(3, 1, SHORT);
+  const { client } = answer.computer.computer;
+  const { error } = await bookedIn({ call: "both", pause: async () => {} }, async () => {
+    await client.call("files.list", { path: "/workspace" });
+    await client.call(...STAT);
+    return client.call(...STAT);
+  });
+  assert.equal(error.message, "The computer was lost while this call ran. The call may have run in part, and it was not run again. Check what was done before you run it again. The lost computer is no longer this run's, so it was left as it is. The folder is used by one computer at a time, so no new one starts in this turn.");
+});
+
+test("mounted: the disk refuses every write under the folder once its sandbox is somebody else's: the claim ends all the same, and takes its mount credential back", async (t) => {
+  const w = await world(t, "mounted");
+  cutOnce(w.said, () => no("refused", "labels", { standing: "other" }));
+  const { answer, archil, call } = await w.claim(3, 1, SHORT);
+  await call();
+  const disk = new FakeArchilDisk();
+  const folder = "agents/agent-1/runs/run-1/work";
+  disk.delegate(folder);
+  const tries = [];
+  const files = archilWorkspace(disk, folder, { queueMs: 300 });
+  const write = (name) => files.write(name, "last").catch((error) => void tries.push([name, error.message]));
+  const lines = [];
+  const holds = new SpecHolds();
+  holds.logTo((line) => lines.push(line));
+  holds.hold({ computer: answer, archil, checkout: { end: () => write("checkout") }, ws: { end: () => write("end") } });
+  assert.equal(w.control.users.size, 1);
+  const from = Date.now();
+  await holds.release();
+  assert.ok(Date.now() - from < 5_000, `${Date.now() - from} ms`);
+  assert.deepEqual(tries.map(([name]) => name), ["checkout", "end"]);
+  assert.match(tries[0][1], /held by another client/);
+  assert.equal(w.control.users.size, 0);
+  assert.deepEqual([w.said.made, w.said.ended], [["c1"], []]);
 });
 
 test("mounted: a lost sandbox whose delete answered ok is followed by a new one, also where its end could not be written", async (t) => {
