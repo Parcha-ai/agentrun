@@ -13,6 +13,8 @@ import { workersOf } from "./parse-apart-support.mjs";
 const { INLINE_CHECK_MS, LIGHT_CHECK_MS, checkEstimateOf, listingKeep, unechoedOff } = await import("../dist/mcp-probe.js");
 const { LIGHT_TURN_MS, LISTING_CHECK_MS, LISTING_CHECKS_PER_WORKSPACE, LISTINGS_AT_ONCE, inListingTurns, listingCheck } = await import("../dist/mcp-listing-pool.js");
 const { inWorkspace, outsideWorkspace } = await import("../dist/workspace-scope.js");
+const { WorkerPool } = await import("../dist/worker-pool.js");
+const { heldIn } = await import("../dist/mcp-listing-check.js");
 const { valueMatcher } = await import("../dist/redact/secrets.js");
 
 const TOKEN = ["Zq8VbN3x", "LmT6pR2w", "Yk9H/sD4+f="].join("");
@@ -354,33 +356,41 @@ test("heavy checks are not held back for good: with light checks always waiting,
 });
 
 test("a workspace that starts waiting starts level with the workspace the worker last took a check of: time the worker gave others before it came buys it no run of turns", async (t) => {
-  // ws-lv-u's checks are a quarter the size of ws-lv-w's, so each of ws-lv-w's takes about four of ws-lv-u's time.
   const short = escapedListing(16 * 2 ** 10, 2);
   const long = escapedListing(64 * 2 ** 10, 2);
   assert.deepEqual([short, long].map((listed) => pathOf(listed)), ["light", "light"]);
+  // The row is the worker and its clock: each check the pool hands over is held until the row answers it, and takes the
+  // time the row moves the clock by first, each of ws-lv-w's (the long listing) four of ws-lv-u's.
+  const held = [];
+  t.mock.method(WorkerPool.prototype, "run", ({ listed, sent }) => new Promise((answer) => held.push({ listed, answer: () => answer(heldIn(listed, sent)) })));
+  let now = performance.now();
+  t.mock.method(performance, "now", () => now);
   const done = [];
-  const check = (workspace, listed, name) => inWorkspace(workspace, () => unechoedOff(listed, SENT, undefined, LEFT)).then(() => done.push(name));
+  const all = [];
+  const check = (workspace, listed, name) => all.push(inWorkspace(workspace, () => unechoedOff(listed, SENT, undefined, LEFT)).then(() => done.push(name)));
   // ws-lv-u has sixteen checks, its cap's eight waiting or running at once, the next sent as each is answered; ws-lv-w
-  // comes with four once ten of ws-lv-u's have been answered, so the worker has given ws-lv-u about ten short checks' time
-  // by then, two and a half of ws-lv-w's.
-  let tenth;
-  const came = new Promise((settle) => (tenth = settle));
-  const u = [];
-  const sendU = () => {
-    const at = u.length;
-    if (at === 16) return;
-    u.push(check("ws-lv-u", short, `u${at + 1}`).then(() => (at === 9 && tenth(), sendU())));
-  };
+  // comes with four once ten of ws-lv-u's have been answered, so the worker has given ws-lv-u ten short checks' time by
+  // then, two and a half of ws-lv-w's.
+  let sentU = 0;
+  const sendU = () => sentU < 16 && check("ws-lv-u", short, `u${++sentU}`);
   for (let at = 0; at < LISTING_CHECKS_PER_WORKSPACE; at++) sendU();
-  await came;
-  const w = Array.from({ length: 4 }, (_, at) => check("ws-lv-w", long, `w${at + 1}`));
-  await Promise.all(w);
-  while (u.length < 16 || done.filter((name) => name.startsWith("u")).length < 16) await Promise.all(u);
+  while (held.length > 0) {
+    assert.equal(held.length, 1, "the worker holds one check at a time");
+    const one = held.pop();
+    now += one.listed === short ? 100 : 400;
+    one.answer();
+    // Its answer is read, the next check taken.
+    await new Promise((settle) => setImmediate(settle));
+    if (one.listed !== short) continue;
+    sendU();
+    if (done.length === 10) for (let at = 1; at <= 4; at++) check("ws-lv-w", long, `w${at}`);
+  }
   t.diagnostic(done.join(" "));
+  assert.equal(done.length, 20, `every check answered: ${done.join(" ")}`);
+  await Promise.all(all);
   // Level with ws-lv-u, ws-lv-w takes turns with it: after each of its checks ws-lv-u has the worker until it has had as
-  // much, so two of ws-lv-w's in a row would take one of them shorter than one of ws-lv-u's, a quarter its size. One that
-  // started at nothing would take two or more in a row before ws-lv-u's next: its first takes less than ten short checks.
-  // Counted while ws-lv-u has checks: once its last is answered, ws-lv-w's others follow one another.
+  // much. One that started at nothing would take three in a row before ws-lv-u's next. Counted while ws-lv-u has checks:
+  // once its last is answered, ws-lv-w's others follow one another.
   let run = 0;
   let longest = 0;
   for (const name of done.slice(0, done.indexOf("u16"))) longest = Math.max(longest, (run = name.startsWith("w") ? run + 1 : 0));

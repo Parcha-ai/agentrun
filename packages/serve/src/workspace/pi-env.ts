@@ -27,6 +27,7 @@ import { forModelBlocks } from "../result.js";
 import { OUTPUT_DIR } from "./attach.js";
 import { editArguments } from "./edit-arguments.js";
 import { portPath, relativePath } from "./paths.js";
+import { placed, type RunPlaces } from "./run-places.js";
 import type { CommandEnv } from "../runner/operator-github.js";
 import { noteLine, type Stat, type Workspace, WorkspaceError } from "./workspace.js";
 
@@ -66,6 +67,9 @@ export type PiEnvOptions = {
   /** The folder of the run's own files where it is not `cwd` (machine-disk.ts), by its absolute name `at`: a path in it
    *  goes to `workspace`, and bash's long outputs are kept there. Absent: the run's folder is the one there is. */
   readonly files?: { readonly workspace: Workspace; readonly at: string };
+  /** A run on its agent's one folder: `files` lies in what the computer mounts, and so may a path outside `cwd`
+   *  (run-places.ts). The Workspace is then `places.root`. */
+  readonly places?: RunPlaces;
   /** bash's whole environment: nothing of this process's is passed. */
   readonly env: Readonly<Record<string, string>>;
   /** Shell text bash runs before each command string (a bash policy's, bash-read-only.ts policyPrelude). */
@@ -106,6 +110,13 @@ export function piEnv(workspace: Workspace, options: PiEnvOptions): ExecutionEnv
   /** Where `path` is: the Workspace that holds it, its path there for the port, and the model's absolute path of it; or
    *  the refusal of one outside the run's folder and the folder of its own files. */
   const placeOf = (path: string): Result<Place, FileError> => {
+    const { places } = options;
+    if (places !== undefined) {
+      const abs = placed(path, places, names.slice(1));
+      if (abs === undefined) return err(new OutsideWorkspace(path));
+      const holder = portPath(abs, [own.at]) === undefined ? { workspace, at: places.root } : own;
+      return ok({ workspace: holder.workspace, rel: relativePath(portPath(abs, [holder.at])!), abs });
+    }
     const inHere = portPath(path, names);
     const { port, holder } = inHere === undefined && own !== here ? { port: portPath(path, [cwd, own.at]), holder: own } : { port: inHere, holder: here };
     if (port === undefined) return err(new OutsideWorkspace(path));

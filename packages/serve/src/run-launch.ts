@@ -1,6 +1,7 @@
 import { teamBound, type TeamBounds, TEAM_TOPS } from "./env-switch.js";
 import { personDayOf } from "./person-day.js";
 import { turnRatesOf, type TurnRates } from "./turn-rates.js";
+import { isMounts, type Mounts } from "./workspace/run-places.js";
 import { offersOf } from "./device-answers.js";
 import { stays } from "./device-kinds/index.js";
 import type { Offer } from "./questions.js";
@@ -150,6 +151,11 @@ export interface RunLaunch {
   /** The server let the run's harness start sub-agents of its own when the run started (subagents-setting.ts
    *  harnessSubagents). Absent: it did not, and the run has none for its life, whatever the server is set to since. */
   readonly subagentsOffered?: true;
+  /** The run works on its agent's one folder (workspace/run-places.ts), and what a computer mounts for it, as the server had
+   *  it when the run started: for the run's life, whatever the server is set to since. */
+  readonly oneFileSystem?: Mounts;
+  /** The launch says something of it that this version doesn't know: the run keeps to its own folder here. */
+  readonly oneFileSystemUnread?: true;
   /** How many workers this run, whose agent leads a team, may have open and start (env-switch.ts teamBoundsFrom), as the
    *  server had it at the start: kept for the run, and read by its refusals and its tool's text. Absent: the usual numbers. */
   readonly teamBounds?: TeamBounds;
@@ -442,6 +448,7 @@ export function launchBody(launch: RunLaunch): Json {
     ...(launch.subagents ? { subagents: launch.subagents } : {}),
     ...(launch.subagentsDefault ? { subagentsDefault: launch.subagentsDefault } : {}),
     ...(launch.subagentsOffered ? { subagents_offered: true } : {}),
+    ...(launch.oneFileSystem ? { one_file_system: launch.oneFileSystem } : {}),
     ...(launch.teamBounds ? { team_bounds: { ...launch.teamBounds } } : {}),
     ...(launch.ceilingUsd !== undefined ? { ceiling_usd: launch.ceilingUsd } : {}),
     ...(launch.hostCap ? { host_cap: launch.hostCap } : {}),
@@ -609,6 +616,7 @@ export function readLaunchBody(stored: unknown): RunLaunch | undefined {
     ...(subagentsSettingOf(stored.subagents) ? { subagents: subagentsSettingOf(stored.subagents)! } : {}),
     ...(subagentsSettingOf(stored.subagentsDefault) ? { subagentsDefault: subagentsSettingOf(stored.subagentsDefault)! } : {}),
     ...(stored.subagents_offered === true ? { subagentsOffered: true as const } : {}),
+    ...(isMounts(stored.one_file_system) ? { oneFileSystem: stored.one_file_system } : stored.one_file_system === undefined ? {} : { oneFileSystemUnread: true as const }),
     ...(teamBoundsOf(stored.team_bounds) ? { teamBounds: teamBoundsOf(stored.team_bounds)! } : {}),
     ...(typeof stored.ceiling_usd === "number" && Number.isFinite(stored.ceiling_usd) && stored.ceiling_usd > 0 ? { ceilingUsd: stored.ceiling_usd } : {}),
     ...(hostCapOf(stored.host_cap) ? { hostCap: hostCapOf(stored.host_cap)! } : {}),

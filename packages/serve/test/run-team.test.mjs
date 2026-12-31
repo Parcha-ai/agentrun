@@ -18,6 +18,7 @@ import { startRowId, TEAM_STOPPED, stoppedByTeam } from "../dist/team.js";
 import { teamWakeId } from "../dist/team-workers.js";
 import { saved } from "../dist/team-tool.js";
 import { localWorkspace } from "../dist/workspace/index.js";
+import { sourceSnapshotsFolder } from "../dist/workspace/paths.js";
 import { isMessageRow } from "../dist/timeline/index.js";
 import { agentOf, box } from "./revision-move-support.mjs";
 import { onPostgres, raw, serverStoreOnTarget } from "./store-target.mjs";
@@ -688,6 +689,19 @@ test("a lead's message reaches a sleeping and a working worker, and waits while 
   assert.equal((await one.call({ action: "read", name: "asker" })).question, "Which colour?");
   await one.say("blue", asker);
   await heard(asker, "asker");
+});
+
+test("a worker works on its agent's one folder as its lead does, whatever the server is set to when it starts", { timeout: 300_000 }, async (t) => {
+  for (const [first, then] of [["1", "0"], ["0", "1"]]) {
+    const one = await teamed(t, { env: { AGENTRUN_ONE_FILE_SYSTEM: first } });
+    process.env.AGENTRUN_ONE_FILE_SYSTEM = then;
+    await one.restart();
+    const on = async (run) => readLaunchBody((await one.store().runs.launch(run)).body).oneFileSystem === "agent";
+    // An agent that had a synced project once: the copies still lie in its folder, so its runs keep to their own, a worker's too.
+    mkdirSync(sourceSnapshotsFolder(join(one.dir, "agents"), "w2"), { recursive: true });
+    assert.deepEqual([await on(one.lead), await on(await one.worker("a")), await on(await one.start("other"))], [first === "1", first === "1", then === "1"]);
+    assert.equal(await on(await one.worker("synced", "Hello.", { agentId: "w2" })), false);
+  }
 });
 
 test("a person's stop of the lead ends its open workers and its waiting start, a restart too", { timeout: 300_000 }, async (t) => {

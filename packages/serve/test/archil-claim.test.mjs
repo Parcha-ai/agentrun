@@ -391,8 +391,14 @@ test("archil claim: a sandbox still being made again keeps its credential howeve
   assert.ok(fake.users.has("tok-2"), "the next start mounts under a credential that stands");
   assert.equal(await claim.token(), token, "the one it had");
   claim.release();
+  // A start that was reading the folder as the claim ended asks for its own credential after it.
+  claim.renew();
+  await new Promise((resolve) => setTimeout(resolve, 20));
   await until(() => settingsRows.size === 1, "the waiting remove went with the claim");
-  assert.deepEqual((await janitorAt(settingsRows, fake, now + 10_000)).failed, []);
+  now += 10_000;
+  await new Promise((resolve) => setTimeout(resolve, 250));
+  assert.ok([...settingsRows.values()].every((row) => row.until < now), "no claim moves it on");
+  assert.deepEqual((await janitorAt(settingsRows, fake, now)).failed, []);
   assert.equal(fake.users.size, 0);
 });
 

@@ -14,7 +14,7 @@ type NoLimit =
   | "approvers" | "documents" | "boxAllow" | "boxAllowSet" | "egress" | "unreadEgress" | "existingComputer"
   | "filesFromRun" | "heldNetwork" | "files" | "filesPlaced" | "sourceProject" | "learning" | "workflowFirst"
   | "replay" | "audit" | "trigger" | "caller" | "inputOrigin" | "followUp" | "archilDisk" | "hold" | "pane"
-  | "paneName" | "paneMcpPin" | "paneDiskRegion" | "personDay"
+  | "paneName" | "paneMcpPin" | "paneDiskRegion" | "personDay" | "oneFileSystem" | "oneFileSystemUnread"
   // What a lead may start and hold open: a worker starts nobody.
   | "teamBounds";
 

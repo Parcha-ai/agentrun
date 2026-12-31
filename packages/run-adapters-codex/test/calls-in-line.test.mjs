@@ -21,8 +21,9 @@ const ROOT = mkdtempSync(join(tmpdir(), 'agentrun-codex-in-line-'));
 after(() => rmSync(ROOT, { recursive: true, force: true }));
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
-/** A session whose first answer asks `do` once per entry of `calls`, on the stand-in. `during(name, claim)`: what a call does. */
-function line(t, calls, lagMs, { during = async () => {}, next = [], replay = 'never', gate = async () => 'allow' } = {}) {
+/** A session whose first answer asks `do` once per entry of `calls`, on the stand-in. `during(name, claim)`: what a call does.
+ *  `held`: the calls' lines are written once the row calls `letLinesGo`, not `lagMs` after. */
+function line(t, calls, lagMs, { during = async () => {}, next = [], replay = 'never', gate = async () => 'allow', held = false } = {}) {
   const dir = mkdtempSync(join(ROOT, 't-'));
   const file = join(dir, 'script.json');
   writeFileSync(file, JSON.stringify([`together ${JSON.stringify(calls.map(({ name, ...one }) => ({ tool: 'do', ...one, args: { name } })))}`, ...next]));
@@ -31,9 +32,9 @@ function line(t, calls, lagMs, { during = async () => {}, next = [], replay = 'n
     provider: { origin: 'https://provider.invalid', credential: () => 'provider-secret' },
     price: () => 0,
     sessionsDir: join(dir, 'sessions'),
-    standIn: { command: process.execPath, args: [STAND_IN], env: { FAKE_CODEX_SCRIPT: file, FAKE_CODEX_LAG_MS: String(lagMs) } },
+    standIn: { command: process.execPath, args: [STAND_IN], env: { FAKE_CODEX_SCRIPT: file, FAKE_CODEX_LAG_MS: String(lagMs), ...(held ? { FAKE_CODEX_LINES_HELD: join(dir, 'lines-go') } : {}) } },
   });
-  const w = { ran: [], store: memorySessionStore(), claims: 0 };
+  const w = { ran: [], store: memorySessionStore(), claims: 0, letLinesGo: () => writeFileSync(join(dir, 'lines-go'), '') };
   w.open = async ({ signal = new AbortController().signal, writer = (one) => one } = {}) => {
     const claim = (w.claims += 1);
     const tool = { name: 'do', description: 'Do it.', inputSchema: { type: 'object', properties: { name: { type: 'string' } } }, replay, call: async ({ name }) => { w.ran.push(`${claim}:${name}`); await during(name, claim); return { text: `did ${name}` }; } };
@@ -173,17 +174,29 @@ test('a stop while calls wait in line: the turn ends at once, and none of them r
   assert.deepEqual(w.ran, []);
 });
 
-for (const [when, lagMs, first] of [['the first one runs', 160, ['1:one']], ['all of them wait', 3_000, []]]) test(`a runner lost while ${when}: the next one runs each call at most once, in order`, { timeout: 60_000 }, async (t) => {
+for (const [when, lagMs, first] of [['the first one runs', 160, ['1:one']], ['all of them wait', 0, []]]) test(`a runner lost while ${when}: the next one runs each call at most once, in order`, { timeout: 60_000 }, async (t) => {
   let lost = false;
-  const w = line(t, THREE, lagMs, { during: (_name, claim) => (claim === 1 ? new Promise(() => {}) : undefined) });
+  const w = line(t, THREE, lagMs, { held: !first.length, during: (_name, claim) => (claim === 1 ? new Promise(() => {}) : undefined) });
+  // The calls Codex has asked this process for.
+  const plain = AppServer.prototype.answer;
+  t.after(() => { AppServer.prototype.answer = plain; });
+  let asked = 0;
+  AppServer.prototype.answer = function (request) {
+    if (request.method === 'item/tool/call') asked += 1;
+    return plain.call(this, request);
+  };
   const gone = new AbortController();
   const a = await w.open({ signal: gone.signal, writer: (one) => ({ key: one.key, read: () => one.read(), sync: () => one.sync(), append: (records) => (lost ? Promise.reject(new Error('the claim is lost')) : one.append(records)) }) });
   await a.send('go');
-  if (first.length) await until(() => w.ran.length === first.length);
-  await sleep(600);
+  // All of them wait: each has been asked for, and no line is written until the runner is lost.
+  if (first.length) {
+    await until(() => w.ran.length === first.length);
+    await sleep(600);
+  } else await until(() => asked === THREE.length);
   lost = true;
   gone.abort();
   await a.close().catch(() => {});
+  w.letLinesGo();
   assert.deepEqual(w.ran, first);
   const b = await w.open();
   assert.equal(b.state, 'open_turn');
