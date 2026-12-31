@@ -127,7 +127,7 @@ import { readAudits } from "./learn/audit.js";
 import { COMPILE_TIMEOUT_MS } from "./learn/compile.js";
 import { factoryChildren, factoryGithub, factoryLastActivity, factoryObservation, factoryObserved, factorySource, type FactoryActivity, type FactoryObserved } from "./factory-activity.js";
 import { ByteLru } from "./byte-lru.js";
-import { withoutServerLines } from "./questions.js";
+import { type Answer, withoutServerLines } from "./questions.js";
 import { WITHDRAWN_BY_STOP } from "./store/store.js";
 import { endRepairKey, endRepairMarkOf, endRepairStateOf } from "./runner/end-repair.js";
 import { appliedPause, pauseState, type PauseState } from "./run-pause-state.js";
@@ -1879,9 +1879,10 @@ export function refusedMessagesOf(commands: readonly Command[], words: (text: st
 }
 
 /** What the person wrote, of a message's row, as a row of the timeline shows it: none of what a host wrote around it (`said`),
- *  or the server after it (`added`) or between its answers. */
-function ownWords({ text, said, added }: { readonly text?: unknown; readonly said?: unknown; readonly added?: unknown }): string {
+ *  or the server after it (`added`) or between its answers. Of answers to questions, what they picked and wrote alone. */
+function ownWords({ text, said, added, answers }: { readonly text?: unknown; readonly said?: unknown; readonly added?: unknown; readonly answers?: unknown }): string {
   if (typeof said === "string") return said;
+  if (Array.isArray(answers)) return (answers as Partial<Answer>[]).flatMap((one) => [...(one.picked ?? []), one.text?.trim(), one.note?.trim()]).filter(Boolean).join("\n");
   if (typeof text !== "string") return "";
   return typeof added === "string" && added && text.endsWith(added) ? text.slice(0, -added.length) : withoutServerLines(text);
 }
