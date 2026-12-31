@@ -242,15 +242,16 @@ export class TranscriptBuilder {
 
   /**
    * Write the turn's last text and its end. Called at each `result`, or with
-   * `interrupted` when the drive stops a turn it cannot finish.
+   * `interrupted` when the drive stops a turn it cannot finish. `waiting`: the
+   * submissions the CLI has and this turn did not take.
    */
-  endTurn(end: Pick<TurnEnd, 'status' | 'error' | 'stopReason' | 'outputTokens' | 'capCut'> | { status: 'interrupted'; error?: string }): void {
+  endTurn(end: Pick<TurnEnd, 'status' | 'error' | 'stopReason' | 'outputTokens' | 'capCut'> | { status: 'interrupted'; error?: string }, waiting: string[] = []): void {
     if (end.status === 'interrupted') this.cut(true);
     else this.sayHeld();
     if (this.said) this.sink.message({ type: 'message', role: 'assistant', text: this.said }, this.saidIn);
     this.said = '';
     const cut = 'stopReason' in end && end.stopReason ? { stopReason: end.stopReason, ...(end.outputTokens !== undefined ? { outputTokens: end.outputTokens } : {}), ...(end.capCut ? { capCut: end.capCut } : {}) } : {};
-    this.sink.message({ type: 'turn', status: end.status, ...(end.error ? { error: end.error } : {}), ...cut });
+    this.sink.message({ type: 'turn', status: end.status, ...(end.error ? { error: end.error } : {}), ...cut, ...(waiting.length ? { waiting } : {}) });
   }
 
   /**
