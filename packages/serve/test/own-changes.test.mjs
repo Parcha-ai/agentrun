@@ -141,6 +141,19 @@ test("where the other version can't be kept, nothing is saved over it", async ()
   assert.deepEqual(on.bytes(), { a: "two" });
 });
 
+test("where the run's own is not saved after the other was kept, the next save keeps no second copy", async () => {
+  const on = disk({ a: "one" });
+  const own = on.own(nothingHad());
+  await readAll(own, "a");
+  on.at.set("a", Buffer.from("two"));
+  const { put } = on.store;
+  on.store.put = async (path, body) => (path === "a" ? fail("refused", "not now") : put(path, body));
+  assert.equal((await own.put("a", Buffer.from("mine"))).ok, false);
+  on.store.put = put;
+  assert.equal((await own.put("a", Buffer.from("mine"))).ok, true);
+  assert.deepEqual(on.bytes(), { a: "mine", "a (another run's)": "two" });
+});
+
 test("a large file's own later saves read nothing of it, and one another run changed is kept beside it, as one file where both are alike", async () => {
   const on = disk({});
   const big = (fill) => Buffer.alloc(300 * 1024, fill);

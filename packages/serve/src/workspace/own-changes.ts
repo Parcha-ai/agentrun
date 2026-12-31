@@ -121,9 +121,9 @@ export interface DiskNow {
 const READ_TO_COMPARE = 256 * 1024;
 
 /**
- * `store`, a folder others write to as well, as one run's copy is saved to it. A file the run wrote is put at its path; where
- * the disk's there is not the one the run last had, that one is kept beside it first. One it deleted is deleted only while the disk still has the bytes this run knew; a folder, only while nothing
- * is in it (`empty`). Of the modes and links, one record for the whole folder, only what this run changed is written into
+ * `store`, a folder others write to as well, as one run's copy is saved to it. A file the run wrote is put at its path;
+ * where the disk's there is not the one the run last had, that one is kept beside it first. One it deleted is deleted only
+ * while the disk still has the bytes this run knew; a folder, only while nothing is in it (`empty`). Of the modes and links, one record for the whole folder, only what this run changed is written into
  * what stands there, and once more where a write beside it took them out again. `had` is kept to each write.
  */
 export function ownChangesStore(store: FolderStore, had: Had, { look, create, empty, isGone }: DiskNow): FolderStore {
@@ -166,6 +166,8 @@ export function ownChangesStore(store: FolderStore, had: Had, { look, create, em
       }
       if (!put.ok) throw Object.assign(new Error(put.error.message), { code: put.error.code });
       if (held?.size !== size) throw new Error(`${path} is being written by another run`);
+      // Known from here on: where the run's own is not put then, the next save keeps no second copy.
+      had.files.set(path, held);
       return { ...held, at };
     } catch (error) {
       await store.remove(at, "file").catch(() => undefined);
