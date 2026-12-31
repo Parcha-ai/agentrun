@@ -343,8 +343,6 @@ export function runEndComputers(deps: RunEndComputersDeps): (claim: Pick<Claim, 
     const swept = await sweepKeptComputers({ store, computers, env: deps.env, sealKey: deps.sealKey, ...(self ? { self } : {}), ...(deps.mountControl ? { mountControl: deps.mountControl } : {}), log, leftStart: {}, only: runId }, secrets);
     for (const words of swept?.failed ?? []) log(`run ${runId} is purged, but its kept computer could not be ended, so it is left to the computer janitor: ${redactedProviderText(words, [...secrets])}`);
   };
-  /** Whether what `run`'s end left is to go before its time: its row reads ending (computer-kept.ts endUnsavedNow), or
-   *  nothing keeps it any more (keptPastEnd: a cancel, where it waited at the run's cap). A read that fails says no. */
   const endsNow = async ({ runId, epoch }: Pick<Claim, "runId" | "epoch">, run: RunRow): Promise<boolean> => {
     const kept = await readKept(store.settings, runId);
     if (!kept) return run.outcome === "cancelled";

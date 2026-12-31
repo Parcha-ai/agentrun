@@ -14,6 +14,10 @@ async function apiRun(t, options, enabled = true) {
   const server = await serverFor(t, enabled, { runner: false, ...options });
   return { ...server, ...await unsavedRun(t, { target: { store: server.store, clock: { now: Date.now() } } }) };
 }
+async function failSave(one, turn, runner = "runner-a") {
+  one.disk.away = true;
+  assert.equal(await one.end(turn ?? await one.turn(runner), undefined, { said: true }), true);
+}
 async function keeping(t, on) {
   const { api, store } = await serverFor(t, on);
   assert.equal((await api("POST", "/agents", agent("keeper"))).status, 201);
@@ -26,10 +30,7 @@ async function keeping(t, on) {
   const now = await store.sealedKeys.clock(), row = { provider: "daytona", kind: "sandbox", id: "c1", name: "c1", epoch: epoch - 1, until: now + KEEP_MS, started: startedAt, folder: "sync" };
   await store.settings.put(keptKeyOf(run), row);
   assert.equal(await noteUnsaved(store.settings, { agentId, runId: run, workspace: null, sealed: null }, await readKept(store.settings, run), now), undefined);
-  const stays = async () => {
-    const kept = await readKept(store.settings, run);
-    return kept?.id === "c1" && !kept.ending && !kept.ended;
-  };
+  const stays = () => readKept(store.settings, run).then(kept => kept?.id === "c1" && !kept.ending && !kept.ended);
   const cancel = (query = "", headers) => api("POST", `/runs/${run}/cancel${query}`, undefined, headers);
   const read = async () => (await api("GET", `/runs/${run}`)).body;
   return { api, store, run, stays, cancel, read, now, features: async () => (await api("GET", "/capabilities")).body.features, noteKey: unsavedKeepKeyOf(agentId, run) };
@@ -87,8 +88,7 @@ for (const http of [false, true]) {
   });
   test(`${through} message as the save commits takes back the sandbox`, async (t) => {
     const one = await fixture(t);
-    one.disk.away = true;
-    assert.equal(await one.end(await one.turn("runner-a"), undefined, { said: true }), true);
+    await failSave(one);
     one.disk.away = false;
     const write = one.store.runs.folderSavedAfterEnd;
     let sent;
@@ -101,9 +101,7 @@ for (const http of [false, true]) {
     const result = await saveKeptNow(one.saves(), "run-1");
     if (http) assert.equal(sent?.status, 202, JSON.stringify(sent?.body));
     assert.equal(result, "taken_back");
-    const next = await one.turn("runner-b");
-    assert.equal(next.got.savedBeside, "c1");
-    await next.got.finalSync.open();
+    const next = await one.pickup();
     assert.equal(one.text("last.txt"), "made up, last\n");
     await one.end(next);
   });
@@ -114,8 +112,7 @@ test("a 412 cancel through the API leaves the failed save to the runner", async 
   const answer = await api("POST", "/runs/run-1/cancel?at_once=true&last_message_id=none");
   assert.equal(answer.status, 412, JSON.stringify(answer.body));
   assert.deepEqual(await one.notes(), []);
-  one.disk.away = true;
-  assert.equal(await one.end(turn, undefined, { said: true }), true);
+  await failSave(one, turn);
   assert.equal((await one.row()).id, "c1");
 });
 test("only an admitted message returns a sandbox kept solely for files", async t => {
@@ -126,8 +123,7 @@ test("only an admitted message returns a sandbox kept solely for files", async t
     sent.kind !== "message_check" ? {} : allowed ? { verdict: "allow" } : { verdict: "refuse", message: "Access ended." })));
   const one = await apiRun(t, { accounts: true, openSetup: true, messageCheck: true, launchHook: { url: hook.url, secret: mintSecret() } });
   const { api, store, url, token } = one, person = asOwner(one);
-  one.disk.away = true;
-  assert.equal(await one.end(await one.turn("runner-a"), undefined, { said: true }), true);
+  await failSave(one);
   const run = "/runs/run-1", computer = run + "/computer", held = "/computers/held/run-1";
   const socket = new WebSocket(url.replace(/^http/, "ws") + "/v2" + run + "/attach/pi", { headers: { authorization: `Bearer ${token}` } });
   t.after(() => socket.terminate());
@@ -149,17 +145,13 @@ test("only an admitted message returns a sandbox kept solely for files", async t
   allowed = true;
   assert.equal((await message()).status, 202);
   one.disk.away = false;
-  const next = await one.turn("runner-b");
-  assert.equal(next.got.savedBeside, "c1");
-  await next.got.finalSync.open();
-  await one.end(next);
+  await one.end(await one.pickup());
 });
 test("a stale cancel after a second turn ends leaves its sandbox intact", async t => {
   const one = await apiRun(t);
   await one.end(await one.turn("a"));
   await one.store.runs.reopen("run-1", { kind: "steer", body: { text: "Again", message_id: "new" } });
-  one.disk.away = true;
-  assert.equal(await one.end(await one.turn("b"), undefined, { said: true }), true);
+  await failSave(one, undefined, "b");
   const row = await one.row(), answer = await one.api("POST", "/runs/run-1/cancel?at_once=true&last_message_id=none");
   assert.deepEqual([answer.status, (await one.row())?.ending, (await one.store.settings.get("computer_keep_for:run-1"))?.for], [412, undefined, { files: row.until }]);
 });
@@ -175,8 +167,7 @@ test("on an ended run only an immediate cancel refuses an older message with eit
   for (const enabled of [false, true]) {
     const one = await apiRun(t, {}, enabled), turn = await one.turn("a");
     await one.store.command("run-1", { kind: "steer", body: { text: "Continue.", message_id: "new" } });
-    one.disk.away = true;
-    assert.equal(await one.end(turn, undefined, { said: true }), true);
+    await failSave(one, turn);
     const send = (verb, extra = "") => one.api("POST", `/runs/run-1/${verb}?last_message_id=none${extra}`);
     const stop = await send("stop"), cancel = await send("cancel"), immediate = await send("cancel", "&at_once=true");
     results.push([stop.status, stop.body.stopped, cancel.status, cancel.body.cancel_requested, cancel.body.already_terminal, immediate.status, immediate.body.error?.details?.last_message_id, (await one.row())?.ending]);

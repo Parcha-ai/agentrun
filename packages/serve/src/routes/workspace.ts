@@ -34,7 +34,6 @@ function writablePath(first: string, verb: "written" | "removed") {
 }
 
 const FOLDER_BEING_SAVED = "This run's files are being saved right now. Try again in a minute.";
-
 export function workspaceRoutes({
   archil, store, needAgent, listAgents, boxesAgain, jsonBody, bodyOf, bytesOf, byHost,
 }: WorkspaceRouteDeps) {
@@ -102,7 +101,6 @@ export function workspaceRoutes({
     return sendWorkspaceFile(req, res, url, folder(rel.slice(0, cut)), rel.slice(cut + 1), "a pane");
   }
 
-  /** Reserve only edits inside this workspace's run folder. */
   async function changedByPerson(rel: string) {
     const [, folder, runId, path] = /^(agents\/[^/]+\/runs\/([^/]+)\/work)\/(.+)$/s.exec(rel) ?? [];
     if (!runId || !path) return;
@@ -112,12 +110,12 @@ export function workspaceRoutes({
     if (finish === "saving") throw new ApiError("home_busy", FOLDER_BEING_SAVED);
     return finish === "free" ? undefined : finish;
   }
-
   async function writeFile(req: IncomingMessage, res: ServerResponse, first: string) {
     // Under desk/ and agents/<agent>/ alone (workspace-disk-files.ts); each write lands whole, and of two at once the
     // last one wins.
     // A workspace with no disk is 404 before the path's rules are said, as a read's is.
     const folder = await archil.workspaceDiskFiles(workspaceNow() ?? null);
+    await folder.checkWrite();
     const { rel, cut } = writablePath(first, "written");
     const disk = folder(rel.slice(0, cut));
     // The raw body is the file; a JSON body is {content}, its text as UTF-8 (the console's, whose writes are JSON).
@@ -129,9 +127,9 @@ export function workspaceRoutes({
       if (issues.length) throw invalid(issues);
       bytes = Buffer.from((body as { content: string }).content, "utf8");
     } else bytes = await bytesOf(req);
+    await folder.checkWrite();
     const finish = await changedByPerson(rel), path = rel.slice(cut + 1);
     await disk.write(path, bytes).catch(async (error: unknown) => {
-      // A lost reply can follow a successful write. Leave uncertain edits pending.
       if (finish) await disk.read(path).then(data => finish(bytes.equals(data)), e => isWorkspaceError(e, "NOT_FOUND") && finish(false));
       throw new ApiError("upstream_failed", `The workspace's disk did not take ${rel}: ${String((error as Error)?.message ?? error).slice(0, 300)}`);
     });
@@ -147,6 +145,7 @@ export function workspaceRoutes({
     // A file under desk/ or agents/<agent>/ alone, by the write's rules (workspace-disk-files.ts), and a workspace with no
     // disk is 404 before them, as a write's is. A file alone: a folder is 400, as an agent's home file's delete says.
     const folder = await archil.workspaceDiskFiles(workspaceNow() ?? null);
+    await folder.checkWrite();
     const { rel, cut } = writablePath(first, "removed");
     const disk = folder(rel.slice(0, cut));
     // The disk's listing is a call to it as much as the remove is: a failure of either is 424, in words.
@@ -155,13 +154,14 @@ export function workspaceRoutes({
     });
     if (entry?.kind === "dir") throw new ApiError("invalid_file_path", `${rel} is a folder: name a file in it`);
     if (entry === undefined) throw new ApiError("not_found", "no such file");
+    await folder.checkWrite();
     const finish = await changedByPerson(rel);
     await disk.remove(rel.slice(cut + 1)).catch(async (error: unknown) => {
-      if (finish) await disk.read(rel.slice(cut + 1), { length: 1 }).then(() => finish(false), e => isWorkspaceError(e, "NOT_FOUND") && finish(true));
+      if (finish) await disk.read(rel.slice(cut + 1), { length: 1 }).then(() => finish(false), e => isWorkspaceError(e, "NOT_FOUND") && finish("removed"));
       if (isWorkspaceError(error, "NOT_FOUND")) throw new ApiError("not_found", "no such file");
       throw new ApiError("upstream_failed", `The workspace's disk did not remove ${rel}: ${String((error as Error)?.message ?? error).slice(0, 300)}`);
     });
-    await finish?.(true);
+    await finish?.("removed");
     res.writeHead(204, { "cache-control": "no-store", "x-content-type-options": "nosniff" });
     return void res.end();
   }

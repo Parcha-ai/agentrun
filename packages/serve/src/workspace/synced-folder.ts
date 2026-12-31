@@ -44,7 +44,6 @@ export type StoredEntry = { readonly path: string; readonly type: "file" | "dir"
 
 /** Where the runner keeps a synced folder: what the delta writes (SyncSink), and what a push and a full pull read. */
 export interface FolderStore extends SyncSink {
-  /** Remove a metadata write that landed after the run was removed. */
   removeMeta?(): Promise<void>;
   /** Every file and directory of the folder, each once, by path relative to it (one that is no relative path throws).
    *  `onPage`: told each page of the store's listing read, where it lists in pages (storedFolder's mark). */
@@ -540,9 +539,8 @@ export function fencedStore(store: FolderStore, holds: () => Promise<boolean>): 
 /** `store`, on which what a person did stays: the first write or remove at each path of `left` is not sent and answers as if
  *  it had landed, the path then off `left`, since a later one is of a later change; nor is one at a path over or under one
  *  of them. */
-export function leavingStore(store: FolderStore, left: Set<string>): FolderStore {
-  // Run-relative edits cannot mask agent-relative paths. The shared copy reconciles both versions itself.
-  if (store.shared) return store;
+export function leavingStore(store: FolderStore, left: Set<string>, removed?: ReadonlySet<string>): FolderStore {
+  if (store.shared) return removed?.size ? { ...store, shared: { ...store.shared, removed } } : store;
   const stays = (path: string): boolean => left.delete(path) || [...left].some((one) => one.startsWith(`${path}/`) || path.startsWith(`${one}/`));
   const { putStream } = store;
   return {

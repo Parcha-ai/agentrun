@@ -63,6 +63,8 @@ interface RunCommandDeps<Handed> extends MessageGuards {
   readonly targets: Pick<TriggerTargets, "message">;
   bodyOf(req: IncomingMessage): Promise<Json>;
   byHost(req: IncomingMessage): boolean;
+  /** This server takes `by_host` (the capability host_stop): it has a launch hook, and its runs set wakes. */
+  readonly hostStop: boolean;
   handedBy(req: IncomingMessage): "token" | "owner";
   handedLaunchSecrets(body: Json, by: "token" | "owner"): { body: Json; handed(workspace?: string | null): Promise<Handed> };
   messageSeal(run: RunMoment, handed: Handed, moved?: ModelKeyTarget, on?: Revision): Promise<LaunchSealed | undefined>;
@@ -123,11 +125,9 @@ function messageBody(runId: string, messageId: string, mode: MessageMode, status
 
 export function runCommandRoutes<Handed extends Parameters<typeof handedSecretValues>[0]>({
   store, beside, needRun, runStatusState, readView, idempotent, keyedMessage, apiOnly, send,
-  bodyOf, refuseHarness, handedBy, handedLaunchSecrets, byHost, byServerToken, messageSeal, keyMove, signInMove, revisionMove,
+  bodyOf, refuseHarness, handedBy, handedLaunchSecrets, byHost, hostStop, byServerToken, messageSeal, keyMove, signInMove, revisionMove,
   triggers, targets, runWrite, cutHeld, heldValues, serverSecrets, beforeSubmit, env, sealKey, purgeInTurn, checkMessage, messageFilesOn, filesUnchecked, messageFiles, deviceAnswersOn,
 }: RunCommandDeps<Handed>) {
-  /** Whether a cancel says `at_once`: the run's computer goes with its turn, whatever its last save left. The host's alone
-   *  (byHost). */
   function atOnceIn(req: IncomingMessage, url: URL): boolean {
     const asked = url.searchParams.get("at_once");
     if (asked === null || asked === "false") return false;
@@ -135,7 +135,6 @@ export function runCommandRoutes<Handed extends Parameters<typeof handedSecretVa
     if (!byHost(req)) throw new ApiError("forbidden", HOST_AT_ONCE_ONLY, { fields: [{ field: "at_once", reason: "forbidden", message: HOST_AT_ONCE_ONLY }] });
     return true;
   }
-
   /** A stop or a cancel, once under its Idempotency-Key. The key's origin is kept on the command itself (sendEnd), so a
    *  retry after a restart, or on another server on the store, finds it there and never ends a turn started since. */
   async function endOnce(req: IncomingMessage, res: ServerResponse, url: URL, run: RunMoment, kind: "stop" | "cancel", end: (request: EndRequest) => Promise<Answer & { replayed?: { readonly sentAt: number } }>) {
@@ -144,11 +143,10 @@ export function runCommandRoutes<Handed extends Parameters<typeof handedSecretVa
     const pause = kind === "stop" ? url.searchParams.get("pause") : null;
     if (pause !== null && !byHost(req)) throw new ApiError("forbidden", PAUSE_HOST_ONLY, { fields: [{ field: "pause", reason: "forbidden", message: PAUSE_HOST_ONLY }] });
     if (pause !== null && !isPause(pause)) throw invalid([{ field: "pause", reason: "invalid", message: `pause is what the run waits for: ${PAUSES.join(", ")}. Nothing was stopped.` }]);
-    // `by_host`, which an earlier version took, changes nothing: named here for a repeat of a stop that had it.
     const atOnce = kind === "cancel" && atOnceIn(req, url);
     const target = { ...(atOnce ? { at_once: true } : {}), ...(lastMessageId === undefined ? {} : { last_message_id: lastMessageId }), ...(kind === "stop" && url.searchParams.get("by_host") === "true" ? { by_host: true } : {}), ...(pause === null ? {} : { pause }) };
     const answer = await idempotent(req, `/runs/${run.id}/${kind}`, target, async (origin) => {
-      const { replayed, ...ended } = await end({ ...(origin ? { key: origin.key } : {}), ...(lastMessageId !== undefined ? { lastMessageId } : {}), ...(pause === null ? {} : { pause }), ...(atOnce ? { atOnce: "asked" as const } : kind === "cancel" && !keepsUnsaved(env) ? { atOnce: "off" as const } : {}) });
+      const { replayed, ...ended } = await end({ ...(origin ? { key: origin.key } : {}), ...(lastMessageId !== undefined ? { lastMessageId } : {}), ...("by_host" in target && hostStop && byHost(req) ? { byHost: true as const } : {}), ...(pause === null ? {} : { pause }), ...(atOnce ? { atOnce: "asked" as const } : kind === "cancel" && !keepsUnsaved(env) ? { atOnce: "off" as const } : {}) });
       return { ...ended, ...(replayed ? { headers: { "idempotent-replayed": "true" } } : {}) };
     });
     return send(res, answer.status, answer.body, answer.headers);
@@ -177,13 +175,14 @@ export function runCommandRoutes<Handed extends Parameters<typeof handedSecretVa
   }
 
   /** Ends `run`'s turn and its wakes, for the person who asked. A host's pause ends the turn alone: the run goes on later,
-   *  so its wakes stand and its workers work on. */
+   *  so its wakes stand and its workers work on. Its host's stop (`byHost`) leaves the wakes: each asks the host as it
+   *  comes due. */
   async function stopRun(run: RunMoment, request: EndRequest) {
     if (request.pause !== undefined) return { ...(await pauseFor(run.id, request)), wakesEnded: 0 };
     let { stopped, replayed } = await stopRunOverStore(store, run, request);
     // The run may be asleep, completed until a wake of its own: a person's stop ends those too. Sent again, it ends the
     // ones a try that broke off left, and none set since.
-    const wakesEnded = await triggers.restWakes(run.agentId, run.id, RUN_STOPPED, replayed?.sentAt);
+    const wakesEnded = request.byHost ? 0 : await triggers.restWakes(run.agentId, run.id, RUN_STOPPED, replayed?.sentAt);
     // A lead's workers end with it (team-stop.ts).
     await endTeam(store, run.id, Date.now(), sealKey, replayed?.sentAt);
     if (!stopped) ({ stopped, replayed } = (await endWoken(run, request, (now, asked) => stopRunOverStore(store, now, asked))) ?? { stopped, replayed });

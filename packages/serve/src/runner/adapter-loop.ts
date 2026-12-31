@@ -1388,6 +1388,14 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
    *  reaches every admission (runCap's capUsd) and every park (the pending budget's cap), on this claim and any later
    *  one, another runner's included. */
   let raisedCapUsd: number | undefined;
+  /** Set once a raise reaches a claim that resumes a pause at the run's cap, or where the claim owes an earlier raise's
+   *  follow-up, until a request of its own passes the cap (`pastCap`): a message behind the raise waits, as one does for
+   *  the run's first input. Placed before the claim's follow-up it starts a turn of its own, which a cap still too small
+   *  refuses, and its row reads taken though the model never had it. Its row is taken where it is placed, so a claim that
+   *  parks again leaves it untaken. A message ahead of the raise is placed as it comes, ahead of a stop behind it too. */
+  let capHeld: Promise<void> | undefined;
+  let pastCap: (() => void) | undefined;
+  const holdAtCap = (): void => void (capHeld ??= new Promise<void>((resolve) => (pastCap = resolve)));
   /** The run's cap now: the newest raise's, else the spec's. */
   const capNow = (): number | undefined => raisedCapUsd ?? specNow?.runCap.capUsd();
   /** What a request is admitted under now: the run's cap (capNow), or, while the run learns (`claimPhase.reflecting`: its end-of-run
@@ -1487,6 +1495,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
     if (pausing) return { later: "the run is parking at its cap: the raise resumes it on its next claim" };
     const check = specNow?.cap?.checkRaise;
     if (!check) return { refused: "This run has no cap to raise: a cap is named when a run starts." };
+    if (raising.resuming && raising.state?.pause !== undefined) holdAtCap();
     // Marked with nothing awaited since `pausing` was read: a pause is decided before this raise (left above, for the next
     // claim) or after it is in (beforeRequest), so no raise is taken by a claim that is parking.
     const landing = landRaise(command, check);
@@ -1633,7 +1642,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
     // claim that ends first (a stop, a park, the workflow's answer) leaves the row untaken, for the run's end or its next
     // claim to settle, as any message the run's end finds untaken. Once the claim sends nothing more (turnsOver), nothing
     // waits: the message is the run's next claim's.
-    if (!turnsOver && (turnInput.waitingFirst > 0 || (!reopen && session.state === "new") || turnInput.servingFirst)) {
+    if (!turnsOver && (turnInput.waitingFirst > 0 || capHeld || (!reopen && session.state === "new") || turnInput.servingFirst)) {
       turnInput.enqueue(command, placeSteer);
       return { taken: true };
     }
@@ -1894,6 +1903,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
       await Promise.race([startSent, over()]);
       if (!gate || !session || gate.sealed) return { later: "the run is parking: the steer waits for its resume" };
     }
+    if (capHeld) await Promise.race([capHeld, over()]);
     // The run's learned workflow is running first: nothing is sent to the agent until it answered or handed the job back.
     if (turnInput.servingFirst) await turnInput.servingFirst;
     if (!gate || !session || gate.sealed) return { later: "the run is parking: the steer waits for its resume" };
@@ -2865,6 +2875,9 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
             } catch (error) {
               console.warn(`[runner] a raise's follow-up was not taken back after a refused turn (the request is refused): ${said(error)}`);
             }
+          } else if (!request.side) {
+            capHeld = undefined;
+            pastCap?.();
           }
           return answer;
         };
@@ -4232,7 +4245,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
             const sent = cliRecord
               ? entries.some((entry) => entry.kind === KINDS.input && (entry.data as { requestId?: unknown }).requestId === requestId)
               : (await journalOf.commit((tx) => tx.submissionByRequest(rootOf.id, requestId), context)) !== undefined;
-            if (!sent) raising.owed = answered;
+            if (!sent) (raising.owed = answered, holdAtCap());
           }
         }
         // A run brought back from a park: the raises its claim has are taken together, once its delivery is done. So is a

@@ -5772,11 +5772,11 @@ files may be missing (`folder_sync_failed`).
 
 A runner can finish saving a sandbox folder after a turn completes, fails, stops, is cancelled or pauses. The turn settles immediately. Time spent solely on saving is excluded from usage and charges. The single run read shows `saving` until the save ends. A successful save clears `folder_sync_failed`.
 
-- A message can take the sandbox back immediately. A due wake can also take it back. While the wake waits, the runner saves once and leaves the sandbox available until its deadline. A wake first due later starts with the saved files in a new sandbox.
-- Workspace disk edits take precedence. A private copy saves the other files. An edited mount stays unsynced until pickup or expiry. Both report `changed_on_disk` once. Retry a disk edit that returns 409 `home_busy` after the save.
+- A message or due wake can take the sandbox back. After workspace edits, the runner saves the copy before work starts. While the wake waits, the runner saves once and leaves the sandbox available until its deadline. A wake first due later starts with the saved files in a new sandbox.
+- Workspace disk edits take precedence. A private copy saves the other files. An edited mount waits for pickup or expiry without showing `saving`. Both report `changed_on_disk` once. Retry a disk edit that returns 409 `home_busy` after the save.
 - The server's own token without a caller can request immediate release with `POST /v2/runs/{run_id}/cancel?at_once=true`. Check `features.cancel_at_once` for support.
-- For a copy of the agent's shared folder, the background save and a message taking the sandbox back use the same rules. Only this run's changes are saved. When both versions changed, the disk version keeps its name and the run's version is saved beside it.
-- Each agent can keep three sandboxes for saves and each workspace ten, for ten minutes each or two with a GPU. Each runner saves two at a time. Runs with `live_usage_v1` keep none. The sandbox must respond and its programs must end. If its time cannot be priced separately, a failed final save leaves the sandbox for the next message until the deadline. A save with only unsupported or oversized entries left keeps none.
+- For a copy of the agent's shared folder, the background save and a message taking the sandbox back use the same rules. Only this run's changes are saved. A file removed through the workspace stays removed. When both versions changed, the disk version keeps its name and the run's version is saved beside it.
+- Each agent can keep three sandboxes for saves and each workspace ten, for ten minutes each or two with a GPU or no computer interval. Each runner saves two at a time. Runs with `live_usage_v1` keep none. The sandbox must respond and its programs must end. If its time cannot be priced separately, a failed final save leaves the sandbox for the next message until the deadline. A save with only unsupported or oversized entries left keeps none.
 - The runner logs the decision, each save and the elapsed seconds. Enable runners first and disable servers first. A cancel with the switch off releases an existing keep.
 
 #### Runs that start in their agent's folder: `AGENTRUN_ONE_FILE_SYSTEM=1`
@@ -7214,6 +7214,9 @@ three before it in `earlier_firing_ids`, oldest first. A wake never lands in a t
 with 409 `not_continuable`, `details.reason` `run_working`, no failure is counted, and it is fired again under a new
 `firing_id` once that turn is over. On a server without `AGENTRUN_RUN_WAKES` it is refused with `wakes_off` and stays
 as it was: the same firing goes in once the setting is on, while its time lasts.
+
+A run that its host has paused keeps the wakes it set. The host pauses one with
+`POST /v2/runs/{run_id}/stop?by_host=true`, on a server whose `features.host_stop` is true.
 
 A lead's wake that tells of its workers has `news` beside its `input`, one entry for each thing its text tells, so a
 host needn't read the text: `{"run_id": "...", "ended": "completed"}` (or `failed`, `cancelled`), with `"capped":

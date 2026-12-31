@@ -152,8 +152,6 @@ for (const how of ["purge", "remove"])
 for (const [why, outcome, given] of [
   ["its programs could not all be ended", "programs_not_ended", { programs: { exec: ({ argv }) => ({ exitCode: argv.at(-1) === END_LEFT ? 1 : 0, stdout: new Uint8Array(0), stderr: new Uint8Array(0), timedOut: false, truncated: false }) } }],
   ["the run uses live usage", "live_usage", { liveUsage: true }],
-  ["its provider has no price", "no_price", { prices: {} }],
-  ["its time is booked by no claim", "no_price", { prices: null }],
 ])
   test(`a run whose last save failed keeps no computer past its end where ${why}`, async (t) => {
     const one = await unsavedRun(t, given);

@@ -7,6 +7,8 @@ import { mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, relative } from "node:path";
 import { readBackOf } from "@parcha/agentrun-computer";
+import { wakeTarget } from "../dist/run-wakes.js";
+import { serverFilesOn } from "../dist/store/server-files.js";
 import { launchBody } from "../dist/run-launch.js";
 import { launchValuesOf } from "../dist/handed-values.js";
 import { heldRedactorOf } from "../dist/runner/redact.js";
@@ -28,6 +30,8 @@ import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { lostNote } from "../dist/runner/final-sync.js";
 import { FOLDER_SYNC_FAILED } from "../dist/timeline/index.js";
 
+export const scheduleWake = (store, nextAt, agentId) => store.triggers.create({ id: "alarm", name: "alarm", agentId, enabled: true, nextAt, catchupWindowS: 3600,
+  source: { kind: "schedule", at: new Date(nextAt).toISOString() }, target: wakeTarget("run-1", { by: "run", reason: "Continue." }) });
 export function holding(t, one) {
   const { promise, resolve } = Promise.withResolvers();
   one.disk.held = promise;
@@ -43,7 +47,6 @@ export function vendor(root, more, copy = false) {
   const computer = fakeComputer(root, more);
   const held = new Map();
   const calls = [];
-  // Extract pushes when testing a shared copy. A new folder is read by this host's tar.
   let tar;
   computer.overrides["tar.pull.begin"] = ({ path }) => ((tar = execFileSync("tar", ["-cf", "-", "-C", join(root, relative("/workspace", path)), "."])), { id: "pull-1" });
   computer.overrides["tar.pull.read"] = () => ({ data: tar.toString("base64"), eof: true });
@@ -121,7 +124,7 @@ export async function unsavedRun(t, { programs, keepsUnsaved = true, watchMs, pr
     const { startedAt } = await store.runs.get(runId);
     const got = await computerForClaim({ runId, agentId, claim, epoch: claim.epoch, server, startedAt, computer: { kind: "sandbox", provider: "daytona" }, holder: { runner, incarnation: `${runner}-1` } }, store, {
       mode: 2, kinds: KINDS, sealKey, providers, spec: () => ({ image: "agentrun/computer:test", lifetimeMs: MINUTE, network: "none" }),
-      workspace: copies ? (await openRunWorkspace({ mode: 2, copies, agentId, runId, redact: heldRedactorOf([], []), archil: { disk, region: "aws-us-east-1" }, log: line => log.push(line) })).workspace
+      workspace: copies ? (await openRunWorkspace({ mode: 2, copies, agentId, runId, redact: heldRedactorOf([], []), archil: { disk, serverFiles: await serverFilesOn(store, disk.id), region: "aws-us-east-1" }, log: line => log.push(line) })).workspace
         : archilWorkspace(disk, runKey("acme", runId), mount && { region: "aws-us-east-1", mountToken: () => "fake-mount" }),
       ...(mount && { mountDisk: () => disk.id }), check: { readBackOf, epoch: claim.epoch }, revokeMount: async () => void revoked.push(runId), inheritMount: () => {}, startNow: true, now: () => clock.now, log: (line) => log.push(line), hadComputer: async () => claim.epoch > 1, close: runnerCloseOf(new AbortController().signal), keepsUnsaved: keep,
       ...(prices ? { spec: () => ({ image: "agentrun/computer:test", lifetimeMs: MINUTE, network: "none", cpus: 2, memoryMb: 4096, ...(gpu ? { gpu } : {}) }), compute: { ledger: ledger ?? ledgerOf(admitted), env: prices } } : {}),
@@ -158,7 +161,14 @@ export async function unsavedRun(t, { programs, keepsUnsaved = true, watchMs, pr
   const entries = async (runId = "run-1") => (await journalEntries(store.readJournal(runId), BACKGROUND_CONTEXT)).slice().sort((a, b) => Number(a.id) - Number(b.id));
   const text = (path, runId = "run-1") => { const at = disk.files.get(`${runKey("acme", runId)}/${path}`); return at && Buffer.from(at).toString(); };
   const notes = async () => (await store.settings.all({ prefix: "computer_unsaved" })).map(({ key }) => key);
-  return { account, booked, notes, saves, text, clock, disk, end, entries, lines, log, revoked, row: (runId = "run-1") => readKept(store.settings, runId), store, sweep, turn };
+  const pickup = async ({ agent, runner = "runner-b", keep, edited, reopen } = {}) => {
+    if (reopen) await store.runs.reopen("run-1", { kind: "steer", body: { text: "go on" } });
+    const next = await turn(runner, "run-1", agent, keep);
+    assert.equal(edited ? next.got.savedWhole : next.got.savedBeside, "c1");
+    await next.got.finalSync.open();
+    return next;
+  };
+  return { account, booked, notes, pickup, saves, text, clock, disk, end, entries, lines, log, revoked, row: (runId = "run-1") => readKept(store.settings, runId), store, sweep, turn };
 }
 
 /** A run kept for its files, its next message's claim begun while the disk answers no write: `land()` lets them through. */

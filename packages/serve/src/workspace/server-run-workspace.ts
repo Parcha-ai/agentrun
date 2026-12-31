@@ -23,7 +23,8 @@ import { archilWorkspace } from "./archil.js";
 import type { Processes } from "./attach.js";
 import { type FolderSource, localFolderStore } from "./copy-folder.js";
 import { localWorkspace } from "./local.js";
-import { agentKey, recordingsKey, runFolder, runKey } from "./paths.js";
+import { serverFilesOn } from "../store/server-files.js";
+import { agentKey, recordingsKey, runFolder, runKey, serverKey } from "./paths.js";
 import { copiedPlaces } from "./run-places.js";
 import type { FolderStore } from "./synced-folder.js";
 import type { ProviderTell } from "./provider-error-words.js";
@@ -129,16 +130,14 @@ export async function runFolderSource(store: Pick<Store, "runs" | "settings" | "
   const location = await diskForRead(store, runId, run.agentId, settings, options.env);
   if (location === undefined) return null;
   const { disk, tell } = await serverDiskOf(store, runId, location, settings, options);
-  const { entries, read, readMeta } = archilWorkspace(disk, runKey(run.agentId, runId), { tell }).syncStore();
+  const { entries, read, readMeta } = archilWorkspace(disk, runKey(run.agentId, runId), { tell, serverFiles: await serverFilesOn(store, location.diskId) }).syncStore();
   return { entries, read, readMeta };
 }
 
 export class UnreadableFolderLaunch extends Error {}
-
 /** Where run `runId`'s folder is kept on its disk, for the save of a computer kept past the run's end alone;
  *  undefined where it is on no disk. */
 export async function runFolderStore(store: Pick<Store, "runs" | "settings" | "sealedKeys">, run: Pick<RunRow, "id" | "agentId">, options: Omit<ServerRunWorkspaceOptions, "data">): Promise<FolderStore | undefined> {
-  // A save must know which folder the computer copied. Use the same launch for its disk and its layout.
   const launch = await store.runs.launch(run.id).then(row => readLaunchBody(row.body)).catch(() => undefined);
   if (!launch || launch.oneFileSystemUnread) throw new UnreadableFolderLaunch("The run's folder could not be determined from its launch.");
   const settings = await loadArchilSettings(store, options.env);
@@ -147,7 +146,7 @@ export async function runFolderStore(store: Pick<Store, "runs" | "settings" | "s
   const { disk, tell } = await serverDiskOf(store, run.id, location, settings, options);
   const copies = launch.oneFileSystem && { key: agentKey(run.agentId), runId: run.id, places: copiedPlaces(run.agentId, run.id) };
   return archilWorkspace(disk, runKey(run.agentId, run.id), {
-    tell,
+    tell, serverFiles: await serverFilesOn(store, location.diskId),
     ...(copies ? { copies } : {}),
   }).syncStore();
 }
@@ -180,5 +179,5 @@ export async function serverRecordingsWorkspace(store: Pick<Store, "runs" | "set
   const location = await diskForRead(store, runId, run.agentId, settings, options.env);
   if (location === undefined) return null;
   const { disk, tell } = await serverDiskOf(store, runId, location, settings, options);
-  return readOnlyWorkspace(archilWorkspace(disk, recordingsKey(run.agentId, runId), { tell }));
+  return readOnlyWorkspace(archilWorkspace(disk, serverKey(recordingsKey(run.agentId, runId), await serverFilesOn(store, location.diskId)), { tell }));
 }

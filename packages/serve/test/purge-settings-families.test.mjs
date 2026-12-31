@@ -188,7 +188,7 @@ test("agent DELETE stops at each failed removal and resumes on the correct side 
   // removed its inbox or disk pin. Browser rows and membership still belong to it.
   for (const [index, key] of runKeys.entries()) {
     await attempt([hold, ...runKeys.slice(0, index + 1)], key);
-    await checkSettings(runKeys.slice(0, index), true);
+    await checkSettings(runKeys.slice(0, index), true, true);
     assert.equal((await store.runs.get(run)).purgedAt, null);
     assert.deepEqual(await usage(api), before);
   }

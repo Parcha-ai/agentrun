@@ -106,8 +106,6 @@ export const EXISTING_COMPUTER_TOKENS_ENV = "AGENTRUN_EXISTING_COMPUTER_TOKENS";
  *  server and every runner of the store is of a build that knows it: an earlier one knows no such computer and refuses it. */
 export const OWNED_COMPUTERS_ENV = "AGENTRUN_OWNED_COMPUTERS";
 
-/** The sandbox of a run whose last save failed, at its end or at a pause, stays until a runner has saved its files, ten
- *  minutes at most (workspace/computer-kept.ts noteUnsaved, workspace/kept-save.ts). Off, it goes with the run's end. */
 export const KEEP_UNSAVED_ENV = "AGENTRUN_KEEP_UNSAVED_FILES";
 /** A run works on its agent's one folder (workspace/run-places.ts), read by the server at the run's start. */
 export const ONE_FILE_SYSTEM_ENV = "AGENTRUN_ONE_FILE_SYSTEM";

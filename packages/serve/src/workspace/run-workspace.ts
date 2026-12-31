@@ -155,6 +155,7 @@ export async function openRunWorkspace(options: RunWorkspaceOptions): Promise<Ru
   };
   if (options.view && options.folder !== "agent") throw new TypeError("a workspace disk's view goes with an agent's workspace alone");
   const workspace = archilWorkspace(claim.disk, options.folder === "agent" ? agentWorkspaceKey(agentId) : runKey(agentId, runId), {
+    serverFiles: claim.serverFiles === true,
     ...(options.view ? { view: true } : {}),
     ...(mounts && places ? { mounts: { key: mountedKey(agentId, mounts), places } } : {}),
     ...(copies && places ? { copies: { key: agentKey(agentId), runId, places } } : {}),

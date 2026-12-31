@@ -1494,8 +1494,7 @@ async function usageIn(snapshot: Store, runId: string, boundaries?: readonly Usa
   const rows = snapshot.computerIntervals ? await snapshot.computerIntervals.forRun(runId) : [];
   // Its claims' attempts in the same snapshot; a store that keeps none (a test's) reads as a run of no attempts.
   const attempts = snapshot.runAttempts ? await snapshot.runAttempts.forRun(runId) : [];
-  // Keep actual provider timestamps in computer_intervals. The usage lines end at
-  // the handoff to the file saver and resume only if a later claim took it back.
+  // Exclude saves from usage while retaining provider timestamps.
   const saves = rows.some(row => row.kept && row.kind === "sandbox") && await snapshot.settings.get(SAVE_TIME + runId) as SaveTime[] | undefined;
   const measured = !saves ? rows : rows.flatMap(row => {
     const spans: ComputerIntervalRow[] = [];

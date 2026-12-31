@@ -954,7 +954,6 @@ export function startJanitor(deps: JanitorDeps): { readonly first: Promise<void>
       await importKeepers();
     });
   const first = once();
-  // Beside the sweep, never in its turn: a save may take as long as its computer is kept.
   const saving = deps.computers.keepsUnsaved ? keptSaveDeps(deps) : undefined;
   const saves = saving && startKeptSaves({ ...saving, sweep: (runId) => sweepKeptComputers({ ...deps, leftStart, only: runId }, new Set()) });
   void saves?.look();

@@ -165,11 +165,8 @@ export async function parkedAtCap(settings: Pick<KeptSettings, "get">, runId: st
 
 /** How many computers an agent's ended runs keep at once for files that were not saved. */
 export const UNSAVED_KEEPS = 3;
-export const UNSAVED_KEEPS_IN_WORKSPACE = 10;
-export const UNSAVED_GPU_KEEP_MS = 2 * 60_000;
-
+export const UNSAVED_KEEPS_IN_WORKSPACE = 10, UNSAVED_GPU_KEEP_MS = 2 * 60_000;
 const unsavedKeepsOf = (agentId: string): string => `${UNSAVED_PREFIX}${agentId}:`;
-/** Group pending saves by agent so the store can enforce the limit. */
 export const unsavedKeepKeyOf = (agentId: string, runId: string): string => `${unsavedKeepsOf(agentId)}${runId}`;
 type RunOf = { readonly agentId: string; readonly runId: string };
 
@@ -187,10 +184,8 @@ async function reserveSlot(settings: Pick<KeptSettings, "all" | "putIfAbsent" | 
   }
   return JSON.stringify(await settings.putIfAbsent(key, note, { prefix, limit }, claim)) === JSON.stringify(note);
 }
-/** Reserve both slots under the claim, returning the first limit reached. */
 export async function noteUnsaved(settings: Pick<KeptSettings, "all" | "putIfAbsent" | "removeIf" | "replaceIf" | "get">, { agentId, runId, workspace, sealed }: RunOf & { readonly workspace: string | null; readonly sealed: Uint8Array | null | undefined }, kept: Kept, now: number, claim?: Claim): Promise<"agent" | "workspace" | undefined> {
   const places = placesOf(workspace), place = capKeepOf(kept);
-  // Without a price the final save leaves the original pickup note, with no launch or background save.
   const note = { ...place, place: `${places}${runId}`, ...(sealed === undefined ? {} : { since: now, sealed: Buffer.from(sealed ?? []).toString("base64") }) };
   if (!(await reserveSlot(settings, places, note.place, place, UNSAVED_KEEPS_IN_WORKSPACE, now, claim))) return "workspace";
   if (await reserveSlot(settings, unsavedKeepsOf(agentId), unsavedKeepKeyOf(agentId, runId), note, UNSAVED_KEEPS, now, claim)) {
@@ -245,22 +240,23 @@ export async function dropUnsaved(settings: Pick<KeptSettings, "all" | "get" | "
   if (old && typeof place === "string" && place.startsWith(PLACE_PREFIX)) await settings.removeIf(place, capKeepOf(old));
   for (const { key, value } of beside) await settings.removeIf(key, value);
 }
-
-/** A copied folder can save around an uncertain edit after one minute or in the last minute of its keep. */
 const EDIT_MS = 60_000;
-export async function leftPaths(settings: Pick<KeptSettings, "all">, runId: string, mode?: "pickup" | { now: number; until: number; pending: string[] }): Promise<ReadonlySet<string>> {
+export async function leftPaths(settings: Pick<KeptSettings, "all">, runId: string, mode?: "pickup" | { now: number; until: number; pending: string[] }, removed?: Set<string>): Promise<ReadonlySet<string>> {
   const rows = await settings.all({ prefix: `${besideNoteOf(runId)}${LEFT}` });
   return new Set(rows.flatMap(({ value, updatedAt }) => {
     if (typeof value === "string") return [value];
+    const { path, deleted } = value as { path: string; deleted?: boolean };
+    if (deleted === true) {
+      removed?.add(`runs/${runId}/work/${path}`);
+      return [path];
+    }
     if (!mode) return [];
-    const { path } = value as { path: string };
     if (mode === "pickup") return [path];
     if (updatedAt + EDIT_MS > mode.now && mode.until - mode.now > EDIT_MS) throw new Error("Disk edit pending");
     mode.pending.push(path);
     return [path];
   }));
 }
-
 /** Reserve before touching the disk. Only the matching acknowledgement can publish a path or roll it back. */
 export async function leftToPerson(settings: Pick<Settings, "get" | "replaceManyIf" | "replaceIf" | "removeIf">, run: Pick<RunRow, "agentId" | "runner">, runId: string, path: string) {
   const key = keptKeyOf(runId), was = await settings.get(key), kept = keptOf(was);
@@ -268,9 +264,13 @@ export async function leftToPerson(settings: Pick<Settings, "get" | "replaceMany
   if (kept.taker?.saving && run.runner === null) return "saving";
   const edit = besideNoteOf(runId) + LEFT + createHash("sha256").update(path).digest("hex"), prior = await settings.get(edit);
   const pending = { path, id: randomUUID() };
-  if (prior !== undefined && prior !== path) return "saving";
+  const previous = prior as { path?: string; deleted?: boolean } | undefined;
+  if (prior !== undefined && prior !== path && !(previous?.deleted === true && previous.path === path)) return "saving";
   if (!await settings.replaceManyIf([{ key, was, value: was }, { key: edit, was: prior, value: pending }])) return "saving";
-  return (landed: boolean) => landed || prior === path ? settings.replaceIf(edit, pending, path) : settings.removeIf(edit, pending);
+  return (landed: boolean | "removed") => {
+    const next = landed === "removed" ? { path, deleted: true } : landed ? path : prior;
+    return next === undefined ? settings.removeIf(edit, pending) : settings.replaceIf(edit, pending, next);
+  };
 }
 
 export async function keptUnsaved(settings: Pick<KeptSettings, "get">, { agentId, runId }: RunOf, kept: Pick<Kept, "id" | "epoch">): Promise<boolean> {
@@ -278,12 +278,12 @@ export async function keptUnsaved(settings: Pick<KeptSettings, "get">, { agentId
   return note?.id === kept.id && note.epoch === kept.epoch;
 }
 
-/** Start of an outstanding save for the single-run view. */
 export async function savesSince(settings: Pick<KeptSettings, "get">, run: RunRow, now: number): Promise<number | undefined> {
   if (run.runner !== null || run.purgedAt != null) return undefined;
   const kept = await readKept(settings, run.id).catch(() => undefined);
   if (!kept || !(await keptPastEnd(settings, run, run.id, kept, now)).files) return undefined;
-  return unsavedSince(settings, unsavedKeepKeyOf(run.agentId, run.id), kept);
+  const note = await settings.get(unsavedKeepKeyOf(run.agentId, run.id)) as UnsavedNote | undefined;
+  return note?.id === kept.id && note.epoch === kept.epoch && !note.edited ? note.since : undefined;
 }
 
 /** The key of the note beside `kept`, where its run's end kept it for files its last save left. A run deleted outright names
@@ -293,8 +293,7 @@ async function unsavedNoteOf(settings: Pick<KeptSettings, "get" | "all">, run: P
   return (await settings.all({ prefix: UNSAVED_PREFIX })).find(({ key }) => key.endsWith(`:${runId}`))?.key;
 }
 
-/** One decision for the watch, both sweeps, the save and the page. Unknown reasons
- *  survive ordinary expiry of a shorter reason, never an early end. */
+/** Unknown reasons survive ordinary expiry of a shorter reason, never an early end. */
 export async function keptPastEnd(settings: Pick<KeptSettings, "get">, run: RunRow | undefined, runId: string, kept: Kept, now: number) {
   const none = { until: 0, files: 0 };
   if (!run || run.purgedAt != null || run.startedAt !== kept.started || kept.ending || kept.ended) return none;
@@ -316,13 +315,10 @@ export async function keptPastEnd(settings: Pick<KeptSettings, "get">, run: RunR
  *  is over, and none took it back. */
 export const savedByRunner = (kept: Kept): boolean => kept.taking === kept.epoch && kept.taker?.saving === true;
 
-/** Immediate cancellation applies only to this run's start. */
 export const askAtOnce = (run: Pick<RunRow, "id" | "startedAt">) => ({ [atOnceKey(run.id)]: { started: run.startedAt } });
 export const endsAtOnce = async (settings: Pick<KeptSettings, "get">, runId: string, startedAt: number | undefined): Promise<boolean> =>
   ((await settings.get(atOnceKey(runId))) as { started?: unknown } | null | undefined)?.started === startedAt && startedAt !== undefined;
 export const forgetAtOnce = (settings: Pick<KeptSettings, "remove">, runId: string): Promise<unknown> => settings.remove(atOnceKey(runId));
-
-/** Fence the saver without interrupting the next claim. */
 export async function endUnsavedNow(settings: Pick<KeptSettings, "get" | "replaceIf">, run: Pick<RunRow, "agentId" | "id" | "epoch" | "startedAt">): Promise<void> {
   const kept = await readKept(settings, run.id);
   if (!kept || (kept.taking !== undefined && !savedByRunner(kept)) || !(await keptUnsaved(settings, { agentId: run.agentId, runId: run.id }, kept))) return;
@@ -330,7 +326,6 @@ export async function endUnsavedNow(settings: Pick<KeptSettings, "get" | "replac
     ? keptEvents.endRun(row, run.epoch, run.startedAt) : "leave");
   if (marked.kind === "unmarked") throw new Error(`the kept computer of run ${run.id} could not be marked ending: ${marked.why}`);
 }
-
 /** The log line of a computer kept for files its run's last save left, once that keep is over: how it ended and how long it
  *  was kept, by the store's clock. */
 export const unsavedKeepOver = (run: string, kept: Pick<Kept, "provider" | "ending" | "taker">, how: "taken_back" | "saved" | "gone", { since, now }: { readonly since: number; readonly now: number }): string =>
@@ -510,7 +505,6 @@ const rowOf = (kept: Kept, state?: "ending" | "ended"): Kept => ({
 });
 
 export const endingSave = (row: Kept): Kept => rowOf(row, "ending");
-
 /** Whether `row` is `kept`'s keep, whoever is taking it back (a row a park wrote, the same once marked taking). */
 const sameKeep = (row: Kept | undefined, kept: Kept): boolean => row !== undefined && JSON.stringify(rowOf({ ...row, taking: undefined } as Kept)) === JSON.stringify(rowOf({ ...kept, taking: undefined } as Kept));
 
@@ -653,14 +647,11 @@ export async function takeKept(settings: Pick<KeptSettings, "replaceIf">, runId:
   return (await settings.replaceIf(keptKeyOf(runId), rowOf(kept), taking, claim)) ? taking : undefined;
 }
 
-/** A background save must be interruptible from its first write. The ordinary claim's
- *  intermediate take would block a message arriving before the saving mark. */
 export async function takeForSave(settings: Pick<KeptSettings, "replaceIf">, runId: string, kept: Kept, by?: KeptHolder): Promise<Kept | undefined> {
   const taker = { ...(by ? { by } : {}), until: ownUntil(kept), saving: true as const };
   const row = rowOf(keptEvents.take({ ...kept, taker }, kept.epoch));
   return await settings.replaceIf(keptKeyOf(runId), rowOf(kept), row) ? row : undefined;
 }
-
 /** The end `kept`'s park stamped, also while a claim taking it back has put its row's later (takeKept). */
 export const ownUntil = (kept: Kept): number => kept.taker?.until ?? kept.until;
 

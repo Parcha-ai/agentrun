@@ -178,15 +178,16 @@ export interface EndRequest {
   readonly key?: string;
   /** The run is a worker that its lead stops, or that stops with its lead (team-stop.ts). No request says so. */
   readonly byTeam?: true;
+  /** The run's host stops it, and no person (`by_host`): its own wakes stay, for the host to say if they go on with it. */
+  readonly byHost?: true;
   readonly lastMessageId?: string;
   /** Its host pauses the run for this (host-pause.ts): its turn ends, and nobody stopped it. */
   readonly pause?: PausedFor;
-  /** Release immediately on request or when the server has disabled saving. */
   readonly atOnce?: "asked" | "off";
 }
 
 /** The body of the stop or the cancel that `request` asks for. */
-const endBody = ({ key, byTeam, pause }: EndRequest) => ({ ...(key === undefined ? {} : { key }), ...(byTeam ? BY_TEAM : {}), ...(pause === undefined ? {} : { pause }) });
+const endBody = ({ key, byTeam, byHost, pause }: EndRequest) => ({ ...(key === undefined ? {} : { key }), ...(byTeam ? BY_TEAM : {}), ...(byHost ? { by_host: true } : {}), ...(pause === undefined ? {} : { pause }) });
 
 /** When a stop or a cancel under `key` was written, if a repeat of it is still one: an older one's key asks anew. */
 export function sentUnder(commands: Awaited<ReturnType<RunsStore["commands"]>>, kind: "stop" | "cancel", key: string | undefined, now = Date.now()): { readonly sentAt: number } | undefined {
@@ -212,7 +213,6 @@ async function sendEnd(store: RunsStore, moment: RunMoment, kind: "stop" | "canc
       // The same message the run read gives as `after_message_id`.
       const held = newestMessageId(commands) ?? NO_MESSAGE;
       if (held !== lastMessageId) {
-        // A plain request for an older turn has nothing to end, even on a server with saving disabled.
         if (terminal && request.atOnce !== "asked") return "stale";
         throw newerMessage(kind, held);
       }
@@ -266,8 +266,7 @@ export async function stop(store: RunsStore, moment: RunMoment, request: EndRequ
  *  the turn in flight and cancelling a tool call waiting for approval). Returns whether a cancel was requested — the old
  *  cancel's checks and their result, verbatim: an imported run, or one already ended or ending, has none to cancel (false,
  *  nothing written). A run's first end is its last, so a cancel that races the end is the runner's to drop. `request`: its
- *  key and the message it was sent after (sendEnd). A computer kept for files its last save left stays until they are
- *  saved, a cancel or not, unless this one has it go too (`atOnce`), sent to a run already over among them. */
+ *  key and the message it was sent after (sendEnd). */
 export async function cancel(store: RunsStore & Pick<Store, "settings">, moment: RunMoment, request: EndRequest = {}): Promise<{ requested: boolean; replayed?: { readonly sentAt: number } }> {
   if (moment.importedSource !== undefined) return { requested: false };
   await refuseSdkStop(store, moment.id);

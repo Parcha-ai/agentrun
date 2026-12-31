@@ -211,3 +211,28 @@ test("Archil preparation refuses a backend that loses executable modes between e
   assert.equal(await destination.control.stat("source-seed.json"), undefined);
   await destination.end(); await destination.undo();
 });
+
+test("What the server keeps for an agent lies in a folder of its own.", async t => {
+  const p = await fixture(t), diskId = "dsk-1111111111111111";
+  await saveArchilSettings(p.store, { region: "aws-us-east-1", s3Url: "https://s3.us-east-1.aws.archil.com" });
+  const disk = Object.assign(new FakeArchilDisk(), { id: diskId });
+  const control = archilControlFetch({ strict: true, disks: [{ id: diskId }] });
+  const options = { ...p, env: { ARCHIL_API_KEY: "fake-test-key" }, control: { ...control, makeDisk: () => disk } };
+  const target = { launch: { archilDisk: { diskId, kind: "launch" } } };
+  for (const id of ["one", "two"]) {
+    const before = await sourceWorkspace(p.store, id, options, target);
+    await before.workspace.write("file", "earlier");
+    await before.end();
+    assert.equal(Buffer.from(disk.files.get(sourceSnapshotsKey(id) + "/file")).toString(), "earlier");
+  }
+  await p.store.settings.put("archil.server-files." + diskId, { switched: true });
+  for (const id of ["one", "two"]) {
+    const after = await sourceWorkspace(p.store, id, options, target);
+    assert.equal(await after.workspace.stat("file"), undefined);
+    await after.workspace.write("file", "later");
+    await disk.putObject(sourceSnapshotsKey(id) + "/file", Buffer.from("again"));
+    assert.equal(Buffer.from(await after.workspace.read("file")).toString(), "later");
+    assert.equal(Buffer.from(disk.files.get("server/" + sourceSnapshotsKey(id) + "/file")).toString(), "later");
+    await after.end();
+  }
+});
