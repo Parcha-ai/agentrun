@@ -9,6 +9,7 @@ import { after, describe, test } from "node:test";
 import { closeOpenSessions } from "./conformance-pi-adapter.mjs";
 import { model, PROGRAMS, RUN, SECOND, until, WORDS } from "./message-programs.mjs";
 import { release, runsOfLoops, stores } from "./runner-support.mjs";
+import { onPostgres } from "./store-target.mjs";
 import { linkHarnesses } from "./support.mjs";
 
 const { startRunner } = await import("../dist/runner/runner.js");
@@ -205,7 +206,7 @@ async function restPlay(t, harness, { rest, when, lost = false, atOnce = false, 
     await sendNext();
     seen.next = { end: (await rests(["ended", "failed"], "the next message is answered")).state, ...(await look()) };
   }
-  t.diagnostic(`${harness} ${JSON.stringify({ rest, when, lost, atOnce, second, answer, ...seen })}`);
+  t.diagnostic(`store: ${onPostgres ? "postgres" : "sqlite"} ${harness} ${JSON.stringify({ rest, when, lost, atOnce, second, answer, ...seen })}`);
   return seen;
 }
 
@@ -276,7 +277,7 @@ for (const harness of Object.keys(PROGRAMS)) describe(`${harness}: a parked run 
     assert.deepEqual([then.end, then.ran, then.words, then.marked, then.booked, then.held, then.rows], ["ended", 0, 1, 0, then.sent, 0, ["taken"]]);
   });
   // A question ends its turn: the message is the next one, and the stop is that turn's.
-  for (const other of harness === "pi" ? [false, true] : [false]) test(`question, a stop right behind the message: the message stays stopped, and the next one's request${other ? ", from another runner," : ""} carries it, once, as stopped`, { timeout: 120_000 }, async (t) => {
+  for (const other of harness === "pi" ? [false, true] : [false]) for (let play = 1; play <= (harness === "pi" ? 20 : 1); play++) test(`question, a stop right behind the message: the message stays stopped, and the next one's request${other ? ", from another runner," : ""} carries it, once, as stopped (play ${play})`, { timeout: 120_000 }, async (t) => {
     const { then, next } = await restPlay(t, harness, { rest: "question", when: "after", atOnce: true, answer: "stop", other });
     // A stop that overtakes the message on its way to the program refuses it, in words of its own: no request carries it.
     const had = then.refused === STOPPED_WHILE_SENDING ? 0 : 1;
@@ -284,7 +285,7 @@ for (const harness of Object.keys(PROGRAMS)) describe(`${harness}: a parked run 
     assert.deepEqual([next.end, next.sent, next.booked, next.held, next.words, next.second, next.marked, next.rows.at(-1)], ["ended", 2, 2, 0, had, 1, had, "taken"]);
     if (had) assert.ok(next.order, "the stopped message stands before the next one");
   });
-  if (harness === "pi") test("question, a stop right behind a message the store is slow to take: the message stays stopped, and the next one's request carries it, once, as stopped", { timeout: 120_000 }, async (t) => {
+  if (harness === "pi") for (let play = 1; play <= 20; play++) test(`question, a stop right behind a message the store is slow to take: the message stays stopped, and the next one's request carries it, once, as stopped (play ${play})`, { timeout: 120_000 }, async (t) => {
     const { then, next } = await restPlay(t, harness, { rest: "question", when: "after", atOnce: true, answer: "stop", slow: true });
     assert.deepEqual([then.end, then.sent, then.booked, then.held, then.rows, then.slowed], ["stopped", 1, 1, 0, ["taken"], 2]);
     assert.deepEqual([next.end, next.sent, next.booked, next.held, next.words, next.second, next.marked, next.order, next.rows], ["ended", 2, 2, 0, 1, 1, 1, true, ["taken", "taken"]]);
