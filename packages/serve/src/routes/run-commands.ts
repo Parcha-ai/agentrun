@@ -167,7 +167,7 @@ export function runCommandRoutes<Handed extends Parameters<typeof handedSecretVa
   /** Ends `run`'s turn and its wakes, for the person who asked. A host's pause ends the turn alone: the run goes on later,
    *  so its wakes stand and its workers work on. */
   async function stopRun(run: RunMoment, request: EndRequest) {
-    if (request.pause !== undefined) return pauseFor(run.id, request);
+    if (request.pause !== undefined) return { ...(await pauseFor(run.id, request)), wakesEnded: 0 };
     let { stopped, replayed } = await stopRunOverStore(store, run, request);
     // The run may be asleep, completed until a wake of its own: a person's stop ends those too. Sent again, it ends the
     // ones a try that broke off left, and none set since.
