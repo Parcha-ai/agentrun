@@ -3102,7 +3102,9 @@ async function protectedRun(t, maxCostUsd = 5) {
   const open = async (owner, db = store) => {
     const harness = await Harness.open(db.journal(owner), { models: createModels(), registry: createRegistry(), onReport: () => {} }, ctx);
     t.after(() => harness.close(ctx).catch(() => {}));
-    const sessions = journalSessions(harness, ctx, db);
+    // The claim beside the store's flush, as the runner's loop hands them: each runner's bookings are its own, so a run's
+    // next runner never waits for a request the one before it still has out in this process.
+    const sessions = journalSessions(harness, ctx, { flush: () => db.flush(), claim: owner });
     const writer = await sessions.open(cap.TOOL_SESSION);
     const policy = turnAdmission(launch, db, owner);
     const tickets = new Map();

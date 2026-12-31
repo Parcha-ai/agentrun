@@ -51,7 +51,7 @@ export function RaceJudges({ v2, label, lanes, judges, harnesses, now, onStarted
     try {
       const sent = quickJudgeStart(label, await inFull(v2, lanes));
       const revision = await firstRevision(v2, sent.agent);
-      await v2.startRun(sent.agent.id, { ...sent.run, revision }, `race-${label}-quick-judge`);
+      await v2.startRun(sent.agent.id, { ...sent.run, revision }, `race-${label}-quick-judge`, "generated");
       onStarted();
     } catch (e) {
       setQuickError(problemOf(e));
@@ -83,7 +83,7 @@ export function RaceJudges({ v2, label, lanes, judges, harnesses, now, onStarted
       }
       const { sent, key } = asking.current!;
       const revision = await firstRevision(v2, sent.agent);
-      await v2.startRun(sent.agent.id, { ...sent.run, revision }, key);
+      await v2.startRun(sent.agent.id, { ...sent.run, revision }, key, "generated");
       asking.current = null;
       setDeepState({ busy: false, error: null });
       onStarted();

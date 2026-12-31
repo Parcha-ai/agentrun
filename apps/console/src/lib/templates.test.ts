@@ -56,6 +56,17 @@ describe("templateOffer", () => {
 
 // One click: the template's agent is made once, and each click starts a run of it.
 describe("tryTemplate", () => {
+  it("says that the console wrote the prompt, so no time zone goes with it", async () => {
+    const writers: unknown[] = [];
+    const v2 = {
+      listAgents: async () => ({ agents: [], next_cursor: null }),
+      createAgent: async () => ({ agent_id: "a-1" }),
+      startRun: async (...args: unknown[]) => { writers.push(args[3]); return { run: { run_id: "run-1" }, status: 202 }; },
+    };
+    await tryTemplate(v2 as never, TEMPLATES[0]!, "pi");
+    expect(writers).toEqual(["generated"]);
+  });
+
   const fake = (existing: { agent_id: string; definition: { name: string; harness?: string; model?: string }; archived_at: string | null }[] = []) => {
     const calls: string[] = [];
     const v2 = {

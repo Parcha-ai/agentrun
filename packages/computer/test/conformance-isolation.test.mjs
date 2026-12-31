@@ -195,7 +195,7 @@ test("isolation.root-runs is a Core case of the isolation group that needs exec 
 	assert.equal(found[0].level, "core");
 	assert.equal(found[0].group, "isolation");
 	assert.deepEqual(found[0].needs, ["exec"]);
-	for (const path of ["/usr/local/sbin", "/usr/local/bin", "/usr/sbin", "/usr/bin", "/sbin", "/bin", "/opt/agentrun/computerd", "/usr/local/sbin/agentrun-archil", "/usr/bin/archil", "/usr/bin/envd", "/etc/inittab"]) assert.ok(ROOT_RUNS.includes(path), path);
+	for (const path of ["/usr/local/sbin", "/usr/local/bin", "/usr/sbin", "/usr/bin", "/sbin", "/bin", "/opt/agentrun/computerd", "/usr/local/sbin/agentrun-archil", "/usr/bin/archil", "/opt/archil-shared/client", "/opt/archil-shared/usr/bin/archil", "/usr/bin/envd", "/etc/inittab"]) assert.ok(ROOT_RUNS.includes(path), path);
 });
 
 test("isolation.root-runs passes where the user can write none of what root runs or the directories above it, and records every path it read", async () => {

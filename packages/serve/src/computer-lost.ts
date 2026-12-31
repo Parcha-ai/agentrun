@@ -48,6 +48,8 @@ export const FOREIGN_MOUNTED_WORDS = "its connection was cut, and the computer i
 export const FOREIGN_STAYS_WORDS = "The lost computer is no longer this run's, so it was left as it is. The folder is used by one computer at a time, so no new one starts in this turn.";
 /** Why no new computer starts while the lost one, which had the run's folder mounted, may still be there. */
 export const LOST_ONE_STAYS_WORDS = "The lost computer has not ended yet, and the folder is used by one computer at a time. Try again shortly.";
+/** The same once it has been so for minutes (computer-reconnect.ts LOST_STAYS). */
+export const LOST_ONE_STAYS_LONG_WORDS = "The lost computer has not ended for more than five minutes, and the folder is used by one computer at a time. Don't keep trying now: say so in your answer, and go on when you are asked again.";
 
 /** The answer of a call in flight when the connection to its computer died, while the computer itself may still be there: the
  *  claim connects to it again (workspace/computer-reconnect.ts), and the call is never sent twice. */
@@ -102,6 +104,16 @@ export const lostRecreatedWords = (name: string): string => `Its computer was lo
  *  the loss, `why`, last. */
 export const lostEnd = (recreates: number, why: string): string =>
   `${LOST_END}${recreates + 1} ${recreates === 0 ? "time" : "times"}, and a run starts at most ${recreates} new ${recreates === 1 ? "one" : "ones"} in place of a lost one: ${why.replace(/[.!?]+$/, "")}.`;
+
+/** What a start fails with while the computer of an earlier claim has not ended (workspace/older-computer.ts): the run
+ *  waits for it, so this is never a run's end. */
+export const OLDER_WAITS_WORDS = "The computer from before has not ended yet. The run goes on as soon as it has.";
+export const olderWaitsEnd = `${COMPUTER_UNAVAILABLE_CODE}: ${OLDER_WAITS_WORDS}`;
+export const olderWaits = (summary: string | null | undefined): boolean => summary === olderWaitsEnd;
+/** The run's end once that computer is still there after its time. */
+const OLDER_STAYS_WORDS = "The computer from before did not end, so no new one was started. Try again in a few minutes, and check your files then: what was written last may not have been saved.";
+export const olderStaysEnd = `${COMPUTER_UNAVAILABLE_CODE}: ${OLDER_STAYS_WORDS}`;
+export const olderStaysEndMessage = (summary: string | null | undefined): string | undefined => (summary === olderStaysEnd ? OLDER_STAYS_WORDS : undefined);
 
 /** The message of a run's end in lostEnd's words: what follows its code; undefined for any other summary. */
 export const lostEndMessage = (summary: string | null | undefined): string | undefined =>

@@ -106,6 +106,27 @@ test("a write or an append to a link an exec made is refused in the way at once,
   assert.equal(new TextDecoder().decode(await workspace.read("a.txt")), "the target", "nothing reached through the link");
 });
 
+test("a put the disk refuses for what stands at the name is not waited on; one refused 409 in other words, or in none, is", async () => {
+  const disk = new FakeArchilDisk();
+  const store = archilWorkspace(disk, ROOT, { queueMs: QUEUE_MS }).syncStore();
+  assert.equal((await store.mkdir("draft")).ok, true);
+  assert.equal((await store.put("draft", Buffer.from("x"))).ok, true);
+  const tries = () => disk.calls.filter((call) => call.op === "putObject" && call.key === `${ROOT}/draft`).length;
+  assert.equal(tries(), 1);
+  const { putObject } = disk;
+  for (const words of ["something else is the matter", ""]) {
+    let asked = 0;
+    disk.putObject = async (key, body) => {
+      if (++asked < 3) throw Object.assign(new Error(words), { status: 409, code: "OperationAborted" });
+      return putObject.call(disk, key, body);
+    };
+    // The third try is within the wait.
+    const patient = archilWorkspace(disk, ROOT, { queueMs: 5_000 }).syncStore();
+    assert.equal((await patient.put("b.txt", Buffer.from("x"))).ok, true, words);
+    assert.equal(asked, 3);
+  }
+});
+
 test("a recursive remove of a held folder, whose bulk delete lists each file refused, fails in the hold's words", async () => {
   const disk = new FakeArchilDisk();
   const workspace = archilWorkspace(disk, ROOT, { queueMs: QUEUE_MS });

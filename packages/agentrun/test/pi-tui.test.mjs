@@ -1850,6 +1850,13 @@ test("a question the run waits on keeps U+200C and U+200D, as a message does, an
   assert.ok(line?.includes(`the run asks you: ${question} Your next`), JSON.stringify(line));
 });
 
+test("a run its host paused at its question parks the TUI as one that asks; any other stop does not", () => {
+  const asked = { question: "Which env?", asked_at: "t", questions: [{ question: "Which env?", options: [{ label: "prod" }] }] };
+  const read = (pending) => parkOf({ status: "input_required", pending });
+  assert.deepEqual(read({ kind: "stopped", pause: "question", ...asked }), read({ kind: "question", ...asked }));
+  assert.equal(read({ kind: "stopped" }), undefined);
+});
+
 test("live pieces render in place with AssistantMessageComponent before message_end and each line appears once after message_end, including around tool calls", async (t) => {
   const hub = await hubOf(t, { history: [], open: true, model: "claude-sonnet-5-5" });
   const { term } = await tuiOf(t, hub);

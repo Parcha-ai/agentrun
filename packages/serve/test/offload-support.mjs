@@ -107,6 +107,7 @@ export function heldBy(store, state) {
   const over = (row) => row && { ...row, ...(state[row.id] ?? {}) };
   return new Proxy(store, {
     get(target, key) {
+      if (key === "commands") return target.commands.bind(target);
       if (key !== "runs") return Reflect.get(target, key, target);
       return new Proxy(target.runs, {
         get(runs, name) {

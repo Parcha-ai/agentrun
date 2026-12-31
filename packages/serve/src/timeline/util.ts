@@ -15,18 +15,33 @@ export const cut = (text: string, max: number): string => {
   return `${split ? head.slice(0, -1) : head}...`;
 };
 export const firstLine = (text: string): string => text.split("\n").map((line) => line.trim()).find(Boolean) ?? "";
+/** The fenced code block `text` opens with: its info string (the language), the code inside up to its closing fence (all
+ *  that follows where it has none), and what follows that fence (undefined where it has none). */
+const openingFence = (text: string): { info: string; body: string; rest: string | undefined } | undefined => {
+  // A fence's info string (its language) holds no backtick, so an inline ```code``` on one line is no fence.
+  const open = /^\s*(`{3,}|~{3,})([^\n`]*)\n/.exec(text);
+  if (!open) return undefined;
+  const inside = text.slice(open[0].length);
+  // Its closing fence (CommonMark): the same character, at least as many of it as the opening fence, alone on its line,
+  // indented at most 3 spaces (4 or a tab is code inside the fence, not its close).
+  const close = new RegExp(`^ {0,3}\\${open[1]![0]}{${open[1]!.length},}[ \\t]*$`, "m").exec(inside);
+  const info = open[2]!.trim();
+  return close ? { info, body: inside.slice(0, close.index), rest: inside.slice(close.index + close[0].length) } : { info, body: inside, rest: undefined };
+};
 /** The summary of the agent's words (an answer, a text block): their first line; words that open with a fenced code block
  *  (a JSON answer's ```json … ```) the code inside the fence, up to its closing fence, each whitespace run one space, so
  *  the row previews the code itself, never the fence's label. The row's text keeps the words whole. */
 export const saidSummary = (text: string): string => {
-  // A fence's info string (its language) holds no backtick, so an inline ```code``` on one line is no fence.
-  const open = /^\s*(`{3,}|~{3,})[^\n`]*\n/.exec(text);
-  if (!open) return firstLine(text);
-  const body = text.slice(open[0].length);
-  // Its closing fence (CommonMark): the same character, at least as many of it as the opening fence, alone on its line,
-  // indented at most 3 spaces (4 or a tab is code inside the fence, not its close).
-  const close = body.search(new RegExp(`^ {0,3}\\${open[1]![0]}{${open[1]!.length},}[ \\t]*$`, "m"));
-  return (close >= 0 ? body.slice(0, close) : body).replace(/\s+/g, " ").trim() || firstLine(text);
+  const block = openingFence(text);
+  return (block && block.body.replace(/\s+/g, " ").trim()) || firstLine(text);
+};
+/** The `answer` of a sub-agent's reply: where the whole of it is one JSON object, bare or in one fenced block, its text
+ *  `answer` if that is not blank; else undefined. Read from the whole reply: a cut one no longer parses. */
+export const answerField = (text: string): string | undefined => {
+  const block = openingFence(text);
+  const whole = !block ? text : block.rest?.trim() === "" && /^(json)?$/i.test(block.info) ? block.body : undefined;
+  const answer = whole === undefined ? undefined : str(json(whole.trim())?.answer);
+  return answer?.trim() ? answer : undefined;
 };
 export const firstSentence = (text: string): string => {
   const flat = text.replace(/\s+/g, " ").trim();

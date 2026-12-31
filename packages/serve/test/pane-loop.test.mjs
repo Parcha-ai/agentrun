@@ -621,6 +621,7 @@ test("a pane: claimed, its session handed over and its first thread mirrored int
   assert.equal(await readAgentAttach(server, SEAL_KEY, RUN, "codex"), undefined, "a parked pane hands over no session");
   assert.equal(sandbox.made.count, 1, "the session's eager environment connection made one sandbox");
   assert.deepEqual(sandbox.made.startNow, [true], "the pane's sandbox is started when it is asked for, never left to a tool call of the run's");
+  assert.deepEqual(sandbox.made.waitsForOlder, [false], "a pane is not handed back to be tried again");
   assert.deepEqual(sandbox.made.workspaces, [join(dir, "disk", "agents", agentDirName("agent-1"), "workspace")], "the pane mounts its agent's workspace, not its run's folder");
   assert.notEqual(sandbox.made.workspaces[0], runFolder(dir, "agent-1", RUN));
   assert.equal(sandbox.made.released, 1, "the park let it go");

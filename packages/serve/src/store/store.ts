@@ -1492,6 +1492,9 @@ export interface Triggers {
   teamWindowSeen(triggerId: string, key: string, startBy: number): Promise<void>;
   /** Whether the wake `id` may open run `runId` at an end that broke off, or as it is paused idle (own-wake.ts opensAt): the opening write asks again. */
   opensEnd(id: string, runId: string): Promise<boolean>;
+  /** Whether run `runId`, stopped by its host or by its spent model key and by no person, leaves to its host whether a wake
+   *  of its own goes on with it (own-wake.ts hostSays). */
+  hostSays(runId: string): Promise<boolean>;
   /** Those whose window ended before `now`, due again under their own key, in one write: their host is asked again, and may
    *  still deliver them. */
   wakesBack(now: number): Promise<void>;
@@ -1707,11 +1710,13 @@ export interface Runs {
    *  escalations and failures. `needs_person` returns unarchived candidates for the page to check against fresh summaries
    *  and wakes, including completions only for escalations and runs with their own wakes. `failedSince` (ms), with
    *  `needs_person` alone: no failed run that ended before it, or, with no end on its row, started before it.
+   *  `wake_missed` returns unarchived candidates for the page to check against their wakes: ended runs that set
+   *  themselves a wake (a server's goal wakes aside), none of which is still on with its time or event ahead.
    *  `before` is an exclusive keyset boundary in descending (startedAt, id) order. `workspace`:
    *  only the runs in it (Runs.workspace: the run's own, else its agent's). `caller`: only the runs whose launch body names
    *  that caller (RunLaunch.caller, run-caller.ts), the one read learning makes of an agent's runs; not given, every
    *  caller's and none's. */
-  list(filter: { agentId?: string; revisionId?: string; state?: RunState; archived?: boolean; labels?: RunLabels; disk?: string | null; limit?: number; purged?: boolean; scope?: "active" | "review" | "needs_person"; failedSince?: number; before?: { startedAt: number; id: string }; workspace?: string; caller?: string }): Promise<RunRow[]>;
+  list(filter: { agentId?: string; revisionId?: string; state?: RunState; archived?: boolean; labels?: RunLabels; disk?: string | null; limit?: number; purged?: boolean; scope?: "active" | "review" | "needs_person" | "wake_missed"; failedSince?: number; before?: { startedAt: number; id: string }; workspace?: string; caller?: string }): Promise<RunRow[]>;
   /** A page of a runs list, in one read: newest first, `offset` rows on, at most `limit`, and whether more follow (`more`).
    *  Each with its listing as its row keeps it (RUN_LISTING_COLUMNS: null while none has been built), whether that is
    *  behind, and its agent's archive time. `archived` filters on the run's archive or its agent's (true: either; false:
@@ -1838,8 +1843,9 @@ export interface Runs {
    *  `conversation` no longer reaching the run is ConversationMoved, nothing written (MessageFiring). With `relaunch`,
    *  the run's launch body is its answer to the body and the end the run had, written with the rest; one that throws
    *  writes nothing. With `revision`, the run is on version `to` from this write on: only a run that completed (any other
-   *  is RunFinal) and is still on `from` (else RevisionMovedOn), and `to` a version of its own agent. */
-  reopen(runId: string, command: { kind: string; body?: unknown }, options?: LaunchSealedWrite & { readonly relaunch?: Relaunch; readonly revision?: RevisionChange; readonly endedAt?: number; readonly epoch?: number; readonly receipt?: CommandReceipt; readonly firing?: MessageFiring; readonly feedbackEpoch?: number; readonly turn?: TurnReopen; readonly afterMessageId?: string | null }): Promise<Command & { readonly acknowledgement?: CommandReceipt["answer"] }>;
+   *  is RunFinal) and is still on `from` (else RevisionMovedOn), and `to` a version of its own agent. An answer to the
+   *  question its host paused the run at has its `questionMark` and `settings` (CommandWrite), as at an open question. */
+  reopen(runId: string, command: { kind: string; body?: unknown }, options?: LaunchSealedWrite & { readonly relaunch?: Relaunch; readonly revision?: RevisionChange; readonly endedAt?: number; readonly epoch?: number; readonly receipt?: CommandReceipt; readonly firing?: MessageFiring; readonly feedbackEpoch?: number; readonly turn?: TurnReopen; readonly afterMessageId?: string | null } & Pick<CommandWrite, "questionMark" | "settings" | "unshared" | "by">): Promise<Command & { readonly acknowledgement?: CommandReceipt["answer"] }>;
   /** A cancel of a run a person stopped that still stands (an agentic run, not imported, not purged, its row stopped with
    *  outcome 'stopped': it reads input_required and idle, and a message continues it). Its row is already final, so no
    *  cancel command can be written for it (RunFinal); instead its outcome becomes 'cancelled' (summary 'cancelled', as a
@@ -1847,10 +1853,10 @@ export interface Runs {
    *  cancelled from then on and takes no message. Its cost and journal stay the stop's. True when this call ended it;
    *  false for any other run, nothing written. */
   cancelStopped(runId: string): Promise<boolean>;
-  /** A person's stop of a run that waits on its spent key, or whose last turn broke off by itself. Its row is final, as a
+  /** A stop of a run that waits on its spent key, that its host paused, or whose last turn broke off by itself. Its row is final, as a
    *  stopped run's is, so no stop command reaches it: one is written here already refused by the stop, which the read takes
    *  as stopped (store-view.ts), so no host hands it a key on its own and no wake of its own opens it. `body`: the
-   *  command's. Whether the run is one of the two is judged here, on the run as it stands. True when such a stop is on it,
+   *  command's. Whether the run is one of them is judged here, on the run as it stands. True when such a stop is on it,
    *  this call's or an earlier one's (nothing written again); false where the run is over and is neither; undefined where
    *  it is under way again or has a message newer than `after` (its newest steer as the caller read it), nothing written. */
   stopKeyWait(runId: string, body: unknown, after: number): Promise<boolean | undefined>;

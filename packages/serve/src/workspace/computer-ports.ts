@@ -14,6 +14,7 @@
 // So an act there is held to what this computer showed: a ref or a state it never gave is refused in words, and so is
 // a step at a point before anything of this computer was looked at (the default state, the last observed, would be the
 // old one's). Nothing such reaches the computer.
+import { THREADS_LINE, threadsWithoutShell } from "../computer-size.js";
 import { SurfaceError, type Surface } from "@parcha/agentrun-computer/surface";
 import type { ComputerPort } from "@parcha/agentrun-kernel/kernel";
 import type { CommandEnv } from "../runner/operator-github.js";
@@ -34,7 +35,9 @@ export type ShellPolicy = { readonly env: Readonly<Record<string, string>>; read
 async function shaped(args: unknown, shell: ShellPolicy): Promise<unknown> {
   const given = (args ?? {}) as Record<string, unknown>;
   const fixed = { ...((given.env ?? {}) as Record<string, string>), ...shell.env };
-  const env = shell.commandEnv ? await shell.commandEnv(fixed) : fixed;
+  const asked = shell.commandEnv ? await shell.commandEnv(fixed) : fixed;
+  // A command given as text runs after the prelude, which takes its thread count; an argv has no shell to.
+  const env = typeof given.command === "string" && shell.prelude.includes(THREADS_LINE) ? asked : threadsWithoutShell(asked);
   return { ...given, ...(Object.keys(env).length > 0 ? { env } : {}), ...(shell.prelude !== "" && typeof given.command === "string" ? { command: `${shell.prelude}${given.command}` } : {}) };
 }
 

@@ -30,7 +30,7 @@ for (const [name, network, reach] of [
       const { claim, events } = traceClaim(t);
       const result = await claim(3, { startNow: true, spec: spec(network), hadComputer: async () => previous });
       assert.deepEqual(Object.keys(result), [
-        "computer", ...(previous ? ["replaced"] : []), "fresh", ...reachKey, "keeps", "port", ...tail,
+        "computer", ...(previous ? ["replaced"] : []), "fresh", ...reachKey, "keeps", "size", "port", ...tail,
       ]);
       assert.deepEqual(result.reach, reach);
       assert.deepEqual(result.replaced, previous ? replaced : undefined);
@@ -48,7 +48,7 @@ for (const [name, network, reach] of [
       assert.equal(await (source === "left" ? first.leave() : first.park("answer")), true);
       events.length = 0;
       const result = await claim(4, { spec: spec(network), hadComputer: async () => true });
-      assert.deepEqual(Object.keys(result), ["computer", ...reachKey, "keeps", "port", ...tail]);
+      assert.deepEqual(Object.keys(result), ["computer", ...reachKey, "keeps", "size", "port", ...tail]);
       assert.deepEqual(result.reach, reach);
       const info = { ...sandbox, hello, ...(source === "kept" ? { kept: true } : {}) };
       assert.deepEqual(events, [
@@ -74,7 +74,7 @@ test("a lazy port follows the computer without publishing the launch twice", asy
   const { claim, events, intervals } = traceClaim(t);
   const result = await claim(3, { spec: spec("none"), hadComputer: async () => true });
   const { port } = result;
-  const keys = ["computer", "replaced", "fresh", "reach", "keeps", "port", ...tail];
+  const keys = ["computer", "replaced", "fresh", "reach", "keeps", "size", "port", ...tail];
   const mounted = { ...replaced, folder: "archil" };
   assert.deepEqual(Object.keys(result), keys);
   assert.deepEqual(result.replaced, mounted);
@@ -145,6 +145,7 @@ test("an eager sandbox uses the rebuilt image and claim labels again after loss"
       return true;
     },
     removeIf: async (key, was) => JSON.stringify(rows.get(key)) === JSON.stringify(was) && rows.delete(key),
+    remove: async (key) => void rows.delete(key),
   };
   const ok = (value) => ({ ok: true, value });
   const calls = [];

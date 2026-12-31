@@ -3,14 +3,16 @@
 // A code-mode model calls its tools from a JavaScript `exec` of Codex's, as nested calls under ids of Codex's own (`exec-<uuid>`)
 // that no rollout line carries and that name no `exec`. This module holds everything the session does about that, so the copied
 // harness takes only hooks: it
-//  - ties each nested call to the one live script (scripts.ts) and holds a `never` tool's call until that script's `exec` line is in
-//    the log, declining it while two scripts are live;
+//  - ties each nested call to its script (scripts.ts: the one that is live, or the one whose cell Codex names for the call) and
+//    holds a `never` tool's call until that script's `exec` line is in the log, declining it where its script cannot be known;
 //  - writes the tie to the session's records before the call runs;
 //  - answers, after a recovery, a `never` call the log already holds a completed outcome for from the log, one re-issue for each;
 //  - answers a cut-off `exec` with a custom tool call output built from the nested calls the log holds for it, and runs nothing;
 //  - gives the model the harness's note about an interrupted turn as a developer message, once per interrupted turn;
 //  - tells the harness when the code-mode host did not run a script: Codex answered it with no script status, or the host
-//    left an exec or a wait unanswered well past the time Codex waits before it yields.
+//    left an exec or a wait unanswered well past the time Codex waits before it yields. A silent host ends its script, not
+//    the run: where the harness starts app-server anew for it, the model is told the script did not finish and what of it is
+//    on record (SILENT_STREAM).
 import type { CutSpan, OwnCalls } from "@parcha/agentrun-kernel";
 import type { DriveContext, SessionState } from "./host/kernel.js";
 import type { CutBudget, ResultBound, SessionMachine } from "./host/process.js";
@@ -20,7 +22,7 @@ import { boundKey, boundResult, failureText, openTurn, recoveryNote, recoverySys
 import { repairOutput } from "./harness.js";
 import { untilLogged } from "./barrier.js";
 import { parseLine, type RolloutSummary, summarizeRollout, THREAD_STREAM } from "./rollout.js";
-import { answeredCalls, callKey, completedNested, cutOffText, execRecovery, LOST_SCRIPT, NESTED_CALL, type NestedFact, outputTextOf, parkedKey, recoveredFailed, recoveredRowText, recoveryFacts, Scripts, settle, UNWATCHED, waitResumed } from "./scripts.js";
+import { answeredCalls, callKey, completedNested, cutOffText, execRecovery, LOST_SCRIPT, NESTED_CALL, type NestedFact, openScriptText, outputTextOf, parkedKey, recoveredFailed, recoveredRowText, recoveryFacts, Scripts, settle, silentHost, silentScript, silentText, UNWATCHED, waitResumed } from "./scripts.js";
 
 /** The stream that ties each nested call to the `exec` it ran under: `{ callId, exec, since }` (`since`: the turn it ran in), written before the call runs. */
 export const NESTED_STREAM = "codex.nested";
@@ -41,6 +43,20 @@ export const SHOWN_STREAM = "codex.nested-shown";
 export const RECOVERED_END_STREAM = "codex.exec-recovered-end";
 /** The answers of Codex's to a script whose host was known to have exited, where the words alone leave it open: `{ answer }`, its call id. */
 export const LOST_STREAM = "codex.exec-host-lost";
+
+/** Each script ended for a host gone silent on it, written before app-server is started anew: `{ since, exec, cell?, clientId,
+ *  threadId }` (`cell`: the one it yielded on, if it did; `clientId`: of the Codex turn it ran in). */
+export const SILENT_STREAM = "codex.host-silent";
+export interface SilentScript {
+  since: number;
+  exec: string;
+  cell?: string;
+  clientId: string;
+  threadId: string;
+}
+/** How long a call whose script cannot be told yet waits for Codex's line naming its own cell: the line is written before the
+ *  call is asked, on a pipe of its own. */
+const CELL_LINE_MS = 2_000;
 
 /** The scripts left running whose end the model was told of (tellCutOff): `{ exec, threadId }`, written once the words are in the log. */
 export const CUT_OFF_STREAM = "codex.exec-cut-off-told";
@@ -92,8 +108,10 @@ export interface CodeModeDeps {
    *  (or the `wait` on its cell) with no script status (ScriptEvent.unrun, Codex's words; scripts.ts SCRIPT_STATUS), whether or
    *  not a nested call of it ran first (a script that lost its host part way is no completed turn); or the host left the
    *  `exec` or `wait` unanswered for `ms` (HOST_SILENCE_MS past its yield), with no nested call of it running. Not for an
-   *  output this drive wrote itself (a recovered exec's). `text`: what to say of it. */
-  hostFailed?(text: string, exec?: string): void;
+   *  output this drive wrote itself (a recovered exec's). `text`: what to say of it. `silent`: the host went silent on the
+   *  script `exec` (the adapter's bound passed, or Codex gave up on it, scripts.ts silentHost), which the harness may answer
+   *  by starting app-server anew rather than failing the turn. */
+  hostFailed?(text: string, exec?: string, silent?: boolean): void;
   /** False: the host's silence is not timed, and only what Codex answers tells `hostFailed`. */
   timed?: false;
   /** When the invocation ends (the harness's deadline): a script's wait is not bounded past it. */
@@ -303,9 +321,10 @@ export function codeMode(deps: CodeModeDeps) {
     if (!awaited || nestedLive > 0 || !deps.hostFailed || deps.timed === false) return;
     const left = deps.deadline === undefined ? Infinity : Math.max(0, deps.deadline - clock.now());
     const ms = Math.min(awaited.yieldMs, left) + HOST_SILENCE_MS;
+    const { exec } = awaited;
     silence = clock.setTimeout(() => {
       silence = undefined;
-      deps.hostFailed?.(`the host left it unanswered for ${Math.round(ms / 1000)} s`);
+      deps.hostFailed?.(`the host left it unanswered for ${Math.round(ms / 1000)} s`, exec, true);
     }, ms);
   };
   machine.signal?.addEventListener?.("abort", () => {
@@ -388,7 +407,35 @@ export function codeMode(deps: CodeModeDeps) {
   // recovery ran or found cut off, failed as the recovery recorded (RECOVERED_END_STREAM).
   const readLine = (line: string): void => {
     const said = scripts.note(line);
-    if (!said) return;
+    if (!said) {
+      // A notification shares the exec's id but is neither its status nor a wait's answer.
+      if (deps.ownCalls?.scriptPart && line.includes("_call_output")) {
+        const entry = parseLine(line);
+        const item = entry?.payload;
+        if (entry?.type === "response_item" && typeof item?.call_id === "string" && scripts.isScriptOutput(item.call_id, item)) {
+          deps.ownCalls.scriptPart(undefined, item.call_id, "extra");
+        }
+      }
+      return;
+    }
+    // The recorded row ends once, with only the final output. Report each live answer separately,
+    // before the record flattens images or replaces a recovered answer with its display text.
+    if (deps.ownCalls?.scriptPart) {
+      const item = parseLine(line)?.payload;
+      if (typeof item?.call_id === "string") {
+        if (said.kind === "opened" || said.kind === "waiting") deps.ownCalls.scriptPart(said.exec, item.call_id, "start");
+        else {
+          const output = item.output;
+          const replaced = said.kind === "finished" && (said.unclear !== undefined || said.output === LOST_SCRIPT);
+          let bytes: number | undefined;
+          if (typeof output === "string") bytes = Buffer.byteLength(output);
+          else if (Array.isArray(output) && output.length && output.every((part) => part?.type === "input_text" && typeof part.text === "string")) {
+            bytes = output.reduce((sum, part) => sum + Buffer.byteLength(part.text), 0);
+          }
+          deps.ownCalls.scriptPart(said.exec, item.call_id, replaced || bytes === undefined ? {} : { bytes });
+        }
+      }
+    }
     // Codex waits on the host from an exec's line or a wait's on its cell, until an output answers it.
     awaited = said.kind === "opened" || said.kind === "waiting" ? { exec: said.exec, yieldMs: said.yieldMs } : awaited?.exec === said.exec ? undefined : awaited;
     watch();
@@ -403,7 +450,7 @@ export function codeMode(deps: CodeModeDeps) {
       });
       return;
     }
-    if (said.kind === "finished" && said.unrun !== undefined && !answeredHere.has(said.exec)) deps.hostFailed?.(`Codex answered it with no script status: ${said.unrun}`, said.exec);
+    if (said.kind === "finished" && said.unrun !== undefined && !answeredHere.has(said.exec)) deps.hostFailed?.(`Codex answered it with no script status: ${said.unrun}`, said.exec, silentHost(said.unrun));
     if (!deps.ownCalls) return;
     if (said.kind === "opened") void openRow(said.exec, said.input).catch((error) => deps.log("codex: an exec's row was not written", { exec: said.exec, error: String(error) }));
     else if (said.kind === "finished") endRow(said.exec, said.output, said.failed);
@@ -416,6 +463,8 @@ export function codeMode(deps: CodeModeDeps) {
   machine.onWords?.((id) => void toCome.add(id));
   machine.onAnswer?.((exec) => {
     if (exec === undefined || !deps.ownCalls) return;
+    // The proxy can see the call before the rollout does, even for a script that uses no host tool.
+    deps.ownCalls.scriptPart?.(exec, exec, "start");
     unanswered.set(exec, machine.announcedInput?.(exec));
     if (toCome.size) wordsBefore.set(exec, new Set(toCome));
   });
@@ -433,20 +482,21 @@ export function codeMode(deps: CodeModeDeps) {
     }
   });
 
-  /** The script a nested call is tied to now, as the log and the proxy's latest answer have it. */
-  const tieNow = () => scripts.tie(machine.announcedExec?.(), (id) => logged.has(id));
+  /** The script a nested call is tied to now, as the log, the proxy's latest answer and Codex's own log have it. */
+  const tieNow = (callId: string) => scripts.tie(machine.announcedExec?.(), (id) => logged.has(id), callId, machine.cellOf?.bind(machine));
 
-  /** A nested call: wait for its script's line, as the harness's barrier waits for a call's own. True: admitted. False: a
-   *  `never` call is declined, a replay-safe one runs untied. */
-  const admit = async (callId: string, never: boolean): Promise<boolean> => {
-    let ambiguous = false;
+  /** A nested call: wait for its script's line, as the harness's barrier waits for a call's own, and, where more than one live
+   *  script could have made it, for the lines of Codex's log that say which. True: admitted. Else what the model is told: a
+   *  `never` call is declined with it, a replay-safe one runs untied. */
+  const admit = async (callId: string, never: boolean): Promise<true | string> => {
+    let tie: ReturnType<typeof tieNow> | undefined;
+    const started = Date.now();
     const look = async () => {
       await synced();
-      const tie = tieNow();
+      tie = tieNow(callId);
       if (tie.kind === "ambiguous") {
-        deps.log(never ? "codex: declined a nested call while two scripts are live" : "codex: a nested call runs untied: two scripts are live", { callId, live: tie.live });
-        ambiguous = true;
-        return false;
+        // Codex's line naming this call's cell may be a moment behind the call; the scripts' own cells come as they yield.
+        return machine.cellOf && (machine.cellOf(callId) !== undefined || Date.now() - started < CELL_LINE_MS) ? undefined : false;
       }
       if (tie.kind !== "tied") return undefined;
       execOf.set(callId, tie.exec);
@@ -455,9 +505,12 @@ export function codeMode(deps: CodeModeDeps) {
       return true;
     };
     if (await untilLogged(look, deps.waitMs(), machine.signal)) return true;
-    if (ambiguous) return false;
+    if (tie?.kind === "ambiguous") {
+      deps.log(never ? "codex: declined a nested call whose script cannot be told among the live ones" : "codex: a nested call runs untied: its script cannot be told among the live ones", { callId, live: tie.live });
+      return tie.open.length ? openScriptText(tie.open) : deps.declined;
+    }
     deps.log(never ? "codex: declined a call whose function_call line is not in the log" : "codex: a nested call runs untied: its script's line is not in the log", { callId });
-    return false;
+    return deps.declined;
   };
 
   /** After a recovery: every `never` call of the interrupted turn the log holds a completed outcome for (the session's record or, when it
@@ -504,8 +557,6 @@ export function codeMode(deps: CodeModeDeps) {
       return undefined;
     }
   };
-
-  const declined = { contentItems: [{ type: "inputText", text: deps.declined }], success: false };
 
   return {
     /** `never` calls the interrupted turn completed answer their re-issue from the log until the turn ends (a sub-agent's
@@ -574,8 +625,11 @@ export function codeMode(deps: CodeModeDeps) {
             // a park seals the log, and a resume settles a parked call from its script's tie. A `never` call left untied is
             // declined; a replay-safe one runs, as a replay-safe call of the model's own whose line lags does.
             const never = tool?.replay === "never";
-            if ((never || deps.gated) && !ctx.isMemoized(toolKey(callId)) && !(await admit(callId, never)) && never) return declined;
-            const tie = tieNow();
+            if ((never || deps.gated) && !ctx.isMemoized(toolKey(callId))) {
+              const admitted = await admit(callId, never);
+              if (admitted !== true && never) return { contentItems: [{ type: "inputText", text: admitted }], success: false };
+            }
+            const tie = tieNow(callId);
             const exec = execOf.get(callId) ?? (tie.kind === "tied" || tie.kind === "held" ? tie.exec : undefined);
             if (exec) execOf.set(callId, exec);
             // On the host's record the call sits under its exec's row, written first (from the proxy's announcement when the
@@ -633,6 +687,8 @@ export function codeMode(deps: CodeModeDeps) {
      *  parked nested calls run now; the repair of an ended turn (repairUnnoted) only tells, and runs nothing. `stopped`: the ids of
      *  turns that were stopped, and of their calls: nothing of their scripts runs, nor, with any, a call that names neither. */
     async recoverItems(items: Record<string, unknown>[], dangling: readonly Dangling[], lines: readonly string[], since: number, resume = false, stopped: ReadonlySet<string> = new Set()): Promise<void> {
+      // The scripts of the turn ended for a silent host: nothing of them runs, and their outputs say so.
+      const silent = new Map((await journal.read<SilentScript>(SILENT_STREAM)).flatMap((r) => (r.data.since === since ? [[r.data.exec, r.data] as const] : [])));
       const ties = (await journal.read<Tie>(NESTED_STREAM)).map((r) => r.data);
       const execs = dangling.filter(isExec).map((d) => d.callId);
       const rolled = completedNested(lines);
@@ -652,6 +708,8 @@ export function codeMode(deps: CodeModeDeps) {
       for (const tie of resume ? ties : []) {
         const from = tie.exec ?? tie.turn;
         if (from === undefined ? stopped.size > 0 : stopped.has(from)) continue;
+        // Nor a call of this turn whose script could not be told: it may be a silent one's.
+        if (tie.exec === null ? tie.since === since && silent.size > 0 : silent.has(tie.exec)) continue;
         const cutOff = tie.exec === null ? tie.since === since && execs.length > 0 : cut.has(tie.exec);
         const yielded = !cutOff && carrier >= 0 && tie.since === since;
         const done = ctx.state().effects.get(toolKey(tie.callId));
@@ -695,16 +753,18 @@ export function codeMode(deps: CodeModeDeps) {
           const done = state.effects.get(toolKey(c.callId));
           const pictured = cell === undefined && done?.status === "completed" ? imagesNoted(done.output) : undefined;
           const answered = cell !== undefined && i === carrier && yieldedTies.length > 0 ? yieldedTies.map((tie) => ({ ...factOf(state, rolled, tie, deps.budget?.crosses, told), resumed: resumed.get(tie.callId)! })) : undefined;
-          const recovered = answered && cell !== undefined ? waitResumed(cell, answered, deps.budget) : undefined;
+          // This output finishes the cell's exec, and it carries no status header: that exec ends as its last call says, or
+          // failed, its host gone silent.
+          const exec = cell === undefined ? undefined : yielders.execOn(cell);
+          const quiet = exec !== undefined && silent.has(exec);
+          const recovered = quiet ? silentScript(cell, ties.filter((tie) => tie.exec === exec).map(fact), [], deps.budget) : answered && cell !== undefined ? waitResumed(cell, answered, deps.budget) : undefined;
           const waited = cell === undefined ? undefined : recovered ? recovered.output : waitStoppedText(cell);
           if (recovered) {
             built.add(i);
             shown.push(...recovered.shown);
           }
-          // This output finishes the cell's exec, and it carries no status header: that exec ends as its last call says.
-          const exec = cell === undefined ? undefined : yielders.execOn(cell);
           if (exec !== undefined) {
-            journal.append(RECOVERED_END_STREAM, { exec, failed: recoveredFailed(ties.filter((tie) => tie.exec === exec).map(fact)) });
+            journal.append(RECOVERED_END_STREAM, { exec, failed: quiet || recoveredFailed(ties.filter((tie) => tie.exec === exec).map(fact)) });
             answeredHere.add(exec);
           }
           items[i] = withOutputKind(waited !== undefined ? { ...item, output: waited } : pictured !== undefined ? { ...item, output: pictured } : item, c);
@@ -712,9 +772,10 @@ export function codeMode(deps: CodeModeDeps) {
         }
         const { own, loose } = listed.get(c.callId)!;
         // Only the calls the output still tells after its bound: a call cut from it is not said to be above.
-        const recovered = execRecovery(own, loose, deps.budget);
+        const quiet = silent.get(c.callId);
+        const recovered = quiet ? silentScript(quiet.cell, own, loose, deps.budget) : execRecovery(own, loose, deps.budget);
         items[i] = { type: "custom_tool_call_output", call_id: c.callId, output: recovered.output };
-        journal.append(RECOVERED_END_STREAM, { exec: c.callId, failed: recoveredFailed(own) });
+        journal.append(RECOVERED_END_STREAM, { exec: c.callId, failed: quiet !== undefined || recoveredFailed(own) });
         answeredHere.add(c.callId);
         built.add(i);
         shown.push(...recovered.shown);
@@ -738,6 +799,28 @@ export function codeMode(deps: CodeModeDeps) {
       await this.recoverItems(items, dangling, lines, endedTurnSince(ctx.state()));
       await deps.guard(deps.rpc().request("thread/inject_items", { threadId: deps.threadId(), items }));
       await deps.guard(synced());
+    },
+
+    /** Before the turn that resumes one whose script a silent host ended: where Codex had answered that script in its own
+     *  words, so no output of the session's says what became of it, the model is told once, with its calls on record. */
+    async tellSilent(lines: readonly string[], since: number): Promise<void> {
+      const thread = deps.threadId();
+      const answered = new Set((await journal.read<{ exec: string }>(RECOVERED_END_STREAM)).map((r) => r.data.exec));
+      const told = new Set((await journal.read<{ exec: string; threadId: string }>(CUT_OFF_STREAM)).flatMap((r) => (r.data.threadId === thread ? [r.data.exec] : [])));
+      const owed = (await journal.read<SilentScript>(SILENT_STREAM)).map((r) => r.data).filter((one) => one.since === since && !answered.has(one.exec) && !told.has(one.exec));
+      if (owed.length === 0) return;
+      const ties = (await journal.read<Tie>(NESTED_STREAM)).map((r) => r.data);
+      const rolled = completedNested(lines);
+      const text = `The harness, not the user, adds this: ${silentText(owed.map(({ exec, cell }) => ({ ...(cell === undefined ? {} : { cell }), facts: ties.filter((tie) => tie.exec === exec).map((tie) => factOf(ctx.state(), rolled, tie, deps.budget?.crosses)) })), deps.budget)}`;
+      await deps.guard(deps.rpc().request("thread/inject_items", { threadId: thread, items: [{ type: "message", role: "developer", content: [{ type: "input_text", text }] }] }));
+      await deps.guard(synced());
+      for (const { exec } of owed) journal.append(CUT_OFF_STREAM, { exec, threadId: thread });
+      await deps.guard(journal.flush());
+    },
+
+    /** The cell the script `exec` yielded on, as the model knows it: none for one that has not yielded. */
+    yieldedOn(exec: string): string | undefined {
+      return scripts.yieldedOn(exec);
     },
 
     /** Before a turn is sent on a resumed thread: a script the model left running went with the Codex that ran it, and the thread says
@@ -799,7 +882,8 @@ export function codeMode(deps: CodeModeDeps) {
      *  reaches it, and its end line is in the log before the turn's failed end is written: a crash between the two must not
      *  leave the recovery to end completed a turn whose script the host never ran. */
     async unrunInLastTurn(lines: readonly string[]): Promise<string | undefined> {
-      const answered = new Set((await journal.read<{ exec: string }>(RECOVERED_END_STREAM)).map((r) => r.data.exec));
+      // Nor one ended for a silent host: the model is told of it, and the turn went on.
+      const answered = new Set([...(await journal.read<{ exec: string }>(RECOVERED_END_STREAM)), ...(await journal.read<{ exec: string }>(SILENT_STREAM))].map((r) => r.data.exec));
       const read = new Scripts((answer) => lostKnown.get(answer) ?? false);
       let unrun: string | undefined;
       for (const line of lines) {

@@ -138,7 +138,7 @@ export type BeforeRequest = (request: {
  *  `waits`: refused only because steps still in flight hold the room it needs, steps that settle on their own (it fits
  *  beside the run's spend with none of them out): a booking that can wait (runBooking) asks again once they settle, and
  *  any other reads it as the refusal it is. */
-export type Refusal = { refuse: string; forGood?: boolean; figures?: { spentUsd: number; heldUsd?: number; needsUsd: number; freshNeedsUsd?: number; freshStep0Usd?: number; workNeedsUsd?: number; leastCapUsd: number; step?: { name: string; holdUsd: number; basis: string }; allowance?: { provider: string | null; allowanceLeftUsd: number | null; poolLeftUsd: number } };
+export type Refusal = { refuse: string; forGood?: boolean; figures?: { /** On a run whose turn has a figure: which limit the step met (kernel cap RefusalFigures). */ limit?: "turn" | "run"; turnUsd?: number; spentUsd: number; heldUsd?: number; needsUsd: number; freshNeedsUsd?: number; freshStep0Usd?: number; workNeedsUsd?: number; leastCapUsd: number; step?: { name: string; holdUsd: number; basis: string }; allowance?: { provider: string | null; allowanceLeftUsd: number | null; poolLeftUsd: number } };
   /** The sentence uses host dollars. Its figures still use the admission currency. */
   hostAmounts?: true;
   /** Which limit refused the request. Current cap writers always set this; absent only on an older or third-party host. */

@@ -109,9 +109,14 @@ export const OWNED_COMPUTERS_ENV = "AGENTRUN_OWNED_COMPUTERS";
 /** A run's sandbox stays for ten minutes past the end of a turn whose last save failed, for its next message
  *  (workspace/computer-kept.ts noteUnsaved). Off, it goes with the run's end. */
 export const KEEP_UNSAVED_ENV = "AGENTRUN_KEEP_UNSAVED_FILES";
+/** A run works on its agent's one folder (workspace/run-places.ts), read by the server at the run's start. */
+export const ONE_FILE_SYSTEM_ENV = "AGENTRUN_ONE_FILE_SYSTEM";
+
+export const KEEP_ENV = "AGENTRUN_KEEP";
 
 /** What each setting means on, and off where off needs saying: the words a refused value answers. */
 const SWITCHES = {
+  [KEEP_ENV]: ["let a run keep its second computer between commands"],
   AGENTRUN_TOOL_ADMISSION_V1: ["allow tool admission when ready"],
   AGENTRUN_LIVE_USAGE_V1: ["allow live usage when ready"],
   AGENTRUN_TURN_BUDGET_V1: ["allow turn budgets when ready"],
@@ -125,6 +130,7 @@ const SWITCHES = {
   [RUN_TEAMS_ENV]: ["a run of an agent that lists agents starts and leads runs of them; needs AGENTRUN_RUN_WAKES"],
   [DIAL_HANDOVER_ENV]: ["a run's next runner takes over its computer that dials this server when its runner stops", "the run goes on on a new computer"],
   [OWNED_COMPUTERS_ENV]: ["a person pairs a computer of their own, for what they start alone; only when every server and runner of the store is new", "none is paired, dials in or runs anything; those paired stay in the store until their backend removes them"],
+  [ONE_FILE_SYSTEM_ENV]: ["a new run starts in its agent's folder, with a folder of its own in it", "a new run starts in its own folder"],
   [KEEP_UNSAVED_ENV]: ["a run whose folder's last save failed keeps its sandbox ten minutes for its next message", "that sandbox goes with the run's end"],
   [WORKSPACE_MCP_PUBLIC_HTTPS_ENV]: ["a workspace saves a per_run MCP server at any public https origin", "at the operator's MCP origins alone"],
 } as const satisfies Record<string, readonly [string, string?]>;
@@ -196,6 +202,16 @@ export function runTeams(env: NodeJS.ProcessEnv): boolean {
 export function dialHandover(env: NodeJS.ProcessEnv): boolean {
   try {
     return switchFrom(DIAL_HANDOVER_ENV, env);
+  } catch {
+    return false;
+  }
+}
+
+/** Whether a run started here works on its agent's one folder (AGENTRUN_ONE_FILE_SYSTEM on; workspace/run-places.ts). The
+ *  run keeps the answer for its life. The CLI refuses any other value at start; one met later reads as off. */
+export function oneFileSystemOn(env: NodeJS.ProcessEnv): boolean {
+  try {
+    return switchFrom(ONE_FILE_SYSTEM_ENV, env);
   } catch {
     return false;
   }

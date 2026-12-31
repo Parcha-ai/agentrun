@@ -92,6 +92,22 @@ export type Agent = {
           resets_at?: string;
         };
         by_team?: true;
+        pause?: string;
+        question?: string;
+        questions?: Array<{
+          question: string;
+          multiSelect: boolean;
+          header?: string;
+          options?: Array<{
+            label: string;
+            description?: string;
+            preview?: string;
+            left_out?: Array<"description" | "preview">;
+          }>;
+        }>;
+        first_question?: string;
+        question_count?: number;
+        asked_at?: string;
         broke_off?: true;
       } | {
         kind: "model_key_spent";
@@ -486,7 +502,7 @@ export type RunList = {
   runs: Array<RunSummary>;
   next_cursor: string | null;
   wake_unreadable?: Array<Id>;
-  scope?: "active" | "review" | "needs_person";
+  scope?: "active" | "review" | "needs_person" | "wake_missed";
   observed_at?: string;
   working?: Array<{
     run_id: string;
@@ -790,6 +806,22 @@ export type RunSummary = {
       resets_at?: string;
     };
     by_team?: true;
+    pause?: string;
+    question?: string;
+    questions?: Array<{
+      question: string;
+      multiSelect: boolean;
+      header?: string;
+      options?: Array<{
+        label: string;
+        description?: string;
+        preview?: string;
+        left_out?: Array<"description" | "preview">;
+      }>;
+    }>;
+    first_question?: string;
+    question_count?: number;
+    asked_at?: string;
     broke_off?: true;
   } | {
     kind: "model_key_spent";
@@ -1190,6 +1222,7 @@ export type Run = {
   }>;
   input?: Record<string, unknown> | null;
   file_ids?: Array<string>;
+  one_file_system?: string;
   not_exportable?: string;
   warnings?: Array<InputIssue>;
   claim?: {
@@ -1325,6 +1358,20 @@ export type Run = {
       resets_at?: string;
     };
     by_team?: true;
+    pause?: string;
+    question?: string;
+    questions?: Array<{
+      question: string;
+      multiSelect: boolean;
+      header?: string;
+      options?: Array<{
+        label: string;
+        description?: string;
+        preview?: string;
+        left_out?: Array<"description" | "preview">;
+      }>;
+    }>;
+    asked_at?: string;
     broke_off?: true;
   } | {
     kind: "model_key_spent";
@@ -1460,6 +1507,19 @@ export type Run = {
     kind: string;
     id: string;
     version: string;
+  };
+  kept_computer?: {
+    id: string;
+    name: string;
+    because: string;
+    state: "making" | "living" | "ending" | "ended";
+    made_at: number;
+    until: number;
+    cpus: number;
+    memory_mb: number;
+    usd_per_hour: number | null;
+    why?: "agent" | "person" | "time" | "balance" | "limit" | "refused" | "archived" | "deleted" | "lost" | "failed";
+    ended_at?: number;
   };
 };
 
@@ -1829,6 +1889,7 @@ export type StopResult = {
   stopped: boolean;
   status: RunStatus;
   state: RunState;
+  wakes_ended?: number;
 };
 
 export type TimelinePage = {
@@ -2056,6 +2117,9 @@ export type Capabilities = {
     raises?: boolean;
     tool_providers?: Array<string>;
     allowances: boolean;
+  };
+  runs?: {
+    host_pause: Array<string>;
   };
   learning_model: {
     location: "server" | "native";
@@ -2318,6 +2382,7 @@ export type Features = {
   message_check?: boolean;
   run_onepassword?: boolean;
   empty_run_secrets?: boolean;
+  host_stop?: boolean;
   github_operator?: boolean;
   model_login?: boolean;
   model_login_move?: boolean;
@@ -3353,7 +3418,7 @@ export interface ListRunsParams {
   limit?: number;
   cursor?: string;
   status?: "queued" | "working" | "paused" | "input_required" | "completed" | "failed" | "cancelled";
-  scope?: "active" | "review" | "needs_person";
+  scope?: "active" | "review" | "needs_person" | "wake_missed";
   failed_since?: string;
   label?: string;
 }
@@ -3847,6 +3912,24 @@ export type GetHeldComputerExecResponse = {
     encoding: "base64";
   };
   unread?: true;
+};
+
+/** List computers kept between turns (GET /kept-computers). */
+export type ListKeptComputersResponse = {
+  kept_computers: Array<{
+    id: string;
+    name: string;
+    because: string;
+    state: "making" | "living" | "ending" | "ended";
+    made_at: number;
+    until: number;
+    cpus: number;
+    memory_mb: number;
+    usd_per_hour: number | null;
+    run_id: Id;
+    why?: "agent" | "person" | "time" | "balance" | "limit" | "refused" | "archived" | "deleted" | "lost" | "failed";
+    ended_at?: number;
+  }>;
 };
 
 /** The computers held for you now, and those let go in the last day (GET /computers/held). */
@@ -7274,6 +7357,24 @@ export type CreateRunComputerViewerResponse = {
 
 /** Purge a run's content and keep its cost (DELETE /runs/{run_id}). */
 
+/** End a kept computer (POST /runs/{run_id}/kept-computer/end). */
+export type EndKeptComputerBody = {
+  id: string;
+};
+export type EndKeptComputerResponse = {
+  id: string;
+  name: string;
+  because: string;
+  state: "making" | "living" | "ending" | "ended";
+  made_at: number;
+  until: number;
+  cpus: number;
+  memory_mb: number;
+  usd_per_hour: number | null;
+  why?: "agent" | "person" | "time" | "balance" | "limit" | "refused" | "archived" | "deleted" | "lost" | "failed";
+  ended_at?: number;
+};
+
 /** An ended run as a share bundle, every string cut (GET /runs/{run_id}/export). */
 export interface GetRunExportParams {
   restore?: string;
@@ -7591,7 +7692,7 @@ export interface ListAllRunsParams {
   agent?: string;
   revision?: string;
   status?: "queued" | "working" | "paused" | "input_required" | "completed" | "failed" | "cancelled";
-  scope?: "active" | "review" | "needs_person";
+  scope?: "active" | "review" | "needs_person" | "wake_missed";
   failed_since?: string;
   archived?: boolean;
   label?: string;
@@ -7729,6 +7830,8 @@ export type StartRunResponse = {
 /** End the current turn (POST /runs/{run_id}/stop). */
 export interface StopRunParams {
   last_message_id?: string;
+  by_host?: boolean;
+  pause?: "question";
   "Idempotency-Key"?: string;
 }
 export type StopRunResponse = StopResult;
@@ -10525,6 +10628,7 @@ export const OPERATIONS: Readonly<Record<string, Operation>> = {
   execHeldComputer: {"method":"POST","path":"/computers/held/{id}/exec","pathParams":["id"],"multiSegment":[],"query":[],"headers":[],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
   getHeldComputer: {"method":"GET","path":"/computers/held/{id}","pathParams":["id"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   getHeldComputerExec: {"method":"GET","path":"/computers/held/{id}/exec/{process_id}","pathParams":["id","process_id"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
+  listKeptComputers: {"method":"GET","path":"/kept-computers","pathParams":[],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   listHeldComputers: {"method":"GET","path":"/computers/held","pathParams":[],"multiSegment":[],"query":["name","lookup_only"],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   openHeldComputerPort: {"method":"POST","path":"/computers/held/{id}/ports","pathParams":["id"],"multiSegment":[],"query":[],"headers":[],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
   listComputerProviders: {"method":"GET","path":"/computers/providers","pathParams":[],"multiSegment":[],"query":["kind","prefer","region","image","isolation","live","gpu_type","gpu_count","size","cpus","memory_gb","volumes"],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
@@ -10666,6 +10770,7 @@ export const OPERATIONS: Readonly<Record<string, Operation>> = {
   createInlineRun: {"method":"POST","path":"/runs","pathParams":[],"multiSegment":[],"query":[],"headers":["Idempotency-Key","AgentRun-Replay-Only","AgentRun-Fetch-Group","AgentRun-Browser-Sends","AgentRun-Browser-Sends-Note"],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
   createRunComputerViewer: {"method":"POST","path":"/runs/{run_id}/computer/viewer","pathParams":["run_id"],"multiSegment":[],"query":[],"headers":[],"body":{"required":false,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
   deleteRun: {"method":"DELETE","path":"/runs/{run_id}","pathParams":["run_id"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"none","secret":false,"publicFields":[],"tagged":false},
+  endKeptComputer: {"method":"POST","path":"/runs/{run_id}/kept-computer/end","pathParams":["run_id"],"multiSegment":[],"query":[],"headers":[],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
   getRunExport: {"method":"GET","path":"/runs/{run_id}/export","pathParams":["run_id"],"multiSegment":[],"query":["restore"],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   listRunFiles: {"method":"GET","path":"/runs/{run_id}/files","pathParams":["run_id"],"multiSegment":[],"query":["cut"],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   getRun: {"method":"GET","path":"/runs/{run_id}","pathParams":["run_id"],"multiSegment":[],"query":["claims"],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
@@ -10687,7 +10792,7 @@ export const OPERATIONS: Readonly<Record<string, Operation>> = {
   listRunRollouts: {"method":"GET","path":"/runs/{run_id}/rollouts","pathParams":["run_id"],"multiSegment":[],"query":["after","limit"],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   createRun: {"method":"POST","path":"/agents/{agent_id}/runs","pathParams":["agent_id"],"multiSegment":[],"query":[],"headers":["Idempotency-Key","AgentRun-Replay-Only","AgentRun-Fetch-Group","AgentRun-Browser-Sends","AgentRun-Browser-Sends-Note"],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
   startRun: {"method":"POST","path":"/runs/{run_id}/start","pathParams":["run_id"],"multiSegment":[],"query":[],"headers":[],"body":{"required":false,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
-  stopRun: {"method":"POST","path":"/runs/{run_id}/stop","pathParams":["run_id"],"multiSegment":[],"query":["last_message_id"],"headers":["Idempotency-Key"],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
+  stopRun: {"method":"POST","path":"/runs/{run_id}/stop","pathParams":["run_id"],"multiSegment":[],"query":["last_message_id","by_host","pause"],"headers":["Idempotency-Key"],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   takeOverRunComputer: {"method":"POST","path":"/runs/{run_id}/computer/take-over","pathParams":["run_id"],"multiSegment":[],"query":[],"headers":[],"body":{"required":false,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
   getTimeline: {"method":"GET","path":"/runs/{run_id}/timeline","pathParams":["run_id"],"multiSegment":[],"query":["after","wait_ms","limit","calls"],"headers":["Last-Event-ID"],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   getRunTrace: {"method":"GET","path":"/runs/{run_id}/trace","pathParams":["run_id"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
@@ -10843,6 +10948,8 @@ export function resources(call: Call) {
       get: (id: string, options?: RequestOptions): Promise<GetHeldComputerResponse> => call("getHeldComputer", [id], undefined, undefined, options),
       /** A command a held computer ran in the background, or its kept end (GET /computers/held/{id}/exec/{process_id}). */
       getHeldComputerExec: (id: string, processId: string, options?: RequestOptions): Promise<GetHeldComputerExecResponse> => call("getHeldComputerExec", [id, processId], undefined, undefined, options),
+      /** List computers kept between turns (GET /kept-computers). */
+      kept: (options?: RequestOptions): Promise<ListKeptComputersResponse> => call("listKeptComputers", [], undefined, undefined, options),
       /** The computers held for you now, and those let go in the last day (GET /computers/held). */
       list: (params?: ListHeldComputersParams, options?: RequestOptions): Promise<ListHeldComputersResponse> => call("listHeldComputers", [], undefined, params, options),
       /** Open a port of a held computer through its provider's tunnel (POST /computers/held/{id}/ports). */
@@ -11133,6 +11240,8 @@ export function resources(call: Call) {
       createRunComputerViewer: (runId: string, body?: CreateRunComputerViewerBody, options?: RequestOptions): Promise<CreateRunComputerViewerResponse> => call("createRunComputerViewer", [runId], body, undefined, options),
       /** Purge a run's content and keep its cost (DELETE /runs/{run_id}). */
       delete: (runId: string, options?: RequestOptions): Promise<void> => call("deleteRun", [runId], undefined, undefined, options),
+      /** End a kept computer (POST /runs/{run_id}/kept-computer/end). */
+      endKeptComputer: (runId: string, body: EndKeptComputerBody, options?: RequestOptions): Promise<EndKeptComputerResponse> => call("endKeptComputer", [runId], body, undefined, options),
       /** An ended run as a share bundle, every string cut (GET /runs/{run_id}/export). */
       export: (runId: string, params?: GetRunExportParams, options?: RequestOptions): Promise<GetRunExportResponse> => call("getRunExport", [runId], undefined, params, options),
       /** The files the run wrote (GET /runs/{run_id}/files). */
@@ -11170,7 +11279,7 @@ export function resources(call: Call) {
       /** Start a held run's agent (POST /runs/{run_id}/start). */
       startHeld: (runId: string, body?: StartRunBody, options?: RequestOptions): Promise<StartRunResponse> => call("startRun", [runId], body, undefined, options),
       /** End the current turn (POST /runs/{run_id}/stop). Its second argument may be the options, as it was before it took parameters. */
-      stop: (runId: string, params?: StopRunParams | RequestOptions, options?: RequestOptions): Promise<StopRunResponse> => call("stopRun", [runId], undefined, ...paramsOrOptions(params, options, ["last_message_id","Idempotency-Key"])),
+      stop: (runId: string, params?: StopRunParams | RequestOptions, options?: RequestOptions): Promise<StopRunResponse> => call("stopRun", [runId], undefined, ...paramsOrOptions(params, options, ["last_message_id","by_host","pause","Idempotency-Key"])),
       /** Take over the run's desktop or phone (POST /runs/{run_id}/computer/take-over). */
       takeOverRunComputer: (runId: string, body?: TakeOverRunComputerBody, options?: RequestOptions): Promise<TakeOverRunComputerResponse> => call("takeOverRunComputer", [runId], body, undefined, options),
       /** The run's timeline, as a page or a stream (GET /runs/{run_id}/timeline). */

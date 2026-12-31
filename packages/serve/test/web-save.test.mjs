@@ -87,6 +87,8 @@ test("a file is saved byte for byte under work/, after a redirect, its answer th
 test("a path with no folder goes under media/", async (t) => {
   const { work, ws } = await folders(t);
   const saved = await webSave({ url: "https://cdn.example/x", path: "cat.png" }, ws, serving("https://cdn.example/x", BODY.png, "image/png"));
+  const apart = await webSave({ url: "https://cdn.example/x", path: "dog.png" }, Object.assign(localWorkspace(work), { at: "/workspace/runs/r1/work" }), serving("https://cdn.example/x", BODY.png, "image/png"));
+  assert.equal(apart.path, "/workspace/runs/r1/work/media/dog.png", "where a relative path is another folder's, the whole path");
   assert.equal(saved.path, "media/cat.png", JSON.stringify(saved));
   assert.deepEqual([...readFileSync(join(work, "media", "cat.png"))], [...BODY.png]);
   assert.equal(existsSync(join(work, "cat.png")), false);
