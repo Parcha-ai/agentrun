@@ -130,7 +130,7 @@ def roots():
         matched.append(folder_hash(agent))
         if len(matched) > len(known):
             raise ValueError('Ambiguous agent folders.')
-        names = ['source-snapshots']
+        names = ['source-snapshots', 'agent.sync.json']
         for name in ['workspace', 'learning', 'source-snapshots']:
             names.extend([name + '.exec-out', name + '.sync.json'])
         for name in names:
@@ -140,7 +140,7 @@ def roots():
             path = runs + '/' + run
             # A run id itself can end in .exec-out or .sync.json.
             if folder(path):
-                for name in ['source-control', 'recordings', 'exec-out', 'sync.json',
+                for name in ['source-control', 'recordings', 'exec-out', 'sync.json', 'copy.json',
                              'source-control.exec-out', 'recordings.exec-out',
                              'source-control.sync.json', 'recordings.sync.json']:
                     yield path + '/' + name

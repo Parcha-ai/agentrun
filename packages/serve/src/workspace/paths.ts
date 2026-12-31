@@ -39,7 +39,7 @@ import { WorkspaceError } from "./workspace.js";
 /** The disk's folder under the data directory: everything the agents make. */
 export const DISK_DIR = "disk";
 
-/** Only the five kinds of files the server keeps on Archil use this prefix. Local paths always keep their original keys. */
+/** Only the seven kinds of files the server keeps on switched Archil disks use this prefix. Local paths always keep their original keys. */
 export const SERVER_FOLDER = "server";
 export function serverKey(key: string, switched: boolean): string {
   return switched && !key.startsWith(`${SERVER_FOLDER}/`) ? `${SERVER_FOLDER}/${key}` : key;

@@ -260,7 +260,7 @@ class ArchilWorkspace implements Workspace {
   /** The exec spill folder, beside the root (spillFolderOf). */
   readonly #spill: string;
   readonly #meta: string;
-  readonly #privateSpill: boolean;
+  readonly #serverFiles: boolean;
   readonly #queueMs: number;
   readonly #image: ArchilImage | undefined;
   readonly #onCleanupFailed: (message: string) => void;
@@ -286,9 +286,9 @@ class ArchilWorkspace implements Workspace {
     }
     this.#disk = disk;
     this.#root = root;
-    this.#spill = serverKey(spillFolderOf(root), options.serverFiles === true);
-    this.#privateSpill = options.serverFiles === true;
-    this.#meta = serverKey(syncMetaOf(root), options.serverFiles === true);
+    this.#serverFiles = options.serverFiles === true;
+    this.#spill = serverKey(spillFolderOf(root), this.#serverFiles);
+    this.#meta = serverKey(syncMetaOf(root), this.#serverFiles);
     this.#queueMs = options.queueMs ?? DEFAULT_QUEUE_MS;
     this.#image = image;
     this.#onCleanupFailed = options.onCleanupFailed ?? ((message) => process.emitWarning(message, "ArchilWorkspaceCleanup"));
@@ -912,8 +912,8 @@ class ArchilWorkspace implements Workspace {
       const name = spillName();
       // Never mount the folder that holds other calls. The command itself has no
       // access even to this mount (archil-exec.ts). Only its drains do.
-      const spill = this.#privateSpill ? `${this.#spill}/${name}` : this.#spill;
-      if (this.#privateSpill) await this.#makeFolder(spill);
+      const spill = this.#serverFiles ? `${this.#spill}/${name}` : this.#spill;
+      if (this.#serverFiles) await this.#makeFolder(spill);
       const files = spillKeys(spill, name);
       try {
         // A small stdin (a token's header) rides in the exec's line, never on the disk (archil-exec.ts INLINE_STDIN_MAX),
@@ -928,7 +928,7 @@ class ArchilWorkspace implements Workspace {
         }
         let job: ExecJob = {
           ...(options.network === "deny" ? { network: DENY_EGRESS } : {}),
-          root: this.#root, spill, privateSpill: this.#privateSpill, name, cwd, argv, env, timeoutMs, maxOutput: readBack, queueMs: this.#queueMs,
+          root: this.#root, spill, privateSpill: this.#serverFiles, name, cwd, argv, env, timeoutMs, maxOutput: readBack, queueMs: this.#queueMs,
           stdin: options.stdin !== undefined && inline === undefined, ...(inline === undefined ? {} : { stdinBytes: inline }), tell: this.#tell, ...(this.#image === undefined ? {} : { image: this.#image }),
         };
         if (options.mounts !== undefined) {
@@ -956,7 +956,7 @@ class ArchilWorkspace implements Workspace {
         // Every path (done, timed out, failed): this exec's files go. A delete that fails is tried once more; what
         // still stays is reported, and it (or what a killed exec leaves) the next sweep() takes, or names if it cannot.
         await this.#deleteSpill([files.in, files.out, files.err]);
-        if (this.#privateSpill) await this.#deleteSpill([`${spill}/`]);
+        if (this.#serverFiles) await this.#deleteSpill([`${spill}/`]);
       }
     };
     const done = this.#execs.then(run, run);
@@ -1074,10 +1074,11 @@ class ArchilWorkspace implements Workspace {
     const own = this.#syncStore();
     if (this.#copies === undefined) return own;
     const { key, runId, places } = this.#copies;
-    const agents = new ArchilWorkspace(this.#disk, key, { queueMs: this.#queueMs, tell: this.#tell });
+    const agents = new ArchilWorkspace(this.#disk, key, { serverFiles: this.#serverFiles, queueMs: this.#queueMs, tell: this.#tell });
     const at = posix.relative(places.cwd, places.run);
-    const list = `${key}/${posix.dirname(at)}/copy.json`;
-    return sharedStore({ ...withOwnMeta(agents.#syncStore(`${key}/${AGENT_META}`), own, at), entries: (onPage) => agents.#partEntries(at, partOf(runId), onPage) }, runId, {
+    const list = serverKey(`${key}/${posix.dirname(at)}/copy.json`, this.#serverFiles);
+    const meta = serverKey(`${key}/${AGENT_META}`, this.#serverFiles);
+    return sharedStore({ ...withOwnMeta(agents.#syncStore(meta), own, at), entries: (onPage) => agents.#partEntries(at, partOf(runId), onPage) }, runId, {
       own,
       isGone: (error) => error instanceof WorkspaceError && error.code === "NOT_FOUND",
       look: (path) => agents.#nowAt(path),
