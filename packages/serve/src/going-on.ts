@@ -4,6 +4,7 @@ import { IDLE_PAUSED_WORDS } from "./idle-pause.js";
 import { type EndData, KINDS, toolCalls } from "./runner/journal-kinds.js";
 import { HOST_PHASE, isUserEntry, originMatcher } from "./timeline/index.js";
 import type { EntryLike } from "./timeline/timeline.js";
+import { TEAM_TOOL } from "./team.js";
 import { WAKE_TOOL } from "./wake-names.js";
 import { isObject } from "./validate.js";
 
@@ -32,6 +33,10 @@ export const startsTurn = (entry: Row): boolean =>
 
 /** Whether the run ever set a wake on itself. */
 export const everWoke = (entries: readonly Row[]): boolean => [...toolCalls(entries, WAKE_TOOL).args.values()].some((args) => isObject(args) && args.action === "set");
+
+/** Whether the run ever started a worker: until the last one is told, their news opens it as a wake of its own does
+ *  (team-workers.ts teamWake). */
+export const everLed = (entries: readonly Row[]): boolean => [...toolCalls(entries, TEAM_TOOL).args.values()].some((args) => isObject(args) && args.action === "start");
 
 /** A provider's words that a budget, a credit or a quota is used up, whatever status they come with. */
 const USED_UP = /\b(?:budget|credits?|quota|billing|insufficient[_ ](?:funds|balance|quota)|spend(?:ing)? limit|usage limit)\b/i;
