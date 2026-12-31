@@ -84,15 +84,23 @@ test("two exits at one look open one turn", async t => {
   assert.match(wakes[0].target.wake.reason, /process 1 ended.*process 2 ended/s);
 });
 
-test("time runs from the original turn and the last save follows the kill", async t => {
-  const one = await world(t, { seconds: 60 });
+for (const unread of [false, true]) test("the last save follows the kill and the deadline report " + (unread ? "names both processes when listing fails" : "preserves an independent exit"), async t => {
+  const one = await world(t, { seconds: 60, count: 2 });
   assert.ok(one.kept);
   for (let n = 0; n < 11; n++) await one.look();
   one.write();
-  await one.look();
-  assert.deepEqual(one.signals, ["p0"]);
+  let looks = 0, list = one.account.overrides["process.list"];
+  one.account.overrides["process.list"] = () => {
+    if (++looks === 1) setTimeout(() => Object.assign(one.list[1], { running: false, exitCode: 7 }), 50);
+    if (unread && looks === 3) throw new Error("report list unavailable");
+    return list();
+  };
+  await one.look(4800);
+  assert.deepEqual(one.signals, ["p0", "p1"]);
   assert.equal(one.text("report.txt"), "last report");
-  assert.match((await one.wakes())[0].target.wake.reason, /time limit/);
+  const words = (await one.wakes())[0].target.wake.reason;
+  assert.match(words, unread ? /process 1 stopped at its time limit/ : /process 1 ended: stopped at its time limit/);
+  assert.match(words, unread ? /process 2 was cut off/ : /process 2 ended: exited with code 7/);
   one.gone();
 });
 

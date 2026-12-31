@@ -127,7 +127,7 @@ function commandsOn(client: ComputerClient) {
 }
 type Line = ReturnType<typeof commandsOn>;
 const listed = async (line: Line) => (await line.list()).filter(p => p.argv[3] === "agentrun-background" && /^[1-9][0-9]*$/.test(p.argv[4] ?? ""))
-  .map(p => ({ id: p.argv[4]!, startedAt: p.startedAt, handle: p.handle, running: p.running }));
+  .map(p => ({ id: p.argv[4]!, startedAt: p.startedAt, handle: p.handle, running: p.running, signal: p.signal, exitCode: p.exitCode }));
 export async function runningCommands(client: ComputerClient, now: number, seconds: number, previous?: Commands) {
   const programs = await listed(commandsOn(client));
   return programs.filter(p => p.running).map(({ id, startedAt }) => ({
@@ -428,10 +428,10 @@ async function tick(w: Watch, by?: number) {
   let stop = stopOf(early, stopOf(w.stop, next.commands!.stop));
   const line = commandsOn(w.client);
   const hands = { processes: line } as Hands;
-  const programs = await listed(line);
+  const live = (await listed(line)).filter(p => p.running && items.some(item => programKey(item) === programKey(p)));
   const checked = await store.sealedKeys.clock();
   if (checked > row.until) return lost();
-  const live = programs.filter(p => p.running && items.some(item => programKey(item) === programKey(p)));
+  const waitUntil = performance.now() + (deadline - checked);
   // A timer dispatched at the exact deadline usually runs a few milliseconds
   // late. Reserve the save just before it and wait out the remainder.
   const ending = stop || by !== undefined || deadline - checked <= 300;
@@ -446,12 +446,10 @@ async function tick(w: Watch, by?: number) {
   w.row = marked;
   stop = marked.commands!.stop;
   const saving = new Set(marked.commands!.saving);
-  const killed = live.filter(p => saving.has(programKey(p)));
-  const cut = new Set(killed.map(programKey));
   const remaining = items.filter(p => !saving.has(programKey(p)));
   const done = items.filter(p => saving.has(programKey(p)));
   if (!stop && by === undefined && ending && deadline > checked) {
-    await new Promise(resolve => setTimeout(resolve, deadline - checked));
+    while (performance.now() < waitUntil) await new Promise(resolve => setTimeout(resolve, waitUntil - performance.now()));
     const confirmed = await changeWatch(store, id, marked, checked, current => current);
     if (!confirmed) return lost();
     w.row = confirmed;
@@ -460,34 +458,40 @@ async function tick(w: Watch, by?: number) {
   const limit = Math.max(1, Math.min(FINISH - 250, (by ?? Infinity) - Date.now() - 100));
   const kill = async (targets: typeof live) => {
     const keys = new Set(targets.map(programKey));
+    if (!keys.size) return keys;
     const settledBy = Date.now() + Math.min(1000, Math.floor(limit / 2));
     await bounded(limit, (async () => {
       await Promise.all(targets.map(p => line.signal(p.handle, "KILL")));
-      // The signal's acknowledgement can precede the last write to the log.
-      while ((await listed(line)).some(p => p.running && keys.has(programKey(p)))) {
+      // KILL also succeeds on an already exited program. Keep an unreadable end among the targets.
+      for (;;) {
+        const after = await listed(line).catch(() => undefined);
+        for (const p of after ?? []) {
+          if (!p.running && (p.signal ? p.signal !== "KILL" : p.exitCode != null && p.exitCode !== 137)) keys.delete(programKey(p));
+        }
+        if ((after && !after.some(p => p.running && keys.has(programKey(p)))) || Date.now() >= settledBy) break;
         await new Promise(resolve => setTimeout(resolve, 25));
-        if (Date.now() >= settledBy) break;
       }
     })());
+    return keys;
   };
-  if (killed.length) await kill(killed);
+  const cut = await kill(live.filter(p => saving.has(programKey(p))));
   armBackground(hands);
   const told = new Set(row.commands!.told);
   const exits = async (group: Program[]) => (await lookBackground(hands, told, backgroundAhead(w.redact.heldValues?.() ?? []), now))
     ?.filter(end => group.some(p => programKey(p) === end.key));
-  const hostWords = async (group: Program[], targets: typeof live) => {
-    for (const p of targets) told.add(programKey(p));
+  const hostWords = async (group: Program[], stopped: Set<string>) => {
+    for (const key of stopped) told.add(key);
     const ended = group.filter(p => !told.has(programKey(p)));
     const own = ended.length ? await exits(ended) : [];
     return [own?.length ? backgroundWords(own, w.redact) : interrupted(ended),
-      ...targets.map(p => `Background process ${p.id} was stopped by the host.`)].filter(Boolean).join("\n");
+      ...group.filter(p => stopped.has(programKey(p))).map(p => `Background process ${p.id} was stopped by the host.`)].filter(Boolean).join("\n");
   };
-  const ends = stop || by !== undefined ? [] : await exits(done);
-  const said = ends?.map(end => cut.has(end.key) ? { ...end, how: "stopped at its time limit" } : end);
-  const words = stop === "host" ? await hostWords(done, killed)
-    : said?.length ? backgroundWords(said, w.redact)
-    : !stop && by === undefined && cut.size ? done.map(p => `Background process ${p.id} stopped at its time limit.`).join("\n")
-    : interrupted(done);
+  const report = !stop && by === undefined;
+  const said = (report ? await exits(done) : [])?.map(end => cut.has(end.key) ? { ...end, how: "stopped at its time limit" } : end);
+  const unread = report ? done.filter(p => !said?.some(end => end.key === programKey(p))) : [];
+  const words = stop === "host" ? await hostWords(done, cut)
+    : [said?.length ? backgroundWords(said, w.redact) : "", ...unread.map(p =>
+      cut.has(programKey(p)) ? `Background process ${p.id} stopped at its time limit.` : interrupted([p]))].filter(Boolean).join("\n") || interrupted(done);
   const beforeSave = await store.sealedKeys.clock();
   const current = await readKept(settings, id);
   if (beforeSave >= marked.until || current?.commands?.owner !== marked.commands!.owner ||
@@ -528,10 +532,9 @@ async function tick(w: Watch, by?: number) {
     // The other command could write to a file already copied. Stop it
     // before the last pass, sharing the first copy's time allowance.
     const host = stopOf(w.stop, w.row.commands?.stop) === "host";
-    const targets = host ? (await listed(line)).filter(p => p.running && remaining.some(item => programKey(item) === programKey(p)))
-      : live.filter(p => !cut.has(programKey(p)));
-    if (targets.length) await kill(targets);
-    const rest = host ? await hostWords(remaining, targets) : interrupted(remaining);
+    const targets = (host ? await listed(line) : live).filter(p => p.running && remaining.some(item => programKey(item) === programKey(p)));
+    const stoppedKeys = await kill(targets);
+    const rest = host ? await hostWords(remaining, stoppedKeys) : interrupted(remaining);
     at = await store.sealedKeys.clock();
     if (at >= w.row.until) return lost();
     const last = await changeWatch(store, id, w.row, at, (current, commands) =>
