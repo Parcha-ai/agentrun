@@ -182,8 +182,8 @@ const TOOL_QUOTA_FIELDS: Json = {
 
 const FACTORY_SCOPE = {
   name: "scope", in: "query", required: false,
-  description: "active includes nonterminal executions and continuable stopped turns, including archived runs. review selects unarchived escalations and failures. needs_person lists unarchived waits for input, broken turns, paused workflows, failures, escalations and completed runs with a missed wake. It excludes deliberate stops and runs a wake can still open. With needs_person, `failed_since` leaves out failures from before a time. All scopes exclude imports and use keyset cursors bound to scope, agent, revision, label and `failed_since`. Cannot combine with status or archived. Page limit defaults to 50 (maximum 100). Omit scope for the ordinary history listing.",
-  schema: { enum: ["active", "review", "needs_person"] },
+  description: "active includes nonterminal executions and continuable stopped turns, including archived runs. review selects unarchived escalations and failures. needs_person lists unarchived waits for input, broken turns, paused workflows, failures, escalations and completed runs with a missed wake. It excludes deliberate stops and runs a wake can still open. wake_missed lists the unarchived completed runs whose latest wake was missed (`wake_missed`), and that no wake can still open. needs_person and wake_missed can answer a short or empty page with a `next_cursor`: read on until it is null. With needs_person, `failed_since` leaves out failures from before a time. A server without a scope refuses it with 400. All scopes exclude imports and use keyset cursors bound to scope, agent, revision, label and `failed_since`. Cannot combine with status or archived. Page limit defaults to 50 (maximum 100). Omit scope for the ordinary history listing.",
+  schema: { enum: ["active", "review", "needs_person", "wake_missed"] },
 };
 /** runfailedsince/1: the needs_person scope's floor on a failed run's end. */
 const FAILED_SINCE_PARAMETER: Json = {
@@ -6104,7 +6104,7 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
     },
   },
   RunList: {
-    wake_unreadable: { type: "array", items: ref("schemas/Id"), description: "Run IDs omitted from needs_person because a wake could not be checked. When present, the result is incomplete. Retry the request.", "x-agentrun-serve": "factory/1" },
+    wake_unreadable: { type: "array", items: ref("schemas/Id"), description: "Run IDs omitted from needs_person or wake_missed because a wake could not be checked. When present, the result is incomplete. Retry the request.", "x-agentrun-serve": "factory/1" },
     scope: { ...FACTORY_SCOPE.schema, description: "Present only for a scoped factory list.", "x-agentrun-serve": "factory/1" },
     observed_at: { type: "string", format: "date-time", description: "When this scoped read began. Each run is a consistent snapshot; pages are not one frozen snapshot. Re-read from the first page to discover newer admissions.", "x-agentrun-serve": "factory/1" },
     working: {
