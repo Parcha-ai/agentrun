@@ -19,14 +19,16 @@ const { DATA_ENV } = await import("../dist/server-fs.js");
 const { openAsk } = await import("../dist/runner/loop/turn-messages.js");
 const { runTimeline } = await import("../dist/store-reads/journal.js");
 const { journalRecords } = await import("../dist/runner/journal-reader.js");
+const { RunFinal, STOPPED_WHILE_SENDING } = await import("../dist/store/store.js");
 const { BACKGROUND_CONTEXT: ctx } = await import("@earendil-works/chord/context");
 after(closeOpenSessions);
 
 /** The run parks (`rest`: a call that needs an approval, a question, its cap, no fresh usage) with a person's message its
  *  program could not use yet, sent while the turn worked ("before"), as the run went to rest ("park") or once it rested ("after"). `lost`: the runner
  *  the message woke is lost. `atOnce`: the answer comes right behind the message. `second`: another message waits behind it, sent at once or, `second: "rested"`, when the run has parked again. Then what the rest waits
- *  for comes (`refuses`: the program never takes the first message as a steer): an `answer` (approve, deny), a cancel or a stop, a raise, the next message. */
-async function restPlay(t, harness, { rest, when, lost = false, atOnce = false, second = lost, answer = "approve", refuses = false }) {
+ *  for comes (`refuses`: the program never takes the first message as a steer): an `answer` (approve, deny), a cancel or a stop, a raise, the next message. A run its stop ended has one more message (`next`), with
+ *  `other` from another runner. `behind`: that message is sent right behind the stop. */
+async function restPlay(t, harness, { rest, when, lost = false, atOnce = false, second = lost, answer = "approve", refuses = false, other = false, behind = false }) {
   const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "message-at-approval-"));
   const opened = await stores({ runners: 2, t });
   const { server } = opened;
@@ -117,6 +119,7 @@ async function restPlay(t, harness, { rest, when, lost = false, atOnce = false, 
       // What a message of a turn stopped at work is marked with: none at a run that rested.
       marked: has("stopped before any work").at(-1),
       rows: (await server.commands(RUN, 0)).filter((one) => one.kind === "steer").map((one) => (one.takenAt === null ? "waiting" : one.refused === null ? "taken" : "named")),
+      refused: (await server.commands(RUN, 0)).find((one) => one.body.text === WORDS)?.refused ?? null,
       order: has(WORDS).at(-1) && has(SECOND).at(-1) ? llm.seen.at(-1).indexOf(WORDS) < llm.seen.at(-1).indexOf(SECOND) : undefined,
       // The file is not there: a call that ran says so, one declined or withdrawn does not.
       ran: (await runTimeline(server, RUN, ctx)).filter((one) => one.kind === "tool_result" && /ENOENT|no such file/i.test(JSON.stringify(one))).length,
@@ -142,6 +145,16 @@ async function restPlay(t, harness, { rest, when, lost = false, atOnce = false, 
   }
   if (second) await send(SECOND, "m-second");
   if (atOnce) await decide();
+  const sendNext = async () => {
+    try {
+      await send(SECOND, "m-second");
+    } catch (error) {
+      if (!(error instanceof RunFinal)) throw error;
+      await server.runs.reopen(RUN, { kind: "steer", body: { text: SECOND, message_id: "m-second" } });
+      await server.flush?.();
+    }
+  };
+  if (behind) await sendNext();
   if (!atOnce) {
     if (when === "after" || second) await until(() => claims > first + (lost ? 1 : 0), "the message wakes the run");
     // A run that wakes again and again does so within a second.
@@ -155,11 +168,14 @@ async function restPlay(t, harness, { rest, when, lost = false, atOnce = false, 
   else if (rest === "cap") await sendCommand(server, RUN, { kind: "raise", body: { capUsd: 50 } });
   else if (!atOnce) await send(SECOND, "m-second");
   await server.flush?.();
-  const end = await rests(["ended", "failed", "stopped"], "the run goes on");
+  const end = await rests(behind ? ["ended", "failed"] : ["ended", "failed", "stopped"], "the run goes on");
   const seen = { parked: parked.state, still, then: { end: end.state, ...(await look()) } };
   if (end.state === "stopped" && answer === "stop") {
-    await server.runs.reopen(RUN, { kind: "steer", body: { text: SECOND, message_id: "m-second" } });
-    await server.flush?.();
+    if (other) {
+      await runners[0].close();
+      startOne(1);
+    }
+    await sendNext();
     seen.next = { end: (await rests(["ended", "failed"], "the next message is answered")).state, ...(await look()) };
   }
   t.diagnostic(`${harness} ${JSON.stringify({ rest, when, lost, atOnce, second, answer, ...seen })}`);
@@ -233,10 +249,17 @@ for (const harness of Object.keys(PROGRAMS)) describe(`${harness}: a parked run 
     assert.deepEqual([then.end, then.ran, then.words, then.marked, then.booked, then.held, then.rows], ["ended", 0, 1, 0, then.sent, 0, ["taken"]]);
   });
   // A question ends its turn: the message is the next one, and the stop is that turn's.
-  test("question, a stop right behind the message: the message stays stopped, and the next one's request carries it, once, as stopped", { timeout: 120_000 }, async (t) => {
-    const { then, next } = await restPlay(t, harness, { rest: "question", when: "after", atOnce: true, answer: "stop" });
-    assert.deepEqual([then.end, then.sent, then.booked, then.held, then.rows], ["stopped", 1, 1, 0, ["taken"]]);
-    assert.deepEqual([next.end, next.sent, next.booked, next.held, next.words, next.second, next.order, next.marked, next.rows], ["ended", 2, 2, 0, 1, 1, true, 1, ["taken", "taken"]]);
+  for (const other of harness === "pi" ? [false, true] : [false]) test(`question, a stop right behind the message: the message stays stopped, and the next one's request${other ? ", from another runner," : ""} carries it, once, as stopped`, { timeout: 120_000 }, async (t) => {
+    const { then, next } = await restPlay(t, harness, { rest: "question", when: "after", atOnce: true, answer: "stop", other });
+    // A stop that overtakes the message on its way to the program refuses it, in words of its own: no request carries it.
+    const had = then.refused === STOPPED_WHILE_SENDING ? 0 : 1;
+    assert.deepEqual([then.end, then.sent, then.booked, then.held, then.rows], ["stopped", 1, 1, 0, [had ? "taken" : "named"]]);
+    assert.deepEqual([next.end, next.sent, next.booked, next.held, next.words, next.second, next.marked, next.rows.at(-1)], ["ended", 2, 2, 0, had, 1, had, "taken"]);
+    if (had) assert.ok(next.order, "the stopped message stands before the next one");
+  });
+  if (harness === "pi") test("question, a stop right behind the message and another message right behind the stop: one request, the first as stopped and the second as it was sent", { timeout: 120_000 }, async (t) => {
+    const { then } = await restPlay(t, harness, { rest: "question", when: "after", atOnce: true, answer: "stop", behind: true });
+    assert.deepEqual([then.end, then.sent, then.booked, then.held, then.words, then.second, then.order, then.marked, then.rows], ["ended", 2, 2, 0, 1, 1, true, 1, ["taken", "taken"]]);
   });
   for (const atOnce of [false, true]) test(`approval, the runner the message woke is lost, another message comes and a stop ${atOnce ? "right behind them" : "while both wait"}: the call never runs and each message is asked once`, { timeout: 120_000 }, async (t) => {
     const { then } = await restPlay(t, harness, { rest: "approval", when: "after", lost: true, atOnce, answer: "stop" });
