@@ -865,9 +865,10 @@ export class FolderSync {
 			unsaved.set(path, { size: entry.size, mtimeMs: entry.mtimeMs });
 		};
 
-		// A directory listed with nothing under it may be one its user can't read: files.list keeps such a directory but not
-		// what it holds. Then what is under it is unknown, so it is left out, saved before or not. Asked for where the manifest
-		// holds something under it, or its mode shuts someone out: anybody can read any other.
+		// A directory listed with nothing under it may be one its user can't read, or one that can't be listed: files.list
+		// keeps such a directory but not what it holds. Then what is under it is unknown, a saved file moved into it too, so it
+		// is left out, saved before or not. Each is asked for once, whatever its mode, and again once its mode or time changes
+		// or while the manifest holds something under it.
 		const parents = (entries: Iterable<[string, { type: string }]>) => new Set([...entries].filter(([, entry]) => entry.type !== "symlink").map(([path]) => parentOf(path)));
 		const [holdsNow, heldBefore] = [parents(listed), parents(manifest)];
 		// Listed with something in it, a link or a name no sink takes included: the listing read it, so it is not looked at.
@@ -877,7 +878,7 @@ export class FolderSync {
 		const emptied = new Map<string, string>();
 		const asked: [string, number | undefined][] = [];
 		for (const [path, entry] of listed) {
-			if (entry.type !== "dir" || wasRead.has(path) || closed.has(path) || (!heldBefore.has(path) && !shutsOut(entry.mode))) continue;
+			if (entry.type !== "dir" || wasRead.has(path) || closed.has(path)) continue;
 			const now = `${entry.mode} ${entry.mtimeMs}`;
 			if (heldBefore.has(path) || this.#empty.get(path) !== now) asked.push([path, heldBefore.has(path) ? undefined : entry.mode]);
 			emptied.set(path, now);
