@@ -1375,7 +1375,7 @@ export class HostedProvider implements ComputerProvider {
 				// What the vendor gave it, from this read of it running, as a fresh create answers it (#prepare): a retry, or
 				// another instance's computer adopted, is priced by the same figures.
 				if (attached.ok) return ok({ id: attached.value.id, name: attached.value.name, ...(attached.value.notes ? { notes: attached.value.notes } : {}), ...(machine.resources ? { resources: machine.resources } : {}) });
-				if (attached.error.code === "aborted" || attached.error.code === "stale") return attached;
+				if (attached.error.left || attached.error.code === "aborted" || attached.error.code === "stale") return attached;
 				// Its daemon is not up yet, or not yet as declared (a desktop whose display the first create is still
 				// starting): the first create is still making it. A refusal that holds past createMs is exists.
 				last = attached.error;
@@ -2289,6 +2289,9 @@ export class HostedProvider implements ComputerProvider {
 		if (folder === undefined) return drift.length === 0 ? { ...ok(notes), ...said } : this.#fail("refused", `it did not match its spec: ${drift.join("; ")}`);
 		const mount = await readMount(current.client, folder, { name, timeoutMs: this.#timeouts.helloMs, ...(signal ? { signal } : {}) });
 		ended("inside.mount");
+		// An existing computer may still have unsaved writes. Pass the save failure straight
+		// through attach and a repeated create, leaving the machine in place for its caller.
+		if (!mount.ok && mount.saveFailed && !starting) return { ok: false, error: { ...mount.error, left: true } };
 		// What the rest of the check found stands, whether or not the folder's helper answered in time.
 		if (!mount.ok) return mount.error.code === "not_ready" && drift.length > 0 ? this.#fail("refused", `it did not match its spec: ${drift.join("; ")}`) : mount;
 		const mismatch = mountDrift(folder.expected, mount.value);
@@ -2866,7 +2869,7 @@ export class HostedProvider implements ComputerProvider {
 		if (drifted.length === 0) {
 			if (!archil) return ok(connection);
 			const synced = syncingClient(connection.client, archilSync(connection.client, onSaveFailed));
-			return ok({ ...connection, client: archil === true ? synced : sharedCommands(synced, archil) });
+			return ok({ ...connection, client: archil === true ? synced : sharedCommands(synced, archil, this.#timeouts.helloMs) });
 		}
 		await connection.close();
 		return stood(this.#fail("refused", `the daemon in ${ref.name} does not match this provider: ${drifted.join("; ")}`), "other");
@@ -3035,6 +3038,7 @@ export class HostedProvider implements ComputerProvider {
 				const want = { ...runsAs, ...(daemonVersion === undefined ? {} : { daemonVersion }) };
 				const inside = await this.#checkInside(opened.value, name, network, false, want, signal, folder);
 				// What was found before stands, whether or not the folder's helper answered in time.
+				if (!inside.ok && inside.error.left) return inside;
 				if (!inside.ok && inside.error.code !== "refused" && !(inside.error.code === "not_ready" && found.length > 0)) return inside;
 				if (!inside.ok) found.push(inside.error.message.replace(/^it did not match its spec: /, ""));
 				else {

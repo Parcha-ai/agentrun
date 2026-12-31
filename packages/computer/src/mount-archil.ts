@@ -13,6 +13,7 @@ import { readFileSync } from "node:fs";
 import { posix } from "node:path";
 import { unanswered } from "./client.js";
 import { WORK } from "./drift.js";
+import { bounded, untilAborted } from "./hosted/process.js";
 import { EPOCH_LABEL, epochOf, RUN_LABEL, runProblem } from "./labels.js";
 import { type MountReadBack, type MountSpec, readBackOf, type SharedDisk, checkMount, WORKSPACE } from "./mount.js";
 import type { ComputerClient, DaemonMethod, DaemonMethods } from "./protocol.js";
@@ -847,10 +848,15 @@ function sharedTable(rows: string[][], mount: SharedDisk): boolean {
 
 /** Read through computerd as the tool user, also on a re-opened connection. Keep the checks outside
  * syncingClient so even a failed sync or nonzero command cannot mask a disappearing mount. */
-export function sharedCommands(client: ComputerClient, mount: SharedDisk): ComputerClient {
-	async function mounted(): Promise<Result<boolean>> {
-		const read = await client.call("files.read", { path: "/proc/self/mounts" });
-		if (!read.ok) return read;
+export function sharedCommands(client: ComputerClient, mount: SharedDisk, timeoutMs = 30_000): ComputerClient {
+	const unknown = "It is not known whether the shared disk is mounted.";
+	async function mounted(stop?: AbortSignal): Promise<Result<boolean>> {
+		const signal = bounded(timeoutMs, stop);
+		if (stop?.aborted) return fail("aborted", unknown);
+		const pending = client.call("files.read", { path: "/proc/self/mounts" }, { signal }).catch(() => fail("refused", "The mount table could not be read."));
+		const read = await untilAborted(pending, [signal]);
+		if (!read || signal.aborted) return fail(stop?.aborted ? "aborted" : "timeout", unknown);
+		if (!read.ok) return failAs(read.error, `${unknown} ${read.error.message}`, read.error.code === "stale" ? "refused" : read.error.code);
 		if (!read.value.eof) return fail("limit", "The mount table was incomplete.");
 		return ok(sharedTable(Buffer.from(read.value.data, "base64").toString().split("\n").map(line => line.split(" ")), mount));
 	}
@@ -860,14 +866,14 @@ export function sharedCommands(client: ComputerClient, mount: SharedDisk): Compu
 			if (method.startsWith("files.") || method.startsWith("tar.")) {
 				const answer = await client.call(method, params, options);
 				if (answer.ok) return answer;
-				const check = await mounted();
+				const check = await mounted(options?.signal);
 				if (!check.ok) return check;
 				return check.value ? answer : fail("stale", "The shared disk is not mounted on this computer.");
 			}
 			if (!start && !ENDING.has(method)) return client.call(method, params, options);
 			if (start) {
-				const before = await mounted();
-				if (!before.ok) return before;
+				const before = await mounted(options?.signal);
+				if (!before.ok) return failAs(before.error, `${before.error.message} The command did not start.`);
 				if (!before.value) return fail("stale", "The folder is not mounted on this computer. The command did not start.");
 			}
 			const request = start && !("cwd" in params && params.cwd) ? { ...params, cwd: `${WORKSPACE}/${mount.cwd}` } : params;
@@ -877,8 +883,10 @@ export function sharedCommands(client: ComputerClient, mount: SharedDisk): Compu
 				if (method === "process.read" && !(answer.value as DaemonMethods["process.read"]["result"]).exited) return answer;
 				if (method === "process.wait" && (answer.value as DaemonMethods["process.wait"]["result"]).running) return answer;
 			}
-			const after = await mounted();
-			if (!after.ok) return failAs(after.error, "The mount could not be checked. What the command wrote last may be missing.");
+			// Even a cancelled command may have written files. Give its final read its own bound.
+			const stopped = options?.signal?.aborted || (!answer.ok && (answer.error.code === "aborted" || answer.error.code === "timeout"));
+			const after = await mounted(stopped ? undefined : options?.signal);
+			if (!after.ok) return failAs(after.error, `${unknown} What the command wrote last may be missing.`);
 			if (!after.value) return fail("stale", "The folder is no longer mounted. What the command wrote last may be missing.");
 			return answer;
 		},
@@ -901,7 +909,7 @@ export function archilReadBack({ mounts, epoch, served, recorded }: { mounts: st
 	const [source = "", , type = ""] = at;
 	if (type !== "fuse.archil") return { other: `a ${type} mount of ${source} at ${WORKSPACE}, not an Archil mount` };
 	if (recorded?.shared) {
-		if (!served || !sharedTable(rows, recorded)) return { other: "the shared Archil disk, its protections or its sync server is missing" };
+		if (!sharedTable(rows, recorded)) return { other: "the shared Archil disk or its protections are missing" };
 		return readBackOf({ ...recorded, token: "" }, epoch);
 	}
 	if (/:\/(?:\[[a-z0-9-]+\])?$/.test(source)) return { other: "an Archil disk root without a shared mount label" };
@@ -1060,7 +1068,8 @@ export function mountDrift(expected: MountReadBack, read: MountReadBack | undefi
  * What a computer holds at /workspace, read back through its computerd, under `epoch`, the computer's label, each call
  * bounded by timeoutMs and the signal: its mount table first. For a recorded synced folder, nothing may be mounted
  * there, and /workspace must be a directory (never a link) of the computer's user, the owner of its home (WORK); else
- * it is one in words. For any other, whether the resident serve answers a sync (an Archil mount's exclusive). A sync
+ * it is one in words. A shared disk is identified by the table alone. A failed save on it is reported separately.
+ * For an exclusive folder, whether the resident serve answers a sync determines its hold. A sync
  * with no answer within the bound says nothing of the hold, so it is never read as one: it fails, code not_ready, unless
  * the mount table alone already shows another mount than the one expected, which is read back as it is.
  */
@@ -1068,7 +1077,7 @@ export async function readMount(
 	client: ComputerClient,
 	{ mount, epoch, expected }: RecordedFolder,
 	{ name, timeoutMs, signal }: { name: string; timeoutMs: number; signal?: AbortSignal },
-): Promise<Result<MountReadBack | undefined>> {
+): Promise<Result<MountReadBack | undefined> & { saveFailed?: true }> {
 	const bounded = () => (signal ? AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]) : AbortSignal.timeout(timeoutMs));
 	const table = await client.call("files.read", { path: "/proc/self/mounts" }, { signal: bounded() });
 	if (!table.ok) {
@@ -1078,7 +1087,14 @@ export async function readMount(
 	const mounts = Buffer.from(table.value.data, "base64").toString("utf8");
 	if (mount?.kind === "archil" && mount.shared) {
 		if (!table.value.eof) return fail("limit", "The mount table was incomplete.");
-		if (!mounts.split("\n").some(line => line.split(" ")[1] === WORKSPACE)) return ok(undefined);
+		const read = archilReadBack({ mounts, epoch, served: false, recorded: mount });
+		if (mountDrift(expected, read).length) return ok(read);
+		const synced = await client.call("mount.sync", {}, { signal: bounded() });
+		if (signal?.aborted) return fail("aborted", `the sync in ${name} was aborted`);
+		if (synced.ok && synced.value.exitCode === 0) return ok(read);
+		const late = !synced.ok && (synced.error.code === "aborted" || synced.error.code === "timeout");
+		const why = synced.ok ? `archil sync exited ${synced.value.exitCode}` : withoutTokens(synced.error.message);
+		return { ...fail(late ? "not_ready" : "refused", `The shared disk save failed (${why}).`), saveFailed: true };
 	}
 	if (mount?.kind === "sync") {
 		const mounted = archilReadBack({ mounts, epoch, served: false });

@@ -6081,7 +6081,7 @@ test("the checkout's removal tried again through the computer the run's folder i
   assert.equal(lines.filter((line) => line.startsWith("the run's checkout stayed in its folder: ")).length, 1, lines.join("\n"));
 });
 
-test("a sandbox too busy to sleep ends at the keep deadline and the run says why it has a new one", async t => {
+test("on a host that can sleep, a sandbox too busy to sleep ends at the keep deadline and the run says why it has a new one", async t => {
   const one = await server({ ...SANDBOX, parks: "pause" });
   const { provider } = one.account;
   const release = provider.release;

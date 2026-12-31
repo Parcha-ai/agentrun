@@ -1215,7 +1215,7 @@ test("explicit remount reports ended background programs once, with no helper ou
 	assert.deepEqual(notes, [{ computer: SELF.name, note: "Background programs were ended." }]);
 });
 
-test("a sleep that ended programs before sync failed reports the note once and the sync error separately", async () => {
+test("on a host that can sleep, a sleep that ended programs before sync failed reports the note once and the sync error separately", async () => {
 	const root = fakeRoot({ checkin: { exitCode: 4, output: "Background programs were ended.\nshared disk sync failed" } });
 	const notes = [];
 	const result = await archilRelease({ root, shared: true, timeoutMs: 1000, onNote: note => notes.push(note) });
@@ -1223,3 +1223,49 @@ test("a sleep that ended programs before sync failed reports the note once and t
 	assert.match(result.error.message, /shared disk sync failed/);
 	assert.doesNotMatch(result.error.message, /Background programs/);
 });
+
+test("a shared disk reads back from its table even when sync failed", () => {
+	const { token, ...recorded } = { ...base, shared: true, cwd: "agents/a1" };
+	const mounts = [base.disk + " /workspace fuse.archil rw,nodev,nosuid", base.disk + " /workspace/repos fuse.archil ro,nodev,nosuid"].join("\n");
+	assert.deepEqual(archilReadBack({ mounts, recorded, served: false, epoch: 3 }), { ...recorded, epoch: 3, exclusive: false });
+});
+
+for (const stage of ["before", "cancel before", "after", "after abort", "after timeout", "file failure"]) {
+	test(`a hung shared mount read is bounded (${stage})`, async t => {
+		const { sharedCommands } = await import("../dist/mount-archil.js");
+		const stop = new AbortController();
+		const after = stage.startsWith("after");
+		const file = stage === "file failure";
+		let calls = 0;
+		let readSignal;
+		const client = sharedCommands({ async call(method, params, options) {
+			if (method !== "files.read") {
+				calls++;
+				if (file) return fail("not_found", "no file");
+				if (stage === "after abort" || stage === "after timeout") {
+					stop.abort();
+					return fail(stage === "after abort" ? "aborted" : "timeout", "stopped");
+				}
+				return ok({ exitCode: 0 });
+			}
+			if (after && !calls) {
+				const lines = [base.disk + " /workspace fuse.archil rw,nodev,nosuid", base.disk + " /workspace/repos fuse.archil ro,nodev,nosuid"];
+				return ok({ data: Buffer.from(lines.join("\n")).toString("base64"), eof: true });
+			}
+			readSignal = options?.signal;
+			if (readSignal?.aborted) return fail("aborted", "the read began cancelled");
+			if (stage === "cancel before") queueMicrotask(() => stop.abort());
+			return new Promise(() => {});
+		} }, { ...base, shared: true, cwd: "agents/a1" }, 25);
+		let timer;
+		const hung = new Promise(resolve => { timer = setTimeout(() => resolve(fail("refused", "the mount read never ended")), 500); });
+		t.after(() => clearTimeout(timer));
+		const call = file ? client.call("files.list", { path: "/workspace" }, { signal: stop.signal }) : client.call("exec.run", { argv: ["pwd"] }, { signal: stop.signal });
+		const { error } = await Promise.race([call, hung]);
+		assert.equal(calls, after || file ? 1 : 0);
+		assert.match(error.message, after ? /not known.*may be missing/i : file ? /not known/i : /command did not start/i);
+		assert.doesNotMatch(error.message, /not mounted|no longer mounted/i);
+		assert.equal(error.code, stage === "cancel before" ? "aborted" : "timeout");
+		assert.equal(readSignal.aborted, true);
+	});
+}

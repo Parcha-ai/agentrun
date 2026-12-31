@@ -3678,7 +3678,7 @@ test("shared commands on both first and fresh connections check the disk, start 
 	made(await provider.release(ref, "delete"));
 });
 
-test("shared delete and sleep end programs through the helper before the last sync, a busy sleep stays awake", async () => {
+test("on a host that can sleep, shared delete and sleep end programs through the helper before the last sync, a busy sleep stays awake", async () => {
 	const { folder, ...base } = MOUNT;
 	const notes = [];
 	let busy = true;
@@ -3702,7 +3702,7 @@ test("shared delete and sleep end programs through the helper before the last sy
 	assert.deepEqual(fake.rootRuns.filter(r => r.verb === "checkin").map(r => r.argv.slice(1)), Array(3).fill(["checkin", "end"]));
 });
 
-for (const programs of [1, 0]) test(`sleep of a shared computer with ${programs ? "a background program" : "no background programs"} reports exactly what ended`, async () => {
+for (const programs of [1, 0]) test(`on a host that can sleep, sleep of a shared computer with ${programs ? "a background program" : "no background programs"} reports exactly what ended`, async () => {
 	const { folder, ...base } = MOUNT;
 	const notes = [];
 	const { provider, fake } = setup({ descriptor: { ...FAKE_DESCRIPTOR, sharedMount: true }, sharedMount: true, onNote: n => notes.push(n) }, {
@@ -3717,7 +3717,7 @@ for (const programs of [1, 0]) test(`sleep of a shared computer with ${programs 
 	made(await provider.release(ref, "delete"));
 });
 
-test("a shared computer too busy to sleep keeps its own deadline and tells the caller when it ends", async () => {
+test("on a host that can sleep, a shared computer too busy to sleep keeps its own deadline and tells the caller when it ends", async () => {
 	const { folder, ...base } = MOUNT;
 	const notes = [];
 	const { provider, fake } = setup({ descriptor: { ...FAKE_DESCRIPTOR, sharedMount: true }, sharedMount: true, onNote: n => notes.push(n) }, {
@@ -3738,3 +3738,34 @@ test("a shared computer too busy to sleep keeps its own deadline and tells the c
 	assert.ok(result.error.message.includes(`stays awake until its deadline at ${deadline}`), result.error.message);
 	assert.deepEqual(notes[0], { computer: ref.name, note: result.error.message });
 });
+
+for (const operation of ["attach", "second create"]) {
+	for (const [what, change, words] of [
+		["sync exits nonzero", { syncExit: 17 }, /archil sync exited 17/i],
+		["sync returns an error", { served: false }, /no Archil sync server/],
+		["the disk is gone", { mounted: undefined, served: false }, /nothing is mounted/],
+	]) test(`shared disk on ${operation} when ${what} leaves the computer and its files in place`, async () => {
+		const { folder, ...base } = MOUNT;
+		const spec = { ...ARCHIL_SPEC, mount: { ...base, shared: true, cwd: "agents/a1" } };
+		const { provider, fake } = setup({ descriptor: { ...FAKE_DESCRIPTOR, sharedMount: true }, sharedMount: true }, { box: { reached: [] } });
+		const again = () => provider.create(spec, { requestId: "shared-save" });
+		const ref = made(await again());
+		const box = only(fake).box;
+		const original = box.mounted;
+		Object.assign(box, change);
+		const before = fake.syncs.length;
+		const read = () => operation === "attach" ? provider.attach({ id: ref.id }) : again();
+		const { error } = await read();
+		const gone = "mounted" in change;
+		assert.match(error.message, words);
+		assert.equal(error.code, gone ? "stale" : "refused");
+		if (!gone && operation === "second create") assert.equal(error.left, true);
+		assert.equal(fake.syncs.length - before, gone ? 0 : 1);
+		assert.deepEqual(fake.live().map(m => m.id), [ref.id]);
+		assert.deepEqual(fake.rootRuns.filter(r => r.verb === "checkin"), []);
+		if (!gone) assert.equal(box.mounted, original);
+		Object.assign(box, { mounted: original, served: true, syncExit: 0 });
+		assert.equal(made(await read()).id, ref.id);
+		made(await provider.release(ref, "delete"));
+	});
+}
