@@ -13,6 +13,7 @@ import { TOLD_AT_NEXT_OPENING } from "../dist/store/store.js";
 import { serverStoreOnTarget } from "./store-target.mjs";
 import { agent, follow, scratch, withEnv } from "./support.mjs";
 import { until } from "./trigger-support.mjs";
+import { ofType, PRIVATE_OK, receiver } from "./webhook-support.mjs";
 
 const server = serverOn(serverStoreOnTarget);
 const DESKTOP = { kind: "desktop", provider: "e2b" };
@@ -153,3 +154,17 @@ for (const [what, gone, told] of [["the wake that leads it is removed", ["first"
     assert.deepEqual(["Look at the second.", "How is it going?"].map((words) => said.filter((text) => text.includes(words)).length), [told, 1], JSON.stringify(said));
   });
 }
+
+test("a run that has already worked rests where its computer is refused, and its webhook says so as its read does", { timeout: 180_000 }, async (t) => {
+  const hook = await receiver(t);
+  const { api, asked } = await refusing(t, 0, 5, { ...PRIVATE_OK });
+  assert.equal((await api("PUT", "/settings/webhook", { url: hook.url })).status, 201);
+  const run = await asleep(api, "desk", [setIn()], { cap: 50, computer: DESKTOP });
+  asked.refuse = 1_000;
+  assert.equal((await api("POST", `/runs/${run}/messages`, { content: "How is it going?" })).status, 202);
+  const { pending } = await until(async () => { const now = await read(api, run); return now.pending?.computer_unavailable && now; }, 90_000, "it rests");
+  const told = () => ofType(hook.got, "run.needs_input").map(({ body }) => JSON.parse(body).data.pending);
+  await until(() => told().length > 0, 30_000, "its webhook");
+  const says = { kind: "stopped", broke_off: true, computer_unavailable: { reason: "capacity" } };
+  assert.deepEqual([told(), { kind: pending.kind, broke_off: pending.broke_off, computer_unavailable: pending.computer_unavailable }], [[says], says]);
+});

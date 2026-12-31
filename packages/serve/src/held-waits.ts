@@ -193,7 +193,9 @@ export class Waits {
     const kind = typeof card === "string" && WAIT_KINDS.has(card) ? card : view.state === "waiting" ? "question" : undefined;
     // A turn the run's model login stopped says why, as the read does (end-evidence.ts loginStopOf).
     const reason = kind === "stopped" ? (view.pending as { reason?: string }).reason : undefined;
-    const wait = kind === undefined ? undefined : ({ kind, ...(reason === undefined ? {} : { reason }), ...(pause === undefined ? {} : { pause }) } as NonNullable<RunNotice["pending"]>);
+    // Nor did a person stop one that broke off by itself, a computer that could not be started included.
+    const { broke_off, computer_unavailable } = (kind === "stopped" ? view.pending : {}) as NonNullable<RunNotice["pending"]>;
+    const wait = kind === undefined ? undefined : ({ kind, ...(reason === undefined ? {} : { reason }), ...(pause === undefined ? {} : { pause }), ...(broke_off ? { broke_off } : {}), ...(computer_unavailable ? { computer_unavailable } : {}) } as NonNullable<RunNotice["pending"]>);
     const notice: RunNotice = { run_id: row.id, agent_id: row.agentId, agent_name: await this.deps.agentName(row.agentId), status: "input_required", title: typeof view.title === "string" ? view.title : "", ...(wait ? { pending: wait } : {}) };
     if (!(await this.deps.toldAll(row.id, this.hearing().map((subscriber) => () => subscriber.tell(notice, wait, marker))))) return false;
     // A stop of a paused run moves nothing of its row: a paused one is read again at each change.

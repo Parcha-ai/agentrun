@@ -291,7 +291,9 @@ export function slackMessage(type: string, data: Record<string, unknown>, { agen
     const title = cut(str(data.title).trim(), TITLE_MAX);
     const kind = isObject(data.pending) ? str(data.pending.kind) : "";
     const login = kind === "stopped" && isObject(data.pending) ? str(data.pending.reason) : "";
-    const wait = type === "run.needs_input" ? (login ? `Its model login stopped its turn (\`${esc(login)}\`): it waits for a message.` : WAIT_WORDS[kind] ?? "It waits for a message from you.") : undefined;
+    const byItself = kind === "stopped" && isObject(data.pending) && data.pending.broke_off === true
+      ? data.pending.computer_unavailable ? "Its computer could not be started: it waits for a message." : "Its turn broke off by itself: it waits for a message." : undefined;
+    const wait = type === "run.needs_input" ? (login ? `Its model login stopped its turn (\`${esc(login)}\`): it waits for a message.` : byItself ?? WAIT_WORDS[kind] ?? "It waits for a message from you.") : undefined;
     const runId = str(data.run_id);
     const lines = [`${who} · run ${said}`, link(str(data.url), title || "Open the run"), ...(wait ? [wait] : [])];
     return {
