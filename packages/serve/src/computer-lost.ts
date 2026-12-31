@@ -37,6 +37,12 @@ export const lostBeforeCallWords = (why: string, replaced: boolean): string =>
 /** The answer of a call for which a new computer in place of the lost one could not be started. */
 export const noneInPlaceWords = (why: string): string => `The computer was lost, and a new one could not be started. This call did not run. Why: ${why}`;
 
+/** Why no new computer starts yet, or in this turn, once `failed` starts of one failed in a row (workspace/lost-starts.ts). */
+export const startPausedWords = (failed: number, seconds: number): string => `${failed} starts in a row failed. The next one may begin in ${seconds} s, and a call before then starts none.`;
+export const startsSpentWords = (failed: number): string => `${failed} starts in a row failed, so no more are tried in this turn. The next message or wake tries again.`;
+/** Why no new computer starts while the lost one, which had the run's folder mounted, may still be there. */
+export const LOST_ONE_STAYS_WORDS = "The lost computer has not ended yet, and the folder is used by one computer at a time. Try again shortly.";
+
 /** The answer of a call in flight when the connection to its computer died, while the computer itself may still be there: the
  *  claim connects to it again (workspace/computer-reconnect.ts), and the call is never sent twice. */
 export const cutInCallWords = (replaced: boolean): string =>

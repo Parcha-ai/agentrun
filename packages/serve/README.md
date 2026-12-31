@@ -5650,10 +5650,22 @@ lasting refusal put it to rest, a person's message to the lead (`POST /runs/{run
 typed in the lead's open terminal doesn't. A worker's file is copied into
 the lead's folder under `team/<worker>/`, at a place the server chooses, over nothing and through no link.
 
-At most 5 workers are open at once, 20 are started in all, and a team sends 200 messages. A lead with a spend cap gives
-each worker a cap that fits in what is left of it. A worker may list its team and message it, and starts nobody. A
-person's stop of the lead ends its workers. When a person messages a stopped worker, the lead can message it again.
-A stopped lead hears only about workers that finish after a person messages the lead again.
+**How large a team may be.** At most 5 workers are open at once, 20 are started in all, and a team sends 200 messages.
+Two settings of the server change the first two:
+
+| Setting | Most workers | Unset or empty | Allowed |
+|---|---|---|---|
+| `AGENTRUN_TEAM_OPEN` | open at once | 5 | a whole number from 1 to 30 |
+| `AGENTRUN_TEAM_STARTS` | started in all | 20 | a whole number from 1 to 60 |
+
+A team sends ten messages for each start it may make. With any other value the server starts with the usual number, and
+one line in its log (`event=team_setting`) names the setting, its bounds and the number in force. A run keeps the numbers
+it started with, in its refusals and in its tool's text: a change of a setting reaches runs started after the server's
+restart, and no runner needs the setting. A runner of an earlier version holds a run to 5, 20 and 200.
+
+A lead with a spend cap gives each worker a cap that fits in what is left of it. A worker may list its team and message it,
+and starts nobody. A person's stop of the lead ends its workers. When a person messages a stopped worker, the lead can
+message it again. A stopped lead hears only about workers that finish after a person messages the lead again.
 The lead's run says how many workers it started, as `team: {workers}`, and a
 worker's whose it is, as `team: {lead, name}`, on its own read and in the runs lists; a shared run says neither. A lead
 at rest says `waiting` beside `workers`: how many of them only their person can move on, once no other is at work.

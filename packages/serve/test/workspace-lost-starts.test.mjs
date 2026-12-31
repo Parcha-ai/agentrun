@@ -1,0 +1,408 @@
+// The starts of a new sandbox in place of a lost one that fail (computer-for-claim.ts remake, lost-starts.ts), with the
+// folder mounted and with it copied: which request and which mount credential each next one is asked for under, how long
+// it waits, how many there are in one turn, and what of them the run is billed. The provider answers a request by the
+// package's own rule (CreateRequests): one whose computer has ended is refused for good. The mount credential is the
+// real claim's (archil-claim.ts) at a loopback control plane.
+import assert from "node:assert/strict";
+import { randomBytes } from "node:crypto";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test } from "node:test";
+import { computerNameFor, readBackOf } from "@parcha/agentrun-computer";
+import { CreateRequests } from "../../computer/dist/create-requests.js";
+import { ARCHIL_API_KEY_ROW, archilClaim, archilWorkspace, computerForClaim, localWorkspace, runKey } from "../dist/workspace/index.js";
+import { archilMount } from "../dist/workspace/archil-claim.js";
+import { lostStartsKeyOf } from "../dist/store/lost-starts-key.js";
+import { lostStarts } from "../dist/workspace/lost-starts.js";
+import { sweepMountRevokes } from "../dist/workspace/mount-revoke-left.js";
+import { removeRunMountTokens } from "../dist/workspace/archil-mount-credential.js";
+import { sealColumn, sealedAt } from "../dist/store/seal.js";
+import { bookedIn } from "../dist/paid-calls.js";
+import { agentDiskStore, archilControlFake } from "./archil-control-fake.mjs";
+import { FakeArchilDisk } from "./fixtures/archil-fake.mjs";
+import { memoryIntervals } from "./memory-intervals.mjs";
+import { fakeComputer } from "./workspace-fake-computer.mjs";
+import { KINDS } from "./workspace-kinds-fixture.mjs";
+
+const T0 = 1_764_547_200_000;
+const REQUEST = `0123456789ab:${T0}:run-1`;
+const HELLO = { version: "0", os: "linux", kind: "linux", arch: "amd64", groups: ["exec", "files", "processes"] };
+const DISK = "dsk-0000000000000001";
+const STAT = ["files.stat", { path: "/workspace" }];
+const ok = (value) => ({ ok: true, value });
+const no = (code, message, more = {}) => ({ ok: false, error: { code, message, ...more } });
+
+function settingsOf() {
+  const rows = new Map();
+  const same = (key, was) => rows.has(key) && JSON.stringify(rows.get(key)) === JSON.stringify(was);
+  return {
+    rows,
+    get: async (key) => structuredClone(rows.get(key)),
+    put: async (key, value) => void rows.set(key, structuredClone(value)),
+    putIfAbsent: async (key, value) => structuredClone(rows.has(key) ? rows.get(key) : (rows.set(key, structuredClone(value)), value)),
+    replaceIf: async (key, was, value) => same(key, was) && (rows.set(key, structuredClone(value)), true),
+    removeIf: async (key, was) => same(key, was) && rows.delete(key),
+    remove: async (key) => void rows.delete(key),
+    all: async (filter) => [...rows].filter(([key]) => !filter?.prefix || key.startsWith(filter.prefix)).map(([key, value]) => ({ key, value: structuredClone(value) })),
+  };
+}
+
+/** `how`: "mounted" (Modal's sandbox, the folder mounted from the disk) or "copied" (Daytona's, the folder copied). */
+async function world(t, how, { control: controlOptions } = {}) {
+  const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "lost-starts-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const settings = settingsOf();
+  const intervals = memoryIntervals();
+  const clock = { now: T0 };
+  const store = { settings, computerIntervals: intervals, agents: { revision: async () => undefined } };
+  const said = { requests: [], made: [], ended: [], keys: [], most: 0, notes: [], log: [], fails: () => undefined, refuses: () => undefined, lose: (id) => id === "c1", releases: () => undefined };
+  const control = await archilControlFake(controlOptions);
+  t.after(() => control.close());
+  const live = new Map();
+  /** The meter's holds on the run's ledger that stand. */
+  const held = new Set();
+  const creates = new CreateRequests();
+  const vendor = how === "mounted" ? "modal" : "daytona";
+  const machine = () => fakeComputer(dir, how === "copied" ? { readBack: { kind: "sync", epoch: 3 } } : {});
+  const provider = {
+    id: vendor, version: "0",
+    capabilities: () => ({ lifetime: "janitor", maxLifetimeMs: 86_400_000 }),
+    check: () => [], prepareImage: async () => ok("prepared"), list: async () => ok([]),
+    create(spec, context) {
+      said.requests.push(context.requestId.slice(REQUEST.length));
+      said.keys.push(control.users.size);
+      return creates.create(spec, context, {
+        refuse: no,
+        make: async (name) => {
+          const refused = said.refuses(said.made.length);
+          if (refused) return refused;
+          const there = [...live.values()].find((one) => one.name === name);
+          if (there) return ok({ id: there.id, name });
+          const id = `c${said.made.length + 1}`;
+          said.made.push(id);
+          live.set(id, { id, name, computer: machine() });
+          return ok({ id, name });
+        },
+      });
+    },
+    async connect(ref) {
+      const cut = said.fails(ref.id, "connect");
+      if (cut) return cut;
+      return ok({
+        hello: HELLO, close: async () => {},
+        client: {
+          async call(method, params) {
+            const one = live.get(ref.id);
+            if (!one) return no("gone", "gone", { goneReason: "provider_deleted" });
+            if (said.lose(ref.id) && method === "files.stat") {
+              live.delete(ref.id);
+              creates.end(one.name);
+              return no("gone", "gone", { goneReason: "provider_deleted" });
+            }
+            return said.fails(ref.id, method) ?? one.computer.client.call(method, params);
+          },
+          close() {},
+        },
+      });
+    },
+    async attach({ id }) {
+      const cut = await said.fails(id, "attach");
+      if (cut) return cut;
+      const one = live.get(id);
+      if (!one) return no("not_found", `no computer ${id}`);
+      return ok({ id, name: one.name, spec: { image: "prepared", network: "none", mount: (await one.computer.readBack()).value } });
+    },
+    async release({ id }) {
+      const cut = said.releases(id);
+      if (cut) return cut;
+      const one = live.get(id);
+      if (one) creates.end(one.name);
+      live.delete(id);
+      said.ended.push(id);
+      return ok(undefined);
+    },
+  };
+  const local = localWorkspace(dir);
+  /** The run's claim `epoch`; `attempt` 1 begins a turn, a later one takes up the turn before it; `turn`: which one. */
+  const claim = async (epoch = 3, attempt = 1, turn = 1) => {
+    const signal = new AbortController();
+    const seal = randomBytes(32);
+    const archil = await archilClaim({
+      settings: { region: "aws-us-east-1", s3Url: "https://s3.green.us-east-1.aws.prod.archil.com" },
+      keys: { get: async (name) => (name === ARCHIL_API_KEY_ROW ? sealColumn(seal, sealedAt.sealedKey(name), "made-up-key") : undefined), clock: async () => clock.now },
+      sealKey: seal, signal: signal.signal, makeDisk: ({ disk }) => ({ id: disk }),
+      run: { agentId: "agent-1", launch: { diskId: DISK, kind: "agent" }, store: { settings: { ...agentDiskStore("agent-1", DISK).settings, putIfAbsent: settings.putIfAbsent, removeIf: settings.removeIf, all: settings.all, replaceIf: settings.replaceIf } } },
+      control: { baseUrl: control.baseUrl }, mount: { runId: "run-1", epoch, ttlMs: 86_400_000 }, log: (line) => said.log.push(line),
+    });
+    const mounted = new Proxy(local, { get: (target, key) => (key === "mountSpec" ? async () => ({ kind: "archil", disk: DISK, region: "aws-us-east-1", folder: "agents/agent-1/runs/run-1/work", token: await archil.token() }) : typeof target[key] === "function" ? target[key].bind(target) : target[key]) });
+    const answer = await computerForClaim({ runId: "run-1", epoch, server: "0123456789ab", startedAt: T0, computer: { kind: "sandbox", provider: vendor }, claim: { from: "running", attempt, turn } }, store, {
+      mode: 2, kinds: KINDS, startNow: true, recreates: 2, now: () => clock.now, keyOf: async (name) => (/API_KEY|MODAL_TOKEN/.test(name) ? "fixture" : undefined), providers: { [vendor]: () => provider },
+      spec: () => ({ image: "prepared", lifetimeMs: 60_000, network: "none", cpus: 2, memoryMb: 4096 }),
+      workspace: how === "mounted" ? mounted : archilWorkspace(said.disk ??= new FakeArchilDisk(), runKey("acme", "r1")), check: { readBackOf, epoch },
+      ...(how === "mounted" ? { revokeMount: () => archil.revoke(), ...archilMount(archil) } : {}),
+      signal: signal.signal, onComputerNote: (words) => said.notes.push(words), log: (line) => said.log.push(line),
+      compute: {
+        env: { AGENTRUN_COMPUTE_USD_PER_VCPU_SECOND_MODAL: "0.001" }, every: () => () => {},
+        ledger: { paid: { admit: async ({ id, hold }) => void (hold && held.add(id)), settle: async (id) => void held.delete(id) } },
+      },
+    });
+    let calls = 0;
+    const call = () => bookedIn({ call: `call-${++calls}`, pause: async () => {} }, () => answer.computer.computer.client.call(...STAT));
+    return { answer, archil, call };
+  };
+  return { said, held, control, live, settings, clock, claim, intervals };
+}
+const broken = (id) => (id === "c1" ? undefined : no("vendor", "the mount failed"));
+
+for (const how of ["mounted", "copied"]) {
+  test(`${how}: a new sandbox that was made and ended again is not asked for under its request again, so the next one starts`, async (t) => {
+    const w = await world(t, how);
+    const { answer, call } = await w.claim();
+    w.said.fails = (id, step) => (id === "c2" && step === (how === "mounted" ? "attach" : "connect") ? no("vendor", "it did not answer") : undefined);
+    assert.equal((await call()).ok, false, "the call the loss cut");
+    assert.match((await call()).error.message, /a new one could not be started/);
+    assert.equal((await call()).ok, true, "the next call has a new sandbox");
+    assert.deepEqual(w.said.requests, ["#3", "#3#lost-1", "#3#lost-1.1"]);
+    assert.deepEqual(w.said.ended, ["c1", "c2"]);
+    await answer.release();
+    assert.equal(w.live.size, 0);
+  });
+}
+
+test("a sandbox made for a request whose answer was lost, and ended since: the provider says so, and the next one is asked for under another request", async (t) => {
+  const w = await world(t, "copied");
+  const { call } = await w.claim();
+  let answered = false;
+  w.said.refuses = (made) => (made === 1 && !answered ? ((answered = true), no("unreachable", "no answer")) : undefined);
+  await call();
+  await call();
+  // The one the lost answer spoke of has ended.
+  const { requestId } = { requestId: `${REQUEST}#3#lost-1` };
+  assert.equal(w.said.requests.at(-1), "#3#lost-1");
+  w.said.refuses = () => (answered === true ? ((answered = "said"), no("exists", `${computerNameFor(requestId)} was made for this request and has ended: create with a new request id`)) : undefined);
+  await call();
+  w.clock.now += 1_000;
+  assert.equal((await call()).ok, true);
+  assert.deepEqual(w.said.requests, ["#3", "#3#lost-1", "#3#lost-1", "#3#lost-1.1"]);
+});
+
+test("a start with no answer, one with no room and one of another computer's request keep the request and the mount credential", async (t) => {
+  const w = await world(t, "mounted");
+  const { call } = await w.claim();
+  const refusals = [no("unreachable", "no answer"), no("limit", "no room"), no("exists", "computer-x was made for this request with another spec, so it is not returned: image; create with a new request id")];
+  w.said.refuses = (made) => (made === 1 ? refusals.shift() : undefined);
+  await call();
+  for (let i = 0; i < 3; i += 1) assert.equal((await call()).ok, false);
+  w.clock.now += 5_000;
+  assert.equal((await call()).ok, true);
+  assert.deepEqual(w.said.requests.slice(1), ["#3#lost-1", "#3#lost-1", "#3#lost-1", "#3#lost-1"]);
+  assert.equal(w.control.requests.filter((one) => one.method === "POST").length, 2, "one credential for the lost one, one for the new one");
+});
+
+test("three starts fail and the fourth stands: never more than two of the run's mount credentials at once, one at the end, and none after the run", async (t) => {
+  const w = await world(t, "mounted");
+  const { answer, archil, call } = await w.claim();
+  w.said.fails = (id, step) => (step === "attach" && ["c2", "c3", "c4"].includes(id) ? broken(id) : undefined);
+  await call();
+  for (let i = 0; i < 3; i += 1) assert.equal((await call()).ok, false);
+  w.clock.now += 5_000;
+  assert.equal((await call()).ok, true);
+  assert.ok(Math.max(...w.said.keys) <= 2, `${w.said.keys}`);
+  for (let i = 0; i < 400 && w.control.users.size > 1; i += 1) await new Promise((done) => setTimeout(done, 5));
+  assert.equal(w.control.users.size, 1);
+  await answer.release();
+  await archil.revoke();
+  assert.equal(w.control.users.size, 0);
+});
+
+test("a mount credential that is not taken back: no new one and no start, tried again after the wait, and it stays to be taken back", async (t) => {
+  let refuse = false;
+  const w = await world(t, "mounted", { control: { answer: ({ method }) => (refuse && method === "DELETE" ? { status: 500, body: { error: "down" } } : undefined) } });
+  const { answer, call } = await w.claim();
+  w.said.fails = (id, step) => (step === "attach" && id === "c2" ? broken(id) : undefined);
+  await call();
+  await call();
+  refuse = true;
+  const [users, asked] = [w.control.users.size, w.said.requests.length];
+  for (let i = 0; i < 6; i += 1) assert.equal((await call()).ok, false);
+  assert.equal(w.said.requests.length, asked, "no start");
+  assert.equal(w.control.users.size, users, "no new credential");
+  refuse = false;
+  w.clock.now += 5_000;
+  assert.equal((await call()).ok, true);
+  await answer.release();
+  assert.equal(w.control.users.size, 0);
+});
+
+test("the run ends after failed starts: none of its mount credentials is left", async (t) => {
+  const w = await world(t, "mounted");
+  const { answer, call } = await w.claim();
+  w.said.fails = (id, step) => (step === "attach" ? broken(id) : undefined);
+  await call();
+  for (let i = 0; i < 3; i += 1) await call();
+  assert.ok(w.control.users.size > 0);
+  await answer.release();
+  assert.equal(w.control.users.size, 0);
+  assert.equal(w.settings.rows.has(lostStartsKeyOf("run-1")), false, "the turn's count goes with it");
+});
+
+test("a runner gone between two starts: the janitor takes the run's mount credentials back, with no later claim", async (t) => {
+  const w = await world(t, "mounted");
+  const { call } = await w.claim();
+  w.said.fails = (id, step) => (step === "attach" ? broken(id) : undefined);
+  await call();
+  await call();
+  await call();
+  assert.ok(w.control.users.size > 0);
+  const swept = await sweepMountRevokes({
+    settings: w.settings, start: {}, now: w.clock.now + 600_000,
+    revoke: (run, left) => removeRunMountTokens({ baseUrl: w.control.baseUrl, disk: left.disk, region: "aws-us-east-1", key: async () => "made-up-key" }, run, left.epoch).then(() => undefined),
+  });
+  assert.deepEqual(swept.failed, []);
+  assert.equal(w.control.users.size, 0);
+});
+
+test("mounted: no new sandbox before the lost one's delete answered ok; copied: one starts", async (t) => {
+  for (const how of ["mounted", "copied"]) {
+    const w = await world(t, how);
+    const { call } = await w.claim();
+    let down = true;
+    w.said.releases = (id) => (id === "c1" && down ? no("vendor", "busy") : undefined);
+    await call();
+    const next = await call();
+    assert.equal(next.ok, how === "copied");
+    if (how === "copied") continue;
+    assert.match(next.error.message, /has not ended yet/);
+    assert.equal(w.control.users.size, 1, "the lost one's credential stands, and no other");
+    down = false;
+    assert.equal((await call()).ok, true);
+    assert.deepEqual(w.said.requests, ["#3", "#3#lost-1"]);
+  }
+});
+
+test("mounted: a lost sandbox whose delete answered ok is followed by a new one, also where its end could not be written", async (t) => {
+  const w = await world(t, "mounted");
+  w.intervals.ended = async () => { throw new Error("offline"); };
+  const { call } = await w.claim();
+  await call();
+  assert.equal((await call()).ok, true);
+  assert.deepEqual(w.said.requests, ["#3", "#3#lost-1"]);
+});
+
+test("starts that fail in a row wait longer each time and end at seven in one turn, over a change of runners; a turn begun by a message or a wake starts again", async (t) => {
+  const w = await world(t, "copied");
+  const { call } = await w.claim();
+  w.said.fails = (id, step) => (step === "connect" ? broken(id) : undefined);
+  await call();
+  const starts = () => w.said.made.length - 1;
+  const at = [];
+  for (let second = 0; second < 60; second += 1) {
+    const before = starts();
+    const answer = await call();
+    assert.equal(answer.ok, false);
+    if (starts() > before) at.push(second);
+    w.clock.now += 1_000;
+  }
+  assert.deepEqual(at, [0, 1, 2, 7, 22], "two more at once, then after 5, 15 and 45 s");
+  assert.match((await call()).error.message, /^The computer was lost, and a new one could not be started\. This call did not run\. Why: 5 starts in a row failed\. The next one may begin in \d+ s, and a call before then starts none\.$/);
+
+  // Another runner takes the turn up: its own computer stands, is lost, and the count goes on.
+  const more = async (epoch, attempt) => {
+    const next = `c${w.said.made.length + 1}`;
+    w.said.fails = (id, step) => (step === "connect" && id !== next ? broken(id) : undefined);
+    w.said.lose = (id) => id === next;
+    const claimed = await w.claim(epoch, attempt);
+    await claimed.call();
+    const from = w.said.made.length;
+    for (let i = 0; i < 20; i += 1) {
+      await claimed.call();
+      w.clock.now += 120_000;
+    }
+    return { failed: w.said.made.length - from, last: (await claimed.call()).error.message };
+  };
+  const resumed = await more(4, 2);
+  assert.equal(resumed.failed, 2, "five before it, two here");
+  assert.match(resumed.last, /7 starts in a row failed, so no more are tried in this turn\. The next message or wake tries again\.$/);
+  assert.equal((await more(5, 1)).failed, 7);
+});
+
+test("a sandbox that ended before it served a call is booked by nothing; the one that stands is, from when it was made", async (t) => {
+  const w = await world(t, "mounted");
+  const { answer, call } = await w.claim();
+  w.said.fails = (id, step) => (step === "attach" && id === "c2" ? ((w.clock.now += 7_000), broken(id)) : undefined);
+  w.clock.now += 3_000;
+  await call();
+  w.clock.now += 60_000;
+  await call();
+  assert.equal(w.held.size, 0, "a failed start's hold is given back at once");
+  assert.equal((await call()).ok, true);
+  w.clock.now += 10_000;
+  await answer.release();
+  await answer.settle?.();
+  const booked = (id) => w.intervals.rows.get(`modal\u0000${id}`)?.bookedMs;
+  assert.ok(Math.abs(booked("c1") - 3_000) < 100, `the lost one until its loss, though its replacement failed: ${booked("c1")}`);
+  assert.deepEqual([booked("c2"), booked("c3")], [0, 10_000]);
+  assert.notEqual(w.intervals.rows.get("modal\u0000c2").endedAt, null);
+});
+
+test("a new sandbox that stands only once the claim has let go is booked by nothing, so what no claim held never grows less after the run's end", async (t) => {
+  const w = await world(t, "mounted");
+  const { answer, call } = await w.claim();
+  await call();
+  const entered = Promise.withResolvers();
+  const go = Promise.withResolvers();
+  w.said.fails = (id, step) => (step === "attach" && id === "c2" ? (entered.resolve(), go.promise) : undefined);
+  const starting = call();
+  await entered.promise;
+  w.clock.now += 5_000;
+  await answer.release();
+  go.resolve(undefined);
+  await starting;
+  assert.deepEqual([w.live.size, w.held.size, w.intervals.rows.get("modal\u0000c2").bookedMs], [0, 0, 0]);
+  assert.equal(w.control.users.size, 0);
+});
+
+test("the wait after a failed start goes on over a change of runners, and begins again with none", async () => {
+  const kept = new Map();
+  const settings = { get: async (key) => kept.get(key), put: async (key, value) => void kept.set(key, value), remove: async (key) => void kept.delete(key) };
+  const clock = { now: 1_000_000 };
+  const runner = () => lostStarts({ settings, runId: "run-1", resumed: true, turn: 1, pausesMs: [0, 45_000], now: () => clock.now });
+  const first = runner();
+  await first.failed();
+  await first.failed();
+  clock.now += 30_000;
+  await assert.rejects(runner().may(), /may begin in 15 s/);
+  clock.now += 15_000;
+  await runner().may();
+  // A runner whose clock is behind waits no longer than the one wait.
+  clock.now -= 3_600_000;
+  await assert.rejects(runner().may(), /may begin in 45 s/);
+});
+
+test("a turn whose first runner is gone has all its starts, whatever the turn before it had counted", async (t) => {
+  const w = await world(t, "copied");
+  // Every sandbox but the claim's own first one fails; the claim's own is lost at its first call.
+  const spend = async (claimed, own) => {
+    w.said.fails = (id, step) => (step === "connect" && id !== own ? broken(id) : undefined);
+    w.said.lose = (id) => id === own;
+    const from = w.said.made.length;
+    for (let i = 0; i < 20; i += 1) {
+      await claimed.call();
+      w.clock.now += 120_000;
+    }
+    return w.said.made.length - from;
+  };
+  const own = () => `c${w.said.made.length + 1}`;
+  const claimed = async (...which) => {
+    const id = own();
+    w.said.fails = () => undefined;
+    w.said.lose = () => false;
+    const one = await w.claim(...which);
+    assert.equal((await one.call()).ok, true);
+    return [one, id];
+  };
+  assert.equal(await spend(...(await claimed(3, 1, 1))), 7, "the first turn's, and its runner is gone");
+  await claimed(4, 1, 2);
+  assert.equal(await spend(...(await claimed(5, 2, 2))), 7, "the second turn's own, on its second runner");
+});
