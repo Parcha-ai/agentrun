@@ -185,7 +185,7 @@ export function runCommandRoutes<Handed extends Parameters<typeof handedSecretVa
     // ones a try that broke off left, and none set since.
     const wakesEnded = request.byHost ? 0 : await triggers.restWakes(run.agentId, run.id, RUN_STOPPED, replayed?.sentAt);
     // A lead's workers end with it (team-stop.ts).
-    if (!request.byHost) await endTeam(store, run.id, Date.now(), sealKey, replayed?.sentAt);
+    if (!request.byHost) await endTeam(store, run.id, Date.now(), sealKey, replayed?.sentAt, request.pressedAt);
     if (!stopped) ({ stopped, replayed } = (await endWoken(run, request, (now, asked) => stopRunOverStore(store, now, asked))) ?? { stopped, replayed });
     return { stopped, replayed, wakesEnded };
   }
