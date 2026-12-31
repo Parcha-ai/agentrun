@@ -97,6 +97,7 @@ test("an event that comes while the computer is refused is told once, at the run
   await one.pass(61_000);
   await until(async () => (await firings()).some(([status]) => status === "skipped"), 90_000, "the event waits as the run rests");
   assert.deepEqual(await firings(), [["skipped", TOLD_AT_NEXT_OPENING]]);
+  assert.equal((await one.read(run)).wake_missed, undefined, "a wake that is kept is not missed");
   assert.equal(notedRequests(file).length, slept, "no request while the computer is refused");
   const moved = async () => (await one.store().commands(run, 0)).find(({ body }) => body?.text?.includes("moved-1")).body;
   const kept = await moved();
