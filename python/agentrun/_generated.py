@@ -1397,6 +1397,7 @@ __all__ = [
     "RunFactoryObservation",
     "RunFile",
     "RunFileList",
+    "RunFileListFolderSyncFailed",
     "RunFolderSyncFailed",
     "RunHostScope",
     "RunImportedFrom",
@@ -11156,11 +11157,15 @@ class GetRunExportResponseRestoredItem(TypedDict):
 ListRunFilesResponse: TypeAlias = "RunFileList"
 
 
-class RunFileList(TypedDict):
+class _RunFileListRequired(TypedDict):
     run_id: Id
     files: list[RunFile]
     complete: bool
     truncated: bool
+
+
+class RunFileList(_RunFileListRequired, total=False):
+    folder_sync_failed: RunFileListFolderSyncFailed
 
 
 class _RunFileRequired(TypedDict):
@@ -11173,6 +11178,16 @@ class RunFile(_RunFileRequired, total=False):
     content_type: str | None
     unreadable: Literal[True]
     name: str
+
+
+class _RunFileListFolderSyncFailedRequired(TypedDict):
+    reason: Literal["timeout", "computer_gone", "failed"]
+    at: str | None
+
+
+class RunFileListFolderSyncFailed(_RunFileListFolderSyncFailedRequired, total=False):
+    message: str
+    left_out: int
 
 
 GetRunResponse: TypeAlias = "Run"

@@ -155,6 +155,7 @@ import type { ParkCause } from "../workspace/computer-kept.js";
 import type { LeftCommand, LeftEnd } from "../workspace/open-commands.js";
 import type { ScriptComputer } from "../workspace/run-tools.js";
 import { journalSessions } from "./sessions.js";
+import { saidInMoney } from "../host-cap.js";
 import { allowanceRefusal, allowanceRoomOf, CAP_TOLERANCE, capReachOf, centsMoney, DECISION_SESSION, EndReports, FIT_TOLERANCE, freeLimitNearest, freeRequestsIn, freeWrapUpDue, freeWrapUpWords, localRequestsIn, noteFor, OVER_CAP_END, overCapEnd, overCapOf, paidRefusal, type PricedRequest, requestFigures, roomLeftUsd, runCap, SPEND_CAP_REACHED, typicalCost, typicalForWork, workNeedsFor, wrapUpWords, type RunCap, type RunCapOptions, type RunDecisions, type RunTools, TOOL_SESSION } from "@parcha/agentrun-kernel/kernel/cap";
 import { everWoke, goesOnAfter, mayOpenAgain, pauseTakesWakes, startsTurn, wokenInVain } from "../going-on.js";
 import { PORT_PROVIDER, portModels, type PortModels, refusedForItsWindow, tierProvider } from "../port-models.js";
@@ -1938,7 +1939,9 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         return { taken: true };
       }
     }
-    const followUp = answersNothing && !(team && !anyAsk && session.state === "open_turn");
+    // Whether a turn is in flight, a CLI's session doesn't say (it reads idle while one runs): its team's message goes as a
+    // person's does, into that turn, or as a turn of its own where none runs.
+    const followUp = answersNothing && !(team && !anyAsk && (record !== undefined || session.state === "open_turn"));
     // A message that may not answer a person (a trigger's), delivered once the run waits on its person (in its claim, or
     // between the question's turn end and that wait): never the wait's answer, never placed now. Its firing reads sent (the
     // door took the row), so it is never refused either: left untaken, it runs as a turn of its own after the person's
@@ -2717,11 +2720,11 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           if (allowance && allowances) {
             const room = allowanceRoomOf(allowances, cap, allowance.provider ?? undefined, spent, held, spentBy, reservations);
             if (step.holdUsd <= roomLeftUsd(room) + FIT_TOLERANCE) return undefined;
-            const { text, figures } = allowanceRefusal(cap, spent, held, room, step.holdUsd, step);
+            const { text, figures } = saidInMoney(allowanceRefusal(cap, spent, held, room, step.holdUsd, step), await spec.runCap.refusalMoney?.());
             return { ...pending, refuse: text, figures };
           }
           if (spent + step.holdUsd <= cap + FIT_TOLERANCE) return undefined;
-          const { text, figures } = paidRefusal(cap, spent, 0, step.name, step.holdUsd, step.basis);
+          const { text, figures } = saidInMoney(paidRefusal(cap, spent, 0, step.name, step.holdUsd, step.basis), await spec.runCap.refusalMoney?.());
           return { ...pending, refuse: text, figures };
         };
         // The proxy can ask a client to retry before a ticket exists. Stop

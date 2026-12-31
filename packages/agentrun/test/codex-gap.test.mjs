@@ -8,7 +8,7 @@ import { createServer } from "node:http";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
 import { describe, test } from "node:test";
-import { setTimeout as sleep } from "node:timers/promises";
+import { setImmediate as turn, setTimeout as sleep } from "node:timers/promises";
 import { codexGaps, NOT_SENT, redialMs, roundMs, SAY_AWAY, SAY_BACK, UNCONFIRMED, wholeFrames } from "../lib/codex-gap.mjs";
 import { messagePost, NO_ANSWER, serversClose, STILL_ENDING, waitsFor } from "../lib/codex.mjs";
 import { cli, onTerminal, scratch as scratchOf } from "./support.mjs";
@@ -875,6 +875,10 @@ const settled = async (done) => {
   for (let n = 0; n < 400 && !done(); n++) await sleep(10);
   await sleep(50);
 };
+/** Waits up to 20 s for `done()`, and fails saying what was `missing`. */
+const until = async (done, missing) => {
+  for (const end = Date.now() + 20_000; !done(); await sleep(10)) assert.ok(Date.now() < end, `not within 20 s: ${missing}`);
+};
 
 test("two terminals on a run that ended: only the one whose message was refused sends it", async () => {
   let up = false;
@@ -922,8 +926,10 @@ test("a turn of a thread of Codex's own refused for the run's end is told to Cod
   const { link, type, refuse, answer } = terminal({ keptMs: 10, dialSession: async () => "away", post: async (text) => void posts.push(text) });
   type("title", "Write a title", { threadId: "t-title" });
   refuse("title");
-  await sleep(100);
+  await until(() => answer("title"), "Codex is answered for its own turn");
   assert.deepEqual(answer("title").error, RUN_OVER);
+  // Shows that nothing is posted: a message kept by mistake goes after keptMs.
+  await sleep(100);
   assert.deepEqual(posts, []);
   link.gone();
 });
@@ -1005,11 +1011,16 @@ test("a session's warning while a message is out reaches Codex, held no longer t
   type("a", "go on");
   session(warning("first"));
   session({ method: "turn/started", params: {} });
-  await sleep(50);
-  assert.deepEqual(got.slice(1).map((message) => message.method), ["warning", "turn/started"]);
+  // Nothing between the session and Codex is timed: one turn of the event loop is enough.
+  await turn();
+  assert.deepEqual(got.slice(1).map((message) => message.method), ["warning", "turn/started"], "the frame behind a warning takes it along at once");
   session(warning("second"));
-  await sleep(400);
-  assert.equal(got.at(-1).params.message, "second");
+  // Timers of one event loop fire in the order they are due: on a slow machine too, this one comes after the warning's.
+  let moment = false;
+  const timer = setTimeout(() => (moment = true), 400);
+  await until(() => moment || got.at(-1).params.message === "second", "a warning with no frame behind it, or the end of its moment");
+  clearTimeout(timer);
+  assert.equal(got.at(-1).params.message, "second", "a warning with no frame behind it reaches Codex within a moment");
   link.gone();
 });
 
@@ -1194,7 +1205,7 @@ test("a connection lost part way through a message is a gap like any other: the 
   assert.deepEqual(Buffer.concat(got), Buffer.concat([hello, answer, said]));
 });
 
-test("a TUI that leaves while the session is away stops its own dials, whatever else the command still has open", async () => {
+test("a TUI that leaves while the session is away stops its own dials, whatever else the command still has open", async (t) => {
   let dials = 0;
   const local = new PassThrough();
   const remote = new PassThrough();
@@ -1202,9 +1213,9 @@ test("a TUI that leaves while the session is away stops its own dials, whatever 
   const ask = Buffer.from(JSON.stringify({ id: 1, method: "thread/resume" }));
   link.fromClient(Buffer.concat([Buffer.from([0x81, 0x80 | ask.length, 0, 0, 0, 0]), ask]));
   link.fromServer(Buffer.concat([Buffer.from("HTTP/1.1 101 Switching Protocols\r\n\r\n"), serverFrame(1, Buffer.from(JSON.stringify({ id: 1, result: { thread: { id: "t1" } } })))]));
+  t.after(() => link.gone());
   link.dropped();
-  await sleep(600);
-  assert.ok(dials > 0, "it was dialing");
+  await until(() => dials > 0, "the TUI dials the session that is away");
   link.gone();
   const dialed = dials;
   await sleep(1_500);

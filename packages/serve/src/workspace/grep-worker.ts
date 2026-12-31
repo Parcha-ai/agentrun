@@ -25,8 +25,10 @@ type GrepFolder = {
   readonly rel: string;
   /** Whether `dir` is /proc/self/fd/<fd> (Linux): else a path, and every entry is opened by `rel` below `root`. */
   readonly procFd: boolean;
-  /** The workspace's root, its real path. */
+  /** The real path every entry is opened from, none of the folders below it a link: the workspace's root, or a folder above. */
   readonly root: string;
+  /** The workspace's root below `root`, where that is a folder above it. */
+  readonly base?: string;
   readonly only?: string;
 };
 
@@ -88,7 +90,7 @@ function run(job: GrepJob, post: (message: unknown) => void): void {
     if (skipped(rel)) return;
     let fd: number;
     try {
-      fd = folder.procFd ?openSync(`${dir}/${name}`, O_RDONLY | O_NOFOLLOW | O_NONBLOCK) : openBeneathSync(folder.root, rel, O_RDONLY | O_NONBLOCK);
+      fd = folder.procFd ?openSync(`${dir}/${name}`, O_RDONLY | O_NOFOLLOW | O_NONBLOCK) : openBeneathSync(folder.root, folder.base ? `${folder.base}/${rel}` : rel, O_RDONLY | O_NONBLOCK);
     } catch {
       return;
     }

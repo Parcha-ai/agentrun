@@ -589,6 +589,16 @@ test("a run on a person's own paired computer is refused in words, nothing read 
   assert.match(said(await agents.held.offloadCall({ command: "true", size: 4 }, "call-1")), /^Exit code 0/);
 });
 
+test("what is said of the second computer is in the answer, whether its command ends well or not", async (t) => {
+  const one = world(t);
+  const { take } = one.computers;
+  one.computers.take = async (...asked) => {
+    const had = await take(...asked);
+    return { ...had, computer: { ...had.computer, note: "It has no pnpm." } };
+  };
+  for (const command of ["true", "false"]) assert.match((await one.run({ command })).text, /^It has no pnpm\.$/m);
+});
+
 test("the tool's own words and the README say git's history goes along", () => {
   for (const text of [OFFLOAD_DESCRIPTION, readFileSync(new URL("../README.md", import.meta.url), "utf8")]) assert.match(text, /git's history goes along, with whatever was ever committed/i);
 });

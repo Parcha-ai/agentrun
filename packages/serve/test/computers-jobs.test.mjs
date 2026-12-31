@@ -72,6 +72,34 @@ test("served: the server expires a held computer without a caller limit, even wi
   assert.deepEqual([ended.state, ended.ended_by, ended.expires_at, ended.until], ["ended", "expired", expires, null]);
 });
 
+test("served: the run's record names the same until as the held computer's read: the limit where it is shorter than the hold's minutes, else the minutes' end; once let go, as before", { timeout: 120_000 }, async (t) => {
+  const { server } = await heldServer(t);
+  const start = async (body) => {
+    const started = await server.api("POST", "/computers/held", { kind: "desktop", hold_minutes: 30, ...body });
+    assert.equal(started.status, 201, JSON.stringify(started.body));
+    return started.body.id;
+  };
+  const reads = async (id) => [(await server.api("GET", `/computers/held/${id}`)).body, (await server.api("GET", `/runs/${id}`)).body.computer.held];
+
+  const short = await start({ limits: { max_seconds: 60 } });
+  const [shortRead, shortHeld] = await reads(short);
+  const limit = new Date(uuidv7Ms(short) + 60_000).toISOString();
+  assert.deepEqual([shortRead.until, shortHeld.until], [limit, limit]);
+
+  for (const body of [{}, { limits: { max_seconds: 7200 } }]) {
+    const id = await start(body);
+    const [read, held] = await reads(id);
+    assert.equal(held.until, read.until, JSON.stringify(body));
+    const left = Date.parse(held.until) - uuidv7Ms(id);
+    assert.ok(left >= 30 * 60_000 && left < 31 * 60_000, `the minutes' end, ${JSON.stringify(body)}: ${left}`);
+    await server.api("DELETE", `/computers/held/${id}`);
+  }
+
+  await server.api("DELETE", `/computers/held/${short}`);
+  const [gone, released] = await reads(short);
+  assert.deepEqual([gone.state, gone.until, released.state, released.until], ["ended", null, "released", undefined]);
+});
+
 test("served: a caller can shorten the server lifetime but cannot exceed it", async (t) => {
   withEnv(t, { AGENTRUN_HELD_MAX_SECONDS: "120" });
   const { server, seam } = await heldServer(t);
