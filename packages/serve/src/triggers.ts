@@ -70,6 +70,7 @@ import { currentSubscription, deviceGuidance, devicePermission, subscription, ty
 import { BOARD_CLAP, isClapBoard } from "./trigger-board.js";
 import type { EmbeddedGrants } from "./workspace/embedded-grant.js";
 import { outsideWorkspace, workspaceNow } from "./workspace-scope.js";
+import { DiskBusy } from "./store/server-files.js";
 import type { StoreTurn } from "./store-turn.js";
 import { BODY_FIELDS } from "./body-fields.js";
 
@@ -1612,6 +1613,15 @@ export class Triggers {
     // Every time reckoned before anything is written: a source that throws leaves the trigger as it was.
     const following = nextOf(last);
     const next = wake && following !== null && following > lastOf(wake) ? null : following;
+    // A disk hold delays this turn. Keep one due firing, even across several
+    // ticks, and leave a one-time wake enabled until it can be delivered.
+    if (wake && trigger.target.kind === "message_run" && await this.store.runs.diskHeld?.(trigger.target.run_id)) {
+      const due = (await this.store.triggers.pending(trigger.id)).some(f => f.status === "due");
+      await this.store.triggers.record(trigger.id, due ? [] : [
+        { key: firingKey(by, trigger.id, second(first)), by, nominalAt: first, status: "due" },
+      ], { patch: { nextAt: next }, ifNextAt: first });
+      return;
+    }
     const firings: NewFiring[] = [];
     if (missed > 0) firings.push({ key: firingKey(by, trigger.id, `missed\n${second(first)}`), by, nominalAt: first, status: "missed", count: missed, reason: `The server was down or its timer late: ${missed === 1 && !capped ? "this time was" : `${missed}${capped ? " or more" : ""} times from this one were`} not fired.` });
     // A full trigger skips its time, never queues a 21st.
@@ -1930,6 +1940,7 @@ export class Triggers {
   private async send(trigger: Trigger, firing: FiringRow, conversation?: { runId: string; key: string }): Promise<void> {
     if (conversation !== undefined) return this.converse(trigger, firing, conversation);
     if (trigger.target.kind !== "message_run") return;
+    if (await this.store.runs.diskHeld?.(trigger.target.run_id)) return void this.passOver(firing.key, "due");
     if (wakeOf(trigger.target)) return this.wake(trigger.target.run_id, firing.key);
     const { target } = trigger;
     if (!(await this.store.runs.get(target.run_id))) {
@@ -2292,6 +2303,7 @@ export class Triggers {
    *  A throw that is not a target's answer (a store or a run's status that did not read, a programming
    *  error) is a failed try like a busy server's. */
   private async failedTry(triggerId: string, key: string, error: unknown): Promise<void> {
+    if (error instanceof DiskBusy) return void this.passOver(key, "due");
     try {
       const firing = await this.store.triggers.firing(triggerId, key);
       if (!firing || firing.status !== "due") return;

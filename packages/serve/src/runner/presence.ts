@@ -730,6 +730,11 @@ export async function filesFromRunKnown(runners: Pick<Runners, "live">, build: s
   return (await runners.live(RUNNER_STALE_MS)).every((row) => knowsFilesFromRun(row.version, build, row));
 }
 
+/** A disk with a separate server folder needs a runner that reads its mark. */
+export const SERVER_FILES_FLOOR = "0.1.0-beta.1800";
+export const knowsServerFiles = (row: Pick<RunnerRow, "runner" | "incarnation" | "version">): boolean =>
+  knowsSince(SERVER_FILES_FLOOR, row.version, RUNNER_VERSION) || ownRunners.has(runnerKeyOf(row));
+
 export const OPERATOR_SYSTEM_FLOOR = "0.1.0-beta.735";
 
 export function knowsOperatorSystem(version: string | null, server: string = RUNNER_VERSION): boolean {

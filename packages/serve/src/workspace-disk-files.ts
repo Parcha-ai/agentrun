@@ -8,12 +8,14 @@
 //   repos/...              the server's bare mirrors, which only the server updates
 //   anything at the root   the disk's root holds its four folders only
 // and neither read, listed, written nor deleted
+//   server/...             the files the server keeps for agents
 //   .model-logins/...      a host's sealed model logins, which their own routes alone reach (model-login-store.ts):
 //                          refused by name, on the path as normalized and folded, so no spelling of it gets by
 // A path is checked as an agent home's is (home-path.ts): percent-decoded, plain segments, no dot segment, at most 1024
 // characters with no segment over 255 bytes, and a write no deeper than the list goes.
 import { checkedPath, checkPathLength, checkPlainSegments, checkWriteDepth, decodedPath, ownedBy } from "./home-path.js";
 import { ApiError } from "./errors.js";
+import { SERVER_FOLDER } from "./workspace/paths.js";
 import { MODEL_LOGINS_FOLDER, WORKSPACE_FOLDERS } from "./workspace/workspace-disk.js";
 
 /** The folders a list with no `under` walks, in the order it lists them (each sorted by path): what people write. */
@@ -38,6 +40,7 @@ export function diskWriteRefusal(rel: string): string | undefined {
 export function diskFilePath(raw: string, write: boolean, { decoded = false, verb = "written" }: { decoded?: boolean; verb?: "written" | "removed" } = {}): string {
   const rel = decoded ? raw : decodedPath(raw);
   checkPlainSegments(rel);
+  if (ownedBy([SERVER_FOLDER], rel) !== undefined) throw new ApiError("system_file_forbidden", "What the server keeps for an agent lies in a folder of its own.", { details: { reason: "host_owned" } });
   if (ownedBy([MODEL_LOGINS_FOLDER], rel) !== undefined) throw new ApiError("system_file_forbidden", `${MODEL_LOGINS_FOLDER}/ holds sealed model logins, which are not files of the disk`, { details: { reason: "host_owned" } });
   checkedPath(rel, "not served here: a dot-name on the workspace disk is its owner's");
   checkPathLength(rel);

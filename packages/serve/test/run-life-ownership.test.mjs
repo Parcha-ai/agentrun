@@ -1,6 +1,7 @@
 // A claim changes ownership under the lock that picked the run. A release
 // gives it back under the same fence as any other write by that owner.
 import assert from "node:assert/strict";
+import { diskRead } from "./run-life-disk.mjs";
 import { createHash } from "node:crypto";
 import { test } from "node:test";
 import { DAEMON_VERSION } from "@parcha/agentrun-computer";
@@ -88,7 +89,13 @@ for (const [dialect, expected] of [
 ]) {
   test(`${dialect.name} claim and release keep the recorded locks, SQL and binds`, async () => {
     const calls = await record(dialect);
-    assert.equal(digest(calls), expected, JSON.stringify(calls, null, 2));
+    const reads = calls.flatMap(([, sql], i) => typeof sql === "string" && sql.startsWith(selection) ? [i + 1] : []);
+    assert.deepEqual(reads.map(i => calls[i]), [
+      ["all", ...diskRead(dialect, runId)],
+      ["all", ...diskRead(dialect, runId, "run-2")],
+    ]);
+    const before = calls.filter((_, i) => !reads.includes(i));
+    assert.equal(digest(before), expected, JSON.stringify(calls, null, 2));
   });
 
   test(`${dialect.name}: a release that parks ends a shared place, one statement, nothing else`, async () => {

@@ -80,6 +80,7 @@ import { agentImporter, keeperImporter } from "../lease-import.js";
 import { computerLeaseWriter, type LeaseStore } from "../computer-leases.js";
 import { createRunIn } from "../run-create.js";
 import { folderUnsavedKey } from "../folder-unsaved-mark.js";
+import { blockedRuns, DiskBusy, diskStep } from "../server-files.js";
 import { NEW_RUNNER_PREFIX, newRunnerWait, newRunnerWaitsOver, passedOnKey, passOnToNewRunner, waitForNewRunner } from "../new-runner-wait.js";
 import { activeRun, costAgentic, costPersonStop, followableTurn, idleStoppedTurn, liveRun, NOT_A_LEARNING_RUN, NOT_A_SHADOW_RUN } from "../run-life-sql.js";
 import { personSteer, restoreWorkerStart, teamStarts } from "./team-start.js";
@@ -1723,6 +1724,17 @@ class SqliteStore implements Store, LeaseStore {
     const ownWake = `CASE WHEN target LIKE '%"wake"%' THEN ${d.jsonText(readableJson(d, "target"), ["wake", "by"])} = 'run' ELSE FALSE END`;
     const ownWakes = `SELECT id FROM triggers WHERE ${ownWake}`;
     const marks = (ids: readonly string[]) => ids.map(() => "?").join(", ");
+    // A last scheduled wake deferred by a disk hold has no next time but
+    // remains enabled while due. Finish it in the settlement itself, including
+    // when one message settles several wakes or the host skips the turn.
+    const finishScheduledWakes = async (tx: Tx, at: number, id: string, told: readonly { triggerId: string }[] = []) => {
+      const ids = [...new Set([id, ...told.map(f => f.triggerId)])];
+      await tx.run(`UPDATE triggers SET enabled = 0, updated_at = ?
+        WHERE id IN (${marks(ids)}) AND enabled = 1 AND next_at IS NULL AND ${ownWake}
+          AND ${d.jsonText(readableJson(d, "source"), ["kind"])} = 'schedule'
+          AND NOT EXISTS (SELECT 1 FROM trigger_firings f WHERE f.trigger_id = triggers.id AND f.status = 'due')`,
+        at, ...ids);
+    };
     const { startLead, startName, startedRuns } = teamStarts(d);
     this.triggers = {
       get: async (id) => {
@@ -1917,6 +1929,7 @@ class SqliteStore implements Store, LeaseStore {
             await tx.run(`UPDATE triggers SET ${triggerSets.map(([c]) => `${c} = ?`).join(", ")} WHERE id = ?`, ...triggerSets.map(([, v]) => v), triggerId);
           }
           if (paused) await turnOff(tx, triggerId);
+          else if (status !== undefined && trigger?.enabled && trigger.target.includes('"wake"')) await finishScheduledWakes(tx, at, triggerId);
           const row = await tx.get<FiringRecord>(`SELECT ${FIRING_COLUMNS} FROM trigger_firings WHERE trigger_id = ? AND key = ?`, triggerId, key);
           return { firing: firingOf(row!), paused };
         }),
@@ -1970,6 +1983,7 @@ class SqliteStore implements Store, LeaseStore {
           ))!.n;
           if (waiting >= bound.max) {
             await skipDelivery(tx, firing, bound.reason);
+            if (firing.told) await finishScheduledWakes(tx, at, triggerId);
             return { skipped: bound.reason };
           }
           // As command(): the run row read under the share lock, so a message never lands on a run whose end is in flight
@@ -1985,6 +1999,7 @@ class SqliteStore implements Store, LeaseStore {
           if (launchSealed) await writeLaunchSealed(tx, runId, launchSealed, d.claimOneLock);
           await writeDelivery(tx, firing, runId, admittedAt);
           await skipTold(tx, firing);
+          if (firing.told) await finishScheduledWakes(tx, at, triggerId, firing.told);
           await tx.run("UPDATE triggers SET failures_in_a_row = 0, updated_at = ? WHERE id = ?", at, triggerId);
           return { sent: true as const, commandId: row!.id };
         });
@@ -2183,6 +2198,12 @@ class SqliteStore implements Store, LeaseStore {
 
     this.usageSnapshots = usageSnapshots(db);
     this.runs = {
+      diskStep: (disk, holder, step, budget) => db.transaction(tx => diskStep(tx, clock, disk, holder, step, budget)),
+      diskHeld: runId => db.transaction(async tx => {
+        try { await blockedRuns(tx, clock, [runId]); }
+        catch (error) { if (error instanceof DiskBusy) return true; throw error; }
+        return false;
+      }),
       timeSources: async () => {
         const at = clock();
         return (await db.all<{ id: string; epoch: string | number }>(
@@ -2972,6 +2993,7 @@ class SqliteStore implements Store, LeaseStore {
           if (firing) {
             await writeDelivery(tx, firing, runId, firing.admittedAt ?? written);
             await skipTold(tx, firing);
+            if (firing.told) await finishScheduledWakes(tx, written, firing.triggerId, firing.told);
             await tx.run("UPDATE triggers SET failures_in_a_row = 0, updated_at = ? WHERE id = ?", written, firing.triggerId);
           }
           return { ...commandOf(row!), ...(acknowledgement ? { acknowledgement } : {}) };
@@ -4433,6 +4455,7 @@ class SqliteStore implements Store, LeaseStore {
   async #waitForNewRunner(tx: Tx, runId: string, command?: { kind: string; body?: unknown }): Promise<void> {
     if (command?.kind === "stop" || command?.kind === "cancel") return;
     const n = this.#clock();
+    await blockedRuns(tx, this.#clock, [runId]);
     const answers = (command?.body as { answers?: unknown } | null | undefined)?.answers !== false;
     await waitForNewRunner(tx, n, runId, { answers, pinned: pinnedNow(this.#db.dialect, n) });
   }
@@ -4455,10 +4478,21 @@ class SqliteStore implements Store, LeaseStore {
       // run whose holder is merely writing is never answered held.
       const lock = "runId" in pick ? this.#db.dialect.claimOneLock : this.#db.dialect.claimLock;
       const except = "except" in pick && pick.except.length > 0 ? ` AND id NOT IN (${pick.except.map(() => "?").join(", ")})` : "";
-      const picked = "runId" in pick
-        ? await tx.all<{ id: string; state: RunState; runner: string | null; started_at: number | string; labels: string | null }>(`SELECT id, state, runner, started_at, labels FROM runs WHERE id = ? AND ${claimable.sql}${lock}`, pick.runId, ...claimable.params)
-        : await tx.all<{ id: string; state: RunState; runner: string | null; started_at: number | string; labels: string | null }>(`SELECT id, state, runner, started_at, labels FROM runs WHERE ${claimable.sql}${except} ORDER BY started_at, id LIMIT ?${lock}`, ...claimable.params, ...pick.except, pick.k);
-      if (picked.length === 0) return [];
+      type Candidate = { id: string; state: RunState; runner: string | null; started_at: number | string; labels: string | null };
+      let picked: Candidate[] = [];
+      // A held disk at the front of the queue must not stall the other disks.
+      let cursor: Candidate | undefined;
+      while (!picked.length) {
+        const after = cursor ? " AND (started_at, id) > (?, ?)" : "";
+        const batch: Candidate[] = "runId" in pick
+          ? await tx.all<Candidate>(`SELECT id, state, runner, started_at, labels FROM runs WHERE id = ? AND ${claimable.sql}${lock}`, pick.runId, ...claimable.params)
+          : await tx.all<Candidate>(`SELECT id, state, runner, started_at, labels FROM runs WHERE ${claimable.sql}${except}${after} ORDER BY started_at, id LIMIT ?${lock}`, ...claimable.params, ...pick.except, ...(cursor ? [cursor.started_at, cursor.id] : []), pick.k);
+        if (!batch.length) return [];
+        const blocked = await blockedRuns(tx, this.#clock, batch.map(row => row.id), runner);
+        picked = batch.filter(row => !blocked.has(row.id));
+        if (!picked.length && ("runId" in pick || batch.length < pick.k)) return [];
+        cursor = batch.at(-1);
+      }
       const stamp = this.#clock();
       const rows = await transitionRunIn(tx, { kind: "claim", picked, runner, stamp, leaseMs });
       // What made a run wait for this claim goes with it (new-runner-wait.ts).

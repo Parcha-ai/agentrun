@@ -3677,7 +3677,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         // With its agent, everything of the agent goes from a workspace's disk one of its runs used, which may be another
         // than the disk of the agent's workspace now. A server not set to delete agents' folders deletes the run's own alone.
         await notYetWith(async () => {
-          if (alone || disk.kind !== "workspace" || !(await archil.removeAgentFolder(agentId, disk))) await archil.removeRunFolder(agentId, runId, disk, disk.kind);
+          if (alone || disk.kind !== "workspace" || !(await archil.removeAgentFolder(agentId, disk))) await archil.removeRunFolder(agentId, runId, disk, disk.kind, !alone);
         }, ["unavailable", "upstream_failed"], again);
       }
       // The run's folder (its work and what sits beside it), its scratch and its native context, on this machine, each

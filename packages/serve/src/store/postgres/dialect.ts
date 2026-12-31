@@ -72,8 +72,11 @@ export function postgresDialect(schema: string, { testClock = false }: { testClo
       }
       return locks;
     },
-    lockKey: async (tx: LockExecutor, key: string) => {
-      await tx.run("SELECT pg_advisory_xact_lock(hashtext(?), hashtext(?))", schema, key);
+    lockKey: async (tx: LockExecutor, key: string, mode?: "shared") => {
+      const sql = mode === "shared"
+        ? "SELECT pg_advisory_xact_lock_shared(hashtext(?), hashtext(?))"
+        : "SELECT pg_advisory_xact_lock(hashtext(?), hashtext(?))";
+      await tx.run(sql, schema, key);
     },
   };
 }

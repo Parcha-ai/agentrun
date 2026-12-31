@@ -278,3 +278,32 @@ test("DELETE /v2/workspace/disk: 412 while an agent is there, archived or not; u
   const removed = await env.api("DELETE", "/workspace/disk");
   assert.deepEqual([removed.status, removed.body], [200, { on: true, workspace_disk: null, removed: { disk_id: diskId } }]);
 });
+
+test("What the server keeps for an agent lies in a folder of its own.", async t => {
+  const { store, raw, api, disks } = await setup(t);
+  const { disk_id: id } = (await api("POST", "/workspace/disk")).body.workspace_disk;
+  const path = "/workspace/disk/files/agents/notes/source-snapshots/file";
+  const step = name => store.runs.diskStep(id, "copy", name, 60_000);
+  const refuse = async () => {
+    for (const method of ["PUT", "DELETE"]) {
+      const result = await raw(method, path, method === "PUT" ? "other" : undefined);
+      assert.equal(result.status, 503, result.text);
+      assert.match(result.json.error.message, /try again shortly/i);
+    }
+    assert.equal((await raw("GET", path)).text, "original");
+  };
+  assert.equal((await raw("PUT", path, "original")).status, 200);
+  await step("begin");
+  await refuse();
+  await step("own");
+  await step("switch");
+  await step("release");
+  await refuse();
+  await step("begin");
+  await step("done");
+  assert.equal((await raw("PUT", path, "mine")).status, 200);
+  const { takeServerFiles } = await import("../dist/workspace/server-files.js");
+  assert.equal((await takeServerFiles(store, disks.get(id), 60_000)).done, true);
+  assert.equal((await raw("GET", path)).text, "mine");
+  assert.equal((await raw("DELETE", path)).status, 204);
+});

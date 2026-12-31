@@ -696,3 +696,21 @@ test("delete: a workspace deletes its own disk alone, and a request with no work
   assert.deepEqual([...env.control.disks.keys()], [disk["team-b"]]);
   assert.equal((await env.store.settings.get(workspaceDiskKey("team-b"))).diskId, disk["team-b"]);
 });
+
+for (const agent of [false, true]) test("What the server keeps for an agent lies in a folder of its own.", async t => {
+  const { store, control, disks, routes } = await setup(t);
+  const { disk_id: diskId } = (await routes.ensureWorkspaceDisk("team", ["one"])).workspace_disk;
+  const disk = disks.get(diskId);
+  const folder = agentFolderKey("one");
+  const name = folder + (agent ? "/source-snapshots/blob" : "/runs/run/sync.json");
+  for (const prefix of ["", "server/"]) await disk.putObject(prefix + name, Buffer.from("data"));
+  const removing = createArchilRoutes({ store, sealKey: Buffer.alloc(32), env: { ARCHIL_API_KEY: API, AGENTRUN_WORKSPACE_DISK_DELETE_AGENT_FOLDERS: "1" },
+    control: { baseUrl: control.baseUrl, fetch: control.fetch, makeDisk: () => disk } });
+  const remove = () => agent ? removing.removeAgentFolder("one", { diskId }) : removing.removeRunFolder("one", "run", { diskId }, "workspace");
+  const release = disk.delegate("server/" + folder);
+  await assert.rejects(remove(), { code: "upstream_failed" });
+  release();
+  await remove();
+  assert.equal(disk.files.has(name), false);
+  assert.equal(disk.files.has("server/" + name), false);
+});

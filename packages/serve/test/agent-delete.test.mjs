@@ -452,7 +452,8 @@ test("a run's folder on the Archil disk its launch named (the caller's) is delet
   // caller's own and another agent's run.
   const own = `agents/${agentDir(agentId)}`;
   const its = [`${own}/runs/${runId}/work/notes.md`, `${own}/runs/${runId}/work/deep/out.json`, `${own}/runs/${runId}/exec-out/spill.txt`,
-    `${own}/learning/corrections.md`, `${own}/learning.exec-out/spill.txt`];
+    `${own}/learning/corrections.md`, `${own}/learning.exec-out/spill.txt`, `${own}/source-snapshots/old`, `${own}/workspace.sync.json`,
+    `server/${own}/source-snapshots/new`, `server/${own}/runs/${runId}/sync.json`];
   const theirs = ["shared/customers.csv", `agents/${agentDir("another-agent")}/runs/run-other/work/kept.md`];
   for (const key of [...its, ...theirs]) await disk.putObject(key, Buffer.from("bytes"));
 
@@ -467,6 +468,7 @@ test("a run's folder on the Archil disk its launch named (the caller's) is delet
   assert.equal(done.status, 204, JSON.stringify(done.body));
   const left = [...disk.files.keys(), ...disk.dirs].filter((key) => key === own || key.startsWith(`${own}/`));
   assert.deepEqual(left, [], "nothing of the agent is left on the caller's disk, its folders included");
+  for (const key of its) assert.ok(!disk.files.has(key));
   for (const key of theirs) assert.ok(disk.files.has(key), `${key} is kept: it is not the agent's`);
   assert.ok(control.disks.has(customer), "the caller's disk itself is kept");
   assert.ok(made.length > 0 && made.every((id) => id === customer), `only the run's disk was reached: ${made.join(", ")}`);
@@ -522,8 +524,8 @@ for (const archived of [false, true]) {
   });
 }
 
-for (const [name, value] of [["unset", undefined], ["0", "0"]]) {
-  test(`AGENTRUN_WORKSPACE_DISK_DELETE_AGENT_FOLDERS ${name}: deleting an agent leaves its folder on the workspace disk, asks that disk nothing but its run's own folder, and logs it`, { timeout: 120_000 }, async (t) => {
+for (const [name, value, switched] of [["unset", undefined], ["0", "0"], ["switched", "0", true]]) {
+  test(switched ? "What the server keeps for an agent lies in a folder of its own." : `AGENTRUN_WORKSPACE_DISK_DELETE_AGENT_FOLDERS ${name}: deleting an agent leaves its folder on the workspace disk, asks that disk nothing but its run's own folder, and logs it`, { timeout: 120_000 }, async (t) => {
     const region = "aws-us-east-1", disk = new FakeArchilDisk(), earlier = new FakeArchilDisk();
     disk.id = "dsk-a0e57d15c0000004";
     earlier.id = "dsk-a0e57d15c0000005";
@@ -538,6 +540,12 @@ for (const [name, value] of [["unset", undefined], ["0", "0"]]) {
     const own = `agents/${agentDir(agentId)}`;
     const home = [`${own}/AGENTS.md`, `${own}/workspace/report.md`], work = `${own}/runs/${runId}/work/notes.md`;
     for (const on of [disk, earlier]) for (const key of [...home, work]) await on.putObject(key, Buffer.from("bytes"));
+    const keptNames = switched ? ["source-snapshots/kept", "workspace.sync.json", "learning.exec-out/kept"].map(name => `${own}/${name}`) : [];
+    if (switched) {
+      await store.settings.put("archil.server-files." + earlier.id, { switched: true, done: true });
+      for (const key of keptNames) await earlier.putObject(key, Buffer.from("mine"));
+      await earlier.putObject(`server/${own}/source-snapshots/private`, Buffer.from("snapshot"));
+    }
     // A computer that holds the agent's folder holds up nothing: that folder is not asked for.
     const release = disk.delegate(`${own}/workspace`);
     t.after(release);
@@ -549,7 +557,8 @@ for (const [name, value] of [["unset", undefined], ["0", "0"]]) {
     process.stderr.write = write;
     assert.equal(done.status, 204, JSON.stringify(done.body));
     assert.deepEqual([...disk.files.keys()].sort(), [...home, work].sort(), "the workspace's disk is as it was");
-    assert.deepEqual([...earlier.files.keys()].sort(), home.sort(), "the run's own folder went, as before the setting");
+    for (const key of keptNames) assert.equal(Buffer.from(earlier.files.get(key)).toString(), "mine");
+    assert.deepEqual([...earlier.files.keys()].sort(), [...home, ...keptNames].sort(), "the run's own folder went, as before the setting");
     assert.ok(!opened.includes(disk.id), "no call to the workspace's disk");
     const kept = logged.join("").split("\n").filter((line) => line.includes("workspace_disk_agent_folder_kept"));
     assert.deepEqual([kept.length, kept.every((line) => line.includes(agentId))], [2, true], logged.join(""));
