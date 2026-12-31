@@ -35,13 +35,13 @@ export const saidSummary = (text: string): string => {
   const block = openingFence(text);
   return (block && block.body.replace(/\s+/g, " ").trim()) || firstLine(text);
 };
-/** The summary of a sub-agent's answer: where the whole of it is one JSON object, bare or in one fenced block, with a
- *  text `answer` that is not blank, that answer's first line; else saidSummary's. */
-export const answerSummary = (text: string): string => {
+/** The `answer` of a sub-agent's reply: where the whole of it is one JSON object, bare or in one fenced block, its text
+ *  `answer` if that is not blank; else undefined. Read from the whole reply: a cut one no longer parses. */
+export const answerField = (text: string): string | undefined => {
   const block = openingFence(text);
   const whole = !block ? text : block.rest?.trim() === "" && /^(json)?$/i.test(block.info) ? block.body : undefined;
   const answer = whole === undefined ? undefined : str(json(whole.trim())?.answer);
-  return (answer && firstLine(answer)) || saidSummary(text);
+  return answer?.trim() ? answer : undefined;
 };
 export const firstSentence = (text: string): string => {
   const flat = text.replace(/\s+/g, " ").trim();

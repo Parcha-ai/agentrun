@@ -5,7 +5,7 @@ import { type Answer, type Offer, type Question, asCalled, questionsOf, withoutS
 import { sandboxEvent, type SandboxEvent } from "./sandbox.js";
 import { legacyCapRefusal, proxyAnswerOf, requestOutcomeOf } from "./legacy-cap-refusal.js";
 import { BROWSER_OPENERS, BROWSER_STEPS, callFailed, endsTurn, failedWith, inputPreview, isCatalogTool, labelOf, outcomeOf, resultFieldsOf, type ResultFields, runningLabelOf, refusedLabel, savedPaths, saysFailure, type LabelFn, type ToolResultView } from "./labels.js";
-import { answerSummary, cut, firstLine, firstSentence, json, obj, saidSummary, scrubbedCut, scrubUrls, str, utf8Bytes, type Obj } from "./util.js";
+import { answerField, cut, firstLine, firstSentence, json, obj, saidSummary, scrubbedCut, scrubUrls, str, utf8Bytes, type Obj } from "./util.js";
 import { BESIDE_SUFFIX, COMPUTER_NOTE, isMessageRow, isPersonShellRow, NOTE_SUFFIX, originMatcher, SERVER_REASONS, TRIGGER_LABELS, type TriggerSource } from "./origin.js";
 import type { ComputerCallRow } from "./computer.js";
 import { type FailureCause, isFailureCause } from "../runner/failure-cause.js";
@@ -1183,6 +1183,14 @@ function createProjector(options: TimelineOptions) {
   const shownOf = (tool: string, view: ToolResultView): ToolResultView =>
     withheld(tool, view.text) ? { ...view, text: "[redacted]", details: redactValue(view.details) }
     : options.redact ? { ...view, text: view.text ? options.redact(view.text) : view.text, details: redactValue(view.details) } : view;
+  /** What a finished sub-agent's row says of its reply: its `answer` where it is one (answerField), else its first words
+   *  (saidSummary). The answer is taken from the whole reply as it came (`view`), since a host's `redact` may clip what it
+   *  returns (`shown`) and a clipped reply no longer parses; it is then redacted itself, which also reads what JSON escapes
+   *  hid. A reply withheld whole stays so. */
+  const doneSaid = (view: ToolResultView, shown: ToolResultView): string => {
+    const answer = shown.text === "[redacted]" ? undefined : answerField(view.text);
+    return scrubUrls(answer === undefined ? redactText(saidSummary(shown.text)) : firstLine(redactText(answer)));
+  };
   /** Whether a call of `tool`'s output is withheld whole before any row shows it: a web call's output, read as it came
    *  through `holds` (TimelineOptions.holds, web-calls.ts webHeld). */
   const withheld = (tool: string, text: string): boolean => (options.holds && text && isWebCall(tool) ? (options.webHolds?.(tool, text) ?? webHeld(tool, text, options.holds)) : false);
@@ -1562,7 +1570,7 @@ function createProjector(options: TimelineOptions) {
           for (const row of adopt(conv, child, id, args, named)) touch(row);
           // A call answered as its child started (`details.spawnOnly`: a spawn whose child runs beside its parent) says
           // nothing of the child's end: no completion here.
-          if (obj(message.details)?.spawnOnly !== true) add(make("subagent_completed", conv, `${conv}:done:${id}`, { summary: `Subagent done: ${scrubUrls(redactText(answerSummary(shown.text)))}`, tool_use_id: id }));
+          if (obj(message.details)?.spawnOnly !== true) add(make("subagent_completed", conv, `${conv}:done:${id}`, { summary: `Subagent done: ${doneSaid(view, shown)}`, tool_use_id: id }));
         }
       }
     } else if (entry.kind === "pi.system") {
