@@ -107,7 +107,6 @@ async function recorded(folder: FolderSync, { had, list, takes }: Shared): Promi
 
 /** What a store of such a folder has beside its files (FolderStore.shared). */
 export interface Shared {
-  readonly removed?: ReadonlySet<string>;
   /** What the run last had in common with the disk, by the bytes that landed there. */
   readonly had: Had;
   readonly list: HadList;
@@ -188,8 +187,9 @@ const marked = (had: Had, entries: readonly StoredEntry[]): void => {
  * deleted goes, and a file both changed stays twice: the disk's at its path, the run's beside it. Then the run's own
  * changes are saved. With no list to read, every path both hold is compared by its bytes, and nothing is deleted.
  */
-export async function comeBack(store: FolderStore, shared: Shared, client: ComputerClient, options: { readonly signal?: AbortSignal; readonly moved?: () => void } = {}): Promise<Pulled> {
-  const { signal } = options;
+export async function folderBack(store: FolderStore, client: ComputerClient, signal?: AbortSignal, moved?: () => void, removed?: ReadonlySet<string>): Promise<Pulled> {
+  const { shared } = store;
+  if (!shared) return pullFolder(store, client, signal, moved);
   const { had, list, takes, isGone } = shared;
   const context = signal ? { signal } : {};
   const was = readList(await list.read().catch(() => undefined), takes);
@@ -228,7 +228,7 @@ export async function comeBack(store: FolderStore, shared: Shared, client: Compu
     if (entry.settled !== false || entry.type !== "file" || !one || !mine || !held || disk.get(path)?.version === one.disk.version) continue;
     if ((await folder.sumOf(path, mine, signal)) !== held.sum) known.set(path, { ...one, here: { ...entry, mtimeMs: -1 } });
   }
-  const back = backOf(known, here, disk, shared.removed);
+  const back = backOf(known, here, disk, removed);
   const call = async (what: string, asked: Promise<Result<unknown>>): Promise<void> => {
     const answer = await asked;
     if (!answer.ok && answer.error.code !== "not_found") throw said(what, answer.error);
@@ -293,13 +293,9 @@ export async function comeBack(store: FolderStore, shared: Shared, client: Compu
   had.meta = stored.meta;
   folder.resume({ entries: [...entries] });
   await recorded(folder, shared);
-  return pulledBy(folder, await folder.sync(options), signal);
+  return pulledBy(folder, await folder.sync({ ...context, ...(moved ? { moved } : {}) }), signal);
 }
 
 /** `stored`, as it was listed, in a new computer: the run's own folder whole, or its part of its agent's. */
 export const holdFolder = (store: FolderStore, client: ComputerClient, stored: StoredFolder, signal?: AbortSignal, told?: (figures: PushFigures) => void): Promise<FolderSync> =>
   store.shared ? copyIn(store, store.shared, client, stored, signal, told) : holdSynced(store, client, stored, signal, told);
-
-/** The folder in a computer attached again: the run's own pulled whole, or its part of its agent's come back to. */
-export const folderBack = (store: FolderStore, client: ComputerClient, signal?: AbortSignal, moved?: () => void): Promise<Pulled> =>
-  store.shared ? comeBack(store, store.shared, client, { ...(signal ? { signal } : {}), ...(moved ? { moved } : {}) }) : pullFolder(store, client, signal, moved);

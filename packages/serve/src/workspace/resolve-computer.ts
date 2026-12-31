@@ -42,7 +42,7 @@ import type { MountCheck, ReadBackOptions } from "./attach.js";
 import type { AgentComputer, LazySandbox, RunComputer } from "./run-tools.js";
 import { within } from "./computer-reconnect.js";
 import { makeMeta } from "./copy-folder.js";
-import { leavingStore, COPY_SAY_MS, type SyncHow, type CopyLost, emptyMeta, FINAL_SYNC_MS, finalSyncFailedLine, finalSyncWords, folderSaveFailedLine, type FolderStore, earlyAnswers, finalGuarded, type HeldFolder, lostOf, notingStore, type PushFigures, recordMeta, recordMetaOnDisk, recordWords, releaseCopy, savedBeside, type ReleaseCopyBounds, type StoredFolder, storedFolder, syncOf } from "./synced-folder.js";
+import { COPY_SAY_MS, type SyncHow, type CopyLost, emptyMeta, FINAL_SYNC_MS, finalSyncFailedLine, finalSyncWords, folderSaveFailedLine, type FolderStore, earlyAnswers, finalGuarded, type HeldFolder, lostOf, notingStore, type PushFigures, recordMeta, recordMetaOnDisk, recordWords, releaseCopy, savedBeside, type ReleaseCopyBounds, type StoredFolder, storedFolder, syncOf } from "./synced-folder.js";
 import { folderBack, holdFolder } from "./shared-copy.js";
 import { type Workspace, WorkspaceError } from "./workspace.js";
 import { ArchilClaimRefused } from "./archil-claim.js";
@@ -853,14 +853,12 @@ export async function resolveComputer(given: ComputerSetting | undefined, mode: 
           const at = stepNow();
           let pushed: PushFigures | undefined;
           if (again) {
-            const left = new Set(again.left);
-            const pulled = await folderBack(left.size ? leavingStore(noted, left, again.removed) : noted, own, signal, () => {
+            const pulled = await folderBack(noted, own, signal, () => {
               held.moves = (held.moves ?? 0) + 1;
               held.moved?.();
               again.saving?.();
-            });
+            }, again.removed);
             if (again.left?.size && !pulled.whole && !pulled.leftOut) throw unavailable("The run's folder could not be saved before starting.");
-            left.clear();
             // One saved beside the turn may have been lost, and another computer hold the folder by now.
             if (!again.beside || held.folder === undefined) Object.assign(held, pulled);
           }

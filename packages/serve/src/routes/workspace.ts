@@ -15,7 +15,7 @@ import { runKey } from "../workspace/paths.js";
 
 interface WorkspaceRouteDeps {
   readonly archil: ArchilRoutes;
-  readonly store: Pick<Store, "runs" | "agents" | "settings">;
+  readonly store: Pick<Store, "runs" | "agents" | "settings" | "sealedKeys">;
   needAgent(id: string): Promise<AgentEntry>;
   listAgents(options: { archived: boolean | "any" }): Promise<AgentEntry[]>;
   boxesAgain(): Promise<void>;
@@ -106,7 +106,8 @@ export function workspaceRoutes({
     if (!runId || !path) return;
     const run = await store.runs.get(runId);
     if (!run || runKey(run.agentId, runId) !== folder || ((await store.runs.workspace(runId)) ?? null) !== (workspaceNow() ?? null)) return;
-    const finish = await leftToPerson(store.settings, run, runId, path);
+    const finish = await leftToPerson(store, run, path);
+    if (finish === "kept") throw new ApiError("home_busy", "You can change this file once the run continues or its computer is no longer kept.");
     if (finish === "saving") throw new ApiError("home_busy", FOLDER_BEING_SAVED);
     return finish === "free" ? undefined : finish;
   }
