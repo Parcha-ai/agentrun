@@ -48,7 +48,7 @@ import { BROWSER_SENDS_NAME, BROWSER_SENDS_NOTE_NAME, type BrowserSendLimits, br
 import { httpListener } from "./http-listener.js";
 import { outOfScope, outsideWorkspace, slotPath, WORKSPACE_HEADER, WORKSPACE_NAME, workspaceNow, workspaceTokensFrom } from "./workspace-scope.js";
 import { mcpView, requestNames } from "./mcp-workspace.js";
-import { KEEP_ENV, API_ONLY_ENV, API_ONLY_MCP_ORIGINS_ENV, apiOnlyMcpOriginsFrom, resultGuardFrom, oneFileSystemOn, ownedComputersOn, RUN_KEYS_ENV, runWakes, runTeams, teamBoundsFrom } from "./env-switch.js";
+import { KEEP_ENV, API_ONLY_ENV, API_ONLY_MCP_ORIGINS_ENV, apiOnlyMcpOriginsFrom, keepsUnsaved, resultGuardFrom, oneFileSystemOn, ownedComputersOn, RUN_KEYS_ENV, runWakes, runTeams, teamBoundsFrom } from "./env-switch.js";
 import { teamListOf } from "./team-list.js";
 import { TEAM_TOOL } from "./team.js";
 import { holdBrowserNoPerson } from "./browser-no-person.js";
@@ -1214,6 +1214,7 @@ function capabilitiesWith(env: NodeJS.ProcessEnv, maxRuns: number, harnesses: Ha
        *  limits on some of the run's tools, at most `most` calls and/or a person's approval of each, kept by its gate; its
        *  read serves them with `used`. */
       tool_quotas: true,
+      cancel_at_once: keepsUnsaved(env),
       /** A tool quota takes `check: true` (tool-quotas.ts): each call it covers is put to the launch hook's host, with its
        *  arguments, once it would run, and runs only on the host's allow. Only on a server with a launch hook, which its
        *  answer says (the capabilities route); false here, where no server's options are read. */

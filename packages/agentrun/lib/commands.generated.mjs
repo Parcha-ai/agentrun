@@ -4030,6 +4030,12 @@ export const COMMANDS = [
         "type": "string",
         "required": false,
         "description": "The id of the newest message you know the run holds, or `none` when it has taken no message since its start. When the run holds a newer one, nothing is sent to it: `412 precondition_failed` with `details.reason` `newer_message` and `details.last_message_id`. So a request that arrives late never ends a turn you have not seen."
+      },
+      {
+        "name": "at_once",
+        "type": "boolean",
+        "required": false,
+        "description": "Set `true` to release the sandbox immediately, including after the run ends. With `features.cancel_at_once` enabled, a plain cancel lets a runner finish saving files for up to ten minutes. Only the server's own token sent without a caller can request immediate release. Other callers receive `403 forbidden`."
       }
     ],
     "headers": [

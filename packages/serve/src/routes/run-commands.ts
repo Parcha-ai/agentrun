@@ -30,7 +30,7 @@ import type { Triggers } from "../triggers.js";
 import { isPause, PAUSES } from "../host-pause.js";
 import { endTeam } from "../team-stop.js";
 import { RUN_STOPPED, WAKE_ARCHIVED, WAKE_CANCELLED, WAKE_WORDS, wakeOf } from "../run-wakes.js";
-import { runTeams, runWakes } from "../env-switch.js";
+import { keepsUnsaved, runTeams, runWakes } from "../env-switch.js";
 import { givePlace } from "../given-place.js";
 import { dayWithMessage, takeZone } from "../person-zone.js";
 import { ID, isObject, type Json, unknownFields } from "../validate.js";
@@ -48,6 +48,7 @@ const NOTE_REFUSED: Readonly<Record<HostDriven, string>> = {
 const HOST_FIRING_ONLY = "trigger_firing is taken only from the launch hook's host: a request a server token (AGENTRUN_TOKENS) opened, naming no person (no AgentRun-Caller). A key made in the console, a console or owner session, or a server token sent for a person can't deliver a trigger's message.";
 
 const PAUSE_HOST_ONLY = "pause is taken only from the launch hook's host: a request a server token (AGENTRUN_TOKENS) opened, naming no person (no AgentRun-Caller). Nothing was stopped.";
+const HOST_AT_ONCE_ONLY = "at_once is taken only from this server's own token, sent for no person: cancel the run without it, and its computer goes once its files are saved";
 const HOST_REVISION_ONLY = "revision and effort are taken only from the launch hook's host: a request a server token (AGENTRUN_TOKENS) opened, naming no person (no AgentRun-Caller). It decides which version of its agent a run goes on with.";
 
 type Answer = { status: number; body: unknown; headers?: Record<string, string> };
@@ -128,6 +129,13 @@ export function runCommandRoutes<Handed extends Parameters<typeof handedSecretVa
   bodyOf, refuseHarness, handedBy, handedLaunchSecrets, byHost, hostStop, byServerToken, messageSeal, keyMove, signInMove, revisionMove,
   triggers, targets, runWrite, cutHeld, heldValues, serverSecrets, beforeSubmit, env, sealKey, purgeInTurn, checkMessage, messageFilesOn, filesUnchecked, messageFiles, deviceAnswersOn,
 }: RunCommandDeps<Handed>) {
+  function atOnceIn(req: IncomingMessage, url: URL): boolean {
+    const asked = url.searchParams.get("at_once");
+    if (asked === null || asked === "false") return false;
+    if (asked !== "true") throw invalid([{ field: "at_once", reason: "wrong_type", message: "at_once is true or false" }]);
+    if (!byHost(req)) throw new ApiError("forbidden", HOST_AT_ONCE_ONLY, { fields: [{ field: "at_once", reason: "forbidden", message: HOST_AT_ONCE_ONLY }] });
+    return true;
+  }
   /** A stop or a cancel, once under its Idempotency-Key. The key's origin is kept on the command itself (sendEnd), so a
    *  retry after a restart, or on another server on the store, finds it there and never ends a turn started since. */
   async function endOnce(req: IncomingMessage, res: ServerResponse, url: URL, run: RunMoment, kind: "stop" | "cancel", end: (request: EndRequest) => Promise<Answer & { replayed?: { readonly sentAt: number } }>) {
@@ -136,9 +144,10 @@ export function runCommandRoutes<Handed extends Parameters<typeof handedSecretVa
     const pause = kind === "stop" ? url.searchParams.get("pause") : null;
     if (pause !== null && !byHost(req)) throw new ApiError("forbidden", PAUSE_HOST_ONLY, { fields: [{ field: "pause", reason: "forbidden", message: PAUSE_HOST_ONLY }] });
     if (pause !== null && !isPause(pause)) throw invalid([{ field: "pause", reason: "invalid", message: `pause is what the run waits for: ${PAUSES.join(", ")}. Nothing was stopped.` }]);
-    const target = { ...(lastMessageId === undefined ? {} : { last_message_id: lastMessageId }), ...(kind === "stop" && url.searchParams.get("by_host") === "true" ? { by_host: true } : {}), ...(pause === null ? {} : { pause }) };
+    const atOnce = kind === "cancel" && atOnceIn(req, url);
+    const target = { ...(atOnce ? { at_once: true } : {}), ...(lastMessageId === undefined ? {} : { last_message_id: lastMessageId }), ...(kind === "stop" && url.searchParams.get("by_host") === "true" ? { by_host: true } : {}), ...(pause === null ? {} : { pause }) };
     const answer = await idempotent(req, `/runs/${run.id}/${kind}`, target, async (origin) => {
-      const { replayed, ...ended } = await end({ ...(origin ? { key: origin.key } : {}), ...(lastMessageId !== undefined ? { lastMessageId } : {}), ...("by_host" in target && hostStop && byHost(req) ? { byHost: true as const } : {}), ...(pause === null ? {} : { pause }) });
+      const { replayed, ...ended } = await end({ ...(origin ? { key: origin.key } : {}), ...(lastMessageId !== undefined ? { lastMessageId } : {}), ...("by_host" in target && hostStop && byHost(req) ? { byHost: true as const } : {}), ...(pause === null ? {} : { pause }), ...(atOnce ? { atOnce: "asked" as const } : kind === "cancel" && !keepsUnsaved(env) ? { atOnce: "off" as const } : {}) });
       return { ...ended, ...(replayed ? { headers: { "idempotent-replayed": "true" } } : {}) };
     });
     return send(res, answer.status, answer.body, answer.headers);

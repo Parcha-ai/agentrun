@@ -4,6 +4,8 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { saveArchilSettings } from "../dist/archil-settings.js";
+import { launchBody } from "../dist/run-launch.js";
+import { keptKeyOf, leftPaths, unsavedKeepKeyOf } from "../dist/workspace/computer-kept.js";
 import { agentFolderKey, agentInstructionsKey, DESK_SEED } from "../dist/workspace/workspace-disk.js";
 import { archilControlFetch } from "./archil-control-fake.mjs";
 import { FakeArchilDisk } from "./fixtures/archil-fake.mjs";
@@ -169,6 +171,35 @@ test("a file under desk/ or an agent's folder is deleted (204), then gone; elsew
   assert.equal(failed.status, 424, failed.text);
   assert.equal(failed.json.error.code, "upstream_failed");
   assert.match(failed.json.error.message, /desk\/notes\/keep\.md/);
+});
+
+test("a file of an ended run whose sandbox is kept for files not saved: a confirmed change by hand is recorded, and waits (409, retryable) while that sandbox's files are being saved", { timeout: 120_000 }, async (t) => {
+  const env = await setup(t), { store } = env;
+  const agentId = (await env.api("POST", "/agents", { definition: { version: 1, name: "Billing", instructions: "Answer.", skills: [], tools: [] } })).body.agent_id;
+  const made = await env.api("POST", "/workspace/disk"), disk = env.disks.get(made.body.workspace_disk.disk_id);
+  const { currentRevision: revisionId } = await store.agents.get(agentId);
+  await store.runs.create({ id: "run-kept", agentId, revisionId }, { body: launchBody({ input: { content: "Answer." }, title: "Answer", place: { mode: "runner" } }) });
+  const run = await store.runs.get("run-kept"), now = await store.sealedKeys.clock();
+  const kept = { id: "c1", provider: "daytona", kind: "sandbox", name: "n", epoch: 1, started: run.startedAt, until: now + 600_000, folder: "sync" };
+  await store.settings.put(keptKeyOf("run-kept"), kept);
+  await store.settings.put(unsavedKeepKeyOf(agentId, "run-kept"), { id: "c1", epoch: 1 });
+  const file = `${agentInstructionsKey(agentId).replace(/AGENTS\.md$/, "")}runs/run-kept/work/notes.txt`;
+  const url = `/workspace/disk/files/${file}`;
+  assert.equal((await env.raw("PUT", url, "mine\n")).status, 200);
+  assert.deepEqual([...(await leftPaths(store.settings, "run-kept"))], ["notes.txt"]);
+  await store.settings.put(keptKeyOf("run-kept"), { ...kept, taking: now, taker: { by: { runner: "r-1", incarnation: "i-1" }, until: now + 600_000, saving: true } });
+  for (const method of ["PUT", "DELETE"]) {
+    const answer = await env.raw(method, url, method === "PUT" ? "again\n" : undefined);
+    assert.deepEqual([answer.status, answer.json.error.code, answer.json.error.retryable], [409, "home_busy", true], answer.text);
+    assert.match(answer.json.error.message, /being saved right now/);
+    assert.equal(Buffer.from(disk.files.get(file)).toString(), "mine\n", "nothing changed");
+  }
+  assert.equal((await env.raw("PUT", url.replace("notes.txt", "pending.txt"), "wait")).status, 409);
+  assert.deepEqual([...(await leftPaths(store.settings, "run-kept"))], ["notes.txt"], "the refused write did not change the disk");
+  assert.equal((await env.raw("PUT", "/workspace/disk/files/desk/other.md", "x\n")).status, 200, "any other file as ever");
+  await store.settings.put(keptKeyOf("run-kept"), kept);
+  assert.equal((await env.raw("DELETE", url)).status, 204);
+  assert.deepEqual([...(await leftPaths(store.settings, "run-kept"))], ["notes.txt"]);
 });
 
 test("the fake disk enumerates its keys once per listing index generation", async (t) => {

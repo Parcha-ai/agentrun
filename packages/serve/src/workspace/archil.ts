@@ -1098,6 +1098,7 @@ class ArchilWorkspace implements Workspace {
       list: {
         read: async () => JSON.parse(Buffer.from((await this.#disk.getRange(list, `bytes=0-${COPY_LIST_MAX - 1}`)).body).toString("utf8")),
         write: async (what) => void (await this.#put(list, () => this.#disk.putObject(list, Buffer.from(what)))),
+        remove: () => this.#disk.deleteObject(list),
       },
     });
   }
@@ -1227,6 +1228,7 @@ class ArchilWorkspace implements Workspace {
       },
       mkdir: (path) => wrote(path, "mkdir", (key) => this.#disk.putObject(`${key}/`, new Uint8Array(0))),
       remove: (path, type) => wrote(path, "remove", (key) => this.#disk.deleteObject(type === "dir" ? `${key}/` : key)),
+      removeMeta: async () => { await this.#disk.deleteObject(meta); },
       meta: async (folder) => {
         try {
           await this.#put(meta, () => this.#disk.putObject(meta, Buffer.from(JSON.stringify(folder))));

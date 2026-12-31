@@ -161,22 +161,24 @@ export async function writeCopyLostAfterEnd(tx: SqliteExecutor & { readonly dial
 }
 
 /** That such a run's folder is saved now, out of the same `computer` (FOLDER_SYNC_LANDED). */
-export type FolderSavedNote = { readonly words: string; readonly computer: string; readonly at: number };
+export type FolderSavedNote = { readonly parked?: boolean; readonly words: string; readonly computer: string; readonly at: number };
 
 /** Takes that note back, by the same rule: only while the run stands at the end `claim` wrote. `left`: what no save can take
  *  of it, said anew in the same commit. */
 export async function writeFolderSavedAfterEnd(tx: SqliteExecutor & { readonly dialect: Dialect }, claim: { readonly runId: string; readonly epoch: number }, note: FolderSavedNote, left?: CopyLostNote): Promise<boolean> {
   const { words, computer, at } = note;
-  return (await writeAfterEnd(tx, claim, { kind: FOLDER_SYNC_LANDED, data: { words, computer, at } })) && (left === undefined || writeCopyLostAfterEnd(tx, claim, left));
+  if (!await writeAfterEnd(tx, claim, { kind: FOLDER_SYNC_LANDED, data: { words, computer, at } }, note.parked)) return false;
+  return !left || writeAfterEnd(tx, claim, { kind: FOLDER_SYNC_FAILED, data: { ...left } }, note.parked);
 }
 
-async function writeAfterEnd(tx: SqliteExecutor & { readonly dialect: Dialect }, { runId, epoch }: { readonly runId: string; readonly epoch: number }, entry: { readonly kind: string; readonly data: Record<string, JsonValue> }): Promise<boolean> {
+async function writeAfterEnd(tx: SqliteExecutor & { readonly dialect: Dialect }, { runId, epoch }: { readonly runId: string; readonly epoch: number }, entry: { readonly kind: string; readonly data: Record<string, JsonValue> }, parked = false): Promise<boolean> {
   // A commit's own lock order: the run's row, then its journal's key.
   await tx.run(`SELECT 1 FROM runs WHERE id = ?${tx.dialect.shareLock}`, runId);
   await tx.dialect.lockKey(tx as never, `journal:${runId}`);
-  const ended = await tx.get(`SELECT 1 AS one FROM runs WHERE id = ? AND epoch = ? AND runner IS NULL AND state IN (${FINAL_SQL}) AND ended_at IS NOT NULL AND purged_at IS NULL`, runId, epoch + 1);
+  const state = parked ? "state = 'parked'" : `state IN (${FINAL_SQL}) AND ended_at IS NOT NULL`;
+  const ended = await tx.get(`SELECT 1 AS one FROM runs WHERE id = ? AND epoch = ? AND runner IS NULL AND ${state} AND purged_at IS NULL`, runId, epoch + 1);
   const metadata = ended && (await tx.get<{ next_id: string; next_seq: number }>(`SELECT next_id, next_seq FROM ${T.metadata} WHERE run_id = ?`, runId));
-  if (!metadata) return false;
+  if (!metadata) return parked && !!ended && entry.kind === FOLDER_SYNC_LANDED;
   const id = Number(metadata.next_id);
   const seq = Number(metadata.next_seq);
   await tx.run(`INSERT INTO ${T.recordIds} (run_id, id, record_type) VALUES (?, ?, ?)`, runId, id, "entry");
