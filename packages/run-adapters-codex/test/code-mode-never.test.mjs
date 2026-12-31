@@ -164,7 +164,7 @@ test("code mode: a model that writes a new exec while a cell still runs: the new
   assert.deepEqual(output, { answer: 'ok' });
   assert.ok(toldAbout(seen, 'call_a').join('\n').includes('Script running with cell ID 1'), 'script A yielded and was still running when exec B was written');
   assert.equal(charged, 0, 'the never tool did not run');
-  assert.deepEqual(messages.filter((m) => /two scripts are live/.test(m)), [], 'two scripts were never live');
+  assert.deepEqual(messages.filter((m) => /cannot be told among the live ones/.test(m)), [], 'two scripts were never live');
   assert.match(toldAbout(seen, 'call_b').join('\n'), /Not run/, 'the model was told it did not run');
 });
 

@@ -135,6 +135,8 @@ export interface ProviderDescriptor<Module extends ProviderModule = ProviderModu
 	 * is derived (syncs, derivedMounts), and capabilities().mount declares both.
 	 */
 	readonly mounts: readonly MountKind[];
+	/** The provider supports opt-in shared Archil disks on amd64. */
+	readonly sharedMount?: boolean;
 	/**
 	 * Mount kinds its computers don't take though a caller would ask for them, each with why in one sentence: check()
 	 * refuses such a mount in these words, and serve says them where the run's folder can't be had (Daytona's archil).
@@ -143,8 +145,7 @@ export interface ProviderDescriptor<Module extends ProviderModule = ProviderModu
 	/**
 	 * Mount kinds its computers take only where the operator sets one of its keys, each by that key's name: the provider
 	 * that key fills declares the kind, and one made without it refuses the kind in its unmounted words (Daytona's archil,
-	 * with DAYTONA_ARCHIL_EGRESS: a self-hosted Daytona target reaches Archil through an egress relay, and Archil's client
-	 * hangs on Daytona's hosted cloud). Each kind is in unmounted and never in mounts; each key is one of keys, not
+	 * with DAYTONA_ARCHIL_EGRESS: a self-hosted Daytona target reaches Archil through an egress relay). Each kind is in unmounted and never in mounts; each key is one of keys, not
 	 * required. mountsOf gives a provider's mounts with the keys set.
 	 */
 	readonly mountsWith?: Readonly<Partial<Record<MountKind, string>>>;

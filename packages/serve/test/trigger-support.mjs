@@ -142,3 +142,28 @@ export async function droppingServer(t) {
   const { port } = server.address();
   return { url: `http://127.0.0.1:${port}${HOOK_PATH}`, port };
 }
+
+/** What a test that expects nothing to be told, started or sent waits for in place of a fixed time: a sign from the loop
+ *  that would have done it. */
+export const looked = {
+  /** No row that `of` picks has a time still to fire or a firing still due, so no later look at the triggers starts or
+   *  sends anything of it. `look` is called before each read, to move the clock on to what is due. */
+  atRows: async (store, of, look) => {
+    let left;
+    const done = await until(async () => {
+      await look?.();
+      left = [];
+      for (const row of (await store.triggers.all()).filter(of)) {
+        if ((row.enabled && row.nextAt !== null) || (await store.triggers.pending(row.id)).some((firing) => firing.status === "due")) left.push(row.id);
+      }
+      return left.length === 0;
+    }, 60_000);
+    assert.ok(done, `still to fire: ${left}`);
+  },
+  /** The runner has handed run `runId` every command written before this call: it hands a run's commands on in order, and
+   *  answers the one written here, which an agentic run takes none of, by refusing it. */
+  atCommands: async (store, runId) => {
+    const { id } = await store.command(runId, { kind: "pause", body: {} });
+    await until(async () => (await store.commands(runId, 0)).some((row) => row.id === id && row.refused !== null), 30_000, `${runId} handed its commands`);
+  },
+};

@@ -1726,6 +1726,20 @@ Settings → Computers. The kind says what the agent is given, and the provider 
 | `phone` | A rented Android, through the same computer tools | `phone-harness` |
 | `browser` | A hosted browser (the browser tools) | `browserbase`, `kernel` |
 
+A run's commands are told the size of its computer: `AGENTRUN_CPUS`, `AGENTRUN_MEMORY_MB` and `AGENTRUN_DISK_GB`, as a
+held computer's are (those also get `AGENTRUN_SIZE`, a size's name), and `OMP_NUM_THREADS`, the whole CPUs and at least
+1, unless the computer's image, the run or the command sets it; a program started by argv, with no shell, gets it over
+the image's value. GNU `nproc` answers by `OMP_NUM_THREADS`, so `make -j"$(nproc)"` starts as many jobs as the computer
+has CPUs. The figures are what the server recorded when it made the computer: the provider's own figures where its
+answer gives them (`agent37`, `archil`, `daytona`, `e2b`, `fly`, `freestyle`, `groundbox`, `instabox`, `maritime`,
+`modal`, `northflank`, `orgo`, `render`, `smolcloud`, `tensorlake`), else the CPUs and memory asked for (for `docker`,
+the agent's size or `AGENTRUN_BOX_CPUS` and `AGENTRUN_BOX_MEMORY`). A figure that isn't recorded is not set. The server
+reads them once for each computer, at the first command that finds them recorded, and anew for a computer that replaces
+it. A sandbox that starts only when the run first uses it has no recorded size until it is up, so a command that starts
+it has none of them. The agent's own persistent computer, a paired computer, a second computer a command is sent to and
+the terminals of a CLI's pane have none either. Node's `os.availableParallelism()` and `node --test` don't read these
+variables and still count the machine's processors: pass `node --test --test-concurrency="$(nproc)"`.
+
 An agent's computer is not the only way it gets a browser: every agentic run gets the `browser` tool by default,
 beside its computer, a sandbox included, where the server holds a browser key, unless the agent sets `browser` to deny
 ([the browser is on by default](#tools)). An agent whose computer is a browser drives that one. Beside a sandbox, the browser is the tool plane's (Settings → Tools), opened by the runner on the keys the runner holds, never in the box,
@@ -2234,8 +2248,7 @@ passes the binding's conformance cases (below) needs no change here.
   work. E2B's says `prepareImage` as well, and it answers our public box template by name
   (`<publisher>/agentrun-archil-<recipe hash>`, which the release builds and makes public), with no call, so an E2B
   sandbox and desktop are ready once the key works; the desktop mounts the folder too (it has files and exec). Docker's
-  sandbox is refused, since it cannot mount the disk. Daytona's is refused on Daytona's hosted cloud, where Archil's
-  client hangs on its sandboxes. On a self-hosted Daytona target whose sandboxes reach Archil through an Archil egress
+  sandbox is refused, since it cannot mount the disk. Daytona uses a synced folder by default. On a self-hosted Daytona target whose sandboxes reach Archil through an Archil egress
   relay, save the relay's address as `DAYTONA_ARCHIL_EGRESS` (Settings → Computers, beside `DAYTONA_API_KEY`) and name
   a snapshot of `box/Dockerfile` in `AGENTRUN_DAYTONA_SNAPSHOT` (below): the Daytona sandbox then mounts the run's
   folder and is ready. With the relay but no snapshot named, it is refused, saying to name one. A boxd sandbox takes no
@@ -5714,8 +5727,15 @@ shares. The run keeps a folder of its own inside it, `runs/<run>/work`, for what
 given, its temporary files and what it hands to a person. `GET /runs/{id}/files`, a share and a delete go by that folder,
 as they do for any run. The agent is told both paths, and its commands have the second as `AGENTRUN_RUN_FOLDER`.
 
-- **What it covers.** Runs whose Docker computer mounts the folder from the server's own disk. On an Archil disk, and on a
-  computer that has a copy of the folder, a run starts in its own folder as before.
+- **What it covers.** Runs whose Docker computer mounts the folder from the server's own disk, and on an Archil disk runs
+  whose computer has a copy of the folder. A run whose computer mounts the Archil disk starts in its own folder as before.
+- **What a copy holds.** The agent's folder and the run's own folder in it, without the folders of the agent's other runs.
+  Only what the run itself changed is written back. A file that the run deleted stays on the disk if another run changed
+  it since. A file that both changed stays twice: when a run at work saves it, the run's stays under its name and the
+  other stands beside it as `name (another run's).md`. When a run comes back to its computer, it gets what others changed,
+  and of a file that both changed its own stands beside the other's as `name (this run's).md`. A file that a run writes in
+  another run's folder there is not saved, and its save says so. The limits of a copied folder
+  (20,000 entries, 2 GB) count for the agent's folder and the run's together.
 - **What it leaves out.** Workflows, terminals, media programs, runs on a computer that is there already, runs of an agent
   with a synced project, and runs a host starts for a caller of its own (`host_scope`).
 - **What it asks a person's device for.** An entry for their calendar and a yes, and nothing else: what the run writes stays
@@ -8792,11 +8812,13 @@ the checks' problems, and the seed and merge revisions. Its changed
 files remain available beside the result. The agent's Learning tab refreshes after returning to the console and
 while visible, without replacing an open edit or review.
 
-The visibility API accepts `scope=active`, `scope=review` and `scope=needs_person` on `GET /v2/runs` and an agent's runs
-route. Use `needs_person` for unarchived runs waiting for input, broken turns, paused workflows, failures, escalations
+The visibility API accepts `scope=active`, `scope=review`, `scope=needs_person` and `scope=wake_missed` on
+`GET /v2/runs` and an agent's runs route. Use `needs_person` for unarchived runs waiting for input, broken turns, paused workflows, failures, escalations
 and completed runs whose latest wake was missed. A person's stop or a wake that can still open the run keeps it out.
 If the server cannot check an individual wake, `wake_unreadable` lists the omitted run IDs. Retry that page.
-The `needs_person` scope checks at most five batches per request. Follow `next_cursor` until it is null, even after
+Use `wake_missed` for the unarchived completed runs that carry `wake_missed`, and no others, newest start first,
+whatever their age. A wake that can still open the run keeps it out.
+The `needs_person` and `wake_missed` scopes check at most five batches per request. Follow `next_cursor` until it is null, even after
 a short or empty page. Cursors are bound to scope, agent, revision, label and `failed_since`.
 With `needs_person`, `failed_since=<RFC 3339 date-time with its zone>` (`runfailedsince/1`) leaves out failed runs that
 ended before that instant (one with no end time: created before it); everything else in the scope stays, whatever its age.

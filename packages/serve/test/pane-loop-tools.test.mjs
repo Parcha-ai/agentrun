@@ -352,7 +352,7 @@ for (const policy of ["legacy", "strict"]) test(`a pane in a workspace started w
   const told = await until(async () => (await entries()).filter((e) => e.kind === ROLLOUT).map((e) => e.data.text).join("").split("\n").filter(Boolean).map((line) => JSON.parse(line)).find((line) => line.mcp), `the session's MCP line mirrored: ${said()}`);
   assert.deepEqual(told.mcp, ["open_pull_request", "push_branch", "web_fetch", "web_search"], "the workspace's pane is offered the repository's tools");
   assert.deepEqual(told.github_env, [], "Codex's own environment is handed no GitHub variable: the token stays on the server's side");
-  await until(() => existsSync(shown), "the command ran through the exec-server relay");
+  await until(() => existsSync(shown) && /exit \d+$/.test(readFileSync(shown, "utf8")), "the command ran through the exec-server relay");
   assert.equal(readFileSync(shown, "utf8"), policy === "strict" ? "exit 1" : `${"*".repeat(token.length)}\nexit 0`);
   assert.match(told.instructions, /cloned the repository acme\/private/);
   const workspace = join(dir, "disk", "agents", agentDirName("agent-1"), "workspace");
@@ -385,7 +385,7 @@ async function paneWithRunToken(t, policy, hostEnv) {
     ...(policy ? { revised: async () => ({ body: { toolSettings: { bash: { policy } } } }) } : {}),
   });
   const said = () => logged.join("\n");
-  await until(() => existsSync(shown), `the command's output reached the CLI: ${said()}`);
+  await until(() => existsSync(shown) && /exit \d+$/.test(readFileSync(shown, "utf8")), `the command's output reached the CLI: ${said()}`);
   const mirrored = await until(async () => (await entries()).filter((e) => e.kind === ROLLOUT).map((e) => e.data.text).join("").split("\n").filter(Boolean).map((line) => JSON.parse(line)).find((line) => line.instructions), `the thread's instructions line mirrored: ${said()}`);
   const journal = JSON.stringify(await entries());
   await sendCommand(server, RUN, { kind: "stop" });

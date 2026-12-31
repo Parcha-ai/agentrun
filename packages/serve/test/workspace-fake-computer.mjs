@@ -4,7 +4,7 @@
 // scripts; process calls answer ok (realProcesses, in workspace-fake-processes.mjs, runs them for real). A handler
 // may answer a promise. It records every call, in order, as [method, params], so a test can show what an
 // attached Workspace asked the computer for, without the computer module's daemon.
-import { appendFileSync, closeSync, fchmodSync, linkSync, lstatSync, mkdirSync, openSync, readdirSync, readlinkSync, readSync, renameSync, rmdirSync, rmSync, symlinkSync, unlinkSync, writeFileSync, writeSync } from "node:fs";
+import { appendFileSync, closeSync, existsSync, fchmodSync, linkSync, lstatSync, mkdirSync, openSync, readdirSync, readlinkSync, readSync, renameSync, rmdirSync, rmSync, symlinkSync, unlinkSync, writeFileSync, writeSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 import { dirname, join } from "node:path";
 import { untar } from "@parcha/agentrun-computer";
@@ -94,7 +94,8 @@ export function fakeComputer(root, options = {}) {
     "files.move": (params) => {
       const { from, to, overwrite } = params;
       options.onMove?.(params);
-      if (overwrite) renameSync(host(from), host(to));
+      // A folder is renamed, as the daemon does: it can't be linked.
+      if (overwrite || (lstatSync(host(from)).isDirectory() && !existsSync(host(to)))) renameSync(host(from), host(to));
       else { linkSync(host(from), host(to)); unlinkSync(host(from)); }
       return {};
     },
