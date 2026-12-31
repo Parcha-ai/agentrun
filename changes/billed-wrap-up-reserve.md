@@ -2,4 +2,4 @@
 packages: @parcha/agentrun-serve
 kind: fix
 ---
-A capped run can keep calling tools when a complete model bill shows that its prompt was smaller than the admission bound. The budget gate and its suggested amount count the billed input and output and new tool result text, allowing for a cold cache. The gate ignores separate values for scripts. It keeps the admitted estimate if a host tool returns images or the only report of a call is an adapter event without result text. An unpriced request preserves the last priced reserve.
+A capped run can keep calling tools when the last bill leaves enough for another step and an answer. The estimate counts the tool results and script output the model reads. If the size is unknown, the run keeps the original estimate.

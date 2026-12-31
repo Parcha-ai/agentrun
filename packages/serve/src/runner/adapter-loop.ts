@@ -187,6 +187,7 @@ import { metaTools } from "./meta-tools.js";
 import { Fenced } from "../store/index.js";
 import { storeFault } from "../store/fault.js";
 import type { ClaimMcp } from "./mcp-run.js";
+import { DEFAULT_HARNESS } from "../harness.js";
 import { inFlightAt, type RequestFigures, reserveFor, stepAndAnswerFor, type WrapUpRead, wrappingUp, wrapUpTaken, wrapUpText } from "../wrap-up.js";
 import { LEARNED_CARD_FIELDS, LEARNED_WORKFLOW_TOOL, learnedCardCovers, learnedCardTools } from "../learned-workflow.js";
 import { failedRecord, LEARNED_ALLOWED, LEARNED_NODES, learnedCallRan, refusedRecord } from "../learned-nodes.js";
@@ -2980,25 +2981,50 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           billedTokens?: number;
           resultBytes: number;
           unknownResultSize?: true;
-          pending: Set<string>;
+          // null before the host returns, then the byte count an authoritative end may lower.
+          pending: Map<string, number | null>;
         };
         let lastRequest: LastRequest | undefined;
-        const lastFigures = (last: LastRequest): RequestFigures => {
-          if (last.billedTokens === undefined || last.unknownResultSize) return last.admitted;
+        // Codex can yield across requests. Until a part follows the last inner call, only that
+        // script itself can keep asking for tools on the strength of the previous bill.
+        const scriptParents = new Map<string, string>();
+        const innerCalls = new Set<string>();
+        const awaitingPart = new Set<string>();
+        const seenParts = new Set<string>();
+        const lastFigures = (last: LastRequest, callId?: string): RequestFigures => {
+          const parent = callId && scriptParents.get(callId);
+          if (last.billedTokens === undefined || last.unknownResultSize || innerCalls.size) return last.admitted;
+          for (const exec of awaitingPart) if (exec !== parent) return last.admitted;
           // A new runner has no warm prefix. Price all carried tokens cold, including the answer
           // and the results new since admission, but never raise either admitted figure.
           const next = requestFigures({ ...last.priced, cachedInputTokens: 0, inputTokens: last.billedTokens + last.resultBytes });
           if (!next || next.leastUsd > last.admitted.leastUsd || next.step0Usd > last.admitted.step0Usd) return last.admitted;
           return next;
         };
-        // A host tool can report its result again through the adapter. Count the text once, at the
-        // byte bound, and only for the outer call whose result goes back to the model.
-        // Images and adapter-only ends with no result leave the size unknown. Keep the admitted
-        // figures in either case. A host tool's structured value goes only to programs.
-        const countResult = (callId: string, text: string | undefined) => {
-          if (!lastRequest?.pending.delete(callId)) return;
-          if (text === undefined) lastRequest.unknownResultSize = true;
-          else lastRequest.resultBytes += Buffer.byteLength(text);
+        // Count the host's upper bound immediately. Only pi and the tool bridge guarantee that
+        // even a truncated end carries the text handed to the model. A recorded copy cannot reduce it.
+        const countHostResult = (callId: string, text: string | undefined, reportsModelText: boolean) => {
+          const last = lastRequest;
+          if (last?.pending.get(callId) !== null) return;
+          last.pending.delete(callId);
+          if (text === undefined) last.unknownResultSize = true;
+          else {
+            const bytes = Buffer.byteLength(text);
+            last.resultBytes += bytes;
+            if (reportsModelText) last.pending.set(callId, bytes);
+          }
+        };
+        const countResult = (callId: string, text: string | undefined, truncated?: true) => {
+          const last = lastRequest;
+          const hostBytes = last?.pending.get(callId);
+          if (!last || hostBytes === undefined) return;
+          last.pending.delete(callId);
+          if (hostBytes !== null) {
+            if (text !== undefined) last.resultBytes -= Math.max(0, hostBytes - Buffer.byteLength(text));
+          } else if (text === undefined || truncated || spec.adapter.id === DEFAULT_HARNESS) {
+            // A pi-native event is a content trace. Even with text, it can omit images.
+            last.unknownResultSize = true;
+          } else last.resultBytes += Buffer.byteLength(text);
         };
         /** A main-model request's figures as the run's cap prices them (kernel cap requestFigures), for what it keeps back. */
         const figuresOf = (model: string, asked?: Omit<PricedRequest, "model">): RequestFigures | undefined => {
@@ -3250,7 +3276,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         // booked cut at this claim's open (bookCut, the paid and decision cuts above). Its answer is the words a call reads once the run wraps up (wrap-up.ts wrapUpText), with the cap it was
         // judged under (read once, before the spend reads it awaits: a raise landing meanwhile is the next call's),
         // undefined while it does not.
-        const wrapUpRead = async () => {
+        const wrapUpRead = async (callId?: string) => {
           // A run whose spec gives no cap (no runCap) has none to wrap up at, as overCap reads it.
           if (!spec.runCap) return undefined;
           const capUsd = capNow();
@@ -3258,7 +3284,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           // Snapshot both the gate and its words before reading spend. Another admission or
           // booking during those reads belongs to the next call.
           const last = lastRequest;
-          const figures = last && lastFigures(last);
+          const figures = last && lastFigures(last, callId);
           const reserveUsd = reserveOf(figures);
           const needUsd = stepAndAnswerFor(figures, (step0Usd) => typicalCost(capNote.costs, step0Usd));
           // What was spent beside the run on its behalf counts as taken, as its sessions' spend does. On a run with rates,
@@ -3270,8 +3296,8 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           for (const key of await capSessions.keys()) reads.push({ read: sessionSpendOf(withoutAbsorbed(await capSessions.read(key), absorbed)) });
           return { capUsd, last, needUsd, reserveUsd, takenUsd: wrapUpTaken(reads, beside, reserveUsd) };
         };
-        const wrapUpAt = async (): Promise<{ words: string; capUsd: number } | undefined> => {
-          const read = await wrapUpRead();
+        const wrapUpAt = async (callId?: string): Promise<{ words: string; capUsd: number } | undefined> => {
+          const read = await wrapUpRead(callId);
           if (read === undefined) return undefined;
           const { capUsd } = read;
           // Against how far the cap may reach (capReachOf): a host that may still raise it keeps the run's tools going.
@@ -3294,7 +3320,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         // counts each call once. Not written once the journal is sealed; a write that fails is warned and the call is
         // refused all the same. The cap kept is the one the refusal was judged under (wrapUpAt's), never one read after it.
         const wrapUpRefusal = async (callId: string): Promise<string | undefined> => {
-          const refusal = await wrapUpAt();
+          const refusal = await wrapUpAt(callId);
           if (refusal === undefined) return undefined;
           const { words, capUsd } = refusal;
           if (gate?.sealed) return words;
@@ -3466,7 +3492,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
               // as pi's ends here (TurnCut), once the other calls of the same answer have finished.
               if (ofMain && endsTurn(tool.name) && !answer.isError && !stopAbort.signal.aborted) askCut.arm(toolContext.callId);
               else if (ofMain && !mainAsked) askCut.disarm();
-              countResult(toolContext.callId, answer.images?.length ? undefined : answer.text);
+              countHostResult(toolContext.callId, answer.images?.length ? undefined : answer.text, spec.adapter.id === DEFAULT_HARNESS || !!toolContext.reportsModelText);
               if (marking) observation.toolReturned();
               return answer;
             } catch (error) {
@@ -3581,7 +3607,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
                 const figures = priced && requestFigures(priced);
                 // A turn budget can admit an unpriced request. It supplies no replacement reserve.
                 if (priced && figures) {
-                  lastRequest = { turn: ticket.turn, model: request.model, effort: request.effort, priced, admitted: figures, resultBytes: 0, pending: new Set() };
+                  lastRequest = { turn: ticket.turn, model: request.model, effort: request.effort, priced, admitted: figures, resultBytes: 0, pending: new Map() };
                 }
               }
               try {
@@ -3871,7 +3897,15 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
             }
           }
           const answer = await bridgeGate(call, hookContext);
-          if (answer === "allow" && !call.nested) lastRequest?.pending.add(call.callId);
+          if (answer !== "allow" || call.conversation !== undefined) scriptParents.delete(call.callId);
+          else if (lastRequest) {
+            const id = call.callId;
+            if (spec.adapter.answersScript?.(id)) {
+              innerCalls.add(id);
+              const parent = scriptParents.get(id);
+              if (parent) awaitingPart.add(parent);
+            } else if (!call.nested && !id.includes("/") && !lastRequest.pending.has(id)) lastRequest.pending.set(id, null);
+          }
           if (answer === "allow" || "deny" in answer) await learnedEntry(call, answer);
           return answer;
         };
@@ -3882,7 +3916,11 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         // After a CLI's question to the person (TurnCut armed): what its model says is not on the record, as pi's turn says
         // nothing after the question; a call of another tool lets the turn go on.
         const onEvent = (event: Parameters<PiSessionIO["onEvent"]>[0]) => {
-          if (event.type === "tool_end") countResult(event.callId, event.result);
+          if (event.type === "tool_end") {
+            innerCalls.delete(event.callId);
+            scriptParents.delete(event.callId);
+            countResult(event.callId, event.result, event.truncated);
+          }
           // Trace every harness event before the optional CLI record sees it.
           observation.event(event);
           if (!record) return;
@@ -3894,7 +3932,27 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           if (askCut.armed && ofMain && event.type === "tool_start" && !mainAsked) askCut.disarm();
           record.onEvent(event);
         };
-        const ownCalls: OwnCalls | undefined = ownCallsOf(record, unlessSealed);
+        const rows = ownCallsOf(record, unlessSealed);
+        const ownCalls: OwnCalls | undefined = !rows || !spec.runCap ? rows : {
+          ...rows,
+          nestedIn: (id, parent) => {
+            scriptParents.set(id, parent);
+            rows.nestedIn(id, parent);
+          },
+          scriptPart: (exec, id, part) => {
+            if (seenParts.has(id)) return;
+            if (part === "start") {
+              awaitingPart.add(exec);
+              return;
+            }
+            seenParts.add(id);
+            // A yield while a tool is still running cannot settle that tool's share of the script.
+            if (![...innerCalls].some((inner) => !scriptParents.has(inner) || scriptParents.get(inner) === exec)) awaitingPart.delete(exec);
+            if (!lastRequest) return;
+            if (part.bytes === undefined) lastRequest.unknownResultSize = true;
+            else lastRequest.resultBytes += part.bytes;
+          },
+        };
         // Clients attached to the session (spec.attached): pi's turn its session's stop cut ends interrupted, and the run
         // holds for them, as a CLI's does. Unset, that turn ends failed, as it always has.
         // The computer's notes this pass still has to say (loop/computer-notes.ts), read from the root below. A CLI is handed
