@@ -32,7 +32,7 @@ import { bookCutRequests, bookOwedComputers, bookToolReceipts } from "./book-cut
 import { drainReportsFor, readToolReports } from "./end-reports.js";
 import { readLaunchBody } from "../run-launch.js";
 import { type BoundTimer, END_PATCH_MS, REAL_TIMER } from "./loop.js";
-import { type Claim, ClaimRefused, closeMayHandBack, endTraceAfter, PlatformEnded, RunProcessDied, RunProcessGone, type Command, type Journal, type Loop, type LoopEnd, type LoopFactory, RELEASE_MARGIN_MS, recoveriesDone, releaseBoundMs, stopEnd, type StopReason } from "./loop-contract.js";
+import { type Claim, ClaimRefused, closeMayHandBack, endTraceAfter, PlatformEnded, RunProcessDied, RunProcessGone, type Command, type Journal, type Loop, type LoopEnd, type LoopFactory, RELEASE_MARGIN_MS, recoveriesDone, releaseBoundMs, stopEnd, stoppedByPerson, type StopReason } from "./loop-contract.js";
 import { monotonicAt, ProcessClose, runnerReserveMs, runnerStopBy } from "./process-close.js";
 import { type ClaimEvent, type ClaimState, initialClaim, move, renewalDue } from "./claim-state.js";
 import { ReadsBusy } from "./big-reads.js";
@@ -1591,7 +1591,7 @@ export function startRunner(options: RunnerOptions): Runner {
       if (data.state === "stopped" && root) {
         const entries = await journalEntries(journal, BACKGROUND_CONTEXT);
         unanswered = await unansweredMessages(journal, conversationId, entries, BACKGROUND_CONTEXT);
-        atWork = !(await restsAtPause(journal, BACKGROUND_CONTEXT));
+        atWork = stoppedByPerson(data) && !(await restsAtPause(journal, BACKGROUND_CONTEXT));
         const withdrawn = withdrawnAnswers(entries, new Date(now()).toISOString(), withdrawnAs);
         mayWithdraw = withdrawn.length > 0;
         for (const answer of withdrawn) {
