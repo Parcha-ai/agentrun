@@ -907,7 +907,8 @@ async function leading(t, names) {
     ...at, runs, end, wake,
     /** On or off, and why. */
     stands: async () => { const { enabled, disabled } = await wake(); return [enabled, disabled?.reason ?? null]; },
-    rests: () => until(async () => (await at.tick(), (await wake()).disabled?.reason === WAKE_RESTS), 60_000, "the lead's wake rests"),
+    /** Until its wake rests and none of its news is still to come. */
+    rests: () => until(async () => (await at.tick(), (await wake()).disabled?.reason === WAKE_RESTS && (await at.store.triggers.pending(teamWakeId(at.lead))).every((one) => one.status !== "due")), 60_000, "the lead's wake rests"),
     /** The workers whose news the lead's own read says no turn heard. */
     missed: async () => (await at.api("GET", `/runs/${at.lead}`)).body.wake_missed?.workers,
     write: async (extra = {}) => { const { status } = await at.api("POST", `/runs/${at.lead}/messages`, { content: "Calls []", ...extra }); await follow(at.api, at.lead, ["completed"], { deadlineMs: 60_000 }); return status; },
@@ -980,30 +981,31 @@ test("a lead whose host refused its wake for good hears of its workers again onc
   assert.doesNotMatch(at.news(), /wrote to you/, "what was skipped is not told later");
 });
 
-test("a lead names every worker whose news no turn heard: refused together, come since its host took the wake the run then refused, or tried to the end", { timeout: 280_000 }, async (t) => {
+test("a lead names every worker whose news no turn heard since the last message: tried to the end, refused together after it, or come since its host took the wake the run then refused", { timeout: 280_000 }, async (t) => {
   const at = await leading(t, ["a", "b", "c", "d", "e"]);
-  at.host.news = REST;
+  at.host.news = answers(503, {});
   await at.end("a");
+  assert.deepEqual(await until(async () => (await at.tick(), await at.missed()), 60_000, "its tries are over"), ["a"]);
+  at.host.news = REST;
   await at.end("b");
+  await at.end("c");
+  await until(async () => (await at.store.triggers.pending(teamWakeId(at.lead))).filter((one) => one.status === "due").length === 2, 60_000, "both to come");
   await at.rests();
-  assert.deepEqual([at.handed("a"), at.handed("b"), await at.missed()], [1, 1, ["a", "b"]]);
+  assert.deepEqual([at.handed("b"), at.handed("c"), await at.missed()], [1, 1, ["a", "b", "c"]]);
   assert.equal(await at.write(), 202);
   assert.equal(await at.missed(), undefined);
   // Its host takes the next one, and brings it as a version the run can't go on with.
   at.host.news = undefined;
-  await at.end("c");
-  await until(async () => (await at.tick(), at.handed("c") > 0), 60_000, "the host takes it");
   await at.end("d");
+  await until(async () => (await at.tick(), at.handed("d") > 0), 60_000, "the host takes it");
+  await at.end("e");
   const { trigger_id, firing_id, input } = at.hook.got.map((one) => one.sent).findLast((one) => one.made_by_run && one.run_id === at.lead);
   const brought = await at.api("POST", `/runs/${at.lead}/messages`, { content: input.content, revision: "none", trigger_firing: { trigger_id, firing_id } });
   assert.ok(brought.status >= 400 && brought.status < 500, JSON.stringify(brought));
-  assert.deepEqual([(await at.stands())[1], await at.missed()], [WAKE_RESTS, ["c", "d"]]);
+  await at.rests();
+  assert.deepEqual(await at.missed(), ["d", "e"]);
   assert.equal(await at.write(), 202);
   assert.equal(await at.missed(), undefined);
-  at.host.news = answers(503, {});
-  await at.end("e");
-  await until(async () => (await at.tick(3_600_000), await at.missed()), 60_000, "its tries are over");
-  assert.deepEqual(await at.missed(), ["e"]);
 });
 
 test("a person's message leaves a team's wake off that a person turned off, and one whose workers have all ended takes news without the lead being asleep", { timeout: 200_000 }, async (t) => {
