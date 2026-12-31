@@ -10,7 +10,7 @@ import { LateReads, ReadLater } from "./late-reads.js";
 import { LEARNING_LABEL } from "./learning.js";
 import { HELD_WAITS, KINDS } from "./runner/journal-kinds.js";
 import type { RunRow, Store } from "./store/index.js";
-import { type RunNotice, stopMarkerOf, waitMarkerOf } from "./webhooks.js";
+import { pauseMarkerOf, type RunNotice, stopMarkerOf, waitMarkerOf } from "./webhooks.js";
 
 /** How often a held wait is read again when AGENTRUN_HELD_WAIT_REREAD_MS does not say, in ms. Only a candidate wait
  *  renders the view and, while it waits, its timeline. */
@@ -185,17 +185,19 @@ export class Waits {
     if ((byEnd || ending) && row.endedAt === null) return true;
     // One marker per ask, so the held read and the let-go read of one ask agree, whatever row shows last. A stop's is when
     // its stop ended the row: rows its stopped turn still streams in (a late result, a charge) never move it.
-    const marker = byEnd && row.endedAt !== null ? stopMarkerOf(row.endedAt) : waitMarkerOf(rows, view.pending as Parameters<typeof waitMarkerOf>[1], view.state === "waiting", LEARNING_LABEL);
+    const pause = card === "stopped" ? (view.pending as { pause?: string }).pause : undefined;
+    const marker = byEnd && row.endedAt !== null ? (pause === undefined ? stopMarkerOf : pauseMarkerOf)(row.endedAt) : waitMarkerOf(rows, view.pending as Parameters<typeof waitMarkerOf>[1], view.state === "waiting", LEARNING_LABEL);
     if (!marker) return (this.read.set(row.id, seen), true);
     // Its kind is the read's own `pending.kind` (a stop's is stoppedTurn's), so the notice and GET never disagree; a wait
     // whose card is withheld is a question. A run idle on nothing named (its harness ended its turn on its own) names no kind.
     const kind = typeof card === "string" && WAIT_KINDS.has(card) ? card : view.state === "waiting" ? "question" : undefined;
     // A turn the run's model login stopped says why, as the read does (end-evidence.ts loginStopOf).
     const reason = kind === "stopped" ? (view.pending as { reason?: string }).reason : undefined;
-    const wait = kind === undefined ? undefined : ({ kind, ...(reason === undefined ? {} : { reason }) } as NonNullable<RunNotice["pending"]>);
+    const wait = kind === undefined ? undefined : ({ kind, ...(reason === undefined ? {} : { reason }), ...(pause === undefined ? {} : { pause }) } as NonNullable<RunNotice["pending"]>);
     const notice: RunNotice = { run_id: row.id, agent_id: row.agentId, agent_name: await this.deps.agentName(row.agentId), status: "input_required", title: typeof view.title === "string" ? view.title : "", ...(wait ? { pending: wait } : {}) };
     if (!(await this.deps.toldAll(row.id, this.hearing().map((subscriber) => () => subscriber.tell(notice, wait, marker))))) return false;
-    this.read.set(row.id, seen);
+    // A stop of a paused run moves nothing of its row: a paused one is read again at each change.
+    if (pause === undefined) this.read.set(row.id, seen);
     return true;
   }
 

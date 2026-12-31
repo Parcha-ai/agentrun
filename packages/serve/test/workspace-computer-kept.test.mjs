@@ -6130,3 +6130,31 @@ test("the checkout's removal tried again through the computer the run's folder i
   assert.deepEqual(deletes(one.account), ["c1"]);
   assert.equal(lines.filter((line) => line.startsWith("the run's checkout stayed in its folder: ")).length, 1, lines.join("\n"));
 });
+
+test("on a host that can sleep, a sandbox too busy to sleep ends at the keep deadline and the run says why it has a new one", async t => {
+  const one = await server({ ...SANDBOX, parks: "pause" });
+  const { provider } = one.account;
+  const release = provider.release;
+  provider.release = (ref, how) => how === "stop" ? Promise.resolve({ ok: false, error: { code: "refused", message: "busy: a tool program is still running" } }) : release(ref, how);
+  const logs = [];
+  const first = await one.claim(3, { log: line => logs.push(line) });
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  try {
+    assert.equal(await first.park("approval"), true);
+    assert.match(logs.join("\n"), /left running.*pause failed.*busy/);
+    one.clock.now += KEEP_MS - 1;
+    t.mock.timers.tick(KEEP_MS - 1);
+    assert.ok(one.account.computers.has("c1"));
+    one.clock.now++;
+    t.mock.timers.tick(1);
+  } finally {
+    t.mock.timers.reset();
+  }
+  await until(() => !one.account.computers.has("c1"), "the parking runner's timer deleted the busy sandbox");
+  assert.deepEqual(deletes(one.account), ["c1"]);
+  const said = [];
+  const next = await one.claim(5, { hadComputer: async () => true, onConnected: words => said.push(computerReadyWords(words)) });
+  assert.equal(said.length, 1);
+  assert.match(said[0], /The time to keep the sandbox has expired\. It's a new sandbox: the one before is gone/);
+  await next.release();
+});

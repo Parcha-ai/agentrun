@@ -56,6 +56,7 @@ export function mountsOf(box) {
 	const lines = ["proc /proc proc rw,nosuid,nodev,noexec,relatime 0 0", "overlay / overlay rw,relatime 0 0"];
 	if (box.mounted) {
 		const { disk, folder } = box.mounted;
+		if (folder === "") lines.push(`${disk} /workspace/repos fuse.archil ro,nosuid,nodev 0 0`);
 		lines.push(`${box.mountSource ?? `${disk}:/${folder}`} /workspace ${box.mountType ?? "fuse.archil"} rw,nosuid,nodev,relatime,user_id=0,group_id=0,allow_other 0 0`);
 	}
 	// The view script's mounts: the client's at its root-only folder, and its shared folders bound read-only under /ws's tmpfs.

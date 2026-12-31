@@ -48,6 +48,7 @@
 // A computer that takes no Archil mount holds the root as a synced folder (synced-folder.ts): syncStore() is the root
 // through the file API as the runner keeps it, its files and `dir/` markers, and its modes and links in sync.json beside
 // the root (syncMetaOf), and attach() with check.sync reads back a synced folder under the claim's epoch instead.
+import { posix } from "node:path";
 import { type FolderMeta, folderPathProblem, type MountSpec, type Result } from "@parcha/agentrun-computer";
 import { type ArchilDisk, ArchilDiskMissing, type ArchilImage, type ArchilListPage, DENY_EGRESS, pinnedImage, type UploadedPart } from "./archil-disk.js";
 import { archilExec, COMMAND_MAX_MS, DEFAULT_QUEUE_MS, EXEC_MOUNT, type ExecJob, INLINE_STDIN_MAX, MAX_EXEC_MS, SPILL_MOUNT, spillKeys, spillName } from "./archil-exec.js";
@@ -57,6 +58,7 @@ import { GLOB_MAX, globMatcher } from "./glob.js";
 import { GrepPatternRefused } from "./archil-grep.js";
 import { stderrLog } from "./computer-intervals.js";
 import { relativeSegments, skipSegments } from "./paths.js";
+import { AGENT_META, partOf, sharedStore, withOwnMeta } from "./shared-copy.js";
 import type { RunPlaces } from "./run-places.js";
 import { asOwnWords, CLASS_CODE, isOwnWords, type ProviderErrorClass, providerErrorLine, type ProviderTell } from "./provider-error-words.js";
 import { archilAnswer, archilSaid, markPassing } from "./archil-again.js";
@@ -140,6 +142,9 @@ export type ArchilWorkspaceOptions = {
    *  alone: a run on its agent's one folder (run-places.ts), with where its files are in the computer. A copied computer
    *  holds the root alone all the same. */
   readonly mounts?: { readonly key: string; readonly places: RunPlaces };
+  /** A copied computer's copy is this folder of the disk, run `runId`'s agent's, which holds the root: its part of it and
+   *  the run's own changes alone are saved (shared-copy.ts). A computer that mounts has the root alone all the same. */
+  readonly copies?: { readonly key: string; readonly runId: string; readonly places: RunPlaces };
   /** The view's own token, asked for when a mount with the view is made: a read-only disk user's (the claim's
    *  viewToken, archil-claim.ts), never mountToken's. A view without it is refused. */
   readonly viewToken?: () => string | Promise<string>;
@@ -260,6 +265,7 @@ class ArchilWorkspace implements Workspace {
   readonly #view: boolean;
   readonly #viewToken: (() => string | Promise<string>) | undefined;
   readonly #mounts: ArchilWorkspaceOptions["mounts"];
+  readonly #copies: ArchilWorkspaceOptions["copies"];
   readonly #tell: ProviderTell;
   /** The last exec asked for, settled either way: the next exec, and every write, starts after it. */
   #execs: Promise<unknown> = Promise.resolve();
@@ -285,6 +291,7 @@ class ArchilWorkspace implements Workspace {
     this.#view = options.view === true;
     this.#viewToken = options.viewToken;
     this.#mounts = options.mounts;
+    this.#copies = options.copies;
     this.#tell = options.tell ?? NO_TELL;
   }
 
@@ -1045,14 +1052,71 @@ class ArchilWorkspace implements Workspace {
     // the delta here before each answers: nothing more to make durable here. A synced folder's run also waits, before its
     // end or park is written, for the sync behind a command answered early (`behind`); a mount's release makes its own.
     const { runId, log } = this.#tell;
-    return attachedWorkspace(this, computer, { synced: async () => true, late: { log, ...(this.#tell === NO_TELL ? {} : { runId }) }, ...(this.#mounts && !check.sync ? { around: { places: this.#mounts.places, durable: true } } : {}), ...(check.sync ? { copied: { log, ...(this.#tell === NO_TELL ? {} : { runId }), ...(check.behind ? { behind: check.behind } : {}) } } : {}) });
+    const around = check.sync ? this.#copies : this.#mounts;
+    return attachedWorkspace(this, computer, { synced: async () => true, late: { log, ...(this.#tell === NO_TELL ? {} : { runId }) }, ...(around ? { around: { places: around.places, durable: true } } : {}), ...(check.sync ? { copied: { log, ...(this.#tell === NO_TELL ? {} : { runId }), ...(check.behind ? { behind: check.behind } : {}) } } : {}) });
   }
 
   /** The folder as a synced folder's runner keeps it (synced-folder.ts): its files and directories through the file
    *  API, each write after this workspace's execs; its modes and links, which the file API keeps no record of, in
    *  sync.json beside it (syncMetaOf). A failed write answers in words, kind limit where the disk took too much. */
   syncStore(): FolderStore {
-    const meta = syncMetaOf(this.#root);
+    const own = this.#syncStore();
+    if (this.#copies === undefined) return own;
+    const { key, runId, places } = this.#copies;
+    const agents = new ArchilWorkspace(this.#disk, key, { queueMs: this.#queueMs, tell: this.#tell });
+    const at = posix.relative(places.cwd, places.run);
+    const list = `${key}/${posix.dirname(at)}/copy.json`;
+    return sharedStore({ ...withOwnMeta(agents.#syncStore(`${key}/${AGENT_META}`), own, at), entries: (onPage) => agents.#partEntries(at, partOf(runId), onPage) }, runId, {
+      own,
+      isGone: (error) => error instanceof WorkspaceError && error.code === "NOT_FOUND",
+      look: (path) => agents.#nowAt(path),
+      create: (path, body) => agents.#createdAt(path, body),
+      empty: (path) => agents.#isEmpty(path),
+      list: {
+        read: async () => JSON.parse(Buffer.from((await this.#disk.getRange(list, `bytes=0-${COPY_LIST_MAX - 1}`)).body).toString("utf8")),
+        write: async (what) => void (await this.#put(list, () => this.#disk.putObject(list, Buffer.from(what)))),
+      },
+    });
+  }
+
+  /** The file at `path` as the disk lists it now, with the mark a listing of the folder gives it (StoredEntry.mark). */
+  async #nowAt(path: string): Promise<{ readonly size: number; readonly mark?: string } | undefined> {
+    try {
+      const key = this.#key(relativeSegments(path).join("/"));
+      for await (const page of this.#pages(key, false)) {
+        const found = page.objects.find((object) => object.key === key);
+        if (found === undefined) continue;
+        const mark = markOf(found);
+        return { size: found.size, ...(mark === undefined ? {} : { mark }) };
+      }
+      return undefined;
+    } catch (error) {
+      throw this.#failed(error, path, "list");
+    }
+  }
+
+  /** `body` made at `path`; false where something is. */
+  async #createdAt(path: string, body: Uint8Array): Promise<boolean> {
+    try {
+      const key = this.#key(relativeSegments(path).join("/"));
+      return await this.#put(key, () => this.#disk.createObject(key, body));
+    } catch (error) {
+      throw this.#failed(error, path, "put");
+    }
+  }
+
+  /** Whether folder `path` holds nothing: its listing is read as far as the first entry. */
+  async #isEmpty(path: string): Promise<boolean> {
+    try {
+      const at = `${this.#key(relativeSegments(path).join("/"))}/`;
+      for await (const page of this.#pages(at, false)) if (page.commonPrefixes.length > 0 || page.objects.some((object) => object.key !== at)) return false;
+      return true;
+    } catch (error) {
+      throw this.#failed(error, path, "list");
+    }
+  }
+
+  #syncStore(meta = syncMetaOf(this.#root)): FolderStore {
     const wrote = async (path: string, what: string, call: (key: string) => Promise<unknown>): Promise<Result<void>> => {
       try {
         const rel = relativeSegments(path).join("/");
@@ -1185,14 +1249,28 @@ class ArchilWorkspace implements Workspace {
     }
   }
 
+  /** The part of an agent's folder that a run's copy has (shared-copy.ts partOf), its own folder at `own`: another run's
+   *  files are never listed, however many there are. */
+  async *#partEntries(own: string, takes: (path: string) => boolean, onPage?: () => void): AsyncGenerator<StoredEntry> {
+    const seen = new Set<string>();
+    const folders: string[] = [];
+    for await (const entry of this.#syncEntries(onPage, { deep: false, seen })) {
+      if (!takes(entry.path)) continue;
+      yield entry;
+      if (entry.type === "dir") folders.push(entry.path);
+    }
+    const [runs] = own.split("/");
+    for (const under of folders) if (under !== runs) yield* this.#syncEntries(onPage, { under, seen });
+    yield* this.#syncEntries(onPage, { under: own, seen });
+  }
+
   /** Every file and directory under the root, each once, a directory before what is in it. A key the relative-path rule
    *  refuses throws in serve's own words, naming the fix; a listing Archil fails, in serve's words for its class, Archil's
    *  own on one runner log line (failed), so the claim that reads it never takes it for its computer provider's.
    *  `onPage`: told each page of the listing read (FolderStore.entries). */
-  async *#syncEntries(onPage?: () => void): AsyncGenerator<StoredEntry> {
+  async *#syncEntries(onPage?: () => void, { under = "", deep = true, seen = new Set<string>() }: { readonly under?: string; readonly deep?: boolean; readonly seen?: Set<string> } = {}): AsyncGenerator<StoredEntry> {
     const prefix = `${this.#root}/`;
-    const seen = new Set<string>();
-    const pages = this.#pages(prefix, true);
+    const pages = this.#pages(under === "" ? prefix : `${prefix}${under}/`, deep);
     for (;;) {
       let next: IteratorResult<ArchilListPage>;
       try {
@@ -1203,7 +1281,7 @@ class ArchilWorkspace implements Workspace {
       if (next.done) return;
       onPage?.();
       const page = next.value;
-      for (const [key, size] of [...page.objects.map((object) => [object.key, object.size] as const), ...page.commonPrefixes.map((common) => [common, 0] as const)]) {
+      for (const [key, size, mark] of [...page.objects.map((object) => [object.key, object.size, markOf(object)] as const), ...page.commonPrefixes.map((common) => [common, 0, undefined] as const)]) {
         if (!key.startsWith(prefix)) continue;
         const dir = key.endsWith("/");
         const path = key.slice(prefix.length, dir ? -1 : undefined);
@@ -1219,14 +1297,20 @@ class ArchilWorkspace implements Workspace {
         }
         if (seen.has(path)) continue;
         seen.add(path);
-        yield { path, type: dir ? "dir" : "file", size: dir ? 0 : size };
+        yield { path, type: dir ? "dir" : "file", size: dir ? 0 : size, ...(dir || mark === undefined ? {} : { mark }) };
       }
     }
   }
 }
 
+/** The most bytes a run's list of its copy is read of. */
+const COPY_LIST_MAX = 64 * 1024 * 1024;
+
+/** What a listing says of a file's version (StoredEntry.mark): its ETag and its time, where it gave both. */
+const markOf = ({ etag, mtimeMs }: { readonly etag?: string; readonly mtimeMs?: number }): string | undefined => (etag === undefined || mtimeMs === undefined ? undefined : `${etag} ${mtimeMs}`);
+
 /** The most bytes a folder's sync.json is read of. */
-const SYNC_META_MAX = 32 * 1024 * 1024;
+export const SYNC_META_MAX = 32 * 1024 * 1024;
 
 /** Where a synced folder's modes and links are kept: beside its root, never inside it, as its spill folder is. A run's
  *  ".../runs/<run>/work" keeps them in ".../runs/<run>/sync.json"; any other root in "<root>.sync.json". */
