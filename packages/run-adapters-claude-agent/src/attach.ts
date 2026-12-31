@@ -272,11 +272,13 @@ interface Past {
 }
 
 /** An answer a person stopped, as a history names it: the message its turn began with, what was written and not sent whole,
- *  and the messages taken into that turn, which stand above it. */
+ *  the messages taken into that turn, which stand above it, and its place: how many of the history's messages come before
+ *  it. */
 export interface Stopped {
   readonly id: unknown;
   readonly text: string;
   readonly steered?: readonly unknown[];
+  readonly place: number;
 }
 
 const blocksOf = (message: Frame): Frame[] => {
@@ -295,7 +297,8 @@ function stoppedIn(past: readonly Past[], answers: readonly { readonly submissio
     if (at < 0) continue;
     const steered: unknown[] = [];
     let whole: string[] = [];
-    for (let next = at + 1; next < past.length; next += 1) {
+    let next = at + 1;
+    for (; next < past.length; next += 1) {
       const { message, taken } = past[next]!;
       if (taken) {
         steered.push(message.uuid);
@@ -312,7 +315,7 @@ function stoppedIn(past: readonly Past[], answers: readonly { readonly submissio
     }
     let rest = text;
     for (const one of whole) if (rest.startsWith(one)) rest = rest.slice(one.length);
-    if (rest.trim()) out.set(at, [...(out.get(at) ?? []), { id: past[at]!.message.uuid, text: rest, ...(steered.length > 0 ? { steered } : {}) }]);
+    if (rest.trim()) out.set(at, [...(out.get(at) ?? []), { id: past[at]!.message.uuid, text: rest, ...(steered.length > 0 ? { steered } : {}), place: next }]);
   }
   return out;
 }
@@ -735,7 +738,7 @@ export class ClaudeAttachHub implements AttachTap {
         from = at;
       }
       const messages = past.map((one) => one.message);
-      const named = [...stopped].filter(([at]) => at >= from).sort(([one], [other]) => one - other).flatMap(([, under]) => under);
+      const named = [...stopped].filter(([at]) => at >= from).sort(([one], [other]) => one - other).flatMap(([, under]) => under.map((answer) => ({ ...answer, place: answer.place - from })));
       const joined = lines.flatMap(joinedUuids).map((uuid) => wireId(uuid, submissionOf(uuid)));
       // `again`: a second sending of a turn is taken (the door's submit).
       return { frame: { history: messages.slice(from), ...(named.length > 0 ? { stopped: named } : {}), open, again: true, ...(from > 0 ? { truncated: true } : {}) }, had: new Set([...messages.map((one) => one.uuid), ...joined]) };

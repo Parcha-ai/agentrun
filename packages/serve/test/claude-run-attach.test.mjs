@@ -36,7 +36,7 @@ import { journalEntries, journalRecords } from "../dist/runner/journal-reader.js
 import { LEARNING_JUDGE_KEY } from "../dist/learning-judge.js";
 import { heldRedactor, runProcessRedactor, secretRedactor } from "../dist/runner/redact.js";
 import { cutAhead, runCuts } from "../dist/runner/run-cut-pool.js";
-import { redactSecrets } from "../dist/redact/secrets.js";
+import { MIN_SECRET, redactSecrets } from "../dist/redact/secrets.js";
 import { runFolder } from "../dist/workspace/index.js";
 
 const until = async (check, what, ms = 30_000) => {
@@ -1083,14 +1083,106 @@ for (const [where, more] of [["in the runner", {}], ["in a run's own process", {
 }
 
 test("out: a history's stopped answers are built again from their fields and each redacted whole; none go with a history withheld", () => {
-  const of = (frame, cut = redact) => JSON.parse(claudeFrameOut({ history: [], open: false, ...frame }, cut, WITHHELD_ANSWER));
+  const of = (frame, cut = redact) => JSON.parse(claudeFrameOut({ history: [], open: false, ...frame }, cut, WITHHELD_ANSWER, () => []));
   assert.deepEqual(of({ stopped: [{ id: "u-1", text: "the key is hold-me", steered: ["u-2", 3], cwd: "/data" }, { id: "u-3", text: 5 }, "words"] }).stopped, [{ id: "u-1", text: "the key is [redacted]", steered: ["u-2"] }]);
   assert.equal(Object.hasOwn(of({ stopped: [] }), "stopped"), false);
   // One the redactor leaves no longer JSON has its words withheld.
-  assert.deepEqual(of({ stopped: [{ id: "u-1", text: "a hold-me b" }] }, (text) => text.replaceAll("hold-me", '"')).stopped, [{ id: "u-1", text: "[redacted]" }]);
+  assert.deepEqual(of({ stopped: [{ id: "u-1", text: "a hold-me b" }] }, (text) => (text.startsWith("{") ? text.replaceAll("hold-me", '"') : text)).stopped, [{ id: "u-1", text: "[redacted]" }]);
+  // With no word of the held values nothing can tell where one had begun: none is sent.
+  assert.equal(JSON.parse(claudeFrameOut({ history: [], open: false, stopped: [{ id: "u-1", text: "the key" }] }, redact, WITHHELD_ANSWER)).stopped, undefined);
   // A value found only once two are side by side: the frame goes with no conversation at all.
   const across = (text) => (text.includes("left-half") && text.includes("right-half") ? text.replace(/left-half[\s\S]*right-half/, "[redacted]") : text);
   assert.deepEqual(of({ stopped: [{ id: "u-1", text: "left-half" }, { id: "u-2", text: "right-half" }] }, across), { history: [], open: false, error: HISTORY_WITHHELD });
+});
+
+/** What a client is sent of the history `frame`, by a redactor that holds `values`. */
+const historySent = (frame, ...values) => {
+  const { sent, hub } = screened(secretRedactor(values), undefined, values);
+  hub.send({ history: [], open: false, ...frame });
+  return JSON.parse(sent[0]);
+};
+const asks = (uuid, text) => ({ type: "user", uuid, message: { role: "user", content: text } });
+const textsOf = (history) => history.filter((one) => one.type === "assistant").map((one) => one.message.content[0].text);
+
+test("out: a value that goes on from a message into the stopped answer under it is covered in both, and so is one that goes on from a stopped answer into the next message", () => {
+  const value = secret();
+  const [head, tail] = [value.slice(0, 9), value.slice(9)];
+  const history = [asks("u-1", "one"), line(`It is ${head}`), asks("u-2", "two"), line("Done.")];
+  const into = historySent({ history, stopped: [{ id: "u-1", text: `${tail} and then some`, place: 2 }] }, value);
+  assert.deepEqual([textsOf(into.history), into.stopped], [["It is [redacted]", "Done."], [{ id: "u-1", text: "[redacted] and then some" }]]);
+  const outOf = historySent({ history: [asks("u-1", "one"), asks("u-2", "go on"), line(`${tail} it is.`)], stopped: [{ id: "u-1", text: `It is ${head}`, place: 1 }] }, value);
+  assert.deepEqual([textsOf(outOf.history), outOf.stopped], [["[redacted] it is."], [{ id: "u-1", text: "It is [redacted]" }]]);
+  // With no message above it, it is read as said by whoever said the one below.
+  const said = (text) => { const one = line(text); return { ...one, message: { ...one.message, id: "said:m-1" } }; };
+  const first = historySent({ history: [asks("u-1", "one"), asks("u-2", "go on"), said(`${tail} it is.`)], stopped: [{ id: "u-1", text: `It is ${head}`, place: 1 }] }, value);
+  assert.deepEqual([textsOf(first.history), first.stopped], [["[redacted] it is."], [{ id: "u-1", text: "It is [redacted]" }]]);
+  // Its place alone decides what it is read with.
+  const apart = historySent({ history, stopped: [{ id: "u-2", text: "nothing of it", place: 4 }] }, value);
+  assert.deepEqual([textsOf(apart.history), apart.stopped], [textsOf(history), [{ id: "u-2", text: "nothing of it" }]]);
+});
+
+test("out: a value begun above a stopped answer and cut in it by the stop is covered in every part, whatever was said after it", () => {
+  const value = secret();
+  const [first, second, third] = [value.slice(0, 5), value.slice(5, 9), value.slice(9, 20)];
+  const shown = (history, stopped) => { const got = historySent({ history, stopped }, value, `https://hooks.example/${secret()}`); return [textsOf(got.history), (got.stopped ?? []).map((one) => one.text)]; };
+  const after = [asks("u-2", "two"), line("Done.")];
+  assert.deepEqual(shown([asks("u-1", "one"), line(`It is ${first}${second}`), ...after], [{ id: "u-1", text: third, place: 2 }]), [["It is [redacted]", "Done."], ["[redacted]"]]);
+  assert.deepEqual(shown([asks("u-1", "one"), line(`It is ${first}`), line(second), ...after], [{ id: "u-1", text: third, place: 3 }]), [["It is [redacted]", "[redacted]", "Done."], ["[redacted]"]], "over two messages above");
+  assert.deepEqual(shown([asks("u-1", "one"), ...after], [{ id: "u-1", text: `It is ${first}`, place: 1 }, { id: "u-1", text: `${second}${third}`, place: 1 }]), [["Done."], ["It is [redacted]", "[redacted]"]], "two at one place");
+  // One the message after it does go on with is covered there too, however little of it was above.
+  assert.deepEqual(shown([asks("u-1", "one"), line(`It is ${first}`), asks("u-2", "go on"), line(`${third}${value.slice(20)} it is.`)], [{ id: "u-1", text: second, place: 2 }]), [["It is [redacted]", "[redacted] it is."], ["[redacted]"]]);
+  // A held address begins as any other does.
+  assert.deepEqual(shown([asks("u-1", "one"), line("See https://"), ...after], [{ id: "u-1", text: "example.com/a-pa", place: 2 }]), [["See https://", "Done."], ["example.com/a-pa"]]);
+});
+
+test("out: a value the next answer goes on with after a stop is covered there too, in its pieces and whole; an answer that says it anew is shown", () => {
+  const words = "some words of an answer ".repeat(20);
+  for (const cut of [3, 9, 20]) {
+    const value = secret();
+    const { sent, hub } = screened(secretRedactor([value]), undefined, [value]);
+    const live = (id, text) => { for (let at = 0; at < text.length; at += 9) hub.send({ live: { id, at: 0, text: text.slice(at, at + 9) } }); };
+    const whole = (id, text) => hub.send({ message: { type: "assistant", uuid: `a-${id}`, message: { id, role: "assistant", content: [{ type: "text", text }] } } });
+    hub.send({ history: [], open: true });
+    live("m-1", `${words}The key is ${value.slice(0, cut)}`);
+    hub.send({ message: { type: "result", subtype: "error_during_execution", uuid: "r-1" } });
+    live("m-2", `${value.slice(cut)} is the rest. ${words}`);
+    whole("m-2", `${value.slice(cut)} is the rest. ${words}`);
+    assert.ok(!sent.join().includes(value.slice(cut, cut + 12)), `stopped after ${cut}`);
+    assert.equal(JSON.parse(sent.at(-1)).message.message.content[0].text, `[redacted] is the rest. ${words}`);
+    // Stopped again, before anything of a value; the next one is as it is.
+    live("m-3", `${words}Now`);
+    whole("m-4", "Now to the other part.");
+    assert.equal(JSON.parse(sent.at(-1)).message.message.content[0].text, "Now to the other part.");
+  }
+});
+
+test("out: a stopped answer's end is left out from where a value had begun in it, in any spelling; a key block with no end is covered", () => {
+  const value = secret();
+  const words = "some words of an answer ".repeat(20);
+  // Followed by a message, so that its end is not the history's.
+  const of = (text) => historySent({ history: [asks("u-1", "one"), asks("u-2", "two"), line("Done.")], stopped: [{ id: "u-1", text, place: 1 }] }, value).stopped;
+  const spelled = { "as it is": (text) => text, percent: (text) => [...text].map((one) => `%${one.charCodeAt(0).toString(16)}`).join(""), base64: (text) => Buffer.from(text).toString("base64").replace(/=+$/, ""), hex: (text) => Buffer.from(text).toString("hex"), "a letter to a line": (text) => [...text].join("\n"), "broken in two": (text) => `${text.slice(0, 9)}\n${text.slice(9)}` };
+  for (const [name, spell] of Object.entries(spelled)) for (const most of [MIN_SECRET + 1, 12, value.length - 1]) {
+    assert.deepEqual(of(`${words}The key is ${spell(value.slice(0, most))}`), [{ id: "u-1", text: `${words}The key is ` }], `${name}, ${most} letters`);
+  }
+  // Said whole before, then begun again; and begun twice, the first one no longer than the second.
+  assert.deepEqual(of(`${words}It is ${value}, so ${value.slice(0, 15)}`), [{ id: "u-1", text: `${words}It is [redacted], so ` }]);
+  assert.equal(of(`${words}It is ${value.slice(0, 15)} no, ${value.slice(0, 11)}`)[0].text, `${words}It is `);
+  const block = `${"-".repeat(5)}BEGIN ${"PRIVATE"} KEY${"-".repeat(5)}\n${randomBytes(48).toString("base64")}`;
+  assert.equal(of(`${words}\n${block}`)[0].text, `${words}\n[redacted]`, "a key block with no end");
+  assert.equal(of(`${words}KEY=${value.slice(0, 12)}`)[0].text, words, "with the word it stands in");
+  // Nothing left of it: it isn't named at all.
+  assert.equal(of(value.slice(0, 20)), undefined);
+});
+
+test("out: a stopped answer in which nothing had begun at its end is sent to its last letter, one that holds a whole value too", () => {
+  const value = secret();
+  const words = "some words of an answer ".repeat(20);
+  // A held address begins as any other does.
+  const of = (text) => historySent({ history: [asks("u-1", "one"), asks("u-2", "two"), line("Done.")], stopped: [{ id: "u-1", text, place: 1 }] }, value, `https://hooks.example/${secret()}`).stopped;
+  for (const text of ["The kee", "It ends in a link: https://example.com/a-pa", `${words}See https://example.com/one and https://example.com/two, then the re`, `${words}and the last wor`]) assert.deepEqual(of(text), [{ id: "u-1", text }]);
+  assert.deepEqual(of(`${words}The key is ${value}. That is all I c`), [{ id: "u-1", text: `${words}The key is [redacted]. That is all I c` }]);
+  assert.deepEqual(of(`${words}Post it to https://hooks.exam`), [{ id: "u-1", text: `${words}Post it to ` }], "the held one");
 });
 
 test("the run's record: a person's stop alone leaves a stopped answer, under the first message its turn placed or carried again", () => {
@@ -1859,8 +1951,13 @@ for (const late of [false, true]) {
     assert.ok(after.length <= 2, `the message's turn and at most the raise's own: ${after.length}`);
     // The thread itself, as a client that attaches afterwards is given it: the wait above is as long as the run stays
     // unpaused with nothing to do, so it may be paused by now.
-    const again = await attachClaude(t, url, token, id, WAKE);
-    await until(() => again.got.some((frame) => Array.isArray(frame.history)), "the history", 40_000);
+    // One that comes as the run pauses is closed, and comes back.
+    let again;
+    const told = () => again?.got.some((frame) => Array.isArray(frame.history));
+    await until(async () => {
+      if (!told() && again?.ws.readyState !== WebSocket.OPEN) again = await attachClaude(t, url, token, id, WAKE);
+      return told();
+    }, "the history", 40_000);
     // Its own message, or one sent with the run's note of the raise, which is shown as a notice.
     const { history } = again.got.find((frame) => Array.isArray(frame.history));
     const inThread = history.filter((entry) => entry.type === "user" || entry.subtype === "informational").map((entry) => JSON.stringify(entry.message ?? entry.content));

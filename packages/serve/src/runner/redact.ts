@@ -855,13 +855,15 @@ function startsOf(text: string, value: string, each: (at: number) => void): void
  *  its letters in each block put as "[redacted]"; undefined when none does. A value is looked for as written alone. Finds
  *  that overlap are one span, so the cover never leaves a piece of a value that the block's cut no longer finds, and a
  *  span inside one block is left to that block's own cut. `more`: other text may follow, so a value's beginning of
- *  MIN_SECRET letters or more that the texts end in counts as a find too. One pass of the joined text for each value
+ *  MIN_SECRET letters or more that the texts end in counts as a find too. `stops`: the texts, by their index, that were cut
+ *  off where they end, so one that ends there counts as well, whatever follows. One pass of the joined text for each value
  *  (startsOf). */
-export function coveredEdges(texts: readonly string[], values: readonly string[], more = false): string[] | undefined {
+export function coveredEdges(texts: readonly string[], values: readonly string[], more = false, stops: readonly number[] = []): string[] | undefined {
   const joined = texts.join("");
   const starts: number[] = [];
   let length = 0;
   for (const text of texts) (starts.push(length), (length += text.length));
+  const ends = [...stops.map((at) => starts[at]! + texts[at]!.length), ...(more ? [length] : [])];
   const found: [number, number][] = [];
   for (const value of values) {
     let last: [number, number] | undefined;
@@ -869,8 +871,10 @@ export function coveredEdges(texts: readonly string[], values: readonly string[]
       if (last && at < last[1]) last[1] = at + value.length;
       else found.push((last = [at, at + value.length]));
     });
-    const begun = more ? endsBegun(joined, value) : 0;
-    if (begun >= MIN_SECRET) found.push([joined.length - begun, joined.length]);
+    for (const end of ends) {
+      const begun = endsBegun(joined.slice(Math.max(0, end - value.length), end), value);
+      if (begun >= MIN_SECRET) found.push([end - begun, end]);
+    }
   }
   if (!found.length) return undefined;
   found.sort((one, other) => one[0] - other[0]);
@@ -929,12 +933,13 @@ const saysIn = (field: SaidField) => (one: unknown): one is Record<string, unkno
  *  conversation are read as one (coveredEdges), those handed over together and those that come later, for which it keeps
  *  the end of what each conversation said, shorter than the longest value, in memory alone. Each conversation is read by
  *  itself, and so are spoken words and thinking (`fields`: which are read; what goes back to a provider keeps its thinking
- *  as it is). A turn's result reads as its last text does. A record nothing is covered in is the very one given. */
-export function messageRecords(values: () => readonly string[] | undefined, fields: readonly SaidField[] = ["text"]): (<T>(records: readonly T[]) => readonly T[]) & { end(): string } {
+ *  as it is). A turn's result reads as its last text does. A record nothing is covered in is the very one given. `stops`:
+ *  the records, by their index, whose message was stopped where it ends (coveredEdges). */
+export function messageRecords(values: () => readonly string[] | undefined, fields: readonly SaidField[] = ["text"]): (<T>(records: readonly T[], stops?: ReadonlySet<number>) => readonly T[]) & { end(): string } {
   const ends = new Map<string, string>();
   /** The last text of the main conversation that was covered, as it came, and as it went out. */
   let said: { came: string; went: string } | undefined;
-  const cutField = <T>(records: readonly T[], field: SaidField, held: readonly string[], longest: number): readonly T[] => {
+  const cutField = <T>(records: readonly T[], field: SaidField, held: readonly string[], longest: number, stops?: ReadonlySet<number>): readonly T[] => {
     const runsOver = edgesIn(held);
     const says = saysIn(field);
     const conversations = new Map<string, { at: number; content: readonly unknown[] }[]>();
@@ -950,9 +955,14 @@ export function messageRecords(values: () => readonly string[] | undefined, fiel
     });
     let out: T[] | undefined;
     for (const [of, own] of conversations) {
-      const texts = [ends.get(of) ?? "", ...own.flatMap(({ content }) => content.filter(says).map((block) => block[field] as string))];
+      const texts = [ends.get(of) ?? ""];
+      const stopped: number[] = [];
+      for (const { at, content } of own) {
+        for (const block of content.filter(says)) texts.push(block[field] as string);
+        if (stops?.has(at)) stopped.push(texts.length - 1);
+      }
       const spoken = texts.filter((text) => text !== "");
-      const covered = spoken.length > 1 && spoken.some((text, n) => n > 0 && runsOver(spoken[n - 1]!, text)) ? coveredEdges(texts, held, true) : undefined;
+      const covered = spoken.length > 1 && spoken.some((text, n) => n > 0 && runsOver(spoken[n - 1]!, text)) ? coveredEdges(texts, held, true, stopped) : undefined;
       ends.delete(of);
       ends.set(of, texts.join("").slice(1 - longest));
       if (of === MAIN_SAID) said = covered ? { came: texts.at(-1)!, went: covered.at(-1)! } : undefined;
@@ -974,12 +984,12 @@ export function messageRecords(values: () => readonly string[] | undefined, fiel
     }
     return out ?? records;
   };
-  const cut = <T>(records: readonly T[]): readonly T[] => {
+  const cut = <T>(records: readonly T[], stops?: ReadonlySet<number>): readonly T[] => {
     const held = (values() ?? []).filter((one) => one.length >= MIN_SECRET);
     if (!held.length) return records;
     const longest = held.reduce((most, one) => Math.max(most, one.length), 0);
     let out = records;
-    for (const field of fields) out = cutField(out, field, held, longest);
+    for (const field of fields) out = cutField(out, field, held, longest, stops);
     for (const of of ends.keys()) {
       if (ends.size <= ENDS_KEPT) break;
       ends.delete(of);

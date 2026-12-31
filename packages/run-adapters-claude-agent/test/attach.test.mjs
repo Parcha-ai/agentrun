@@ -1758,7 +1758,7 @@ const until = async (check) => {
 test('a history names each stopped answer under the message its turn began with, oldest first; one whose message it does not show is left out', async () => {
   const lines = [said('u1', 'one'), said('u2', 'two'), modelSaid('a2', textBlock('Done.')), said('u3', 'three')];
   const frame = await historyOf(lines, [{ submission: 'sub-u1', text: 'Half of one' }, { submission: 'sub-gone', text: 'Half of none' }, { submission: 'sub-u3', text: 'Half of three' }]);
-  assert.deepEqual(frame.stopped, [{ id: 'u1', text: 'Half of one' }, { id: 'u3', text: 'Half of three' }]);
+  assert.deepEqual(frame.stopped, [{ id: 'u1', text: 'Half of one', place: 1 }, { id: 'u3', text: 'Half of three', place: 4 }], 'each with how many messages stand above it');
   assert.deepEqual(frame.history.map((m) => m.uuid).filter((id) => id === 'u1' || id === 'u3'), ['u1', 'u3'], 'as the history names them');
   assert.equal((await historyOf(lines, [])).stopped, undefined, 'none: no field');
 });
@@ -1768,14 +1768,15 @@ test('what the turn holds whole since its last call is no part of a stopped answ
   const steer = { type: 'attachment', sessionId: 's', uuid: 'q1', attachment: { type: 'queued_command', source_uuid: 'u9', prompt: 'and the dates' } };
   const lines = [said('u1', 'one'), ...call, modelSaid('a2', textBlock('I will look.')), said('u2', 'two'), ...call, steer, modelSaid('a3', textBlock('It is ')), said('u3', 'three')];
   const frame = await historyOf(lines, [{ submission: 'sub-u1', text: 'I will look.' }, { submission: 'sub-u2', text: 'It is half' }]);
-  assert.deepEqual(frame.stopped, [{ id: 'u2', text: 'half', steered: ['u9'] }], 'the first turn\'s was sent whole');
+  assert.deepEqual(frame.stopped, [{ id: 'u2', text: 'half', steered: ['u9'], place: 9 }], 'the first turn\'s was sent whole');
+  assert.equal(frame.history[8].uuid, 'a3', 'right under what its turn said last');
 });
 
 test('a stopped answer counts against the history\'s size, and one too long for it is said as its size', async () => {
   const lines = [said('u1', 'one'), said('u2', 'two'), said('u3', 'three')];
   const half = 'x'.repeat(CLAUDE_ATTACH_HISTORY_MAX / 2 + 100);
   const frame = await historyOf(lines, [{ submission: 'sub-u1', text: half }, { submission: 'sub-u3', text: half }]);
-  assert.deepEqual([frame.history.map((m) => m.uuid), frame.truncated, frame.stopped.map((one) => one.id)], [['u2', 'u3'], true, ['u3']]);
+  assert.deepEqual([frame.history.map((m) => m.uuid), frame.truncated, frame.stopped.map(({ id, place }) => [id, place])], [['u2', 'u3'], true, [['u3', 2]]], 'its place in what is sent');
   const long = 'y'.repeat(CLAUDE_ATTACH_HISTORY_MAX + 1);
   const [only] = (await historyOf(lines, [{ submission: 'sub-u3', text: long }])).stopped;
   assert.match(only.text, /^\[131073 characters, not shown again here/);

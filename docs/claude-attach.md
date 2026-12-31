@@ -184,6 +184,8 @@ says so once.
   held value stands in the text, and all of a private key block until its end is there. What is held back is never sent
   as a piece: the whole message follows, redacted whole. So of an answer that is stopped or refused the terminal shows
   what was sent by then and no more. An answer with over 64 KB held back is sent whole at its end.
+  A stopped answer that a history names is sent to its last letter: a value the run holds stays covered where it joins
+  the messages around it, and its end is left out from where one had begun.
 - **In.** `{"event", "ack"}`, with `again` when it is `true` and `question_asked_at` when it is a string or `null`, and
   nothing else. Its event is a `user` turn (with an
   ack) or a `control_request`; any other event is refused under its ack, anything else dropped. At most 256 acks of one
