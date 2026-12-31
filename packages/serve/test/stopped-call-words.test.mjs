@@ -2,8 +2,9 @@
 // runner's inner words for its loop (runner/loop.ts Interrupted). Each harness on the adapter contract that takes the
 // host's bash, through the runner, the command a real process behind a fake computer. The call's row is marked `stopped`,
 // so a reader tells it from one a runner's shutdown cut.
+// And an agent over ACP whose process ends while the command runs: the row says why in plain words.
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync, existsSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
@@ -21,6 +22,7 @@ const { createAdapterLoop } = await import("../dist/runner/adapter-loop.js");
 const { sendCommand } = await import("../dist/runner/commands.js");
 const { runTimeline } = await import("../dist/store-reads/journal.js");
 const { localWorkspace, runTools } = await import("../dist/workspace/index.js");
+const { INTERRUPTED_TEXT } = await import("@parcha/agentrun-kernel/kernel");
 const { BACKGROUND_CONTEXT: ctx } = await import("@earendil-works/chord/context");
 
 const dirs = [];
@@ -32,6 +34,8 @@ after(async () => {
 const PLAIN = "Stopped before it finished.";
 const HARNESSES = {
   acp: (setup) => acpSpec(setup, { load: true, http: true, style: "goose", askMcp: true }),
+  // MCP over stdio: the MCP client is a process of its own, the bridge the agent starts.
+  "acp over stdio": (setup) => acpSpec(setup, { load: false, http: false, style: "cursor", askMcp: false }),
   "claude-agent": (setup) => claudeAgentSpec(setup),
   codex: (setup) => codexSpec(setup),
   pi: (setup) => piAdapterSpec(setup),
@@ -225,4 +229,97 @@ test("pi: a call a client's interrupt cut is not marked by a later stop of the r
 test("pi: a stop while a bash command runs keeps the output and pi's own words, never the loop's", { timeout: 90_000 }, async (t) => {
   const run = await running(t, "pi", COMMAND, bash);
   assert.deepEqual(await run.stop("stop"), ["out-before\n\nTool bash was aborted"]);
+});
+
+/** The processes below this one, each with its arguments. */
+function below() {
+  const children = new Map();
+  for (const pid of readdirSync("/proc").filter((name) => /^\d+$/.test(name))) {
+    try {
+      const parent = Number(/^PPid:\s+(\d+)/m.exec(readFileSync(`/proc/${pid}/status`, "utf8"))[1]);
+      children.set(parent, [...(children.get(parent) ?? []), Number(pid)]);
+    } catch { /* gone */ }
+  }
+  const found = [...(children.get(process.pid) ?? [])];
+  for (let i = 0; i < found.length; i++) found.push(...(children.get(found[i]) ?? []));
+  return found.flatMap((pid) => {
+    try {
+      return [{ pid, args: readFileSync(`/proc/${pid}/cmdline`, "utf8").split("\0") }];
+    } catch {
+      return [];
+    }
+  });
+}
+
+/** The agent's end with a call at work. Over stdio its MCP client's process ends first, so the server hears the client go;
+ *  over HTTP the client is in the agent's process, and the turn's end is heard first. */
+async function endAgent() {
+  const processes = below();
+  const bridges = processes.filter(({ args }) => args.some((arg) => arg.endsWith("mcp-stdio.js")));
+  const agents = processes.filter(({ args }) => args[1]?.endsWith("fake-acp-agent.mjs"));
+  assert.equal(agents.length, 1, "the agent at work");
+  for (const { pid } of bridges) process.kill(pid, "SIGKILL");
+  if (bridges.length) await new Promise((resolve) => setTimeout(resolve, 200));
+  for (const { pid } of agents) process.kill(pid, "SIGKILL");
+}
+
+const linux = process.platform === "linux" ? false : "reads /proc (Linux)";
+const AGENT_STOPPED = "The agent stopped before this call was answered. It may have taken effect: check before you run it again.";
+
+for (const harness of ["acp", "acp over stdio"]) {
+  for (const [what, call] of [["a command", COMMAND], ["a command a script runs", SCRIPT]]) {
+    test(`${harness}: ${what} cut as its agent ends with a change of runner reads interrupted in the kernel's words`, { timeout: 90_000, skip: linux }, async (t) => {
+      const run = await running(t, harness, call, bash);
+      await endAgent();
+      await run.runner.close();
+      const rows = await run.goOn();
+      const said = (tool) => rows.filter((row) => row.tool_name === tool).map((row) => row.tool_result_preview);
+      assert.deepEqual(said("bash"), [INTERRUPTED_TEXT]);
+      // A script's own row says in its own words that it stopped at a call cut off.
+      if (call === SCRIPT) assert.doesNotMatch(said("codemode").join("\n"), /MCP client|aborted/);
+      else assert.equal(rows.length, 1);
+    });
+  }
+
+  test(`${harness}: a command cut as its agent ends by itself says that the agent stopped, after what it printed`, { timeout: 90_000, skip: linux }, async (t) => {
+    const run = await running(t, harness, COMMAND, printed);
+    await endAgent();
+    await until(async () => (await run.results()).length > 0, "the call's result", 30_000);
+    assert.deepEqual(await run.results(), [`out-before\n\n${AGENT_STOPPED}`]);
+  });
+}
+
+/** A tool that answers its cut by throwing its signal's reason, as a script does. */
+const thrown = async (root) => ({
+  began: () => existsSync(join(root, "began")),
+  tools: [{
+    name: "bash", description: "d", inputSchema: { type: "object" }, replay: "never",
+    call: async (_args, { signal }) => {
+      writeFileSync(join(root, "began"), "");
+      await new Promise((resolve) => signal.addEventListener("abort", resolve, { once: true }));
+      throw signal.reason;
+    },
+  }],
+});
+
+for (const harness of ["acp", "acp over stdio"]) {
+  test(`${harness}: a call whose tool throws as its agent ends by itself says on its row that the agent stopped`, { timeout: 90_000, skip: linux }, async (t) => {
+    const run = await running(t, harness, COMMAND, thrown);
+    await endAgent();
+    await until(async () => (await run.results()).length > 0, "the call's result", 30_000);
+    assert.deepEqual(await run.results(), [AGENT_STOPPED]);
+  });
+}
+
+test("acp over stdio: a stop of a command reads stopped", { timeout: 90_000 }, async (t) => {
+  const run = await running(t, "acp over stdio", COMMAND, bash);
+  assert.deepEqual(await run.stop("stop"), [`out-before\n\n${PLAIN}`]);
+});
+
+test("acp: a call nothing cut keeps the MCP server's sentence where its own answer holds it", { timeout: 90_000 }, async (t) => {
+  const found = 'mcp.ts: controller.abort(new Error("the MCP client went away before the answer"))';
+  const read = async () => ({ began: () => true, tools: [{ name: "bash", description: "d", inputSchema: { type: "object" }, replay: "never", call: async () => ({ text: found, isError: false }) }] });
+  const run = await running(t, "acp", COMMAND, read);
+  await until(async () => (await run.results()).length > 0, "the call's result", 30_000);
+  assert.deepEqual(await run.results(), [found]);
 });
