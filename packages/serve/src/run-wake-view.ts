@@ -10,6 +10,7 @@ import { AGENT_ARCHIVED, lastOf, OFF_BY_PERSON, offReason, REMOVED_BY_PERSON, RU
 import { hostKeptUntil, WAKE_UNDELIVERED } from "./run-wakes-host.js";
 import type { Store } from "./store/index.js";
 import type { FiringRow, TriggerRow } from "./store/store.js";
+import { teamWakeId } from "./team-workers.js";
 import { connectionOf } from "./wake-connection.js";
 import { type WatchedPull, watchedPull } from "./wake-pull-request.js";
 
@@ -178,7 +179,8 @@ function waitedOut(row: TriggerRow, now: number): boolean {
 /** Whether none of `firings` is news of the pull request. */
 const unheard = (firings: readonly FiringRow[]): boolean => firings.every((one) => one.status === "skipped" && one.reason === WAKE_MOVED);
 
-/** The workers whose news the firings `of` keep, each once, in the order it came. */
+/** The workers whose news the firings `of` a team's wake keep, each once, in the order it came. Another wake's firings may
+ *  keep what came from outside, so nobody is read from them. */
 const namesIn = (of: readonly FiringRow[]): string[] =>
   [...new Set([...of].sort((a, b) => a.nominalAt - b.nominalAt).flatMap(({ attrs }) => { const name = (attrs as { worker?: unknown } | null)?.worker; return typeof name === "string" ? [name] : []; }))];
 
@@ -204,7 +206,7 @@ async function missedWakes(store: Pick<Store, "triggers" | "commands">, rows: re
     const out = waitedOut(row, now);
     const came: Came[] = out && unheard(firings) ? [{ row, at: lastOf(wakeOf(row.target)!), reason: WAKE_UNHEARD }]
       : agentArchived(row) && !out ? [{ row, at: archivedDue(row), endedAt: wakeEndedAt(row), reason: WAKE_AGENT_ARCHIVED }]
-      : firings.filter((firing) => !elsewhere(firing)).map((firing) => ({ row, at: firing.nominalAt, firing, workers: namesIn(firings.filter((one) => one === firing || one.reason === wakeToldWith(firing.key))) }));
+      : firings.filter((firing) => !elsewhere(firing)).map((firing) => ({ row, at: firing.nominalAt, firing, ...(row.id === teamWakeId(runId) ? { workers: namesIn(firings.filter((one) => one === firing || one.reason === wakeToldWith(firing.key))) } : {}) }));
     for (const one of came) if (newer(one, newest.get(runId))) newest.set(runId, one);
   }));
   const missed = new Map<string, MissedWake>();

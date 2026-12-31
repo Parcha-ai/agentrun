@@ -5,6 +5,7 @@ import { test } from "node:test";
 import { runWakesOf } from "../dist/run-wake-view.js";
 import { OFF_BY_PERSON, REMOVED_BY_PERSON, WAKE_ARCHIVED, WAKE_KEPT_TOO_LONG, WAKE_MOVED, WAKE_RESTS, wakeTarget, wakeToldWith } from "../dist/run-wakes.js";
 import { WAKE_UNDELIVERED } from "../dist/run-wakes-host.js";
+import { teamWakeId } from "../dist/team-workers.js";
 
 const HOUR = 3_600_000, DAY = 24 * HOUR;
 const now = Date.now();
@@ -57,10 +58,15 @@ test("the newest wake whose time came speaks for the run", async () => {
 });
 
 test("a team's wake names the workers whose news it held, each once, with those told with it", async () => {
-  const team = wake("w", [["skipped", DUE + 2, wakeToldWith("w-1")], ["skipped", DUE + 3, NO], ["skipped", DUE, wakeToldWith("w-1")], ["skipped", DUE + 1, wakeToldWith("w-1")], ["skipped", DUE - DAY, wakeToldWith("another")]], rests(DUE + 4, NO));
-  for (const [n, worker] of ["b", "c", "a", "a", "before"].entries()) team.firings[n].attrs = { worker };
-  assert.deepEqual(await missed([team]), { at: iso(DUE + 3), reason: NO, workers: ["a", "b", "c"] });
-  assert.equal(await missed([team], [DUE + 5]), undefined, "gone once the lead goes on");
+  const id = teamWakeId("run-1");
+  const held = (of) => {
+    const one = wake(of, [["skipped", DUE + 2, wakeToldWith(`${of}-1`)], ["skipped", DUE + 3, NO], ["skipped", DUE, wakeToldWith(`${of}-1`)], ["skipped", DUE + 1, wakeToldWith(`${of}-1`)], ["skipped", DUE - DAY, wakeToldWith("another")]], rests(DUE + 4, NO));
+    for (const [n, worker] of ["b", "c", "a", "a", "before"].entries()) one.firings[n].attrs = { worker };
+    return one;
+  };
+  assert.deepEqual(await missed([held(id)]), { at: iso(DUE + 3), reason: NO, workers: ["a", "b", "c"] });
+  assert.equal(await missed([held(id)], [DUE + 5]), undefined, "gone once the lead goes on");
+  assert.deepEqual(await missed([held("w")]), { at: iso(DUE + 3), reason: NO }, "an event at another wake names nobody, whatever it says");
 });
 
 test("what ended for another reason than its own is passed over", async () => {
