@@ -66,7 +66,7 @@ export function backOf(known: ReadonlyMap<string, Shared>, here: ReadonlyMap<str
 }
 
 /** The `n`th name for `whose` version of `path` beside the one that stands at it, its ending kept. */
-const nameBeside = (path: string, whose: string, n: number): string => {
+export const nameBeside = (path: string, whose: string, n: number): string => {
   const { dir, name, ext } = posix.parse(path);
   return posix.join(dir, `${name} (${whose}${n === 1 ? "" : ` ${n}`})${ext}`);
 };

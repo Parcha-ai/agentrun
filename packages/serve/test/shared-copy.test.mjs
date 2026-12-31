@@ -5,13 +5,13 @@ import { createHash } from "node:crypto";
 import { spawnSync } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { after, test } from "node:test";
 import { agentKey } from "../dist/workspace/paths.js";
 import { openRunWorkspace } from "../dist/workspace/run-workspace.js";
 import { folderBack, holdFolder, partOf, readList } from "../dist/workspace/shared-copy.js";
 import { storedFolder } from "../dist/workspace/synced-folder.js";
-import { FakeArchilDisk } from "./fixtures/archil-fake.mjs";
+import { FakeArchilDisk, FakeDiskError } from "./fixtures/archil-fake.mjs";
 import { fakeComputer } from "./workspace-fake-computer.mjs";
 
 const AGENT = agentKey("acme");
@@ -22,14 +22,22 @@ const dirs = [];
 after(() => { for (const dir of dirs) rmSync(dir, { recursive: true, force: true }); });
 
 /** The agent's folder on a disk with `files`, and run r1's copy of it in a computer. `list`: the server's record. */
-async function copied(files) {
+async function copied(files, { own = false } = {}) {
+  // With `own`: the run's own folder alone, as a run that shares none has it.
+  const AT = own ? `${AGENT}/runs/${RUN}/work` : AGENT;
   const root = realpathSync(mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "agentrun-shared-")));
   dirs.push(root);
   const disk = new FakeArchilDisk();
   let clock = Date.UTC(2026, 0, 1);
   const put = (path, body) => {
-    disk.files.set(`${AGENT}/${path}`, Buffer.from(body));
-    disk.files.times.set(`${AGENT}/${path}`, (clock += 1000));
+    const key = `${AT}/${path}`;
+    for (let up = dirname(key); up !== "."; up = dirname(up)) {
+      assert.equal(disk.files.has(up), false, `${up} is a file`);
+      disk.dirs.add(up);
+    }
+    assert.equal(disk.dirs.has(key), false, `${path} is a folder`);
+    disk.files.set(key, Buffer.from(body));
+    disk.files.times.set(key, (clock += 1000));
   };
   for (const [path, body] of Object.entries(files)) put(path, body);
   const computer = fakeComputer(root, { deep: true, exec: ({ argv, cwd }) => {
@@ -42,7 +50,7 @@ async function copied(files) {
     if (method === "tar.pull.begin") return { ok: true, value: { id: params.path } };
     if (method === "tar.pull.end") return { ok: true, value: {} };
     if (method !== "tar.pull.read") return call(method, params, options);
-    return { ok: true, value: { data: spawnSync("tar", ["-cf", "-", "-C", computer.plant.at(params.id), "."]).stdout.toString("base64"), eof: true } };
+    return { ok: true, value: { data: spawnSync("tar", ["-cf", "-", "-C", computer.plant.at(params.id), "."], { maxBuffer: 64 * 1024 * 1024 }).stdout.toString("base64"), eof: true } };
   };
   const LIST = `${AGENT}/runs/${RUN}/copy.json`;
   const kept = {
@@ -50,9 +58,22 @@ async function copied(files) {
     set list(list) { list === undefined ? disk.files.delete(LIST) : disk.files.set(LIST, Buffer.from(JSON.stringify(list))); },
   };
   // A claim of the run: what it knows of the last one is on the disk.
-  const claim = async () => (await openRunWorkspace({ mode: 2, copies: true, agentId: "acme", runId: RUN, redact: KEEP_FILES, archil: { disk, region: "aws-us-east-1", token: async () => "fake" }, log: () => {} })).workspace.syncStore();
+  const claim = async () => (await openRunWorkspace({ mode: 2, ...(own ? {} : { copies: true }), agentId: "acme", runId: RUN, redact: KEEP_FILES, archil: { disk, region: "aws-us-east-1", token: async () => "fake" }, log: () => {} })).workspace.syncStore();
   const store = await claim();
   const run = { root, disk, computer, kept, put, store };
+  /** The run in a new computer, the first one gone. */
+  run.elsewhere = async () => {
+    const at = realpathSync(mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "agentrun-shared-")));
+    dirs.push(at);
+    const next = fakeComputer(at, { deep: true });
+    const store = await claim();
+    return {
+      root: at,
+      folder: await holdFolder(store, next.client, await storedFolder(store)),
+      write: (path, body) => next.plant.file(`/workspace/${path}`, body),
+      here: (path) => (existsSync(join(at, path)) ? readFileSync(join(at, path), "utf8") : undefined),
+    };
+  };
   run.folder = await holdFolder(store, computer.client, await storedFolder(store));
   run.save = async () => {
     const saved = await run.folder.sync();
@@ -64,11 +85,11 @@ async function copied(files) {
     assert.equal(back.whole, true);
     run.folder = back.folder;
   };
-  run.gone = (path) => disk.files.delete(`${AGENT}/${path}`);
+  run.gone = (path) => (path.endsWith("/") ? disk.dirs.delete(`${AT}/${path.slice(0, -1)}`) : disk.files.delete(`${AT}/${path}`));
   run.write = (path, body) => computer.plant.file(`/workspace/${path}`, body);
   run.here = (path) => (existsSync(join(root, path)) ? readFileSync(join(root, path), "utf8") : undefined);
-  run.there = (path) => { const body = disk.files.get(`${AGENT}/${path}`); return body && Buffer.from(body).toString(); };
-  run.names = () => [...disk.files.keys()].filter((key) => !key.endsWith("/")).map((key) => key.slice(AGENT.length + 1)).filter((key) => key !== "runs/r1/copy.json" && !key.endsWith("sync.json")).sort();
+  run.there = (path) => { const body = disk.files.get(`${AT}/${path}`); return body && Buffer.from(body).toString(); };
+  run.names = () => [...disk.files.keys()].filter((key) => !key.endsWith("/")).filter((key) => key.startsWith(`${AT}/`)).map((key) => key.slice(AT.length + 1)).filter((key) => key !== "runs/r1/copy.json" && !key.endsWith("sync.json")).sort();
   return run;
 }
 
@@ -216,6 +237,130 @@ test("a file another run made a folder of, untouched here: the folder comes in, 
   assert.deepEqual(run.names(), ["x/a"]);
   assert.equal(run.here("x/a"), "a by another");
   assert.equal(run.here("x (this run's)"), undefined);
+});
+
+for (const [what, lands] of [["an empty folder", false], ["a folder with a file in it", true]]) {
+  test(`a file saved where the disk holds ${what} of the same name is kept beside that folder, with the rest of the save`, async () => {
+    const run = await copied({ "a.txt": "a", "b.sh": "b" }, { own: true });
+    const { disk } = run;
+    const { putObject } = disk;
+    disk.putObject = async (key, body) => {
+      if (!key.endsWith("/draft/notes.md")) return putObject.call(disk, key, body);
+      await putObject.call(disk, lands ? key : key.replace("notes.md", ""), lands ? body : new Uint8Array(0));
+      throw new FakeDiskError(500, "InternalError", "no answer");
+    };
+    run.write("draft/notes.md", "notes");
+    assert.equal((await run.folder.sync()).ok, false);
+    disk.putObject = putObject;
+    rmSync(join(run.root, "draft"), { recursive: true });
+    run.write("draft", "a file now");
+    rmSync(join(run.root, "a.txt"));
+    chmodSync(join(run.root, "b.sh"), 0o755);
+    symlinkSync("b.sh", join(run.root, "link"));
+    const started = Date.now();
+    await run.save();
+    run.write("draft", "a file now, changed");
+    await run.save();
+    assert.ok(Date.now() - started < 10_000);
+    const folder = lands ? ["draft/notes.md"] : [];
+    assert.deepEqual(run.names(), ["b.sh", "draft (this run's)", ...folder]);
+    assert.equal(run.there("draft (this run's)"), "a file now, changed");
+    const meta = JSON.parse(Buffer.from(disk.files.get(`${AGENT}/runs/${RUN}/sync.json`)).toString());
+    assert.deepEqual([meta.modes["b.sh"], meta.links], [0o755, { link: "b.sh" }]);
+
+    // Another computer has both, and its saves keep both.
+    const other = await run.elsewhere();
+    assert.deepEqual([other.here("draft (this run's)"), other.here("draft/notes.md")], ["a file now, changed", lands ? "notes" : undefined]);
+    other.write("c.txt", "c");
+    assert.equal((await other.folder.sync()).ok, true);
+    assert.deepEqual(run.names(), ["b.sh", "c.txt", "draft (this run's)", ...folder]);
+
+    // The computer it was made in has it at its name, on the disk before the one beside it goes.
+    disk.calls.length = 0;
+    await run.back();
+    assert.deepEqual([run.here("draft"), run.there("draft"), run.names()], ["a file now, changed", "a file now, changed", ["b.sh", "draft"]]);
+    const at = (op, path) => disk.calls.findIndex((call) => call.op === op && call.key === `${AGENT}/runs/${RUN}/work/${path}`);
+    assert.ok(at("putObject", "draft") !== -1 && at("putObject", "draft") < at("deleteObject", "draft (this run's)"));
+  });
+}
+
+test("a folder that holds a file the save knows nothing of stays, a file of the same name is kept beside it, and the rest of the save goes on", async () => {
+  const run = await copied({ "a.txt": "a", "draft/mine.md": "mine", "gone/mine.md": "mine" }, { own: true });
+  run.put("draft/other.md", "other");
+  run.put("gone/other.md", "other");
+  for (const name of ["a.txt", "draft", "gone"]) rmSync(join(run.root, name), { recursive: true });
+  run.write("draft", "a file");
+  await run.save();
+  assert.deepEqual(run.names().map((path) => [path, run.there(path)]), [["draft (this run's)", "a file"], ["draft/other.md", "other"], ["gone/other.md", "other"]]);
+});
+
+test("a name beside a folder that another file has is not taken", async () => {
+  const run = await copied({ "draft (this run's)": "a person's" }, { own: true });
+  run.put("draft/notes.md", "notes");
+  run.write("draft", "a file");
+  await run.save();
+  // A file the run makes at the name another of its own is kept at stands beside it too.
+  run.write("draft (this run's 2)", "one more");
+  await run.save();
+  run.write("draft", "a file, changed");
+  await run.save();
+  assert.deepEqual(run.names().map((path) => [path, run.there(path)]), [["draft (this run's 2)", "a file, changed"], ["draft (this run's 2) (this run's)", "one more"], ["draft (this run's)", "a person's"], ["draft/notes.md", "notes"]]);
+});
+
+test("what was kept beside a name stays beside it when it becomes a folder, or a file", async () => {
+  const run = await copied({ "a.txt": "a" }, { own: true });
+  run.put("draft", "the disk's file");
+  run.write("draft/notes.md", "in a folder");
+  run.put("plans/notes.md", "in the disk's folder");
+  run.write("plans", "a file");
+  await run.save();
+  for (const name of ["draft", "plans"]) rmSync(join(run.root, name), { recursive: true });
+  run.write("draft", "a file now");
+  run.write("plans/notes.md", "in a folder now");
+  await run.save();
+  await run.save();
+  const both = { "a.txt": "a", draft: "the disk's file", "draft (this run's)": "a file now", "plans (this run's)/notes.md": "in a folder now", "plans/notes.md": "in the disk's folder" };
+  const all = () => Object.fromEntries(run.names().map((path) => [path, run.there(path)]));
+  assert.deepEqual(all(), both);
+
+  // Another computer has both, each at its own name, and changes one of them alone.
+  const other = await run.elsewhere();
+  rmSync(join(other.root, "plans (this run's)"), { recursive: true });
+  other.write("plans (this run's)", "a file again");
+  assert.equal((await other.folder.sync()).ok, true);
+  const { "plans (this run's)/notes.md": _, ...rest } = both;
+  assert.deepEqual(all(), { ...rest, "plans (this run's)": "a file again" });
+});
+
+test("a folder whose file could not be deleted yet goes with it at the next save", async () => {
+  const run = await copied({ "a.txt": "a", "draft/notes.md": "notes" }, { own: true });
+  const { disk } = run;
+  const { deleteObject } = disk;
+  disk.deleteObject = async (key, ...rest) => {
+    if (key.endsWith("/draft/notes.md")) throw new FakeDiskError(403, "AccessDenied", "not now");
+    return deleteObject.call(disk, key, ...rest);
+  };
+  rmSync(join(run.root, "draft"), { recursive: true });
+  assert.equal((await run.folder.sync()).ok, false);
+  disk.deleteObject = deleteObject;
+  await run.save();
+  assert.deepEqual([run.names(), disk.dirs.has(`${AGENT}/runs/${RUN}/work/draft`)], [["a.txt"], false]);
+});
+
+test("a folder saved where the disk holds a file of the same name is kept beside that file, whole", async () => {
+  const run = await copied({ "a.txt": "a" }, { own: true });
+  run.put("draft", "a file");
+  for (const name of ["one", "two", "deep/three"]) run.write(`draft/${name}`, name);
+  mkdirSync(join(run.root, "draft/empty"));
+  run.write("draft/big", "b".repeat(17 * 1024 * 1024));
+  await run.save();
+  assert.deepEqual(run.names(), ["a.txt", "draft", ...["big", "deep/three", "one", "two"].map((name) => `draft (this run's)/${name}`)]);
+  assert.equal(run.disk.calls.filter((call) => call.op === "completeUpload").length, 1, "the large one in pieces");
+  assert.deepEqual([run.there("draft"), run.there("draft (this run's)/big").length, run.disk.dirs.has(`${AGENT}/runs/${RUN}/work/draft (this run's)/empty`)], ["a file", 17 * 1024 * 1024, true]);
+  rmSync(join(run.root, "draft/one"));
+  await run.save();
+  assert.equal(run.there("draft (this run's)/one"), undefined);
+  assert.equal(run.there("draft"), "a file");
 });
 
 test("a folder's mode that another run changed comes in, and one this run changed is saved", async () => {
