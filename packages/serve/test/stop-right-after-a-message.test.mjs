@@ -11,6 +11,7 @@ import { readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
 import { Harness } from "@earendil-works/pi-durable";
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { WebSocket } from "ws";
 import { JournalSessionStore } from "../../run-adapters-claude-agent/dist/store.js";
 import { CodexAttachHub } from "../../run-adapters-codex/dist/attach.js";
@@ -24,6 +25,7 @@ import { agent, scratch, serve, withEnv } from "./support.mjs";
 import { hookServer } from "./trigger-support.mjs";
 import { wakeTarget } from "../dist/run-wakes.js";
 import { attachMessage, startRunFront, STOP_NOT_KEPT } from "../dist/runner/codex-run-front.js";
+import { journalRecords } from "../dist/runner/journal-reader.js";
 import { MESSAGE_CHECK_FLOOR } from "../dist/runner/presence.js";
 import { mintSecret } from "../dist/standard-webhooks.js";
 import { RUNNER_STALE_MS } from "../dist/store/store.js";
@@ -1034,6 +1036,36 @@ for (const name of ["Claude Code", "Codex"]) {
       await once2(talk, "say 3");
       assert.deepEqual([(await talk.asked()).filter((one) => one !== "drop 2"), await talk.posted()], [["say 1", "say 3"], posted + 1], "one request more, the message's");
       assert.equal(once1(await talk.last(), "drop 2"), 1, "the stopped words stand before it once");
+    });
+  }
+
+  // The claim goes with the write that puts the stop on the record, so the turn's end is never that runner's to write.
+  if (name === "pi") for (const by of ["its terminal", "the run's page"]) for (const waiting of [["say 3"], ["say 3", "say 4"]]) {
+    test(`${name}: ${waiting.length === 1 ? "a message that waits" : "two messages that wait"} as a person stops the turn from ${by}: the next runner answers each once`, { timeout: 300_000, skip: subject.skip }, async (t) => {
+      const talk = await talking(t, subject);
+      const { store, data } = talk.server;
+      await talk.begins("drop 2");
+      for (const content of waiting) assert.equal((await talk.api("POST", "/messages", { content })).status, 202);
+      const posted = await talk.posted();
+      const { epoch } = await store.runs.get(talk.id);
+      const [table, stop] = by === "its terminal" ? ["pi_entries", "json_extract(NEW.record, '$.kind') = 'agentrun.phase' AND NEW.record LIKE '%the turn was stopped%'"] : ["commands", "NEW.kind = 'stop'"];
+      const db = await raw(join(data, "store.sqlite"));
+      await db.exec(`CREATE TRIGGER lose_claim AFTER INSERT ON ${table} WHEN NEW.run_id = '${talk.id}' AND ${stop}
+        BEGIN UPDATE runs SET runner = NULL, claimed_until = 0, epoch = epoch + 1 WHERE id = NEW.run_id AND epoch = ${epoch}; END`);
+      await db.close();
+      if (by === "its terminal") void talk.stop().catch(() => {});
+      else await talk.api("POST", "/stop", {});
+      await until(async () => (await store.runs.get(talk.id)).epoch > epoch + 1, "the next runner has the run", 90_000);
+      await talk.over(waiting.at(-1));
+      for (const words of waiting) {
+        await once2(talk, words);
+        assert.equal((await talk.texts("final_answer")).filter((text) => text.includes(words)).length, 1, `${words} has one answer`);
+      }
+      assert.equal((await talk.asked()).filter((one) => one === "drop 2").length, 1, "the stopped one is not asked again");
+      assert.equal((await talk.posted()) - posted, waiting.length, "one request for each message");
+      const turns = (await journalRecords(store.readJournal(talk.id), BACKGROUND_CONTEXT)).entries.filter(({ kind }) => kind === "runner.turn").map((one) => one.data.turn);
+      assert.equal(new Set(turns).size, turns.length, "no request is booked twice");
+      t.diagnostic(`${turns.length} bookings, ${await talk.posted()} requests`);
     });
   }
 
