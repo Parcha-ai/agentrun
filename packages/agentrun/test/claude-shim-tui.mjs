@@ -7,7 +7,8 @@
 // an interrupt ends it (`endsMs` after it, and what is typed meanwhile waits behind it); one holding "hold at its call" stays there until the next turn is typed, which it takes: the hub
 // then names that one on its next answer. A step ["pause", ms] ends the attach as a paused run does,
 // and the next one takes `ms` to come; ["withdraw", text] has the run's read name that typed message as refused; ["rested"] has it say idle;
-// ["ask"] has it wait on its questions, and ["answered"] waits for the answer to them. Prints
+// ["ask"] has it wait on its questions, and ["answered"] waits for the answer to them; ["hold"] has it hold its session on
+// the questions `held` (the line stays up), and ["picked"] waits for the picks to come over that line. Prints
 // one JSON line: each capture of the pane, the frames the front got, the shim's request log, and why the shim said it
 // was over, if it did.
 import { execFileSync } from "node:child_process";
@@ -55,7 +56,7 @@ const got = [];
 // stopped turn takes to end, and `writes` what it writes instead of its call; `refuses`, which Esc the run refuses, counted from 1, and it stops nothing; `asks`, the questions the run waits on from the step ["ask"] on, its session gone; the rest
 // the shim's.
 let escs = 0;
-const { effort, running, endsMs, writes, refuses, asks, ...options } = JSON.parse(optionsJson ?? "{}");
+const { effort, running, endsMs, writes, refuses, asks, held: heldQuestions, ...options } = JSON.parse(optionsJson ?? "{}");
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 /** One WebSocket frame from the server: unmasked, whole. */
@@ -83,6 +84,7 @@ function fresh() {
 }
 
 let cut; // ends the turn that stays at its call
+let hold; // tells the question the session is held on
 let held; // goes on with the turn that holds at its call, once it has taken the next one typed
 let pause; // ends the attach as a run's idle pause does
 let wakes = 0; // how long the next attach takes
@@ -93,7 +95,8 @@ front.on("upgrade", (req, sock) => {
   const send = (frame) => sock.write(wsFrame(1, Buffer.from(JSON.stringify(frame))));
   // Joined while the turn's first call runs: it stays at it until an interrupt ends it.
   if (running) cut = () => ((cut = undefined), send({ message: { ...fresh().at(-1), subtype: "error_during_execution", is_error: true, result: undefined } }));
-  send(running ? { history: history.slice(0, 3), open: true } : { history, open: false });
+  send(running ? { history: history.slice(0, 3), open: true } : { history, open: false, ...(heldQuestions ? { questions: true, answers: true } : {}) });
+  hold = () => send({ question: { text: "the questions", asked_at: "2026-01-01T00:00:00.000Z", questions: heldQuestions } });
   // Use the hub for the prompt echo and the harness notice. The recorded history and replies stay with the stand-in.
   const hub = new ClaudeAttachHub({ history: async () => ({ lines: [], submissionOf: () => undefined }), open: () => false });
   hub.join({ send: ({ message }) => {
@@ -203,6 +206,8 @@ try {
     if (kind === "withdraw") for (const line of shim.refusedHere(got.filter((frame) => frame.event?.message?.content === arg).map((frame) => ({ message_id: frame.event.uuid, reason: "a stop came first (stand-in)" })))) shim.note(`agentrun: ${line}`);
     if (kind === "rested") shim.rested();
     if (kind === "ask") gone();
+    if (kind === "hold") hold();
+    if (kind === "picked") for (const end = Date.now() + 10_000; !got.some((frame) => frame.answers); await sleep(100)) if (Date.now() > end) throw new Error("no pick came");
     if (kind === "answered") for (const end = Date.now() + 10_000; !posts.length; await sleep(100)) if (Date.now() > end) throw new Error("no answer came");
     if (kind === "type") tmux("send-keys", "-l", arg);
     if (kind === "key") tmux("send-keys", arg);

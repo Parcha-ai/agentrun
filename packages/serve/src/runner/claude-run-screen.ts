@@ -39,10 +39,10 @@ export const CLAUDE_FRAME_MAX = 4 << 20;
 /** What a client is told in place of a history the run's redactor found a held value across (never in one message). */
 export const HISTORY_WITHHELD = "agentrun: the run's conversation was withheld: it carried a value the run holds. Attach again, or read it in the console";
 
-/** What a client's frame is as its hub takes it: its event (with its ack, when it has one, and the question it names, on a
- *  screen that carries them), an ack to answer with a
+/** What a client's frame is as its hub takes it: its event (with its ack, when it has one, and the question it names and
+ *  the choices picked for it, on a screen that carries them), an ack to answer with a
  *  refusal (`words`, else the screen's `refusal`), or undefined (dropped). */
-export type FrameIn = { readonly event: Frame; readonly ack?: string; readonly again?: true; readonly question_asked_at?: string | null } | { readonly refused: string; readonly words?: string } | undefined;
+export type FrameIn = { readonly event: Frame; readonly ack?: string; readonly again?: true; readonly question_asked_at?: string | null; readonly answers?: unknown } | { readonly refused: string; readonly words?: string } | undefined;
 
 /** What one screen lets through, both ways: its hub's frames, as data its one code (frameOut, frameIn, screenClient)
  *  reads. */
@@ -65,7 +65,7 @@ export interface ScreenRules {
    *  request's id. */
   readonly answer?: string;
   /** Its hub tells a question the session is held on (`question`, and `questions` on a history), and a client's turn
-   *  names the one it answers (`question_asked_at`): Claude's. */
+   *  names the one it answers (`question_asked_at`), with its picks (`answers`, and `answers` on a history): Claude's. */
   readonly question?: true;
   /** A history says its conversation's model (pi's terminal UI shows it). */
   readonly model?: true;
@@ -181,7 +181,7 @@ export function frameOut(frame: Frame, rules: ScreenRules, redact: (text: string
     const history = frame.history.flatMap((one) => (isObject(one) && rules.past(one) ? [shown(lined(rules.words?.(one) ?? one), redact, rules.kept)].filter((kept): kept is Frame => kept !== undefined) : []));
     const model = rules.model && typeof frame.model === "string" ? redactedWhole(frame.model, redact) : undefined;
     const error = typeof frame.error === "string" ? redactedWhole(frame.error, redact) : undefined;
-    const out = JSON.stringify({ history, open: frame.open, ...(model !== undefined ? { model: JSON.parse(model) as string } : {}), ...(frame.again === true ? { again: true } : {}), ...(frame.truncated === true ? { truncated: true } : {}), ...(rules.question && frame.questions === true ? { questions: true } : {}), ...(typeof frame.error === "string" ? { error: error === undefined ? HISTORY_WITHHELD : (JSON.parse(error) as string) } : {}) });
+    const out = JSON.stringify({ history, open: frame.open, ...(model !== undefined ? { model: JSON.parse(model) as string } : {}), ...(frame.again === true ? { again: true } : {}), ...(frame.truncated === true ? { truncated: true } : {}), ...(rules.question && frame.questions === true ? { questions: true } : {}), ...(rules.question && frame.answers === true ? { answers: true } : {}), ...(typeof frame.error === "string" ? { error: error === undefined ? HISTORY_WITHHELD : (JSON.parse(error) as string) } : {}) });
     // Each message was redacted alone: the history whole is checked once more, and withheld whole when its redaction
     // would change it (a held value across two messages), never sent with one made by putting them side by side.
     try {
@@ -206,8 +206,8 @@ export function frameOut(frame: Frame, rules: ScreenRules, redact: (text: string
     return shape ? JSON.stringify({ message: shape }) : undefined;
   }
   if (rules.question && isObject(frame.question) && typeof frame.question.text === "string" && typeof frame.question.asked_at === "string") {
-    const { text, asked_at } = frame.question;
-    return redactedWhole({ question: { text, asked_at } }, redact) ?? JSON.stringify({ question: { text: "[redacted]", asked_at } });
+    const { text, asked_at, questions } = frame.question;
+    return redactedWhole({ question: { text, asked_at, ...(Array.isArray(questions) ? { questions } : {}) } }, redact) ?? JSON.stringify({ question: { text: "[redacted]", asked_at } });
   }
   if (typeof frame.ack === "string" && ACK.test(frame.ack)) {
     const ack = frame.ack;
@@ -234,7 +234,8 @@ export function frameIn(data: unknown, binary: boolean, rules: ScreenRules): Fra
   const taken = rules.take(event, ack as string | undefined);
   if (!taken || !("event" in taken)) return taken;
   const asked = parsed.question_asked_at;
-  return { ...taken, ...(parsed.again === true ? { again: true as const } : {}), ...(rules.question && (typeof asked === "string" || asked === null) ? { question_asked_at: asked } : {}) };
+  // `answers` in any form goes on, for the run's door to check: dropped here, the words would be taken for the answer.
+  return { ...taken, ...(parsed.again === true ? { again: true as const } : {}), ...(rules.question && (typeof asked === "string" || asked === null) ? { question_asked_at: asked } : {}), ...(rules.question && parsed.answers !== undefined ? { answers: parsed.answers } : {}) };
 }
 
 /** Claude's screen in (frameIn by CLAUDE_SCREEN): its event a turn (with an ack, so it is counted till answered) or a
@@ -349,7 +350,7 @@ export function screenClient(opts: ClaudeClientOptions & { readonly rules: Scree
       if (rules.turns.has(frame.event.type as string)) opts.used();
       if (ack !== undefined) waiting.add(ack);
       try {
-        attached.receive({ event: frame.event, ...(ack !== undefined ? { ack } : {}), ...(frame.again ? { again: true } : {}), ...(frame.question_asked_at !== undefined ? { question_asked_at: frame.question_asked_at } : {}) });
+        attached.receive({ event: frame.event, ...(ack !== undefined ? { ack } : {}), ...(frame.again ? { again: true } : {}), ...(frame.question_asked_at !== undefined ? { question_asked_at: frame.question_asked_at } : {}), ...(frame.answers !== undefined ? { answers: frame.answers } : {}) });
       } catch (error) {
         opts.log?.(`${rules.name}: a frame was dropped: ${error instanceof Error ? error.name : "failure"}`);
         if (ack !== undefined) (waiting.delete(ack), refuse(ack, "agentrun: the message failed on the run's side and was not sent"));
