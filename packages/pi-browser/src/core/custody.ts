@@ -147,6 +147,7 @@ export const waitingForHuman = (requestId: string): BrowserFailure =>
 export const HANDED_BACK: BrowserFailure = browserFailure("stale_snapshot", "A person used the browser while this call waited, so the page may have changed. Take a snapshot before acting again.", { retryable: true });
 export const NO_HANDOFF: BrowserFailure = browserFailure("refused", "No person can be reached from this browser, so nothing was handed over.");
 export const NOTHING_TO_HOLD: BrowserFailure = browserFailure("refused", "There is no open browser session to hand to a person. Open one with a browser call first.");
+export const NOTHING_TO_SHOW: BrowserFailure = browserFailure("refused", "You have no page open for a person to look at: open the page first (run with goto), then ask for the hand-over.");
 
 /** The fence a session is at in this process, and what a driver attached under an older one is told. */
 export type FenceMark = { fence: number; failure: BrowserFailure };

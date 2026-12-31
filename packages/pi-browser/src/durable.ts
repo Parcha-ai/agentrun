@@ -1,14 +1,14 @@
 import { randomUUID } from "node:crypto";
-import type { Context } from "@earendil-works/chord/context";
+import { withoutAbortSignal, type Context } from "@earendil-works/chord/context";
 import { defineDoc, defineExtension, defineTool, type Conversation, type ConversationDocToken, type ConversationId, type DocumentReader, type Extension, type Harness, type PromptSection, type SessionDocToken, type ToolExecutionApi, type ToolRegistration, type Tx } from "@earendil-works/pi-durable";
 import type { JsonValue } from "@earendil-works/chord/json";
 import type { Usage } from "@earendil-works/pi-ai";
 import type { TSchema } from "typebox";
 import { browserSection, browserToolsFor, listedFor } from "./core/contract.js";
 import type { PictureRule } from "./core/images.js";
-import { BrowserFailureError, QueuedReconnectAbort, closeDriver, DRIVER_ACK_BEFORE_KILL_MS, settledWithin, currentRecord, loadedNoPage, custodyTools, FIXED_SESSION_RELAUNCH, fenced, HANDED_BACK, newSessionRecord, notices, NAVIGATION_CAP, NOTHING_TO_HOLD, navigationRefusal, profileRefusal, relaunchRefusal, SESSION_REPLACED, sessionSpec, waitingForHuman, type AttachedSession, type CustodyPort, type DriverFactory, type FenceMark, type Overrides, type ToolOutput, NO_HANDOFF } from "./core/custody.js";
+import { BrowserFailureError, QueuedReconnectAbort, closeDriver, DRIVER_ACK_BEFORE_KILL_MS, settledWithin, currentRecord, loadedNoPage, custodyTools, FIXED_SESSION_RELAUNCH, fenced, HANDED_BACK, newSessionRecord, notices, NAVIGATION_CAP, NOTHING_TO_HOLD, NOTHING_TO_SHOW, navigationRefusal, profileRefusal, relaunchRefusal, SESSION_REPLACED, sessionSpec, waitingForHuman, type AttachedSession, type CustodyPort, type DriverFactory, type FenceMark, type Overrides, type ToolOutput, NO_HANDOFF } from "./core/custody.js";
 import { forModel } from "./durable/result.js";
-import { TabOwners, type CallerPage } from "./core/caller-tabs.js";
+import { blankTabUrl, TabOwners, type CallerPage } from "./core/caller-tabs.js";
 import type { Decisions } from "./core/decisions.js";
 import type { EvidenceSink } from "./core/evidence.js";
 import { EffectObserver, effectDecider, observerFailure } from "./core/effects.js";
@@ -17,7 +17,7 @@ import { browserFailure, classifyBrowserError, isRefusal } from "./core/failures
 import type { DownloadsWorkspace } from "./core/downloads.js";
 import type { RepeatGuard } from "./core/guard.js";
 import { drivingGuarded } from "./core/driving-guard.js";
-import { drivingGates, keptFor, keptReason, personOn, rearmWhenLeft, type DrivingGate } from "./core/driving.js";
+import { drivingGates, handsOn, keptFor, keptReason, personOn, rearmWhenLeft, type DrivingGate } from "./core/driving.js";
 import { captureFor, planRestore, untilQuiet, vaultRuntime, type VaultOptions, type VaultRuntime } from "./vault-session.js";
 import type { DrivingGates } from "./live-view/protocol.js";
 import { pageTools, type BrowserToolImpls, type PageDriver, type ToolImpl } from "./core/tools.js";
@@ -83,7 +83,8 @@ export type BrowserExtensionOptions<D extends PageDriver = PageDriver> = VaultOp
   /** Who of the conversation is calling, for a host whose sub-agents' calls reach these tools under their lead's
    *  conversation: a name for the sub-agent, the same at each of its calls; undefined for the lead. Each sub-agent then has
    *  a tab of its own in the one session, with a driver that keeps to it (DriverFactory.tabs; any other driver is shared,
-   *  as without this). Its browser_release and browser_relaunch end its own tab alone. */
+   *  as without this). Its browser_release and browser_relaunch end its own tab alone, and the session is released once the
+   *  last of them has let go and nobody else has it in use. */
   caller?: (api: ToolExecutionApi) => string | undefined;
   /** Exact strings to scrub from every output besides the built-in shapes, read at each use. The host's page
    *  redactor also runs on page reads and snapshots before their content is checked, clipped or filed. */
@@ -143,8 +144,11 @@ export type BrowserExtensionHandle = {
    *  one that failed (a release commit of this process threw, or the Session ended failed) it releases every session
    *  this process still owns at the provider. */
   close(): Promise<void>;
-  /** A sub-agent of the conversation ended (BrowserExtensionOptions.caller): its tabs close; the session and the other
-   *  callers' tabs stay. One that calls again gets a new blank tab, and is told. */
+  /** A sub-agent of the conversation ended (BrowserExtensionOptions.caller): its tabs close, and the other callers' tabs
+   *  stay, as does the session, which goes by its idle release as before (this starts no idle window anew). While a person's
+   *  hands are on the browser the tabs wait for them, and a sub-agent that has begun again by then keeps them: a call of
+   *  its own drops the waiting end, and so does the host aborting `context`, which it does when it hears of new work
+   *  before any call. One that calls after its tabs closed gets a new blank one, and is told. */
   endCaller(conversation: Pick<Conversation, "id" | "commit">, caller: string, context: Context): Promise<void>;
   /** How many conversations the extension still holds in-memory state for: a repeat guard, an idle timer or a queued call. */
   retained(): number;
@@ -168,7 +172,6 @@ const PLANE = "default";
 /** The serializer key one session's page actions take their turns on, when callers share it. It may be waited for under the
  *  session's key, so what runs under it never takes that key. */
 const actionKey = (cid: ConversationId) => `${cid}:act`;
-/** How long closing a caller's tabs may take. */
 const CLOSE_TABS_MS = 10_000;
 /** A repeat guard's conversation: its key is the conversation's id, or that with a sub-agent's name. */
 const conversationOf = (guard: number | string): number => (typeof guard === "number" ? guard : Number(guard.split("\n")[0]));
@@ -208,10 +211,13 @@ const FAILED_END_MS = 5_000;
 const CLOSE_STOP_MS = DIRECT_RELEASE_MS;
 
 type Scope = { cid: ConversationId; plane: string;
-  /** The sub-agent calling (BrowserExtensionOptions.caller); absent for the lead. */
   caller?: string; context: Context; read: DocumentReader; signal: AbortSignal; released?: AbortSignal; commit<T>(change: (tx: Tx) => Promise<T>): Promise<T>; keep(slot: string, value: string): Promise<string> };
 /** A session this process attached, until its release is confirmed: what a release the store cannot record lets go of. */
 type Owned = { cid: ConversationId; provider: BrowserProvider; ref: LeaseRef };
+/** A call's hold on a session, from the turn that attached it until the call ends. */
+type InUse = { tag: string; caller: string | undefined };
+/** What one call holds; `over` once it ended, so an attach that finishes after its cancelled call holds nothing. */
+type CallUse = { over: boolean; held: InUse[] };
 /** Bills `record` through `at` in the commit `tx` (sessionCharge), and tells the host (onCharge): what was charged, or null
  *  for a record already billed in full. */
 type Bill = (tx: Tx, conversationId: ConversationId, record: SessionRecord, at: string, final: boolean, call?: { callId: string }) => Promise<ToolUsage | null>;
@@ -234,6 +240,9 @@ type Custody<D extends PageDriver> = Readers<D> & {
   leaving: Map<string, () => void>;
   /** Sessions kept from an idle release while the run waits for its person's answer (keepForPerson), by tag: how many keeps. */
   waiting: Map<string, number>;
+  using: Set<InUse>;
+  /** The end of each sub-agent not yet carried out, by conversation and name: a call of its own drops it (endCaller). */
+  ends: Map<string, object>;
   guards: Map<number | string, RepeatGuard>;
   /** By tag; an entry ends when the store confirms the session released. */
   owned: Map<string, Owned>;
@@ -254,7 +263,6 @@ class Attachments<D extends PageDriver> {
   private readonly observers = new Map<string, EffectObserver | null>();
   private readonly watches = new Map<string, SendWatch>();
 
-  /** Whose tabs are whose, by tag. */
   private readonly owners = new Map<string, TabOwners>();
 
   /** One driver for each session and caller: the lead's by the tag alone. */
@@ -279,7 +287,8 @@ class Attachments<D extends PageDriver> {
     let owners = this.owners.get(tag);
     if (!owners) {
       owners = new TabOwners(record?.callers);
-      owners.asker = record?.handoffBy;
+      if (record?.state === "held") owners.handover = { by: record.handoffBy };
+      owners.leadUsed = record?.leadUsed === true;
       this.owners.set(tag, owners);
     }
     return owners;
@@ -310,7 +319,6 @@ class Attachments<D extends PageDriver> {
   /** The vault capture of this session, if it has one: run while its browser still exists. It outlives the driver's attachment (a session held for a person has none) and ends with the session's release. */
   async capture(tag: string): Promise<void> { await this.captures.get(tag)?.(); }
 
-  /** The session is released: nothing of it is kept. */
   forget(tag: string): void {
     this.captures.delete(tag);
     this.owners.delete(tag);
@@ -379,7 +387,7 @@ async function emit<D extends PageDriver>(c: Readers<D>, cid: ConversationId, la
   } catch {}
 }
 
-async function stateOf<D extends PageDriver>(c: Custody<D>, scope: Scope): Promise<SessionsState> {
+async function stateOf<D extends PageDriver>(c: Custody<D>, scope: Pick<Scope, "read" | "cid" | "context">): Promise<SessionsState> {
   return ((await scope.read.snapshot(c.Sessions, scope.cid, scope.context)) as SessionsState | undefined) ?? emptySessions();
 }
 
@@ -434,10 +442,9 @@ async function attachLive<D extends PageDriver>(c: Custody<D>, scope: Scope, rec
   }
 }
 
-/** The session's tab owners, with its live view told which tabs it shows, now and at every change. */
 function showTabs<D extends PageDriver>(c: Custody<D>, provider: BrowserProvider, ref: LeaseRef, record: SessionRecord | undefined): TabOwners {
   const owners = c.held.ownersOf(ref.tag, record);
-  const look = () => provider.liveViewShows?.(ref, owners.shows);
+  const look = () => provider.liveViewShows?.(ref, owners.view);
   owners.changed = look;
   look();
   return owners;
@@ -647,19 +654,20 @@ function callerView(state: SessionsState, plane: string, record: SessionRecord, 
   return { record: view, notice, replaced: reason === "idle" || reason === "close" || reason === "lost" ? { reason, at: before.endedAt, lastUrl: last } : null };
 }
 
-/** Writes on the session's record which tabs are whose, where they changed. `caller`: a sub-agent whose call this is, so its
- *  first is known from its later ones. */
-async function saveTabs<D extends PageDriver>(c: Custody<D>, scope: Scope, tag: string, caller: string | undefined): Promise<void> {
+/** Writes on the session's record which tabs are whose, where they changed. `caller`: a sub-agent whose call this attaches,
+ *  so its first is known from its later ones. */
+async function saveTabs<D extends PageDriver>(c: Custody<D>, scope: Pick<Scope, "commit" | "cid" | "read" | "context">, tag: string, caller: string | undefined): Promise<void> {
   const owners = c.held.tabOwners(tag);
   if (!owners) return;
   const known = caller === undefined ? undefined : (await stateOf(c, scope)).sessions.find((r) => r.tag === tag)?.callers?.[caller];
   const first = caller !== undefined && (known === undefined || known.lastUrl === undefined || known.closed === true);
   if (!owners.dirty && !first) return;
-  owners.dirty = false;
-  const tabs = owners.saved();
   await editState(c, scope, (state) => {
     const record = state.sessions.find((r) => r.tag === tag);
     if (!record) return;
+    // Read as the commit is made, so a later write never carries older tabs.
+    owners.dirty = false;
+    const tabs = owners.saved();
     const callers: Record<string, CallerPage> = { ...record.callers };
     for (const [name, page] of Object.entries(callers)) callers[name] = { ...page, tabs: tabs[name]?.tabs ?? [], ...(tabs[name]?.tab === undefined ? {} : { tab: tabs[name]!.tab }) };
     for (const [name, page] of Object.entries(tabs)) callers[name] ??= { ...page };
@@ -668,35 +676,64 @@ async function saveTabs<D extends PageDriver>(c: Custody<D>, scope: Scope, tag: 
       callers[caller] = { ...page, lastUrl: page.lastUrl ?? null };
     }
     if (Object.keys(callers).length) record.callers = callers;
+  }).catch((error: unknown) => {
+    owners.dirty = true;
+    throw error;
   });
 }
 
-/** Closes the tabs `pick` chooses in the session's browser, over a connection of its own. */
 async function closeTabs<D extends PageDriver>(c: Custody<D>, provider: BrowserProvider, ref: LeaseRef, signal: AbortSignal, pick: Parameters<NonNullable<DriverFactory["tabs"]>["close"]>[1]): Promise<void> {
   const target = await provider.attach(ref, signal);
-  await settleWithinOrThrow(c.options.driver.tabs!.close(target, pick), CLOSE_TABS_MS);
-}
-
-async function settleWithinOrThrow(work: Promise<void>, ms: number): Promise<void> {
-  if (await settleWithin(work.then(() => true), ms, false)) return;
+  const work = c.options.driver.tabs!.close(target, pick);
+  if (await settleWithin(work.then(() => true), CLOSE_TABS_MS, false)) return;
   work.catch(() => undefined);
   throw new Error("the browser did not close the tabs in time");
 }
 
-/** Closes one sub-agent's tabs and lets its driver go. `ended`: it is told so if it calls again. */
-async function closeCallerTabs<D extends PageDriver>(c: Custody<D>, scope: Pick<Scope, "signal" | "commit" | "cid">, record: SessionRecord, caller: string, provider: BrowserProvider, ended = false): Promise<boolean> {
+/** Whether `caller` has a tab open in the session's browser, by the browser's own list: closeTabs, told to close none. */
+async function hasTab<D extends PageDriver>(c: Custody<D>, scope: Scope, record: SessionRecord, caller: string | undefined): Promise<boolean> {
   const owners = c.held.ownersOf(record.tag, record);
-  if (!record.callers?.[caller]?.tabs.length && !owners.saved()[caller]) return false;
+  let found = false;
+  await closeTabs(c, await scopeProvider(c, scope), { id: record.resourceId!, tag: record.tag }, scope.signal, (listed) => {
+    found = owners.own(caller, listed).length > 0;
+    return [];
+  });
+  return found;
+}
+
+/** Closes one sub-agent's tabs and lets its driver go. `ended`: it is told so if it calls again. Answers whether it had a
+ *  tab, and whether anyone else has the session in use: another sub-agent with a tab, another caller's call on it, or the
+ *  lead, once it opened a page or while one of its tabs has one. */
+async function closeCallerTabs<D extends PageDriver>(c: Custody<D>, scope: Pick<Scope, "signal" | "commit" | "cid">, record: SessionRecord, caller: string, provider: BrowserProvider, ended = false): Promise<{ had: boolean; used: boolean }> {
+  const owners = c.held.ownersOf(record.tag, record);
+  if (!record.callers?.[caller]?.tabs.length && !owners.saved()[caller]) return { had: false, used: true };
   await c.held.detachDriver(record.tag, caller);
-  await closeTabs(c, provider, { id: record.resourceId!, tag: record.tag }, scope.signal, (listed) => owners.own(caller, listed));
+  let others = false;
+  await closeTabs(c, provider, { id: record.resourceId!, tag: record.tag }, scope.signal, (listed) => {
+    const mine = owners.own(caller, listed);
+    others = listed.some((tab) => { const owner = owners.ownerOf(tab); return owner !== caller && (owner !== undefined || !blankTabUrl(tab.url)); });
+    return mine;
+  });
   owners.forget(caller);
+  let leadUsed = false;
   await scope.commit(async (tx) => {
     const kept = (await tx.doc(c.Sessions, scope.cid)).sessions.find((r) => r.tag === record.tag);
+    leadUsed = kept?.leadUsed === true;
     if (!kept?.callers?.[caller]) return;
     if (ended) kept.callers[caller] = { tabs: [], lastUrl: kept.callers[caller]!.lastUrl ?? null, closed: true };
     else delete kept.callers[caller];
   });
-  return true;
+  return { had: true, used: others || leadUsed || [...c.using].some((use) => use.tag === record.tag && use.caller !== caller) };
+}
+
+/** A sub-agent lets the session go, in the caller's turn on the session's key: its tabs close and, where nobody else has
+ *  the session in use and no person has or is waited for, the session is released before that turn ends. So another
+ *  caller's call either held it already, and keeps it, or comes after and opens a new one. */
+async function letGo<D extends PageDriver>(c: Custody<D>, scope: Pick<Scope, "signal" | "commit" | "cid">, record: SessionRecord, caller: string, provider: BrowserProvider): Promise<{ had: boolean; released: boolean }> {
+  const { had, used } = await closeCallerTabs(c, scope, record, caller, provider);
+  if (used || record.state !== "live" || c.waiting.has(record.tag)) return { had, released: false };
+  await releaseRecord(c, scope, record, "tool");
+  return { had, released: true };
 }
 
 /** A browser the provider keeps after a release (a session the host assigned) keeps its tabs: what closes the sub-agents'.
@@ -720,7 +757,7 @@ function replacedOf(state: SessionsState, plane: string, current: SessionRecord)
   return reason === "idle" || reason === "close" || reason === "lost" ? { reason, at: before.endedAt, lastUrl: before.lastUrl } : null;
 }
 
-async function releaseRecord<D extends PageDriver>(c: Custody<D>, scope: Scope, record: SessionRecord, reason: ReleaseReason): Promise<void> {
+async function releaseRecord<D extends PageDriver>(c: Custody<D>, scope: Pick<Scope, "commit" | "cid">, record: SessionRecord, reason: ReleaseReason): Promise<void> {
   await captureSession(c, record.tag);
   await subTabCloser(c, record.tag)();
   await scope.commit((tx) => c.store.requestRelease(tx, rowOf(scope.cid, record), reason, now()));
@@ -736,7 +773,7 @@ async function captureSession<D extends PageDriver>(c: Custody<D>, tag: string, 
   await c.held.capture(tag);
 }
 
-const editState = <D extends PageDriver>(c: Custody<D>, scope: Scope, edit: (state: SessionsState) => void) =>
+const editState = <D extends PageDriver>(c: Custody<D>, scope: Pick<Scope, "commit" | "cid">, edit: (state: SessionsState) => void) =>
   scope.commit(async (tx) => edit(await tx.doc(c.Sessions, scope.cid)));
 
 /** A read-only check while queued. Only a new launch can make the current interception wait obsolete.
@@ -798,15 +835,7 @@ async function relaunchTab<D extends PageDriver>(c: Custody<D>, scope: Scope, ap
   return { ...(await attached(c, scope, at, driver, note)), ...(at.tag === record.tag ? { ownTab: true as const } : {}) };
 }
 
-/** Who a hand-over is for, which the live view shows the tab of; no one once it has ended. */
-function handedOver<D extends PageDriver>(c: Custody<D>, tag: string, asker?: string): void {
-  const owners = c.held.tabOwners(tag);
-  if (!owners) return;
-  owners.asker = asker;
-  owners.changed?.();
-}
-
-function portFor<D extends PageDriver>(c: Custody<D>, api: ToolExecutionApi, context: Context, caller?: string): CustodyPort<D> {
+function portFor<D extends PageDriver>(c: Custody<D>, api: ToolExecutionApi, context: Context, caller: string | undefined, use: CallUse): CustodyPort<D> {
   const memo = (slot: string) => `${c.name}:${slot}:${PLANE}`;
   const scope: Scope = { cid: api.conversationId, plane: PLANE, ...(caller === undefined ? {} : { caller }), context, read: api, signal: context.abortSignal ?? new AbortController().signal, commit: (change) => api.commit(change, context), keep: async (slot, value) => {
     // An earlier attempt's text comes first; an empty one is never memoized, so it cannot shadow a later notice.
@@ -856,6 +885,16 @@ function portFor<D extends PageDriver>(c: Custody<D>, api: ToolExecutionApi, con
   let observer: EffectObserver | null | undefined;
   let dropped = false;
   const unrecorded = new Set<string>();
+  /** The session is this call's until it ends: taken in its turn on the session's key, so a release decided in a later turn
+   *  sees it. */
+  const inUse = <S extends { tag: string }>(session: S): S => {
+    if (!use.over) {
+      const held = { tag: session.tag, caller };
+      c.using.add(held);
+      use.held.push(held);
+    }
+    return session;
+  };
   const port: CustodyPort<D> = {
     session: (signal) => attach(async scope => {
       const ran = await api.memo<string>(memo("ran"), context);
@@ -864,17 +903,18 @@ function portFor<D extends PageDriver>(c: Custody<D>, api: ToolExecutionApi, con
         await refuseHeld(c, scope, record);
         const driver = record?.state === "live" ? await attachLive(c, scope, record, signal) : null;
         if (!record || !driver) throw new BrowserFailureError(SESSION_REPLACED);
-        return attached(c, scope, record, driver, null);
+        return inUse(await attached(c, scope, record, driver, null));
       }
       const { record, driver, note } = await acquire(c, scope, signal);
       await api.memo(memo("ran"), record.tag, context);
-      return attached(c, scope, record, driver, note);
+      return inUse(await attached(c, scope, record, driver, note));
     }, { bound: signal }),
-    relaunch: (overrides) => caller === undefined ? attach(scope => relaunchOn(c, scope, api, memo("relaunch"), overrides), { replacement: overrides })
-      : attach(scope => relaunchTab(c, scope, api, memo("relaunch"), overrides, caller), {}),
+    relaunch: (overrides) => caller === undefined ? attach(async scope => inUse(await relaunchOn(c, scope, api, memo("relaunch"), overrides)), { replacement: overrides })
+      : attach(async scope => inUse(await relaunchTab(c, scope, api, memo("relaunch"), overrides, caller)), {}),
     // A held session is still the attached one (a person's): the live view's gate checks a release against it.
     current: async () => { const record = currentRecord(await stateOf(c, scope), scope.plane); return record && (open(record) || record.state === "held") ? record.tag : null; },
-    // A sub-agent's release closes its own tabs alone, and interrupts nobody's attach.
+    // A sub-agent's release closes its own tabs, releases the session only where nobody else has it in use (letGo), and
+    // interrupts nobody's attach.
     release: () => {
       const turn: CustodyPort<D>["release"] = async () => {
         const record = currentRecord(await stateOf(c, scope), scope.plane);
@@ -886,8 +926,9 @@ function portFor<D extends PageDriver>(c: Custody<D>, api: ToolExecutionApi, con
         if (caller !== undefined) {
           // A held session is a person's: nothing in it is closed under them.
           if (record.state === "held") throw waiting(record);
-          const tab = record.state === "live" && await closeCallerTabs(c, scope, record, caller, await scopeProvider(c, scope));
-          return { released: false, sessionId: record.resourceId, tab: tab ? "closed" as const : "none" as const };
+          const left = record.state === "live" ? await letGo(c, scope, record, caller, await scopeProvider(c, scope)) : { had: false, released: false };
+          if (left.released) return { released: true, sessionId: record.resourceId };
+          return { released: false, sessionId: record.resourceId, tab: left.had ? "closed" as const : "none" as const };
         }
         await releaseRecord(c, scope, record, "tool");
         return { released: true, sessionId: record.resourceId };
@@ -953,10 +994,13 @@ function portFor<D extends PageDriver>(c: Custody<D>, api: ToolExecutionApi, con
         if (!record) return;
         record.navigation.push({ at: now(), url });
         if (record.navigation.length > NAVIGATION_CAP) record.navigation.splice(0, record.navigation.length - NAVIGATION_CAP);
-        if (caller === undefined) record.lastUrl = url;
-        else (record.callers ??= {})[caller] = { ...(record.callers[caller] ?? { tabs: [] }), lastUrl: url };
+        if (caller === undefined) {
+          record.lastUrl = url;
+          if (c.options.caller && !blankTabUrl(url)) record.leadUsed = true;
+        } else (record.callers ??= {})[caller] = { ...(record.callers[caller] ?? { tabs: [] }), lastUrl: url };
       });
       const record = currentRecord(await stateOf(c, scope), scope.plane);
+      if (record?.leadUsed) c.held.tabOwners(record.tag)?.leadOpened();
       if (record) await emit(c, scope.cid, (await scopeConfig(c, scope)).label, record, "updated", await scopeProvider(c, scope));
     },
     unreachable: () => c.serial.run(key, async () => {
@@ -965,7 +1009,7 @@ function portFor<D extends PageDriver>(c: Custody<D>, api: ToolExecutionApi, con
       const kept = keptReason(record, c.options.gates ?? drivingGates);
       if (kept) return { released: false, lastUrl: record.lastUrl, kept };
       // A sub-agent's tab that stopped answering is closed, and the session stays, as long as the browser answers.
-      if (caller !== undefined && record.state === "live" && await closeCallerTabs(c, scope, record, caller, await scopeProvider(c, scope)).catch(() => false)) {
+      if (caller !== undefined && record.state === "live" && await closeCallerTabs(c, scope, record, caller, await scopeProvider(c, scope)).then((left) => left.had, () => false)) {
         return { released: false, lastUrl: record.callers?.[caller]?.lastUrl ?? null, tabClosed: true as const };
       }
       // dropped() removed our driver. A driver here now belongs to a successful concurrent acquisition.
@@ -990,12 +1034,14 @@ function portFor<D extends PageDriver>(c: Custody<D>, api: ToolExecutionApi, con
       if (record?.state === "held" && record.handoff !== requestId) throw waiting(record);
       if (record?.state !== "live" && record?.state !== "held") throw new BrowserFailureError(NOTHING_TO_HOLD);
       if (record.state === "live") {
+        // A person sees the asker's tabs alone: one with none open would leave the session held with nothing to look at.
+        if (c.options.driver.tabs && (caller !== undefined || record.callers) && !await hasTab(c, scope, record, caller)) throw new BrowserFailureError(NOTHING_TO_SHOW);
         await scope.commit(async (tx) => {
           await c.store.move(tx, rowOf(scope.cid, record), { state: "held", handoff: requestId, at: now() });
           const held = currentRecord(await tx.doc(c.Sessions, scope.cid), scope.plane);
           if (held && caller !== undefined) held.handoffBy = caller;
         });
-        handedOver(c, record.tag, caller);
+        c.held.tabOwners(record.tag)?.handedOver({ by: caller });
         c.fences.set(record.tag, { fence: (record.fence ?? 0) + 1, failure: waitingForHuman(requestId) });
         await c.held.detach(record.tag);
       }
@@ -1009,7 +1055,7 @@ function portFor<D extends PageDriver>(c: Custody<D>, api: ToolExecutionApi, con
         if (notice) c.store.addNotice(await tx.doc(c.Sessions, scope.cid), notice);
       });
       c.fences.set(record.tag, { fence: (record.fence ?? 0) + 1, failure: HANDED_BACK });
-      handedOver(c, record.tag);
+      c.held.tabOwners(record.tag)?.handedOver(undefined);
     }),
     // One action at a time when several callers share the session: the observer and the send watch each follow one.
     ...(c.options.caller ? { exclusive: <T>(work: () => Promise<T>) => c.serial.run(actionKey(scope.cid), () => { scope.signal.throwIfAborted(); return work(); }) } : {}),
@@ -1216,15 +1262,18 @@ function toolsFor<D extends PageDriver>(c: Custody<D>, impls: Partial<Record<str
       execute: async (args, api, context) => {
         const config = await api.snapshot(c.Config, api.conversationId, context);
         c.idle.activity(api.conversationId, +1, (config?.policy.idleReleaseS ?? 0) * 1000);
+        const use: CallUse = { over: false, held: [] };
         try {
           const workspace = c.options.workspace?.(api.conversationId);
           const page = c.options.redact?.page;
           const redact = page && (contract.name === "browser_read" || contract.name === "snapshot" || contract.name === "run") ? (text: string) => c.redact(page(text)) : c.redact;
           // Callers apart only with a driver that keeps each to its own tab.
           const caller = c.options.driver.tabs ? c.options.caller?.(api) : undefined;
+          // It has begun again, refused or not: an end of its that still waits is dropped.
+          if (caller !== undefined) c.ends.delete(`${api.conversationId}\n${caller}`);
           const call = { ...(caller === undefined ? {} : { caller }), callId: api.callId, conversationId: api.conversationId, signal: context.abortSignal, label: config?.label ?? "", redact, evidence: c.options.evidence, classifyPage: c.options.decisions?.classifyPage, guardRead: c.options.decisions?.guardRead, workspace, files: c.options.files, ...(c.options.driver.actionsOnly ? { actionsOnly: true as const } : {}) };
           // Inside an async function, so a host tool that throws before it returns a promise is caught too.
-          const out = await (async () => impls[contract.name]!(args, portFor(c, api, context, caller), call))().catch((error): ToolOutput => {
+          const out = await (async () => impls[contract.name]!(args, portFor(c, api, context, caller, use), call))().catch((error): ToolOutput => {
             // A throw would reach pi's diagnostic unscrubbed: every failure comes back as the typed envelope, redacted.
             const typed = error instanceof BrowserFailureError ? error.failure : classifyBrowserError(error, contract.effect === "effect", { aborted: context.abortSignal?.aborted === true, redact: c.redact });
             return { content: [{ type: "text", text: JSON.stringify(typed) }], isError: true };
@@ -1238,6 +1287,12 @@ function toolsFor<D extends PageDriver>(c: Custody<D>, impls: Partial<Record<str
             ...(usage ? { usage: usage as unknown as Usage } : {}),
           };
         } finally {
+          // A call can move to a pop-up, or open a tab for one that closed: on the record before it answers, failed or not,
+          // so a restart finds each sub-agent where it was. A write that fails is made again by the next call.
+          const scope = { cid: api.conversationId, read: api, context, commit: <T>(change: (tx: Tx) => Promise<T>) => api.commit(change, withoutAbortSignal(context)) };
+          for (const held of use.held) await saveTabs(c, scope, held.tag, undefined).catch(() => undefined);
+          use.over = true;
+          for (const held of use.held) c.using.delete(held);
           c.idle.activity(api.conversationId, -1);
         }
       },
@@ -1320,7 +1375,7 @@ export function createBrowserExtension<D extends PageDriver>(options: BrowserExt
     handoff: options.handoff,
     handedBack: (tag, fence) => {
       c.fences.set(tag, { fence, failure: HANDED_BACK });
-      handedOver(c, tag);
+      c.held.tabOwners(tag)?.handedOver(undefined);
     },
     stopped: (tag) => { c.stops.get(tag)?.stop(); c.stops.delete(tag); },
     raced: async (row, ids, made) => {
@@ -1330,7 +1385,7 @@ export function createBrowserExtension<D extends PageDriver>(options: BrowserExt
   });
 
   const c: Custody<D> = {
-    ...readers, name, Sessions, store, bill, held: new Attachments<D>(), vault, fences: new Map(), leaving, waiting: new Map(), serial: keyedSerializer(), attaching: new Map(), guards: new Map(), owned, failed: false, stops: new Map(), ending: null, opened: null, incarnation: randomUUID(),
+    ...readers, name, Sessions, store, bill, held: new Attachments<D>(), vault, fences: new Map(), leaving, waiting: new Map(), using: new Set(), ends: new Map(), serial: keyedSerializer(), attaching: new Map(), guards: new Map(), owned, failed: false, stops: new Map(), ending: null, opened: null, incarnation: randomUUID(),
     idle: idleTracker<ConversationId>({ idleMs: DEFAULT_BROWSER_POLICY.idleReleaseS * 1000, onIdle: (cid, fired, idleMs) => void releaseIdle(c, cid, fired, idleMs).catch(() => undefined) }),
   };
   // Every browser tool is a model call on its session's driving gate: refused while a person drives the live view, and the viewer's input is held while it runs. The host's own
@@ -1347,19 +1402,42 @@ export function createBrowserExtension<D extends PageDriver>(options: BrowserExt
     section: (offered, policy = UNCONFIGURED.policy) => sectionText(c, names, offered, policy),
     release: (conversation, reason, context) => releasePlane(c, conversation, reason, context),
     charge: (conversation, context) => chargeOpen(c, conversation, context),
-    endCaller: (conversation, caller, context) => c.serial.run(`${conversation.id}:${PLANE}`, async () => {
-      c.guards.delete(`${conversation.id}\n${caller}`);
-      // For one that never browsed here there is nothing to close, and nothing is written.
-      if (![...c.owned].some(([tag, lease]) => lease.cid === conversation.id && c.held.tabOwners(tag)?.saved()[caller])) return;
-      const commit = <T>(change: (tx: Tx) => Promise<T>) => conversation.commit(change, context);
-      // Copied out of the commit: the document's draft ends with it.
-      const record = await commit(async (tx) => JSON.parse(JSON.stringify(currentRecord(await tx.doc(Sessions, conversation.id), PLANE))) as SessionRecord | null);
-      // A tab of a session this process never attached ends with the session.
-      const lease = record && c.owned.get(record.tag);
-      if (!record || (record.state !== "live" && record.state !== "held") || record.handoffBy === caller || !lease || !options.driver.tabs) return;
-      const scope = { cid: conversation.id, commit, signal: context.abortSignal ?? AbortSignal.timeout(CLOSE_TABS_MS) };
-      await closeCallerTabs(c, scope, record, caller, lease.provider, true);
-    }),
+    endCaller: (conversation, caller, context) => {
+      const key = `${conversation.id}\n${caller}`;
+      const mine = {};
+      c.ends.set(key, mine);
+      // The sub-agent has begun again (a call of its own, or the host aborting `context`): this end is not its any more.
+      const dropped = () => c.ends.get(key) !== mine || context.abortSignal?.aborted === true;
+      const end = (): Promise<void> => c.serial.run(`${conversation.id}:${PLANE}`, async () => {
+        if (dropped()) return;
+        c.guards.delete(key);
+        // For one that never browsed here there is nothing to close, and nothing is written.
+        if (![...c.owned].some(([tag, lease]) => lease.cid === conversation.id && c.held.tabOwners(tag)?.saved()[caller])) return;
+        // What an end has closed is written down, though the sub-agent begins again meanwhile.
+        const commit = <T>(change: (tx: Tx) => Promise<T>) => conversation.commit(change, withoutAbortSignal(context));
+        // Copied out of the commit: the document's draft ends with it.
+        const record = await commit(async (tx) => JSON.parse(JSON.stringify(currentRecord(await tx.doc(Sessions, conversation.id), PLANE))) as SessionRecord | null);
+        // A tab of a session this process never attached ends with the session.
+        const lease = record && c.owned.get(record.tag);
+        if (!record || (record.state !== "live" && record.state !== "held") || record.handoffBy === caller || !lease || !options.driver.tabs) return;
+        // Nothing moves under a person's hands: this waits until they are off.
+        const gates = options.gates ?? drivingGates;
+        const busy = handsOn(gates, record.tag);
+        if (busy) {
+          const off = busy.onChange(() => {
+            if (handsOn(gates, record.tag)) return;
+            off();
+            void end().catch(() => undefined);
+          });
+          return;
+        }
+        if (dropped()) return;
+        const scope = { cid: conversation.id, commit, signal: AbortSignal.timeout(CLOSE_TABS_MS) };
+        // Its tab alone: it may be written to again, so the session stays for the idle release, whose clock this leaves as it was.
+        await closeCallerTabs(c, scope, record, caller, lease.provider, true);
+      });
+      return end();
+    },
     async reconcile(harness, isActive, context) {
       c.opened = { harness, context };
       c.ending = endingOf(harness);

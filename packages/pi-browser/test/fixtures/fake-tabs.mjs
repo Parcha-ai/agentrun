@@ -46,6 +46,8 @@ export async function fakeTabs() {
   const state = { tabs: [], sent: [], failed: [] };
   state.tabs.push(newTab("about:blank"));
   const calls = [];
+  /** The commands held back (stall). */
+  const stalls = [];
   const connections = new Set();
   /** The posts waiting for every holder's answer, by request id. */
   const posts = new Map();
@@ -105,6 +107,12 @@ export async function fakeTabs() {
     const { id, method, params = {}, sessionId } = JSON.parse(raw);
     const session = sessionId ? connection.sessions.get(sessionId) : undefined;
     const tab = session ? tabOf(session.targetId) : undefined;
+    const stall = stalls.find((s) => !s.held && s.match(method, params, tab));
+    if (stall?.error) {
+      stalls.splice(stalls.indexOf(stall), 1);
+      return connection.write({ id, ...(sessionId ? { sessionId } : {}), error: { code: -32000, message: stall.error } });
+    }
+    if (stall) { stall.held = () => handle(connection, raw); stall.reached(); return undefined; }
     calls.push({ method, params, ...(tab ? { tab: tab.targetId } : {}) });
     const reply = (result = {}) => connection.write({ id, ...(sessionId ? { sessionId } : {}), result });
     const error = (message) => connection.write({ id, ...(sessionId ? { sessionId } : {}), error: { code: -32000, message } });
@@ -182,8 +190,19 @@ export async function fakeTabs() {
     socket.on("error", () => {});
   });
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  /** A page that moves by itself: no caller's command. */
+  const move = (targetId, url) => { const tab = tabOf(targetId); tab.url = url; tab.doc += 1; tell("Target.targetInfoChanged", { targetInfo: info(tab) }); };
+  /** Holds back the next command `match` answers for: `reached` resolves once it came, `release()` answers it. */
+  const stall = (match) => {
+    const made = { match };
+    const reached = new Promise((resolve) => { made.reached = resolve; });
+    stalls.push(made);
+    return { reached, release: () => { stalls.splice(stalls.indexOf(made), 1); made.held?.(); } };
+  };
+  /** Answers the next command `match` answers for with an error. */
+  const fail = (match) => void stalls.push({ match, error: "The command failed in the browser." });
   return {
-    state, calls, open, close,
+    state, calls, open, close, move, stall, fail,
     /** The address of the tab being screencast to a viewer, if one is. */
     screen: () => { for (const connection of connections) { const s = connection.sessions.get(connection.screen); if (s) return tabOf(s.targetId)?.url; } return undefined; },
     /** The addresses of the open tabs, sorted. */

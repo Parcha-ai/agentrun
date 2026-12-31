@@ -92,7 +92,6 @@ async function blankTab(cdp: CDP, beside?: string): Promise<string> {
   return (await cdp.send<{ targetId: string }>("Target.createTarget", { url: "about:blank", ...window })).targetId;
 }
 
-/** Of the browser's tabs, the ones the driver may take, and a blank one opened for it. */
 const reach = async (cdp: CDP, callers: CallerTabs | undefined) => {
   const listed = await tabsOf(cdp);
   const own = callers ? await callers.own(listed) : listed;
@@ -163,7 +162,6 @@ export function cdpDriver(): DriverFactory<CdpPageDriver> {
      */
     const follow = async (): Promise<string | undefined> => {
       const { listed: tabs, own, open: openTab } = await reach(cdp, callers);
-      // A tab the driven one opened is the caller's own.
       const opened = tabs.filter((t) => !seen.has(t.targetId) && t.openerId === page.targetId).at(-1);
       for (const t of tabs) seen.add(t.targetId);
       let next = opened?.targetId;
@@ -282,27 +280,37 @@ export function cdpDriver(): DriverFactory<CdpPageDriver> {
         if (!actions?.length) throw refusedError(RUN_NEEDS_ACTIONS);
         await check(actions, checked === true);
         const lines: string[] = [];
-        for (const [i, action] of actions.entries()) {
-          try {
-            throwIfStopped(stop);
-            lines.push(await runOne(action, stop));
-          } catch (error) {
-            // An id after a goto in the same run names nothing of the new page: a stale snapshot.
-            if (error instanceof UnknownIdError) throw stale(staleSnapshotIdError(error.id));
-            if (!lines.length) throw error;
-            // What ran is said with what failed: the actions before it took effect.
-            throw new Error(`${lines.join("\n")}\n${error instanceof Error ? error.message : String(error)}`, { cause: error });
+        // A tab the browser names no opener for, come while a sub-agent's actions run, is that sub-agent's.
+        const acted = callers?.sub ? callers.acting(await tabsOf(cdp)) : undefined;
+        try {
+          for (const [i, action] of actions.entries()) {
+            try {
+              throwIfStopped(stop);
+              lines.push(await runOne(action, stop));
+            } catch (error) {
+              // An id after a goto in the same run names nothing of the new page: a stale snapshot.
+              if (error instanceof UnknownIdError) throw stale(staleSnapshotIdError(error.id));
+              if (!lines.length) throw error;
+              // What ran is said with what failed: the actions before it took effect.
+              throw new Error(`${lines.join("\n")}\n${error instanceof Error ? error.message : String(error)}`, { cause: error });
+            }
+            // An action that opened a tab (or closed this one) moves the driver there; the rest name the old tab's ids.
+            // The action already took effect, so a failure to look is not its failure.
+            const moved = await follow().catch(() => undefined);
+            if (moved) {
+              movedTab = true;
+              lines.push(`${moved} Take a snapshot before acting by id.`);
+              // This run's actions after this one, and the batch's that the guard would send after them.
+              const rest = actions.length - i - 1 + after;
+              if (rest) lines.push(`[stopped] ${rest} more action${rest === 1 ? "" : "s"} not run: they name the old tab's snapshot ids.`);
+              break;
+            }
           }
-          // An action that opened a tab (or closed this one) moves the driver there; the rest name the old tab's ids.
-          // The action already took effect, so a failure to look is not its failure.
-          const moved = await follow().catch(() => undefined);
-          if (moved) {
-            movedTab = true;
-            lines.push(`${moved} Take a snapshot before acting by id.`);
-            // This run's actions after this one, and the batch's that the guard would send after them.
-            const rest = actions.length - i - 1 + after;
-            if (rest) lines.push(`[stopped] ${rest} more action${rest === 1 ? "" : "s"} not run: they name the old tab's snapshot ids.`);
-            break;
+        } finally {
+          if (acted) {
+            // Claimed before the action ends: after it, such a tab is the lead's.
+            await tabsOf(cdp).then((listed) => callers!.own(listed)).catch(() => undefined);
+            acted();
           }
         }
         return lines.join("\n");

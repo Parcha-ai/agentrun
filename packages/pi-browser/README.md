@@ -129,16 +129,45 @@ A host passes the provider it wants; see [For hosts](#for-hosts).
 
 With the `caller` option, a run's sub-agents browse beside its lead in one session, each in its own tab: what one opens, reads
 or clicks is never another's. Cookies and sign-ins are the browser's, so all of them have them. A driver takes only the tabs
-of its own caller, and a tab a page opens is its opener's. The lead keeps the browser's first tab. A sub-agent's
-`browser_release` closes its own tab, its `browser_relaunch` gives it a new one, and neither ends the session (a relaunch that
-asks for `verified` or a `geolocation` the session lacks is refused). Page actions take turns: one caller's `run` or upload at
-a time, so the send watch and the observer, one each for the session, follow one action.
+of its own caller, and a tab a page opens is its opener's; one the browser names no opener for (`rel=noopener`), come while
+a sub-agent's action runs, is that sub-agent's. The lead keeps the browser's first tab. A sub-agent's
+`browser_release` closes its own tab and its `browser_relaunch` gives it a new one (a relaunch that asks for `verified` or a
+`geolocation` the session lacks is refused). Page actions take turns: one caller's `run` or upload at a time, so the send
+watch and the observer, one each for the session, follow one action.
+
+The session is released at once when the last sub-agent lets go (`browser_release`), no other call is on it and the lead
+never opened a page in it (nor has one on a tab of its own); a run that waits for its person keeps it. Each time that happens,
+whoever browses next gets a new session, without the old one's cookies unless the run saves its sign-in: a lead that runs its
+sub-agents one after the other can pay for a new session each time the last one let go.
+
+A sub-agent that only finishes (`endCaller`) closes its tabs and no more. The session stays, signed in, until its idle
+release, whose clock still counts from the last browser call of any caller.
+
+The live view shows:
+
+- the sub-agent's tab that moved last, while the lead has opened no page;
+- the lead's tab from its first page on;
+- the asking caller's tab while its hand-over holds the session, blank or not.
+
+It never changes tab under a person's hands: while a person drives or a hand-over holds the session, the view and the keys stay
+on their tab, or follow a pop-up that tab opens and come back when it closes.
+
+Between hand-overs, a person who pauses keeps the view: it stays on the tab of their last input for 60 seconds, or until their viewer leaves. The
+agents do not wait for that; they go on once the person's hands are off (the 3 seconds [below](#take-over-and-hand-back)).
+When the view does change tab, a click or a key that arrives within 1 second of the change is not sent, since it was aimed
+at the page before.
+
+`endCaller` waits for a person's hands to be off. A sub-agent that has begun again by then keeps its tabs: a call of its own
+drops the waiting end, and a host that hears of the new work before any call aborts the `context` it passed.
+
+A caller with no page open (a sub-agent before its first one, or after its `browser_release`) cannot hand the browser to a
+person: it is told to open the page first, and nothing is held.
 
 ## Take over and hand back
 
 A person and the agent never drive the browser together. There are two ways for a person to come in.
 
-**The person drives, from a live view.** The live view shows the session's page (with sub-agents, the lead's tab, or the asking sub-agent's while its hand-over holds the session) and sends the person's mouse, keys, paste, address bar, back and reload to it. While a person has driven within the last 3 seconds, every browser call from the agent is refused before it does anything (`refused`, `person_driving`, and it can be retried). While an agent call runs, the person's input is discarded with a notice. A call that waited while the person used the browser is told that the page may have changed, and the agent takes a snapshot before it acts.
+**The person drives, from a live view.** The live view shows the session's page (with sub-agents, the tab [Sub-agents](#sub-agents) names) and sends the person's mouse, keys, paste, address bar, back and reload to it. While a person has driven within the last 3 seconds, every browser call from the agent is refused before it does anything (`refused`, `person_driving`, and it can be retried). While an agent call runs, the person's input is discarded with a notice. A call that waited while the person used the browser is told that the page may have changed, and the agent takes a snapshot before it acts.
 
 **The agent asks for a person.** The tool `browser_request_handoff` takes an instruction (what the person should do) and a completion condition (what the page shows when it is done). It waits until the person finishes, cancels or the request expires. While the person has the browser, every other browser call answers `waiting_for_human`. Afterwards the agent takes a snapshot and checks the condition on the page. The tool is listed only when the host gives a `HandoffPort`, which is how the host reaches the person.
 

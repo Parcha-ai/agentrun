@@ -1,6 +1,6 @@
 // Values of these types may be committed, logged or shown, except two that carry credentials: an AttachTarget (the CDP
 // endpoint and its dial headers) stays in memory, and a LiveView (the viewer's URLs hold its token) goes to the host only.
-import type { CallerPage, TabInfo } from "./caller-tabs.js";
+import type { CallerPage, TabInfo, TabView } from "./caller-tabs.js";
 import type { LeaseRef, LeaseState, ResourceStatus } from "./lease.js";
 
 export type PriceState = "priced" | "unpriced" | "invalid";
@@ -109,7 +109,7 @@ export interface BrowserProvider {
   liveView?(ref: LeaseRef): Promise<LiveView | null>;
   /** Which tabs the session's live view shows, when the run's sub-agents have tabs of their own in it: told again when a tab
    *  or a hand-over changes hands (core/caller-tabs.ts). */
-  liveViewShows?(ref: LeaseRef, shows: (tab: TabInfo) => boolean): void;
+  liveViewShows?(ref: LeaseRef, shows: (tabs: readonly TabInfo[]) => TabView | undefined): void;
   recordings?: { list(ref: LeaseRef): Promise<Recording[]>; open(ref: LeaseRef, id: string): Promise<ReadableStream<Uint8Array>> };
   downloads?: { list(ref: LeaseRef): Promise<RemoteFile[]>; read(ref: LeaseRef, name: string, maxBytes: number): Promise<AsyncIterable<Uint8Array>> };
 }
@@ -159,6 +159,8 @@ export type SessionRecord = {
   handoff?: string;
   /** While held: the sub-agent that asked for the handoff; absent for the lead's. */
   handoffBy?: string;
+  /** The lead opened a page in this session; kept only where sub-agents are told apart (BrowserExtensionOptions.caller). */
+  leadUsed?: true;
   /** The tabs and last page of each sub-agent that browsed this session (caller-tabs.ts); absent when none did. */
   callers?: Record<string, CallerPage>;
   spent: { seconds: number; usd: number; chargedThrough: string; /** Set by the release's charge: nothing is charged after it. */ final?: true;
@@ -184,7 +186,6 @@ export type SentEffect = { requestId: string; method: string; origin: string; pa
 export type PendingEffect = {
   callId: string; tool?: "run" | "browser_upload"; codeSha: string; url: string | null; at: string; observed?: boolean; sent?: SentEffect[];
   watched?: boolean; incarnation?: string; after?: number; finished?: boolean; told?: boolean; toldBy?: string; refused?: boolean;
-  /** The sub-agent whose action it was; absent for the lead's. */
   caller?: string;
   prior?: PendingEffect;
 };

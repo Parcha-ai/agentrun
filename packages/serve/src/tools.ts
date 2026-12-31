@@ -198,6 +198,9 @@ export type ToolHost = {
    *  the harness's id for it, the one its calls are booked under (paid-calls.ts callConversation): what a binding holds for
    *  that sub-agent alone is let go. Absent: the run has no such sub-agents to hear of. */
   childEnded?(ended: (harness: Harness, child: string) => void | Promise<void>): void;
+  /** Runs when such a sub-agent works (adapter-loop HostLifecycle.childBegan), first or again after it ended: what a
+   *  binding was still to let go of at its end is kept. */
+  childBegan?(began: (harness: Harness, child: string) => void): void;
   /** On the runner: asked when the run's turn ends on its question to the person (ask_person, call `callId`), before the
    *  run parks. A binding that keeps something open the person may still use while they answer holds the person's time for
    *  it and answers a hold, and the run waits in its claim instead (adapter-loop.ts HostLifecycle.personWait); `lapsed`
@@ -679,7 +682,7 @@ const browserTool: ToolEntry = {
   // grant costs nothing.
   byDefault: true,
   bind: async (host) => {
-    const [{ BACKGROUND_CONTEXT: context }, { createBrowserExtension }, { DEFAULT_BROWSER_POLICY, BrowserFailureError, browserFailure, MAX_UPLOAD_BYTES, uploadMime }, { createDrivingGates, createLiveView, liveViewProvider }, live, person, { claimBrowserProvider, closeHeldSockets, openPlaneBrowser, planeBrowser, planeComputer, raceReleasedSessions, releaseUnheldBrowsers }, { cdpDriver }] = await Promise.all([
+    const [{ BACKGROUND_CONTEXT: context, withAbortSignal }, { createBrowserExtension }, { DEFAULT_BROWSER_POLICY, BrowserFailureError, browserFailure, MAX_UPLOAD_BYTES, uploadMime }, { createDrivingGates, createLiveView, liveViewProvider }, live, person, { claimBrowserProvider, closeHeldSockets, openPlaneBrowser, planeBrowser, planeComputer, raceReleasedSessions, releaseUnheldBrowsers }, { cdpDriver }] = await Promise.all([
       import("@earendil-works/chord/context"),
       import("@parcha/pi-browser/durable"),
       import("@parcha/pi-browser"),
@@ -1060,11 +1063,20 @@ const browserTool: ToolEntry = {
         if ("browser" in made) await closeHeldSockets(made.browser);
       }
     });
-    // A sub-agent that has done its work leaves no tab behind it in the run's browser.
+    // A sub-agent that has done its work leaves no tab behind it in the run's browser. One written to again before its
+    // end was carried out (a person's hands were on the browser) keeps it.
+    const ends = new Map<string, AbortController>();
+    host.childBegan?.((_harness, child) => {
+      ends.get(child)?.abort();
+      ends.delete(child);
+    });
     host.childEnded?.(async (harness, child) => {
       if (refused) return;
+      // Before the first await, so new work heard of from here on calls this end off.
+      const end = new AbortController();
+      ends.set(child, end);
       const root = await harness.conversation(ROOT_CONVERSATION_ID, context);
-      if (root) await browser.endCaller(root, child, context).catch((error: unknown) => runLog(`a sub-agent's browser tab could not be closed: ${error instanceof Error ? error.message : String(error)}`));
+      if (root) await browser.endCaller(root, child, withAbortSignal(end.signal, context)).catch((error: unknown) => runLog(`a sub-agent's browser tab could not be closed: ${error instanceof Error ? error.message : String(error)}`));
     });
     // The release did not finish within its bound (a vendor's release that does not answer): each session still open is
     // charged through now, its watermark moved with the charge, so the release's own charge, when it lands (here, or at
