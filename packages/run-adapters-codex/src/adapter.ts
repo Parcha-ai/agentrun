@@ -15,7 +15,7 @@ import { join } from "node:path";
 import { HOST_RESULT_MAX_CHARS, READ_SKILL_FILE, hostedTool, readSkillFileTool, skillProblems, toolArgumentProblems, startsOver, TURN_UNANSWERED, type HostSkill } from "@parcha/agentrun-kernel";
 import type { AdapterEvent, AdapterSession, AgentAdapter, CapCut, ChildEvent, GateCall, HostTool, PlanLimit, SessionIO, SessionSpec, TurnStatus } from "@parcha/agentrun-kernel";
 import { abortedOutcome, createSessionController, openDrive, Restart, SessionHalt, type Drive } from "@parcha/agentrun-kernel/kernel";
-import { holdsSubmission, pendingSubmissions, stoppedUnread } from "@parcha/agentrun-kernel/kernel";
+import { holdsSubmission, pendingSubmissions, stoppedLine, stoppedUnread } from "@parcha/agentrun-kernel/kernel";
 import { bridgeTool, eachResultBudget, journalRecords, NativeJournal, recoveryNote, settleTurn, settleUnread, stoppedOpen, transcriptOf, TurnBudget, withdrawStopped } from "@parcha/agentrun-kernel/process";
 import { codexOffered, codexToolSchemaProblems, describedDescription, needsArgumentCheck } from "./schema.js";
 import { markParked, NESTED_CALL } from "./scripts.js";
@@ -721,6 +721,14 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
         const rollout = await resumedRollout(new NativeJournal(drive), spec);
         return owedSubmissions(folded, [id], summarizeRollout(rollout)).length > 0;
       };
+      // A message sent again that Codex has from a stopped turn, with nothing of its model's after it: the line for that copy.
+      const stoppedCopy = async (id: string): Promise<string> => {
+        const rollout = drive.state().placed.has(id) ? await resumedRollout(new NativeJournal(drive), spec) : [];
+        const copy = (line: string) => (line.includes('"type":"UserMessage"') ? /"client_id":"([^"]*)"/.exec(line)?.[1] : undefined);
+        const at = rollout.findLastIndex((line) => `:${copy(line)}:`.replaceAll(",", ":").includes(`:${id}:`)); // A recovery's turn names each message it carries.
+        if (at < 0 || rollout.slice(at).some((line) => line.includes('"type":"response_item"') && !/"role":"(?:user|developer)"/.test(line))) return "";
+        return `${stoppedLine(rollout.slice(at).filter((line) => copy(line) !== undefined).length)}\n\n`;
+      };
       return {
         get state() { return session.state; },
         get turning() { return session.phase === 'turning' && hub?.ended !== true; },
@@ -739,7 +747,7 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
             const placed = kept !== undefined && drive.state().submissions.some((s) => s.id === kept);
             const misread = kept !== undefined && !RUNNER_ID.test(kept) && RUNNER_ID.test(`${kept}:`);
             const id = kept === undefined || (placed && misread) ? randomUUID() : placed ? `${kept}:${randomUUID()}` : kept;
-            await drive.submit({ id, kind: "prompt", text });
+            await drive.submit({ id, kind: "prompt", text: (sent?.id ? await stoppedCopy(sent.id) : "") + text });
             void run();
           });
         },

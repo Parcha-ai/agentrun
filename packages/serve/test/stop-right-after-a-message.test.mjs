@@ -1054,8 +1054,8 @@ for (const name of ["Claude Code", "Codex"]) {
     assert.equal(await talk.posted(), posted + 1);
   });
 
-  test(`${name}: a stop while the request with a message waits in the run's line, and never leaves, makes the message the next turn, asked once`, { timeout: 300_000, skip: subject.skip }, async (t) => {
-    const talk = await talking(t, subject);
+  test(`${name}: a stop while the request with a message waits in the run's line, and never leaves, makes the message the next turn, asked once`, { timeout: 300_000, skip: (HELPED[name] ?? subject).skip }, async (t) => {
+    const talk = await talking(t, HELPED[name] ?? subject);
     const { set } = WeakMap.prototype;
     let waited = false;
     // The next runner's first request is behind one that waits to be asked again (askLineOf).
@@ -1076,6 +1076,7 @@ for (const name of ["Claude Code", "Codex"]) {
     await pause(1_000);
     assert.equal(await talk.posted(), posted + 1);
     await once2(talk, "say 3");
+    if (name === "Codex") assert.match(await talk.last(), /say 3.*The message above was stopped before any work on it began.*say 3/);
   });
 }
 
