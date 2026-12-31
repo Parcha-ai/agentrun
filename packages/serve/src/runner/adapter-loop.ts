@@ -76,10 +76,17 @@ const CLAIM_BOOKKEEPING: ReadonlySet<string> = new Set([KINDS.sessionKey, HOST_P
 
 /** The root's last entry a reopen reads (`entries`, the root's, oldest first): past the bookkeeping any claim writes before
  *  its turn and a person's own command's row, none of them a turn of the follow-up's. A root whose last such entry is its
- *  end is a fresh reopen. */
-export const lastRootStep = <T extends { readonly kind: string; readonly data?: unknown }>(entries: readonly T[]): T | undefined =>
+ *  end is a fresh reopen, also where all that stands behind that end is what pi wrote as its open turn was cut. */
+export const lastRootStep = <T extends { readonly kind: string; readonly data?: unknown; readonly model?: unknown }>(entries: readonly T[]): T | undefined => {
   // A lower cap's raise entry is bookkeeping too: the claim that reopened the run writes it before the turn's message.
-  entries.findLast((entry) => !CLAIM_BOOKKEEPING.has(entry.kind) && !(entry.kind === KINDS.raise && (entry.data as RaiseData | undefined)?.lowers !== undefined));
+  const step = (entry: T) => !CLAIM_BOOKKEEPING.has(entry.kind) && !(entry.kind === KINDS.raise && (entry.data as RaiseData | undefined)?.lowers !== undefined);
+  const uncut = entries.findLast((entry) => step(entry) && !leftByCut(entry));
+  return uncut?.kind === KINDS.end ? uncut : entries.findLast(step);
+};
+/** What pi writes of its open turn as that is cut: its calls' results, and the answer it was in. */
+const leftByCut = ({ kind, data, model }: { readonly kind: string; readonly data?: unknown; readonly model?: unknown }): boolean =>
+  (kind === "pi.tool-result" && (data as { diagnostics?: readonly { code?: unknown }[] } | undefined)?.diagnostics?.some(({ code }) => code === "aborted") === true) ||
+  (kind === PI_ASSISTANT && (model as readonly { stopReason?: unknown }[] | undefined)?.[0]?.stopReason === "aborted");
 
 /** A completed run's own word on why it has no answer: its model ended its turn with none, and its cap left no room to ask
  *  it again. Words alone, a plain step of the host's (HOST_PHASE): no reader of a run's end counts it. */
