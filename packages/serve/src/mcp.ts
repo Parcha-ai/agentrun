@@ -199,9 +199,10 @@ export const TOOLS: Tool[] = [
     run: async (args, context) => {
       const answer = await context.call({ method: "GET", path: `/runs/${id(text(args, "run_id"))}` });
       if (answer.status >= 300 || answer.tooBig) return resultOf(answer);
-      // That its computer isn't answering is for the run's page and its host's client: an agent can do nothing about it.
+      // That its computer isn't answering, or is waited for, is for the run's page and its host's client: an agent can do
+      // nothing about it.
       const run = json(answer);
-      return resultOf("computer_silent" in run ? { ...answer, bytes: Buffer.from(JSON.stringify(without(run, ["computer_silent"]))) } : answer);
+      return resultOf("computer_silent" in run || "computer_wait" in run ? { ...answer, bytes: Buffer.from(JSON.stringify(without(run, ["computer_silent", "computer_wait"]))) } : answer);
     },
   },
   {

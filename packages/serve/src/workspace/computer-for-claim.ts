@@ -67,7 +67,7 @@ import { BOX_DEV_IMAGE, boxDevImageRef, boxImageRef, PROVIDERS, EPOCH_LABEL, epo
 import { type RecordInput, type Recording, type RecordWatch, startRecording } from "../computer-record.js";
 import { computerOfPlace, type ComputerSetting as RevisionComputer, type PlaceView } from "../computer-setting.js";
 import { KEY_TABLE, type KeyTable, type ProviderSettings, providerOptions, settingOptions } from "../computer-keys.js";
-import { capacityEndMessage, createRefusal, NO_SCREEN_LEFT_WORDS, NO_SCREEN_WORDS, startRefusedEnd, startRefusedEndMessage, unreachedEndMessage } from "../computer-capacity.js";
+import { capacityEndMessage, createRefusal, NO_SCREEN_LEFT_WORDS, NO_SCREEN_WORDS, type PassingRefusal, passingRefusal, startRefusedEnd, startRefusedEndMessage, unreachedEndMessage } from "../computer-capacity.js";
 import { backLookAgainWords, CONNECTION_BACK, connectionCutWords, connectionLostWords, cutInCallWords, FILES_MAY_MISS, FOLDER_UNREAD_WORDS, FOREIGN_MOUNTED_WORDS, FOREIGN_STAYS_WORDS, FOREIGN_WORDS, gaveUpWords, keptWords, LOST_ONE_STAYS_LONG_WORDS, LOST_ONE_STAYS_WORDS, LOST_ONE_UNSAVED_LONG_WORDS, LOST_ONE_UNSAVED_WORDS, LOST_RECREATES, lostBeforeCallWords, lostEnd, lostInCallWords, lostRecreatedWords, noneInPlaceWords, noNewOneWords, OLDER_UNSAVED_WORDS, OLDER_WAITS_WORDS, RESTARTED_WORDS, UNASKED_LOSS_WORDS, UNSAVED_MOUNTED_WORDS, UNSAVED_STAYS_WORDS, waitingWords, unansweredInCallWords } from "../computer-lost.js";
 import { missingNeeds, needsNoSandboxWords, needsWords } from "../computer-needs.js";
 import { answerRead, callConversation, callExecution, inToolCall, paidCallId, stopRun } from "../paid-calls.js";
@@ -352,6 +352,16 @@ export interface ComputerForClaimDeps {
    *  since the server serves another daemon than this runner's (code daemon_mismatch). True: the run is handed back, or
    *  ends for a stop sent before, and that create answers as one the claim's signal cut. Absent, or false: it is refused. */
   readonly passOn?: () => Promise<boolean>;
+  /** Hands the run back to ask for its computer again after a wait (loop-contract.ts LoopDeps.waitForComputer): told when
+   *  the start at the run's first call is refused for its provider's moment (computer-capacity.ts passingRefusal). True: the
+   *  run is handed back, or ends for a stop sent before, and the call answers as one the claim's signal cut. */
+  readonly waitForComputer?: () => Promise<boolean>;
+  /** Told in place of onComputerNote, in its `words`, that a start was refused for its provider's moment, before the run is
+   *  handed back or ended for it. `calls`: the run's tool calls that waited for it, none of which reached a computer. */
+  readonly onRefused?: (words: string, reason: PassingRefusal, calls: readonly string[]) => Promise<void> | void;
+  /** Whether the run was refused a computer and has had none since (computer-journal.ts refusedLast): a sandbox is then
+   *  started at the claim, before any model is asked, never at its first call. Asked at a later claim only. */
+  readonly refusedLast?: () => Promise<boolean>;
   /** Whether the run's journal says an earlier claim made the run a computer of its own (`onMade`, recorded by the
    *  adapter loop: computer-journal.ts hadComputer): asked at a later claim that makes a fresh one, before anything
    *  is rented (a sandbox made at the run's first call of it: at the claim), so a claim that finds no older computer of the run to let go (the earlier claim let its own go at its
@@ -1658,7 +1668,7 @@ type Renewal = {
    *  its start, as the runner's attach is part of a start at the claim: its calls reach it while they run. `may`:
    *  whether another may still be made in place of one that failed (renewal.may, and the claim not released since).
    *  Absent: lostAware is handed the first one made. */
-  first?(own: (held: ProviderComputer) => ComputerClient, setUp: (fresh: ProviderComputer) => Promise<void>, may: () => boolean): Promise<ProviderComputer>;
+  first?(own: (held: ProviderComputer) => ComputerClient, setUp: (fresh: ProviderComputer) => Promise<void>, may: () => boolean, /** The run's tool calls that wait for it. */ waiting: ReadonlySet<string>): Promise<ProviderComputer>;
   /** Told once, as the run's process's first ask to make the first one (lazy.make) reaches here, when it asked (epoch ms,
    *  step-marks.ts stepEpoch): the hop's mark (computer.hop). */
   hop?(askedAt: number): void;
@@ -2207,11 +2217,13 @@ function lostAware(first: ProviderComputer | undefined, renewal: Renewal): Provi
       held.client.close();
     },
   });
+  /** The tool calls that asked for the first one (firstMade). */
+  const waitingFirst = new Set<string>();
   /** The first one, where the claim made none: made, or the run ended in why not. */
   const begin = async (): Promise<ComputerError | undefined> => {
     let fresh: ProviderComputer;
     try {
-      fresh = await renewal.first!(ownOf, setUpIn, () => !state.released && renewal.may());
+      fresh = await renewal.first!(ownOf, setUpIn, () => !state.released && renewal.may(), waitingFirst);
     } catch (error) {
       const refusal: ComputerError = { code: "refused", message: error instanceof Error ? error.message : String(error) };
       record({ type: "start-failed", cause: error, error: refusal });
@@ -2283,8 +2295,11 @@ function lostAware(first: ProviderComputer | undefined, renewal: Renewal): Provi
     return undefined;
   };
   /** The first one made, inside one of the run's tool calls, or why there is none: outside one, none yet. */
-  const firstMade = (): Promise<ComputerError | undefined> =>
-    renewal.may() ? (state.pending ?? share(begin().finally(() => record({ type: "settled" })))) : Promise.resolve({ code: "refused", message: NO_COMPUTER_YET });
+  const firstMade = (): Promise<ComputerError | undefined> => {
+    const id = paidCallId();
+    if (id !== undefined && renewal.may()) waitingFirst.add(id);
+    return renewal.may() ? (state.pending ?? share(begin().finally(() => record({ type: "settled" })))) : Promise.resolve({ code: "refused", message: NO_COMPUTER_YET });
+  };
   const readBack = (options?: ReadBackOptions): Promise<Result<MountReadBack>> =>
     state.current ? state.current.readBack(options) : Promise.resolve({ ok: false, error: { code: "refused", message: NO_COMPUTER_YET } });
   /** The hop of the run's process's first ask to make the first one was marked (renewal.hop). */
@@ -2520,6 +2535,15 @@ const KEEP_FIRST_MS = 2_000;
 /** How long a create whose run was passed on waits for the claim's signal: a run's own process is told it a hop later. */
 const PASSED_ON_CUT_MS = 10_000;
 
+/** Waits until the claim's `signal` cuts the call whose run was handed back. */
+async function cutOff(signal: AbortSignal | undefined): Promise<void> {
+  if (!signal || signal.aborted) return;
+  await new Promise<void>((resolve) => {
+    const timer = setTimeout(resolve, PASSED_ON_CUT_MS);
+    signal.addEventListener("abort", () => { clearTimeout(timer); resolve(); }, { once: true });
+  });
+}
+
 /** `provider`, a create of it refused for the server's daemon (daemon_mismatch) told to `passOn` first
  *  (ComputerForClaimDeps.passOn): once that hands the run back, the create answers aborted, after the claim's `signal` is. */
 function passingOn(provider: ComputerProvider, passOn: ComputerForClaimDeps["passOn"], signal: AbortSignal | undefined): ComputerProvider {
@@ -2527,12 +2551,7 @@ function passingOn(provider: ComputerProvider, passOn: ComputerForClaimDeps["pas
   const create: ComputerProvider["create"] = async (spec, context) => {
     const made = await provider.create(spec, context);
     if (made.ok || made.error.code !== "daemon_mismatch" || !(await passOn())) return made;
-    if (signal && !signal.aborted) {
-      await new Promise<void>((resolve) => {
-        const timer = setTimeout(resolve, PASSED_ON_CUT_MS);
-        signal.addEventListener("abort", () => { clearTimeout(timer); resolve(); }, { once: true });
-      });
-    }
+    await cutOff(signal);
     return { ok: false, error: { code: "aborted", message: "the run was handed back for a runner that has the server's daemon" } };
   };
   return new Proxy(provider, {
@@ -3252,12 +3271,15 @@ export async function computerForClaim(
    *  capacity, whose provider was not reached, or that its provider would not start for another reason, is said on the
    *  run's timeline in the run's error's words. A start cut by the claim's own signal (a stop, a cancel, the claim given
    *  up) is no failure of its provider's: nothing is said of it. */
-  const startFailed = async (error: unknown): Promise<void> => {
+  const startFailed = async (error: unknown, waiting: ReadonlySet<string> = new Set()): Promise<void> => {
     await meter?.stopAll().catch(() => undefined);
     await Promise.resolve(deps.revokeMount?.()).catch(() => undefined);
     const message = (error as Error | null)?.message;
     const said = capacityEndMessage(message) ?? unreachedEndMessage(message) ?? startRefusedEndMessage(message);
-    if (said !== undefined && !deps.signal?.aborted && !startCut.signal.aborted) deps.onComputerNote?.(said);
+    if (said === undefined || deps.signal?.aborted || startCut.signal.aborted) return;
+    const passing = passingRefusal(message);
+    if (passing !== undefined && deps.onRefused) await deps.onRefused(said, passing, [...waiting]);
+    else deps.onComputerNote?.(said);
   };
   /** What a new `kind` computer that holds the run's folder as `folder` is said to have of it (Replaced.folder). A folder on
    *  the run's disk (Mode 2) outlives every computer. One bound from this machine is said only of a sandbox, and only where
@@ -3309,12 +3331,15 @@ export async function computerForClaim(
     /** What it was made with: a new one in place of a lost one is made from it. */
     let madeWith: ComputerSpec | undefined;
     const renewal = renewalOf(provider, entry, keys, async () => madeWith!, lazy.folder);
+    /** The run is handed back to ask for its computer again. */
+    let waits = false;
     const sandbox: ProviderComputer = lostAware(undefined, {
       ...renewal,
       hop: (askedAt) => stepMarks(launch.runId, tell.log)("computer.hop", stepFrom(askedAt)),
-      // A start the release cut ends no run: the claim is over, or goes on with a computer of its next pass.
-      stop: (words) => (startCut.signal.aborted ? Promise.resolve() : renewal.stop(words)),
-      async first(own, setUp, may) {
+      // A start the release cut ends no run: the claim is over, or goes on with a computer of its next pass. Nor does one
+      // the run was handed back for.
+      stop: (words) => (startCut.signal.aborted || waits ? Promise.resolve() : renewal.stop(words)),
+      async first(own, setUp, may, waiting) {
         const start = async (request?: string): Promise<ProviderComputer> => {
           const mount = await lazy.mount();
           let fresh: ProviderComputer;
@@ -3374,7 +3399,11 @@ export async function computerForClaim(
         try {
           return await start();
         } catch (error) {
-          await startFailed(error);
+          await startFailed(error, waiting);
+          if (passingRefusal((error as Error | null)?.message) !== undefined && !startCut.signal.aborted && (await deps.waitForComputer?.())) {
+            waits = true;
+            await cutOff(deps.signal);
+          }
           throw error;
         }
       },
@@ -3916,7 +3945,7 @@ export async function computerForClaim(
   // provider that refuses it then refuses before anything of the turn runs on this claim, and the run is handed back to
   // try again later (runner.ts computerRefusedBack) rather than failed at a tool call mid-turn.
   const resumedWithOne = resolved.kind === "sandbox" && launch.epoch > 1 && resumedClaim(launch) && (await hadOne());
-  const lazy = resolved.kind === "sandbox" && provider !== null && !resumedWithOne && !deps.startNow && !needs?.length && setting?.persistent !== true && kept === undefined && !paired.some((row) => row.id === provider) && !(deps.launch && (deps.launches?.(provider) ?? true));
+  const lazy = resolved.kind === "sandbox" && provider !== null && !resumedWithOne && !deps.startNow && !needs?.length && setting?.persistent !== true && kept === undefined && !paired.some((row) => row.id === provider) && !(deps.launch && (deps.launches?.(provider) ?? true)) && !(launch.epoch > 1 && (await deps.refusedLast?.()));
   let started: Awaited<ReturnType<typeof resolved.start>>;
   try {
     // The mount check carries the claim's epoch (a disk read-back under another epoch is refused) unless it names one.

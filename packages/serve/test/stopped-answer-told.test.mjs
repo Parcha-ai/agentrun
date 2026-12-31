@@ -406,6 +406,25 @@ for (const [name, subject] of Object.entries(SUBJECTS)) {
   });
 }
 
+for (const [how, lost, run] of [["", false, false], [", and the next runner has the run", true, false], [", by the run's stop", true, true]]) {
+  test(`Codex: a message a person stopped is told as stopped: nothing was written${how}`, { timeout: 300_000 }, async (t) => {
+    const talk = await talking(t, SUBJECTS.Codex);
+    await talk.stopped("think first", { run });
+    if (lost) {
+      await talk.takeOver();
+      if (!run) await loseClaim(talk.server.data, talk.id);
+    }
+    const asked = await talk.requests();
+    const next = await talk.turn("and now?", { api: lost });
+    assert.equal(await talk.requests(), asked + 1, "one request, the person's own");
+    const places = placeOf(next, UNWORKED);
+    assert.deepEqual(places, [wordsAt(next, "think first") + 1], "once, right after the message");
+    assert.equal(wordsAt(next, "and now?"), places[0] + 1, "and before the next one");
+    assert.deepEqual(placeOf(await talk.turn("thank you", { api: lost }), UNWORKED), places, "never said again");
+    assert.ok(!JSON.stringify([await talk.rows(), talk.client.got]).includes(UNWORKED), "the person's page and terminal show none of it");
+  });
+}
+
 const untold = (body) => [NOTE, UNWORKED, STOPPED_WORK].map((words) => count(JSON.stringify(body), words));
 
 test("pi: a stop while a command runs brings no note", { timeout: 300_000, skip: SUBJECTS.pi.skip }, async (t) => {
