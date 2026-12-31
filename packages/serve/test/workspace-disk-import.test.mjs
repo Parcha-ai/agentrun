@@ -16,6 +16,9 @@ import { pointerHash, saveSignIn } from "../dist/sign-ins-store.js";
 import { agentFolderKey } from "../dist/workspace/workspace-disk.js";
 import { archilControlFetch } from "./archil-control-fake.mjs";
 import { ImportDisk, localOwner } from "./fixtures/import-disk.mjs";
+import { volumeDisk } from "./fixtures/server-files-volume.mjs";
+import { takeServerFiles } from "../dist/workspace/server-files.js";
+import { serverFilesKey, DiskBusy } from "../dist/store/server-files.js";
 import { serverStoreOnTarget } from "./store-target.mjs";
 import { serve, withEnv } from "./support.mjs";
 
@@ -2547,4 +2550,269 @@ test("a run's delete is done where the agent its copy went to was deleted first,
   }
   assert.equal(existsSync(dest), false);
   assert.equal(existsSync(to.root), true);
+});
+
+const recordTitle = "An import reads and writes a folder's modes and links where the disk keeps them.";
+const record = JSON.stringify({ modes: { tool: 0o755 }, links: { go: "tool" } });
+const switched = (store, id) => store.settings.put(serverFilesKey(id), { owned: true, switched: true, done: true });
+const serverFolder = (disk, agent) => join(disk.root, "server", agentFolderKey(agent));
+const busyPage = reply => {
+  assert.equal(reply.status, 503, reply.text);
+  assert.equal(reply.body.error.code, "unavailable");
+  assert.ok(reply.body.error.retry_after_ms > 0);
+};
+
+for (const [part, fromServer, toServer] of [
+  ["home", false, true], ["home", true, false], ["workspace", true, false],
+  ["workspace", true, true], ["run", true, true],
+]) test(recordTitle, async t => {
+  const { src, dest, put, send, reserve, old, run, source, to, store } = await folders(t);
+  await reserve();
+  const path = part === "run" ? `runs/${run}/work` : part;
+  const sync = part === "run" ? `runs/${run}/sync.json` : part + ".sync.json";
+  const request = part === "run" ? { part, run_id: run } : { part };
+  put(src, path + "/tool", "program");
+  if (fromServer) {
+    await switched(store, SOURCE);
+    put(src, sync, '{"links":{"other":"wrong"}}');
+  }
+  put(fromServer ? serverFolder(source(), old) : src, sync, record);
+  if (toServer) await switched(store, to.id);
+  // The home row starts with no server folder at all, the run row beside another agent's record.
+  const beside = part === "run" && serverFolder(to, "another");
+  if (beside) put(beside, "home.sync.json", "{}");
+  const dry = await send({ ...request, dry: true });
+  assert.equal(dry.status, 200, dry.text);
+  assert.equal(existsSync(dest), false);
+  assert.equal(existsSync(join(to.root, "server")), !!beside);
+  const moved = await send(request);
+  assert.equal(moved.status, 200, moved.text);
+  assert.equal(moved.body.same, true);
+  assert.equal(moved.body.written, 1);
+  const agent = agentFolderKey(moved.body.agent_id);
+  const root = toServer ? serverFolder(to, moved.body.agent_id) : dest;
+  assert.equal(readFileSync(join(root, sync), "utf8"), record);
+  if (toServer) assert.equal(existsSync(join(dest, sync)), false);
+  if (beside) assert.equal(readFileSync(join(beside, "home.sync.json"), "utf8"), "{}");
+  const mounts = to.requests.at(-1).disks;
+  if (fromServer) assert.deepEqual(mounts.record_source, { ...mounts.source, subdirectory: "server/" + agentFolderKey(old) });
+  if (toServer) assert.deepEqual(mounts.record_target, { ...mounts.target, subdirectory: "server/" + agent });
+  const again = await send(request);
+  assert.equal(again.body.same, true, again.text);
+  assert.equal(again.body.written, 0);
+  await to.listPage(agent + "/", { recursive: true });
+  const restored = archilWorkspace(to, agent + "/" + path, { serverFiles: toServer }).syncStore();
+  const after = join(to.root, "after");
+  mkdirSync(after);
+  await holdSynced(restored, fakeComputer(after).client, await storedFolder(restored));
+  assert.equal(modeOf(join(after, "tool")), "755");
+  assert.equal(readlinkSync(join(after, "go")), "tool");
+  assert.equal(readFileSync(join(after, "go"), "utf8"), "program");
+});
+
+for (const part of ["home", "workspace"]) test(recordTitle, async t => {
+  const { store, src, dest, send, put, to, reserve } = await folders(t, "recipient");
+  await reserve();
+  await store.agents.create({ id: "recipient", workspace: W1, name: "Recipient" },
+    { id: "rev", kind: "agentic", body: { version: 1, name: "Recipient", instructions: "Answer.", skills: [], tools: [] } });
+  const sync = part + ".sync.json";
+  put(src, sync, "{}");
+  put(src, part + "/tool", "program");
+  assert.equal((await send({ part })).body.same, true);
+  put(src, sync, record);
+  for (let i = 0; i < 210; i++) mkdirSync(join(src, part, String(i)));
+  const first = await send({ part });
+  assert.ok(first.body.next, first.text);
+  assert.ok((await takeServerFiles(store, volumeDisk(to.root, to.id), 30_000)).done);
+  const next = await send({ part, cursor: first.body.next });
+  assert.equal(next.body.done, true, next.text);
+  assert.equal(next.body.same, true);
+  assert.equal(existsSync(join(dest, sync)), false);
+  assert.equal(readFileSync(join(serverFolder(to, "recipient"), sync), "utf8"), record);
+});
+
+test(recordTitle, async t => {
+  const { store, src, put, send, dest, to, reserve } = await folders(t);
+  await reserve();
+  put(src, "home/tool", "program");
+  const step = (disk, name) => store.runs.diskStep(disk, "move", name, 60_000);
+  for (const id of [SOURCE, to.id]) {
+    await step(id, "begin");
+    busyPage(await send({}));
+    busyPage(await send({ dry: true }));
+    assert.equal(existsSync(dest), false);
+    assert.equal(to.requests.length, 0);
+    await step(id, "release");
+  }
+  const exec = to.importExec.bind(to);
+  let checked = false;
+  to.importExec = async request => {
+    if (request.disks.target && existsSync(dest)) {
+      for (const id of [SOURCE, to.id]) await assert.rejects(step(id, "begin"), DiskBusy);
+      checked = true;
+    }
+    return exec(request);
+  };
+  const moved = await send({});
+  assert.equal(moved.body.same, true, moved.text);
+  assert.ok(checked);
+  for (const id of [SOURCE, to.id]) await step(id, "begin");
+});
+
+test(recordTitle, async t => {
+  const { store, run, to, dest, remove, noFolder, put } = await copied(t);
+  await switched(store, to.id);
+  const root = join(to.root, "server", dest.slice(to.root.length + 1));
+  put(root, `runs/${run}/sync.json`, record);
+  for (let i = 0; i < 2; i++) {
+    const reply = await remove("/v2/runs/" + run);
+    assert.equal(reply.status, 204, reply.text);
+    noFolder(run, root);
+  }
+});
+
+for (const on of [false, true]) test(recordTitle, async t => {
+  const { store, src, dest, send, put, to, reserve } = await folders(t, "recipient");
+  await reserve();
+  if (on) await switched(store, to.id);
+  const root = on ? serverFolder(to, "recipient") : dest;
+  put(src, "home.sync.json", record);
+  put(root, "home.sync.json", "{}");
+  mkdirSync(dest, { recursive: true });
+  const moved = await send({});
+  assert.equal(moved.body.refused.count, 1, moved.text);
+  assert.equal(readFileSync(join(root, "home.sync.json"), "utf8"), "{}");
+  if (on) assert.equal(existsSync(join(dest, "home.sync.json")), false);
+});
+
+for (const between of [false, true]) for (const close of [false, true]) test(recordTitle, async t => {
+  const { store, src, dest, send, put, to, reserve, run } = await folders(t, "recipient");
+  await reserve();
+  const server = serverFolder(to, "recipient");
+  const request = close ? { part: "run", run_id: run } : { part: "home" };
+  const sync = close ? `runs/${run}/sync.json` : "home.sync.json";
+  if (!between) await switched(store, to.id);
+  put(src, sync, record);
+  to.beforeRun = command => command.replace("import base64,", `import os
+rename = os.replace
+def interrupt(a, b):
+    if b.endswith("/${sync}"):
+        os._exit(1)
+    rename(a, b)
+os.replace = interrupt
+import base64,`);
+  assert.equal((await send(request)).status, 424);
+  to.beforeRun = undefined;
+  const staged = root => existsSync(root) ? readdirSync(root, { recursive: true }).filter(p => p.includes(".import-")) : [];
+  assert.equal(staged(between ? dest : server).length, 1);
+  assert.deepEqual(staged(between ? server : dest), []);
+  if (between) assert.ok((await takeServerFiles(store, volumeDisk(to.root, to.id), 30_000)).done);
+  const reply = await send(close ? { close } : request);
+  assert.equal(reply.status, 200, reply.text);
+  assert.deepEqual([...staged(dest), ...staged(server)], []);
+  if (!close) assert.equal(readFileSync(join(server, sync), "utf8"), record);
+});
+
+test(recordTitle, async t => {
+  const { src, dest, send, put, to, store, reserve } = await folders(t);
+  await reserve();
+  put(src, "home.sync.json", record);
+  to.beforeRun = cmd => cmd.replace("os.replace(tmp, final)", "os._exit(1)");
+  assert.equal((await send({})).status, 424);
+  to.beforeRun = undefined;
+  const staged = readdirSync(dest).find(name => name.startsWith(".import-"));
+  assert.ok(staged);
+  await store.runs.diskStep(to.id, "move", "begin", 60_000);
+  busyPage(await send({ close: true }));
+  assert.equal(readFileSync(join(dest, staged), "utf8"), record);
+  await store.runs.diskStep(to.id, "move", "release");
+  assert.equal((await send({ close: true })).body.closed, true);
+  assert.equal(existsSync(join(dest, staged)), false);
+});
+
+test(recordTitle, async t => {
+  const { old, store, send, runOn, source, put, own, revision, to } = await splitAgent(t);
+  const id = await runOn(undefined, old, revision, W1);
+  await switched(store, OWN);
+  mkdirSync(own, { recursive: true });
+  const records = serverFolder(source(OWN), old);
+  put(records, "home.sync.json", record);
+  put(records, `runs/${id}/sync.json`, "{}");
+  const reply = await send({ ...automatic, runs: [id] });
+  assert.equal(reply.body.left_out.fallback_missing, undefined, reply.text);
+  const dest = join(to.root, agentFolderKey(reply.body.agent_id));
+  assert.equal(readFileSync(join(dest, "home.sync.json"), "utf8"), record);
+  assert.equal(readFileSync(join(dest, `runs/${id}/sync.json`), "utf8"), "{}");
+});
+
+test(recordTitle, async t => {
+  const { old, store, send, put, src, to, source } = await folders(t);
+  put(src, "home/tool", "program");
+  put(src, "home.sync.json", record);
+  await switched(store, SOURCE);
+  const reply = await send({});
+  assert.equal(reply.body.same, true, reply.text);
+  assert.equal(existsSync(serverFolder(source(), old)), false);
+  assert.equal(existsSync(join(to.root, agentFolderKey(reply.body.agent_id), "home.sync.json")), false);
+});
+
+test(recordTitle, async t => {
+  const { send, old, store, runOn, put } = await preview(t);
+  await store.settings.put(agentDiskKey(old), { diskId: SOURCE, region: REGION });
+  const id = await runOn(undefined, old, (await store.agents.get(old)).currentRevision, W1);
+  await put(`runs/${id}/sync.json`, "");
+  const request = { ...automatic, part: "run", runs: [id] };
+  const reply = await send(request);
+  assert.equal(reply.status, 200, reply.text);
+  assert.equal(reply.body.left_out.fallback_missing, undefined, reply.text);
+  await store.runs.diskStep(SOURCE, "move", "begin", 60_000);
+  busyPage(await send(request));
+});
+
+test(recordTitle, async t => {
+  const { send, old, store, disk, put, base, run } = await preview(t);
+  await switched(store, SOURCE);
+  await put("workspace.sync.json", record);
+  await disk.putObject("server/" + base + "home.sync.json", Buffer.from(record));
+  const reply = await send({ ...automatic, runs: [run] });
+  assert.equal(reply.status, 200, reply.text);
+  assert.deepEqual(reply.body.sources[0].parts.map(p => p.part), ["home", "run"]);
+  assert.equal(reply.body.counts.link.count, 1);
+  assert.equal(existsSync(serverFolder(disk, old)), true);
+});
+
+test(recordTitle, async t => {
+  const { store, src, dest, send, put, to, reserve } = await folders(t, "recipient");
+  await reserve();
+  await switched(store, to.id);
+  const root = serverFolder(to, "recipient");
+  put(src, "home.sync.json", record);
+  put(root, "home.sync.json", "{}");
+  const reply = await send({ dry: true });
+  assert.equal(reply.body.refused.count, 1, reply.text);
+  assert.equal(existsSync(dest), false);
+  assert.equal(readFileSync(join(root, "home.sync.json"), "utf8"), "{}");
+});
+
+test(recordTitle, async t => {
+  const { store, run, to, remove, noFolder, copy, src, put } = await copied(t);
+  put(src, `runs/${run}/sync.json`, record);
+  assert.equal((await copy(run)).body.same, true);
+  const [{ agentId }] = await copiesOf(store, run);
+  const sync = `${agentFolderKey(agentId)}/runs/${run}/sync.json`;
+  const drop = to.deleteObject.bind(to);
+  let owned = false;
+  to.deleteObject = async key => {
+    if (key === sync) {
+      await store.runs.diskStep(to.id, "move", "begin", 60_000);
+      await store.runs.diskStep(to.id, "move", "own");
+      await to.putObject("server/" + sync, readFileSync(join(to.root, sync)));
+      owned = true;
+    }
+    await drop(key);
+  };
+  const reply = await remove("/v2/runs/" + run);
+  assert.equal(reply.status, 204, reply.text);
+  assert.ok(owned);
+  noFolder(run, serverFolder(to, agentId));
 });

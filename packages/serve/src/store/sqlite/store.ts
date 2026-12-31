@@ -29,7 +29,7 @@ import { JournalPositionChanged, RevisionMovedOn, TurnConflict } from "../store.
 import { AGENT_CREATES, claimCreate, commitReceipt, messageScope, turnScope, type MutationKey, readReceipt, reserveReceipt } from "../mutation-receipt.js";
 import { CLOSING, isClosing, messageWaits, neverReopens, stopWaits } from "../closing.js";
 import { claimFence, storeNow, type StoreNow } from "../fence.js";
-import { endMarks, hostSays, opensAt, pauseOpens, wakeNeedsKey } from "../own-wake.js";
+import { endMarks, heldBackAt, hostSays, opensAt, pauseOpens, wakeNeedsKey } from "../own-wake.js";
 import { pausedFor } from "../../host-pause.js";
 import { JOURNAL_FIRST_ID, type JournalLanding, newLanding, RunStorage, writeCopyLostAfterEnd, writeFolderSavedAfterEnd } from "../journal/storage.js";
 import { RUNNER_RECORDS } from "@parcha/agentrun-kernel";
@@ -81,7 +81,7 @@ import { agentImporter, keeperImporter } from "../lease-import.js";
 import { computerLeaseWriter, type LeaseStore } from "../computer-leases.js";
 import { createRunIn } from "../run-create.js";
 import { folderUnsavedKey } from "../folder-unsaved-mark.js";
-import { blockedRuns, DiskBusy, diskStep } from "../server-files.js";
+import { blockedRuns, DiskBusy, diskStep, openImportPage } from "../server-files.js";
 import { lostStartsKeyOf } from "../lost-starts-key.js";
 import { OLDER_COMPUTER_PREFIX, olderComputerKeyOf } from "../older-computer-key.js";
 import { NEW_RUNNER_PREFIX, newRunnerWait, newRunnerWaitsOver, passedOnKey, passOnToNewRunner, waitForNewRunner, waitsForNewRunner } from "../new-runner-wait.js";
@@ -1992,6 +1992,7 @@ class SqliteStore implements Store, LeaseStore {
           ...(triggerId === undefined ? [] : [triggerId]),
         )).map(firingOf),
       opensEnd: async (id, runId) => opensAt(db, id, runId),
+      heldBack: async (runId) => heldBackAt(db, runId),
       hostSays: async (runId) => hostSays(db, runId, () => waitsOnKey(db, db.dialect, runId)),
       wakesAtHost: async (runId) =>
         (await db.all<FiringRecord>(
@@ -2062,9 +2063,10 @@ class SqliteStore implements Store, LeaseStore {
       },
       // A firing waiting behind an earlier event of its conversation (waits_on names a firing that holds no room: neither
       // started nor taken by the host with no run) is free once no earlier event of its conversation is due; any other
-      // waiter once its trigger has room, and never while an earlier event of its conversation is due.
+      // waiter once its trigger has room, and never while an earlier event of its conversation is due. One behind a run's
+      // turn stays while that run is held (heldBackAt): until a person's turn is over.
       waiting: async (clockNow) =>
-        (await db.all<FiringRecord & { free: number | boolean; parked: number | boolean }>(
+        Promise.all((await db.all<FiringRecord & { free: number | boolean; parked: number | boolean; stopped: number | boolean; target: string }>(
           `SELECT ${FIRING_COLUMNS.split(", ").map((c) => `f.${c}`).join(", ")},
              (NOT EXISTS (SELECT 1 FROM trigger_firings e WHERE ${earlierInConversation("e", "f", d)})
                AND CASE WHEN substr(f.waits_on, 1, 5) = 'turn:' THEN NOT EXISTS (SELECT 1 FROM runs w WHERE w.id = substr(f.waits_on, 6) AND w.state NOT IN (${FINAL_SQL}) AND NOT (CASE WHEN w.state = 'parked' AND w.summary = '${IDLE_PAUSED_WORDS}' THEN ${pauseOpens(d, "w.id")} ELSE false END))
@@ -2073,12 +2075,17 @@ class SqliteStore implements Store, LeaseStore {
                  OR t.max_active_runs IS NULL OR (SELECT COUNT(*) FROM runs r WHERE ${roomRun("r", "f.trigger_id")})
                    + (SELECT COUNT(*) FROM trigger_firings s WHERE s.trigger_id = f.trigger_id AND ${holdsRoom("s")})
                    + (SELECT COUNT(DISTINCT s.run_id) FROM trigger_firings s WHERE s.trigger_id = f.trigger_id AND ${reopensRun("s")}) < t.max_active_runs) END) AS free,
-             (substr(f.waits_on, 1, 5) = 'turn:' AND EXISTS (SELECT 1 FROM runs p WHERE p.id = substr(f.waits_on, 6) AND p.state = 'parked')) AS parked
+             (substr(f.waits_on, 1, 5) = 'turn:' AND EXISTS (SELECT 1 FROM runs p WHERE p.id = substr(f.waits_on, 6) AND p.state = 'parked')) AS parked,
+             (substr(f.waits_on, 1, 5) = 'turn:' AND EXISTS (SELECT 1 FROM runs s WHERE s.id = substr(f.waits_on, 6) AND s.state = 'stopped')) AS stopped,
+             t.target
            FROM trigger_firings f JOIN triggers t ON t.id = f.trigger_id
            WHERE f.status = 'due' AND f.waits_on IS NOT NULL ORDER BY f.at, f.${d.firingOrder}`,
           clockNow, clockNow,
         // A comparison reads 1 on SQLite and true on Postgres.
-        )).map((r) => ({ ...firingOf(r), free: r.free === 1 || r.free === true, parked: r.parked === 1 || r.parked === true })),
+        )).map(async (r) => {
+          const held = (r.stopped === 1 || r.stopped === true) && (await heldBackAt(db, r.waits_on!.slice(5)));
+          return { ...firingOf(r), free: !held && (r.free === 1 || r.free === true), parked: held || r.parked === 1 || r.parked === true, ...(held ? { heldTarget: JSON.parse(r.target) as unknown } : {}) };
+        })),
       ahead: async (triggerId, key) =>
         (await db.get<{ key: string }>(
           `SELECT e.key FROM trigger_firings f JOIN trigger_firings e ON ${earlierInConversation("e", "f", d)}
@@ -2253,6 +2260,7 @@ class SqliteStore implements Store, LeaseStore {
     this.usageSnapshots = usageSnapshots(db);
     const keepClock = async (tx: Tx) => d.nowSql ? Number((await tx.get<{ at: string | number }>(`SELECT ${d.nowSql} AS at`))!.at) : now();
     this.runs = {
+      openImportPage: (disks, deadline) => openImportPage(db, clock, disks, deadline),
       diskStep: (disk, holder, step, budget) => db.transaction(tx => diskStep(tx, clock, disk, holder, step, budget)),
       // runs.disk records caller-named launches alone. A workspace disk
       // can be selected in the launch body or pinned later by a claim.

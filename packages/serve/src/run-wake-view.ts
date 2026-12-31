@@ -1,7 +1,7 @@
 // A run's `wake` (runwake/1): the next wake a completed run set on itself, so a reader tells a run that sleeps from one
 // that is done; and its `wake_missed`: its newest wake's time came and no turn did, its wait for a pull request ended
-// with no news, or its agent was archived while it slept; and `wake_held`: its turn was interrupted, and no wake
-// of its own opens it until a person writes. All read from the triggers at each
+// with no news, or its agent was archived while it slept; and `wake_held`: its turn was interrupted or broke off, and
+// no wake of its own opens it until a person writes. All read from the triggers at each
 // answer, never kept with the run's view or its listing: a wake is set, removed or spent with no change of the run.
 import type { Json } from "./validate.js";
 import type { RunCut } from "./run-cut.js";
@@ -41,14 +41,21 @@ export function interrupted({ status, pending }: Pick<Shown, "status" | "pending
   const wait = pending as { kind?: unknown; reason?: unknown; broke_off?: unknown; pause?: unknown } | null | undefined;
   return status === "input_required" && wait?.kind === "stopped" && wait.reason === undefined && wait.broke_off === undefined && wait.pause === undefined;
 }
+/** Whether the turn `run` waits after broke off by itself, as its pending card says. */
+const brokeOff = ({ status, pending }: Pick<Shown, "status" | "pending">): boolean =>
+  status === "input_required" && (pending as { broke_off?: unknown } | null | undefined)?.broke_off === true;
+/** Whether a wake of `run`'s own that doesn't open it is held back: its turn was interrupted, or broke off. */
+export const holdsWakes = (run: Pick<Shown, "status" | "pending">): boolean => interrupted(run) || brokeOff(run);
 /** Whether the wake `row` has a time or an event to come, or one that came and is not told yet (`due`). */
 export const stands = (row: TriggerRow, due: boolean): boolean => row.disabled === null && (due || (row.enabled && lastOf(wakeOf(row.target)!) > Date.now()));
 const runOf = (row: TriggerRow) => (row.target as { run_id: string }).run_id;
 const over = new Set<unknown>(["completed", "failed", "input_required"]);
-/** `wake` and `wake_missed` of each of `runs` that is completed and has them, by run id. Of an archived run, only the wake
+/** `wake` and `wake_missed` of each of `runs` that is completed and has them, by run id (`wake_missed` of one whose turn
+ *  broke off too). Of an archived run, only the wake
  *  that its agent's archive turned off, and only where nobody archived the run itself. `wake` is said of a
- *  failed or broken-off end too, where that wake opens it; `wake_held` of an interrupted one, where none does. `hooked`:
- *  this server asks a launch hook's host of a wake, so a run its host or its spent key stopped has its own as a completed one. */
+ *  failed or broken-off end too, where that wake opens it; `wake_held` of an interrupted or broken-off one, where none does.
+ *  `hooked`: this server asks a launch hook's host of a wake, so a run its host or its spent key stopped, and that is not
+ *  held, has its own as a completed one. */
 export async function runWakesOf(store: WakesRead, runs: readonly Json[], cut: (runId: string) => Promise<RunCut>, hooked = false): Promise<Map<string, WakesShown>> {
   const asleep = new Map((runs as readonly Shown[]).filter((run) => over.has(run.status)).map((run) => [String(run.run_id), String(run.agent_id)]));
   const shelved = new Set((runs as readonly Shown[]).filter((run) => run.archived_at).map((run) => String(run.run_id)));
@@ -100,13 +107,17 @@ async function shownWakes(store: WakesRead, wakes: TriggerRow[], runs: readonly 
   const completed = new Set(runs.filter((run) => run.status === "completed").map((run) => String(run.run_id)));
   const comes = toCome(due);
   const waits = hooked ? [...new Set(runs.filter((run) => run.status === "input_required").map((run) => String(run.run_id)))].filter((id) => wakes.some((row) => runOf(row) === id)) : [];
-  await Promise.all(waits.map(async (id) => void ((await store.triggers.hostSays(id)) && completed.add(id))));
+  // One held for its person is not its host's to say, whatever stop its host sent since.
+  const hostStopped = new Set<string>();
+  await Promise.all(waits.map(async (id) => void ((await store.triggers.hostSays(id)) && ((await store.triggers.heldBack(id)) ? hostStopped : completed).add(id))));
   const open = await Promise.all(wakes.map(async (row) => completed.has(runOf(row)) || (comes(row) && await store.triggers.opensEnd(row.id, runOf(row)))));
   const rows = wakes.filter((_, i) => open[i]);
-  const cutShort = new Set(runs.filter(interrupted).map((run) => String(run.run_id)));
+  const cutShort = new Set(runs.filter(holdsWakes).map((run) => String(run.run_id)));
   const waiting = new Set(due.map((firing) => firing.triggerId));
   const held = new Set(wakes.filter((row, i) => !open[i] && cutShort.has(runOf(row)) && stands(row, waiting.has(row.id))).map(runOf));
-  const [next, missed] = await Promise.all([nextWakes(rows.filter((row) => row.disabled === null), due, cut), missedWakes(store, rows.filter((row) => completed.has(runOf(row))), due, cut)]);
+  // A wake dropped while its run was held was missed too.
+  const ran = new Set([...completed, ...hostStopped, ...runs.filter(brokeOff).map((run) => String(run.run_id))]);
+  const [next, missed] = await Promise.all([nextWakes(rows.filter((row) => row.disabled === null), due, cut), missedWakes(store, wakes.filter((row) => ran.has(runOf(row))), due, cut)]);
   return new Map([...new Set([...next.keys(), ...missed.keys(), ...held])].map((id) => [id, { ...(next.has(id) ? { wake: next.get(id)! } : {}), ...(missed.has(id) ? { wake_missed: missed.get(id)! } : {}), ...(held.has(id) ? { wake_held: true as const } : {}) }]));
 }
 
