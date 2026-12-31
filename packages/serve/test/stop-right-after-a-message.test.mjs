@@ -885,7 +885,6 @@ for (const after of ["and that runner is lost", "and that runner writes its end"
   assert.ok((await talk.asked()).filter((one) => one === "drop 2").length <= 1, "never asked twice");
 });
 
-// The claim goes with the write that puts the stop on the record, so the turn's end is never that runner's to write.
 for (const by of ["its terminal", "the run's page"]) for (const waiting of [["say 3"], ["say 3", "say 4"]]) {
   test(`pi: ${waiting.length === 1 ? "a message that waits" : "two messages that wait"} as a person stops the turn from ${by}: the next runner answers each once`, { timeout: 300_000 }, async (t) => {
     const talk = await talking(t, SUBJECTS.pi);
