@@ -5521,10 +5521,10 @@ the run: a spend cap a person set on it holds over all of them, and pauses the r
 can wake itself too.
 
 A wake that came due and opened no turn stands on the run as `wake_missed: {at, reason}`, until the run goes on or a
-newer wake comes due. `reason` is a sentence, or the code the launch hook's host refused it with. One a person removed or
-turned off is not missed. A wake on a pull request whose `until` passes with no news of it is missed too, with that time
-as `at`. When a run's agent is archived while it sleeps, the run says so at once: its wakes are turned off, and stay off
-when the agent is unarchived.
+newer wake comes due. `reason` is a sentence, or the code the launch hook's host refused it with. One a person removed
+or turned off is not missed. A wake on a pull request whose `until` passes with no news of it is missed too, with that
+time as `at`. A lead's, which brings its workers' news, names those workers as `workers`. When a run's agent is archived
+while it sleeps, the run says so at once: its wakes are turned off, and stay off when the agent is unarchived.
 
 **Other wakes.** `at` for a date-time, `every_s` or `cron` for again and again, `pull_request` for a review, a failed
 check, the merge or the close of a pull request, `connection` for an event at a connection, up to a last day. A wake is 60 s away or more. One that repeats goes on until `until`, when
@@ -5655,7 +5655,8 @@ each worker a cap that fits in what is left of it. A worker may list its team an
 person's stop of the lead ends its workers. When a person messages a stopped worker, the lead can message it again.
 A stopped lead hears only about workers that finish after a person messages the lead again.
 The lead's run says how many workers it started, as `team: {workers}`, and a
-worker's whose it is, as `team: {lead, name}`, on its own read and in the runs lists; a shared run says neither.
+worker's whose it is, as `team: {lead, name}`, on its own read and in the runs lists; a shared run says neither. A lead
+at rest says `waiting` beside `workers`: how many of them only their person can move on, once no other is at work.
 
 #### A computer that dials in outlives its runner's stop: `AGENTRUN_DIAL_HANDOVER=1`
 

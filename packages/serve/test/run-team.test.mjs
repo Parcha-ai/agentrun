@@ -1233,7 +1233,7 @@ test("a run says how many workers it started, and a worker whose it is, on its o
   const asked = [];
   const counting = async (...args) => {
     const store = await openStore(...args);
-    for (const name of ["workersOf", "leadsOf"]) {
+    for (const name of ["workersOf", "leadsOf", "mayWait"]) {
       const read = store.triggers[name];
       store.triggers[name] = (...of) => (asked.push(name), read.apply(store.triggers, of));
     }
@@ -1254,7 +1254,7 @@ test("a run says how many workers it started, and a worker whose it is, on its o
   await one.store().triggers.create({ id: startRowId("another-run", "odd"), agentId: "w1", name: "odd", enabled: false, source: { kind: "schedule", at: "2030-01-01T00:00:00.000Z" }, target: { kind: "start_run", agent_id: "w1", input: { content: "a\u0000b\ud800c" }, team: { lead: "another-run", name: "odd" } }, nextAt: null, catchupWindowS: 3600 });
   asked.length = 0;
   const page = await listed();
-  assert.deepEqual([page.size, asked.sort()], [4, ["leadsOf", "workersOf"]], "each read once for the page");
+  assert.deepEqual([page.size, asked.sort()], [4, ["leadsOf", "mayWait", "workersOf"]], "each read once for the page");
   assert.deepEqual([one.lead, a, b, alone].map((run) => page.get(run)), [{ workers: 2 }, { lead: one.lead, name: "a" }, { lead: one.lead, name: "b" }, undefined]);
   assert.deepEqual([(await read(a)).team, (await read(b)).team], [{ lead: one.lead, name: "a" }, { lead: one.lead, name: "b" }]);
   assert.ok(!("team" in (await read(alone))));

@@ -4526,13 +4526,18 @@ class RunSummaryWakePullRequestsItem(TypedDict):
     number: int
 
 
-class RunSummaryWakeMissed(TypedDict):
+class _RunSummaryWakeMissedRequired(TypedDict):
     at: str
     reason: str
 
 
+class RunSummaryWakeMissed(_RunSummaryWakeMissedRequired, total=False):
+    workers: list[str]
+
+
 class RunSummaryTeam(TypedDict, total=False):
     workers: int
+    waiting: int
     lead: str
     name: str
 
@@ -8746,13 +8751,18 @@ class RunWakePullRequestsItem(TypedDict):
     number: int
 
 
-class RunWakeMissed(TypedDict):
+class _RunWakeMissedRequired(TypedDict):
     at: str
     reason: str
 
 
+class RunWakeMissed(_RunWakeMissedRequired, total=False):
+    workers: list[str]
+
+
 class RunTeam(TypedDict, total=False):
     workers: int
+    waiting: int
     lead: str
     name: str
 
