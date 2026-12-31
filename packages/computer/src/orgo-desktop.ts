@@ -29,6 +29,7 @@
 // the name, which only the provider's key can change, is what list, the janitor and the takeover trust.
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
+import { createdOf } from "./browser.js";
 import { checkActions } from "./actions.js";
 import { readPng } from "./conformance/png.js";
 import { MACOS_GROUPS, ORGO_MACOS_IMAGE, ORGO_WINDOWS_IMAGE, WINDOWS_GROUPS } from "./descriptors/orgo.js";
@@ -1046,7 +1047,7 @@ export class OrgoDesktopProvider implements ComputerProvider {
 			if (parts.owner !== undefined) {
 				const view = ownedListing(owned.value.get(record.id), labels);
 				if (view === undefined) continue;
-				infos.push({ ref, deadline: undefined, state, network: "open", ...view });
+				infos.push({ ref, deadline: undefined, state, network: "open", ...view, ...createdOf(record.created_at) });
 				continue;
 			}
 			if (labels[OWNER_LABEL] !== undefined || labels[OWNER_SERVER_LABEL] !== undefined) continue;
@@ -1062,7 +1063,7 @@ export class OrgoDesktopProvider implements ComputerProvider {
 				if (!file.ok || !named.unproved.every((key) => file.value.labels[key] === labels[key])) continue;
 				read = { ...file.value.labels };
 			}
-			infos.push({ ref, labels: read, deadline, state, network: "open" });
+			infos.push({ ref, labels: read, deadline, state, network: "open", ...createdOf(record.created_at) });
 		}
 		return ok(infos);
 	}

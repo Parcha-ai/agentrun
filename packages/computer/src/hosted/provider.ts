@@ -3137,6 +3137,7 @@ export class HostedProvider implements ComputerProvider {
 				deadline: deadlineOf(machine),
 				state: machine.state,
 				network: networkOfForm(machine.labels[NETWORK_LABEL]),
+				...(machine.createdAt instanceof Date && !this.host.facts.createdIsStart ? { createdAt: machine.createdAt } : {}),
 				...(folder === undefined ? {} : { mount: folder.expected }),
 			});
 		}

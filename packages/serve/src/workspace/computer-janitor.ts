@@ -172,6 +172,14 @@ async function runOf(store: JanitorDeps["store"], labels: ComputerInfo["labels"]
   return run !== undefined && String(run.startedAt) === start ? run : undefined;
 }
 
+/** The server a listed computer's labels say it is: an agent's (owned, or an owner label) by its owner, a run's by its
+ *  server label. Undefined where it names none, or where its owner can't be read. */
+export function serverOfComputer(info: Pick<ComputerInfo, "labels" | "owned" | "owner">): string | undefined {
+  const label = ownerOf(info.labels);
+  const owner = info.owner ?? (label.ok ? label.value : undefined);
+  return info.owned === true || owner !== undefined || !label.ok ? owner?.server : info.labels[RUN_SERVER_LABEL];
+}
+
 /** This server's own (its id and its runs by hash), or undefined where it has no id (no settings). */
 type RunScope = { readonly serverId: string; readonly byHash: RunsByHash };
 type Ours = () => Promise<RunScope | undefined>;
@@ -203,7 +211,7 @@ async function sweepable(store: JanitorDeps["store"], info: ComputerInfo, ours: 
   const { labels } = info;
   const label = ownerOf(labels);
   const owner = info.owner ?? (label.ok ? label.value : undefined);
-  if (info.owned === true || owner !== undefined || !label.ok) return serverId !== undefined && owner?.server === serverId;
+  if (info.owned === true || owner !== undefined || !label.ok) return serverId !== undefined && serverOfComputer(info) === serverId;
   const run = await runOf(store, labels, ours);
   // Not a run of this server's here: another server's computer, or one with no server label, or of a run gone since
   // (made again under its id or not).
@@ -526,6 +534,29 @@ export async function cleanupProviderOptions(id: string, region: string | undefi
   return providerOptions(id, keys, settings, computers.keyTable ?? KEY_TABLE);
 }
 
+/** The accounts a provider's computers are listed in: the server's own (undefined), and for Archil, with placement by
+ *  region, every other region with exec that this server holds a key for. */
+export function providerRegions(id: string, env: NodeJS.ProcessEnv | undefined, settings: ProviderSettings): (string | undefined)[] {
+  const regions: (string | undefined)[] = [undefined];
+  if (id !== "archil" || !archilRegionsEnabled(env)) return regions;
+  // A runner can die before parking a box. Sweep configured accounts even after a change
+  // of stand-alone region or disk placement. The first pass already covers the current one.
+  const current = archilBoxRegion(settings);
+  for (const region of Object.keys(ARCHIL_S3_URLS)) {
+    if (region !== current && archilHasExec(region) && envValue(env ?? {}, archilKeyEnv(region))) regions.push(region);
+  }
+  return regions;
+}
+
+/** Provider `id` made with this server's keys for `region`'s account, as the sweep lists and ends its computers by it;
+ *  undefined where this server has no such provider or not its keys. */
+export async function serverProvider(id: string, region: string | undefined, deps: Parameters<typeof cleanupProviderOptions>[2] & { readonly store: Pick<JanitorDeps["store"], "computerLedger"> }, remember: (key: string) => void, settings?: ProviderSettings): Promise<ComputerProvider | undefined> {
+  const make = Object.hasOwn(deps.computers.providers, id) ? deps.computers.providers[id] : undefined;
+  if (!make) return undefined;
+  const options = await cleanupProviderOptions(id, region, deps, remember, settings);
+  return options.ok ? make(options.options, { ledger: storeLedger(deps.store.computerLedger, id) }) : undefined;
+}
+
 /** What is left of the prepaid credit of a provider that says it, one line a sweep (provider_credit), so an alert reads it
  *  before the vendor starts no more computers. A read that failed is a line of its own and ends nothing. */
 async function sayCredit(id: string, provider: ComputerProvider, log: (line: string) => void, signal?: AbortSignal): Promise<void> {
@@ -583,24 +614,13 @@ export async function sweepServerComputers(deps: Pick<JanitorDeps, "store" | "co
   };
   for (const entry of computers.kinds.PROVIDERS) {
     if (signal?.aborted) break;
-    const make = Object.hasOwn(computers.providers, entry.id) ? computers.providers[entry.id] : undefined;
-    if (!make) continue;
-    const regions: (string | undefined)[] = [undefined];
+    if (!Object.hasOwn(computers.providers, entry.id)) continue;
     const regional = entry.id === "archil" && archilRegionsEnabled(deps.env);
-    if (regional) {
-      // A runner can die before parking a box. Sweep configured accounts even after a change
-      // of stand-alone region or disk placement. The first pass already covers the current one.
-      const current = archilBoxRegion(providerSettings);
-      for (const region of Object.keys(ARCHIL_S3_URLS)) {
-        if (region !== current && archilHasExec(region) && envValue(deps.env ?? {}, archilKeyEnv(region))) regions.push(region);
-      }
-    }
-    for (const region of regions) {
+    for (const region of providerRegions(entry.id, deps.env, providerSettings)) {
       if (signal?.aborted) break;
       try {
-        const options = await cleanupProviderOptions(entry.id, region, deps, key => secrets?.add(key), providerSettings);
-        if (!options.ok) continue;
-        const provider = await make(options.options, { ledger: storeLedger(store.computerLedger, entry.id) });
+        const provider = await serverProvider(entry.id, region, deps, key => secrets?.add(key), providerSettings);
+        if (!provider) continue;
         const { lifetime, listing, maxLifetimeMs, persistence } = provider.capabilities();
         const eligible = lifetime === "vendor" && persistence === undefined;
         const list = eligible && listing === "scoped" ? provider.listForRecovery?.bind(provider) : undefined;

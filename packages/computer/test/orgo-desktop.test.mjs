@@ -741,3 +741,15 @@ test("the conformance suite's desktop kind on the Windows fake: it passes, the W
 	assert.equal(report.core, "pass");
 	assert.deepEqual(report.cleanup.left, []);
 });
+
+test("Orgo desktops: list says when each computer was made, by Orgo's record, and nothing where the record says none", async () => {
+	for (const os of ["windows", "macos"]) {
+		const { provider, fake } = setup(os);
+		const createdAt = "2026-11-10T00:00:00.000Z";
+		seeded({ fake }, os, { createdAt });
+		const unknown = seeded({ fake }, os, { hex: "ba9876543210" });
+		delete fake.api.computers.get(unknown.ref.id).created_at;
+		const listed = (await provider.list({})).value;
+		assert.deepEqual(listed.map((one) => one.createdAt), [new Date(createdAt), undefined], os);
+	}
+});

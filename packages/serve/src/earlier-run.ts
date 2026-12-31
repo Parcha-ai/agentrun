@@ -36,11 +36,11 @@ export async function notAtRest(store: Pick<Store, "settings">, run: Pick<RunRow
   return kept !== undefined && !kept.ending && !kept.ended ? "earlier_run_saving" : undefined;
 }
 
-/** Whether a last copy of run `id`'s folder did not land (its view's `folder_sync_failed`). */
-async function filesMayBeMissing(store: Pick<Store, "readJournal">, id: string): Promise<boolean> {
+/** What still stands of the last copies of run `id`'s folder that did not land (its view's `folder_sync_failed`). */
+export async function unlandedCopies(store: Pick<Store, "readJournal">, id: string): Promise<ReturnType<typeof unlandedOf>> {
   const journal = store.readJournal(id, { withoutState: true });
   try {
-    if ((await journal.conversation(ROOT_CONVERSATION_ID, BACKGROUND_CONTEXT)) === undefined) return false;
+    if ((await journal.conversation(ROOT_CONVERSATION_ID, BACKGROUND_CONTEXT)) === undefined) return [];
     const notes: { readonly kind?: string; readonly data?: unknown }[] = [];
     let cursor: Parameters<typeof journal.scanEntries>[2];
     do {
@@ -48,7 +48,7 @@ async function filesMayBeMissing(store: Pick<Store, "readJournal">, id: string):
       notes.push(...page.items.filter(({ kind }) => kind === FOLDER_SYNC_FAILED || kind === FOLDER_SYNC_LANDED));
       cursor = page.next;
     } while (cursor !== undefined);
-    return unlandedOf(notes).length > 0;
+    return unlandedOf(notes);
   } finally {
     await journal.close(BACKGROUND_CONTEXT);
   }
@@ -95,7 +95,7 @@ export function earlierRuns({ store, sealKey, signIns, outOfScope }: { readonly 
         throw refused("earlier_run_no_folder", `Run ${id} never had all the files it was started with, so its folder is not taken.`, false);
       }
       if (await holdsPlace(store, id)) throw refused("earlier_run_not_exportable", `Run ${id} can't be exported, so no run can be started from it.`, false);
-      return { run: id, epoch: run.epoch, ...(launch.filesFromRun?.missing || (await filesMayBeMissing(store, id)) ? { missing: true as const } : {}) };
+      return { run: id, epoch: run.epoch, ...(launch.filesFromRun?.missing || ((await unlandedCopies(store, id)).length > 0) ? { missing: true as const } : {}) };
     },
     carried: async (runId, from, sealed) => {
       const cut = await runCutValues({ serverSecrets: () => [], ...(signIns ? { signIns } : {}), sealKey }, store, from.run);

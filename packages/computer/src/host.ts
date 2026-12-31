@@ -425,6 +425,8 @@ export interface HostFacts {
 	 */
 	daemon: "child" | "pid1";
 	isolation: ComputerCapabilities["isolation"];
+	/** Its machines' createdAt is when each was last started, not made (E2B): a listing then says no createdAt. */
+	createdIsStart?: true;
 	/** Who ends a machine at its deadline: the vendor's timer, or the janitor by label. */
 	lifetime: "vendor" | "janitor";
 	/** The vendor's hard cap of a machine's life; the adapter's maxLifetimeMs may only lower it. */

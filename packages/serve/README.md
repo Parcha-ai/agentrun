@@ -5689,6 +5689,34 @@ that files may be missing. The turn's end waits for them as for any save.
 - **Turning it on and off.** Set it on every runner. One that is kept when it is turned off is still taken back, or
   ended at its time.
 
+#### Ending a server's own computers before it is taken down: `agentrun-serve end-computers`
+
+For a server that is being taken down for good, not for use beside a server that goes on: a stopped server's kept,
+paused and still starting computers, and its agents' own, run on, and no other server ends them. Run it with the server's
+store, environment and keys, after its runners have stopped:
+
+```sh
+AGENTRUN_END_OWN_COMPUTERS=1 agentrun-serve end-computers --made-since 2026-01-31T09:30:00Z
+```
+
+- **Off unless allowed.** Without `AGENTRUN_END_OWN_COMPUTERS=1` it lists nothing and ends nothing.
+- **Only this server's.** A computer whose labels name this store's server id ends. One with another server's id, with
+  none, or with labels that can't be read in full is left.
+- **Only what was made since `--made-since`** (a time with its zone, required). Give the time this server's store began:
+  a store copied from another server holds that server's id. A computer made earlier, or whose making can't be read, is
+  left. A making is what the provider lists or what the store recorded, the earlier of the two; where a list says none
+  (E2B's gives the last start) and the store recorded none, the computer is left.
+- **It refuses** while a runner of the store is there, or a claim's hold on a run has not run out.
+- **It saves nothing and reads no file.** A computer with a copied folder is unsaved where its run is still open or is
+  one the store does not know, or its last save failed: counted and said before anything is ended, and left unless you
+  add `--even-unsaved`. A mounted folder is never unsaved.
+- **An agent's own computer** holds what is on its disk, which may be nowhere else: counted by itself, and left unless
+  you add `--agents-own`. `--even-unsaved` does not end it.
+- **Read back.** Each computer is deleted, then gone from the provider's list or stopped. One that was stopped before its
+  delete must be gone, looked for once more a few seconds later; otherwise it failed and its records are kept.
+- What ended leaves the store's records, and its key to the disk is removed. It ends with `ended N, left N, failed N` and
+  a non-zero exit when one failed. Cut half way, run it again. `--data DIR` names the data directory, as for the server.
+
 #### Conversations: one run per sender thread
 
 `conversation: true` makes each request an event in a sender's thread (a chat thread, a ticket, an email chain), and

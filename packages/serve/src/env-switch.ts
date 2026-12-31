@@ -78,8 +78,12 @@ export const OWNED_COMPUTERS_ENV = "AGENTRUN_OWNED_COMPUTERS";
  *  (workspace/computer-kept.ts noteUnsaved). Off, it goes with the run's end. */
 export const KEEP_UNSAVED_ENV = "AGENTRUN_KEEP_UNSAVED_FILES";
 
+/** Allows `agentrun-serve end-computers` (end-computers.ts): off unless set, and no deployed server's template carries it. */
+export const END_OWN_COMPUTERS_ENV = "AGENTRUN_END_OWN_COMPUTERS";
+
 /** What each setting means on, and off where off needs saying: the words a refused value answers. */
 const SWITCHES = {
+  [END_OWN_COMPUTERS_ENV]: ["allow `end-computers` to end this server's computers"],
   AGENTRUN_TOOL_ADMISSION_V1: ["allow tool admission when ready"],
   AGENTRUN_LIVE_USAGE_V1: ["allow live usage when ready"],
   AGENTRUN_TURN_BUDGET_V1: ["allow turn budgets when ready"],
