@@ -13,7 +13,8 @@ import { ONE_PLACE, SHARED } from "../dist/device-kinds/location.js";
 import { holdsPlace } from "../dist/given-place.js";
 import { LIVE_ROUTES, ROUTES } from "../dist/http-routes.js";
 import { liveByKey, liveFromKey, liveKey, liveOverKey, TERMINAL } from "../dist/store/live-place-keys.js";
-import { asOnePlace, endLive, liveRows, liveWords, putLive, sendLive, startLiveSweep, sweepLive, takesLive } from "../dist/live-place.js";
+import { liveRegistration } from "../dist/live-place-tool.js";
+import { asOnePlace, endLive, liveRows, liveWords, putLive, sendLive, startLiveSweep, sweepLive, takesLive, waitLive } from "../dist/live-place.js";
 import { openapiDocument } from "../dist/openapi.js";
 import { answerText } from "../dist/question-answers.js";
 import { callerProof } from "../dist/run-caller.js";
@@ -22,6 +23,7 @@ import { launchBody, readLaunchBody } from "../dist/run-launch.js";
 import { timelineOf } from "../dist/timeline/index.js";
 import { withoutFaux } from "../dist/model.js";
 import { runnerBeside } from "../dist/runner/beside.js";
+import { setHeld } from "../dist/runner/held.js";
 import { besideRunEnv, ofStore, runnerLoop, startRunnerProcess } from "../dist/runner/main.js";
 import { fauxEnvOf } from "../dist/server.js";
 import { askPersonWith } from "../dist/tools.js";
@@ -223,6 +225,250 @@ test("the tool's words: fresh, old and over, by the place's own time", async (t)
   assert.equal(await store.settings.get(liveKey(moment.id)), undefined);
   assert.equal(await put({}, 3_600_001), "over hour");
   assert.equal(await store.settings.get(liveKey(moment.id)), undefined, "a point after the end is kept nowhere");
+});
+
+/** A run whose person shares, and an agent that waits there: one look every 20 ms, on the real clock but for `skew`. */
+async function waiting(t, point = {}) {
+  const { store } = await serve(t, { ...ON, runner: false });
+  const id = `run-waits-${Math.random().toString(36).slice(2)}`;
+  const moment = { id, terminal: false, paused: false, waitsOnPerson: false, awaitingAnswer: false };
+  const rows = [];
+  const state = { skew: 0, looks: 0, off: false };
+  const now = () => Date.now() + state.skew;
+  const last = {};
+  const seen = { settings: store.settings, commands: async (_, after) => (state.looks++, rows.filter((row) => row.id > after)) };
+  await begin(store, id, "token:a", { ...gate({ at: new Date().toISOString(), ...point }), live: true }, now());
+  return {
+    store, id, moment, rows, state, last, now,
+    ask: (ask, more = {}) => waitLive(seen, id, ask, last, { now, lookMs: 20, off: () => state.off, ...more }),
+    write: (more = {}) => void rows.push({ id: rows.length + 1, kind: "steer", takenAt: null, refused: null, ...more }),
+    move: async (to, by = "token:a") => {
+      state.skew += 6_000;
+      assert.equal(await said(putLive(store, moment, by, gate({ ...point, at: new Date().toISOString(), ...to }), now())), "on");
+    },
+    /** That `call` still waits after a few more looks. */
+    async stands(call) {
+      const from = state.looks;
+      assert.equal(await Promise.race([call, until(() => state.looks > from + 3).then(() => "waits")]), "waits");
+    },
+  };
+}
+
+test("a wait is over once they have moved that far from the starting place, or as its time is, and says which", { timeout: 60_000 }, async (t) => {
+  // The exact spot, within 10 m; 0.001 degrees of latitude are about 111 m.
+  const run = await waiting(t, { latitude: 52.51625, longitude: 13.37771, accuracy_m: 10 });
+  assert.match(await run.ask({ moved_m: 100 }), /^The newest, from .*52\.51625/, "nothing was read before it: at once");
+  const call = run.ask({ moved_m: 200 });
+  await run.move({ latitude: 52.51725 });
+  await run.stands(call);
+  await run.move({ latitude: 52.51825 });
+  assert.match(await call, /^They have moved: about 222 m from the starting place, and counting starts again from here\. The newest, from .*52\.51825/);
+  // From where that move was told, not from the place before it.
+  const next = run.ask({ moved_m: 100 });
+  await run.stands(next);
+  run.state.skew += 60_000;
+  assert.match(await next, /^The time ran out: they are not that far from the starting place yet, as far as can be told\. The newest, from .*52\.51825/);
+  // No more than a minute, whatever is asked for; and with no parameter, or none that is a number, at once.
+  const long = run.ask({ wait_s: 3_600 });
+  await run.stands(long);
+  run.state.skew += 60_000;
+  assert.match(await long, /^The time is over\. /);
+  for (const ask of [{}, { moved_m: "far", wait_s: null }]) assert.match(await run.ask(ask), /^The newest|^This is old/);
+  // Not told by less than either place is uncertain by.
+  const blurred = run.ask({ moved_m: 100 });
+  await run.move({ latitude: 52.52025, accuracy_m: 500 });
+  await run.stands(blurred);
+  await run.move({ latitude: 52.52025, accuracy_m: 20 });
+  assert.match(await blurred, /^They have moved: about 222 m/);
+});
+
+test("standing still is no move, though none was asked for and the phone calls its place exact to the metre", { timeout: 60_000 }, async (t) => {
+  const run = await waiting(t, { latitude: 52.51625, longitude: 13.37771, accuracy_m: 0 });
+  await run.ask({ moved_m: 0 });
+  const call = run.ask({ moved_m: 0 });
+  await run.move({});
+  await run.stands(call);
+  run.state.skew += 60_000;
+  assert.match(await call, /^The time ran out: /);
+});
+
+test("the small steps of somebody slow add up over waits that run out or a message ends, and a read that waits for no move starts anew", { timeout: 60_000 }, async (t) => {
+  const run = await waiting(t, { latitude: 52.51625, longitude: 13.37771, accuracy_m: 10 });
+  const step = 0.00036; // about 40 m
+  let latitude = 52.51625;
+  const walks = () => run.move({ latitude: (latitude += step) });
+  const runsOut = async () => {
+    const call = run.ask({ moved_m: 100 });
+    await walks();
+    await run.stands(call);
+    run.state.skew += 60_000;
+    assert.match(await call, /^The time ran out: /);
+  };
+  await run.ask({ moved_m: 100 });
+  await runsOut();
+  await runsOut();
+  const call = run.ask({ moved_m: 100 });
+  await walks();
+  assert.match(await call, /^They have moved: about 120 m from the starting place, and counting starts again from here\. /);
+  // Counted anew from there; a message in between changes nothing.
+  await runsOut();
+  run.write();
+  assert.match(await run.ask({ moved_m: 100 }), /^A message has come/);
+  await runsOut();
+  const next = run.ask({ moved_m: 100 });
+  await walks();
+  assert.match(await next, /^They have moved: about 120 m /);
+  for (const anew of [{}, { wait_s: 0 }]) {
+    await runsOut();
+    await runsOut();
+    await run.ask(anew);
+    await runsOut();
+    await run.ask({});
+  }
+});
+
+test("a sharing that ends and begins anew within one wait, the same person's or another's, is counted from its own first place", { timeout: 60_000 }, async (t) => {
+  const exact = { latitude: 52.51625, longitude: 13.37771, accuracy_m: 10 };
+  for (const by of ["token:a", "token:b"]) await t.test(by, async (t) => {
+    const run = await waiting(t, exact);
+    await run.ask({});
+    const call = run.ask({ moved_m: 100 });
+    await run.stands(call);
+    // The end and the new answer both between two looks: the wait sees no end, only another sharing, 222 m from the old place.
+    run.state.skew += 1_000;
+    await begin(run.store, run.id, by, { ...gate({ ...exact, latitude: 52.51825, at: new Date().toISOString() }), live: true }, run.now());
+    assert.match(await call, /^The newest, from .*52\.51825/, "its first place, and no move");
+    const next = run.ask({ moved_m: 100 });
+    await run.stands(next);
+    await run.move({ latitude: 52.51925 }, by);
+    assert.match(await next, /^They have moved: about 111 m /, "from the new sharing's place");
+  });
+});
+
+test("two calls at once are both answered by the same move or message, and a later one is not told that move again", { timeout: 60_000 }, async (t) => {
+  const run = await waiting(t, { latitude: 52.51625, longitude: 13.37771, accuracy_m: 10 });
+  const both = (ask) => [run.ask(ask), run.ask(ask)];
+  for (const words of await Promise.all(both({ moved_m: 100 }))) assert.match(words, /^The newest, /, "the first reads");
+  const calls = both({ moved_m: 100 });
+  for (const call of calls) await run.stands(call);
+  await run.move({ latitude: 52.51825 });
+  for (const words of await Promise.all(calls)) assert.match(words, /^They have moved: about 222 m /);
+  const later = both({ moved_m: 100 });
+  for (const call of later) await run.stands(call);
+  run.write();
+  for (const words of await Promise.all(later)) assert.match(words, /^A message has come for you/);
+  // One that waits to be read as both begin.
+  run.write();
+  for (const words of await Promise.all(both({ moved_m: 100 }))) assert.match(words, /^A message has come for you/);
+  const last = run.ask({ moved_m: 100 });
+  await run.stands(last);
+  await endLive(run.store, run.moment, "token:a");
+  await last;
+});
+
+test("a rough place tells a move from about a kilometre on", { timeout: 60_000 }, async (t) => {
+  const run = await waiting(t);
+  await run.ask({});
+  const call = run.ask({ moved_m: 50 });
+  // One step of longitude there is about 680 m, less than the place itself is uncertain by.
+  await run.move({ longitude: 13.39 });
+  await run.stands(call);
+  await run.move({ latitude: 52.51, longitude: 13.38 });
+  assert.match(await call, /^They have moved: about 1112 m .*52\.51/);
+});
+
+test("a wait is over at once as the sharing ends, as a message comes and as its call is stopped, and gives no old place", { timeout: 60_000 }, async (t) => {
+  const over = /^The person no longer shares where they are/;
+  const ends = {
+    "the person's own end": (run) => endLive(run.store, run.moment, "token:a"),
+    "its hour": async (run) => void (run.state.skew += 3_600_000),
+    "a server that has it off": async (run) => void (run.state.off = true),
+  };
+  for (const [what, end] of Object.entries(ends)) await t.test(what, async (t) => {
+    const run = await waiting(t);
+    await run.ask({});
+    const call = run.ask({ moved_m: 100 });
+    await run.stands(call);
+    await end(run);
+    for (const words of [await call, await run.ask({ moved_m: 100 })]) {
+      assert.match(words, over, "nor does the next one wait");
+      noNumbers(words);
+    }
+  });
+  await t.test("a message", async (t) => {
+    const run = await waiting(t);
+    const wrote = /^A message has come for you: go by that before you wait again\. The newest, /;
+    // Those the agent read long ago and those refused are no news.
+    run.write({ takenAt: 1 });
+    run.write({ refused: "no" });
+    await run.ask({});
+    const call = run.ask({ moved_m: 100 });
+    await run.stands(call);
+    run.write();
+    assert.match(await call, wrote);
+    const again = run.ask({ moved_m: 100 });
+    await run.stands(again);
+    // Taken before a look sees it, it is one all the same; and one with the sharing's end is told with that.
+    run.write({ takenAt: 1 });
+    assert.match(await again, wrote);
+    run.write();
+    assert.match(await run.ask({ moved_m: 100 }), wrote, "one that waits as the call begins");
+    const last = run.ask({ moved_m: 100 });
+    await run.stands(last);
+    await endLive(run.store, run.moment, "token:a");
+    run.write();
+    assert.match(await last, /The person no longer shares where they are/);
+  });
+  await t.test("its call stopped", async (t) => {
+    const run = await waiting(t);
+    await run.ask({});
+    const stop = new AbortController();
+    const call = run.ask({ moved_m: 100 }, { signal: stop.signal });
+    await run.stands(call);
+    stop.abort();
+    await assert.rejects(call, { name: "AbortError" });
+    await assert.rejects(run.ask({}, { signal: stop.signal }), { name: "AbortError" });
+  });
+});
+
+test("a call the agent's program stops is stopped at its runner too, which is given the call's own signal", async (t) => {
+  const stop = new AbortController(), asked = [];
+  setHeld({ personLocation: async (...given) => { asked.push(given); return "a place"; } });
+  t.after(() => setHeld(undefined));
+  await liveRegistration().execute({ moved_m: 100 }, undefined, { abortSignal: stop.signal });
+  assert.deepEqual(asked.map(([ask, signal]) => [ask, signal === stop.signal]), [[{ moved_m: 100 }, true]]);
+});
+
+test("an agent that waits for a move is answered through its runner, no row or log line has a place or the metres, and a stop ends the wait", { timeout: 300_000 }, async (t) => {
+  const lines = [];
+  const log = (line) => void lines.push(String(line));
+  for (const stream of [process.stdout, process.stderr]) {
+    const write = stream.write.bind(stream);
+    t.mock.method(stream, "write", (chunk, ...rest) => { log(chunk); return write(chunk, ...rest); });
+  }
+  const { api, start } = await setup(t, { ...ON, log, childRuns: { log } });
+  const run = await start({ ...live, exact: true });
+  await run.share({ latitude: 52.51673, longitude: 13.37791, accuracy_m: 37 });
+  await run.works();
+  await run.step("look");
+  await run.step("wait");
+  const reads = async (kind) => (await run.rows()).rows.filter((row) => row.kind === kind && row.tool_name === "person_location").length;
+  await until(async () => (await reads("tool_use")) === 2, LONG_MS);
+  assert.equal(await reads("tool_result"), 1, "it waits");
+  // About 153 m on.
+  await on(run.put({ latitude: 52.51811, longitude: 13.37791, accuracy_m: 37, at: at(10) }));
+  await until(async () => (await reads("tool_result")) === 2, 30_000);
+  await run.step("wait");
+  await until(async () => (await reads("tool_use")) === 3, LONG_MS);
+  assert.equal((await api("POST", `/runs/${run.id}/stop`)).status, 200);
+  // Within seconds, though the wait has nearly its whole minute to go.
+  await until(async () => (await run.view()).status !== "working", 10_000);
+  await over(run.put({ at: at(50) }), "stop");
+  const { rows } = await run.rows();
+  const numbers = /52\.51|13\.37|153 m|have moved/;
+  noNumbers(JSON.stringify(rows.filter((row) => row.kind !== "user_message")), numbers);
+  assert.ok(lines.some((line) => line.includes(run.id)), "the log is heard");
+  noNumbers(lines.join("\n"), numbers);
 });
 
 test("one begun from an older place is their last known place until a new one comes", async (t) => {
@@ -433,6 +679,36 @@ test("an answer that shares names the question it answers, or it is refused; sen
   const late = await send({});
   assert.deepEqual([late.status, late.body.error?.details?.reason], [412, "question_not_pending"], JSON.stringify(late.body));
   assert.equal(await run.kept(), undefined);
+});
+
+test("a device that has a new place only every 16 minutes and sends the last one again in between: it goes on, and the agent is told how old the place is", { timeout: 120_000 }, async (t) => {
+  const { start, store } = await setup(t);
+  const run = await start(live);
+  const first = at();
+  await run.share({ at: first });
+  await run.works();
+  let last = { at: first };
+  const words = () => liveWords(store, run.id, Date.now());
+  const later = async (minutes) => {
+    await run.pass(minutes * 60_000);
+    await sweepLive(store, Date.now());
+    assert.ok(await run.kept(), "not swept");
+  };
+  // Three times within the hour that a sharing has.
+  for (const latitude of [52.51, 52.5, 52.49]) {
+    for (const minutes of [5, 5, 4]) {
+      await later(minutes);
+      if (minutes === 4) assert.match(await words(), /^This is old: it is from 14 min ago and nothing newer has come, so they may be elsewhere now\. /);
+      await on(run.put(last));
+    }
+    assert.match(await words(), /^This is old: it is from 14 min ago/, "the same place again is no newer");
+    await later(2);
+    last = { latitude, at: new Date(Date.parse(last.at) + 1_000).toISOString() };
+    await on(run.put(last));
+    const now = await words();
+    assert.match(now, /^The newest, from \d+ s ago: /);
+    assert.ok(now.includes(`latitude ${latitude},`), now);
+  }
 });
 
 test("each end is for good: the answer done, failed, stopped, cancelled, silence, the person's own, and the run deleted", { timeout: 240_000 }, async (t) => {

@@ -1869,6 +1869,8 @@ class SqliteStore implements Store, LeaseStore {
             const startBy = status === "sent" ? change.startBy : undefined;
             const reason = "reason" in change ? change.reason : undefined;
             set.push(["status", status], ["retry_at", settledFiringTime(status, startBy)], ["waits_on", null], ["reason", reason ?? null], ["attempts", 0]);
+            // A later release of a host receipt has its own trigger.failed notification.
+            if (status === "failed") set.push(["notified", null]);
             if (startBy === undefined) set.push(["attrs", null]);
             if (startBy === undefined || !("keepsPayload" in change)) set.push(["payload", null]);
           } else if ("notified" in change) {
@@ -1924,6 +1926,14 @@ class SqliteStore implements Store, LeaseStore {
              AND trigger_id IN (${ownWakes}) ORDER BY retry_at, ${d.firingOrder}`,
           ...(runId === undefined ? [] : [runId]),
         )).map(firingOf),
+      teamAtHost: async () =>
+        (await db.all<FiringRecord>(
+          `SELECT ${FIRING_COLUMNS} FROM trigger_firings WHERE status = 'sent' AND retry_at IS NOT NULL AND COALESCE(notified, 0) = 0
+             AND trigger_id IN (SELECT t.id FROM triggers t WHERE ${startLead} IS NOT NULL) ORDER BY retry_at, ${d.firingOrder}`,
+        )).map(firingOf),
+      teamWindowSeen: (triggerId, key, startBy) =>
+        db.write([{ sql: `UPDATE trigger_firings SET notified = 1 WHERE trigger_id = ? AND key = ? AND status = 'sent' AND retry_at = ?`,
+          params: [triggerId, key, startBy] }]).then(() => undefined),
       wakesBack: (clockNow) =>
         db.write([{ sql: `UPDATE trigger_firings SET status = 'due', run_id = NULL, retry_at = NULL WHERE status = 'sent' AND retry_at < ? AND run_id IS NOT NULL
              AND trigger_id IN (${ownWakes})`, params: [clockNow] }]).then(() => undefined),

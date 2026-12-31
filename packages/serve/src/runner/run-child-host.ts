@@ -93,6 +93,7 @@ import { isFinalRunState } from "../store/run-states.js";
 import type { Workspace } from "../workspace/workspace.js";
 import { keptKeyOf } from "../workspace/computer-kept.js";
 import { keptBefore } from "./kept-folder.js";
+import type { StartingPlace } from "../live-place.js";
 import { readsLive } from "../live-place-tool.js";
 import { waitEndedKey, waitEndedWriter } from "../browser-wait-ended.js";
 import { browserHoldKey, browserHoldWriter } from "../browser-hold.js";
@@ -1467,6 +1468,7 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
   const mailbox = async (name: string) => EMAIL_TOOLS.includes(name) && mayUse(name) && (await emailMode()) === "account";
   let accountGate: HeldCallCheck | undefined;
   let wakeLine: Promise<void> = Promise.resolve();
+  const startingPlace: StartingPlace = {};
   let claimedComputer: (ClaimComputer & { readonly offload?: OffloadComputers }) | undefined;
   let teamLine: Promise<void> = Promise.resolve();
   const accountCall = async (name: string, input: unknown, callId: unknown, execute: (args: Record<string, unknown>) => Promise<ToolExecutionResult>, signals?: readonly AbortSignal[]) => {
@@ -1881,9 +1883,12 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
       teamLine = call.then(() => undefined, () => undefined);
       return call;
     },
-    personLocation: async () => {
+    personLocation: async (ask, signal) => {
       if (!readsLive(launch, granted)) throw new ClaimRefused("This run reads no place.");
-      return (await import("../live-place.js")).liveWords(store, claim.runId, Date.now(), deps.serverFacts?.()?.livePlaces !== true);
+      const signals = [reads.signal, signal].filter((one) => one instanceof AbortSignal);
+      return (await import("../live-place.js")).waitLive(store, claim.runId, isObject(ask) ? ask : {}, startingPlace, {
+        off: () => deps.serverFacts?.()?.livePlaces !== true, ...(signals.length ? { signal: AbortSignal.any(signals) } : {}),
+      });
     },
     offloadOffered: async () => mayUse(OFFLOAD_TOOL) && offloadOn(deps.env),
     offloadCall: async (input, callId, signal, say) => {
