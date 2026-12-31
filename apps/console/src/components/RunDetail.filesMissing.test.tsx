@@ -3,6 +3,7 @@ import { createRoot } from "react-dom/client";
 import { afterEach, describe, expect, it } from "vitest";
 import { RunDetail } from "@/components/RunDetail";
 import { messageFeatures, runFixture } from "@/fixtures";
+import { when } from "@/lib/format";
 import type { Run } from "@/lib/v2";
 import { golden } from "@/share/fixtures/golden";
 import { ShareView } from "@/share/ShareView";
@@ -35,6 +36,8 @@ describe("a run whose last files could not be saved", () => {
     const host = page(name, tab, { folder_sync_failed: failed });
     expect(runFixture(name).run.status).toBe(status);
     expect([...host.querySelectorAll(notice)].map((n) => n.textContent)).toEqual([expect.stringContaining(failed.message)]);
+    // Its time in the page's own form, as the header's.
+    expect(host.querySelector(`${notice} .font-mono`)?.textContent).toBe(when(failed.at));
   });
   it("is not said of a run whose files were saved", () => {
     expect(page("run.with-files", "files", { folder_sync_failed: undefined }).querySelector(notice)).toBeNull();

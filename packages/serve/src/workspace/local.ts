@@ -35,7 +35,7 @@ import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { constants, type Stats } from "node:fs";
 import { access, type FileHandle, link, lstat, mkdir as makeDir, open, readdir, realpath, rename, rmdir, unlink } from "node:fs/promises";
-import { basename, dirname, join } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, sep } from "node:path";
 import { Worker } from "node:worker_threads";
 import type { MountSpec } from "@parcha/agentrun-computer";
 import { type AttachableComputer, attachedWorkspace, checkReadBack, type MountCheck, noProcesses } from "./attach.js";
@@ -48,11 +48,14 @@ import {
   type WorkspaceErrorCode,
 } from "./workspace.js";
 import { serveFile } from "../serve-file.js";
+import { syncDir } from "../server-fs.js";
 
 const { O_APPEND, O_CREAT, O_DIRECTORY, O_EXCL, O_NOFOLLOW, O_NONBLOCK, O_RDONLY, O_RDWR, O_WRONLY } = constants;
 const LINUX = process.platform === "linux";
 /** How a folder on the way is opened: as a folder, never through a link (a link there fails ENOTDIR or ELOOP). */
 const DIR_FLAGS = O_RDONLY | O_DIRECTORY | O_NOFOLLOW;
+/** A folder on the way to the root (Linux's O_PATH): it need only be one this user may enter, not one it may list. */
+const WAY_FLAGS = 0o10000000 | O_DIRECTORY | O_NOFOLLOW;
 /** After the process it ran exits, how long exec waits for its output pipes to close before it closes them itself (a
  *  process that left the group can hold them). */
 const PIPE_GRACE_MS = 500;
@@ -102,6 +105,10 @@ export type LocalWorkspaceOptions = {
   /** A test's hook: called each time a folder below the root is held, with its path, before anything is done in it:
    *  where another process's swap of that folder for a link would land. */
   readonly onHeld?: (abs: string) => void | Promise<void>;
+  /** A folder above the root (the server's data folder), from which the root is walked to name by name at every use, each
+   *  opened through the one before it: a link at any of them, the root's own included, is ESCAPE. Absent: the root's
+   *  links are resolved once, as the machine's owner set them up. */
+  readonly under?: string;
 };
 
 /** How names below the root are reached: the root's real path, whether through /proc/self/fd, and the test's hook. */
@@ -237,14 +244,76 @@ class LocalWorkspace implements Workspace {
     return work instanceof LocalWorkspace ? work.#root : undefined;
   }
 
-  /** The root, its links resolved once (the root itself is trusted; nothing below it is), held open. */
+  /** The root, its links resolved once (the root itself is trusted; nothing below it is), held open. With `under`, that
+   *  folder is the trusted one, and the root is walked to from it. */
   async #openRoot(): Promise<Held> {
+    const { under } = this.#options;
+    if (under !== undefined) return this.#walked(under, false);
     try {
       this.#reach ??= { root: await realpath(this.#root), procFd: this.#options.procFd ?? LINUX, ...(this.#options.onHeld ? { onHeld: this.#options.onHeld } : {}) };
       return new Held(await open(this.#reach.root, DIR_FLAGS), this.#reach.root, this.#reach);
     } catch (error) {
       throw new WorkspaceError("UNAVAILABLE", `the workspace's folder ${this.#root} is not there`, { cause: error });
     }
+  }
+
+  /** The root walked to from `under`, held open. `make`: the folders that are not there are made, private. */
+  async #walked(under: string, make: boolean): Promise<Held> {
+    const gone = (cause: unknown) => new WorkspaceError("UNAVAILABLE", `the workspace's folder ${this.#root} is not there`, { cause });
+    try {
+      this.#reach ??= { root: await realpath(under), procFd: this.#options.procFd ?? LINUX, ...(this.#options.onHeld ? { onHeld: this.#options.onHeld } : {}) };
+    } catch (error) {
+      throw gone(error);
+    }
+    const names = relative(under, this.#root).split(sep);
+    if (names.includes("..") || isAbsolute(names[0]!)) throw new WorkspaceError("REFUSED", `the workspace's folder ${this.#root} is not under ${under}`);
+    const way = this.#reach.procFd ? WAY_FLAGS : DIR_FLAGS;
+    let dir = new Held(await open(this.#reach.root, way).catch((error: unknown) => Promise.reject(gone(error))), this.#reach.root, this.#reach);
+    try {
+      for (const [i, name] of names.entries()) {
+        const opened = async (): Promise<FileHandle> => dir.open(name, i === names.length - 1 ? DIR_FLAGS : way);
+        const handle = await opened().catch(async (error: unknown) => {
+          if (make && errno(error) === "ENOENT") {
+            await dir.confirm("");
+            await makeDir(dir.at(name), 0o700).catch((making: unknown) => (errno(making) === "EEXIST" ? undefined : Promise.reject(making)));
+            await syncDir(dir.self);
+            return opened();
+          }
+          throw error;
+        }).catch(async (error: unknown) => {
+          const code = errno(error);
+          const stats = code === "ENOTDIR" || code === "ELOOP" ? await lstatOrNot(dir.at(name)).catch(() => undefined) : undefined;
+          if (code === "ELOOP" || stats?.isSymbolicLink()) throw new WorkspaceError("ESCAPE", `${relative(this.#reach!.root, join(dir.abs, name))} is a symbolic link, and a run's folder is never opened through one`, { cause: error });
+          throw gone(error);
+        });
+        let next: Held;
+        try {
+          next = await dir.hold(handle, name);
+        } catch (error) {
+          await handle.close().catch(() => undefined);
+          throw error;
+        }
+        await dir.handle.close();
+        dir = next;
+      }
+      return dir;
+    } catch (error) {
+      await dir.handle.close().catch(() => undefined);
+      throw error;
+    }
+  }
+
+  /** `under`'s walk to the root, making what is not there. */
+  async made(under: string): Promise<void> {
+    await (await this.#walked(under, true)).handle.close();
+  }
+
+  /** `fn` given folder `path` ("" for the root) by a name that stays that folder's while it runs, and the names in it.
+   *  `make`: the folders on the way are made. */
+  inFolder<T>(path: string, fn: (folder: FolderAt) => Promise<T>, make = false): Promise<T> {
+    const segments = path === "" ? [] : path.split("/");
+    if (segments.some((name) => name === "" || name === "." || name === ".." || name.includes("\0"))) throw new WorkspaceError("REFUSED", `${show(path)} is not a path inside the folder`, { path });
+    return this.#in(path, segments, segments.length, (dir) => dir.confirmed(path, () => fn({ self: dir.self, at: (name) => dir.at(name) })), { make });
   }
 
   /** The segments of `path`, which must name something below the root, not the root itself. */
@@ -508,10 +577,11 @@ class LocalWorkspace implements Workspace {
     const { rules, timeMs } = grepRules(pattern, options);
     const from = options.path ?? "";
     const segments = relativeSegments(from);
+    const { under } = this.#options;
     // Off /proc/self/fd the worker opens each entry through no link below the root, as a read does (grep-worker.ts).
     const search = async (dir: Held, rel: string, only?: string): Promise<GrepResult> => {
       await dir.confirm(from);
-      return searchInWorker({ ...rules, dir: dir.self, rel, procFd: dir.reach.procFd, root: dir.reach.root, ...(only === undefined ? {} : { only }) }, timeMs);
+      return searchInWorker({ ...rules, dir: dir.self, rel, procFd: dir.reach.procFd, root: dir.reach.root, ...(under === undefined ? {} : { base: relative(under, this.#root).split(sep).join("/") }), ...(only === undefined ? {} : { only }) }, timeMs);
     };
     if (segments.length === 0) return this.#in(from, segments, 0, (root) => search(root, ""));
     return this.#in(from, segments, segments.length - 1, async (parent) => {
@@ -708,6 +778,16 @@ class LocalWorkspace implements Workspace {
  *  `options` are a test's: the path-resolving branch forced, and a hook where a swap would land. */
 export const localWorkspace = (root: string, options: LocalWorkspaceOptions = {}): Workspace => new LocalWorkspace(root, options);
 
+/** A folder held open, as a path a call can take: itself, and entry `name` of it. */
+export type FolderAt = { readonly self: string; at(name: string): string };
+
+/** The folders at and below `root`, each reached from it name by name, never through a link (LocalWorkspace.inFolder).
+ *  `under`: LocalWorkspaceOptions'. */
+export const foldersOf = (root: string, options: LocalWorkspaceOptions = {}): Pick<LocalWorkspace, "inFolder"> => new LocalWorkspace(root, options);
+
+/** Folder `folder` below `data` made where it is not there, walked to name by name: a link on the way is ESCAPE. */
+export const makeFolderUnder = (data: string, folder: string): Promise<void> => new LocalWorkspace(folder, { under: data }).made(data);
+
 /** Each Workspace that is another's files with more refused (run-tools.ts agentsShut), by the one it narrows. */
 const narrowed = new WeakMap<Workspace, Workspace>();
 
@@ -732,12 +812,13 @@ const REMOVE_STARTS = 5;
  *  that is not there is already gone. One a swap changed under the removal (a folder in it moved, a link in its place)
  *  is not: the removal throws (never `force`, which would take that for a folder already gone), and the next one
  *  finishes it. Where something was not there any more, the next one is this call's own, from the look on, up to
- *  REMOVE_STARTS in all. */
-export async function removeFolderHeld(folder: string): Promise<void> {
+ *  REMOVE_STARTS in all. The walk begins at `under` (the server's data folder), so a link above the folder is not followed
+ *  either, nor one in the folder's own place (ESCAPE). */
+export async function removeFolderHeld(folder: string, under: string): Promise<void> {
   for (let start = 1; ; start++) {
     if (!(await lstat(folder).then(() => true, (error: unknown) => (errno(error) === "ENOENT" ? false : Promise.reject(error))))) return;
     try {
-      return await new LocalWorkspace(dirname(folder), {}).remove(basename(folder), { recursive: true });
+      return await new LocalWorkspace(under, {}).remove(relative(under, folder).split(sep).join("/"), { recursive: true });
     } catch (error) {
       // What another process removed meanwhile (a run that has just ended clears its own files) is what was asked for.
       if (!(error instanceof WorkspaceError && error.code === "NOT_FOUND") || start === REMOVE_STARTS) throw error;

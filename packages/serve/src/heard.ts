@@ -6,6 +6,8 @@
 //   - a trigger's firing whose words come from outside (a webhook body, a Slack or GitHub event): a trigger's input,
 //     with its source, never the user's;
 //   - any other message the server wrote (a raised cap's follow-up, an approval's resume): left out.
+import { withoutPersonDay } from "./person-day.js";
+import { withoutOtherwise } from "./questions.js";
 import { type EntryLike, isUserEntry, type MessageOrigin, originMatcher } from "./timeline/index.js";
 
 /** One message as the grader reads it: its text, and `source` when a trigger sent it and not its owner. */
@@ -15,7 +17,7 @@ type Obj = Record<string, unknown>;
 const isObject = (value: unknown): value is Obj => typeof value === "object" && value !== null && !Array.isArray(value);
 
 /** A user message's text parts, joined as the timeline joins them: an image or a file the message carries is no words. */
-const textOf = (message: unknown): string => {
+export const textOf = (message: unknown): string => {
   const content = isObject(message) ? message.content : undefined;
   const blocks = typeof content === "string" ? [{ type: "text", text: content }] : Array.isArray(content) ? content.filter(isObject) : [];
   return blocks.filter((block) => block.type === "text").map((block) => String(block.text ?? "")).join("\n").trim();
@@ -23,9 +25,9 @@ const textOf = (message: unknown): string => {
 
 /** What a message of `origin` is to the grader, from its text `text`; undefined for the server's own. */
 function heardOf(origin: MessageOrigin | undefined, text: string): Heard | undefined {
-  if (origin === undefined) return { text };
-  if (origin.kind === "trigger") return origin.owner ? { text } : { text, source: origin.source };
-  return origin.reason === "approval_declined" ? { text: origin.said.trim() } : undefined;
+  if (origin === undefined) return { text: withoutOtherwise(withoutPersonDay(text)) };
+  if (origin.kind === "trigger") return origin.owner ? { text } : { text: withoutOtherwise(text), source: origin.source };
+  return origin.reason === "approval_declined" ? { text: withoutPersonDay(origin.said.trim()) } : undefined;
 }
 
 /** A run's hearing: each entry of its stream noted in order (a snapshot sends them again, which changes nothing). */

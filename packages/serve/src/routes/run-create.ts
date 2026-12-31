@@ -2,6 +2,7 @@ import type { IncomingMessage } from "node:http";
 import { isDeepStrictEqual } from "node:util";
 import type { RunOrigin } from "../agent-rows.js";
 import { type AgentEntry, externalKey, makeRevision, type SaveStamp } from "../agents-store.js";
+import { BROWSER_SENDS_HEADER } from "../browser-sends.js";
 import { paneIssues } from "../attach-clis.js";
 import { ApiError, type InputIssue, invalid } from "../errors.js";
 import { runRevision } from "../default-tools.js";
@@ -17,6 +18,7 @@ import { refuseExistingComputerWhileEarlierRunner, refuseFilesFromRunWhileEarlie
 import { EGRESS_SERVER_ONLY, RUN_EGRESS_OPEN, runEgressIssues, runEgressOf } from "../run-egress.js";
 import { noRunToken, notListed } from "../existing-computer-start.js";
 import { heldEgressOf, idempotencyMismatch as mismatch, inlineAgentOf, type StartDeps, type StartedRun, startInline, type StartOptions } from "../runs-over-store.js";
+import { type Starter, takeZone } from "../person-zone.js";
 import { stepMarks, stepNow } from "../step-marks.js";
 import type { runOfOrigin } from "../store-reads/runs.js";
 import { type ViewDeps, viewOverStore } from "../store-view.js";
@@ -149,6 +151,12 @@ export function runCreateRoutes<Handed extends Parameters<typeof handedSecretVal
     return { location: `/v2/runs/${first.runId}`, "idempotent-replayed": "true" };
   }
 
+  /** A start's body without the zone it names, and the person of that zone. */
+  const starterOf = (sent: Json): { body: Json; person?: Starter } => {
+    const { body, zone } = takeZone(sent);
+    return { body, ...(zone !== undefined ? { person: { zone, at: new Date() } } : {}) };
+  };
+
   async function runBody(req: IncomingMessage, agent: "saved" | "inline"): Promise<Json> {
     const body = await bodyOf(req);
     // Check the caller before idempotency, including on a retry. A server token can act for a named person.
@@ -204,7 +212,7 @@ export function runCreateRoutes<Handed extends Parameters<typeof handedSecretVal
 
   async function startCreatedRun(req: IncomingMessage, agentId: string, deviceBackend = false) {
     const entry = await needRunnableAgent(agentId);
-    const raw = await runBody(req, "saved");
+    const { body: raw, person } = starterOf(await runBody(req, "saved"));
     // A run that asks to learn with its own settings spends its own key, all its learning work with it, bounded by its own
     // cap and learning's runaway bound past it (learning-work.ts learningCeilingOf):
     // asked with no model_key or no max_cost_usd of its own, nothing starts and nothing is stored. On a server whose
@@ -243,7 +251,9 @@ export function runCreateRoutes<Handed extends Parameters<typeof handedSecretVal
         const seal = startSeal(secrets);
         // What the server writes of the start (its input, which the run's title is read from) is cut of what it hands.
         const cut = cutStart(rest, handedSecretValues(secrets));
-        return targets.start(firing.target, cut.input, firing.trigger, firing.from, firing.title, firing.previous, { body: cut, admittedAt: firing.admittedAt, ...(firing.told !== undefined ? { told: firing.told } : {}), ...(seal ? { sealed: seal } : {}), ...carriedOf(secrets), ...fetchGroupStart(req) });
+        // Only a handed start distinguishes the operator's explicit "none" from an omitted header. Neither is stored.
+        const limits = { ...fetchGroupStart(req), ...(req.headers[BROWSER_SENDS_HEADER] === "none" ? { browserSends: "none" as const } : {}) };
+        return targets.start(firing.target, cut.input, firing.trigger, firing.from, firing.title, firing.previous, { body: cut, admittedAt: firing.admittedAt, ...(firing.told !== undefined ? { told: firing.told } : {}), ...(seal ? { sealed: seal } : {}), ...carriedOf(secrets), ...limits });
       }, { deviceBackend });
       if (run.replayed && body.host_scope !== undefined &&
           !isDeepStrictEqual((await launchOf(store, run.run_id))?.hostScope, body.host_scope)) {
@@ -272,7 +282,7 @@ export function runCreateRoutes<Handed extends Parameters<typeof handedSecretVal
       const seal = startSeal(secrets);
       // What the server writes of the start (its input, which the run's title is read from) is cut of what it hands; the
       // idempotency fingerprint stays the body's as sent.
-      const run = await startRunOf(entry, cutStart(body, handedSecretValues(secrets)), { ...(origin ? { origin } : {}), ...(seal ? { sealed: seal } : {}), ...carriedOf(secrets), ...fetchGroupStart(req), still: stillOf(req, origin), ...(guardLater ? { learningNeedsCap: true as const } : {}), ...(byServerToken(req) ? { serverToken: true as const } : {}) });
+      const run = await startRunOf(entry, cutStart(body, handedSecretValues(secrets)), { ...(person ? { person } : {}), ...(origin ? { origin } : {}), ...(seal ? { sealed: seal } : {}), ...carriedOf(secrets), ...fetchGroupStart(req), still: stillOf(req, origin), ...(guardLater ? { learningNeedsCap: true as const } : {}), ...(byServerToken(req) ? { serverToken: true as const } : {}) });
       // EXPERIMENTAL: a pane start that found its agent's live pane (an agent has one) answers it, as it is: 200, its view
       // and `existing`. Nothing was started, so nothing of this request's input is in it.
       if (run.existing) return { status: 200, body: { ...(await viewOverStore(store, run.id, viewDepsFor(linkOrigin(req)))), existing: true }, headers: { location: `/v2/runs/${run.id}` } };
@@ -287,7 +297,8 @@ export function runCreateRoutes<Handed extends Parameters<typeof handedSecretVal
    *  Its first run makes the agent, a version's first run its revision; a later run of the version reuses both
    *  (runs-over-store startInline). The answer is POST /agents/{agent_id}/runs' own: 202 and the run. */
   async function startInlineRun(req: IncomingMessage) {
-    const { body, handed } = handedLaunchSecrets(await runBody(req, "inline"), handedBy(req));
+    const { body: given, person } = starterOf(await runBody(req, "inline"));
+    const { body, handed } = handedLaunchSecrets(given, handedBy(req));
     // Its create's step mark (step-marks.ts) holds the body's checks, the inline agent and revision work and the start, as
     // startRunOf's holds a stored agent's.
     const at = stepNow();
@@ -297,16 +308,16 @@ export function runCreateRoutes<Handed extends Parameters<typeof handedSecretVal
     const scope = scopeOf();
     // A scoped POST /runs is served only for an agent given inline by its external reference.
     if (scope.workspace !== undefined && external === undefined) throw new ApiError("forbidden", "A workspace starts an inline run with an external reference.", { details: { reason: "not_scoped" } });
-    const given = { definition, ...(skills !== undefined ? { skills } : {}), ...(note !== undefined ? { note } : {}) };
+    const inlined = { definition, ...(skills !== undefined ? { skills } : {}), ...(note !== undefined ? { note } : {}) };
     const issues: InputIssue[] = [
       ...externalIssues(external),
       ...(pinned !== undefined ? [{ field: "revision", reason: "not_allowed", message: "An inline run pins no revision: it runs the revision of its external version.", fix: "Remove revision." }] : []),
       // An inline run's learning is "use" or absent: only a run of a stored agent asks to learn with its own settings.
       ...(isObject(run.learning) ? [{ field: "learning", reason: "not_an_option", message: `An inline run's learning is "${RUN_LEARNING_USE}" or absent: only a run of a stored agent (POST /agents/{agent_id}/runs) asks to learn with its own settings.`, fix: `Send learning "${RUN_LEARNING_USE}", or none.` }, ...runBodyIssues({ ...run, learning: RUN_LEARNING_USE })] : runBodyIssues(run)),
-      ...inlineDefinitionIssues(given, harnesses),
+      ...inlineDefinitionIssues(inlined, harnesses),
     ];
     if (issues.length) throw invalid(issues);
-    const checked = checkDefinitionBody(given, { harnesses });
+    const checked = checkDefinitionBody(inlined, { harnesses });
     const made = makeRevision(checked.definition, checked.skills ?? {}, checked.note);
     // A version's first run is its save: refused where POST /agents refuses the definition (one this host can never run),
     // its MCP tools pinned as a save pins them (a server down keeps the agent's current pin when this version grants nothing
@@ -350,7 +361,7 @@ export function runCreateRoutes<Handed extends Parameters<typeof handedSecretVal
       const secrets = await handed(mapped ? ((await store.agents.workspace(mapped.id)) ?? null) : undefined);
       const seal = startSeal(secrets);
       // What the server writes of the start (its input, which the run's title is read from) is cut of what it hands.
-      const started = await startInline(store, startDepsFor(run), inline, cutStart(run, handedSecretValues(secrets)), { ...(origin ? { origin } : {}), ...(seal ? { sealed: seal } : {}), ...carriedOf(secrets), ...fetchGroupStart(req), still: stillOf(req, origin), ...scope, ...(agentless ? { agentless } : {}) });
+      const started = await startInline(store, startDepsFor(run), inline, cutStart(run, handedSecretValues(secrets)), { ...(person ? { person } : {}), ...(origin ? { origin } : {}), ...(seal ? { sealed: seal } : {}), ...carriedOf(secrets), ...fetchGroupStart(req), still: stillOf(req, origin), ...scope, ...(agentless ? { agentless } : {}) });
       if (started.state === "queued") {
         const mark = stepMarks(started.id, log);
         mark("run.create", at);

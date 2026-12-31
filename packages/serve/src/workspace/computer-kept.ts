@@ -56,6 +56,7 @@ import { createHash } from "node:crypto";
 import { type ComputerProvider, connectOf, DAEMON_METHODS, type MountKind, type ProviderEntry } from "@parcha/agentrun-computer";
 import { type Claim, FINAL_STATES, KEPT_PREFIX, RUNNER_STALE_MS, type Runners, type RunRow, type Settings, type Store } from "../store/index.js";
 import type { DialHandover } from "../dial-handover.js";
+import { logLine } from "../print.js";
 import { type KeptEndDecision, keptEvents } from "./run-computer-event.js";
 
 /** The daemon methods this server may call, as a kept row records them (Kept.methods). */
@@ -162,14 +163,124 @@ export async function parkedAtCap(settings: Pick<KeptSettings, "get">, runId: st
   return JSON.stringify(note) === JSON.stringify(capKeepOf(kept));
 }
 
-/** Whether `kept` stays for the run's follow-up although its turn is over: the run parked at its cap on this keep, and a
- *  person then stopped it (a stop is no cancel: a raise continues the run), or its follow-up opened it again already and
- *  no claim holds it yet (the stop's end may read it so). Such a keep ends at its own time, as any keep does. A read
- *  that fails answers false. */
-export async function keptForRaise(settings: Pick<KeptSettings, "get">, run: RunRow | undefined, runId: string, kept: Kept): Promise<boolean> {
-  if (!run || run.purgedAt != null || run.startedAt !== kept.started || !((run.state === "running" && run.runner === null) || (run.state === "stopped" && run.outcome === "stopped"))) return false;
-  return parkedAtCap(settings, runId, kept);
+/** How many computers an agent's ended runs keep at once for files that were not saved. */
+export const UNSAVED_KEEPS = 3;
+const UNSAVED_PREFIX = "computer_unsaved_keep:";
+const unsavedKeepsOf = (agentId: string): string => `${UNSAVED_PREFIX}${agentId}:`;
+/** The settings key of the note a run's end leaves beside its kept row where its folder's last save failed: the computer
+ *  holds the only copy of those files, and the run's next message takes it back and saves them. Its own key, as
+ *  capKeepKeyOf's; under its agent's, so an agent's are counted. */
+export const unsavedKeepKeyOf = (agentId: string, runId: string): string => `${unsavedKeepsOf(agentId)}${runId}`;
+type RunOf = { readonly agentId: string; readonly runId: string };
+
+/** The place a kept computer takes of its workspace's (UNSAVED_KEEPS_IN_WORKSPACE); `workspace` null: the server's own. */
+const PLACE_PREFIX = "computer_unsaved_place:";
+const placesOf = (workspace: string | null): string => `${PLACE_PREFIX}${createHash("sha256").update(workspace ?? "").digest("hex").slice(0, 32)}:`;
+/** `sealed`: what the run's launch held sealed as its turn ended (base64, "" for nothing), which the end then erases: a
+ *  save made later is cut of it as the run's own were. It goes with the note. */
+type UnsavedNote = { readonly id: string; readonly epoch: number; readonly until: number; readonly since: number; readonly place: string; readonly sealed: string };
+
+/** Leaves that note for `kept`, under `claim`: false where the agent has UNSAVED_KEEPS already. One whose keep is past its
+ *  time counts no more, whatever failed to take it off. `now`: the store's clock. */
+export async function noteUnsaved(settings: Pick<KeptSettings, "all" | "putIfAbsent" | "removeIf">, { agentId, runId }: RunOf, kept: Kept, now: number, claim?: Claim): Promise<boolean> {
+  const prefix = unsavedKeepsOf(agentId);
+  const key = unsavedKeepKeyOf(agentId, runId);
+  for (const row of await settings.all({ prefix })) {
+    const until = (row.value as { until?: unknown } | null)?.until;
+    if (row.key === key || typeof until !== "number" || until <= now) await settings.removeIf(row.key, row.value);
+  }
+  const note = capKeepOf(kept);
+  return JSON.stringify(await settings.putIfAbsent(key, note, { prefix, limit: UNSAVED_KEEPS }, claim)) === JSON.stringify(note);
 }
+
+/** The runs whose computer is kept for files that were not saved, the one that goes first at the front. */
+export async function unsavedRuns(settings: Pick<KeptSettings, "all">): Promise<string[]> {
+  const until = (value: unknown): number => Number((value as { until?: unknown } | null)?.until ?? 0);
+  return (await settings.all({ prefix: UNSAVED_PREFIX })).sort((a, b) => until(a.value) - until(b.value)).map(({ key }) => key.slice(key.lastIndexOf(":") + 1));
+}
+
+/** Since when `kept` is kept for unsaved files, by the note at `key`; from its end where the note says none. */
+export async function unsavedSince(settings: Pick<KeptSettings, "get">, key: string, kept: Pick<Kept, "until">): Promise<number> {
+  const note = (await settings.get(key).catch(() => undefined)) as Partial<UnsavedNote> | null | undefined;
+  return typeof note?.since === "number" ? note.since : kept.until - KEEP_MS;
+}
+
+/** What the run was handed, sealed as its launch held it (UnsavedNote.sealed), by the note at `key`: null for nothing,
+ *  undefined where the note doesn't say. */
+export async function unsavedSealed(settings: Pick<KeptSettings, "get">, key: string): Promise<Uint8Array | null | undefined> {
+  const { sealed } = ((await settings.get(key)) ?? {}) as Partial<UnsavedNote>;
+  return typeof sealed !== "string" ? undefined : sealed === "" ? null : Uint8Array.from(Buffer.from(sealed, "base64"));
+}
+
+/** What is kept beside that note, each under its own key: a path of the folder a person wrote or removed on the disk
+ *  since (leftToPerson). */
+const besideNoteOf = (runId: string): string => `computer_unsaved_beside:${runId}:`;
+const LEFT = "left:";
+
+/** Takes the note off, and what is beside it: that keep is over. */
+export async function dropUnsaved(settings: Pick<KeptSettings, "all" | "get" | "remove">, runId: string, note: string): Promise<void> {
+  const place = ((await settings.get(note)) as Partial<UnsavedNote> | null | undefined)?.place;
+  await settings.remove(note);
+  if (typeof place === "string" && place.startsWith(PLACE_PREFIX)) await settings.remove(place);
+  for (const { key } of await settings.all({ prefix: besideNoteOf(runId) })) await settings.remove(key);
+}
+
+/** The paths of `runId`'s folder a person wrote or removed on the disk while its computer was kept for unsaved files. */
+export async function leftPaths(settings: Pick<KeptSettings, "all">, runId: string): Promise<ReadonlySet<string>> {
+  const rows = await settings.all({ prefix: `${besideNoteOf(runId)}${LEFT}` });
+  return new Set(rows.flatMap(({ value }) => (typeof value === "string" ? [value] : [])));
+}
+
+/** A person writes or removes `path` of the run's folder on the disk itself, its computer kept for files not saved:
+ *  written down first, so no save out of that computer writes over it or brings it back (leavingStore). "saving": such a
+ *  save is under way and may not have seen it, so the write must wait for it. A save marks the row before it reads these,
+ *  and this reads the row after its own write: one of the two always sees the other. */
+export async function leftToPerson(settings: Pick<KeptSettings, "get" | "all" | "putIfAbsent">, run: Pick<RunRow, "agentId" | "runner">, runId: string, path: string): Promise<"free" | "saving"> {
+  const kept = await readKept(settings, runId);
+  if (!kept || kept.ended || !(await unsavedNoteStands(settings, { agentId: run.agentId, runId }, kept))) return "free";
+  await settings.putIfAbsent(`${besideNoteOf(runId)}${LEFT}${createHash("sha256").update(path).digest("hex")}`, path);
+  const now = await readKept(settings, runId);
+  // A run at work again writes its folder as any run does.
+  return now?.taker?.saving && run.runner === null ? "saving" : "free";
+}
+
+async function unsavedNoteStands(settings: Pick<KeptSettings, "get">, { agentId, runId }: RunOf, kept: Pick<Kept, "id" | "epoch">): Promise<boolean> {
+  const note = (await settings.get(unsavedKeepKeyOf(agentId, runId))) as { id?: unknown; epoch?: unknown } | null | undefined;
+  return note?.id === kept.id && note.epoch === kept.epoch;
+}
+
+/** Whether `kept` was kept at a run's end for the files its last save left. A read that fails answers false. */
+export async function keptUnsaved(settings: Pick<KeptSettings, "get">, { agentId, runId }: RunOf, kept: Pick<Kept, "id" | "epoch">): Promise<boolean> {
+  const note = (await settings.get(unsavedKeepKeyOf(agentId, runId)).catch(() => undefined)) as { id?: unknown; epoch?: unknown } | null | undefined;
+  return note?.id === kept.id && note.epoch === kept.epoch;
+}
+
+/** The key of the note beside `kept`, where its run's end kept it for files its last save left. A run deleted outright names
+ *  its agent no more, so its note is looked for by the run's id. */
+async function unsavedNoteOf(settings: Pick<KeptSettings, "get" | "all">, run: Pick<RunRow, "agentId"> | undefined, runId: string, kept: Kept): Promise<string | undefined> {
+  if (run) return (await keptUnsaved(settings, { agentId: run.agentId, runId }, kept)) ? unsavedKeepKeyOf(run.agentId, runId) : undefined;
+  return (await settings.all({ prefix: UNSAVED_PREFIX })).find(({ key }) => key.endsWith(`:${runId}`))?.key;
+}
+
+/** Whether `kept` stays for the run's next message although its turn is over. Kept at its cap: a person then stopped the run
+ *  (a stop is no cancel: a raise continues the run), or its follow-up opened it again already and no claim holds it yet
+ *  (the stop's end may read it so). Kept for files its last save left: the turn completed or a person stopped it, or a
+ *  message opened it again. Such a keep ends at its own time, as any keep does. A read that fails answers false. */
+export async function keptPastEnd(settings: Pick<KeptSettings, "get">, run: RunRow | undefined, runId: string, kept: Kept): Promise<boolean> {
+  if (!run || run.purgedAt != null || run.startedAt !== kept.started) return false;
+  const stopped = run.state === "stopped" && run.outcome === "stopped";
+  if ((stopped || (run.state === "running" && run.runner === null)) && (await parkedAtCap(settings, runId, kept))) return true;
+  return (stopped || run.state === "running" || run.state === "ended") && keptUnsaved(settings, { agentId: run.agentId, runId }, kept);
+}
+
+/** Whether a runner saves the run's folder out of `kept` with no claim of the run: the claim that kept it
+ *  is over, and none took it back. */
+export const savedByRunner = (kept: Kept): boolean => kept.taking === kept.epoch && kept.taker?.saving === true;
+
+/** The log line of a computer kept for files its run's last save left, once that keep is over: how it ended and how long it
+ *  was kept, by the store's clock. */
+export const unsavedKeepOver = (run: string, kept: Pick<Kept, "provider" | "until">, how: "taken_back" | "gone", now: number): string =>
+  logLine("unsaved_files_keep_over", { run, provider: kept.provider, how, seconds: Math.max(0, Math.round((now - (kept.until - KEEP_MS)) / 1000)) });
 
 /** One conversation of the run (a sub-agent by its id; none: the main one) that worked on a computer lost since and
  *  replaced, and was not told: serve's `words` for that loss, which its next call is answered. */
@@ -540,7 +651,7 @@ export async function takeHandedOver(handover: Pick<DialHandover, "holder" | "ta
  *  row still reads so, so the run's next claim takes the machine back. Under `claim` (the store's fence): a claim that
  *  lost the run leaves the row marked, since the next claim may have read it so and gone on on a new machine, and the old
  *  one then ends at its time. `until`: the row's own end, put back where takeKept moved it. */
-export async function untakeKept(settings: Pick<KeptSettings, "replaceIf">, runId: string, taking: Kept, claim: Claim, until: number = taking.until): Promise<boolean> {
+export async function untakeKept(settings: Pick<KeptSettings, "replaceIf">, runId: string, taking: Kept, claim: Claim | undefined, until: number = taking.until): Promise<boolean> {
   return tried(() => settings.replaceIf(keptKeyOf(runId), taking, rowOf({ ...taking, until, taking: undefined } as unknown as Kept), claim));
 }
 
@@ -706,6 +817,8 @@ export async function sweepKept(deps: {
   readonly now: number;
   readonly providerOf: (id: string, region?: string) => Promise<ComputerProvider | undefined>;
   readonly deleteMs?: number;
+  /** Told of the end of each kept for files its run's last save left (unsavedKeepOver). */
+  readonly log?: (line: string) => void;
   /** The one run whose row is read, as a run's end asks (run-end-computers.ts). Absent: every row. */
   readonly only?: string;
   /** Told of each kept computer whose delete answered ok, by its provider and id (its interval's end,
@@ -744,7 +857,8 @@ export async function sweepKept(deps: {
         continue;
       }
       const run = await deps.runs.get(runId);
-      const over = run === undefined || ((FINAL_STATES as readonly string[]).includes(run.state) && !(await keptForRaise(deps.settings, run, runId, kept)));
+      const over = run === undefined || ((FINAL_STATES as readonly string[]).includes(run.state) && !(await keptPastEnd(deps.settings, run, runId, kept)));
+      const unsaved = await unsavedNoteOf(deps.settings, run, runId, kept);
       if (kept.ended) {
         if (over && (await deps.settings.removeIf(row.key, kept))) await deps.settings.remove(capKeepKeyOf(runId));
         continue;
@@ -775,6 +889,10 @@ export async function sweepKept(deps: {
         },
       ));
       if (deleted) ended.push(kept.name);
+      if (deleted && unsaved !== undefined) {
+        deps.log?.(unsavedKeepOver(runId, kept, "gone", deps.now));
+        await deps.settings.remove(unsaved);
+      }
       if (deleted && over && (await deps.settings.removeIf(row.key, rowOf(kept, "ended")))) await deps.settings.remove(capKeepKeyOf(runId));
     } catch (error) {
       failed.push(`${kept?.name ?? row.key} of run ${runId}: ${words(error)}`);
@@ -791,6 +909,22 @@ export async function deleteKept(provider: Pick<ComputerProvider, "release">, ke
   const released = await provider.release({ id: kept.id, name: kept.name }, "delete");
   if (!released.ok && released.error.code !== "not_found" && released.error.code !== "gone") throw new Error(released.error.message);
   return released.ok;
+}
+
+/** `provider`, told the daemon version the server recorded putting in the computer `id` (Kept.daemon): its attach and
+ *  connect of that computer expect exactly that version. Every other computer is held to the provider's own. */
+export function recordedDaemon(provider: ComputerProvider, id: string, daemonVersion: string | undefined): ComputerProvider {
+  if (daemonVersion === undefined) return provider;
+  const attach: ComputerProvider["attach"] = (target, context) => provider.attach(target, "id" in target && target.id === id ? { ...context, daemonVersion } : context);
+  const connect: ComputerProvider["connect"] = (ref, context) => provider.connect(ref, ref.id === id ? { ...context, daemonVersion } : context);
+  return new Proxy(provider, {
+    get(target, name) {
+      if (name === "attach") return attach;
+      if (name === "connect") return connect;
+      const value: unknown = Reflect.get(target, name, target);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
 }
 
 /** A kept computer's delete, then its mount credential's remove. The credential ends with the keep, whether or not the

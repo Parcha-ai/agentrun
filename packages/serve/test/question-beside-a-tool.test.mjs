@@ -9,7 +9,7 @@ import { basename, join, relative } from "node:path";
 import { after, describe, test } from "node:test";
 import { closeOpenSessions } from "./conformance-pi-adapter.mjs";
 import { CODEX_SCRIPT, model, PROGRAMS, RUN, SECOND, until, WORDS } from "./message-programs.mjs";
-import { release, stores } from "./runner-support.mjs";
+import { release, runsOfLoops, stores } from "./runner-support.mjs";
 import { atTestEnd } from "./store-target.mjs";
 import { linkHarnesses } from "./support.mjs";
 
@@ -179,14 +179,19 @@ async function open(t, harness, round, { approval = false, cap = false, lose = f
   const opened = await stores({ runners: 2, t });
   const { server } = opened;
   const runners = [];
+  const runs = runsOfLoops();
   const hung = [];
   const ran = [];
   const here = { now: false, session: undefined };
   t.after(async () => {
     for (const letGo of hung) letGo();
     for (const runner of runners) await runner.close().catch(() => {});
-    await release(opened);
-    removeRun(t, dir);
+    try {
+      await runs.ended();
+    } finally {
+      await release(opened);
+      removeRun(t, dir);
+    }
   });
   const program = round.script ? CODEX_SCRIPT : PROGRAMS[harness];
   const llm = await model(t, [round, then]);
@@ -264,7 +269,7 @@ async function open(t, harness, round, { approval = false, cap = false, lose = f
       } };
     };
     const times = lose ? { leaseMs: 10_000, renewEveryMs: 1_000, stopMarginMs: 2_000 } : { leaseMs: 30_000, renewEveryMs: 5_000, stopMarginMs: 5_000 };
-    runners.push(startRunner({ store, name: `runner-${n}`, ...times, pollMs: 100, createLoop }));
+    runners.push(startRunner({ store, name: `runner-${n}`, ...times, pollMs: 100, createLoop: runs.of(createLoop) }));
   };
   startOne(0);
   const recordOf = async () => (await journalRecords(server.readJournal(RUN), ctx)).entries;

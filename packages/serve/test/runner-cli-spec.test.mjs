@@ -598,15 +598,16 @@ test("a place that changes is read by the model's own call alone: in Codex's own
   const table = join(mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "runner-cli-spec-table-")), "table.mjs");
   t.after(() => rmSync(dirname(table), { recursive: true, force: true }));
   writeFileSync(table, 'export const entries = () => ({ cursor: { adapter: async () => ({ id: "cursor", check: () => [] }) } });');
-  for (const [what, harness, model, follows, more] of [
+  for (const [what, harness, model, follows, { told = true, ...more } = {}] of [
     ["alone", "codex", openai("gpt-5.4-mini"), true],
+    ["on a runner not told that its server offers it", "codex", openai("gpt-5.4-mini"), false, { told: false }],
     ["in its code mode", "codex", openai("gpt-6-sol"), false],
     ["beside sub-agents", "codex", openai("gpt-5.4-mini"), false, { subagentsOffered: true }],
     ["past the server", "cursor", { provider: "cursor", modelId: "default" }, false],
   ]) await t.test(what, async (t) => {
     const { spec: built } = await specOn(t, harness, {
       model, env: { AGENTRUN_SUBAGENTS_HARNESSES: "codex", AGENTRUN_HARNESS_TABLE: table, NODE_TEST_CONTEXT: "child-v8" }, body: { tools: ["ask_person"] },
-      launch: { deviceAnswers: ["location", "live_location"], ...more }, prepare: (data) => linkHarnesses(data), deps: { serverFacts: OWN_MACHINE },
+      launch: { deviceAnswers: ["location", "live_location"], ...more }, prepare: (data) => linkHarnesses(data), deps: { serverFacts: () => ({ ...OWN_MACHINE(), livePlaces: told }) },
     });
     const [ask, place] = ["ask_person", "person_location"].map((name) => built.session.tools.find((tool) => tool.name === name));
     const { wants, live } = ask.inputSchema.properties.questions.items.properties;

@@ -4,15 +4,16 @@
 // runner answers, for the claim's own run alone.
 import { defineTool, type ToolRegistration } from "@earendil-works/pi-durable";
 import type { TSchema } from "typebox";
-import { LIVE, LIVE_TOOL } from "./device-kinds/index.js";
+import { LIVE_TOOL } from "./device-kinds/index.js";
+import { offersLive } from "./device-answers.js";
 import { forModel } from "./result.js";
 import type { RunLaunch } from "./run-launch.js";
 import { held } from "./runner/held.js";
 import { ASK_TOOL } from "./tools.js";
 
 /** Whether a run granted `granted` is given the tool. */
-export const readsLive = (launch: Pick<RunLaunch, "deviceAnswers">, granted: readonly string[]): boolean =>
-  granted.includes(ASK_TOOL) && launch.deviceAnswers?.includes(LIVE) === true;
+export const readsLive = (launch: Pick<RunLaunch, "deviceAnswers" | "toldAnswers">, granted: readonly string[]): boolean =>
+  granted.includes(ASK_TOOL) && offersLive(launch);
 
 export const liveRegistration = (): ToolRegistration => defineTool({
   name: LIVE_TOOL,

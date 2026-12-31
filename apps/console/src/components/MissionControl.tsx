@@ -15,7 +15,7 @@ import type { Problem } from "@/lib/problem";
 import { RANGES, type StatsRange } from "@/lib/mission";
 import { elapsed } from "@/workflow-ui/lib/runGraph";
 import { Brain, History, LayoutGrid } from "lucide-react";
-import { stoppedRun } from "@/lib/needs";
+import { listedWords } from "@/lib/runState";
 import { pageTitleClass, pageToolbarClass } from "@/components/ui/toolbar";
 
 /** The range and agent the page's analytics are asked for, and how to change them. */
@@ -38,7 +38,8 @@ function MissionFrame({ actions, children }: { actions?: React.ReactNode; childr
  *  or failed (each count a link to its list), what they cost (said with its basis, never $0 for a cost not known), runs
  *  a connected-agent inventory, and the latest runs with their agent, duration and cost, with combined tokens and run time, success and tools
  *  over the range picked (MissionAnalytics). Before the owner's first run, `startHere` sits above the data; it never replaces it. */
-export function MissionControl({ view, error, onRetry, scope, needsYou, asking, failed, live, startHere, actions, observed, agents, agentsError }: { view: MissionView | null; error?: Problem | null; onRetry?: () => void; scope?: AnalyticsScope; needsYou?: React.ReactNode; asking?: number | null; failed?: number | null; live?: number | null; startHere?: React.ReactNode; actions?: React.ReactNode; observed?: ObservationRead; agents?: Agent[] | null; agentsError?: string | null }) {
+export function MissionControl({ view, error, onRetry, scope, needsYou, asking, askingHref = "#/runs?status=input_required", failed, partial, live, startHere, actions, observed, agents, agentsError }: { view: MissionView | null; error?: Problem | null; onRetry?: () => void; scope?: AnalyticsScope; needsYou?: React.ReactNode; askingHref?: string | null; asking?: number | null; failed?: number | null;
+  /** `asking` and `failed` may not be all (lib/needs `Needs.partial`): each is said as at least that many, and unknown at 0. */ partial?: boolean; live?: number | null; startHere?: React.ReactNode; actions?: React.ReactNode; observed?: ObservationRead; agents?: Agent[] | null; agentsError?: string | null }) {
   const inventory = agentInventory(agents ?? [], observed?.data?.sessions ?? []);
   const managed = agents === undefined ? (view?.perAgent ?? []).map(a => ({ id: a.agentId, name: a.name, href: agentHash(a.agentId, "runs"), detail: `${a.runs} runs` }))
     : inventory.agents.map(a => ({ id: a.agent_id, name: a.definition.name ?? a.agent_id, href: agentHash(a.agent_id, "runs"), detail: `${view?.perAgent.find(row => row.agentId === a.agent_id)?.runs ?? a.runs?.count ?? 0} runs` }));
@@ -69,6 +70,8 @@ export function MissionControl({ view, error, onRetry, scope, needsYou, asking, 
     </div>
   </MissionFrame>;
   const name = (id: string) => view.perAgent.find((a) => a.agentId === id)?.name ?? id;
+  // A count of what Needs you lists: a dash while it is being read, and where none is listed but there may be some.
+  const counted = (n: number | null) => (n === null || (partial && !n) ? "–" : partial ? `${n}+` : String(n));
   // Each count links to its list, filtered to it; the active runs have no one list of their own. The cost is said once,
   // in the range's analytics below, never again here.
   const tiles: [string, string, string | undefined, string?, string?][] = [
@@ -78,15 +81,16 @@ export function MissionControl({ view, error, onRetry, scope, needsYou, asking, 
     // counts queued, working and paused runs, which no one list holds, so it links nowhere (Needs you lists the working).
     // Running now (Needs you) lists the working ones only: where that differs, the tile says how many are running now.
     ["Active runs", String(view.runs.active), undefined, undefined, [typeof live === "number" && live !== view.runs.active ? `${live} running now` : "", view.runs.statusUnknown ? `${view.runs.statusUnknown} unknown` : ""].filter(Boolean).join(" · ") || undefined],
-    // What Needs you lists, counted from the same runs (asksPerson): a stopped run asks nothing, so it is not counted (it
+    // `askingHref`: the one list that holds them all; null where no one list does, as Needs you above then does.
+    // What Needs you lists, counted from the same runs (lib/needs `needsPerson`): a stopped run asks nothing, so it is not counted (it
     // shows in Recent runs as Resting). Still being read: a dash. With no list beside it: the server's own count.
-    ["Needs input", asking === null ? "–" : String(asking ?? view.runs.needsInput), "#/runs?status=input_required", (asking ?? view.runs.needsInput) ? "text-warning-text" : undefined],
+    ["Needs input", asking === undefined ? String(view.runs.needsInput) : counted(asking), askingHref ?? undefined, (asking ?? view.runs.needsInput) ? "text-warning-text" : undefined],
     // What Needs you lists, the failures of the last 24 h (imported history left out), under that window's name, with
     // every failed run (the server's count) one click away; still being read: a dash. With no list beside it: the server's
     // count, all of them. Escalated runs waiting for review are counted apart from the failed: said under it, never in it.
     failed === undefined
       ? ["Failed", String(view.runs.failed), "#/runs?status=failed", view.runs.failed ? "text-destructive-text" : undefined, review(view.runs.needsReview)]
-      : ["Failed · last 24 h", failed === null ? "–" : String(failed), "#/runs?status=failed", failed ? "text-destructive-text" : undefined, [`See all ${view.runs.failed}`, review(view.runs.needsReview) ?? ""].filter(Boolean).join(" · ")],
+      : ["Failed · last 24 h", counted(failed), "#/runs?status=failed", failed ? "text-destructive-text" : undefined, [`See all ${view.runs.failed}`, review(view.runs.needsReview) ?? ""].filter(Boolean).join(" · ")],
   ];
   return (
     <MissionFrame actions={actions}>
@@ -117,12 +121,15 @@ export function MissionControl({ view, error, onRetry, scope, needsYou, asking, 
               <ul>{view.recent.map((r) => (
                 <li key={r.run_id} className="border-b last:border-b-0"><a href={`#/runs/${encodeURIComponent(r.run_id)}`} className="flex items-center gap-3 px-4 py-3 hover:bg-accent">
                   <StatusBadge run={r} />
-                  {/* The run's title, then its chips (what it learned and used) right after it. */}
-                  <span className="flex min-w-0 flex-1 items-center gap-2"><span className="min-w-0 truncate text-lead">{runTitle(r)}</span><LearningChips run={r} className="hidden sm:inline-flex" />
-                    {stoppedRun(r) && <span className="shrink-0 text-small text-muted-foreground">send a message to continue</span>}</span>
+                  {/* The run's title, then its chips (what it learned and used) right after it; under them why it stands so,
+                      on a phone too, where nothing shows a badge's hover. */}
+                  <span className="min-w-0 flex-1">
+                    <span className="flex items-center gap-2"><span className="min-w-0 truncate text-lead">{runTitle(r)}</span><LearningChips run={r} className="hidden sm:inline-flex" /></span>
+                    {listedWords(r) && <span className="line-clamp-2 text-small text-muted-foreground" title={listedWords(r)!}>{listedWords(r)}</span>}
+                  </span>
                   <span className="hidden shrink-0 text-body text-muted-foreground md:inline">{name(r.agent_id)}</span>
                   {r.ended_at && <span className="hidden font-mono text-small text-muted-foreground sm:inline" title="How long it ran">{elapsed(Date.parse(r.ended_at) - Date.parse(r.created_at))}</span>}
-                  {r.cost && (r.cost.usd !== null || soFar(r.cost)) && <span className="hidden font-mono text-small text-muted-foreground sm:inline">{cost(r.cost, { ended: runEnded(r.status) })}</span>}
+                  {r.cost && (r.cost.usd !== null || soFar(r.cost)) && <span className="hidden font-mono text-small text-muted-foreground sm:inline">{cost(r.cost, { ended: runEnded(r.status), queued: r.status === "queued" })}</span>}
                   <span className="hidden font-mono text-small text-muted-foreground sm:inline">{when(r.created_at)}</span>
                 </a></li>
               ))}</ul>

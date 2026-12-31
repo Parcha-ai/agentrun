@@ -523,10 +523,14 @@ test("(r2) the hold is the ledger's: rows committed with 3 disagreements whose h
   const w = await world(t, { learning: { audit_every: 5 }, submit: answers({ wrong: wrong.map((id) => `Question for ${id}`) }) });
   // While `failing`, the hold's write to the promotion records fails: a crash between the ledger's commit and that write.
   let failing = false;
+  let failed = 0;
   const real = w.store.learning.changeRecords.bind(w.store.learning);
   w.store.learning.changeRecords = (agentId, kind, update) => real(agentId, kind, (records) => {
     const out = update(records);
-    if (failing && kind === "promotion" && JSON.stringify(out).includes('"audit":{"window"')) throw new Error("the promotion write failed");
+    if (failing && kind === "promotion" && JSON.stringify(out).includes('"audit":{"window"')) {
+      failed += 1;
+      throw new Error("the promotion write failed");
+    }
     return out;
   });
   for (const id of wrong.slice(0, 2)) assert.equal((await w.start(id, `Question for ${id}`)).metrics?.path, "workflow", `${id} served`);
@@ -536,12 +540,14 @@ test("(r2) the hold is the ledger's: rows committed with 3 disagreements whose h
   assert.equal((await w.start(wrong[2], `Question for ${wrong[2]}`)).metrics?.path, "workflow", `${wrong[2]} served`);
   const lost = await w.start(quiet[0], `Question for ${quiet[0]}`);
   await until(async () => (await w.audits()).filter((row) => row.agreed === false).length === 3, "the third disagreeing row committed");
-  failing = false;
+  // The hold is written after its row, so the row alone doesn't say its write was tried.
+  await until(() => failed > 0, "the hold's write tried, and failed");
   assert.equal(lost.metrics?.path, "workflow", "still served: its hold was lost");
   const rows = await w.audits();
   assert.deepEqual(rows.filter((row) => row.agreed === false).map((row) => row.run).sort(), [...wrong].sort(), "the ledger holds the 3 disagreements");
   assert.equal((await promotionsOf(w.server.learning, "agent-1")).at(-1).decided, "promote", "no hold was recorded");
-  // The next claim adds no row (quiet[0] was not drawn), and holds from the ledger alone.
+  // The next claim adds no row (quiet[0] was not drawn), and holds from the ledger alone: its write is the first to land.
+  failing = false;
   const next = await w.start(quiet[1], `Question for ${quiet[1]}`);
   assert.equal((await w.audits()).length, rows.length, "this claim added no row");
   assert.equal(next.metrics?.path, "agent", `held from the ledger: ${JSON.stringify(next.metrics)}`);

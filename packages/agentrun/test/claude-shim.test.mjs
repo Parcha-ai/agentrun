@@ -3,7 +3,7 @@
 // and their refusals, resume and dedupe. Then the pinned TUI itself through the shim, in a loopback-only netns.
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { generateKeyPairSync, randomBytes, sign, X509Certificate } from "node:crypto";
+import { generateKeyPairSync, randomBytes, randomUUID, sign, X509Certificate } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { request as httpRequest } from "node:http";
 import { request as httpsRequest, createServer as createHttps } from "node:https";
@@ -13,7 +13,7 @@ import { dirname, join } from "node:path";
 import { after, test } from "node:test";
 import { connect } from "node:tls";
 import { fileURLToPath } from "node:url";
-import { CA_DOMAINS, CLEAR_REFUSAL, EFFORT_KEPT, claudeLaunch, leafFor, localCa, sessionIdOf, shownAs, startClaudeShim } from "../lib/claude-shim.mjs";
+import { CA_DOMAINS, CLEAR_REFUSAL, EFFORT_KEPT, claudeLaunch, leafFor, localCa, sessionIdOf, shownAs, startClaudeShim, pickable, pickedAnswers } from "../lib/claude-shim.mjs";
 
 const RUN = "0193f3a1-7c2e-7d4b-9a10-5e6f7a8b9c0d";
 const SESSION = "session_0193f3a1_7c2e_7d4b_9a10_5e6f7a8b9c0d";
@@ -436,6 +436,15 @@ test("display of results: Write, WebFetch, WebSearch, ok: false errors, and mess
   assert.equal(shownTwo.message.content[1].content, "no space");
 });
 
+test("a question the agent asks is drawn as its words with the choices in brackets, a line each, never as the call's JSON", () => {
+  const drawn = (input) => shownAs({ type: "assistant", message: { content: [{ type: "tool_use", id: "toolu_q", name: "mcp__hands__ask_person", input }] } }, new Map()).message.content.filter((block) => block.type === "text");
+  assert.deepEqual(drawn({ question: "Which\u001b branch?" }), [{ type: "text", text: "Which branch?" }]);
+  assert.deepEqual(drawn({ questions: [{ question: "Which color?", options: [{ label: "Red", description: "Loud" }, { label: "Green" }] }, { question: "Why?" }] }), [{ type: "text", text: "Which color? [Red, Green]\nWhy?" }]);
+  assert.deepEqual(drawn({ questions: [] }), [{ type: "text", text: "ask_person(questions: [])" }], "one with no question in it as any other call");
+  // The picker says "(preview not shown)": what the agent shows of its choices is drawn here.
+  assert.deepEqual(drawn({ questions: [{ question: "Which layout?", options: [{ label: "List", preview: "+--+\n|a\u001b |\n+--+" }, { label: "Code", preview: "```\nx\n```" }, { label: "None" }] }] }), [{ type: "text", text: "Which layout? [List, Code, None]\n\nList:\n```\n+--+\n|a  |\n+--+\n```\n\nCode:\n````\n```\nx\n```\n````" }]);
+});
+
 test("the stream: from_sequence_num or Last-Event-ID, then live messages as they come, with keepalives", async (t) => {
   const { call, hub } = await shimOf(t, standIn(), { keepaliveMs: 50 });
   const { status, res } = await call("GET", `/v1/code/sessions/${SESSION}/events/stream?from_sequence_num=4`, undefined, { stream: true });
@@ -559,6 +568,27 @@ test("Esc in the middle of an answer: what was drawn of it stays, said to be int
   await until(() => text.includes('"u-3"'));
   assert.deepEqual(drawn("m-3").slice(-2), ["assistant: Nearly done.", "u-3"]);
   assert.equal(drawn("m-3").filter((one) => one.startsWith("assistant")).length, 1);
+  // With a message waiting it is drawn as stopped at once, before the end that has the program draw that message: no more
+  // pieces of it are, and of one that ends all the same the rest.
+  await pieces("m-4", "Half of ");
+  await typeOne({ hub, post }, "waits-4");
+  await post({ ...esc, request_id: "esc-4" });
+  await until(() => drawn("m-4").at(-2) === "user: [Request interrupted by user]");
+  assert.equal(drawn("m-4").at(-3), "assistant: Half of ");
+  const before = drawn("m-4").length;
+  hub.send({ live: { id: "m-4", at: 0, text: "an answer" } });
+  ended("u-4");
+  await until(() => text.includes('"u-4"'));
+  assert.deepEqual(drawn("m-4").slice(before), ["u-4"]);
+  assert.equal(text.includes("an answer"), false);
+  await pieces("m-5", "Nearly ");
+  await typeOne({ hub, post }, "waits-5");
+  await post({ ...esc, request_id: "esc-5" });
+  hub.send({ message: { type: "assistant", uuid: "u-whole-5", message: { id: "m-5", role: "assistant", content: [{ type: "text", text: "Nearly done." }] } } });
+  ended("u-5");
+  await until(() => text.includes('"u-5"'));
+  assert.deepEqual(drawn("m-5").slice(-2), ["assistant: done.", "u-5"]);
+  assert.deepEqual(drawn("m-5").filter((one) => one.startsWith("assistant")), ["assistant: Nearly ", "assistant: done."]);
 });
 
 test("the TUI's header: the box's folder in a system/init of the shim's own on its first stream, once the TUI has had time to take the folder a plain name, then the run's model; a run with no reply yet names its model at the first", async (t) => {
@@ -744,7 +774,10 @@ const PLAIN = { history: fixture("history.jsonl"), open: false };
 const TAKES = { ...PLAIN, again: true };
 const LOST = /lost before it answered; it may still have taken this message/;
 const typedTurn = (content, uuid = "0a0a0a0a-1111-4222-8333-444444444444") => ({ type: "user", uuid, message: { role: "user", content } });
-const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+/** No less than `ms` by the clock: a timer may go off a millisecond before that, and the rows below compare with it. */
+const sleep = async (ms) => {
+  for (const end = Date.now() + ms, left = () => end - Date.now(); left() > 0; ) await new Promise((resolve) => setTimeout(resolve, left()));
+};
 /** A shim with its turn `content` sent and not yet answered. */
 async function inFlight(t, { history = TAKES, content = "in flight", ...options } = {}) {
   const hub = standIn(history);
@@ -1088,10 +1121,55 @@ test("a terminal that joins with calls that overlap in a chain: the page ends be
   assert.deepEqual(streamed(), ["a-t-1", "a-t-2", "u-t-1", "a-t-3", "u-t-2"]);
 });
 
+test("a terminal that joins while the run's first call runs: the page is empty, with nothing to go on from, and a stream from the start brings the call", async (t) => {
+  const shim = await shimOf(t, standIn({ history: [callOf("t-1")], open: true }));
+  for (const order of ["asc", "desc"]) {
+    const { data, has_more, next_cursor, first_id, last_id } = await shim.events(`sort_order=${order}`);
+    assert.deepEqual({ data, has_more, next_cursor, first_id, last_id }, { data: [], has_more: false, next_cursor: null, first_id: null, last_id: null }, order);
+  }
+  const { streamed } = await joined(shim, t);
+  await until(() => streamed().length === 1);
+  assert.deepEqual(streamed(), ["a-t-1"]);
+});
+
+test("a terminal that joins while a call runs, a message sent meanwhile: it is not on the page, and comes over the stream once, after the call", async (t) => {
+  const shim = await shimOf(t, standIn({ history: [typedOf("u-ask", "Run the tests"), callOf("t-1")], open: true }));
+  shim.hub.send({ message: typedOf("u-more", "and then the linter") });
+  const { page, streamed } = await joined(shim, t);
+  assert.deepEqual(page, ["u-ask"]);
+  await until(() => streamed().length === 2);
+  assert.deepEqual(streamed(), ["a-t-1", "u-more"]);
+});
+
+test("a terminal that joins while a call runs and reads pages of two: each event before the call once, in either order, and the older pages as ever", async (t) => {
+  const history = [typedOf("u-ask", "Run it"), callOf("t-1", "m-1"), resultOf("t-1"), typedOf("u-2", "Again"), typedOf("u-3", "go"), callOf("t-2", "m-2"), typedOf("u-4", "and wait")];
+  const { events } = await shimOf(t, standIn({ history, open: true }));
+  const before = ["u-ask", "a-t-1", "u-t-1", "u-2", "u-3"];
+  const uuids = (page) => page.data.map((event) => event.payload.uuid);
+  for (const [order, wanted] of [["desc", before.toReversed()], ["asc", before]]) {
+    const got = [];
+    let cursor = "";
+    do {
+      const page = await events(`limit=2&sort_order=${order}${cursor}`);
+      got.push(...uuids(page));
+      assert.equal(page.has_more, got.length < wanted.length, order);
+      cursor = page.next_cursor && `&cursor=${page.next_cursor}`;
+    } while (cursor && got.length < 10);
+    assert.deepEqual(got, wanted, order);
+  }
+  assert.deepEqual(uuids(await events("limit=2&sort_order=desc&cursor=4")), ["u-t-1", "a-t-1"]);
+});
+
 test("a call whose result never came here, once the model has answered: the page has it, as every call that is over", async (t) => {
   const answered = { type: "assistant", uuid: "a-2", message: { id: "m-2", role: "assistant", content: [{ type: "text", text: "Done." }] } };
   const { page } = await joined(await shimOf(t, standIn({ history: [callOf("t-1"), answered], open: true })), t);
   assert.deepEqual(page, ["a-t-1", "a-2"]);
+  // With another call under way after it, and then the turn's end: every call is over.
+  const shim = await shimOf(t, standIn({ history: [typedOf("u-ask", "Run it"), callOf("t-1"), callOf("t-2", "m-2")], open: true }));
+  const uuids = async () => (await shim.events("sort_order=asc")).data.map((event) => event.payload.uuid);
+  assert.deepEqual(await uuids(), ["u-ask", "a-t-1"]);
+  shim.hub.send({ message: ended("r-1") });
+  assert.deepEqual((await uuids()).slice(0, 4), ["u-ask", "a-t-1", "a-t-2", "r-1"]);
 });
 
 test("attached with no turn open: a call the history leaves with no result is drawn as interrupted only once the run reads idle", async (t) => {
@@ -1396,6 +1474,86 @@ test("the pinned TUI joined while a call runs: the call is drawn at work, and Es
   assert.equal(out.caps.joined.match(/Bash\(npm test\)/g).length, 1, "the call once");
 });
 
+test("the pinned TUI, Esc twice while the stopped turn is still ending and a message waits behind it: both reach the run, and the message is drawn under what was stopped", { skip: CONTRACT_SKIP, timeout: 120_000 }, async (t) => {
+  for (const writes of [undefined, "Half of an answer.\n\nThe other"]) await t.test(writes ? "in the middle of an answer" : "at a call", () => {
+    const steps = [
+      ["wait", "please run the tests", 40_000],
+      ["sleep", 1500],
+      ["type", "one to cut short"],
+      ["key", "Enter"],
+      ["wait", `one to cut short[\\s\\S]*${writes ? "Half of an answer" : "Bash\\(npm test\\)"}`],
+      ["sleep", 500],
+      ["type", "the one behind it"],
+      ["key", "Enter"],
+      ["sleep", 1000],
+      ["key", "Escape"],
+      ["sleep", 400],
+      ["key", "Escape"],
+      ["sleep", 3000],
+      ["rested"],
+      ["wait", "Interrupted"],
+      ["sleep", 500],
+      ["cap", "end"],
+      ["key", "C-c"],
+      ["sleep", 300],
+      ["key", "C-c"],
+      ["sleep", 1000],
+    ];
+    const ran = spawnSync("unshare", ["-rn", process.execPath, fileURLToPath(new URL("./claude-shim-tui.mjs", import.meta.url)), PINNED, scratch(), JSON.stringify(steps), JSON.stringify({ endsMs: 2_000, writes })], { encoding: "utf8", timeout: 55_000, env: { ...process.env, HOME: scratch(), TMPDIR: scratch() } });
+    const out = JSON.parse(ran.stdout.trim().split("\n").at(-1) || "{}");
+    assert.equal(out.failed, undefined, `${out.failed}\n${out.caps?.failed ?? ran.stderr}`);
+    const sent = out.got.flatMap(({ event }) => (event?.type === "user" ? [event.message.content] : event?.request?.subtype === "interrupt" ? ["Esc"] : []));
+    assert.deepEqual(sent, ["one to cut short", "the one behind it", "Esc", "Esc"], out.caps.end);
+    assert.equal(out.caps.end.match(/❯ the one behind it/g)?.length, 1, `once\n${out.caps.end}`);
+    assert.doesNotMatch(out.caps.end, /esc to interrupt/, "at rest once both have ended");
+    assert.match(out.caps.end, writes ? /❯ one to cut short\s+● Half of an answer\.\s+The other\s+\S+\s+Interrupted[^\n]*\s+❯ the one behind it/ : /Bash\(npm test\)\s+⎿\s+Interrupted[^\n]*\s+❯ the one behind it/, out.caps.end);
+  });
+});
+
+test("the pinned TUI, an Esc the run refuses: its words are shown, and the next Esc reaches the run and stops the turn", { skip: CONTRACT_SKIP, timeout: 60_000 }, () => {
+  const steps = [
+    ["wait", "please run the tests", 40_000],
+    ["sleep", 1500],
+    ["type", "one to cut short"],
+    ["key", "Enter"],
+    ["wait", "one to cut short[\\s\\S]*Bash\\(npm test\\)"],
+    ["sleep", 500],
+    ["key", "Escape"],
+    ["wait", "stop it again"],
+    ["wait", "esc to interrupt"],
+    ["key", "Escape"],
+    ["sleep", 1500],
+    ["rested"],
+    ["wait", "Interrupted"],
+    ["sleep", 500],
+    ["cap", "end"],
+    ["key", "C-c"],
+    ["sleep", 300],
+    ["key", "C-c"],
+    ["sleep", 1000],
+  ];
+  const ran = spawnSync("unshare", ["-rn", process.execPath, fileURLToPath(new URL("./claude-shim-tui.mjs", import.meta.url)), PINNED, scratch(), JSON.stringify(steps), JSON.stringify({ endsMs: 300, refuses: 1 })], { encoding: "utf8", timeout: 55_000, env: { ...process.env, HOME: scratch(), TMPDIR: scratch() } });
+  const out = JSON.parse(ran.stdout.trim().split("\n").at(-1) || "{}");
+  assert.equal(out.failed, undefined, `${out.failed}\n${out.caps?.failed ?? ran.stderr}`);
+  const sent = out.got.flatMap(({ event }) => (event?.type === "user" ? [event.message.content] : event?.request?.subtype === "interrupt" ? ["Esc"] : []));
+  assert.deepEqual(sent, ["one to cut short", "Esc", "Esc"], out.caps.end);
+  assert.equal(out.caps.end.match(/stop it again/g)?.length, 1, out.caps.end);
+  assert.doesNotMatch(out.caps.end, /esc to interrupt/, "at rest once the turn has ended");
+});
+
+test("the pinned TUI at a question with several choices: its own picker takes the picks and words of the person's own, and they reach the run as its answer, each whole", { skip: CONTRACT_SKIP, timeout: 60_000 }, () => {
+  const asks = [{ question: "Which checks?", header: "Checks", multiSelect: true, options: [{ label: "Types", description: "Fast" }, { label: "Tests, all of them" }, { label: "Lint" }] }];
+  const press = (...keys) => keys.flatMap((key) => [["key", key], ["sleep", 300]]);
+  const steps = [["wait", "please run the tests", 30_000], ["sleep", 1500], ["ask"], ["wait", "Tests, all of them[\\s\\S]*esc to cancel"], ["sleep", 500], ["cap", "asked"], ...press("Space", "Down", "Space", "Down", "Down"), ["type", "one, \"more\""], ["sleep", 300], ...press("Down", "Enter"), ["answered"], ["cap", "answered"]];
+  const ran = spawnSync("unshare", ["-rn", process.execPath, fileURLToPath(new URL("./claude-shim-tui.mjs", import.meta.url)), PINNED, scratch(), JSON.stringify(steps), JSON.stringify({ asks, redialMs: 100, awayMs: 200 })], { encoding: "utf8", timeout: 55_000, env: { ...process.env, HOME: scratch(), TMPDIR: scratch() } });
+  const out = JSON.parse(ran.stdout.trim().split("\n").at(-1) || "{}");
+  assert.equal(out.failed, undefined, `${out.failed}\n${out.caps?.failed ?? ran.stderr}`);
+  assert.match(out.caps.asked, /1\. \[ \] Types\s+Fast/);
+  assert.doesNotMatch(out.caps.asked, /the run asks you/);
+  assert.deepEqual(out.posts, [{ answers: [{ question: 0, picked: ["Types", "Tests, all of them"], text: 'one, "more"' }] }]);
+  assert.doesNotMatch(out.caps.answered, /\[.\] Types/, "the picker is gone");
+});
+
 const SLOW_SKIP = CONTRACT_SKIP || (has("strace", ["-V"]) ? false : "no strace on this machine");
 
 test("the pinned TUI's header names the run's folder when this machine is slow to look the path up", { skip: SLOW_SKIP, timeout: 60_000 }, () => {
@@ -1455,6 +1613,71 @@ test("a run paused with nothing to do: the TUI stays, nothing dials by itself, a
   hub.send({ ack: hub.got[0].ack });
   assert.equal((await answered).status, 200);
   assert.deepEqual(asked, [false, false, true]);
+});
+
+test("Esc alone leaves a paused run asleep", async (t) => {
+  const made = await shimOf(t);
+  made.hub.sockets.at(-1).close(1000, "the run is paused");
+  await until(() => made.shim.paused);
+  await pressEsc(made, "esc");
+  const [answer] = (await made.events()).data;
+  assert.equal(answer.payload.response.subtype, "error");
+  assert.equal(made.hub.attaches, 1);
+  assert.equal(made.shim.paused, true);
+});
+
+for (const { name, before, stops, after = [], late = false, cut = false } of [
+  { name: "one turn", before: ["one"], stops: 1 },
+  { name: "another turn after Esc", before: ["one"], stops: 1, after: ["two"] },
+  { name: "another turn before Esc", before: ["one", "two"], stops: 1 },
+  { name: "two turns and two Escs", before: ["one", "two"], stops: 2 },
+  { name: "a turn already answered after holdMs", before: ["one"], stops: 1, late: true },
+  { name: "a cut line", before: ["one", "two"], stops: 1, after: ["three"], cut: true },
+]) test(`Esc while waiting for the run: ${name}`, async (t) => {
+  const hub = standIn();
+  const attach = hub.attach;
+  const back = Promise.withResolvers();
+  hub.attach = async () => {
+    if (hub.attaches) await back.promise;
+    return attach();
+  };
+  const made = await shimOf(t, hub, { holdMs: late ? 20 : 5_000 });
+  const { shim, post, events } = made;
+  if (cut) hub.drop(1006);
+  else hub.sockets.at(-1).close(1000, "the run is paused");
+  await until(() => cut ? hub.sockets[0].readyState === 3 : shim.paused);
+  const replies = [];
+  const type = async (uuid) => {
+    replies.push(post(userSaid(uuid, uuid)));
+    await until(() => shim.unsent.includes(uuid));
+  };
+  for (const uuid of before) await type(uuid);
+  if (late) assert.equal((await replies[0]).status, 200);
+  const ids = Array.from({ length: stops }, (_, i) => `esc-${i}`);
+  for (const id of ids) await pressEsc(made, id);
+  const words = "agentrun: your message was not sent: you stopped it before the run was back";
+  const shown = (await events("limit=500&sort_order=asc")).data.map((event) => event.payload);
+  const waiting = shim.unsent;
+  for (const uuid of after) await type(uuid);
+  const sent = [...before.slice(stops), ...after];
+  const { history } = hub;
+  hub.history = undefined;
+  back.resolve();
+  await until(() => hub.attaches === 2);
+  hub.send(history);
+  await until(() => shim.unsent.length === 0);
+  for (const { ack } of hub.got) hub.send({ ack });
+  await Promise.all(replies);
+  assert.deepEqual(hub.got.map(({ event }) => event), sent.map((uuid) => userSaid(uuid, uuid)));
+  assert.deepEqual(shown.filter((p) => p.type === "control_response").map((p) => p.response), ids.map((request_id) => ({ subtype: "success", request_id })));
+  assert.deepEqual(waiting, before.slice(stops));
+  if (!late) for (const reply of replies.slice(0, stops)) {
+    const { status, json } = await reply;
+    assert.deepEqual([status, json.error.message], [422, words]);
+  }
+  if (late) assert.equal(shown.at(-1).type, "result");
+  for (const reply of replies.slice(stops)) assert.equal((await reply).status, 200);
+  assert.equal((await events()).data.filter(({ payload }) => payload.content === words).length, late ? 1 : 0);
 });
 
 const PAUSED = "agentrun: the run is paused after 10 minutes with nothing to do. A message wakes it. So does your next message here.";
@@ -1792,6 +2015,161 @@ test("a run's next question is said and answered as the first was", async (t) =>
   assert.deepEqual(await notices(), [ASKED, ASKED]);
   assert.equal((await type("typed-2", "blue")).status, 200);
   assert.deepEqual(run.posts.map((one) => one.key), ["typed-1", "typed-2"]);
+});
+
+const CHOICES = [{ question: "Which color?", header: "Color", multiSelect: false, options: [{ label: "Red", description: "Loud" }, { label: "Green, light" }] }];
+const CHOICE = { ...ASKS, asks: "Which color? [Red, Green, light]", questions: CHOICES };
+const CHOICE_ASKED = "agentrun: the run asks you: Which color? [Red, Green, light] Your next message here is the answer.";
+/** What the shim sent the TUI of its picker, oldest first: "open" with the request, "closed" with its id. */
+const pickersIn = (payloads) => payloads.filter((one) => one.request?.tool_name === "AskUserQuestion" || one.type === "control_cancel_request").map((one) => [one.type === "control_request" ? "open" : "closed", one.request_id]);
+const pickerOf = async (shown) => (await shown()).findLast((one) => one.request?.tool_name === "AskUserQuestion");
+const answersIn = (request, updatedInput, id = request.request_id) => ({ type: "control_response", response: { subtype: "success", request_id: id, response: updatedInput ? { behavior: "allow", updatedInput } : { behavior: "deny", message: "closed" } } });
+
+test("a question with choices opens Claude Code's own picker, once however often the run is dialed and with no words beside it; the pick goes to the run as its answer, once, and is drawn from the run's own copy", async (t) => {
+  const { run, hub, notices, shown, drawn, dialed, post } = await sessionLost(t, CHOICE);
+  run.leave();
+  await dialed();
+  const picker = await pickerOf(shown);
+  assert.deepEqual(picker.request, { subtype: "can_use_tool", tool_name: "AskUserQuestion", tool_use_id: picker.request.tool_use_id, input: { questions: [{ question: "Which color?", header: "Color", multiSelect: false, options: [{ label: "Red", description: "Loud" }, { label: "Green, light", description: "" }] }] }, requires_user_interaction: true });
+  assert.deepEqual([pickersIn(await shown()).length, await notices()], [1, []]);
+  await post(answersIn(picker, { answers: { "Which color?": "Green, light" } }));
+  await post(answersIn(picker, { answers: { "Which color?": "Red" } }));
+  await dialed();
+  assert.deepEqual([run.posts.map((one) => one.content), run.to], [[{ answers: [{ question: 0, picked: ["Green, light"] }] }], [ASKS.id]], "one answer to one question");
+  run.back(userSaid("copy-1", "Picked: Green, light"), modelSaid("reply-1", "Green it is."));
+  await until(() => run.gone === false && hub.sockets.at(-1).readyState === 1);
+  for (const end = Date.now() + 3_000; !(await drawn()).length && Date.now() < end; ) await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.deepEqual([await drawn(), await notices(), hub.got], [[["user", "Picked: Green, light"], ["assistant", "Green it is."]], [], []], "nothing of the picker reaches the run's session");
+});
+
+test("the picker closed with Esc, or sent with nothing picked: the question is said in words, and the next message typed is its answer", async (t) => {
+  for (const given of [undefined, { answers: {} }]) {
+    const { run, notices, shown, type, dialed, post } = await sessionLost(t, CHOICE);
+    run.leave();
+    await dialed();
+    await post(answersIn(await pickerOf(shown), given));
+    await dialed();
+    assert.deepEqual([await notices(), run.posts, pickersIn(await shown()).length], [[CHOICE_ASKED], [], 1]);
+    assert.equal((await type("typed-1", "neither")).status, 200);
+    assert.deepEqual(run.posts, [{ content: "neither", key: "typed-1" }]);
+  }
+});
+
+test("a run that goes on past its question without this terminal: the picker goes away before anything new is drawn, and a pick made too late goes nowhere", async (t) => {
+  const { run, hub, shown, drawn, dialed, post } = await sessionLost(t, CHOICE);
+  run.leave();
+  await dialed();
+  const picker = await pickerOf(shown);
+  run.now = {};
+  run.back(userSaid("elsewhere", "red, please"), modelSaid("reply-1", "Red it is."));
+  for (const end = Date.now() + 3_000; (await drawn()).length < 2 && Date.now() < end; ) await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.deepEqual(pickersIn(await shown()), [["open", picker.request_id], ["closed", picker.request_id]]);
+  const order = (await shown()).map((one) => one.uuid ?? one.type);
+  assert.ok(order.indexOf("control_cancel_request") < order.indexOf("elsewhere"), order.join(" "));
+  await post(answersIn(picker, { answers: { "Which color?": "Red" } }));
+  assert.deepEqual([run.posts, hub.got], [[], []]);
+});
+
+test("the same question again after a session was up in between: its picker is opened again, the first one closed; the run's next question gets one of its own", async (t) => {
+  const { run, hub, shown, dialed } = await sessionLost(t, CHOICE);
+  run.leave();
+  await dialed();
+  const sockets = hub.sockets.length;
+  run.back();
+  await until(() => hub.sockets.length > sockets);
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  run.leave();
+  await dialed();
+  run.now = { ...CHOICE, id: "2026-01-01T00:01:00.000Z", at: "2026-01-01T00:01:00.000Z", asks: "Which size? [S, M]", questions: [{ question: "Which size?", multiSelect: false, options: [{ label: "S" }, { label: "M" }] }] };
+  await dialed();
+  const seen = pickersIn(await shown());
+  assert.deepEqual(seen.map(([what]) => what), ["open", "closed", "open", "closed", "open"]);
+  assert.deepEqual([seen[1][1], seen[3][1]], [seen[0][1], seen[2][1]]);
+});
+
+test("another question in the same words, asked before a session was up: the first picker is closed and one of its own opened, and the pick goes to the new question", async (t) => {
+  const { run, shown, dialed, post } = await sessionLost(t, CHOICE);
+  run.leave();
+  await dialed();
+  run.now = { ...CHOICE, id: "2026-01-01T00:01:00.000Z", at: "2026-01-01T00:01:00.000Z" };
+  await dialed();
+  assert.deepEqual(pickersIn(await shown()).map(([what]) => what), ["open", "closed", "open"]);
+  await post(answersIn(await pickerOf(shown), { answers: { "Which color?": "Red" } }));
+  await until(() => run.posts.length === 1);
+  assert.deepEqual(run.to, ["2026-01-01T00:01:00.000Z"]);
+});
+
+test("a read of the run that got no answer says nothing new: the open picker stays, and what is picked in it then is the answer", async (t) => {
+  const { run, notices, shown, dialed, post } = await sessionLost(t, CHOICE);
+  run.leave();
+  await dialed();
+  const picker = await pickerOf(shown);
+  run.now = { unread: true };
+  await dialed();
+  await dialed();
+  assert.deepEqual([pickersIn(await shown()), await notices()], [[["open", picker.request_id]], []]);
+  await post(answersIn(picker, { answers: { "Which color?": "Red" } }));
+  await until(() => run.posts.length === 1);
+  assert.deepEqual([run.posts[0].content, run.to], [{ answers: [{ question: 0, picked: ["Red"] }] }, [ASKS.id]]);
+});
+
+test("a pick the server gave no answer to: said so, and the picker opens again; the same pick goes under the same key, another under its own", async (t) => {
+  for (const [second, same] of [["Red", true], ["Green, light", false]]) {
+    const { run, notices, shown, dialed, post } = await sessionLost(t, CHOICE);
+    run.answers.push({ refused: "no answer came", unsure: true });
+    run.leave();
+    await dialed();
+    const first = await pickerOf(shown);
+    await post(answersIn(first, { answers: { "Which color?": "Red" } }));
+    await until(() => run.posts.length === 1);
+    await dialed();
+    const again = await pickerOf(shown);
+    assert.notEqual(again.request_id, first.request_id);
+    assert.deepEqual(await notices(), ["agentrun: no answer came"], "not asked in words: the picker is there");
+    await post(answersIn(again, { answers: { "Which color?": second } }));
+    await until(() => run.posts.length === 2);
+    assert.deepEqual([run.posts[1].content.answers[0].picked, run.posts[1].key === run.posts[0].key], [[second], same]);
+  }
+});
+
+test("a pick the server refused: said in its words, then the question in words, and the next message typed is the answer", async (t) => {
+  const { run, notices, shown, type, dialed, post } = await sessionLost(t, CHOICE);
+  run.answers.push({ refused: "this run's budget is spent" });
+  run.leave();
+  await dialed();
+  await post(answersIn(await pickerOf(shown), { answers: { "Which color?": "Red" } }));
+  await until(() => run.posts.length === 1);
+  await dialed();
+  assert.deepEqual([await notices(), pickersIn(await shown()).length], [["agentrun: this run's budget is spent", CHOICE_ASKED], 1]);
+  assert.equal((await type("typed-1", "Red")).status, 200);
+  assert.equal(run.posts.at(-1).content, "Red");
+  assert.notEqual(run.posts[0].key, "typed-1");
+});
+
+test("a question the picker can't show whole is asked in words as before: one without choices, a set with one such, two with the same words, a label that would be shown otherwise, or a server that takes no picks", async (t) => {
+  const [one] = CHOICES;
+  const plain = { question: "Why?", multiSelect: false };
+  for (const more of [{ questions: [plain] }, { questions: [one, plain] }, { questions: [one, { ...one, header: "Again" }] }, { questions: [{ ...one, options: [{ label: "a\u001b" }, { label: "b" }] }] }, { questions: undefined }, { questions: CHOICES, at: undefined }]) {
+    const { run, notices, shown, dialed } = await sessionLost(t, { ...CHOICE, ...more });
+    run.leave();
+    await dialed();
+    assert.deepEqual([await notices(), pickersIn(await shown())], [[CHOICE_ASKED], []]);
+  }
+  assert.equal(pickable([one, { ...one, question: "And now?" }]).length, 2);
+});
+
+test("what the picker gives back, as the run takes it: a pick, several, the person's own words, a note; a question left open is left out", () => {
+  const asked = (multiSelect, ...labels) => [{ question: "Q", multiSelect, options: labels.map((label) => ({ label })) }];
+  const given = (questions, Q, notes) => pickedAnswers(questions, { answers: { Q }, ...(notes ? { annotations: { Q: { notes } } } : {}) });
+  assert.deepEqual(given(asked(false, "A", "B, too"), "B, too", " because "), [{ question: 0, picked: ["B, too"], note: "because" }]);
+  assert.deepEqual(given(asked(false, "A", "B"), "A, B"), [{ question: 0, text: "A, B" }], "one pick is never split");
+  assert.deepEqual(given(asked(true, "A", "B"), "B, A"), [{ question: 0, picked: ["B", "A"] }]);
+  // As the pinned TUI joins several: those with a comma or a quotation mark as JSON strings.
+  assert.deepEqual(given(asked(true, 'Say "hi", twice', "Back\\slash, too", "Plain"), String.raw`"Say \"hi\", twice", "Back\\slash, too", Plain, "mine, with \"marks\""`), [{ question: 0, picked: ['Say "hi", twice', "Back\\slash, too", "Plain"], text: 'mine, with "marks"' }]);
+  const two = [...asked(false, "A", "B"), { ...asked(false, "C", "D")[0], question: "R" }];
+  assert.deepEqual(pickedAnswers(two, { answers: { Q: " ", R: "D" } }), [{ question: 1, picked: ["D"] }]);
+  assert.deepEqual(given(asked(false, "A", "B"), "mine", "and why"), [{ question: 0, text: "mine\nand why" }], "the run takes a note only beside a pick");
+  for (const none of [undefined, {}, { answers: [] }, { answers: { Q: 5 } }]) assert.deepEqual(pickedAnswers(two, none), []);
 });
 
 test("a run that waits for an approval: said once, a message typed meanwhile is refused in words and goes nowhere, and the TUI is back by itself once the run goes on", async (t) => {
@@ -2616,6 +2994,34 @@ test("a connection lost and back within a turn leaves the turn's time as it was;
   assert.ok((await ends("res-4", 20)).duration_ms < 500, "the turn that began meanwhile has its own time");
 });
 
+test("a connection back in a turn a new message woke counts that turn, not the last one the history holds", async (t) => {
+  for (const [ended, timed_] of [["its result was shown", true], ["its result was shown", false], ["the run was at rest", true], ["the run was at rest", false]]) {
+    const { hub, id, answers, ends } = await timed(t);
+    const back = async (open, ...history) => {
+      const { attaches } = hub;
+      hub.history = { history, open };
+      hub.drop(1006);
+      await until(() => hub.attaches > attaches);
+      await sleep(50);
+    };
+    // Message 1 is a minute old by the time the run is woken.
+    const old = { type: "user", uuid: id(1), timestamp: new Date(Date.now() - 60_000).toISOString(), message: { role: "user", content: "message 1" } };
+    if (ended === "its result was shown") {
+      hub.send({ message: old });
+      answers(1);
+      await ends("res-1", 10);
+    } else await back(false, old);
+    await sleep(1_500); // the run is paused
+    await back(true, old);
+    hub.send({ message: { type: "user", uuid: id(2), ...(timed_ ? { timestamp: new Date().toISOString() } : {}), message: { role: "user", content: "message 2" } } });
+    await sleep(200);
+    answers(2);
+    const { duration_ms } = await ends("res-2", 20);
+    if (timed_) assert.ok(duration_ms >= 200 && duration_ms < 1_200, `${ended}: ${duration_ms}`);
+    else assert.equal(duration_ms, 20, ended);
+  }
+});
+
 test("a message from elsewhere counts from its own time where it has one; else the time stays as it came", async (t) => {
   const { hub, id, answers, ends } = await timed(t);
   const elsewhere = (n, more) => hub.send({ message: { type: "user", uuid: id(n), message: { role: "user", content: `from elsewhere ${n}` }, ...more } });
@@ -2637,7 +3043,12 @@ async function watched(t, make = () => shimOf(t)) {
   t.after(() => res.destroy());
   let text = "";
   res.on("data", (chunk) => (text += chunk));
-  const starts = () => [...text.matchAll(/^data: (.*)$/gm)].map((m) => JSON.parse(m[1]).payload).filter((one) => one?.type === "stream_event" && one.event.type === "message_start");
+  const all = () => [...text.matchAll(/^data: (.*)$/gm)].map((m) => JSON.parse(m[1]).payload);
+  const isStart = (one) => one?.type === "stream_event" && one.event.type === "message_start";
+  const starts = () => all().filter(isStart);
+  /** The starts and the ends of turns the terminal has had since the history, in order: an end the run sent by its id, one
+   *  of the shim's own "end". */
+  const turns = () => all().flatMap((one) => (isStart(one) ? ["starts"] : one?.type === "result" ? [one.uuid.startsWith("r-") ? one.uuid : "end"] : [])).slice(1);
   let marks = 0;
   // A notice of the shim's own behind what the time made: once it is on the stream, so is all before it.
   const passes = async (ms) => {
@@ -2650,7 +3061,9 @@ async function watched(t, make = () => shimOf(t)) {
   // The shim and the stream clear their timers a moment after they close. That has to happen under this test's mocked
   // clock: a later one would take such a timer for one of its own.
   t.after(() => new Promise((resolve) => setTimeout(resolve, 20)));
-  return { ...shim, starts, passes };
+  /** The words the terminal was given of the answer `id`, message by message. */
+  const words = (id) => all().flatMap((one) => (one?.type === "assistant" && one.message.id === id ? one.message.content.map((block) => block.text) : []));
+  return { ...shim, all, starts, turns, passes, words };
 }
 
 test("while a turn works the terminal is given the sign of work again every 2 seconds: a dialog closed in it takes the sign away, and nothing says so", async (t) => {
@@ -2743,9 +3156,10 @@ test("no sign of work is given once the line to the run is lost, until the run s
   await until(() => hub.sockets.length === 2);
   assert.equal(await passes(10_000), 1);
   hub.send({ history: [], open: true });
-  hub.send({ live: { starts: true } });
   assert.equal(await passes(0), 2);
-  assert.equal(await passes(2_000), 3);
+  hub.send({ live: { starts: true } });
+  assert.equal(await passes(0), 3);
+  assert.equal(await passes(2_000), 4);
 });
 
 test("no sign of work is given once Esc asked for a stop: not while the turn winds down, and the next turn has it", async (t) => {
@@ -2763,13 +3177,24 @@ test("no sign of work is given once Esc asked for a stop: not while the turn win
   assert.equal(await passes(2_000), 3);
 });
 
-test("a stop the run refuses leaves the turn working, and the terminal is given the sign of work again", async (t) => {
-  const { hub, post, passes } = await watched(t);
+test("a stop the run refuses leaves the turn working: its words are said, and the terminal is told of an end, so that it sends the next Esc on, and shown at work again", async (t) => {
+  const { hub, post, passes, turns, words, all } = await watched(t);
   hub.send({ live: { starts: true } });
+  hub.send({ live: { id: "m-1", at: 0, text: "Half of " } });
   await post({ type: "control_request", request_id: "esc-1", request: { subtype: "interrupt" } });
-  assert.equal(await passes(2_000), 1);
+  await passes(2_000);
+  const had = turns().length;
   hub.send({ message: { type: "control_response", response: { subtype: "error", request_id: "esc-1", error: "agentrun: not stopped" } } });
-  assert.equal(await passes(2_000), 2);
+  await passes(0);
+  // The second start is that of the answer, which is still being written: what was drawn of it is drawn again.
+  assert.deepEqual(turns().slice(had), ["end", "starts", "starts"]);
+  assert.equal(all().filter((one) => one?.event?.delta?.text === "Half of ").length, 2);
+  assert.equal(all().filter((one) => one?.type === "system" && JSON.stringify(one).includes("agentrun: not stopped")).length, 1);
+  hub.send({ message: says("m-1", "a-1", "Half of an answer.") });
+  await passes(0);
+  assert.deepEqual(words("m-1"), ["Half of an answer."]);
+  assert.equal(await passes(2_000), await passes(0));
+  assert.deepEqual(turns().slice(had + 3), ["starts"]);
 });
 
 test("an Esc that stopped no turn, only a message not begun, leaves the next turn its sign of work", async (t) => {
@@ -2778,6 +3203,289 @@ test("an Esc that stopped no turn, only a message not begun, leaves the next tur
   hub.send({ live: { starts: true } });
   assert.equal(await passes(0), 1);
   assert.equal(await passes(2_000), 2);
+});
+
+const pressEsc = ({ post }, id) => post({ type: "control_request", request_id: id, request: { subtype: "interrupt" } });
+/** Types a message, which the run takes, or refuses with `refusal`. */
+const typeOne = async ({ hub, post }, uuid, refusal) => {
+  const at = hub.got.length;
+  const sent = post({ type: "user", uuid, message: { role: "user", content: `typed as ${uuid}` } });
+  await until(() => hub.got.length > at);
+  hub.send({ ack: hub.got.at(-1).ack, ...(refusal ? { error: { message: refusal } } : {}) });
+  await sent;
+};
+
+test("a message waits behind the turn Esc stops: the terminal is told at once that the turn ended, so that it sends the next Esc on, and is shown at work until that message has ended too", async (t) => {
+  for (const early of [true, false]) await t.test(early ? "Esc again before the turn has ended" : "Esc again after it", async (t) => {
+    const w = await watched(t);
+    const { hub, turns, passes } = w;
+    hub.send({ live: { starts: true } });
+    hub.send({ message: callOf("t-1") });
+    await typeOne(w, "two");
+    await passes(0);
+    assert.deepEqual(turns(), ["starts"]);
+    await pressEsc(w, "esc-1");
+    await passes(0);
+    assert.deepEqual(turns(), ["starts", "end", "starts"]);
+    if (early) await pressEsc(w, "esc-2");
+    hub.send({ message: ended("r-1") });
+    await passes(0);
+    assert.deepEqual(turns().slice(3), early ? ["r-1"] : ["r-1", "starts"]);
+    if (!early) await pressEsc(w, "esc-2");
+    hub.send({ message: ended("r-2") });
+    await passes(10_000);
+    assert.deepEqual(turns().slice(3), early ? ["r-1", "r-2"] : ["r-1", "starts", "r-2"]);
+    assert.deepEqual(hub.got.flatMap(({ event }) => (event.type === "control_request" ? [event.request_id] : [])), ["esc-1", "esc-2"]);
+  });
+});
+
+test("one Esc with a message waiting: the terminal is shown at work until that message's turn begins, and no longer than a moment when it does not", async (t) => {
+  for (const begins of [true, false]) await t.test(begins ? "it begins" : "it does not", async (t) => {
+    const w = await watched(t, () => shimOf(t, standIn(), { nextMs: 60 }));
+    const { hub, turns, passes } = w;
+    hub.send({ live: { starts: true } });
+    await typeOne(w, "two");
+    await pressEsc(w, "esc-1");
+    hub.send({ message: ended("r-1") });
+    if (begins) hub.send({ live: { starts: true } });
+    await passes(0);
+    const had = ["starts", "end", "starts", "r-1", "starts"];
+    assert.deepEqual(turns(), begins ? [...had, "starts"] : had);
+    await sleep(120);
+    await passes(2_000);
+    assert.deepEqual(turns().slice(had.length), begins ? ["starts", "starts"] : ["end"]);
+  });
+});
+
+test("a message typed while there was no line waits behind the turn that went on: the terminal sends the second Esc on as well", async (t) => {
+  const hub = standIn();
+  const w = await watched(t, () => shimOf(t, hub));
+  hub.send({ live: { starts: true } });
+  hub.history = undefined;
+  hub.drop(1006);
+  await until(() => hub.sockets.length === 2);
+  const sent = typeOne(w, "two");
+  await sleep(150); // it waits in the shim
+  hub.send({ history: [], open: true });
+  await sent;
+  hub.send({ live: { starts: true } });
+  await w.passes(0);
+  const had = w.turns().length;
+  await pressEsc(w, "esc-1");
+  await w.passes(0);
+  assert.deepEqual(w.turns().slice(had), ["end", "starts"]);
+});
+
+test("two messages wait, and Esc is pressed after the stopped turn has ended: the terminal is shown at work for the second as long as for the first, never for good", async (t) => {
+  const w = await watched(t, () => shimOf(t, standIn(), { nextMs: 300 }));
+  const { hub, turns, passes } = w;
+  hub.send({ live: { starts: true } });
+  await typeOne(w, "two");
+  await typeOne(w, "three");
+  await pressEsc(w, "esc-1");
+  hub.send({ message: ended("r-1") });
+  await passes(0);
+  await sleep(200);
+  await pressEsc(w, "esc-2");
+  await sleep(200);
+  await passes(0);
+  const had = ["starts", "end", "starts", "r-1", "starts", "end", "starts"];
+  assert.deepEqual(turns(), had);
+  await pressEsc(w, "esc-3");
+  await sleep(200);
+  await passes(0);
+  assert.deepEqual(turns().slice(had.length), ["end"]);
+});
+
+test("a stop the run refuses after a second Esc leaves the turn its sign of work", async (t) => {
+  const w = await watched(t);
+  const { hub, passes } = w;
+  hub.send({ live: { starts: true } });
+  await typeOne(w, "two");
+  await pressEsc(w, "esc-1");
+  await pressEsc(w, "esc-2");
+  assert.equal(await passes(2_000), 2);
+  hub.send({ message: { type: "control_response", response: { subtype: "error", request_id: "esc-1", error: "agentrun: not stopped" } } });
+  assert.equal(await passes(0), 3);
+  assert.equal(await passes(2_000), 4);
+});
+
+/** The run's answer to an Esc. */
+const answerEsc = ({ hub }, id, error) => hub.send({ message: { type: "control_response", response: { request_id: id, ...(error ? { subtype: "error", error } : { subtype: "success" }) } } });
+const says = (id, uuid, ...texts) => ({ type: "assistant", uuid, message: { id, role: "assistant", content: texts.map((text) => ({ type: "text", text })) } });
+
+test("the run could not keep the stop of a waiting message: the terminal is told of an end again, so that it sends the next Esc on, and that one is the same message's", async (t) => {
+  const w = await watched(t, () => shimOf(t, standIn(), { nextMs: 60_000 }));
+  const { hub, all, turns, passes } = w;
+  hub.send({ live: { starts: true } });
+  await typeOne(w, "two");
+  await typeOne(w, "three");
+  await pressEsc(w, "esc-1");
+  answerEsc(w, "esc-1");
+  hub.send({ message: ended("r-1") });
+  await pressEsc(w, "esc-2");
+  await passes(0);
+  const had = turns().length;
+  answerEsc(w, "esc-2", "agentrun: the message may not be stopped yet: stop it again");
+  await passes(0);
+  assert.deepEqual(turns().slice(had), ["end", "starts"]);
+  assert.equal(all().filter((one) => one?.type === "system" && JSON.stringify(one).includes("stop it again")).length, 1);
+  // Of "two" again: "three" waits for an Esc of its own still, and none waits behind that one.
+  await pressEsc(w, "esc-3");
+  answerEsc(w, "esc-3");
+  await passes(0);
+  assert.deepEqual(turns().slice(had + 2), ["end", "starts"]);
+  await pressEsc(w, "esc-4");
+  answerEsc(w, "esc-4");
+  await passes(0);
+  assert.deepEqual(turns().slice(had + 4), []);
+});
+
+test("the line is lost before the run has answered an Esc: that is said once it is back, while there is something to stop, and the terminal sends the next Esc on if the turn still runs", async (t) => {
+  for (const [name, { answered = false, waits = false, open = true, late = false, wanted, said }] of Object.entries({
+    "the turn still runs": { wanted: ["end", "starts"], said: 1 },
+    "pressed while there was no line": { late: true, wanted: ["end", "starts"], said: 1 },
+    "it is over": { open: false, wanted: ["end"], said: 0 },
+    "it is over, and a message waited behind it": { open: false, waits: true, wanted: ["end"], said: 1 },
+    "the run had answered": { answered: true, wanted: [], said: 0 },
+  })) await t.test(name, async (t) => {
+    const w = await watched(t);
+    const { hub, all, turns, passes, words } = w;
+    hub.send({ live: { id: "m-1", at: 0, text: "Half of " } });
+    if (waits) await typeOne(w, "two");
+    if (!late) await pressEsc(w, "esc-1");
+    if (answered) answerEsc(w, "esc-1");
+    await passes(0);
+    const had = turns().length;
+    // The line is lost once more before the history is in.
+    hub.history = undefined;
+    hub.drop(1006);
+    await until(() => hub.sockets.length === 2);
+    const back = { history: [typedOf("u-back", "who asked")], open };
+    if (late) {
+      hub.sockets.at(-1).readyState = 0;
+      await pressEsc(w, "esc-1");
+      hub.sockets.at(-1).readyState = 1;
+      hub.send(back);
+    } else {
+      hub.history = back;
+      hub.drop(1006);
+    }
+    await until(() => JSON.stringify(all()).includes("who asked"));
+    await passes(0);
+    assert.deepEqual(turns().slice(had), wanted);
+    assert.equal(all().filter((one) => JSON.stringify(one ?? null).includes("before it answered your Esc")).length, said);
+    if (answered || waits) return;
+    // Nothing says that the answer was stopped, for the stop may never have arrived.
+    hub.send({ message: says("m-1", "a-1", "Half of an answer.") });
+    await passes(0);
+    assert.deepEqual(words("m-1"), ["Half of an answer."]);
+  });
+});
+
+test("an answer drawn as stopped before the message that waits, and whole all the same: only what was not drawn follows", async (t) => {
+  /** An answer of which `pieces` were drawn when Esc stopped it, with a message waiting. */
+  const cut = async (t, ...pieces) => {
+    const w = await watched(t);
+    for (const [at, text] of pieces) w.hub.send({ live: { id: "m-1", at, text } });
+    await typeOne(w, "two");
+    await pressEsc(w, "esc-1");
+    answerEsc(w, "esc-1");
+    return w;
+  };
+  await t.test("it comes in the history, after the line was lost", async (t) => {
+    const { hub, words } = await cut(t, [0, "Half of "]);
+    hub.history = { history: [says("m-1", "a-1", "Half of an answer.")], open: true };
+    hub.drop(1006);
+    await until(() => words("m-1").length === 2);
+    assert.deepEqual(words("m-1"), ["Half of ", "an answer."]);
+  });
+  await t.test("a later part of it begins with the same words", async (t) => {
+    const { hub, words, passes } = await cut(t, [0, "On"]);
+    hub.send({ message: says("m-1", "a-1", "On the way.", "One more.") });
+    await passes(0);
+    assert.deepEqual(words("m-1"), ["On", " the way.", "One more."]);
+  });
+  await t.test("a part before it was whole", async (t) => {
+    const w = await watched(t);
+    w.hub.send({ live: { id: "m-1", at: 0, text: "First." } });
+    w.hub.send({ message: says("m-1", "a-1", "First.") });
+    w.hub.send({ live: { id: "m-1", at: 1, text: "Second ha" } });
+    await typeOne(w, "two");
+    await pressEsc(w, "esc-1");
+    w.hub.send({ message: says("m-1", "a-2", "Second half.") });
+    await w.passes(0);
+    assert.deepEqual(w.words("m-1"), ["First.", "Second ha", "lf."]);
+  });
+});
+
+test("a message sent a second time whose turn runs already waits behind none: Esc is that turn's, and the terminal hears of its end from the run alone", async (t) => {
+  const hub = standIn({ history: [], open: false, again: true });
+  const w = await watched(t, () => shimOf(t, hub));
+  const uuid = randomUUID();
+  const sent = w.post({ type: "user", uuid, message: { role: "user", content: "do it" } });
+  await until(() => hub.got.length === 1);
+  hub.history = { history: [typedOf(uuid, "do it")], open: true, again: true };
+  hub.drop(1006);
+  await until(() => hub.got.length === 2);
+  assert.equal(hub.got[1].again, true);
+  hub.send({ ack: hub.got[1].ack });
+  await sent;
+  hub.send({ live: { starts: true } });
+  await w.passes(0);
+  const had = w.turns().length;
+  await pressEsc(w, "esc-1");
+  answerEsc(w, "esc-1");
+  hub.send({ message: ended("r-1") });
+  await w.passes(0);
+  assert.deepEqual(w.turns().slice(had), ["r-1"]);
+});
+
+test("no message waits behind the turn Esc stops: the terminal hears of its end from the run alone", async (t) => {
+  const cases = {
+    "the one typed is the turn's own": async (w) => {
+      await typeOne(w, "one");
+      w.hub.send({ live: { starts: true } });
+    },
+    "an answer has taken the one typed": async (w) => {
+      w.hub.send({ live: { starts: true } });
+      await typeOne(w, "two");
+      w.hub.send({ message: { ...callOf("t-1"), user_message_uuids: ["two"] } });
+    },
+    "the run refused the one typed": async (w) => {
+      w.hub.send({ live: { starts: true } });
+      await typeOne(w, "two", "agentrun: refused here");
+    },
+    "the line is back in that turn, and no start of it was told": async (w) => {
+      w.hub.history = { history: [], open: true };
+      w.hub.drop(1006);
+      await until(() => w.hub.sockets.length === 2);
+      await sleep(30);
+      await typeOne(w, "two");
+      w.hub.send({ message: callOf("t-1") });
+    },
+    "an Esc before stopped the one typed": async (w) => {
+      w.hub.send({ live: { starts: true } });
+      await typeOne(w, "two");
+      await pressEsc(w, "esc-a");
+      await pressEsc(w, "esc-b");
+      for (const id of ["r-a", "r-b"]) w.hub.send({ message: ended(id) });
+      await typeOne(w, "three");
+      w.hub.send({ live: { starts: true } });
+    },
+  };
+  for (const [name, plays] of Object.entries(cases)) await t.test(name, async (t) => {
+    const w = await watched(t);
+    await plays(w);
+    await w.passes(0);
+    const had = w.turns().length;
+    await pressEsc(w, "esc-1");
+    await w.passes(0);
+    assert.deepEqual(w.turns().slice(had), []);
+    w.hub.send({ message: ended("r-1") });
+    await w.passes(10_000);
+    assert.deepEqual(w.turns().slice(had), ["r-1"]);
+  });
 });
 
 test("a typed message refused late ends the terminal's wait, not the run's turn: the sign of work is given again", async (t) => {
@@ -2829,3 +3537,195 @@ test("the timer for the sign of work keeps no program alive and ends when the sh
   t.mock.timers.tick(10_000);
   assert.equal(starts().length, 1);
 });
+
+const HELD = { history: fixture("history.jsonl"), open: false, again: true, questions: true };
+const AT = "2026-01-01T00:00:00.000Z";
+const LATER_AT = "2026-01-01T00:01:00.000Z";
+const WHICH = "Which colour? [Blue, Green]";
+const WHICH_SAID = `agentrun: the run asks you: ${WHICH} Your next message here is the answer.`;
+const heldAsk = (asked_at = AT, text = WHICH) => ({ question: { text, asked_at } });
+/** A shim on a line that stays up, whose run names its questions: `typed` sends a turn and answers with what the TUI got
+ *  once the run answered its frame (`refused`: the ack's error). */
+async function heldShim(t, history = HELD, options = {}) {
+  const hub = standIn(history);
+  const made = await shimOf(t, hub, options);
+  const notices = async () => (await made.events("limit=500&sort_order=asc")).data.map((event) => event.payload).filter((payload) => payload.subtype === "informational").map((payload) => payload.content);
+  let turns = 0;
+  const typed = async (content, refused) => {
+    const sent = hub.got.length;
+    const answer = made.post(typedTurn(content, `0a0a0a0a-1111-4222-8333-44444444444${turns++}`));
+    await until(() => hub.got.length > sent);
+    const frame = hub.got.at(-1);
+    hub.send({ ack: frame.ack, ...(refused ? { error: refused } : {}) });
+    return { ...(await answer), frame };
+  };
+  return { ...made, notices, typed };
+}
+
+test("a question whose session is held: the run's frame becomes the sentence of a parked run, once, also after a reconnect; the answer names its question, and no message after it does", async (t) => {
+  const { hub, notices, typed } = await heldShim(t);
+  hub.send(heldAsk());
+  hub.send(heldAsk());
+  assert.deepEqual(await notices(), [WHICH_SAID]);
+  hub.drop(1006);
+  await until(() => hub.attaches === 2);
+  await sleep(20);
+  hub.send(heldAsk());
+  assert.deepEqual(await notices(), [WHICH_SAID]);
+  assert.equal((await typed("Blue")).frame.question_asked_at, AT);
+  assert.equal((await typed("and then go on")).frame.question_asked_at, null);
+  hub.send(heldAsk(LATER_AT, "Sure?"));
+  assert.deepEqual(await notices(), [WHICH_SAID, "agentrun: the run asks you: Sure? Your next message here is the answer."]);
+  assert.equal((await typed("yes")).frame.question_asked_at, LATER_AT);
+});
+
+test("words typed before a held question was shown never answer it: sent before it they name none, and not yet sent they come back with the question", async (t) => {
+  const { hub, post, notices, typed } = await heldShim(t, HELD, { redialMs: 500 });
+  // Sent as it was typed, the question not here yet: it names none, and the run's refusal is what the TUI says.
+  const early = post(typedTurn("run the tests"));
+  await until(() => hub.got.length === 1);
+  assert.equal(hub.got[0].question_asked_at, null);
+  hub.send(heldAsk());
+  hub.send({ ack: hub.got[0].ack, error: { message: `agentrun: your message was not sent: the run asks you: ${WHICH} Your next message here is the answer.` } });
+  const refused = await early;
+  assert.equal(refused.status, 422);
+  assert.match(refused.body, /your message was not sent: the run asks you: Which colour\? \[Blue, Green\]/);
+  assert.deepEqual(await notices(), [WHICH_SAID]);
+  assert.equal((await typed("Blue")).frame.question_asked_at, AT, "typed after it was shown");
+
+  // Typed while the line was cut, before the next question came with it.
+  hub.history = undefined;
+  hub.drop(1006);
+  const waiting = post(typedTurn("carry on", "0b0b0b0b-1111-4222-8333-444444444444"));
+  await until(() => hub.attaches === 2);
+  await sleep(20);
+  hub.send(HELD);
+  hub.send(heldAsk(LATER_AT, "Sure?"));
+  const back = await waiting;
+  assert.equal(back.status, 422);
+  assert.match(back.body, /your message was not sent: the run asks you: Sure\? Your next message here is the answer\./);
+  assert.equal(hub.got.length, 2, "nothing of it reached the run");
+  assert.equal((await typed("yes")).frame.question_asked_at, LATER_AT);
+});
+
+test("Esc on an unsent answer leaves the held question for the next answer typed before reconnecting", async (t) => {
+  const hub = standIn(HELD);
+  const back = Promise.withResolvers();
+  const made = await shimOf(t, hub, { attach: async () => {
+    if (hub.attaches) await back.promise;
+    return hub.attach();
+  } });
+  hub.send(heldAsk());
+  hub.drop(1006);
+  const first = made.post(userSaid("first", "Blue"));
+  await until(() => made.shim.unsent.includes("Blue"));
+  await pressEsc(made, "esc");
+  assert.equal((await first).status, 422);
+  const second = made.post(userSaid("second", "Green"));
+  await until(() => made.shim.unsent.includes("Green"));
+  back.resolve();
+  await until(() => hub.got.length > 0);
+  hub.send({ ack: hub.got[0].ack });
+  assert.equal((await second).status, 200);
+  assert.deepEqual(hub.got.map(({ event, question_asked_at }) => [event, question_asked_at]), [[userSaid("second", "Green"), AT]]);
+});
+
+test("an answer the run refused leaves the question to the next message; one the run says it is past does not", async (t) => {
+  const { hub, typed } = await heldShim(t);
+  hub.send(heldAsk());
+  assert.equal((await typed("Blue", { message: "agentrun: no budget is left" })).status, 422);
+  assert.equal((await typed("Blue")).frame.question_asked_at, AT);
+  hub.send(heldAsk(LATER_AT, "Sure?"));
+  const past = { message: "agentrun: your message was not sent: the run has gone on meanwhile", data: { error: { code: "precondition_failed", details: { reason: "question_not_pending", question_asked_at: null } } } };
+  assert.equal((await typed("yes", past)).status, 422);
+  assert.equal((await typed("yes")).frame.question_asked_at, null);
+});
+
+test("a held question is over once the run goes on: a turn begins, a person's message comes, or a history says one runs", async (t) => {
+  const goesOn = [
+    { live: { starts: true } },
+    { message: userSaid("elsewhere-1", "Blue") },
+    { ...HELD, open: true },
+  ];
+  for (const frame of goesOn) {
+    const { hub, typed } = await heldShim(t);
+    hub.send(heldAsk());
+    hub.send(frame);
+    assert.equal((await typed("and more")).frame.question_asked_at, null, JSON.stringify(frame).slice(0, 80));
+  }
+});
+
+test("a frame the shim doesn't know is ignored; a run whose history names no questions is sent no mark", async (t) => {
+  const { hub, notices, typed } = await heldShim(t, { ...HELD, questions: undefined });
+  for (const frame of [{ approval: { text: "x" } }, { question: "x" }, { question: { text: 1, asked_at: AT } }, { question: {} }]) hub.send(frame);
+  assert.deepEqual(await notices(), []);
+  assert.equal("question_asked_at" in (await typed("go on")).frame, false);
+});
+
+test("a held question whose run then parks: not said a second time, and a message typed while the line was cut is its answer", async (t) => {
+  const { run, hub, notices, type } = await sessionLost(t, { asks: WHICH, id: AT, at: AT });
+  hub.history = { ...hub.history, questions: true };
+  hub.send(hub.history);
+  hub.send(heldAsk());
+  assert.deepEqual(await notices(), [WHICH_SAID]);
+  run.leave(1000, "the run ended");
+  assert.equal((await type("typed-1", "Blue")).status, 200);
+  assert.deepEqual(run.posts, [{ content: "Blue", key: "typed-1" }]);
+  assert.deepEqual(run.to, [AT]);
+  assert.deepEqual(await notices(), [WHICH_SAID]);
+});
+
+test("a held question with choices whose run then parks: said in words while held, then its picker opens with no words again, and the pick names the question", async (t) => {
+  const { run, hub, notices, shown, dialed, post } = await sessionLost(t, { asks: WHICH, id: AT, at: AT, questions: CHOICES });
+  hub.history = { ...hub.history, questions: true };
+  hub.send(hub.history);
+  hub.send(heldAsk());
+  assert.deepEqual([await notices(), pickersIn(await shown())], [[WHICH_SAID], []], "no picker while the session is held");
+  run.leave(1000, "the run ended");
+  await dialed();
+  const picker = await pickerOf(shown);
+  assert.deepEqual([await notices(), pickersIn(await shown()).length], [[WHICH_SAID], 1]);
+  await post(answersIn(picker, { answers: { "Which color?": "Red" } }));
+  assert.deepEqual([run.posts.map((one) => one.content), run.to], [[{ answers: [{ question: 0, picked: ["Red"] }] }], [AT]]);
+});
+
+test("a pick made in the picker leaves no question to answer: a message typed before the run is back goes in once and names none", async (t) => {
+  const { run, hub, shown, dialed, post, type } = await sessionLost(t, CHOICE);
+  hub.history = { ...hub.history, questions: true };
+  hub.send(hub.history);
+  run.leave();
+  await dialed();
+  await post(answersIn(await pickerOf(shown), { answers: { "Which color?": "Red" } }));
+  const next = type("0c0c0c0c-1111-4222-8333-444444444444", "and then go on");
+  await dialed();
+  run.back();
+  hub.history = { ...hub.history, questions: true };
+  await until(() => hub.got.length === 1);
+  hub.send({ ack: hub.got[0].ack });
+  assert.equal((await next).status, 200);
+  assert.deepEqual([hub.got.length, hub.got[0].question_asked_at, run.posts.length], [1, null, 1]);
+});
+
+test("a message never sent, typed before the held question was shown, waits for no turn: Esc on the answer's turn says nothing of one behind it", async (t) => {
+  const w = await watched(t, () => shimOf(t, standIn(HELD), { redialMs: 500 }));
+  const { hub, turns, passes } = w;
+  hub.history = undefined;
+  hub.drop(1006);
+  const early = w.post(typedTurn("carry on", "0d0d0d0d-1111-4222-8333-444444444444"));
+  await until(() => hub.attaches === 2);
+  await sleep(20);
+  hub.send(HELD);
+  hub.send(heldAsk());
+  assert.match((await early).body, /your message was not sent: the run asks you: /);
+  const answer = w.post(typedTurn("Blue", "0e0e0e0e-1111-4222-8333-444444444444"));
+  await until(() => hub.got.length === 1);
+  hub.send({ ack: hub.got[0].ack });
+  assert.equal((await answer).status, 200);
+  hub.send({ live: { starts: true } });
+  await passes(0);
+  const had = turns().length;
+  await pressEsc(w, "esc-1");
+  await passes(0);
+  assert.deepEqual(turns().slice(had), [], "the terminal hears of that turn's end from the run alone");
+});
+

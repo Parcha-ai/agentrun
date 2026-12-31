@@ -347,8 +347,8 @@ test("OpenCode session: interrupt requests abort before falling back to a halt, 
 test("the adapter says which OpenCode it runs and how to install it", () => {
   const { adapter: a } = adapter([]);
   assert.equal(a.id, "opencode");
-  assert.equal(OPENCODE_VERSION, "1.19.5");
-  assert.equal(OPENCODE_INSTALL, "npm install --save-exact opencode-ai@1.19.5");
+  assert.equal(OPENCODE_VERSION, "1.19.6");
+  assert.equal(OPENCODE_INSTALL, "npm install --save-exact opencode-ai@1.19.6");
 });
 
 test("a DSL agent node runs on OpenCode: the host tool, then submit, through the proxy to the provider", async () => {

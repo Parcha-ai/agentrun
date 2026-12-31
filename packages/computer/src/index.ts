@@ -12,6 +12,7 @@ export { type FolderMeta, FolderSync, folderPathProblem, SYNC_MAX_BYTES, SYNC_MA
 export { ByteBudget, type Release, SYNC_BUDGET_BYTES, SYNC_WINDOW_BYTES, syncBudget } from "./sync-budget.js";
 export { type TarEntry, TarReader, tarEntry, type WholeTarEntry, tarOf, tarStream, untar, untarPieces, untarStream } from "./tar.js";
 export { listProcesses, readAll, type ReadAllResult } from "./processes.js";
+export { END_LEFT } from "./end-left.js";
 export {
 	type ActionMapper,
 	createActionMapper,
@@ -32,6 +33,7 @@ export {
 // The shared machine-host adapter: a vendor writes a MachineHost (src/host.ts), and HostedProvider makes it a provider.
 export type { HostCall, HostFacts, Machine, MachineHost, MachineProcess, MachineRequest } from "./host.js";
 export { type ForkRequest, isMine, type LastingMachine, type LastingMachines, type LastingState, type Mine, UnclearAnswer } from "./lasting.js";
+export { readFromCopy } from "./hosted/copied-read.js";
 export { HostedProvider, type HostedDial, type HostedOptions, type HostedTimeouts, hostedDaemonPath } from "./hosted/provider.js";
 // The one rule for a URL a key is sent to, which serve applies to the URLs it reads from its environment too: httpsBase,
 // and keyBase for one whose protocol allows another scheme (a socket's wss, a collector's or loopback's http).
@@ -145,7 +147,7 @@ export {
 } from "./providers.js";
 export { DAEMON_VERSION } from "./daemon-version.js";
 export { CALL_OPERATIONS, type CallOperationName, connectOf, type DescriptorKey, type DescriptorSetting, defineProvider, descriptorProblems, dialImages, dialVolumes, dialVolumesRefusal,type HostCommand, ISOLATIONS, mountsOf, type ParkedConfiguration, type ProviderCalls, type ProviderDescriptor, type ProviderSecrets } from "./descriptor.js";
-export { withConfiguredImage } from "./box-image.js";
+export { boxDevImageRef, withConfiguredImage } from "./box-image.js";
 export {
 	AGENT37,
 	AGENT37_BASE_TEMPLATE,

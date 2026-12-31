@@ -738,7 +738,7 @@ export function createAttachRoutes(options: AttachRoutesOptions) {
     const rows = ownedHere();
     const row = await rows.get(id);
     if (row === undefined || !(await rows.revoke(id, owner))) throw noOwnedComputer(id);
-    await removed(id, `${row.name} was removed from its account: pair it again to use it`);
+    await removedOwned(row);
   }
 
   /** DELETE /v2/owned-computers: every computer of `owner`'s here removed, and a code of theirs not used yet: the backend's
@@ -747,8 +747,23 @@ export function createAttachRoutes(options: AttachRoutesOptions) {
   async function withdrawOwned(owner: DeviceOwner): Promise<{ removed: string[] }> {
     const rows = await (store.ownedComputers ?? ownedHere()).withdraw(owner);
     // Each cut though another's route could not be removed; all of them are dead in the store already.
-    await Promise.all(rows.map(({ id, name }) => removed(id, `${name} was removed from its account: pair it again to use it`)));
+    await Promise.all(rows.map(removedOwned));
     return { removed: rows.map(({ id }) => id) };
+  }
+
+  /** A person's computer, revoked in the store: cut off, then the run that had it stopped as a Stop pressed there stops one.
+   *  It has no other computer to go on with, and would spend on one that no longer answers. */
+  async function removedOwned({ id, name }: Pick<PairedComputerRow, "id" | "name">): Promise<void> {
+    // Read before the cut, which ends the run's hold and takes the route away.
+    const claimed = hub.claimed(id)?.[RUN_LABEL];
+    const at = now();
+    const route = settings === undefined ? EMPTY_ROUTE : await seeRoute(settings, id).then((seen) => seen.route, (error: unknown) => {
+      log("computer_removal_route_unread", { computer: id, error: error instanceof Error ? error.message : String(error), level: "error" });
+      return EMPTY_ROUTE;
+    });
+    await removed(id, `${name} was removed from its account: pair it again to use it`);
+    if (options.onPersonStop === undefined) return;
+    kept(id, stopRunOf(id, claimed, async () => route, at).then((run) => void (run && log("computer_removal_stopped_run", { computer: id, run }))));
   }
 
   /** DELETE /v2/computers/{id}: its token revoked, a run's hold on it ended, its socket closed with 4401 (a relayed one
@@ -1141,25 +1156,9 @@ export function createAttachRoutes(options: AttachRoutesOptions) {
     if (options.onPersonStop === undefined || reservedPairing(row)) return;
     const claimed = hub.claimed(row.id)?.[RUN_LABEL];
     const pressed = now();
-    const work = (async () => {
-      let run = claimed;
-      let held = true;
-      for (let tried = 1; ; tried++) {
-        try {
-          if (run === undefined) {
-            const route = settings === undefined ? EMPTY_ROUTE : (await seeRoute(settings, row.id)).route;
-            held = route.runner !== null;
-            run = (held ? route.run : droppedRunOf(route, pressed)) ?? undefined;
-          }
-          if (run !== undefined) await options.onPersonStop!(run, held);
-          break;
-        } catch (error) {
-          const last = tried === STOP_TRIES;
-          log("computer_stop_failed", { computer: row.id, ...(run !== undefined ? { run } : {}), tried: String(tried), error: error instanceof Error ? error.message : String(error), level: last ? "error" : "warn" });
-          if (last) return;
-          await new Promise((resolve) => setTimeout(resolve, STOP_RETRY_MS * tried));
-        }
-      }
+    kept(row.id, (async () => {
+      const run = await stopRunOf(row.id, claimed, async () => (settings === undefined ? EMPTY_ROUTE : (await seeRoute(settings, row.id)).route), pressed);
+      if (run === null) return;
       log("computer_stopped_by_person", { computer: row.id, ...(run !== undefined ? { run } : {}) });
       if (run === undefined || settings === undefined) return;
       const { seen, route } = await seeRoute(settings, row.id);
@@ -1172,9 +1171,38 @@ export function createAttachRoutes(options: AttachRoutesOptions) {
       if (!back) return;
       const noted = await seeRoute(settings, row.id);
       if (noted.route.refused === stoppedAtWords(row.name)) await replaceRoute(settings, row.id, noted.seen, clearedRoute(noted.route, now()));
-    })().catch((error: unknown) => log("computer_stop_unkept", { computer: row.id, error: error instanceof Error ? error.message : String(error), level: "warn" }));
-    stopping.add(work);
-    void work.finally(() => stopping.delete(work));
+    })());
+  }
+
+  /** Stops the run that has computer `id`: `claimed`, the one that holds it in this hub, else the one its route names, read
+   *  by `routed`, or named until lately (droppedRunOf, as of `at`). Its id; undefined where no run has it; null where the
+   *  stop could not be written after STOP_TRIES. */
+  async function stopRunOf(id: string, claimed: string | undefined, routed: () => Promise<Route>, at: number): Promise<string | undefined | null> {
+    let run = claimed;
+    let held = true;
+    for (let tried = 1; ; tried++) {
+      try {
+        if (run === undefined) {
+          const route = await routed();
+          held = route.runner !== null;
+          run = (held ? route.run : droppedRunOf(route, at)) ?? undefined;
+        }
+        if (run !== undefined) await options.onPersonStop!(run, held);
+        return run;
+      } catch (error) {
+        const last = tried === STOP_TRIES;
+        log("computer_stop_failed", { computer: id, ...(run !== undefined ? { run } : {}), tried: String(tried), error: error instanceof Error ? error.message : String(error), level: last ? "error" : "warn" });
+        if (last) return null;
+        await new Promise((resolve) => setTimeout(resolve, STOP_RETRY_MS * tried));
+      }
+    }
+  }
+
+  /** A stop still being written, which the close waits for (`stopping`). */
+  function kept(id: string, work: Promise<unknown>): void {
+    const written = work.then(() => undefined, (error: unknown) => log("computer_stop_unkept", { computer: id, error: error instanceof Error ? error.message : String(error), level: "warn" }));
+    stopping.add(written);
+    void written.finally(() => stopping.delete(written));
   }
 
   /** A paired computer's socket here closed: gone, or, closed for a move or by this server's stop, on its way back. */
@@ -1191,20 +1219,22 @@ export function createAttachRoutes(options: AttachRoutesOptions) {
   /** The runner paired computer `id`'s socket is relayed to now, or undefined (in this hub, or attached nowhere). */
   const relayedTo = (id: string): string | undefined => relayedPaired.get(id)?.runner;
 
-  /** Closes a paired computer's socket with 1001 for a move, saying why, and notes it as moving: its driver redials, and
+  /** Closes a paired computer's socket with ATTACH_CLOSE.moved for a move, naming no run and no computer, and notes it as moving: its driver redials, and
    *  the upgrade sends it where its route says. The other servers are told first, as they would call it missing: while
-   *  they can't be, the socket stays, and the next tick moves it. */
-  const move = async (id: string, ws: WebSocket, why: string): Promise<void> => {
+   *  they can't be, the socket stays, and the next tick moves it. A board's is closed with ATTACH_CLOSE.going, which its
+   *  firmware knows, and so is one whose kind can't be read. */
+  const move = async (id: string, ws: WebSocket): Promise<void> => {
+    const kind = await paired.get(id).then((row) => row?.hello.kind, () => "embedded");
     if (!(await told(id, presence?.moving(id, PAIRED_BRING_MS)))) return;
     moving.set(id, now());
-    closeAttach(ws, ATTACH_CLOSE.going, why);
+    closeAttach(ws, kind === "embedded" ? ATTACH_CLOSE.going : ATTACH_CLOSE.moved, "the server moved this connection: dial again");
   };
 
   /** The server's route tick (every PAIRED_ROUTE_MS, server.ts, its runner apart or beside it): one read of every route
    *  row, compared with where each box's socket is now (this hub, or the runner it is relayed to, in this process's
    *  memory). A route of the runner beside this server (besideRoute) says this hub. A socket in the wrong place (here
    *  with a runner apart's route, relayed to a runner its route no longer names, relayed with no route or with the
-   *  runner beside's) is closed with 1001, its redial routed; a box routed and attached nowhere, neither moving nor
+   *  runner beside's) is closed (move), its redial routed; a box routed and attached nowhere, neither moving nor
    *  mid-dial, gets its route noted "not attached now", which ends its claim's wait at once. An empty row, and a row of a
    *  computer that is no longer paired, goes. Nothing while no computer is paired; with this server's runner beside it
    *  (not runnerApart), nothing past that one read while no route row is there and no box is relayed. It judges no
@@ -1239,9 +1269,8 @@ export function createAttachRoutes(options: AttachRoutesOptions) {
     const routes = new Map(rows.map((row) => [row.id, row.route]));
     for (const [id, relayed] of relayedPaired) {
       const route = routes.get(id);
-      if (route === undefined || route.runner === null) await move(id, relayed.ws, `${known.get(id) ?? id} came back to this server: no run holds it now`);
-      else if (besideRoute(route)) await move(id, relayed.ws, `${known.get(id) ?? id} came back to this server: run ${route.run} holds it here`);
-      else if (route.runner !== relayed.runner || route.incarnation !== relayed.incarnation) await move(id, relayed.ws, `${known.get(id) ?? id} moved to the runner that holds run ${route.run}`);
+      // No run holds it now, one beside this server does, or one on another runner.
+      if (route === undefined || route.runner === null || besideRoute(route) || route.runner !== relayed.runner || route.incarnation !== relayed.incarnation) await move(id, relayed.ws);
     }
     for (const { id, seen, route } of rows) {
       // A box paired on another server since `known` was read is no stranger.
@@ -1254,7 +1283,7 @@ export function createAttachRoutes(options: AttachRoutesOptions) {
       const here = home.get(id);
       // A box in this hub under a run of the runner beside this server is where its route says: it stays.
       if (here !== undefined && besideRoute(route)) continue;
-      if (here !== undefined) await move(id, here, `${name} moved to the runner that holds run ${route.run}`);
+      if (here !== undefined) await move(id, here);
       else if (!relayedPaired.has(id) && !moving.has(id) && !dialing.has(id) && !others?.has(id) && route.refused === null) {
         await replaceRoute(settings, id, seen, { ...route, refused: notAttachedWords(name) }).catch(() => undefined);
       }

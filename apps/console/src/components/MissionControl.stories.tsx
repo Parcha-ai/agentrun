@@ -81,7 +81,7 @@ const strip = (
     ]}
     live={[needRun("w1", "meeting-notes", { status: "working", state: "working", title: "Summarize this week's planning call.", created_at: ago(2), cost: { usd: 0.0031, basis: "estimate", charge_state: null, cap_usd: null } })]} />
 );
-export const NeedsYou: Story = { render: () => <Shell active="mission"><MissionControl view={{ ...view({ usd: 1.6381, basis: "estimate", unknownRuns: 7 }), analytics }} scope={scope} needsYou={strip} /></Shell> };
+export const NeedsYou: Story = { render: () => <Shell active="mission"><MissionControl view={{ ...view({ usd: 1.6381, basis: "estimate", unknownRuns: 7 }), analytics }} scope={scope} needsYou={strip} asking={5} failed={3} live={1} /></Shell> };
 // Before the owner's first run: three templates, one click each, and the sessions imported from this machine.
 const ready = [{ id: "pi", available: true, default_model: "faux/faux-1" }];
 export const StartHereFirstRun: Story = { render: () => <Shell active="mission"><MissionControl view={view({ usd: null, basis: null, unknownRuns: 0 })} startHere={<StartHere harnesses={ready} tools={editorCaps.tools} onTry={async () => null} imported={6} />} /></Shell> };

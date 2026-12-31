@@ -8,7 +8,7 @@
 // BEFORE the create under a name of its own, so the run's next claim, its end or the janitor asks the provider for the
 // run's computers with the label (letGoLeft), whichever provider the run's own computer is on. The provider ends it by
 // itself at OFFLOAD_LIFE_MS whatever happens here.
-import { type ComputerClient, type ComputerConnection, type ComputerProvider, epochOf, fail, ok, type ProviderEntry, type Result, RUN_LABEL, RUN_ROLE_LABEL, RUN_SERVER_LABEL, RUN_START_LABEL, runLabels } from "@parcha/agentrun-computer";
+import { boxDevImageRef, type ComputerClient, type ComputerConnection, type ComputerProvider, type ComputerResources, epochOf, fail, ok, type ProviderEntry, type Result, RUN_LABEL, RUN_ROLE_LABEL, RUN_SERVER_LABEL, RUN_START_LABEL, runLabels } from "@parcha/agentrun-computer";
 import { type ComputeLedger, computeMeter, ComputeRefused, pricedOf, teeMeter } from "../compute-cost.js";
 import { OFFLOAD_YES_MS, type OffloadCheck } from "../offload-check.js";
 import { heldMsOf, OFFLOAD, OFFLOAD_LIFE_MS, OFFLOAD_MAKING } from "../offload-names.js";
@@ -27,6 +27,10 @@ export { OFFLOAD, OFFLOAD_LIFE_MS };
 export const OFFLOAD_SIZES = [4, 8, 16] as const;
 export type OffloadSize = (typeof OFFLOAD_SIZES)[number];
 const memoryMb = (size: OffloadSize): number => size * 4096;
+/** What one is billed by: what its provider says it gave, never more than the host's yes and the run's cap were asked for,
+ *  and nothing they were not asked for (a disk). */
+const billedOf = (asked: { readonly cpus: number; readonly memoryMb: number }, given: ComputerResources = {}): ReturnType<typeof figuresOf> =>
+  figuresOf(asked, { cpus: Math.min(given.cpus ?? asked.cpus, asked.cpus), memoryMb: Math.min(given.memoryMb ?? asked.memoryMb, asked.memoryMb) });
 /** The longest its create is waited for; and, from its row's opening, until when one never answered may still land. */
 const OFFLOAD_CREATE_MS = 5 * 60_000;
 export const OFFLOAD_LAND_MS = 10 * 60_000;
@@ -37,11 +41,11 @@ export const OFFLOAD_LEFT_MS = OFFLOAD_LIFE_MS + OFFLOAD_LAND_MS;
 export const OFFLOAD_LET_GO_MS = 15_000;
 /** How often a claim looks again for one it or an earlier claim left. */
 const LOOK_AGAIN_MS = 60_000;
-/** The least time between the two lists in a row that must miss a computer whose create was never answered. */
+/** The least time between asking for the two lists in a row that must miss a computer whose create was never answered. */
 const MISSED_TWICE_MS = 10_000;
-/** When each such row was first missed since it was last seen, by its store's rows and its name: this process's alone, so
- *  another one starts again from its own first list. */
-const missed = new WeakMap<object, Map<string, number>>();
+/** Of each such row, by its store's rows and its name: when the last list that saw its computer was asked for, and when the
+ *  first that missed it since. This process's alone, so another one starts again from its own first list. */
+const looked = new WeakMap<object, Map<string, { readonly seen?: number; readonly missed?: number }>>();
 
 /** Whether a row is still under the name it was opened with, before its computer has an id. */
 const waiting = (row: Pick<ComputerIntervalRow, "providerId">): boolean => row.providerId.startsWith(OFFLOAD_MAKING);
@@ -123,8 +127,8 @@ export async function letGoLeft(deps: LeftDeps, of: LeftOf): Promise<number> {
   const secrets: string[] = [];
   let open: ComputerIntervalRow[] = [];
   if (!intervals?.made) return 0;
-  const misses = missed.get(intervals) ?? new Map<string, number>();
-  missed.set(intervals, misses);
+  const looks = looked.get(intervals) ?? new Map<string, { readonly seen?: number; readonly missed?: number }>();
+  looked.set(intervals, looks);
   try {
     // A row being made says its claim in its name; one that has its id is read off its computer's label below.
     open = (await intervals.forRun(runId)).filter((row) => row.kind === OFFLOAD && row.endedAt === null);
@@ -139,11 +143,13 @@ export async function letGoLeft(deps: LeftDeps, of: LeftOf): Promise<number> {
     const close = async (row: ComputerIntervalRow): Promise<void> => {
       if (waiting(row)) await intervals.made!(row.provider, row.providerId, null);
       else await ended(row, row.providerId);
-      misses.delete(row.providerId);
+      looks.delete(row.providerId);
       open = open.filter((one) => one !== row);
     };
     const made = await offloadProvider(deps, secrets).catch((error: unknown) => (error instanceof Error ? error.message : String(error)));
     const labels = { [RUN_LABEL]: runId, [RUN_ROLE_LABEL]: OFFLOAD, [RUN_SERVER_LABEL]: await serverIdOf(deps.store), ...(of.startedAt === undefined ? {} : { [RUN_START_LABEL]: String(of.startedAt) }) };
+    // What a list says is of when it was asked for, however late it comes: two asked for at one moment are one miss.
+    const asked = now();
     const listed = typeof made === "string" ? fail("refused", made) : await within(OFFLOAD_LET_GO_MS, made.provider.list(labels, { starting: true }));
     if (!listed.ok || typeof made === "string") {
       log(`run ${runId}'s second computer could not be asked for: ${redactedProviderText(listed.ok ? "" : listed.error, secrets)}`);
@@ -155,7 +161,7 @@ export async function letGoLeft(deps: LeftDeps, of: LeftOf): Promise<number> {
       const epoch = epochOf(one.labels);
       if (Object.entries(labels).some(([key, value]) => one.labels[key] !== value)) continue;
       const row = open.find((row) => row.providerId === one.ref.id) ?? (epoch.ok ? open.find((row) => waiting(row) && row.providerId.includes(`#${epoch.value}#`)) : undefined);
-      if (row) misses.delete(row.providerId);
+      if (row) looks.set(row.providerId, { seen: Math.max(asked, looks.get(row.providerId)?.seen ?? asked) });
       if (!epoch.ok || epoch.value >= of.below) {
         if (row) kept.add(row.providerId);
         continue;
@@ -171,6 +177,7 @@ export async function letGoLeft(deps: LeftDeps, of: LeftOf): Promise<number> {
       if (!row) continue;
       if (waiting(row)) await intervals.made(row.provider, row.providerId, one.ref.id);
       await ended(row, one.ref.id);
+      looks.delete(row.providerId);
       open = open.filter((left) => left !== row);
     }
     for (const row of open) {
@@ -180,10 +187,12 @@ export async function letGoLeft(deps: LeftDeps, of: LeftOf): Promise<number> {
         // miss it, as it has no id to be deleted by. Of one with an id one listing is no proof either: it is deleted by
         // its id, where its own labels say it is this one, and only an ok says it is gone.
         if (waiting(row)) {
-          if (now() - row.startedAt < OFFLOAD_LAND_MS) continue;
-          const first = misses.get(row.providerId);
-          if (first === undefined) misses.set(row.providerId, now());
-          if (first === undefined || now() - first < MISSED_TWICE_MS) continue;
+          if (asked - row.startedAt < OFFLOAD_LAND_MS) continue;
+          const { seen, missed } = looks.get(row.providerId) ?? {};
+          // Asked for before one that saw it: it says nothing of the time since.
+          if (seen !== undefined && asked <= seen) continue;
+          if (missed === undefined) looks.set(row.providerId, { ...(seen === undefined ? {} : { seen }), missed: asked });
+          if (missed === undefined || asked - missed < MISSED_TWICE_MS) continue;
         } else {
           if (!(await of.may())) return open.length;
           const released = await deleted(made.provider, row.providerId, labels);
@@ -212,11 +221,15 @@ export async function sweepOffload(deps: LeftDeps & { readonly store: LeftDeps["
   }
 }
 
+/** What the answer of a command on one from the plain box image says. */
+const PLAIN_IMAGE = "The image with the build tools could not be had, so the second computer started from the plain one: it has Node, npm, Python and git, and no compilers, Go, pnpm, bun, uv, tmux, PostgreSQL or Valkey.";
 /** The run's second computer while its one command runs. */
 export interface OffloadComputer {
   readonly client: ComputerClient;
   /** Aborted, its reason why, once the computer is let go or lost to the claim. */
   readonly gone: AbortSignal;
+  /** What its command's answer says of it. */
+  readonly note?: string;
 }
 export interface OffloadComputers {
   /** A second computer of `size`, once `check` allows it; its words where there is none to have. One at a time. */
@@ -320,8 +333,8 @@ export function offloadComputers(launch: ClaimLaunch, store: ClaimStore, deps: C
       lifetimeMs: OFFLOAD_LIFE_MS,
       labels: { ...runLabels(runId, epoch, launch.server, startedAt), [RUN_ROLE_LABEL]: OFFLOAD },
     };
-    const image = spec.image ?? (await provider.prepareImage?.().then((made) => (made?.ok ? made.value : undefined)));
-    if (image === undefined) return "No image is ready for a second computer here.";
+    // The box image a coding agent builds and tests with: compilers, pnpm, Go, PostgreSQL and tmux on top of the plain one.
+    const image = spec.image ?? boxDevImageRef();
 
     const written = intervalWrites(store, log, now, (launch.claim ?? { runId, epoch }) as Claim);
     // Its own meter on the run's ledger: a next stretch the cap has no room for lets it go, and the run goes on.
@@ -357,14 +370,32 @@ export function offloadComputers(launch: ClaimLaunch, store: ClaimStore, deps: C
     if (!ahead && priced.some((resource) => resource.usdPerSecond > 0)) return none("The run's spend cap can't judge a second computer yet, so none was made. Try again.");
     if (signal.aborted || !(await holds())) return none("The run was stopped before its second computer was made.");
     if (now() - allowedAt >= OFFLOAD_YES_MS) return none("The second computer took too long to be allowed, so none was made. Try again.");
-    const created = await provider.create({ ...spec, image }, { requestId: request, signal: AbortSignal.any([signal, AbortSignal.timeout(OFFLOAD_CREATE_MS)]) }).catch((error: unknown) => fail("unreachable", error instanceof Error ? error.message : String(error)));
+    // One bound for both tries and what is between them, so its row says until when either may land.
+    const until = AbortSignal.any([signal, AbortSignal.timeout(OFFLOAD_CREATE_MS)]);
+    const createFrom = (from: string) => provider.create({ ...spec, image: from }, { requestId: request, signal: until }).catch((error: unknown) => fail("unreachable", error instanceof Error ? error.message : String(error)));
+    let created = await createFrom(image);
+    let note: string | undefined;
+    // A release publishes the dev box image last, so a server can be there before it: the plain one then, which the
+    // provider's own computers start from. The first try made nothing (noImage), so its row and its hold stand for this one.
+    if (!created.ok && created.error.noImage && spec.image === undefined) {
+      // Never waited for past that bound or a stop, whether its provider hears either.
+      const over = new Promise<undefined>((resolve) => (until.aborted ? resolve(undefined) : until.addEventListener("abort", () => resolve(undefined), { once: true })));
+      const plain = await Promise.race([over, provider.prepareImage?.({ signal: until }).catch(() => undefined)]);
+      if (signal.aborted || !(await holds())) return none("The run was stopped before its second computer was made.");
+      if (plain?.ok && now() - allowedAt < OFFLOAD_YES_MS) {
+        log(`run ${runId}'s second computer starts from the plain box image: ${redactedProviderText(created.error, secrets)}`);
+        note = PLAIN_IMAGE;
+        created = await createFrom(plain.value);
+      }
+    }
     if (!created.ok) {
       log(`run ${runId}'s second computer was not made: ${redactedProviderText(created.error, secrets)}`);
+      if (created.error.noImage) return none("The provider could not get the image a second computer starts from, so none was made.");
       // Only an answer that made nothing closes the row: a create cut or lost may still land.
       return none("The provider could not start a second computer.", created.error.left !== true && ["refused", "invalid", "unsupported", "denied", "limit", "unauthorized", "no_daemon"].includes(created.error.code));
     }
     const ref = { id: created.value.id, name: created.value.name };
-    const figures = figuresOf(asked, created.value.resources);
+    const figures = billedOf(asked, created.value.resources);
     const madeAt = now();
     let connection: ComputerConnection | undefined;
     // Its row by its own id before anything else: with none, no one could find what it costs.
@@ -412,7 +443,7 @@ export function offloadComputers(launch: ClaimLaunch, store: ClaimStore, deps: C
     one.pay = pay;
     await meter.start(entry.id, ref.id, figures, ahead, madeAt);
     await written.connected(entry.id, ref.id);
-    return { client: connected.value.client, gone: one.stop.signal };
+    return { client: connected.value.client, gone: one.stop.signal, ...(note ? { note } : {}) };
   };
 
   return {
@@ -476,6 +507,7 @@ export function withOffload(own: ClaimComputer, second: OffloadComputers): Claim
     ...(own.settle ? { settle: beside("the run is ending", own.settle, "pay") } : {}),
     ...(own.ending ? { ending: () => (void second.letGo("the run is ending"), own.ending!()) } : {}),
     ...(own.park ? { park: beside("the run rests", own.park) } : {}),
+    ...(own.parkUnsaved ? { parkUnsaved: beside("the run ended", own.parkUnsaved) } : {}),
     ...(own.leave ? { leave: beside("this runner lost the run", own.leave) } : {}),
     ...(own.keepRow ? { keepRow: beside("the run rests", own.keepRow, "pay") } : {}),
   };

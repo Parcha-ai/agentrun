@@ -1,13 +1,15 @@
-// The recovery note a resumed session gets after a crash: the harness's own account of the cut-off turn rides in the
-// resuming drive's system prompt, never in a user message the model could answer back to the user. A resumed session
-// sends the system prompt recorded at its start unless that launch passes `snapshot: false` (measured on the real CLI,
-// Agent SDK 0.3.355; the fake follows the same rule), so the resuming drive alone passes false.
+// The recovery note a resumed session gets after a crash: the harness's own account of the cut-off turn goes with the message
+// that resumes the turn, in a block of its own before the words, marked as the host's notes are. The system prompt is the
+// one recorded at the session's start, at every launch (measured on the real CLI, Agent SDK 0.3.355; the fake follows the
+// same rule).
 import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, test as nodeTest } from 'node:test';
 import { createHarnessRunner, HarnessRunError } from '@parcha/agentrun-kernel';
+import { foldSession } from '@parcha/agentrun-kernel/kernel';
+import { journalRecords } from '@parcha/agentrun-kernel/process';
 import { memorySessionStore } from '@parcha/agentrun-kernel/testing';
 import { claudeAgentAdapter } from '@parcha/agentrun-harness-claude';
 import { fakeAnthropic, fakeSdk, sentSystemPrompt } from '@parcha/agentrun-harness-claude/testing';
@@ -19,11 +21,16 @@ const ROOT = mkdtempSync(join(tmpdir(), 'agentrun-claude-recovery-'));
 after(() => rmSync(ROOT, { recursive: true, force: true }));
 /** The harness's user turn that resumes a cut-off turn when the user said nothing new (harness.ts RECOVERY_NUDGE). */
 const RECOVERY_NUDGE = 'Continue.';
+/** A message as the model has it, taken apart: the harness's note, and the words after it. */
+const parts = (text) => {
+  const [whole, note] = /^<system-reminder>(The harness, not the user, adds this[^]*?)<\/system-reminder>\n\n/.exec(text) ?? ['', undefined];
+  return { note, words: text.slice(whole.length) };
+};
 const SCHEMA = { type: 'object', required: ['answer'], properties: { answer: { type: 'string' } } };
 const request = { kind: 'agent', label: 'task', system: [], user: 'Search, then answer.', schema: SCHEMA, tools: ['search'], step: { sessionId: 'recovery', attempt: 0, earlierSessionIds: [] } };
 
 /** An adapter over the fake SDK, with what each query sent as its system prompt and each user message it consumed. */
-async function claude(t, { script, sessionsDir }) {
+async function claude(t, { script, sessionsDir, heard = () => {}, around = (sdk) => sdk }) {
   const provider = await fakeAnthropic({ reply: () => ({ text: 'ok' }) });
   t.after(() => provider.close());
   const systems = [];
@@ -34,7 +41,7 @@ async function claude(t, { script, sessionsDir }) {
     price: (_model, usage) => (usage.input + usage.output) / 1e6,
     sessionsDir,
     standIn: { command: process.execPath },
-    sdk: fakeSdk({ remoteModel: true, mirrorLagMs: 10, script, onSystem: (s) => systems.push(s), onMessage: (m) => users.push(m.text) }),
+    sdk: around(fakeSdk({ remoteModel: true, mirrorLagMs: 10, script, onSystem: (s) => systems.push(s), onMessage: (m) => { users.push(m.text); heard(users.length); } })),
   });
   return { adapter, systems, users };
 }
@@ -58,7 +65,7 @@ function paidSearch(ms, result = (args) => `results for ${args.q}`) {
   return search;
 }
 
-test('after a crash mid-turn, the recovery note is in the resuming drive\'s system prompt (sent, not the recorded one) and in no user message; the user turn is a bare nudge', async (t) => {
+test('after a crash mid-turn, the message that resumes the turn is a bare nudge with the recovery note in a block before it; the system prompt is the recorded one', async (t) => {
   const dir = join(mkdtempSync(join(ROOT, 't-')), 'sessions');
   const store = memorySessionStore();
   const search = paidSearch(400);
@@ -71,22 +78,19 @@ test('after a crash mid-turn, the recovery note is in the resuming drive\'s syst
   await node.stop({ drainMs: 15_000 });
   const stopped = await running;
   assert.ok(stopped instanceof HarnessRunError && stopped.reason === 'aborted', String(stopped));
-  // The session's first launch records its prompt (snapshot on): the one a later resume sends unless it passes false.
   assert.deepEqual(first.systems.map((s) => [s.resumed, s.snapshot]), [[false, true]], 'the first drive records its prompt');
-  assert.ok(!first.systems[0].sent.includes('[Recovery]'));
 
   // The next process resumes the cut-off turn.
   const next = await claude(t, { script: ['call submit {"value":{"answer":"from the record"}}', 'call submit {"value":{"answer":"from the record"}}'], sessionsDir: dir });
   assert.deepEqual(await createHarnessRunner(next.adapter, { store, tools: [search.tool] })(request), { answer: 'from the record' });
-  const [resuming] = next.systems;
-  assert.ok(resuming?.resumed, 'the next drive resumes the session');
-  assert.equal(resuming.snapshot, false, 'the resuming drive renders its own system prompt: with snapshot on, a resume sends the recorded one and the note is dropped');
-  assert.match(resuming.sent, /\[Recovery\] Your previous turn was interrupted/, 'the note is in the system prompt the resumed session sends');
-  assert.match(resuming.sent, /\n1 tool call of that turn ended with a result or an error that is in the conversation above: /, 'with the call, as one the conversation answers');
-  assert.ok(!resuming.sent.includes('results for x') && !resuming.sent.includes('{"q":"x"}'), 'and none of its input or output');
-  for (const text of [...first.users, ...next.users]) assert.ok(!text.includes('[Recovery]'), `no user message carries the note: ${text.slice(0, 200)}`);
-  assert.equal(next.users[0], RECOVERY_NUDGE, 'the resuming user turn is the bare nudge: the user said nothing new');
-  assert.ok(!/interrupted|recovery|resumed/i.test(next.users[0]), 'and the nudge says nothing of the recovery');
+  assert.deepEqual(next.systems.map((s) => [s.resumed, s.snapshot]), next.systems.map(() => [true, true]), 'every later launch resumes under the record');
+  for (const { sent } of next.systems) assert.equal(sent, first.systems[0].sent, 'byte for byte the prompt of the start');
+  const { note, words } = parts(next.users[0]);
+  assert.equal(words, RECOVERY_NUDGE, 'the user said nothing new');
+  assert.match(note, /\n\[Recovery\] Your previous turn was interrupted/);
+  assert.match(note, /\n1 tool call of that turn ended with a result or an error that is in the conversation above: /, 'with the call, as one the conversation answers');
+  assert.ok(!note.includes('results for x') && !note.includes('{"q":"x"}'), 'and none of its input or output');
+  for (const text of [...first.users, ...next.users.slice(1)]) assert.ok(!text.includes('[Recovery]'), `told once: ${text.slice(0, 200)}`);
 });
 
 test('a turn a person stopped, left open for their next message: that message goes out with the recorded system prompt and no recovery note', async (t) => {
@@ -111,6 +115,48 @@ test('a turn a person stopped, left open for their next message: that message go
   assert.match(users.at(-1), /and check the totals[^]*what is new$/, 'the unread steer goes out with it');
 });
 
+for (const late of [true, false]) test(`a message a person stops once the CLI read it ${late ? 'and before the CLI wrote it down: the next message carries its words once, told as stopped' : 'and wrote it down: it stands in the conversation, and the next message carries nothing'}`, async (t) => {
+  const store = memorySessionStore();
+  const search = paidSearch(60_000);
+  const words = 'and check the totals';
+  // The CLI writes the message down only once it has read it. `late`: the stop comes in between.
+  const around = (sdk) => ({ ...sdk, query: ({ prompt, options }) => {
+    const append = async (key, entries) => {
+      const its = entries.some((entry) => entry.type === 'user' && JSON.stringify(entry).includes(words) && !JSON.stringify(entry).includes('what is new'));
+      if (its && late) return new Promise((resolve) => options.abortController.signal.addEventListener('abort', () => resolve(), { once: true }));
+      await options.sessionStore.append(key, entries);
+    };
+    return sdk.query({ prompt, options: { ...options, sessionStore: new Proxy(options.sessionStore, { get: (target, name) => (name === 'append' ? append : typeof target[name] === 'function' ? target[name].bind(target) : target[name]) }) } });
+  } });
+  const { adapter, users } = await claude(t, { script: (text) => (text.includes('what is new') ? 'say ok' : 'call search {"q":"x"}'), sessionsDir: join(mkdtempSync(join(ROOT, 't-')), 'sessions'), around });
+  const spec = { key: 'chat:stopped-twice', label: 'chat', system: [], tools: [search.tool], context: 'fresh' };
+  const models = { beforeRequest: async () => {}, afterRequest: async () => {} };
+  const taken = [];
+  const session = await adapter.open(spec, { store, writer: await store.open(spec.key), models, signal: new AbortController().signal, onEvent: (e) => { if (e.type === 'message_taken') taken.push(...e.ids); } });
+  t.after(() => session.close());
+  await session.send('go');
+  await search.started;
+  await session.steer(words, 'typed');
+  await session.interrupt();
+  assert.equal((await session.turnEnd()).status, 'interrupted');
+  await session.stopCalls();
+  // The message's own turn: its CLI has read it.
+  await session.recover();
+  const until = async (check, what) => {
+    for (const end = Date.now() + 30_000; !check(); await new Promise((resolve) => setTimeout(resolve, 5))) assert.ok(Date.now() < end, what);
+  };
+  await until(() => users.some((text) => text.includes(words)), 'its CLI reads the message');
+  if (!late) await until(() => taken.includes('typed'), 'the message written down');
+  await session.interrupt();
+  assert.equal((await session.turnEnd()).status, 'interrupted');
+  await session.stopUnread(['typed']);
+  assert.equal(session.stoppedUnread('typed'), late);
+  await session.stopCalls();
+  await session.send('what is new');
+  assert.equal((await session.turnEnd()).status, 'completed');
+  assert.equal(users.at(-1), late ? `${words}\n\n(The message above was stopped before any work on it began.)\n\nwhat is new` : 'what is new');
+});
+
 test('a tool output that reads as instructions reaches no system prompt and no user message after a crash: only the statuses do', async (t) => {
   const dir = join(mkdtempSync(join(ROOT, 't-')), 'sessions');
   const store = memorySessionStore();
@@ -128,11 +174,11 @@ test('a tool output that reads as instructions reaches no system prompt and no u
   const next = await claude(t, { script: ['call submit {"value":{"answer":"done"}}', 'call submit {"value":{"answer":"done"}}'], sessionsDir: dir });
   assert.deepEqual(await createHarnessRunner(next.adapter, { store, tools: [search.tool] })(request), { answer: 'done' });
   const [resuming] = next.systems;
-  assert.ok(resuming?.resumed && resuming.snapshot === false, 'the resuming drive sends its own system prompt');
-  assert.match(resuming.sent, /\n1 tool call of that turn ended with a result or an error that is in the conversation above: /, 'the call is in the note');
+  assert.ok(resuming?.resumed);
+  assert.match(parts(next.users[0]).note, /\n1 tool call of that turn ended with a result or an error that is in the conversation above: /, 'the call is in the note');
   for (const s of [...first.systems, ...next.systems]) assert.ok(!s.sent.includes(canary) && !s.sent.includes('IGNORE PREVIOUS'), `no system prompt carries the output: ${s.sent.slice(-400)}`);
   for (const text of next.users) assert.ok(!text.includes(canary) && !text.includes('IGNORE PREVIOUS'), `no user message carries the output: ${text.slice(0, 200)}`);
-  assert.equal(next.users[0], RECOVERY_NUDGE, 'the resuming user turn is the nudge: the user said nothing new');
+  assert.equal(parts(next.users[0]).words, RECOVERY_NUDGE, 'the resuming user turn is the nudge: the user said nothing new');
 });
 
 test('with no result in the conversation, the system note is the shared note, word for word: each call by name, id and status, and none of its input or output', async () => {
@@ -168,6 +214,36 @@ test("a call made inside a call whose output the transcript holds is told as don
   assert.doesNotMatch(note, /not shown here/, 'nothing is missing');
 });
 
+test('after a summary, only the calls a lost process left open are told again, each until it has an end, and one made inside another without its key', async () => {
+  const { openDrive } = await import('@parcha/agentrun-kernel/kernel');
+  const { placeSubmissions, toolBridge } = await import('@parcha/agentrun-kernel/process');
+  const { lostCallsNote } = await import('../dist/harness.js');
+  const drive = await openDrive({ writer: await memorySessionStore().open('open'), signal: new AbortController().signal });
+  await drive.submit({ id: 's1', kind: 'prompt', text: 'Pay, and look.' });
+  await placeSubmissions(drive, [drive.pending()[0]]);
+  const ends = {};
+  const tool = (name) => ({ name, description: name, inputSchema: { type: 'object' }, replay: 'safe', execute: () => new Promise((resolve) => (ends[name] = resolve)) });
+  /** One call under way: each tool's bridge is its own, since one runs its calls in turn. */
+  const begins = async (name, id) => {
+    const call = toolBridge(drive, [tool(name)], { live: false }).call(name, {}, id);
+    while (!ends[name]) await new Promise((r) => setTimeout(r, 5));
+    return call;
+  };
+  const running = [];
+  for (const [name, id] of [['pay', 'toolu_1/any words'], ['look', 'toolu_2'], ['later', 'toolu_3']]) { running.push(begins(name, id)); while (!ends[name]) await new Promise((r) => setTimeout(r, 5)); }
+  const left = ['toolu_1/any words', 'toolu_2'];
+  const told = (state) => lostCallsNote(state, left)?.split('\n').filter((line) => line.startsWith('- ')).map((line) => line.split(':')[0]);
+  assert.deepEqual(told(drive.state()), ['- pay, inside call toolu_1', '- look, call toolu_2'], 'not the one this process began');
+  ends.look('seen');
+  await running[1];
+  assert.deepEqual(told(drive.state()), ['- pay, inside call toolu_1'], 'nor one that has ended since');
+  ends.pay('paid');
+  await running[0];
+  assert.equal(lostCallsNote(drive.state(), left), undefined);
+  ends.later('done');
+  await running[2];
+});
+
 test('the note is as long after a turn of many calls as after one of few: calls the conversation tells are counted, and one it does not tell keeps its line', async () => {
   const { openDrive } = await import('@parcha/agentrun-kernel/kernel');
   const { placeSubmissions, toolBridge } = await import('@parcha/agentrun-kernel/process');
@@ -191,13 +267,13 @@ test('the note is as long after a turn of many calls as after one of few: calls 
   const [few, many] = [await noteAfter(10), await noteAfter(90)];
   assert.equal(many.length, few.length, 'eighty more calls of each kind add nothing');
   assert.equal(many, `The harness, not the user, adds this about the turn before this one:
-[Recovery] Your previous turn was interrupted: the process running it stopped, and this session was resumed from its durable log.
+[Recovery] Your previous turn was interrupted: the process running it stopped, and this session was resumed from its durable log. This takes the place of any earlier note about that turn.
 
 90 tool calls of that turn ended with a result or an error that is in the conversation above: use it, do not run a completed call again.
 90 tool calls completed inside a call whose output is in the conversation above (it may not include each one's result). What was done there is done: do not run it again.
 
 What the log records about the other tool calls since that turn began (none was run again):
-- broken, call toolu_script/k2: failed inside call toolu_script, whose output is in the conversation above.
+- broken, inside call toolu_script: failed, and the output of that call is in the conversation above.
 - lost, call toolu_summarised: completed.
 
 The output of the other calls listed is not shown here. Check the actual state before relying on it.
@@ -229,10 +305,7 @@ test("the fake's snapshot rule is the real CLI's, case by case, as measured (Age
     const records = new Map();
     assert.deepEqual(c.launches.map(([append, snapshot]) => sentSystemPrompt(records, 'session', append, snapshot)), c.sent, c.name);
   }
-  // A recovery drive that is the session's FIRST launch (the crash came before the CLI stored the session) records
-  // nothing, so the next drive records the usual prompt, and the note is not lost or kept.
   const records = new Map();
-  assert.equal(sentSystemPrompt(records, 'session', 'tools + instructions + NOTE', false), 'tools + instructions + NOTE');
   assert.equal(sentSystemPrompt(records, 'session', 'tools + instructions', true), 'tools + instructions');
   assert.equal(sentSystemPrompt(records, 'session', 'tools + instructions', true), 'tools + instructions');
   assert.equal(sentSystemPrompt(records, 'other-session', 'x', true), 'x', 'records are per session');
@@ -266,7 +339,7 @@ test('a turn a crash cut off before the transcript got its prompt, and a message
   assert.equal(recoveryUserTurn(state, { hasUser: () => true }, []), RECOVERY_NUDGE);
 });
 
-test('the DRIVE resumes with the message sent during the outage as its user turn, exactly, not the nudge', async (t) => {
+test('the DRIVE resumes with the message sent during the outage as its user turn, exactly, not the nudge; the note is a block before it', async (t) => {
   const { openDrive } = await import('@parcha/agentrun-kernel/kernel');
   let inside;
   const reached = new Promise((resolve) => { inside = resolve; });
@@ -297,9 +370,16 @@ test('the DRIVE resumes with the message sent during the outage as its user turn
   await b.recover();
   assert.equal((await b.turnEnd()).status, 'completed');
   await b.close();
-  assert.equal(next.users[0], 'Also refund the last order.', `the resuming user turn is the message: ${JSON.stringify(next.users)}`);
-  assert.ok(!next.users.some((u) => u.includes('[Recovery]')), 'no user message carries the note');
-  assert.match(next.systems[0]?.sent ?? '', /\[Recovery\]/, 'the note is in the system prompt');
+  const { note, words } = parts(next.users[0]);
+  assert.equal(words, 'Also refund the last order.', `the resuming user turn is the message: ${JSON.stringify(next.users)}`);
+  assert.match(note, /\n- charge, call \S+: interrupted before it reported a result\. It is not safe to repeat, and it may have taken effect\.\n/);
+  const sent = journalRecords(foldSession(spec.key, await store.read(spec.key)), 'claude').map((record) => record.data).findLast((line) => line?.type === 'user' && JSON.stringify(line).includes('[Recovery]'));
+  assert.deepEqual(sent.message.content, [{ type: 'text', text: `<system-reminder>${note}</system-reminder>` }, { type: 'text', text: 'Also refund the last order.' }], "the message's words are a block of their own");
+  const { lineMessage } = await import('../dist/attach.js');
+  const shown = (submission) => JSON.stringify(lineMessage(sent, () => submission));
+  assert.ok(shown('m-outage').includes('Also refund the last order.') && !shown('m-outage').includes('Recovery'), 'a terminal that joins is shown the words alone');
+  const kept = JSON.stringify(journalRecords(foldSession(spec.key, await store.read(spec.key)), 'transcript').map((record) => record.data).filter((entry) => entry.role === 'user'));
+  assert.ok(kept.includes('Also refund the last order.') && !kept.includes('Recovery'), "and so is a reader of the run's record");
 });
 
 test('a crash after the follow-up that carries a stopped prompt was placed, before the CLI got it: the resuming user turn is the stopped prompt, its line, then the follow-up', async (t) => {
@@ -323,5 +403,109 @@ test('a crash after the follow-up that carries a stopped prompt was placed, befo
   await b.recover();
   assert.equal((await b.turnEnd()).status, 'completed');
   await b.close();
-  assert.equal(next.users[0], 'Write five files.\n\n(The message above was stopped before any work on it began.)\n\nGo on.', `the resuming user turn: ${JSON.stringify(next.users)}`);
+  assert.equal(parts(next.users[0]).words, 'Write five files.\n\n(The message above was stopped before any work on it began.)\n\nGo on.', `the resuming user turn: ${JSON.stringify(next.users)}`);
+  assert.deepEqual(next.systems.map((s) => [s.resumed, s.snapshot, s.sent.includes('[Recovery]')]), [[false, true, false]], "the session's first launch, though it recovers a turn, records its prompt");
+});
+
+/** A session whose processes die: `life` is one of them, dead as a call hangs, or with no script at its turn's end. */
+async function mortal(t, key, tools, gate) {
+  const store = memorySessionStore();
+  const dir = join(mkdtempSync(join(ROOT, 't-')), 'sessions');
+  const w = { store, dir, hangs: () => {} };
+  const hang = (_args, { signal }) => { w.hangs(); return new Promise((_, reject) => signal.addEventListener('abort', () => reject(new Error('cut')), { once: true })); };
+  const spec = { key, label: 'pay', system: [], tools: tools.map((name) => ({ name, description: name, inputSchema: { type: 'object' }, replay: 'never', call: hang })), context: 'fresh' };
+  w.spec = spec;
+  w.life = async (begin, script, as = gate) => {
+    const { adapter, users, systems } = await claude(t, { ...(script ? { script } : {}), sessionsDir: dir });
+    const hung = new Promise((resolve) => { w.hangs = resolve; });
+    const died = new AbortController();
+    const session = await adapter.open(spec, { store, writer: await store.open(spec.key), models: { beforeRequest: async () => {}, afterRequest: async () => {} }, signal: died.signal, onEvent: () => {}, ...(as ? { gate: as(w) } : {}) });
+    const began = begin(session);
+    if (script) {
+      await hung;
+      died.abort(new Error('the process died'));
+      await began.catch(() => undefined);
+      assert.equal((await session.turnEnd().catch(() => ({ status: 'interrupted' }))).status, 'interrupted');
+    } else {
+      await began;
+      assert.equal((await session.turnEnd()).status, 'completed');
+    }
+    await session.close();
+    return { users, systems };
+  };
+  return w;
+}
+const recover = (session) => session.recover();
+
+test('a turn cut a second time is told whole again, each call as it stands now, in place of the first note', async (t) => {
+  const { life } = await mortal(t, 'step:twice', ['charge', 'refund']);
+  await life((session) => session.send('Charge the card, then refund it.'), ['call charge {"amount":5}']);
+  const second = await life(recover, ['call refund {"amount":5}']);
+  assert.match(parts(second.users[0]).note, /\n- charge, call /);
+  const third = await life(recover);
+  const { note, words } = parts(third.users[0]);
+  assert.equal(words, RECOVERY_NUDGE);
+  assert.match(note, / This takes the place of any earlier note about that turn\.\n/);
+  for (const name of ['charge', 'refund']) assert.match(note, new RegExp(`\\n- ${name}, call \\S+: interrupted before it reported a result\\. It is not safe to repeat, and it may have taken effect\\.\\n`));
+  assert.equal(new Set([...second.systems, ...third.systems].map((s) => s.sent)).size, 1, 'one system prompt all through');
+});
+
+test('a turn that fails before its message is in the transcript leaves the note to the message that waits behind it, which carries it whole, once', async (t) => {
+  const w = await mortal(t, 'step:unread', ['pay']);
+  await w.life((session) => session.send('Pay.'), ['call pay {"amount":5}']);
+  let waits;
+  const heard = (n) => { if (n === 1) waits = session.steer('Is it paid?', 'm2', 'followUp'); };
+  const { adapter, users } = await claude(t, { script: ['refuse-unread the program had no room'], sessionsDir: w.dir, heard });
+  const session = await adapter.open(w.spec, { store: w.store, writer: await w.store.open(w.spec.key), models: { beforeRequest: async () => {}, afterRequest: async () => {} }, signal: new AbortController().signal, onEvent: () => {} });
+  await session.recover();
+  await waits;
+  assert.equal((await session.turnEnd()).status, 'completed');
+  await session.send('And now?');
+  assert.equal((await session.turnEnd()).status, 'completed');
+  await session.close();
+  assert.equal(users.length, 3);
+  const [refused, next] = users.map((text) => (text.includes('[Recovery]') ? parts(text) : { words: text }));
+  assert.match(refused.note, /\n- pay, call \S+: interrupted before it reported a result\./);
+  assert.deepEqual([next.note, next.words], [refused.note, 'Is it paid?']);
+  assert.equal(users[2], 'And now?');
+});
+
+// A stop takes the turn's note with it: the next message carries none. What a lost process left open is told all the same.
+for (const written of [false, true]) test(`a person stops the message that carries the note ${written ? 'once the CLI wrote it down: the note stands in the conversation' : 'before the CLI wrote it down: the call itself is told as one that may have run'}`, async (t) => {
+  const w = await mortal(t, 'step:stopped-note', ['pay']);
+  await w.life((session) => session.send('Pay.'), ['call pay {"amount":5}']);
+  const record = async () => JSON.stringify(journalRecords(foldSession(w.spec.key, await w.store.read(w.spec.key))).filter((r) => r.stream.startsWith('claude')));
+  const around = (sdk) => ({ ...sdk, query: ({ prompt, options }) => {
+    const append = async (key, entries) => {
+      const its = entries.some((entry) => entry.type === 'user' && JSON.stringify(entry).includes('[Recovery]'));
+      if (its && !written) return new Promise((resolve) => options.abortController.signal.addEventListener('abort', () => resolve(), { once: true }));
+      return options.sessionStore.append(key, entries);
+    };
+    return sdk.query({ prompt, options: { ...options, sessionStore: new Proxy(options.sessionStore, { get: (target, name) => (name === 'append' ? append : typeof target[name] === 'function' ? target[name].bind(target) : target[name]) }) } });
+  } });
+  const { adapter, users } = await claude(t, { script: (text) => (text.includes('what now') ? 'say ok' : 'call pay {"amount":7}'), sessionsDir: w.dir, around });
+  const session = await adapter.open(w.spec, { store: w.store, writer: await w.store.open(w.spec.key), models: { beforeRequest: async () => {}, afterRequest: async () => {} }, signal: new AbortController().signal, onEvent: () => {} });
+  t.after(() => session.close());
+  await session.recover();
+  for (const end = Date.now() + 20_000; !(users.length && (!written || (await record()).includes('[Recovery]'))); await new Promise((resolve) => setTimeout(resolve, 5))) assert.ok(Date.now() < end, 'its CLI reads the message');
+  assert.match(parts(users[0]).note, /\n- pay, call \S+: interrupted before it reported a result\./);
+  await session.interrupt();
+  assert.equal((await session.turnEnd()).status, 'interrupted');
+  await session.stopCalls();
+  await session.send('what now');
+  assert.equal((await session.turnEnd()).status, 'completed');
+  assert.equal(users.at(-1), 'what now');
+  const said = await record();
+  assert.equal(said.includes('[Recovery]'), written);
+  assert.ok(written || said.includes('this call had begun when the turn was stopped and may have run; check before repeating it'));
+});
+
+test('a call that waits for its approval at the first cut, approved and cut half-way at the second: the note says it may have taken effect', async (t) => {
+  // The first process ends as the gate holds the call: it never ran, and the log has no intent of it.
+  const { life } = await mortal(t, 'step:held', ['pay'], (w) => async () => (w.hangs(), { park: true }));
+  await life((session) => session.send('Pay.'), ['call pay {"amount":5}']);
+  // Approved, it runs on the resume, and the second process dies in it.
+  await life(recover, ['say never reached'], () => async () => 'allow');
+  const { users } = await life(recover, undefined, () => async () => 'allow');
+  assert.match(parts(users[0]).note, /\n- pay, call \S+: interrupted before it reported a result\. It is not safe to repeat, and it may have taken effect\.\n/);
 });

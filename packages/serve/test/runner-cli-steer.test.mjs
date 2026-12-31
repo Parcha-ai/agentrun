@@ -15,7 +15,10 @@ import { sendCommand } from "../dist/runner/commands.js";
 import { journalRecords } from "../dist/runner/journal-reader.js";
 
 /** A claim in which no message was stopped (createTurnMessages' stopIfStopped). */
-const createTurnMessages = (live) => turnMessages(Object.assign(live, { stopIfStopped: () => undefined }));
+const createTurnMessages = (live) => {
+  for (const [name, one] of Object.entries({ stopIfStopped: () => undefined, stopKept: () => false, begun() {}, escape: async () => {} })) live[name] ??= one;
+  return turnMessages(live);
+};
 
 const id = "agentrun:command:7";
 const other = "agentrun:command:8";
@@ -169,8 +172,7 @@ test("a run stopped while its unread message is placed again starts no turn for 
 });
 
 for (const [name, by, state, again] of [
-  ["a person's message is given back, to be the next turn", undefined, "open_turn", id],
-  ["the runner's own text is not", { kind: "server" }, "open_turn", undefined],
+  ["the runner's own text is not given back", { kind: "server" }, "open_turn", undefined],
   ["nor a message whose session holds no open turn", undefined, "idle", undefined],
 ]) {
   test("after another stop before the model read it, " + name, async () => {
@@ -181,6 +183,71 @@ for (const [name, by, state, again] of [
     assert.equal(claim.steerAfterStop(), id);
     assert.equal(await claim.cliSteerAnswered(on, id), stopped);
     assert.equal(claim.steerAfterStop(), again);
+  });
+}
+
+test("another stop before the model read them stops every message of that turn: withdrawn, then on the record, then the stop; one that came into it later is next", async () => {
+  const log = [];
+  const claim = createTurnMessages({ escape: async () => void log.push("stop") });
+  const wrote = (what) => async () => void log.push(what);
+  await place(claim, wrote("first"), "first");
+  await place(claim, wrote("second"), "second");
+  const on = {
+    state: "open_turn", async steer() {}, turnEnd: async () => ({ status: "interrupted" }),
+    async recover() { await place(claim, wrote("late"), "late"); },
+    async stopUnread(ids) { log.push(["withdrawn", ...ids]); },
+  };
+  assert.equal(claim.steerAfterStop(), "first");
+  assert.deepEqual(await claim.cliSteerAnswered(on, "first"), { status: "interrupted" });
+  assert.deepEqual(log, [["withdrawn", "first", "second"], "first", "second", "stop"]);
+  assert.equal(claim.steerAfterStop(), "late");
+});
+
+test("a stop kept for a message before its turn began stops it alone, and asks the model nothing", async () => {
+  const log = [];
+  const claim = createTurnMessages({ stopIfStopped: (one) => (one === "first" ? assert.fail : undefined) });
+  await place(claim, async () => void log.push("first"), "first");
+  await place(claim, async () => void log.push("second"), "second");
+  const on = { state: "open_turn", async steer() {}, async interrupt() {}, recover: assert.fail, turnEnd: assert.fail, async stopUnread(ids) { log.push(["withdrawn", ...ids]); } };
+  assert.equal(claim.steerAfterStop(), "first");
+  assert.deepEqual(await claim.cliSteerAnswered(on, "first"), { status: "interrupted" });
+  assert.deepEqual([log, claim.steerAfterStop()], [[["withdrawn", "first"], "first"], "second"]);
+});
+
+// The session withdraws those of them that its CLI never kept: the next message carries them, told as stopped.
+for (const [status, told] of [["interrupted", [["ahead", "typed"]]], ["completed", []]]) {
+  test("a turn of messages the model was to read that ends " + status + " tells its session of them: " + told.length, async () => {
+    const withdrawn = [];
+    const claim = createTurnMessages({ escape: assert.fail });
+    await place(claim, async () => {}, "ahead");
+    await place(claim, async () => {}, "typed");
+    const on = { state: "open_turn", async steer() {}, turnEnd: async () => ({ status }), async recover() { claim.tookNow(["ahead", "typed"]); }, async stopUnread(ids) { withdrawn.push([...ids]); } };
+    assert.equal(claim.steerAfterStop(), "ahead");
+    assert.deepEqual(await claim.cliSteerAnswered(on, "ahead"), { status });
+    assert.deepEqual(withdrawn, told);
+  });
+}
+
+// Its stop came while the message ahead of it, sent without a terminal, was still unread too.
+for (const [name, again, want, end] of [
+  ["the turn that answers the one ahead goes without it, and it comes on the record after that one", false, [["withdrawn", "typed"], "recovered", "ahead", "typed"], { status: "completed" }],
+  ["another stop before the model read the one ahead stops that one as well", true, [["withdrawn", "typed"], "recovered", ["withdrawn", "ahead", "typed"], "ahead", "typed", "stop"], { status: "interrupted" }],
+]) {
+  test("a stop kept for a message behind another: " + name, async () => {
+    const log = [], stopped = new Set(["typed"]);
+    const claim = createTurnMessages({ stopKept: (one) => stopped.has(one), begun: (one) => void stopped.delete(one), escape: async () => void log.push("stop") });
+    await place(claim, async () => void log.push("ahead"), "ahead");
+    await place(claim, async () => void log.push("typed"), "typed");
+    const on = {
+      state: "open_turn", async steer() {}, async interrupt() {}, turnEnd: async () => end,
+      async recover() { log.push("recovered"); if (!again) claim.tookNow(["ahead"]); },
+      async stopUnread(ids) { log.push(["withdrawn", ...ids]); },
+    };
+    assert.equal(claim.steerAfterStop(), "ahead");
+    assert.deepEqual(await claim.cliSteerAnswered(on, "ahead"), end);
+    await drain();
+    assert.deepEqual(log, want);
+    assert.deepEqual([claim.steerAfterStop(), [...stopped]], [undefined, []]);
   });
 }
 
@@ -431,5 +498,69 @@ for (const [name, client, lives] of [["", undefined, false], [" under the client
     const taken = await commandRow(server, "run", row.id);
     assert.ok(taken.takenAt !== null && taken.refused === null, "its row is taken");
     assert.deepEqual(asked, { "runner-a": 0, "runner-b": 1 }, "only the next runner asks the model with it, once");
+  });
+}
+
+// A message that answers nothing comes to a turn in flight, held in its first call of two. A team's (mid_turn) is in that
+// turn's next request; any other's, and a team's to a run that may ask its person, is a turn of its own after it.
+const HARNESSES = [
+  ["claude-agent", claudeAgentSpec, closeOpenSessions],
+  ["codex", codexSpec, closeCodexSessions],
+];
+for (const [kind, specOf, closeAll] of HARNESSES) {
+  for (const [what, body, asks, turns] of [
+    ["a team's message is read at the turn's next step", { answers: false, mid_turn: true }, false, 1],
+    ["a team's message to a run that may ask its person waits for the turn's end", { answers: false, mid_turn: true }, true, 2],
+    ["a trigger's message waits for the turn's end", { answers: false }, false, 2],
+  ]) {
+    test(`${kind}: ${what}`, { timeout: 60_000 }, async (t) => {
+      const { server, runners } = await stores({ runners: 1 });
+      const { tools, slowStarted, letSlowGo } = suiteTools();
+      const text = "leave the rest";
+      const spec = specOf({ script: [{ call: "slow" }, { sayLastSteer: true }, { sayLastSteer: true }], tools, hooks: quiet });
+      const createLoop = createAdapterLoop(async (...args) => Object.assign(await spec(...args), asks ? { asksPerson: true } : {}));
+      await queue(server, "run");
+      const runner = startRunner({ store: runners[0], name: "runner", createLoop, loops: 1, ...STEADY_LEASE, pollMs: 20, commandPollMs: 30 });
+      t.after(async () => { letSlowGo(); await runner.close(); await closeAll(); });
+      await slowStarted;
+      const row = await sendCommand(server, "run", { kind: "steer", body: { text, origin, ...body } });
+      // The runner hands it to the session within its poll; the call in flight is let go after that.
+      await new Promise((resolve) => setTimeout(resolve, 1_000));
+      letSlowGo();
+      const run = () => server.runs.get("run");
+      await until(async () => (await run()).state === "ended", "the run ended", 30_000);
+      const { epoch, state } = await run();
+      const { entries } = await journalRecords(server.journal({ runId: "run", runner: "reader", epoch, until: 0, from: state }), BACKGROUND_CONTEXT);
+      const at = (name) => entries.flatMap((entry, n) => (entry.kind === name ? [n] : []));
+      assert.equal(at("agentrun.turn.start").length, turns);
+      assert.equal(at("agentrun.input").length, 1, "on the record once");
+      assert.ok(at("agentrun.input")[0] > at("agentrun.call.end")[0], "after the call in flight");
+      assert.match(entries.filter((entry) => entry.kind === "agentrun.message").at(-1).data.text, /leave the rest/, "and answered");
+      const { takenAt, refused } = await commandRow(server, "run", row.id);
+      assert.ok(takenAt !== null && refused === null, "its row is taken");
+    });
+  }
+  test(`${kind}: a person's stop before the model read a team's message ends the run stopped, and the message opens no turn`, { timeout: 60_000 }, async (t) => {
+    const { server, runners } = await stores({ runners: 1 });
+    const { tools, slowStarted, letSlowGo } = suiteTools();
+    const createLoop = createAdapterLoop(specOf({ script: [{ call: "slow" }, { sayLastSteer: true }], tools, hooks: quiet }));
+    await queue(server, "run");
+    const runner = startRunner({ store: runners[0], name: "runner", createLoop, loops: 1, ...STEADY_LEASE, pollMs: 20, commandPollMs: 30 });
+    t.after(async () => { letSlowGo(); await runner.close(); await closeAll(); });
+    await slowStarted;
+    // The lead's message is a one-shot trigger's (team.ts): a stop refuses it by that row.
+    await server.triggers.create({ id: origin.trigger_id, agentId: "agent-1", name: "message", enabled: true, source: { kind: "schedule", at: new Date(Date.now() + 3_600_000).toISOString() }, target: { kind: "message_run", run_id: "run", input: { content: "leave the rest" }, team: { lead: "lead-run", name: "w", from: "lead" } }, nextAt: Date.now() + 3_600_000, catchupWindowS: 3600 });
+    const row = await sendCommand(server, "run", { kind: "steer", body: { text: "leave the rest", origin, answers: false, mid_turn: true } });
+    await new Promise((resolve) => setTimeout(resolve, 1_000));
+    await sendCommand(server, "run", { kind: "stop", body: {} });
+    const run = () => server.runs.get("run");
+    await until(async () => (await run()).runner === null, "the run came to rest", 30_000);
+    await new Promise((resolve) => setTimeout(resolve, 1_000));
+    const { epoch, state, runner: held } = await run();
+    const { entries } = await journalRecords(server.journal({ runId: "run", runner: "reader", epoch, until: 0, from: state }), BACKGROUND_CONTEXT);
+    assert.deepEqual([state, held], ["stopped", null]);
+    assert.equal(entries.filter((entry) => entry.kind === "agentrun.turn.start").length, 1);
+    assert.equal(entries.filter((entry) => entry.kind === "agentrun.input").length, 0, "never on its record");
+    assert.equal((await commandRow(server, "run", row.id)).refused, "the run was stopped before this command was taken");
   });
 }

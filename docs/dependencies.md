@@ -27,7 +27,7 @@ The graph starts from the runtime dependencies of `@parcha/agentrun-dsl`, `@parc
 - **nodemailer@11.4.1:** MIT-0 — License expression needs release-owner review.
 
 Read from the packages' own source, their manifests declaring no license: `buildcheck@0.0.7`, `cpu-features@0.0.10`, `ssh2@1.17.0`: MIT, the MIT LICENSE file each package publishes, and its manifest's legacy `licenses: [{ "type": "MIT" }]`.
-Read from the packages' own source, their manifests declaring no license: `opencode-darwin-arm64@1.19.5`, `opencode-darwin-x64-baseline@1.19.5`, `opencode-darwin-x64@1.19.5`, `opencode-linux-arm64-musl@1.19.5`, `opencode-linux-arm64@1.19.5`, `opencode-linux-x64-baseline-musl@1.19.5`, `opencode-linux-x64-baseline@1.19.5`, `opencode-linux-x64-musl@1.19.5`, `opencode-linux-x64@1.19.5`, `opencode-windows-arm64@1.19.5`, `opencode-windows-x64-baseline@1.19.5`, `opencode-windows-x64@1.19.5`: MIT, https://github.com/anomalyco/opencode/blob/810c0eba1a7348036f8bdf61e6632d0c36c6876c/LICENSE.
+Read from the packages' own source, their manifests declaring no license: `opencode-darwin-arm64@1.19.6`, `opencode-darwin-x64-baseline@1.19.6`, `opencode-darwin-x64@1.19.6`, `opencode-linux-arm64-musl@1.19.6`, `opencode-linux-arm64@1.19.6`, `opencode-linux-x64-baseline-musl@1.19.6`, `opencode-linux-x64-baseline@1.19.6`, `opencode-linux-x64-musl@1.19.6`, `opencode-linux-x64@1.19.6`, `opencode-windows-arm64@1.19.6`, `opencode-windows-x64-baseline@1.19.6`, `opencode-windows-x64@1.19.6`: MIT, https://github.com/anomalyco/opencode/blob/f4e363c8295fa90a03dddc451882fffe8fbce357/LICENSE.
 
 
 AgentRun's own license is declared in its package manifests, separately from this third-party inventory. This table records package metadata, not an approval to redistribute. The release owner must confirm source rights, inspect applicable license texts, and preserve required notices.
@@ -493,19 +493,19 @@ Optional peer/dependency names absent from this lockfile: `encoding`, `supports-
 | openai | 7.59.0 | Apache-2.0 | agentrun, decisions, import, pi-browser, serve | no | 1 |
 | openapi-fetch | 0.17.0 | MIT | agentrun, computer, serve | no | 1 |
 | openapi-typescript-helpers | 0.1.0 | MIT | agentrun, computer, serve | no | 1 |
-| opencode-ai | 1.19.5 | MIT | agentrun, serve | no | 1 |
-| opencode-darwin-arm64 | 1.19.5 | MIT | agentrun, serve | yes | 1 |
-| opencode-darwin-x64-baseline | 1.19.5 | MIT | agentrun, serve | yes | 1 |
-| opencode-darwin-x64 | 1.19.5 | MIT | agentrun, serve | yes | 1 |
-| opencode-linux-arm64-musl | 1.19.5 | MIT | agentrun, serve | yes | 1 |
-| opencode-linux-arm64 | 1.19.5 | MIT | agentrun, serve | yes | 1 |
-| opencode-linux-x64-baseline-musl | 1.19.5 | MIT | agentrun, serve | yes | 1 |
-| opencode-linux-x64-baseline | 1.19.5 | MIT | agentrun, serve | yes | 1 |
-| opencode-linux-x64-musl | 1.19.5 | MIT | agentrun, serve | yes | 1 |
-| opencode-linux-x64 | 1.19.5 | MIT | agentrun, serve | yes | 1 |
-| opencode-windows-arm64 | 1.19.5 | MIT | agentrun, serve | yes | 1 |
-| opencode-windows-x64-baseline | 1.19.5 | MIT | agentrun, serve | yes | 1 |
-| opencode-windows-x64 | 1.19.5 | MIT | agentrun, serve | yes | 1 |
+| opencode-ai | 1.19.6 | MIT | agentrun, serve | no | 1 |
+| opencode-darwin-arm64 | 1.19.6 | MIT | agentrun, serve | yes | 1 |
+| opencode-darwin-x64-baseline | 1.19.6 | MIT | agentrun, serve | yes | 1 |
+| opencode-darwin-x64 | 1.19.6 | MIT | agentrun, serve | yes | 1 |
+| opencode-linux-arm64-musl | 1.19.6 | MIT | agentrun, serve | yes | 1 |
+| opencode-linux-arm64 | 1.19.6 | MIT | agentrun, serve | yes | 1 |
+| opencode-linux-x64-baseline-musl | 1.19.6 | MIT | agentrun, serve | yes | 1 |
+| opencode-linux-x64-baseline | 1.19.6 | MIT | agentrun, serve | yes | 1 |
+| opencode-linux-x64-musl | 1.19.6 | MIT | agentrun, serve | yes | 1 |
+| opencode-linux-x64 | 1.19.6 | MIT | agentrun, serve | yes | 1 |
+| opencode-windows-arm64 | 1.19.6 | MIT | agentrun, serve | yes | 1 |
+| opencode-windows-x64-baseline | 1.19.6 | MIT | agentrun, serve | yes | 1 |
+| opencode-windows-x64 | 1.19.6 | MIT | agentrun, serve | yes | 1 |
 | p-finally | 1.0.0 | MIT | slack | no | 1 |
 | p-queue | 6.6.2 | MIT | slack | no | 1 |
 | p-retry | 4.6.2 | MIT | agentrun, decisions, import, pi-browser, serve, slack | no | 1 |
@@ -647,7 +647,7 @@ What the dev box image adds to the box image, unmodified, with the license each 
 | --- | --- | --- | --- | --- | --- |
 | Go | 1.27.5 | BSD-3-Clause | https://go.dev/dl/ (release tarball, sha256) | /usr/local/go |  |
 | Node.js | 22.24.0 | MIT | https://nodejs.org/dist/ (release tarball, sha256) | /opt/node22 | its LICENSE file lists the licenses of the code it bundles (OpenSSL Apache-2.0, ICU, V8 BSD-3-Clause and others) |
-| bun | 1.3.14 | MIT | https://github.com/oven-sh/bun/releases (release zip, sha256) | /usr/local/bin/bun | the binary statically links JavaScriptCore (WebKit), LGPL-2.1, whose source bun's repository names |
+| bun | 1.4.5 | MIT | https://github.com/oven-sh/bun/releases (release zip, sha256) | /usr/local/bin/bun | the binary statically links JavaScriptCore (WebKit), LGPL-2.1, whose source bun's repository names |
 | uv | 0.13.17 | MIT OR Apache-2.0 | https://github.com/astral-sh/uv/releases (release tarball, sha256) | /usr/local/bin/uv, uvx |  |
 | pnpm | 12.22.0 | MIT | https://registry.npmjs.org/pnpm (npm tarball, sha512) | /usr/local/lib/node_modules/pnpm |  |
 | PostgreSQL | 17 (Debian 13 postgresql-17) | PostgreSQL | Debian 13 main | /usr/lib/postgresql/17 |  |

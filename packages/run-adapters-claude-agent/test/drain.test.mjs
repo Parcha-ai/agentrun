@@ -25,17 +25,18 @@ const request = { kind: 'agent', label: 'task', system: [], user: 'Search, then 
 async function claude(t, { script, sessionsDir }) {
   const provider = await fakeAnthropic({ reply: () => ({ text: 'ok' }) });
   t.after(() => provider.close());
-  // The system prompt each query sends (the recovery note rides there on a resumed drive).
+  // The system prompt each query sends, and each user message (the recovery note goes with the one that resumes a turn).
   const systems = [];
+  const users = [];
   const adapter = claudeAgentAdapter({
     model: 'claude-test',
     provider: { origin: provider.url, credential: () => 'provider-secret' },
     price: (_model, usage) => (usage.input + usage.output) / 1e6,
     sessionsDir,
     standIn: { command: process.execPath },
-    sdk: fakeSdk({ remoteModel: true, mirrorLagMs: 10, script, onSystem: (s) => systems.push(s) }),
+    sdk: fakeSdk({ remoteModel: true, mirrorLagMs: 10, script, onSystem: (s) => systems.push(s), onMessage: (m) => users.push(m.text) }),
   });
-  return { adapter, provider, systems };
+  return { adapter, provider, systems, users };
 }
 
 /** A paid search: it takes `ms`, and stops (failing) if its signal aborts first, as a request in flight does. */
@@ -90,12 +91,10 @@ test('a pause DURING a paid call: it runs on to its recorded outcome, and the re
   assert.equal(search.runs, 1, 'the search ran once');
   assert.deepEqual((await kernelRecords(store)).filter((r) => r.kind === 'kernel.retry'), [], 'no kernel.retry');
   assert.equal((await searchEnd(store)).length, 1, 'one outcome for the search');
-  // The resumed CLI is told that the result is in its conversation, in the system prompt its resuming drive sends; no user message says so.
-  assert.match(next.systems[0]?.sent ?? '', /\[Recovery\][\s\S]*\n1 tool call of that turn ended with a result or an error that is in the conversation above: /, `the CLI was told: ${(next.systems[0]?.sent ?? '').slice(-400)}`);
-  assert.ok(!(next.systems[0]?.sent ?? '').includes('results for x'), 'the note says where the result is, never the result');
-  const told = (await store.read('step:pause')).flatMap((r) => r.data?.input?.streams?.claude?.entries ?? [])
-    .map((e) => e.data?.message).filter((m) => m?.role === 'user' && typeof m.content === 'string');
-  assert.ok(!told.some((m) => /\[Recovery\]/.test(m.content)), `no user message carries the note: ${JSON.stringify(told).slice(0, 400)}`);
+  // The resumed CLI is told that the result is in its conversation, in a block before the words that resume the turn.
+  assert.match(next.users[0], /^<system-reminder>[^]*\[Recovery\][^]*\n1 tool call of that turn ended with a result or an error that is in the conversation above: [^]*<\/system-reminder>\n\nContinue\.$/);
+  assert.ok(!next.users[0].includes('results for x'), 'the note says where the result is, never the result');
+  assert.ok(next.systems.every((s) => !s.sent.includes('[Recovery]')), 'the system prompt says nothing of it');
 });
 
 test("the host hears a call ended only after its outcome is in the session's records", async (t) => {
@@ -187,9 +186,8 @@ test('a call that outlives the drain is cut at the bound: the pause ends, and th
   const steps = new Set(records.filter((r) => r.kind === 'kernel.start' && r.data.name === 'tool.charge').map((r) => r.data.stepId));
   const ends = records.filter((r) => r.kind === 'kernel.end' && steps.has(r.data.stepId)).map((r) => r.data);
   assert.ok(ends.length === 1 && ends[0].status === 'failed' && ends[0].error?.interrupted === true, `the call is recorded interrupted: ${JSON.stringify(ends)}`);
-  assert.match(next.systems[0]?.sent ?? '', /\[Recovery\][\s\S]*- charge, call \S+: interrupted/, `the resumed CLI is told the call was interrupted: ${(next.systems[0]?.sent ?? '').slice(-400)}`);
-  const told = records.flatMap((r) => r.data?.input?.streams?.claude?.entries ?? []).map((e) => e.data?.message).filter((m) => m?.role === 'user' && typeof m.content === 'string');
-  assert.ok(!told.some((m) => /\[Recovery\]/.test(m.content)), `no user message carries the note: ${JSON.stringify(told).slice(0, 400)}`);
+  assert.match(next.users[0], /^<system-reminder>[^]*\[Recovery\][^]*- charge, call \S+: interrupted[^]*<\/system-reminder>\n\nContinue\.$/, 'the resumed CLI is told the call was interrupted');
+  assert.ok(next.systems.every((s) => !s.sent.includes('[Recovery]')), 'the system prompt says nothing of it');
 });
 
 test('a call a pause cut off leaves nothing to wait for: the next pause, with nothing in flight, returns at once', async (t) => {

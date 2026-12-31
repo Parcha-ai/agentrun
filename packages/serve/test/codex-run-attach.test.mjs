@@ -714,6 +714,46 @@ test("a held value that is a path under the session's folder is withheld whole: 
   assert.equal(JSON.parse(item).params.item.command, "cat [REDACTED]");
 });
 
+/** A front over a session whose thread is in `real`, Codex's own files in `home`, and the frames a client on it is sent. */
+async function namedFolders(t, redact, more = {}) {
+  const [real, home] = ["/tmp/agentrun-runner/scratch/coder-ab12cd/run-9", "/tmp/agentrun-runner/scratch/coder-ab12cd/run-9/.own/codex-home"];
+  const thread = { id: "th-1", cwd: real, environments: [{ cwd: real }], path: `${home}/sessions/th-1.jsonl`, turns: [] };
+  const hub = new CodexAttachHub();
+  hub.link({ init: { userAgent: "codex/1", platformFamily: "unix", platformOs: "linux" }, threadId: "th-1", folders: new Map([[home, "/workspace/.codex"], [real, "/workspace"]]), request: async (method) => (method === "thread/resume" ? { thread } : { data: [] }) });
+  const front = await startRunFront({ session: { attach: (client, door) => hub.join(client, door), folders: () => hub.folders?.() ?? new Map() }, door: { submit: async () => {}, interrupt: async () => {} }, listen: { bind: "127.0.0.1" }, redact, ...more });
+  t.after(() => front.close());
+  const { ws } = await dialFront(t, front, front.token);
+  const frames = [];
+  ws.on("message", (raw) => frames.push(JSON.parse(String(raw))));
+  ws.send(JSON.stringify({ id: `r-${home}`, method: "thread/resume", params: { threadId: "any" } }));
+  await until(() => frames.some((f) => f.result?.thread), "the resume answered", 5_000);
+  const item = (id, text, method = "item/completed") => hub.notify({ method, params: { threadId: "th-1", turnId: "tu-1", item: { type: "agentMessage", id, text } } });
+  const said = async (id) => (await until(() => frames.some((f) => f.method === "item/completed" && f.params.item.id === id), "the item's end", 5_000), frames.find((f) => f.method === "item/completed" && f.params.item.id === id).params.item.text);
+  return { real, home, hub, frames, item, said };
+}
+
+test("Codex's own folder on the runner is named /workspace/.codex, the work folder it is in /workspace", async (t) => {
+  const { real, home, frames, item, said } = await namedFolders(t, (text) => text);
+  const { thread } = frames.find((f) => f.result?.thread).result;
+  assert.deepEqual([thread.cwd, thread.path], ["/workspace", "/workspace/.codex/sessions/th-1.jsonl"]);
+  item("i-1", `cd ${real} && ls ${home}, ${home}/a ${real}/b in ${real}. ${home}-old ${real}.bak ${real}@2 ${real}+x ${real}é /var${home}/c\n${home}/d\t${real}`);
+  assert.equal(await said("i-1"), `cd /workspace && ls /workspace/.codex, /workspace/.codex/a /workspace/b in /workspace. /workspace/.own/codex-home-old ${real}.bak ${real}@2 ${real}+x ${real}é /var${home}/c\n/workspace/.codex/d\t/workspace`);
+});
+
+for (const where of ["home", "real"]) for (const pieces of [false, true]) {
+  test(`a held value that is a path in ${where === "home" ? "Codex's own folder" : "the work folder"} is withheld whole ${pieces ? "across two streamed pieces" : "in one text"}, however the folder is named`, async (t) => {
+    let held;
+    const run = await namedFolders(t, (text) => (held ? text.split(held).join("[REDACTED]") : text), { held: () => (held ? [held] : []) });
+    held = `${run[where]}/creds/token-4f9a2c`;
+    run.item("i-1", "", "item/started");
+    if (pieces) for (const delta of [`see ${run[where]}/cre`, "ds/token-4f9a2c now"]) run.hub.notify({ method: "item/agentMessage/delta", params: { threadId: "th-1", turnId: "tu-1", itemId: "i-1", delta } });
+    run.item("i-1", pieces ? "the end" : `see ${held} now`);
+    const text = await run.said("i-1");
+    const streamed = run.frames.filter((f) => f.method === "item/agentMessage/delta").map((f) => f.params.delta).join("");
+    assert.equal(pieces ? streamed : text, "see [REDACTED] now");
+  });
+}
+
 test("a held value the folder's rewrite would make (one that names /workspace) never reaches a client: the redacted text goes unrewritten, on the main path and the notification fallback", async (t) => {
   const real = "/tmp/agentrun-runner/scratch/coder-ab12cd/run-9";
   const held = "/workspace/creds/token-4f9a2c";
@@ -1512,6 +1552,34 @@ test("a message steered into a turn and not read yet when an attached TUI's Esc 
   assert.equal(gw.seen.length, 2, "one request for it");
   const { rows } = (await api("GET", `/runs/${id}/timeline`)).body;
   assert.equal(rows.filter((row) => row.kind === "user_message" && JSON.stringify(row).includes("sent before the Esc")).length, 1, "once on the timeline");
+  await tui.close();
+});
+
+// A stop of Codex names its turn: it ends that turn or nothing, however many come. The message behind it has a turn of its
+// own, and only a stop that names that one stops it.
+test("a message behind a turn that two stops name runs next; a stop that names its own turn ends it, and it is never run again", { timeout: 240_000 }, async (t) => {
+  const { api, url, token, store, gw } = await codexServe(t, {}, {}, undefined, { FAKE_CODEX_STEER: "reject" });
+  const id = (await api("POST", "/agents/coder/runs", { input: { content: "" } })).body.run_id;
+  await until(async () => (await store.agentAttaches.of(id)).some((row) => row.cli === "codex"), "the session's front handed over", 60_000);
+  const tui = await attachWhenUp(t, url, token, id);
+  await tui.ask("initialize", { clientInfo: { name: "codex-tui" } });
+  const thread = (await tui.ask("thread/resume", { threadId: "any" })).result.thread.id;
+  const turnId = (await tui.ask("turn/start", { threadId: thread, clientUserMessageId: "tui-1", input: [{ type: "text", text: "idle" }] })).result.turn.id;
+  await until(() => gw.seen.length >= 1, "the turn's model request", 60_000);
+  assert.equal((await api("POST", `/runs/${id}/messages`, { content: "idle", expect_mode: "steer" })).status, 202);
+  await new Promise((r) => setTimeout(r, 1_500));
+  await Promise.all([tui.ask("turn/interrupt", { threadId: thread, turnId }), tui.ask("turn/interrupt", { threadId: thread, turnId })]);
+  await until(() => gw.seen.length >= 2, "the message's own turn", 60_000);
+  const own = () => tui.got.findLast((m) => m.method === "turn/started" && m.params?.turn?.id !== turnId)?.params.turn.id;
+  await until(own, "the TUI hears it start", 60_000);
+  await tui.ask("turn/interrupt", { threadId: thread, turnId: own() });
+  await until(async () => (await api("GET", `/runs/${id}`)).body.state === "idle", "the run between turns", 60_000);
+  await new Promise((r) => setTimeout(r, 2_000));
+  assert.equal(gw.seen.length, 2, "never run again");
+  await tui.ask("turn/start", { threadId: thread, clientUserMessageId: "tui-2", input: [{ type: "text", text: "go on" }] });
+  await until(() => askedWith(gw, "go on") === 1, "the next message's turn", 60_000);
+  await until(async () => (await api("GET", `/runs/${id}`)).body.state === "idle", "the run between turns again", 60_000);
+  assert.equal(gw.seen.length, 3, "one request for it");
   await tui.close();
 });
 
@@ -2415,6 +2483,8 @@ for (const [name, calls, clients, more] of [
     for (const tui of w.tuis) await until(() => ends(tui).length >= 1, "the turn ends", 60_000);
     await until(async () => (await w.api("GET", `/runs/${w.id}`)).body.status === "input_required", "the run waits on its question", 60_000);
     for (const tui of w.tuis) {
+      // The run reads as waiting once its turn is recorded; the clients are told the question after that.
+      await until(() => told(tui).length >= 1, "the question is told", 30_000).catch((error) => assert.fail(`${error.message}: ${JSON.stringify(tui.got).slice(-4000)}`));
       assert.deepEqual(ends(tui), ["completed"]);
       assert.equal(told(tui).length, 1, "told once");
       assert.equal(told(tui)[0].params.item.agentrunAsked, true);
@@ -2427,7 +2497,7 @@ for (const [name, calls, clients, more] of [
       const listed = (await later.ask("thread/turns/list", { threadId: w.threadId, itemsView })).result.data;
       assert.deepEqual([listed.map((turn) => turn.status), wordsIn(listed)], [["completed"], 1], itemsView);
     }
-    assert.equal(told(w.tuis[0]).length, 1, "a read says nothing again live");
+    for (const tui of w.tuis) assert.equal(told(tui).length, 1, "a read says nothing again live");
     if (name !== "the question first and another call later") return;
     // A later session reads the turn from the run's log as this one did.
     for (const tui of [...w.tuis, later]) await tui.close();

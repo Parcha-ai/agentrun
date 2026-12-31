@@ -45,6 +45,7 @@ import { grantedWithTeam } from "../team-stop.js";
 import { EMAIL_FILE, EMAIL_SEND, EMAIL_TOOLS } from "../email/names.js";
 import { forModel } from "../result.js";
 import { heldCodexStateSeed } from "../codex-seed-held.js";
+import { givenUntold } from "../given-untold.js";
 import { harnessOf, planRecipeOf, recipeHarness } from "../harness-table.js";
 import { openHarnessKeys } from "../harness-keys.js";
 import { installDirOf, installForClaim, shareInstall } from "../harness-install.js";
@@ -105,7 +106,7 @@ import { isObject } from "../validate.js";
 import { LOOPBACK as LIVE_LOOPBACK, liveForRun, runnerLiveOf } from "../live-reach.js";
 import { putAgentAttach } from "../agent-attach.js";
 import { attachSlot, runAttachCliOf } from "../attach-clis.js";
-import { ATTACH_FD_ENV, attachCheck, attachMessage, attachWrote } from "./codex-run-front.js";
+import { ATTACH_FD_ENV, attachCheck, attachMessage, attachQuestion, attachWrote } from "./codex-run-front.js";
 import { type LearnedWorkflow, secretsShown } from "../learning.js";
 import { learningStartOf, seedFailed } from "../run-launch.js";
 import { messageText } from "../run-manifest.js";
@@ -445,8 +446,12 @@ export class SlotHold {
 // ---------------------------------------------------------------------------------------------------------------------
 // The folders of a run, by the slot that runs it.
 
-/** The run's own top folders: its folder (work and recordings beneath it) and its scratch folder. */
+/** The run's own top folders: its folder (work beneath it) and its scratch folder. */
 export const runTops = (data: string, agentId: string, runId: string): string[] => [dirname(runFolder(data, agentId, runId)), scratchFolder(data, agentId, runId)];
+
+/** What the server's user holds of a run before its process starts: its top folders and its recordings, which the runner
+ *  writes and no slot is ever given. */
+const runHeld = (data: string, agentId: string, runId: string): string[] => [...runTops(data, agentId, runId), recordingsFolder(data, agentId, runId)];
 
 /** The parents a run's process crosses to reach its own folders, each traverse-only (0711) for it. */
 const runParents = (data: string, agentId: string, runId: string): string[] => {
@@ -456,12 +461,12 @@ const runParents = (data: string, agentId: string, runId: string): string[] => {
 };
 
 /** Before the run's process starts on `slot`: its parents traverse-only, the folders its process opens first made (its
- *  folder, its recordings and its temporary folder, its TMPDIR), and its top folders with everything in them given to the
+ *  folder and its temporary folder, its TMPDIR), and its top folders with everything in them given to the
  *  slot (the helper's `own <slot>`: the slot's uid, the runner's group, folders 2770). What an earlier claim's slot left,
  *  and what the server's user placed at this claim, is the slot's with the rest. */
 async function layRunFolders(isolation: Extract<RunIsolation, { kind: "uid" }>, data: string, agentId: string, runId: string, slot: number): Promise<void> {
   const tops = runTops(data, agentId, runId);
-  const folders = [...tops, runFolder(data, agentId, runId), recordingsFolder(data, agentId, runId), join(scratchFolder(data, agentId, runId), "tmp")];
+  const folders = [...tops, runFolder(data, agentId, runId), join(scratchFolder(data, agentId, runId), "tmp")];
   await refuseLinkedFolders(data, ...folders);
   for (const parent of runParents(data, agentId, runId)) {
     await mkdir(parent, { recursive: true });
@@ -1136,7 +1141,7 @@ function archilClaimFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, cl
     stepMarks(claim.runId, log)("claim.archil.settings", at);
     if (settings === undefined) return undefined;
     const minted = stepNow();
-    const made = await archilClaim({ settings, keys: deps.store.sealedKeys, sealKey: deps.sealKey, signal: early?.signal ?? new AbortController().signal, ...(early ? { beforeDiskUse: early.beforeDiskUse } : {}), env: deps.env, mount: { runId: claim.runId, epoch: claim.epoch, ttlMs: MOUNT_TTL_MS }, ...(deps.mountControl ? { control: deps.mountControl } : {}), run: { claim, agentId, ...(launch.archilDisk ? { launch: launch.archilDisk } : {}), store: deps.store }, ...(deps.makeArchilDisk ? { makeDisk: deps.makeArchilDisk } : {}) });
+    const made = await archilClaim({ settings, keys: deps.store.sealedKeys, sealKey: deps.sealKey, signal: early?.signal ?? new AbortController().signal, ...(early ? { beforeDiskUse: early.beforeDiskUse } : {}), env: deps.env, mount: { runId: claim.runId, epoch: claim.epoch, ttlMs: MOUNT_TTL_MS }, ...(deps.mountControl ? { control: deps.mountControl } : {}), run: { claim, agentId, ...(launch.archilDisk ? { launch: launch.archilDisk } : {}), untold: () => givenUntold(deps.store, claim.runId), store: deps.store }, ...(deps.makeArchilDisk ? { makeDisk: deps.makeArchilDisk } : {}) });
     // The disk's check (made where the run has none); its mount credential is minted at its first use.
     stepMarks(claim.runId, log)("claim.archil", minted);
     return made;
@@ -1230,7 +1235,7 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
       } finally {
         await journal.close(BACKGROUND_CONTEXT);
       }
-    } : undefined);
+    } : undefined, launch.hostCap);
   // What the claim's learning work reads for its room under the turn's guard (learning-end.ts RoomReads): its own fenced
   // turn budget, never a later claim's, and what the runner's ledger and the run's process's own (a browser session's
   // reserve, HeldEndOfRunInput.openHolds, filled by the end step) hold open. Before the end step hands it, or where it
@@ -1797,9 +1802,11 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
     // The claim's own run: the message's checks and row are the console's (attachMessage).
     // The person the process hands on is taken only with the server's proof for this claim's run (attachMessage,
     // run-caller.ts provenCaller): the process never names one of its own.
-    codexAttachMessage: (text, id, caller, again, ownKey) => attachMessage(store, sealKey, claim.runId, text, id, (harness) => refuseHarnessOff(deps, harness), caller, deps.data, deps.env, again === true, ownKey === true),
+    codexAttachMessage: (text, id, caller, again, ownKey, asked) => attachMessage(store, sealKey, claim.runId, text, id, (harness) => refuseHarnessOff(deps, harness), caller, deps.data, deps.env, again === true, ownKey === true, typeof asked === "string" || asked === null ? asked : undefined),
+    codexAttachQuestion: () => attachQuestion(store, sealKey, claim.runId),
     // A `!command`'s person too, as the process hands it on: taken only where the server's proof holds (attachCheck).
     codexAttachCheck: (text, caller) => attachCheck(store, sealKey, claim.runId, text, (harness) => refuseHarnessOff(deps, harness), caller, deps.data),
+    codexAttachStop: (id) => store.stopWaiting(claim, id),
     codexAttachWrote: (caller) => attachWrote(store, sealKey, claim.runId, caller),
     // The claim's own run, whatever the process names: its view on this runner hears the change.
     computerHold: async (change) => heardComputerHold(claim.runId, change, cut),
@@ -1873,7 +1880,7 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
     },
     personLocation: async () => {
       if (!readsLive(launch, granted)) throw new ClaimRefused("This run reads no place.");
-      return (await import("../live-place.js")).liveWords(store, claim.runId, Date.now(), deps.serverFacts?.().livePlaces !== true);
+      return (await import("../live-place.js")).liveWords(store, claim.runId, Date.now(), deps.serverFacts?.()?.livePlaces !== true);
     },
     offloadOffered: async () => mayUse(OFFLOAD_TOOL) && offloadOn(deps.env),
     offloadCall: async (input, callId, signal, say) => {
@@ -1932,7 +1939,7 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
         { runId: claim.runId, epoch: claim.epoch, claim, agentId: run.agentId, revisionId: run.revisionId, ...(launch.toolSettings ? { toolSettings: launch.toolSettings } : {}), place: launch.place, ...(reads.incarnation ? { holder: { runner: claim.runner, incarnation: reads.incarnation } } : {}) } as never,
         store,
         {
-          ...deps.computerDeps, mode, noExec, settings: withArchilRegion(deps.computerDeps?.settings, made ?? (agentless ? await archilSettingsOf() : undefined), claimArchilEnv(deps.env)), workspace, sealKey,
+          ...deps.computerDeps, mode, noExec, settings: withArchilRegion(deps.computerDeps?.settings, made ?? (agentless ? await archilSettingsOf() : undefined), claimArchilEnv(deps.env)), workspace, sealKey, redact: cut,
           recordings: { folder: recordingsFolder(deps.data, run.agentId, claim.runId), say: (words: string) => say?.(cut(words)), ...(made ? { keep: diskRecordings(() => made.disk, run.agentId, claim.runId) } : {}) },
           hadComputer: async () => (await ask.hadComputer()) === true,
           // The claim's computers' time metered by this runner's settings: on the runner's own ledger of the claim, and
@@ -1982,6 +1989,7 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
         return { ...exposed, ...(exposed.computer ? { computer: projectGate.capability(exposed.computer) } : {}),
           release: (...args: Parameters<ClaimComputer["release"]>) => cleanProject(() => exposed.release(...args)),
           ...(exposed.park ? { park: (...args: Parameters<NonNullable<ClaimComputer["park"]>>) => cleanProject(() => exposed.park!(...args)) } : {}),
+          ...(exposed.parkUnsaved ? { parkUnsaved: () => cleanProject(() => exposed.parkUnsaved!()) } : {}),
           // The park's keep written ahead of it lands the folder's delta first, so it waits for the project's work as the
           // park does.
           ...(exposed.keepRow ? { keepRow: (deadline?: number) => cleanProject(() => exposed.keepRow!(deadline)) } : {}) };
@@ -2815,7 +2823,7 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
         }
         // Asked before a slot is taken too: its folders' take back and the scratch's layout both work under these.
         // Under uid isolation the run's two top folders, else the scratch's (openRunWorkspace asks for the run's own).
-        const linkable = isolation.kind === "uid" ? runTops(deps.data, runRow.agentId, claim.runId) : [scratchFolder(deps.data, runRow.agentId, claim.runId)];
+        const linkable = isolation.kind === "uid" ? runHeld(deps.data, runRow.agentId, claim.runId) : [scratchFolder(deps.data, runRow.agentId, claim.runId)];
         await refuseLinkedFolders(deps.data, ...linkable).catch((error: unknown) => {
           ready();
           throw error;
@@ -2973,7 +2981,7 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
           // perhaps shut (a run's own chmod 700): taken back first, so the inputs and folders below are laid as the
           // server's, then given to this slot.
           at = stepNow();
-          if (isolation.kind === "uid" && slot !== undefined) await takeBackRunFolders(isolation, tops);
+          if (isolation.kind === "uid" && slot !== undefined) await takeBackRunFolders(isolation, runHeld(deps.data, runRow.agentId, claim.runId));
           const harnessFolder = await layRunScratch(deps.data, deps.store, runRow.agentId, claim);
           mark("runner.scratch", at);
           if (startLetGo(loopDeps.signal, claim.runId, "its inputs and mount", log)) return settled({ state: "interrupted" });
@@ -3181,6 +3189,7 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
             // Whom its server serves, as this runner's facts say (serves-others.ts): the process is told only that it
             // serves its owner alone, when it does; told nothing, it counts as serving others (run-child-deps.ts).
             ...((await servesOthers(deps.serverFacts?.() ?? KNOWS_NOTHING)) ? {} : { servesOwner: true as const }),
+            ...(deps.serverFacts?.()?.livePlaces === true ? { livePlaces: true as const } : {}),
             ...(launch.modelAccess && options.testModelLoginBaseUrl ? { testModelLoginBaseUrl: options.testModelLoginBaseUrl } : {}),
             ...(deps.githubApi ? { githubApi: deps.githubApi } : {}),
             ...(deps.githubWeb ? { githubWeb: deps.githubWeb } : {}),

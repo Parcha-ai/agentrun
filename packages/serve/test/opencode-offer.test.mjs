@@ -28,7 +28,7 @@ const skip = pinned instanceof Error && env.AGENTRUN_OPENCODE_REQUIRE_BINARY !==
 const opencodeOf = async (given) => {
   return checkedOffer((await harnessOffers(given)).find((h) => h.id === "opencode"));
 };
-const INSTALL = "npm install @parcha/agentrun-serve opencode-ai@1.19.5";
+const INSTALL = "npm install @parcha/agentrun-serve opencode-ai@1.19.6";
 const STAND_IN = fileURLToPath(new URL("./fixtures/fake-opencode-serve.mjs", import.meta.url));
 
 /** `run` with OPENCODE_BIN set to `bin`, which verifyOpenCode finds before the platform package. */
@@ -59,7 +59,7 @@ test("opencode is offered on the pinned build: available with a model key, unava
 test("an OpenCode that is not installed is unavailable as that, with serve's install line, even with a model key", async (t) => {
   const offer = await withBin(t, join(tmpdir(), "agentrun-opencode-offer-none", "opencode"), () => opencodeOf({ OPENAI_API_KEY: "fake-test-key" }));
   assert.equal(offer.available, false, JSON.stringify(offer));
-  assert.match(offer.reason, /OpenCode 1\.19\.5 is not installed/);
+  assert.match(offer.reason, /OpenCode 1\.19\.6 is not installed/);
   // The start's probe holds until a restart, so the reason says to restart once it is installed, as codex's does.
   assert.ok(offer.reason.endsWith(`${INSTALL}; once it is installed, restart AgentRun to pick it up.`), offer.reason);
 });
@@ -68,7 +68,7 @@ test("an OpenCode that is not the pinned build is unavailable as that, with serv
   const dir = await mkdtemp(join(tmpdir(), "agentrun-opencode-offer-"));
   t.after(() => rm(dir, { recursive: true, force: true }));
   const bin = join(dir, "opencode");
-  await writeFile(bin, "#!/bin/sh\necho 1.19.5\n");
+  await writeFile(bin, "#!/bin/sh\necho 1.19.6\n");
   await chmod(bin, 0o755);
   const offer = await withBin(t, bin, () => opencodeOf({ OPENAI_API_KEY: "fake-test-key" }));
   assert.equal(offer.available, false, JSON.stringify(offer));

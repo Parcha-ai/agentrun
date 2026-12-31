@@ -8,7 +8,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join, posix } from 'node:path';
 import { type CapCut, defersCatalog, type GateAnswer, type GateCall, HOST_CALL_STOP_MS, type HostNotes, LET_GO_TEXT, type CutSpan, letGoAfter } from '@parcha/agentrun-kernel';
 import type { ChildTurns, ResultBudget } from '@parcha/agentrun-kernel/process';
-import { type DriveContext, type Harness, type HostTool, type ReplayPolicy, Restart, type SessionState, type Submission, Unavailable } from './host/kernel.js';
+import { type DriveContext, type Harness, type HostTool, type ReplayPolicy, Restart, type SessionState, type Submission, Unavailable, stoppedUnread } from './host/kernel.js';
 import {
   askGate,
   BuiltinCalls,
@@ -814,6 +814,8 @@ export function claudeCodeHarness(options: ClaudeCodeHarnessOptions = {}): Harne
           }
         };
         const startNote = options.subagents?.startNote;
+        /** The calls of the turn this drive took up that had not ended then, while that turn runs (lostCallsNote). */
+        let lostCalls: readonly string[] = [];
         const hooks: QueryOptions['hooks'] = {
           ...(startNote === undefined ? {} : { SubagentStart: [{ hooks: [async () => ({ hookSpecificOutput: { hookEventName: 'SubagentStart' as const, additionalContext: startNote } })] }] }),
           // Every built-in call commits its intent before it runs. Fails
@@ -937,6 +939,12 @@ export function claudeCodeHarness(options: ClaudeCodeHarnessOptions = {}): Harne
           ],
           // The pinned CLI adds this callback's message to its request for the summary, as "Additional Instructions".
           PreCompact: [{ hooks: [async () => (options.onSummary?.(), { systemMessage: SUMMARY_NOTE })] }],
+          // Runs once the conversation starts again from the summary: its words go in after it. A sub-agent's own summary
+          // takes nothing from the main conversation.
+          SessionStart: [{ matcher: 'compact', hooks: [async (hook) => {
+            const again = hook.agent_id ? '' : [lostCallsNote(ctx.state(), lostCalls), children?.note()].filter(Boolean).join('\n\n');
+            return again ? { hookSpecificOutput: { hookEventName: 'SessionStart' as const, additionalContext: again } } : {};
+          }] }],
         };
 
         // A login handed as a token: its token as the host reads it now, for this start of the CLI (a token the host
@@ -990,9 +998,9 @@ export function claudeCodeHarness(options: ClaudeCodeHarnessOptions = {}): Harne
           }
         }
         // A turn a crash cut off: the harness's own account of it (which calls completed, which may have half-run) goes
-        // in this drive's system prompt, not in a user message the model might answer back to the user. A resumed
-        // session sends the system prompt recorded at its start (`snapshot`), whatever a later launch passes, so this
-        // drive alone renders its own (`snapshot: false`, which records nothing: the next drive's is the recorded one).
+        // with the message that resumes the turn, in a block of its own before the words (cliUserMessage), as the host's
+        // notes do. Never in the system prompt: a resumed session sends the one recorded at its start (`snapshot`), and
+        // another one there would have the whole conversation read afresh.
         // A call whose result the transcript now holds (the CLI wrote it, or the resume above did) is told as there: a note
         // saying its output is not shown sends the model to run it again (a parked call, approved and run once, was).
         // Which sub-agents were cut is told beside it, or alone when the turn they were cut in is settled. Their calls are
@@ -1002,10 +1010,16 @@ export function claudeCodeHarness(options: ClaudeCodeHarnessOptions = {}): Harne
         // One a person stopped goes on the same way, with nothing told of it.
         const goesOn = recoveryNote(ctx.state()) !== undefined;
         const recovered = [recoverySystemNote(ctx.state(), answeredCalls(store.lines()), theirs), cutNote].filter(Boolean).join('\n\n');
+        /** `recovered`, until this drive's first message has taken it: the one that resumes the turn, or, when sub-agents alone
+         *  were cut, whichever comes first (`owedWith`: its uuid). */
+        let owed = recovered || undefined;
+        let owedWith: string | undefined;
+        // A summary replaces the message the note went with, and may leave out that a call was cut: until the turn ends, the
+        // calls with no known outcome are told again after each, and the cut sub-agents (the SessionStart hook).
+        lostCalls = openCalls(ctx.state()).map((call) => call.callId).filter((id) => !theirs.has(id.split('/')[0]!));
         // The day this drive's system prompt names, while the CLI holds no record of the session: its first launch's
-        // prompt is fresh, and the first launch with snapshot on records its own (a first launch that recovers records
-        // nothing). Once a record exists a resume sends it, whatever day it names, and a recovery's own fresh prompt is
-        // never recorded: every other day reaches the model in its turn (dateLine).
+        // prompt is fresh, and is recorded. Once a record exists a resume sends it, whatever day it names: every other
+        // day reaches the model in its turn (dateLine).
         const now = options.now ?? (() => new Date());
         const recordedDay = !store.hasSession ? dayOf(now(), options.zone) : undefined;
         /** A message the CLI's transcript holds told the model `day`. */
@@ -1066,8 +1080,8 @@ export function claudeCodeHarness(options: ClaudeCodeHarnessOptions = {}): Harne
           systemPrompt: {
             type: 'preset',
             preset: 'claude_code',
-            append: [builtinsOn ? DRIVE_NOTE : webSearch ? WEB_SEARCH_NOTE : bridge.tools.length ? TOOLS_NOTE : NO_TOOLS_NOTE, children ? SUBAGENTS_NOTE : undefined, skills ? SKILLS_NOTE : undefined, options.instructions, recovered].filter(Boolean).join('\n\n'),
-            snapshot: !recovered && options.systemSnapshot !== false,
+            append: [builtinsOn ? DRIVE_NOTE : webSearch ? WEB_SEARCH_NOTE : bridge.tools.length ? TOOLS_NOTE : NO_TOOLS_NOTE, children ? SUBAGENTS_NOTE : undefined, skills ? SKILLS_NOTE : undefined, options.instructions].filter(Boolean).join('\n\n'),
+            snapshot: options.systemSnapshot !== false,
           },
           ...(store.hasSession ? { resume: sessionId } : { sessionId }),
           ...(options.maxTurns ? { maxTurns: options.maxTurns } : {}),
@@ -1117,6 +1131,8 @@ export function claudeCodeHarness(options: ClaudeCodeHarnessOptions = {}): Harne
             noted.add(said);
             store.message(hostNoteEntry(said));
           }
+          const cut = how.priority ? undefined : owed;
+          if (cut) owed = undefined;
           // Place before send: a withdraw that wins never reaches the CLI.
           await placeSubmissions(ctx, placed);
           // The message's id is derived from the first submission it carries
@@ -1125,6 +1141,7 @@ export function claudeCodeHarness(options: ClaudeCodeHarnessOptions = {}): Harne
           // (`covers`) goes under the first a person sent, whose terminal drew it.
           const first = placed[0]?.id ?? how.covers?.find((id) => !RUNNER_ID.test(id)) ?? how.covers?.[0];
           const uuid = !first ? randomUUID() : how.synthetic ? uuidFrom(`note:${first}`) : uuidFrom(first);
+          if (cut) owedWith = uuid;
           // A recovery message carries placed prompts' words: which, under its uuid, before it goes (lostPrompts reads it).
           // Each try records its own: a second one, under the same uuid, can carry more than the first did.
           if (how.covers?.length) await ctx.effect(`covers:${uuid}:${randomUUID()}`, { name: 'covers', replay: 'safe', input: { ids: how.covers } }, async () => true);
@@ -1149,7 +1166,7 @@ export function claudeCodeHarness(options: ClaudeCodeHarnessOptions = {}): Harne
           await booking?.sending();
           outstanding.add(uuid);
           machine.message?.();
-          input.push(cliUserMessage(cliText, uuid, how.priority, words));
+          input.push(cliUserMessage(cliText, uuid, how.priority, cut ? [cut, ...words] : words));
           // Its clients see the turn's user message as written (without the day line), whoever sent it (the CLI does not echo it).
           options.attach?.message({ type: 'user', message: { role: 'user', content: text }, parent_tool_use_id: null, uuid, session_id: sessionId }, first ?? (how.synthetic ? NOTE : undefined), carried);
           // The CLI has the message now: a steer() waiting on it returns (the session keeps this to itself).
@@ -1432,8 +1449,10 @@ export function claudeCodeHarness(options: ClaudeCodeHarnessOptions = {}): Harne
           // The CLI writes its end-of-turn lines (last-prompt, mode, cost) right
           // after the result: let them ride in the turn's last batch.
           await new Promise((r) => setTimeout(r, 30));
-          // One that failed may have ended before the model read it: told again.
-          if (!failed) children?.told();
+          // A turn that failed before the CLI took the message the note went with: the next message carries it.
+          if (failed && owedWith && !store.hasUser(owedWith)) [owed, owedWith] = [recovered, undefined];
+          else if (!failed || owedWith) children?.told();
+          lostCalls = [];
           await store.flush();
           // The note reached the model in a turn that committed: a later attach doesn't show it again (unless the Drive was lost again since).
           if (noteSent) {
@@ -1611,7 +1630,7 @@ export const RECOVERY_NUDGE = 'Continue.';
 /**
  * The user's turn that resumes a cut-off turn: only the user's words, the prompts of that turn the transcript never got
  * (`lostPrompts`), then the messages sent since (`pending`), each whole, in that order. With none, the bare nudge: a
- * resumed session moves only on a user message. The harness's own account of the turn goes in the system prompt.
+ * resumed session moves only on a user message. The harness's own account of the turn goes with it, in a block of its own.
  */
 export function recoveryUserTurn(state: SessionState, store: Pick<JournalSessionStore, 'hasUser'>, pending: readonly Submission[]): string {
   const open = openTurn(state);
@@ -1621,17 +1640,18 @@ export function recoveryUserTurn(state: SessionState, store: Pick<JournalSession
 }
 
 /**
- * The harness's recovery note, as the resuming drive's system prompt carries it, or undefined with no turn to recover:
- * only the harness's own words. A tool call of the cut-off turn is named by its name, its id and its status, and never by
- * its input, output or error text: those can hold what a file or a web page said, and the system prompt would give that
- * the harness's authority. Nor do they go in the user's turn, which would give it the user's.
+ * The harness's recovery note, as the message that resumes the turn carries it in a block of its own (hostNoteText), or
+ * undefined with no turn to recover: only the harness's own words. A tool call of the cut-off turn is named by its name,
+ * its id and its status, and never by its input, output or error text: those can hold what a file or a web page said, and
+ * the block would give that the harness's authority.
  * `shown`: the tool uses whose result the transcript holds. The conversation says how those ended, so they are only
- * counted: every request until the turn ends carries this note, and a line for each would grow with the turn. They are
+ * counted: every request after carries this note, and a line for each would grow with the turn. They are
  * told as in the conversation, never as not shown: told so, the model runs one again (a call parked for approval, then
  * run once on the resume, was). The completed calls made inside one (`<tool_use id>/<key>`: codemode, tools_call) are
  * counted too, as done inside calls whose output is there, never that their own results are: a script returns what it
  * chooses, not each call's result. One that failed there keeps its line, as the script may not have said so.
  * `theirs`: the calls of sub-agents (children.ts), left out.
+ * A turn cut again is told whole again, since a call told before may have run, or ended, since: this note stands for both.
  * None for a turn a person stopped (`stoppedOpen`): no process was lost, its calls are answered as stopped in the
  * conversation, and the agent is not to carry on with it.
  */
@@ -1644,7 +1664,7 @@ export function recoverySystemNote(state: SessionState, shown: ReadonlySet<strin
   const inside = (c: (typeof note.calls)[number]) => done(c) && !own(c) && c.callId.includes('/') && shown.has(c.callId.split('/')[0]!);
   const lines = [
     'The harness, not the user, adds this about the turn before this one:',
-    '[Recovery] Your previous turn was interrupted: the process running it stopped, and this session was resumed from its durable log.',
+    '[Recovery] Your previous turn was interrupted: the process running it stopped, and this session was resumed from its durable log. This takes the place of any earlier note about that turn.',
     '',
   ];
   if (note.calls.length === 0) lines.push('No tool call had started in that turn.');
@@ -1657,13 +1677,34 @@ export function recoverySystemNote(state: SessionState, shown: ReadonlySet<strin
     if (listed.length) {
       if (kept || nested) lines.push('');
       lines.push(`What the log records about ${kept || nested ? 'the other tool calls' : 'the tool calls'} since that turn began (none was run again):`);
-      for (const c of listed) lines.push(`- ${c.name}, call ${c.callId}: ${inside(c) ? `failed inside call ${c.callId.split('/')[0]!}, whose output is in the conversation above.` : (c.known ?? RECOVERY_STATUS[c.status])}`);
+      for (const c of listed) lines.push(`- ${c.name}, ${place(c.callId)}: ${inside(c) ? 'failed, and the output of that call is in the conversation above.' : (c.known ?? RECOVERY_STATUS[c.status])}`);
       if (listed.some((c) => !inside(c))) lines.push('', `The output of ${listed.some(inside) ? 'the other calls listed' : 'those calls'} is not shown here. Check the actual state before relying on it.`);
     }
   }
   lines.push('', 'Check the actual state before repeating anything that may have taken effect, then carry on with the task.');
   return lines.join('\n');
 }
+
+/** The calls of the open turn, one a person stopped aside, that the log gives no end. */
+const openCalls = (state: SessionState) => (stoppedOpen(state) === undefined ? (recoveryNote(state, { pending: [] })?.calls ?? []) : []).filter((c) => c.status !== 'completed' && c.status !== 'failed');
+
+/** Those of `calls`, the ones a lost process left open, that still have no end, for the model whose conversation a summary has
+ *  replaced since the recovery note, or undefined with none. The harness's own words, as in the note. */
+export function lostCallsNote(state: SessionState, calls: readonly string[]): string | undefined {
+  const lost = openCalls(state).filter((c) => calls.includes(c.callId));
+  if (lost.length === 0) return undefined;
+  return [
+    'The harness, not the user, adds this about the turn you are in, whose earlier part is now a summary:',
+    '[Recovery] The process running it stopped once, while these tool calls ran (none was run again):',
+    ...lost.map((c) => `- ${c.name}, ${place(c.callId)}: ${c.known ?? RECOVERY_STATUS[c.status]}`),
+    '',
+    'If you have not done so since, check the actual state before repeating anything that may have taken effect.',
+  ].join('\n');
+}
+
+/** Where a note places a call: by its id, or, for one made inside another (`<tool_use id>/<key>`), by that one's id alone:
+ *  the key comes out of the sandbox a script runs in, so it is not the harness's word. */
+const place = (callId: string): string => (callId.includes('/') ? `inside call ${callId.split('/')[0]!}` : `call ${callId}`);
 
 /** A count of calls, as a sentence of the note begins. */
 const counted = (n: number): string => (n === 1 ? '1 tool call' : `${n} tool calls`);
@@ -1688,7 +1729,7 @@ export function lostPrompts(state: SessionState, placed: string[], store: Pick<J
   // A prompt a recovery message carried (its cover, by the message's uuid) is recorded once the transcript holds that message.
   const covered = new Set(state.effectOrder.filter((e) => e.name === 'covers' && e.key.startsWith('covers:') && store.hasUser(e.key.split(':')[1]!)).flatMap((e) => (e.input as { ids?: string[] } | undefined)?.ids ?? []));
   return placed.filter((id) => {
-    if (!said.has(id) || covered.has(id)) return false;
+    if (!said.has(id) || covered.has(id) || stoppedUnread(state, id)) return false;
     const placement = state.effectOrder.find((e) => e.name === 'place' && e.key.startsWith('place:') && e.placed.includes(id));
     const first = placement ? placement.key.slice('place:'.length) : id;
     return !store.hasUser(uuidFrom(first)) && !store.hasUser(uuidFrom(`note:${first}`));

@@ -6,6 +6,7 @@
 // package's own outcomes are tested in its own file, template-<name>.test.mjs (helpers: template-decision-support.mjs).
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { pdfPrograms, popplerPrograms, skipIfMissing } from "../../../scripts/test-program.mjs";
 import { readPackages, TEMPLATES_DIR } from "../dist/templates.js";
 import { scratch, serve, withEnv } from "./support.mjs";
 import { readFileSync } from "node:fs";
@@ -13,6 +14,7 @@ import { basename, join } from "node:path";
 import { attachedIn, FAUX_DECISIONS, FAUX_SYSTEM_ONE, fauxWeb, runOf, standIn, upload } from "./template-decision-support.mjs";
 
 test("every bundled decision-workflow package applies with its defaults, and its first example runs to an end on the faux providers", { timeout: 300_000 }, async (t) => {
+  if (skipIfMissing(pdfPrograms, t)) return;
   // The bundled workflow packages whose workflow carries example inputs: each is a decision workflow a person runs.
   const packages = readPackages(TEMPLATES_DIR).filter((p) => p.workflow && p.workflow.schemas?.[p.workflow.input?.schemaId]?.examples?.length);
   assert.ok(packages.some((p) => p.name === "certificate-check"), "the bundled decision packages are found");
@@ -37,6 +39,7 @@ test("every bundled decision-workflow package applies with its defaults, and its
 });
 
 test("every sample a bundled package ships runs to an end on the faux providers: its files uploaded and attached as an owner's are, its input as written", { timeout: 300_000 }, async (t) => {
+  if (skipIfMissing(popplerPrograms, t)) return;
   const packages = readPackages(TEMPLATES_DIR).filter((p) => p.samples?.length);
   assert.ok(packages.length > 0, "the bundled samples are found");
   withEnv(t, { TYPESAFE_API_KEY: standIn(), PARALLEL_API_KEY: standIn(), OPENROUTER_API_KEY: standIn(), AGENTRUN_SMOKE_DECISION_MS: "50", AGENTRUN_FAUX_SYSTEM_ONE_DELAY_MS: "20" }, ["FIRECRAWL_API_KEY", "AGENT_MODEL_BASE_URL", "AGENT_MODEL_API_KEY"]);

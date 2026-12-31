@@ -1,5 +1,6 @@
 import { servedProviderOfHost } from "../model-charger.js";
 import { drainReportsFor, queuedReport } from "./end-reports.js";
+import { refusalMoney } from "../host-cap.js";
 import { BUDGET_EXHAUSTED, turnAdmission } from "./turn-limits.js";
 // EXPERIMENTAL (a run started with `pane: "codex"`, AGENTRUN_EXPERIMENTAL_CODEX_TUI=1): a pane, a person's own Codex
 // session whose agent loop runs here on the runner, for their TUI to attach to from wherever they are.
@@ -99,6 +100,8 @@ import { PANE_SESSION } from "./pane-session.js";
 
 const ROOT = ROOT_CONVERSATION_ID;
 const MARK = "agentrun.pane";
+import { rolloutCover, type Open, type RolloutCover } from "./pane-rollout-cover.js";
+import { withoutChangedThinking } from "../rollout-words.js";
 export { paneModel, ROLLOUT, type PaneTimes } from "./pane-drivers.js";
 
 /** A pane's end on a person's stop or a cancel: over for good either way (outcome 'cancelled'), since a pane takes no
@@ -315,7 +318,7 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
           // writes the run's end before that release ends, and the end lets the claim go, so the note then goes in at that
           // end (copyLostAfterEnd: this entry alone, and never once the run was claimed again).
           const sayCopyLost = async (lost: LostCopy, provider: string, deadlineMs: number): Promise<void> => {
-            const note = lostNote(lost, provider, deadlineMs);
+            const note = lostNote(lost, provider, deadlineMs, redact);
             try {
               await append(FOLDER_SYNC_FAILED, note);
             } catch (error) {
@@ -410,7 +413,7 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
           };
           let scratchHome: string | undefined;
           let paneSlot: PaneSlot | undefined;
-          let mirror: ((drain?: boolean) => Promise<void>) | undefined;
+          let mirror: ((drain?: boolean, last?: boolean) => Promise<void>) | undefined;
           // The repository's mirror keep (keepMirrors, below), which may run on behind the pane with the run's token: its own
           // signal, cut with the claim's, and cut and waited out before the claim's holds go (finally), so it never fetches
           // or removes a generation after the token is revoked or the disk let go.
@@ -424,7 +427,7 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
           const lastMirror = async (drained: boolean) => {
             if (stop.snapshot.reason?.kind !== "shutdown" || !mirror) return;
             writeCtx = withAbortSignal(AbortSignal.timeout(LAST_MIRROR_MS), BACKGROUND_CONTEXT);
-            await mirror(drained).catch((error: unknown) => host.log?.(`pane ${claim.runId}: its threads' last growth could not be mirrored at the runner's stop: ${(error as Error)?.message ?? error}`));
+            await mirror(drained, true).catch((error: unknown) => host.log?.(`pane ${claim.runId}: its threads' last growth could not be mirrored at the runner's stop: ${(error as Error)?.message ?? error}`));
           };
           let paneMcp: PaneMcp | undefined;
           // The run's one ledger for the pane's paid web requests (set once the cap's rule is, below), and the Harness its
@@ -528,7 +531,8 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
             const sessionHome = join(home, driver.home);
             const paneRun = { agentId: run.agentId, runId: claim.runId, ...(paneSlot ? { slotRoot: home } : {}) };
             const sessions = driver.sessionsOf?.(host, paneRun) ?? driver.sessions;
-            const sizes = sessions !== undefined ? await restoreThreads(sessionHome, previous, sessions) : new Map<string, number>();
+            const cover = rolloutCover(() => deps.redact.carried(claim.runId)?.heldValues?.() ?? []);
+            const sizes = sessions !== undefined ? await restoreThreads(sessionHome, previous, sessions, cover) : new Map<string, number>();
             // The files the CLI rewrites in place (agy's SQLite conversations), written back whole from the journal's newest
             // snapshot of each.
             const stateRecords = previous.filter((entry) => entry.kind === PANE_STATE).map((entry) => (entry.data ?? {}) as Record<string, unknown>);
@@ -630,7 +634,7 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
               const computer = await host.computerForClaim(
                 { runId: claim.runId, epoch: claim.epoch, claim, agentId: run.agentId, revisionId: run.revisionId, ...(launch.toolSettings ? { toolSettings: launch.toolSettings } : {}), place: launch.place, ...(again ? { again } : {}), ...(deps.incarnation ? { holder: { runner: claim.runner, incarnation: deps.incarnation } } : {}) },
                 host.store,
-                { ...host.computerDeps, mode, noExec, settings: withArchilRegion(host.computerDeps?.settings, archil, claimArchilEnv(host.env)), workspace: ws.workspace, sealKey: host.sealKey, hadComputer: async () => false, startNow: true, ...(deps.passOn ? { passOn: deps.passOn } : {}), signal: held.signal, compute: { ledger: boxPaid.ledger, env: host.env }, ...(archil ? archilMount(archil) : {}), ...(archilTakeOver ? { archilTakeOver } : {}), ...(lost ? { onLost: lost } : {}), releaseCopy: { ...host.computerDeps?.releaseCopy, held: (ms: number) => deps.releaseHeld?.(ms), last: () => !interrupted() }, onCopyLost: sayCopyLost } as never,
+                { ...host.computerDeps, mode, noExec, settings: withArchilRegion(host.computerDeps?.settings, archil, claimArchilEnv(host.env)), workspace: ws.workspace, sealKey: host.sealKey, redact, hadComputer: async () => false, startNow: true, ...(deps.passOn ? { passOn: deps.passOn } : {}), signal: held.signal, compute: { ledger: boxPaid.ledger, env: host.env }, ...(archil ? archilMount(archil) : {}), ...(archilTakeOver ? { archilTakeOver } : {}), ...(lost ? { onLost: lost } : {}), releaseCopy: { ...host.computerDeps?.releaseCopy, held: (ms: number) => deps.releaseHeld?.(ms), last: () => !interrupted() }, onCopyLost: sayCopyLost } as never,
               );
               boxClaims.push(computer);
               const box = computer.computer;
@@ -902,7 +906,7 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
             // The names the run's own MCP servers book under, never absorbed (absorbed.ts platformAbsorbed): the claim budget
             // the server reads (store/turn-limits.ts) leaves out the same.
             const ownChargers = ownMcpChargers((await host.store.mcp.servers()).map((one) => one.name), grants, revision.mcpPin, launch.paneMcpPin);
-            const cap = paneCap({ ...admission, ...(admission.turnBudget && { servedBy: servedProviderOfHost }), ...(reports && { reportSignal: reports.signal }), sessions: paneSessions, capUsd: () => capUsd, modelOf: () => capModel, stopped: deps.signal }, ownChargers, runKey);
+            const cap = paneCap({ refusalMoney: refusalMoney(launch, host.store, claim.runId), ...admission, ...(admission.turnBudget && { servedBy: servedProviderOfHost }), ...(reports && { reportSignal: reports.signal }), sessions: paneSessions, capUsd: () => capUsd, modelOf: () => capModel, stopped: deps.signal }, ownChargers, runKey);
             const rule = cap.before;
             const reservations = new Map<number, { settle(usd: number | null, provider?: string): Promise<void> }>();
             // What each request this claim sent holds, by its turn: the figure it is booked at, at most (bookRequest).
@@ -1001,7 +1005,7 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
                   if (answer && "refuse" in answer) {
                     const atGuard = admission.turnBudget !== undefined && capUsd === undefined && answer.forGood === false;
                     if (atGuard) throw Object.assign(new Error(`${CAP_REFUSAL_CODE}${BUDGET_EXHAUSTED}`), answer.code ? { code: answer.code } : {});
-                    throw Object.assign(new Error(answer.refuse), { ...(answer.code ? { code: answer.code } : {}), ...(answer.figures ? { figures: answer.figures } : {}) });
+                    throw Object.assign(new Error(answer.refuse), { ...(answer.code ? { code: answer.code } : {}), ...(answer.figures ? { figures: answer.figures } : {}), ...(answer.hostAmounts && { hostAmounts: true }) });
                   }
                   const holdUsd = answer?.holdUsd;
                   const outputTokensMax = answer?.outputTokensMax;
@@ -1291,9 +1295,9 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
               }
             };
             // `drain` once the session has stopped and nothing writes the files (mirrorThreads): a tick reads each once.
-            mirror = (drain = false) => {
+            mirror = (drain = false, last = drain) => {
               const attempt = mirroring.catch(() => undefined).then(async () => {
-                if (sessions !== undefined) await mirrorThreads(sessionHomeReal, sizes, (path, text) => append(ROLLOUT, { path, text }), { under: sessions, keep: driver.keep, drain, ...(paneSlot && driver.cli === CLAUDE_CLI ? { share: paneSlot.share } : {}) });
+                if (sessions !== undefined) await mirrorThreads(sessionHomeReal, sizes, (path, text, open) => append(ROLLOUT, { path, text, ...(open ? { open } : {}) }), { under: sessions, cover, keep: driver.keep, drain, last, ...(paneSlot && driver.cli === CLAUDE_CLI ? { share: paneSlot.share } : {}) });
                 await snap();
               });
               mirroring = attempt;
@@ -1450,35 +1454,40 @@ export function pushThroughBox<B>(clock: () => ActivityClock, live: () => B | un
   };
 }
 
-export async function restoreThreads(home: string, entries: readonly { kind: string; data?: unknown }[], under: string = SESSIONS): Promise<Map<string, number>> {
+export async function restoreThreads(home: string, entries: readonly { kind: string; data?: unknown }[], under: string = SESSIONS, cover?: RolloutCover): Promise<Map<string, number>> {
   const files = new Map<string, string>();
+  const pieces = new Map<string, { text: string; open?: unknown }[]>();
   for (const entry of entries) {
     if (entry.kind !== ROLLOUT) continue;
-    const { path, text } = (entry.data ?? {}) as { path?: unknown; text?: unknown };
+    const { path, text, open } = (entry.data ?? {}) as { path?: unknown; text?: unknown; open?: unknown };
     if (typeof path !== "string" || typeof text !== "string" || !safePath(path)) continue;
     files.set(path, (files.get(path) ?? "") + text);
+    (pieces.get(path) ?? pieces.set(path, []).get(path)!).push({ text, open });
   }
   const sizes = new Map<string, number>();
   await mkdir(join(home, under), { recursive: true, mode: 0o700 });
   for (const [path, text] of files) {
     const at = join(home, under, path);
     await mkdir(dirname(at), { recursive: true, mode: 0o700 });
-    await writeFile(at, text, { mode: 0o600 });
-    sizes.set(path, Buffer.byteLength(text));
+    const back = withoutChangedThinking(text);
+    await writeFile(at, back, { mode: 0o600 });
+    sizes.set(path, Buffer.byteLength(back));
+    cover?.seed(path, text, pieces.get(path)!);
   }
   return sizes;
 }
 
 /** Each conversation file under `home`'s `under` folder (sessions/; those `keep` takes, when given) read past what was
  *  mirrored (`sizes`, by path), up to its last whole line, that growth handed to `put` and counted, the files in the
- *  order they were last written (oldest first). A file that shrank (replaced) is not read again.
+ *  order they were last written (oldest first). A file that shrank (replaced) is not read again. `cover` covers a value
+ *  said over several lines and may leave the last of them for a later mirror, never for one after the `last`.
  *
  *  The runner reads here what the pane's CLI writes: everything beneath `home` is the CLI's to change, links and renames
  *  included, while this reads. So `home` is the real path the runner made, taken before the CLI started (its parent is
  *  not the CLI's to write, so it stays put); `under` must be a folder there, not a link; and each file is read from a
  *  handle opened without following a link, that is a regular file with one name, at the very path it was looked up at
  *  (no folder on the way swapped for a link). Anything else is skipped: nothing it names reaches the journal. */
-export async function mirrorThreads(home: string, sizes: Map<string, number>, put: (path: string, text: string) => Promise<void>, opts: { under?: string; keep?: (path: string) => boolean; share?: PaneSlot["share"]; drain?: boolean } = {}): Promise<void> {
+export async function mirrorThreads(home: string, sizes: Map<string, number>, put: (path: string, text: string, open?: Open) => Promise<void>, opts: { cover?: RolloutCover; under?: string; keep?: (path: string) => boolean; share?: PaneSlot["share"]; drain?: boolean; last?: boolean } = {}): Promise<void> {
   const { under = SESSIONS, keep } = opts;
   const root = join(home, under);
   if (!(await lstat(root).catch(() => undefined))?.isDirectory()) return;
@@ -1510,8 +1519,13 @@ export async function mirrorThreads(home: string, sizes: Map<string, number>, pu
         end = grown.lastIndexOf(0x0a) + 1 || (grown.length === MIRROR_LINE_MAX ? charStart(grown) : 0);
       }
       if (end === 0) break;
-      await put(path, grown.subarray(0, end).toString("utf8"));
-      sizes.set(path, from + end);
+      const text = grown.subarray(0, end).toString("utf8");
+      const taken = opts.cover?.take(path, from, text, opts.last ?? opts.drain ?? false) ?? { text, bytes: end, open: undefined, written: undefined };
+      if (!taken.bytes) break;
+      await put(path, taken.text, taken.open);
+      sizes.set(path, from + taken.bytes);
+      taken.written?.();
+      if (taken.bytes < end) break;
       if (!opts.drain || grown.length < MIRROR_READ_MAX) break;
     }
   }

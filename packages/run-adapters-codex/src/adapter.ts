@@ -15,8 +15,8 @@ import { join } from "node:path";
 import { HOST_RESULT_MAX_CHARS, READ_SKILL_FILE, hostedTool, readSkillFileTool, skillProblems, toolArgumentProblems, startsOver, TURN_UNANSWERED, type HostSkill } from "@parcha/agentrun-kernel";
 import type { AdapterEvent, AdapterSession, AgentAdapter, CapCut, ChildEvent, GateCall, HostTool, PlanLimit, SessionIO, SessionSpec, TurnStatus } from "@parcha/agentrun-kernel";
 import { abortedOutcome, createSessionController, openDrive, Restart, SessionHalt, type Drive } from "@parcha/agentrun-kernel/kernel";
-import { holdsSubmission, pendingSubmissions } from "@parcha/agentrun-kernel/kernel";
-import { bridgeTool, eachResultBudget, journalRecords, NativeJournal, recoveryNote, settleTurn, settleUnread, transcriptOf, TurnBudget } from "@parcha/agentrun-kernel/process";
+import { holdsSubmission, pendingSubmissions, stoppedUnread } from "@parcha/agentrun-kernel/kernel";
+import { bridgeTool, eachResultBudget, journalRecords, NativeJournal, recoveryNote, settleTurn, settleUnread, stoppedOpen, transcriptOf, TurnBudget, withdrawStopped } from "@parcha/agentrun-kernel/process";
 import { codexOffered, codexToolSchemaProblems, describedDescription, needsArgumentCheck } from "./schema.js";
 import { markParked, NESTED_CALL } from "./scripts.js";
 import type { SilenceClock } from "./code-mode.js";
@@ -711,6 +711,13 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
           await closeHost();
         },
       });
+      // The same receipt check as the drive's recovery, against the rollout it will resume.
+      const placedWithoutReceipt = async (id: string) => {
+        const folded = drive.state();
+        if (!folded.placed.has(id)) return false;
+        const rollout = await resumedRollout(new NativeJournal(drive), spec);
+        return owedSubmissions(folded, [id], summarizeRollout(rollout)).length > 0;
+      };
       let admitting: Promise<void> = Promise.resolve();
       return {
         get state() { return session.state; },
@@ -765,6 +772,7 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
             const folded = drive.state();
             if (pendingSubmissions(folded).some((s) => s.id === submissionId) || recoveryNote(folded)?.turn.placed.includes(submissionId)) void run();
           };
+          if (stoppedUnread(drive.state(), submissionId)) return io.onEvent({ type: "message_taken", ids: [submissionId] });
           if (drive.state().submissions.some((s) => s.id === submissionId)) return own();
           const turn = session.phase === "turning" ? session.running : undefined;
           if (!turn) await ready();
@@ -775,10 +783,9 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
         holds: (id) => holdsSubmission(drive.state(), id),
         async lost(id) {
           if (!between() || session.state !== "idle") return false;
-          const folded = drive.state();
-          if (!folded.placed.has(id)) return false;
-          return owedSubmissions(folded, [id], summarizeRollout(await resumedRollout(new NativeJournal(drive), spec))).length > 0;
+          return placedWithoutReceipt(id);
         },
+        resendsOnRecovery: placedWithoutReceipt,
         async recover() {
           if (session.state !== "open_turn") throw new Error("agentrun-harness-codex: there is no turn to recover");
           // Another stop, while the drive opens again, stops this turn too.
@@ -820,6 +827,17 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
           // As settleOpenTurn: no client's turn starts under the carried message's id.
           hub?.drop((id) => !drive.state().submissions.some((s) => s.id === id));
         },
+        // A prompt submitted after the stop may still be waiting for its first placement.
+        get stoppedOnRecord() {
+          const state = drive.state();
+          return stoppedOpen(state) !== undefined && pendingSubmissions(state).length === 0;
+        },
+        stoppedUnread: (id) => stoppedUnread(drive.state(), id),
+        async stopUnread(ids) {
+          await ready();
+          const rollout = await resumedRollout(new NativeJournal(drive), spec);
+          await withdrawStopped(drive, ids, owedSubmissions(drive.state(), [...ids], summarizeRollout(rollout)).map((s) => s.id));
+        },
         turnEnd: session.turnEnd,
         owedTurn() {
           if (session.phase === "closed" || !holdsTurn(drive.state())) return undefined;
@@ -839,7 +857,7 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
         // The session's one model route, for the host's own request beside Codex's: the session's host port, which never
         // restarts once closed.
         port: (label: string) => (session.phase === "closed" || hostClosed ? undefined : { url: hostPort.url, key: hostPort.sideKey(label), model: modelFor(spec), api: "openai-responses" as const }),
-        ...(hub ? { attach: (client: AttachClient, door: AttachDoor) => hub.join(client, door), record: (text: string) => hub.record(text), cutAtQuestion: () => hub.cutAtQuestion(), questionHeld: () => hub.questionHeld() } : {}),
+        ...(hub ? { attach: (client: AttachClient, door: AttachDoor) => hub.join(client, door), record: (text: string) => hub.record(text), folders: () => hub.folders(), cutAtQuestion: () => hub.cutAtQuestion(), questionHeld: () => hub.questionHeld() } : {}),
       };
     },
   };

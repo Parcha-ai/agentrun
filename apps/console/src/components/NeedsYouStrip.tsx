@@ -6,7 +6,7 @@ import { Button } from "@/components/ui/button";
 import { cost, planOf, soFar, runTitle } from "@/lib/format";
 import { backendSdkLabel, backendSdkOf } from "@/lib/backendSdk";
 import { waitingWords } from "@/lib/learning";
-import { ago, choicesOf, failureCount, failureGroups } from "@/lib/needs";
+import { ago, choicesOf, failureCount, failureGroups, type Unlisted } from "@/lib/needs";
 import { elapsed } from "@/workflow-ui/lib/runGraph";
 import { NO_MESSAGES, runState, stateWords } from "@/lib/runState";
 import { useStill } from "@/lib/still";
@@ -18,10 +18,15 @@ import { askOf } from "@/lib/computerAsk";
 import type { BudgetPending, ComputerAsk, HandBackOutcome, PendingApproval, Run } from "@/lib/v2";
 
 export type NeedsYouProps = {
-  /** Open runs that need a person (lib/needs `needsPerson`): they ask something, or don't go on by themselves. */
+  /** The runs that need a person and didn't fail (lib/needs `needsPerson`): they ask something, or don't go on by
+   *  themselves. */
   asking: readonly Run[];
   /** The failed runs of the last 24 h; imported history is left out, and identical failures are said once. */
   failed: readonly Run[];
+  /** Not all may be listed (lib/needs `Unlisted`): said, with the way to the runs list. */
+  more?: Unlisted;
+  /** The counts may not be all (lib/needs `Needs.partial`): each is said as at least that many. */
+  partial?: boolean;
   /** How many runs failed in all (GET /v2/stats `runs.failed`), for the link to every one of them. */
   failedAll?: number;
   /** Runs at work now. */
@@ -51,7 +56,7 @@ const runHref = (id: string) => `#/runs/${encodeURIComponent(id)}`;
 
 /** Mission Control's first section: what needs a person now (each question answered in place, each failure said once
  *  with a way to run it again) and the runs at work, each with its clock. Nothing at all when nothing waits or works. */
-export function NeedsYouStrip({ asking, failed, failedAll, live, learning = [], agentName, onAnswer, onApprove, onHandBack, onRunAgain, onStop, problem, now = Date.now }: NeedsYouProps) {
+export function NeedsYouStrip({ asking, failed, more, partial, failedAll, live, learning = [], agentName, onAnswer, onApprove, onHandBack, onRunAgain, onStop, problem, now = Date.now }: NeedsYouProps) {
   const groups = failureGroups(failed.filter((run) => !backendSdkOf(run) && !cliRunOf(run)));
   const backendFailures = failed.filter((run) => !run.imported_from && (backendSdkOf(run) || cliRunOf(run)));
   // The live runs' clocks move on their own, once a second.
@@ -88,11 +93,12 @@ export function NeedsYouStrip({ asking, failed, failedAll, live, learning = [], 
   const waiting = learning.filter((a) => a.pending > 0);
   const learned = waiting.reduce((n, a) => n + a.pending, 0);
   const needs = asking.length + failures + learned;
-  if (!needs && !live.length && !problem && !refused.length) return null;
+  if (!needs && !live.length && !problem && !refused.length && !more) return null;
   const at = now();
+  const atLeast = partial ? "+" : "";
   return (
     <section ref={box} aria-label="Needs you" className="space-y-3" {...still}>
-      {needs > 0 && <h2 className="caps text-small font-semibold">Needs you <span className="text-warning-text">· {needs}</span></h2>}
+      {needs > 0 && <h2 className="caps text-small font-semibold">Needs you <span className="text-warning-text">· {needs}{atLeast}</span></h2>}
       {problem && <p className="border border-destructive/50 px-4 py-2.5 font-mono text-small text-destructive-text" role="alert">{problem}</p>}
       {/* Said apart from the card unless that same approval's card still shows: the run may wait on its next call now. */}
       {refused.filter((x) => !asking.some((r) => r.run_id === x.runId && waitsOn(r) === x.what)).map((x) => (
@@ -114,12 +120,13 @@ export function NeedsYouStrip({ asking, failed, failedAll, live, learning = [], 
       {(groups.length > 0 || backendFailures.length > 0) && (
         <div className="border">
           <p className="caps flex items-center justify-between gap-3 border-b px-4 py-2.5 text-label text-muted-foreground">
-            <span>Failed in the last 24 h · {failures}</span>
+            <span>Failed in the last 24 h · {failures}{atLeast}</span>
             <a href="#/runs?status=failed" className="-my-1 py-1 normal-case tracking-normal hover:text-foreground">{failedAll === undefined ? "All failed runs →" : `All ${failedAll} failed ${failedAll === 1 ? "run" : "runs"} →`}</a>
           </p>
           <ul>{groups.map((g) => <Failure key={g.message} message={g.message} runs={g.runs} agentName={agentName} at={at} onRunAgain={onRunAgain} />)}{backendFailures.map((run) => <BackendRun key={run.run_id} run={run} agentName={agentName(run.agent_id)} />)}</ul>
         </div>
       )}
+      {more && <p className="text-small text-muted-foreground">{more === "older" ? "Older runs may need you too. They weren't checked." : "More runs need you than are listed here."} <a href="#/runs" className="underline underline-offset-4 hover:text-foreground">All runs →</a></p>}
       {waiting.length > 0 && (
         <div className="border">
           <p className="caps border-b px-4 py-2.5 text-label text-muted-foreground">Learned, waiting for your OK · {learned}</p>
@@ -285,7 +292,7 @@ function Failure({ message, runs: all, agentName, at, onRunAgain }: { message: s
   // The square, the time and the button keep to the first line: opening the list of runs grows the row downwards and
   // moves none of them (centred on the whole row, they slid down as it opened).
   return (
-    <li className="flex flex-wrap items-start gap-x-4 gap-y-1 border-b px-4 py-3 last:border-b-0" data-failed-group data-still={`failed ${runs.map((r) => r.run_id).join(" ")}`}>
+    <li className="flex flex-wrap items-start gap-x-4 gap-y-1 border-b px-4 py-3 last:border-b-0 max-sm:gap-y-3" data-failed-group data-still={`failed ${runs.map((r) => r.run_id).join(" ")}`}>
       {/* A line box of the first line's own text (an empty one: a zero-width space), the square centred in it. */}
       <span className="flex shrink-0 items-center text-lead" aria-hidden data-failed-mark>{"\u200b"}<span className="size-2 bg-destructive" /></span>
       <div className="min-w-0 flex-1">
@@ -301,7 +308,7 @@ function Failure({ message, runs: all, agentName, at, onRunAgain }: { message: s
         )}
         {problem && <p className="mt-1 font-mono text-small text-destructive-text" role="alert">{problem}</p>}
       </div>
-      <span className="flex shrink-0 items-center gap-4" data-failed-actions>
+      <span className="flex shrink-0 items-center gap-4 max-sm:basis-full max-sm:justify-between max-sm:pl-6" data-failed-actions>
         <span className="font-mono text-small text-muted-foreground">{ago(first.ended_at ?? first.created_at, at)} ago</span>
         {startedNote}
         <Button type="button" size="sm" disabled={busy} onClick={() => void again()}>{one ? "Run again" : "Run all again"}</Button>

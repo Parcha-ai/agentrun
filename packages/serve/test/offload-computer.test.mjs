@@ -15,7 +15,7 @@ const { intervalWrites } = await import("../dist/workspace/computer-intervals.js
 const { runEndComputers } = await import("../dist/workspace/run-end-computers.js");
 const { computeLinesOf, runUsageOverStore, usageLinesOf } = await import("../dist/run-usage.js");
 const { archilWorkspace, serverIdOf } = await import("../dist/workspace/index.js");
-const { releaseOlder, runLabels } = await import("@parcha/agentrun-computer");
+const { boxDevImageRef, releaseOlder, runLabels } = await import("@parcha/agentrun-computer");
 
 const { toolsView } = await import("../dist/tools.js");
 
@@ -166,6 +166,26 @@ test("a run with no cap: an hour of 16 processors goes through, its whole time b
   assert.ok(Math.abs(one.run.spent() - usd(16, 64, 3600)) < 1e-6, `${one.run.spent()}`);
 });
 
+test("a program that takes all it can get for the whole hour costs no more than its host was asked to allow, though the provider gave more; one given less is billed less", async (t) => {
+  const disk = { AGENTRUN_COMPUTE_USD_PER_DISK_GB_MONTH_MODAL: "10" };
+  for (const [given, billed] of [[{ cpus: 32, memoryMb: 131_072, diskGb: 512 }, [16, 64]], [{ cpus: 8, memoryMb: 32_768 }, [8, 32]]]) {
+    const one = await setUp(t, { cap: Infinity, on: { create: async (make) => make(given) } });
+    let asked;
+    const claim = await one.claim({ env: disk });
+    assert.equal((await claim.offload.take(16, undefined, { ask: async (of) => void (asked = of), ended() {} })).ok, true);
+    for (let at = 1; at <= 13; at++) {
+      one.clock.at = T0 + at * 5 * MINUTE;
+      one.time.tick();
+      await until(async () => (await one.rows())[0].bookedMs === Math.min(at * 5, 60) * MINUTE, "the stretch is booked");
+    }
+    await claim.offload.letGo("done");
+    assert.ok(one.run.spent() <= usd(asked.cpus, asked.memory_mb / 1024, asked.max_seconds) + 1e-9, `${one.run.spent()}`);
+    assert.ok(Math.abs(one.run.spent() - usd(...billed, 3600)) < 1e-6, `${one.run.spent()}`);
+    assert.deepEqual((await usageOf(one)).map((line) => line.slice(1, 3)), [["vcpu", billed[0] * 3600], ["memory", billed[1] * 3600]]);
+    await claim.release();
+  }
+});
+
 test("no time past its 60 minutes is billed: a silent step from minute 58 on books 2 minutes, and its dollars are its quantity's", async (t) => {
   const one = await setUp(t, { cap: Infinity });
   const claim = await one.claim();
@@ -258,6 +278,77 @@ test("a refused create leaves no row, no hold and no computer; one whose answer 
   assert.deepEqual([await one.rows(), one.run.held()], [[], 0]);
   assert.equal((await claim.offload.take(4)).ok, false);
   assert.deepEqual([(await one.rows()).length, one.run.held()], [1, 0]);
+});
+
+test("it starts from the dev box image of this version", async (t) => {
+  const one = await setUp(t);
+  const claim = await one.claim();
+  await taken(claim, 4);
+  assert.equal(one.account.specs()[0].image, boxDevImageRef());
+  await claim.release();
+});
+
+const NO_IMAGE = { ok: false, error: { code: "vendor", message: "the image could not be made", noImage: true } };
+
+test("the dev box image can't be had: it starts from the provider's plain one, in the same row and with the same hold, and its answer says what is missing", async (t) => {
+  const answers = [NO_IMAGE];
+  const seen = [];
+  const one = await setUp(t, { on: { create: async (make) => (seen.push([(await one.rows()).length, one.run.held()]), answers.shift() ?? make()) } });
+  const claim = await one.claim();
+  const computer = await taken(claim, 4);
+  assert.match(computer.note, /started from the plain one: .* no compilers, Go, pnpm/);
+  assert.deepEqual(one.account.specs().map((spec) => spec.image), [boxDevImageRef(), "agentrun/computer:prepared"]);
+  const [first, second] = one.account.calls.filter(([name]) => name === "create").map(([, , context]) => context.requestId);
+  assert.equal(first, second);
+  assert.equal(seen[0][0], 1);
+  assert.ok(seen[0][1] > 0);
+  assert.deepEqual(seen[1], seen[0]);
+  assert.deepEqual((await one.rows()).map((row) => [row.providerId, row.endedAt]), [["sb-1", null]]);
+  await claim.release();
+  assert.deepEqual([one.account.machines.size, one.run.held()], [0, 0]);
+  const next = await one.claim();
+  assert.equal((await taken(next, 4)).note, undefined);
+  await next.release();
+});
+
+test("the run is stopped, or its host's yes is too old, once the dev box image could not be had: no second try", async (t) => {
+  for (const [then, words] of [["stopped", /^The run was stopped/], ["late", /^The provider could not get the image/]]) {
+    const stop = new AbortController();
+    const one = await setUp(t, { on: { create: async () => (then === "stopped" ? stop.abort() : (one.clock.at += MINUTE), NO_IMAGE) } });
+    const claim = await one.claim();
+    assert.match((await claim.offload.take(4, stop.signal)).words, words);
+    assert.deepEqual([one.account.specs().length, await one.rows(), one.run.held()], [1, [], 0]);
+    await claim.release();
+  }
+});
+
+test("the run is stopped while the provider never answers what its plain image is: refused in words at once, with no second try and nothing held", async (t) => {
+  const stop = new AbortController();
+  const one = await setUp(t, { on: { create: async () => NO_IMAGE } });
+  let heldThen;
+  one.account.provider.prepareImage = () => {
+    heldThen = one.run.held();
+    setImmediate(() => stop.abort());
+    return new Promise(() => {});
+  };
+  const claim = await one.claim();
+  let late;
+  const said = await Promise.race([claim.offload.take(4, stop.signal), new Promise((resolve) => (late = setTimeout(resolve, 10_000, "still waiting")))]);
+  clearTimeout(late);
+  assert.deepEqual(said, { ok: false, words: "The run was stopped before its second computer was made." });
+  assert.ok(heldThen > 0);
+  assert.deepEqual([one.account.specs().length, await one.rows(), one.run.held()], [1, [], 0]);
+  await claim.release();
+});
+
+test("no image can be had: refused in words of its own, with no row, no hold and nothing in the way of the next try", async (t) => {
+  const answers = [NO_IMAGE, NO_IMAGE];
+  const one = await setUp(t, { on: { create: async (make) => answers.shift() ?? make() } });
+  const claim = await one.claim();
+  assert.deepEqual(await claim.offload.take(4), { ok: false, words: "The provider could not get the image a second computer starts from, so none was made." });
+  assert.deepEqual([await one.rows(), one.run.held()], [[], 0]);
+  assert.equal((await claim.offload.take(4)).ok, true, "the next try goes through at once");
+  await claim.release();
 });
 
 /** A claim whose runner is gone in the middle of its create: the machine lands, its answer never comes. */
@@ -502,6 +593,60 @@ test("a create whose answer was lost: one list without its computer closes nothi
   assert.deepEqual((await one.rows()).map((row) => row.endedAt), [null]);
   one.clock.at += MINUTE;
   assert.equal(await look(), 0, "the second in a row closes it");
+  assert.deepEqual(await one.rows(), []);
+});
+
+test("a create whose answer was lost: two looks whose lists were asked for at one moment are one miss, however late the second list comes", async (t) => {
+  const answers = [];
+  const one = await setUp(t, { on: { create: async () => ({ ok: false, error: { code: "timeout", message: "no answer" } }), list: () => new Promise((resolve) => answers.push(() => resolve({ ok: true, value: [] }))) } });
+  const taking = (await one.claim()).offload.take(4);
+  await until(() => answers.length === 1, "the claim's own look asks for its list");
+  answers.shift()();
+  assert.equal((await taking).ok, false);
+  one.clock.at += OFFLOAD_LAND_MS;
+  const looks = [lookAt(one), lookAt(one)];
+  await until(() => answers.length === 2, "both ask for their lists");
+  answers[0]();
+  assert.equal(await looks[0], 1, "the first miss");
+  one.clock.at += MINUTE;
+  answers[1]();
+  assert.equal(await looks[1], 1, "its list is as old as the first one: no second miss");
+  const last = lookAt(one);
+  await until(() => answers.length === 3, "a later look asks for its own");
+  answers[2]();
+  assert.equal(await last, 0, "a list asked for a minute after the first closes the row");
+  assert.deepEqual(await one.rows(), []);
+});
+
+test("a create whose answer was lost: a list asked for before the one that saw its computer counts nothing, however late it comes", async (t) => {
+  const computers = [];
+  const answers = [];
+  const one = await setUp(t, { on: { create: async (make) => (computers.push(make), { ok: false, error: { code: "timeout", message: "no answer" } }) } });
+  const list = one.account.provider.list;
+  one.account.provider.list = (labels) => new Promise((resolve) => answers.push(async (seen) => resolve(seen ? await list(labels) : { ok: true, value: [] })));
+  one.account.provider.releaseById = async () => ({ ok: false, error: { code: "timeout", message: "no answer" } });
+  const look = async () => {
+    const nth = answers.length;
+    const said = lookAt(one);
+    await until(() => answers.length > nth, "it asks for its list");
+    return async (seen) => (answers[nth](seen), said);
+  };
+  const taking = (await one.claim()).offload.take(4);
+  await until(() => answers.length === 1, "the claim's own look asks for its list");
+  answers[0](false);
+  assert.equal((await taking).ok, false);
+  computers[0]();
+  one.clock.at += OFFLOAD_LAND_MS;
+  const a = await look();
+  one.clock.at += 1_000;
+  const b = await look();
+  one.clock.at += 1_000;
+  assert.equal(await b(true), 1, "seen, and its delete not answered");
+  assert.equal(await a(false), 1, "older than the one that saw it");
+  one.clock.at += MINUTE;
+  assert.equal(await (await look())(false), 1, "the first miss since it was seen");
+  one.clock.at += 10_000;
+  assert.equal(await (await look())(false), 0, "the second closes its row");
   assert.deepEqual(await one.rows(), []);
 });
 
@@ -816,6 +961,42 @@ test("a runner closes while the provider never answers the second one's delete: 
   await turns(() => one.account.names().includes("release"));
   t.mock.timers.tick(15_000);
   await turns(() => over);
+});
+
+for (const [what, isReached] of [["up", true], ["still being reached", false]]) test(`a run ends with files not saved while its second computer is ${what}: the own one is kept and its kept minutes are its alone, the second goes at once and is billed ${isReached ? "once" : "nothing"}`, async (t) => {
+  const one = await setUp(t);
+  const connect = one.account.provider.connect;
+  let answer;
+  if (!isReached) one.account.provider.connect = (ref) => new Promise((resolve) => (answer = () => resolve(connect(ref))));
+  const written = intervalWrites(one.store, () => {}, () => one.clock.at);
+  const own = computeMeter({ env: PRICES, ledger: one.run.ledger, booked: written.booked, owed: written.owed, now: () => one.clock.at, every: one.time.every, log: () => {} });
+  const small = { cpus: 2, memoryMb: 4096, gpuType: null, gpuCount: null, diskGb: null };
+  await written.opened("daytona", "own-1", "run-1", "sandbox", small);
+  await own.start("daytona", "own-1", small);
+  one.clock.at += MINUTE;
+  const claim = await one.claim();
+  const taking = claim.offload.take(4);
+  if (isReached) assert.equal((await taking).ok, true);
+  else await until(() => answer !== undefined, "it is being reached");
+  one.clock.at += MINUTE;
+  const { withOffload } = await import("../dist/workspace/offload-computer.js");
+  const closing = withOffload({ settle: () => own.stop("daytona", "own-1"), ending() {}, parkUnsaved: async () => true, release: async () => {} }, claim.offload);
+  await closing.settle();
+  answer?.();
+  assert.equal(await closing.parkUnsaved(), true, "kept");
+  assert.equal((await taking).ok, isReached);
+  assert.equal(one.account.machines.size, 0, "the second one is gone");
+  await closing.release();
+  one.clock.at += 10 * MINUTE;
+  await written.ended("daytona", "own-1");
+  assert.equal(one.account.names().filter((name) => name === "release").length, 1);
+  assert.deepEqual((await one.rows()).map((row) => [row.provider, row.bookedMs, row.endedAt]).sort(), [["daytona", 2 * MINUTE, T0 + 12 * MINUTE], ["modal", isReached ? MINUTE : 0, T0 + 2 * MINUTE]]);
+  assert.ok(Math.abs(one.run.spent() - usd(2, 4, 120) - (isReached ? usd(4, 16, 60) : 0)) < 1e-9, `${one.run.spent()}`);
+  assert.equal(one.run.held(), 0, "nothing stays held");
+  const at = { attempt: null, billable: null };
+  const lines = computeLinesOf(await one.rows(), one.clock.at, new Map(), (from, to) => [{ at, ms: to - from }]);
+  const second = isReached ? 0 : 1;
+  assert.deepEqual(lines.map((line) => [line.provider, line.resource, line.quantity, line.unheld_quantity]).sort(), [["daytona", "memory", 2880, 2400], ["daytona", "vcpu", 1440, 1200], ["modal", "memory", 960, 960 * second], ["modal", "vcpu", 240, 240 * second]]);
 });
 
 test("one listing is no proof: a row whose computer is missing from it is deleted by its id where its labels fit, and only that answer closes the row", async (t) => {

@@ -2,7 +2,7 @@ import type { FactoryCard, FactoryView } from "@/components/AgentFactoryBoard";
 import { cliRunLabel } from "./cliLearning";
 import type { Client } from "./client";
 import { cost, runEnded, runLabel, runTitle } from "./format";
-import { isEscalated, NO_MESSAGES, runState, stateWords } from "./runState";
+import { isEscalated, listedWords, NO_MESSAGES, runState, stateWords } from "./runState";
 import { wakeOf } from "./wake";
 import type { FactoryRun, FactoryScope } from "./v2";
 
@@ -85,6 +85,9 @@ function attention(run: FactoryRun): string | null {
   if (opensAgain(run)) return stateWords(run);
   if (run.status === "failed" && run.error) return run.error.message;
   if (isEscalated(run.status, run.error)) return run.error?.message ?? "Open the run to review its escalation.";
+  // Here the server says whether a runner holds the run: one that does starts it, and without one it waits for a place.
+  if (run.status === "queued" && run.factory?.observation.basis === "runner") return run.factory.observation.status === "current" ? "Starting." : "Waits for a free place.";
+  if (run.status === "paused" || run.status === "queued") return listedWords(run);
   if (run.status === "input_required") return run.state === "idle" ? stateWords(run) ?? "Open the run to go on." : "Open the run to answer.";
   return null;
 }
@@ -149,17 +152,11 @@ export function factoryCards(runs: readonly FactoryRun[], agentName: (id: string
     const factory = run.factory;
     const state = runState(run.status, run.state, run.kind, NO_MESSAGES, false, run.error, run.review, run.computer, run.pending, run);
     const sourceOffline = factory.observation.status === "offline" || factory.observation.status === "revoked";
-    const reason = attention(run);
+    const reason = run.status === "cancelled" && !ended ? "It is being cancelled." : attention(run);
     const lane: FactoryCard["lane"] = review ? "attention"
       : sourceOffline ? "unknown"
-      : run.status === "input_required" ? (state.label === "Resting" ? "waiting" : "attention")
-      : run.status === "cancelled" ? "waiting"
-      : run.status === "queued" || run.status === "paused" || run.state !== "working" ? "waiting"
-      : "working";
-    const label = sourceOffline && !review ? "Activity unknown"
-      : run.status === "cancelled" && !ended ? "Cancelling"
-      : run.status === "working" && run.state === "waiting" ? "Waiting"
-      : state.label;
+      : state.label === "Needs you" ? "attention" : state.label === "Resting" ? "waiting" : "working";
+    const label = sourceOffline && !review ? "Activity unknown" : state.label;
     // A connected CLI session is named as the rest of the console names it (cliRunLabel): "Codex CLI", "Claude Code".
     const source = factory.source === "native" ? `Native · ${factory.runtime}`
       : factory.source === "sdk" ? `SDK · ${factory.runtime}`
@@ -177,7 +174,7 @@ export function factoryCards(runs: readonly FactoryRun[], agentName: (id: string
       controlLabel: factory.control === "managed" ? "Managed" : "Observed",
       ...github(run), activityAt: factory.last_activity_at,
       reason: [reason, observation].filter(Boolean).join(" ") || null,
-      costLabel: cost(run.cost, { ended }),
+      costLabel: cost(run.cost, { ended, queued: run.status === "queued" }),
       // An ended run waits on nobody; what it left to look at is in its panel.
       ...(!review && nextStep(run) ? { action: nextStep(run) } : {}),
     };

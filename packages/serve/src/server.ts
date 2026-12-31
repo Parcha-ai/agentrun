@@ -342,7 +342,8 @@ import { MAX_FILES_PER_RUN, MAX_UPLOAD_BYTES, Uploads, UPLOADS_DIR, type UploadS
 import { archilUploads, UPLOAD_RETENTION_ENV, uploadRetentionMs } from "./uploads-archil.js";
 import { recordingsOf, recordingsWorkspace } from "./run-recordings.js";
 import { keptRecordingsReader, recordingsOnBoth } from "./recordings-disk.js";
-import { recordingsFolder, scratchLeftFolder } from "./workspace/paths.js";
+import { agentRecordingsFolder, recordingsFolder, scratchLeftFolder } from "./workspace/paths.js";
+import { moveRecordings } from "./workspace/recordings-moved.js";
 import { holdIssues, runComputerRead } from "./computer-held-routes.js";
 import { EXISTING_PROVIDERS, existingComputerBodyIssues, existingComputerTokensFrom, type NamedMachine, notOpenedHere } from "./existing-computer-start.js";
 import { type ExistingMachine, machineOptions } from "./workspace/existing-for-claim.js";
@@ -371,7 +372,7 @@ import { settingOptions } from "./computer-keys.js";
 import { archilAccount, withArchilKey } from "./workspace/archil-key.js";
 import { panePlacementRefusal } from "./workspace/pane-folder.js";
 import { type WorkspaceDisk, workspaceDiskDeletingWords, workspaceDiskOf } from "./workspace/workspace-disk.js";
-import { ARCHIL_SETTINGS_KEY, agentDiskKey, agentDiskRow, placedDiskRegion, runDiskRegion, agentsOnDisk, ARCHIL_COMPUTER_REGION_ENV, ARCHIL_DISK_ID, archilPlacementEnabled, archilProviderSettings, archilRegionsEnabled, archilSettingsFromEnv, ArchilSettingsEnvInvalid, existingMachineRegion, forgetRunDisk, inArchilMode, loadArchilSettings, NO_SHELL_WORDS, noExecRegionOf, runDiskKept, workspaceOfDisk } from "./archil-settings.js";
+import { ARCHIL_SETTINGS_KEY, agentDiskKey, agentDiskRow, placedDiskRegion, runDiskRegion, agentsOnDisk, ARCHIL_COMPUTER_REGION_ENV, ARCHIL_DISK_ID, archilPlacementEnabled, archilProviderSettings, archilRegionsEnabled, archilSettingsFromEnv, ArchilSettingsEnvInvalid, existingMachineRegion, forgetRunDisk, inArchilMode, loadArchilSettings, NO_SHELL_WORDS, noExecRegionOf, runDiskKept, workspaceOfDisk, serverIdOf } from "./archil-settings.js";
 import { forgetLearningWork } from "./learning-work.js";
 import { computerOfPlace, type ComputerKind, type ComputerSetting, type PlaceView, settingOfDefinition } from "./computer-setting.js";
 import { type ComputerRoutes, createComputerRoutes, folderModeOf, hostCommandRefusals } from "./computers.js";
@@ -379,7 +380,7 @@ import { computerHttpRoutes } from "./routes/computers.js";
 import { runningComputers } from "./computers-running.js";
 import { type FauxComputers, fauxComputers } from "./faux-computers.js";
 import { writesHeld } from "./workspace.js";
-import { forgetPlace, keepPlace } from "./given-place.js";
+import { forgetPlace, holdsPlace, keepPlace } from "./given-place.js";
 import { type AgentDeleteHost, type AgentDeleteStep, type DeleteLearning, agentWriteTurns, deleteExternalAgent, purgeAgent, purgeBegun, purgeRun } from "./agent-delete.js";
 import { type LearningResetHost, resetLearning } from "./learning-reset.js";
 import { agentComputerEvents } from "./workspace/agent-computer-event.js";
@@ -1116,7 +1117,7 @@ function capabilitiesWith(env: NodeJS.ProcessEnv, maxRuns: number, harnesses: Ha
       archive: { agents: true, runs: true, list_param: "archived", routes: ["POST /agents/{id}/archive", "POST /agents/{id}/unarchive", "POST /runs/{id}/archive", "POST /runs/{id}/unarchive"] },
       home: { export: false, import: false, check: false },
       runs: { stop: true, cancel: true, kill: false, list: true, kinds: ["agentic", "workflow"], pause_workflow_runs: true, graph: true, recordings: true },
-      messages: { steer: true, answer: true, follow_up: true, steer_workflow_runs: false, said: true, learn: true, expect_mode: true, files: true, revision: true, ...(switched.apiOnly ? { durable_steer: true, durable_follow_up: true, durable_after_message: true } : {}) },
+      messages: { steer: true, answer: true, follow_up: true, steer_workflow_runs: false, said: true, learn: true, expect_mode: true, files: true, revision: true, time_zone: true, ...(switched.apiOnly ? { durable_steer: true, durable_follow_up: true, durable_after_message: true } : {}) },
       timeline: { long_poll: true, sse: true, live_rows: true, live_workflow_rows: false },
       /** `content`: a ready upload's bytes are read at GET /v2/files/{file_id}/content with a server token (file-content.ts). */
       files: { upload: true, read: true, range: true, during_run: true, content: true },
@@ -1131,7 +1132,7 @@ function capabilitiesWith(env: NodeJS.ProcessEnv, maxRuns: number, harnesses: Ha
       fetch_budget: { header: FETCH_GROUP_NAME, groups: true },
       /** A run's browser sends (browser-sends.ts): counted on every run, held to the limits a run's start names in
        *  `header` from a server token, the operator's words in `note_header`. */
-      browser_sends: { header: BROWSER_SENDS_NAME, note_header: BROWSER_SENDS_NOTE_NAME },
+      browser_sends: { header: BROWSER_SENDS_NAME, note_header: BROWSER_SENDS_NOTE_NAME, none: true },
       quotes: false,
       usage: { basis: "estimate", meters: ["tokens", "tools", "browser_time", "compute_time", "learning"] },
       efforts: [...EFFORTS],
@@ -1201,6 +1202,8 @@ function capabilitiesWith(env: NodeJS.ProcessEnv, maxRuns: number, harnesses: Ha
       /** POST /agents/{agent_id}/runs and POST /runs take `files_from_run` from a server token (filesfromrun/1): the run
        *  starts with the whole folder of an earlier one. The capabilities route answers it: every runner knows the field. */
       files_from_run: false as boolean,
+      /** The run read says `not_exportable` `files_incomplete` where the run does not have the files it was started with. */
+      run_files_incomplete: true,
       run_mcp_grants: true,
       media_program: false,
       inline_media_program: false,
@@ -1278,6 +1281,8 @@ function capabilitiesWith(env: NodeJS.ProcessEnv, maxRuns: number, harnesses: Ha
       /** Whether the launch hook is set (AGENTRUN_LAUNCH_HOOK_URL and _SECRET, launch-hook-off.ts): what the server hands
        *  its host goes there. False here, where no server's options are read; the server's own answer sets it (compose). */
       launch_hook: false as boolean,
+      /** The hook's host is handed a lead's wake with `news` (wake-run.ts RunNews) beside its text. */
+      launch_hook_news: true,
       /** Where the email tools' mail is (emailhook/1, email-hook.ts): `account`, the server's one email account (Settings →
        *  Email); `host`, the email hook's host (AGENTRUN_EMAIL_HOOK_URL and _SECRET), which sends each email_send from its
        *  own sender to the recipients it allows, with no mailbox here to read. `account` here, where no server's options
@@ -1295,7 +1300,7 @@ function capabilitiesWith(env: NodeJS.ProcessEnv, maxRuns: number, harnesses: Ha
      *  a pane can start with a ceiling and enforces it on every raise. `rates`: a run's start
      *  takes `limits.rates` (rates/1, run-limits.ts rateOfLimits), the host's multiplier for each provider's charges, so
      *  its cap and allowances are the host's dollars. */
-    budgets: { limits: false, allowances: true, tool_providers: [...TOOL_PROVIDERS], raises: true, cap_pricing: true, ceiling: true, pane_ceiling: true, rates: true, allowances_used: true, host_cap: true },
+    budgets: { limits: false, allowances: true, tool_providers: [...TOOL_PROVIDERS], raises: true, cap_pricing: true, ceiling: true, pane_ceiling: true, rates: true, allowances_used: true, host_cap: true, host_cap_with_caller: true },
     regions: [{ id: "local", jurisdiction: null, state: "live" }],
     /** This server's own: where its OpenAPI document is, beside this one. */
     links: { openapi: "/v2/openapi.json" },
@@ -1655,6 +1660,8 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   // Its wait runs from when the store was held at the earliest, since a store on Postgres may have been waited for first.
   const dataLock = await whileReplaced(() => takeServerLock(data), (error) => error instanceof ServerLockHeldError, Math.max(replacedUntil, Date.now() + START_WAIT_MARGIN_MS), waitingForReplaced);
   stops.push(async () => dataLock.release());
+  // Before any run is claimed: what an earlier version recorded beside its runs' folders goes to the place of its own.
+  await moveRecordings(data, (line) => void process.stderr.write(`agentrun-serve: ${line}\n`));
   // The token, once both locks are held: a start the locks refuse reads, makes and removes nothing in the data root.
   // Given a token list (AGENTRUN_TOKENS), DIR/.token is no token of this server's, as with AGENTRUN_TOKEN.
   const given = options.token !== undefined || (options.tokens?.length ?? 0) > 0;
@@ -2886,6 +2893,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       if (missing) throw new ApiError("agent_not_runnable", missing);
       return disk?.pending ? undefined : disk;
     },
+    keepsOnDisks: async () => (await loadArchilSettings(store, process.env)) !== undefined,
     launchDiskOf: async (agentId, named, paneDisk) => {
       if (named !== undefined) {
         const region = await archil.checkLaunchDisk(named, await launchDiskScope(named, paneDisk));
@@ -2986,6 +2994,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
   // timeline route keeps its own stub (store-reads journal + SSE) until E2c's timeline lands.
   const runReadsDeps: RunReadsDeps = {
     runWorkspace: (_store, runId) => runWorkspaceOf(runId),
+    log: (line) => void log?.(line),
     // A read of a run whose agent's purge runs (its disk deleted before its tombstone) is 410, as once it is purged.
     gone: (_store, runId) => purgeBegun(store, runId),
     recordings: async (_store, runId) => {
@@ -3594,7 +3603,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
    *  and the next DELETE finishes it. */
   const removeHeld = async (folder: string, again: string): Promise<void> => {
     try {
-      await removeFolderHeld(folder);
+      await removeFolderHeld(folder, data);
     } catch (error) {
       if (!isWorkspaceError(error)) throw error;
       throw new ApiError("unavailable", `A folder of it could not be removed (${error.message.replace(/[.\s]*$/, "")}), a computer still sharing it may be changing it. ${again}`, { retry_after_ms: 5_000 });
@@ -3672,7 +3681,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       // The run's folder (its work and what sits beside it), its scratch and its native context, on this machine, each
       // removed through a held folder (removeFolderHeld): a computer kept for the run may still share work/ and swap a
       // folder in it for a link while this runs, and the removal follows none.
-      for (const folder of [dirname(runFolder(data, agentId, runId)), scratchFolder(data, agentId, runId), join(data, "native-context", runId)]) await removeHeld(folder, again);
+      for (const folder of [dirname(runFolder(data, agentId, runId)), recordingsFolder(data, agentId, runId), scratchFolder(data, agentId, runId), join(data, "native-context", runId)]) await removeHeld(folder, again);
       // A workflow run's own folder under this machine's temporary folder (on Archil, with no documents folder: its work
       // folder), when it is this server user's own; a runner's start sweeps one an ended run left (runner/workflow-temp.ts).
       await removeWorkflowTemp(tmpdir(), runId).catch((error: unknown) => {
@@ -3700,6 +3709,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       for (const remove of legacyLearningRemovals(store.settings, agentId)) await remove();
       // The keys naming its runs that asked to learn, its own alone: a dotted id's (`a.b` of `a`) left (agent-run-learning.ts).
       await forgetRunLearning(store.settings, agentId);
+      await removeHeld(agentRecordingsFolder(data, agentId), AGAIN);
       await removeHeld(join(data, "scratch", agentDirName(agentId)), AGAIN);
       await forgetSourceAuthority(store.settings, agentId);
       await forgetKept("agent", agentId);
@@ -4263,7 +4273,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     return { ...(fetchGroup === undefined ? {} : { fetchGroup }), ...(browserSends ? { browserSends } : {}) };
   };
 
-  const hostCapHostOnly = () => new ApiError("forbidden", "Only a server token without AgentRun-Caller can set host_cap.");
+  const hostCapHostOnly = () => new ApiError("forbidden", "Only a server token can set host_cap.");
 
   // Check the original caller before a media start dispatches its own inline request.
   async function runStartBody(req: IncomingMessage): Promise<Json> {
@@ -4271,7 +4281,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     if (body.turn_rates !== undefined && !byHost(req)) {
       throw new ApiError("forbidden", "Only a server token without AgentRun-Caller can set turn_rates.");
     }
-    if (body.host_cap !== undefined && !byHost(req)) throw hostCapHostOnly();
+    if (body.host_cap !== undefined && !byServerToken(req)) throw hostCapHostOnly();
     if (body.host_scope !== undefined) {
       if (!byHost(req)) throw new ApiError("forbidden", "Only a server token without AgentRun-Caller can set host_scope.");
       if (!Object.values(runSwitches).some(Boolean)) {
@@ -4493,7 +4503,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       // A lead's worker was compared with its lead at one version (runner/team-rows.ts start): it stays on it, whoever asks.
       if (await workerOf(store, row.id, row.labels)) throw new ApiError("not_continuable", "This run stays on the version it is on: it is a lead's worker, and its rights were compared with its lead's at that version. Start a new run on the new version.", { details: { reason: REVISION_CODES.kind, kind: "worker" } });
       const to = await agents.revision(run.agentId, asked);
-      return revisionMoveOf(startDeps, await needAgent(run.agentId), row, readLaunchBody((await store.runs.launch(run.id)).body), from as unknown as Revision, to ? { revision: to.revision as unknown as Revision, version: to.version } : undefined, { asked, ...given });
+      return revisionMoveOf(startDeps, await needAgent(run.agentId), row, readLaunchBody((await store.runs.launch(run.id)).body), from as unknown as Revision, to ? { revision: to.revision as unknown as Revision, version: to.version } : undefined, { asked, ...given, holds: () => holdsPlace(store, run.id) });
     },
     keyMove: async (run, key, keys) => {
       await refuseLoginMoveWhileEarlierRunner(store.runners);
@@ -5048,7 +5058,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       case "listAllRuns":
         return listAllRuns(req, res, url);
       case "getRun":
-        return getRun(res, id, linkOrigin(req), ended, byHost(req));
+        return getRun(res, url, id, linkOrigin(req), ended, byHost(req));
       case "getTimeline":
         // The router already checked workspace and purge. Check existence before query validation or SSE
         // headers, without decoding a whole journal for a moment the page immediately reads again.
@@ -5068,7 +5078,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         // while this body was on its way.
         if (!ID.test(id) || !(await store.runs.get(id))) throw new ApiError("not_found", `no run ${id}`);
         const body = await bodyOf(req);
-        if (body.host_cap !== undefined && !byHost(req)) throw hostCapHostOnly();
+        if (body.host_cap !== undefined && !byServerToken(req)) throw hostCapHostOnly();
         if ((await store.usageSnapshots.head(id))?.turnBudgetV1) {
           const extra = unknownFields(body, [...BODY_FIELDS.raiseRunCap, "expected_turn_id", "max_cost_micros"]);
           if (extra.length) throw invalid(extra);
@@ -5108,15 +5118,18 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       }
       case "deleteRun":
         return await runCommands.deleteRun(res, id);
-      case "putRunLocation": {
+      case "putRunLocation":
+      case "deleteRunLocation": {
+        // The run's row was read above (404 for another workspace's, 410 once purged); an id that is none reaches nothing.
+        const sees = async () => ID.test(id) && !(await runOutOfScope(id));
+        if (found.name === "deleteRunLocation") {
+          await endLive(store, { id }, (await sees()) ? callerOf(req) : undefined);
+          return void res.writeHead(204, { "cache-control": "no-store" }).end();
+        }
         const body = await bodyOf(req);
         if (!isObject(body)) throw invalid([{ field: "body", reason: "wrong_type", message: "The body is an object with latitude, longitude, accuracy_m and at." }]);
-        const run = { sees: async () => ID.test(id) && !(await runOutOfScope(id)), whole: () => needRun(id) };
-        return send(res, 200, await sendLive(store, id, run, callerOf(req), body, Date.now), { "cache-control": "no-store" });
+        return send(res, 200, await sendLive(store, id, { sees, whole: () => needRun(id), ended }, callerOf(req), body, Date.now), { "cache-control": "no-store" });
       }
-      case "deleteRunLocation":
-        await endLive(store, await needRun(id), callerOf(req));
-        return void res.writeHead(204, { "cache-control": "no-store" }).end();
       case "stopRun":
         return await runCommands.stop(req, res, url, id);
       case "cancelRun":
@@ -5888,6 +5901,9 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     servesOthers = true;
     await probe("bound");
   }
+  // The id its computers' labels and its disks' names carry (serverIdOf): of a computer in a shared account, the logs say
+  // which server made it.
+  await serverIdOf(store).then((id) => attachLog("server_id", { server: id }), (error: unknown) => attachLog("server_id", { ok: "false", error: error instanceof Error ? error.message : String(error), level: "warn" }));
   attachLog("page_guard_config", caps.page_guard);
   attachLog("result_guard_config", {
     mode: resultMode, harm: options.launchHook ? "yes" : "no", injection: ["direct", "operator_gateway"].includes(caps.result_guard.injection) ? "yes" : "no",

@@ -6,7 +6,7 @@
 import type { Json } from "./validate.js";
 import type { RunCut } from "./run-cut.js";
 import { redacted } from "./key-refusal.js";
-import { AGENT_ARCHIVED, lastOf, OFF_BY_PERSON, offReason, REMOVED_BY_PERSON, RUN_STOPPED, WAKE_AGENT_ARCHIVED, WAKE_ARCHIVED, WAKE_CANCELLED, WAKE_KEPT_TOO_LONG, WAKE_MOVED, WAKE_REMOVED, WAKE_TURNED_OFF, WAKE_UNHEARD, wakeEndedAt, wakeOf, WAKES_SPENT_KEPT, wakeToldWith } from "./run-wakes.js";
+import { AGENT_ARCHIVED, lastOf, OFF_BY_PERSON, offReason, REMOVED_BY_PERSON, RUN_STOPPED, WAKE_AGENT_ARCHIVED, WAKE_ARCHIVED, WAKE_CANCELLED, WAKE_KEPT_TOO_LONG, WAKE_MOVED, WAKE_REMOVED, WAKE_TURNED_OFF, WAKE_UNHEARD, wakeEndedAt, wakeOf, WAKES_SPENT_KEPT, wakeToldWith, WAKE_WAITS_OVER } from "./run-wakes.js";
 import { hostKeptUntil, WAKE_UNDELIVERED } from "./run-wakes-host.js";
 import type { Store } from "./store/index.js";
 import type { FiringRow, TriggerRow } from "./store/store.js";
@@ -34,18 +34,17 @@ export function interrupted({ status, pending }: Pick<Shown, "status" | "pending
 }
 /** Whether the wake `row` has a time or an event to come, or one that came and is not told yet (`due`). */
 export const stands = (row: TriggerRow, due: boolean): boolean => row.disabled === null && (due || (row.enabled && lastOf(wakeOf(row.target)!) > Date.now()));
+const runOf = (row: TriggerRow) => (row.target as { run_id: string }).run_id;
+const over = new Set<unknown>(["completed", "failed", "input_required"]);
 /** `wake` and `wake_missed` of each of `runs` that is completed and has them, by run id. Of an archived run, only the wake
  *  that its agent's archive turned off, and only where nobody archived the run itself. `wake` is said of a
  *  failed or broken-off end too, where that wake opens it; `wake_held` of an interrupted one, where none does. */
 export async function runWakesOf(store: Pick<Store, "triggers" | "commands" | "runs">, runs: readonly Json[], cut: (runId: string) => Promise<RunCut>): Promise<Map<string, WakesShown>> {
-  const over = new Set<unknown>(["completed", "failed", "input_required"]);
-  const completed = new Set((runs as readonly Shown[]).filter((run) => run.status === "completed").map((run) => String(run.run_id)));
   const asleep = new Map((runs as readonly Shown[]).filter((run) => over.has(run.status)).map((run) => [String(run.run_id), String(run.agent_id)]));
   const shelved = new Set((runs as readonly Shown[]).filter((run) => run.archived_at).map((run) => String(run.run_id)));
   if (asleep.size === 0) return new Map();
   const agents = [...new Set(asleep.values())];
-  const runOf = (row: TriggerRow) => (row.target as { run_id: string }).run_id;
-  const wakes = (agents.length === 1 ? await store.triggers.list(agents[0]!) : await store.triggers.all())
+  const wakes = (agents.length === 1 ? await store.triggers.list(agents[0]!) : await store.triggers.ofAgents(agents))
     .filter((row) => wakeOf(row.target) && !wakeOf(row.target)!.goal && asleep.has(runOf(row)) && (!shelved.has(runOf(row)) || agentArchived(row)));
   // A run reads as archived with its agent: whether a person archived the run itself is on its row alone.
   const itself = new Set<string>();
@@ -53,15 +52,48 @@ export async function runWakesOf(store: Pick<Store, "triggers" | "commands" | "r
     if ((await store.runs.get(id))?.archivedAt != null) itself.add(id);
   }));
   if (wakes.length === 0) return new Map();
-  // Still to come too: one a launch hook's host took and has not brought to the run yet.
+  return shownWakes(store, wakes.filter((row) => !itself.has(runOf(row))), runs, await dueWakes(store), cut);
+}
+
+// Still to come too: one a launch hook's host took and has not brought to the run yet.
+async function dueWakes(store: Pick<Store, "triggers">) {
   const [pending, atHost] = await Promise.all([store.triggers.pending(), store.triggers.wakesAtHost()]);
-  const due = [...pending.filter((firing) => firing.status === "due"), ...atHost];
+  return [...pending.filter((firing) => firing.status === "due"), ...atHost];
+}
+
+/** Group the wakes once across all batches of a needs_person page. Check each run independently so an
+ *  unreadable firing or command history leaves the other runs readable. */
+export async function pageWakes(store: Pick<Store, "triggers" | "commands">, cut: (id: string) => Promise<RunCut>) {
+  const byRun = new Map<string, TriggerRow[]>();
+  for (const row of await store.triggers.all('"wake"')) {
+    const wake = wakeOf(row.target);
+    if (!wake || wake.goal) continue;
+    const id = runOf(row);
+    if (!byRun.has(id)) byRun.set(id, []);
+    byRun.get(id)!.push(row);
+  }
+  const due = new Map<string, FiringRow[]>();
+  if (byRun.size) for (const firing of await dueWakes(store)) {
+    if (!due.has(firing.triggerId)) due.set(firing.triggerId, []);
+    due.get(firing.triggerId)!.push(firing);
+  }
+  return async (run: Shown) => {
+    const id = String(run.run_id);
+    const rows = byRun.get(id);
+    if (!rows || !over.has(run.status)) return;
+    const waiting = rows.flatMap((row) => due.get(row.id) ?? []);
+    return (await shownWakes(store, rows, [run], waiting, cut)).get(id);
+  };
+}
+
+async function shownWakes(store: Pick<Store, "triggers" | "commands">, wakes: TriggerRow[], runs: readonly Shown[], due: FiringRow[], cut: (id: string) => Promise<RunCut>) {
+  const completed = new Set(runs.filter((run) => run.status === "completed").map((run) => String(run.run_id)));
   const comes = toCome(due);
-  const open = await Promise.all(wakes.map(async (row) => !itself.has(runOf(row)) && (completed.has(runOf(row)) || (comes(row) && (await store.triggers.opensEnd(row.id, runOf(row)))))));
+  const open = await Promise.all(wakes.map(async (row) => completed.has(runOf(row)) || (comes(row) && await store.triggers.opensEnd(row.id, runOf(row)))));
   const rows = wakes.filter((_, i) => open[i]);
-  const cutShort = new Set((runs as readonly Shown[]).filter(interrupted).map((run) => String(run.run_id)));
+  const cutShort = new Set(runs.filter(interrupted).map((run) => String(run.run_id)));
   const waiting = new Set(due.map((firing) => firing.triggerId));
-  const held = new Set(wakes.filter((row, i) => !open[i] && cutShort.has(runOf(row)) && !itself.has(runOf(row)) && stands(row, waiting.has(row.id))).map(runOf));
+  const held = new Set(wakes.filter((row, i) => !open[i] && cutShort.has(runOf(row)) && stands(row, waiting.has(row.id))).map(runOf));
   const [next, missed] = await Promise.all([nextWakes(rows.filter((row) => row.disabled === null), due, cut), missedWakes(store, rows.filter((row) => completed.has(runOf(row))), due, cut)]);
   return new Map([...new Set([...next.keys(), ...missed.keys(), ...held])].map((id) => [id, { ...(next.has(id) ? { wake: next.get(id)! } : {}), ...(missed.has(id) ? { wake_missed: missed.get(id)! } : {}), ...(held.has(id) ? { wake_held: true as const } : {}) }]));
 }
@@ -101,14 +133,14 @@ async function nextWakes(rows: readonly TriggerRow[], waiting: readonly FiringRo
 /** What a person did to a wake: one ended so is not missed. */
 const BY_PERSON: ReadonlySet<unknown> = new Set([WAKE_REMOVED, WAKE_TURNED_OFF, RUN_STOPPED, WAKE_CANCELLED, WAKE_ARCHIVED]);
 const TOLD_WITH = wakeToldWith("").slice(0, -1);
-const endedByPerson = (row: TriggerRow): boolean => {
+export const endedByPerson = (row: TriggerRow): boolean => {
   const why = offReason(row.disabled);
   return why === REMOVED_BY_PERSON || why === OFF_BY_PERSON || BY_PERSON.has((row.disabled as { detail?: unknown } | null)?.detail);
 };
 /** Whether `firing` says nothing of its own: a person ended it, another firing told it or was fired in its place, or it is
  *  no news any more. */
 const elsewhere = ({ status, reason }: FiringRow): boolean =>
-  status === "missed" || status === "ignored" || (status === "skipped" && (BY_PERSON.has(reason) || reason === WAKE_UNDELIVERED || reason === WAKE_MOVED || (reason?.startsWith(TOLD_WITH) ?? false)));
+  status === "missed" || status === "ignored" || (status === "skipped" && (BY_PERSON.has(reason) || reason === WAKE_UNDELIVERED || reason === WAKE_MOVED || reason === WAKE_WAITS_OVER || (reason?.startsWith(TOLD_WITH) ?? false)));
 
 /** The ended wakes of a run whose firings are read for the one it missed, the newest to end: as many as
  *  a run keeps once it sets another. */

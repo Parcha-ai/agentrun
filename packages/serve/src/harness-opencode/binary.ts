@@ -11,7 +11,7 @@ import { dirname, join } from "node:path";
 import { env } from "node:process";
 
 /** The OpenCode version this package is built and tested against (`opencode --version` prints it). */
-export const OPENCODE_VERSION = "1.19.5";
+export const OPENCODE_VERSION = "1.19.6";
 
 const PLATFORMS: Record<string, string> = { darwin: "darwin", linux: "linux", win32: "windows" };
 

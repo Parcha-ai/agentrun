@@ -14,7 +14,7 @@ import type { CommandEvent, CommandReply } from "../native/remote-command-state.
 import type { Context } from "@earendil-works/chord/context";
 import type { EntryRecord, Storage, StorageWrite } from "@earendil-works/pi-durable";
 import type { Source } from "@parcha/agentrun-import";
-import type { CopyLostNote, JournalPage } from "./journal/storage.js";
+import type { CopyLostNote, FolderSavedNote, JournalPage } from "./journal/storage.js";
 import type { MonidPinBody } from "./agent-body.js";
 import { decodeRunLife } from "./run-life.js";
 import { FINAL_RUN_STATES, type FinalRunState } from "./run-states.js";
@@ -135,8 +135,8 @@ export interface RunAttemptRow {
   readonly attempt: number;
   /** Why the attempt before was cut; null on a turn's first attempt. */
   readonly cause: AttemptCause | null;
-  /** Why this claim let the run go with its turn unfinished (`drain`, `retry`, `lease_lapse`); null while it holds the
-   *  run, and when it ended the turn (an answer, a park, the run's end) or died without a word. */
+  /** Why this claim let the run go with its turn unfinished (`drain`, `retry`, `lease_lapse`); provisional during a
+   *  shutdown, null when it ended the turn (an answer, a park, the run's end) or died without a word. */
   readonly cut: Exclude<AttemptCause, "crash"> | null;
   readonly runner: string;
   readonly from: RunState;
@@ -145,16 +145,31 @@ export interface RunAttemptRow {
   readonly claimedAt: number;
 }
 
-/** Each claim of a run, its turn and attempt (RunAttemptRow): written in the claim's own transaction, its `cut` in its
- *  release's. The source-project recovery read also uses the actual claim identity and journal boundary to report a
+/** A claim of an ended or stopped run, as the run read says who held it (RunAttempts.held). */
+export interface HeldClaim {
+  readonly runner: string;
+  readonly epoch: number;
+  readonly claimedAt: number;
+  /** When the claim's own commit ended or stopped the run (runs.left_running_at, which a later cancel of a stopped run
+   *  leaves as it is); null for every other claim, whose end this read does not give. */
+  readonly leftAt: number | null;
+}
+
+/** Each claim of a run, its turn and attempt (RunAttemptRow): written in the claim's own transaction. A
+ *  release settles any provisional drain cut. The source-project recovery read also uses the actual claim identity and journal boundary to report a
  *  terminal attempt with no checkpoint; it never infers a completed capture or retries work from these rows. */
 export interface RunAttempts {
   /** The claim at `epoch` lost its lease while its runner was there (runner.ts loseClaim): its cut, and the cause of the
    *  claim that took the run over from it if that one was read as a crash. Unfenced and idempotent: a cut already said, or
    *  a claim with no row, is left as it is. */
   lapsed(runId: string, epoch: number): Promise<void>;
+  /** The claims still working at the end of a drain. Record their cut even if shutdown outlasts the
+   *  runner, correcting a takeover that already read a crash. Each claim's own release or end wins. */
+  drained(claims: readonly Pick<Claim, "runId" | "epoch">[]): Promise<void>;
   /** The run's claims, by epoch. */
   forRun(runId: string): Promise<RunAttemptRow[]>;
+  /** An ended or stopped run's claims, by epoch; [] for any other run, and for claims that kept no row. */
+  held(runId: string): Promise<HeldClaim[]>;
   /** Several runs' claims, each run's by epoch, in one read (a runner's batch of claims, runner.ts lostRunnersOf): every
    *  run asked for is in the map, one with no claims as []. */
   forRuns(runIds: readonly string[]): Promise<Map<string, RunAttemptRow[]>>;
@@ -1396,6 +1411,8 @@ export interface Templates {
 export interface Triggers {
   get(id: string): Promise<TriggerRow | undefined>;
   list(agentId: string): Promise<TriggerRow[]>;
+  /** The triggers of these agents (no more than a page of runs has), oldest first. */
+  ofAgents(agentIds: readonly string[]): Promise<TriggerRow[]>;
   /** Every trigger, oldest first; with `about`, those whose target may hold that text: a run's id, or a word of the
    *  server's own, never a person's text. An id's `_` is any one letter to LIKE, so it reads a row too many at most,
    *  never one too few: the caller reads each one's target itself. */
@@ -1669,6 +1686,10 @@ export interface Runs {
    *  `learning.seededAt`): a reset's watermark (learn/compile.ts sinceReset). Reads that one number of the runs started
    *  after `at` alone. */
   seededBefore(agentId: string, at: number): Promise<string[]>;
+  /** The ids of agent `agentId`'s ended runs (no built-in learning run's) that a message opened again after an end: a
+   *  person's, a trigger's or one of the run's own wakes, never a grade's words. One read for all of them, from their claims
+   *  and commands, never a journal. A run whose claims were made before each kept its row (RunAttemptRow) is not among them. */
+  openedAgain(agentId: string): Promise<string[]>;
   /** Newest first, at most `limit` (no limit: all). `archived` filters on the run's own archive time (true: archived,
    *  false: not); its agent's archive is read apart. A built-in learning run (one a kept learning names) is never listed. `labels`: only runs holding every one of these labels, key and value.
    *  `disk`: only the runs on that disk (RunRow.disk), null for the default disk's; not given, every disk's.
@@ -1676,11 +1697,14 @@ export interface Runs {
    *  import's read of the sessions it holds, never a reader of a run's content.
    *  `scope` selects, before the limit, the runs the Agent Factory shows, never an imported one: `active`, every
    *  execution still going (a resumable agentic stop and a built-in learning run included); `review`, unarchived ended
-   *  escalations and failures. `before` is an exclusive keyset boundary in descending (startedAt, id) order. `workspace`:
+   *  escalations and failures. `needs_person` returns unarchived candidates for the page to check against fresh summaries
+   *  and wakes, including completions only for escalations and runs with their own wakes. `failedSince` (ms), with
+   *  `needs_person` alone: no failed run that ended before it, or, with no end on its row, started before it.
+   *  `before` is an exclusive keyset boundary in descending (startedAt, id) order. `workspace`:
    *  only the runs in it (Runs.workspace: the run's own, else its agent's). `caller`: only the runs whose launch body names
    *  that caller (RunLaunch.caller, run-caller.ts), the one read learning makes of an agent's runs; not given, every
    *  caller's and none's. */
-  list(filter: { agentId?: string; revisionId?: string; state?: RunState; archived?: boolean; labels?: RunLabels; disk?: string | null; limit?: number; purged?: boolean; scope?: "active" | "review"; before?: { startedAt: number; id: string }; workspace?: string; caller?: string }): Promise<RunRow[]>;
+  list(filter: { agentId?: string; revisionId?: string; state?: RunState; archived?: boolean; labels?: RunLabels; disk?: string | null; limit?: number; purged?: boolean; scope?: "active" | "review" | "needs_person"; failedSince?: number; before?: { startedAt: number; id: string }; workspace?: string; caller?: string }): Promise<RunRow[]>;
   /** A page of a runs list, in one read: newest first, `offset` rows on, at most `limit`, and whether more follow (`more`).
    *  Each with its listing as its row keeps it (RUN_LISTING_COLUMNS: null while none has been built), whether that is
    *  behind, and its agent's archive time. `archived` filters on the run's archive or its agent's (true: either; false:
@@ -1753,6 +1777,9 @@ export interface Runs {
    *  only while the run stands at that claim's own end; it changes no figure of the run (journal/storage.ts
    *  writeCopyLostAfterEnd). False: the run was reopened, claimed again or purged since, and nothing is written. */
   copyLostAfterEnd(claim: Pick<Claim, "runId" | "epoch">, note: CopyLostNote): Promise<boolean>;
+  /** Takes that back on ended run `claim.runId`'s root, its folder saved since out of the same computer,
+   *  by the same rule. `left`: what no save can take of it stays said. False: nothing is written. */
+  folderSavedAfterEnd(claim: Pick<Claim, "runId" | "epoch">, note: FolderSavedNote, left?: CopyLostNote): Promise<boolean>;
   /** Ended runs, not imported, whose stored cost is unknown (null, no bound), by id after `after`, at most `limit`: what
    *  the server's start sweep reads to heal (cost-heal.ts). Left out are those the heal's rule refuses by what the store
    *  holds alone: a person's stop of an agentic run, a native run, a run with no booked answer (sqlite/store.ts says
@@ -2985,6 +3012,9 @@ export interface Store {
   /** The run's steer and deny commands that were refused (its end, a cancel that won them, a runner's refusal), in id
    *  order: the rows a person's message wrote among them (store-view.ts refusedMessagesOf). */
   refusedMessages(runId: string): Promise<Command[]>;
+  /** The untaken messages a stop of run `runId`, asked and not yet ended, will open it again for, by id (run-patch.ts
+   *  opensAfterStop). */
+  opensAfterStop(runId: string): Promise<readonly number[]>;
   /** The newest pause or resume request accepted for the run, without reading its command history. */
   pauseRequest(runId: string): Promise<PauseRequest>;
   /** Every run's commands with an id above its own cursor, in id order, in one read: a runner's poll of all it holds. A run
@@ -3009,6 +3039,10 @@ export interface Store {
   /** Counts a failed resume on the untaken command that woke the run, under the claim, and answers its tries; the command
    *  stays untaken. Fenced on a stale claim; StoreConstraint when the command is taken or not the run's. */
   retry(claim: Claim, commandId: number): Promise<number>;
+  /** Marks the run's untaken message of `messageId` as stopped by its client before its turn began (its body's `stopped`),
+   *  under the claim: the runner that places it, this one or a later, withdraws it. Of two under one id, the
+   *  older. False when none waits. */
+  stopWaiting(claim: Claim, messageId: string): Promise<boolean>;
   /** Waits for every write asked for before it, then closes (and lets the owner lock go). A call after it is refused
    *  (StoreClosed). */
   close(): Promise<void>;

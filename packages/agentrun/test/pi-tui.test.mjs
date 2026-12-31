@@ -12,6 +12,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { stripVTControlCharacters } from "node:util";
+import { UserMessageComponent } from "@earendil-works/pi-coding-agent";
 import * as T from "@earendil-works/pi-tui";
 import xterm from "@xterm/headless";
 import { WebSocketServer } from "ws";
@@ -141,7 +142,7 @@ test("the TUI's pi packages are the launcher's own dependencies: pi-coding-agent
   assert.equal(own["@earendil-works/pi-tui"], pi.dependencies["@earendil-works/pi-tui"], "the pi-tui that pi draws with");
 });
 
-test("a line typed is a command for the run (a prompt; while it works a steer; with Alt+Enter a follow-up), this TUI's own, or refused here in the hub's words: !command and every pi built-in command but /quit", async () => {
+test("a line typed is a command for the run (a prompt; while it works a steer; with Alt+Enter a follow-up), this TUI's own, or refused here in the hub's words", () => {
   assert.deepEqual(commandFor("fix it"), { send: { type: "prompt", message: "fix it" } });
   assert.deepEqual(commandFor("and this", { working: true }), { send: { type: "steer", message: "and this" } });
   assert.deepEqual(commandFor("later", { working: true, followUp: true }), { send: { type: "follow_up", message: "later" } });
@@ -150,14 +151,239 @@ test("a line typed is a command for the run (a prompt; while it works a steer; w
   assert.deepEqual(commandFor("/usr/bin is where"), { send: { type: "prompt", message: "/usr/bin is where" } }, "a path is text");
   assert.deepEqual(commandFor("/review the diff"), { send: { type: "prompt", message: "/review the diff" } }, "a name of no one's here goes as typed");
   assert.equal(commandFor("   "), undefined);
-  for (const line of ["!ls -la", "!! env", "/model gpt-x", "/thinking high", "/compact keep the plan", "/raise-cap 5", "/login"]) assert.deepEqual(commandFor(line), { refused: NOT_OFFERED }, line);
-  for (const line of ["/new", "/resume", "/tree", "/fork", "/clone", "/name the plan", "/export"]) assert.deepEqual(commandFor(line), { refused: NEW_RUN }, line);
+  for (const line of ["!ls -la", "!! env", "/model gpt-x", "/thinking high", "/compact keep the plan", "/raise-cap 5", "/login", "/logout", "/settings", "/scoped-models", "/reload", "/trust", "/bug"]) assert.deepEqual(commandFor(line), { refused: NOT_OFFERED }, line);
+  for (const line of ["/new", "/resume", "/tree", "/fork", "/clone", "/import", "/name the plan", "/export", "/share"]) assert.deepEqual(commandFor(line), { refused: NEW_RUN }, line);
   assert.equal(NOT_OFFERED, "agentrun: the run decides this itself. From this terminal you can send it messages, and stop it with Esc");
   assert.equal(NEW_RUN, "agentrun: a new conversation is a new run: start one with agentrun pi");
+});
+
+test("this terminal's own commands run only as the whole line: with more on it, the line goes to the run as typed", () => {
+  for (const name of ["help", "hotkeys", "copy", "session", "quit", "exit"]) {
+    assert.deepEqual(commandFor(`  /${name} \n`), { local: name === "exit" ? "quit" : name }, name);
+    for (const line of [`/${name} is what the button should say`, `/${name}\nand a second line`]) {
+      assert.deepEqual(commandFor(line), { send: { type: "prompt", message: line } }, line);
+      assert.deepEqual(commandFor(line, { working: true }), { send: { type: "steer", message: line } }, line);
+      assert.deepEqual(commandFor(line, { followUp: true }), { send: { type: "follow_up", message: line } }, line);
+    }
+  }
+});
+
+test("a line that begins with /quit is sent to the run and the terminal stays", async () => {
+  const sent = [];
+  const screen = new PiScreen({ terminal: terminal(), runId: "run-1", send: async (event) => (sent.push(event), {}), quit: () => assert.fail("left") });
+  screen.frame({ history: [] });
+  await typeIn(screen.editor, "/quit is what the button should say\r");
+  assert.deepEqual(sent, [{ type: "prompt", message: "/quit is what the button should say" }]);
+});
+
+test("a long paste reaches the run whole, however it is sent", async () => {
+  const lines = Array.from({ length: 30 }, (_, i) => `line ${i + 1}`).join("\n");
+  const paste = `\x1b[200~${lines}\x1b[201~`;
+  const rows = [
+    ["Enter", [paste, "\r"], [lines]],
+    ["Alt+Enter", [paste, "\x1b\r"], [lines]],
+    ["recalled with the up arrow", [paste, "\x1b\r", "\x1b[A", "\r"], [lines, lines]],
+    ["in the editor while an earlier message is refused", ["first", "\r", paste, "refuse", "\r"], ["first", `first\n${lines}`]],
+  ];
+  for (const [name, keys, messages] of rows) {
+    const sent = [];
+    let refuse;
+    const send = (event) => new Promise((resolve) => (sent.push(event.message), (refuse ??= resolve)));
+    const screen = new PiScreen({ terminal: terminal(), runId: "run-1", send });
+    screen.frame({ history: [] });
+    for (const key of keys) {
+      if (key === "refuse") refuse({ error: { message: "agentrun: refused" } });
+      else screen.editor.handleInput(key);
+      await new Promise((resolve) => setImmediate(resolve));
+    }
+    assert.deepEqual(sent, messages, name);
+  }
+});
+
+test("every pi built-in has an explicit local action or a refusal", async () => {
   // pi's own list, from the pinned pi: a command a later pi adds is sent as text only once someone decided it should be.
   const { BUILTIN_SLASH_COMMANDS } = await import(new URL("./core/slash-commands.js", import.meta.resolve("@earendil-works/pi-coding-agent")).href);
   assert.ok(BUILTIN_SLASH_COMMANDS.length > 20);
-  for (const { name } of BUILTIN_SLASH_COMMANDS) if (name !== "quit") assert.ok(commandFor(`/${name}`).refused, `/${name}`);
+  for (const { name } of BUILTIN_SLASH_COMMANDS) {
+    const action = commandFor(`/${name}`);
+    if (["quit", "hotkeys", "copy", "session"].includes(name)) assert.deepEqual(action, { local: name });
+    else assert.ok(action.refused, `/${name}`);
+  }
+});
+
+// Let pi update its suggestions between keystrokes, just as on a terminal.
+async function typeIn(editor, keys) {
+  for (const key of keys) {
+    editor.handleInput(key);
+    await new Promise((resolve) => setImmediate(resolve));
+  }
+}
+
+test("/ opens pi's list of just the five local commands, and Tab completes /co", async () => {
+  const { editor } = new PiScreen({ terminal: terminal(), runId: "run-1" });
+  await typeIn(editor, "/");
+  assert.ok(editor.isShowingAutocomplete());
+  const rows = editor.render(110).slice(3).map((line) => stripVTControlCharacters(line).match(/[a-z]+/)?.[0]);
+  assert.deepEqual(rows.sort(), ["copy", "help", "hotkeys", "quit", "session"]);
+  await typeIn(editor, "co\t");
+  assert.equal(editor.getText().trim(), "/copy");
+  assert.equal(editor.isShowingAutocomplete(), false);
+});
+
+test("letters and Enter in one input run the command they name, not the one the open list still marks", async () => {
+  for (const [first, rest, asked] of [["/", "q\r", "quit"], ["/", "se\r", "session"], ["", "/q\r", "quit"], ["/", "session\r", "session"], ["/", "h\r", "help"], ["/h", "o\r", "hotkeys"], ["/", "q\t\r", "quit"]]) {
+    const sent = [];
+    const screen = new PiScreen({ terminal: terminal(), runId: "run-1", send: async (event) => (sent.push(event), {}), quit: () => {} });
+    screen.frame({ history: [] });
+    await typeIn(screen.editor, first);
+    if (first) assert.ok(screen.editor.isShowingAutocomplete(), first);
+    for (const key of rest) screen.editor.handleInput(key);
+    assert.equal(screen.typed.at(-1), `/${asked}`, JSON.stringify(first + rest));
+    assert.deepEqual(sent, []);
+    assert.equal(screen.editor.getText(), "");
+    // Typed key by key, the list gives the same.
+    const slow = new PiScreen({ terminal: terminal(), runId: "run-1", quit: () => {} });
+    await typeIn(slow.editor, first + rest);
+    assert.equal(slow.typed.at(-1), `/${asked}`, `${JSON.stringify(first + rest)}, key by key`);
+  }
+});
+
+test("Enter completes /he and runs /help, which explains the list", async () => {
+  const screen = new PiScreen({ terminal: terminal(), runId: "run-1" });
+  await typeIn(screen.editor, "/he\r");
+  assert.match(chatText(screen), /Type \/ .*commands/);
+  assert.match(chatText(screen), /Tab.*Enter.*Esc/);
+  assert.equal(screen.editor.getText(), "");
+});
+
+test("Esc closes the command list while working, then another Esc stops the turn", async (t) => {
+  const hub = await hubOf(t, { history: [], open: true });
+  const { term } = await tuiOf(t, hub);
+  await until(async () => (await term.screen()).includes("Working."), "the turn");
+  await term.type("/");
+  assert.match(await term.screen(), /hotkeys/);
+  await term.type("\x1b");
+  assert.doesNotMatch(await term.screen(), /hotkeys/);
+  assert.deepEqual(hub.got, []);
+  await term.type("\x1b");
+  await until(() => hub.got.length, "the stop");
+  assert.deepEqual(hub.got.map(({ event }) => event), [{ type: "abort" }]);
+});
+
+test("paths and prompt names are sent as typed, with no local file suggestions", async () => {
+  const sent = [];
+  const screen = new PiScreen({ terminal: terminal(), runId: "run-1", send: async (event) => (sent.push(event), {}) });
+  screen.frame({ history: [] });
+  for (const message of ["/tmp/x is broken", "/review the diff", "/hi", "/hp", "see /tmp/"]) {
+    await typeIn(screen.editor, message);
+    assert.equal(screen.editor.isShowingAutocomplete(), false, message);
+    await typeIn(screen.editor, "\r");
+    assert.deepEqual(sent.at(-1), { type: "prompt", message });
+  }
+  // The path and Enter may arrive together, before pi finishes updating the open list.
+  await typeIn(screen.editor, "/");
+  for (const key of "tmp/x is broken\r") screen.editor.handleInput(key);
+  assert.deepEqual(sent.at(-1), { type: "prompt", message: "/tmp/x is broken" });
+  await typeIn(screen.editor, "/tmp/\t");
+  assert.equal(screen.editor.isShowingAutocomplete(), false);
+  assert.equal(screen.editor.getText(), "/tmp/");
+});
+
+test("/hotkeys lists the application bindings and their actions", () => {
+  const screen = new PiScreen({ terminal: terminal(), runId: "run-1" });
+  screen.submit("/hotkeys");
+  const keys = chatText(screen);
+  for (const row of [/Esc .*Stop the turn/i, /Ctrl\+C .*Clear the editor/i, /Ctrl\+D .*Leave/i, /Ctrl\+O .*Show tools/i, /Alt\+Enter .*Queue a message/i]) assert.match(keys, row);
+});
+
+test("/session gives the run, model and return command from the history alone", () => {
+  const screen = new PiScreen({ terminal: terminal(), runId: "run-1" });
+  screen.frame({ history: [], model: "example-model" });
+  screen.submit("/session");
+  assert.match(chatText(screen), /Run run-1\nModel example-model\nagentrun pi --run run-1/);
+});
+
+test("/changelog explains the terminal's limitation in one sentence", () => {
+  const screen = new PiScreen({ terminal: terminal(), runId: "run-1" });
+  screen.submit("/changelog");
+  assert.equal(chatText(screen), "agentrun pi does not show Pi's changelog.");
+});
+
+test("/copy with no answer leaves the clipboard alone", async () => {
+  const copied = [];
+  const screen = new PiScreen({ terminal: terminal(), runId: "run-1", copyToClipboard: async (text) => copied.push(text) });
+  screen.frame({ history: [user("Hello")] });
+  await screen.submit("/copy");
+  assert.deepEqual(copied, []);
+  assert.match(chatText(screen), /No answer to copy yet/);
+});
+
+test("/copy sends the latest answer's text to the local clipboard and reports success or failure", async () => {
+  const copied = [];
+  const screen = new PiScreen({ terminal: terminal(), runId: "run-1", copyToClipboard: async (text) => {
+    if (copied.length === 2) throw new Error("unavailable");
+    copied.push(text);
+  } });
+  screen.frame({ history: HISTORY });
+  screen.frame({ message: { type: "message_end", message: assistant([], "toolUse") } });
+  await screen.submit("/copy");
+  assert.match(chatText(screen), /Copied the last answer to the local clipboard/);
+  screen.frame({ message: { type: "message_end", message: assistant([{ type: "text", text: "New " }, { type: "text", text: "**answer**" }]) } });
+  await screen.submit("/copy");
+  assert.deepEqual(copied, ["Fixed `add` and all **12** tests pass.", "New **answer**"]);
+  await screen.submit("/copy");
+  assert.match(chatText(screen), /Could not copy/);
+  assert.equal(count(chatText(screen), "Copied the last answer"), 2);
+  screen.frame({ message: { type: "message_end", message: assistant([]) } });
+  await screen.submit("/copy");
+  assert.match(chatText(screen), /No answer to copy yet/);
+  screen.frame({ history: HISTORY });
+  screen.frame({ history: [] });
+  await screen.submit("/copy");
+  assert.match(chatText(screen), /No answer to copy yet/);
+});
+
+test("/copy still has the answer after a paused run is woken, and an empty final answer brings no older one back at a pause", async () => {
+  const copied = [];
+  const screen = new PiScreen({ terminal: terminal(), runId: "run-1", copyToClipboard: async (text) => copied.push(text) });
+  const answer = "Fixed `add` and all **12** tests pass.";
+  screen.frame({ history: HISTORY });
+  screen.frame({ message: { type: "message_end", message: assistant([]) } });
+  const before = count(chatText(screen), "tests pass.");
+  screen.pause("paused", { answer });
+  assert.equal(count(chatText(screen), "tests pass."), before, "the answer drawn already is not drawn again");
+  screen.frame({ history: HISTORY });
+  screen.pause("paused", { answer });
+  screen.lastAnswer = ""; // as a message that wakes the run leaves it
+  await screen.submit("/copy");
+  assert.deepEqual(copied, [answer]);
+});
+
+test("/copy takes the answer as the screen shows it: no sign a terminal acts on, every line, tab and joined emoji whole", async (t) => {
+  const copied = [];
+  const raw = "one\x1b[2J\rtwo\u202Ethree\n\tfour \u{1F469}\u200D\u{1F4BB}";
+  const clean = "one[2Jtwothree\n\tfour \u{1F469}\u200D\u{1F4BB}";
+  const hub = await hubOf(t, { history: [user("Hello"), assistant([{ type: "text", text: raw }])] });
+  const { term } = await tuiOf(t, hub, { copyToClipboard: async (text) => copied.push(text) });
+  await until(async () => (await term.screen()).includes("twothree"), "the history");
+  const copy = async (count) => {
+    await term.type("/copy");
+    await term.type("\r");
+    await until(() => copied.length === count, "the copy");
+  };
+  await copy(1);
+  hub.live({ type: "message_end", message: assistant([{ type: "text", text: `live ${raw}` }]) });
+  await until(async () => (await term.screen()).includes("live one"), "the live answer");
+  await copy(2);
+  assert.deepEqual(copied, [clean, `live ${clean}`]);
+  assert.equal(parkOf({ idle_paused: true, result: { final_answer: raw } }).answer, clean, "and a paused run's answer is made inert as it is read");
+});
+
+test("/quit leaves locally", () => {
+  const left = [];
+  const screen = new PiScreen({ terminal: terminal(), runId: "run-1", quit: (why) => left.push(why) });
+  screen.submit("/quit");
+  assert.deepEqual(left, ["quit"]);
 });
 
 test("the footer stays one line at any width: the folder goes first, the model and the link state stay", () => {
@@ -738,7 +964,23 @@ test("adding a last line keeps the preceding line as context", () => {
 
 test("a line added after a line break takes no empty line away", () => {
   assert.deepEqual(drawnEdit({ edits: [{ oldText: "foo\n", newText: "foo\nbar" }] }), ["edit example.txt", "foo", "+ bar"]);
-  assert.deepEqual(drawnEdit({ edits: [{ oldText: "foo\nbar", newText: "foo\n" }] }), ["edit example.txt", "foo", "- bar"]);
+  assert.deepEqual(drawnEdit({ edits: [{ oldText: "foo\n\n", newText: "bar" }] }), ["edit example.txt", "- foo", "-", "+ bar"]);
+});
+
+test("a trailing line break after a mid-line old text shows as an empty line", async (t) => {
+  const shown = (oldText, newText) => drawnEdit({ edits: [{ oldText, newText }] });
+  await t.test("appended line with trailing break", () => {
+    assert.deepEqual(shown("import a", "import a\nimport b\n"), ["edit example.txt", "import a", "+ import b", "+"]);
+  });
+  await t.test("replaced line with trailing break", () => {
+    assert.deepEqual(shown("import a", "import c\n"), ["edit example.txt", "- import a", "+ import c", "+"]);
+  });
+  await t.test("replaced line with two trailing breaks", () => {
+    assert.deepEqual(shown("import a", "import c\n\n"), ["edit example.txt", "- import a", "+ import c", "+", "+"]);
+  });
+  await t.test("removed trailing line replaced by break", () => {
+    assert.deepEqual(shown("foo\nbar", "foo\n"), ["edit example.txt", "foo", "- bar", "+"]);
+  });
 });
 
 test("line breaks alone added or taken away at the end each show", () => {
@@ -1399,6 +1641,205 @@ test("a joiner in a refusal, an agent's name or a waiting tool's name is still c
   assert.doesNotMatch(runTuiState.waits, JOINER, JSON.stringify(runTuiState));
 });
 
+const askCall = (args, id = "ask") => ({ type: "toolCall", name: "ask_person", id, arguments: args });
+const askedResult = (question, id = "ask") => result(id, "ask_person", `Asked the person: ${question} Waiting for their answer.`);
+const color = { question: "Which color?" };
+const choices = {
+  ...color, multiSelect: true,
+  options: [{ label: "Green", description: "Like moss", preview: "not shown" }, { label: "Blue" }],
+};
+
+function questionScreen(history = []) {
+  const screen = new PiScreen({ terminal: terminal(), runId: "run-1" });
+  screen.frame(inert({ history }));
+  return screen;
+}
+
+const chatText = (screen, width = 110) => screen.chat.render(width).map((line) => stripVTControlCharacters(line).trim()).filter(Boolean).join("\n");
+const showQuestion = (screen, pending) => screen.pause("question", parkOf({ pending: { kind: "question", asked_at: "now", ...pending } }));
+
+test("trigger and server inputs are dim notices, and only the person's own echo clears a lost draft", () => {
+  const words = "look again";
+  const screen = questionScreen([user("first message"), { ...user(words), origin: "trigger" }]);
+  const boxes = () => screen.chat.children.filter((child) => child instanceof UserMessageComponent);
+  assert.equal(boxes().length, 1);
+  assert.equal(screen.mine.has(words), false);
+  assert.equal(screen.mine.has(`agentrun: this came in through a trigger:\n${words}`), false, "nor for a person's draft that repeats the notice");
+  screen.editor.setText(words);
+  screen.lost = { text: words, had: 0 };
+  const echo = (message) => screen.frame(inert({ message: { type: "message_end", message } }));
+  echo({ ...user([{ type: "text", text: words }]), origin: "server" });
+  assert.equal(screen.editor.getText(), words);
+  assert.equal(boxes().length, 1);
+  echo({ ...user("one\x1b[2J\ntwo\u200dthree"), origin: "trigger" });
+  const trigger = "agentrun: this came in through a trigger:";
+  const server = "agentrun: the server wrote this:";
+  assert.equal(chatText(screen), ["first message", trigger, words, server, words, trigger, "one[2J", "two\u200dthree"].join("\n"));
+  const lines = screen.chat.render(110);
+  for (const line of lines.filter((line) => /agentrun:|look again|one\[2J|three/.test(line))) assert.ok(line.includes("\x1b[2m"), JSON.stringify(line));
+  echo(user(words));
+  assert.equal(screen.editor.getText(), "");
+  assert.equal(screen.mine.get(words), 1);
+  assert.equal(boxes().length, 2);
+  assert.equal(count(chatText(screen), words), 3);
+});
+
+test("a live question replaces the call and result once, below the streamed words, then shrinks above the accepted answer", () => {
+  const screen = questionScreen();
+  const text = "One last detail.";
+  screen.frame({ live: { id: "a", at: 0, text } });
+  assert.match(chatText(screen), /One last detail/);
+  screen.event({ type: "message_end", message: assistant([{ type: "text", text }, askCall(color)], "toolUse") });
+  screen.event({ type: "tool_execution_start", toolCallId: "ask", toolName: "ask_person", args: color });
+  screen.event({ type: "tool_execution_end", toolCallId: "ask", toolName: "ask_person", result: askedResult(color.question), isError: false });
+  screen.event({ type: "agent_settled" });
+  showQuestion(screen, color);
+  showQuestion(screen, color);
+  assert.equal(chatText(screen), "One last detail.\nagentrun: the run asks you: Which color? Your next message here is the answer.");
+  screen.outgoing("Ochre", screen.park);
+  screen.setLink("sending", { sent: true });
+  assert.equal(chatText(screen), "One last detail.\nWhich color?\nOchre");
+});
+
+test("a cut and a fresh history leave just the waiting notice for the call", async (t) => {
+  let controls;
+  const hub = await hubOf(t, { history: [user("Pick a paint.")] });
+  const { term } = await tuiOf(t, hub, { pausing: (value) => (controls = value) });
+  await until(async () => (await term.screen()).includes("Pick a paint."), "initial history");
+  hub.history = { history: [assistant([{ type: "text", text: "Checking again." }, askCall(color)], "toolUse"), askedResult(color.question)] };
+  hub.drop(1006);
+  await until(async () => (await term.screen()).includes("Checking again."), "new history");
+  controls.looking()({ pending: { kind: "question", ...color } });
+  await until(async () => (await term.screen()).includes("waiting for your answer"), "waiting notice");
+  const drawn = await term.screen();
+  assert.equal(count(drawn, color.question), 1);
+  assert.match(drawn, /the run asks you: Which color\?/);
+  assert.doesNotMatch(drawn, /ask_person|Asked the person/);
+});
+
+test("history keeps a past question and its labels above the answer even when the same question waits again", () => {
+  const args = { questions: [choices] };
+  const screen = questionScreen([
+    assistant([askCall(args)], "toolUse"), askedResult(color.question), user("Both"),
+    assistant([askCall(color, "again")], "toolUse"), askedResult(color.question, "again"),
+  ]);
+  showQuestion(screen, color);
+  assert.equal(chatText(screen), "Which color? [Green, Blue]\nBoth\nagentrun: the run asks you: Which color? Your next message here is the answer.");
+});
+
+test("several questions in a call stay readable without a notice or result, one line each", () => {
+  const args = { question: "How many?", questions: [choices, { question: "What size?" }] };
+  const screen = questionScreen([assistant([askCall(args)], "toolUse")]);
+  assert.equal(chatText(screen), "How many?\nWhich color? [Green, Blue]\nWhat size?");
+  showQuestion(screen, { question: "Which room?" });
+  assert.match(chatText(screen), /How many\?\nWhich color\? \[Green, Blue\]\nWhat size\?\n.*Which room\?/);
+});
+
+test("a plain notice can already include labels, and covers only the questions it names", () => {
+  const screen = questionScreen([assistant([askCall({ questions: [choices, { question: "Which room?" }] })], "toolUse")]);
+  showQuestion(screen, { question: "Which color? [Green, Blue]" });
+  assert.equal(chatText(screen), "Which room?\nagentrun: the run asks you: Which color? [Green, Blue] Your next message here is the answer.");
+});
+
+for (const [name, end] of [["dots", "..."], ["an ellipsis", "…"]]) {
+  test(`a long question the run read cut with ${name} stands once, whole, and stays whole above the answer`, () => {
+    const question = `Which color for ${"the long wall and ".repeat(40)}the door?`;
+    const screen = questionScreen([assistant([askCall({ question })], "toolUse")]);
+    showQuestion(screen, { question: question.slice(0, 486) + end });
+    const drawn = chatText(screen).replace(/\s+/g, " ");
+    assert.equal(drawn, `agentrun: the run asks you: ${question} Your next message here is the answer.`);
+    screen.addMessage(user("Green"));
+    assert.equal(chatText(screen).replace(/\s+/g, " "), `${question} Green`);
+  });
+}
+
+test("two long questions of one round stand once each, and one the notice does not name stays", () => {
+  const long = (what) => `${what} ${"and what goes with it ".repeat(30)}?`;
+  const [wall, door] = [long("Which wall"), long("Which door")];
+  const screen = questionScreen([assistant([askCall({ question: wall }, "a"), askCall({ question: door }, "b"), askCall({ question: "Which room?" }, "c")], "toolUse")]);
+  showQuestion(screen, { question: [wall, door].map((q) => `${q.slice(0, 486)}...`).join("\n\n") });
+  const drawn = chatText(screen).replace(/\s+/g, " ");
+  assert.equal(drawn, `Which room? agentrun: the run asks you: ${wall} ${door} Your next message here is the answer.`);
+});
+
+test("a question over several lines stands once, also where the run read has it on one line", () => {
+  const question = "Which color?\n- for the door\n- for the wall";
+  for (const said of [question, question.replaceAll("\n", " ")]) {
+    const screen = questionScreen([assistant([askCall({ question })], "toolUse")]);
+    showQuestion(screen, { question: said });
+    assert.equal(count(chatText(screen), "for the wall"), 1);
+  }
+});
+
+test("a short question that ends in dots is no cut one: another that begins like it stays", () => {
+  const screen = questionScreen([assistant([askCall({ question: "Which color do you want?" })], "toolUse")]);
+  showQuestion(screen, { question: "Which color..." });
+  assert.match(chatText(screen), /^Which color do you want\?\nagentrun: the run asks you: Which color\.\.\. /);
+});
+
+test("a failed or stopped question keeps its error alongside a successful ask", () => {
+  const screen = questionScreen([
+    assistant([askCall({ question: "Try again?" }, "bad")], "toolUse"),
+    result("bad", "ask_person", "Question refused", true),
+    assistant([askCall({ question: "Continue?" }, "stop")], "aborted"),
+  ]);
+  screen.event({ type: "tool_execution_start", toolCallId: "live", toolName: "ask_person", args: { question: "Ready?" } });
+  screen.event({ type: "agent_settled", aborted: true });
+  screen.event({ type: "tool_execution_start", toolCallId: "ask", toolName: "ask_person", args: color });
+  screen.event({ type: "tool_execution_end", toolCallId: "ask", toolName: "ask_person", result: askedResult(color.question), isError: false });
+  showQuestion(screen, color);
+  const drawn = chatText(screen);
+  assert.match(drawn, /Try again\?[\s\S]*Question refused/);
+  assert.equal(count(drawn, "Operation aborted"), 2);
+  assert.equal(count(drawn, color.question), 1);
+});
+
+test("a tool end on its own keeps the question until the notice arrives and still reports a live error", () => {
+  const screen = questionScreen();
+  screen.event({ type: "tool_execution_end", toolCallId: "bad", toolName: "ask_person", result: result("bad", "ask_person", "Bad options"), isError: true });
+  screen.event({ type: "tool_execution_end", toolCallId: "ask", toolName: "ask_person", result: askedResult(color.question), isError: false });
+  assert.match(chatText(screen), /Bad options[\s\S]*\nWhich color\?$/);
+  showQuestion(screen, color);
+  assert.equal(count(chatText(screen), color.question), 1);
+  assert.doesNotMatch(chatText(screen), /Asked the person/);
+});
+
+test("choices show labels and optional descriptions once, with controls removed and no previews", () => {
+  const screen = questionScreen();
+  const questions = [{ question: "Which\x07 color?", options: [
+    { label: "Gr\u200been", description: "Like\x1b moss 👩\u200d💻", preview: "not shown" }, { label: "Blue" },
+  ] }];
+  showQuestion(screen, { question: "Which color? [Green, Blue]", questions });
+  assert.equal(chatText(screen), "agentrun: the run asks you: Which color?\nGreen — Like moss 👩\u200d💻\nBlue\nYour next message here is the answer.");
+});
+
+test("a mixed list gives the multi-select hint only to the question with choices and collapses after the answer", () => {
+  const questions = [choices, { question: "What size?" }];
+  const screen = questionScreen([assistant([askCall({ questions })], "toolUse"), askedResult("Which color? What size?")]);
+  showQuestion(screen, { question: "1. Which color? [Green, Blue]\n\n2. What size?", questions });
+  assert.equal(chatText(screen), "agentrun: the run asks you: 1. Which color? (choose one or more)\nGreen — Like moss\nBlue\n2. What size?\nYour next message here is the answer.");
+  screen.addMessage(user("Both, large"));
+  assert.equal(chatText(screen), "Which color? [Green, Blue]\nWhat size?\nBoth, large");
+});
+
+test("a narrow terminal wraps the entire choice description", () => {
+  const screen = questionScreen();
+  const description = "compare every shade ".repeat(12) + "through the last sample";
+  showQuestion(screen, { question: "Which color? [Green, Blue]", questions: [{ ...color, options: [{ label: "Green", description }, { label: "Blue" }] }] });
+  assert.ok(chatText(screen, 24).replace(/\s+/g, " ").includes(description));
+});
+
+test("the timeline of a run without a session shows an earlier question and folds the current one", () => {
+  const screen = questionScreen();
+  screen.drawTalk({ rows: [
+    { kind: "tool_use", tool_name: "ask_person", summary: "Asked you: Which color?", questions: [choices] },
+    { kind: "user_message", text: "Both" },
+    { kind: "tool_use", tool_name: "ask_person", summary: "Asked you: Which room?" },
+  ] });
+  showQuestion(screen, { question: "Which room?" });
+  assert.equal(chatText(screen), "Which color? [Green, Blue]\nBoth\nagentrun: the run asks you: Which room? Your next message here is the answer.");
+});
+
 test("a question the run waits on keeps U+200C and U+200D, as a message does, and is still cut of its controls", () => {
   const question = "می\u200cروم 👩\u200d💻?";
   const screen = new PiScreen({ terminal: terminal(), send: async () => ({}), quit: () => undefined, runId: "run-1" });
@@ -1531,6 +1972,19 @@ for (const [name, history, open, notice] of [
   assert.doesNotMatch(screen, /not connected to the run/);
 });
 
+test("Esc in a trigger's turn during a reconnect is kept and sent once that turn is seen again", async (t) => {
+  const woken = { ...user("look again"), origin: "trigger" };
+  const hub = await hubOf(t, { history: [user("first"), woken], open: true });
+  const { term } = await tuiOf(t, hub);
+  await until(async () => (await term.screen()).includes("Working."), "working");
+  await cutBeforeHistory(hub);
+  await term.type("\x1b");
+  await settle();
+  hub.send({ history: [user("first"), woken], open: true });
+  await decided(term, hub, undefined, 1);
+  assert.deepEqual(hub.got.map(({ event }) => event), [{ type: "abort" }]);
+});
+
 test("a stop for a just-sent message precedes a line typed during the cut", async (t) => {
   const hub = await hubOf(t, { history: [user("earlier")] });
   const { term } = await tuiOf(t, hub);
@@ -1623,6 +2077,80 @@ test("Esc with no socket keeps one stop and sends it only after the next history
   assert.deepEqual(hub.got.map(({ event }) => event), [{ type: "abort" }]);
   assert.equal(count(waiting, keptStop), 1);
   assert.doesNotMatch(await term.screen(), /not connected to the run/);
+});
+
+for (const acks of [true, false]) test(`a second Esc while the stopped turn winds down stops the message that waits, once${acks ? "" : ", also before the first is answered"}`, async (t) => {
+  const hub = await hubOf(t, { history: [user("first")], open: true });
+  const { term } = await tuiOf(t, hub);
+  await until(async () => (await term.screen()).includes("Working."), "working");
+  const types = () => hub.got.map(({ event }) => event.type);
+  await term.type("second");
+  await term.type("\r");
+  await until(() => hub.got.length === 1, "the message");
+  hub.acks = acks;
+  await term.type("\x1b");
+  await until(() => hub.got.length === 2, "the turn's stop");
+  await settle();
+  await term.type("\x1b");
+  await until(() => hub.got.length === 3, "the message's stop, the turn not yet over");
+  await term.type("\x1b");
+  await settle();
+  assert.deepEqual(types(), ["steer", "abort", "abort"], "nothing is left to stop");
+  hub.live({ type: "agent_settled", aborted: true });
+  hub.live({ type: "message_end", message: user("second") });
+  hub.live({ type: "agent_start" });
+  await until(async () => (await term.screen()).includes("Working."), "its turn seen to begin");
+  await term.type("\x1b");
+  await settle();
+  assert.equal(hub.got.length, 3, "it was stopped already");
+});
+
+test("a refused stop of the message that waits leaves the turn stopped: the next Esc is the message's again", async (t) => {
+  const hub = await hubOf(t, { history: [user("first")], open: true });
+  const { term } = await tuiOf(t, hub);
+  await until(async () => (await term.screen()).includes("Working."), "working");
+  await term.type("second");
+  await term.type("\r");
+  await until(() => hub.got.length === 1, "the message");
+  await term.type("\x1b");
+  await until(() => hub.got.length === 2, "the turn's stop");
+  await settle();
+  hub.acks = false;
+  await term.type("\x1b");
+  await until(() => hub.got.length === 3, "the message's stop");
+  hub.send({ ack: hub.got.at(-1).ack, error: { message: "agentrun: not now" } });
+  await until(async () => (await term.screen()).includes("agentrun: not now"), "the refusal");
+  hub.acks = true;
+  await term.type("\x1b");
+  await until(() => hub.got.length === 4, "the message's stop once more");
+  await settle();
+  await term.type("\x1b");
+  await settle();
+  assert.equal(hub.got.length, 4, "the turn was stopped already, and now the message is");
+});
+
+test("a second Esc while the stopped turn winds down sends nothing with no message waiting, or one the turn has read", async (t) => {
+  const hub = await hubOf(t, { history: [user("first")], open: true });
+  const { term } = await tuiOf(t, hub);
+  await until(async () => (await term.screen()).includes("Working."), "working");
+  await term.type("\x1b");
+  await until(() => hub.got.length === 1, "the turn's stop");
+  await term.type("\x1b");
+  await settle();
+  assert.equal(hub.got.length, 1, "nothing waits");
+  hub.live({ type: "agent_settled", aborted: true });
+  hub.live({ type: "agent_start" });
+  await until(async () => (await term.screen()).includes("Working."), "another turn");
+  await term.type("read in it");
+  await term.type("\r");
+  await until(() => hub.got.length === 2, "the message");
+  hub.live({ type: "message_end", message: user("read in it") });
+  await settle();
+  await term.type("\x1b");
+  await until(() => hub.got.length === 3, "that turn's stop");
+  await term.type("\x1b");
+  await settle();
+  assert.equal(hub.got.length, 3, "the message went with its turn");
 });
 
 test("Esc for a just-sent message stays one stop when its turn starts before settling", async (t) => {
@@ -1999,3 +2527,85 @@ test("a message refused as the run ends stays in the editor without sending itse
   assert.equal(posts[0].text, "finish the report");
   assert.equal(hub.got.length, 1, "not sent again over WebSocket");
 });
+
+const MAYBE = "it may still have taken this message";
+const HAS_IT = "agentrun: the run has your message.";
+const goOn = { role: "user", content: "go on", timestamp: 9 };
+const ended = { type: "message_end", message: goOn };
+for (const [name, { before = [], sends = 1, after = [], live = [], warned, has }] of Object.entries({
+  "the next conversation holds it": { after: [goOn], warned: 0, has: 1 },
+  "it arrives live after the next conversation": { live: [ended, ended], warned: 1, has: 1 },
+  "only an earlier message has the words": { before: [goOn], warned: 1, has: 0 },
+  "the words came in through a trigger": { after: [{ ...goOn, origin: "trigger" }], live: [{ type: "message_end", message: { ...goOn, origin: "server" } }], warned: 1, has: 0 },
+  "it only waits in the queue": { live: [{ type: "queue_update", steering: ["go on"], followUp: [] }], warned: 1, has: 0 },
+  "one of two with the same words is there": { sends: 2, after: [goOn], warned: 1, has: 1 },
+})) {
+  test(`a message whose answer the cut took: ${name}`, async (t) => {
+    let attaches = 0;
+    const hub = await hubOf(t, () => ({ history: [...HISTORY, ...before, ...(attaches++ ? [...after, assistant([{ type: "text", text: "Drawn again." }])] : [])], open: false }));
+    hub.acks = false;
+    const { term } = await tuiOf(t, hub);
+    await until(async () => (await term.screen()).includes("Fixed add"), "the history");
+    for (let n = 1; n <= sends; n++) {
+      await term.type("go on");
+      await term.type("\r");
+      await until(() => hub.got.length === n, "sent");
+    }
+    hub.drop(1006);
+    await until(async () => (await term.screen()).includes("Drawn again."), "the second history");
+    if (live.length) hub.live(...live);
+    await settle();
+    const screen = (await term.screen()).replace(/\s+/g, " ");
+    assert.deepEqual([count(screen, MAYBE), count(screen, HAS_IT)], [warned, has]);
+    // Typed again, it goes on the socket as any message does.
+    await term.type("go on");
+    await term.type("\r");
+    await until(() => hub.got.length === sends + 1, "sent again");
+  });
+}
+
+test("a conversation drawn before the lost answer is told says the run has the message, with no warning", async () => {
+  let lose;
+  const screen = new PiScreen({ terminal: terminal(), runId: "run-1", send: () => new Promise((resolve) => (lose = resolve)) });
+  screen.frame({ history: [] });
+  screen.submit("go on");
+  screen.frame({ history: [goOn] });
+  lose({ disconnected: true, lostAck: true, error: { message: MAYBE } });
+  await settle(0);
+  assert.deepEqual([count(chatText(screen), MAYBE), count(chatText(screen), HAS_IT)], [0, 1]);
+});
+
+test("a long connection keeps none of the messages the run took and drew", async () => {
+  const screen = new PiScreen({ terminal: terminal(), runId: "run-1", send: async () => ({}) });
+  screen.frame({ history: [] });
+  for (const text of ["one", "two", "three", "two"]) {
+    screen.submit(text);
+    await settle(0);
+    assert.deepEqual(screen.out.map((one) => one.text), [text], "the ones before it are done with");
+    screen.frame({ message: { type: "message_end", message: { role: "user", content: [{ type: "text", text }] } } });
+  }
+});
+
+const lose = { disconnected: true, lostAck: true, error: { message: MAYBE } };
+const refuse = { error: { message: "agentrun: refused" } };
+const old = { history: [goOn] };
+for (const [name, steps] of Object.entries({
+  "a refused one ahead of it is not waited for": [{ history: [] }, "send", "send", [0, refuse], [1, lose], old, [0, 1]],
+  "one already told as lost is not ahead of it": [{ history: [] }, "send", [0, lose], { history: [] }, "send", [1, lose], old, [0, 1]],
+  "sent under an unread history, an earlier copy is not it": [old, { error: "unread" }, "send", [0, lose], old, [1, 0], { message: ended }, [1, 1]],
+})) {
+  test(`a message whose answer was lost: ${name}`, async () => {
+    const answers = [];
+    const screen = new PiScreen({ terminal: terminal(), runId: "run-1", send: () => new Promise((resolve) => answers.push(resolve)) });
+    for (const step of steps) {
+      if (step === "send") screen.submit("go on");
+      else if (!Array.isArray(step)) screen.frame(step);
+      else if (typeof step[1] === "number") assert.deepEqual([count(chatText(screen), MAYBE), count(chatText(screen), HAS_IT)], step);
+      else {
+        if (step[1] === lose) screen.detached("reconnecting");
+        answers[step[0]](step[1]);
+        await settle(0);
+      }
+    }
+  });
+}

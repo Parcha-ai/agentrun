@@ -9,7 +9,7 @@ import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { once } from "node:events";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -359,7 +359,7 @@ test("create asks Modal for one VM sandbox in the app: the entrypoint as its com
 	// ENTRYPOINT cleared: an image whose own entrypoint is a program (python, a vLLM server) would run the command as its
 	// arguments and end the sandbox (live 12-08: cgr.dev/chainguard/python, ENTRYPOINT /usr/bin/python, shut down at the
 	// daemon's upload).
-	assert.deepEqual(rec.calls.find(([name]) => name === "image.dockerfileCommands")[1], ["ENV HOME=/work", "WORKDIR /work", "ENTRYPOINT []"]);
+	assert.deepEqual(rec.calls.find(([name]) => name === "image.dockerfileCommands")[1], ["ENV HOME=/root", "WORKDIR /work", "ENTRYPOINT []"]);
 	const params = rec.params();
 	assert.equal(params.runtime, "vm");
 	assert.equal(params.gpu, undefined);
@@ -383,6 +383,30 @@ test("create asks Modal for one VM sandbox in the app: the entrypoint as its com
 	assert.ok(!rec.names().includes("sandboxes.fromId"), "nothing was made, so nothing is read back");
 });
 
+test("a command, git and npm have the computer's own HOME, never the image's: with root's as the layer sets it now, and with /work as a computer made before that has it", async () => {
+	const { provider, rec } = setup();
+	// A request id of its own: the names after it stay what they were, and the labels' row below stands at the byte.
+	await provider.create(SPEC, { requestId: "req-modal-home" });
+	const { command } = rec.params();
+	for (const [name, imageHome] of [["now", "root"], ["before", "home"]]) {
+		const at = join(dir, `home-${name}`);
+		const home = join(at, "home");
+		const daemon = join(at, "computerd");
+		for (const each of [home, join(at, "root")]) mkdirSync(each, { recursive: true });
+		// In computerd's place, a program with the environment init has, which init's programs get their HOME from.
+		writeFileSync(daemon, '#!/bin/sh\nset -e\necho "$HOME"\npwd\ngit config --global row.of test\nnpm config set fund=false\nnpm config get userconfig\n', { mode: 0o755 });
+		writeFileSync(`${daemon}.installed`, command[8]);
+		// The command the sandbox was created with, its daemon and its home the two in this test's own folder.
+		const argv = command.map((arg, i) => (i === 4 ? daemon : i === 6 ? home : arg));
+		const ran = spawnSync(argv[0], argv.slice(1), { env: { PATH: process.env.PATH, HOME: join(at, imageHome) }, encoding: "utf8" });
+		assert.equal(ran.status, 0, ran.stderr);
+		assert.deepEqual(ran.stdout.trim().split("\n"), [home, home, join(home, ".npmrc")], name);
+		assert.match(readFileSync(join(home, ".gitconfig"), "utf8"), /of = test/);
+		assert.match(readFileSync(join(home, ".npmrc"), "utf8"), /fund=false/);
+		assert.deepEqual([".gitconfig", ".npmrc"].filter((file) => existsSync(join(at, "root", file))), []);
+	}
+});
+
 test("create: a spec's sizes and user map onto Modal's fields and init's --user", async () => {
 	const { provider, rec } = setup();
 	await create(provider, { ...SPEC, cpus: 0.5, memoryMb: 512, user: "65534" });
@@ -393,6 +417,21 @@ test("create: a spec's sizes and user map onto Modal's fields and init's --user"
 	const tiny = setup();
 	await create(tiny.provider, { ...SPEC, cpus: 0.25, memoryMb: 64 });
 	assert.deepEqual([tiny.rec.params().cpu, tiny.rec.params().memoryMiB], [0.125, 64], "the request never above the limit");
+});
+
+test("an image Modal could not build or pull: the failure names it and says that no machine was made; any other failure of the create does not", async () => {
+	const { provider, rec } = setup();
+	const answers = ["Image build for im-1 failed with the exception:\nmanifest unknown", "Image build for im-1 terminated due to external shut-down. Please try again.", "connection reset"];
+	rec.sdk.sandboxes.create = async () => {
+		throw new Error(answers.shift());
+	};
+	const pulled = { ...SPEC, image: "ghcr.io/example/box:1" };
+	const failed = (await create(provider, pulled)).error;
+	assert.deepEqual([failed.code, failed.noImage, failed.left], ["vendor", true, undefined]);
+	assert.match(failed.message, /the image ghcr\.io\/example\/box:1 could not be made: .*manifest unknown/s);
+	assert.equal((await create(provider, pulled)).error.noImage, true);
+	const lost = (await create(provider, pulled)).error;
+	assert.deepEqual([lost.code, "noImage" in lost], ["vendor", false]);
 });
 
 /** The recorder with sandboxes.create answering a running sandbox that keeps its tags, as Modal makes one. */
@@ -417,6 +456,13 @@ test("a Modal computer's size is the limit its create set (Modal reads none back
 	assert.deepEqual(machine.resources, { cpus: 2, memoryMb: 4096 });
 	const sized = await host.create(machineRequest({ cpus: 0.5, memoryMb: 512 }), { timeoutMs: 2_000 });
 	assert.deepEqual((await host.get(sized.id, { timeoutMs: 2_000 })).resources, { cpus: 0.5, memoryMb: 512 }, "a spec's sizes are its limits, and its figures");
+	// The sizes of a run's second computer: each one's whole size as hard limits, over the small request.
+	for (const [cpus, memoryMb] of [[4, 16_384], [8, 32_768], [16, 65_536]]) {
+		const one = await host.create(machineRequest({ cpus, memoryMb }), { timeoutMs: 2_000 });
+		const { cpu, cpuLimit, memoryMiB, memoryLimitMiB } = rec.calls.findLast(([name]) => name === "sandboxes.create")[3];
+		assert.deepEqual([cpu, cpuLimit, memoryMiB, memoryLimitMiB], [0.125, cpus / 2, 128, memoryMb]);
+		assert.deepEqual((await host.get(one.id, { timeoutMs: 2_000 })).resources, { cpus, memoryMb });
+	}
 	// A sandbox this provider did not make (another process's, read by its id) has no size this provider knows: none said.
 	rec.sdk.sandboxes.fromId = async (id) => ({ sandboxId: id, poll: async () => null, getTags: async () => ({ [COMPUTER]: "1" }) });
 	assert.equal(Object.hasOwn(await host.get("sb-elsewhere", { timeoutMs: 2_000 }), "resources"), false, "never guessed");
@@ -451,7 +497,7 @@ test("create with volumes: each named volume looked up with createIfMissing (v2 
 		const { provider, rec } = setup();
 		await create(provider, { ...SPEC, image: "python:3.12-slim", volumes: { "/mnt/models": "agentrun-probe-vol-a" } });
 		assert.deepEqual(rec.calls.find(([name]) => name === "images.fromRegistry").slice(1), ["python:3.12-slim"]);
-		assert.deepEqual(rec.calls.find(([name]) => name === "image.dockerfileCommands")[1], ["ENV HOME=/work", "WORKDIR /work", "ENTRYPOINT []"]);
+		assert.deepEqual(rec.calls.find(([name]) => name === "image.dockerfileCommands")[1], ["ENV HOME=/root", "WORKDIR /work", "ENTRYPOINT []"]);
 		assert.deepEqual(rec.params().volumes, { "/mnt/models": { volumeId: "vo-agentrun-probe-vol-a", name: "agentrun-probe-vol-a" } });
 	}
 	const { provider, rec } = setup();

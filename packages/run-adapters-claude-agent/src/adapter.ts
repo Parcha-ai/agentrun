@@ -13,9 +13,9 @@ import { accessSync, constants, mkdirSync, rmSync, statSync, writeFileSync } fro
 import { dirname, join } from "node:path";
 import { parseDocument } from "yaml";
 import { READ_SKILL_FILE, hostedTool, readSkillFileTool, skillProblems, type AdapterSession, type AgentAdapter, type CapCut, type ChildEvent, type GateCall, type HostSkill, type HostTool, type ModelPort, type PlanLimit, type SessionIO, type SessionSpec, type ToolImage, type TurnStatus } from "@parcha/agentrun-kernel";
-import { abortedOutcome, createSessionController, holdsSubmission, openDrive, pendingSubmissions, Restart, SessionHalt, type Drive, type HostTool as KernelTool } from "@parcha/agentrun-kernel/kernel";
+import { abortedOutcome, createSessionController, holdsSubmission, openDrive, pendingSubmissions, Restart, SessionHalt, stoppedUnread, type Drive, type HostTool as KernelTool } from "@parcha/agentrun-kernel/kernel";
 import { toolSchemaProblems } from "@parcha/agentrun-kernel";
-import { bridgeTool, capCutOf, ChildTurns, eachResultBudget, keptCapCuts, journalRecords, NativeJournal, readJournal, recoveryNote, settleTurn, settleUnread, summarisedTurnShare, transcriptOf, windowBudget } from "@parcha/agentrun-kernel/process";
+import { bridgeTool, capCutOf, ChildTurns, eachResultBudget, keptCapCuts, journalRecords, NativeJournal, readJournal, recoveryNote, settleTurn, settleUnread, summarisedTurnShare, withdrawStopped, transcriptOf, windowBudget } from "@parcha/agentrun-kernel/process";
 import { type BinaryProbe, binaryIdentity, checkedOnce, checkedOnceAsync, hostHeaderProblems, keepPassed, type ModelProxyOptions, serialWriter, startModelProxy } from "@parcha/agentrun-kernel/host";
 import { AGENT_TOOLS, childIds, type SubagentsOption } from "./children.js";
 import { answerStoppedCalls } from "./resume.js";
@@ -223,6 +223,10 @@ export interface ClaudeAttachSession extends AdapterSession {
   attach(client: AttachClient, door: AttachDoor): Attached;
   /** The run's background commands alive now: each list replaces the last for every client (attach.ts background). */
   background(tasks: readonly { task_id: string; description: string }[]): void;
+  /** The host is about to stop the running turn at its question to the person (ClaudeAttachHub.cutAtQuestion). */
+  cutAtQuestion(): Promise<void>;
+  /** The host holds the session on that question: clients are told it (ClaudeAttachHub.questionHeld). */
+  questionHeld(recorded?: Promise<unknown>): void;
 }
 
 /** How long the CLI waits on a silent stream from a model on the host's own machine (an Ollama model): the longest the
@@ -841,7 +845,7 @@ export function claudeAgentAdapter(options: ClaudeAgentAdapterOptions): AgentAda
         get state() { return session.state; },
         get turning() { return session.phase === 'turning' && hub?.rested !== true; },
         get ending() { return (session.phase === 'turning' || session.phase === 'idle') && hub?.rested === true; },
-        ...(hub ? { attach: (client: AttachClient, door: AttachDoor) => hub.join(client, door), background: (tasks: readonly { task_id: string; description: string }[]) => hub.background(tasks), said: (words: string, options?: { readonly keep?: boolean }) => hub.said(words, options) } : {}),
+        ...(hub ? { attach: (client: AttachClient, door: AttachDoor) => hub.join(client, door), background: (tasks: readonly { task_id: string; description: string }[]) => hub.background(tasks), said: (words: string, options?: { readonly keep?: boolean }) => hub.said(words, options), cutAtQuestion: async () => hub.cutAtQuestion(), questionHeld: (recorded?: Promise<unknown>) => hub.questionHeld(recorded) } : {}),
         async send(text, sent) {
           if (calls.draining) throw new Error("agentrun-harness-claude: the session is pausing; no new turn");
           await ready();
@@ -866,6 +870,7 @@ export function claudeAgentAdapter(options: ClaudeAgentAdapterOptions): AgentAda
           if (drive.state().submissions.some((s) => s.id === submissionId)) {
             const folded = drive.state();
             const placed = folded.effectOrder.some((e) => e.name === "place" && e.placed.includes(submissionId));
+            if (stoppedUnread(folded, submissionId)) return io.onEvent({ type: "message_taken", ids: [submissionId] });
             if (placed) {
               const transcript = new JournalSessionStore(new NativeJournal(drive), { records: await new NativeJournal(drive).read() });
               if (lostPrompts(folded, [submissionId], transcript).length === 0) io.onEvent({ type: "message_taken", ids: [submissionId] });
@@ -932,6 +937,12 @@ export function claudeAgentAdapter(options: ClaudeAgentAdapterOptions): AgentAda
           await answerStopped(transcript);
           const folded = drive.state();
           if (await settleUnread(drive, lostPrompts(folded, recoveryNote(folded)?.turn.placed ?? [], transcript))) session.settled();
+        },
+        stoppedUnread: (id) => stoppedUnread(drive.state(), id),
+        async stopUnread(ids) {
+          await ready();
+          const transcript = new JournalSessionStore(new NativeJournal(drive), { records: await new NativeJournal(drive).read() });
+          await withdrawStopped(drive, ids, lostPrompts(drive.state(), [...ids], transcript));
         },
         async turnEnd() {
           if (session.running) return session.running;

@@ -6,7 +6,10 @@
 // What crosses: the files git tracks and the new ones it does not ignore, and .git's objects and refs. What never does:
 // .git's settings (addresses with keys in them, helpers, hooks), files whose names say they hold secrets, files that hold
 // a value the runner keeps secret, and links that lead out of the repository. Each is said, a held value never.
-import { type ComputerClient, MAX_CHUNK_BYTES, PROCESS_LOG_BYTES, pushTar, type Result, type TarEntry, tarStream, untarPieces, WORK, writeFile } from "@parcha/agentrun-computer";
+import { createHash, type Hash } from "node:crypto";
+import { pipeline, type Transform } from "node:stream";
+import { createGunzip, createGzip, gzipSync } from "node:zlib";
+import { type ComputerClient, MAX_CHUNK_BYTES, PROCESS_LOG_BYTES, pullTarStream, pushTar, type Result, type TarEntry, tarStream, untarPieces, WORK, writeFile } from "@parcha/agentrun-computer";
 import { splitAt, tailOf } from "../computer-exec.js";
 import type { OffloadCheck } from "../offload-check.js";
 import { OFFLOAD_DIR, OFFLOAD_FILES, type OffloadAsk } from "../offload-names.js";
@@ -23,6 +26,19 @@ export const OFFLOAD_BACK_BYTES = 50 * 1024 * 1024;
 const BACK_MS = 5 * 60_000;
 /** How long one step on the run's own computer may take. */
 const STEP_MS = 5 * 60_000;
+/** How long a command stopped at its limit has to be seen ended: its last output is in its log and streams only then. */
+const STOPPED_MS = 10_000;
+/** The most the archives kept for every run's copy may come to in this runner's memory at once, and how long a call waits
+ *  for room among them. With no room its archives are read a piece at a time instead, once to check and once to send.
+ *  Not counted: what a provider's connection holds of the pulls it is answering, at most two pieces of 64 MiB (the
+ *  computer package's TREE_PIECE_BYTES and TREE_PULLS), the pieces on their way to the second computer (SENT_AT_ONCE), and
+ *  what the saves of a run's folder hold. */
+export const OFFLOAD_HELD_BYTES = 256 * 1024 * 1024;
+const ROOM_MS = 60_000;
+/** What a tar of one file has beside the file's bytes, at most: its headers, and the zeros at its end. */
+const TAR_ROOM = 64 * 1024;
+/** How many pieces of the copy are on their way to the second computer at once. */
+const SENT_AT_ONCE = 8;
 const TAIL_BYTES = 24 * 1024;
 const TAIL_LINES = 400;
 /** The most names one line of the answer lists, and the most characters of one. */
@@ -43,9 +59,70 @@ export type OffloadRunDeps = {
   readonly say?: (words: string) => void;
   /** Where the repository goes on the second computer. */
   readonly there?: string;
-  readonly limits?: { readonly bytes?: number; readonly files?: number; readonly back?: number; readonly runMs?: number };
+  readonly limits?: { readonly bytes?: number; readonly files?: number; readonly back?: number; readonly runMs?: number; readonly stoppedMs?: number; readonly roomMs?: number };
+  /** The room the archives are held in: this runner's one (HELD) unless a test gives its own. */
+  readonly room?: CopyRoom;
 };
 export type OffloadAnswer = { readonly text: string; readonly isError?: true };
+
+/** Whether a number a computer said is a size: never a negative one, which would give room instead of taking it. */
+const isSize = (n: number | undefined): n is number => Number.isSafeInteger(n) && n! >= 0;
+
+/** The numbers of a line a computer answered, one that is not digits alone as NaN: an empty one is no 0. */
+const numbers = (line: string): number[] => line.split(" ").map((word) => (/^\d+$/.test(word) ? Number(word) : Number.NaN));
+
+/** Bytes held against one bound by every call of this runner, first come, first served. */
+export class CopyRoom {
+  #held = 0;
+  readonly #line: { readonly bytes: number; readonly go: () => void }[] = [];
+  constructor(readonly max: number) {}
+  get held(): number {
+    return this.#held;
+  }
+  get waiting(): number {
+    return this.#line.length;
+  }
+  /** `bytes` of it once they are free: the way to give them back, or undefined where there is never that much, or none
+   *  was free within `ms`, or `signal` aborted. */
+  async take(bytes: number, ms: number, signal?: AbortSignal): Promise<(() => void) | undefined> {
+    if (!isSize(bytes) || bytes > this.max || signal?.aborted) return undefined;
+    if (this.#line.length === 0 && this.#held + bytes <= this.max) this.#held += bytes;
+    else {
+      const got = await new Promise<boolean>((resolve) => {
+        const end = (had: boolean) => {
+          clearTimeout(timer);
+          signal?.removeEventListener("abort", late);
+          resolve(had);
+        };
+        const one = { bytes, go: () => end(true) };
+        const late = () => {
+          this.#line.splice(this.#line.indexOf(one), 1);
+          end(false);
+          this.#next();
+        };
+        const timer = setTimeout(late, ms);
+        signal?.addEventListener("abort", late, { once: true });
+        this.#line.push(one);
+      });
+      if (!got) return undefined;
+    }
+    let back = false;
+    return () => {
+      if (back) return;
+      back = true;
+      this.#held -= bytes;
+      this.#next();
+    };
+  }
+  #next(): void {
+    for (let one = this.#line[0]; one && this.#held + one.bytes <= this.max; one = this.#line[0]) {
+      this.#line.shift();
+      this.#held += one.bytes;
+      one.go();
+    }
+  }
+}
+const HELD = new CopyRoom(OFFLOAD_HELD_BYTES);
 
 /** What ends the call in words of its own. */
 class Refused extends Error {}
@@ -104,6 +181,46 @@ const whole = async (pieces: AsyncIterable<Uint8Array>): Promise<Buffer> => {
   return Buffer.concat(held);
 };
 
+/** A file's bytes by one tar.pull of it, which a provider may answer from downloads of large pieces, where files.read is a
+ *  call a piece. `bytes` is the size the computer said, and the pull ends once more than that came of it, its headers
+ *  counted too: what is there in truth is never brought here. */
+async function* pulled(client: ComputerClient, path: string, bytes: number, signal?: AbortSignal): AsyncGenerator<Uint8Array> {
+  let got = 0;
+  let came = 0;
+  const counted = async function* () {
+    for await (const piece of pullTarStream(client, path, signal ? { signal } : {}).chunks) {
+      came += piece.length;
+      if (came > bytes + TAR_ROOM) refuse("a file grew while it was read");
+      yield piece;
+    }
+  };
+  for await (const entry of untarPieces(counted())) {
+    if (entry.type !== "file") break;
+    if (entry.size! > bytes) refuse("a file grew while it was read");
+    for await (const piece of entry.chunks!) {
+      got += piece.length;
+      if (got > bytes) refuse("a file grew while it was read");
+      yield piece;
+    }
+    break;
+  }
+  if (got < bytes) throw new Error(`a pull ended at ${got} of ${bytes} bytes`);
+}
+/** `source` through one of zlib's streams; what either throws, this throws. */
+async function* through(source: AsyncIterable<Uint8Array>, turn: Transform): AsyncGenerator<Uint8Array> {
+  pipeline(source, turn, () => {});
+  yield* turn as AsyncIterable<Uint8Array>;
+}
+/** A gzip's bytes unpacked, never more than `most` of them. */
+async function* unpacked(source: AsyncIterable<Uint8Array>, most: number): AsyncGenerator<Uint8Array> {
+  let got = 0;
+  for await (const piece of through(source, createGunzip({ chunkSize: MAX_CHUNK_BYTES }))) {
+    got += piece.length;
+    if (got > most) refuse("a file grew while it was read");
+    yield piece;
+  }
+}
+
 /** One script on a computer: its output, or its last words where it failed. */
 async function sh(client: ComputerClient, script: string, args: readonly string[], signal?: AbortSignal): Promise<{ readonly out: string; readonly failed?: string }> {
   const ran = value(await client.call("exec.run", { argv: ["sh", "-c", script, "sh", ...args], timeoutMs: STEP_MS }, { ...(signal ? { signal } : {}) }), "a step could not be run");
@@ -132,12 +249,28 @@ printf '%s\\n%s\\n%s\\n' "$root" "$top" "$tmp"`;
 const PACK = `cd -- "$1"; to=$2; most=$3; shift 3
 { tar -cf - "$@" 2>/dev/null; echo $? > "$to.code"; } | head -c "$most" > "$to"
 wc -c < "$to"; cat "$to.code"`;
+/** $1 the repository's top, $2 LIST's folder with the names that go in tree.names.gz, $3 the most bytes of both archives,
+ *  $4 1 where .git's files go too. Writes tree.gz and history.gz, each a gzip of an archive cut at the most it may be, and
+ *  prints a line for each: the archive's size, the gzip's size and tar's exit code. */
+const PACK_GZ = `cd -- "$1" || exit 1; tmp=$2; most=$3
+gzip -dc < "$tmp/tree.names.gz" > "$tmp/tree" || exit 1
+one() {
+  { { tar -cf - --null --no-recursion -T "$tmp/$1" 2>/dev/null; echo $? > "$tmp/$1.code"; } | head -c "$(($2 + 1))" | tee /dev/fd/3 | wc -c > "$tmp/$1.size"; } 3>&1 | gzip -1 > "$tmp/$1.gz" || exit 1
+  size=$(($(cat "$tmp/$1.size")))
+  echo "$size $(($(wc -c < "$tmp/$1.gz"))) $(cat "$tmp/$1.code")"
+}
+one tree "$most"
+[ "$size" -gt "$most" ] || [ "$4" != 1 ] || one history "$((most - size))"`;
+/** $1 the gzip that was sent, $2 its size, $3 the folder it is unpacked into. */
+const UNPACK = `[ "$(($(wc -c < "$1")))" = "$2" ] || { echo "it did not come whole" >&2; exit 1; }
+umask 022; mkdir -p -- "$3" && { gzip -dc < "$1" || : > "$1.bad"; } | tar -xpof - -C "$3" && [ ! -e "$1.bad" ]
+code=$?; rm -f -- "$1" "$1.bad"; exit $code`;
 
 async function pack(client: ComputerClient, from: string, to: string, most: number, what: readonly string[], signal?: AbortSignal): Promise<{ readonly bytes: number; readonly code: number }> {
   const ran = await sh(client, PACK, [from, to, String(most + 1), ...what], signal);
   const [bytes, code] = ran.out.trim().split(/\s+/).map(Number);
-  if (ran.failed !== undefined || !Number.isSafeInteger(bytes)) refuse(`the files could not be packed: ${ran.failed ?? "no answer"}`);
-  return { bytes: bytes!, code: code ?? 1 };
+  if (ran.failed !== undefined || !isSize(bytes)) refuse(`the files could not be packed: ${ran.failed ?? "no answer"}`);
+  return { bytes, code: code ?? 1 };
 }
 
 /** `names` as one line of the answer says them. */
@@ -164,10 +297,15 @@ export class Behind {
   }
 }
 
-/** The repository packed on the run's own computer: its archives and which of their files go. */
-type Packed = { readonly archives: readonly { readonly path: string; readonly bytes: number; readonly go: ReadonlySet<string> }[]; readonly history: boolean };
+/** One gzipped archive on the run's own computer: its size, its size unpacked, and which of its entries go. */
+type Archive = { readonly path: string; readonly bytes: number; readonly unpacked: number; readonly go: ReadonlySet<string> };
+/** The repository packed on the run's own computer. `held`: the tree's gzip as it was checked, where there was room for
+ *  it. With none, it is read there again to be sent, and `sum` is the sum of what was checked. */
+type Packed = { readonly tree: Archive; readonly held?: readonly Uint8Array[]; readonly sum: string; readonly git?: Archive };
+/** What a call has beside its arguments: the time each part took, by name, and its bytes in this runner's memory. */
+type Call = { readonly lap: (part: string) => void; readonly made: (tmp: string) => void; readonly holds: (back: () => void) => void };
 
-async function packed(deps: OffloadRunDeps, folder: string, behind: Behind, notes: string[], made: (tmp: string) => void, checks: HeldChecks): Promise<Packed> {
+async function packed(deps: OffloadRunDeps, folder: string, behind: Behind, notes: string[], call: Call, checks: HeldChecks): Promise<Packed> {
   const { own, signal } = deps;
   const most = deps.limits?.bytes ?? OFFLOAD_OUT_BYTES;
   const files = deps.limits?.files ?? OFFLOAD_OUT_FILES;
@@ -176,7 +314,7 @@ async function packed(deps: OffloadRunDeps, folder: string, behind: Behind, note
   if (listed.failed !== undefined) refuse(`only a git repository can be copied, and git answered: ${listed.failed}`);
   const [root, top, tmp, rest] = listed.out.split("\n");
   if (!root || !top || !tmp || rest !== "") refuse("the repository's folder has a name that can't be copied");
-  made(tmp!);
+  call.made(tmp!);
   if (top !== root && !top!.startsWith(`${root}/`)) refuse("the repository's top is outside your folder, so it isn't copied");
   const names = async (list: string): Promise<string[]> => (await whole(piecesOf(own, `${tmp}/${list}`, 64 * 1024 * 1024, signal))).toString("utf8").split("\0").filter(Boolean);
   const gone = new Set(await names("gone"));
@@ -194,16 +332,48 @@ async function packed(deps: OffloadRunDeps, folder: string, behind: Behind, note
   }
   if (go.length === 0) refuse("the repository has no file to copy");
   if (go.length > files) tooMuch(`${files} files`);
-  const write = async (list: string, of: readonly string[]) => value(await writeFile(own, `${tmp}/${list}`, Buffer.from(of.map((name) => `./${name}\0`).join("")), signal ? { signal } : {}), "the list of files could not be written");
-  const archive = async (list: string, room: number) => pack(own, top!, `${tmp}/${list}.tar`, room, ["--null", "--no-recursion", "-T", `${tmp}/${list}`], signal);
-  await write("tree", go);
-  const tree = await archive("tree", most);
-  if (tree.bytes > most) tooMuch(`${Math.floor(most / 1024 / 1024)} MB`);
-  if (tree.code > 1) notes.push("Some files changed or went while they were copied.");
+  const history = (await names("history")).filter((name) => isPath(name) && inside(name) === name);
+  const both = history.length > 0 && history.length + go.length <= files;
+  call.lap("list");
+  value(await writeFile(own, `${tmp}/tree.names.gz`, gzipSync(go.map((name) => `./${name}\0`).join("")), signal ? { signal } : {}), "the list of files could not be written");
+  const ran = await sh(own, PACK_GZ, [top!, tmp!, String(most), both ? "1" : ""], signal);
+  const [tree, git] = ran.out.trim().split("\n").map(numbers);
+  // git's line is left out where git doesn't go, or the files alone are past the bound; one that is there is held to the same.
+  if (ran.failed !== undefined || !tree || ![tree, ...(git ? [git] : [])].every((line) => line.length === 3 && line.every(isSize))) refuse(`the files could not be packed: ${ran.failed ?? "no answer"}`);
+  const [size, bytes, code] = tree as [number, number, number];
+  if (size > most) tooMuch(`${Math.floor(most / 1024 / 1024)} MB`);
+  const gitFits = git !== undefined && git[0]! <= most - size;
+  const gitGoes = gitFits && git[2]! <= 1;
+  // 1: tar saw a file change as it read it, which may be there as a mix of both; 2: one could not be read, or is gone.
+  if (code > 0 || (gitGoes && git[2]! > 0)) notes.push("Some files changed or went while they were copied.");
+  call.lap("pack");
+
+  // Held here whole where there is room: read once, and what is sent is what was checked.
+  let held: Uint8Array[] | undefined;
+  const give = await (deps.room ?? HELD).take(bytes, deps.limits?.roomMs ?? ROOM_MS, signal);
+  if (give) {
+    const kept: Uint8Array[] = [];
+    // Let go of here too: the call outlives its copy by as long as the command runs.
+    call.holds(() => {
+      kept.length = 0;
+      give();
+    });
+    try {
+      for await (const piece of pulled(own, `${tmp}/tree.gz`, bytes, signal)) kept.push(piece);
+      held = kept;
+    } catch (error) {
+      if (error instanceof Refused || signal?.aborted) throw error;
+      deps.log?.(`a second computer's copy is read a piece at a time: ${error instanceof Error ? error.message : String(error)}`);
+      kept.length = 0;
+      give();
+    }
+  }
+  call.lap("read");
 
   // Read once before anything is rented: which files hold a value the runner keeps secret, and what each entry is.
   const goes = new Set<string>();
-  for await (const entry of untarPieces(piecesOf(own, `${tmp}/tree.tar`, most, signal))) {
+  const checked = createHash("sha256");
+  for await (const entry of untarPieces(unpacked(summed(of(own, { path: `${tmp}/tree.gz`, bytes }, held, signal), checked), size))) {
     const name = inside(entry.name) ?? "";
     if (entry.type === "file") {
       let tail: Buffer = Buffer.alloc(0);
@@ -223,30 +393,85 @@ async function packed(deps: OffloadRunDeps, folder: string, behind: Behind, note
     } else if (entry.type === "dir") behind.add("Left behind, a repository of its own", name);
     else behind.add("Left behind, neither a plain file nor a link", name);
   }
-  const archives = [{ path: `${tmp}/tree.tar`, bytes: tree.bytes, go: goes }];
-
-  const history = (await names("history")).filter((name) => isPath(name) && inside(name) === name);
-  if (history.length && history.length + go.length <= files) {
-    await write("git", history);
-    const git = await archive("git", most - tree.bytes);
-    if (git.bytes <= most - tree.bytes && git.code <= 1) return { archives: [...archives, { path: `${tmp}/git.tar`, bytes: git.bytes, go: new Set(history) }], history: true };
-  }
-  notes.push(history.length ? "Git's history was too large to copy with the files, so git doesn't work there." : "Git's history was not copied (it is kept outside the repository's folder), so git doesn't work there.");
-  return { archives, history: false };
+  call.lap("check");
+  const copy = { tree: { path: `${tmp}/tree.gz`, bytes, unpacked: size, go: goes }, sum: checked.digest("hex"), ...(held ? { held } : {}) };
+  if (gitGoes) return { ...copy, git: { path: `${tmp}/history.gz`, bytes: git![1]!, unpacked: git![0]!, go: new Set(history) } };
+  if (gitFits) notes.push("Git's history could not be read whole, so git doesn't work there.");
+  else notes.push(history.length ? "Git's history was too large to copy with the files, so git doesn't work there." : "Git's history was not copied (it is kept outside the repository's folder), so git doesn't work there.");
+  return copy;
 }
 
-/** What is sent: each archive's entries that go, and settings of the copy's own for git. */
-async function* sent(own: ComputerClient, of: Packed, signal?: AbortSignal): AsyncGenerator<TarEntry> {
-  if (of.history) for (const name of [".git", ".git/objects", ".git/refs"]) yield { name, type: "dir", mode: 0o755 };
-  for (const { path, bytes, go } of of.archives) {
-    for await (const entry of untarPieces(piecesOf(own, path, bytes, signal))) {
+/** An archive's gzip: as held, or read on the run's own computer a piece at a time. */
+const of = (own: ComputerClient, { path, bytes }: Pick<Archive, "path" | "bytes">, held?: readonly Uint8Array[], signal?: AbortSignal): AsyncIterable<Uint8Array> =>
+  held ? (async function* () { yield* held; })() : piecesOf(own, path, bytes, signal);
+
+/** `source` as it is, each of its bytes in `sum` too. */
+async function* summed(source: AsyncIterable<Uint8Array>, sum: Hash): AsyncGenerator<Uint8Array> {
+  for await (const piece of source) {
+    sum.update(piece);
+    yield piece;
+  }
+}
+
+/** What is sent: each archive's entries that go, and settings of the copy's own for git. `read`: the sum of
+ *  the tree's bytes as they are read for it. */
+async function* sent(own: ComputerClient, copy: Packed, read: Hash, signal?: AbortSignal): AsyncGenerator<TarEntry> {
+  if (copy.git) for (const name of [".git", ".git/objects", ".git/refs"]) yield { name, type: "dir", mode: 0o755 };
+  const each: [Archive, AsyncIterable<Uint8Array>][] = [[copy.tree, summed(of(own, copy.tree, copy.held, signal), read)]];
+  if (copy.git) each.push([copy.git, copy.held ? pulled(own, copy.git.path, copy.git.bytes, signal) : of(own, copy.git, undefined, signal)]);
+  for (const [{ go, unpacked: size }, source] of each) {
+    for await (const entry of untarPieces(unpacked(source, size))) {
       const name = inside(entry.name);
       if (name === undefined || !go.has(name)) continue;
       if (entry.type === "file") yield { name, type: "file", mode: entry.mode & 0o755, size: entry.size!, chunks: entry.chunks! };
       else if (entry.type === "symlink" && staysIn(name, entry.link ?? "")) yield { name, type: "symlink", mode: 0o777, link: entry.link! };
     }
   }
-  if (of.history) yield { name: ".git/config", type: "file", mode: 0o644, body: Buffer.from("[core]\n\trepositoryformatversion = 0\n\tbare = false\n") };
+  if (copy.git) yield { name: ".git/config", type: "file", mode: 0o644, body: Buffer.from("[core]\n\trepositoryformatversion = 0\n\tbare = false\n") };
+}
+
+/** `source` in pieces of one call's most, the last one shorter. */
+async function* evenly(source: AsyncIterable<Uint8Array>): AsyncGenerator<Buffer> {
+  let held: Uint8Array[] = [];
+  let size = 0;
+  for await (const piece of source) {
+    held.push(piece);
+    size += piece.length;
+    if (size < MAX_CHUNK_BYTES) continue;
+    const all = Buffer.concat(held);
+    let at = 0;
+    for (; all.length - at >= MAX_CHUNK_BYTES; at += MAX_CHUNK_BYTES) yield all.subarray(at, at + MAX_CHUNK_BYTES);
+    held = [all.subarray(at)];
+    size = all.length - at;
+  }
+  if (size) yield Buffer.concat(held);
+}
+
+/** `source` written to a new file at `path`, SENT_AT_ONCE pieces on their way at once, each at its own offset: its size.
+ *  Throws in words at the first piece refused, once none is on its way. */
+async function sendFile(client: ComputerClient, path: string, source: AsyncIterable<Uint8Array>, signal: AbortSignal): Promise<number> {
+  let size = 0;
+  let failed: string | undefined;
+  const going = new Set<Promise<void>>();
+  try {
+    for await (const piece of evenly(source)) {
+      signal.throwIfAborted();
+      const offset = size;
+      size += piece.length;
+      const one = client.call("files.write", { path, data: piece.toString("base64"), ...(offset ? { offset } : { mode: 0o600, parents: true }) }, { signal }).then(
+        (wrote) => void (wrote.ok || (failed ??= wrote.error.message)),
+        (error: unknown) => void (failed ??= error instanceof Error ? error.message : String(error)),
+      ).finally(() => going.delete(one));
+      going.add(one);
+      // The first makes the file; the rest write into it.
+      if (offset === 0) await one;
+      else if (going.size >= SENT_AT_ONCE) await Promise.race(going);
+      if (failed !== undefined) break;
+    }
+  } finally {
+    await Promise.all(going);
+  }
+  return failed === undefined ? size : refuse(`the repository could not be copied: ${failed}`);
 }
 
 /** Whether offload/ can be written: nothing there, or a folder. A link there would take what comes back somewhere else. */
@@ -313,22 +538,44 @@ export async function offloadRun(deps: OffloadRunDeps, ask: OffloadAsk): Promise
   let tmp: string | undefined;
   let gone: AbortSignal | undefined;
   let started = false;
+  let release = (): void => {};
+  let lapAt = Date.now();
+  const laps: string[] = [];
+  const lap = (part: string): void => {
+    const now = Date.now();
+    laps.push(`${part}_ms=${now - lapAt}`);
+    lapAt = now;
+  };
   let ended: { readonly code: number | null; readonly signal: string | null; readonly cut?: true } | undefined;
   try {
     await backFolder(own, root, signal);
-    const copy = await packed(deps, ask.folder ? `${root}/${ask.folder}` : root, behind, notes, (at) => (tmp = at), checks);
+    const copy = await packed(deps, ask.folder ? `${root}/${ask.folder}` : root, behind, notes, { lap, made: (at) => (tmp = at), holds: (back) => (release = back) }, checks);
     deps.say?.(`Waiting for a second computer of ${ask.size} processors to start…`);
     const begun = Date.now();
     const had = await second.take(ask.size, signal, deps.check);
     if (!had.ok) return no(had.words);
     const { client } = had.computer;
     gone = had.computer.gone;
+    if (had.computer.note) notes.push(had.computer.note);
     const until = signal ? AbortSignal.any([signal, gone]) : gone;
+    lap("order");
     deps.say?.("The second computer is there. Copying the repository to it…");
-    value(await pushTar(client, there, tarStream(sent(own, copy, until)), { signal: until }), "the repository could not be copied");
+    const once = copy.held !== undefined;
+    const read = createHash("sha256");
+    const size = await sendFile(client, `${there}.tar.gz`, through(tarStream(sent(own, copy, read, until)), createGzip({ level: 1 })), until);
+    release();
+    lap("send");
+    // Not what was checked: a program of the run's changed the archive between its two reads. Nothing of it is unpacked there.
+    if (read.digest("hex") !== copy.sum) refuse("the repository's copy changed after it was checked");
+    const laid = await sh(client, UNPACK, [`${there}.tar.gz`, String(size), there], until);
+    if (laid.failed !== undefined) refuse(`the repository could not be copied: ${laid.failed}`);
+    lap("unpack");
+    laps.push(`files=${copy.tree.go.size}`, `tree_bytes=${copy.tree.unpacked}`, `tree_gzip=${copy.tree.bytes}`, `git_gzip=${copy.git?.bytes ?? 0}`, `sent_bytes=${size}`, `read=${once ? "once" : "twice"}`);
+    log(`a second computer's copy: ${laps.splice(0).join(" ")}`);
 
     deps.say?.("Waiting for the command on the second computer to end…");
     const ranAt = Date.now();
+    let overAt: number | undefined;
     const logFile = `${there}.log`;
     started = true;
     const run = value(await client.call("process.start", { argv: ["sh", "-c", 'exec "$@" 2>&1', "sh", "bash", "-lc", ask.command], cwd: there, log: logFile }, { signal: until }), "the command could not be started");
@@ -338,6 +585,11 @@ export async function offloadRun(deps: OffloadRunDeps, ask: OffloadAsk): Promise
       if (left <= 0) {
         await client.call("process.signal", { id: run.id, signal: "KILL" }, { signal: until });
         ended = { code: null, signal: "KILL", cut: true };
+        overAt = Date.now();
+        // process.wait answers an end only once all the program wrote is in its log and streams: read before it, they may be short.
+        const stoppedMs = deps.limits?.stoppedMs ?? STOPPED_MS;
+        const over = await client.call("process.wait", { id: run.id, timeoutMs: stoppedMs }, { signal: until });
+        if (!over.ok || over.value.running) notes.push(`The end of its output may be missing: the command was not seen to end within ${stoppedMs / 1000} s of its stop.`);
         break;
       }
       const waited = await client.call("process.wait", { id: run.id, timeoutMs: Math.min(left, 50_000) }, { signal: until });
@@ -348,7 +600,7 @@ export async function offloadRun(deps: OffloadRunDeps, ask: OffloadAsk): Promise
       } else if (!waited.value.running) ended = { code: waited.value.exitCode, signal: waited.value.signal };
       else misses = 0;
     }
-    const seconds = Math.round((Date.now() - ranAt) / 1000);
+    const seconds = Math.round(((overAt ?? Date.now()) - ranAt) / 1000);
 
     const into = await newBackFolder(own, root, until);
     const output = await tailOf(async (method, params) => value(await client.call(method as "process.read", params as never, { signal: until }), "its output could not be read") as never, run.id, "stdout", TAIL_BYTES);
@@ -372,6 +624,8 @@ export async function offloadRun(deps: OffloadRunDeps, ask: OffloadAsk): Promise
     if (ended) return no(`The command ended (${ended.code === null ? "stopped" : `exit code ${ended.code}`}), but its results were lost: ${why}. It was not run again.`);
     return no(`The second computer was lost before the command ended: ${why}. What it did is gone, and it was not run again.`);
   } finally {
+    release();
+    if (laps.length) log(`a second computer's copy, not finished: ${laps.join(" ")}`);
     await second.letGo("its command is over");
     if (tmp && /\/tmp\.[A-Za-z0-9]+$/.test(tmp)) await sh(own, 'rm -rf -- "$1"', [tmp]).catch(() => undefined);
   }
