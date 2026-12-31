@@ -202,7 +202,7 @@ test("a save that fails before the command is started: the answer says the comma
   for (const [unlanded, words] of [
     [[".git/play-next: no such file or directory"], "that failed (.git/play-next: no such file or directory)"],
     [[`notes-${HELD}.txt: denied`, "c\nd: denied"], /^that failed \(notes-[^;]*\.txt: denied; c\?d: denied\)$/],
-    [undefined, "that failed"],
+    [undefined, "that failed (the store said no)"],
   ]) {
     const one = world(t);
     const saved = () => ({ ok: false, error: { code: "not_found", message: "the store said no", ...(unlanded ? { unlanded } : {}) } });
