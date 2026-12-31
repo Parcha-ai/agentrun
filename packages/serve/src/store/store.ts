@@ -1270,7 +1270,8 @@ export type FiringChange =
   | { readonly status: "skipped"; readonly reason: string; readonly receipt: Extract<HostFiringReceipt, { kind: "awaiting_host_start" }>; readonly error: { code: string; message: string } }
   | { readonly status: "failed"; readonly error: { code: string; message: string }; readonly runId?: string; readonly reason?: string; /** As a skipped one's. */ readonly workers?: readonly string[]; readonly receipt?: HostFiringReceipt };
 /** What a settle does to the firing's trigger besides: `reset` its failure streak (a run started, a message sent), or
- *  count a `failure` toward it, turning it off at `pauseAt` in a row (auto-pause, the firing marked paused). */
+ *  count a `failure` toward it, turning it off at `pauseAt` in a row (auto-pause, the firing marked paused), a wake never
+ *  (run-wakes.ts wakeOf). The answer's `failures` is the row of them, this one counted. */
 export type FiringStreak = { readonly reset: true } | { readonly failure: true; readonly pauseAt: number };
 /** A firing a trigger has no room for: `due` firings are DUE_KEPT already. Nothing was written. */
 export class TriggerFull extends Error {
@@ -1488,7 +1489,7 @@ export interface Triggers {
   /** The firing changed (with its trigger's last_run_id moved to a newer run it names, and `streak`), in one transaction:
    *  undefined when the firing is gone (its trigger deleted), or is no longer the change's `from`. `paused`: this failure
    *  turned the trigger off. */
-  settle(triggerId: string, key: string, change: FiringChange, streak?: FiringStreak): Promise<{ firing: FiringRow; paused: boolean } | undefined>;
+  settle(triggerId: string, key: string, change: FiringChange, streak?: FiringStreak): Promise<{ firing: FiringRow; paused: boolean; failures?: number } | undefined>;
   /** Every due firing, and every failed one whose trigger.failed is not marked queued, oldest first; with `triggerId`,
    *  that trigger's. */
   pending(triggerId?: string): Promise<FiringRow[]>;
