@@ -53,6 +53,7 @@ import { clearBrowserHeld } from "../browser-hold.js";
 import { wasPassedOn } from "../store/new-runner-wait.js";
 import { stoppedOnItsWay } from "../team-stop.js";
 import { BY_TEAM } from "../team.js";
+import { isObject } from "../validate.js";
 import type { Store } from "../store/index.js";
 import { RunnerClosing } from "../workspace/archil-claim.js";
 import { keptBy, keptOf, parkedAtCap, readKept } from "../workspace/computer-kept.js";
@@ -186,7 +187,10 @@ const FOR_GOOD: ReadonlySet<string> = new Set([CLAIM_REFUSED, TOO_LARGE, TURN_TO
 /** The untaken row a run ends on when no loop can: a cancel before a stop (it ends the run for good, in its words). */
 const endingRow = (untaken: readonly Command[]): Command | undefined => untaken.find((row) => row.kind === "cancel") ?? untaken.find((row) => row.kind === "stop");
 /** What `row`, a run's stop or cancel, tells its loop. */
-const stopOf = (row: Command): StopReason => ({ kind: "command", commandId: row.id, ...(row.kind === "cancel" ? { cancel: true as const } : {}) });
+const stopOf = ({ id, kind, body }: Command): StopReason => {
+  const { by_host: host, by_team: team, pause } = isObject(body) ? body : {};
+  return { kind: "command", commandId: id, ...(kind === "cancel" ? { cancel: true as const } : host || team || pause ? { notByPerson: true as const } : {}) };
+};
 /** LoopDeps.stopFirst's bounds: how often the read is tried, how long each try may take, and the wait after the first that
  *  failed (longer after each). Past them the claim is handed back. */
 const STOP_FIRST_TRIES = 3;
