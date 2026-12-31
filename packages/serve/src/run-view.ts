@@ -385,6 +385,14 @@ function activePark(entries: readonly JournalEntry[]): { mark: BudgetEntry; id: 
   return park;
 }
 
+/** The cap a stopped run stood paused at as its last turn was ended: a host ends a paused turn so. None once the cap was
+ *  raised since. */
+export function stoppedAtCapOf(entries: readonly JournalEntry[], { meta }: Pick<RunView, "meta">): { readonly cap_usd: number } | undefined {
+  const paused = activeBudget(entries.slice(0, Math.max(0, entries.findLastIndex(({ kind }) => kind === KINDS.end))))?.pending.cap_usd;
+  const cap = meta.max_cost_usd ?? paused;
+  return paused !== undefined && cap !== undefined && cap <= paused ? { cap_usd: cap } : undefined;
+}
+
 /** The committed cancellation phase, shared by the renderer and the timeline cursor. */
 export const CANCEL_PHASE_ID = "run:cancelled";
 
@@ -747,6 +755,9 @@ export function statusOf(run: RunView, facts: RunFacts): { status: Status; state
  *  deny, a withdrawal when the run was stopped, or a cancel with the run. */
 export type ApprovalDecision = "allow" | "deny" | "withdrawn" | "canceled";
 
+/** A wait of a run for a person: its kind, absent where it has no name here, and its own mark (RunMoment.waitsFor). */
+export type WaitsFor = { readonly kind?: "approval" | "budget" | "browser" | "computer" | "question" | "model_key_spent" | "model_login"; readonly mark: string };
+
 /** A run's live moment, as the run view computes it (statusOf and the predicates above), for the one acceptance decision
  *  each act a run takes (message, stop, raise, approve) makes. The write half (runs-over-store.ts) reads nothing else of
  *  the run's live state; the coarse facts a row holds (its state, its launch cap) it reads from the store itself. The
@@ -776,6 +787,9 @@ export interface RunMoment {
   readonly loginStopped?: true;
   /** The run waits since its own model key's budget was spent (`pending` kind model_key_spent). */
   readonly keySpent?: true;
+  /** What it waits for, in the order the run read picks its card, and the mark of this one wait: the same at every read, a
+   *  new one once a person has answered and it waits again. Absent where it waits for nobody. */
+  readonly waitsFor?: WaitsFor;
   /** The message "working" predicate: the run's turn is in flight (queued, working-working, or its agent waits on the
    *  person in its browser), so a message steers it or follows it, never answers. */
   readonly working: boolean;
@@ -793,6 +807,9 @@ export interface RunMoment {
   /** When the question it waits on was asked (`pending.asked_at`, kind question), while that question is what it waits
    *  on (no approval, cap or hand-back before it): what a message's `question_asked_at` is checked against. */
   readonly questionAskedAt?: string;
+  /** The same time where this server can't read the run's words too, so its question is withheld: that it asks, and since
+   *  when, is none of them. */
+  readonly asksSince?: string;
   /** That question's words, as `pending` says them. */
   readonly questionWords?: string;
   readonly questions?: Question[];
@@ -856,8 +873,9 @@ export function momentOf(run: RunView, facts: RunFacts, live: boolean, canReadQu
   const answered = run.meta.approvals;
   // The question pending shows, in the order the run read picks its card (store-view.ts pending): only when nothing
   // before it (an approval, the cap, a hand-back) is what the run waits on.
-  const asks = canReadQuestion && waiting === undefined && pausedWords === undefined && facts.browserAsk() === undefined && facts.computerAsk?.() === undefined;
-  const question = status === "input_required" && state === "waiting" && asks ? pendingOf(run.rows, run.ofChild) : null;
+  const asks = waiting === undefined && pausedWords === undefined && facts.browserAsk() === undefined && facts.computerAsk?.() === undefined;
+  const asked = status === "input_required" && state === "waiting" && asks ? pendingOf(run.rows, run.ofChild) : null;
+  const question = canReadQuestion ? asked : null;
   const lastAsk = question?.kind === "question" ? meaningful(run.rows, run.ofChild) : undefined;
   return {
     id: run.id,
@@ -875,6 +893,7 @@ export function momentOf(run: RunView, facts: RunFacts, live: boolean, canReadQu
     working: status === "queued" || (status === "working" && state === "working") || facts.browserAsk() !== undefined || facts.computerAsk?.() !== undefined,
     heldIdle: run.kind === "agentic" && !run.pane && (live || run.idlePaused === true) && status === "working" && state === "idle" && !facts.holdFinishing?.(),
     awaitingAnswer: status === "input_required" && state === "waiting",
+    ...(asked?.kind === "question" ? { asksSince: asked.asked_at } : {}),
     ...(question?.kind === "question" ? { questionAskedAt: question.asked_at, questionWords: question.question } : {}),
     ...(question?.kind === "question" && question.questions ? { questions: question.questions } : {}),
     ...(question?.kind === "question" && run.rows.filter((event) => event.kind === "waiting" && event.timestamp === question.asked_at

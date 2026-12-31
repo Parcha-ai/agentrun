@@ -8,7 +8,7 @@
 // BEFORE the create under a name of its own, so the run's next claim, its end or the janitor asks the provider for the
 // run's computers with the label (letGoLeft), whichever provider the run's own computer is on. The provider ends it by
 // itself at OFFLOAD_LIFE_MS whatever happens here.
-import { boxDevImageRef, type ComputerClient, type ComputerConnection, type ComputerProvider, epochOf, fail, ok, type ProviderEntry, type Result, RUN_LABEL, RUN_ROLE_LABEL, RUN_SERVER_LABEL, RUN_START_LABEL, runLabels } from "@parcha/agentrun-computer";
+import { boxDevImageRef, type ComputerClient, type ComputerConnection, type ComputerProvider, type ComputerResources, epochOf, fail, ok, type ProviderEntry, type Result, RUN_LABEL, RUN_ROLE_LABEL, RUN_SERVER_LABEL, RUN_START_LABEL, runLabels } from "@parcha/agentrun-computer";
 import { type ComputeLedger, computeMeter, ComputeRefused, pricedOf, teeMeter } from "../compute-cost.js";
 import { OFFLOAD_YES_MS, type OffloadCheck } from "../offload-check.js";
 import { heldMsOf, OFFLOAD, OFFLOAD_LIFE_MS, OFFLOAD_MAKING } from "../offload-names.js";
@@ -27,6 +27,10 @@ export { OFFLOAD, OFFLOAD_LIFE_MS };
 export const OFFLOAD_SIZES = [4, 8, 16] as const;
 export type OffloadSize = (typeof OFFLOAD_SIZES)[number];
 const memoryMb = (size: OffloadSize): number => size * 4096;
+/** What one is billed by: what its provider says it gave, never more than the host's yes and the run's cap were asked for,
+ *  and nothing they were not asked for (a disk). */
+const billedOf = (asked: { readonly cpus: number; readonly memoryMb: number }, given: ComputerResources = {}): ReturnType<typeof figuresOf> =>
+  figuresOf(asked, { cpus: Math.min(given.cpus ?? asked.cpus, asked.cpus), memoryMb: Math.min(given.memoryMb ?? asked.memoryMb, asked.memoryMb) });
 /** The longest its create is waited for; and, from its row's opening, until when one never answered may still land. */
 const OFFLOAD_CREATE_MS = 5 * 60_000;
 export const OFFLOAD_LAND_MS = 10 * 60_000;
@@ -391,7 +395,7 @@ export function offloadComputers(launch: ClaimLaunch, store: ClaimStore, deps: C
       return none("The provider could not start a second computer.", created.error.left !== true && ["refused", "invalid", "unsupported", "denied", "limit", "unauthorized", "no_daemon"].includes(created.error.code));
     }
     const ref = { id: created.value.id, name: created.value.name };
-    const figures = figuresOf(asked, created.value.resources);
+    const figures = billedOf(asked, created.value.resources);
     const madeAt = now();
     let connection: ComputerConnection | undefined;
     // Its row by its own id before anything else: with none, no one could find what it costs.

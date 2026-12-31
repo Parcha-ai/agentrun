@@ -277,6 +277,94 @@ export const VIEW = [
 	'mount -o remount,bind,ro "$view" || undo "$view could not be made read-only"',
 ].join("\n");
 
+/**
+ * How far a mounted computer is from its files: the middle one of three TCP connects, in whole ms, to the address the
+ * archil client is connected to; or why that could not be measured.
+ */
+export type MountDistance = { ms: number } | { why: "no_connection" | "timeout" | "refused" | "ended" };
+
+/** How long the measurement may take before it is given up. */
+export const MOUNT_DISTANCE_MS = 3_000;
+
+/**
+ * The measurement, run by bash as root through the provider's own exec, so no image or daemon changes for it. Its
+ * arguments are the computer's connection tables (/proc/net/tcp and tcp6). The archil client's connection is root's
+ * established one to a file server (32050), else to the mount endpoint (8100): the address is read there, decoded and
+ * used by shell builtins alone, so it is in no process's arguments, and nothing but `ms=<n>` or `why=<word>` is printed.
+ * Each connect is bash's own /dev/tcp, timed by EPOCHREALTIME.
+ */
+export const MOUNT_DISTANCE = [
+	"# agentrun-computer: mount-distance",
+	"set -u",
+	"LC_ALL=C",
+	'say() { printf \'%s\\n\' "$1"; exit 0; }',
+	// A table's address is its 32-bit words as this little-endian machine holds them: each word's bytes in reverse.
+	"ipv4() { printf '%d.%d.%d.%d' \"0x${1:6:2}\" \"0x${1:4:2}\" \"0x${1:2:2}\" \"0x${1:0:2}\"; }",
+	"ipv6() { local at w out=; for at in 0 8 16 24; do w=${1:at:8}; out+=${out:+:}${w:6:2}${w:4:2}:${w:2:2}${w:0:2}; done; printf '%s' \"$out\"; }",
+	"found() {",
+	"  local want table remote state uid h",
+	"  for want in 7D32 1FA4; do",
+	'    for table in "$@"; do',
+	'      [ -r "$table" ] || continue',
+	"      while read -r _ _ remote state _ _ _ uid _; do",
+	'        [ "$state" = 01 ] && [ "$uid" = 0 ] && [ "${remote##*:}" = "$want" ] || continue',
+	"        h=${remote%:*}",
+	'        [ "${#h}" = 32 ] && [ "${h:0:24}" = 0000000000000000FFFF0000 ] && h=${h:24}',
+	'        if [ "${#h}" = 8 ]; then ip=$(ipv4 "$h"); else ip=$(ipv6 "$h"); fi',
+	"        port=$((16#$want))",
+	"        return 0",
+	'      done < "$table"',
+	"    done",
+	"  done",
+	"  return 1",
+	"}",
+	'found "$@" || say why=no_connection',
+	"times=()",
+	"for _ in 1 2 3; do",
+	'  if ! out=$(exec 2>&1; from=${EPOCHREALTIME/./}; exec 3<>"/dev/tcp/$ip/$port" || exit 1; to=${EPOCHREALTIME/./}; echo $((to - from))); then',
+	'    case "$out" in *"timed out"*) say why=timeout ;; *refused*) say why=refused ;; *) say why=no_connection ;; esac',
+	"  fi",
+	'  times+=("$out")',
+	"done",
+	"low=${times[0]} high=${times[0]} sum=0",
+	'for t in "${times[@]}"; do sum=$((sum + t)); [ "$t" -ge "$low" ] || low=$t; [ "$t" -le "$high" ] || high=$t; done',
+	'say "ms=$(((sum - low - high + 500) / 1000))"',
+].join("\n");
+
+/**
+ * MOUNT_DISTANCE run in a computer with an Archil mount, given up after MOUNT_DISTANCE_MS. It never fails: what kept it
+ * from measuring is its `why`. Through an egress gateway the client's connections are redirected to the relay on the
+ * computer's own loopback, so a connect would measure that and none is made. A computer let go before an answer (`ended`
+ * fires, or its root channel finds no machine) is `ended`, whatever the connects read by then.
+ */
+export async function mountDistance(root: ArchilRoot, { egress, ended }: { egress?: ArchilEgress; ended?: AbortSignal } = {}): Promise<MountDistance> {
+	if (egress !== undefined) return { why: "no_connection" };
+	const read = async (): Promise<MountDistance> => {
+		// The computer's own bound too (timeout kills at 3 s), so a connect that never answers leaves no process behind.
+		const argv = ["timeout", "-s", "KILL", String(MOUNT_DISTANCE_MS / 1000), "bash", "-c", MOUNT_DISTANCE, "bash", "/proc/net/tcp", "/proc/net/tcp6"];
+		const ran = await root.run(argv, { timeoutMs: MOUNT_DISTANCE_MS, ...(ended ? { signal: ended } : {}) });
+		if (!ran.ok) return { why: ran.error.code === "gone" || ran.error.code === "not_found" ? "ended" : ran.error.code === "timeout" ? "timeout" : "no_connection" };
+		if (ran.value.exitCode === 124 || ran.value.exitCode === 137) return { why: "timeout" };
+		const ms = /^ms=(\d{1,6})$/m.exec(ran.value.output)?.[1];
+		if (ms !== undefined) return { ms: Number(ms) };
+		const why = /^why=(no_connection|timeout|refused)$/m.exec(ran.value.output)?.[1] as "no_connection" | "timeout" | "refused" | undefined;
+		return { why: why ?? "no_connection" };
+	};
+	let timer: NodeJS.Timeout | undefined;
+	const late = new Promise<MountDistance>((resolve) => (timer = setTimeout(resolve, MOUNT_DISTANCE_MS, { why: "timeout" })));
+	let onEnded = () => {};
+	const letGo = new Promise<MountDistance>((resolve) => {
+		onEnded = () => resolve({ why: "ended" });
+		ended?.addEventListener("abort", onEnded, { once: true });
+	});
+	const answer = await Promise.race([read().catch((): MountDistance => ({ why: "no_connection" })), late, letGo]).finally(() => {
+		clearTimeout(timer);
+		ended?.removeEventListener("abort", onEnded);
+	});
+	// Its release checks the folder in first, so a script that ran meanwhile found no connection.
+	return "why" in answer && ended?.aborted ? { why: "ended" } : answer;
+}
+
 /** What Archil answers a mount of a folder another client holds. */
 const HELD = "has an outstanding delegation";
 

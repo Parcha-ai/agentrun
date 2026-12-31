@@ -71,8 +71,8 @@ const ANSWERS = {
  *  done yet, and answers at once when it is told to finish, as real models do. `resultBytes`, `output`: the size of a
  *  step's result, and the output tokens its answer is billed. `laterMs`: how much later the second runner's clock is.
  *  `cacheLost`: the provider reads nothing of the cache for the second runner's first request. `missesAt`: the request that finds nothing in the cache, and leaves itself there. `ignores`: the model goes on
- *  with its steps though told to finish. */
-async function sixSteps(t, program, { capUsd, capPricing, laterMs, cacheLost, missesAt, ignores, lostAt, during, resultBytes = SIZES, output = () => 150 }) {
+ *  with its steps though told to finish. `dense`: the bytes a token takes, as the provider counts. */
+async function sixSteps(t, program, { capUsd, capPricing, laterMs, cacheLost, missesAt, ignores, dense, lostAt, during, resultBytes = SIZES, output = () => 150 }) {
   const { model, tool, adapter: adapterOf } = PROGRAMS[program];
   const price = priceOf(model);
   const dir = mkdtempSync(join(tmpdir(), "agentrun-cap-counted-"));
@@ -95,7 +95,7 @@ async function sixSteps(t, program, { capUsd, capPricing, laterMs, cacheLost, mi
     const told = NOTE.test(words);
     if (told) seen.noted += 1;
     // What the provider bills: its own count, a part of the bytes, what an earlier request had read from the cache.
-    const whole = Math.ceil(Buffer.byteLength(text) / (model === MESSAGES ? 3.2 : 4.6));
+    const whole = Math.ceil(Buffer.byteLength(text) / (dense ?? (model === MESSAGES ? 3.2 : 4.6)));
     const read = (lost && cacheLost && !missed) || n === missesAt ? 0 : Math.min(cached, whole);
     missed ||= lost;
     cached = whole;
@@ -256,6 +256,29 @@ rows("a run that gave one long answer before a second runner took it up may be t
   assert.equal(got.told.length, 1, "and the run's record has it");
 }, ["Codex"]);
 });
+
+// One large result since the last answer: the bound counts each of its bytes as a token, the bill about one in three.
+const LARGE = (n) => (n === 4 ? 400_000 : n < 4 ? 30_000 : 1_500);
+const last = (got) => got.asked.at(-1);
+const spent = (got) => got.bills.reduce((sum, usd) => sum + usd, 0);
+rows("a run far from its cap goes on after one large result", { capUsd: 1.2, capPricing: "expected", resultBytes: LARGE }, wholeTask, ["Pi", "Claude Code"]);
+rows("a run whose large result leaves room for its next request alone is told to finish, and has its last words", { capUsd: 0.83, capPricing: "expected", resultBytes: LARGE }, (got) => {
+  assert.equal(got.row.state, "ended", JSON.stringify(got.row));
+  assert.equal(got.noted, 1, "one request told the model to finish");
+  assert.ok(last(got).answer.holdUsd > 0, "and it was sent");
+  assert.ok(spent(got) <= 0.83, "within the cap");
+}, ["Pi"]);
+// Text with fewer than two bytes a token bills more than it counts at here: its hold, at every byte, still bounds it.
+const DENSE = { capPricing: "expected", resultBytes: (n) => (n === 4 ? 400_000 : 1_500), dense: 1.3 };
+rows("a run whose large result has more tokens than half its bytes stays within its cap", { ...DENSE, capUsd: 0.75 }, (got) => {
+  assert.equal(got.row.state, "ended", JSON.stringify(got.row));
+  assert.ok(spent(got) <= 0.75, "within the cap");
+}, ["Pi"]);
+rows("a run with no room for such a result at every byte waits at its cap and says so", { ...DENSE, capUsd: 0.62 }, (got) => {
+  assert.equal(got.row.state, "parked", JSON.stringify(got.row));
+  assert.match(got.row.summary, /^Not sent: .*Raise the cap to at least \$[\d.]+ to continue\.$/);
+  assert.equal(got.sent, 4, "the request it had no room for was not sent");
+}, ["Pi"]);
 
 // A run whose cap counts what its provider reads from the cache (`capPricing` "expected"), with less left than twice its
 // conversation costs uncached: whether the second runner's first request counts as cached decides what it is told.

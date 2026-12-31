@@ -9,6 +9,8 @@ import { readFileSync } from "node:fs";
 export const PREFLIGHT_MARK = "# agentrun-computer: archil preflight";
 /** The first line of the package's view script (mount-archil.ts VIEW): the workspace disk's shared folders at /ws. */
 export const VIEW_MARK = "# agentrun-computer: archil view";
+/** The first line of the package's measurement script (mount-archil.ts MOUNT_DISTANCE), run under `timeout`. */
+export const DISTANCE_MARK = "# agentrun-computer: mount-distance";
 export const ARCHIL_HELPER = "/usr/local/sbin/agentrun-archil";
 const HELPER_SHA = createHash("sha256").update(readFileSync(new URL("../box/agentrun-archil", import.meta.url))).digest("hex");
 /** What the preflight prints in a computer as the Archil image makes it. */
@@ -19,6 +21,7 @@ export function rootVerb(command) {
 	if (command?.[0] === "/usr/bin/archil" && command[1] === "sync") return "sync";
 	if (command?.[0] === "sh" && command[1] === "-c" && typeof command[2] === "string" && command[2].startsWith(`${PREFLIGHT_MARK}\n`)) return "preflight";
 	if (command?.[0] === "sh" && command[1] === "-c" && typeof command[2] === "string" && command[2].startsWith(`${VIEW_MARK}\n`)) return "view";
+	if (command?.[0] === "timeout" && command.some((word) => word.startsWith(`${DISTANCE_MARK}\n`))) return "distance";
 	return undefined;
 }
 /**
