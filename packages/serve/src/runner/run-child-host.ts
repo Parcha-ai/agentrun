@@ -70,6 +70,8 @@ import { SAVED_GATEWAY_ENV, savedGatewayIn } from "../model-gateway.js";
 import { type PaidBooking, withinCarried, paidCallId, paidLedger } from "../paid-calls.js";
 import { type RunnerLedger, runnerLedger } from "./runner-ledger.js";
 import { absorbedProviders } from "../absorbed.js";
+import { isFenced } from "./store-port.js";
+import { ClaimLost } from "./runner.js";
 import { journalEntries } from "./journal-reader.js";
 import { besideHostSpend } from "./metrics.js";
 import { rateOfLimits } from "../run-limits.js";
@@ -894,7 +896,8 @@ export function endLedgerWaits(marginMs: number, flush: (boundMs: number) => Pro
  *  learning end reads them whole to refuse a secret in them); what a stage writes beside them (the run's row, its
  *  summary, the rows a person is shown) is cut by the runner's redactor, which holds the server's secrets the process's
  *  own does not. A stage whose apply throws is held and fails the next commit, as the store would have. */
-export function journalTarget(journal: ReturnType<LoopDeps["journal"]>, cut: HeldRedact, carried: () => Redact | undefined, cap?: PageCap, beforeFinal?: () => Promise<unknown>) {
+export function journalTarget(journal: ReturnType<LoopDeps["journal"]>, cut: HeldRedact, carried: () => Redact | undefined, cap?: PageCap,
+  beforeFinal?: () => Promise<unknown>, refusedTurn?: (conversation: number, data: unknown) => Promise<void>) {
   let staged: unknown;
   /** A final run patch is staged: the commit that lands it clears the run's runner and moves its epoch (run-patch.ts),
    *  after which no write of this claim lands. As the store keeps a stage, one naming a run patch or rows replaces it. */
@@ -920,8 +923,20 @@ export function journalTarget(journal: ReturnType<LoopDeps["journal"]>, cut: Hel
         // commit while the final patch waits flushes, a no-op once nothing is pending.
         if (ending) await beforeFinal?.();
         const seqs: [number, unknown][] = [];
-        const result = await journal.commit(args[0] as never, (index, seq) => void seqs.push([index, seq]), BACKGROUND_CONTEXT);
-        return { result: dataOnly(result), seqs };
+        try {
+          const result = await journal.commit(args[0] as never, (index, seq) => void seqs.push([index, seq]), BACKGROUND_CONTEXT);
+          return { result: dataOnly(result), seqs };
+        } catch (error) {
+          // The child's in-memory handoff dies with it. Keep the refused booking here, before answering
+          // its commit. The child gets no report port and cannot name a run, epoch or session key.
+          if (refusedTurn && (isFenced(error) || error instanceof ClaimLost)) {
+            for (const batch of batches) for (const write of batch) {
+              if (write.type === "entry" && write.value.kind === "runner.turn")
+                await refusedTurn(Number(write.value.conversationId), write.value.data);
+            }
+          }
+          throw error;
+        }
       }
       case "stage": {
         // Cut by the runner's redactor and the run's carried cut both, off the event loop when it is large; the fenced
@@ -3087,7 +3102,15 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
           // it, a record larger than a page in pieces. The channel's end lets go of what it held for the run's process.
           pages = pageCapOf(channel.maxFrame, claim.runId, log);
           channel.expose("store", (method, args) => storeCall(deps.store, method, args, bound, log, pages));
-          channel.expose("journal", journalTarget(loopDeps.journal(claim), cut, () => cut.carried(claim.runId), pages, () => endWaits.forCommit()));
+          channel.expose("journal", journalTarget(loopDeps.journal(claim), cut, () => cut.carried(claim.runId), pages,
+            () => endWaits.forCommit(), async (conversation, data) => {
+              try {
+                await deps.store.modelReports?.refusedTurn?.(claim, conversation, data);
+              } catch {
+                // A store outage must not replace the original fence error.
+                log(`model_report_write_failed run=${claim.runId}`);
+              }
+            }));
           const posts = traced;
           if (posts) channel.expose("trace", (method, args) => posts.post(method, args));
           channel.expose("held", (method, args) => {

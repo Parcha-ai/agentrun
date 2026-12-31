@@ -17,9 +17,12 @@ type Row = { key: string; entry: number; data: ModelReport };
 type Owner = Pick<Claim, "runId" | "epoch" | "runner">;
 export interface ModelReports {
   forRun(runId: string): Promise<Row[]>;
+  /** The runner saw the journal reject this child process's booking. Resolve its session from the stored record. */
+  refusedTurn?(claim: Owner, conversation: number, data: unknown): Promise<void>;
   session(claim: Owner, key: string, log?: (line: string) => void, gone?: AbortSignal): NonNullable<ModelPortOptions["modelReports"]>;
 }
 
+const answered = /^answered(?::(?:filtered|error))?(?::over_hold)?$/;
 const figure = (n: number) => Number.isFinite(n) && n >= 0;
 
 // Copy fields individually, including nested objects. A turn can also carry notes and provider errors.
@@ -31,7 +34,7 @@ function figures(data: ModelReport): ModelReport | undefined {
   if (bookedUsd !== undefined) out.bookedUsd = bookedUsd;
   if (tableUsd !== undefined) out.tableUsd = tableUsd;
   if (data.estimated === true) out.estimated = true;
-  if (typeof rule === "string" && /^answered(?::(?:filtered|error))?(?::over_hold)?$/.test(rule)) out.rule = rule;
+  if (typeof rule === "string" && answered.test(rule)) out.rule = rule;
   if (typeof at === "string" && Number.isFinite(Date.parse(at))) out.at = new Date(at).toISOString();
   if (typeof servedHost === "string" && /^(?=.{1,253}$)[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?$/.test(servedHost)) out.servedHost = servedHost;
   if (data.usage) {
@@ -49,11 +52,15 @@ function figures(data: ModelReport): ModelReport | undefined {
 
 // The last claim whose journal window starts at or before the request owns it.
 // Empty attempts can share a boundary. Never infer ownership from the current epoch.
-async function admission(tx: Tx, { runId, epoch, runner }: Owner, key: string, turn: number) {
+async function admission(tx: Tx, { runId, epoch, runner }: Owner, session: string | number, turn: number) {
   const kind = tx.dialect.jsonText(readableJson(tx.dialect, "record"), ["kind"]);
   const names = await tx.all<{ record: string }>(
     `SELECT record FROM pi_entries WHERE run_id = ? AND conversation_id = 1 AND ${kind} = ? ORDER BY id`, runId, KINDS.sessionKey);
-  const conversation = names.map(row => JSON.parse(row.record).data).find(data => data?.key === key)?.conversation;
+  const sessions = names.map(row => JSON.parse(row.record).data);
+  const key = typeof session === "string" ? session : sessions.find(data => data?.conversation === session)?.key;
+  if (typeof key !== "string" || key === TOOL_SESSION || key === DECISION_SESSION) return;
+  const conversation = sessions.find(data => data?.key === key)?.conversation;
+  if (typeof session === "number" && conversation !== session) return;
   if (!Number.isSafeInteger(conversation) || conversation <= 1) return;
   const requests = await tx.all<{ id: number | string; record: string }>(
     `SELECT id, record FROM pi_entries WHERE run_id = ? AND conversation_id = ? AND ${kind} = ?`, runId, conversation, "runner.request");
@@ -64,7 +71,7 @@ async function admission(tx: Tx, { runId, epoch, runner }: Owner, key: string, t
   if (request.paid || request.plan || request.freeRequest || request.localRequest || typeof request.model !== "string" || request.model.startsWith("decision:")) return;
   const owner = await tx.get<{ runner: string; epoch: number | string }>(
     "SELECT runner, epoch FROM run_attempts WHERE run_id = ? AND journal_from <= ? ORDER BY epoch DESC LIMIT 1", runId, entry);
-  return owner?.runner === runner && Number(owner.epoch) === epoch ? entry : undefined;
+  return owner?.runner === runner && Number(owner.epoch) === epoch ? { key, entry } : undefined;
 }
 
 export function modelReports(db: StoreConnection, now: () => number): ModelReports {
@@ -72,29 +79,35 @@ export function modelReports(db: StoreConnection, now: () => number): ModelRepor
     const rows = await db.all<{ value: string }>("SELECT value FROM settings WHERE key > ? AND key < ?", ...range(runId));
     return rows.map(row => JSON.parse(row.value));
   };
+  const keep = async (claim: Owner, session: string | number, given: ModelReport, log: (line: string) => void) => {
+    const { runId } = claim;
+    const reject = (reason: string) => {
+      log(`model_report_${reason} run=${runId}`);
+      return false as const;
+    };
+    const data = figures(given);
+    if (!data) return reject("invalid");
+    return db.transaction(async tx => {
+      await tx.dialect.lockRow(tx, "runs", "id", runId, "update");
+      if (!await tx.get("SELECT 1 FROM runs WHERE id = ? AND purged_at IS NULL", runId)) return reject("missing");
+      const admitted = await admission(tx, claim, session, data.turn);
+      if (!admitted) return reject("unadmitted");
+      await tx.run("INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?) ON CONFLICT (key) DO NOTHING",
+        keyOf(runId, admitted.key, data.turn), JSON.stringify({ ...admitted, data }), now());
+    }, { full: true });
+  };
   return {
     forRun,
+    async refusedTurn(claim, conversation, given) {
+      const turn = given as ModelReport & { cut?: boolean; stopped?: boolean; givenBack?: boolean; free?: boolean; billing?: string };
+      if (!turn || turn.usd === null || turn.cut || turn.stopped || turn.givenBack || turn.free || turn.billing) return;
+      if (turn.rule !== undefined && (typeof turn.rule !== "string" || !answered.test(turn.rule))) return;
+      await keep(claim, conversation, turn, console.warn);
+    },
     session(claim, key, log = console.warn, gone) {
       const { runId } = claim;
-      const warn = (reason: string) => log(`model_report_${reason} run=${runId}`);
-      const reject = (reason: string) => {
-        warn(reason);
-        return false as const;
-      };
       return {
-        async refused(given) {
-          const data = figures(given);
-          if (!data) return reject("invalid");
-          if (key === TOOL_SESSION || key === DECISION_SESSION) return reject("unadmitted");
-          return db.transaction(async tx => {
-            await tx.dialect.lockRow(tx, "runs", "id", runId, "update");
-            if (!await tx.get("SELECT 1 FROM runs WHERE id = ? AND purged_at IS NULL", runId)) return reject("missing");
-            const entry = await admission(tx, claim, key, data.turn);
-            if (!entry) return reject("unadmitted");
-            await tx.run("INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?) ON CONFLICT (key) DO NOTHING",
-              keyOf(runId, key, data.turn), JSON.stringify({ key, entry, data }), now());
-          }, { full: true });
-        },
+        refused: given => keep(claim, key, given, log),
         async pending() {
           const rows = (await forRun(runId)).filter(row => row.key === key);
           if (!rows.length) return [];
@@ -116,7 +129,7 @@ export function modelReports(db: StoreConnection, now: () => number): ModelRepor
               keyOf(runId, key, turn), ...fence.params, claim.runner);
           }, { full: true });
         },
-        above: () => warn("above_cut"),
+        above: () => log(`model_report_above_cut run=${runId}`),
       };
     },
   };
