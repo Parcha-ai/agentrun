@@ -4,6 +4,7 @@ import assert from "node:assert/strict";
 import { mkdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { after, test } from "node:test";
+import { inspect } from "node:util";
 import { setTimeout as sleep } from "node:timers/promises";
 import { BACKGROUND_CONTEXT as ctx } from "@earendil-works/chord/context";
 import { createModels } from "@earendil-works/pi-ai/models";
@@ -27,11 +28,12 @@ const B = "https://b.test/";
 
 after(() => chrome.close_server());
 
-async function rig(t) {
+/** `tabs`: AGENTRUN_BROWSER_CHILD_TABS as the runner has it (null: unset). */
+async function rig(t, tabs = "1") {
   const dir = await scratch(t);
   const work = join(dir, "run", "work");
   mkdirSync(work, { recursive: true });
-  const env = { [FAUX_ENV]: "faux", [FAUX_BROWSER_ENV]: new URL("./fixtures/faux-browser-tabs.mjs", import.meta.url).pathname, [TOOL_PLANE_ENV]: JSON.stringify({ browser: "browserbase" }), [priceEnvOf("browserbase")]: "0.6", BROWSERBASE_API_KEY: "fake-test-key", BROWSERBASE_PROJECT_ID: "fake-project" };
+  const env = { [FAUX_ENV]: "faux", [FAUX_BROWSER_ENV]: new URL("./fixtures/faux-browser-tabs.mjs", import.meta.url).pathname, [TOOL_PLANE_ENV]: JSON.stringify({ browser: "browserbase" }), [priceEnvOf("browserbase")]: "0.6", BROWSERBASE_API_KEY: "fake-test-key", BROWSERBASE_PROJECT_ID: "fake-project", ...(tabs === null ? {} : { AGENTRUN_BROWSER_CHILD_TABS: tabs }) };
   const lifecycle = hostLifecycle();
   const registry = createRegistry();
   const paid = await toolLedger(5);
@@ -40,7 +42,8 @@ async function rig(t) {
   const { tools } = await browserHostTools(host, ["browser"], { browser: "browserbase" }, hostToolCtxOf({ get harness() { return harness; } }, ctx, new Map(), work));
   const models = createModels();
   models.setProvider(faux.fauxProvider({ models: [{ id: "faux-1" }] }).provider);
-  harness = await Harness.open(new MemoryStorage(), { models, registry, onReport: () => {} }, ctx);
+  const storage = new MemoryStorage();
+  harness = await Harness.open(storage, { models, registry, onReport: () => {} }, ctx);
   t.after(async () => {
     for (const stop of lifecycle.beforeRelease) await stop(harness)?.catch(() => undefined);
     await harness.close(ctx).catch(() => undefined);
@@ -62,7 +65,9 @@ async function rig(t) {
   const read = async (child) => (await call(child, "browser_read", { what: "url" })).match(/https:\/\/[a-z]+\.test\/|about:blank/g)?.at(-1);
 
   const end = async (child) => { for (const ended of lifecycle.childEnded) await ended(harness, child); };
-  return { harness, lifecycle, call, goto, read, end };
+  /** Whether anything the run stored names a caller of its browser. */
+  const callersKept = () => /\bcallers\b/.test(inspect(storage, { depth: Infinity, maxStringLength: Infinity, maxArrayLength: Infinity }));
+  return { harness, lifecycle, call, goto, read, end, callersKept };
 }
 
 // First: the one fake Chrome's first tab, the lead's, must not have been used.
@@ -88,13 +93,14 @@ test("a sub-agent that only finishes leaves the run's session, and the last one'
 });
 
 test("a CLI run's sub-agents each browse in a tab of their own, in the run's one session, and one that ends closes its tab", { timeout: 60_000 }, async (t) => {
-  const { goto, read, end } = await rig(t);
+  const { goto, read, end, callersKept } = await rig(t);
   await goto(undefined, HOME);
   await goto("child-a", A);
   await goto("child-b", B);
   assert.equal(await read("child-a"), A);
   assert.equal(await read("child-b"), B);
   assert.equal(await read(undefined), HOME);
+  assert.ok(callersKept());
 
   await end("child-a");
   assert.deepEqual(chrome.addresses(), [B, HOME].sort());
@@ -110,4 +116,21 @@ test("a sub-agent written to again before its end was carried out keeps its tab"
   await Promise.all(ending);
   assert.ok(chrome.addresses().includes("https://c.test/"), "its page is there");
   assert.equal(await read("child-c"), "https://c.test/");
+});
+
+test("with the setting unset a CLI run's sub-agents share the run's one tab, and none is closed as one ends", { timeout: 60_000 }, async (t) => {
+  const { lifecycle, goto, read, end, callersKept } = await rig(t, null);
+  const before = chrome.addresses().length;
+  await goto(undefined, HOME);
+  await goto("child-a", A);
+  const open = chrome.addresses();
+  assert.ok(open.length <= before + 1, `one tab for the run: ${open}`);
+  await goto("child-b", B);
+  assert.equal(chrome.addresses().length, open.length, "another sub-agent opens no tab");
+  for (const who of ["child-a", "child-b", undefined]) assert.equal(await read(who), B, `${who ?? "the lead"} reads the page the last one opened`);
+  assert.deepEqual([lifecycle.childBegan, lifecycle.childEnded], [[], []], "the browser hears of no sub-agent");
+  await end("child-a");
+  assert.equal(chrome.addresses().length, open.length);
+  assert.equal(await read("child-b"), B);
+  assert.equal(callersKept(), false, "the session's record names no caller");
 });

@@ -4200,6 +4200,10 @@ A variable gives the provider's price in US dollars an hour (a contract rate; th
 or a variable that is not a non-negative decimal, has no price: its time is booked as an unknown cost, and under a cap
 every browser call is refused. Under a cap the browser's time is held before it runs (see [Spend cap](#spend-cap)).
 
+Every sub-agent of a Codex or Claude Code run uses the run's one browser session. With `AGENTRUN_BROWSER_CHILD_TABS=1` on
+the runners, each browses in a tab of its own there, which closes when its work is done; unset, they share the one tab.
+Set it on all runners of a store together.
+
 #### The browser's live view
 
 The owner watches a run's browser live from the console, and takes it over: the same view for every vendor (pi-browser's
