@@ -875,7 +875,7 @@ describe('live', { concurrency: true }, () => {
         const clock = host?.quiet || host?.waits ? manualClock() : undefined;
         // A silent host's model writes its script again, for the second silence. Where Codex gives up by itself it asks once
         // more before the harness ends it, so that answer may be spent on the app-server that goes.
-        const silent = host?.quiet || what.startsWith('a host that never');
+        const silent = host?.quiet || /^a host that (never|closes its stdin)/.test(what);
         const script = host?.script ?? LOOKUP_JS;
         const ending = turn({ model: 'gpt-6-sol', script, ...(silent ? { more: [script, script] } : {}), run: { ...binDir(name, body), ...(clock ? { clock } : {}) }, ...(host?.waitOn ? { waitOn: host.waitOn } : {}) });
         for (let silence = 0; host?.quiet && silence < 2; silence++) {

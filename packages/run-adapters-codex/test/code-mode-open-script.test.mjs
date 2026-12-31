@@ -22,13 +22,13 @@ const charged = (n) => exec(`call_${n}`, `text(await tools.lookup({ q: ${JSON.st
 const OPEN = '// @exec: {"yield_time_ms": 200}\ntext(await tools.lookup({ q: "hold" }));';
 
 /** A turn whose model answers its request `k` with `answers[k]`: `lookup` is a `never` tool, its "hold" call out until the
- *  model is asked again. The model's second answer comes once `ran` calls have run. */
-async function turn(t, answers, { ran = 1 } = {}) {
+ *  model has been asked `holds` times more. The model's second answer comes once `ran` calls have run. */
+async function turn(t, answers, { ran = 1, holds = 1 } = {}) {
   const held = Promise.withResolvers();
   const logs = [];
   const w = world(t, CODE, async (_who, k) => {
     if (k === 1) await until(() => w.ran.length >= ran);
-    if (k >= 1) held.resolve();
+    if (k >= holds) held.resolve();
     return answers[k] ?? [words('done')];
   }, { subagents: false, call: async ({ q }) => (q === 'hold' ? held.promise.then(() => 'held') : `found ${q}`), more: { log: (message) => logs.push(message) } });
   const session = await w.open_();
@@ -60,7 +60,7 @@ test("a never call whose script cannot be known is declined, naming the open scr
     [exec('call_open', OPEN), charged('second'), exec('call_third', busy)],
     [wait('call_wait', '1', { terminate: true })],
     [charged('again')],
-  ]);
+  ], { holds: 2 }); // Out until the script is terminated: it can't end by itself first.
   const said = told('call_second');
   assert.match(said, /Not run: the script in cell 1 is still open/, said);
   assert.match(said, /call wait with cell_id \\+"1\\+"/, said);
