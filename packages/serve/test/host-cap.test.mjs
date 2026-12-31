@@ -1,6 +1,5 @@
 // A run's cap in its host's own dollars (host_cap, hostcap/1): who may send it, what it must be, that no read answers it,
 // that the run's own cap and cost are the same with and without it, and the cap and rate that stand after raises.
-import {} from "./store-helpers.mjs";
 import assert from "node:assert/strict";
 import { readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -9,6 +8,7 @@ import { centsDown, centsUp, hostCapOf, moneyOf, raisedWords, refusalMoney } fro
 import { launchBody, readLaunchBody } from "../dist/run-launch.js";
 import { runnerLedger } from "../dist/runner/runner-ledger.js";
 import { turnPolicy } from "../dist/runner/turn-limits.js";
+import { serverStoreOnTarget } from "./store-target.mjs";
 import { agent, follow, scratch, serve } from "./support.mjs";
 
 const raise = (capUsd, host_cap, refused = null) => ({ kind: "raise", body: { capUsd, ...(host_cap ? { host_cap } : {}) }, refused });
@@ -74,6 +74,7 @@ test("the launch keeps it and reads it back; a raised run's follow-up names no s
 });
 
 test("a start and a raise take it from the host alone, checked; no read answers it, and the run's own cap and cost are as without it", { timeout: 180_000 }, async (t) => {
+  await serverStoreOnTarget();
   const server = await serve(t);
   const { api } = server;
   assert.equal((await api("POST", "/agents", agent("asks", { tools: ["ask_person"] }))).status, 201);
@@ -124,6 +125,7 @@ test("neither figure is in a run's environment or its files", { timeout: 180_000
 });
 
 test("a raise takes it beside a cap or budgets, and a raise sent twice counts once", { timeout: 60_000 }, async (t) => {
+  await serverStoreOnTarget();
   const server = await serve(t, { runner: false });
   const { api } = server;
   assert.equal((await api("POST", "/agents", agent("raised"))).status, 201);
@@ -218,6 +220,7 @@ for (const [kind, launch, commands, expected] of [
 
 test("a run in its own process pauses in host dollars and resumes at the named raise", { timeout: 180_000 }, async t => {
   const faux = new URL("./fixtures/faux-output-priced.mjs", import.meta.url).pathname;
+  await serverStoreOnTarget();
   const { api } = await serve(t, { faux, childRuns: {} });
   assert.equal((await api("POST", "/agents", agent("words"))).status, 201);
   const { run_id } = (await api("POST", "/agents/words/runs", { input: { content: "Write one.md" }, max_cost_usd: 0.05, host_cap: { usd: 0.1, rate: 2 } })).body;
