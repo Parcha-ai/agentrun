@@ -5,9 +5,9 @@ import { after, test } from "node:test";
 import { registerHarnessConformance } from "../dist/runner/conformance/harness.js";
 import { closeOpenSessions } from "./conformance-pi-adapter.mjs";
 import { dispatchAdapterSubject } from "./conformance-dispatch-adapter.mjs";
-import { PG_URL } from "./store-target.mjs";
+import { askedPgUrl } from "./store-target.mjs";
 
 // On the test Postgres when AGENTRUN_TEST_PG_URL names one, handed to the suite by hand; else SQLite.
-registerHarnessConformance(dispatchAdapterSubject, { test, storeUrl: PG_URL });
+registerHarnessConformance(dispatchAdapterSubject, { test, storeUrl: askedPgUrl() });
 // The crash cases' frozen loops never close their sessions: their model proxies close here, so the file can exit.
 after(closeOpenSessions);
