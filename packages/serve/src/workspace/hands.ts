@@ -103,10 +103,10 @@ export function processesOf(processes: Processes, commandEnv?: CommandEnv, link 
 /** The run's hands over `workspace`: its files, its shell with `env` for at most `maxExecS` a command, and the
  *  computer's processes when it has one (`processes`, the attached Workspace's); `prelude`, shell text each command runs
  *  after (the folder's links, and a bash policy's). */
-export function handsOf(workspace: Workspace, options: { readonly maxExecS: number; readonly env: Readonly<Record<string, string>>; readonly processes?: Processes; /** Shell text run before each command (run-tools.ts: the folder's links, and a bash policy's). */ readonly prelude?: string; /** The part of `prelude` a background command runs after too (folder-link.ts linkScript). */ readonly link?: string; /** The text only this run's background commands have (processesOf). */ readonly own?: string; /** Each command's network (a bash policy's on Archil's exec: run-tools.ts). */ readonly network?: "deny"; /** Each command's environment from `env`, and each background process's from none, asked as it starts (runner/operator-github.ts). */ readonly commandEnv?: CommandEnv }): Hands {
+export function handsOf(workspace: Workspace, options: { readonly maxExecS: number; readonly env: Readonly<Record<string, string>>; readonly processes?: Processes; readonly commandSeconds?: number; /** Shell text run before each command (run-tools.ts: the folder's links, and a bash policy's). */ readonly prelude?: string; /** The part of `prelude` a background command runs after too (folder-link.ts linkScript). */ readonly link?: string; /** The text only this run's background commands have (processesOf). */ readonly own?: string; /** Each command's network (a bash policy's on Archil's exec: run-tools.ts). */ readonly network?: "deny"; /** Each command's environment from `env`, and each background process's from none, asked as it starts (runner/operator-github.ts). */ readonly commandEnv?: CommandEnv }): Hands {
   return {
     maxExecS: options.maxExecS,
-    ...(options.processes ? { processes: processesOf(options.processes, options.commandEnv, options.link, options.own) } : {}),
+    ...(options.processes ? { processes: processesOf(options.processes, options.commandSeconds ? undefined : options.commandEnv, options.link, options.own) } : {}),
     async stat(path) {
       const stat = await workspace.stat(path);
       return stat === undefined ? undefined : { kind: kindOf(stat), size: stat.size, mtimeMs: stat.mtimeMs };

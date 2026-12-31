@@ -239,6 +239,8 @@ export async function runAndRevision(deps: Pick<AdapterSpecDeps, "store" | "clai
  *  agent and run reads, and the live-viewer seam the browser tool writes through), the data directory a Mode 1 run folder
  *  sits in, the model route, and the key the live-viewer tokens are sealed under. One per runner, not per claim. */
 export interface AdapterSpecDeps extends DirectDeps {
+  /** In a run process, record only values received from its runner. */
+  readonly knownToRunner?: (values: string[]) => void;
   readonly childIsolation?: "uid" | "process";
   /** In a run's own process: the folder its runner laid for the claim's harness (ChildInit.harnessFolder). */
   readonly harnessFolder?: string;
@@ -1102,7 +1104,7 @@ async function adapterSpec(launch: RunLaunch, run: AdapterRun, given: AdapterSpe
   const onepassword = await onepasswordAtClaim;
   // None on a machine somebody else made, whose owner reads every command's environment.
   const commandEnv = commandGrants && !existing ? withRunToken(github?.commandEnv, onepassword) : undefined;
-  const tools = await runTools(ws.workspace, computer.computer, { mode, noExec, context, skills: skillTexts, mark, ...(commandEnv ? { commandEnv } : {}), ...(agentless ? { agentless: true } : {}), ...(run.signal ? { signal: run.signal } : {}), ...(claimSignal ? { stopped: claimSignal } : {}), ...(run.endCut ? { endCut: run.endCut } : {}), ...(computer.hold ? { hold: computer.hold } : {}), ...(bashPolicy === undefined ? {} : { bashPolicy }), ...(computer.replaced ? { replaced: true } : {}) });
+  const tools = await runTools(ws.workspace, computer.computer, { ...(launch.commandSeconds ? { commandSeconds: launch.commandSeconds } : {}), mode, noExec, context, skills: skillTexts, mark, ...(commandEnv ? { commandEnv } : {}), ...(agentless ? { agentless: true } : {}), ...(run.signal ? { signal: run.signal } : {}), ...(claimSignal ? { stopped: claimSignal } : {}), ...(run.endCut ? { endCut: run.endCut } : {}), ...(computer.hold ? { hold: computer.hold } : {}), ...(bashPolicy === undefined ? {} : { bashPolicy }), ...(computer.replaced ? { replaced: true } : {}) });
   lost = () => backgroundLost(tools.hands);
   // A bash at the disk gets no 1Password token (workspace/run-tools.ts): a run with nothing else to hand hands nothing.
   const tokenHanded = tools.shell !== "local" || computerRuns(tools.computer);
@@ -1153,6 +1155,7 @@ async function adapterSpec(launch: RunLaunch, run: AdapterRun, given: AdapterSpe
   // after a crash among them, and held by the run's one redactor. Its model routes read it alone; its tools never do.
   // A run that starts on the server's key holds the claim's key holder too: a message's first key reaches its next request.
   const runKey = await claimModelKey({ store: deps.store, sealKey: deps.sealKey, env: deps.env }, claim.runId);
+  if (launch.commandSeconds) runKey?.watch(value => deps.knownToRunner?.([value]));
   const keyed = keyedAtClaim(runKey);
   if (keyed) withoutModelKeys(toolEnv);
   if (runKey) holdRunKey(cut, runKey);
@@ -1689,6 +1692,9 @@ async function adapterSpec(launch: RunLaunch, run: AdapterRun, given: AdapterSpe
     // A computer that replaced an earlier claim's: the model is told once, on its next request (the loop's computer note).
     ...(computer.replaced ? { computerNote: computerReplacedNote(computer.replaced) } : {}),
     ...(computer.savedWhole === undefined ? {} : { savedWhole: computer.savedWhole }),
+    ...(computer.carriedCommands ? { carriedCommands: computer.carriedCommands } : {}),
+    ...(computer.missed ? { missed: computer.missed } : {}),
+    ...(computer.keepCommands ? { keepCommands: computer.keepCommands } : {}),
     ...(computer.lookAtLeft ? { lookAtLeft: computer.lookAtLeft } : {}),
     // A computer that reaches less than the internet: the model is told once in the run, on its first request, where it
     // reaches (nowhere, or the hosts of its list).

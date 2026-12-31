@@ -386,7 +386,8 @@ function thisServers(provider: ComputerProvider, store: JanitorDeps["store"], ou
     if (!settings) return false;
     const row = keptOf(await settings.get(keptKeyOf(run.id)).catch(() => undefined));
     if (!row || row.ending || row.ended || row.id !== info.ref.id || !(await keptPastEnd(settings, run, run.id, row))) return false;
-    return (await store.sealedKeys.clock()) < row.until;
+    // Command leases are taken only by the kept pass, which also records the wake.
+    return !!row.commands || (await store.sealedKeys.clock()) < row.until;
   };
   const recoverTerminal = terminalRecovery ? async (info: ComputerInfo): Promise<boolean> => {
     if (scopedList && candidates.size > 0) return false;
@@ -702,7 +703,7 @@ export async function sweepKeptComputers(deps: Pick<JanitorDeps, "computers" | "
   const revokeMount = keptMountRevoke({ settings, sealedKeys: store.sealedKeys, env: deps.env, sealKey: deps.sealKey, ...(deps.mountControl ? { mountControl: deps.mountControl } : {}), ...(deps.log ? { log: deps.log } : {}) }, async () => now, secrets);
   const providerOf = keptProviders(deps, secrets);
   const bound = deps.deleteMs === undefined ? {} : { deleteMs: deps.deleteMs };
-  const kept = await sweepKept({ settings, runs: store.runs, now, providerOf, log: deps.log, deleted: (provider, id) => writes.ended(provider, id), revokeMount, ...bound, ...(store.runners ? { runners: store.runners } : {}), ...(deps.self ? { self: deps.self } : {}), ...(deps.only === undefined ? {} : { only: deps.only }) });
+  const kept = await sweepKept({ store: store as Store, settings, runs: store.runs, now, providerOf, log: deps.log, deleted: (provider, id) => writes.ended(provider, id), revokeMount, ...bound, ...(store.runners ? { runners: store.runners } : {}), ...(deps.self ? { self: deps.self } : {}), ...(deps.only === undefined ? {} : { only: deps.only }) });
   if (deps.only !== undefined) return kept;
   // The removes a claim that kept nothing left at its end (mount-revoke-left.ts), by the same remove, its give-up and its
   // bound, so one Archil does not answer never holds the pass from its provider sweep and its next wake.

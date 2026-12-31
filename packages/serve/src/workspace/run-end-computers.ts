@@ -1,3 +1,4 @@
+import { clearReasons } from "./command-watch.js";
 // A run's computers at its end: once the run is over, whatever ended it, no computer any of its claims made is left
 // running. A claim lets go of its own computer at its end, and of every earlier claim's before it makes its own
 // (computer-for-claim.ts releaseOlderClaims). A later claim that ends before that point (its computer refused or its
@@ -319,6 +320,7 @@ export function runEndComputers(deps: RunEndComputersDeps): (claim: Pick<Claim, 
     const agentId = (await store.runs.get(runId))?.agentId;
     if (agentId === undefined || !(await keptUnsaved(store.settings, { agentId, runId }, kept))) return;
     log(unsavedKeepOver(runId, kept, "gone", await store.sealedKeys.clock().catch(() => Date.now())));
+    await clearReasons(store.settings, runId, kept);
     await store.settings.remove(unsavedKeepKeyOf(agentId, runId));
   };
   /** The run's kept computer its end leaves for its next message (keptPastEnd), its time still ahead. A read that

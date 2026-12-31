@@ -1760,7 +1760,11 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
       return learnsWorkflows(revision.kind, learnedFlows) ? learnedDecisionKeys(keys, learnedFlows, (provider) => asked.has(provider)) : {};
     },
     // The claim's own run's key alone (its launch, as the runner reads it), whatever run the process would name.
-    runModelKey: () => openRunModelKey(keys, claim.runId),
+    runModelKey: async () => {
+      const model = await openRunModelKey(keys, claim.runId);
+      if (launch.commandSeconds && model) cut.hold([model.key]);
+      return model;
+    },
     // The claim's own run's 1Password token alone, held in the runner's redactor for the run before the process gets it.
     runOnePassword: async () => {
       const token = await (reads.onepassword ?? claimRunToken(claim, { runs: store.runs, sealKey }));

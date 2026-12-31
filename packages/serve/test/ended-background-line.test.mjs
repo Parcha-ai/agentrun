@@ -152,14 +152,14 @@ const PI = { input: { content: "Work." }, title: "t", place: { mode: "runner" },
 const CODEX = { input: { content: "Work." }, title: "t", place: { mode: "runner" }, harness: "codex", model: { provider: "openai", modelId: "gpt-6.1-sol" } };
 const endedRows = (rows) => rows.filter((row) => row.kind === "phase" && ENDED_RE.test(row.summary ?? ""));
 
-async function piRun(t, script, { fetchWrap } = {}) {
-  const run = await opened(t, { tools: ["bash", "bash_background"] }, PI);
+async function piRun(t, script, { fetchWrap, commandSeconds } = {}) {
+  const run = await opened(t, { tools: ["bash", "bash_background"] }, { ...PI, command_seconds: commandSeconds });
   const requests = [];
   const origin = scriptedOrigin(script, requests);
   const fetch = fetchWrap ? fetchWrap(origin, run) : origin;
   const route = { model: "claude-sonnet-5.5", provider: { api: "anthropic-messages", origin: "https://route.invalid", credential: () => "not-a-secret" }, fetch };
   const deps = { env: {}, data: run.dir, journal: (claim) => run.store.journal(claim), store: run.store, sealKey: SEAL_KEY, routeOf: async () => route, computerForClaim: claimComputer, computerDeps: run.computerDeps };
-  run.runners.push(startRunner({ store: run.store, name: "runner-a", ...TIMING, onEvent: run.onEvent, createLoop: createAdapterLoop((claim, run_) => adapterRunSpecFromLaunch(PI, run_, deps, claim)) }));
+  run.runners.push(startRunner({ store: run.store, name: "runner-a", ...TIMING, onEvent: run.onEvent, createLoop: createAdapterLoop((claim, run_) => adapterRunSpecFromLaunch({ ...PI, commandSeconds }, run_, deps, claim)) }));
   const row = await run.settled();
   const rows = await run.timeline();
   return { ...run, row, rows, view: await run.served() };
@@ -480,4 +480,26 @@ test("child host (pi): capture failing after background commands were ended stil
   assert.equal(receipts[0].checkpoint.status, "uncertain");
   assert.equal(receipts[0].checkpoint.stage, "sync");
   assert.deepEqual(Object.keys(receipts[0].checkpoint).sort(), UNCERTAIN_KEYS, "stored checkpoint holds no new field");
+});
+
+test("a completed turn leaves its background command running until its exit", async t => {
+  const run = await piRun(t, [
+    { call: "bash_background", args: { command: "sleep 2 && echo done" } },
+    { say: "working" },
+  ], { commandSeconds: 60 });
+  assert.equal(run.row.state, "ended");
+  assert.equal(answerOf(run.rows), "working");
+  assert.deepEqual(endedRows(run.rows), []);
+  assert.equal(run.docker.held.size, 1);
+  assert.ok(run.view.command_running?.until);
+  assert.equal(run.view.files_writing, true);
+  const { lookCommands } = await import("../dist/workspace/command-watch.js");
+  await until(async () => {
+    await lookCommands(run.store.settings, RUN);
+    return (await run.server.triggers.list("agent-1")).length;
+  }, "the run's wake", 8000);
+  const [wake] = await run.server.triggers.list("agent-1");
+  assert.match(wake.target.wake.reason, /exited with code 0/);
+  assert.equal(run.docker.held.size, 0);
+  assert.equal((await run.served()).command_running, undefined);
 });

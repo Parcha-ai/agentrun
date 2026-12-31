@@ -1,3 +1,4 @@
+import { type Commands, clearReasons, reasonsFor, recoverCommands } from "./command-watch.js";
 // A desktop, a phone or a sandbox kept through its run's park. A run's own computer goes with its claim, and a park
 // releases the claim; so a run that parked for a person (a tool's approval, a cap raise, a question) would resume on a new
 // machine, with nothing the agent set up on the old one. Instead, the claim that parks keeps a desktop, a phone or a
@@ -268,6 +269,7 @@ async function unsavedNoteOf(settings: Pick<KeptSettings, "get" | "all">, run: P
  *  message opened it again. Such a keep ends at its own time, as any keep does. A read that fails answers false. */
 export async function keptPastEnd(settings: Pick<KeptSettings, "get">, run: RunRow | undefined, runId: string, kept: Kept): Promise<boolean> {
   if (!run || run.purgedAt != null || run.startedAt !== kept.started) return false;
+  if ((run.state === "ended" || run.state === "running") && Object.keys(await reasonsFor(settings, runId, kept) || {}).length) return true;
   const stopped = run.state === "stopped" && run.outcome === "stopped";
   if ((stopped || (run.state === "running" && run.runner === null)) && (await parkedAtCap(settings, runId, kept))) return true;
   return (stopped || run.state === "running" || run.state === "ended") && keptUnsaved(settings, { agentId: run.agentId, runId }, kept);
@@ -295,6 +297,7 @@ export type Untold = { readonly conversation?: string; readonly words: string };
  *  not have finished, or a later claim went on without it and left it to its runner to end (restoreKept, keepKept);
  *  `ended`: it is gone. Either way no claim takes it. */
 export type Kept = {
+  readonly commands?: Commands;
   readonly provider: string;
   readonly kind: "desktop" | "phone" | "sandbox";
   readonly id: string;
@@ -423,7 +426,8 @@ export function keptOf(value: unknown): Kept | undefined {
   if (started !== undefined && (typeof started !== "number" || !Number.isSafeInteger(started))) return undefined;
   if (untold !== undefined && !(Array.isArray(untold) && untold.every((one) => typeof one?.words === "string" && (one.conversation === undefined || typeof one.conversation === "string")))) return undefined;
   // In the order rowOf writes them: a row read back compares as the text written.
-  const held = { ...(typeof started === "number" ? { started } : {}), ...(folder === undefined ? {} : { folder: folder as MountKind }), ...(typeof disk === "string" ? { disk } : {}), ...(typeof region === "string" ? { region } : {}), ...(typeof daemon === "string" ? { daemon } : {}), ...(typeof methods === "string" ? { methods } : {}), ...(typeof runner === "string" && typeof incarnation === "string" ? { runner, incarnation } : {}), ...(holder ? { from: { runner: holder.runner as string, incarnation: holder.incarnation as string } } : {}), ...(untold === undefined ? {} : { untold: untoldOf(untold) }) };
+  const commands = (value as Kept).commands;
+  const held = { ...(commands ? { commands } : {}), ...(typeof started === "number" ? { started } : {}), ...(folder === undefined ? {} : { folder: folder as MountKind }), ...(typeof disk === "string" ? { disk } : {}), ...(typeof region === "string" ? { region } : {}), ...(typeof daemon === "string" ? { daemon } : {}), ...(typeof methods === "string" ? { methods } : {}), ...(typeof runner === "string" && typeof incarnation === "string" ? { runner, incarnation } : {}), ...(holder ? { from: { runner: holder.runner as string, incarnation: holder.incarnation as string } } : {}), ...(untold === undefined ? {} : { untold: untoldOf(untold) }) };
   if (ended === true) return { provider, kind, id, name, epoch, until, ...held, ended: true };
   if (ending === true) return { provider, kind, id, name, epoch, until, ...held, ending: true };
   return { provider, kind, id, name, epoch, until, ...held, ...(typeof taking === "number" ? { taking } : {}), ...(taker === undefined ? {} : { taker: takerOf(taker as KeptTaker) }) };
@@ -440,8 +444,9 @@ const untoldOf = (untold: readonly Untold[]): readonly Untold[] => untold.map(({
 
 /** The row as written: its fields in one order, so a compare-and-set reads the same text. Marked ending or ended, it
  *  is no claim's take any more. */
-const rowOf = (kept: Kept, state?: "ending" | "ended"): Kept => ({
+export const rowOf = (kept: Kept, state?: "ending" | "ended"): Kept => ({
   provider: kept.provider, kind: kept.kind, id: kept.id, name: kept.name, epoch: kept.epoch, until: kept.until,
+  ...(kept.commands ? { commands: kept.commands } : {}),
   ...(kept.started === undefined ? {} : { started: kept.started }),
   ...(kept.folder === undefined ? {} : { folder: kept.folder }),
   ...(kept.disk === undefined ? {} : { disk: kept.disk }),
@@ -811,6 +816,7 @@ export type KeptSweep = { readonly ended: readonly string[]; readonly failed: re
  * That runner's own timer, or its janitor, ends it; once it is gone the row is ended here as any other. Never throws.
  */
 export async function sweepKept(deps: {
+  readonly store?: Store;
   readonly settings: KeptSettings;
   readonly runs: Pick<Store["runs"], "get">;
   /** Now on the store's clock, the one each row's `until` is stamped on (Kept.until). */
@@ -878,7 +884,7 @@ export async function sweepKept(deps: {
         continue;
       }
       const deleteMs = deps.deleteMs ?? KEPT_DELETE_MS;
-      const deleted = await endKept(deps.settings, runId, kept, () => endedOrRevoked(
+      const destroy = () => endedOrRevoked(
         () => bounded(deleteMs, (async () => {
           if (await deleteKept(provider, kept)) await deps.deleted?.(kept.provider, kept.id);
         })()),
@@ -887,7 +893,11 @@ export async function sweepKept(deps: {
           const cut = new AbortController();
           await bounded(deleteMs, Promise.resolve(deps.revokeMount?.(runId, kept, cut.signal))).finally(() => cut.abort(new Error("the janitor's bound on the remove passed")));
         },
-      ));
+      );
+      const deleted = kept.commands && deps.store
+        ? await recoverCommands(deps.store, runId, kept, deps.now, destroy)
+        : await endKept(deps.settings, runId, kept, destroy);
+      if (deleted && !kept.commands) await clearReasons(deps.settings, runId, kept);
       if (deleted) ended.push(kept.name);
       if (deleted && unsaved !== undefined) {
         deps.log?.(unsavedKeepOver(runId, kept, "gone", deps.now));

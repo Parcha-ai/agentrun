@@ -34,6 +34,7 @@ export const LEASE_MS = 8 * MINUTE;
 /** A vendor's account with one kind of sandbox, whose folder is `root`; `calls` holds each create and delete. */
 export function vendor(root, more) {
   const computer = fakeComputer(root, more);
+  Object.assign(computer.overrides, more?.overrides);
   const held = new Map();
   const calls = [];
   // The fake has no tar: a push into a new computer is taken as landed, and a new folder is read by this host's.
@@ -81,7 +82,7 @@ async function sayLost(store, claim) {
 /** A run on a synced sandbox over the store, handed `key` for its tools where given, whose disk refuses every write while `disk.away`. `turn(runner)`: a claim of
  *  the run and its computer, with `run` its row's changes; `end(turn, patch)`: its last save, what a run's end does next
  *  where that failed (final-sync.ts, spec-holds.ts), the end's commit, and the runner's work after it. */
-export async function unsavedRun(t, { programs, keepsUnsaved = true, watchMs, prices = PRICES, key, gpu } = {}) {
+export async function unsavedRun(t, { programs, commandSeconds, redact, worker, keepsUnsaved = true, watchMs, prices = PRICES, key, gpu } = {}) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "agentrun-unsaved-")));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   mkdirSync(join(root, "work"));
@@ -105,11 +106,11 @@ export async function unsavedRun(t, { programs, keepsUnsaved = true, watchMs, pr
   const providers = { daytona: () => account.provider };
   const turn = async (runner, runId = "run-1", agentId = "agent-1") => {
     if (!(await store.agents.get(agentId))) await store.agents.create({ id: agentId, name: agentId }, { id: `${agentId}-rev`, kind: "agentic", body: { instructions: "Answer.", computer: { kind: "sandbox", provider: "daytona" } } });
-    if (!(await store.runs.get(runId))) await store.runs.create({ id: runId, agentId, revisionId: `${agentId}-rev` }, { body: launchBody({ input: { content: "Answer." }, title: "Answer", place: { mode: "runner" } }), ...(key ? { sealed: sealRunLaunch(sealKey, runId, { keys: { TOOL_KEY: key } }) } : {}) });
+    if (!(await store.runs.get(runId))) await store.runs.create({ id: runId, agentId, revisionId: `${agentId}-rev`, ...worker }, { body: launchBody({ input: { content: "Answer." }, title: "Answer", place: { mode: "runner" } }), ...(key ? { sealed: sealRunLaunch(sealKey, runId, { keys: { TOOL_KEY: key } }) } : {}) });
     const claim = await store.claim(runId, runner, { leaseMs: LEASE_MS });
     const { startedAt } = await store.runs.get(runId);
-    const got = await computerForClaim({ runId, agentId, claim, epoch: claim.epoch, server, startedAt, computer: { kind: "sandbox", provider: "daytona" }, holder: { runner, incarnation: `${runner}-1` } }, store, {
-      mode: 2, kinds: KINDS, sealKey, providers, spec: () => ({ image: "agentrun/computer:test", lifetimeMs: MINUTE, network: "none" }),
+    const got = await computerForClaim({ runId, agentId, claim, epoch: claim.epoch, server, startedAt, commandSeconds, computer: { kind: "sandbox", provider: "daytona" }, holder: { runner, incarnation: `${runner}-1` } }, store, {
+      mode: 2, kinds: KINDS, sealKey, providers, redact, spec: () => ({ image: "agentrun/computer:test", lifetimeMs: MINUTE, network: "none" }),
       workspace: archilWorkspace(disk, runKey("acme", runId)), check: { readBackOf, epoch: claim.epoch }, revokeMount: async () => void revoked.push(runId), inheritMount: () => {}, startNow: true, now: () => clock.now, log: (line) => log.push(line), hadComputer: async () => claim.epoch > 1, close: runnerCloseOf(new AbortController().signal), ...(keepsUnsaved ? { keepsUnsaved } : {}),
       ...(prices ? { spec: () => ({ image: "agentrun/computer:test", lifetimeMs: MINUTE, network: "none", cpus: 2, memoryMb: 4096, ...(gpu ? { gpu } : {}) }), compute: { ledger: ledgerOf(admitted), env: prices } } : {}),
     });
@@ -130,7 +131,7 @@ export async function unsavedRun(t, { programs, keepsUnsaved = true, watchMs, pr
     await ended({ runId: claim.runId, epoch: claim.epoch, startedAt });
     return kept;
   };
-  const sweep = () => sweepKept({ settings: store.settings, runs: store.runs, now: clock.now, providerOf: async () => account.provider, log: (line) => log.push(line) });
+  const sweep = () => sweepKept({ store, settings: store.settings, runs: store.runs, now: clock.now, providerOf: async () => account.provider, log: (line) => log.push(line) });
   /** The time of its computers that its turns booked, as `[from, to]`, a stretch each. */
   const booked = () => admitted.flatMap((id) => { const at = /@(\d+)-(\d+)#\d+$/.exec(id); return at ? [[Number(at[1]), Number(at[2])]] : []; });
   /** What a save out of a kept computer has of `runner` (kept-save.ts). */
@@ -145,7 +146,7 @@ export async function unsavedRun(t, { programs, keepsUnsaved = true, watchMs, pr
   const entries = async (runId = "run-1") => (await journalEntries(store.readJournal(runId), BACKGROUND_CONTEXT)).slice().sort((a, b) => Number(a.id) - Number(b.id));
   const text = (path, runId = "run-1") => { const at = disk.files.get(`${runKey("acme", runId)}/${path}`); return at && Buffer.from(at).toString(); };
   const notes = async () => (await store.settings.all({ prefix: "computer_unsaved" })).map(({ key }) => key);
-  return { account, booked, notes, saves, text, clock, disk, end, entries, lines, log, revoked, row: (runId = "run-1") => readKept(store.settings, runId), store, sweep, turn };
+  return { sealKey, account, booked, notes, saves, text, clock, disk, end, entries, lines, log, revoked, row: (runId = "run-1") => readKept(store.settings, runId), store, sweep, turn };
 }
 
 /** A run kept for its files, its next message's claim begun while the disk answers no write: `land()` lets them through. */

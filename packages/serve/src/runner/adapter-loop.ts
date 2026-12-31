@@ -394,6 +394,9 @@ export interface AdapterRunSpec {
    *  new message (loop/computer-notes.ts), with the server's row (COMPUTER_NOTE). Absent: the computer is the run's first,
    *  or the same one. */
   readonly computerNote?: string;
+  readonly keepCommands?: (told: readonly string[]) => Promise<boolean>;
+  readonly carriedCommands?: () => Promise<{ expired: string[]; told: string[] }>;
+  readonly missed?: { commands: string[]; words: string }[];
   /** The kept computer this claim took back and saved whole (ClaimComputer.savedWhole): what the run's root says of a copy
    *  out of it that did not land is taken back as the claim starts (final-sync.ts landedNote). */
   readonly savedWhole?: string;
@@ -4590,7 +4593,10 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
             if (looking) return;
             looking = true;
             try {
-              const ends = await lookBackground(hands, toldNow, backgroundAhead(deps.redact.heldValues?.() ?? []));
+              const carried = await spec.carriedCommands?.();
+              for (const key of carried?.told ?? []) toldNow.add(key);
+              const found = await lookBackground(hands, toldNow, backgroundAhead(deps.redact.heldValues?.() ?? []));
+              const ends = found?.map(end => carried?.expired.includes(end.key) ? { ...end, how: "stopped at its time limit" } : end);
               showTasks();
               // One a person stopped asks no turn: it is said beside the next message, and a later claim knows it from its row.
               const stopped = record ? (ends ?? []).filter((end) => end.stopped) : [];
@@ -5994,7 +6000,10 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
       clearTimeout(timer);
     };
     // The pull request's checkout goes before the end is committed: a run that reads final never still holds its code.
-    await specNow?.endCheckout?.();
+    // The checkout's teardown also kills background processes. Let a completed
+    // turn reserve its computer first, once the late stop has been read.
+    const deferred = base.state === "ended" && !!specNow?.keepCommands;
+    if (!deferred) await specNow?.endCheckout?.();
     // A CLI's own session goes before the end is committed, as its checkout does: the end lets the claim go (an ending
     // patch clears its runner), and a message sent the moment the run reads ended reopens it onto a new session on the
     // same thread, never beside this one still closing. Closed before the end's patch and its late stop are read, so a
@@ -6101,6 +6110,14 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
     const running = ends.cutChildren();
     const cutChildren = [...running, ...atWork.filter(({ id }) => !running.some((child) => child.id === id))];
     if ((data.brokeOff || data.byItself) && (late?.kind === "command" || pressedNow())) data = { ...data, brokeOff: undefined, byItself: undefined };
+    if (deferred) {
+      let kept = false;
+      if (data.state === "ended" && !data.stop && loopStop.snapshot.reason?.kind !== "command" && specNow?.keepCommands && !deps.signal.aborted) {
+        const background = backgroundIn(await entriesOf(theGate.journal, conversation.id, context));
+        if (background.started) kept = await specNow.keepCommands([...background.told, ...background.stopped.keys()]).catch(() => false);
+      }
+      if (!kept) await specNow?.endCheckout?.();
+    }
     const ended = theGate.expect(writesEntry(KINDS.end), { run, ...(also.length ? { also } : {}), ...(take.length ? { take } : {}) });
     // A seal while the end is committed fails it before it is awaited: handled here, read by the await below.
     ended.catch(() => undefined);
