@@ -16,6 +16,7 @@ import { dirname, join } from "node:path";
 import { parse as parseToml } from "smol-toml";
 import { fileURLToPath } from "node:url";
 import { RUNNER_RECORDS } from "@parcha/agentrun-kernel";
+import { NO_SUM_REFUSAL } from "@parcha/agentrun-kernel/kernel/cap";
 import { dropSchema, freshSchema, onPostgres, PG_URL } from "./store-target.mjs";
 import { workStarted, APP_SERVER, FAKE_JAIL, EXEC_SERVER, SEAL_KEY, RUN, scratch, until, test, storeTest, paneRun, openLayersPane } from "./pane-loop-support.mjs";
 
@@ -1898,23 +1899,74 @@ async function paneClient(t, server) {
     return reply.result;
   };
   await ask("initialize", { clientInfo: { name: "test", version: "1" } });
-  return async () => (await ask("turn/start", { threadId: "thread", input: [{ type: "text", text: "continue" }] })).answer;
+  const turn = async (text = "continue") => (await ask("turn/start", { threadId: "thread", input: [{ type: "text", text }] })).answer;
+  const command = async () => {
+    const start = messages.length;
+    await ask("thread/shellCommand", { threadId: "thread", command: "pwd" });
+    return until(() => messages.slice(start).find(m => m.method === "item/completed" && m.params.item.source === "userShell")?.params.item, "the command ended");
+  };
+  return { turn, command };
 }
 
+// The route charges $1 per million input tokens and $4 per million output tokens. Each answer costs $0.0161.
+// At either cap the remaining $0.0019 or less cannot cover a second request's minimum output.
+function paneAnswer(res, n) {
+  const id = `r${n}`;
+  const events = [
+    { type: "response.created", response: { id, object: "response", status: "in_progress" } },
+    { type: "response.completed", response: { id, object: "response", status: "completed", usage: { input_tokens: 100, output_tokens: 4000 } } },
+  ];
+  res.writeHead(200, { "content-type": "text/event-stream" });
+  res.end(events.map((event) => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join(""));
+}
+
+test("Codex in a pane with room left blocks commands from a model budget refusal until a raise", { timeout: 120_000 }, async t => {
+  const { server, requests, entries, logged } = await paneRun(t, { answer: paneAnswer, launched: { max_cost_usd: 0.018, ceiling_usd: 0.034 } });
+  const { turn, command } = await paneClient(t, server);
+  const bookings = async () => (await entries()).filter(e => e.kind === RUNNER_RECORDS.turn);
+  await until(async () => (await bookings()).length === 1, "the first turn was booked");
+  const before = await bookings();
+  assert.equal((await command()).exitCode, 0, "room remains and the model has not been refused");
+  assert.match(await turn(), /^400 /);
+  assert.match(logged.join("\n"), /spend_cap_reached/);
+  assert.equal(requests.length, 1);
+  assert.match((await command()).aggregatedOutput, /spending limit is used up/);
+  assert.deepEqual(await bookings(), before);
+  assert.equal((await paneRaise(server, { capUsd: 0.034 })).refused, null);
+  assert.equal((await command()).exitCode, 0, "the same terminal sees the raise before the next model request");
+});
+
+test("Codex in a pane remembers a budget refusal in the host's money until a raise", { timeout: 120_000 }, async t => {
+  const { server, logged, requests } = await paneRun(t, {
+    launched: { max_cost_usd: 0.000001, host_cap: { usd: "none", rate: 2 } },
+  });
+  const { command } = await paneClient(t, server);
+  // The host names no amount. The cap still returns the run's refusal figures with hostAmounts.
+  await until(() => logged.some(line => line.includes(NO_SUM_REFUSAL)), "the host's refusal of the first request");
+  assert.equal(requests.length, 0);
+  assert.match((await command()).aggregatedOutput, /spending limit is used up/);
+  assert.equal((await paneRaise(server, { capUsd: 1 })).refused, null);
+  assert.equal((await command()).exitCode, 0);
+});
+
+test("Codex in a pane lets commands run again when a smaller model request fits without a raise", { timeout: 120_000 }, async t => {
+  const { server, logged, requests, entries } = await paneRun(t, { launched: { max_cost_usd: 0.018 } });
+  const { turn, command } = await paneClient(t, server);
+  const turns = async () => (await entries()).filter(e => e.kind === RUNNER_RECORDS.turn);
+  await until(async () => (await turns()).length === 1, "the first turn was booked");
+  assert.match(await turn("large input ".repeat(20_000)), /^400 /);
+  assert.match(logged.join("\n"), /spend_cap_reached/);
+  assert.equal(requests.length, 1);
+  assert.match((await command()).aggregatedOutput, /spending limit is used up/);
+  assert.match(await turn("hi"), /^200 /);
+  assert.equal(requests.length, 2);
+  assert.equal((await command()).exitCode, 0);
+  assert.equal((await entries()).some(e => e.kind === KINDS.raise), false);
+});
+
 test("a pane spends only the current cap, continues after a raise in the same session and stops sending at its ceiling", { timeout: 120_000 }, async (t) => {
-  // The route charges $1 per million input tokens and $4 per million output tokens. Each answer costs $0.0161.
-  // At either cap the remaining $0.0019 or less cannot cover a second request's minimum output.
-  const answer = (res, n) => {
-    const id = `r${n}`;
-    const events = [
-      { type: "response.created", response: { id, object: "response", status: "in_progress" } },
-      { type: "response.completed", response: { id, object: "response", status: "completed", usage: { input_tokens: 100, output_tokens: 4000 } } },
-    ];
-    res.writeHead(200, { "content-type": "text/event-stream" });
-    res.end(events.map((event) => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join(""));
-  };
-  const { server, requests, entries, logged } = await paneRun(t, { answer, launched: { max_cost_usd: 0.018, ceiling_usd: 0.034 } });
-  const turn = await paneClient(t, server);
+  const { server, requests, entries, logged } = await paneRun(t, { answer: paneAnswer, launched: { max_cost_usd: 0.018, ceiling_usd: 0.034 } });
+  const { turn } = await paneClient(t, server);
   const turns = async () => (await entries()).filter((e) => e.kind === RUNNER_RECORDS.turn);
   await until(async () => (await turns()).length === 1, "the first turn was booked");
   assert.equal(requests.length, 1);
@@ -2275,4 +2327,20 @@ test("a pane that needs a second sandbox in the same claim creates it under a re
 
   await sendCommand(server, RUN, { kind: "stop" });
   await until(async () => (await server.runs.get(RUN)).state === "stopped", `the session stopped: ${said()}`);
+});
+
+test("Codex in a pane checks model and sandbox spend together and sees a raise on the open socket", { timeout: 120_000 }, async t => {
+  const { server, entries, sandbox } = await paneRun(t, { launched: { max_cost_usd: 1 } });
+  const { command } = await paneClient(t, server);
+  const bookings = async () => (await entries()).filter(e => e.kind === RUNNER_RECORDS.turn);
+  await until(async () => (await bookings()).length && sandbox.made.compute, "model booked and sandbox open");
+  const { paid } = sandbox.made.compute.ledger;
+  // The first model answer costs 0.00014. Fill the rest with computer time.
+  await paid.admit({ id: "time", name: "computer", tool: "compute", holdUsd: 0.99986, basis: "time", hold: true });
+  await paid.settle("time", 0.99986);
+  const before = await bookings();
+  assert.match((await command()).aggregatedOutput, /spending limit is used up/);
+  assert.deepEqual(await bookings(), before);
+  assert.equal((await paneRaise(server, { capUsd: 2 })).refused, null);
+  assert.equal((await command()).exitCode, 0);
 });

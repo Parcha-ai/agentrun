@@ -35,7 +35,7 @@ process.stdin.on("data", (chunk) => {
     if (message.method === undefined || message.id === undefined) continue;
     // A turn from an attached test client makes another request through this session's model proxy.
     if (message.method === "turn/start") {
-      void ask().then((answer) => process.stdout.write(`${JSON.stringify({ id: message.id, result: { answer } })}\n`));
+      void ask(undefined, message.params?.input?.[0]?.text).then((answer) => process.stdout.write(`${JSON.stringify({ id: message.id, result: { answer } })}\n`));
       continue;
     }
     const result = message.method === "initialize" ? { userAgent: "stand-in/0.172.0", platformFamily: "unix", platformOs: "linux" } : { echoed: message.method };
@@ -74,11 +74,11 @@ const model = /^model = "([^"]+)"/m.exec(config)[1];
 const key = process.env[/env_key = "([^"]+)"/.exec(config)[1]];
 // `[fake: no reasoning]`: its requests ask for none (reasoning.effort "none"), so a stop has no unseen reasoning to count.
 const noReasoning = config.includes("[fake: no reasoning]");
-const ask = (signal) => fetch(`${base}/responses`, {
+const ask = (signal, text = "hi") => fetch(`${base}/responses`, {
   method: "POST",
   signal,
   headers: { "content-type": "application/json", authorization: `Bearer ${key}` },
-  body: JSON.stringify({ model, input: [{ type: "message", role: "user", content: [{ type: "input_text", text: "hi" }] }], stream: true, ...(noReasoning ? { reasoning: { effort: "none" } } : {}) }),
+  body: JSON.stringify({ model, input: [{ type: "message", role: "user", content: [{ type: "input_text", text }] }], stream: true, ...(noReasoning ? { reasoning: { effort: "none" } } : {}) }),
 }).then(async (r) => `${r.status} ${(await r.text()).length}`).catch((error) => `failed ${error.message}`);
 // `[fake: N requests together]` in the agent's instructions: N requests, each sent 50 ms after the one before and before
 // it is answered, as a CLI sends a turn's side request beside its answer.

@@ -72,6 +72,7 @@ export type CodexAttachModel = {
 export type CodexBox = { readonly client: ComputerClient; release(): Promise<void> };
 
 export type CodexAttachOptions = {
+  readonly shellBudget: PaneCommon["shellBudget"];
   readonly serverFacts: PaneCommon["serverFacts"];
   readonly claim: PaneCommon["claim"];
   readonly paneSlot?: PaneCommon["paneSlot"];
@@ -1113,6 +1114,7 @@ export async function startCodexAttach(opts: CodexAttachOptions): Promise<CodexA
     // The front: the TUI's methods that app-server is offered (each screened, every other refused), and a person's
     // `!command`, which it runs in the sandbox.
     const front = await startCodexFront({
+      shellBudget: opts.shellBudget,
       upstream,
       token,
       bind,

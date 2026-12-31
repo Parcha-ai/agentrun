@@ -31,7 +31,7 @@ import { BACKGROUND_CONTEXT, withAbortSignal } from "@earendil-works/chord/conte
 import { createModels } from "@earendil-works/pi-ai/models";
 import { createRegistry, Harness, ROOT_CONVERSATION_ID, type StorageWrite } from "@earendil-works/pi-durable";
 import type { ModelProxyHooks } from "@parcha/agentrun-kernel/host";
-import { bookRequest, CUT_AT_HOLD, type InFlight, type InputRead, type Refusal, RUNNER_RECORDS, type RunSessions, type SessionRecord, STOPPED_RULE, stoppedCachedOf } from "@parcha/agentrun-kernel";
+import { bookRequest, CUT_AT_HOLD, type InFlight, type InputRead, ratedSessions, type Refusal, RUNNER_RECORDS, type RunSessions, type SessionRecord, STOPPED_RULE, stoppedCachedOf } from "@parcha/agentrun-kernel";
 import { CAP_REFUSAL_CODE, checkRaise, EndReports, planCapModel, runCap, type RunCapOptions, type RunTools, TOOL_SESSION } from "@parcha/agentrun-kernel/kernel/cap";
 import { putAgentAttach } from "../agent-attach.js";
 import { warnNoUsage } from "../print.js";
@@ -51,6 +51,7 @@ import { refuseLinkedFolders } from "../workspace/folder-links.js";
 import { openRunWorkspace } from "../workspace/run-workspace.js";
 import { archilWorkspace } from "../workspace/archil.js";
 import { keepMirrors, mirrorKey } from "./repo-mirror.js";
+import { capSessionSpend } from "./adapter-loop.js";
 import { adapterRunGate, capModelOf, claimLiveAt, mcpOriginsOf, mcpReachOf } from "./adapter-run-spec.js";
 import { claimMetering, mcpWhereHeld } from "./mcp-run.js";
 import { mcpNameOf } from "../tool-names.js";
@@ -199,7 +200,13 @@ export function paneRequestData(turn: number, answer: { readonly reservation?: {
  *  chargers the platform assigns. Once the claim has held a model key of the run's own (`modelKey`), only the providers
  *  that never bill that key (prices.ts absorbedOffKey). */
 export function paneCap(options: RunCapOptions, own: ReadonlySet<string>, modelKey?: Pick<ClaimModelKey, "everHeld">) {
-  return runCap({ ...options, absorbs: capAbsorbs(platformAbsorbed(process.env, own), process.env, () => modelKey?.everHeld() ?? false) });
+  const providers = platformAbsorbed(process.env, own);
+  const absorbs = capAbsorbs(providers, process.env, () => modelKey?.everHeld() ?? false);
+  const sessions = options.rateOf ? ratedSessions(options.sessions, options.rateOf, options.servedBy) : options.sessions;
+  return {
+    ...runCap({ ...options, absorbs }),
+    settledSpend: () => capSessionSpend(sessions, PANE_SESSION, new Set([...providers].filter(absorbs)), true),
+  };
 }
 
 /**
@@ -365,7 +372,9 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
           }
           // Only the committed cap is spendable. A ceiling bounds raises but grants no room on its own.
           let { capUsd, ceilingUsd } = paneBudgetNowOf(launch, previous);
-          let lastRaise = foldCapRaiseState(previous).lastRaise;
+          const raised = foldCapRaiseState(previous);
+          let lastRaise = raised.lastRaise;
+          let waitingAt = raised.budget?.data.pending.cap_usd;
           raiseOn = async (command) => {
             const body = command.body as { capUsd?: unknown; ceilingUsd?: unknown } | null;
             const usd = typeof body?.capUsd === "number" ? body.capUsd : Number.NaN;
@@ -997,6 +1006,7 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
               beforeRequest: async (request) => {
                 const admit = admitting.then(async () => {
                   const next = turn + 1;
+                  const requestedAt = capUsd;
                   // The run booking reads the run's spend and its requests in flight itself, in place of these.
                   const answer = await rule({ ...request, key: PANE_SESSION, label: "pane", turn: next, maxTurns: null, spentUsd: 0, inFlight: [] });
                   // Refused in the rule's words, with its code and figures: the proxy tells the cap's refusal by its code,
@@ -1007,6 +1017,9 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
                   if (answer && "refuse" in answer) {
                     const atGuard = admission.turnBudget !== undefined && capUsd === undefined && answer.forGood === false;
                     if (atGuard) throw Object.assign(new Error(`${CAP_REFUSAL_CODE}${BUDGET_EXHAUSTED}`), answer.code ? { code: answer.code } : {});
+                    // The pane stays open instead of journaling a budget pause. Remember a refusal for room
+                    // at the requested cap only, so a raise during admission already answers it.
+                    if (answer.forGood === false && answer.figures) waitingAt = requestedAt;
                     throw Object.assign(new Error(answer.refuse), { ...(answer.code ? { code: answer.code } : {}), ...(answer.figures ? { figures: answer.figures } : {}), ...(answer.hostAmounts && { hostAmounts: true }) });
                   }
                   const holdUsd = answer?.holdUsd;
@@ -1027,6 +1040,8 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
                     await answer?.reservation?.settle(0);
                     throw error;
                   }
+                  // A smaller request can fit at the same cap. Once admitted, the pane is no longer waiting.
+                  waitingAt = undefined;
                   if (answer?.reservation) reservations.set(next, answer.reservation);
                   // The cap's cut, when it limited the output: what a CLI's policy ends a cut answer in (agy's).
                   return { turn: next, ...(outputTokensMax !== undefined ? { outputTokensMax } : {}), ...(answer?.capCut ? { capCut: answer.capCut } : {}) };
@@ -1179,6 +1194,14 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
             }
             if (keptLayers !== undefined) paneLog("open egress: told the workspace disk's instructions as this pane's start read them, not the disk's files now");
             const common = {
+              shellBudget: {
+                runId: claim.runId,
+                judged: boxPaid.ledger.judged!,
+                read: async () => {
+                  const spentUsd = capUsd === undefined ? null : await cap.settledSpend();
+                  return { capUsd, spentUsd, waitingAt };
+                },
+              },
               serverFacts: host.serverFacts,
               runId: claim.runId,
               ...(operatorGithub || onepassword !== undefined ? { github: {

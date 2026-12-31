@@ -98,6 +98,11 @@ app-server.
   in Codex's notifications for one (a turn holding one `commandExecution` item, source `userShell`), and its record
   (`<user_shell_command>`) goes into the run's thread for the model's next turn, cut by the run's redactor. A run with
   no computer, or a command its checks refuse, runs nothing, and the command's output says why.
+- **Spending limit.** On a run or in a pane, a `!command` stops before execution if the run is waiting at its
+  spending limit or has already spent it. The command output explains why. Raise the limit with
+  `agentrun runs raise-cap RUN_ID --max-cost-usd N` and send the command again in the same terminal.
+  A refusal uses no bash quota and adds nothing to the timeline or the model's conversation. Esc can stop a
+  command waiting for the ledger to open. A command already running finishes as usual.
 - **The attach route.** `GET /v2/runs/{run_id}/attach/codex` takes a regular Codex-harness run (no `pane`, the harness
   `codex`), with the checks of a message to the run: the caller's workspace, on an open-egress run a token that may
   send it messages, and a harness the server offers. A run on another harness, or one that ended, gets the same refusal

@@ -21,7 +21,7 @@ import { BACKGROUND_CONTEXT, withAbortSignal } from "@earendil-works/chord/conte
 import type { Models } from "@earendil-works/pi-ai";
 import { createModels } from "@earendil-works/pi-ai/models";
 import { type Conversation, type ConversationId, type ConversationRetryPolicy, type ConversationStreamOptions, createRegistry, type EntryRecord, Harness, LiveDoc, ROOT_CONVERSATION_ID, type Tx } from "@earendil-works/pi-durable";
-import { type AdapterFacts, type AdapterSession, type AgentAdapter, type BeforeRequest, billedToPlan, chargersOf, CUT_AT_HOLD, type HostNotes, type HostTool, inputReadOf, type ModelBooking, modelPortFor, type NestedCalls, type NoteRequest, type RecordedCache, type OwnCalls, ratedRecords, type Refusal, RUNNER_RECORDS, type SessionRecord, type SessionSpec, sessionSpendOf, turnCostOf } from "@parcha/agentrun-kernel";
+import { type AdapterFacts, type AdapterSession, type AgentAdapter, type BeforeRequest, billedToPlan, chargersOf, CUT_AT_HOLD, type HostNotes, type HostTool, inputReadOf, type ModelBooking, modelPortFor, type NestedCalls, type NoteRequest, type RecordedCache, type OwnCalls, ratedRecords, type Refusal, RUNNER_RECORDS, type RunSessions, type SessionRecord, type SessionSpec, sessionSpendOf, turnCostOf } from "@parcha/agentrun-kernel";
 import type { KernelHooks, ToolCall } from "./conformance/subject.js";
 import { heldForClients } from "../store-view.js";
 import { heldSince } from "./run-front-open.js";
@@ -665,6 +665,7 @@ export type AdapterRun = PiRun & {
 
 /** What the adapter loop hands a run's tool host: the run's decisions, paid calls and proxied models, on its one cap. */
 export interface RunLedger {
+  readonly shellBudget: import("./shell-budget.js").ShellBudget;
   readonly decisions: RunDecisions;
   readonly paid: RunTools & Pick<PaidBooking, "queuedAmend">;
   /** The session's proxied models for a request the host sends beside the harness's own, under `label` (portModels on
@@ -953,6 +954,22 @@ export function withoutAbsorbed(records: readonly SessionRecord[], absorbed: Rea
     if (record.kind === RUNNER_RECORDS.request && typeof data.charged_by === "string" && absorbed.has(data.charged_by)) turns.add(data.turn);
   }
   return turns.size === 0 ? records : records.filter((record) => !((record.kind === RUNNER_RECORDS.request || record.kind === RUNNER_RECORDS.turn) && turns.has((record.data as { turn?: unknown } | undefined)?.turn)));
+}
+
+/** The cap's spend beside the model session, or, for a settled read, across all sessions including the model.
+ *  Only answered requests count in that read. In particular the computer's hold is still outstanding. */
+export async function capSessionSpend(sessions: RunSessions, model: string, absorbed: ReadonlySet<string>, settled: boolean): Promise<number | null> {
+  let total = sessions.beside ? await sessions.beside() : 0;
+  if (total === null) return null;
+  const keys = (await sessions.keys()).filter(key => key !== model);
+  if (settled) keys.push(model);
+  for (const key of keys) {
+    const read = sessionSpendOf(withoutAbsorbed(await sessions.read(key), absorbed));
+    const spent = settled ? read.chargedUsd : read.spentUsd;
+    if (spent === null) return null;
+    total += spent;
+  }
+  return total;
 }
 
 export function turnsOf(records: readonly SessionRecord[]): number[] {
@@ -2399,6 +2416,18 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           return amount;
         };
         const ledger: RunLedger = {
+          shellBudget: {
+            runId: claim.runId,
+            judged: () => specSet,
+            read: async () => {
+              if (capNow() === undefined) return { capUsd: undefined, spentUsd: null };
+              const spent = await capSessionSpend(capSessions, spec.session.key, runAbsorbed(), true);
+              // The front can open before this claim restores earlier raises. Read the same root as admission.
+              const entries = await entriesOf(passGate.journal, ROOT_CONVERSATION_ID, context);
+              const waitingAt = foldCapRaiseState(entries).budget?.data.pending.cap_usd;
+              return { capUsd: capNowOf(capNow(), entries), spentUsd: spent === null ? null : spent + webExcess / 1e6, waitingAt };
+            },
+          },
           decisions: {
             admit: async (request) => {
               const admission = await (await decisionsOf()).admit(request);
@@ -2656,21 +2685,10 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           if (cap === undefined) return undefined;
           // What was spent beside the run on its behalf counts as its other sessions' spend does. On a run with rates, every
           // figure at its provider's rate (capSessions), as the cap counts it.
-          const beside = await capSessions.beside();
-          if (beside === null) return undefined;
-          let others = beside;
           const absorbed = runAbsorbed();
-          for (const key of await capSessions.keys()) {
-            if (key === spec.session.key) continue;
-            const read = sessionSpendOf(withoutAbsorbed(await capSessions.read(key), absorbed));
-            const spent = settled ? read.chargedUsd : read.spentUsd;
-            if (spent === null) return undefined;
-            others += spent;
-          }
-          if (settled) {
-            const own = sessionSpendOf(withoutAbsorbed(await capSessions.read(spec.session.key), absorbed)).chargedUsd;
-            return own === null ? undefined : endPast(others + own + webExcess / 1e6, cap);
-          }
+          const others = await capSessionSpend(capSessions, spec.session.key, absorbed, settled);
+          if (others === null) return undefined;
+          if (settled) return endPast(others + webExcess / 1e6, cap);
           // Its model session read as the cap reads it (the kernel's overCapOf: a request cut by a crash at its hold plus its
           // bound, and that bound kept, so a possible cache miss pauses the run, never fails it).
           const records = withoutAbsorbed(await capSessions.read(spec.session.key), absorbed);
