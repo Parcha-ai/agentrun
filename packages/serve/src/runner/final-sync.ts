@@ -33,6 +33,42 @@ type Spare = { ms: number };
  *  its programs' end (open-commands.ts OpenCommands.quiet) and its row. */
 const KEEP_UNSAVED_MS = 2 * COMMANDS_END_MS + 2_000;
 
+/** The most a run's end waits for its background programs to end before the last save of a copied folder
+ *  (RunTools.endPrograms): they have 3 s after TERM, then 3 s after KILL. */
+export const END_PROGRAMS_MS = 10_000;
+/** How often that wait looks at the release it runs under. */
+const END_LOOK_MS = 100;
+
+/** `end`, the run's background programs ended, waited for before the last save for END_PROGRAMS_MS at most, the time it
+ *  used added to the release's bound. A close's cut does not move (ReleaseRoom.left), and the save keeps `saveMs` of what
+ *  is left before it: where that holds not both, `end` is not asked, and where a close comes while it runs, it is left once
+ *  only `saveMs` is left. One that fails or is left is said on the runner's log; the save is made all the same. */
+async function endProgramsFirst(end: () => Promise<void>, saveMs: number, told: Told, room?: ReleaseRoom): Promise<void> {
+  const beside = (): number => (room?.left?.() ?? Infinity) - saveMs;
+  if (beside() < END_PROGRAMS_MS) return;
+  const began = performance.now();
+  let used = 0;
+  const book = (): void => {
+    const now = Math.round(Math.min(performance.now() - began, END_PROGRAMS_MS));
+    if (now > used) room?.extend(now - used);
+    used = Math.max(used, now);
+  };
+  let timer: NodeJS.Timeout | undefined;
+  const unended = await new Promise<string | undefined>((resolve) => {
+    timer = setInterval(() => {
+      book();
+      if (performance.now() - began >= END_PROGRAMS_MS) resolve(`they did not end within ${END_PROGRAMS_MS / 1000} s`);
+      else if (room?.leaving?.() || beside() <= 0) resolve("the runner's close leaves no more time for it");
+    }, END_LOOK_MS);
+    // A wait its release has left holds no process open.
+    timer.unref?.();
+    void Promise.resolve().then(end).then(() => resolve(undefined), () => resolve("it failed"));
+  });
+  clearInterval(timer);
+  book();
+  if (unended !== undefined) told.log(`run ${told.runId}: its background programs may not have ended before the last save of its folder: ${unended}`);
+}
+
 /** What the run's root says of a final sync that did not land: never the provider's words. */
 const finalSyncFailedWords = (timedOutAfterMs: number | undefined): string =>
   timedOutAfterMs === undefined
@@ -175,13 +211,13 @@ export const finalSyncRelease = (final: Pick<FinalSync, "provider" | "sync" | "m
  *  cut says it, as a copy given up at the time it had: once, under the claim, before the journal seals. What the copy
  *  answers after that is not said, and its wait ends. One that landed, or was said, before the cut is not said again; a
  *  note being written at the cut is waited for, within the cut's margin. */
-function finalSyncHooks(final: Pick<FinalSync, "provider" | "sync" | "moves" | "copyLeft" | "computer" | "keepUnsaved">, told: Told, spare: Spare, beside?: string): { release: ReleaseHook; cut(harness: Pick<Harness, "commit">): Promise<void> } {
-  let waiting: { readonly began: number; cut: boolean; saying?: Promise<void> } | undefined;
+function finalSyncHooks(final: Pick<FinalSync, "provider" | "mounted" | "sync" | "moves" | "copyLeft" | "computer" | "keepUnsaved">, told: Told, spare: Spare, beside?: string, endPrograms?: () => Promise<void>): { release: ReleaseHook; cut(harness: Pick<Harness, "commit">): Promise<void> } {
+  let waiting: { began: number; cut: boolean; saying?: Promise<void> } | undefined;
   let standing = beside;
   return {
     async release(harness, room) {
       const how = room?.ending ? { last: true as const } : undefined;
-      const mine: NonNullable<typeof waiting> = (waiting = { began: performance.now(), cut: false });
+      const mine: { began: number; cut: boolean; saying?: Promise<void> } = (waiting = { began: performance.now(), cut: false });
       const say = async (lost: LostCopy, deadlineMs: number): Promise<void> => {
         if (mine.cut) return;
         await (mine.saying = tellLost(lost, final, deadlineMs, told, harness));
@@ -192,8 +228,15 @@ function finalSyncHooks(final: Pick<FinalSync, "provider" | "sync" | "moves" | "
         room?.extend(KEEP_UNSAVED_MS);
         await final.keepUnsaved().catch(() => false);
       };
-      const under = room && { extend: (ms: number) => room.extend(ms), leaving: () => mine.cut || room.leaving?.() === true };
+      const under = room && { extend: (ms: number) => room.extend(ms), leaving: () => mine.cut || room.leaving?.() === true, left: () => room.left?.() ?? Infinity };
       try {
+        // What a background program writes as it is ended is in the last save. A mounted folder has it without that, and a
+        // park's programs run on.
+        if (how && endPrograms && !final.mounted) {
+          await endProgramsFirst(endPrograms, (told.deadlineMs ?? FINAL_SYNC_MS) + spare.ms, told, under);
+          // The save's own time starts now, as its cut says it.
+          mine.began = performance.now();
+        }
         let landed = false;
         const copy = async () => {
           const synced = await final.sync(how);
@@ -279,8 +322,10 @@ export const MACHINE_OUTPUTS_MS = FINAL_SYNC_MAX_MS;
  *  time booked up to now on its settle (`settle`, compute-cost.ts), registered after the final sync and run after it,
  *  so the booking holds the sync's time. At the run's end the settle comes after the project capture, still before the
  *  end's cost is read, so the capture's time is the run's too; the meter's stretches stop when the end begins
- *  (`ending`), so a refused stretch never pauses a run that is ending (adapter-loop.ts HostLifecycle.settle). */
-export function registerComputerRelease(register: { beforeEnd?(wait: () => Promise<void>): void; beforeRelease(hook: (harness: Harness, room?: ReleaseRoom) => void | Promise<void>): void; beforeJobEnd(hook: (harness: Harness, room?: ReleaseRoom) => void | Promise<void>): void; releaseCut(hook: (harness: Harness) => void | Promise<void>): void; settle(hook: SettleHook): void }, computer: Pick<ClaimComputer, "endCommands" | "finalSync" | "settle" | "ending" | "savedBeside">, told: Told): void {
+ *  (`ending`), so a refused stretch never pauses a run that is ending (adapter-loop.ts HostLifecycle.settle).
+ *  `endPrograms`: ends the run's background programs, where the claim still holds the run, asked at the run's end before
+ *  the final sync of a copied folder (endProgramsFirst). */
+export function registerComputerRelease(register: { beforeEnd?(wait: () => Promise<void>): void; beforeRelease(hook: (harness: Harness, room?: ReleaseRoom) => void | Promise<void>): void; beforeJobEnd(hook: (harness: Harness, room?: ReleaseRoom) => void | Promise<void>): void; releaseCut(hook: (harness: Harness) => void | Promise<void>): void; settle(hook: SettleHook): void }, computer: Pick<ClaimComputer, "endCommands" | "finalSync" | "settle" | "ending" | "savedBeside">, told: Told, endPrograms?: () => Promise<void>): void {
   const { endCommands, finalSync, settle, ending } = computer;
   if (endCommands) register.beforeRelease(async (harness) => {
     const cut = await endCommands();
@@ -296,7 +341,7 @@ export function registerComputerRelease(register: { beforeEnd?(wait: () => Promi
       return copied && !copied.ok && copied.error.unsaved ? { ok: true as const, value: undefined } : copied;
     };
     register.beforeJobEnd(copyHook(copy, finalSync, told, spare, leftOf(finalSync)));
-    const final = finalSyncHooks(finalSync, told, spare, computer.savedBeside);
+    const final = finalSyncHooks(finalSync, told, spare, computer.savedBeside, endPrograms);
     register.beforeRelease(final.release);
     register.releaseCut(final.cut);
   }
