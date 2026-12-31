@@ -63,7 +63,8 @@ export interface BeforeRequestOptions {
   /** The run's cap, read before every request. Undefined: no cap, nothing refused. */
   capUsd(): number | undefined;
   /** What the run's turn may cost beside its cap, read with the cap. A step goes out only if it fits both: the one that
-   *  leaves it less room judges it, by the same rule. Undefined: the cap alone. */
+   *  leaves it less room judges it, by the same rule. Undefined: the cap alone. Only for a run with a cap and without a
+   *  turn budget (`turn`): with no cap nothing is checked, so its host refuses a figure there. */
   turnFigure?(): TurnFigure | undefined;
   /** While learning, the host can fund spend beyond the user's run cap. */
   learningCeilingUsd?(capUsd: number): number;
