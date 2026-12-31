@@ -775,7 +775,9 @@ export function earlierVersionIn(dataDir: string, busyTimeoutMs: number): string
   for (const agent of dirsIn(dataDir)) if (isFile(join(dataDir, agent, "agent.sqlite"))) found.push(join(agent, "agent.sqlite"));
   for (const agent of dirsIn(join(dataDir, "agents"))) if (isFile(join(dataDir, "agents", agent, "agent.sqlite"))) found.push(join("agents", agent, "agent.sqlite"));
   for (const run of dirsIn(join(dataDir, "runs"))) if (isFile(join(dataDir, "runs", run, "run.sqlite"))) found.push(join("runs", run, "run.sqlite"));
-  for (const agent of dirsIn(join(dataDir, "disk", "agents"))) {
+  // What lies in the agents' folders is the agents' once this version's store is set up: only a data folder without one is
+  // looked through there.
+  for (const agent of isFile(store) && holdsThisVersionsStore(store, busyTimeoutMs) ? [] : dirsIn(join(dataDir, "disk", "agents"))) {
     for (const run of dirsIn(join(dataDir, "disk", "agents", agent, "runs"))) {
       const file = join("disk", "agents", agent, "runs", run, "run.sqlite");
       if (isFile(join(dataDir, file))) found.push(file);
@@ -788,13 +790,17 @@ export function earlierVersionIn(dataDir: string, busyTimeoutMs: number): string
  *  Read before the owner lock is taken, so the server this one replaces may still have the file open: its close (the last
  *  connection's checkpoint) holds the file locked for a moment, and a read with no busy wait is refused "database is
  *  locked", which no replaced-server wait retries. It waits `busyTimeoutMs` for that lock, as the store's connection does. */
-function isThisVersionsStore(file: string, busyTimeoutMs: number): boolean {
+const isThisVersionsStore = (file: string, busyTimeoutMs: number): boolean => storeIn(file, busyTimeoutMs) !== "earlier";
+/** The same, with this version's store in it. */
+const holdsThisVersionsStore = (file: string, busyTimeoutMs: number): boolean => storeIn(file, busyTimeoutMs) === "this";
+
+function storeIn(file: string, busyTimeoutMs: number): "this" | "none" | "earlier" {
   const db = new DatabaseSync(file, { readOnly: true, timeout: busyTimeoutMs });
   try {
     const tables = db.prepare("SELECT name FROM sqlite_schema WHERE type = 'table'").all() as { name: string }[];
-    if (tables.length === 0) return true;
-    if (!tables.some((table) => table.name === "store_meta")) return false;
-    return db.prepare("SELECT schema_version FROM store_meta WHERE singleton = 1").get() !== undefined;
+    if (tables.length === 0) return "none";
+    if (!tables.some((table) => table.name === "store_meta")) return "earlier";
+    return db.prepare("SELECT schema_version FROM store_meta WHERE singleton = 1").get() !== undefined ? "this" : "earlier";
   } finally {
     db.close();
   }

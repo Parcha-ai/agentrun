@@ -1986,7 +1986,7 @@ shares: frames come as the page changes. `GET /v2/computers` says per kind wheth
   records with no viewer open, and it never holds up the live view or the agent: a frame that comes while the encoder is
   still busy replaces the one waiting.
 - **Where it goes.** `recordings/<computer>.mp4` in the run's folder on the machine that runs it
-  (`<data>/disk/agents/<agent>/runs/<run>/recordings`, beside the run's `work/` folder, never in it, so the agent can't
+  (`<data>/recordings/<agent>/<run>`, in no agent's folder, so the agent can't
   read or change it). It is kept with the run's files. A phone whose frames change from PNG to JPEG, and a resumed run,
   go on in `<computer>-2.mp4` and so on.
 - **Reading it.** The run read (`GET /v2/runs/{run_id}`) lists them in `recordings`: each one's `path`, `computer`,
@@ -7930,14 +7930,24 @@ is not exported (`409 not_exportable`), nor is any run of its team: each says `n
 that shares a run in another way, and nothing is learned from them. Unset, the tool, the routes and the served document are as
 they were.
 
-A place, a contact and free times (below) are asked for only where what the run writes ends with the run. A terminal, a
-computer the agent keeps between its runs, a board, a sandbox with named volumes, a computer that was there already
-(`computer` in the start) and a computer setting that does not read are not offered them: there the agent asks in words. A
-worker of a team is offered them only where its lead is, and a run that is offered them, or whose team was given one,
-does not move to a version whose computer keeps files. Two things stay with the operator. What the agent sends to a tool
-or a connected server is kept there by its own rules. And where `GET /v2/capabilities` says `run_isolation: "process"`,
-a run can read what the server's own user can, other runs' folders and the data directory included: offer these there to
-nobody but the server's owner.
+A place, a contact and free times (below) stay in what the agent writes down. Where a run's files outlast it, the question
+says so before anything is given: on a computer the agent keeps between its runs, in a sandbox with named volumes, and on
+a server that keeps its runs' files on disks of a workspace. It then has no `wants`: it has `wants_told: "location"` (or
+`contact`, or `free_times`) and `stays: "workspace_files"`, beside the same fields as ever. A client that knows them tells
+the person that the answer may stay in this workspace's files, for its people and agents to use later, and says that it
+did: `"told": "workspace_files"` beside `given`. Without it the answer is refused (`422` at `answers[0].told`), nothing of
+it is kept, and the question stays open. Words need no `told`, and where the question has no `stays` it changes
+nothing. A client that does not know `wants_told` asks in words. A terminal, a person's own computer, a board, a computer
+that was there already (`computer` in the start) and a computer setting that does not read are not offered them at all:
+there the agent asks in words. A worker of a team is offered them only where its lead is, with `stays` where the files of
+either outlast it, and a run that is offered them without `stays`, or whose team was given one, does not move to a version
+whose computer keeps files. What a run is offered stands from its start. Where disks are set up after that, a run
+started before is asked for none of them, also by a question that is open already; one that was given something by then,
+or whose team was, is refused its disk and goes on no more: its next message is given back (`refused_messages`) in words
+that say to start a new run. Two things stay with the operator. What the agent sends to a tool or a connected server is
+kept there by its own rules. And where `GET /v2/capabilities` says `run_isolation: "process"`, a run can read what the
+server's own user can, other runs' folders and the data directory included: offer these there to nobody but the server's
+owner.
 
 Such a question can also ask to follow the person while the agent works (experimental). `AGENTRUN_LIVE_LOCATION=1` beside
 `AGENTRUN_DEVICE_ANSWERS=location` turns it on (`features.live_location`); without `location` the server does not start. All
@@ -7980,7 +7990,9 @@ requests go past the server (Cursor): there a question can ask for one place alo
 `AGENTRUN_SUBAGENTS_HARNESSES` names its harness, an agent that is to follow a person needs
 `subagents: {"enabled": false}`. The place in the answer itself stays in the run, as one given once does, and the
 model keeps what it read in its own context: such a run is not exported and not learned from. The harness's own session
-files in the run's folder may hold what the tool answered.
+files may hold what the tool answered while the run is at work. They lie apart from the run's files, on its runner alone,
+and are removed when the runner lets go of the run. Where the run's files outlast it, a question that asks to follow the
+person has `stays` too, and what the agent wrote down of where they were stays there after the sharing.
 
 With `contact` in the same setting (`AGENTRUN_DEVICE_ANSWERS=location,contact`) a question can ask for one contact
 (experimental): `wants: "contact"`, and in `fields` the `phone` or `email` it needs beside the name. A client answers with

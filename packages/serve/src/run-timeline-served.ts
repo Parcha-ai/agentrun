@@ -28,8 +28,8 @@ import { widestForm } from "./held-form.js";
 import { runCutValues, runErrorWordsOf, underCut } from "./run-cut.js";
 import type { MadeAt } from "./token-made.js";
 import { answersOf, asksOf, CANCEL_PHASE_ID, type SignInReader, shownOf, stopAsked, withApprovalRows, withAsks, withBudgetRows, withOverCap } from "./run-view.js";
-import { offeredTo } from "./device-answers.js";
-import { LIVE } from "./device-kinds/index.js";
+import { offeredTo, offersLive } from "./device-answers.js";
+import { launchNow } from "./given-untold.js";
 import { launchOf } from "./handed-values.js";
 import { capNowOf, type EndData, KINDS } from "./runner/journal-kinds.js";
 import { redactedOutputWhole } from "./key-refusal.js";
@@ -221,7 +221,7 @@ async function timelineRowsNow(deps: ServedTimelineDeps, store: Store, runId: st
       // or without (TimelineOptions.holds).
       const costWords = deps.costWords !== false;
       const launch = await launchOf(snapshot, runId);
-      const options = { ...(launch?.deviceAnswers?.includes(LIVE) ? { live: true } : {}), redact, holds, webHolds, held, settled: ended, ended: view ? view.state !== "running" : false, ...(costWords ? {} : { costWords }), deviceAnswers: offeredTo(deps.deviceAnswers, launch?.deviceAnswers), ...(calls ? { calls: calls === "inputs" ? { ...wholeCalls, noOutput: true as const } : wholeCalls } : {}) };
+      const options = { ...(offersLive(launch) ? { live: true } : {}), redact, holds, webHolds, held, settled: ended, ended: view ? view.state !== "running" : false, ...(costWords ? {} : { costWords }), deviceAnswers: offeredTo(deps.deviceAnswers, launch && (await launchNow(snapshot, runId, launch, process.env))), ...(calls ? { calls: calls === "inputs" ? { ...wholeCalls, noOutput: true as const } : wholeCalls } : {}) };
       const timeline = await wholeAnswers(snapshot, runId, context, await runTimeline(snapshot, runId, context, options), options, wholeAnswerFor(values), since);
       // A run whose booked spend passed its cap says so, by how much, after its usage row (run-view.ts withOverCap, as main's
       // served Timeline did): at the cap as it stands (a raise taken counts, capNowOf).
@@ -284,9 +284,9 @@ async function timelineRowsNow(deps: ServedTimelineDeps, store: Store, runId: st
 
 /** The reads servedTimelineRows' rows are built over, made in the snapshot: the run's row and its revision (its kind and
  *  state, no spend), its journal (read once; runTimeline and wholeAnswers read it again by the same calls, which find it
- *  kept), its command rows, its catalog's pins (runTimeline's runCatalog), its launch, its decisions, its learning end
- *  and learning work, and each trigger its journal names (a firing's own origin, or a marker's). Reads and their decoding
- *  alone: no row is rendered here. */
+ *  kept), its command rows, its catalog's pins (runTimeline's runCatalog), its launch and whether it is on a disk by now,
+ *  its decisions, its learning end and learning work, and each trigger its journal names (a firing's own origin, or a
+ *  marker's). Reads and their decoding alone: no row is rendered here. */
 async function timelineReadsAhead(store: Store, runId: string, context: Context, bookings: boolean): Promise<void> {
   const run = await store.runs.get(runId);
   if (bookings && run && !FINAL_STATES.includes(run.state)) await store.runs.timelineActivity(runId);
@@ -296,7 +296,8 @@ async function timelineReadsAhead(store: Store, runId: string, context: Context,
   await store.commands(runId, 0);
   await store.mcp.pin(runId);
   if (run) await store.agents.revision(run.revisionId);
-  await launchOf(store, runId);
+  const launch = await launchOf(store, runId);
+  if (launch) await launchNow(store, runId, launch, process.env);
   await decisionsOverStore(store, runId, context).catch(() => null);
   await runLearningEnd(store, runId);
   await learningChildrenOf(store.settings, runId);

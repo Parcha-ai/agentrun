@@ -13,17 +13,18 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
 import { AttachHub, readBackOf } from "@parcha/agentrun-computer";
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { FakeUiDriver, serveUiSocket } from "@parcha/agentrun-computer/fake-ui-driver";
 import { bookedIn } from "../dist/paid-calls.js";
 import { getSealedKey, putSealedKey } from "../dist/server-keys.js";
 import { Fenced } from "../dist/store/index.js";
-import { archilClaim, archilWorkspace, computerForClaim, localWorkspace, openRunWorkspace, runKey, serverIdOf } from "../dist/workspace/index.js";
+import { archilClaim, archilWorkspace, computerForClaim, localWorkspace, openRunWorkspace, runKey, runTools, serverIdOf } from "../dist/workspace/index.js";
 import { FakeArchilDisk, FakeDiskError } from "./fixtures/archil-fake.mjs";
 import { pairedOf } from "../dist/workspace/attached-computers.js";
 import { fauxComputers } from "../dist/faux-computers.js";
 import { SERVER_ID_KEY } from "../dist/workspace/agent-computer.js";
 import { computerKeptWords, computerReadyWords, computerReplacedNote } from "../dist/workspace/computer-deps.js";
-import { capKeepKeyOf, capKeepOf, computerLapsedWords, endKept, HANDOVER_KEEP_MS, KEEP_MS, keptExpiredWords, KEPT_DELETE_MS, KEPT_METHODS, keptKeyOf, readKept, sweepKept } from "../dist/workspace/computer-kept.js";
+import { capKeepKeyOf, capKeepOf, computerLapsedWords, endKept, HANDOVER_KEEP_MS, KEEP_MS, keptExpiredWords, KEPT_DELETE_MS, KEPT_METHODS, keptKeyOf, readKept, sweepKept, unsavedKeepKeyOf } from "../dist/workspace/computer-kept.js";
 import { VERSION } from "../../computer/test/fake-host.mjs";
 import { startJanitor, sweepKeptComputers, sweepServerComputers } from "../dist/workspace/computer-janitor.js";
 import { syncTally } from "../dist/workspace/sync-tally.js";
@@ -2358,8 +2359,9 @@ async function turned(done, what) {
 
 /** A runner's shutdown of a synced sandbox that keeps nothing (its row can't be written), released through SpecHolds on
  *  the test's clock. The run's tools' end asks the computer, which answers after `toolsMs` (absent: never), and the
- *  folder's last save takes `saveMs`. `order`: the tools' end answered, the save begun, the computer deleted. */
-async function syncedShutdown(t, { toolsMs, saveMs = 0 } = {}) {
+ *  folder's last save takes `saveMs`. `way`: more of what the run holds (WAYS). `order`: the tools' end answered, the
+ *  pull request's checkout removed, the save begun, the computer deleted. */
+async function syncedShutdown(t, { toolsMs, saveMs = 0, way = () => ({}), how = SHUTDOWN } = {}) {
   const one = await syncedServer();
   one.store.settings.putIfAbsent = async () => { throw new Error("store down"); };
   const order = [], lines = [], after = [];
@@ -2386,8 +2388,10 @@ async function syncedShutdown(t, { toolsMs, saveMs = 0 } = {}) {
   const holds = new SpecHolds();
   holds.logTo((line) => void lines.push(line));
   let asked = false;
+  const part = way(order);
   holds.hold({
-    computer: claimed,
+    ...part,
+    computer: heldOf(part, claimed),
     stillHolds: () => true,
     archil: { revoke: async () => void after.push("revoke") },
     ws: { end: async () => void after.push("workspace") },
@@ -2399,7 +2403,7 @@ async function syncedShutdown(t, { toolsMs, saveMs = 0 } = {}) {
   });
   t.mock.timers.enable({ apis: ["setTimeout"] });
   let outcome;
-  void holds.release(SHUTDOWN).then((answer) => void (outcome = answer));
+  void holds.release(how).then((answer) => void (outcome = answer));
   await turned(() => asked, "the tools' end is asked");
   const said = () => lines.filter((line) => /step before its computer was let go|tools' end failed/.test(line));
   return { one, order, after, said, outcome: () => outcome, tick: (ms) => t.mock.timers.tick(ms) };
@@ -2441,6 +2445,17 @@ test("a tools' end that takes 1 s at a shutdown is waited for: the tools, then t
   await letGoWhole(run);
 });
 
+test("a computer no park keeps, at the run's own end: its tools' end is waited for however long it takes, then the last save, then the delete, and no line", async (t) => {
+  const run = await syncedShutdown(t, { toolsMs: 60_000, way: () => ({ unkept: true }), how: {} });
+  run.tick(59_999);
+  await aWhile();
+  assert.deepEqual([run.order, run.said()], [[], []]);
+  run.tick(1);
+  await turned(() => run.outcome() !== undefined, "released once the tools ended");
+  assert.deepEqual([run.order, run.said()], [["tools", "save", "delete"], []]);
+  await letGoWhole(run);
+});
+
 test("a slow last save beside a tools' end that never answers: the closing takes the save's time and the 5 s limit, no more", async (t) => {
   const SAVE_MS = 3_000;
   const run = await syncedShutdown(t, { saveMs: SAVE_MS });
@@ -2454,6 +2469,212 @@ test("a slow last save beside a tools' end that never answers: the closing takes
   assert.deepEqual(run.order, ["save", "delete"]);
   await letGoWhole(run);
 });
+
+// The other ways to a computer that may not be kept: they ask no park, and wait for the same step as long.
+const CHECKOUT = ["a run with a pull request's checkout at a shutdown", (order) => ({ checkout: { needsNewComputer: true, end: async () => void order.push("checkout") } })];
+const TURNED_OFF = ["a computer the run turned off, at a shutdown", () => ({ computerOff: () => true })];
+// A computer no park keeps (a paired one): the claim's computer with no `keeps`, its folder saved at its release.
+const UNKEPT = ["a computer no park keeps, at a shutdown", () => ({ unkept: true })];
+const WAYS = [CHECKOUT, TURNED_OFF, UNKEPT];
+/** `claimed` as a run holds it with `part` (WAYS). */
+const heldOf = (part, claimed) => {
+  if (!part.unkept) return claimed;
+  const { keeps: _, ...held } = claimed;
+  return held;
+};
+
+for (const [what, way] of WAYS) {
+  const removed = way === CHECKOUT[1] ? ["checkout"] : [];
+
+  test(`${what}: a computer that never answers the run's tools' end is waited for 5 s: the last save lands, the computer is deleted and its time booked`, async (t) => {
+    const run = await syncedShutdown(t, { way });
+    run.tick(STEP_LIMIT_MS - 1);
+    await aWhile();
+    assert.deepEqual([run.order, run.said()], [[], []], "still waiting on the tools' end");
+    run.tick(1);
+    await turned(() => run.outcome() !== undefined, "the release goes on at the limit");
+    assert.deepEqual(run.order, ["save", "delete", ...removed], "a removal that had not begun comes once the computer is gone");
+    assert.equal(run.said().length, 1, run.said().join("\n"));
+    assert.match(run.said()[0], /^run run-1's step before its computer was let go failed: the run's tools and checkout did not end within 5 s$/);
+    await letGoWhole(run);
+  });
+
+  test(`${what}: a tools' end that takes 1 s is waited for, then the last save, then the delete, and no line`, async (t) => {
+    const run = await syncedShutdown(t, { toolsMs: 1_000, way });
+    run.tick(999);
+    await aWhile();
+    assert.deepEqual(run.order, []);
+    run.tick(1);
+    await turned(() => run.outcome() !== undefined, "released once the tools ended");
+    assert.deepEqual([run.order, run.said()], [["tools", ...removed, "save", "delete"], []]);
+    await letGoWhole(run);
+  });
+}
+
+/** A synced sandbox let go by `way`, the run's tools ending as theirs do (runTools) on a computer with one background
+ *  command, a real program that writes a file and ignores TERM. The computer's client refuses a call whose signal is
+ *  aborted and drops the answer of one cut since, as DaemonClient does. The list of processes is answered once
+ *  `answerList()` is called. All on the test's clock: `advance(ms)`. `grown`: whether the program still writes. */
+async function endedByRunTools(t, way) {
+  const one = await syncedServer();
+  one.store.settings.putIfAbsent = async () => { throw new Error("store down"); };
+  const order = [], lines = [], signals = [];
+  const written = join(scratch(), "written.log");
+  const command = spawn("sh", ["-c", `trap "" TERM; n=0; while [ $n -lt 6000 ]; do echo x >> "$1"; n=$((n+1)); sleep 0.01; done`, "sh", written], { stdio: "ignore", detached: true });
+  const running = () => command.exitCode === null && command.signalCode === null;
+  const stop = () => { if (running()) process.kill(-command.pid, "SIGKILL"); };
+  t.after(stop);
+  let answerList, ending = false, listed = false;
+  const answered = new Promise((resolve) => (answerList = resolve));
+  const list = () => ({ ok: true, value: { processes: [{ id: "p1", pid: command.pid, argv: ["bash", "-c", "", "agentrun-background", "1", "write"], running: running(), exitCode: null, signal: null, startedAt: 0, endedAt: null, pty: false }], truncated: false, next: 0 } });
+  const client = one.account.computer.client;
+  const send = client.call.bind(client);
+  const aborted = (method) => ({ ok: false, error: { code: "aborted", message: `${method} was aborted` } });
+  client.call = (method, params, options) => {
+    if (!ending || !method.startsWith("process.")) return send(method, params, options);
+    if (options?.signal?.aborted) return Promise.resolve(aborted(method));
+    if (method === "process.signal") {
+      signals.push(params.signal);
+      // Not once it is gone: the release's delete is the test's to see, not this program's end.
+      if (running()) process.kill(-command.pid, `SIG${params.signal}`);
+      return Promise.resolve({ ok: true, value: {} });
+    }
+    listed = true;
+    return new Promise((resolve) => {
+      options?.signal?.addEventListener("abort", () => resolve(aborted(method)), { once: true });
+      void answered.then(() => resolve(list()));
+    });
+  };
+  const { release } = one.account.provider;
+  one.account.provider.release = (ref, how) => (order.push("delete"), release(ref, how));
+  const put = one.disk.putObject.bind(one.disk);
+  let saving;
+  one.disk.putObject = async (path, ...rest) => {
+    if (path.endsWith("late.log")) {
+      order.push("save");
+      await new Promise((resolve) => (saving = resolve));
+    }
+    return put(path, ...rest);
+  };
+  const claimed = await one.claim(3, { log: (line) => void lines.push(line) }, { holder: RUNNER_A });
+  // What the run's tools hand their computer's client: nothing more once the step is given up.
+  const handed = [];
+  const under = claimed.computer.computer.client;
+  const hand = under.call.bind(under);
+  under.call = (method, ...rest) => (handed.push(method), hand(method, ...rest));
+  const tools = await runTools(archilWorkspace(one.disk, RUN_ROOT), claimed.computer, { mode: 2, context: BACKGROUND_CONTEXT, signal: new AbortController().signal });
+  const holds = new SpecHolds();
+  holds.logTo((line) => void lines.push(line));
+  const part = way(order);
+  holds.hold({ ...part, computer: heldOf(part, claimed), stillHolds: () => true, tools });
+  // The run used its sandbox before its end: attached there on the real clock.
+  await tools.hands.processes.list();
+  ending = true;
+  const from = Date.now();
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: from });
+  let outcome;
+  void holds.release(SHUTDOWN).then((given) => void (outcome = given));
+  await turned(() => listed, "the list of processes is asked for");
+  const advance = async (ms) => {
+    for (let left = ms; left > 0; left -= 50) {
+      t.mock.timers.tick(Math.min(left, 50));
+      for (let turn = 0; turn < 20; turn += 1) await new Promise((resolve) => setImmediate(resolve));
+    }
+  };
+  /** Real time: the program runs on its own. */
+  const grown = () => {
+    const size = () => (existsSync(written) ? readFileSync(written).length : 0);
+    const before = size(), by = process.hrtime.bigint() + 2_000_000_000n;
+    while (size() === before && process.hrtime.bigint() < by);
+    return size() > before;
+  };
+  const said = () => lines.filter((line) => /step before .*computer was let go failed|tools' end failed/.test(line));
+  /** Written just before the limit, so only a save after the step finds it (a signal sent through the run's synced folder
+   *  has a sync of its own). */
+  const write = () => one.account.computer.plant.file("/workspace/late.log", "written before the shutdown\n");
+  return { one, order, signals, handed, advance, answerList, write, running, grown, said, saved: () => saving(), outcome: () => outcome };
+}
+
+/** The save held open long past every wait of the tools' end: the program goes on writing, and nothing more is sent. Then
+ *  the save and the delete. */
+async function undisturbed(run, sent, handedBefore) {
+  await turned(() => run.order.includes("save"), "the save begins at the limit");
+  await run.advance(10_000);
+  assert.deepEqual(run.signals, sent, "nothing is sent to a step given up");
+  assert.ok(run.running() && run.grown(), "the command writes on while the folder is saved");
+  assert.deepEqual(run.handed.slice(handedBefore), [], "nothing more is handed to the computer's client");
+  run.saved();
+  await turned(() => run.outcome() !== undefined, "released once the save landed");
+  assert.deepEqual(run.outcome(), { kind: "released" });
+  assert.equal(text(run.one.disk.files.get(`${RUN_ROOT}/late.log`)), "written before the shutdown\n");
+  assert.deepEqual([run.order.filter((step) => step !== "checkout"), deletes(run.one.account), run.signals], [["save", "delete"], ["c1"], sent]);
+  assert.equal(run.said().length, 1, run.said().join("\n"));
+}
+
+for (const [what, way] of [["a park that keeps nothing", () => ({})], ...WAYS]) {
+  test(`${what}: a list of processes that comes only after the 5 s signals nothing, and the save and the delete go on`, { timeout: 15_000 }, async (t) => {
+    const run = await endedByRunTools(t, way);
+    await run.advance(STEP_LIMIT_MS - 50);
+    run.write();
+    const handed = run.handed.length;
+    await run.advance(50);
+    await turned(() => run.order.includes("save"), "the save begins at the limit");
+    run.answerList();
+    await undisturbed(run, [], handed);
+  });
+
+  test(`${what}: a step given up between TERM and KILL sends no KILL: the command writes on while the folder is saved`, { timeout: 15_000 }, async (t) => {
+    const run = await endedByRunTools(t, way);
+    await run.advance(4_000);
+    run.answerList();
+    await run.advance(STEP_LIMIT_MS - 4_000 - 50);
+    assert.deepEqual([run.signals, run.order], [["TERM"], []], "TERM sent, and the step still waited for");
+    run.write();
+    const handed = run.handed.length;
+    await run.advance(50);
+    await undisturbed(run, ["TERM"], handed);
+  });
+}
+
+/** A quiet computer let go by `way` while its answer to the run's tools' end is out: at the 5 s, or, with `closing`, cut by
+ *  the close right after the call was sent. */
+async function quietLetGo(t, way, { closing = false } = {}) {
+  const box = await quietBox(t, { hung: (method) => method === "process.list" });
+  const cut = new AbortController();
+  let asked = false, outcome;
+  const holds = new SpecHolds();
+  const part = way([]);
+  holds.hold({
+    ...part,
+    computer: heldOf(part, box.claimed),
+    stillHolds: () => true,
+    ...(closing ? { letGoCut: () => cut.signal, letGoAskMs: () => 500 } : {}),
+    tools: { waiting: () => asked, end: () => ((asked = true), box.claimed.computer.computer.client.call("process.list", {})) },
+  });
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  void holds.release(SHUTDOWN).then((answer) => void (outcome = answer));
+  await turned(() => asked, "the tools' end is asked");
+  if (closing) cut.abort();
+  else t.mock.timers.tick(STEP_LIMIT_MS);
+  await turned(() => outcome, "let go");
+  t.mock.timers.reset();
+  assert.deepEqual(outcome, { kind: "released" });
+  return box;
+}
+
+for (const [what, way] of WAYS) {
+  test(`${what}: a call still out at the 5 s is the computer's silence: it is not pinged, and it is booked up to its last answer`, { timeout: 15_000 }, async (t) => {
+    const box = await quietLetGo(t, way);
+    assert.deepEqual(box.sent, ["process.list"]);
+    toItsLastAnswer(await box.booked());
+  });
+
+  test(`${what}: the close's cut of a call still out is no silence of the computer: it is pinged, and it is booked up to its delete`, { timeout: 15_000 }, async (t) => {
+    const box = await quietLetGo(t, way, { closing: true });
+    assert.deepEqual(box.sent, ["process.list", "ping"]);
+    toItsDelete(await box.booked());
+  });
+}
 
 // A sandbox that dials, handed over at its runner's shutdown (dial-handover.ts). The account is a vendor's whose machines
 // dial: one is reached only by the runner that holds it (`on`), once it has dialed there (`dialsAfter` tries of connect).
@@ -5636,4 +5857,226 @@ test("a call still out when the step's 5 s run out is the computer's silence: it
   t.mock.timers.reset();
   assert.deepEqual([outcome, box.sent], [{ kind: "released" }, ["process.list"]]);
   toItsLastAnswer(await box.booked());
+});
+
+/** Every connection of `one`'s vendor made from here on, as the daemon's client keeps it: nothing is sent on one closed.
+ *  `sent`: each call that reached the computer, under whose connection it went (`as`, set before a claim is made). A
+ *  list of processes answers one running background command, so a tools' end that reaches the computer signals it. */
+function wired(one) {
+  const wire = { as: "", sent: [], listAfter: 0 };
+  const command = { id: "p1", pid: 7, argv: ["bash", "-c", "", "agentrun-background", "1", "write"], running: true, exitCode: null, signal: null, startedAt: 0, endedAt: null, pty: false };
+  const connect = one.account.provider.connect;
+  one.account.provider.connect = async (ref) => {
+    const connected = await connect(ref);
+    if (!connected.ok) return connected;
+    const { client, close } = connected.value;
+    const whose = wire.as;
+    let closed = false;
+    const call = (method, params, options) => {
+      if (closed) return Promise.resolve({ ok: false, error: { code: "gone", goneReason: "not_connected", message: "the connection was closed" } });
+      wire.sent.push(`${whose} ${method}`);
+      if (method === "process.list") {
+        const listed = { ok: true, value: { processes: [command], truncated: false, next: 0 } };
+        return wire.listAfter > 0 ? new Promise((resolve) => setTimeout(() => resolve(listed), wire.listAfter)) : Promise.resolve(listed);
+      }
+      if (method === "process.signal") return Promise.resolve({ ok: true, value: {} });
+      return client.call(method, params, options);
+    };
+    const shut = () => void (closed = true);
+    return { ...connected, value: { ...connected.value, client: Object.assign(Object.create(client), { call, close: shut }), close: async () => (shut(), close()) } };
+  };
+  return wire;
+}
+
+/** Two claims of one run on one sandbox: `a`, whose computer `b`, the run's next claim, has by now. `a` finds that at
+ *  its park where it took the computer back for files a save left and still saves them beside its turn, and at its lost
+ *  claim's release where its park's row was written ahead of the park. */
+async function leftBehind(how) {
+  const { runnerCloseOf } = await import("../dist/workspace/open-commands.js");
+  const one = await syncedServer();
+  const wire = wired(one);
+  const claim = (as, epoch, holder) => ((wire.as = as), one.claim(epoch, { hadComputer: async () => epoch > 3, close: runnerCloseOf(new AbortController().signal), keepsUnsaved: true }, { holder, agentId: "agent-1" }));
+  if (how === "park") {
+    const before = await claim("earlier", 3, RUNNER_A);
+    one.account.computer.plant.file("/workspace/last.txt", "whole\n");
+    const put = one.disk.putObject;
+    one.disk.putObject = async () => { throw new Error("the disk is away"); };
+    assert.equal((await before.finalSync.sync({ last: true })).ok, false);
+    assert.equal(await before.finalSync.keepUnsaved(), true);
+    assert.equal(await before.parkUnsaved(), true);
+    await before.release();
+    one.disk.putObject = put;
+  }
+  const a = await claim("old", how === "park" ? 5 : 3, RUNNER_A);
+  // Its own save beside the turn is held at its first write, before the next claim comes: what it read by then is not
+  // the question here.
+  const put = one.disk.putObject;
+  let held = false;
+  if (how === "park") {
+    one.disk.putObject = () => ((held = true), new Promise(() => {}));
+    void a.finalSync.open();
+    await until(() => held, "the old claim's save is at its first write");
+    one.disk.putObject = put;
+  }
+  const tools = await runTools(archilWorkspace(one.disk, RUN_ROOT), a.computer, { mode: 2, context: BACKGROUND_CONTEXT, signal: new AbortController().signal });
+  await tools.hands.processes.list();
+  if (how === "leave") assert.equal(await a.keepRow(), true);
+  const b = await claim("next", 7, RUNNER_B);
+  assert.deepEqual(creates(one.account), ["c1"], "one sandbox between them");
+  wire.as = "old";
+  return { one, wire, a, b, tools };
+}
+
+for (const how of ["park", "leave"]) test(`a ${how} that finds the run's next claim has its computer: nothing of the old claim reaches it after, and the next claim's calls go on`, async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
+  const { one, wire, a, b, tools } = await leftBehind(how);
+  const holds = new SpecHolds();
+  holds.logTo(() => {});
+  // The pull request's checkout, removed by a command in the computer, as where the run's disk runs none.
+  holds.hold({ computer: a, lost: () => true, stillHolds: () => false, tools, checkout: { end: async () => void (await a.computer.computer.client.call("process.start", { argv: ["rm", "-rf", "repo"] })) } });
+  // Long enough with no call that a computer is asked whether it answers before its time is booked.
+  t.mock.timers.tick(30_000);
+  wire.sent.length = 0;
+  const outcome = await holds.release(how === "park" ? { parked: "approval" } : undefined);
+  assert.deepEqual(wire.sent, [], "not one call of the old claim");
+  assert.deepEqual([outcome, deletes(one.account)], [{ kind: "released" }, []], "not kept, and nothing let go");
+  assert.equal((await b.computer.computer.client.call("files.mkdir", { path: "/workspace/next" })).ok, true);
+  assert.ok(wire.sent.includes("next files.mkdir"), wire.sent.join(", "));
+  await b.release();
+  assert.deepEqual(deletes(one.account), ["c1"]);
+});
+
+/** A run's end with AGENTRUN_KEEP_UNSAVED_FILES on, in the loop's order: the last save (`files`: it leaves files behind,
+ *  its disk away), then the run's tools' end, then the release. `silent`: the computer stops answering once the last save
+ *  is over, so the tools' end's call runs out of its time, five minutes on. */
+async function endedWithSwitchOn(t, { files, silent }) {
+  const { registerComputerRelease } = await import("../dist/runner/final-sync.js");
+  const { runnerCloseOf } = await import("../dist/workspace/open-commands.js");
+  const one = await syncedServer();
+  const on = clocks(t, one);
+  const client = one.account.computer.client;
+  const send = client.call.bind(client);
+  let quiet = false;
+  const sent = [];
+  client.call = (method, ...rest) => {
+    if (!quiet) return send(method, ...rest);
+    sent.push(method);
+    if (method !== "process.list") return new Promise(() => {});
+    on(QUIET_MS);
+    return Promise.resolve({ ok: false, error: { code: "timeout", message: `${method} got no answer in its time` } });
+  };
+  const env = { AGENTRUN_COMPUTE_USD_PER_VCPU_SECOND_DAYTONA: "0.00001", AGENTRUN_COMPUTE_USD_PER_GIB_SECOND_DAYTONA: "0.000002" };
+  const claimed = await one.claim(3, { keepsUnsaved: true, close: runnerCloseOf(new AbortController().signal), spec: SIZED, compute: { ledger: ledgerOf().ledger, env, every: ticker().every } }, { holder: RUNNER_A, agentId: "agent-1" });
+  const tools = await runTools(archilWorkspace(one.disk, RUN_ROOT), claimed.computer, { mode: 2, context: BACKGROUND_CONTEXT, signal: new AbortController().signal });
+  await tools.hands.processes.list();
+  const holds = new SpecHolds();
+  holds.logTo(() => {});
+  holds.hold({ computer: claimed, stillHolds: () => true, tools: { end: (options) => tools.end(options), unanswered: () => tools.unanswered?.(), waiting: () => tools.waiting?.() === true } });
+  one.account.computer.plant.file("/workspace/last.txt", "made up\n");
+  on(30_000);
+  const put = one.disk.putObject;
+  if (files) one.disk.putObject = async () => { throw new Error("the disk is away"); };
+  const notes = [];
+  const commit = async (write) => write({ appendEntry: async (_root, entry) => void notes.push(entry) });
+  const hooks = [];
+  registerComputerRelease({ beforeEnd() {}, beforeRelease: (hook) => hooks.push(hook), beforeJobEnd() {}, releaseCut() {}, settle() {} }, claimed, { runId: "run-1", log: () => {}, redact: (text) => text });
+  for (const hook of hooks) await hook({ commit }, { ending: true, extend() {}, leaving: () => false });
+  one.disk.putObject = put;
+  quiet = silent;
+  // The run's end removes its checkout before it is committed, which ends its tools first.
+  await holds.endCheckout();
+  // The release, on the test's clock: how long it took, a half second at a time.
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  let outcome, ms = 0;
+  void holds.release().then((given) => void (outcome = given));
+  for (; outcome === undefined && ms < 60_000; ms += 500) {
+    for (let turn = 0; turn < 50; turn += 1) await new Promise((resolve) => setImmediate(resolve));
+    if (outcome !== undefined) break;
+    on(500);
+    t.mock.timers.tick(500);
+  }
+  t.mock.timers.reset();
+  const [booked] = await intervalsOf(one);
+  return { one, outcome, ms, sent, notes, booked };
+}
+
+test("a run whose last save left files, on a computer that stops answering after it: the computer is not kept, the release waits no longer than with no such files, the run still says so, and the silent time is not booked", { timeout: 20_000 }, async (t) => {
+  const run = await endedWithSwitchOn(t, { files: true, silent: true });
+  assert.deepEqual([run.outcome, deletes(run.one.account)], [{ kind: "released" }, ["c1"]], "not kept");
+  assert.equal(await readKept(run.one.store.settings, "run-1"), undefined, "no row keeps it");
+  assert.equal(await run.one.store.settings.get(unsavedKeepKeyOf("agent-1", "run-1")), undefined, "nor the note that has the run's end leave it");
+  assert.equal(run.notes.length, 1);
+  assert.match(run.notes[0].data.words, /may be missing/);
+  assert.ok(run.booked.endedAt !== null && run.booked.bookedMs < 40_000, `booked up to its last answer: ${run.booked.bookedMs} ms`);
+  const without = await endedWithSwitchOn(t, { files: false, silent: true });
+  assert.deepEqual([run.ms, run.sent], [without.ms, without.sent], "as long, and asked the same, as with no files left");
+});
+
+test("a run whose last save left files, on a computer that answers: the computer is kept for the run's next message", { timeout: 20_000 }, async (t) => {
+  const run = await endedWithSwitchOn(t, { files: true, silent: false });
+  assert.deepEqual([run.outcome, deletes(run.one.account)], [{ kind: "kept" }, []]);
+  assert.equal((await readKept(run.one.store.settings, "run-1"))?.id, "c1");
+  assert.notEqual(await run.one.store.settings.get(unsavedKeepKeyOf("agent-1", "run-1")), undefined);
+  assert.match(run.notes[0].data.words, /may be missing/);
+});
+
+test("a step given up on a computer that the run's next claim has: not one call of the old claim reaches it after, and the checkout's removal is not tried again", { timeout: 15_000 }, async (t) => {
+  const { one, wire, a, b, tools } = await leftBehind("leave");
+  const holds = new SpecHolds();
+  holds.logTo(() => {});
+  let removals = 0;
+  // The turned-off computer of a lost claim: the step comes before the release that finds who has it.
+  holds.hold({ computer: a, computerOff: () => true, lost: () => true, stillHolds: () => false, tools: { end: (options) => tools.end(options), unanswered: () => tools.unanswered?.(), waiting: () => tools.waiting?.() === true }, checkout: { end: async () => void (removals += 1) } });
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: Date.now() });
+  t.mock.timers.tick(30_000);
+  wire.sent.length = 0;
+  // The list of processes comes at 4 s: TERM is sent, and its KILL would be due at 7 s.
+  wire.listAfter = 4_000;
+  let outcome;
+  void holds.release().then((given) => void (outcome = given));
+  const advance = async (ms) => {
+    for (let left = ms; left > 0; left -= 50) {
+      t.mock.timers.tick(Math.min(left, 50));
+      for (let turn = 0; turn < 20; turn += 1) await new Promise((resolve) => setImmediate(resolve));
+    }
+  };
+  await advance(STEP_LIMIT_MS - 50);
+  assert.ok(wire.sent.includes("old process.signal"), "TERM sent within the step");
+  const before = wire.sent.length;
+  await advance(10_050);
+  assert.deepEqual([wire.sent.slice(before), removals], [[], 0], "no save, no KILL, no removal");
+  assert.deepEqual([outcome, deletes(one.account)], [{ kind: "released" }, []]);
+  t.mock.timers.reset();
+  assert.equal((await b.computer.computer.client.call("files.mkdir", { path: "/workspace/next" })).ok, true);
+  await b.release();
+  assert.deepEqual(deletes(one.account), ["c1"]);
+});
+
+test("the checkout's removal tried again through the computer the run's folder is mounted in, that computer gone: it ends at once, and one line says the folder stayed", { timeout: 15_000 }, async (t) => {
+  const { one, computer, workspace } = await regionalBox(t);
+  const tools = await runTools(workspace, computer.computer, { mode: 2, context: BACKGROUND_CONTEXT, signal: new AbortController().signal });
+  assert.equal(tools.shell, "computer");
+  const client = one.account.computer.client;
+  const send = client.call.bind(client);
+  let ending = false;
+  client.call = (method, ...rest) => (ending && method === "process.list" ? new Promise(() => {}) : send(method, ...rest));
+  const holds = new SpecHolds();
+  const lines = [];
+  holds.logTo((line) => void lines.push(line));
+  const remove = async () => {
+    const removed = await tools.workspace.exec(["rm", "-rf", "--", "repo"], { env: {}, timeoutMs: 295_000 });
+    if (removed.code !== 0) throw new Error(`exit ${removed.code}`);
+  };
+  holds.hold({ computer: heldOf({ unkept: true }, computer), stillHolds: () => true, tools: { end: (options) => ((ending = true), tools.end(options)), waiting: () => tools.waiting?.() === true }, checkout: { needsNewComputer: true, end: remove } });
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  let outcome;
+  void holds.release(SHUTDOWN).then((given) => void (outcome = given));
+  await turned(() => ending, "the tools' end is asked");
+  await aWhile();
+  t.mock.timers.tick(STEP_LIMIT_MS);
+  // No further tick: the second try needs no limit to end here.
+  await turned(() => outcome, "released");
+  t.mock.timers.reset();
+  assert.deepEqual(deletes(one.account), ["c1"]);
+  assert.equal(lines.filter((line) => line.startsWith("the run's checkout stayed in its folder: ")).length, 1, lines.join("\n"));
 });

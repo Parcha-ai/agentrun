@@ -150,6 +150,7 @@ test('the expected cache is read from the last answer of the same conversation a
 test('an OpenAI request known by its record alone left its whole input in the cache, whatever it read itself; with a note, what it read', () => {
   const after = (inputTokens, mark = {}) => responsesCachedAfterRecord({ mark: { items: 1, hash: 'h', ...mark }, inputTokens, cached: 640 });
   assert.equal(after(20_000), 19_968, 'in steps of 128');
+  assert.equal(after(1_024), 1_024, 'the shortest it caches');
   assert.equal(after(1_023), undefined, 'too short to be cached');
   assert.equal(after(20_000, { noted: true }), 640);
 });

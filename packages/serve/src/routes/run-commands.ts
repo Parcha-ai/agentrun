@@ -9,7 +9,7 @@ import { BODY_FIELDS, MESSAGE_FIELDS, PASSED_OVER } from "../body-fields.js";
 import { ApiError, type InputIssue, invalid, unsupported } from "../errors.js";
 import { cutHanded, handedSecretValues } from "../handed-values.js";
 import { furtherCut, messageRefusal, UNCHECKED_TEXT } from "../message-check.js";
-import { answerText, answerWords, readAnswers, validateAnswers } from "../question-answers.js";
+import { answerText, answerWords, readAnswers, toldWhereAsked, validateAnswers } from "../question-answers.js";
 import type { Answer as QuestionAnswer } from "../questions.js";
 import { DEFAULT_HARNESS } from "../harness.js";
 import type { createIdempotency } from "../idempotency.js";
@@ -439,7 +439,7 @@ export function runCommandRoutes<Handed extends Parameters<typeof handedSecretVa
         let kept: typeof answers;
         if (structured && questions) {
           const values = [...cutFor, ...(await heldNow())];
-          kept = cutHanded(answers, values);
+          kept = toldWhereAsked(questions, cutHanded(answers, values));
           validateAnswers(now, asked, kept);
           const own = answerWords(kept);
           if (cutHanded(own, values) !== own || (hostText !== undefined && !furtherCut(own, hostText))) throw messageRefusal(UNCHECKED_TEXT)!;
