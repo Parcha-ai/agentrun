@@ -1,9 +1,10 @@
 import type { Context } from "@earendil-works/chord/context";
 import type { Conversation, Harness, SubmissionRecord } from "@earendil-works/pi-durable";
 import type { AdapterSession, ModelRequest } from "@parcha/agentrun-kernel";
-import type { MessageOrigin } from "../../timeline/index.js";
+import { IDLE_PAUSED_WORDS } from "../../idle-pause.js";
+import { HOST_PHASE, type MessageOrigin, REQUEST_STARTED } from "../../timeline/index.js";
 import { durableWait } from "../../workflow/pi-versions.js";
-import { type AnswerData, type AskData, KINDS } from "../journal-kinds.js";
+import { type AnswerData, type AskData, KINDS, type RaiseData } from "../journal-kinds.js";
 import { commandRequest, type entriesOf, findData, type Gate, settleRace, writesEntry, writesSubmission } from "../loop.js";
 import type { Command, CommandOutcome } from "../loop-contract.js";
 
@@ -22,6 +23,29 @@ export const openAsk = (entries: Awaited<ReturnType<typeof entriesOf>>, ended: (
     const { callId } = entry.data as unknown as AskData;
     return !ended(callId) && findData<AnswerData>(entries, KINDS.answer, (data) => data.callId === callId) === undefined;
   });
+
+/** The summary of a run paused because its usage could not be read afresh, on its row and its root (HOST_PHASE). */
+export const STALE_USAGE = "Usage is stale. Send a message after usage refreshes to continue.";
+export const isUsagePause = (entry: { readonly kind: string; readonly data?: unknown }): boolean =>
+  entry.kind === HOST_PHASE && (entry.data as { summary?: unknown } | undefined)?.summary === STALE_USAGE;
+/** Whether the run rests, by its record (`entries`, every conversation's): the last pause it wrote (an approval, a
+ *  question, its cap, stale usage, nothing to do) has nothing of a turn after it. No request left, no call began, and
+ *  nobody answered or raised its cap. An end is no pause: what comes after it is the next turn's. */
+export const restsAtPause = (entries: readonly { readonly id: unknown; readonly kind: string; readonly data?: unknown }[]): boolean => {
+  for (const entry of entries.toSorted((a, b) => Number(b.id) - Number(a.id))) {
+    const { kind } = entry;
+    if (kind === KINDS.ask || kind === KINDS.budget || isUsagePause(entry)) return true;
+    if (kind === HOST_PHASE && (entry.data as { summary?: unknown } | undefined)?.summary === IDLE_PAUSED_WORDS) return true;
+    if (kind === KINDS.personAsked) {
+      const { inClaim, answered } = entry.data as { inClaim?: true; answered?: true };
+      if (answered) return false;
+      if (!inClaim) return true;
+    }
+    if (kind === KINDS.raise && (entry.data as RaiseData | undefined)?.lowers === undefined) return false;
+    if (kind === REQUEST_STARTED || kind === KINDS.callStart || kind === KINDS.answer || kind === KINDS.end) return false;
+  }
+  return false;
+};
 
 /** How long a turn's end waits for the runner to hand on the rows it has not yet (LoopDeps.deliverNow). */
 const DELIVER_NOW_MS = 5_000;

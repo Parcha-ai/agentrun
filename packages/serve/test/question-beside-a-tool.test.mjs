@@ -354,8 +354,10 @@ async function open(t, harness, round, { approval = false, cap = false, lose = f
       await until(async () => (await server.runs.get(RUN)).state === "stopped", "the run stopped", 30_000);
     },
     reopen: () => server.runs.reopen(RUN, { kind: "steer", body: { text: WORDS, message_id: "m-1" } }), llm, look, untilSeen, command, recordOf, submitted, hung, now, timeline, served, usage: () => runUsageOverStore(server, RUN),
-    loseRunner: async (late) => {
+    /** `meanwhile`: done once the runner is gone and before the next one starts. */
+    loseRunner: async (late, meanwhile) => {
       runners[0].kill();
+      await meanwhile?.();
       // A parked run may already have released its claim. Otherwise change only its deadline,
       // leaving the runner and epoch in place for the ordinary takeover.
       const [claim] = await server.runs.claimsOf(runners[0].name);
@@ -368,6 +370,12 @@ async function open(t, harness, round, { approval = false, cap = false, lose = f
     },
     answer: (id = "m-1", text = WORDS, more = {}) => command("steer", { text, message_id: id, ...more }),
     state: async () => (await server.runs.get(RUN)).state,
+    /** Another runner takes the parked run and is gone at once, nothing written. */
+    claimAndLose: async () => {
+      const claim = await server.claim(RUN, "runner-gone", { leaseMs: 30_000 });
+      assert.equal(claim?.from, "parked");
+      await server.renew(claim, { leaseMs: 0 });
+    },
     raise: async () => ((shut = false), command("raise", { capUsd: 50 })),
     // The message as the API's route takes it while an approval waits.
     messageAtApproval: async (text) => {
@@ -1068,6 +1076,24 @@ describe("pi: a call whose turn was stopped before it began", { concurrency: 4 }
     const after = await run.look("after the next message");
     assert.deepEqual([after.state, after.words, run.ran, await asks(run)], ["ended", [0, 1], [], 1]);
     assert.ok(after.calls.length === 2 && after.calls.every((one) => one.endsWith(":failed")), `shown as not done: ${after.calls}`);
+    assert.equal(told(run, STOPPED_NOT_RUN), 2, "both calls of the stopped turn");
+  });
+  for (const waiting of [false, true]) test(`a run claimed twice${waiting ? ", a message waiting" : ""}: both calls are answered as not run with the next message`, { timeout: 120_000 }, async (t) => {
+    const run = await open_(t, behindThePark(["write-1", "write-2"]), { lose: true });
+    await run.look("asked");
+    await run.loseRunner(undefined, async () => {
+      if (waiting) await run.answer();
+      await run.command("stop", {});
+      await run.claimAndLose();
+    });
+    // A message that waited opens the run again by itself.
+    if (!waiting) {
+      await run.look("stopped");
+      await run.reopen();
+    }
+    await until(() => run.llm.seen.length === 2, "the model asked with the next message", 30_000);
+    const after = await run.look("after the next message");
+    assert.deepEqual([after.state, after.words, run.ran, await asks(run)], ["ended", [0, 1], [], 1]);
     assert.equal(told(run, STOPPED_NOT_RUN), 2, "both calls of the stopped turn");
   });
   test("stopped by an earlier version, both calls are answered as not run with the next message", { timeout: 120_000 }, async (t) => {
