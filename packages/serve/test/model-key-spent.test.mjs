@@ -20,6 +20,7 @@ import { ended, entriesOf } from "./learn-support.mjs";
 import { gatewayAnswers } from "./fixtures/faux-carry.mjs";
 import { startFauxGateway } from "./fixtures/faux-gateway.mjs";
 import { gate, holds, LOST } from "./held-runner-support.mjs";
+import { saysStore } from "./store-said.mjs";
 import { onPostgres, serverStoreOnTarget } from "./store-target.mjs";
 import { agent, FAST_BEATS, follow, scratch, serve, withEnv } from "./support.mjs";
 import { hookServer, until } from "./trigger-support.mjs";
@@ -50,6 +51,7 @@ async function fakeDocker(t) {
 /** A server behind a gateway whose refusal the test turns on and off, and one agent of `harness`. */
 async function behindGateway(t, harness, { gateway = {}, definition = {}, server: options = {}, env = {} } = {}) {
   await serverStoreOnTarget();
+  saysStore(t);
   // A server on Postgres takes itself to serve others, and offers opencode only where it is named.
   withEnv(t, { AGENTRUN_SERVE_HARNESSES: "pi,claude-agent,codex,opencode" }, ["AGENTRUN_SERVE_HARNESSES"]);
   const state = { refusal: undefined };

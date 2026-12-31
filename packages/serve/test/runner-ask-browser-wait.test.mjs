@@ -13,6 +13,7 @@ import { createServer } from "node:http";
 import { join } from "node:path";
 import { test } from "node:test";
 import { BACKGROUND_CONTEXT as ctx } from "@earendil-works/chord/context";
+import { saysStore } from "./store-said.mjs";
 import { atTestEnd, dropSchema, freshSchema, PG_URL } from "./store-target.mjs";
 import { builtConsole, call, cookieOf, follow, scratch, serve, withEnv } from "./support.mjs";
 
@@ -44,6 +45,7 @@ async function asking(t, input, env = {}, hook = undefined, runner = {}) {
   if (PG_URL) {
     const schema = await freshSchema();
     withEnv(t, { AGENTRUN_STORE_URL: PG_URL, AGENTRUN_STORE_SCHEMA: schema });
+    saysStore(t);
     atTestEnd(() => dropSchema(schema));
   }
   const log = join(await scratch(t), "browser.jsonl");

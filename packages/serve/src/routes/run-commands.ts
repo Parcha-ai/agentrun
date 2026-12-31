@@ -20,7 +20,7 @@ import type { ModelKeyTarget } from "../run-model-key.js";
 import { SAID_MAX } from "../learning.js";
 import { type BesideRunner, MESSAGE_FILES_ENV } from "../runner/presence.js";
 import type { RunMoment, State, Status } from "../run-view.js";
-import { approve, archiveRun, cancel, cancelStart, type EndRequest, type HostDriven, hostDrivenOf, type LowerCap, lowerCapOf, message, MESSAGE_MODES, type MessageMode, type MessageUploads, modeNotExpected, modeOf, NO_MESSAGE, pause as pauseRunOverStore, refuseSuperseded, resume as resumeRunOverStore, type RunsStore, stop as stopRunOverStore, takesAs, sentUnder } from "../runs-over-store.js";
+import { approve, archiveRun, cancel, cancelStart, type EndRequest, type HostDriven, hostDrivenOf, type LowerCap, lowerCapOf, message, MESSAGE_MODES, type MessageMode, type MessageUploads, modeNotExpected, modeOf, NO_MESSAGE, pause as pauseRunOverStore, refuseSuperseded, resume as resumeRunOverStore, type RunsStore, stop as stopRunOverStore, takesAs, sentUnder, turnCostOf } from "../runs-over-store.js";
 import { CommandRaced, lastMessageId as newestMessageId, type LaunchSealed, type Store } from "../store/index.js";
 import { staleTurn } from "../turn-budget.js";
 import { reasoned, type RevisionMove, revisionBodyIssues } from "../run-revision-move.js";
@@ -367,6 +367,9 @@ export function runCommandRoutes<Handed extends Parameters<typeof handedSecretVa
     const lowerTo = body.max_cost_usd;
     if (lowerTo !== undefined && !(typeof lowerTo === "number" && Number.isFinite(lowerTo) && lowerTo > 0)) throw invalid([{ field: "max_cost_usd", reason: "wrong_type", message: "max_cost_usd is a number above 0 when sent" }]);
     if (lowerTo !== undefined && (expected === "steer" || expected === "answer" || asked !== undefined || hostFiring || token !== undefined)) throw invalid([{ field: "max_cost_usd", reason: "not_allowed", message: "max_cost_usd goes with the message that continues a stopped or waiting run: send it without expect_mode steer or answer, question_asked_at, follow_up_after or a firing." }]);
+    // `max_turn_cost_usd`: what the turn this message opens may cost beside the run's cap (runs-over-store.ts message).
+    if (hostFiring && body.max_turn_cost_usd !== undefined) throw invalid([{ field: "max_turn_cost_usd", reason: "not_allowed", message: "A trigger firing cannot set max_turn_cost_usd." }]);
+    const turnCost = turnCostOf(body.max_turn_cost_usd);
     // What the sender last read as the run's `after_message_id`: an older one is refused, checked again in the write.
     const after = body.after_message_id;
     if (after !== undefined && after !== null && typeof after !== "string") throw invalid([{ field: "after_message_id", reason: "wrong_type", message: "after_message_id is a message id, or null, when sent" }]);
@@ -437,10 +440,12 @@ export function runCommandRoutes<Handed extends Parameters<typeof handedSecretVa
         // Capture the view version before reading the question. A second replica can
         // enter its own runWrite while this one is preparing the command.
         const question = asked ?? (expected === "answer" ? run.questionAskedAt : undefined);
-        const mark = question === undefined && expected !== "answer" ? undefined : await store.runs.listMark(run.id);
+        // A figure for the turn is written only to the run as read here, under the same mark: never into a turn another
+        // message opened meanwhile.
+        const mark = question === undefined && expected !== "answer" && turnCost === undefined ? undefined : await store.runs.listMark(run.id);
         // The run as it is now when the host was asked: it may have moved on (ended, its agent archived, waiting on an
         // approval) while it answered, and the message goes to the run it finds, answered as what it became.
-        const now = question === undefined && expected === undefined && !checked ? run : await needRun(run.id);
+        const now = question === undefined && expected === undefined && !checked && turnCost === undefined ? run : await needRun(run.id);
         const questions = structured ? validateAnswers(now, asked, answers) : undefined;
         if (target && now.terminalKind !== "completed" && !now.loginStopped) throw turn ? staleTurn() : modeNotExpected(modeOf(now));
         if (expected !== undefined && !takesAs(now, expected as MessageMode)) throw modeNotExpected(modeOf(now));
@@ -486,10 +491,12 @@ export function runCommandRoutes<Handed extends Parameters<typeof handedSecretVa
         const sent = () => message(store, now, content, {
           env, by: liveBy, ...(personDay !== undefined ? { personDay } : {}),
           ...(lower ? { lower, beside } : {}),
+          ...(turnCost !== undefined ? { turnCost, beside } : {}),
           ...(files ? { files, beside } : {}),
           ...(secrets.model !== undefined ? { newKey: { beside } } : {}),
           ...(after !== undefined ? { afterMessageId: after as string | null } : {}),
           ...(mark !== undefined && now.questionAskedAt ? { questionMark: mark, beside, ...(settings ? { settings, unshared } : {}) } : {}),
+          ...(mark !== undefined && turnCost !== undefined && !now.terminal && !now.questionAskedAt ? { turnMark: mark } : {}),
           ...(target ? { completed: { epoch: target[0]!, endedAt: target[1]!, expectedTurnId: turn } } : {}),
           ...(move ? { relaunch: move.relaunch } : {}), ...(version ? { revision: version.revision } : {}),
           ...(key && snapshot ? { receipt: (mode: MessageMode, messageId: string) => ({ ...key, answer: acknowledge(mode, messageId, snapshot) }) } : {}),
@@ -500,6 +507,10 @@ export function runCommandRoutes<Handed extends Parameters<typeof handedSecretVa
         return stays ? givePlace(store, run.id, stays, sent) : sent();
       }).catch(async (error: unknown) => {
         if (!(error instanceof CommandRaced)) throw error;
+        if (turnCost !== undefined && asked === undefined && run.questionAskedAt === undefined) {
+          if (attempt < 3) return write(attempt + 1);
+          throw new ApiError("unavailable", "The run changed while this message was written, so it was not. Send it again with its original key.");
+        }
         const current = await needRun(run.id);
         if (current.questionAskedAt && !current.ambiguousQuestion && current.questionAskedAt === (asked ?? run.questionAskedAt)) {
           // Releasing the runner's claim can move the mark without changing the question.

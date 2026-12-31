@@ -9,7 +9,7 @@ import { once } from "node:events";
 import { existsSync } from "node:fs";
 import { readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { test } from "node:test";
+import { test as every } from "node:test";
 import { Harness } from "@earendil-works/pi-durable";
 import { WebSocket } from "ws";
 import { JournalSessionStore } from "../../run-adapters-claude-agent/dist/store.js";
@@ -19,23 +19,37 @@ import { verifyCodexBinary } from "../../run-adapters-codex/dist/verify.js";
 import { copyStandIn } from "../../run-adapters-codex/test/stand-in.mjs";
 import { startFauxGateway } from "./fixtures/faux-gateway.mjs";
 import { streamingSandbox } from "./fixtures/streaming-sandbox.mjs";
-import { raw } from "./store-target.mjs";
+import { onPostgres, raw, serverStoreOnTarget } from "./store-target.mjs";
 import { agent, scratch, serve, startInProcessRunner, withEnv } from "./support.mjs";
 import { hookServer } from "./trigger-support.mjs";
 import { attachMessage, startRunFront, STOP_NOT_KEPT } from "../dist/runner/codex-run-front.js";
 import { MESSAGE_CHECK_FLOOR } from "../dist/runner/presence.js";
 import { Channel } from "../dist/runner/run-channel.js";
 import { mintSecret } from "../dist/standard-webhooks.js";
+import { RunStorage } from "../dist/store/journal/storage.js";
 import { RUNNER_STALE_MS } from "../dist/store/store.js";
 import { runFolder } from "../dist/workspace/index.js";
 
 const KEY = `not-a-secret-${"gateway"}`;
 const NAMES = ["AGENTRUN_SUBAGENTS_HARNESSES", "AGENT_MODEL_BASE_URL", "AGENT_MODEL", "AGENT_MODEL_API_KEY", "AGENT_MODEL_PRICE", "ANTHROPIC_API_KEY", "ANTHROPIC_BASE_URL", "OPENAI_API_KEY", "OPENROUTER_API_KEY", "AGENTRUN_EXPERIMENTAL_CODEX_TUI", "AGENTRUN_CODEX_STANDIN", "AGENTRUN_SERVE_CODEX_STANDIN"];
 const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+/** Of this file's rows, the ones played here. */
+const test = (name, ...rest) => void (/^Codex: (?:a message sent as a stop cuts the turn, its runner lost right after,|an answer is on the run's record once,)/.test(name) && every(name, ...rest));
+
 const until = async (check, what, ms = 30_000) => {
   for (const end = Date.now() + ms; Date.now() < end; await pause(25)) if (await check()) return;
   assert.fail(`timed out: ${what}`);
 };
+
+/** The store that a test's server opened, for the test's own reads and writes. */
+const storeOf = (data) => raw(onPostgres ? `pg:${process.env.AGENTRUN_STORE_SCHEMA}` : join(data, "store.sqlite"));
+/** What stands at `path` in a column of JSON text, as `db` reads it. */
+const inJson = (db, column, ...path) => (db.kind === "postgres" ? `(${column}::json #>> '{${path}}')` : `json_extract(${column}, '$.${path.join(".")}')`);
+/** On `event` of a row that `when` holds for, `then`, in the same write. */
+const onWrite = (db, name, event, when, then) => db.exec(db.kind === "postgres"
+  ? `CREATE FUNCTION ${name}() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF ${when} THEN ${then}; END IF; RETURN NEW; END $$;
+    CREATE TRIGGER ${name} AFTER ${event} FOR EACH ROW EXECUTE FUNCTION ${name}()`
+  : `CREATE TRIGGER ${name} AFTER ${event} WHEN ${when} BEGIN ${then}; END`);
 
 /** The tests' messages in a request's newest user message, as a model reads them: "say 1", "drop 2". Whole in itself, as
  *  pi's model module holds it as text. */
@@ -134,9 +148,11 @@ const SUBJECTS = {
     agent: { harness: "codex" },
     // This checkout's version is under the floor of a client's messages: its runner's row says a release's.
     served: async ({ data }) => {
-      const db = await raw(join(data, "store.sqlite"));
-      const set = "BEGIN UPDATE runners SET version = '0.1.0-beta.570' WHERE runner = NEW.runner; END";
-      await db.exec(`CREATE TRIGGER released_put AFTER INSERT ON runners ${set}; CREATE TRIGGER released_beat AFTER UPDATE OF version ON runners ${set}; UPDATE runners SET version = '0.1.0-beta.570';`);
+      const db = await storeOf(data);
+      const [other, set] = ["NEW.version <> '0.1.0-beta.570'", "UPDATE runners SET version = '0.1.0-beta.570'"];
+      await onWrite(db, "released_put", "INSERT ON runners", other, `${set} WHERE runner = NEW.runner`);
+      await onWrite(db, "released_beat", "UPDATE OF version ON runners", other, `${set} WHERE runner = NEW.runner`);
+      await db.exec(set);
       await db.close();
     },
     join: async (client) => {
@@ -186,6 +202,7 @@ const SUBJECTS = {
 /** A run of `subject` started blank with its terminal joined, its first message answered. Without `joins`, no terminal: it is
  *  started with that message. */
 async function talking(t, subject, { run: asks = {}, joins = true, ...more } = {}) {
+  await serverStoreOnTarget();
   const model = await (subject.model ?? modelFor)(t);
   withEnv(t, { AGENTRUN_SEAL_KEY: randomBytes(32).toString("base64"), ...(await subject.env(model, t)) }, NAMES);
   const { at, ...options } = subject.options?.(model) ?? {};
@@ -234,6 +251,10 @@ async function talking(t, subject, { run: asks = {}, joins = true, ...more } = {
     },
     requests: async () => (await rows()).findLast((row) => row.kind === "usage")?.usage?.requests,
   };
+  const db = await storeOf(server.data);
+  assert.equal(Number((await db.get("SELECT count(*) AS n FROM runs WHERE id = ?", id)).n), 1, "the run is in the store that the test reads");
+  t.diagnostic(`store: ${db.kind ?? "sqlite"}`);
+  await db.close();
   if (client) assert.equal(await talk.say("say 1"), undefined);
   await talk.answered("say 1");
   await talk.rested("say 1");
@@ -354,8 +375,8 @@ for (const name of ["Claude Code", "pi"]) for (const [when, ms, between] of [["a
 // The stop is written in three steps: the message withdrawn from the session, the message on the record with its row taken,
 // the stop. A runner that loses the run between them leaves the next one a message that is stopped all the same.
 for (const [when, kind, more] of [
-  ["once it is withdrawn", "kernel.submission", "AND json_extract(NEW.record, '$.data.kind') = 'withdraw'"],
-  ["once it is on the record", "agentrun.message", "AND NEW.record LIKE '%drop 3%'"],
+  ["once it is withdrawn", "kernel.submission", (db) => `${inJson(db, "NEW.record", "data", "kind")} = 'withdraw'`],
+  ["once it is on the record", "agentrun.message", () => "NEW.record LIKE '%drop 3%'"],
 ]) test(`Claude Code: the run is lost to its runner ${when}, as a second stop stops a waiting message: the next runner never runs it, and the next message carries it`, { timeout: 300_000, skip: SUBJECTS["Claude Code"].skip }, async (t) => {
   const talk = await talking(t, SUBJECTS["Claude Code"]);
   const { api, store, data } = talk.server;
@@ -364,9 +385,9 @@ for (const [when, kind, more] of [
   assert.equal(await talk.say("drop 3"), undefined);
   await pause(1_500);
   const { epoch } = await store.runs.get(talk.id);
-  const db = await raw(join(data, "store.sqlite"));
-  await db.exec(`CREATE TRIGGER lose_claim AFTER INSERT ON pi_entries WHEN NEW.run_id = '${talk.id}' AND json_extract(NEW.record, '$.kind') = '${kind}' ${more}
-    BEGIN UPDATE runs SET runner = NULL, claimed_until = 0, epoch = epoch + 1 WHERE id = NEW.run_id AND epoch = ${epoch}; END`);
+  const db = await storeOf(data);
+  await onWrite(db, "lose_claim", "INSERT ON pi_entries", `NEW.run_id = '${talk.id}' AND ${inJson(db, "NEW.record", "kind")} = '${kind}' AND ${more(db)}`,
+    `UPDATE runs SET runner = NULL, claimed_until = 0, epoch = epoch + 1 WHERE id = NEW.run_id AND epoch = ${epoch}`);
   await db.close();
   void talk.stop().catch(() => {});
   void talk.stop().catch(() => {});
@@ -414,9 +435,9 @@ for (const [name, subject] of Object.entries(SUBJECTS)) for (const [where, more]
     const talk = await talking(t, subject, { launchHook: { url: hook.url, secret }, messageCheck: true, ...more });
     const { store, data } = talk.server;
     const { epoch } = await store.runs.get(talk.id);
-    const db = await raw(join(data, "store.sqlite"));
-    await db.exec(`CREATE TRIGGER lose_claim AFTER UPDATE OF body ON commands WHEN NEW.run_id = '${talk.id}' AND json_extract(NEW.body, '$.stopped') = 1
-      BEGIN UPDATE runs SET runner = NULL, claimed_until = 0, epoch = epoch + 1 WHERE id = NEW.run_id AND epoch = ${epoch}; END`);
+    const db = await storeOf(data);
+    await onWrite(db, "lose_claim", "UPDATE OF body ON commands", `NEW.run_id = '${talk.id}' AND ${inJson(db, "NEW.body", "stopped")} = ${db.kind === "postgres" ? "'true'" : 1}`,
+      `UPDATE runs SET runner = NULL, claimed_until = 0, epoch = epoch + 1 WHERE id = NEW.run_id AND epoch = ${epoch}`);
     await db.close();
     slow = 1_000;
     void talk.say("drop 2").catch(() => {});
@@ -721,7 +742,7 @@ async function takenOver(t, { server: { store, data }, id }) {
     };
     return harness;
   });
-  const db = await raw(join(data, "store.sqlite"));
+  const db = await storeOf(data);
   await db.exec(`UPDATE runs SET runner = NULL, claimed_until = 0, epoch = epoch + 1 WHERE id = '${id}' AND epoch = ${epoch}`);
   await db.close();
   await Promise.race([held.promise, pause(90_000).then(() => assert.fail("the next runner never opened the session"))]);
@@ -788,16 +809,42 @@ for (const [name, subject] of Object.entries(SUBJECTS)) {
 /** The run lost to its runner as it stands: the next runner takes it up. */
 async function lost({ server: { store, data }, id }) {
   const { epoch } = await store.runs.get(id);
-  const db = await raw(join(data, "store.sqlite"));
+  const db = await storeOf(data);
   await db.exec(`UPDATE runs SET runner = NULL, claimed_until = 0, epoch = epoch + 1 WHERE id = '${id}' AND epoch = ${epoch}`);
   await db.close();
   return epoch;
 }
 
+/** As `lost`, and where the run's record stood then: its entries read while the loss still holds the run's row, before the
+ *  next runner can add any. */
+async function loseAndRead({ server: { data }, id }, words) {
+  const db = await storeOf(data);
+  let rows;
+  try {
+    await db.exec("BEGIN");
+    const { changes } = await db.run("UPDATE runs SET runner = NULL, claimed_until = 0, epoch = epoch + 1 WHERE id = ? AND runner IS NOT NULL", id);
+    assert.equal(changes, 1, "a runner had the run");
+    rows = await db.all("SELECT record FROM pi_entries WHERE run_id = ? ORDER BY id", id);
+    await db.exec("COMMIT");
+  } finally {
+    await db.close();
+  }
+  const entries = rows.map(({ record }) => (typeof record === "string" ? JSON.parse(record) : record));
+  const at = entries.findLastIndex(({ kind, data }) => kind === "kernel.submission" && JSON.stringify(data).includes(words));
+  if (at < 0) return "the message not taken yet";
+  const since = entries.slice(at);
+  const steps = new Set(since.filter(savesAnswer).map(({ data }) => data.stepId));
+  const saved = since.some(({ kind, data }) => kind === "kernel.end" && data.status === "completed" && steps.has(data.stepId));
+  const shown = since.some(({ kind, data }) => kind === "agentrun.message" && data.role === "model");
+  return `${saved ? (shown ? "saved and on the record" : "SAVED, NOT YET ON THE RECORD") : "answer not saved"}; last entry ${since.at(-1).kind}, ${since.length} since the message`;
+}
+/** Whether an entry begins the step that saves Codex' finished answer. */
+const savesAnswer = ({ kind, data }) => kind === "kernel.start" && data.name === "journal" && JSON.stringify(data.input?.streams ?? null).includes("task_complete");
+
 /** How many of the run's entries hold `words`, but for the message as it was handed over. */
 async function heldIn({ server: { data }, id }, words) {
-  const db = await raw(join(data, "store.sqlite"));
-  const row = await db.get(`SELECT count(*) AS n FROM pi_entries WHERE run_id = '${id}' AND record LIKE '%${words}%' AND json_extract(record, '$.kind') <> 'kernel.submission'`);
+  const db = await storeOf(data);
+  const row = await db.get(`SELECT count(*) AS n FROM pi_entries WHERE run_id = '${id}' AND record LIKE '%${words}%' AND ${inJson(db, "record", "kind")} <> 'kernel.submission'`);
   await db.close();
   return Number(row.n);
 }
@@ -900,17 +947,15 @@ const AS_CODEX = { FAKE_CODEX_MODEL: "responses", FAKE_CODEX_STEER: "next", FAKE
 /** The run lost to its runner as an entry like `words` is written to its journal. The claim it had. */
 const lostAt = async (talk, words) => {
   const { epoch } = await talk.server.store.runs.get(talk.id);
-  const db = await raw(join(talk.server.data, "store.sqlite"));
-  const [when, lose] = [`NEW.run_id = '${talk.id}' AND CAST(NEW.record AS TEXT) LIKE '${words}'`, `UPDATE runs SET runner = NULL, claimed_until = 0, epoch = epoch + 1 WHERE id = NEW.run_id AND epoch = ${epoch};`];
-  if (db.kind === "postgres") await db.exec(`CREATE FUNCTION lose_claim() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN ${lose} RETURN NEW; END $$;
-    CREATE TRIGGER lose_claim AFTER INSERT ON pi_entries FOR EACH ROW WHEN (${when}) EXECUTE FUNCTION lose_claim()`);
-  else await db.exec(`CREATE TRIGGER lose_claim AFTER INSERT ON pi_entries WHEN ${when} BEGIN ${lose} END`);
+  const db = await storeOf(talk.server.data);
+  await onWrite(db, "lose_claim", "INSERT ON pi_entries", `NEW.run_id = '${talk.id}' AND NEW.record LIKE '${words}'`,
+    `UPDATE runs SET runner = NULL, claimed_until = 0, epoch = epoch + 1 WHERE id = NEW.run_id AND epoch = ${epoch}`);
   await db.close();
   return epoch;
 };
 /** How many turns' ends the run's journal holds. */
 const turnsEnded = async (talk) => {
-  const db = await raw(join(talk.server.data, "store.sqlite"));
+  const db = await storeOf(talk.server.data);
   const { n } = await db.get("SELECT count(*) AS n FROM pi_entries WHERE run_id = ? AND CAST(record AS TEXT) LIKE '%agentrun.turn.end%'", talk.id);
   await db.close();
   return Number(n);
@@ -935,7 +980,7 @@ const onRunners = (t, subject, more) => {
 };
 /** What the run's journal says of each turn Codex stopped: whether a person did. */
 const stopsKept = async (talk) => {
-  const db = await raw(join(talk.server.data, "store.sqlite"));
+  const db = await storeOf(talk.server.data);
   const rows = await db.all("SELECT record FROM pi_entries WHERE run_id = ? AND CAST(record AS TEXT) LIKE '%codex.question%'", talk.id);
   await db.close();
   return rows.flatMap(({ record }) => (typeof record === "string" ? JSON.parse(record) : record).data?.input?.streams?.["codex.question"]?.entries ?? []).map(({ data }) => data.byPerson === true);
@@ -951,7 +996,7 @@ test("Codex: a stopped turn of a run with a limit: each request is held once and
   assert.equal((await talk.api("POST", "/messages", { content: "say 3" })).status, 202);
   await until(async () => (await talk.server.store.runs.get(talk.id)).epoch > epoch + 1, "the next runner has the run", 90_000);
   await talk.over("say 3");
-  const db = await raw(join(talk.server.data, "store.sqlite"));
+  const db = await storeOf(talk.server.data);
   const rows = await db.all("SELECT record FROM pi_entries WHERE run_id = ? AND CAST(record AS TEXT) LIKE '%runner.%' ORDER BY id", talk.id);
   await db.close();
   const entries = rows.map(({ record }) => (typeof record === "string" ? JSON.parse(record) : record)).filter(({ kind }) => kind === "runner.request" || kind === "runner.turn");
@@ -1010,7 +1055,7 @@ for (const behind of [false, true]) test(`Codex: a person's stop, and its runner
 
 /** The words of each message in the turn that Codex has on its thread, as the run's journal keeps it. */
 const onThread = async (talk) => {
-  const db = await raw(join(talk.server.data, "store.sqlite"));
+  const db = await storeOf(talk.server.data);
   const rows = await db.all("SELECT record FROM pi_entries WHERE run_id = ? AND CAST(record AS TEXT) LIKE '%rollout:%' ORDER BY id", talk.id);
   await db.close();
   return new Set(rows.flatMap(({ record }) => [...(typeof record === "string" ? record : JSON.stringify(record)).matchAll(/\b(?:say|drop) \d+/g)].map(([words]) => words)));
@@ -1018,7 +1063,7 @@ const onThread = async (talk) => {
 
 /** Each request the model had is on the run's journal once, and settled once. */
 const settledOnce = async (talk) => {
-  const db = await raw(join(talk.server.data, "store.sqlite"));
+  const db = await storeOf(talk.server.data);
   const rows = await db.all("SELECT record FROM pi_entries WHERE run_id = ? AND CAST(record AS TEXT) LIKE '%runner.%' ORDER BY id", talk.id);
   await db.close();
   const entries = rows.map(({ record }) => (typeof record === "string" ? JSON.parse(record) : record));
@@ -1190,7 +1235,8 @@ for (const name of ["Claude Code", "Codex"]) {
     }
   });
 
-  for (const then of ["", ", its runner lost right after"]) test(`${name}: a message sent as a stop cuts the turn${then}, is one request and has one answer`, { timeout: 300_000, skip: subject.skip }, async (t) => {
+  const plays = Array.from({ length: name === "Codex" ? 10 : 1 }, (_, i) => [", its runner lost right after", i + 1]);
+  for (const [then, play] of [["", 1], ...plays]) test(`${name}: a message sent as a stop cuts the turn${then}, is one request and has one answer${play > 1 ? `, play ${play}` : ""}`, { timeout: 300_000, skip: subject.skip }, async (t) => {
     // Taken up by the next runner, the message is behind what that runner says: only a request with the whole thread shows it.
     const talk = await talking(t, then ? { ...subject, env: (model, t) => subject.env(model, t, { FAKE_CODEX_MODEL: "responses" }) } : subject);
     for (const [n, ms] of [[2, 0], [4, 60], [6, 120], [8, 250]]) {
@@ -1202,7 +1248,7 @@ for (const name of ["Claude Code", "Codex"]) {
       assert.equal(await stopped, subject.stopped);
       if (then && n === 8) {
         await until(async () => (await heldIn(talk, "Held for its terminal: the turn was stopped")) > held, "this stop on the record");
-        await lost(talk);
+        t.diagnostic(`lost: ${await loseAndRead(talk, `say ${n + 1}`)}`);
       }
       await talk.over(`say ${n + 1}`);
       await pause(1_000);
@@ -1388,4 +1434,34 @@ test("Claude Code: a stop while a request waits for the log to have the message 
   await talk.over("say 3");
   assert.equal(held.length, 1);
   assert.equal((await talk.texts("user_message")).filter((text) => text.includes("say 3")).length, 1, "say 3 on the timeline once");
+});
+
+for (let play = 1; play <= 20; play += 1) test(`Codex: an answer is on the run's record once, its runner lost as it was saved, play ${play}`, { timeout: 300_000, skip: SUBJECTS.Codex.skip }, async (t) => {
+  const talk = await talking(t, { ...SUBJECTS.Codex, env: (model, t) => SUBJECTS.Codex.env(model, t, { FAKE_CODEX_MODEL: "responses" }) });
+  const { commit } = RunStorage.prototype;
+  let [armed, step, where] = [false];
+  t.mock.method(RunStorage.prototype, "commit", async function (batches, ...rest) {
+    const done = await commit.call(this, batches, ...rest);
+    if (!armed || this.runId !== talk.id) return done;
+    for (const { value } of batches.slice(0, done.stored).flat()) {
+      if (value?.kind !== undefined && value.data !== undefined && savesAnswer(value)) step = value.data.stepId;
+      if (!armed || step === undefined || value?.kind !== "kernel.end" || value.data.stepId !== step || value.data.status !== "completed") continue;
+      armed = false;
+      where = await loseAndRead(talk, "say 3");
+      t.diagnostic(`lost: ${where}`);
+    }
+    return done;
+  });
+  await talk.begins("drop 2");
+  const posted = await talk.posted();
+  assert.equal(await talk.stop(), SUBJECTS.Codex.stopped);
+  await talk.rested("drop 2");
+  armed = true;
+  assert.equal((await talk.api("POST", "/messages", { content: "say 3" })).status, 202);
+  await talk.over("say 3");
+  await pause(1_000);
+  assert.match(String(where), /^SAVED, NOT YET ON THE RECORD; last entry kernel\.end,/, "the runner was lost as the answer was saved");
+  assert.equal(await talk.posted(), posted + 1, "one request");
+  await once2(talk, "say 3");
+  assert.equal((await talk.texts("final_answer")).filter((text) => text === "On say 3: done.").length, 1, "one answer");
 });

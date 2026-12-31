@@ -31,7 +31,7 @@ import { answersOf, asksOf, CANCEL_PHASE_ID, type SignInReader, shownOf, stopAsk
 import { offeredTo, offersLive } from "./device-answers.js";
 import { launchNow } from "./given-untold.js";
 import { launchOf } from "./handed-values.js";
-import { capNowOf, type EndData, KINDS } from "./runner/journal-kinds.js";
+import { capNowOf, type EndData, KINDS, figuresFor } from "./runner/journal-kinds.js";
 import { redactedOutputWhole } from "./key-refusal.js";
 import { commandRequest } from "./runner/loop.js";
 import { type JournalRecords, journalRecords, requestsOf } from "./runner/journal-reader.js";
@@ -228,7 +228,7 @@ async function timelineRowsNow(deps: ServedTimelineDeps, store: Store, runId: st
       const capNow = capNowOf(launch?.maxCostUsd, records.entries);
       const overCap = capNow === undefined ? timeline : withOverCap(timeline, capNow, { costWords });
       // Each pause at its cap shown as the server's row, and the one it stands at now as its waiting row (withBudgetRows).
-      const capped = withBudgetRows(overCap, records.entries as never, { ended });
+      const capped = withBudgetRows(overCap, figuresFor(commands)(records.entries) as never, { ended });
       const rows = withApprovalRows(withQuestionAnswers(withAsks(capped), commands, records, values, redact), asksOf(records.entries), answersOf(records.entries, { final }), redact);
       // A workflow's decisions: their rows among the model nodes' by time, each text shown through the cut set, with as many
       // characters held back from a text stored cut as a held value takes in its widest form (main's decisionShown).

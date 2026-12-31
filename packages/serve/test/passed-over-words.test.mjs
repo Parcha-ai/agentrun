@@ -2,11 +2,13 @@
 // request that has it does what one without it does, whoever sends it, and nothing of it is kept.
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { saysStore } from "./store-said.mjs";
 import { serverStoreOnTarget } from "./store-target.mjs";
 import { agent, follow, serve, withEnv } from "./support.mjs";
 
 test("a start, a message and a stop that carry an earlier version's words are taken, a repeat among them, and do what they do without", { timeout: 200_000 }, async (t) => {
   await serverStoreOnTarget();
+  saysStore(t);
   // Switches of an earlier version, left in the environment: they turn on nothing.
   withEnv(t, { AGENTRUN_RUN_GOES_ON: "1", AGENTRUN_RUN_DONE: "1" });
   const { api, store } = await serve(t);
