@@ -777,7 +777,7 @@ test("closing a move acknowledges each source and clears only that source's jour
 });
 
 test("record and verify the caller's workspace import answers", async (t) => {
-  const { src, dest, put, send, reserve, store, run } = await folders(t, "import-target");
+  const { url, old, runOn, src, dest, put, send, reserve, store, run } = await folders(t, "import-target");
   await reserve();
   const request = async (body) => {
     const reply = await send(body);
@@ -811,7 +811,15 @@ test("record and verify the caller's workspace import answers", async (t) => {
   assert.equal(Object.hasOwn(dry, "sources"), false);
   const discovered = await request({ from_disk: undefined, dry: true });
   assert.equal(discovered.sources[0].disk_id, SOURCE);
-  const record = { dry, page, refused, unavailable, last, close, absent, discovered };
+  await store.settings.put(launchDiskKey(SOURCE), { workspace: W1 });
+  const revision = (await store.agents.get(old)).currentRevision;
+  const [listed, , deleted] = [await runOn(SOURCE, old, revision, null), await runOn(SOURCE, old, revision, null), await runOn(SOURCE, old, revision, null)];
+  assert.ok((await fetch(`${url}/v2/runs/${deleted}`, { method: "DELETE", headers: { authorization: `Bearer ${OPERATOR}` } })).ok);
+  const unnamed = await request({ from_disk: undefined, runs: [run, listed], dry: true });
+  assert.deepEqual(unnamed.left_out, { unnamed: 1, unnamed_unlisted: 1, unnamed_purged: 1 });
+  const unnamedClose = await request({ from_disk: undefined, part: undefined, runs: [run, listed], close: true });
+  assert.deepEqual(unnamedClose.left_out, {});
+  const record = { dry, page, refused, unavailable, last, close, absent, discovered, unnamed, unnamedClose };
   const fixture = new URL("./imr-answers.json", import.meta.url);
   if (process.env.WRITE_IMPORT_ANSWERS === "1") writeFileSync(fixture, JSON.stringify(record, null, 2) + "\n");
   assert.deepEqual(record, JSON.parse(readFileSync(fixture, "utf8")));
@@ -1366,11 +1374,46 @@ test("a mode changed at the destination between two passes is kept, and one chan
   assert.equal(modeOf(join(dest, "home/theirs")), "755");
 });
 
-test("automatic import counts a listed run with no workspace on record as foreign and reads no disk", async (t) => {
+test("automatic import counts the agent's runs with no workspace on record and copies the listed ones", async (t) => {
+  const { url, send, to, old, revision, store, runOn, put, src, run } = await splitAgent(t);
+  const listed = await runOn(SOURCE, old, revision, null);
+  const unlisted = await runOn(SOURCE, old, revision, null);
+  const deleted = await runOn(undefined, old, revision, null);
+  const gone = await fetch(`${url}/v2/runs/${deleted}`, { method: "DELETE", headers: { authorization: `Bearer ${OPERATOR}` } });
+  assert.ok(gone.ok, await gone.text());
+  assert.notEqual((await store.runs.get(deleted)).purgedAt, null);
+  for (const id of [run, listed, unlisted]) put(src, `runs/${id}/work/out`, id);
+  const reply = await send({ ...automatic, runs: [run, listed] });
+  assert.equal(reply.status, 200, reply.text);
+  assert.deepEqual(reply.body.left_out, { unlisted: 1, unnamed: 1, unnamed_unlisted: 1, unnamed_purged: 1 }, reply.text);
+  assert.equal(reply.body.same, true);
+  const dest = join(to.root, agentFolderKey(reply.body.agent_id));
+  assert.equal(readFileSync(join(dest, `runs/${run}/work/out`), "utf8"), run);
+  assert.equal(readFileSync(join(dest, `runs/${listed}/work/out`), "utf8"), listed);
+  assert.equal(existsSync(join(dest, `runs/${unlisted}`)), false);
+  const closed = await send({ ...automatic, runs: [run, listed], close: true });
+  assert.equal(closed.body.closed, true, closed.text);
+  assert.deepEqual(closed.body.left_out, {});
+});
+
+test("a run of another workspace stops the whole agent, listed or not, beside runs with none on record", async (t) => {
+  const { send, to, old, revision, store, runOn } = await splitAgent(t);
+  const listed = await runOn(SOURCE, old, revision, null);
+  const other = await runOn(SOURCE, old, revision, W2);
+  for (const runs of [[listed], [listed, other]]) {
+    const reply = await send({ ...automatic, runs });
+    assert.deepEqual(reply.body.left_out, { foreign_run: 1 }, reply.text);
+    assert.equal(reply.body.same, false);
+  }
+  assert.deepEqual(to.requests, []);
+  assert.equal(await store.settings.get(importAgentKey("crm:agent:move")), undefined);
+});
+
+test("a disk with no owner on record is foreign while one of its runs has no workspace on record", async (t) => {
   const { send, to, old, store, runOn } = await folders(t);
-  const unscoped = await runOn(SOURCE, old, (await store.agents.get(old)).currentRevision, null);
-  const reply = await send({ ...automatic, runs: [unscoped] });
-  assert.deepEqual(reply.body.left_out, { foreign_run: 1 }, reply.text);
+  const unnamed = await runOn(SOURCE, old, (await store.agents.get(old)).currentRevision, null);
+  const reply = await send({ ...automatic, runs: [unnamed] });
+  assert.deepEqual(reply.body.left_out, { foreign_disk: 1, unnamed: 1 }, reply.text);
   assert.equal(reply.body.same, false);
   assert.deepEqual(to.requests, []);
 });

@@ -6,7 +6,8 @@ import { StoreLaunchMissing, type Store } from "../store/index.js";
 
 type Records = Pick<Store, "settings" | "runs" | "agents">;
 export type ImportSource = { diskId: string; runs: string[]; inferred: Set<string> };
-export type ImportSources = { groups: ImportSource[]; omitted: Record<string, number> };
+/** `omitted`: what the import leaves out. `noted`: what it counts and goes on with. */
+export type ImportSources = { groups: ImportSource[]; omitted: Record<string, number>; noted?: Record<string, number> };
 
 // A caller's disk is held by the workspace of the launch. For older launches
 // without a binding, check the same history as launchDiskHolder, read-only.
@@ -35,11 +36,17 @@ export async function importSources(store: Records, workspace: string, agent: st
   const ids = new Set(rows.map(row => row.id));
   let foreign = [...listed].filter(id => !ids.has(id)).length;
   // Shared roots can contain work from runs outside the requested list, so another workspace's run stops the agent.
-  // A listed run with no workspace on record stops it too and is counted, because discovery can't tell whose files it
-  // holds. Only an import that names the disk takes the caller's word for such a run.
-  for (const id of ids) {
-    const scope = await store.runs.fetchScope(id);
-    if ((listed.has(id) || scope) && scope?.name !== workspace) foreign++;
+  // A run with no workspace on record is counted, and the import goes on: the caller vouches for one it lists, and the
+  // disk check below still asks whose disk each one is.
+  const noted: Record<string, number> = {};
+  for (const row of rows) {
+    const scope = await store.runs.fetchScope(row.id);
+    if (scope) {
+      if (scope.name !== workspace) foreign++;
+      continue;
+    }
+    const kind = listed.has(row.id) ? "unnamed" : row.purgedAt !== null ? "unnamed_purged" : "unnamed_unlisted";
+    noted[kind] = (noted[kind] ?? 0) + 1;
   }
   if (foreign) return blocked("foreign_run", foreign);
 
@@ -73,7 +80,7 @@ export async function importSources(store: Records, workspace: string, agent: st
       omitted.foreign_disk = (omitted.foreign_disk ?? 0) + 1;
     }
   }
-  if (omitted.foreign_disk) return { groups: [], omitted };
+  if (omitted.foreign_disk) return { groups: [], omitted, noted };
   if ([...regions].some(region => region !== targetRegion)) throw new ApiError("precondition_failed", "Import requires disks in the same region.");
-  return { groups: [...candidates.values()], omitted };
+  return { groups: [...candidates.values()], omitted, noted };
 }

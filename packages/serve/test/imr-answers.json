@@ -333,5 +333,133 @@
         ]
       }
     ]
+  },
+  "unnamed": {
+    "agent_id": "import-target",
+    "disk_id": "dsk-aaaaaaaaaaaaaaa1",
+    "counts": {
+      "folder": {
+        "count": 1,
+        "bytes": 0
+      },
+      "link": {
+        "count": 0,
+        "bytes": 0
+      },
+      "file": {
+        "count": 1,
+        "bytes": 3
+      }
+    },
+    "programs": 0,
+    "left_out": {
+      "unnamed_purged": 1,
+      "unnamed_unlisted": 1,
+      "unnamed": 1
+    },
+    "same": false,
+    "different": [
+      "\"home/file\""
+    ],
+    "extra": 0,
+    "overlap": {
+      "count": 2,
+      "same": false
+    },
+    "refused": {
+      "count": 1,
+      "paths": [
+        "\"home/file\""
+      ]
+    },
+    "written": 0,
+    "done": true,
+    "next": null,
+    "sources": [
+      {
+        "disk_id": "dsk-00000000000000a1",
+        "parts": [
+          {
+            "part": "home",
+            "counts": {
+              "file": {
+                "count": 1,
+                "bytes": 3
+              },
+              "link": {
+                "count": 0,
+                "bytes": 0
+              },
+              "folder": {
+                "count": 1,
+                "bytes": 0
+              }
+            },
+            "programs": 0,
+            "left_out": {},
+            "same": false,
+            "different": [
+              "\"home/file\""
+            ],
+            "extra": 0,
+            "overlap": {
+              "count": 2,
+              "same": false
+            },
+            "refused": {
+              "count": 1,
+              "paths": [
+                "\"home/file\""
+              ]
+            },
+            "written": 0,
+            "done": true,
+            "next": null
+          }
+        ]
+      }
+    ]
+  },
+  "unnamedClose": {
+    "agent_id": "import-target",
+    "disk_id": "dsk-aaaaaaaaaaaaaaa1",
+    "counts": {
+      "folder": {
+        "count": 0,
+        "bytes": 0
+      },
+      "link": {
+        "count": 0,
+        "bytes": 0
+      },
+      "file": {
+        "count": 0,
+        "bytes": 0
+      }
+    },
+    "programs": 0,
+    "left_out": {},
+    "same": true,
+    "different": [],
+    "extra": 0,
+    "overlap": {
+      "count": 0,
+      "same": true
+    },
+    "refused": {
+      "count": 0,
+      "paths": []
+    },
+    "written": 0,
+    "done": true,
+    "next": null,
+    "sources": [
+      {
+        "disk_id": "dsk-00000000000000a1",
+        "parts": [],
+        "closed": true
+      }
+    ],
+    "closed": true
   }
 }

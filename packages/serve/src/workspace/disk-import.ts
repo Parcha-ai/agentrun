@@ -307,11 +307,11 @@ function combine(total: ReturnType<typeof empty>, page: Page) {
 
 type Common = Omit<Import, "fromDisk" | "part" | "runs" | "runReason">;
 
-export async function copyAgentSources(job: Common, { groups, omitted }: ImportSources, part: string | undefined,
+export async function copyAgentSources(job: Common, { groups, omitted, noted }: ImportSources, part: string | undefined,
     run: string | undefined, reason: (id?: string) => Promise<RunReason | undefined>) {
   const deadline = Date.now() + 115_000;
   const sources: SourceReport[] = [];
-  const total = { ...empty(), sources, left_out: { ...omitted } };
+  const total = { ...empty(), sources, left_out: { ...omitted, ...(job.close ? {} : noted) } };
   if (Object.keys(omitted).length) total.same = false;
   if (!groups.length) return total;
   const roots = new Map<string, string>();
