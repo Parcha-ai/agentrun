@@ -708,12 +708,15 @@ test("a run that asks, or has ended, while its session is gone: the TUI stays an
     await closed;
     return readFileSync(join(dir, "said"), "utf8");
   };
-  const [question, moved, ended] = await Promise.all([
+  const [question, paused, moved, ended] = await Promise.all([
     said("asks", asks, "agentrun: the run asks you: Which color? Your next message here is the answer.", { question_asked_at: "2026-01-01T00:00:00.000Z" }),
+    // Its host paused it at that question: its answer goes the same way.
+    said("paused", { ...asks, pending: { ...asks.pending, kind: "stopped", pause: "question" } }, "agentrun: the run asks you: Which color? Your next message here is the answer.", { question_asked_at: "2026-01-01T00:00:00.000Z" }),
     said("moved", asks, "agentrun: the run asks you: Which color?", { question_asked_at: "2026-01-01T00:00:00.000Z" }, [{ status: 412, message: "Not sent: the run waits on another question" }]),
     said("ended", { status: "completed", result: { final_answer: "All 12 pass." } }, "All 12 pass.", { expect_mode: "follow_up" }, [{ status: 402, message: "this run's budget is spent" }]),
   ]);
   assert.match(question, /^HTTP\/1\.1 200/);
+  assert.match(paused, /^HTTP\/1\.1 200/);
   assert.match(moved, /your message was not sent: the run has gone on meanwhile/);
   assert.match(ended, /this run's budget is spent/);
 });

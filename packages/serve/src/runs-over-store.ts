@@ -92,6 +92,7 @@ import { paneLimitRefusal, paneMaxOf } from "./pane-names.js";
 import { clip } from "@parcha/agentrun-web/server";
 import { plainOtherwise } from "./question-answers.js";
 import { BY_TEAM } from "./team.js";
+import { type PausedFor, pausedRun } from "./host-pause.js";
 import { blankInputIssue, IDEMPOTENCY_TTL_S, inputIssues, isObject, type Json } from "./validate.js";
 import { KEY_BROUGHT } from "./run-wakes.js";
 
@@ -174,10 +175,12 @@ export interface EndRequest {
   /** The run is a worker that its lead stops, or that stops with its lead (team-stop.ts). No request says so. */
   readonly byTeam?: true;
   readonly lastMessageId?: string;
+  /** Its host pauses the run for this (host-pause.ts): its turn ends, and nobody stopped it. */
+  readonly pause?: PausedFor;
 }
 
 /** The body of the stop or the cancel that `request` asks for. */
-const endBody = ({ key, byTeam }: EndRequest) => ({ ...(key === undefined ? {} : { key }), ...(byTeam ? BY_TEAM : {}) });
+const endBody = ({ key, byTeam, pause }: EndRequest) => ({ ...(key === undefined ? {} : { key }), ...(byTeam ? BY_TEAM : {}), ...(pause === undefined ? {} : { pause }) });
 
 /** Writes a stop or a cancel, once for its key and only for the turn its sender saw. `sentAt`: a command of this kind
  *  under the key is in the store already, written then by a try whose answer was lost; a second one would stop whatever turn
@@ -224,9 +227,14 @@ export async function stop(store: RunsStore, moment: RunMoment, request: EndRequ
     // The newest message before the stop's condition is checked (sendEnd): a later one makes the write below write nothing.
     const after = (await store.commands(moment.id, 0)).findLast((command) => command.kind === "steer")?.id ?? 0;
     const sent = await sendEnd(store, moment, "stop", request);
-    // A run that waits on its spent key, or whose turn broke off, is final, so no command reaches it: the store keeps the
+    // A run that waits on its spent key, whose turn broke off or that its host paused is final, so no command reaches it: the store keeps the
     // stop on it (stopKeyWait), which judges that itself, since the end may have come after `moment` was read.
     if (sent === "final") {
+      // A pause only ends a turn. Asked again of the run it paused, it answers as the first time.
+      if (request.pause !== undefined) {
+        const row = await store.runs.get(moment.id);
+        return { stopped: row !== undefined && pausedRun(row, await store.commands(moment.id, 0)) === request.pause, atRest: true };
+      }
       const kept = await store.runs.stopKeyWait(moment.id, endBody(request), after);
       // A message opened it between the two writes: this stop comes after that message, and ends its turn.
       if (kept === undefined && tries < PAUSE_TRIES) continue;
@@ -270,7 +278,7 @@ async function refuseSdkStop(store: RunsStore, runId: string): Promise<void> {
 }
 
 /** What `last_message_id` names for a run that has taken no message since its start. */
-const NO_MESSAGE = "none";
+export const NO_MESSAGE = "none";
 
 /** How many times a keyed pause or resume is read and written when another command of its kind keeps landing between its
  *  read and its write (CommandRaced): each try reads the run's commands again. */
@@ -411,7 +419,7 @@ export async function message(
   await refuseReopen();
   // A message that may not answer a person (a trigger's) is refused while the run waits on one, before anything else, as the
   // old door refused it (WAITING): it never declines a parked approval, nor answers a question or a cap's pause.
-  if (answers === false && moment.waitsOnPerson) throw waitingRefusal();
+  if (answers === false && (moment.waitsOnPerson || moment.pausedFor)) throw waitingRefusal();
   // A conversation's message answers a question alone: refused while the run waits on an approval or its cap.
   if (answers === "question" && moment.waitsOnPerson && !(moment.awaitingAnswer && moment.waitingApprovalId === undefined && !moment.paused)) throw waitingRefusal();
   // A person's message while a tool call waits for approval declines it, with the message as the reason: a deny the run's
@@ -450,9 +458,10 @@ export async function message(
   const messageId = requestId ?? newMessageId();
   // A message sent as a steer or an answer alone (steerOnly) never opens the run again, nor does its row when the run ends
   // with it untaken: the end refuses it (`reopens: false`, refuseLeftovers) where it would open a completed run again.
+  // But one to a run its host paused at its question is its next turn, however far the pause's end is.
   // Its id kept on its row (`message_id`), the one its 202 answers: a steer the run refuses after that 202 (its end, a cancel
   // that wins it) is read back by it (store-view.ts refusedMessagesOf), so its host can say it was never taken.
-  const body: Record<string, unknown> = { text: content + added, message_id: messageId, ...(newKey ? KEY_BROUGHT : {}), ...fileIds, ...(personDay !== undefined ? { person_day: personDay.day, ...(personDay.changed ? { person_day_changed: true } : {}) } : {}), ...(questionAnswers ? { answers: questionAnswers } : {}), ...(added ? { added } : {}), ...(said !== undefined ? { said } : {}), ...(learn === false ? { learn } : {}), ...(answers === false ? { answers: false, ...(midTurn ? { mid_turn: true } : {}) } : {}), ...(origin !== undefined ? { origin } : {}), ...(steerOnly || questionMark !== undefined ? { reopens: false } : {}) };
+  const body: Record<string, unknown> = { text: content + added, message_id: messageId, ...(newKey ? KEY_BROUGHT : {}), ...fileIds, ...(personDay !== undefined ? { person_day: personDay.day, ...(personDay.changed ? { person_day_changed: true } : {}) } : {}), ...(questionAnswers ? { answers: questionAnswers } : {}), ...(added ? { added } : {}), ...(said !== undefined ? { said } : {}), ...(learn === false ? { learn } : {}), ...(answers === false ? { answers: false, ...(midTurn ? { mid_turn: true } : {}) } : {}), ...(origin !== undefined ? { origin } : {}), ...((steerOnly || questionMark !== undefined) && moment.pausedFor === undefined ? { reopens: false } : {}) };
   // A test's seam (ServeOptions.beforeSubmit): every check above read `moment`; the write below is the run's door.
   await beforeSubmit?.(moment.id, content);
   // Refused before its files are kept: a refused message leaves them to retention. Each write below asks again.
@@ -539,7 +548,7 @@ export async function message(
   }
   // Answered as what happened: a steer whose run had ended since `moment` was read opened it again, a follow-up.
   const { skipped, reopened } = await steerOrReopen(store, moment, { kind: "steer", body }, launchSealed, firing, queue, steerOnly, receipt && ((as) => receipt(as ?? mode, messageId)), questionMark, anyMode, afterMessageId, env, refuseReopen, settings, by, unshared && { ...body, text: unshared.content, answers: unshared.answers });
-  return { mode: reopened ? "follow_up" : mode, messageId, ...(skipped !== undefined ? { skipped } : {}) };
+  return { mode: reopened && moment.pausedFor === undefined ? "follow_up" : mode, messageId, ...(skipped !== undefined ? { skipped } : {}) };
 }
 
 /** A turn of the run ended since its move was asked, so nothing was written. `again` asks up to that end: it throws the
@@ -644,18 +653,21 @@ async function steerOrReopen(store: RunsStore, moment: RunMoment, command: Steer
     return await sent();
   } catch (error) {
     if (!(error instanceof RunFinal)) throw error;
-    if (questionMark !== undefined) throw new CommandRaced(moment.id, command.kind);
+    // The answer to the question its host paused the run at opens its next turn, while the run is as it was read.
+    const paused = moment.pausedFor !== undefined;
+    if (questionMark !== undefined && !paused) throw new CommandRaced(moment.id, command.kind);
     // A message sent as a steer alone (expect_mode steer) never opens again a run that ended since it was read.
-    if (steerOnly) throw modeNotExpected("follow_up");
+    if (steerOnly && !paused) throw modeNotExpected("follow_up");
     await refuseNeverFits(store, moment, env);
     await refuseReopen?.();
     try {
-      await store.runs.reopen(moment.id, command, { ...sealedAs("follow_up"), ...(firing ? { firing } : {}) });
+      await store.runs.reopen(moment.id, command, { ...sealedAs(paused ? "answer" : "follow_up"), ...(firing ? { firing } : {}), ...(questionMark === undefined ? {} : { questionMark, by, ...(settings ? { settings, unshared } : {}) }) });
       return { reopened: true };
     } catch (again) {
       if (again instanceof TurnConflict) throw staleTurn();
       if (again instanceof RunKeyNeeded) throw keyNeeded(again);
       if (!(again instanceof RunFinal)) throw again;
+      if (questionMark !== undefined) throw new CommandRaced(moment.id, command.kind);
       // Refused: another message may have opened the run again meanwhile, so the steer is sent once more, to the run now
       // running. Refused that too, the run takes no message.
       try {

@@ -19,6 +19,7 @@
 import { setTimeout as sleep } from "node:timers/promises";
 import * as P from "@earendil-works/pi-coding-agent";
 import * as T from "@earendil-works/pi-tui";
+import { questionOf } from "./follow.mjs";
 import { personMessage, RUN_PAUSED, waitWords, wokenOf, WATCH_MS } from "./pane.mjs";
 import { inert, inertPlain } from "./run-line.mjs";
 
@@ -86,7 +87,7 @@ export function parkOf(answer) {
     const parked = answer.idle_paused === true ? { park: "paused" } : { park: "completed", notice: COMPLETED_NOTICE };
     return text ? { ...parked, answer: text } : parked;
   }
-  if (answer?.pending?.kind === "question") {
+  if (questionOf(answer)) {
     const question = inert(String(answer.pending.question ?? "")).trim();
     const list = visibleQuestions(inert(answer.pending.questions));
     const questions = list.length ? list : visibleQuestions([], question);

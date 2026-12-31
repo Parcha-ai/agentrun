@@ -27,7 +27,7 @@ import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { codexGaps } from "./codex-gap.mjs";
 import { CODEX_VERSION, codexToRun } from "./codex-pin.mjs";
-import { printable } from "./follow.mjs";
+import { printable, questionOf } from "./follow.mjs";
 import { CLI_USER_AGENT } from "./own.mjs";
 import { PinError, cacheOf, roomIn, socketIn } from "./pin.mjs";
 import { AGENT_ID, againCommand, atCap, attachPath, attachRefusal, backgroundLine, call, ctrlC, dial, endOf, endReason, END_READ_MS, endRead, goOn, ID, joinRun, leastCapOf, notYet, paneUp, PAUSED_WORDS, pausedWait, probe, QUIET, recordPace, REFUSED, refusedMessages, RUN_PAUSED, signalled, silentMsOf, spoken, startingSignals, startPaneRun, targetFlags, terminalSafe, unopened, waitingOn, WATCH_MS } from "./pane.mjs";
@@ -391,9 +391,9 @@ export function waitsFor(answer, stays) {
   if (answer?.status === "completed") return { words: "The run is finished. Your next message here goes on with it.", takes: { ended: "completed" } };
   if (stays && endOf(answer) === "stopped") return { words: "The run was stopped. Your next message here goes on with it.", takes: { ended: "stopped" } };
   if (answer?.status !== "input_required") return undefined;
-  const { kind, question, id, asked_at: at } = answer.pending ?? {};
+  const { question, id, asked_at: at } = questionOf(answer) ?? {};
   // The run read gives the words (including choices) and asked_at, currently no Codex item id.
-  if (kind === "question" && at) return { question: { id, text: question }, words: `The run asks: ${printable(question ?? "")} Your next message here is the answer.`, short: "Your next message here is the answer.", takes: { at } };
+  if (at) return { question: { id, text: question }, words: `The run asks: ${printable(question ?? "")} Your next message here is the answer.`, short: "Your next message here is the answer.", takes: { at } };
   const words = waitingOn(answer.pending, (tool) => printable(tool ?? "").slice(0, 100));
   return words && { words: `The run ${words}.` };
 }

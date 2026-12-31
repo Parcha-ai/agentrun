@@ -20,7 +20,7 @@ import { KINDS } from "./journal-kinds.js";
 import { type EntryLike, originOf } from "../timeline/index.js";
 import { piShaped, runEntries } from "../store-reads/journal.js";
 import { readRun } from "../store-reads/runs.js";
-import { AgentArchived, AgentDeleting, type AgentRow, type Store, StoreConstraint, StoreLaunchMissing, type TriggerRow } from "../store/index.js";
+import { AgentArchived, AgentDeleting, type AgentRow, endedReason, type Store, StoreConstraint, StoreLaunchMissing, type TriggerRow } from "../store/index.js";
 import { isFinalRunState } from "../store/run-states.js";
 import { knownWorkerLimits, LEAD, startRowId, TEAM_DIR, TEAM_MESSAGES_MAX, TEAM_OPEN_MAX, TEAM_STARTS_MAX, TEAM_STOPPED, TEAM_TOOL } from "../team.js";
 import { runRevision } from "../default-tools.js";
@@ -447,14 +447,16 @@ async function tellLead(store: Store, lead: string, runId: string, callId: strin
   return true;
 }
 
-/** Whether run `runId` was stopped and its person has not written to it since. */
+/** Whether run `runId` was stopped and its person has not written to it since. A stop that found its turn over already counts
+ *  (store/sqlite/store.ts stopKeyWait), a host's pause (host-pause.ts) does not: that run waits for its person. */
 async function stoppedSince(store: Store, runId: string): Promise<boolean> {
   let stopped = false;
   for (const row of await store.commands(runId, 0)) {
-    if (row.refused !== null) continue;
+    const ends = row.kind === "stop" || row.kind === "cancel";
+    if (row.refused !== null && !(ends && row.refused === endedReason("stopped"))) continue;
     // A message waiting before the team's stop can open the next turn (run-patch.ts refuseLeftovers).
     if (row.kind === "stop" && isObject(row.body) && row.body.by_team === true && row.body.went_on === true) continue;
-    if (row.kind === "stop" || row.kind === "cancel") stopped = true;
+    if (ends) stopped ||= (row.body as { pause?: unknown } | null)?.pause === undefined;
     else if (row.kind === "steer" && originOf((row.body as { origin?: unknown } | null)?.origin) === undefined) stopped = false;
   }
   return stopped;

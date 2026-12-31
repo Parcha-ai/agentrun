@@ -32,7 +32,7 @@ import * as hosts from "../dist/host-tools.js";
 import { hostToolNames } from "../dist/tool-list.js";
 import { CLIP, monidText } from "../dist/monid.js";
 import { monidForClaim } from "../dist/runner/monid-run.js";
-import { liveWords } from "../dist/live-place.js";
+import { waitLive } from "../dist/live-place.js";
 import { liveRegistration } from "../dist/live-place-tool.js";
 import { liveKey } from "../dist/store/live-place-keys.js";
 import { asked, askPerson } from "../dist/tools.js";
@@ -264,10 +264,10 @@ test("every host tool's largest result is within the host's result bound, which 
   // ask_person: a question far past the 500 characters its answer keeps, in quotes and in three-byte text.
   keep("ask_person", asked('"'.repeat(20_000)), asked(wide.repeat(20_000)));
 
-  // person_location: its longest words, a last known place, every number at its longest.
+  // person_location: its longest words, a last known place and a wait that ran out before it, every number at its longest.
   const now = Date.parse("2026-12-30T12:00:00.000Z");
   const last = { point: { latitude: -52.51234567890123, longitude: -113.37123456789012, accuracy_m: 39_999.99999999999, at: "2026-12-29T00:00:00.000Z", live: true }, received: now - 1, since: now - 1, by: "ada" };
-  keep("person_location", await liveWords({ settings: { get: async (key) => (key === liveKey("run-1") ? last : undefined) } }, "run-1", now));
+  keep("person_location", await waitLive({ settings: { get: async (key) => (key === liveKey("run-1") ? last : undefined) }, commands: async () => [] }, "run-1", { moved_m: 1, wait_s: 0 }, { of: `ada ${now - 1}`, point: last.point }, { now: () => now }));
 
   // learned_workflow: a workflow's output far past LEARNED_CLIP, as JSON (quotes escaped), and in three-byte text.
   keep("learned_workflow", learnedText(JSON.stringify({ out: '"'.repeat(3 * LEARNED_CLIP) })), learnedText(JSON.stringify({ out: wide.repeat(3 * LEARNED_CLIP) })));

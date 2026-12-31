@@ -357,6 +357,12 @@ const TOOK = { status: 202 };
 const SAY_ASKS = "The run asks: Which colour? Your next message here is the answer.";
 const SAY_DONE = "The run is finished. Your next message here goes on with it.";
 
+test("a run its host paused at its question waits for that answer, and is not a stopped one", () => {
+  const paused = { ...ASKS.body, pending: { ...ASKS.body.pending, kind: "stopped", pause: "question" } };
+  for (const stays of [false, true]) assert.deepEqual(waitsFor(paused, stays), waitsFor(ASKS.body, stays));
+  assert.equal(waitsFor({ ...ASKS.body, pending: { kind: "stopped" } }, true).words, "The run was stopped. Your next message here goes on with it.");
+});
+
 test("a message the run did not take goes back into its box with the run's words; one with a picture is not sent", { timeout: 60_000 }, async (t) => {
   const refusal = { status: 409, body: { error: { code: "question_moved_on", message: "The run asks something else now." } } };
   const no = await attach(t, "waits-refused", { awayMs: AWAY_BRIEFLY_MS, readAway: ASKS, take: () => refusal }, { AT: SAY_ASKS, INPUTS: JSON.stringify([words("red"), [{ type: "localImage", path: "/a.png" }]]) });

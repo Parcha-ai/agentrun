@@ -21,6 +21,7 @@ import type { UploadedFile } from "../uploads.js";
 import type { Answered } from "./message-files.js";
 import type { Workspace } from "../workspace/workspace.js";
 import type { Pieces } from "../workspace/pieced.js";
+import type { LiveAsk } from "../live-place.js";
 import type { GithubAppAccessAt } from "./github-app.js";
 import type { OperatorToken } from "./operator-github.js";
 import type { HarnessInstallEntry, HarnessPins } from "../harness-install.js";
@@ -252,8 +253,8 @@ export interface Held {
   wakeCall(args: Record<string, unknown>, callId?: string): Promise<ToolExecutionResult>;
   /** One call of the team tool, for the claim's own run (team-rows.ts). */
   teamCall(args: Record<string, unknown>, callId?: string): Promise<ToolExecutionResult>;
-  /** Where the person who shares it with the claim's own run is now, in words (live-place.ts). */
-  personLocation(): Promise<string>;
+  /** Where the person who shares it with the claim's own run is now, in words, or once they have moved (live-place.ts waitLive). */
+  personLocation(ask?: LiveAsk, signal?: AbortSignal): Promise<string>;
   /** Whether the claim's own run may take a second computer (offload-names.ts). */
   offloadOffered(): Promise<boolean>;
   /** One command on the claim's own run's second computer (workspace/offload-run.ts); `say`: told what it waits for. */
