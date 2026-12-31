@@ -2557,6 +2557,7 @@ export interface components {
     paused?: true;
     refused?: true;
     interrupted?: true;
+    stopped?: true;
     reason?: "model_error" | "harness_error" | "harness_install" | "harness_signin" | "child_exit" | "refused" | "setup" | "protocol" | "platform" | "limit" | "no_answer" | "model_not_answering" | "workflow_failed" | "internal";
     turn_error?: true;
     phase?: "runner_claimed" | "model_note" | "computer_starting" | "computer_ready" | "computer_kept" | "computer_replaced" | "computer_replaced_folder_kept" | "computer_held" | "computer_replaced_note" | "cap_near" | "free_limit_near" | "browsers_released" | "browsers_unreleased" | "folder_sync_failed" | "folder_sync_landed" | "cap_raised" | "approval" | "handed_back" | "output_retry" | "continue" | "output_continue" | "background_ended" | "approval_declined";
@@ -6671,8 +6672,8 @@ export interface operations {
       };
     };
     answer: {
-      agent_id: string;
-      disk_id: string;
+      agent_id: string | null;
+      disk_id: string | null;
       counts: {
         file: {
           count: number;
@@ -6703,6 +6704,8 @@ export interface operations {
       };
       done: boolean;
       next: string | null;
+      compared?: false;
+      why?: ("no_workspace_disk" | "other_region")[];
       source_absent?: true;
       closed?: true;
       run_reason?: {
@@ -6744,6 +6747,8 @@ export interface operations {
           done: boolean;
           next: string | null;
           run_id?: string;
+          compared?: false;
+          why?: ("no_workspace_disk" | "other_region")[];
           source_absent?: true;
           closed?: true;
           run_reason?: {

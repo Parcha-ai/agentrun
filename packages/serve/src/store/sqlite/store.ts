@@ -529,10 +529,19 @@ async function deviceFiring(tx: Tx, id: string, firing: NewFiring, device: Devic
 /** A firing's kept cap after a hand that tells its target's cap `now` (Triggers.hooked): the first hand's, else the lower
  *  of the kept one and `now`, so it is the lowest any hand has told the host. A cap told after a kept null stays under
  *  the agent's default that null stood for (`under_default`). */
-function lowestHooked(kept: FiringHooked | null, now: number | null): FiringHooked {
+function lowestHooked(kept: FiringHooked | null, { max_cost_usd: now, asked_later_at: at, off_by_person: off }: FiringHooked): FiringHooked {
+  // The time the host first asked for a moment, and a person's off: kept beside what it was told. Neither is a hand, so no
+  // cap is told with it.
+  const was = kept ?? { max_cost_usd: null, no_cap_told: true as const };
+  if (at !== undefined) return kept?.asked_later_at !== undefined ? kept : { ...was, asked_later_at: at };
+  if (off !== undefined) return { ...was, off_by_person: off };
   if (!kept) return { max_cost_usd: now };
+  if (kept.no_cap_told) {
+    const { no_cap_told: _, ...rest } = kept;
+    return { ...rest, max_cost_usd: now };
+  }
   if (now === null) return kept;
-  if (kept.max_cost_usd === null) return { max_cost_usd: now, under_default: true };
+  if (kept.max_cost_usd === null) return { ...kept, max_cost_usd: now, under_default: true };
   return now < kept.max_cost_usd ? { ...kept, max_cost_usd: now } : kept;
 }
 
@@ -1911,7 +1920,7 @@ class SqliteStore implements Store, LeaseStore {
           const row = await tx.get<{ hooked: string | null }>(`SELECT hooked FROM trigger_firings WHERE trigger_id = ? AND key = ?${d.claimOneLock}`, triggerId, key);
           if (!row) return undefined;
           const kept: FiringHooked | null = row.hooked ? JSON.parse(row.hooked) : null;
-          const next = lowestHooked(kept, now.max_cost_usd);
+          const next = lowestHooked(kept, now);
           if (next !== kept) await tx.run("UPDATE trigger_firings SET hooked = ? WHERE trigger_id = ? AND key = ?", json(next), triggerId, key);
           return next;
         }),

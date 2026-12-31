@@ -2352,6 +2352,27 @@ the new box even when the old account's key is missing.
 Keep the original region's key in its regional environment variable when changing the default or stand-alone
 box region. If that key is missing, cleanup stays pending for a later sweep. A credential also expires at its own TTL.
 
+**Previewing a workspace disk import (experimental).** A preview of an import lists the source where nothing
+can be compared yet. Send `POST /v2/workspace/disk/import` with the server's token and `AgentRun-Workspace`.
+Include `dry: true`, `from_agent_id`, the `runs` you vouch for, the destination agent's `external` reference and
+a `move_id`. Omit `from_disk` to discover the disks and preview home, workspace and the listed runs' work folders.
+With `from_disk`, choose a `part` (`home`, `workspace` or `run` with a listed `run_id`) and give `from_region`
+if the source is outside the default region. Follow `next` as `cursor` until `done`.
+
+When `compared` is false, `why` lists `no_workspace_disk`, `other_region` or both. Serve lists the selected
+source folders without mounting them, making a disk or reserving an agent. Missing destination IDs are null.
+Both `same` flags are false and `written` is zero. A listed folder or nonempty file takes precedence over a recorded
+link. The preview asks for the first byte of each zero-byte file without a link record to distinguish empty
+files from unrecorded links. Check `left_out` for unreachable disks (`not_reachable`) and unrecorded links
+(`link_unrecorded`). A folder with files and missing or empty sync metadata counts once in `no_link_record`.
+The `unreadable` count includes inconclusive file reads and failed reads of sync metadata. The preview
+reads the metadata again on each page, so one folder can contribute to `unreadable` on multiple pages.
+Links stored only in the metadata may be missing from the count when that read fails.
+
+A pending or deleting workspace disk still refuses previews. With both disks in one region, previews still
+require disk exec and compare contents with SHA-256. Copies and closes require a ready workspace disk in
+the same region as the sources.
+
 **Archil disks: one per agent.** In Mode 2 every agent has its own disk. It is made on the agent's first run that uses
 it, in the agent's selected region, named `agentrun-<server id>-i-<agent id>` (an id with
 characters Archil doesn't take, or past 46 of them, is `h-` with its first 21 safe characters and 24 hex digits of its
@@ -5774,7 +5795,8 @@ files may be missing (`folder_sync_failed`).
 A runner can finish saving a sandbox folder after a turn completes, fails, stops, is cancelled or pauses. The turn settles immediately. Time spent solely on saving is excluded from usage and charges. The single run read shows `saving` until the save ends. A successful save clears `folder_sync_failed`.
 
 - A message or due wake can take the sandbox back. After workspace edits, the runner saves the copy before work starts. While the wake waits, the runner saves once and leaves the sandbox available until its deadline. A wake first due later starts with the saved files in a new sandbox.
-- Workspace disk edits take precedence. A private copy saves the other files. An edited mount waits for pickup or expiry without showing `saving`. Both report `changed_on_disk` once. Retry a disk edit that returns 409 `home_busy` after the save.
+- With the switch on or off, a kept computer with a private copy of the run’s folder makes that folder read-only through the workspace disk API. Retry a write or delete that returns 409 `home_busy` once the run continues or its computer is no longer kept.
+- An edited mount reports `changed_on_disk` once and waits for pickup or expiry without showing `saving`.
 - The server's own token without a caller can request immediate release with `POST /v2/runs/{run_id}/cancel?at_once=true`. Check `features.cancel_at_once` for support.
 - For a copy of the agent's shared folder, the background save and a message taking the sandbox back use the same rules. Only this run's changes are saved. A file removed through the workspace stays removed. When both versions changed, the disk version keeps its name and the run's version is saved beside it.
 - Each agent can keep three sandboxes for saves and each workspace ten, for ten minutes each or two with a GPU or no computer interval. Each runner saves two at a time. Runs with `live_usage_v1` keep none. The sandbox must respond and its programs must end. If its time cannot be priced separately, a failed final save leaves the sandbox for the next message until the deadline. A save with only unsupported or oversized entries left keeps none.
@@ -7135,6 +7157,19 @@ the last try, the streak stays unchanged and the notice has `auto_paused: false`
 made the firing's, `started`, while its trigger has room for it. A start that lands just as the server records the
 hook's answer keeps the firing `started` with its run: the answer doesn't set it back to `sent`, fail it or count it.
 
+A `503` with a `Retry-After` header, in seconds or as an HTTP-date, asks for a moment. The firing is asked again after
+that time, 5 minutes later at most, and it isn't counted as a try. That holds for an hour from the first such answer for
+the firing, a restart included; after it, the same answer is a failed try as above. A `Retry-After` that can't be read,
+or names no wait (zero, a past date), is as none. Meanwhile the firing reads `due` with `retry_at`, and holds back what
+a firing waiting on a retry does: later firings of its trigger are skipped where the overlap check applies, a
+conversation's later events wait behind it, and it is one of the trigger's firings due. It holds for a message too, a
+run's own wake included, unless the host answers the wake with a `wake` word, which is read as before.
+
+A person who turns the trigger off (`PATCH` with `enabled: false`) while a firing waits this way has nothing start by it:
+at its next turn it is `skipped`, `A person turned it off before it started.`, and the host isn't asked again. Turned on
+again before that turn, it goes on. A trigger the server turned off (after failures, or a one-time schedule that fired)
+keeps its waiting firing.
+
 A host that took a firing and will start no run for it releases it, so the trigger's room is free at once and not at
 `start_by`: `POST /v2/triggers/{trigger_id}/firings/{firing_id}/release` with `error`, its words (1 to 500 characters),
 and optionally `reason`, what ended its job.
@@ -7169,7 +7204,7 @@ opens a completed run again. The firing is the message's key: a second delivery 
 `message_id` (`idempotent-replayed: true`), the request takes no `Idempotency-Key`, `said` or `learn`, and a firing not
 handed for that run is refused with 422 `not_due`. The host can deliver it before it answers or after: a 2xx records
 the firing `sent` to `run_id` with a `start_by` 10 minutes on, until which it takes that one delivery. A 429, a 5xx or
-no answer is a failed try, as for a start. Any other answer is final: the firing is `skipped`, its `reason` the `code`
+no answer is a failed try, as for a start, and a 503 with a `Retry-After` waits as a start's does. Any other answer is final: the firing is `skipped`, its `reason` the `code`
 of the host's JSON answer (`{"code": "blocked"}`), else `hook_failed` and the status. A host that does not know
 `kind: "message"` answers 4xx (`unknown_kind`, say), so the event is skipped and never delivered past it.
 

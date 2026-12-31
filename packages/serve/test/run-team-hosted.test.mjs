@@ -439,6 +439,28 @@ test("a host's final no is told to the lead with its words, tried once, and a bu
   assert.equal(at.sent("message").length, 1);
 });
 
+test("a team's news its lead's host asks a moment for is asked again with no try counted, then told", { timeout: 200_000 }, async (t) => {
+  const at = await hosted(t);
+  at.host.no = { start: answers(409, { code: "team_cap_over", message: "Over." }) };
+  at.host.news = (res) => res.writeHead(503, { "retry-after": "30" }).end();
+  await at.call({ action: "start", agent_id: "w1", name: "a", content: "x" });
+  const hands = () => at.hook.got.map((one) => one.sent).filter((one) => one.made_by_run && one.run_id === at.lead);
+  const newsFiring = async () => (await at.store.triggers.firings(teamWakeId(at.lead))).find((one) => one.key === hands()[0]?.firing_id);
+  // More hands than the tries a firing has: each one a wait.
+  await until(async () => (await at.tick(), hands().length >= 7), 90_000, "asked again and again");
+  const waiting = await newsFiring();
+  assert.deepEqual([waiting.status, waiting.attempts, waiting.error], ["due", 0, null], JSON.stringify(waiting));
+  at.host.news = undefined;
+  const before = hands().length;
+  const wake = await until(async () => (await at.tick(), hands()[before]), 60_000, "asked once more, and taken");
+  assert.equal(new Set(hands().map((one) => one.firing_id)).size, 1, "one firing");
+  const brought = await at.take(wake);
+  assert.ok(brought.status < 300, JSON.stringify(brought.body));
+  await until(async () => (await at.told(at.lead)).some((text) => text.includes("A worker you started did not start")), 60_000, "the lead read it");
+  await follow(at.api, at.lead, ["completed"], { deadlineMs: 60_000 });
+  assert.equal((await at.store.triggers.get(teamWakeId(at.lead))).failuresInARow, 0);
+});
+
 test("a refused start tried again counts as open and against the cap before it is looked at, and frees its place when its host never runs it", { timeout: 200_000 }, async (t) => {
   const at = await hosted(t);
   at.host.no = { start: answers(409, { code: "team_cap_over", message: "Not yet." }) };

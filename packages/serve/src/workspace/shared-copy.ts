@@ -110,7 +110,6 @@ async function recorded(folder: FolderSync, { had, list, takes }: Shared): Promi
 
 /** What a store of such a folder has beside its files (FolderStore.shared). */
 export interface Shared {
-  readonly removed?: ReadonlySet<string>;
   /** What the run last had in common with the disk, by the bytes that landed there. */
   readonly had: Had;
   readonly list: HadList;
@@ -192,8 +191,9 @@ const marked = (had: Had, entries: readonly StoredEntry[]): void => {
  * changes are saved. What was saved beside its name (beside.ts) gets the name it has on the disk first. With no list to
  * read, every path both hold is compared by its bytes, and nothing is deleted.
  */
-export async function comeBack(store: FolderStore, shared: Shared, client: ComputerClient, options: { readonly signal?: AbortSignal; readonly moved?: () => void } = {}): Promise<Pulled> {
-  const { signal } = options;
+export async function folderBack(store: FolderStore, client: ComputerClient, signal?: AbortSignal, moved?: () => void, removed?: ReadonlySet<string>): Promise<Pulled> {
+  const { shared } = store;
+  if (!shared) return pullFolder(store, client, signal, moved);
   const { had, list, takes, isGone } = shared;
   const context = signal ? { signal } : {};
   const was = readList(await list.read().catch(() => undefined), takes);
@@ -217,17 +217,17 @@ export async function comeBack(store: FolderStore, shared: Shared, client: Compu
       else await call("could not keep the run's own file beside another's", client.call("files.move", { from: inside(path), to: inside(at) }, context));
     }
   }
-  const moved = <T>(entries: Iterable<readonly [string, T]>): Map<string, T> => {
+  const atNames = <T>(entries: Iterable<readonly [string, T]>): Map<string, T> => {
     const now = new Map<string, T>();
     const [stay, go] = [[] as [string, T][], [] as [string, T][]];
     for (const [path, one] of entries) (besideOf(beside, path) === path ? stay : go).push([besideOf(beside, path), one]);
     for (const [path, one] of [...go, ...stay]) now.set(path, one);
     return now;
   };
-  const here = moved(listed.value);
-  had.files = moved(had.files);
+  const here = atNames(listed.value);
+  had.files = atNames(had.files);
   const before = new Map(had.files);
-  const knownHere = moved(was?.known.entries ?? []);
+  const knownHere = atNames(was?.known.entries ?? []);
   beside.clear();
   const known = new Map<string, SharedEntry>();
   const disk = new Map<string, OnDisk>();
@@ -255,7 +255,7 @@ export async function comeBack(store: FolderStore, shared: Shared, client: Compu
     if (entry.settled !== false || entry.type !== "file" || !one || !mine || !held || disk.get(path)?.version === one.disk.version) continue;
     if ((await folder.sumOf(path, mine, signal)) !== held.sum) known.set(path, { ...one, here: { ...entry, mtimeMs: -1 } });
   }
-  const back = backOf(known, here, disk, shared.removed);
+  const back = backOf(known, here, disk, removed);
   const bring = new Set(back.bring);
   const names = new Set([...here.keys(), ...disk.keys()]);
   const entryOf = new Map(stored.entries.map((entry) => [entry.path, entry]));
@@ -315,13 +315,9 @@ export async function comeBack(store: FolderStore, shared: Shared, client: Compu
   had.meta = stored.meta;
   folder.resume({ entries: [...entries] });
   await recorded(folder, shared);
-  return pulledBy(folder, await folder.sync(options), signal);
+  return pulledBy(folder, await folder.sync({ ...context, ...(moved ? { moved } : {}) }), signal);
 }
 
 /** `stored`, as it was listed, in a new computer: the run's own folder whole, or its part of its agent's. */
 export const holdFolder = (store: FolderStore, client: ComputerClient, stored: StoredFolder, signal?: AbortSignal, told?: (figures: PushFigures) => void): Promise<FolderSync> =>
   store.shared ? copyIn(store, store.shared, client, stored, signal, told) : holdSynced(store, client, stored, signal, told);
-
-/** The folder in a computer attached again: the run's own pulled whole, or its part of its agent's come back to. */
-export const folderBack = (store: FolderStore, client: ComputerClient, signal?: AbortSignal, moved?: () => void): Promise<Pulled> =>
-  store.shared ? comeBack(store, store.shared, client, { ...(signal ? { signal } : {}), ...(moved ? { moved } : {}) }) : pullFolder(store, client, signal, moved);

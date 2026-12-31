@@ -3,6 +3,8 @@ import { serverFilesKey } from "../dist/store/server-files.js";
 import { serverStoreOnTarget } from "./store-target.mjs";
 import { saveArchilSettings, storeAgentDisk } from "../dist/archil-settings.js";
 import { FakeArchilDisk } from "./fixtures/archil-fake.mjs";
+import { request } from "node:http";
+import { once } from "node:events";
 import { chmodSync, readFileSync } from "node:fs";
 import assert from "node:assert/strict";
 import { test } from "node:test";
@@ -80,6 +82,7 @@ async function pendingSave(t) {
 }
 test("a message during the save has that same computer and its files, and the save writes nothing after it", async (t) => {
   const { one, land, saving } = await pendingSave(t);
+  assert.equal(await reserve(one, "other.txt"), "kept");
   await one.store.runs.reopen("run-1", { kind: "steer", body: { text: "go on" } });
   const next = await one.turn("runner-b");
   assert.equal(next.got.savedBeside, "c1");
@@ -97,43 +100,12 @@ for (const how of ["purge", "remove"]) test(`a run ${how === "purge" ? "purged" 
   assert.deepEqual(one.account.calls, [["create", "c1"], ["delete", "c1"]]);
   assert.equal(await one.save(), "none");
 });
-const reserve = async (one, path) => leftToPerson(one.store.settings, await one.store.runs.get("run-1"), "run-1", path);
+const reserve = async (one, path) => leftToPerson(one.store, await one.store.runs.get("run-1"), path);
 async function byPerson(one, path, body) {
   const finish = await reserve(one, path);
   body === undefined ? one.disk.files.delete(ROOT + "/" + path) : one.disk.files.set(ROOT + "/" + path, Buffer.from(body));
   assert.equal(await finish(body === undefined ? "removed" : true), true);
 }
-async function edits(t, pickup) {
-  const one = await keptRun(t);
-  for (const path of ["changed.txt", "removed.txt", ...(pickup ? [] : ["plain.txt"])]) one.account.plant.file("/workspace/" + path, pickup ? "old" : `the run's ${path}\n`);
-  if (!pickup) one.disk.files.set(ROOT + "/removed.txt", Buffer.from("the run's removed.txt\n"));
-  for (const [path, text] of [["changed.txt", "a person's\n"], ["added.txt", "a person's too\n"], ["removed.txt"]]) await byPerson(one, path, text);
-  return one;
-}
-test("what a person changed, added or removed on the disk since the run's end stays as it is: the rest is saved, and the answer is not_saved", async (t) => {
-  const one = await edits(t, false);
-  assert.equal(await one.save(), "not_saved");
-  assert.deepEqual(["changed.txt", "added.txt", "removed.txt", "plain.txt", "last.txt"].map((path) => one.text(path)), ["a person's\n", "a person's too\n", undefined, "the run's plain.txt\n", "made up, last\n"]);
-  assert.equal(await one.lost(), true, "the run says still that files may be missing");
-  assert.deepEqual(one.account.calls, [["create", "c1"], ["delete", "c1"]]);
-  assert.deepEqual([await one.save(), one.lines("unsaved_files_save").map(({ why }) => why)], ["none", ["changed_on_disk"]]);
-});
-test("a message before the save preserves files edited on disk", async (t) => {
-  const one = await edits(t, true), next = await one.pickup({ edited: true, reopen: true });
-  assert.deepEqual(["changed.txt", "added.txt", "removed.txt"].map((path) => one.text(path)), ["a person's\n", "a person's too\n", undefined]);
-  const { client } = next.got.computer.computer;
-  assert.equal((await client.call("files.write", { path: "/workspace/changed.txt", data: Buffer.from("written in the next turn\n").toString("base64") })).ok, true);
-  await one.end(next);
-  assert.equal(one.text("changed.txt"), "written in the next turn\n");
-  assert.deepEqual(await one.notes(), []);
-});
-test("a person's change waits for a save under way, and is free without one or once the run is at work again", async (t) => {
-  const { one, land, saving } = await pendingSave(t);
-  assert.equal(await reserve(one, "other.txt"), "saving");
-  land();
-  await saving;
-  assert.equal(await reserve(one, "other.txt"), "free");
-});
 test("a run that kept no computer for its files has none to save", async (t) => {
   const one = await unsavedRun(t), fail = async () => assert.fail("asked");
   await one.end(await one.turn("runner-a"));
@@ -167,16 +139,79 @@ test("an edited mount stays without another sync until expiry", async t => {
   await sweepAt(one, one.clock.now + 1);
   assert.deepEqual(one.account.calls, [["create", "c1"], ["delete", "c1"]]);
 });
-async function diskRun(t, mounted) {
+async function diskTarget(t, enabled = true) {
   const { serve, withEnv } = await import("./support.mjs"), { archilControlFetch } = await import("./archil-control-fake.mjs");
   await serverStoreOnTarget();
-  withEnv(t, { ARCHIL_API_KEY: "fake-test-key", AGENTRUN_KEEP_UNSAVED_FILES: "1" });
+  withEnv(t, { ARCHIL_API_KEY: "fake-test-key", AGENTRUN_KEEP_UNSAVED_FILES: enabled ? "1" : "0" });
   const region = "aws-us-east-1", mount = new FakeArchilDisk(), control = archilControlFetch({ region, strict: true });
-  const { store, api } = await serve(t, { runner: false, archilControl: { ...control, makeDisk: o => Object.assign(mount, { id: o.disk }) } });
+  const { store, api, baseUrl, token } = await serve(t, { runner: false, archilControl: { ...control, makeDisk: o => Object.assign(mount, { id: o.disk }) } });
   await saveArchilSettings(store, { region, s3Url: "https://s3.example.org" });
   assert.equal((await api("POST", "/workspace/disk")).status, 200);
-  return { api, one: await keptRun(t, { mount: mounted ? mount : undefined, target: { store, clock: { now: Date.now() }, disk: mount } }) };
+  return { api, baseUrl, token, target: { store, clock: { now: Date.now() }, disk: mount } };
 }
+async function diskRun(t, mounted) {
+  const { api, target } = await diskTarget(t);
+  return { api, one: mounted ? await keptRun(t, { mount: target.disk, target }) : await sharedKeep(t, { "runs/run-1/work/last.txt": "old" }, undefined, false, target) };
+}
+const refused = ({ status, body }) => assert.deepEqual([status, body?.error?.code, body?.error?.retryable, body?.error?.message],
+  [409, "home_busy", true, "You can change this file once the run continues or its computer is no longer kept."]);
+for (const how of ["question with saves off", "question with saves on", "wake", "expiry", "write crossing a pause"])
+  test(`private folder edits wait for pickup or release — ${how}`, async t => {
+    const wake = how === "wake", keepsUnsaved = wake || how === "question with saves on";
+    const { api, target, baseUrl, token } = await diskTarget(t, keepsUnsaved), { store, disk } = target;
+    const one = await unsavedRun(t, { target, keepsUnsaved }), first = await one.turn("a", "run-1", "acme");
+    const check = async busy => {
+      const snapshot = () => structuredClone([disk.files, disk.files.times, disk.dirs, disk.links]), before = snapshot();
+      for (const [method, path] of [["PUT", "draft"], ["PUT", "new"], ["DELETE", "draft"]]) {
+        const answer = await api(method, "/workspace/disk/files/" + ROOT + "/" + path, method === "PUT" ? { content: "mine" } : undefined);
+        if (busy) refused(answer);
+        else assert.equal(answer.status, method === "PUT" ? 200 : 204);
+      }
+      if (busy) assert.deepEqual(snapshot(), before);
+      else assert.deepEqual([one.text("draft"), one.text("new")], [undefined, "mine"]);
+    };
+    disk.files.set(ROOT + "/draft", Buffer.from("disk"));
+    one.account.plant.file("/workspace/draft", "computer");
+    disk.away = keepsUnsaved;
+    if (wake) {
+      assert.equal(await one.end(first, undefined, { said: true }), true);
+      await scheduleWake(store, one.clock.now, "acme");
+    } else {
+      assert.equal((await first.got.finalSync.sync({ last: true })).ok, !keepsUnsaved);
+      let write;
+      if (how === "write crossing a pause") {
+        write = request(baseUrl + "/workspace/disk/files/" + ROOT + "/draft", { method: "PUT", headers: { authorization: "Bearer " + token, expect: "100-continue" } });
+        await once(write, "continue");
+        write.write("mi");
+      }
+      assert.equal(await first.got.park("answer"), true);
+      await store.release(first.claim, { state: "parked", forMessage: true });
+      if (write) {
+        write.end("ne");
+        const [reply] = await once(write, "response");
+        refused({ status: reply.statusCode, body: await (await import("node:stream/consumers")).json(reply) });
+        assert.equal(one.text("draft"), "computer");
+      }
+    }
+    disk.away = false;
+    if (keepsUnsaved) {
+      await check(true);
+      assert.equal(await saveKeptNow(one.saves(), "run-1"), "saved");
+    }
+    assert.equal((await one.row()).id, "c1");
+    assert.deepEqual(await one.notes(), []);
+    await check(true);
+    if (how === "expiry") {
+      await sweepAt(one, (await one.row()).until);
+      assert.deepEqual(one.account.calls.at(-1), ["delete", "c1"]);
+      return check(false);
+    }
+    if (!wake) await store.command("run-1", { kind: "steer", body: { text: "go on" } });
+    const next = await one.pickup({ agent: "acme", edited: !wake, reopen: wake });
+    assert.equal(one.text("draft"), "computer");
+    await check(false);
+    await one.end(next);
+  });
 test("an uncertain mount edit stops showing saving when no sync will be tried", async t => {
   const { one, api } = await diskRun(t, true), read = async () => (await api("GET", "/runs/run-1")).body;
   assert.equal(typeof await reserve(one, "other.txt"), "function");
@@ -188,27 +223,9 @@ test("an uncertain mount edit stops showing saving when no sync will be tried", 
   assert.ok(run.folder_sync_failed);
   assert.deepEqual([run.saving, await one.save(), one.asked, (await one.row()).id], [undefined, "none", [], "c1"]);
 });
-for (const last of [false, true]) test(`an uncertain edit is left out ${last ? "in the last save window" : "after one minute"} while both other files are saved`, async t => {
-  const one = await keptRun(t), path = "uncertain.txt", { until } = await one.row();
-  for (const [name, body] of [[path, "sandbox"], ["second.txt", "second"]]) one.account.plant.file("/workspace/" + name, body);
-  one.disk.files.set(ROOT + "/" + path, Buffer.from("person"));
-  if (last) one.clock.now = until - 20_000;
-  assert.equal(typeof await reserve(one, path), "function");
-  if (!last) one.clock.now += 60_001;
-  const release = one.account.provider.release, files = () => [one.text("last.txt"), one.text("second.txt"), one.text(path)];
-  let before;
-  one.account.provider.release = (...args) => { before = files(); return release(...args); };
-  assert.equal(await one.save(), "not_saved");
-  assert.deepEqual(files(), ["made up, last\n", "second", "person"]);
-  assert.deepEqual(before, files());
-  const warning = folderSyncFailedOf(await one.entries());
-  assert.match(warning.message, /"uncertain\.txt"/);
-  assert.deepEqual([warning.left_out, one.account.calls.at(-1)], [1, ["delete", "c1"]]);
-});
 for (const method of ["PUT", "DELETE"]) for (const landed of [false, true])
   test(landed ? `a lost ${method} reply is confirmed by the disk and permits the next edit` : `a failed ${method} leaves the sandbox file eligible for saving`, async t => {
     const { one, api } = await diskRun(t, false), path = ROOT + "/last.txt", file = "/workspace/disk/files/" + path;
-    one.disk.files.set(path, Buffer.from("old"));
     const op = method === "PUT" ? "putObject" : "deleteObject", send = one.disk[op].bind(one.disk);
     const fail = t.mock.method(one.disk, op, async (...args) => { if (landed) await send(...args); throw new Error("reply lost"); });
     assert.equal((await api(method, file, method === "PUT" ? { content: "edit" } : undefined)).status, 424);
@@ -216,7 +233,7 @@ for (const method of ["PUT", "DELETE"]) for (const landed of [false, true])
     const removed = new Set();
     assert.deepEqual([...await leftPaths(one.store.settings, "run-1", undefined, removed)], landed ? ["last.txt"] : []);
     assert.deepEqual([...removed], landed && method === "DELETE" ? ["runs/run-1/work/last.txt"] : []);
-    if (!landed) return assert.deepEqual([await one.save(), one.text("last.txt")], ["saved", "made up, last\n"]);
+    if (!landed) return assert.deepEqual([await one.save(), one.text("last.txt")], ["saved", "from this run"]);
     assert.equal(one.text("last.txt"), method === "PUT" ? "edit" : undefined);
     assert.deepEqual([(await api("PUT", file, { content: "again" })).status, one.text("last.txt")], [200, "again"]);
   });
@@ -326,7 +343,9 @@ for (const [mode, name] of [
   ["resume", "an unpriced pickup counts only the two working stretches"],
 ]) test(name, async t => {
   const unpriced = mode === "unpriced" || mode === "resume";
-  const { one, turn } = await worked(t, unpriced ? { prices: {} } : mode === "unbooked" ? { ledger: unavailable } : {});
+  const protectedSave = mode === "slow" || mode === "failed";
+  const { one, turn } = await worked(t, unpriced ? { prices: {} } : mode === "unbooked" ? { ledger: unavailable } : { copies: protectedSave });
+  const refused = protectedSave && failLast(t, one.disk, "createObject");
   assert.equal(await one.end(turn), true);
   if (mode === "unbooked") assert.equal((await one.store.computerIntervals.forRun("run-1"))[0].bookedMs, 0);
   one.clock.now += 120000;
@@ -337,11 +356,10 @@ for (const [mode, name] of [
     return assert.deepEqual([one.account.calls.at(-1), await seconds(one)], [["delete", "c1"], [40, 80]]);
   }
   await one.store.runs.reopen("run-1", { kind: "steer", body: { text: "Continue." } });
-  const protectedSave = mode === "slow" || mode === "failed";
   if (protectedSave) {
     await byPerson(one, "draft.txt");
-    const booked = one.booked(), put = one.disk.putObject;
-    t.mock.method(one.disk, "putObject", async (...args) => { await new Promise(resolve => setImmediate(resolve)); one.clock.now += 60000; return put(...args); }, { times: 1 });
+    const booked = one.booked(), list = one.disk.listPage.bind(one.disk);
+    t.mock.method(one.disk, "listPage", async (...args) => { await new Promise(resolve => setImmediate(resolve)); one.clock.now += 60000; return list(...args); }, { times: 1 });
     if (mode === "failed") {
       const claims = t.mock.method(one.store, "claim").mock;
       await assert.rejects(one.turn("runner-b"), /could not start/);
@@ -353,6 +371,7 @@ for (const [mode, name] of [
   }
   const take = protectedSave || mode === "twice" || mode === "off" || mode === "resume";
   if (take) {
+    if (refused) refused.mock.restore();
     one.disk.away = false;
     const { attach } = one.account.provider;
     if (mode === "twice") one.account.provider.attach = (...args) => { one.clock.now += 5000; return attach(...args); };
@@ -403,9 +422,9 @@ test("a legacy keep survives cleanup until its original deadline", async t => {
   assert.deepEqual(one.account.calls.at(-1), ["delete", id]);
 });
 const failLast = (t, disk, write, send = disk[write].bind(disk)) => t.mock.method(disk, write, (key, ...rest) => key.endsWith("/last.txt") ? Promise.reject(new Error("disk unavailable")) : send(key, ...rest));
-async function sharedKeep(t, initial = {}, changed, switched = false) {
+async function sharedKeep(t, initial = {}, changed, switched = false, target) {
   const { runFolderStore } = await import("../dist/workspace/server-run-workspace.js");
-  const one = await unsavedRun(t, { copies: true, programs: { deep: true } }), { store, disk } = one;
+  const one = await unsavedRun(t, { target, copies: true, programs: { deep: true } }), { store, disk } = one;
   await saveArchilSettings(store, { region: "aws-us-east-1", s3Url: "https://s3.example.org" });
   await storeAgentDisk(store, "acme", { diskId: disk.id });
   const put = (path, value) => disk.files.set(AGENT + path, Buffer.from(value));
@@ -424,7 +443,7 @@ async function sharedKeep(t, initial = {}, changed, switched = false) {
   }
   put("changed", "newer");
   disk.files.delete(AGENT + "gone");
-  await byPerson(one, "last.txt", "person");
+  if (!target) await byPerson(one, "last.txt", "person");
   const folderOf = run => runFolderStore(store, run, { env: { ARCHIL_API_KEY: "fake" }, makeDisk: () => disk });
   const files = () => ["last.txt", "changed", "gone", "runs/other/work/private", "runs/run-1/work/last.txt", "runs/run-1/work/last (this run's).txt"].map(path => disk.files.has(AGENT + path) ? Buffer.from(disk.files.get(AGENT + path)).toString() : undefined);
   return { ...one, files, save: () => saveKeptNow({ ...one.saves(), folderOf }, "run-1") };
@@ -477,15 +496,14 @@ for (const pickup of [false, true]) for (const person of [true, false]) test(`sh
   else assert.equal(await one.save(), "saved");
   assert.deepEqual([one.text("draft.txt"), one.files()[0]], [person ? undefined : "this run", "made up, last\n"]);
 });
-for (const shared of [false, true]) for (const mode of ["slow", "failed once", "no rewrite"]) test(`${shared ? "shared" : "private"} pickup after removing draft.txt: ${mode}`, async t => {
-  const path = (shared ? "runs/run-1/work/" : "") + "draft.txt", local = "/workspace/" + path;
-  const one = shared ? await sharedKeep(t, { [path]: "original" }, path) : await keptRun(t), { disk, store, account } = one;
-  if (!shared) { await byPerson(one, path, "original"); account.plant.file(local, "old"); }
+for (const mode of ["slow", "failed once", "no rewrite"]) test(`shared pickup after removing draft.txt: ${mode}`, async t => {
+  const path = "runs/run-1/work/draft.txt", local = "/workspace/" + path;
+  const one = await sharedKeep(t, { [path]: "original" }, path), { disk, store, account } = one;
   await byPerson(one, "draft.txt");
   await store.runs.reopen("run-1", { kind: "steer", body: { text: "write it again" } });
-  const list = disk.listPage.bind(disk), take = () => one.turn("b", "run-1", shared ? "acme" : "agent-1");
+  const list = disk.listPage.bind(disk), take = () => one.turn("b", "run-1", "acme");
   if (mode === "failed once") {
-    const claims = t.mock.method(store, "claim").mock, fail = failLast(t, disk, shared ? "createObject" : "putObject");
+    const claims = t.mock.method(store, "claim").mock, fail = failLast(t, disk, "createObject");
     await assert.rejects(take(), /could not start/);
     fail.mock.restore();
     await store.release(await claims.calls[0].result, { state: "running" });

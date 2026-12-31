@@ -5,6 +5,9 @@
 // before or after that start (after: within LAUNCH_HOOK_LATE_START_MS of that 2xx, the firing's start_by). Any other
 // answer, or none within LAUNCH_HOOK_TIMEOUT_MS, is a failed try of the firing under its trigger's retry policy
 // (HookFailed), unless the host started its run. Unset, nothing changes.
+// A 503 with a Retry-After (seconds, or an HTTP-date) asks for a moment: the firing is asked again after that time, and it
+// is no try of it, for an hour from the first such answer (triggers.ts failedTry). A wake answered with a `wake` word goes
+// by that word instead (run-wakes-host.ts).
 // Off this machine the hook is https: a firing's input can carry a person's data, and the signature proves who sent it,
 // not that no one else read it.
 // The POST is signed as the outbound webhook's messages are (standard-webhooks.ts): `webhook-id` (the firing's id, the
@@ -19,9 +22,9 @@
 // `trigger_firing` { trigger_id, firing_id } (triggers.ts handedMessage), written with the trigger's origin, never the
 // caller's. The answers: a 2xx records the firing sent to run_id, and the host may still deliver it within
 // LAUNCH_HOOK_LATE_START_MS of that answer (its start_by); a 429, a 5xx or no answer is a failed try under the trigger's
-// retry policy, as a start's; any other is final, and the firing is skipped with the host's `code` (its JSON body's,
-// else hook_failed and the status) as its reason. Nothing is ever delivered here instead: a host that does not know
-// kind "message" answers 4xx (unknown_kind), and the event is skipped.
+// retry policy, as a start's (a 503 with a Retry-After waits as a start's does); any other is final, and the firing is
+// skipped with the host's `code` (its JSON body's, else hook_failed and the status) as its reason. Nothing is ever
+// delivered here instead: a host that does not know kind "message" answers 4xx (unknown_kind), and the event is skipped.
 // A run's own wake (run-wakes.ts) says so: made_by_run true, from the server's own row alone, and earlier_firing_ids, the
 // firings of it the host took and never delivered (run-wakes-host.ts, which also says how a wake's answer is read). A
 // lead's says what of its runs woke it as `news` too (wake-run.ts RunNews), so a host reads no line of the text.
@@ -36,7 +39,7 @@
 // a host's start may name the person it starts the run for. A firing handed as kind "message" starts no run: RunCreate
 // given it is 422 not_due (triggers.ts startRoom).
 // Order: a conversation's events are handed in order. Its next event is handed only once the one before it was
-// answered, 2xx or final: while an earlier one is due (being handed, or on its retry after a 429, a 5xx or no answer),
+// answered, 2xx or final: while an earlier one is due (being handed, or waiting after a 429, a 5xx or no answer),
 // the next waits behind it (waits_on, BEHIND_EARLIER), store state that a restart keeps. Another conversation's events
 // are not held by it. The hook is called for one firing of a trigger at a time (its drives run in line), so a host that
 // holds its answer holds that trigger's next hand, start or message.
@@ -93,14 +96,15 @@ export type Handed = { taken: true; /** A wake's: the host will bring it to the 
  *  answered, `timeout` or `unreachable`. No answer, no connection, a 5xx or a 429 is `retryable`, tried again under the
  *  trigger's retry policy; any other answer fails the firing. Its code is hook_failed, and its words begin with it and
  *  the failure, so a firing's error and reason say which. */
-/** `hostCode`: the `code` of the host's JSON answer to a 4xx, when it gave one (a short snake_case word); `wake`: what it
+/** `retryAfterMs`: how long a 503's Retry-After asks to wait, when it names a wait.
+ *  `hostCode`: the `code` of the host's JSON answer to a 4xx, when it gave one (a short snake_case word); `wake`: what it
  *  said of a run's own wake, whatever the status, with its `code` beside it (`wakeCode`); `hostWords`: a 4xx's `message`,
  *  the words a lead reads of its start or message (team.ts). */
 export class HookFailed extends Error {
   override name = "HookFailed";
   readonly code = "hook_failed";
   readonly retryable: boolean;
-  constructor(readonly failure: number | "timeout" | "unreachable", why: string, readonly hostCode?: string, readonly wake?: HostWake, readonly wakeCode?: string, readonly hostWords?: string) {
+  constructor(readonly failure: number | "timeout" | "unreachable", why: string, readonly hostCode?: string, readonly wake?: HostWake, readonly wakeCode?: string, readonly hostWords?: string, readonly retryAfterMs?: number) {
     super(`hook_failed (${failure}): the launch hook ${why}, so its host did not take this firing.`);
     this.retryable = typeof failure !== "number" || failure >= 500 || failure === 429;
   }
@@ -134,6 +138,15 @@ export function launchHookFrom(given: { url?: string | undefined; secret?: strin
 /** Where `hook` sends, for the start's banner: its origin alone, never a path or query that may hold a token. */
 export const hookOrigin = (hook: LaunchHook): string => new URL(hook.url).origin;
 
+/** The wait a Retry-After asks for from `now`, in ms: its seconds, or until its HTTP-date. Undefined for none, one that
+ *  does not read, or a wait of zero or less. */
+function askedWait(said: string | null, now: number): number | undefined {
+  const text = said?.trim() ?? "";
+  // The shape first: Date.parse takes some of what is neither.
+  const ms = /^\d+$/.test(text) ? Number(text) * 1000 : /^[A-Za-z]{3}, \d{2} [A-Za-z]{3} \d{4} \d{2}:\d{2}:\d{2} GMT$/.test(text) ? Date.parse(text) - now : NaN;
+  return ms > 0 ? ms : undefined;
+}
+
 /** `firing` handed to `hook`: one signed POST of it, stamped at `now` (the triggers' clock), within the hook's bound and
  *  cut by `stop`. A redirect is not followed. Throws HookFailed when the host does not take it. */
 export async function handToHost(hook: LaunchHook, firing: HookFiring | HookMessage, stop: AbortSignal, now: () => number = Date.now): Promise<Handed> {
@@ -156,10 +169,11 @@ export async function handToHost(hook: LaunchHook, firing: HookFiring | HookMess
   const refused = res.status >= 400 && res.status < 500;
   const said = ofWake || refused ? await saidOf(res) : undefined;
   const code = codeOf(said);
+  const asked = res.status === 503 ? askedWait(res.headers.get("retry-after"), now()) : undefined;
   const failure = await answerOf(res);
   const wake = ofWake ? hostWakeOf(said) : undefined;
   if (failure === undefined && wake === undefined) return { taken: true, ...(ofWake ? takenWakeOf(said) : {}) };
-  throw new HookFailed(res.status, failure ?? `answered "${wake!.kind}" of the wake`, refused ? code : undefined, wake, ofWake ? code : undefined, refused ? wordsOf(said) : undefined);
+  throw new HookFailed(res.status, failure ?? `answered "${wake!.kind}" of the wake`, refused ? code : undefined, wake, ofWake ? code : undefined, refused ? wordsOf(said) : undefined, asked);
 }
 
 /** The most of an answer's body read for its code. */
