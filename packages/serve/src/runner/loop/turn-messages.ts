@@ -30,16 +30,29 @@ export const openAsk = (entries: Awaited<ReturnType<typeof entriesOf>>, ended: (
 export const STALE_USAGE = "Usage is stale. Send a message after usage refreshes to continue.";
 export const isUsagePause = (entry: { readonly kind: string; readonly data?: unknown }): boolean =>
   entry.kind === HOST_PHASE && (entry.data as { summary?: unknown } | undefined)?.summary === STALE_USAGE;
+/** The questions to the person (their calls) that stand open: not answered, and no message placed behind them. A message is
+ *  the answer, and the next turn. */
+const openQuestions = (entries: readonly EntryRecord[]): Set<string> => {
+  const open = new Map<string, unknown>();
+  for (const { kind, data, conversationId } of entries.toSorted((a, b) => Number(a.id) - Number(b.id))) {
+    if (kind === KINDS.personAsked) {
+      const { callId, answered } = data as unknown as { callId: string; answered?: true };
+      if (answered) open.delete(callId);
+      else open.set(callId, conversationId);
+    } else if (kind === "pi.user") for (const [callId, asker] of open) if (asker === conversationId) open.delete(callId);
+  }
+  return new Set(open.keys());
+};
 /** Whether `entries` (every conversation's) end on a pause of the run (an approval, a question, its cap, stale usage) with
- *  nothing of a turn after it: no request left, no call began, and nobody answered or raised its cap. An end is no pause,
+ *  nothing of a turn after it: no request left, no call began, and nobody answered (`questions`: those open) or raised its cap. An end is no pause,
  *  nor is a run paused with nothing to do: what comes after is the next turn's. */
-const endsOnPause = (entries: readonly EntryRecord[]): EntryRecord | undefined => {
+const endsOnPause = (entries: readonly EntryRecord[], questions: ReadonlySet<string>): EntryRecord | undefined => {
   for (const entry of entries.toSorted((a, b) => Number(b.id) - Number(a.id))) {
     const { kind } = entry;
     if (kind === KINDS.ask || kind === KINDS.budget || isUsagePause(entry)) return entry;
     if (kind === KINDS.personAsked) {
-      const { inClaim, answered } = entry.data as { inClaim?: true; answered?: true };
-      if (answered) return undefined;
+      const { callId, inClaim } = entry.data as unknown as { callId: string; inClaim?: true };
+      if (!questions.has(callId)) return undefined;
       if (!inClaim) return entry;
     }
     if (kind === KINDS.raise && (entry.data as unknown as RaiseData).lowers === undefined) return undefined;
@@ -54,11 +67,12 @@ const endsOnPause = (entries: readonly EntryRecord[]): EntryRecord | undefined =
  *  a sub-agent waits as its run does, and so does the call it is of. */
 export async function restsAtPause(journal: JournalReads, context: Context): Promise<boolean> {
   const { entries, tasks } = await journalRecords(journal, context);
-  const pause = endsOnPause(entries);
+  const questions = openQuestions(entries);
+  const pause = endsOnPause(entries, questions);
   if (!pause) return false;
   const calls = tasks.filter(({ kind }) => kind === "pi.tool");
   const waits = new Set<number>();
-  const asked = new Set(entries.flatMap(({ kind, data }) => (kind === KINDS.ask || kind === KINDS.personAsked ? [(data as unknown as AskData).callId] : [])));
+  const asked = new Set([...questions, ...entries.flatMap(({ kind, data }) => (kind === KINDS.ask ? [(data as unknown as AskData).callId] : []))]);
   for (const { kind, data } of entries) if (kind === KINDS.answer) asked.delete((data as unknown as AnswerData).callId);
   type Input = { readonly kind?: string; readonly callId?: string; readonly parent?: unknown; readonly call?: { readonly id?: string } };
   const inputOf = ({ input }: (typeof calls)[number]) => (input ?? {}) as Input;

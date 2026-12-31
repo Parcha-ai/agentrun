@@ -10,6 +10,8 @@ const ASK = ["agentrun.ask", { callId: "a" }];
 const CAP = ["agentrun.budget", { pending: {} }];
 const STALE = ["agentrun.phase", { summary: STALE_USAGE }];
 const QUESTION = ["agentrun.person.asked", { callId: "q" }];
+const HELD = ["agentrun.person.asked", { callId: "q", inClaim: true, at: 1 }];
+const ANSWERED = ["agentrun.person.asked", { callId: "q", inClaim: true, answered: true }];
 const call = (id, phase, status = "running", input = { callId: `call-${id}` }) => ({ id, kind: "pi.tool", conversationId: 1, input, state: { status, checkpoint: { phase } } });
 /** A call nested in call `parent`. */
 const nested = (id, phase, parent, callId) => call(id, phase, "running", { kind: "nested", parent, call: { id: callId } });
@@ -31,7 +33,9 @@ for (const [what, given, rests] of [
   ["stale usage", { entries: [REQUEST, STALE] }, true],
   ["a message placed since", { entries: [REQUEST, ASK, ["pi.user"]] }, true],
   ["an approval given", { entries: [REQUEST, ASK, ["agentrun.answer", { callId: "a", approved: true }]] }, false],
-  ["a question answered", { entries: [REQUEST, QUESTION, ["agentrun.person.asked", { callId: "q", inClaim: true, answered: true }]] }, false],
+  ["a question answered", { entries: [REQUEST, QUESTION, ANSWERED] }, false],
+  ["a question, a message placed since", { entries: [REQUEST, QUESTION, ["pi.user"]] }, false],
+  ["a question, a message placed before it", { entries: [REQUEST, ["pi.user"], QUESTION] }, true],
   ["a cap raised", { entries: [REQUEST, CAP, ["agentrun.raise", { capUsd: 50 }]] }, false],
   ["a cap lowered", { entries: [REQUEST, CAP, ["agentrun.raise", { capUsd: 1, lowers: true }]] }, true],
   ["a request since", { entries: [REQUEST, ASK, REQUEST] }, false],
@@ -44,6 +48,10 @@ for (const [what, given, rests] of [
   ["a nested call's approval", { entries: [REQUEST, ASK], tasks: [call(5, "execute"), nested(6, "execute", 5, "b"), nested(7, "call", 6, "a")] }, true],
   ["a nested call's approval, a call that runs beside the outer one", { entries: [REQUEST, ASK], tasks: [call(5, "execute"), nested(7, "call", 5, "a"), call(8, "execute")] }, false],
   ["a nested call's approval, a call that runs beside it", { entries: [REQUEST, ASK], tasks: [call(5, "execute"), nested(7, "call", 5, "a"), nested(8, "execute", 5, "b")] }, false],
+  ["a nested call's question", { entries: [REQUEST, QUESTION], tasks: [call(5, "execute"), nested(6, "execute", 5, "q")] }, true],
+  ["an approval, a script that went on after its answered question", { entries: [REQUEST, HELD, ANSWERED, ASK], tasks: [call(5, "execute"), { ...nested(6, "execute", 5, "q"), state: { status: "terminal" } }] }, false],
+  ["an approval, a script that went on after the message its question waited for", { entries: [REQUEST, HELD, ["pi.user"], ASK], tasks: [call(5, "execute"), { ...nested(6, "execute", 5, "q"), state: { status: "terminal" } }] }, false],
+  ["an approval, a script at its open question beside it", { entries: [REQUEST, HELD, ASK], tasks: [call(5, "execute"), { ...nested(6, "execute", 5, "q"), state: { status: "terminal" } }] }, true],
   ["a sub-agent's approval", { entries: [REQUEST, ASK], tasks: [call(6, "execute"), { ...call(7, "call", "running", { callId: "a" }), conversationId: 2 }], childOf: 6 }, true],
   ["a sub-agent's approval, a call of its own that runs beside it", { entries: [REQUEST, ASK], tasks: [call(6, "execute"), { ...call(7, "call", "running", { callId: "a" }), conversationId: 2 }, { ...call(8, "execute"), conversationId: 2 }], childOf: 6 }, false],
   ["an approval, a sub-agent at work beside it", { entries: [REQUEST, ASK], tasks: [call(6, "execute")], childOf: 6 }, false],

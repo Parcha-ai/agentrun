@@ -157,6 +157,11 @@ async function restPlay(t, harness, { rest, when, lost = false, atOnce = false, 
   await server.flush?.();
   const end = await rests(["ended", "failed", "stopped"], "the run goes on");
   const seen = { parked: parked.state, still, then: { end: end.state, ...(await look()) } };
+  if (end.state === "stopped" && answer === "stop") {
+    await server.runs.reopen(RUN, { kind: "steer", body: { text: SECOND, message_id: "m-second" } });
+    await server.flush?.();
+    seen.next = { end: (await rests(["ended", "failed"], "the next message is answered")).state, ...(await look()) };
+  }
   t.diagnostic(`${harness} ${JSON.stringify({ rest, when, lost, atOnce, second, answer, ...seen })}`);
   return seen;
 }
@@ -227,9 +232,11 @@ for (const harness of Object.keys(PROGRAMS)) describe(`${harness}: a parked run 
     const { then } = await restPlay(t, harness, { rest: "approval", when: "after", atOnce, answer: "stop" });
     assert.deepEqual([then.end, then.ran, then.words, then.marked, then.booked, then.held, then.rows], ["ended", 0, 1, 0, then.sent, 0, ["taken"]]);
   });
-  test("question, a stop right behind the message: the message is asked once, as it was sent", { timeout: 120_000 }, async (t) => {
-    const { then } = await restPlay(t, harness, { rest: "question", when: "after", atOnce: true, answer: "stop" });
-    assert.deepEqual([then.end, then.words, then.marked, then.booked, then.held, then.rows], ["ended", 1, 0, then.sent, 0, ["taken"]]);
+  // A question ends its turn: the message is the next one, and the stop is that turn's.
+  test("question, a stop right behind the message: the message stays stopped, and the next one's request carries it, once, as stopped", { timeout: 120_000 }, async (t) => {
+    const { then, next } = await restPlay(t, harness, { rest: "question", when: "after", atOnce: true, answer: "stop" });
+    assert.deepEqual([then.end, then.sent, then.booked, then.held, then.rows], ["stopped", 1, 1, 0, ["taken"]]);
+    assert.deepEqual([next.end, next.sent, next.booked, next.held, next.words, next.second, next.order, next.marked, next.rows], ["ended", 2, 2, 0, 1, 1, true, 1, ["taken", "taken"]]);
   });
   for (const atOnce of [false, true]) test(`approval, the runner the message woke is lost, another message comes and a stop ${atOnce ? "right behind them" : "while both wait"}: the call never runs and each message is asked once`, { timeout: 120_000 }, async (t) => {
     const { then } = await restPlay(t, harness, { rest: "approval", when: "after", lost: true, atOnce, answer: "stop" });
