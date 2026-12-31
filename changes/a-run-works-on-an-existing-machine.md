@@ -1,5 +1,0 @@
----
-packages: @parcha/agentrun-serve
-kind: feature
----
-A run whose launch names a machine that somebody else made works on it. No start can name one yet. The agent's shell and file tools work in the folder its owner gave, and the run's own files (what it was given, its skills, its logs) stay in a folder of their own beside it. What the agent puts in `outputs/` is copied into the run's files after each turn, and `folder_sync_failed` names what was left out and why: that the copy's time was up is told apart from a machine that does not answer. The runner's log says how long each copy took and how many bytes it brought (`step=computer.copy_in`, `step=computer.copy_out`). Its background commands run on after a turn, until the run's next turn ends them and tells the agent. Such a run has no tool that works on files this server holds (`browser`, `codemode` and others), no terminal, and no harness but `pi`. A run that failed with `computer_unavailable` because it could not have its machine goes on with the next message; any other failed run still takes none.
