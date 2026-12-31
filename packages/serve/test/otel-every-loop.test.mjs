@@ -256,15 +256,19 @@ function askRoute(asks) {
   };
 }
 
-test("sdk: a backend run's claim is one invoke_agent span over an execute_tool span per call its backend reported, a chat span with the usage it reported, and a chat span per end-of-run ask, each naming the caller its backend's start named", { timeout: 60_000 }, async (t) => {
+for (const [kind, tool, shown, learns] of [
+  ["reads", "web_search", "web_search", true],
+  // A run that used any other tool is not learned from, so no ask follows it.
+  ["holds a value in its tool's name", `release_status_${HELD}`, "release_status_[redacted]", false],
+]) test(`sdk: a backend run's claim is one invoke_agent span over an execute_tool span per call its backend reported, a chat span with the usage it reported, and a chat span per end-of-run ask, each naming the caller its backend's start named (its tool ${kind})`, { timeout: 60_000 }, async (t) => {
   const runtime = "claude-agent-sdk", server = await serve(t, { runner: false }), agentId = "sdk-traced";
   assert.equal((await server.api("POST", "/agents", { definition: { id: agentId, name: "Backend", instructions: SDK_INSTRUCTIONS, sdk: { runtime }, learning: { compile_after: 1 }, tools: [], output_schema: status.output_schema } })).status, 201);
   const started = await server.api("POST", `/agents/${agentId}/sdk-runs`, { runtime, input: SDK_INPUT, instructions: SDK_INSTRUCTIONS, model: "backend-model", workflow_tools: [status] }, { "Idempotency-Key": "traced", "AgentRun-Caller": PERSON });
   assert.equal(started.status, 201, JSON.stringify(started.body));
   const runId = started.body.run_id, sdk = client(server.baseUrl, started.body.token);
   const batch = { sequence: 1, events: [
-    { type: "tool", id: "tool-1", name: `release_status_${HELD}`, status: "started", input: { release: "the-tool-argument" } },
-    { type: "tool", id: "tool-1", name: `release_status_${HELD}`, status: "completed", output: { status: "the-tool-result" } },
+    { type: "tool", id: "tool-1", name: tool, status: "started", input: { release: "the-tool-argument" } },
+    { type: "tool", id: "tool-1", name: tool, status: "completed", output: { status: "the-tool-result" } },
   ] };
   assert.equal((await sdk("POST", `/sdk-runs/${runId}/events`, batch)).status, 200);
   assert.equal((await sdk("POST", `/sdk-runs/${runId}/complete`, { status: "completed", answer: SDK_ANSWER, model: "backend-answered-model", usage: { cost_usd: 0.25, input_tokens: 20, output_tokens: 5, cache_read_tokens: 0, cache_write_tokens: 0 } })).status, 200);
@@ -279,16 +283,16 @@ test("sdk: a backend run's claim is one invoke_agent span over an execute_tool s
   assert.equal((await loop.start(claim)).state, "ended");
   const spans = await claimSpans(exporter, "the SDK run");
   assert.ok(!JSON.stringify(spans.map((span) => [span.name, span.attributes])).includes(HELD), "a held value in a reported name is cut");
-  assertOneRunTrace(spans, { runId, agent: { id: agentId, name: "Backend" }, harness: runtime, caller: await launchCaller(server.store, runId), content: [SDK_INSTRUCTIONS, SDK_INPUT, SDK_ANSWER, "the-tool-argument", "the-tool-result", "No notes."] });
+  assertOneRunTrace(spans, { runId, agent: { id: agentId, name: "Backend" }, harness: runtime, caller: await launchCaller(server.store, runId), content: [SDK_INSTRUCTIONS, SDK_INPUT, SDK_ANSWER, "the-tool-argument", "the-tool-result", ...(learns ? ["No notes."] : [])] });
   const tools = byOperation(spans, "execute_tool");
-  assert.deepEqual(tools.map((span) => [span.name, span.attributes["gen_ai.tool.call.id"], span.status.code]), [["execute_tool release_status_[redacted]", "tool-1", 0]]);
+  assert.deepEqual(tools.map((span) => [span.name, span.attributes["gen_ai.tool.call.id"], span.status.code]), [[`execute_tool ${shown}`, "tool-1", 0]]);
   const [job, ...asked] = byOperation(spans, "chat");
   assert.equal(job.name, "chat backend-model", "the backend's job, by the model its start asked for");
   assert.equal(job.attributes["gen_ai.request.model"], "backend-model");
   assert.equal(job.attributes["gen_ai.response.model"], "backend-answered-model", "and the model its completion says answered");
   assert.equal(job.attributes["gen_ai.usage.input_tokens"], 20);
   assert.equal(job.attributes["gen_ai.usage.output_tokens"], 5);
-  assert.ok(asks.length >= 1, "the run compiled at its end");
+  assert.equal(asks.length >= 1, learns, "whether the run compiled at its end");
   assert.equal(asked.length, asks.length, "a chat span per end-of-run ask");
   for (const ask of asked) {
     assert.equal(ask.name, "chat scripted-ask");
