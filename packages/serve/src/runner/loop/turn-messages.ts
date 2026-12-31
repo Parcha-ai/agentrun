@@ -49,11 +49,7 @@ const endsOnPause = (entries: readonly EntryRecord[], questions: ReadonlySet<str
   for (const entry of entries.toSorted((a, b) => Number(b.id) - Number(a.id))) {
     const { kind } = entry;
     if (kind === KINDS.ask || kind === KINDS.budget || isUsagePause(entry)) return entry;
-    if (kind === KINDS.personAsked) {
-      const { callId, inClaim } = entry.data as unknown as { callId: string; inClaim?: true };
-      if (!questions.has(callId)) return undefined;
-      if (!inClaim) return entry;
-    }
+    if (kind === KINDS.personAsked) return questions.has((entry.data as unknown as { callId: string }).callId) ? entry : undefined;
     if (kind === KINDS.raise && (entry.data as unknown as RaiseData).lowers === undefined) return undefined;
     if (kind === HOST_PHASE && (entry.data as { summary?: unknown } | undefined)?.summary === IDLE_PAUSED_WORDS) return undefined;
     if (kind === REQUEST_STARTED || kind === KINDS.callStart || kind === KINDS.answer || kind === KINDS.end) return undefined;

@@ -29,6 +29,8 @@ const record = ({ entries, tasks = [], childOf }) => {
 for (const [what, given, rests] of [
   ["an approval", { entries: [REQUEST, ASK] }, true],
   ["a question", { entries: [REQUEST, QUESTION] }, true],
+  ["a question held in its claim", { entries: [REQUEST, HELD] }, true],
+  ["a question held in its claim, a message placed since", { entries: [REQUEST, HELD, ["pi.user"]] }, false],
   ["its cap", { entries: [REQUEST, CAP] }, true],
   ["stale usage", { entries: [REQUEST, STALE] }, true],
   ["a message placed since", { entries: [REQUEST, ASK, ["pi.user"]] }, true],
