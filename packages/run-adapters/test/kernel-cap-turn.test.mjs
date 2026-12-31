@@ -108,3 +108,25 @@ test("a turn's figure never parks for a whole ask: no ceiling raises it", async 
   assert.equal(answer.outputTokensMax, 9_500);
   assert.deepEqual(asked, []);
 });
+
+for (const [limit, capUsd] of [["turn", 2], ["run", 0.25], ["tie", 0.28]]) {
+  test(`an output cut records the binding limit at admission: ${limit}`, async () => {
+    const { capCut } = await answerOf(capUsd, { usd: 0.18, fromUsd: 0.1 }, { spent: 0.1 });
+    assert.ok(capCut);
+    if (limit === "run") {
+      assert.ok(!("limit" in capCut));
+      assert.deepEqual(plain(capCut), plain((await answerOf(capUsd, undefined, { spent: 0.1 })).capCut));
+    } else assert.equal(capCut.limit, "turn");
+  });
+}
+
+test("the next runner reads the turn marker on the model session's booked request", async () => {
+  const { modelPortFor } = await import("@parcha/agentrun-kernel");
+  const sessions = memorySessionStore();
+  const capCut = { capUsd: 1, raiseToUsd: 2, limit: "turn" };
+  const port = await modelPortFor(await sessions.open("root"), { key: "root", beforeRequest: () => ({ outputTokensMax: 7, capCut }) });
+  const ticket = await port.models.beforeRequest({ model: "m" });
+  await port.models.afterRequest({ input: 1, output: 7, usd: 0.01 }, ticket);
+  const booked = (await sessions.read("root")).findLast((row) => row.kind === RUNNER_RECORDS.turn);
+  assert.deepEqual(booked.data.capCut, capCut);
+});

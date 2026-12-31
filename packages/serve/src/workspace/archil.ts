@@ -1095,6 +1095,9 @@ class ArchilWorkspace implements Workspace {
       look: (path) => agents.#nowAt(path),
       create: (path, body) => agents.#createdAt(path, body),
       empty: (path) => agents.#isEmpty(path),
+      kind: (path) => agents.#kindAt(path),
+      isLink: (path) => agents.#linkAt(path),
+      leftOut: (count) => this.#tell.log(`run ${runId}: ${count} link${count === 1 ? "" : "s"} in its agent's folder ${count === 1 ? "is" : "are"} left out of its copy: no record says where ${count === 1 ? "it points" : "they point"}`),
       list: {
         read: async () => JSON.parse(Buffer.from((await this.#disk.getRange(list, `bytes=0-${COPY_LIST_MAX - 1}`)).body).toString("utf8")),
         write: async (what) => void (await this.#put(list, () => this.#disk.putObject(list, Buffer.from(what)))),
@@ -1134,6 +1137,19 @@ class ArchilWorkspace implements Workspace {
       return await this.#kind(relativeSegments(path).join("/"));
     } catch (error) {
       throw this.#failed(error, path, "list");
+    }
+  }
+
+  /** Whether the file the disk lists at `path` is a link. An empty file has no first byte to answer (416). */
+  async #linkAt(path: string): Promise<boolean> {
+    try {
+      await this.#disk.getRange(this.#key(relativeSegments(path).join("/")), "bytes=0-0");
+      return false;
+    } catch (error) {
+      const status = statusOf(error);
+      if (status === 501) return true;
+      if (status === 404 || status === 416) return false;
+      throw this.#failed(error, path, "read");
     }
   }
 

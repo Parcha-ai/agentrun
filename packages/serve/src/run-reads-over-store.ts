@@ -186,7 +186,8 @@ async function cutRunFile(store: RunReadsStore, runId: string, workspace: Worksp
   const type = typeOf(rel);
   if (!cutsAsText(type)) throw new ApiError("unsupported_media_type", `a cut read answers text, and this file is ${type}`);
   if (entry.size > RUN_FILE_CUT_MAX) throw new ApiError("payload_too_large", `a cut read answers a file of at most ${RUN_FILE_CUT_MAX} bytes, and this one is ${entry.size}`);
-  const bytes = entry.size === 0 ? new Uint8Array(0) : await workspace.read(rel, { offset: 0, length: entry.size }).catch((error: unknown) => {
+  // A disk may list a link as an empty file, so an empty one is read too.
+  const bytes = await workspace.read(rel, { offset: 0, length: entry.size }).catch((error: unknown) => {
     if (isWorkspaceError(error, "REFUSED")) throw unreadable();
     if (isWorkspaceError(error) && (error.code === "NOT_FOUND" || error.code === "ESCAPE")) throw new ApiError("not_found", "no such file");
     throw error;

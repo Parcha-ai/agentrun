@@ -92,6 +92,8 @@ export type Agent = {
           resets_at?: string;
         };
         by_team?: true;
+        at_computer?: true;
+        at?: string;
         pause?: string;
         question?: string;
         questions?: Array<{
@@ -806,6 +808,8 @@ export type RunSummary = {
       resets_at?: string;
     };
     by_team?: true;
+    at_computer?: true;
+    at?: string;
     pause?: string;
     question?: string;
     questions?: Array<{
@@ -1226,6 +1230,11 @@ export type Run = {
   }>;
   input?: Record<string, unknown> | null;
   file_ids?: Array<string>;
+  computer_wait?: {
+    reason: "capacity" | "unreached" | "rate_limited";
+    since: string;
+    next_try_at: string;
+  };
   one_file_system?: string;
   not_exportable?: string;
   warnings?: Array<InputIssue>;
@@ -1362,6 +1371,8 @@ export type Run = {
       resets_at?: string;
     };
     by_team?: true;
+    at_computer?: true;
+    at?: string;
     pause?: string;
     question?: string;
     questions?: Array<{
@@ -2401,6 +2412,7 @@ export type Features = {
   files_from_run?: boolean;
   existing_computer?: boolean;
   run_files_incomplete?: boolean;
+  computer_wait?: boolean;
   run_mcp_grants?: boolean;
   media_program?: boolean;
   inline_media_program?: boolean;

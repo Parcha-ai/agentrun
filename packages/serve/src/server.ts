@@ -1207,6 +1207,8 @@ function capabilitiesWith(env: NodeJS.ProcessEnv, maxRuns: number, harnesses: Ha
       files_from_run: false as boolean,
       /** The run read says `not_exportable` `files_incomplete` where the run does not have the files it was started with. */
       run_files_incomplete: true,
+      /** The run read says while the run's turn waits for a computer its provider refused (`computer_wait`). */
+      computer_wait: true,
       run_mcp_grants: true,
       media_program: false,
       inline_media_program: false,
@@ -1743,7 +1745,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     ...(options.attachTiming ? { timing: options.attachTiming } : {}),
     log: attachLog,
     // Read at the call: the run commands are made below, before this server listens.
-    onPersonStop: (run, held) => runCommands.stopAtComputer(run, held),
+    onPersonStop: (run, held, pressedAt) => runCommands.stopAtComputer(run, held, pressedAt),
   });
   // An API-only host with a reserved device hands off its socket when a runner claims the job.
   const attachTicks = startAttachTicks(attach, options.apiOnly === true && embeddedGrant === undefined && !servesOwned, attachLog);
@@ -4499,8 +4501,8 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     attach, bodyOf, clientOf, authFailed, computersOf, boxesAgain, linkOrigin,
     // It lists by each run's computer: a run whose rows' cut is refused is listed withheld, never the whole list refused.
     running: (origin) => runningComputers(store, async (runId) => {
-      // That a computer isn't answering is said on the read of the one run alone.
-      const { computer_silent: _, ...run } = (await runRead(runId, origin, undefined, false)) ?? {};
+      // That a computer isn't answering, or is waited for, is said on the read of the one run alone.
+      const { computer_silent: _, computer_wait: _wait, ...run } = (await runRead(runId, origin, undefined, false)) ?? {};
       return "run_id" in run ? run : undefined;
     }, scopeOf()),
   });

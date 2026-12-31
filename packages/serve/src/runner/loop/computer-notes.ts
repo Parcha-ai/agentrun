@@ -6,6 +6,7 @@
 // (SessionIO.hostNotes) and the row is written then.
 import { stoppedLine } from "@parcha/agentrun-kernel/kernel";
 import { SERVER_NOTE_LABEL } from "@parcha/agentrun-kernel/kernel/cap";
+import { STOPPED_ANSWER } from "@parcha/agentrun-kernel/process";
 import { COMPUTER_NOTE, HOST_PHASE, REQUEST_STARTED } from "../../timeline/index.js";
 import { HELD_FOR_CLIENTS, HOLD_TURN, KINDS } from "../journal-kinds.js";
 import { backgroundIn, commandLine, idOfKey, lasted, type StoppedData } from "./background-ended.js";
@@ -55,7 +56,7 @@ const MARKS = /<(?=\s*(?:\/\s*)?(?:stopped-answer|system-reminder))/gi;
  *  once the conversation holds it. `redact` cuts the whole text before it is shortened, so no cut parts a held value. */
 function answerNote(entries: readonly Row[], answer: number, text: string, redact: (text: string) => string): ComputerNote | undefined {
   if (!text.trim() || entries.some((entry) => entry.kind === COMPUTER_NOTE && (entry.data as NoteData | undefined)?.answer === answer)) return undefined;
-  return { words: `${SERVER_NOTE_LABEL}the person stopped your answer while you were writing it, and the conversation above does not hold it. What you had written until then, in your own words:\n\n<stopped-answer>\n${shortened(redact(text)).replace(MARKS, "&lt;")}\n</stopped-answer>`, answer };
+  return { words: `${SERVER_NOTE_LABEL}the person stopped your answer while you were writing it, and the conversation above does not hold it. What you had written until then, in your own words:\n\n${STOPPED_ANSWER}\n${shortened(redact(text)).replace(MARKS, "&lt;")}\n</stopped-answer>`, answer };
 }
 
 /** A CLI's stopped answer the model has not been told, over the record on the root's `entries`: what it had written

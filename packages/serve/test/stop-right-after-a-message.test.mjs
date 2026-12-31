@@ -1076,9 +1076,37 @@ for (const name of ["Claude Code", "Codex"]) {
     await pause(1_000);
     assert.equal(await talk.posted(), posted + 1);
     await once2(talk, "say 3");
-    if (name === "Codex") assert.match(await talk.last(), /say 3.*The message above was stopped before any work on it began.*say 3/);
+    // The next runner hands over a message the lost one had no record of yet as one with the message behind it.
+    if (name === "Codex") assert.match(await talk.last(), /"drop 2".*"say 3".*\(The messages above were stopped before any work on them began\.\).*"say 3"|"drop 2\\n\\nsay 3".*\(The message above was stopped before any work on it began\.\).*"say 3"/);
   });
 }
+
+for (const next of ["", ", and the next runner has the run"]) test(`Codex: a message a person stopped is told as stopped: its request never left${next}`, { timeout: 300_000, skip: HELPED.Codex.skip }, async (t) => {
+  let talk;
+  let waited = false;
+  const { set } = WeakMap.prototype;
+  // The request after the answer to "say 1" is behind one that waits to be asked again (askLineOf).
+  t.mock.method(WeakMap.prototype, "set", function (key, line) {
+    const turn = line?.again && line.turn;
+    if (turn) line.turn = async (signal) => {
+      if (!talk || waited || (await talk.asked()).at(-1) !== "say 1") return turn(signal);
+      waited = true;
+      await once(signal, "abort");
+    };
+    return set.call(this, key, line);
+  });
+  talk = await talking(t, HELPED.Codex);
+  const said = talk.say("drop 2");
+  await until(async () => waited, "a request waits", 60_000);
+  await said;
+  await talk.stop();
+  await talk.rested("drop 2");
+  if (next) await lost(talk);
+  assert.equal((await talk.api("POST", "/messages", { content: "say 3" })).status, 202);
+  await talk.over("say 3");
+  assert.deepEqual(await talk.asked(), ["say 1", "say 3"]);
+  assert.match(await talk.last(), /drop 2[^{}]*}\]},{[^{}]*{[^{}]*\(The message above was stopped before any work on it began\.\)[^{}]*}\]},{[^{}]*{[^{}]*say 3/);
+});
 
 // Claude Code's request waits until the log's write of the message it holds is over.
 const claude = SUBJECTS["Claude Code"];

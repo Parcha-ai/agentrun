@@ -93,6 +93,8 @@ export interface components {
             resets_at?: string;
           };
           by_team?: true;
+          at_computer?: true;
+          at?: string;
           pause?: string;
           question?: string;
           questions?: {
@@ -912,6 +914,7 @@ export interface components {
     files_from_run?: boolean;
     existing_computer?: boolean;
     run_files_incomplete?: boolean;
+    computer_wait?: boolean;
     run_mcp_grants?: boolean;
     media_program?: boolean;
     inline_media_program?: boolean;
@@ -1479,6 +1482,11 @@ export interface components {
     }[];
     input?: Record<string, unknown> | null;
     file_ids?: string[];
+    computer_wait?: {
+      reason: "capacity" | "unreached" | "rate_limited";
+      since: string;
+      next_try_at: string;
+    };
     one_file_system?: string;
     not_exportable?: string;
     warnings?: components["InputIssue"][];
@@ -1615,6 +1623,8 @@ export interface components {
         resets_at?: string;
       };
       by_team?: true;
+      at_computer?: true;
+      at?: string;
       pause?: string;
       question?: string;
       questions?: {
@@ -2386,6 +2396,8 @@ export interface components {
         resets_at?: string;
       };
       by_team?: true;
+      at_computer?: true;
+      at?: string;
       pause?: string;
       question?: string;
       questions?: {
@@ -6672,8 +6684,8 @@ export interface operations {
       };
     };
     answer: {
-      agent_id: string;
-      disk_id: string;
+      agent_id: string | null;
+      disk_id: string | null;
       counts: {
         file: {
           count: number;
@@ -6704,6 +6716,8 @@ export interface operations {
       };
       done: boolean;
       next: string | null;
+      compared?: false;
+      why?: ("no_workspace_disk" | "other_region")[];
       source_absent?: true;
       closed?: true;
       run_reason?: {
@@ -6745,6 +6759,8 @@ export interface operations {
           done: boolean;
           next: string | null;
           run_id?: string;
+          compared?: false;
+          why?: ("no_workspace_disk" | "other_region")[];
           source_absent?: true;
           closed?: true;
           run_reason?: {

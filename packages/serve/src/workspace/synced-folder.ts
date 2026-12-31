@@ -109,10 +109,11 @@ export async function storedFolder(store: FolderStore, listing?: (counts: { read
   listing?.({ pages, entries: listed.length });
   if (bytes > SYNC_MAX_BYTES) throw ownWords(`the run's folder holds ${bytes} bytes, more than ${SYNC_MAX_BYTES}, the most a synced folder holds`);
   const recorded = (await store.readMeta(signal)) ?? { modes: {}, links: {} };
+  const shown = await store.shared?.linksOf(listed, recorded.links, signal);
   const dirs = new Set(listed.filter((entry) => entry.type === "dir").map((entry) => entry.path));
-  const links = Object.entries(recorded.links).filter(([path]) => !dirs.has(path) && folderPathProblem(path) === undefined);
+  const links = Object.entries(shown?.links ?? recorded.links).filter(([path]) => !dirs.has(path) && folderPathProblem(path) === undefined);
   const linked = new Set(links.map(([path]) => path));
-  const entries = listed.filter((entry) => !linked.has(entry.path));
+  const entries = listed.filter((entry) => !linked.has(entry.path) && !shown?.nameless.has(entry.path));
   if (entries.length + links.length > SYNC_MAX_ENTRIES) throw ownWords(tooMany);
   const linkObjects = listed.filter((entry) => linked.has(entry.path)).map((entry) => entry.path);
   return { entries, meta: { modes: recorded.modes, links: Object.fromEntries(links) }, linkObjects };
@@ -533,30 +534,6 @@ export function fencedStore(store: FolderStore, holds: () => Promise<boolean>): 
     mkdir: (path) => fenced(() => store.mkdir(path)),
     remove: (path, type) => fenced(() => store.remove(path, type)),
     meta: (meta) => fenced(() => store.meta(meta)),
-  };
-}
-
-/** `store`, on which what a person did stays: the first write or remove at each path of `left` is not sent and answers as if
- *  it had landed, the path then off `left`, since a later one is of a later change; nor is one at a path over or under one
- *  of them. */
-export function leavingStore(store: FolderStore, left: Set<string>, removed?: ReadonlySet<string>): FolderStore {
-  if (store.shared) return removed?.size ? { ...store, shared: { ...store.shared, removed } } : store;
-  const stays = (path: string): boolean => left.delete(path) || [...left].some((one) => one.startsWith(`${path}/`) || path.startsWith(`${one}/`));
-  const { putStream } = store;
-  return {
-    entries: (onPage) => store.entries(onPage),
-    read: (path, size, signal) => store.read(path, size, signal),
-    readMeta: (signal) => store.readMeta(signal),
-    put: async (path, body) => (stays(path) ? ok(undefined) : store.put(path, body)),
-    ...(putStream === undefined ? {} : { putStream: async (path: string, size: number, chunks: AsyncIterable<Uint8Array>) => {
-      if (!stays(path)) return putStream.call(store, path, size, chunks);
-      for await (const _ of chunks);
-      return ok(undefined);
-    } }),
-    mkdir: async (path) => (stays(path) ? ok(undefined) : store.mkdir(path)),
-    // A folder's own record goes though a person's file is under it: that file is an entry of its own.
-    remove: async (path, type) => ((type === "file" ? stays(path) : left.delete(path)) ? ok(undefined) : store.remove(path, type)),
-    meta: (meta) => store.meta(meta),
   };
 }
 

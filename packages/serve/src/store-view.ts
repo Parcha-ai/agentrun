@@ -87,6 +87,7 @@ import { allowancesUsedOf, type BookedSpend, bookedDecisionsOf, bookedSpend, cli
 import { journalEmpty, journalRecords, recordOf, sessionEntriesOf } from "./runner/journal-reader.js";
 import { capNowOf, type EndData, HELD_FOR_CLIENTS, HOLD_TURN, KINDS, loweringOf, paneBudgetNowOf, PANE_TURN, planLimitNowOf, toolCalls } from "./runner/journal-kinds.js";
 import { type FailureCause, isFailureCause } from "./runner/failure-cause.js";
+import { computerWaitOf } from "./runner/computer-journal.js";
 import { agentEntriesOf } from "./runner/loop.js";
 import { builtinHarness } from "./harness-table.js";
 import { wireName } from "./catalog.js";
@@ -113,12 +114,12 @@ import { computerAsk as computerAskOf, COMPUTER_HANDOVER_KIND, holdFinishingIn }
 import { heldIn } from "./computer-held.js";
 import type { PendingAsk } from "./browser-person.js";
 import { approvalsOf, type Approvals } from "./approvals.js";
-import { type Command, FINAL_STATES, type KeptListing, lastMessageId, type RunListing, type RunRow, stopHolds, stoppedByPerson, type Store } from "./store/store.js";
+import { type Command, FINAL_STATES, type KeptListing, lastMessageId, type RunListing, type RunRow, stopHolds, stoppedByPerson, type Store, TOLD_AT_NEXT_OPENING } from "./store/store.js";
 import { LISTING_HELD, LISTING_KEYED } from "./store/schema.js";
 import { createHash } from "node:crypto";
 import { type RecordingView, shownRecordings } from "./run-recordings.js";
 import { workflowReport, type WorkflowBody } from "./workflow-run.js";
-import { stoppedByTeam } from "./team.js";
+import { stoppedAtComputer, stoppedByTeam } from "./team.js";
 import { pausedFor as pausedForOf, stopsStanding } from "./host-pause.js";
 import { runArtifactOf, withArtifactFile } from "./run-artifact.js";
 import { learningWorkOf, type OwnLearning } from "./learning-work.js";
@@ -821,7 +822,7 @@ async function storeRunIn(store: Store, runId: string, deps: ViewDeps, cut: Awai
     ...(limits ? { limits, allowances_used: allowancesUsedOf(limits, records.entries as readonly EntryLike[], launch!.features?.turn_budget_v1 ? turnRate(launch!.turnRates, runId) : rateOfLimits(launch!.limits), process.env, rest) } : {}),
     ...(Object.keys(answers).length ? { approvals: answers } : {}),
     ...(stoppedByPerson(runRow, row.kind) ? { stop_ended: true as const } : {}),
-    ...(stoppedByPerson(runRow, row.kind) || asked ? { stopped_after: usersOf(rows), ...(stoppedByTeam(commands) ? { stopped_by_team: true as const } : {}), ...(pausedFor ? { paused_for: pausedFor } : {}) } : {}),
+    ...(stoppedByPerson(runRow, row.kind) || asked ? { stopped_after: usersOf(rows), ...(stoppedByTeam(commands) ? { stopped_by_team: true as const } : {}), ...(pausedFor ? { paused_for: pausedFor } : {}), stopped_at_computer: stoppedAtComputer(commands) } : {}),
   };
   // The budget card the run shows while it stands parked at its cap, from its journal's agentrun.budget park (none once a
   // raise clears it). Read over the same meta cap and rows the card's figures and time come from.
@@ -1523,10 +1524,13 @@ async function viewOfRun(store: Store, runId: string, deps: ViewDeps, run: Store
   // (loginStopOf), its code alone on a withheld run.
   const redactor = redactorOf(values);
   const loginStop = stoppedTurn(view, { status, state }) ? loginStopOf(run, runRow.summary, unshown || !runRow.summary ? undefined : shownWords(runRow.summary)) : {};
-  const pending: Pending = !unshown && status === "input_required" && state === "waiting" ? (approvalOf(view, redactor) ?? run.budget ?? browserPending(run.browserAsk, redactor) ?? computerPending(run.computerAsk, redactor) ?? pendingOf(run.rows, view.ofChild)) : stoppedTurn(view, { status, state }) ? (run.keySpent ? { kind: "model_key_spent", said: redactor(run.keySpent.said), at: run.keySpent.at } : { kind: "stopped", ...loginStop, ...(loginStop.reason ? {} : run.view.meta.stopped_by_team ? { by_team: true as const } : run.view.meta.paused_for ? { pause: run.view.meta.paused_for, ...(unshown ? {} : askedAtPause(view)) } : run.view.meta.broke_off ? { broke_off: true as const } : {}) }) : null;
+  const pending: Pending = !unshown && status === "input_required" && state === "waiting" ? (approvalOf(view, redactor) ?? run.budget ?? browserPending(run.browserAsk, redactor) ?? computerPending(run.computerAsk, redactor) ?? pendingOf(run.rows, view.ofChild)) : stoppedTurn(view, { status, state }) ? (run.keySpent ? { kind: "model_key_spent", said: redactor(run.keySpent.said), at: run.keySpent.at } : { kind: "stopped", ...loginStop, ...(!loginStop.reason && run.view.meta.stopped_at_computer !== undefined ? { at_computer: true as const, at: iso(run.view.meta.stopped_at_computer) } : {}), ...(loginStop.reason ? {} : run.view.meta.stopped_by_team ? { by_team: true as const } : run.view.meta.paused_for ? { pause: run.view.meta.paused_for, ...(unshown ? {} : askedAtPause(view)) } : run.view.meta.broke_off ? { broke_off: true as const } : {}) }) : null;
   // A run looking back reads its job's end, and is settled only once its look-back's end is in.
   const settled = terminal && ended && !run.lookingBack;
 
+  // A run no runner may take yet: its journal says whether it waits for a computer.
+  const waits = served && runRow.state === "running" && runRow.runner === null && runRow.backoffUntil !== null && runRow.backoffUntil > (deps.now ?? Date.now)()
+    ? await computerWaitOf(store.readJournal(runId, SERVED_JOURNAL), runRow.backoffUntil, BACKGROUND_CONTEXT) : undefined;
   const holds = await showsPlace(store, runId, runRow.labels, STAYING.some((kind) => launch?.deviceAnswers?.includes(kind) || launch?.toldAnswers?.includes(kind))) ?? ((await filesUnfinished(store, runId, launch)) ? FILES_INCOMPLETE : undefined);
   return {
     ...(run.cli_learning && !unshown ? {cli_learning:redactedOutput(run.cli_learning,values)}:{}),
@@ -1557,6 +1561,7 @@ async function viewOfRun(store: Store, runId: string, deps: ViewDeps, run: Store
     // value offers no input back), for a withheld run, and for one whose launch holds no input object.
     input: served && !unshown && isObject(launch?.input) && (await inputWhole(store, runId, launch?.input, values, run.since)) && (await personClean(store, runId, launch?.input, run.since)) ? launch?.input : null,
     file_ids: [...(launch?.files ?? [])],
+    ...(waits ? { computer_wait: waits } : {}),
     ...(launch?.oneFileSystem ? { one_file_system: launch.oneFileSystem } : launch?.oneFileSystemUnread ? { one_file_system: "unknown" as const } : {}),
     ...(holds ? { not_exportable: holds } : {}),
     place: launch?.place ?? { mode: "runner" },
@@ -1856,7 +1861,7 @@ export const REFUSED_WITHHELD = "The run refused this message before taking it."
 export function refusedMessagesOf(commands: readonly Command[], words: (text: string) => string): RefusedMessage[] {
   const refused: RefusedMessage[] = [];
   for (const command of commands) {
-    if (!isObject(command.body) || command.refused === null) continue;
+    if (!isObject(command.body) || command.refused === null || command.refused === TOLD_AT_NEXT_OPENING) continue;
     if (command.kind !== "steer" && !(command.kind === "deny" && command.body.by === "message")) continue;
     const id = command.body.message_id;
     if (typeof id !== "string" || !id) continue;

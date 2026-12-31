@@ -84,7 +84,7 @@ import { folderUnsavedKey } from "../folder-unsaved-mark.js";
 import { blockedRuns, DiskBusy, diskStep } from "../server-files.js";
 import { lostStartsKeyOf } from "../lost-starts-key.js";
 import { OLDER_COMPUTER_PREFIX, olderComputerKeyOf } from "../older-computer-key.js";
-import { NEW_RUNNER_PREFIX, newRunnerWait, newRunnerWaitsOver, passedOnKey, passOnToNewRunner, waitForNewRunner } from "../new-runner-wait.js";
+import { NEW_RUNNER_PREFIX, newRunnerWait, newRunnerWaitsOver, passedOnKey, passOnToNewRunner, waitForNewRunner, waitsForNewRunner } from "../new-runner-wait.js";
 import { activeRun, costAgentic, costPersonStop, followableTurn, idleStoppedTurn, liveRun, NOT_A_LEARNING_RUN, NOT_A_SHADOW_RUN } from "../run-life-sql.js";
 import { personSteer, restoreWorkerStart, teamStarts } from "./team-start.js";
 import { applyRunPatch, BY_HAND_BEFORE, EXACT_COST_USD, ledgerPasses, nameUnanswered, opensAfterStop, recordLedger, refuseLeftovers, refuseMovedOn, RUN_COLUMNS, runOf, SIGN_IN_HANDED_LOCK, type RunRecord, waitAtPark } from "./run-patch.js";
@@ -529,10 +529,19 @@ async function deviceFiring(tx: Tx, id: string, firing: NewFiring, device: Devic
 /** A firing's kept cap after a hand that tells its target's cap `now` (Triggers.hooked): the first hand's, else the lower
  *  of the kept one and `now`, so it is the lowest any hand has told the host. A cap told after a kept null stays under
  *  the agent's default that null stood for (`under_default`). */
-function lowestHooked(kept: FiringHooked | null, now: number | null): FiringHooked {
+function lowestHooked(kept: FiringHooked | null, { max_cost_usd: now, asked_later_at: at, off_by_person: off }: FiringHooked): FiringHooked {
+  // The time the host first asked for a moment, and a person's off: kept beside what it was told. Neither is a hand, so no
+  // cap is told with it.
+  const was = kept ?? { max_cost_usd: null, no_cap_told: true as const };
+  if (at !== undefined) return kept?.asked_later_at !== undefined ? kept : { ...was, asked_later_at: at };
+  if (off !== undefined) return { ...was, off_by_person: off };
   if (!kept) return { max_cost_usd: now };
+  if (kept.no_cap_told) {
+    const { no_cap_told: _, ...rest } = kept;
+    return { ...rest, max_cost_usd: now };
+  }
   if (now === null) return kept;
-  if (kept.max_cost_usd === null) return { max_cost_usd: now, under_default: true };
+  if (kept.max_cost_usd === null) return { ...kept, max_cost_usd: now, under_default: true };
   return now < kept.max_cost_usd ? { ...kept, max_cost_usd: now } : kept;
 }
 
@@ -1911,7 +1920,7 @@ class SqliteStore implements Store, LeaseStore {
           const row = await tx.get<{ hooked: string | null }>(`SELECT hooked FROM trigger_firings WHERE trigger_id = ? AND key = ?${d.claimOneLock}`, triggerId, key);
           if (!row) return undefined;
           const kept: FiringHooked | null = row.hooked ? JSON.parse(row.hooked) : null;
-          const next = lowestHooked(kept, now.max_cost_usd);
+          const next = lowestHooked(kept, now);
           if (next !== kept) await tx.run("UPDATE trigger_firings SET hooked = ? WHERE trigger_id = ? AND key = ?", json(next), triggerId, key);
           return next;
         }),
@@ -4847,7 +4856,7 @@ class SqliteStore implements Store, LeaseStore {
     });
   }
 
-  async release(claim: Claim, { state, sharesOn, messagesWait, forMessage, wakeAt = null, backoffUntil = null, passOn, cut, died, fault }: { state?: ReleasedState; sharesOn?: true; messagesWait?: true; forMessage?: true; wakeAt?: number | null; backoffUntil?: number | null; passOn?: true; cut?: "drain" | "retry"; died?: AttemptDeath; fault?: AttemptFault } = {}): Promise<readonly number[]> {
+  async release(claim: Claim, { state, sharesOn, messagesWait, forMessage, wakeAt = null, backoffUntil = null, unlessStopped, passOn, cut, died, fault }: { state?: ReleasedState; sharesOn?: true; messagesWait?: true; forMessage?: true; wakeAt?: number | null; backoffUntil?: number | null; unlessStopped?: true; passOn?: true; cut?: "drain" | "retry"; died?: AttemptDeath; fault?: AttemptFault } = {}): Promise<readonly number[]> {
     // The end commit is the one write that makes a run final (applyRunPatch: the leftover rows refused and the run_live
     // row deleted with it). A release never does: asked to, it is refused before anything is written.
     if (isFinalRunState(state)) throw new TypeError(`a release never makes a run final (asked for ${state}): only the run's end commit does, refusing its leftover rows with it`);
@@ -4858,6 +4867,9 @@ class SqliteStore implements Store, LeaseStore {
       await this.#db.dialect.lockRow(tx, "runs", "id", claim.runId, "update");
       const final = await tx.get<{ state: RunState; runner: string | null }>("SELECT state, runner FROM runs WHERE id = ?", claim.runId);
       if (final && isFinalRunState(final.state) && final.runner === null) return [];
+      // Read under the row's lock, which a stop's own write takes too: one written before this release is seen here, and one
+      // after it takes the pause away itself (addCommand).
+      if (unlessStopped && await tx.get("SELECT 1 AS there FROM commands WHERE run_id = ? AND taken_at IS NULL AND kind IN ('stop', 'cancel') AND tries = 0 LIMIT 1", claim.runId)) backoffUntil = null;
       // The deadlines' clock (the database's on Postgres) judges the lease and stamps when the run left running.
       const now = this.#clock();
       await transitionRunIn(tx, { kind: "release", claim, now, previous: final?.state, state, wakeAt, backoffUntil });
@@ -5040,6 +5052,9 @@ class SqliteStore implements Store, LeaseStore {
       if (kind === "stop" || kind === "cancel") {
         await tx.dialect.lockRow(tx, "runs", "id", runId);
         await tx.run(...endsLive(runId, "stop"));
+        // A run that waits for its next try with no runner is ended now, not after that wait. Once for each stop: a claim
+        // that could not end it sets a wait of its own. One that waits for a runner of this build goes on waiting for it.
+        await tx.run(`UPDATE runs SET backoff_until = NULL WHERE id = ? AND state = 'running' AND runner IS NULL AND backoff_until IS NOT NULL AND NOT ${waitsForNewRunner(tx.dialect)}`, runId);
       }
       if (isWords(kind, body)) await endLiveOfOther(tx, runId, by, afterMessageId !== undefined);
       [body, settings] = await sharedOrNot(tx, runId, by, body, unshared, settings);

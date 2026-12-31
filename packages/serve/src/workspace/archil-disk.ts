@@ -215,6 +215,8 @@ export type ArchilDiskOptions = {
   readonly baseUrl?: string;
   /** How long one try of a ranged read may take (default 60 s). */
   readonly readTimeoutMs?: number;
+  /** A preview probes a listed empty file once, including when a link answers 501. */
+  readonly singleStreamAttempt?: boolean;
 };
 
 const LOOPBACK = /^(?:127\.\d+\.\d+\.\d+|localhost|\[::1\])$/; // key-gate: loopback-rule names loopback hosts to allow plain http only to them, in tests
@@ -367,7 +369,8 @@ export const WRITE_TRIES_MS = PUT_TRIES * WRITE_TIMEOUT_MS;
  *  0644 either way). */
 const OWNER = { uid: ARCHIL_TOOL_UID, gid: ARCHIL_TOOL_UID } as const;
 const OWNER_HEADERS = { "x-archil-uid": String(ARCHIL_TOOL_UID), "x-archil-gid": String(ARCHIL_TOOL_UID) } as const;
-const transient = (status: number): boolean => status === 429 || status >= 500;
+/** Whether an answer may be another at the next try. A read of a link is a 501, however often it is asked. */
+const transient = (status: number): boolean => status === 429 || (status >= 500 && status !== 501);
 const pause = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
 /** A fetch failure's words when it was a redirect, which is never followed (the key would go with it). */
 const redirectOf = (error: unknown): string | undefined => {
@@ -619,7 +622,7 @@ class SdkArchilDisk implements ArchilDisk {
       return signal === undefined ? idle.signal : AbortSignal.any([idle.signal, signal]);
     };
     const at = Date.now();
-    const tries = new Tries(READ_TRIES, READ_WAIT_MS, signal);
+    const tries = new Tries(this.#options.singleStreamAttempt ? 1 : READ_TRIES, READ_WAIT_MS, signal);
     const [first, last] = rangeOf(range);
     /** The bytes handed on, and the version of the object they are of. */
     let sent = 0;

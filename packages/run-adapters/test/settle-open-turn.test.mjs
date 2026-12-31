@@ -127,6 +127,21 @@ test("a follow-up placed with a carry holds the carried text in the session's st
 // stopped before it was placed. A prompt the host wrote (a follow-up's,
 // `host`) is withdrawn and never carried: a host prompt that never ran is dropped.
 
+test("a turn's end says how many messages it held when a person stopped it, and a turn that gave its CLI none leaves that as it was", async () => {
+  const drive = await openOn(memorySessionStore());
+  const settled = async (texts, settle, place = true) => {
+    for (const text of texts) await drive.submit({ id: text, kind: 'followUp', text });
+    if (place) await processKit.placeSubmissions(drive, drive.pending());
+    await processKit.settleTurn(drive, settle);
+    return processKit.heldAtStop(drive.state());
+  };
+  assert.equal(await settled(['a', 'b'], { stopped: true }), 2);
+  assert.equal(await settled(['c'], { stopped: true }, false), 2, 'never placed');
+  assert.equal(await settled(['d'], { stopped: true, unsent: ['d'] }), 2, 'never sent');
+  assert.equal(await settled(['e'], { stopped: true }), 1);
+  assert.equal(await settled(['f'], {}), 0, 'no person stopped it');
+});
+
 test("a prompt placed but never sent, stopped: settleTurn's `unsent` carries it into the next one, and it stays placed, so nothing sends it on its own", async () => {
   const store = memorySessionStore();
   const drive = await openOn(store);

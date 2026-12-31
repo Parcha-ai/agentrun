@@ -63,8 +63,9 @@ export interface BeforeRequestOptions {
   /** The run's cap, read before every request. Undefined: no cap, nothing refused. */
   capUsd(): number | undefined;
   /** What the run's turn may cost beside its cap, read with the cap. A step goes out only if it fits both: the one that
-   *  leaves it less room judges it, by the same rule. Undefined: the cap alone. Only for a run with a cap and without a
-   *  turn budget (`turn`): with no cap nothing is checked, so its host refuses a figure there. */
+   *  leaves it less room judges it. A tie goes to the turn. A turn cut carries `limit: "turn"` even after a raise.
+   *  Undefined means the cap alone. Only runs with a cap and without a turn budget (`turn`) take a figure.
+   *  With no cap nothing is checked, so the host refuses a figure there. */
   turnFigure?(): TurnFigure | undefined;
   /** While learning, the host can fund spend beyond the user's run cap. */
   learningCeilingUsd?(capUsd: number): number;
@@ -428,7 +429,7 @@ export function beforeRequestOf(options: BeforeRequestOptions): BeforeRequest {
         };
         // Any spend clamp can cut the answer, even above the no-usage booking ceiling.
         const base = baseOf(sized.model);
-        const capCut = raiseFrom === undefined ? undefined : { capUsd: limitUsd, raiseToUsd: raiseFigure(limitUsd, raiseFrom), ...(again ? { again } : {}) };
+        const capCut = raiseFrom === undefined ? undefined : { capUsd: limitUsd, raiseToUsd: raiseFigure(limitUsd, raiseFrom), ...(byTurn ? { limit: "turn" as const } : {}), ...(again ? { again } : {}) };
         // On a run with rates, what is held and booked for it is its provider's dollars: the host's figure at its rate.
         const modelRate = sized.rate;
         const provided = modelRate === undefined ? { holdUsd: judged.heldUsd, stoppedUsd: judged.stoppedUsd } : { holdUsd: judged.heldUsd / modelRate, stoppedUsd: (streamed: number, read?: InputRead, seenOnly?: boolean, cachedInput?: number) => judged.stoppedUsd(streamed, read, seenOnly, cachedInput) / modelRate };

@@ -1366,6 +1366,7 @@ __all__ = [
     "RunComputerHeld",
     "RunComputerImage",
     "RunComputerSilent",
+    "RunComputerWait",
     "RunCreate",
     "RunCreateArchilDisk",
     "RunCreateComputer",
@@ -2508,6 +2509,8 @@ class AgentRunsTopPending6(_AgentRunsTopPending6Required, total=False):
     message: str
     plan_limit: AgentRunsTopPending6PlanLimit
     by_team: Literal[True]
+    at_computer: Literal[True]
+    at: str
     pause: str
     question: str
     questions: list[AgentRunsTopPending6QuestionsItem]
@@ -3367,6 +3370,8 @@ class GetAgentResponseRunsTopPending6(_GetAgentResponseRunsTopPending6Required, 
     message: str
     plan_limit: GetAgentResponseRunsTopPending6PlanLimit
     by_team: Literal[True]
+    at_computer: Literal[True]
+    at: str
     pause: str
     question: str
     questions: list[GetAgentResponseRunsTopPending6QuestionsItem]
@@ -4965,6 +4970,8 @@ class RunSummaryPending6(_RunSummaryPending6Required, total=False):
     message: str
     plan_limit: RunSummaryPending6PlanLimit
     by_team: Literal[True]
+    at_computer: Literal[True]
+    at: str
     pause: str
     question: str
     questions: list[RunSummaryPending6QuestionsItem]
@@ -8599,6 +8606,7 @@ class Run(_RunRequired, total=False):
     recordings: list[RunRecordingsItem]
     input: dict[str, Any] | None
     file_ids: list[str]
+    computer_wait: RunComputerWait
     one_file_system: str
     not_exportable: str
     warnings: list[InputIssue]
@@ -8927,6 +8935,12 @@ class RunRecordingsItem(TypedDict):
     finished: bool
 
 
+class RunComputerWait(TypedDict):
+    reason: Literal["capacity", "unreached", "rate_limited"]
+    since: str
+    next_try_at: str
+
+
 class RunClaim(TypedDict):
     runner: str
     epoch: int
@@ -9115,6 +9129,8 @@ class RunPending6(_RunPending6Required, total=False):
     message: str
     plan_limit: RunPending6PlanLimit
     by_team: Literal[True]
+    at_computer: Literal[True]
+    at: str
     pause: str
     question: str
     questions: list[RunPending6QuestionsItem]
@@ -12864,6 +12880,7 @@ class Features(_FeaturesRequired, total=False):
     files_from_run: bool
     existing_computer: bool
     run_files_incomplete: bool
+    computer_wait: bool
     run_mcp_grants: bool
     media_program: bool
     inline_media_program: bool

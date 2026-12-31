@@ -490,11 +490,10 @@ export interface ModelPort {
  *  the booking adds; `cachedByRecord` and `inputByProvider` as ModelRequest's. */
 export type NoteRequest = { inputByProvider?: true; inputTokensMax?: number; inputTokensCached?: number; inputTokensCachedUntil?: number; outputTokensAsked?: number; outputTokensLeast?: number; inputSize?: import("./booking.js").InputSize; conversation?: string; thread?: string; inputTokensCounted?: number; cachedByRecord?: RecordedCache };
 
-/** What a cut answer says when the run's cap limited its output: the cap, and the least cap that sends its request with
- *  all the output it asked (its whole input uncached and that output, beside what the run had spent and held), in USD.
- *  Where the turn's figure limited it (kernel/cap TurnFigure), both are that figure's, on the turn's own spend: the host
- *  that gave the figure knows which of the two left less room, and says so in its own words. */
-export type CapCut = { capUsd: number; raiseToUsd: number };
+/** The USD limit that sized a cut answer at admission, and the least amount that sends its whole request.
+ *  With `limit: "turn"` both amounts refer to the turn and its own spend. Equal room counts as the turn.
+ *  An absent marker means the run cap, including on records written before the marker existed. */
+export type CapCut = { capUsd: number; raiseToUsd: number; limit?: "turn" };
 
 /** A cap's cut figure (CapCut.raiseToUsd) for its step asked again with `tokens` more input than it had (agy keeps the
  *  cut answer whole in its history, and its person sends the prompt again): the same figure before its rounding up to
@@ -716,7 +715,7 @@ export type AdapterEvent =
   | ({ type: "tool_end"; callId: string; name: string; isError: boolean; result?: string; truncated?: true } & InConversation)
   /** `stopReason: "length"` only when the turn's final answer was cut at the model's output limit (unfinished), with that
    *  answer's output tokens when the adapter knows them: a host reads the answer as cut, never as the run's end. `capCut`:
-   *  the limit it was cut at was the run's cap's (ModelTicket.capCut), with the cap and the least cap that finishes it.
+   *  the limit at admission and the least amount that finishes the step (ModelTicket.capCut).
    *  `planLimit`: what the provider last said in the turn of the person's plan it ran on, when it said any. */
   | { type: "turn_end"; status: TurnStatus; stopReason?: "length"; outputTokens?: number; capCut?: CapCut; planLimit?: PlanLimit }
   /** The model was given these submissions (the ids `send` or `steer` placed them under): a steer placed mid-turn reaches
@@ -820,6 +819,10 @@ export interface AdapterSession {
   /** Whether recovering the open turn will carry a previously placed message again. A pending message
    *  awaits its first delivery. Absent when the session cannot tell. */
   resendsOnRecovery?(id: string): Promise<boolean>;
+  /** The answer of the session's last turn, where that turn was the message of this id alone, the program's history has the
+   *  message, and the turn completed with an answer. Undefined where any of that is missing. Absent when the session
+   *  cannot tell. */
+  finished?(id: string): Promise<string | undefined>;
   /** The session's own model route, for a request the host sends beside the harness's own (a learned workflow's model
    *  node): its model proxy's address with a side key minted for `label` (ModelProxy.sideKey), the model its policy
    *  takes and the API it speaks. Undefined while no proxy is up (no turn has attached one yet). Every model request of

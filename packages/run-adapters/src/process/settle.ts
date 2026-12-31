@@ -1,7 +1,7 @@
 // AgentRun's own (not copied): how a process harness settles a turn its session left open.
 import { abortedOutcome, type Drive, pendingSubmissions, SessionHalt } from "../kernel/index.js";
 import { NativeJournal } from "./journal.js";
-import { openTurn, stoppedOpen } from "./records.js";
+import { heldAtStop, openTurn, stoppedOpen } from "./records.js";
 
 /** How a settle treats the open turn's prompts beyond those still pending. */
 export interface SettleOptions {
@@ -16,6 +16,8 @@ export interface SettleOptions {
   readonly givenBack?: readonly string[];
   /** Leaves the steers still pending: the session goes on, and they are its next turn's (`settleUnread`). */
   readonly keepSteers?: boolean;
+  /** A person stopped the turn: its end says so, and how many messages it held (`heldAtStop`). */
+  readonly stopped?: boolean;
 }
 
 /**
@@ -31,6 +33,9 @@ export interface SettleOptions {
  */
 export async function settleTurn(drive: Drive, options: SettleOptions = {}): Promise<void> {
   const state = drive.state();
+  // A turn that gave its CLI no message leaves the conversation as the one before it did.
+  const given = new Set(openTurn(state)?.placed.filter((id) => !options.unsent?.includes(id))).size;
+  const held = given ? (options.stopped ? given : 0) : heldAtStop(state);
   // A placed prompt or follow-up its CLI never recorded (the stop landed between its placement and the CLI's record of
   // it) is carried too, first, as it came first. It stays placed, so nothing sends it on its own. A host's is not.
   for (const id of options.unsent ?? []) {
@@ -50,7 +55,7 @@ export async function settleTurn(drive: Drive, options: SettleOptions = {}): Pro
   }
   const { status, error } = abortedOutcome(AbortSignal.abort(new SessionHalt("interrupted")));
   const journal = new NativeJournal(drive);
-  journal.message({ type: "turn", status, ...(error === undefined ? {} : { error }) });
+  journal.message({ type: "turn", status, ...(error === undefined ? {} : { error }), ...(held ? { stopped: held } : {}) });
   await journal.flush();
 }
 

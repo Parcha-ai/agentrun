@@ -12,7 +12,7 @@ import "./email/labels.js";
 import { CALENDAR_EVENTS, CALENDAR_SUMMARY } from "./calendar/names.js";
 // calendar_events' timeline line (registerLabel), registered as this module loads.
 import "./calendar/labels.js";
-import { RUN_WAKES_ENV, runTeams, runWakes, teamBoundsFrom } from "./env-switch.js";
+import { browserChildTabs, RUN_WAKES_ENV, runTeams, runWakes, teamBoundsFrom } from "./env-switch.js";
 import { askWithWake, WAKE_SUMMARY, WAKE_TOOL } from "./wake-names.js";
 import "./wake-label.js";
 import "./team-label.js";
@@ -914,12 +914,14 @@ const browserTool: ToolEntry = {
       record: (send) => (opened ? opened.commit((tx) => recordSend(tx, send), context).then(() => undefined) : Promise.reject(new Error("the run's journal is not open"))),
       log: runLog,
     });
+    const childTabs = browserChildTabs(host.env);
     const browser = createBrowserExtension({ provider, decisions: {
       guardRead: (page, signal) => webOf(host.env).guardRead(page, signal),
     }, driver: parts.driver as never, evidence: evidenceIn(work) as never, ...files, gates, handoff: hands.handoff, onSession: onSessions as never, signIns: kept !== undefined, beforeCreate: spend.opening, redact: { values: heldHere, page: host.redact }, prices: { sessionUsdPerHour: price.usdPerHour, sessionMinimumS: price.minimumS }, onCharge: spend.onCharge, onRaceReleased: raceReleased, sends: sends.meter,
       // A Codex or Claude Code sub-agent's calls run on the root conversation, so its session: each is told apart by the
       // sub-agent its booking names, and browses in a tab of its own. pi's own sub-agents have conversations of their own.
-      caller: () => callConversation() });
+      // Without `caller` they share the one tab.
+      ...(childTabs ? { caller: () => callConversation() } : {}) });
     // On the runner, every answer the browser's tools give passes the run's one redactor inside the call, so what pi stores
     // (its result record) and what the model reads hold no value the runner or the claim holds.
     const tools = (browser.tools as unknown as ToolRegistration[]).map(spend.capped).map((tool) => answersCutInside(tool, host.redact));
@@ -1063,21 +1065,23 @@ const browserTool: ToolEntry = {
         if ("browser" in made) await closeHeldSockets(made.browser);
       }
     });
-    // A sub-agent that has done its work leaves no tab behind it in the run's browser. One written to again before its
-    // end was carried out (a person's hands were on the browser) keeps it.
-    const ends = new Map<string, AbortController>();
-    host.childBegan?.((_harness, child) => {
-      ends.get(child)?.abort();
-      ends.delete(child);
-    });
-    host.childEnded?.(async (harness, child) => {
-      if (refused) return;
-      // Before the first await, so new work heard of from here on calls this end off.
-      const end = new AbortController();
-      ends.set(child, end);
-      const root = await harness.conversation(ROOT_CONVERSATION_ID, context);
-      if (root) await browser.endCaller(root, child, withAbortSignal(end.signal, context)).catch((error: unknown) => runLog(`a sub-agent's browser tab could not be closed: ${error instanceof Error ? error.message : String(error)}`));
-    });
+    if (childTabs) {
+      // A sub-agent that has done its work leaves no tab behind it in the run's browser. One written to again before its
+      // end was carried out (a person's hands were on the browser) keeps it.
+      const ends = new Map<string, AbortController>();
+      host.childBegan?.((_harness, child) => {
+        ends.get(child)?.abort();
+        ends.delete(child);
+      });
+      host.childEnded?.(async (harness, child) => {
+        if (refused) return;
+        // Before the first await, so new work heard of from here on calls this end off.
+        const end = new AbortController();
+        ends.set(child, end);
+        const root = await harness.conversation(ROOT_CONVERSATION_ID, context);
+        if (root) await browser.endCaller(root, child, withAbortSignal(end.signal, context)).catch((error: unknown) => runLog(`a sub-agent's browser tab could not be closed: ${error instanceof Error ? error.message : String(error)}`));
+      });
+    }
     // The release did not finish within its bound (a vendor's release that does not answer): each session still open is
     // charged through now, its watermark moved with the charge, so the release's own charge, when it lands (here, or at
     // the next claim, whose reopen books it), bills only the time after. The session's reserve stays held until then.

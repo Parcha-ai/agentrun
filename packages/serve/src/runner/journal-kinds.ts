@@ -8,7 +8,7 @@
 // runner.accepted, …): the reader skips every one of them, whatever its kind, and never reads it as a call or a message.
 import type { FinalRunState } from "../store/run-states.js";
 import type { MessageOrigin } from "../timeline/index.js";
-import type { PlanLimit } from "@parcha/agentrun-kernel";
+import type { CapCut, PlanLimit } from "@parcha/agentrun-kernel";
 import { INTERRUPTED_TEXT } from "@parcha/agentrun-kernel/kernel";
 import type { ChildEvent } from "@parcha/agentrun-kernel";
 import type { FailureCause } from "./failure-cause.js";
@@ -413,7 +413,7 @@ export interface TurnRecordData {
    *  made the cut (turn_end's capCut), kept here since a turn cut before it said anything has no model message to carry
    *  them. Absent otherwise. */
   readonly outputTokens?: number;
-  readonly capCut?: { readonly capUsd: number; readonly raiseToUsd: number };
+  readonly capCut?: Readonly<CapCut>;
   /** Where the plan the turn's model requests ran on stands, when its adapter's turn_end said (a run on its host's model
    *  login): what the run's read serves as `plan_limit`. */
   readonly planLimit?: PlanLimit;
@@ -444,7 +444,7 @@ export interface MessageData {
   readonly stopReason?: "length";
   readonly outputTokens?: number;
   /** The limit it was cut at was the run's cap's (turn_end's capCut): the cap, and the least cap that finishes it. */
-  readonly capCut?: { readonly capUsd: number; readonly raiseToUsd: number };
+  readonly capCut?: Readonly<CapCut>;
   /** When it was written (ms, the loop's clock): the Timeline dates the message's row by it. */
   readonly at?: number;
 }
@@ -631,6 +631,8 @@ export interface EndData {
   /** On a stopped end: the turn broke off by itself, or reached its model login's plan limit, seen by the claim that ran it,
    *  and nobody stopped it: a wake the run set on itself may open it (store/own-wake.ts opensAt). Absent: not known, so none. */
   readonly brokeOff?: true;
+  /** With `brokeOff`: the turn ended as its computer was refused, past its tries. It is no wake that got no answer. */
+  readonly noComputer?: true;
   /** On a stopped end: the turn broke off by itself, seen by the claim that ran it, and nobody stopped it, whether or not a wake
    *  may open it (`brokeOff`): what the run's read says (store-view.ts). Absent: not known. */
   readonly byItself?: true;

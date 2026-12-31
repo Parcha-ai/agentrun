@@ -72,6 +72,22 @@ export function startWithinCap<T>(cap: HeldCap | undefined, signal: AbortSignal 
   );
 }
 
+const heldStartErrors = new WeakSet<object>();
+
+/** `start` of a run's computer, its failure marked where the run holds the computer for its owner (`held`). */
+export async function startFor<T>(held: boolean, start: () => Promise<T>): Promise<T> {
+  try {
+    return await start();
+  } catch (error) {
+    if (held && typeof error === "object" && error !== null) heldStartErrors.add(error);
+    throw error;
+  }
+}
+
+/** Whether `error` is the failed start of a held computer. Its owner waits for the answer and may take another provider,
+ *  so the run ends with it at once and never waits for the same one. */
+export const heldStartFailed = (error: unknown): boolean => typeof error === "object" && error !== null && heldStartErrors.has(error);
+
 /** What came of an owner's row: refused in words, or the change to commit (the commit takes the row). */
 export type HeldDecision = { readonly refused: string } | { readonly write: () => Promise<void> };
 
