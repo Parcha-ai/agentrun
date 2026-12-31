@@ -545,6 +545,7 @@ for (const [name, value, switched] of [["unset", undefined], ["0", "0"], ["switc
       await store.settings.put("archil.server-files." + earlier.id, { switched: true, done: true });
       for (const key of keptNames) await earlier.putObject(key, Buffer.from("mine"));
       await earlier.putObject(`server/${own}/source-snapshots/private`, Buffer.from("snapshot"));
+      await earlier.putObject(`server/${own}/left/file`, Buffer.from("changed"));
     }
     // A computer that holds the agent's folder holds up nothing: that folder is not asked for.
     const release = disk.delegate(`${own}/workspace`);

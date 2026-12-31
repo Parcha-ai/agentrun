@@ -8,6 +8,7 @@ import { agentInstructionsKey, DESK_SEED } from "../dist/workspace/workspace-dis
 import { archilControlFetch } from "./archil-control-fake.mjs";
 import { FakeArchilDisk } from "./fixtures/archil-fake.mjs";
 import { serve, withEnv } from "./support.mjs";
+import { serverStoreOnTarget } from "./store-target.mjs";
 
 const KEY = "fake-archil-account-key-0004";
 
@@ -306,4 +307,30 @@ test("What the server keeps for an agent lies in a folder of its own.", async t 
   assert.equal((await takeServerFiles(store, disks.get(id), 60_000)).done, true);
   assert.equal((await raw("GET", path)).text, "mine");
   assert.equal((await raw("DELETE", path)).status, 204);
+});
+
+test("What the server keeps for an agent lies in a folder of its own.", async t => {
+  const { mkdir, readFile, writeFile } = await import("node:fs/promises");
+  const { join } = await import("node:path");
+  const { volumeDisk } = await import("./fixtures/server-files-volume.mjs");
+  const { takeServerFiles } = await import("../dist/workspace/server-files.js");
+  await serverStoreOnTarget();
+  const { api, raw, store, data } = await setup(t);
+  const { disk_id: id } = (await api("POST", "/workspace/disk")).body.workspace_disk;
+  const volume = join(data, "volume"), path = "agents/notes/source-snapshots/mine";
+  await mkdir(volume);
+  const disk = volumeDisk(volume, id), exec = disk.exec;
+  disk.exec = async request => {
+    if (request.command.split("\n", 1)[0].includes("'clean'")) {
+      await mkdir(join(volume, path, ".."), { recursive: true });
+      await writeFile(join(volume, path), "mine");
+    }
+    return exec(request);
+  };
+  const result = await takeServerFiles(store, disk, 60_000);
+  assert.equal(result.done, true);
+  assert.deepEqual(result.left, [path]);
+  assert.equal(result.leftCount, 1);
+  assert.equal(await readFile(join(volume, path), "utf8"), "mine");
+  assert.equal((await raw("PUT", "/workspace/disk/files/desk/note", "open")).status, 200);
 });

@@ -17,8 +17,9 @@ export async function readyForWholeDisk(store: Pick<Store, "settings">, disk: st
 }
 
 type Phase = "count" | "prepare" | "copy" | "verify" | "clean";
-type Progress = { files: number; bytes: number; copied: number; copiedBytes: number; left: string[]; done: boolean };
-type Report = Progress & { sum: string; error?: string };
+// Keep names available to the caller alone. Serializing the result exposes only the count.
+type Progress = { files: number; bytes: number; copied: number; copiedBytes: number; left: string[]; leftCount: number; done: boolean };
+type Report = Omit<Progress, "done" | "leftCount"> & { sum: string; error?: string };
 
 // The checkout excludes concurrent changes. Check every parent before listing it,
 // reject hard links too and use O_NOFOLLOW on both ends. The first pass checks all
@@ -38,7 +39,7 @@ def check():
     if time.time_ns() // 1000000 >= limit:
         raise TimeoutError()
 
-def kind(path):
+def kind(path, cleaning=False):
     check()
     try:
         s = os.lstat(path)
@@ -46,6 +47,8 @@ def kind(path):
         return None
     if stat.S_ISDIR(s.st_mode):
         return 'folder'
+    if cleaning and (not stat.S_ISREG(s.st_mode) or s.st_nlink != 1):
+        return 'special'
     if stat.S_ISREG(s.st_mode):
         if s.st_nlink != 1:
             raise ValueError('hard link')
@@ -87,17 +90,17 @@ def roots():
                              'source-control.sync.json', 'recordings.sync.json']:
                     yield path + '/' + name
 
-def tree(path):
-    t = kind(path)
+def tree(path, cleaning=False):
+    t = kind(path, cleaning)
     if t:
         yield path, t
         if t == 'folder':
             for name in sorted(os.listdir(path)):
-                yield from tree(path + '/' + name)
+                yield from tree(path + '/' + name, cleaning)
 
 def source():
     for path in roots():
-        yield from tree(path)
+        yield from tree(path, phase == 'clean')
 
 def remove(entries):
     for path, t in reversed(entries):
@@ -124,45 +127,56 @@ def checksum(path):
             sha.update(data)
 
 def clean(entries):
-    # Neither tree is frozen between checkouts. Preserve the verification
-    # inventory across retries, and check both trees against it before unlink.
-    verified = {}
+    # The server is already using the new files. Only the verified inventory
+    # describes what may be removed from the old locations.
     proof_dir = server + '/' + proof
-    if folder(proof_dir) and kind(inventory) == 'file':
-        with os.fdopen(os.open(inventory, os.O_RDONLY | os.O_NOFOLLOW)) as f:
-            verified = json.load(f)
+    if not folder(proof_dir) or kind(inventory) != 'file':
+        if entries:
+            raise ValueError('missing inventory')
+        if folder(proof_dir) and not children(proof_dir):
+            os.rmdir(proof_dir)
+        return
+    with os.fdopen(os.open(inventory, os.O_RDONLY | os.O_NOFOLLOW)) as f:
+        verified = json.load(f)
+    if not isinstance(verified, dict):
+        raise ValueError('invalid inventory')
+
+    # A move can precede a failed unlink or a lost reply. Keep a receipt next
+    # to the inventory so a retry still reports the move and keeps the list.
+    receipt = lambda path: hashlib.sha256(os.fsencode(path)).hexdigest()
+    receipts = set(children(proof_dir))
+    left = {path for path in verified if receipt(path) in receipts}
     for path, t in reversed(entries):
         check()
-        target = server
-        for part in path.split('/')[:-1]:
-            target += '/' + part
-            if kind(target) != 'folder':
-                break
+        if t == 'folder':
+            if path in verified and not os.listdir(path):
+                os.rmdir(path)
+            continue
+        if path not in verified:
+            left.add(path)
+        elif t == 'file' and checksum(path) == verified[path]:
+            check()
+            os.unlink(path)
         else:
-            target = server + '/' + path
-            if path in verified and kind(target) == t:
-                if t == 'folder' and verified[path] == 'folder':
-                    if not os.listdir(path):
-                        os.rmdir(path)
-                    continue
-                if t == 'file' and checksum(path) == verified[path] == checksum(target):
-                    check()
-                    os.unlink(path)
-                    continue
-        result['left'].append(path)
-    if result['left']:
-        result['left'].sort()
-        return
-    if next(source(), None) is not None:
-        raise ValueError('cleanup incomplete')
-    if folder(proof_dir):
-        if kind(inventory) == 'file':
-            os.unlink(inventory)
+            # Rename the entry itself, including links. The checkout is exclusive.
+            name = '/'.join(path.split('/')[:2]) + '/left/' + os.path.basename(path)
+            parents(name)
+            target = server + '/' + name
+            while kind(target, True):
+                target = os.path.dirname(target) + '/' + os.urandom(16).hex()
+            if receipt(path) not in receipts:
+                os.close(os.open(proof_dir + '/' + receipt(path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
+            os.rename(path, target)
+            left.add(path)
+    result['left'] = sorted(left)
+    if not left:
+        check()
+        os.unlink(inventory)
         os.rmdir(proof_dir)
 
 def process():
     exists = folder(server)
-    if not exists and owned == 'yes':
+    if not exists and (owned == 'yes' or phase == 'clean'):
         raise ValueError('missing server folder')
     # A random child identifies a preparation even if its reply was lost.
     # Only the database determines which tree to serve.
@@ -250,10 +264,11 @@ print(json.dumps(dict(result, sum=digest.hexdigest())))
 export async function takeServerFiles(store: Pick<Store, "runs">, disk: Pick<ArchilDisk, "id" | "exec">, limitMs: number): Promise<Progress> {
   if (!Number.isSafeInteger(limitMs) || limitMs <= 0 || limitMs > 2_147_483_647) throw new RangeError("A positive time limit in milliseconds is required.");
   const holder = randomUUID(), deadline = Date.now() + limitMs;
-  const progress = { files: 0, bytes: 0, copied: 0, copiedBytes: 0, left: [] as string[], done: false };
+  const progress: Progress = { files: 0, bytes: 0, copied: 0, copiedBytes: 0, left: [], leftCount: 0, done: false };
+  Object.defineProperty(progress, "left", { enumerable: false });
   const move = (step: Parameters<Store["runs"]["diskStep"]>[2]) => store.runs.diskStep(disk.id, holder, step, limitMs);
   let state = await move("begin");
-  if (state.done) return { ...progress, done: true };
+  if (state.done) { progress.done = true; return progress; }
 
   const expired = new Error("timeout");
   let reject!: (error: unknown) => void;
@@ -272,7 +287,9 @@ export async function takeServerFiles(store: Pick<Store, "runs">, disk: Pick<Arc
       command: `python3 -I - ${args} <<'PY'\n${walk}\nPY`,
     })]);
     if (answer.exitCode !== 0) throw new Error("Disk operation failed.");
-    const report = JSON.parse(answer.stdout.trim().split("\n").at(-1)!) as Report;
+    let report: Report;
+    try { report = JSON.parse(answer.stdout.trim().split("\n").at(-1)!); }
+    catch { throw new Error("Invalid disk report."); }
     if (phase === "count") Object.assign(progress, { files: report.files, bytes: report.bytes });
     if (phase === "copy") Object.assign(progress, { copied: report.copied, copiedBytes: report.copiedBytes });
     if (report.error === "timeout" || Date.now() >= deadline) throw expired;
@@ -286,6 +303,7 @@ export async function takeServerFiles(store: Pick<Store, "runs">, disk: Pick<Arc
     if (phase === "clean") {
       if (!Array.isArray(report.left) || !report.left.every(path => typeof path === "string")) throw new Error("Invalid disk report.");
       progress.left = report.left;
+      progress.leftCount = report.left.length;
     }
     return report.sum;
   };
@@ -303,7 +321,6 @@ export async function takeServerFiles(store: Pick<Store, "runs">, disk: Pick<Arc
       await move("switch");
     }
     await run("clean");
-    if (progress.left.length) return progress;
     await move("done");
     progress.done = true;
   } catch (error) {
