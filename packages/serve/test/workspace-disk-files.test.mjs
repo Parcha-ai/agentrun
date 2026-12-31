@@ -4,7 +4,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { saveArchilSettings } from "../dist/archil-settings.js";
-import { agentInstructionsKey, DESK_SEED } from "../dist/workspace/workspace-disk.js";
+import { agentFolderKey, agentInstructionsKey, DESK_SEED } from "../dist/workspace/workspace-disk.js";
 import { archilControlFetch } from "./archil-control-fake.mjs";
 import { FakeArchilDisk } from "./fixtures/archil-fake.mjs";
 import { serve, withEnv } from "./support.mjs";
@@ -280,10 +280,17 @@ test("DELETE /v2/workspace/disk: 412 while an agent is there, archived or not; u
   assert.deepEqual([removed.status, removed.body], [200, { on: true, workspace_disk: null, removed: { disk_id: diskId } }]);
 });
 
+async function makeAgentFolder(api) {
+  const made = await api("POST", "/agents", { definition: { version: 1, name: "Notes", instructions: "Answer.", skills: [], tools: [] } });
+  assert.equal(made.status, 201);
+  return agentFolderKey(made.body.agent_id);
+}
+
 test("What the server keeps for an agent lies in a folder of its own.", async t => {
   const { store, raw, api, disks } = await setup(t);
+  const folder = await makeAgentFolder(api);
   const { disk_id: id } = (await api("POST", "/workspace/disk")).body.workspace_disk;
-  const path = "/workspace/disk/files/agents/notes/source-snapshots/file";
+  const path = "/workspace/disk/files/" + folder + "/source-snapshots/file";
   const step = name => store.runs.diskStep(id, "copy", name, 60_000);
   const refuse = async () => {
     for (const method of ["PUT", "DELETE"]) {
@@ -316,8 +323,9 @@ test("What the server keeps for an agent lies in a folder of its own.", async t 
   const { takeServerFiles } = await import("../dist/workspace/server-files.js");
   await serverStoreOnTarget();
   const { api, raw, store, data } = await setup(t);
+  const folder = await makeAgentFolder(api);
   const { disk_id: id } = (await api("POST", "/workspace/disk")).body.workspace_disk;
-  const volume = join(data, "volume"), path = "agents/notes/source-snapshots/mine";
+  const volume = join(data, "volume"), path = folder + "/source-snapshots/mine";
   await mkdir(volume);
   const disk = volumeDisk(volume, id), exec = disk.exec;
   disk.exec = async request => {

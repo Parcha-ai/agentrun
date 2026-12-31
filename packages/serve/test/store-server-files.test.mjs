@@ -487,3 +487,35 @@ test(title, async t => {
   assert.equal(await ready(), true);
   await absent(snapshots);
 });
+
+for (const workspace of [null, "team"]) test(title, async t => {
+  const { store, put, read, absent, take } = await fixture(t);
+  for (const id of ["one", "two"]) await store.settings.remove("archil.agent." + id);
+  await store.settings.put("archil.workspace-disk" + (workspace ? "." + workspace : ""), { diskId });
+  if (workspace) await store.agents.adoptWorkspace("one", workspace);
+  await store.agents.adoptWorkspace("two", "elsewhere");
+  await store.agents.archive("one", true);
+  const unknown = ["agents/notes", runKey("missing", "r").split("/runs/")[0], other];
+  for (const dir of [agent, ...unknown]) await put(dir + "/source-snapshots/mine", "original");
+  const result = await take();
+  for (const dir of unknown) {
+    assert.equal(String(await read(dir + "/source-snapshots/mine")), "original");
+    await absent("server/" + dir);
+  }
+  assert.equal(result.done, true);
+  assert.equal(result.files, 1);
+  assert.equal(result.unknownFolders, unknown.length);
+  assert.equal(String(await read("server/" + snapshots + "/mine")), "original");
+  await absent(snapshots);
+});
+
+test(title, async t => {
+  const { volume, put, read, take } = await fixture(t);
+  await put("agents/notes/source-snapshots/mine");
+  await symlink("mine", join(volume, "agents/notes/source-snapshots/link"));
+  const result = await take();
+  assert.equal(result.done, true);
+  assert.equal(result.unknownFolders, 1);
+  assert.equal(result.files, 0);
+  assert.equal(String(await read("agents/notes/source-snapshots/mine")), "data");
+});

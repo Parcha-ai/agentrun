@@ -447,6 +447,8 @@ test("a run's folder on the Archil disk its launch named (the caller's) is delet
   const { api, data, store } = await serve(t, { archilControl: { baseUrl: control.baseUrl, fetch: control.fetch, makeDisk: (options) => (made.push(options.disk), disk) } });
   const { agentId, runId } = await finishedAgent(api);
   await launchOnDisk(data, runId, customer);
+  // An interrupted preparation has files on both sides.
+  await store.settings.put("archil.server-files." + customer, { owned: true });
   await saveArchilSettings(store, { region: "aws-us-east-1", s3Url: "https://s3.green.us-east-1.aws.prod.archil.com" });
   // What the run wrote there (its work folder and its exec spill folder, runKey's and spillFolderOf's), beside what is the
   // caller's own and another agent's run.
@@ -540,10 +542,10 @@ for (const [name, value, switched] of [["unset", undefined], ["0", "0"], ["switc
     const own = `agents/${agentDir(agentId)}`;
     const home = [`${own}/AGENTS.md`, `${own}/workspace/report.md`], work = `${own}/runs/${runId}/work/notes.md`;
     for (const on of [disk, earlier]) for (const key of [...home, work]) await on.putObject(key, Buffer.from("bytes"));
-    const keptNames = switched ? ["source-snapshots/kept", "workspace.sync.json", "learning.exec-out/kept"].map(name => `${own}/${name}`) : [];
+    const keptNames = ["source-snapshots/kept", "workspace.sync.json", "learning.exec-out/kept"].map(name => `${own}/${name}`);
+    for (const key of keptNames) await earlier.putObject(key, Buffer.from("mine"));
     if (switched) {
-      await store.settings.put("archil.server-files." + earlier.id, { switched: true, done: true });
-      for (const key of keptNames) await earlier.putObject(key, Buffer.from("mine"));
+      await store.settings.put("archil.server-files." + earlier.id, { owned: true, switched: true, done: true });
       await earlier.putObject(`server/${own}/source-snapshots/private`, Buffer.from("snapshot"));
       await earlier.putObject(`server/${own}/left/file`, Buffer.from("changed"));
     }

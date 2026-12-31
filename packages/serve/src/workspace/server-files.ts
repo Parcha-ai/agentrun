@@ -2,13 +2,13 @@
 // The disk's object listing cannot distinguish a regular file from a symbolic link.
 // Run a fixed program under Archil's exclusive checkout, never an agent's command
 // or image. Keep bytes on the volume and return counts, a tree checksum and any paths left behind.
-import { randomUUID } from "node:crypto";
-import { DEFAULT_ARCHIL_EXEC_IMAGE } from "../archil-settings.js";
+import { createHash, randomUUID } from "node:crypto";
+import { agentsOnDisk, DEFAULT_ARCHIL_EXEC_IMAGE, launchDiskKey, workspaceOfDisk } from "../archil-settings.js";
 import type { Store } from "../store/store.js";
 import { DiskHoldLost, HOLD_MS, serverFilesKey, type DiskState } from "../store/server-files.js";
 import { DENY_EGRESS, type ArchilDisk } from "./archil-disk.js";
 import { quote } from "./archil-exec.js";
-import { serverKey } from "./paths.js";
+import { agentDirName, serverKey } from "./paths.js";
 export { serverFilesOn } from "../store/server-files.js";
 
 export async function readyForWholeDisk(store: Pick<Store, "settings">, disk: string): Promise<boolean> {
@@ -16,9 +16,36 @@ export async function readyForWholeDisk(store: Pick<Store, "settings">, disk: st
   return state?.switched === true && state.done === true;
 }
 
+type DiskStore = Pick<Store, "agents" | "runs" | "settings">;
+
+// A workspace disk belongs to that workspace alone, including the unscoped
+// workspace. Elsewhere require an agent pin or a run on this particular disk.
+async function knownFolders(store: DiskStore, disk: string): Promise<string[]> {
+  const workspace = await workspaceOfDisk(store, disk);
+  const ids = new Set<string>();
+  if (workspace !== undefined) {
+    const rows = await store.agents.list({ archived: "any", ...(workspace === null ? {} : { workspace }) });
+    for (const { id } of rows) {
+      if (workspace !== null || await store.agents.workspace(id) === null) ids.add(id);
+    }
+  } else {
+    const binding = await store.settings.get(launchDiskKey(disk)) as { workspace?: string; shared?: boolean } | undefined;
+    if (binding?.shared) return [];
+    const pinned = new Set(await agentsOnDisk(store, disk));
+    for (const run of await store.runs.list({ disk })) pinned.add(run.agentId);
+    for (const id of pinned) {
+      if ((await store.agents.get(id))?.purgedAt !== null) continue;
+      if (binding?.workspace !== undefined && await store.agents.workspace(id) !== binding.workspace) continue;
+      ids.add(id);
+    }
+  }
+  // The command only needs exact membership. Keep agent names out of its arguments.
+  return Array.from(ids, id => createHash("sha256").update(agentDirName(id)).digest("hex"));
+}
+
 type Phase = "count" | "prepare" | "copy" | "verify" | "clean";
 // Keep names available to the caller alone. Serializing the result exposes only the count.
-type Progress = { files: number; bytes: number; copied: number; copiedBytes: number; left: string[]; leftCount: number; done: boolean };
+type Progress = { unknownFolders: number; files: number; bytes: number; copied: number; copiedBytes: number; left: string[]; leftCount: number; done: boolean };
 type Report = Omit<Progress, "done" | "leftCount"> & { sum: string; error?: string };
 
 // The checkout excludes concurrent changes. Check every parent before listing it,
@@ -26,13 +53,14 @@ type Report = Omit<Progress, "done" | "leftCount"> & { sum: string; error?: stri
 // agents before creating anything. Metadata, including sync.json, is opaque.
 const walk = String.raw`
 import os, sys, stat, hashlib, json, time
-phase, dest, owned, owner, limit = sys.argv[1:]
+phase, dest, owned, owner, limit, agents = sys.argv[1:]
+known = set(agents.split())
 limit = int(limit)
 os.chdir('/mnt/archil/volume')
 server = os.path.dirname(dest)
 proof = '.' + owner
 inventory = server + '/' + proof + '/verified'
-result = dict(files=0, bytes=0, copied=0, copiedBytes=0, left=[])
+result = dict(unknownFolders=0, files=0, bytes=0, copied=0, copiedBytes=0, left=[])
 digest = hashlib.sha256()
 
 def check():
@@ -70,9 +98,16 @@ def folder(path, create=False):
 def children(path):
     return sorted(os.listdir(path)) if folder(path) else []
 
+def recognized(agent):
+    return hashlib.sha256(os.fsencode(agent)).hexdigest() in known
+
 def roots():
     for agent in children('agents'):
         base = 'agents/' + agent
+        if not recognized(agent):
+            if kind(base, True) == 'folder':
+                result['unknownFolders'] += 1
+            continue
         if not folder(base):
             continue
         names = ['source-snapshots']
@@ -176,7 +211,9 @@ def clean(entries):
 
 def process():
     exists = folder(server)
-    if not exists and (owned == 'yes' or phase == 'clean'):
+    if phase in ('copy', 'verify', 'clean') and owned != 'yes':
+        raise ValueError('unowned server folder')
+    if not exists and owned == 'yes':
         raise ValueError('missing server folder')
     # A random child identifies a preparation even if its reply was lost.
     # Only the database determines which tree to serve.
@@ -185,7 +222,8 @@ def process():
     if phase == 'prepare':
         if not exists:
             staging = '.' + server + '-' + owner
-            folder(staging, True)
+            if folder(staging, True) and not folder(staging + '/' + proof):
+                raise ValueError('unexpected staging folder')
             folder(staging + '/' + proof, True)
             if children(staging) != [proof]:
                 raise ValueError('unexpected staging folder')
@@ -198,6 +236,8 @@ def process():
     verified = {}
     if phase == 'copy':
         # Discard an incomplete copy only under the folder made by this operation.
+        if any(not recognized(agent) for agent in children(dest)):
+            raise ValueError('unexpected agent folder')
         remove(list(tree(dest)))
     if phase == 'verify':
         expected = {}
@@ -261,10 +301,10 @@ except Exception:
 print(json.dumps(dict(result, sum=digest.hexdigest())))
 `;
 
-export async function takeServerFiles(store: Pick<Store, "runs">, disk: Pick<ArchilDisk, "id" | "exec">, limitMs: number): Promise<Progress> {
+export async function takeServerFiles(store: DiskStore, disk: Pick<ArchilDisk, "id" | "exec">, limitMs: number): Promise<Progress> {
   if (!Number.isSafeInteger(limitMs) || limitMs <= 0 || limitMs > 2_147_483_647) throw new RangeError("A positive time limit in milliseconds is required.");
   const holder = randomUUID(), deadline = Date.now() + limitMs;
-  const progress: Progress = { files: 0, bytes: 0, copied: 0, copiedBytes: 0, left: [], leftCount: 0, done: false };
+  const progress: Progress = { unknownFolders: 0, files: 0, bytes: 0, copied: 0, copiedBytes: 0, left: [], leftCount: 0, done: false };
   Object.defineProperty(progress, "left", { enumerable: false });
   const move = (step: Parameters<Store["runs"]["diskStep"]>[2]) => store.runs.diskStep(disk.id, holder, step, limitMs);
   let state = await move("begin");
@@ -279,9 +319,10 @@ export async function takeServerFiles(store: Pick<Store, "runs">, disk: Pick<Arc
   }, HOLD_MS / 3);
   const run = async (phase: Phase) => {
     if (Date.now() >= deadline) throw expired;
+    const folders = phase === "prepare" ? [] : await Promise.race([stop, knownFolders(store, disk.id)]);
     await move("renew");
     if (!state.owner || !/^[a-f0-9-]{36}$/.test(state.owner)) throw new DiskHoldLost();
-    const args = [phase, serverKey("agents", true), state.owned ? "yes" : "no", state.owner, String(deadline)].map(quote).join(" ");
+    const args = [phase, serverKey("agents", true), state.owned ? "yes" : "no", state.owner, String(deadline), folders.join(" ")].map(quote).join(" ");
     const answer = await Promise.race([stop, disk.exec({
       mounts: { volume: "" }, queueMs: 0, image: { baseImage: DEFAULT_ARCHIL_EXEC_IMAGE }, network: DENY_EGRESS,
       command: `python3 -I - ${args} <<'PY'\n${walk}\nPY`,
@@ -294,9 +335,10 @@ export async function takeServerFiles(store: Pick<Store, "runs">, disk: Pick<Arc
     if (phase === "copy") Object.assign(progress, { copied: report.copied, copiedBytes: report.copiedBytes });
     if (report.error === "timeout" || Date.now() >= deadline) throw expired;
     if (report.error) throw new Error(report.error);
-    if (!/^[0-9a-f]{64}$/.test(report.sum) || ![report.files, report.bytes, report.copied, report.copiedBytes].every(n => Number.isSafeInteger(n) && n >= 0)) {
+    if (!/^[0-9a-f]{64}$/.test(report.sum) || ![report.unknownFolders, report.files, report.bytes, report.copied, report.copiedBytes].every(n => Number.isSafeInteger(n) && n >= 0)) {
       throw new Error("Invalid disk report.");
     }
+    if (phase !== "prepare") progress.unknownFolders = report.unknownFolders;
     if ((phase === "copy" || phase === "verify") && (report.copied !== progress.files || report.copiedBytes !== progress.bytes)) {
       throw new Error("Disk checksum mismatch.");
     }
