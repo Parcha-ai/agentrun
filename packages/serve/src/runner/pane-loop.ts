@@ -1040,6 +1040,8 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
                     await answer?.reservation?.settle(0);
                     throw error;
                   }
+                  // A smaller request can fit at the same cap. Once admitted, the pane is no longer waiting.
+                  waitingAt = undefined;
                   if (answer?.reservation) reservations.set(next, answer.reservation);
                   // The cap's cut, when it limited the output: what a CLI's policy ends a cut answer in (agy's).
                   return { turn: next, ...(outputTokensMax !== undefined ? { outputTokensMax } : {}), ...(answer?.capCut ? { capCut: answer.capCut } : {}) };
