@@ -87,6 +87,9 @@ async function whileHeld(t, schema, [sql, ...params], writes) {
     asked.push(write());
     asked.at(-1).catch(() => undefined);
     for (const until = Date.now() + 8_000; ; await new Promise((resolve) => setTimeout(resolve, 20))) {
+      // Inside a transaction pg_stat_activity is read once and kept: without this, a connection the store opened since
+      // the first count is never seen.
+      await holder.query("SELECT pg_stat_clear_snapshot()");
       const { rows } = await holder.query("SELECT COUNT(*)::int AS n FROM pg_locks l JOIN pg_stat_activity a ON a.pid = l.pid WHERE NOT l.granted AND split_part(a.application_name, ':', 2) = $1", [schema]);
       if (rows[0].n >= asked.length) break;
       assert.ok(Date.now() < until, `${rows[0].n} wait, not ${asked.length}`);
