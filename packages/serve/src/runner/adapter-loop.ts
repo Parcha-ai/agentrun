@@ -160,7 +160,7 @@ import { withModelError } from "./loop-trace.js";
 import { createReleaseWindow, type ReleaseRoom, type SettleHook } from "./loop/release.js";
 import { createStopControl } from "./loop/stop.js";
 import { type AskOptions, jobEndEntry, jobEndKept, keepJobEnd, lookBackAtOpen, lookBackSteps, reflectionOpen } from "./loop/look-back.js";
-import { carriedRecordCut, heldCrossing, type HeldRedact, messageRecords, mustHold, requestCut } from "./redact.js";
+import { carriedRecordCut, endsCut, heldCrossing, type HeldRedact, messageRecords, mustHold, requestCut } from "./redact.js";
 import { CHILD_ASKS_NOBODY, CHILD_NEVER, CALLS_CUT_BY_STOP, deniedText as setToDenyText, CUT_BY_STOP, ENDED_WHILE_WAITING, refusedText, STOPPED_WHILE_WAITING } from "../refusal-words.js";
 import { ADAPTER_API } from "../turn-end.js";
 import { providerStatus } from "../key-refusal.js";
@@ -183,7 +183,7 @@ import { COMPUTER_CALLS, type ComputerCallRecord, recordingCalls } from "../comp
 import type { LoopComputer } from "./computer-channel.js";
 import type { ParkCause } from "../workspace/computer-kept.js";
 import type { LeftCommand, LeftEnd } from "../workspace/open-commands.js";
-import type { ScriptComputer } from "../workspace/run-tools.js";
+import type { ScriptComputer, WorkspaceCall } from "../workspace/run-tools.js";
 import { journalSessions } from "./sessions.js";
 import { saidInMoney, type RunMoney } from "../host-cap.js";
 import { SERVER_NOTE_LABEL, allowanceRefusal, allowanceRoomOf, CAP_TOLERANCE, capReachOf, centsMoney, DECISION_SESSION, EndReports, FIT_TOLERANCE, freeLimitNearest, freeRequestsIn, freeWrapUpDue, freeWrapUpWords, localRequestsIn, noteFor, OVER_CAP_END, overCapEnd, overCapOf, paidRefusal, type PricedRequest, requestFigures, roomLeftUsd, runCap, SPEND_CAP_REACHED, typicalCost, typicalForWork, workNeedsFor, wrapUpWords, type RunCap, type RunCapOptions, type RunDecisions, type RunTools, TOOL_SESSION, leastFigure, leastMoney, money, NO_SUM_REFUSAL } from "@parcha/agentrun-kernel/kernel/cap";
@@ -3663,7 +3663,18 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
                 // The computer protocol calls it makes, kept beside it on the run's root (COMPUTER_CALLS) for its result
                 // row's computer_calls, before its result is written.
                 route: () => bookedIn({ call: toolContext.callId, ...(whose === undefined ? {} : { conversation: whose }), paid: paidUnder, pause: ledger.pause, ...(spec.cap?.raises ? { raises: spec.cap.raises, refused: paidCallRefused } : {}) }, () => recordingCalls(
-                  () => projectCall(() => tool.call(args, { ...toolContext, signal: toolContext.signal ? AbortSignal.any([toolContext.signal, stopAbort.signal]) : stopAbort.signal }), !!spec.projectCheckpoint),
+                  () => projectCall(() => {
+                    const signal = toolContext.signal ? AbortSignal.any([toolContext.signal, stopAbort.signal]) : stopAbort.signal;
+                    const context: WorkspaceCall = { ...toolContext, signal };
+                    if (record && tool.name === "bash") {
+                      context.stoppedOutput = (text) => {
+                        if (!stopAsked() || signal.reason !== stopAbort.signal.reason) return "";
+                        const redacted = deps.redact(text);
+                        return endsCut(deps.redact.heldValues?.() ?? [])(redacted);
+                      };
+                    }
+                    return tool.call(args, context);
+                  }, !!spec.projectCheckpoint),
                   (calls, dropped) => keepCalls(toolContext.callId, calls, dropped),
                 )),
                 beforeResult: async (answer) => {
