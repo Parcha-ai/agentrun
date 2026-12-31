@@ -1349,7 +1349,9 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
   // release that deletes them comes after the end.
   if (computer.endCommands || computer.finalSync || computer.settle) {
     life = hostLifecycle();
-    registerComputerRelease(life.register, computer, { runId: claim.runId, log, redact: namesCut });
+    registerComputerRelease(life.register, computer, { runId: claim.runId, log, redact: namesCut }, async () => {
+      if (await holds.stillHolds()) await tools.endPrograms();
+    });
   }
   const keep = keepOf(computer, namesCut);
   // Each fal job a submit left running that no answer since said had ended booked at its hold, before the end or park is
