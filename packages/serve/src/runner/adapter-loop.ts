@@ -5827,10 +5827,10 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
     // Parked for a message left for the next claim, its clients are not told it paused: they would wait for a person.
     if (!leftForNextTurn) specNow?.attached?.pausing?.();
     const summary = IDLE_PAUSED_WORDS;
-    // The run's own wakes may open the pause after a turn that completed and that no client stopped, a stop that came late
-    // too. One with no turn since the pause before is as that one was.
+    // The run's own wakes, its workers' news too, may open the pause after a turn that completed and that no client
+    // stopped, a stop that came late too. One with no turn since the pause before is as that one was.
     const entries = await entriesOf(theGate.journal, conversation.id, context);
-    const takesWakes = !pressedNow() && ((endedWell !== undefined && endedWell === turnNow && entries.slice(rootAtOpen).some(startsTurn) && everWoke(entries)) || pauseTakesWakes(entries));
+    const takesWakes = !pressedNow() && ((endedWell !== undefined && endedWell === turnNow && entries.slice(rootAtOpen).some(startsTurn) && (everWoke(entries) || everLed(entries))) || pauseTakesWakes(entries));
     const parked = theGate.expect(writesEntry(HOST_PHASE, (data) => data.summary === summary), { run: { state: "parked", summary } });
     parked.catch(() => undefined);
     await on.commit((tx) => tx.appendEntry(ROOT_CONVERSATION_ID, { kind: HOST_PHASE, data: { summary, at: now(), ...(takesWakes ? { takesWakes } : {}) } }), context);

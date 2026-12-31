@@ -347,6 +347,8 @@ for (const stopped of [false, true]) test(`a lead whose turn broke off ${stopped
   await stoppedOf(one, lead);
   assert.deepEqual(await pendingOf(one, lead), { kind: "stopped", broke_off: true });
   const worker = await one.started("a", lead);
+  const opensBy = async () => (await one.api("GET", `/runs/${lead}`)).body.wake?.trigger_id;
+  assert.equal(await opensBy(), teamWakeId(lead), "while the worker is at work the run says what is to open it");
   if (stopped) assert.equal((await one.api("POST", `/runs/${lead}/stop`)).body.stopped, true);
   const told = async () => (await one.messages(lead)).filter((text) => text.includes(`Run ${worker}`)).length;
   await writeFile(hold, "");
@@ -355,7 +357,7 @@ for (const stopped of [false, true]) test(`a lead whose turn broke off ${stopped
   for (let n = 0; n < 3; n++) await one.tick();
   // The last worker is told, so the turn that broke off again waits for the person, as any run's.
   await stoppedOf(one, lead);
-  assert.deepEqual([await told(), (await one.workers(lead)).length], [stopped ? 0 : 1, 1]);
+  assert.deepEqual([await told(), (await one.workers(lead)).length, await opensBy()], [stopped ? 0 : 1, 1, undefined]);
   if (stopped) assert.deepEqual(await pendingOf(one, lead), { kind: "stopped" });
 });
 
