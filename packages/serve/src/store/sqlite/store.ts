@@ -2200,6 +2200,20 @@ class SqliteStore implements Store, LeaseStore {
     this.usageSnapshots = usageSnapshots(db);
     this.runs = {
       diskStep: (disk, holder, step, budget) => db.transaction(tx => diskStep(tx, clock, disk, holder, step, budget)),
+      // runs.disk records caller-named launches alone. A workspace disk
+      // can be selected in the launch body or pinned later by a claim.
+      diskAgents: async disk => {
+        const named = d.jsonText(readableJson(d, "l.body"), ["archil_disk", "disk_id"]);
+        const pinned = d.jsonText(readableJson(d, "p.value"), ["diskId"]);
+        const rows = await db.all<{ id: string; workspace: string | null; placed: number | boolean }>(
+          `SELECT a.id, a.workspace, used.agent_id IS NOT NULL AS placed FROM agents a
+           LEFT JOIN (SELECT DISTINCT r.agent_id FROM runs r
+             LEFT JOIN run_launch l ON l.run_id = r.id
+             LEFT JOIN settings p ON p.key = 'archil.run.' || r.id
+             WHERE COALESCE(r.disk, ${pinned}, ${named}) = ?) used ON used.agent_id = a.id
+           WHERE a.purged_at IS NULL`, disk);
+        return rows.map(row => ({ ...row, placed: Boolean(row.placed) }));
+      },
       diskHeld: runId => db.transaction(async tx => {
         try { await blockedRuns(tx, clock, [runId]); }
         catch (error) { if (error instanceof DiskBusy) return true; throw error; }

@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { execFile, spawnSync } from "node:child_process";
 import { link, lstat, mkdir, readFile, readdir, readlink, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
@@ -489,7 +490,8 @@ test(title, async t => {
 });
 
 for (const workspace of [null, "team"]) test(title, async t => {
-  const { store, put, read, absent, take } = await fixture(t);
+  const f = await fixture(t);
+  const { store, put, read, absent, take } = f;
   for (const id of ["one", "two"]) await store.settings.remove("archil.agent." + id);
   await store.settings.put("archil.workspace-disk" + (workspace ? "." + workspace : ""), { diskId });
   if (workspace) await store.agents.adoptWorkspace("one", workspace);
@@ -497,6 +499,9 @@ for (const workspace of [null, "team"]) test(title, async t => {
   await store.agents.archive("one", true);
   const unknown = ["agents/notes", runKey("missing", "r").split("/runs/")[0], other];
   for (const dir of [agent, ...unknown]) await put(dir + "/source-snapshots/mine", "original");
+  await refused(f, /outside|another workspace/);
+  for (const dir of [agent, ...unknown]) assert.equal(String(await read(dir + "/source-snapshots/mine")), "original");
+  await store.agents.purge("two");
   const result = await take();
   for (const dir of unknown) {
     assert.equal(String(await read(dir + "/source-snapshots/mine")), "original");
@@ -518,4 +523,200 @@ test(title, async t => {
   assert.equal(result.unknownFolders, 1);
   assert.equal(result.files, 0);
   assert.equal(String(await read("agents/notes/source-snapshots/mine")), "data");
+});
+
+async function refused({ take, store, absent }, reason) {
+  await assert.rejects(take(), reason);
+  await absent("server");
+  const state = await store.settings.get(key);
+  assert.equal(state.holder, undefined);
+  assert.equal(state.switched, undefined);
+}
+
+async function parked(store, via = "launch") {
+  const body = via === "claim" ? {} : { archil_disk: { kind: via, disk_id: diskId } };
+  await store.runs.create({ id: "r", agentId: "one", revisionId: "rev-one", workspace: "team" }, { body });
+  await store.release(await store.claim("r", "runner"), { state: "parked" });
+  assert.equal(await store.agents.workspace("one"), null);
+}
+
+for (const via of ["launch", "workspace", "claim", "agent", "binding"]) test(title, async t => {
+  const { store, put, read, absent, take } = await fixture(t);
+  if (via === "binding") await store.settings.put("archil.launch." + diskId, { workspace: "team" });
+  else await store.settings.put("archil.workspace-disk.team", { diskId });
+  if (via !== "agent" && via !== "binding") {
+    await store.settings.remove("archil.agent.one");
+    await parked(store, via);
+    if (via === "claim") await store.settings.put("archil.run.r", { diskId, kind: "workspace", region: "aws-us-east-1" });
+  }
+  await put(blob);
+  const result = await take();
+  assert.equal(result.files, 1);
+  assert.equal(result.done, true);
+  await absent(blob);
+  assert.equal(String(await read("server/" + blob)), "data");
+});
+
+test(title, async t => {
+  const f = await fixture(t);
+  await f.store.settings.remove("archil.agent.one");
+  await f.put(blob);
+  await refused(f, /outside|another workspace/);
+  assert.equal(String(await f.read(blob)), "data");
+});
+
+test(title, async t => {
+  const f = await fixture(t);
+  const { serverRecordingsWorkspace } = await import("../dist/workspace/server-run-workspace.js");
+  await parked(f.store);
+  await f.store.settings.put("archil.launch." + diskId, { shared: true });
+  const name = run + "/recordings/movie.mp4";
+  await f.put(name, "video");
+  const disk = new FakeArchilDisk();
+  const read = async () => {
+    disk.files.set(name, await f.read(name));
+    const recordings = await serverRecordingsWorkspace(f.store, "r", {
+      data: f.volume, env: { AGENTRUN_ARCHIL_REGION: "aws-us-east-1", ARCHIL_API_KEY: "fake-test-key" }, makeDisk: () => disk,
+    });
+    assert.equal(String(Buffer.from(await recordings.read("movie.mp4"))), "video");
+  };
+  await read();
+  await refused(f, /shared/i);
+  await read();
+});
+
+const shortHash = folder => createHash("sha256").update(folder).digest("hex").slice(0, 16);
+test(title, async t => {
+  const { store, disk, put, read, take, absent } = await fixture(t);
+  await store.agents.purge("one");
+  await put(blob);
+  const exec = disk.exec;
+  let count;
+  disk.exec = async request => {
+    assert.ok(!request.command.includes(shortHash(agent.slice(7))));
+    const answer = await exec(request);
+    if (request.command.split("\n", 1)[0].includes("'count'")) count = JSON.parse(answer.stdout);
+    return answer;
+  };
+  const result = await take();
+  assert.equal(result.done, true);
+  assert.equal(result.unknownFolders, 1);
+  assert.equal(String(await read(blob)), "data");
+  await absent("server/" + agent);
+  assert.deepEqual(count.unknown, [shortHash(agent.slice(7))]);
+  assert.ok(!JSON.stringify(count).includes(agent.slice(7)));
+  assert.ok(!JSON.stringify(result).includes(shortHash(agent.slice(7))));
+});
+
+test(title, async t => {
+  const f = await fixture(t);
+  await f.store.settings.put("archil.workspace-disk.team", { diskId });
+  await f.store.agents.adoptWorkspace("two", "elsewhere");
+  for (let i = 0; i < 1500; i++) await mkdir(join(f.volume, "agents", "a" + i), { recursive: true });
+  await f.put(other + "/source-snapshots/mine");
+  await refused(f, /outside|another workspace/);
+  assert.equal(String(await f.read(other + "/source-snapshots/mine")), "data");
+});
+
+test(title, async t => {
+  const f = await fixture(t);
+  await f.put("agents/notes/source-snapshots/mine");
+  const exec = f.disk.exec;
+  f.disk.exec = async request => {
+    const answer = await exec(request);
+    const report = JSON.parse(answer.stdout);
+    if (report.unknown) report.unknown.pop();
+    return { ...answer, stdout: JSON.stringify(report) };
+  };
+  await refused(f, /report/i);
+});
+
+for (const n of [5000, 8000]) test(title, async t => {
+  const f = await fixture(t);
+  await f.store.settings.put("archil.workspace-disk.team", { diskId });
+  for (const id of ["one", "two"]) await f.store.agents.adoptWorkspace(id, "team");
+  const db = await raw(f.file);
+  try {
+    const values = Array.from({ length: n - 2 }, (_, i) => "('a" + i + "', 'a', 1, 'team')");
+    await db.exec("INSERT INTO agents (id, name, created_at, workspace) VALUES " + values.join(","));
+  } finally { await db.close(); }
+  await f.put(blob);
+  const exec = f.disk.exec;
+  let calls = 0;
+  f.disk.exec = request => {
+    calls++;
+    return exec(request);
+  };
+  if (n === 5000) {
+    assert.equal((await f.take()).done, true);
+    assert.equal(String(await f.read("server/" + blob)), "data");
+    await f.absent(blob);
+  } else {
+    await refused(f, /too many agents/i);
+    assert.equal(calls, 0);
+    assert.equal(String(await f.read(blob)), "data");
+  }
+});
+
+test(title, async t => {
+  const f = await fixture(t);
+  await f.put(blob);
+  const exec = f.disk.exec;
+  f.disk.exec = async request => {
+    const answer = await exec(request);
+    const report = JSON.parse(answer.stdout);
+    if (report.matched) report.matched[0] = report.matched[0].slice(0, 16) + "0".repeat(48);
+    return { ...answer, stdout: JSON.stringify(report) };
+  };
+  await refused(f, /ambiguous/i);
+  assert.equal(String(await f.read(blob)), "data");
+});
+
+test(title, async t => {
+  const f = await fixture(t);
+  await f.put(blob);
+  const { mkdirSync } = await import("node:fs");
+  for (let i = 0; i <= 16_384; i++) mkdirSync(join(f.volume, "agents", "unknown" + i));
+  await refused(f, /too many unknown folders/i);
+  assert.equal(String(await f.read(blob)), "data");
+});
+
+for (const fault of ["full", "exit", "foreign"]) test(title, async t => {
+  const f = await fixture(t);
+  await f.put(blob);
+  // Interrupt the actual checkout at the second mkdir, before the proof exists.
+  const exec = f.disk.exec;
+  f.disk.exec = async request => {
+    if (!request.command.split("\n", 1)[0].includes("'prepare'")) return exec(request);
+    const hook = `
+import os, sys, errno
+def interrupt(event, args):
+    if event == 'os.mkdir' and args[0].startswith('.server-') and '/' in args[0]:
+        ${fault === "full" ? "raise OSError(errno.ENOSPC, 'full')" : "os._exit(77)"}
+sys.addaudithook(interrupt)
+`;
+    return exec({ ...request, command: request.command.replace("<<'PY'\n", "<<'PY'\n" + hook) });
+  };
+  await assert.rejects(f.take(), fault === "full" ? /disk operation failed/i : { code: 77 });
+  f.disk.exec = exec;
+  const state = await f.store.settings.get(key);
+  const staging = ".server-" + state.owner;
+  assert.equal(state.holder, undefined);
+  assert.equal(state.owned, undefined);
+  await f.absent("server");
+  assert.deepEqual(await readdir(join(f.volume, staging)), []);
+  assert.equal(String(await f.read(blob)), "data");
+  if (fault === "foreign") {
+    await f.put(staging + "/mine", "keep");
+    await refused(f, /unexpected staging folder/);
+    assert.deepEqual(await readdir(join(f.volume, staging)), ["mine"]);
+    assert.equal(String(await f.read(staging + "/mine")), "keep");
+    assert.equal(String(await f.read(blob)), "data");
+    return;
+  }
+  assert.equal((await f.take()).done, true);
+  assert.equal((await f.store.settings.get(key)).owner, state.owner);
+  assert.equal(String(await f.read("server/" + blob)), "data");
+  await f.absent(blob);
+  await f.absent(staging);
 });

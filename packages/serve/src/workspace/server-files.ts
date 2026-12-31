@@ -16,44 +16,51 @@ export async function readyForWholeDisk(store: Pick<Store, "settings">, disk: st
   return state?.switched === true && state.done === true;
 }
 
-type DiskStore = Pick<Store, "agents" | "runs" | "settings">;
+type DiskStore = Pick<Store, "runs" | "settings">;
 
-// A workspace disk belongs to that workspace alone, including the unscoped
-// workspace. Elsewhere require an agent pin or a run on this particular disk.
-async function knownFolders(store: DiskStore, disk: string): Promise<string[]> {
-  const workspace = await workspaceOfDisk(store, disk);
-  const ids = new Set<string>();
-  if (workspace !== undefined) {
-    const rows = await store.agents.list({ archived: "any", ...(workspace === null ? {} : { workspace }) });
-    for (const { id } of rows) {
-      if (workspace !== null || await store.agents.workspace(id) === null) ids.add(id);
-    }
-  } else {
-    const binding = await store.settings.get(launchDiskKey(disk)) as { workspace?: string; shared?: boolean } | undefined;
-    if (binding?.shared) return [];
-    const pinned = new Set(await agentsOnDisk(store, disk));
-    for (const run of await store.runs.list({ disk })) pinned.add(run.agentId);
-    for (const id of pinned) {
-      if ((await store.agents.get(id))?.purgedAt !== null) continue;
-      if (binding?.workspace !== undefined && await store.agents.workspace(id) !== binding.workspace) continue;
-      ids.add(id);
+// Resolve both launch-time and claim-time placements. A run may have a
+// workspace before its agent does. Never adopt or bind anything here.
+async function knownFolders(store: DiskStore, disk: string) {
+  const owner = await workspaceOfDisk(store, disk);
+  const binding = await store.settings.get(launchDiskKey(disk)) as { workspace?: string; shared?: boolean } | undefined;
+  const shared = new Error("A shared disk cannot be switched.");
+  if (binding?.shared || (owner !== undefined && binding?.workspace !== undefined && owner !== binding.workspace)) throw shared;
+  let workspace = owner !== undefined ? owner : binding?.workspace;
+  if (workspace === undefined) {
+    // As in launchDiskHolder, include launch history from before bindings.
+    for (const run of await store.runs.list({ disk, purged: true })) {
+      const scope = await store.runs.workspace(run.id) ?? null;
+      if (workspace !== undefined && workspace !== scope) throw shared;
+      workspace = scope;
     }
   }
-  // The command only needs exact membership. Keep agent names out of its arguments.
-  return Array.from(ids, id => createHash("sha256").update(agentDirName(id)).digest("hex"));
+  const pins = new Set(await agentsOnDisk(store, disk));
+  const known = new Map<string, string>(), outside = new Set<string>();
+  for (const agent of await store.runs.diskAgents(disk)) {
+    const hash = createHash("sha256").update(agentDirName(agent.id)).digest("hex");
+    const short = hash.slice(0, 16);
+    const eligible = agent.workspace === null || workspace === undefined || agent.workspace === workspace;
+    const take = eligible && (agent.workspace === owner || pins.has(agent.id) || agent.placed);
+    if (take) {
+      if (known.has(short)) throw new Error("Ambiguous agent folders.");
+      known.set(short, hash);
+    } else outside.add(short);
+  }
+  for (const short of known.keys()) if (outside.has(short)) throw new Error("Ambiguous agent folders.");
+  return { known, outside };
 }
 
 type Phase = "count" | "prepare" | "copy" | "verify" | "clean";
 // Keep names available to the caller alone. Serializing the result exposes only the count.
 type Progress = { unknownFolders: number; files: number; bytes: number; copied: number; copiedBytes: number; left: string[]; leftCount: number; done: boolean };
-type Report = Omit<Progress, "done" | "leftCount"> & { sum: string; error?: string };
+type Report = Omit<Progress, "done" | "leftCount"> & { sum: string; error?: string; matched: string[]; unknown: string[] };
 
 // The checkout excludes concurrent changes. Check every parent before listing it,
 // reject hard links too and use O_NOFOLLOW on both ends. The first pass checks all
 // agents before creating anything. Metadata, including sync.json, is opaque.
 const walk = String.raw`
 import os, sys, stat, hashlib, json, time
-phase, dest, owned, owner, limit, agents = sys.argv[1:]
+phase, dest, owned, owner, limit, agents, expected_folders = sys.argv[1:]
 known = set(agents.split())
 limit = int(limit)
 os.chdir('/mnt/archil/volume')
@@ -98,18 +105,31 @@ def folder(path, create=False):
 def children(path):
     return sorted(os.listdir(path)) if folder(path) else []
 
+def folder_hash(agent):
+    return hashlib.sha256(os.fsencode(agent)).hexdigest()
+
 def recognized(agent):
-    return hashlib.sha256(os.fsencode(agent)).hexdigest() in known
+    return folder_hash(agent)[:16] in known
 
 def roots():
+    matched, unknown = [], []
     for agent in children('agents'):
         base = 'agents/' + agent
         if not recognized(agent):
             if kind(base, True) == 'folder':
                 result['unknownFolders'] += 1
+                if phase != 'clean':
+                    # With the command bound on matches, keep the whole
+                    # count reply below 1 MiB. Never send a partial list.
+                    if len(unknown) >= 16384:
+                        raise ValueError('Too many unknown folders to check.')
+                    unknown.append(folder_hash(agent)[:16])
             continue
         if not folder(base):
             continue
+        matched.append(folder_hash(agent))
+        if len(matched) > len(known):
+            raise ValueError('Ambiguous agent folders.')
         names = ['source-snapshots']
         for name in ['workspace', 'learning', 'source-snapshots']:
             names.extend([name + '.exec-out', name + '.sync.json'])
@@ -124,6 +144,13 @@ def roots():
                              'source-control.exec-out', 'recordings.exec-out',
                              'source-control.sync.json', 'recordings.sync.json']:
                     yield path + '/' + name
+
+    # Before any writes, check the same set of folders the server approved.
+    if phase == 'count':
+        result.update(matched=matched, unknown=unknown)
+    elif phase in ('copy', 'verify'):
+        if hashlib.sha256(''.join(matched + unknown).encode()).hexdigest() != expected_folders:
+            raise ValueError('Agent folders changed.')
 
 def tree(path, cleaning=False):
     t = kind(path, cleaning)
@@ -222,7 +249,9 @@ def process():
     if phase == 'prepare':
         if not exists:
             staging = '.' + server + '-' + owner
-            if folder(staging, True) and not folder(staging + '/' + proof):
+            # A previous attempt may have stopped between the two mkdirs.
+            folder(staging, True)
+            if children(staging) not in ([], [proof]):
                 raise ValueError('unexpected staging folder')
             folder(staging + '/' + proof, True)
             if children(staging) != [proof]:
@@ -236,7 +265,8 @@ def process():
     verified = {}
     if phase == 'copy':
         # Discard an incomplete copy only under the folder made by this operation.
-        if any(not recognized(agent) for agent in children(dest)):
+        sources = set(children('agents'))
+        if any(agent not in sources or not recognized(agent) for agent in children(dest)):
             raise ValueError('unexpected agent folder')
         remove(list(tree(dest)))
     if phase == 'verify':
@@ -317,15 +347,27 @@ export async function takeServerFiles(store: DiskStore, disk: Pick<ArchilDisk, "
   const heartbeat = setInterval(() => {
     void move("renew").catch(reject);
   }, HOLD_MS / 3);
+  let expected = "0".repeat(64);
+  let unrecognized: string[] = [];
   const run = async (phase: Phase) => {
     if (Date.now() >= deadline) throw expired;
-    const folders = phase === "prepare" ? [] : await Promise.race([stop, knownFolders(store, disk.id)]);
+    const { known, outside } = await Promise.race([stop, knownFolders(store, disk.id)]);
+    const checkUnknown = (hashes: string[]) => {
+      if (hashes.some(h => outside.has(h))) throw new Error("An agent folder is outside the disk's membership.");
+    };
+    if (phase !== "clean") checkUnknown(unrecognized);
     await move("renew");
     if (!state.owner || !/^[a-f0-9-]{36}$/.test(state.owner)) throw new DiskHoldLost();
-    const args = [phase, serverKey("agents", true), state.owned ? "yes" : "no", state.owner, String(deadline), folders.join(" ")].map(quote).join(" ");
+    const args = [phase, serverKey("agents", true), state.owned ? "yes" : "no", state.owner, String(deadline), [...known.keys()].join(" "), expected].map(quote).join(" ");
+    const command = `python3 -I - ${args} <<'PY'\n${walk}\nPY`;
+    // Linux counts the final NUL. Reserve the longest phase name and "yes"
+    // even on the first call, before asking for a checkout.
+    if (Buffer.byteLength(command) + "prepare".length - phase.length + Number(!state.owned) >= 128 * 1024) {
+      throw new Error("Too many agents for one disk command.");
+    }
     const answer = await Promise.race([stop, disk.exec({
       mounts: { volume: "" }, queueMs: 0, image: { baseImage: DEFAULT_ARCHIL_EXEC_IMAGE }, network: DENY_EGRESS,
-      command: `python3 -I - ${args} <<'PY'\n${walk}\nPY`,
+      command,
     })]);
     if (answer.exitCode !== 0) throw new Error("Disk operation failed.");
     let report: Report;
@@ -337,6 +379,19 @@ export async function takeServerFiles(store: DiskStore, disk: Pick<ArchilDisk, "
     if (report.error) throw new Error(report.error);
     if (!/^[0-9a-f]{64}$/.test(report.sum) || ![report.unknownFolders, report.files, report.bytes, report.copied, report.copiedBytes].every(n => Number.isSafeInteger(n) && n >= 0)) {
       throw new Error("Invalid disk report.");
+    }
+    if (phase === "count") {
+      const { unknown, matched } = report;
+      if (!Array.isArray(unknown) || unknown.length !== report.unknownFolders || !unknown.every(h => /^[a-f0-9]{16}$/.test(h)) ||
+          !Array.isArray(matched)) throw new Error("Invalid disk report.");
+      unrecognized = unknown;
+      checkUnknown(unknown);
+      // A short hash alone never authorizes a move. Check even a single
+      // match against the full digest of the canonical folder in the store.
+      if (matched.some(h => typeof h !== "string" || known.get(h.slice(0, 16)) !== h) || new Set(matched).size !== matched.length) {
+        throw new Error("Ambiguous agent folders.");
+      }
+      expected = createHash("sha256").update(matched.join("") + unknown.join("")).digest("hex");
     }
     if (phase !== "prepare") progress.unknownFolders = report.unknownFolders;
     if ((phase === "copy" || phase === "verify") && (report.copied !== progress.files || report.copiedBytes !== progress.bytes)) {
