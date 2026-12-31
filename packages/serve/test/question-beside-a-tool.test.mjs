@@ -653,7 +653,7 @@ for (const harness of Object.keys(PROGRAMS)) describe(`${harness}: a question be
   test("a stop while the answer is on its way to the next runner: the run stops, and nothing more is sent", { timeout: 120_000 }, async (t) => {
     let stoppedAt;
     const run = await lateRows(t, {}, 4_000, async (one) => ((stoppedAt = Date.now()), one.command("stop", {})));
-    await until(async () => (await run.state()) === "stopped", "the run stopped");
+    await run.untilSeen(async () => (await run.state()) === "stopped", "the run stopped");
     const took = Date.now() - stoppedAt;
     const seen = await run.look("stopped");
     t.diagnostic(`stopped after ${took} ms, requests ${seen.sent}`);

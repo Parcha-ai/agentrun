@@ -1382,6 +1382,8 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
   let cliRecord: CliRecord | undefined;
   // An earlier send whose command still needs its timeline entry. The session owns its delivery.
   let takeoverPrompt: Awaited<ReturnType<typeof codexPromptAtTakeover>>;
+  /** That message is on the record with the answer its session had already. */
+  let answerWritten = false;
   const { ownWrites, ownCallsOf, interrupted, closeCliSession, closeSession } = createSessionIO({
     get gate() { return gate; },
     get session() { return session; },
@@ -1985,6 +1987,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
     const endedOnAsk = command.id === takeoverPrompt?.command && rootRecord
       ? turnEndedOnAsk(rootRecord as never) !== undefined
       : (session.state === "idle" || askCut.cutting) && (await endsOnAsk());
+    if (!gate || !session || gate.sealed) return { later: "the run is parking: the steer waits for its resume" };
     // An earlier claim's turn, resumed with this very message in it, waits at its question (askCut): the message is that
     // turn's, whose request carries it, and no turn of its own after it. The session is asked whether it holds the message
     // (by its id): its CLI says it took one only later.
@@ -2010,7 +2013,8 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
       else {
         const origin = originOf((command.body as { origin?: unknown } | null)?.origin);
         gate.expect(writesCliMessage(origin, requestId), followUpTake).catch(() => undefined);
-        await cliRecord.followUp(text, requestId, origin);
+        await cliRecord.followUp(text, requestId, origin, takeoverPrompt.answer);
+        answerWritten = takeoverPrompt.answer !== undefined;
         return { taken: true };
       }
     }
@@ -4434,6 +4438,8 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         // its model is not asked again. One that completed and still reads open holds a message no turn placed: recovered.
         const endOnRecord = () => {
           if (takeoverPrompt?.stopped || (session!.state === "open_turn" && session!.stoppedOnRecord)) return { status: "interrupted" as const };
+          // Its turn is over. With no message handed over to write it beside, a stop took that message back.
+          if (takeoverPrompt?.answer !== undefined) return { status: answerWritten ? "completed" as const : "interrupted" as const };
           if (takeoverPrompt !== undefined || (piMarks && (inFlight || spec.attached?.woken))) return undefined;
           const found = recordedTurnEnd(foundEntries, isUsagePause as never, piMarks);
           if (found && (session!.state === "idle" || (session!.state === "open_turn" && found.status !== "completed"))) return found;
