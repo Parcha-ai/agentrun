@@ -123,8 +123,8 @@ async function world(t, how, { control: controlOptions } = {}) {
     },
   };
   const local = localWorkspace(dir);
-  /** The run's claim `epoch`; `attempt` 1 begins a turn, a later one takes up the turn before it. */
-  const claim = async (epoch = 3, attempt = 1) => {
+  /** The run's claim `epoch`; `attempt` 1 begins a turn, a later one takes up the turn before it; `turn`: which one. */
+  const claim = async (epoch = 3, attempt = 1, turn = 1) => {
     const signal = new AbortController();
     const seal = randomBytes(32);
     const archil = await archilClaim({
@@ -135,7 +135,7 @@ async function world(t, how, { control: controlOptions } = {}) {
       control: { baseUrl: control.baseUrl }, mount: { runId: "run-1", epoch, ttlMs: 86_400_000 }, log: (line) => said.log.push(line),
     });
     const mounted = new Proxy(local, { get: (target, key) => (key === "mountSpec" ? async () => ({ kind: "archil", disk: DISK, region: "aws-us-east-1", folder: "agents/agent-1/runs/run-1/work", token: await archil.token() }) : typeof target[key] === "function" ? target[key].bind(target) : target[key]) });
-    const answer = await computerForClaim({ runId: "run-1", epoch, server: "0123456789ab", startedAt: T0, computer: { kind: "sandbox", provider: vendor }, claim: { from: "running", attempt } }, store, {
+    const answer = await computerForClaim({ runId: "run-1", epoch, server: "0123456789ab", startedAt: T0, computer: { kind: "sandbox", provider: vendor }, claim: { from: "running", attempt, turn } }, store, {
       mode: 2, kinds: KINDS, startNow: true, recreates: 2, now: () => clock.now, keyOf: async (name) => (/API_KEY|MODAL_TOKEN/.test(name) ? "fixture" : undefined), providers: { [vendor]: () => provider },
       spec: () => ({ image: "prepared", lifetimeMs: 60_000, network: "none", cpus: 2, memoryMb: 4096 }),
       workspace: how === "mounted" ? mounted : archilWorkspace(said.disk ??= new FakeArchilDisk(), runKey("acme", "r1")), check: { readBackOf, epoch },
@@ -360,4 +360,31 @@ test("a new sandbox that stands only once the claim has let go is booked by noth
   await starting;
   assert.deepEqual([w.live.size, w.held.size, w.intervals.rows.get("modal\u0000c2").bookedMs], [0, 0, 0]);
   assert.equal(w.control.users.size, 0);
+});
+
+test("a turn whose first runner is gone has all its starts, whatever the turn before it had counted", async (t) => {
+  const w = await world(t, "copied");
+  // Every sandbox but the claim's own first one fails; the claim's own is lost at its first call.
+  const spend = async (claimed, own) => {
+    w.said.fails = (id, step) => (step === "connect" && id !== own ? broken(id) : undefined);
+    w.said.lose = (id) => id === own;
+    const from = w.said.made.length;
+    for (let i = 0; i < 20; i += 1) {
+      await claimed.call();
+      w.clock.now += 120_000;
+    }
+    return w.said.made.length - from;
+  };
+  const own = () => `c${w.said.made.length + 1}`;
+  const claimed = async (...which) => {
+    const id = own();
+    w.said.fails = () => undefined;
+    w.said.lose = () => false;
+    const one = await w.claim(...which);
+    assert.equal((await one.call()).ok, true);
+    return [one, id];
+  };
+  assert.equal(await spend(...(await claimed(3, 1, 1))), 7, "the first turn's, and its runner is gone");
+  await claimed(4, 1, 2);
+  assert.equal(await spend(...(await claimed(5, 2, 2))), 7, "the second turn's own, on its second runner");
 });

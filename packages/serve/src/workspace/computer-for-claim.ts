@@ -2976,7 +2976,7 @@ export async function computerForClaim(
    *  from the disk and held (synced-folder.ts holdSynced), so the claim's sync goes on from the new one's manifest. The
    *  provider's own words its loss leaves on the runner log are cut of its `keys` (the ones it was made with), as the
    *  claim's start cuts them (resolve-computer.ts). */
-  const starts = lostStarts({ settings: store.settings, runId: launch.runId, resumed: resumedClaim(launch), pausesMs: deps.lostStartPausesMs, now });
+  const starts = lostStarts({ settings: store.settings, runId: launch.runId, resumed: resumedClaim(launch), turn: (launch.claim as { turn?: number } | undefined)?.turn, pausesMs: deps.lostStartPausesMs, now });
   /** The claim lets its computer go. */
   let lettingGo = false;
   /** A start of a new one that failed, thrown again once it is counted; one the claim's own end cut is no failure. */

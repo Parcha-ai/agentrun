@@ -1,7 +1,7 @@
 // The starts of a new computer in place of a lost one that failed, in a row, in one turn of the run: how long the next one
 // waits, and how many there are at most. The count belongs to the turn, not to the claim: a runner that takes the turn up
-// reads what the ones before it counted (a settings row, written at each failed start), and a turn that a message or a
-// wake began counts from nothing.
+// reads what the ones before it counted (a settings row, written at each failed start, that names its turn), and a turn that
+// a message or a wake began counts from nothing, whatever an earlier turn left.
 import type { Settings } from "../store/index.js";
 import { lostStartsKeyOf } from "../store/lost-starts-key.js";
 import { startPausedWords, startsSpentWords } from "../computer-lost.js";
@@ -20,12 +20,14 @@ export type LostStarts = {
   done(): Promise<void>;
 };
 
-/** `resumed`: the claim takes up a turn an earlier one began, whose count goes on. A store that can't be read or written
+/** `resumed`: the claim takes up a turn an earlier one began, whose count goes on; `turn`: which turn of the run that is, so
+ *  no count of another one is taken for its own. A store that can't be read or written
  *  leaves the count to this claim alone. */
-export function lostStarts({ settings, runId, resumed, pausesMs = LOST_START_PAUSES_MS, now = Date.now }: {
+export function lostStarts({ settings, runId, resumed, turn, pausesMs = LOST_START_PAUSES_MS, now = Date.now }: {
   readonly settings?: Pick<Settings, "get" | "put" | "remove"> | undefined;
   readonly runId: string;
   readonly resumed: boolean;
+  readonly turn?: number | undefined;
   readonly pausesMs?: readonly number[] | undefined;
   readonly now?: (() => number) | undefined;
 }): LostStarts {
@@ -38,7 +40,8 @@ export function lostStarts({ settings, runId, resumed, pausesMs = LOST_START_PAU
   const read = (): Promise<void> =>
     (earlier ??= (async () => {
       const kept = resumed ? await settings?.get(key).catch(() => undefined) : undefined;
-      const failed = (kept as { failed?: unknown } | undefined)?.failed;
+      const { failed, turn: of } = (kept ?? {}) as { failed?: unknown; turn?: unknown };
+      if (of !== turn) return;
       if (typeof failed !== "number" || !Number.isSafeInteger(failed) || failed < 1) return;
       count = failed;
       written = true;
@@ -56,7 +59,7 @@ export function lostStarts({ settings, runId, resumed, pausesMs = LOST_START_PAU
       count += 1;
       wait();
       written = true;
-      await settings?.put(key, { failed: count }).catch(() => undefined);
+      await settings?.put(key, { failed: count, ...(turn === undefined ? {} : { turn }) }).catch(() => undefined);
     },
     async done() {
       await earlier;
