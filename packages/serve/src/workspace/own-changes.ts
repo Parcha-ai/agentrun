@@ -142,10 +142,12 @@ export function ownChangesStore(store: FolderStore, had: Had, { look, create, em
   /** The size of another run's file at `path`, one this run never had or not as it had it; undefined where there is none. */
   const others = async (path: string): Promise<number | undefined> => {
     const known = had.files.get(path);
-    if (known !== undefined && known.size <= READ_TO_COMPARE && (await sameBytes(store, path, known, isGone)) !== false) return undefined;
+    const small = known !== undefined && known.size <= READ_TO_COMPARE;
+    if (small && (await sameBytes(store, path, known, isGone)) !== false) return undefined;
     const now = await look(path);
     if (now === undefined) return undefined;
-    if (known === undefined || known.size !== now.size) return now.size;
+    // Bytes that were read have the say, whatever a listing's word for them is.
+    if (known === undefined || small || known.size !== now.size) return now.size;
     if (known.mark !== undefined && known.mark === now.mark) return undefined;
     return (await sameBytes(store, path, known, isGone)) === false ? now.size : undefined;
   };

@@ -130,6 +130,18 @@ test("a save over another run's version keeps that one beside it, a new file of 
   assert.equal(on.at.get("new (another run's 2)").toString(), "theirs again");
 });
 
+test("a small file rewritten in place, its size and the listing's word for it as they were, stands beside the one the run saves", async () => {
+  const on = disk({ a: "one" });
+  on.markOf = () => "as it was";
+  const had = nothingHad();
+  const own = on.own(had);
+  await readAll(own, "a");
+  had.files.set("a", { ...had.files.get("a"), mark: "as it was" });
+  on.at.set("a", Buffer.from("two"));
+  assert.equal((await own.put("a", Buffer.from("mine"))).ok, true);
+  assert.deepEqual(on.bytes(), { a: "mine", "a (another run's)": "two" });
+});
+
 test("where the other version can't be kept, nothing is saved over it", async () => {
   const on = disk({ a: "one" });
   const own = on.own(nothingHad());
