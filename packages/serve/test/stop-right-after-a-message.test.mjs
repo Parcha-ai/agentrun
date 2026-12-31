@@ -1035,7 +1035,12 @@ for (const behind of [false, true]) test(`Codex: a person's stop, and its runner
   await on.next();
   if (!behind) assert.equal((await talk.api("POST", "/messages", { content: "say 3" })).status, 202);
   await talk.over("say 3");
-  assert.deepEqual([(await talk.asked()).filter((one) => one !== "drop 2"), await talk.posted()], [["say 1", "say 3"], posted + 1], "one request more, the message's");
+  const asked = await talk.asked();
+  // The message's own turn may be at work as the runner closes: the next runner then goes on with it, and asks for it again.
+  const again = behind && asked.length > 3 ? 1 : 0;
+  assert.deepEqual([asked, await talk.posted()], [["say 1", "drop 2", ...Array(1 + again).fill("say 3")], posted + 1 + again], "each request more is the message's");
+  assert.equal((await talk.texts("final_answer")).filter((text) => text === "On say 3: done.").length, 1, "answered once");
+  await settledOnce(talk);
 });
 
 /** The words of each message in the turn that Codex has on its thread, as the run's journal keeps it. */
