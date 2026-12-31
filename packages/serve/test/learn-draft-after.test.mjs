@@ -360,12 +360,20 @@ test("only agents whose tools read can call a draft", async t => {
   await store.agents.create({ id: "a", name: "Agent" }, { id: "initial", kind: "agentic", body: { instructions: "Answer." } });
   await landWorkflows(store, "a", [{ ...flow, description: "Answer.", workflow: JSON.parse(flow.workflow) }]);
   let revision = 0;
-  const offered = async body => {
+  const offered = async (body, start = {}) => {
     const revisionId = `rev-${++revision}`;
     await store.agents.addRevision({ id: revisionId, agentId: "a", kind: "agentic", body });
-    return toolFlowsFor({ store, revisionId, agentId: "a", log() {} }, { learning: EARLY }, [flow], {});
+    return toolFlowsFor({ store, revisionId, agentId: "a", runId: "run", log() {} }, { learning: EARLY, ...start }, [flow], {});
   };
   assert.deepEqual(await offered({ instructions: "Read.", tools: ["web_fetch"] }), [{ ...flow, draft: true }]);
-  for (const extra of [{ tools: ["email_send"] }, { tools: ["mcp:mail/send"] }, { computer: { kind: "desktop" } }])
+  assert.deepEqual(await offered({ instructions: "Read.", tools: ["web_fetch"] }, { defaultTools: ["browser"] }), [{ ...flow, draft: true }]);
+  for (const extra of [{ tools: ["email_send"] }, { tools: ["mcp:mail/send"] }, { tools: ["browser"] }, { tools: ["bash"] }, { tools: ["unknown"] }, { computer: { kind: "desktop" } }])
     assert.deepEqual(await offered({ instructions: "Work.", ...extra }), []);
+  const files = { instructions: "Save.", tools: ["write", "edit"] };
+  const diskId = "dsk-0123456789abcdef";
+  assert.deepEqual(await offered(files, { archilDisk: { kind: "agent", diskId } }), [{ ...flow, draft: true }]);
+  assert.deepEqual(await offered(files, { archilDisk: { kind: "workspace", diskId } }), []);
+  assert.deepEqual(await offered(files, { archilDisk: { kind: "launch", diskId } }), []);
+  await store.settings.put("archil.run.run", { kind: "workspace", region: "west", diskId });
+  assert.deepEqual(await offered(files), []);
 });

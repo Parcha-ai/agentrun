@@ -239,6 +239,8 @@ test("held by its check: the revise ask says the check's numbers and offers no '
   const prompt = compile.compilePrompt(ASK({ mode: "revise", workflow: "answer", current: "{\"v\":2}", held }));
   assert.match(prompt, /^One more turn: revise your learned workflow `answer`\.\nYour learned workflow `answer` does not run first: checked on 20 inputs of your last 20 completed runs, it answered 12 alone \(60\.0%, at least 80\.0% needed\), and 9 of those said what you said \(75\.0%, at least 90\.0% needed\)\./);
   assert.match(prompt, /make every call that acts/);
+  for (const text of [prompt, compile.compilePrompt(ASK({ mode: "new" }))])
+    assert.match(text, /Look again.*never answer from what earlier runs found/i);
   assert.doesNotMatch(prompt, /No change\./, "a held workflow stays held unchanged: no such answer offered");
   assert.equal(compile.askedForCompile(prompt), true);
   const plain = compile.compilePrompt(ASK({ mode: "revise", workflow: "answer", current: "{}", held: { workflow: "answer", digest: "0123456789abcdef", reason: "the check could not run" } }));

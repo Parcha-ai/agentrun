@@ -16,7 +16,7 @@ import { putLearning } from "./learn-support.mjs";
 import { schemaProblems } from "./schema-support.mjs";
 import { agent, follow, serve, withEnv } from "./support.mjs";
 import { outboxOf, PRIVATE_OK, receiver } from "./webhook-support.mjs";
-import { putPromotions } from "./learned-workflow-seed-support.mjs";
+import { currentDigest, putPromotions } from "./learned-workflow-seed-support.mjs";
 
 /** The faux model at $100 per million output tokens, 400 a request: every model request costs $0.04. */
 const PRICED = new URL("./fixtures/faux-workflow-priced.mjs", import.meta.url).pathname;
@@ -54,7 +54,7 @@ async function world(t, learning, tools = [], options = {}) {
   assert.equal((await api("POST", "/agents", agent("source", { learning, tools }))).status, 201);
   const files = { "workflows/answer/workflow.json": TEXT, "workflows/answer/README.md": "---\nname: answer\ndescription: Answers a question as a number; use when the person asks for the answer\n---\n" };
   const main = await putLearning(store, "source", files);
-  await putPromotions(store, "source", [{ workflow: "answer", digest: DIGEST, at: new Date().toISOString(), decided: "promote", reason: "checked: promoted", check: { compile_after: 5, agree_min: 0.8, alone_min: 0.7, attempt: 1, n: 5, agreed: 5, alone: 5, of: [] }, commit: main }]);
+  await putPromotions(store, "source", [{ workflow: "answer", digest: DIGEST, agent_digest: await currentDigest(store, "source"), at: new Date().toISOString(), decided: "promote", reason: "checked: promoted", check: { compile_after: 5, agree_min: 0.8, alone_min: 0.7, attempt: 1, n: 5, agreed: 5, alone: 5, of: [] }, commit: main }]);
   const doc = await (await fetch(`${baseUrl}/openapi.json`)).json();
   const meets = (path, value, method = "get", status = "200") => assert.deepEqual(schemaProblems(doc, doc.paths[path][method].responses[status].content["application/json"].schema, value), [], `${path}: ${JSON.stringify(value)}`);
   /** Starts a run of `input` that learns nothing new (`use`) and follows it to its end. */

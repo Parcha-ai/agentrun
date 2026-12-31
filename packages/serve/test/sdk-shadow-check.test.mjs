@@ -689,3 +689,25 @@ test('a native action holds the draft even when the shadow skips a different cal
   assert.equal(record.decided, 'hold');
   assert.match(record.reason, /status/);
 });
+
+test('a connected start remembers each checked definition for the same workflow text', async t => {
+  const server = await setup(t, 'eve', true, { compile_after: 2 });
+  const definitions = ['Summarize.', 'Explain.', 'Report.'];
+  const runs = new Map(definitions.map(text => [text, []]));
+  for (let turn = 0; turn < 9; turn++) {
+    const instructions = definitions[turn % definitions.length];
+    const receipt = await server.start(`start-${turn}`, TASK, { instructions });
+    const own = runs.get(instructions);
+    if (own.length === 2) {
+      assert.equal(receipt.learning.check, undefined);
+      await cancel(server, receipt);
+      continue;
+    }
+    assert.equal(receipt.learning.check?.digest, DIGEST);
+    own.unshift(receipt.run_id);
+    await finish(server, receipt, report(receipt));
+    const record = await server.latest(flow.name);
+    assert.equal(record.decided, own.length === 2 ? 'promote' : 'replaying');
+    assert.deepEqual(record.check.turns?.of ?? record.check.of, own);
+  }
+});

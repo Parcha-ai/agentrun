@@ -248,8 +248,8 @@ const OWN_PAGE_GROWTH = 4;
 /** The agent's newest `n` runs that `keep` keeps (of those the store lists by `listed`: e.g. only ended, not archived,
  *  or only one caller's, run-caller.ts), newest first, picked before anything else limits them: runs it does not keep,
  *  however many, never push them out of the read (it reads more of the agent's runs until it has `n`, or there are no
- *  more). Only runs on no named disk: a run on one learns nothing (learn/learning-of.ts), so learning never reads it. */
-export async function lastRunsOf(store: Pick<Store, "runs">, agentId: string, n: number, keep: (row: RunRow) => boolean, listed: { readonly state?: "ended"; readonly archived?: false; readonly caller?: string } = {}, read?: (row: RunRow) => Promise<boolean>): Promise<RunRow[]> {
+ *  more). A recheck at a start stops after the first page (firstPageOnly). Only runs on no named disk: a run on one learns nothing (learn/learning-of.ts), so learning never reads it. */
+export async function lastRunsOf(store: Pick<Store, "runs">, agentId: string, n: number, keep: (row: RunRow) => boolean, { firstPageOnly, ...listed }: { readonly state?: "ended"; readonly archived?: false; readonly caller?: string; readonly firstPageOnly?: boolean } = {}, read?: (row: RunRow) => Promise<boolean>): Promise<RunRow[]> {
   // `read`: a second test that reads the store, asked only of a row `keep` kept, in order, until `n` are found, and once
   // a row however many pages are read.
   const asked = new Map<string, Promise<boolean>>();
@@ -266,7 +266,7 @@ export async function lastRunsOf(store: Pick<Store, "runs">, agentId: string, n:
       }
       found.push(row);
     }
-    if (found.length >= n || page.length < limit) return found;
+    if (firstPageOnly || found.length >= n || page.length < limit) return found;
   }
 }
 
@@ -318,7 +318,7 @@ export async function sinceReset(store: Pick<Store, "runs" | "settings">, agentI
  *  run's own learning reads them; none when it is null (a run no caller started reads no other run); undefined: every
  *  caller's (an agent-wide count). `upTo`: only the runs started at or before it (a run's receipt counts the runs up to
  *  its own, so it reads the same however many runs came after). */
-export const lastOwnRuns = async (store: Pick<Store, "runs" | "settings">, agentId: string, n: number, exceptRunId?: string, caller?: string | null, upTo?: { readonly startedAt: number }, launchKept?: (body: unknown, row: RunRow) => boolean | Promise<boolean>): Promise<RunRow[]> => {
+export const lastOwnRuns = async (store: Pick<Store, "runs" | "settings">, agentId: string, n: number, exceptRunId?: string, caller?: string | null, upTo?: { readonly startedAt: number }, launchKept?: (body: unknown) => boolean): Promise<RunRow[]> => {
   if (caller === null) return [];
   const since = await sinceReset(store, agentId);
   const before = (row: RunRow) => upTo === undefined || row.startedAt <= upTo.startedAt;
@@ -329,7 +329,7 @@ export const lastOwnRuns = async (store: Pick<Store, "runs" | "settings">, agent
     ? async (row: RunRow) => !(await deniedAtStart(store, row.id))
     : async (row: RunRow) => {
       const body = await store.runs.launch(row.id).then((one) => one.body, (error: unknown) => (error instanceof StoreLaunchMissing ? undefined : Promise.reject(error)));
-      return body === undefined || (!deniedInLaunch(body) && await launchKept(body, row));
+      return body === undefined || (!deniedInLaunch(body) && launchKept(body));
     };
   return lastRunsOf(store, agentId, n, (row) => row.id !== exceptRunId && agentRun(row) && row.archivedAt === null && !row.importedFrom && since(row) && before(row), { state: "ended", archived: false, ...(caller !== undefined ? { caller } : {}) }, read);
 };
@@ -578,7 +578,6 @@ export function compilePrompt(ask: CompileAsk): string {
     : [
         `${COMPILE_OPENS.revise} \`${ask.workflow}\`.`,
         heldLine(ask.workflow, ask.held),
-        "When you answer, make every call that acts on the user's behalf, with the same arguments and as many times as the job requires. Never leave one out.",
         // A hold with no replay checked (`n` 0: a connected agent's, on give-backs, runner/promotion.ts SDK_CHECK_RELEASES)
         // spends no recompile and revises at a first compile's cadence; two failed revise drafts stop it. Its check keeps
         // the native turns checked before it was held, and their disagreements.
@@ -607,6 +606,8 @@ export function compilePrompt(ask: CompileAsk): string {
       ];
   return [
     ...why,
+    "When you answer, make every call that acts on the user's behalf, with the same arguments and as many times as the job requires. Never leave one out.",
+    "Look again with each tool the agent used to gather information. Never answer from what earlier runs found.",
     ...(sdk ? [SDK_WORKFLOW_SELECTION, SDK_WORKFLOW_APPLICABILITY] : []),
     "Use no tool in this turn.",
     "",

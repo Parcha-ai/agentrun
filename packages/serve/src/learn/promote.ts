@@ -70,7 +70,7 @@ export interface ReplayScore {
 }
 
 /** Change the version whenever the evidence needed to serve changes. */
-const checkedDigest = (definition: unknown) => createHash("sha256").update(canonical({ rule: 1, definition })).digest("hex");
+const checkedDigest = (definition: unknown) => createHash("sha256").update(canonical({ rule: 2, definition })).digest("hex");
 
 export function agentDigest(revision: Pick<RevisionRow, "body" | "skills" | "mcpPin">): string {
   const body = revision.body as AgenticBody;

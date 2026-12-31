@@ -152,7 +152,7 @@ test("a read joining another's in-flight read runs it again the moment that one 
   assert.equal(await first, "LATE", "the cut starter still settles for its own caller");
 });
 
-test("replay counts equal actions separately and ignores reads, errors and refusals", async () => {
+test("replay counts equal actions separately and ignores errors and refusals", async () => {
   const send = { name: "mcp:mail/send", args: { to: "inbox" }, text: "sent" };
   const recorded = recordedCalls(journal([
     { ...send, id: "first" }, { ...send, id: "second" },
@@ -162,6 +162,8 @@ test("replay counts equal actions separately and ignores reads, errors and refus
   const replay = replayCalls(new Map(structuredClone([...recorded])), name => toolClassOf(name, () => ({})), new Map([["mcp__mail__send", send.name]]));
   const call = () => replay.call({ tool: send.name, label: "send" }, send.args, assert.fail);
   await call();
+  assert.ok(replay.actions.missing.includes("web_fetch"));
+  await replay.call({ tool: "web_fetch", label: "fetch" }, { url: "another" }, async () => ({}));
   assert.deepEqual(replay.actions.missing, [send.name, "computer_click"]);
   await call();
   assert.deepEqual(replay.actions.missing, ["computer_click"]);

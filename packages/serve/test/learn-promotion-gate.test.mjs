@@ -101,7 +101,7 @@ async function replayStoreOf({ graded = 6, rows: given = [], records = [], newes
     command: async (runId, command) => (commands.push([runId, command.kind]), { id: `c-${commands.length}`, runId, ...command }),
   };
   const logs = [];
-  const gateOf = (now = Date.now) => promotionGate({ store, shown: async () => secretsShown([]), agentId: "a", runId: "now", revisionId: "rev", launch: { input: { question: "Now" }, title: "", place: { mode: "runner" }, caller: CALLER, learning: LEARNING }, context: ctx, log: (line) => logs.push(line), now, ...(newest ? { newest: typeof newest === "function" ? newest : async () => newest } : {}), ...(champion ? { champion } : {}) });
+  const gateOf = (now = Date.now, revisionId = "rev") => promotionGate({ store, shown: async () => secretsShown([]), agentId: "a", runId: "now", revisionId, launch: { input: { question: "Now" }, title: "", place: { mode: "runner" }, caller: CALLER, learning: LEARNING }, context: ctx, log: (line) => logs.push(line), now, ...(newest ? { newest: typeof newest === "function" ? newest : async () => newest } : {}), ...(champion ? { champion } : {}) });
   return { learning, created, commands, logs, gateOf, rows, launches, store };
 }
 
@@ -562,10 +562,93 @@ test("an unreadable revision leaves both paths to the agent", async () => {
 test("an unreadable journal differs from a recording with no actions", async () => {
   const { replayRecordedFor, replayCallsOver } = await import("../dist/runner/promotion.js");
   const store = { readJournal() { throw new Error("unavailable"); }, mcp: { pin: async () => undefined },
+    runs: { launch: async () => ({ body: { input: {}, title: "", place: { mode: "runner" } } }) },
     agents: { revision: async id => ({ body: { tools: [id] } }) } };
   for (const tool of ["email_send", "web_search"]) {
     const recording = await replayRecordedFor(store, { replay: { of: "prior" } }, ctx, tool);
     const calls = await replayCallsOver(store, "replay", recording);
     assert.equal(!!calls.actions.unreadable, tool === "email_send");
   }
+});
+
+async function recheckOf(t, saves) {
+  const flow = { name: "answer", workflow: flowOf() }, digest = workflowDigest(flow);
+  const w = await replayStoreOf({ graded: 0, records: [{ workflow: flow.name, digest, at: new Date(0).toISOString(), decided: "promote", reason: "Checked." }] });
+  const { store } = await storeOn(t);
+  for (const id of ["first", "second", "third"]) {
+    const revision = { id, kind: "agentic", body: { instructions: `Use the ${id} format.`, learning: { draft_after: 1, serve_after: 2 } } };
+    if (id === "first") await store.agents.create({ id: "a", name: "Agent" }, revision);
+    else await store.agents.addRevision({ ...revision, agentId: "a" });
+  }
+  w.store.agents = store.agents;
+  const add = (revisionId) => {
+    const id = `input-${w.rows.size}`;
+    w.rows.set(id, { id, revisionId, state: "ended", metrics: { path: "agent" }, archivedAt: null });
+    w.launches.set(id, { input: { question: "Ready?" }, title: "Ready", place: { mode: "runner" }, caller: CALLER, learning: LEARNING });
+    return id;
+  };
+  for (const id of saves) add(id);
+  const claim = (id = "first") => w.gateOf(Date.now, id)(flow, digest);
+  return { ...w, claim, add, digest, latest: async () => (await promotionsOf(w.learning, "a")).at(-1) };
+}
+
+test("a recheck reads at most one page on every start with older definitions", async t => {
+  const w = await recheckOf(t, ["first", "first", ...Array(500).fill("second")]);
+  const { launch, list } = w.store.runs;
+  for (let turn = 0; turn < 3; turn++) {
+    let reads = 0;
+    const limits = [];
+    w.store.runs.launch = id => { reads++; return launch(id); };
+    w.store.runs.list = query => { limits.push(query.limit); return list(query); };
+    assert.equal(await w.claim(), undefined);
+    assert.ok(reads <= 200, `${reads} launches read`);
+    assert.deepEqual(limits, [200]);
+    assert.equal(w.created.length, 0);
+  }
+});
+
+test("a recheck fills its window past a run with files", async t => {
+  const w = await recheckOf(t, ["first", "first", "first"]);
+  w.launches.get("input-1").files = ["upload"];
+  await w.claim();
+  assert.deepEqual((await w.latest()).inputs, ["input-2", "input-0"], w.logs.join("\n"));
+});
+
+test("a waiting recheck logs the number of fitting independent inputs", async t => {
+  const w = await recheckOf(t, ["first", "first", "first", "first"]);
+  w.launches.get("input-1").input = { unrelated: true };
+  w.rows.get("input-2").metrics.workflow_calls = [{ workflow: "answer", digest: w.digest, caller: "agent", outcome: "answered", usd: 0 }];
+  w.launches.get("input-3").files = ["upload"];
+  await w.claim();
+  assert.equal(w.created.length, 0);
+  assert.equal(w.logs.filter(line => /1 of 2 fitting inputs/.test(line)).length, 1, w.logs.join("\n"));
+  w.add("first");
+  await w.claim();
+  assert.deepEqual((await w.latest()).inputs, ["input-4", "input-0"]);
+});
+
+test("thirty alternating starts check each of three definitions once on its own full window", async t => {
+  const w = await recheckOf(t, []);
+  const saves = ["first", "second", "third"];
+  const inputs = new Map(saves.map(id => [id, []]));
+  const checked = [];
+  for (let turn = 0; turn < 30; turn++) {
+    const id = saves[turn % saves.length];
+    const own = inputs.get(id);
+    const served = await w.claim(id);
+    const record = await w.latest();
+    const expected = agentDigest(await w.store.agents.revision(id));
+    if (served) assert.equal(record.agent_digest, expected);
+    if (record.decided === "replaying") {
+      assert.equal(own.length >= 2, true);
+      assert.equal(record.agent_digest, expected);
+      assert.deepEqual(record.inputs, own.slice(-2).reverse());
+      checked.push(id);
+      // Finish this reservation successfully before the next claim.
+      await recordPromotion(w.learning, "a", { ...record, decided: "promote", reason: "Checked." }, was => was.replay_id === record.replay_id);
+    }
+    if (!served) own.push(w.add(id));
+  }
+  assert.deepEqual(checked, saves);
+  assert.equal(w.created.length, 6);
 });

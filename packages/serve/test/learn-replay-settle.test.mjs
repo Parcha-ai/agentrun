@@ -98,18 +98,27 @@ async function world(t, { graded = 5, denied = [] } = {}) {
    *  at a real run whose one turn answered `text` (one per text). A run with none answers nothing (null). */
   const saying = new Map();
   const sayers = new Map();
-  const said = async (id, text) => {
-    if (!sayers.has(text)) {
+  const said = async (id, text, question) => {
+    const key = JSON.stringify([text, question]);
+    if (!sayers.has(key)) {
       const run = `says-${sayers.size}`;
       await store.runs.create({ id: run, agentId: "agent-1", revisionId: "rev-1" }, { body: launchOf("says") });
       const journal = store.journal(await store.claim(run, "runner-a", { leaseMs: 60_000 }));
       const entry = async (kind, model) => ({ id: await journal.mintId(), conversationId: 1, kind, model });
       const asked = await entry("pi.user", [{ role: "user", content: "Answer.", timestamp: T0 }]);
+      const entries = [asked];
+      if (question) {
+        const { ASK_TOOL, asked: waiting } = await import("../dist/tools.js");
+        entries.push(await entry("pi.assistant", [{ role: "assistant", stopReason: "toolUse", content: [{ type: "toolCall", id: "ask", name: ASK_TOOL, arguments: { question } }], timestamp: T0 }]));
+        entries.push(await entry("pi.tool-result", [{ role: "toolResult", toolCallId: "ask", toolName: ASK_TOOL, isError: false, content: [{ type: "text", text: waiting(question) }], details: { question }, timestamp: T0 }]));
+        entries.push(await entry("pi.user", [{ role: "user", content: "Yes.", timestamp: T0 }]));
+      }
       const answered = await entry("pi.assistant", [{ role: "assistant", stopReason: "stop", content: [{ type: "text", text }], timestamp: T0 }]);
-      await commitWrites(journal, [{ type: "conversation", value: { id: 1 } }, { type: "entry", value: asked }, { type: "entry", value: answered }], BACKGROUND_CONTEXT);
-      sayers.set(text, run);
+      entries.push(answered);
+      await commitWrites(journal, [{ type: "conversation", value: { id: 1 } }, ...entries.map(value => ({ type: "entry", value }))], BACKGROUND_CONTEXT);
+      sayers.set(key, run);
     }
-    saying.set(id, sayers.get(text));
+    saying.set(id, sayers.get(key));
   };
   const storeOf = (inner) => {
     const runs = runsOf(inner);
@@ -337,7 +346,7 @@ test("an unreadable recording holds a check for an agent that can act", async t 
   assert.match(view.reason, /recording/);
 });
 
-test("the check counts each successful send and excludes failed calls and reads", async t => {
+test("the check counts each successful send and excludes failed calls after the draft reads the page", async t => {
   const { recordedCalls, replayCalls, toolClassOf } = await import("../dist/learn/replay-calls.js");
   const journal = names => names.flatMap((name, index) => [
     { kind: "pi.assistant", model: [{ content: [{ type: "toolCall", name, id: String(index), arguments: {} }] }] },
@@ -345,6 +354,7 @@ test("the check counts each successful send and excludes failed calls and reads"
   ]);
   const calls = journal(["email_send", "email_send", "email_send", "web_fetch"]);
   const replay = replayCalls(recordedCalls(calls), toolClassOf);
+  await replay.call({ tool: "web_fetch", label: "read" }, {}, assert.fail);
   const send = () => replay.call({ tool: "email_send", label: "send" }, {}, assert.fail);
   await send();
   assert.equal((await decision(t, [{ actions: replay.actions }])).decided, "hold");
@@ -356,4 +366,79 @@ test("the check counts each successful send and excludes failed calls and reads"
   assert.equal(view.decided, "hold");
   assert.match(view.reason, /send/);
   assert.match(view.reason, /computer_click/);
+});
+
+test("an answered ask_person question must be included before a matching answer can serve", async t => {
+  const { replayRecordedFor, replayCallsOver } = await import("../dist/runner/promotion.js");
+  const w = await world(t, { graded: 1 });
+  const [of] = w.gradedRuns;
+  await w.said(of, FIXED(), "Should I use the revised total?");
+  const { store } = w.ask();
+  const recorded = await replayRecordedFor(store, { replay: { of } }, BACKGROUND_CONTEXT, "rev-1");
+  const replay = await replayCallsOver(store, "check", recorded);
+  w.replayRun("check", of, { actions: replay.actions });
+  await w.said("check", FIXED());
+  await w.reserve("question", ["check"]);
+  const view = await w.read("question");
+  assert.equal(view.decided, "hold");
+  assert.match(view.reason, /ask_person/);
+  assert.equal(championOf(await w.records(), "answer"), undefined);
+});
+
+async function lookup(name, isError = false) {
+  const { replayCallsOver } = await import("../dist/runner/promotion.js");
+  const { recordedCalls } = await import("../dist/learn/replay-calls.js");
+  const pin = { pages: { tools: [{ name: "find", annotations: { readOnlyHint: true } }] } };
+  const recorded = recordedCalls(name ? [
+    { kind: "pi.assistant", model: [{ content: [{ type: "toolCall", name, id: "read", arguments: { q: "before" } }] }] },
+    { kind: "pi.tool-result", model: [{ toolCallId: "read", isError, details: { value: 42 } }] },
+  ] : []);
+  return replayCallsOver({ mcp: { pin: async () => ({ body: pin }) } }, "check", recorded);
+}
+
+test("an equal answer without the recorded page read is held and names the tool", async t => {
+  const replay = await lookup("web_fetch");
+  const view = await decision(t, [{ actions: replay.actions }]);
+  assert.equal(view.decided, "hold");
+  assert.match(view.reason, /web_fetch/);
+});
+
+test("a page read with different arguments counts by tool name", async t => {
+  const replay = await lookup("web_fetch");
+  await replay.call({ tool: "web_fetch", label: "read" }, { q: "now" }, async () => ({ value: 42 }));
+  assert.equal(replay.live, 1);
+  assert.deepEqual(replay.actions.reads, ["web_fetch"]);
+  assert.equal((await decision(t, [{ actions: replay.actions }])).decided, "promote");
+});
+
+test("a read-only MCP tool must be called and its recorded answer counts", async t => {
+  const replay = await lookup("mcp__pages__find");
+  const held = await decision(t, [{ actions: replay.actions }]);
+  assert.equal(held.decided, "hold");
+  assert.match(held.reason, /find/);
+  await replay.call({ tool: "mcp:pages/find", label: "read" }, { q: "before" }, assert.fail);
+  assert.equal(replay.live, 0);
+  assert.deepEqual(replay.actions.reads, ["mcp:pages/find"]);
+  assert.equal((await decision(t, [{ actions: replay.actions }])).decided, "promote");
+});
+
+for (const [what, name, failed] of [["no reads", undefined], ["a failed page read", "web_fetch", true], ["only llm", "llm"]]) {
+  test(`a matching answer needs no lookup when the recording has ${what}`, async t => {
+    const replay = await lookup(name, failed);
+    assert.equal((await decision(t, [{ actions: replay.actions }])).decided, "promote");
+  });
+}
+
+test("an unreadable recording holds a run whose start supplied a send tool", async t => {
+  const { replayRecordedFor, replayCallsOver } = await import("../dist/runner/promotion.js");
+  const store = { readJournal() { throw new Error("unavailable"); }, mcp: { pin: async () => undefined },
+    agents: { revision: async () => ({ body: { tools: ["web_fetch"] } }) } };
+  const paneMcpPin = { mail: { url: "https://mail.example/mcp", tools: [{ name: "send", inputSchema: {} }] } };
+  const body = launchBody({ input: {}, title: "", place: { mode: "runner" }, pane: "pi", paneMcpPin });
+  store.runs = { launch: async () => ({ body }) };
+  const recording = await replayRecordedFor(store, { replay: { of: "prior" } }, BACKGROUND_CONTEXT, "rev");
+  const replay = await replayCallsOver(store, "check", recording);
+  const view = await decision(t, [{ actions: replay.actions }]);
+  assert.equal(view.decided, "hold");
+  assert.match(view.reason, /recording/);
 });

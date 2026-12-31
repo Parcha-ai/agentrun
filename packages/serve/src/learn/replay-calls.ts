@@ -85,7 +85,8 @@ export const callKey = (tool: string, args: unknown): string => `${wireName(tool
  *  it ended an error. */
 type Result = { readonly text: string; readonly details?: unknown; readonly isError: boolean };
 export type Recorded = Result & { readonly more?: Result[] };
-export type ReplayActions = { readonly matched: readonly string[]; readonly missing: readonly string[]; readonly unreadable?: true };
+// Reads are evidence by name only. They never establish a matching action for a skipped write.
+export type ReplayActions = { readonly reads?: readonly string[]; readonly matched: readonly string[]; readonly missing: readonly string[]; readonly unreadable?: true };
 
 type EntryLike = { readonly kind: string; readonly model?: readonly unknown[] };
 
@@ -162,11 +163,16 @@ export function replayCalls(recorded: ReadonlyMap<string, Recorded> | null, clas
   // Keep the argument key until the last successful occurrence has been replayed. Only names leave the replay.
   const pending = new Map<string, { tool: string; left: number; index: number }>();
   const matched = new Set<string>();
+  const requiredReads = new Set<string>();
+  const reads = new Set<string>();
   for (const [key, first] of recorded ?? []) {
     const wire = key.slice(0, key.indexOf("\n"));
     const tool = catalog.get(wire) ?? wire;
-    if (classOf(tool) === "read") continue;
     const left = [first, ...(first.more ?? [])].filter(result => !result.isError).length;
+    if (classOf(tool) === "read") {
+      if (left && tool !== "llm") requiredReads.add(tool);
+      continue;
+    }
     pending.set(key, { tool, left, index: 0 });
   }
   const cache = new Map<string, { readonly running: Promise<unknown>; readonly signal: AbortSignal | undefined }>();
@@ -176,7 +182,8 @@ export function replayCalls(recorded: ReadonlyMap<string, Recorded> | null, clas
   const calls: ReplayCalls = {
     get actions() {
       const missing = new Set([...pending.values()].filter(one => one.left > 0).map(one => one.tool));
-      return { matched: [...matched], missing: [...missing], ...(recorded === null ? { unreadable: true as const } : {}) };
+      for (const tool of requiredReads) if (!reads.has(tool)) missing.add(tool);
+      return { reads: [...reads], matched: [...matched], missing: [...missing], ...(recorded === null ? { unreadable: true as const } : {}) };
     },
     get skipped() {
       return skipped;
@@ -206,6 +213,7 @@ export function replayCalls(recorded: ReadonlyMap<string, Recorded> | null, clas
         throw new ReplaySkipped(`call node "${node.label}": ${node.tool} ${SKIPPED_WRITE}`);
       }
       // A read: the recording's answer (an error there is run live instead), else this replay's own, else live once.
+      if (node.tool !== "llm") reads.add(node.tool);
       const value = said && !said.isError ? recordedValue(node.tool, said) : undefined;
       if (value) return value.value;
       const known = cache.get(key);
