@@ -1978,7 +1978,7 @@ export function buildToolHost(opts: {
   readonly redact: HeldRedact;
   /** The run's launch (its trigger and origin, as the email tools read them, and whether a raise will come to it, as the
    *  browser reads it: RunLaunch.raises) and its agent's own tool settings. */
-  readonly launch?: Pick<RunLaunch, "trigger" | "inputOrigin" | "raises" | "browserSends">;
+  readonly launch?: Pick<RunLaunch, "trigger" | "inputOrigin" | "raises" | "browserSends" | "teamBounds">;
   readonly toolSettings?: unknown;
   /** The run's template eval fakes, where the eval's own runner gives them (AdapterSpecDeps.evalFakes). */
   readonly fakes?: EvalFakes;
@@ -1994,6 +1994,7 @@ export function buildToolHost(opts: {
   const { root, claim, run, life, liveAt } = opts;
   const { web, now, email } = opts.fakes ?? {};
   return {
+    ...(opts.launch?.teamBounds ? { teamBounds: opts.launch.teamBounds } : {}),
     ...(web ? { web } : {}),
     ...(now ? { now } : {}),
     ...(email ? { emailFake: email } : {}),
