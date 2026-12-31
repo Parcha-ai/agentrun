@@ -205,7 +205,7 @@ export async function takeKept(deps: Deps, launch: ClaimLaunch, specOf: Computer
     if (current.provider !== entry.id || current.hosted !== hosted || JSON.stringify(current.network) !== JSON.stringify(spec.network)) return no("The kept computer has a different network or host.");
     const limit = hosted ? current.latest : Math.min(latest, current.made_at + DAY);
     // A longer request goes to the host on renewal. Reuse alone grants no more time.
-    const granted = hosted ? Math.max(floor, current.paid_to) : limit;
+    const granted = hosted ? Math.max(floor, current.until, current.paid_to) : limit;
     row = { ...current, message_id: undefined, wake_id: undefined, ...turn, call_id, caller, active, because: request.because,
       latest: limit, requested: until, until: Math.min(until, limit, granted), paid_to: hosted ? current.paid_to : limit };
     if (!await settings.replaceIf(key(run), current, row)) return no(busy);

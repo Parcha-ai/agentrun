@@ -8510,6 +8510,7 @@ class Run(_RunRequired, total=False):
     recordings: list[RunRecordingsItem]
     input: dict[str, Any] | None
     file_ids: list[str]
+    one_file_system: str
     not_exportable: str
     warnings: list[InputIssue]
     claim: RunClaim | None

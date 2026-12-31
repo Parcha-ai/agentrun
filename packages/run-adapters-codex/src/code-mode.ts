@@ -388,7 +388,35 @@ export function codeMode(deps: CodeModeDeps) {
   // recovery ran or found cut off, failed as the recovery recorded (RECOVERED_END_STREAM).
   const readLine = (line: string): void => {
     const said = scripts.note(line);
-    if (!said) return;
+    if (!said) {
+      // A notification shares the exec's id but is neither its status nor a wait's answer.
+      if (deps.ownCalls?.scriptPart && line.includes("_call_output")) {
+        const entry = parseLine(line);
+        const item = entry?.payload;
+        if (entry?.type === "response_item" && typeof item?.call_id === "string" && scripts.isScriptOutput(item.call_id, item)) {
+          deps.ownCalls.scriptPart(undefined, item.call_id, "extra");
+        }
+      }
+      return;
+    }
+    // The recorded row ends once, with only the final output. Report each live answer separately,
+    // before the record flattens images or replaces a recovered answer with its display text.
+    if (deps.ownCalls?.scriptPart) {
+      const item = parseLine(line)?.payload;
+      if (typeof item?.call_id === "string") {
+        if (said.kind === "opened" || said.kind === "waiting") deps.ownCalls.scriptPart(said.exec, item.call_id, "start");
+        else {
+          const output = item.output;
+          const replaced = said.kind === "finished" && (said.unclear !== undefined || said.output === LOST_SCRIPT);
+          let bytes: number | undefined;
+          if (typeof output === "string") bytes = Buffer.byteLength(output);
+          else if (Array.isArray(output) && output.length && output.every((part) => part?.type === "input_text" && typeof part.text === "string")) {
+            bytes = output.reduce((sum, part) => sum + Buffer.byteLength(part.text), 0);
+          }
+          deps.ownCalls.scriptPart(said.exec, item.call_id, replaced || bytes === undefined ? {} : { bytes });
+        }
+      }
+    }
     // Codex waits on the host from an exec's line or a wait's on its cell, until an output answers it.
     awaited = said.kind === "opened" || said.kind === "waiting" ? { exec: said.exec, yieldMs: said.yieldMs } : awaited?.exec === said.exec ? undefined : awaited;
     watch();
@@ -416,6 +444,8 @@ export function codeMode(deps: CodeModeDeps) {
   machine.onWords?.((id) => void toCome.add(id));
   machine.onAnswer?.((exec) => {
     if (exec === undefined || !deps.ownCalls) return;
+    // The proxy can see the call before the rollout does, even for a script that uses no host tool.
+    deps.ownCalls.scriptPart?.(exec, exec, "start");
     unanswered.set(exec, machine.announcedInput?.(exec));
     if (toCome.size) wordsBefore.set(exec, new Set(toCome));
   });

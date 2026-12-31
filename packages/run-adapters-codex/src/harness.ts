@@ -60,7 +60,7 @@ import {
   endsTurn,
   isRolloutPath,
   isSessionMeta,
-  parseLine,
+  RolloutMirror,
   type RolloutCall,
   type RolloutSummary,
   rolloutPathIn,
@@ -1059,6 +1059,19 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
       // The rollout, mirrored line by line: every ROLLOUT_LOOK_MS while lines arrive
       // (group commit keeps that to a batch or so), and at every barrier
       // (a tool call, a turn's end), where it is drained (`SYNC`) and flushed.
+      const rollout = new RolloutMirror((line, client) => {
+        // Scope the receipt to this line so a reused client id never drops a message.
+        journal.append(stream, line, client ? { id: `${stream}:${journal.length(stream)}:${client}` } : {});
+        const id = callIdOf(line);
+        if (id) logged.add(id);
+        callLine.wrote(line);
+        children?.readLine(line);
+        if (endsTurn(line)) turnEnds++;
+      });
+      const flushPending = () => {
+        rollout.flush();
+        children?.flushPending();
+      };
       /** What Codex wrote to its rollout since the last read, into the journal. `closing`: a drive a stop halted keeps its
        *  last lines on the session's close checkpoint (finalMirror), where the drive's own writes are over. */
       const mirror = (closing = false) => {
@@ -1071,19 +1084,8 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
           return;
         }
         if (fresh.some(Boolean)) heard('rollout line');
-        for (const [i, line] of fresh.entries()) {
-          if (!line) continue;
-          // The item and its receipt can land in different journal commits even when read together.
-          // Keep the receipt's id on the item's record too. Scope the record id to this line, so the
-          // journal never drops a line when a client reuses an id.
-          const client = userReceipt(line, fresh[i + 1]);
-          journal.append(stream, line, client ? { id: `${stream}:${journal.length(stream)}:${client}` } : {});
-          const id = callIdOf(line);
-          if (id) logged.add(id);
-          callLine.wrote(line);
-          children?.readLine(line);
-          if (endsTurn(line)) turnEnds++;
-        }
+        rollout.push(fresh);
+        if (closing) rollout.flush();
       };
       /** A halted drive's last rollout lines (mirror's `closing`), each step bounded by FINAL_MIRROR_MS: never more than that
        *  holds the stop. Lines it can't keep are said, and left as before (the next drive resumes from what is kept). */
@@ -1097,6 +1099,7 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
           const ended = options.attach?.stoppedTurn?.();
           if (ended) journal.append(QUESTION_STREAM, ended);
           await bound(children?.syncAll() ?? Promise.resolve());
+          children?.flushPending();
           await bound(journal.flush());
           // A host call whose line Codex wrote before the stop, never asked of the host (no intent in the log): the person
           // stopped it. Answered as not run in the thread the next drive resumes, so that drive never runs it (as it runs a
@@ -1987,6 +1990,7 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
           for (const said of words) journal.message(hostNoteEntry(said));
           await guard(rpc.request('thread/inject_items', { threadId, items: words.map((said) => ({ type: 'message', role: 'user', content: [{ type: 'input_text', text: hostNoteText(said) }] })) }));
           await guard(synced());
+          rollout.flush();
           await guard(journal.flush());
           await guard(options.hostNotes!.told(words));
         }
@@ -2029,6 +2033,8 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
           await guard(synced());
           if (turnEnds < endsBefore + Math.max(1, t.ends)) await sleep(100);
         }
+        // The end line itself may never arrive.
+        flushPending();
         // The last rollout lines can start a script's end while its opening row is still being written.
         await guard(Promise.all([code.waitForEnds(), children?.waitForEnds()]));
         const said = takeSaid(t);
@@ -2348,6 +2354,7 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
         const live = <T>(p: Promise<T>): Promise<T> => Promise.race([p, stopped, lost]);
         await live(synced());
         await live(children?.syncAll() ?? Promise.resolve());
+        flushPending();
         await live(journal.flush());
       }
     } finally {
@@ -2464,16 +2471,6 @@ export const RECOVER_PREFIX = 'recover:';
 /** The client id a recovery note's turn is sent with. */
 export function recoveryClientId(n: number, carried: readonly Submission[]): string {
   return `${RECOVER_PREFIX}${n}${carried.length ? `:${carried.map((s) => s.id).join(',')}` : ''}`;
-}
-
-function userReceipt(line: string, next: string | undefined): string | undefined {
-  if (!next?.includes('client_id')) return;
-  const message = parseLine(line);
-  if (message?.type !== 'response_item' || message.payload?.type !== 'message' || message.payload.role !== 'user') return;
-  const receipt = parseLine(next);
-  if (receipt?.type !== 'event_msg' || receipt.payload?.type !== 'item_completed') return;
-  const item = receipt.payload.item as { type?: unknown; client_id?: unknown } | undefined;
-  if (item?.type === 'UserMessage' && typeof item.client_id === 'string') return item.client_id;
 }
 
 /** Only a receipt for this submission (possibly carried on a recovery turn) proves delivery.

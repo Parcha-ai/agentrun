@@ -15,11 +15,14 @@ import { inspect } from "node:util";
 import type { PlanRefusal } from "@parcha/agentrun-kernel";
 import { CredentialUnavailable } from "@parcha/agentrun-kernel/host";
 import { holdSecret } from "./secrets.js";
+import { planOf } from "./chatgpt-plan-of.js";
 import { registerSecretPage, registerSecretWrite } from "./secret-writes.js";
 import { putSealedKey } from "./server-keys.js";
 import { logLine } from "./print.js";
 import { held } from "./runner/held.js";
 import { type SealedKeys, sealColumn, sealedAt, type Settings, StoreBusy, StoreClosed, StoreDeadline, STORE_WRITE_DEADLINE_MS, unsealColumn } from "./store/index.js";
+
+export { planOf, withPlan } from "./chatgpt-plan-of.js";
 
 // Every operation of the sign-in is the owner's session's alone (secret-writes.ts), the token in none of them: its view
 // holds no token, but a pending sign-in's link is the owner's to open.
@@ -129,16 +132,6 @@ export interface PlanReader {
   readonly hostLogin?: { planRefused(refusal: PlanRefusal): string; readonly egress?: { readonly jail: string }; readonly testBaseUrl?: string };
 }
 
-/** Where an environment object carries the plan's reader: a symbol, so no spawn, spread into an env list or JSON of it
- *  carries it (Node builds a child's environment from its string keys alone). */
-const PLAN = Symbol.for("agentrun.chatgpt-plan");
-/** `env`'s plan reader, if it has one. */
-export const planOf = (env: NodeJS.ProcessEnv): PlanReader | undefined => (env as { [PLAN]?: PlanReader })[PLAN];
-/** `env` carrying `plan`, in place: an enumerable symbol property, so an object spread of it keeps it. */
-export function withPlan<E extends NodeJS.ProcessEnv>(env: E, plan: PlanReader | undefined): E {
-  if (plan) Object.defineProperty(env, PLAN, { value: plan, enumerable: true, configurable: true, writable: true });
-  return env;
-}
 /** A runner's close tail: `work` (its runs' close, then what it lets go of), then, whatever `work` threw, its renewals'
  *  drain and its store's close, in that order, so a renewal OpenAI is answering still saves its pair; `work`'s error is
  *  thrown after them. */

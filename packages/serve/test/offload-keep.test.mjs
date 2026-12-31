@@ -574,6 +574,24 @@ test("a second call in one turn shows only the time granted and keeps the longer
   assert.equal(one.sent.at(-1).call_id, "second");
 });
 
+test("a second call in one turn never shows an earlier end than the first call's", async t => {
+  const one = await setup(t, {}, (_, clock) => yes(clock));
+  const own = await one.claim();
+  await (await one.take(keep, own)).computer.close();
+  const first = await one.row();
+  assert.equal(first.until, T0 + 40 * minute);
+  const again = await own.offload.keep(keep, { data: one.deps.data, workspace: "ws-1", call_id: "second" });
+  assert.equal(again.ok, true);
+  await again.computer.close();
+  assert.match(again.computer.note, /until 05:40 UTC/);
+  const row = await one.row();
+  assert.deepEqual([row.id, row.until, row.paid_to], [first.id, first.until, first.paid_to]);
+  const longer = await own.offload.keep({ ...keep, minutes: 50 }, { data: one.deps.data, workspace: "ws-1", call_id: "third" });
+  await longer.computer.close();
+  assert.equal((await one.row()).until, first.until);
+  assert.equal((await one.row()).requested, T0 + 50 * minute);
+});
+
 test("a refused first piece gives the same answer on the next try before acknowledgement", async t => {
   const one = await setup(t, {}, () => [200, { verdict: "refuse", why: "refused", message: "private" }]);
   for (let i = 0; i < 2; i++) assert.deepEqual(await one.take(), { ok: false, words: "refused by the host" });

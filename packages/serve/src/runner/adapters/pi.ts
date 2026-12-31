@@ -18,7 +18,7 @@ import { estimateMessageTokens } from "@earendil-works/pi-ai/utils/estimate";
 import { AgentDoc, AssistantEntry, CompactionEntry, CompactionTask, type Conversation, type Cursor, DEFAULT_COMPACTION_POLICY, defineDoc, defineExtension, type EntryId, type EntryRecord, defineTool, type Extension, GenerationTask, type Harness, hook, InboxDoc, type JsonObject, LiveDoc, ProviderDoc, type Registry, ROOT_CONVERSATION_ID, type Submission, type ToolExecutionApi, ToolResultEntry, ToolTask, type ToolRegistration } from "@earendil-works/pi-durable";
 // The policy alone, not the package's entry, which would load the Claude adapter (and yaml) into every pi run's process.
 import { anthropicPolicy, withWebSearches } from "@parcha/agentrun-harness-claude/policy";
-import { type AdapterSession, type AgentAdapter, HOST_RESULT_MAX_CHARS, type HostTool, type InConversation, LET_GO_TEXT, letGoAfter, type NestedCalls, type SessionIO, type SessionSpec, type ToolImage, type TurnStatus, type Wire } from "@parcha/agentrun-kernel";
+import { type AdapterEvent, type AdapterSession, type AgentAdapter, HOST_RESULT_MAX_CHARS, type HostTool, type InConversation, LET_GO_TEXT, letGoAfter, type NestedCalls, type SessionIO, type SessionSpec, type ToolImage, type TurnStatus, type Wire } from "@parcha/agentrun-kernel";
 import { conversationLabel, LOCAL_MODEL_STALL_MS, messagesBrokenRow, type ModelProxy, type ModelProxyOptions, NATIVE_SEARCH_USD, type OptionalSetting, peerModeOf, type ProviderPolicy, responsesBrokenRow, startModelProxy } from "@parcha/agentrun-kernel/host";
 import { INTERRUPTED_TEXT } from "@parcha/agentrun-kernel/kernel";
 import { boundTo, type CutRule, cutRuleOf, resultMaxChars, TurnBudget, type TurnRecord } from "@parcha/agentrun-kernel/process";
@@ -68,6 +68,8 @@ export type PreIntentAnswer = "allow" | { readonly deny: string } | { readonly p
 
 /** SessionIO with the gate asked before a call's intent (SessionIO.gate in the adapter contract: "allow", a deny, or a park). */
 export type PiSessionIO = SessionIO & {
+  /** A native result's trace can omit images. Keep that hint separate from the event that gets recorded. */
+  onEvent(event: AdapterEvent, resultSource?: "trace"): void;
   gate?: (call: PreIntentCall, context: Context) => Promise<PreIntentAnswer>;
   /** What the request that just answered cost, as the runner's booking wrote it (the session's ledger): its figure, null
    *  when unknown, undefined when none was booked. pi's own price for the model is none (the adapter does not know it).
@@ -124,7 +126,7 @@ function announcing<T extends ToolRegistration>(tool: T, io: PiSessionIO): T {
         if (io.content) result = textOf((answer as { output?: unknown } | undefined)?.output);
         return answer;
       } finally {
-        io.onEvent({ type: "tool_end", callId: api.callId, name: tool.name, isError: failed, ...(result === undefined ? {} : { result }) });
+        io.onEvent({ type: "tool_end", callId: api.callId, name: tool.name, isError: failed, ...(result === undefined ? {} : { result }) }, "trace");
       }
     },
   } as T;
@@ -1260,7 +1262,7 @@ export function piTool(tool: HostTool, io: PiSessionIO, attemptOf: (callId: stri
       // it was charged; one that ignores its stop longer is answered as let go, so the turn settles and the stop ends it.
       const letGo = { text: LET_GO_TEXT, isError: true };
       const answer = await letGoAfter(signal, tool.call(args ?? {}, {
-        callId: api.callId, signal,
+        callId: api.callId, signal, reportsModelText: true,
         ...(model ? { model } : {}),
         // What the tool streams is what pi's slot keeps, and the result pi writes without its hooks (past its restart
         // limit) is that text: held to the same bound as the answer (boundedProgress).
