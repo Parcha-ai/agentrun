@@ -9,7 +9,8 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
-import { cap, capRun, rootEntries } from "./adapter-pi-cap-support.mjs";
+import { until } from "./trigger-support.mjs";
+import { cap, capRun, rootEntries, SONNET } from "./adapter-pi-cap-support.mjs";
 import { closeOpenSessions, piAdapterSpec, scriptedOrigin } from "./conformance-pi-adapter.mjs";
 
 const { paidRequest, paidLedger, paidStep } = await import("../dist/paid-calls.js");
@@ -25,23 +26,25 @@ const FREE = { id: "claude-sonnet-5-5", api: "anthropic-messages", price: { inpu
 
 /** A run under a cap of `capUsd` whose one tool `pay` makes one paid call (`call()`), then answers: the run's row, its
  *  budget entries, what the tool was answered, and how many times the call's provider was reached. */
-async function paidRun(t, capUsd, call) {
+async function paidRun(t, capUsd, call, { turnUsd, allowances, retry, modelOf = () => FREE } = {}) {
   const answered = [];
-  const script = [{ call: "pay" }, { say: "done" }];
+  let server;
+  const script = [{ call: "pay" }, ...(retry ? [{ call: "pay" }] : []), { say: "done" }];
   const specOf = (sent) => async (claim, run) => {
     const pay = {
       name: "pay",
       replaySafe: false,
       run: async () => {
-        const text = await call();
+        const text = await call(server);
         answered.push(text);
         return text;
       },
     };
     return piAdapterSpec({ script, tools: { pay }, hooks: quiet }, { fetch: scriptedOrigin(script, sent) })(claim, run);
   };
-  const runCap = { capUsd, park: (refusal) => cap.parkOf(refusal, capUsd), checkRaise: cap.checkRaise, followUpOf: cap.followUpOf };
-  const run = await capRun(t, { script, specOf, cap: runCap, runCap: { capUsd: () => capUsd, modelOf: () => FREE } });
+  const runCap = { capUsd, park: cap.parkOf, checkRaise: cap.checkRaise, followUpOf: cap.followUpOf,
+    ...(turnUsd && { figureRows: async () => [{ id: 1, kind: "steer", body: { max_turn_cost_usd: turnUsd } }] }) };
+  const run = await capRun(t, { script, specOf, during: async (opened) => { server = opened; }, cap: runCap, runCap: { capUsd: () => capUsd, modelOf, allowances } });
   return { ...run, answered, budgets: await rootEntries(run.server, "agentrun.budget"), rows: timelineOf(await rootEntries(run.server), { settled: true }) };
 }
 
@@ -94,6 +97,41 @@ test("a paid web search the run's cap has no room for parks the run at its next 
   assertParked(run, 0.0005, 0.001, /could cost up to \$0\.001/);
   assert.equal(reached, 0, "the search was never sent");
 });
+
+test("a paid call landing at the next request names the limit that refused it", async (t) => {
+  for (const [capUsd, turnUsd, limit] of [[0.0005, 1, "run"], [1, 0.0005, "turn"]]) {
+    const run = await paidRun(t, capUsd, async () =>
+      paidRequest(parallelSearchFee(10), async () => assert.fail("sent")).catch((error) => error.message), { turnUsd });
+    const { pending } = run.budgets[0];
+    assert.deepEqual([pending.limit, pending.cap_usd, pending.needs_usd], [limit, 0.0005, 0.001]);
+  }
+});
+
+// The tool holds its result until the raise has landed, before the next request.
+for (const next of ["allowance", "model", "retry"]) {
+  test(`a paid call after a raise before its pause lands is limited by the ${next === "allowance" ? "run allowance" : "turn on the " + next}`, async (t) => {
+    const split = next === "allowance";
+    const allowances = (usd) => [{ provider: "parallel", usd }];
+    let raised = false;
+    const run = await paidRun(t, 0.0005, async (server) => {
+      const result = await paidRequest(parallelSearchFee(10), async () => assert.fail("sent")).catch((error) => error.message);
+      if (!raised) {
+        const capUsd = split ? 0.0006 : 1;
+        const limits = split ? { time_usd: 0, other_usd: 0, allowances: allowances(capUsd) } : undefined;
+        const { id } = await server.command("run-1", { kind: "raise", body: { capUsd, limits } });
+        await until(async () => (await server.commands("run-1", id - 1))[0]?.takenAt != null, 10_000, "raise taken");
+        raised = true;
+      }
+      return result;
+    }, { turnUsd: 0.0008, retry: next === "retry", modelOf: () => raised && next === "model" ? SONNET : FREE,
+      ...(split && { allowances: () => allowances(0.0005) }) });
+    assert.equal(run.sent.length, next === "retry" ? 2 : 1);
+    const { pending } = run.budgets[0];
+    assert.deepEqual([pending.limit, pending.cap_usd], split ? ["run", 0.0006] : ["turn", 0.0008]);
+    if (split) assert.equal(pending.allowance.allowance_left_usd, 0.0006);
+    if (next === "retry") assert.equal(pending.needs_usd, 0.001);
+  });
+}
 
 test("a refused paid call parks the run only once its result is stored: while the harness holds the refusal, the run is not parked and has no pause", async (t) => {
   // The call's refusal held in the tool, its result not stored yet: what a person polling the run reads meanwhile.

@@ -10271,7 +10271,7 @@ run's history), then a waiting row: "Waiting for you to raise the
 cap", and no more: the words are `pending.said`'s, which a client shows once. The
 webhook's `run.needs_input` says `pending.kind: "budget"`. The run is parked while it waits: no runner holds it,
 so a paused run holds no place, and a server started again reads it paused from its store. A message to a
-paused run is `409 budget_reached`; a stop does nothing more, and a cancel ends it `cancelled`. Only a refusal for room
+paused run is `409 budget_reached` (a run waiting at [what one turn may cost](#what-one-turn-may-cost) takes it); a stop does nothing more, and a cancel ends it `cancelled`. Only a refusal for room
 pauses a run: one no cap fixes (above) ends it `failed`, as does a cost found past the cap after a response.
 
 A paid tool call (monid's run, a search or a fetch through Parallel, browser time) that the cap refuses for room pauses
@@ -10310,6 +10310,35 @@ A run's `cost.usd` is $0 before its first model request (a run cancelled before 
 response reported no price or a request was cut before its end (a stop, a cancel, a crash): no request costs nothing,
 but a request of unknown price is unknown, never $0. A stopped request shows `null` whether or not its cap counted it at
 its held worst case.
+
+### What one turn may cost
+
+A run's cap covers all its turns. A message that opens a turn may also say what that turn may cost at most:
+`max_turn_cost_usd` on `POST /runs/{run_id}/messages`, above 0. A step then goes out only if it fits the run's cap and
+the turn's figure: the smaller room decides whether a request is sent, how much output it asks for and when the model is
+told to finish. The figure counts everything the run's cost counts from the message that carries it (model requests,
+decisions, priced tool calls, computer time, sub-agents), so an answer to a question counts from the answer.
+End-of-turn learning does not pause the turn at its limit, but its cost counts against that limit if the
+run later opens a turn on its own. A run that this run started as a worker has a cap of its own and is not counted.
+A figure above what the cap leaves changes nothing, and no figure raises the cap.
+
+At the figure the run waits as at its cap, never `failed`. `pending` is `{kind: "budget", limit: "turn", ...}`, and its
+`cap_usd`, `spent_usd`, `needs_usd`, `least_cap_usd` and `suggested_cap_usd` are the turn's. On a turn that had a figure,
+a wait at the run's cap says `limit: "run"`.
+A raise without `max_turn_cost_usd` keeps the turn's figure and spend. It resumes a wait at the run's cap alone.
+At the turn limit, including a tie, the run waits for a message or a raise with a new figure (`PATCH /runs/{run_id}`).
+
+The figure is kept with the message, so a restarted server and a new process hold the turn to the same figure, with the
+same spend counted. A turn the run opens by itself (a wake the run set, a background command that ended, a worker's
+news) counts to the last figure given, with everything spent since. A message that opens a turn
+without a figure ends it, including a plain answer from a person or host while the browser stays open.
+A firing delivered without a figure ends it too, including a conversation event that answers a question.
+
+`422`, nothing written: on a run whose turn is at work (send the figure with the message that opens a turn), on a
+workflow run, on a pane, on a run with no cap, and on a run whose spend a budget of its own holds. The run's own tools
+can neither set a figure nor clear one. The server keeps `features.messages.turn_cost`
+false while a delivery with `trigger_firing` cannot take a figure. Such a delivery with a figure returns 422.
+While a runner of an earlier release is there, a message with the field is `503 unavailable`.
 
 ### A workflow run under its cap
 

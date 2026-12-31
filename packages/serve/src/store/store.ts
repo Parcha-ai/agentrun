@@ -624,6 +624,12 @@ export interface CommandAfter { readonly kind: string; readonly id: number }
 /** A command's write (Store.command). `after`: written only while the run's newest command of each named kind is still the
  *  one its writer read; else CommandRaced, and nothing is written. */
 export interface CommandWrite extends LaunchSealedWrite {
+  /** A message from outside the run without a turn limit. Decide whether it clears one under the run lock. */
+  readonly plainMessage?: true;
+  /** An explicit steer cannot open a pause at a turn limit, even if the turn parked during the write. */
+  readonly expectSteer?: true;
+  /** Last command seen before a plain message opens a turn. A later opener wins the figure. */
+  readonly clearTurnAfter?: number;
   /** The run view version read before checking the pending question. */
   readonly questionMark?: number;
   /** Settings rows that stand when the command does: written in its commit, over what their keys held; one that is undefined goes. */
@@ -1526,7 +1532,7 @@ export interface Triggers {
    *  message (RunFinal, as command()), and nothing is written; nor does one its `conversation` no longer reaches
    *  (ConversationMoved, MessageFiring). `launchSealed`: a host's delivery's launch secrets, written with the command row
    *  as command() writes a message's. */
-  message(firing: MessageFiring, runId: string, command: { kind: string; body: unknown }, bound: { max: number; reason: string }, launchSealed?: LaunchSealed): Promise<{ sent: true; commandId: number } | { skipped: string } | undefined>;
+  message(firing: MessageFiring, runId: string, command: { kind: string; body: unknown } & Pick<CommandWrite, "plainMessage" | "clearTurnAfter" | "expectSteer">, bound: { max: number; reason: string }, launchSealed?: LaunchSealed): Promise<{ sent: true; commandId: number } | { skipped: string } | undefined>;
   /** Every due firing that waits (waits_on), oldest first, each with whether it may be driven again at `now` (the
    *  triggers' clock), `free`: one that waits for a run's turn to be over (waits_on `turn:<run>`, a wake's) once that run is
    *  final or gone; any other never while an earlier event of its conversation is due (ahead); one waiting behind such an
