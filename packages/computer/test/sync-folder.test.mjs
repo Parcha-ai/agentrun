@@ -1391,6 +1391,41 @@ test("a sync that left something out does not say that the rest is saved while a
 	}
 });
 
+test("a folder of which nothing is saved and whose own listing is answered invalid is left out and named, wherever a listing meets it, and the rest is saved; with something of it saved, or its own entry not there to see, the sync fails", async () => {
+	const invalid = { ok: false, error: { code: "invalid", message: "readdirent: input/output error" } };
+	const deep = Array.from({ length: 16 }, (_, i) => `d${i}`).join("/");
+	const above = Array.from({ length: 15 }, (_, i) => dir(deep.split("/").slice(0, i + 1).join("/")));
+	for (const [bad, saved, entry, out] of [
+		["n/bad", [], undefined, true],
+		[deep, [], undefined, true],
+		["n/bad", [file("n/bad/a")], undefined, false],
+		["n/bad", [link("n/bad/to", "a")], undefined, false],
+		[deep, [file(`${deep}/a`)], undefined, false],
+		["n/bad", [], invalid, false],
+	]) {
+		const name = `${bad} ${saved.length} ${entry?.ok}`;
+		const parents = bad === deep ? above : [dir("n")];
+		const { state, sink, client, sync } = overCap(sorted([...parents, dir(bad, 0o700), ...saved, file("old")]));
+		const { call } = client;
+		let broken = false;
+		client.call = async (method, params) => {
+			if (broken && params.path === `/workspace/${bad}` && method === "files.list") return invalid;
+			if (broken && params.path === `/workspace/${bad}` && method === "files.stat" && entry) return entry;
+			if (method !== "files.list") return call(method, params);
+			const entries = state.entries.filter((one) => one.path.startsWith(`${params.path}/`) && one.path.slice(params.path.length + 1).split("/").length <= 16);
+			return { ok: true, value: { entries, truncated: false } };
+		};
+		assert.equal((await sync.baseline()).ok, true, name);
+		broken = true;
+		state.entries = sorted([...parents, dir(bad, 0o700), file("new")]);
+		const { error } = await sync.sync();
+		if (out) {
+			assert.deepEqual([error.code, error.unsaved?.unkept], ["refused", unkeptOf("unlisted", [`${bad}/`])], name);
+			assert.deepEqual([written(sink), written(sink, "remove")], [["new"], []], name);
+		} else assert.deepEqual([error.code, error.unsaved, sink.calls], ["invalid", undefined, []], name);
+	}
+});
+
 test("a folder that held nothing saved and whose own listing fails another way fails the sync with that code, before anything is read, written or removed", async () => {
 	for (const code of ["timeout", "unreachable"]) {
 		const { state, sink, client, sync } = overCap(sorted([dir("was"), file("was/a"), file("old")]));
