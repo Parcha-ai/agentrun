@@ -30,7 +30,7 @@ import { stepCall, videoSteps } from "@/lib/runVideo";
 import { callSpanIds } from "@/lib/trace";
 import { BY_THE_MINUTE, providerOf } from "@/lib/computers";
 import { type LearningDiff, type RunLearningResultData, learningSteps } from "@/lib/learning";
-import { ARCHIVED, isEscalated, keyOnlyWords, type MessageFeatures, type RunView, runState, stateWords } from "@/lib/runState";
+import { ARCHIVED, isEscalated, keyOnlyWords, type MessageFeatures, type MessageMode, type RunView, runState, stateWords } from "@/lib/runState";
 import { useStill } from "@/lib/still";
 import { cn } from "@/lib/utils";
 import { backendSdkLabel, backendSdkOf } from "@/lib/backendSdk";
@@ -132,6 +132,16 @@ const TO_THE_LEAD = {
   follow_up: toTheLead("It goes on with your message; the same spend cap applies."),
 };
 
+const NO_MORE = "This run takes no more messages.", NOT_NOW = "It takes no message now.";
+/** Why a box that has words in it sends none, for a run no message reaches now. A failed run that goes on by itself (`cause`)
+ *  isn't over. */
+function closedWords(run: Run, cause: RunView["cause"]): string {
+  const goesOn = run.status === "failed" && cause === "goes_on";
+  if (run.status === "cancelled" || (run.status === "failed" && !goesOn)) return NO_MORE;
+  if (run.archived_at) return ARCHIVED;
+  if (run.pending?.kind === "budget") return "It takes a message again once its cap is raised.";
+  return runEnded(run.status) && !goesOn ? NO_MORE : NOT_NOW;
+}
 /** Each CLI a pane runs as a person says it, and the command that attaches to its pane (serve's attach-clis.ts
  *  PANE_CLI_WORDS). A pane takes its messages in its CLI: the server refuses them here (409 not_continuable). */
 const CODEX_PANE = { name: "Codex", command: "agentrun codex" };
@@ -388,6 +398,11 @@ export function RunDetail({ run, agentName, inFlight = [], decisionAt, messages,
   }, [raiseAsked]);
   // Where the box is the lead's to show: not beside an open worker or the lead's question.
   const boxHere = !(tab === "team" && team && (team.opened || asksPerson(run)));
+  // Once this run's page had a box, the box stays mounted, so what was written in it isn't lost: where no message can be
+  // sent or none is to be shown, it shows only words already written. `mode` is the last one the run took.
+  const had = useRef<{ run: string; mode: MessageMode } | null>(null);
+  if (offered.messageMode) had.current = { run: run.run_id, mode: offered.messageMode };
+  const box = had.current?.run === run.run_id ? had.current : null;
   const tabs: [Tab, string][] = [...(team ? [["team", `Team ${team.workers}`] as [Tab, string]] : []), ...(graphView ? [["graph", "Graph"] as [Tab, string]] : []), ["report", "Report"], ["timeline", "Timeline"], ...(readTrace ? [["trace", "Dev tools"] as [Tab, string]] : []), ...(run.learning ? [["learning", "Learning"] as [Tab, string]] : []), ["files", `Files ${listedFiles(files, showHidden).length}`], ...(hasScreen ? [["screen", "Screen"] as [Tab, string]] : [])];
   return (
     // On a short screen (a phone on its side) the page scrolls as a whole, in <main>: the header, the tabs and the composer
@@ -466,9 +481,10 @@ export function RunDetail({ run, agentName, inFlight = [], decisionAt, messages,
       {/* While a call waits on an approval, a message declines it, as its reason: the box says so. */}
       {/* It answers nothing, so the lead's page shows it too, beside the lead's question. */}
       {noBox && !boxHere && !team?.opened && <p className="border-t px-5 py-4 text-small text-muted-foreground md:px-8">{noBox}</p>}
-      {/* One box whether it takes a message now or not, so a draft outlives the end of the turn it was written in. */}
-      {offered.canMessage && boxHere && (
-        <div className="border-t px-5 py-4 md:px-8"><Composer closed={noBox ?? undefined} mode={offered.messageMode!} asks={waitsOn} onSend={onMessage && ((text) => onMessage(text, run.pending?.kind === "question" ? run.pending.asked_at : undefined))} purpose={tab === "team" && team ? TO_THE_LEAD[offered.messageMode!] : approval ? DECLINES : ask && askMode ? NOT_THE_ASK[askMode] : undefined} /></div>
+      {/* One box whether it takes a message now or not, so a draft outlives the end of the turn or run it was written in,
+          and a look at the lead's team. Keyed by the run: a draft never moves to another. */}
+      {box && (
+        <div key={box.run} hidden={!boxHere} className="border-t px-5 py-4 empty:hidden md:px-8"><Composer closed={noBox ?? (offered.canMessage ? undefined : closedWords(run, state.cause))} quiet={!boxHere || !offered.canMessage} mode={box.mode} asks={waitsOn} onSend={onMessage && ((text) => onMessage(text, run.pending?.kind === "question" ? run.pending.asked_at : undefined))} purpose={tab === "team" && team ? TO_THE_LEAD[box.mode] : approval ? DECLINES : ask && askMode ? NOT_THE_ASK[askMode] : undefined} /></div>
       )}
       {open && <ArtifactViewer file={open.file} text={open.text} notice={open.notice} onClose={close} files={files} onOpen={show} runId={run.run_id} src={fileUrl?.(open.file.path)} reads={frameReads} />}
     </div>
