@@ -1621,6 +1621,7 @@ async function viewOfRun(store: Store, runId: string, deps: ViewDeps, run: Store
     // Whether it ran unattended (its revision's approvals, as it started): never, an ask allowed at its gate; ask, the default.
     approvals: run.approvalsMode,
     archived_at: row.archivedAt ?? null,
+    ...(row.archivedWith !== undefined ? { archived_with: row.archivedWith } : {}),
     // Only what an imported run shows: never the server's internal file stamp (importedFrom.file).
     imported_from: runRow.importedFrom ? { source: runRow.importedFrom.source, session: runRow.importedFrom.session } : null,
     trigger: launch?.trigger ? { id: launch.trigger.id, firing_key: launch.trigger.firing_key } : null,

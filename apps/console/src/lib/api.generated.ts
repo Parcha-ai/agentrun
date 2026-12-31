@@ -1372,6 +1372,7 @@ export interface components {
     labels?: Record<string, string>;
     stopped_for?: "budget" | null;
     budget_refused_calls?: number;
+    archived_with?: "run" | "agent" | "both";
     tool_quotas?: {
       tools: string[];
       writes?: boolean;

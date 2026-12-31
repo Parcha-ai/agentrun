@@ -437,6 +437,7 @@
         "Run.labels",
         "Run.stopped_for",
         "Run.budget_refused_calls",
+        "Run.archived_with",
         "Run.tool_quotas",
         "Run.tool_settings",
         "Run.web_ranking",
@@ -75646,6 +75647,16 @@
             "minimum": 0,
             "description": "How many of the run's tool calls its spend cap's wrap-up refused, each call once: once what the run keeps back to answer no longer fits under `max_cost_usd`, every tool call its model makes is refused, unrun, and the model answers. 0 for a run with no cap or never near it. Its end-of-run learning turn's calls are not counted. Sent with `stopped_for`.",
             "x-agentrun-serve": "stoppedfor/1"
+          },
+          "archived_with": {
+            "type": "string",
+            "enum": [
+              "run",
+              "agent",
+              "both"
+            ],
+            "description": "On the run read alone, never a list's: whose archive holds the run while `archived_at` is set (`run`, the run alone; `agent`, its agent alone; `both`, the run and its agent). Unarchive the run when `run`, the agent when `agent`, and both when `both`. Absent when neither is archived.",
+            "x-agentrun-serve": "archivedwith/1"
           },
           "tool_quotas": {
             "type": "array",
