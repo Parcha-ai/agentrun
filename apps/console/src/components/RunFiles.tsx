@@ -120,7 +120,9 @@ export function unshownFile(error: unknown): string {
 /** No files: one array, so a page's frame reads the same list from one render to the next. */
 const NO_FILES: RunFile[] = [];
 
-export function ArtifactViewer({ file, text, notice, onClose, files = NO_FILES, onOpen, src, reads }: { file: RunFile; text: string | null; notice?: string; onClose: () => void; files?: RunFile[]; onOpen?: (file: RunFile) => void; src?: string;
+export function ArtifactViewer({ file, text, notice, onClose, files = NO_FILES, onOpen, runId, src, reads }: { file: RunFile; text: string | null; notice?: string; onClose: () => void; files?: RunFile[]; onOpen?: (file: RunFile) => void; src?: string;
+  /** The run's id (LinkedFiles `run`). */
+  runId?: string;
   /** What a page's frame reads of the run's files (its stylesheets and images): with it, an HTML file opens
    *  Rendered, run in its sandboxed frame (ArtifactFrame); without, as its text. */
   reads?: FrameReads }) {
@@ -186,7 +188,7 @@ export function ArtifactViewer({ file, text, notice, onClose, files = NO_FILES, 
             : !textual ? <p className="font-mono text-body text-muted-foreground">This file type is not shown here. Download it to open it.</p>
             : view === "rendered" && page ? <ArtifactFrame html={text} path={file.path} title={file.path} reads={reads!} className="h-full" />
             : view === "rendered" ? <article className="report mx-auto max-w-3xl" onClick={open}
-                dangerouslySetInnerHTML={{ __html: markdown(text, onOpen && { paths: files.map((f) => f.path), from: file.path.split("/").slice(0, -1).join("/") }) }} />
+                dangerouslySetInnerHTML={{ __html: markdown(text, onOpen && { paths: files.map((f) => f.path), ...(runId === undefined ? {} : { run: runId }), from: file.path.split("/").slice(0, -1).join("/") }) }} />
             : <pre className="whitespace-pre-wrap break-words font-mono text-small leading-[1.8]">{text}</pre>}
         </div>
         <footer className="border-t px-4 py-2 font-mono text-label text-muted-foreground">File · {media ? bytes(file.size_bytes) : text === null ? "..." : `${text.length.toLocaleString("en-US")} characters`} · {file.content_type ?? "unknown type"}</footer>

@@ -9,6 +9,7 @@ import { FAL_MODEL_MAX_CHARS, FAL_MODELS_MAX, FAL_PRICE_MAX_USD, FAL_PRICES_ENV,
 import { CACHE_MS as FAL_CATALOG_CACHE_MS, FAL_MEDIA_CATEGORIES, FAL_OFFER_LOOKUPS, QUERY_MAX_CHARS as FAL_QUERY_MAX } from "./fal-catalog.js";
 import { FAL_QUOTE_MAX_BODY, FAL_QUOTE_UNIT_MAX } from "./fal-quote.js";
 import { HOST_LOGIN, HOST_LOGIN_HARNESSES, HOST_LOGIN_PROVIDERS, MODEL_LOGIN_FAILURES, MODEL_LOGIN_STOPS } from "./model-access.js";
+import { PAUSES } from "./host-pause.js";
 import { SEALED_MODEL_LOGIN_MAX } from "./model-login-store.js";
 import { EXISTING_FOLDER_MAX, EXISTING_ID, EXISTING_PROVIDERS } from "./existing-computer-start.js";
 import { ANSWER_BODY_MAX, ANSWERS_MAX, CODE_MAX, MAX_ANSWER_IMAGES, MAX_CALLS, SCRIPT_DEFAULT_MS, SCRIPTS_PER_WORKSPACE, TICK_MS } from "./remote-script.js";
@@ -2083,7 +2084,7 @@ const RUN_WAKE: Json = {
 };
 /** On Run, RunSummary and Trigger alike (run-wake-view.ts). */
 const WAKE_HELD: Json = { type: "boolean", enum: [true], "x-agentrun-serve": "wakeheld/1" };
-const RUN_WAKE_HELD: Json = { ...(WAKE_HELD as object), description: "`true` on a run whose turn was interrupted (`pending` kind `stopped`, with no `broke_off` and no `reason`) while a wake it set on itself stands: that wake opens nothing until a person writes to the run. Absent otherwise, also once that wake's time has passed." };
+const RUN_WAKE_HELD: Json = { ...(WAKE_HELD as object), description: "`true` on a run whose turn was interrupted (`pending` kind `stopped`, with no `broke_off`, no `reason` and no `pause`) while a wake it set on itself stands: that wake opens nothing until a person writes to the run. Absent otherwise, also once that wake's time has passed." };
 /** runwake/1: on Run and on RunSummary alike (run-wake-view.ts). */
 const RUN_WAKE_MISSED: Json = {
   ...closedWith({
@@ -5990,6 +5991,14 @@ const pendingSchema = (listed: boolean): Json => ({
         message: { type: "string", description: "With `reason`: what happened, in words that start with it. Absent on a run whose words are withheld." },
         plan_limit: { ...PLAN_LIMIT, description: `With \`reason\` \`${MODEL_LOGIN_FAILURES.planLimit}\`: the limit that was reached, and when it resets.` },
         by_team: { const: true, description: "The run is a worker of another run, and that run stopped it or was stopped itself. Absent when a person stopped the worker too, and when its turn ended by itself." },
+        pause: { type: "string", description: "The run's host ended the turn and waits for this: `question`, its person's answer, which a message gives as at the open question (`question_asked_at`, `answers`). Nobody stopped the run: its wakes stand, and a lead's workers work on. Its turn has ended, so the keys and sign-ins its launch handed it are gone: the message hands them again, as a follow-up does. An open set. Absent once somebody stops it.", "x-agentrun-serve": "hostpause/1" },
+        question: { type: "string", description: "With `pause` `question`: what the run asked, as `pending` kind `question` says it. Absent on a run whose words are withheld.", "x-agentrun-serve": "hostpause/1" },
+        questions: { ...QUESTIONS, "x-agentrun-serve": "hostpause/1" },
+        ...(listed ? {
+          first_question: { type: "string", maxLength: 2000, description: "The first question without numbering or choice labels.", "x-agentrun-serve": "hostpause/1" },
+          question_count: { type: "integer", minimum: 1, description: "On lists when questions are omitted. Read the run for all questions.", "x-agentrun-serve": "hostpause/1" },
+        } : {}),
+        asked_at: { type: "string", format: "date-time", description: "With `question`: when it was asked.", "x-agentrun-serve": "hostpause/1" },
         broke_off: { const: true, description: "The run's turn broke off by itself, and nobody stopped it. Absent when a person or the run's team stopped it, with `reason`, and where the server doesn't know: a turn that another runner took up." },
       },
       description: "The run's turn was stopped, by a person (POST /runs/{run_id}/stop) or, with `reason`, by its model login, or broke off by itself, with `broke_off` (status input_required, state idle): it waits for a message, which starts its next turn. The run.needs_input webhook names the same kind.",
@@ -6135,7 +6144,7 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
     max_cost_usd: { type: "number", exclusiveMinimum: 0, description: "The cap of the turn the message opens, for the whole run, written with the message and in force before that turn's first request. Today only a lower one is accepted. Only on a message to a run that is input_required, idle, with `pending.kind` stopped or model_key_spent (409 `not_continuable` otherwise, or when the run moved on meanwhile). 422, nothing written, the message included: not below the run's cap (raise it with PATCH), below what it spent, a spend that is not final yet (a bound, an unknown or unpriced cost, a call still held), a run started with `limits` or with no cap. From then on every PATCH of the run's cap sends `after_message_id`.", "x-agentrun-serve": "lowercap/1" },
     after_message_id: { type: ["string", "null"], description: "What the sender last read as the run's `after_message_id`: a run that has taken a message since is 409 `raise_superseded`, nothing written, so a message written for one stop never applies to a later one. Null: no message yet. Absent: not checked. A repeat of an accepted message (the same Idempotency-Key and body) is answered as the first time.", "x-agentrun-serve": "lowercap/1" },
     // messagequestion/1: a message that is the answer to one question, or nothing.
-    question_asked_at: { type: "string", minLength: 1, description: "The `asked_at` of the question this message answers, as the run's `pending` (kind `question`) read it: the message is sent only as that answer. While the run waits on another question, or on none (answered meanwhile, by this route or on its page, or it went on), it is 412 `precondition_failed` with `details.reason` `question_not_pending` and `details.question_asked_at` the question it waits on now (null for none), and nothing is written. Checked in the same turn as the message's write on this server, so two answers to one question sent to it at once write one. A client that answers a form for the question sends it, so its answer never lands as a steer or a follow-up. 422 `input_invalid` at `question_asked_at` for a value that is not a non-empty string, or beside `trigger_firing`.", "x-agentrun-serve": "messagequestion/1" },
+    question_asked_at: { type: "string", minLength: 1, description: "The `asked_at` of the question this message answers, as the run's `pending` (kind `question`, or `stopped` with `pause`) read it: the message is sent only as that answer. While the run waits on another question, or on none (answered meanwhile, by this route or on its page, or it went on), it is 412 `precondition_failed` with `details.reason` `question_not_pending` and `details.question_asked_at` the question it waits on now (null for none), and nothing is written. Checked in the same turn as the message's write on this server, so two answers to one question sent to it at once write one. A client that answers a form for the question sends it, so its answer never lands as a steer or a follow-up. 422 `input_invalid` at `question_asked_at` for a value that is not a non-empty string, or beside `trigger_firing`.", "x-agentrun-serve": "messagequestion/1" },
     follow_up_after: { type: "string", description: "With an Idempotency-Key and expect_mode follow_up, reopen only this completed_turn. Never deliver to a later turn.", "x-agentrun-serve": "durablefollowup/1" },
     resolve_only: { const: true, description: "With an Idempotency-Key and expect_mode steer, expect_mode answer with question_asked_at, follow_up_after, or after_message_id (null included), return the original receipt, or refuse and prevent a delayed send under this key. Seven-day recovery requires the corresponding durable_steer, durable_answer, durable_follow_up or durable_after_message capability.", "x-agentrun-serve": "durablesteer/1" },
     expect_mode: { enum: ["steer", "answer", "follow_up"], description: "The mode (`mode` in the answer) the caller sends this message as: it is written only as that. Read again in the same turn as the message's write, a run that would take it otherwise (it ended, or began waiting on a person, since the caller read it) is 412 `precondition_failed` with `details.reason` `mode_not_expected` and `details.mode` the mode it would take now, and nothing is written. A `steer` is taken by any working run (in the turn in flight, or right after it on a harness that takes no message mid-turn, in the same run), and by a run held live between turns (`working`/`idle`: a runner holds it, as it holds a Codex run for its attached client) as its next turn, in the same run. A `steer` or an `answer` is never written as the reopening of a run that ended between that read and its write (the same 412, `details.mode` `follow_up`), and a run that ends with it untaken refuses it rather than open again. A host that bills each turn sends `steer` with a message it holds no turn for, so a run that ended meanwhile is never opened again outside a turn it admitted. The mode is read in the server's write turn, not by the runner: a run whose runner begins waiting on its person after that read and before the row is written may take a `steer` as that wait's answer, as it takes any message then, and still never opens again for it. Beside `trigger_firing` too: a conversation's event sent as a steer never opens a completed run again, read ended or ended before its write. 422 `input_invalid` at `expect_mode` for any other value.", "x-agentrun-serve": "messagemode/1" },
@@ -6527,6 +6536,7 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
       "x-agentrun-serve": "runinput/1",
     },
     file_ids: { type: "array", items: { type: "string" }, description: "On the run read, never a list's: the uploaded files the run was started with (RunCreate `file_ids`), in order; empty for none.", "x-agentrun-serve": "runinput/1" },
+    one_file_system: { type: "string", examples: ["agent", "workspace"], description: "On the run read, never a list's: the run works on its agent's one folder, for its life (experimental, `AGENTRUN_ONE_FILE_SYSTEM`). `agent`: its computer mounts that folder; `workspace`: the disk with every agent's; `unknown`: another version of this server started it with a word this one doesn't know. A client reads a word it doesn't know as `unknown`. Absent: the run works in a folder of its own.", "x-agentrun-serve": "onefilesystem/1" },
     not_exportable: { type: "string", examples: [FILES_INCOMPLETE], description: "Why GET /runs/{run_id}/export answers 409 `not_exportable` for this run, as its `details.reason` says it: `files_incomplete`, it was started with `files_from_run` and does not have all those files, or not yet; any other word, a reason this server no longer gives a new run. Absent for any other run. A client that shares a run, or hands its files on, in another way must do neither with this one, whatever word stands here.", "x-agentrun-serve": "filesfromrun/1" },
     warnings: { type: "array", items: ref("schemas/InputIssue"), description: "On a create's answer alone (POST /agents/{agent_id}/runs, POST /runs), never a read's: what the run's start lacks, the run started all the same. `file_ids` (reason `no_file_tool`): its files are attached, but its agent has no tool that reads files (read, bash), so its model is told their names and can't open them. `files_from_run` (reason `files_may_be_missing`): the earlier run's last files could not all be saved (its `folder_sync_failed`), so files it wrote last may be missing here too.", "x-agentrun-serve": "runwarnings/1" },
     claim: {
@@ -7026,6 +7036,12 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
       },
       description: "What this server does with a run's budgets.",
       "x-agentrun-serve": "budgets/1",
+    },
+    runs: {
+      type: "object", additionalProperties: false, required: ["host_pause"],
+      properties: { host_pause: { type: "array", items: { type: "string" }, description: "What this server's host may pause a run for (POST /runs/{run_id}/stop `pause`). An open set: send only what it holds." } },
+      description: "What this server does with a run beyond the contract. Absent on an earlier server, which reads a host's pause as a stop: it puts the run's wakes to rest and ends its workers.",
+      "x-agentrun-serve": "hostpause/1",
     },
     // Its properties its own: an AgentLearning's learning_model shares LEARNING_MODEL's, and learningmodel/2's `kinds`
     // (FIELD_EXTENSIONS) is this one's alone.
@@ -7723,7 +7739,7 @@ export function openapiDocument(capabilityOf: (operationId: string) => string | 
   const summary = (schemas.RunSummary as Json & { properties: Json }).properties;
   const standing = (description: string, schema: Json = { type: "integer", minimum: 0 }): Json => ({ ...schema, description, readOnly: true, "x-agentrun-serve": "agentstanding/1" });
   Object.assign(agentRuns.properties, {
-    asks: standing("Of the runs GET /runs lists for the agent: how many wait for a person's answer to a question (`pending.kind` question). This and the fields after it are as the runs list last showed each run, so one that moved a moment ago may count as before. They are on GET /agents and GET /agents/{agent_id}, not on a write's answer."),
+    asks: standing("Of the runs GET /runs lists for the agent: how many wait for a person's answer to a question (`pending.kind` question, or `stopped` with `pause` `question`). This and the fields after it are as the runs list last showed each run, so one that moved a moment ago may count as before. They are on GET /agents and GET /agents/{agent_id}, not on a write's answer."),
     waiting: standing("How many wait for something else of a person's: an approval, a higher cap, a hand on the browser or computer. A turn a person stopped waits for nobody and is not counted."),
     working: standing("How many are working."),
     queued: standing("How many are queued."),
@@ -7900,10 +7916,10 @@ export function openapiDocument(capabilityOf: (operationId: string) => string | 
   const stop = (doc.paths["/runs/{run_id}/stop"] as Json).post as Json;
   stop.description = `${String(stop.description).trimEnd()}\nHere its status becomes \`input_required\` with state \`idle\` and \`pending\` kind \`stopped\`, in the run's read, in the run list and in its \`run.needs_input\` webhook, until a message starts its next turn.\nA run that waits for a new model key (\`pending\` kind \`model_key_spent\`) has no turn running, yet its stop is kept: it answers \`stopped: true\` and the run reads \`stopped\` until a message starts its next turn.\n`;
   stop.description += once("stop");
-  stop.parameters = [ref("parameters/IdempotencyKey"), lastMessage];
-  stop.responses = { ...(stop.responses as Json), ...errors(409, 412, 422) };
+  stop.parameters = [ref("parameters/IdempotencyKey"), lastMessage, query("pause", "For the server's host alone (a server token that names no caller, `403` otherwise): the turn ends and the run waits for this, one of the capabilities' `runs.host_pause`, any other `422` with nothing stopped. Its wakes stand and its workers work on. `pending` kind `stopped` names it with the question, until the answer starts the run's next turn or somebody stops the run. A run that waits at no question, or whose turns have budgets of their own, is left as it is: `stopped` false.", { type: "string", enum: [...PAUSES] })];
+  stop.responses = { ...(stop.responses as Json), ...errors(403, 409, 412, 422) };
   stop["x-agentrun-options-second"] = optionsSecond;
-  stop["x-agentrun-serve-changed"] = { description: "stoppedpending/1", parameters: "endonce/1", responses: "endonce/1" };
+  stop["x-agentrun-serve-changed"] = { description: "stoppedpending/1", parameters: "hostpause/1", responses: "hostpause/1" };
   changed.push("POST /runs/{run_id}/stop");
   // messagequestion/1: a message sent as the answer to one question (MessageCreate.question_asked_at) is 412 once that
   // question is not the one the run waits on.

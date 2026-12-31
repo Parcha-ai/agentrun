@@ -8,12 +8,12 @@ import { forModel } from "./result.js";
 import { held } from "./runner/held.js";
 import type { ToolBinding, ToolHost } from "./tools.js";
 import { isObject } from "./validate.js";
-import { WAKE_DESCRIPTION, WAKE_TOOL } from "./wake-names.js";
+import { WAKE_TOOL, wakeDescription } from "./wake-names.js";
 
-export function wakeRegistration(): ToolRegistration {
+export function wakeRegistration(wholeWorkspace = false): ToolRegistration {
   return defineTool({
     name: WAKE_TOOL,
-    description: WAKE_DESCRIPTION,
+    description: wakeDescription(wholeWorkspace),
     parameters: {
       type: "object",
       additionalProperties: false,
@@ -51,7 +51,7 @@ export function wakeRegistration(): ToolRegistration {
 /** wake bound for the run `host` serves; nothing where this server wakes no run. */
 export async function bindWake(host: ToolHost): Promise<ToolBinding> {
   if (!runWakes(host.env)) return { tools: [], extensions: [] };
-  const registration = wakeRegistration();
+  const registration = wakeRegistration(host.places !== undefined);
   const extension = defineExtension({ name: "wake", tools: [registration] });
   host.install(extension);
   return { tools: [registration], extensions: [extension] };

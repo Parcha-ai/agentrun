@@ -4,6 +4,7 @@
 // its labels alone, which a caller may have written before the setting, give no right. No key is involved: the lead's runner writes trigger rows, and the server's triggers do the rest.
 import { ApiError } from "./errors.js";
 import { RUN_TEAMS_ENV, runTeams, type TeamBounds, TEAM_USUAL } from "./env-switch.js";
+import { type StopRow, stopsStanding } from "./host-pause.js";
 import { isObject } from "./validate.js";
 import { STARTED_BY, WORKER_LABEL } from "./team-start.js";
 
@@ -45,20 +46,16 @@ export const WORKERS_STOP_WITH_LEAD = true;
 
 /** What a stop's command holds where the worker's team stopped it. Only the server writes it. */
 export const BY_TEAM = { by_team: true } as const;
-type StopRow = { readonly id: number; readonly kind: string; readonly body: unknown; readonly refused?: string | null };
-/** The stops of a run, of its command rows, that no message or raise went on after. */
-export function stopsStanding(commands: readonly StopRow[]): readonly StopRow[] {
-  const opened = commands.findLast(({ kind, refused }) => (kind === "steer" || kind === "raise") && !refused)?.id ?? 0;
-  return commands.filter(({ id, kind, body }) => kind === "stop" && id > opened && !(isObject(body) && body.went_on === true));
-}
 /** Whether what stopped a run, by its command rows, is its team alone: every stop that no message or raise went on after
  *  is the team's, and one of them reached its turn. A stop that found the turn over is refused: it stopped nothing, so it
  *  neither makes a turn that ended by itself the team's stop nor takes that from one the team stopped before. A message
  *  went on after a stop where it was written after it, or where the stop's row says so (`went_on`): a person's that was
- *  waiting as the stop ended the turn is the run's next one (run-patch.ts refuseLeftovers). */
+ *  waiting as the stop ended the turn is the run's next one (run-patch.ts refuseLeftovers). A host's pause
+ *  (host-pause.ts) had ended the turn already, and stopped nothing. */
 export function stoppedByTeam(commands: readonly StopRow[]): boolean {
-  const stops = stopsStanding(commands);
-  return stops.every(({ body }) => isObject(body) && body.by_team === true) && stops.some(({ refused }) => !refused);
+  const all = stopsStanding(commands);
+  const stops = all.filter(({ body }) => !(isObject(body) && body.pause !== undefined));
+  return stops.length > 0 && stops.every(({ body }) => isObject(body) && body.by_team === true) && all.some(({ refused }) => !refused);
 }
 
 /** What the server keeps on a trigger of a team, beside its target: written by the lead's runner alone, and refused from

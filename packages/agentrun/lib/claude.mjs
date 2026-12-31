@@ -17,7 +17,7 @@ import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { claudeLaunch, startClaudeShim } from "./claude-shim.mjs";
 import { childSignals, endedFirst, keptTerminal, textMessages } from "./codex.mjs";
-import { printable } from "./follow.mjs";
+import { printable, questionOf } from "./follow.mjs";
 import { AGENT_ID, againCommand, attachPath, attachRefusal, atCap, backgroundLine, call, CLOSE_MS, ctrlC, endOf, endReason, GOES_ON, goOn, ID, joinRun, notYet, paneUp, personMessage, probe, QUIET, recordPace, REFUSED, signalled, silentMsOf, startPaneRun, targetFlags, unopened, waitingOn, WATCH_MS, WATCH_READ_MS, wokenOf } from "./pane.mjs";
 import { PinError, cacheOf, pinnedPackage, programToRun, roomIn } from "./pin.mjs";
 
@@ -281,7 +281,7 @@ export const CLAUDE = {
           // A stop is told from the next one by the last thing said before it.
           return { ended: status, end: run.ended_at ?? talk?.at(-1)?.id, movedAt: movedAt(run), answer: typeof run.result?.final_answer === "string" ? run.result.final_answer : undefined, talk };
         }
-        if (run?.pending?.kind === "question") return { asks: printable(run.pending.question).slice(0, 500), id: run.pending.asked_at ?? run.pending.question, at: run.pending.asked_at, questions: run.pending.questions };
+        if (questionOf(run)) return { asks: printable(run.pending.question).slice(0, 500), id: run.pending.asked_at ?? run.pending.question, at: run.pending.asked_at, questions: run.pending.questions };
         return { waits: waitingOn(run?.pending, (tool) => printable(String(tool ?? "")).slice(0, 100)) };
       };
       // The mode each message goes by after a run refused it as a follow-up: sent again under its key, it says the same.

@@ -35,7 +35,7 @@ import { nativeRoutes } from "./routes/native.js";
 // The /v2 API over the agent store in a data directory: the contract agentrun.v2/0, served on loopback with a bearer
 // token.
 import { createHmac, randomBytes, randomUUID } from "node:crypto";
-import { chmod, mkdir, readFile, realpath, stat, statfs, writeFile } from "node:fs/promises";
+import { chmod, lstat, mkdir, readFile, realpath, stat, statfs, writeFile } from "node:fs/promises";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import proxyaddr from "proxy-addr";
@@ -48,7 +48,7 @@ import { BROWSER_SENDS_NAME, BROWSER_SENDS_NOTE_NAME, type BrowserSendLimits, br
 import { httpListener } from "./http-listener.js";
 import { outOfScope, outsideWorkspace, slotPath, WORKSPACE_HEADER, WORKSPACE_NAME, workspaceNow, workspaceTokensFrom } from "./workspace-scope.js";
 import { mcpView, requestNames } from "./mcp-workspace.js";
-import { API_ONLY_ENV, API_ONLY_MCP_ORIGINS_ENV, apiOnlyMcpOriginsFrom, resultGuardFrom, ownedComputersOn, RUN_KEYS_ENV, runWakes, runTeams, teamBoundsFrom } from "./env-switch.js";
+import { API_ONLY_ENV, API_ONLY_MCP_ORIGINS_ENV, apiOnlyMcpOriginsFrom, resultGuardFrom, oneFileSystemOn, ownedComputersOn, RUN_KEYS_ENV, runWakes, runTeams, teamBoundsFrom } from "./env-switch.js";
 import { teamListOf } from "./team-list.js";
 import { TEAM_TOOL } from "./team.js";
 import { holdBrowserNoPerson } from "./browser-no-person.js";
@@ -171,6 +171,7 @@ import { existingComputerKnown, filesFromRunKnown, noteOwnRunner, sandboxCapabil
 import { openRoundsOf } from "./learning-rounds.js";
 import { archiveRun, cancel, cancelStart, type HostDriven, hostDrivenOf, prepareLaunch, raiseBudgets, raiseCap, openRunStatus, refuseOpenRun, refuseReplayedOpenRun, runExists, type StartDeps, type StartedRun, type StartOptions, startRun } from "./runs-over-store.js";
 import { hostCapIssues, hostCapOf } from "./host-cap.js";
+import { PAUSES } from "./host-pause.js";
 import { capOfBody, ceilingIssues, type KnownProviders, limitsBody, limitsIssues } from "./run-limits.js";
 import { warnSchemaUnread } from "./store-schema-warning.js";
 import { factsOverStore, lookingBackEnd, momentOverStore, summaryOverStore, timelineOverStore, type ViewDeps, statusOverStore, viewOverStore, withheldOverStore } from "./store-view.js";
@@ -342,7 +343,7 @@ import { MAX_FILES_PER_RUN, MAX_UPLOAD_BYTES, Uploads, UPLOADS_DIR, type UploadS
 import { archilUploads, UPLOAD_RETENTION_ENV, uploadRetentionMs } from "./uploads-archil.js";
 import { recordingsOf, recordingsWorkspace } from "./run-recordings.js";
 import { keptRecordingsReader, recordingsOnBoth } from "./recordings-disk.js";
-import { agentRecordingsFolder, recordingsFolder, scratchLeftFolder } from "./workspace/paths.js";
+import { agentRecordingsFolder, recordingsFolder, scratchLeftFolder, sourceSnapshotsFolder } from "./workspace/paths.js";
 import { moveRecordings } from "./workspace/recordings-moved.js";
 import { holdIssues, runComputerRead } from "./computer-held-routes.js";
 import { EXISTING_PROVIDERS, existingComputerBodyIssues, existingComputerTokensFrom, type NamedMachine, notOpenedHere } from "./existing-computer-start.js";
@@ -1303,6 +1304,8 @@ function capabilitiesWith(env: NodeJS.ProcessEnv, maxRuns: number, harnesses: Ha
      *  takes `limits.rates` (rates/1, run-limits.ts rateOfLimits), the host's multiplier for each provider's charges, so
      *  its cap and allowances are the host's dollars. */
     budgets: { limits: false, allowances: true, tool_providers: [...TOOL_PROVIDERS], raises: true, cap_pricing: true, ceiling: true, pane_ceiling: true, rates: true, allowances_used: true, host_cap: true, host_cap_with_caller: true },
+    /** What the server's host may pause a run for (host-pause.ts): it sends no other. */
+    runs: { host_pause: [...PAUSES] },
     regions: [{ id: "local", jurisdiction: null, state: "live" }],
     /** This server's own: where its OpenAPI document is, beside this one. */
     links: { openapi: "/v2/openapi.json" },
@@ -2828,6 +2831,12 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     deviceAnswers: deviceOffers,
     subagentsDefault: serverSubagents(env),
     subagentsOffered: (harness) => harnessSubagents(env, harness, factsOf(env, harness)),
+    oneFileSystem: {
+      ...(oneFileSystemOn(env) ? { gives: "agent" as const } : {}),
+      // Not where each run has a uid of its own and its folder is on this machine: the agent's folder is no slot's to
+      // write. Nor where the folder may still hold the copies of a project it was synced with: only one that is not there does not.
+      takes: async (agentId) => !(isolation === "uid" && !(await loadArchilSettings(store, env))) && (await lstat(sourceSnapshotsFolder(data, agentId)).then(() => false, (error: NodeJS.ErrnoException) => error.code === "ENOENT")),
+    },
     teamBounds: teamBoundsFrom(env),
     project: { ...sourceProjects, place: async given => {
       try { return await sourceProjects.place(given); }

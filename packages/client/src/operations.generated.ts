@@ -92,6 +92,22 @@ export type Agent = {
           resets_at?: string;
         };
         by_team?: true;
+        pause?: string;
+        question?: string;
+        questions?: Array<{
+          question: string;
+          multiSelect: boolean;
+          header?: string;
+          options?: Array<{
+            label: string;
+            description?: string;
+            preview?: string;
+            left_out?: Array<"description" | "preview">;
+          }>;
+        }>;
+        first_question?: string;
+        question_count?: number;
+        asked_at?: string;
         broke_off?: true;
       } | {
         kind: "model_key_spent";
@@ -790,6 +806,22 @@ export type RunSummary = {
       resets_at?: string;
     };
     by_team?: true;
+    pause?: string;
+    question?: string;
+    questions?: Array<{
+      question: string;
+      multiSelect: boolean;
+      header?: string;
+      options?: Array<{
+        label: string;
+        description?: string;
+        preview?: string;
+        left_out?: Array<"description" | "preview">;
+      }>;
+    }>;
+    first_question?: string;
+    question_count?: number;
+    asked_at?: string;
     broke_off?: true;
   } | {
     kind: "model_key_spent";
@@ -1190,6 +1222,7 @@ export type Run = {
   }>;
   input?: Record<string, unknown> | null;
   file_ids?: Array<string>;
+  one_file_system?: string;
   not_exportable?: string;
   warnings?: Array<InputIssue>;
   claim?: {
@@ -1325,6 +1358,20 @@ export type Run = {
       resets_at?: string;
     };
     by_team?: true;
+    pause?: string;
+    question?: string;
+    questions?: Array<{
+      question: string;
+      multiSelect: boolean;
+      header?: string;
+      options?: Array<{
+        label: string;
+        description?: string;
+        preview?: string;
+        left_out?: Array<"description" | "preview">;
+      }>;
+    }>;
+    asked_at?: string;
     broke_off?: true;
   } | {
     kind: "model_key_spent";
@@ -2056,6 +2103,9 @@ export type Capabilities = {
     raises?: boolean;
     tool_providers?: Array<string>;
     allowances: boolean;
+  };
+  runs?: {
+    host_pause: Array<string>;
   };
   learning_model: {
     location: "server" | "native";
@@ -7729,6 +7779,7 @@ export type StartRunResponse = {
 /** End the current turn (POST /runs/{run_id}/stop). */
 export interface StopRunParams {
   last_message_id?: string;
+  pause?: "question";
   "Idempotency-Key"?: string;
 }
 export type StopRunResponse = StopResult;
@@ -10687,7 +10738,7 @@ export const OPERATIONS: Readonly<Record<string, Operation>> = {
   listRunRollouts: {"method":"GET","path":"/runs/{run_id}/rollouts","pathParams":["run_id"],"multiSegment":[],"query":["after","limit"],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   createRun: {"method":"POST","path":"/agents/{agent_id}/runs","pathParams":["agent_id"],"multiSegment":[],"query":[],"headers":["Idempotency-Key","AgentRun-Replay-Only","AgentRun-Fetch-Group","AgentRun-Browser-Sends","AgentRun-Browser-Sends-Note"],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
   startRun: {"method":"POST","path":"/runs/{run_id}/start","pathParams":["run_id"],"multiSegment":[],"query":[],"headers":[],"body":{"required":false,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
-  stopRun: {"method":"POST","path":"/runs/{run_id}/stop","pathParams":["run_id"],"multiSegment":[],"query":["last_message_id"],"headers":["Idempotency-Key"],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
+  stopRun: {"method":"POST","path":"/runs/{run_id}/stop","pathParams":["run_id"],"multiSegment":[],"query":["last_message_id","pause"],"headers":["Idempotency-Key"],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   takeOverRunComputer: {"method":"POST","path":"/runs/{run_id}/computer/take-over","pathParams":["run_id"],"multiSegment":[],"query":[],"headers":[],"body":{"required":false,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
   getTimeline: {"method":"GET","path":"/runs/{run_id}/timeline","pathParams":["run_id"],"multiSegment":[],"query":["after","wait_ms","limit","calls"],"headers":["Last-Event-ID"],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   getRunTrace: {"method":"GET","path":"/runs/{run_id}/trace","pathParams":["run_id"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
@@ -11170,7 +11221,7 @@ export function resources(call: Call) {
       /** Start a held run's agent (POST /runs/{run_id}/start). */
       startHeld: (runId: string, body?: StartRunBody, options?: RequestOptions): Promise<StartRunResponse> => call("startRun", [runId], body, undefined, options),
       /** End the current turn (POST /runs/{run_id}/stop). Its second argument may be the options, as it was before it took parameters. */
-      stop: (runId: string, params?: StopRunParams | RequestOptions, options?: RequestOptions): Promise<StopRunResponse> => call("stopRun", [runId], undefined, ...paramsOrOptions(params, options, ["last_message_id","Idempotency-Key"])),
+      stop: (runId: string, params?: StopRunParams | RequestOptions, options?: RequestOptions): Promise<StopRunResponse> => call("stopRun", [runId], undefined, ...paramsOrOptions(params, options, ["last_message_id","pause","Idempotency-Key"])),
       /** Take over the run's desktop or phone (POST /runs/{run_id}/computer/take-over). */
       takeOverRunComputer: (runId: string, body?: TakeOverRunComputerBody, options?: RequestOptions): Promise<TakeOverRunComputerResponse> => call("takeOverRunComputer", [runId], body, undefined, options),
       /** The run's timeline, as a page or a stream (GET /runs/{run_id}/timeline). */

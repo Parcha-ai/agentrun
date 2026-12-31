@@ -11,7 +11,7 @@ export const shellWord = (text: string) => `'${text.replace(/'/g, `'\\''`)}'`;
  *  path the computer's user can't make (/data, as a plain user) stays absent: a command that takes it fails in its own
  *  words, and nothing is written beside the run's folder. `-n`: of commands that start together, a later one's `ln` finds
  *  the first one's link and fails; it does not follow it and make a link inside the run's folder. */
-export function linkScript(path: string): string {
-  if (path === COMPUTER_ROOT) return "";
-  return `{ [ -e ${shellWord(path)} ] || { mkdir -p ${shellWord(dirname(path))} && ln -sn ${COMPUTER_ROOT} ${shellWord(path)}; }; } >/dev/null 2>&1; `;
+export function linkScript(path: string, to: string = COMPUTER_ROOT): string {
+  if (path === to) return "";
+  return `{ [ -e ${shellWord(path)} ] || { mkdir -p ${shellWord(dirname(path))} && ln -sn ${to} ${shellWord(path)}; }; } >/dev/null 2>&1; `;
 }
