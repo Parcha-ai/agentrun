@@ -8810,11 +8810,13 @@ the checks' problems, and the seed and merge revisions. Its changed
 files remain available beside the result. The agent's Learning tab refreshes after returning to the console and
 while visible, without replacing an open edit or review.
 
-The visibility API accepts `scope=active`, `scope=review` and `scope=needs_person` on `GET /v2/runs` and an agent's runs
-route. Use `needs_person` for unarchived runs waiting for input, broken turns, paused workflows, failures, escalations
+The visibility API accepts `scope=active`, `scope=review`, `scope=needs_person` and `scope=wake_missed` on
+`GET /v2/runs` and an agent's runs route. Use `needs_person` for unarchived runs waiting for input, broken turns, paused workflows, failures, escalations
 and completed runs whose latest wake was missed. A person's stop or a wake that can still open the run keeps it out.
 If the server cannot check an individual wake, `wake_unreadable` lists the omitted run IDs. Retry that page.
-The `needs_person` scope checks at most five batches per request. Follow `next_cursor` until it is null, even after
+Use `wake_missed` for the unarchived completed runs that carry `wake_missed`, and no others, newest start first,
+whatever their age. A wake that can still open the run keeps it out.
+The `needs_person` and `wake_missed` scopes check at most five batches per request. Follow `next_cursor` until it is null, even after
 a short or empty page. Cursors are bound to scope, agent, revision, label and `failed_since`.
 With `needs_person`, `failed_since=<RFC 3339 date-time with its zone>` (`runfailedsince/1`) leaves out failed runs that
 ended before that instant (one with no end time: created before it); everything else in the scope stays, whatever its age.

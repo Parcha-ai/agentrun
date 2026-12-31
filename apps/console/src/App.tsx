@@ -49,6 +49,7 @@ import { RaceStart } from "@/components/RaceStart";
 import { RunSkeleton } from "@/components/Skeleton";
 import { TraceCompare } from "@/components/TraceCompare";
 import { comparedIds } from "@/lib/traceCompare";
+import { ROLE_KEY } from "@/lib/race";
 import { MissionControl } from "@/components/MissionControl";
 import { CodingAgentAction } from "@/components/CodingAgentAction";
 import { queryObservedSessionPrompt, queryRunsPrompt } from "@/lib/codingAgentPrompts";
@@ -852,7 +853,8 @@ function ConsolePage({ v2, onSignedOut, demo = false }: ConsoleProps) {
         if ("refusal" in start) throw new Error(start.refusal);
         const key = againKeys.get(r.run_id) ?? uuid();
         againKeys.set(r.run_id, key);
-        await v2.startRun(r.agent_id, start.body, key);
+        // Only a race's judge was asked by the console; every other run's words are a person's.
+        await v2.startRun(r.agent_id, start.body, key, r.labels?.[ROLE_KEY] === undefined ? "person" : "generated");
         started.push(r.run_id);
       }
       later(); return { started, problem: null };

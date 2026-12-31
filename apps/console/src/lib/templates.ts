@@ -80,7 +80,7 @@ export async function tryTemplate(v2: Pick<Client, "listAgents" | "createAgent" 
   const existing = agents.find((a) => a.definition.name === t.name && !a.archived_at && a.definition.harness === harness && (a.definition.model ?? undefined) === model);
   const agentId = existing?.agent_id ?? (await v2.createAgent({ definition: { version: 1, name: t.name, description: t.description, instructions: t.instructions, harness, ...(model ? { model } : {}), tools: t.tools, skills: [] } })).agent_id;
   const body = { input: { content: t.input } };
-  const { run } = await v2.startRun(agentId, body, keys.keyFor(`${t.name}:${agentId}`, body));
+  const { run } = await v2.startRun(agentId, body, keys.keyFor(`${t.name}:${agentId}`, body), "generated");
   keys.done();
   return run.run_id;
 }
