@@ -109,6 +109,7 @@ import type { CutCommand, LeftCommand, LeftEnd, RunnerClose } from "./open-comma
 import { earlierFolderKey, folderUnmade } from "./earlier-folder-row.js";
 import { claimHolds, type CopyLost, FINAL_SYNC_MS, fencedStore, folderSaveFailedLine, type FolderStore, type HeldFolder, holdSynced, type StoredFolder, storedFolder, finalSyncFailedLine, type LostCopy, lostWithin, type ReleaseCopyBounds, type SyncHow } from "./synced-folder.js";
 import { lostStarts } from "./lost-starts.js";
+import { olderComputerKeyOf } from "../store/older-computer-key.js";
 import { olderWait, waitsFor } from "./older-computer.js";
 import { asOwnWords, downAnswered, isOwnWords, isProviderError, ownWords, providerError, type ProviderAt, providerErrorClass, providerErrorWords, providerFailed, type ProviderTell, redactedProviderText, reworded } from "./provider-error-words.js";
 import { distanceLine, stepFrom, stepLine, stepMarks, stepNow } from "../step-marks.js";
@@ -3863,6 +3864,8 @@ export async function computerForClaim(
     if (wait.first) deps.onComputerNote?.(OLDER_WAITS_WORDS);
     throw unavailable(wait.words);
   }
+  // The run has its computer: its next wait, in this turn too, has its own time.
+  if (started.computer && launch.epoch > 1) await store.settings?.remove(olderComputerKeyOf(launch.runId)).catch(() => undefined);
   /** A start that fails once its computer is there: the computer goes, but for one whose folder is still to be saved. */
   const undone = async (): Promise<void> => {
     if (!(await beside?.putBack())) await started.release().catch(() => undefined);

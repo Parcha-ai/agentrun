@@ -1,13 +1,14 @@
 // A run's computer of an earlier claim whose delete has no answer: nothing new is started beside it, and the run waits
 // for its end. Each claim asks for the delete again and, while it stays unanswered, the run is handed back until the next
 // try (runner.ts computerRefusedBack), so nothing of the runner's is held between two of them. A turn waits OLDER_WAIT_MS
-// in all, over all its claims: since when is kept in the run's settings row, for the next runner. Then the run ends.
+// in all, over all its claims: since when is kept in the run's settings row, for the next runner, until a claim has a
+// computer (computer-for-claim.ts). Then the run ends.
 import type { ComputerErrorCode, Undeleted } from "@parcha/agentrun-computer";
 import type { Settings } from "../store/index.js";
 import { olderComputerKeyOf } from "../store/older-computer-key.js";
 import { olderStaysEnd, olderWaitsEnd } from "../computer-lost.js";
 
-/** How long a turn waits in all, counted from its first try. A host that watches its runs may take one that no runner
+/** How long a turn waits in all for one computer, counted from its first try. A host that watches its runs may take one that no runner
  *  holds for lost after a quarter of an hour, so the run ends in its own words before that. */
 export const OLDER_WAIT_MS = 10 * 60_000;
 

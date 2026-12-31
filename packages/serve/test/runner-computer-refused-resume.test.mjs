@@ -286,6 +286,36 @@ test("a run whose last computer is still there after the wait ends, and nothing 
   assert.deepEqual(run.docker.made, ["c1"], "nothing is started beside it");
 });
 
+test("a turn that waited and got its computer waits anew for that one, with the whole time", { timeout: 120_000 }, async (t) => {
+  const run = await cutMidTurn(t, { provider: "archil", stuck: () => true });
+  const key = olderComputerKeyOf(RUN);
+  const cuts = [];
+  const second = await run.start("runner-b", (_url, init = {}) => new Promise((_resolve, reject) => {
+    const cut = () => reject(Object.assign(new Error("the server stopped"), { name: "AbortError" }));
+    cuts.push(cut);
+    init.signal?.addEventListener("abort", cut, { once: true });
+  }));
+  await until(() => run.server.settings.get(key), "the first wait");
+  run.docker.stuck = () => false;
+  await until(() => cuts.length, "a request on the second computer");
+  assert.deepEqual(run.docker.made, ["c1", "c2"]);
+  run.docker.stuck = () => true;
+  const stopping = second.close();
+  for (const cut of cuts) cut();
+  await stopping;
+  // Long after: a wait still kept would be over.
+  const kept = await run.server.settings.get(key);
+  if (kept) await run.server.settings.put(key, { ...kept, since: kept.since - OLDER_WAIT_MS });
+  const before = run.docker.deletes.length;
+  await run.start("runner-c", scriptedOrigin([BASH, BASH, { say: "done" }]));
+  await until(() => run.docker.deletes.length >= before + TRIES, "the tries", 15_000);
+  assert.equal((await run.server.runs.get(RUN)).state, "running");
+  run.docker.stuck = () => false;
+  await until(async () => (await run.server.runs.get(RUN)).state === "ended", "the run ends");
+  assert.deepEqual(run.docker.made, ["c1", "c2", "c3"]);
+  assert.equal(await timesSaid(run, WAITS), 2);
+});
+
 test("a provider whose computers are not waited for has a refused start's budget", { timeout: 120_000 }, async (t) => {
   const run = await waiting(t, { provider: "docker" });
   await run.settled("failed");
