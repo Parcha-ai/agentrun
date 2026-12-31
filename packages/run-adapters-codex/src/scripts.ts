@@ -233,6 +233,12 @@ export class Scripts {
     return undefined;
   }
 
+  /** An extra output may arrive even after the script has finished. Ordinary tools also have output lines. */
+  isScriptOutput(id: string, item: { type?: string; name?: unknown }): boolean {
+    if (item.type === "custom_tool_call_output") return NOTIFIED(item) || this.done.has(id) || this.inputOf(id) !== undefined;
+    return item.type === "function_call_output" && (item.name === "wait" || this.waitsOn.has(id));
+  }
+
   private finish(at: number, output: unknown, answer: string): ScriptEvent {
     const exec = this.open.splice(at, 1)[0]!.exec;
     this.done.add(exec);
