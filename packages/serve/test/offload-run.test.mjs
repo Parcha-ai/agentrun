@@ -10,6 +10,7 @@ import { basename, dirname, join } from "node:path";
 import { duplexPair } from "node:stream";
 import { test } from "node:test";
 import { gunzipSync } from "node:zlib";
+import { syncingClient } from "@parcha/agentrun-computer";
 import { fakeComputer } from "./workspace-fake-computer.mjs";
 import { realProcesses } from "./workspace-fake-processes.mjs";
 import { queued, storeOn } from "./store-helpers.mjs";
@@ -195,6 +196,29 @@ test("pieces on their way at once land where they belong, whichever comes first;
   const not = await one.run({ command: "true" });
   assert.match(not.text, /^Not run: the repository could not be copied: no space left\./);
   assert.deepEqual([starts(), now, one.state.letGo], [had, 0, 2]);
+});
+
+test("a save that fails before the command is started: the answer says the command did not run, which files were not saved, and to call again", async (t) => {
+  for (const [unlanded, words] of [
+    [[".git/play-next: no such file or directory"], "that failed (.git/play-next: no such file or directory)"],
+    [[`notes-${HELD}.txt: denied`, "c\nd: denied"], /^that failed \(notes-[^;]*\.txt: denied; c\?d: denied\)$/],
+    [undefined, "that failed"],
+  ]) {
+    const one = world(t);
+    const saved = () => ({ ok: false, error: { code: "not_found", message: "the store said no", ...(unlanded ? { unlanded } : {}) } });
+    const own = syncingClient(one.own.client, async () => saved());
+    const said = await one.run({ command: "touch ran" }, { own });
+    assert.equal(said.isError, true);
+    const [, why] = /^Not run: the run's files have to be saved first, and (.*)\. The command did not run, here or on a second computer\. Make the same call again\.$/s.exec(said.text) ?? assert.fail(said.text);
+    if (typeof words === "string") assert.equal(why, words);
+    else assert.match(why, words);
+    assert.ok(!said.text.includes(HELD), "a held value in a name is cut");
+    assert.deepEqual(one.state.sizes, [], "none was ordered");
+  }
+  // A step that fails by itself, its save made, says its own reason.
+  const one = world(t);
+  const own = syncingClient(one.own.client, async () => ({ ok: true, value: undefined }));
+  assert.match((await one.run({ command: "true", folder: "none" }, { own })).text, /^Not run: only a git repository can be copied/);
 });
 
 test("a copy that comes in part is not unpacked and the command is not started", async (t) => {

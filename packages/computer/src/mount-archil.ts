@@ -817,10 +817,11 @@ export function syncingClient(client: ComputerClient, once: (asked?: SyncAsked) 
 				return { ok: true, value: { ...result.value, note: own === undefined ? synced.error.message : `${own}; ${synced.error.message}` } };
 			}
 			await endBegun();
+			const { unlanded } = synced.error;
 			const failed = fail(synced.error.code, `${method} ran, but the run's folder could not be made durable: ${synced.error.message}${beganPush === undefined ? "" : "; the push it began is ended"}`);
 			// An accessor, so that a print of the error here does not show the output.
 			const { value: answer } = result;
-			return options?.keepAnswer && !failed.ok ? { ok: false, error: { ...failed.error, get answer() { return answer; } } } : failed;
+			return options?.keepAnswer && !failed.ok ? { ok: false, error: { ...failed.error, ...(unlanded === undefined ? {} : { unlanded }), get answer() { return answer; } } } : failed;
 		},
 		close: () => client.close(),
 		brought: () => client.brought?.(),
