@@ -22,7 +22,7 @@ import { type Ended, type InputRead, type InputSize, inputReadOf, isConnectCode,
 import { CAP_FINAL, SPEND_CAP_REACHED } from "../kernel/cap/words.js";
 import { BROKEN_CALLS, BROKEN_CALLS_CODE, BROKEN_CALLS_MOST, brokenCallCount } from "./broken-calls.js";
 import { offeredTools } from "./offered.js";
-import { type BilledRequest, CACHE_WARM_MS, type InputMark, type PromptChangedBound, type RecordedRequest, sealedMemory, type SealedTally, type SealedAnswer } from "./overhead.js";
+import { type BilledRequest, CACHE_WARM_MS, type InputMark, type MarkContext, type MarkUnused, type PromptChangedBound, type RecordedRequest, type RecordedSealed, sealedMemory, type SealedTally, type SealedAnswer } from "./overhead.js";
 import { textInputSize } from "./input-size.js";
 import type { FitReport } from "./fit.js";
 import { onOpenRouter, openRouterAttribution } from "./openrouter-attribution.js";
@@ -228,7 +228,7 @@ export interface ProviderPolicy {
    *  has an answer of its own to go by. A figure reached under another system prompt says so (PromptChangedBound), for its
    *  log line. Undefined, or absent: its other bounds stand. */
   inputMark?(body: Record<string, unknown>): InputMark | undefined;
-  inputAfterMark?(recorded: RecordedRequest, body: Record<string, unknown>): number | PromptChangedBound | undefined;
+  inputAfterMark?(recorded: RecordedRequest, body: Record<string, unknown>, context?: MarkContext): number | PromptChangedBound | undefined;
   /** The conversation the body `apply` returned is a request of, where a client sends several on one model (agy: its turn,
    *  its title and its tool rater, each with its own system prompt and tools): the earlier billed request `inputAfter` and
    *  `cachedAfter` read is the last of the same model and conversation. Undefined, or absent: the last of the same model. */
@@ -930,6 +930,12 @@ export interface ModelProxyHooks {
   outputMost?(model: string, of: { conversation?: string; thread?: string }): number | undefined;
   /** The session's last answered request on this model as its records say it (ModelPort.lastAnswered). */
   lastAnswered?(model: string, of: { conversation?: string; thread?: string }): RecordedRequest | undefined;
+  /** The sealed reasoning of the session's recorded answers (ModelPort.sealedKept), read once, before the proxy first
+   *  counts or keeps any (`policy.sealedIn`). */
+  sealedKept?(): readonly RecordedSealed[];
+  /** The hashes of the sealed reasoning this request's answer made, for its record (ModelPort.sealedMade): told before
+   *  its `afterRequest`, only for an answer the proxy remembers. */
+  sealedMade?(hashes: readonly string[], ticket?: unknown): void;
   /** The note `note` gave back (ModelPort.noteReturned): the request that took it left before `beforeRequest`. */
   noteReturned?(note: string): void;
   /** Whether the host judges this session's requests against a spend cap, asked once per paid request. False: the proxy
@@ -2299,14 +2305,18 @@ function recordedOutputMost(hooks: ModelProxyHooks, policy: ProviderPolicy, body
 }
 
 /** The input bound the session's last recorded answer gives a request (ModelProxyHooks.lastAnswered,
- *  ProviderPolicy.inputAfterMark), for a process with no answer of its own yet. Undefined: its other bounds stand. */
-function recordedInputAfter(hooks: ModelProxyHooks, policy: ProviderPolicy, body: Record<string, unknown>, model: string, conversation: string | undefined, say: MeasureLog): { tokens: number; by: "recorded" | "recorded_prompt_changed"; cache?: RecordedCache } | undefined {
+ *  ProviderPolicy.inputAfterMark), for a process with no answer of its own yet. `sealedOf`: the sealed reasoning this
+ *  process knows. Undefined: no mark is recorded; `unused`: one is, and why it gives no figure. Its other bounds stand. */
+function recordedInputAfter(hooks: ModelProxyHooks, policy: ProviderPolicy, body: Record<string, unknown>, model: string, conversation: string | undefined, sealedOf: MarkContext["sealedOf"], say: MeasureLog): { tokens: number; by: "recorded" | "recorded_prompt_changed"; cache?: RecordedCache } | { unused: MarkUnused | "error" } | undefined {
   if (!hooks.lastAnswered || !policy.inputAfterMark) return undefined;
   try {
     const thread = policy.conversationOf?.(body);
     const recorded = hooks.lastAnswered(model, { ...(conversation === undefined ? {} : { conversation }), ...(typeof thread === "string" ? { thread } : {}) });
-    const after = recorded && policy.inputAfterMark(recorded, body);
-    if (after === undefined) return undefined;
+    if (!recorded) return undefined;
+    const context: MarkContext = { ...(sealedOf === undefined ? {} : { sealedOf }) };
+    const after = policy.inputAfterMark(recorded, body, context);
+    // A policy that says no word gave no figure for a reason of its own.
+    if (after === undefined) return { unused: context.unused ?? "changed" };
     const count = typeof after === "object" && after !== null ? after.atMost : after;
     if (!Number.isSafeInteger(count) || count < 0) throw new Error(`not a token count: ${String(count).slice(0, 40)}`);
     if (typeof after === "object") return { tokens: count, by: "recorded_prompt_changed" };
@@ -2317,7 +2327,7 @@ function recordedInputAfter(hooks: ModelProxyHooks, policy: ProviderPolicy, body
     return { tokens: count, by: "recorded", ...(cached !== undefined && Number.isSafeInteger(cached) && cached > 0 && until > Date.now() ? { cache: { tokens: cached, until } } : {}) };
   } catch (error) {
     say(`model proxy (${policy.id}): the bound from the recorded answer failed; the request keeps its bound`, { error: String((error as Error)?.message ?? error).slice(0, 200) });
-    return undefined;
+    return { unused: "error" };
   }
 }
 
@@ -2584,6 +2594,19 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
   const billed = new Map<string, BilledRequest>();
   /** The sealed reasoning of the answers this proxy read, for the local count (`policy.sealedIn`). */
   const sealed = sealedMemory();
+  let sealedRead = false;
+  /** `sealed`, the run's recorded answers read into it first. One that cannot be read counts its pieces at their bytes. */
+  const sealedRemembered = () => {
+    if (!sealedRead) {
+      sealedRead = true;
+      try {
+        for (const answer of hooks.sealedKept?.() ?? []) sealed.keep(answer.hashes, answer.outputTokens);
+      } catch (error) {
+        say(`model proxy (${policy.id}): the recorded answers' sealed reasoning could not be read; it counts at its bytes`, { error: String((error as Error)?.message ?? error).slice(0, 200) });
+      }
+    }
+    return sealed;
+  };
   /** The longest event read for its sealed reasoning, which runs past the usage window at a high effort. */
   const SEALED_EVENT_MAX = 2 * 1024 * 1024;
   /** The most conversations kept a billed request for: the oldest is let go past it. */
@@ -2996,7 +3019,7 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
     // A request its provider did not count (no counter, a gateway, a side or host request, a count that failed): its input
     // bound is the policy's local count (countInputLocally, its margin included) when that is below its bytes.
     if (counted === undefined && !route.free && inputTokensMax !== undefined && policy.countInputLocally) {
-      const local = await localInputOf(policy, body, say, policy.sealedIn ? sealed.of : undefined, tally);
+      const local = await localInputOf(policy, body, say, policy.sealedIn ? sealedRemembered().of : undefined, tally);
       if (res.destroyed) return;
       localCount = local;
       const { matchedLess = 0, ...said } = tally;
@@ -3021,16 +3044,21 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
       inputTokensMax = lowerBound;
       boundBy = "earlier";
     }
+    /** Why a recorded mark did not set the bound, for the input bound's log line (`higher`: its figure is not below
+     *  the bound the request had). Absent: it set it, or none was read. */
+    let markUnused: MarkUnused | "error" | "higher" | undefined;
     /** What the last answer an earlier process recorded left in the cache, where this proxy has no answer of its own yet. */
     let cachedByRecord: RecordedCache | undefined;
     if (earlier === undefined && ownModel && !route.free && inputTokensMax !== undefined) {
-      const recorded = recordedInputAfter(hooks, policy, body, asked, conversation, say);
-      if (answering && host === undefined && policy.cachedAfter) cachedByRecord = recorded?.cache;
+      const recorded = recordedInputAfter(hooks, policy, body, asked, conversation, policy.sealedIn ? sealedRemembered().of : undefined, say);
+      const figure = recorded !== undefined && !("unused" in recorded) ? recorded : undefined;
+      if (answering && host === undefined && policy.cachedAfter) cachedByRecord = figure?.cache;
       // A provider's own count is the input to the token: no bound from a bill is taken over it.
-      if (counted === undefined && recorded !== undefined && recorded.tokens < inputTokensMax) {
-        inputTokensMax = recorded.tokens;
-        boundBy = recorded.by;
-      }
+      if (counted === undefined && recorded !== undefined && "unused" in recorded) markUnused = recorded.unused;
+      else if (counted === undefined && figure !== undefined && figure.tokens < inputTokensMax) {
+        inputTokensMax = figure.tokens;
+        boundBy = figure.by;
+      } else if (counted === undefined && figure !== undefined) markUnused = "higher";
     }
     // Of the body its client sent, before any note: the note is not in the client's next request.
     const inputMark = ownModel && !route.free && inputTokensMax !== undefined ? inputMarkOf(policy, body, say) : undefined;
@@ -3105,7 +3133,7 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
       const words = String((error as Error)?.message ?? error).slice(0, 300);
       // The bound the cap refused it at, on the same line an answered request gets: numbers only.
       if (ownIndex !== undefined && inputTokensMax !== undefined && capRefusal(error)) {
-        say(`model proxy (${policy.id}): input bound`, { request: ownIndex, bound: inputTokensMax, by: boundBy, refused: true, ...(localCount === undefined ? {} : { local: localCount, ...tally }) });
+        say(`model proxy (${policy.id}): input bound`, { request: ownIndex, bound: inputTokensMax, by: boundBy, ...(markUnused === undefined ? {} : { mark: markUnused }), refused: true, ...(localCount === undefined ? {} : { local: localCount, ...tally }) });
       }
       if (error instanceof Error && error.name === "UsageCutUnavailable") {
         res.setHeader("Retry-After", "1");
@@ -3881,7 +3909,7 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
         const parts = Object.entries(afterParts ?? {}).filter(([, value]) => typeof value === "number" && Number.isFinite(value));
         // The local count of the body as sent: with a note's bytes where the request carried one, as its bound has them.
         const noted = plainPair && inputTokensMaxWithoutNote !== undefined ? inputTokensMax - inputTokensMaxWithoutNote : 0;
-        say(`model proxy (${policy.id}): input bound`, { request: ownIndex, bound: inputTokensMax, by: boundBy, billed: billedInput, ...(localCount === undefined ? {} : { local: localCount + noted, ...tally }), ...Object.fromEntries(parts) });
+        say(`model proxy (${policy.id}): input bound`, { request: ownIndex, bound: inputTokensMax, by: boundBy, ...(markUnused === undefined ? {} : { mark: markUnused }), billed: billedInput, ...(localCount === undefined ? {} : { local: localCount + noted, ...tally }), ...Object.fromEntries(parts) });
       }
       // The turn's facts, from an answer that reached its client whole: its input as billed (else the request's bound, the
       // provider's or the local count), its output, and its calls (a whole JSON body's read from it whole).
@@ -3901,7 +3929,14 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
       }
       // The sealed reasoning of an answer that ended and said its usage, a side or host request's too: whoever carries it
       // back is billed for the same reasoning.
-      if (finished && !unread && failed === undefined && translated === undefined && refusedIn === undefined) sealed.keep(made, usage.output);
+      if (finished && !unread && failed === undefined && translated === undefined && refusedIn === undefined && made.length > 0) {
+        sealedRemembered().keep(made, usage.output);
+        try {
+          hooks.sealedMade?.(made, ticket);
+        } catch (error) {
+          say(`model proxy (${policy.id}): the sealed reasoning's hashes could not be kept; a later process counts it at its bytes`, { error: String((error as Error)?.message ?? error).slice(0, 200) });
+        }
+      }
       if (measuring && finished && !unread && failed === undefined && translated === undefined && refusedIn === undefined && host === undefined && Number.isSafeInteger(billedInput) && billedInput > 0) {
         billed.delete(billedKey);
         billed.set(billedKey, { body, inputTokens: billedInput, cacheRead: usage.cacheRead, ...(usage.cacheWrite === undefined ? {} : { cacheWrite: usage.cacheWrite }), at: clock(), ...(plainPair?.body ? { clientBody: plainPair.body } : {}) });

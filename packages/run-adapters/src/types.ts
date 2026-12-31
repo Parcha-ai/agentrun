@@ -467,6 +467,12 @@ export interface ModelPort {
   /** The last of the session's own requests on this model, conversation and thread that was answered with a bill: its mark
    *  and the input billed. None where that request's record has no mark. */
   lastAnswered?(model: string, of: { conversation?: string; thread?: string }): import("./host/overhead.js").RecordedRequest | undefined;
+  /** The sealed reasoning the session's answers made, as its records say it (RecordedSealed), oldest first: what a
+   *  process that did not read those answers counts it by. */
+  sealedKept?(): readonly import("./host/overhead.js").RecordedSealed[];
+  /** The hashes of the sealed reasoning the answer of the request admitted as `ticket` made, told before its
+   *  `afterRequest`, which writes them on that answer's record. */
+  sealedMade?(hashes: readonly string[], ticket?: ModelTicket): void;
   /** The note `note` gave back: the request that took it left before its admission (its client gone, a refusal or an
    *  error before `beforeRequest`), so it was never sent, and the host may give it to the next request at once. */
   noteReturned?(note: string): void;

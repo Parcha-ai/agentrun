@@ -372,6 +372,22 @@ export const LOCAL_COUNT_MARGIN = Object.freeze({ share: 0.1, perItem: 16, perRe
 /** `tokens` counted over a body of `items` items, with `opaque` tokens counted apart, as `LOCAL_COUNT_MARGIN` adds them. */
 const withMargin = (tokens: number, items: number, opaque: number): number => Math.ceil(tokens * (1 + LOCAL_COUNT_MARGIN.share)) + LOCAL_COUNT_MARGIN.perItem * items + LOCAL_COUNT_MARGIN.perRequest + opaque;
 
+/** Of the reasoning `items` carry, the bytes of sealed pieces a local count and a recorded bound do not count, because the
+ *  answer that made them is known (`sealedMemory`): for each answer, its pieces' bytes past its output tokens. A piece
+ *  carried twice is billed twice: the second stays at its bytes. */
+function sealedSaving(items: readonly unknown[], sealedOf: (content: string) => SealedAnswer | undefined): number {
+  const carried = new Set<string>();
+  const answers = new Map<SealedAnswer, number>();
+  for (const item of items) {
+    if (!plain(item) || item.type !== "reasoning" || typeof item.encrypted_content !== "string" || carried.has(item.encrypted_content)) continue;
+    const answer = sealedOf(item.encrypted_content);
+    if (answer === undefined) continue;
+    carried.add(item.encrypted_content);
+    answers.set(answer, (answers.get(answer) ?? 0) + Buffer.byteLength(item.encrypted_content, "utf8"));
+  }
+  return [...answers].reduce((sum, [answer, bytes]) => sum + Math.max(0, bytes - answer.outputTokens), 0);
+}
+
 /** The output tokens the provider billed for one answer: one object for all the sealed reasoning that answer made. */
 export interface SealedAnswer { readonly outputTokens: number }
 
@@ -380,8 +396,24 @@ export interface SealedAnswer { readonly outputTokens: number }
  *  bytes the count is for it (`matchedLess`). */
 export interface SealedTally { sealed?: number; matched?: number; matchedLess?: number }
 
-/** The most sealed items remembered: past it the oldest is let go, and counts at its bytes again. */
-const SEALED_KEPT = 4_096;
+/** The most sealed items remembered: past it the oldest is let go, and counts at its bytes again. Also the most a new
+ *  process reads from the run's records (`recordedSealed`). */
+export const SEALED_KEPT = 4_096;
+
+/** The most hashes one answer's record keeps: a piece past them counts at its bytes in a later process. */
+export const SEALED_PER_ANSWER = 128;
+
+/** What an answer's record keeps of the sealed reasoning it made: each item's hash (`sealedMemory().hash`, never its
+ *  content) and the answer's output tokens. It stays on the run's own record, beside its answer. */
+export interface RecordedSealed { readonly hashes: readonly string[]; readonly outputTokens: number }
+
+/** A SHA-256 in base64, the shape of `sealedMemory().hash`. */
+const SEALED_HASH = /^[A-Za-z0-9+/]{43}=$/;
+
+/** The hashes a record's `value` holds, those that can be read, at most SEALED_PER_ANSWER. */
+export function sealedHashesOf(value: unknown): string[] {
+  return Array.isArray(value) ? value.slice(0, SEALED_PER_ANSWER).filter((each): each is string => typeof each === "string" && SEALED_HASH.test(each)) : [];
+}
 
 /**
  * What a proxy remembers of the sealed reasoning its answers made: for each item, by a hash of its `encrypted_content`
@@ -392,8 +424,8 @@ const SEALED_KEPT = 4_096;
  * (https://developers.openai.com/api/docs/guides/reasoning), and a reasoning item seals that reasoning. That what is
  * billed for carrying it back is no more than those tokens is taken from this: OpenAI's documentation states no figure
  * for it. Only a `reasoning` item is counted so: a compaction item carries earlier state too, which no one answer's
- * output covers. An item not remembered (another process made it, its answer reported no usage, its content changed)
- * counts at its bytes.
+ * output covers. An item not remembered (its answer reported no usage, its content changed, no record of it says who
+ * made it) counts at its bytes. A new process remembers what its run's records say of earlier answers (RecordedSealed).
  */
 export function sealedMemory() {
   const items = new Map<string, SealedAnswer>();
@@ -627,28 +659,45 @@ function sharedReasoningBytes(api: "messages" | "responses", items: unknown[], s
   return bytes;
 }
 
+/** Why a recorded mark gave a request no bound, in one word: the record holds no billed count (`bill`), the request has
+ *  fewer items than the mark (`shorter`), an item or a field other than the system prompt differs (`changed`), or what it
+ *  adds holds a file or a document (`file`). */
+export type MarkUnused = "bill" | "shorter" | "changed" | "file";
+
+/** What a bound from a recorded answer may read beside the record: the sealed reasoning this process knows
+ *  (`sealedMemory`), and where it says why the mark gave no bound. */
+export interface MarkContext { readonly sealedOf?: (content: string) => SealedAnswer | undefined; unused?: MarkUnused }
+
 /** The bound an earlier request's record gives on one that carries its first `mark.items` items: `inputTokens`, what the
  *  items it adds can be billed (`added`), and its shared thinking. Under the same fields, a number. Under another system
  *  prompt (`prompt`) and the same fields otherwise, all of the new prompt's bytes as well: the old one is in the bill, so
- *  the figure is never too few. The shared thinking is then counted at full bytes, as after a note. */
+ *  the figure is never too few. The shared thinking is then counted at full bytes, as after a note.
+ *
+ *  There, and after a note, a Responses reasoning item whose answer is known counts at that answer's output in place of
+ *  its sealed bytes (`sealedSaving`), the rest of the item at its bytes. The figure stays an upper bound by the local
+ *  count's own premise: what bills for carrying an answer's sealed pieces back is no more than its output tokens. The
+ *  earlier bill covers what was billed of the shared items then, and what may come back beside it is at most that. */
 function afterMark(
   api: "messages" | "responses", { mark, inputTokens }: RecordedRequest, now: InputMark | undefined, prompt: unknown, items: unknown[],
-  added: (added: readonly unknown[]) => number | undefined,
+  added: (added: readonly unknown[]) => number | undefined, context: MarkContext,
 ): number | PromptChangedBound | undefined {
-  if (!tokens(inputTokens) || !now) return undefined;
+  const unused = (why: MarkUnused): undefined => { context.unused = why; return undefined; };
+  if (!tokens(inputTokens)) return unused("bill");
+  if (!now) return unused("shorter");
   const same = now.hash === mark.hash;
-  if (!same && (mark.withoutPrompt === undefined || now.withoutPrompt !== mark.withoutPrompt)) return undefined;
+  if (!same && (mark.withoutPrompt === undefined || now.withoutPrompt !== mark.withoutPrompt)) return unused("changed");
   const more = added(items.slice(mark.items));
-  if (more === undefined) return undefined;
-  const bound = inputTokens + sharedReasoningBytes(api, items, mark.items, same ? mark.noted : true) + more;
+  if (more === undefined) return unused("file");
+  const saved = api === "responses" && context.sealedOf && (!same || mark.noted !== false) ? sealedSaving(items, context.sealedOf) : 0;
+  const bound = inputTokens + sharedReasoningBytes(api, items, mark.items, same ? mark.noted : true) + more - saved;
   if (same) return bound;
   return { atMost: bound + (prompt === undefined ? 0 : Buffer.byteLength(JSON.stringify(prompt), "utf8")), promptChanged: true };
 }
 
 /** `messagesInputAfter` for a request an earlier process sent, known by its record: undefined unless `body` carries every
  *  message of it, unchanged and first, under the same fields, its system prompt aside (afterMark). */
-export function messagesInputAfterMark(recorded: RecordedRequest, body: Record<string, unknown>): number | PromptChangedBound | undefined {
-  return afterMark("messages", recorded, messagesInputMark(body, recorded.mark.items), body.system, list(body.messages), (added) => messagesAdded(added, body.model));
+export function messagesInputAfterMark(recorded: RecordedRequest, body: Record<string, unknown>, context: MarkContext = {}): number | PromptChangedBound | undefined {
+  return afterMark("messages", recorded, messagesInputMark(body, recorded.mark.items), body.system, list(body.messages), (added) => messagesAdded(added, body.model), context);
 }
 
 /** The most input the messages `added` can be billed for: their bytes, each image at the most it is billed as in place of
@@ -852,8 +901,8 @@ export function responsesInputMark(body: Record<string, unknown>, count = list(b
 
 /** `responsesInputAfter` for a request an earlier process sent, known by its record: undefined unless `body` carries every
  *  input item of it, unchanged and first, under the same fields, its instructions aside (afterMark). */
-export function responsesInputAfterMark(recorded: RecordedRequest, body: Record<string, unknown>): number | PromptChangedBound | undefined {
-  return afterMark("responses", recorded, responsesInputMark(body, recorded.mark.items), body.instructions, list(body.input), (added) => responsesAdded(added, body.model));
+export function responsesInputAfterMark(recorded: RecordedRequest, body: Record<string, unknown>, context: MarkContext = {}): number | PromptChangedBound | undefined {
+  return afterMark("responses", recorded, responsesInputMark(body, recorded.mark.items), body.instructions, list(body.input), (added) => responsesAdded(added, body.model), context);
 }
 
 /** The conversation a Gemini `generateContent` `body` is a request of (ProviderPolicy.conversationOf): a hash of every
