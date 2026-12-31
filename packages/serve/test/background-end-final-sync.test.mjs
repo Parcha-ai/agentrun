@@ -38,6 +38,8 @@ const { cliRunSpecFromLaunch } = await import("../dist/runner/cli-run-spec.js");
 const { childLoops } = await import("../dist/runner/run-child-host.js");
 const { routeOf } = await import("../dist/runner/model-route.js");
 const { ARCHIL_API_KEY_ROW, claimComputer, runKey } = await import("../dist/workspace/index.js");
+const { openRunWorkspace } = await import("../dist/workspace/run-workspace.js");
+const { listFiles } = await import("../dist/run-files.js");
 const { putSealedKey } = await import("../dist/server-keys.js");
 const { saveArchilSettings, storeAgentDisk } = await import("../dist/archil-settings.js");
 const { sealColumn, sealedAt } = await import("../dist/store/seal.js");
@@ -61,6 +63,8 @@ after(closeOpenSessions);
 /** A background program that takes a moment, then writes `bye.txt`, when it is asked to stop: longer than the sync that
  *  the signal itself asks for, which nothing waits for. */
 const WRITES_AT_TERM = "trap 'sleep 1; echo bye > bye.txt; exit 0' TERM; touch ready; while :; do sleep 0.05; done";
+/** The same for a run on its agent's one folder, whose shell starts there and whose own folder is inside. */
+const WRITES_OWN_AT_TERM = WRITES_AT_TERM.replace("> bye.txt", `> runs/${RUN}/work/bye.txt`);
 /** One that does not stop when asked. */
 const IGNORES_TERM = "trap '' TERM; touch ready; while :; do sleep 0.05; done";
 
@@ -149,8 +153,9 @@ const results = (body) => (body?.messages ?? []).flatMap((message) => (Array.isA
 /** A run that starts `command` in the background, looks until it is up, then answers, or asks the person (`park`).
  *  `where`: the runner's own loop or a process of its own. `harness`: "codex" runs the CLI spec. `lost`: the runner's
  *  fence says, from the last answer on, that the claim holds no longer. `silent`: from then on the computer answers no
- *  signal. `refused`: a file the disk takes no write of. */
-async function ran(t, { command = WRITES_AT_TERM, park = false, where = "runner", harness = "pi", lost = false, silent = false, refused } = {}) {
+ *  signal. `refused`: a file the disk takes no write of. `shared`: the run is on its agent's one folder (workspace/shared-copy.ts),
+ *  its computer holding a copy of it. */
+async function ran(t, { command = WRITES_AT_TERM, park = false, where = "runner", harness = "pi", lost = false, silent = false, refused, shared = false } = {}) {
   const cli = harness === "codex";
   const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "bg-final-sync-"));
   const server = await openSqliteStore({ dataDir: dir, role: "server" });
@@ -187,7 +192,7 @@ async function ran(t, { command = WRITES_AT_TERM, park = false, where = "runner"
   await storeAgentDisk(server, "agent-1", { diskId: ARCHIL.diskId });
   await server.sealedKeys.put(ARCHIL_API_KEY_ROW, sealColumn(SEAL_KEY, sealedAt.sealedKey(ARCHIL_API_KEY_ROW), "fake-test-key"));
   const model = cli ? { provider: "openai", modelId: "gpt-6.1-sol" } : { provider: "anthropic", modelId: "claude-sonnet-5-5" };
-  await server.runs.create({ id: RUN, agentId: "agent-1", revisionId: "rev-1" }, { body: { input: { content: "Work." }, title: "t", place: { mode: "runner" }, harness, model } });
+  await server.runs.create({ id: RUN, agentId: "agent-1", revisionId: "rev-1" }, { body: { input: { content: "Work." }, title: "t", place: { mode: "runner" }, harness, model, ...(shared ? { one_file_system: "agent" } : {}) } });
   await server.flush?.();
   box.seen.silent = () => silent && answered;
 
@@ -235,7 +240,13 @@ async function ran(t, { command = WRITES_AT_TERM, park = false, where = "runner"
   const { entries } = await journalRecords(server.journal({ runId: RUN, runner: "reader", epoch: row.epoch, until: 0, from: row.state }), ctx);
   const said = entries.filter((entry) => entry.kind === FOLDER_SYNC_FAILED);
   const kept = Boolean(await store.settings.get(keptKeyOf(RUN)));
-  return { saved, atSweep, seen: box.seen, endedLines, lines, said, kept };
+  /** The run's list of its own files, as the server reads it off the disk. */
+  const listed = async () => {
+    const opened = await openRunWorkspace({ mode: 2, agentId: "agent-1", runId: RUN, redact: Object.assign((words) => words, { heldValues: () => [] }), archil: { disk, region: ARCHIL.region, token: async () => "fake" }, log });
+    return (await listFiles(opened.workspace, 100)).files.map((file) => file.path);
+  };
+  const copiedShared = disk.files.has(`${runKey("agent-1", RUN).replace(/work$/, "copy.json")}`);
+  return { saved, listed, copiedShared, atSweep, seen: box.seen, endedLines, lines, said, kept };
 }
 
 const ONE = ["Ended with the run: 1 background command that was still running."];
@@ -252,6 +263,16 @@ describe("a run's background programs and its last save", { concurrency: 3 }, ()
       assert.deepEqual([run.said, run.kept], [[], false]);
     });
   }
+
+  test("what a program writes in the run's folder as it is asked to stop is on the disk and among the run's files, where the run's computer holds a copy of its agent's folder", { timeout: 150_000 }, async (t) => {
+    const run = await ran(t, { shared: true, command: WRITES_OWN_AT_TERM });
+    assert.equal(run.copiedShared, true, "the copy of a shared folder keeps its list");
+    assert.deepEqual(run.atSweep, { bye: "bye\n" }, warned(run));
+    assert.equal(run.saved("bye.txt"), "bye\n");
+    assert.ok((await run.listed()).includes("bye.txt"));
+    assert.deepEqual(run.seen.signals, ["TERM"]);
+    assert.deepEqual([run.endedLines, run.said, run.kept], [ONE, [], false]);
+  });
 
   test("a file written as the program is asked to stop, which the disk does not take, is said on the run, and the computer is kept", { timeout: 150_000 }, async (t) => {
     const run = await ran(t, { refused: "bye.txt" });
