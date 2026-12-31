@@ -13,11 +13,12 @@ import { after, test } from "node:test";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { readBackOf } from "@parcha/agentrun-computer";
 import { closeOpenSessions, scriptedOrigin } from "./conformance-pi-adapter.mjs";
+import { serverStoreOnTarget } from "./store-target.mjs";
 import { serve, withEnv } from "./support.mjs";
 import { fakeComputer } from "./workspace-fake-computer.mjs";
 import { KINDS } from "./workspace-kinds-fixture.mjs";
 
-const { openSqliteStore } = await import("../dist/store/index.js");
+const { openStore } = await import("../dist/store/index.js");
 const { endedReason, NEVER_DELIVERED, TOLD_AT_NEXT_OPENING } = await import("../dist/store/store.js");
 const { startRunner } = await import("../dist/runner/runner.js");
 const { createAdapterLoop } = await import("../dist/runner/adapter-loop.js");
@@ -108,7 +109,8 @@ function sandboxes() {
  *  delete of its computers gets no answer now. */
 async function sandboxRun(t, computer = {}, timing = {}, tools = ["bash"], { provider = "docker", stuck } = {}) {
   const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "runner-computer-refused-resume-"));
-  const server = await openSqliteStore({ dataDir: dir, role: "server" });
+  await serverStoreOnTarget();
+  const server = await openStore({ dataDir: dir, role: "server" });
   const stores = [server];
   const runners = [];
   t.after(async () => {
@@ -129,7 +131,7 @@ async function sandboxRun(t, computer = {}, timing = {}, tools = ["bash"], { pro
   const events = [];
   const hooks = {};
   const start = async (name, fetch, times = {}, claimed = {}) => {
-    const store = await openSqliteStore({ dataDir: dir, role: "runner" });
+    const store = await openStore({ dataDir: dir, role: "runner" });
     stores.push(store);
     const release = store.release.bind(store);
     store.release = async (...args) => { await hooks.beforeRelease?.(); return await release(...args); };
