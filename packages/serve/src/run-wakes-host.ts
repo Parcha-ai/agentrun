@@ -11,6 +11,7 @@
 // A firing is one message for good: the same key always tells of the same wakes, however often its host is asked about it,
 // less one that a person removed or whose own time is over since.
 // Only a wake's answer is read so: another trigger's receiver never holds its firing open, nor turns it off.
+import { heldUntil } from "./host-pause.js";
 import type { FiringRow } from "./store/store.js";
 import { lastOf, WAKE_KEPT_PAST_MS, type Wake } from "./run-wakes.js";
 import { isObject } from "./validate.js";
@@ -66,6 +67,13 @@ export function hostWakeOf(body: unknown): HostWake | undefined {
 
 /** When a wake due since `nominalAt` is dropped, its host still not ready. */
 export const hostKeptUntil = (wake: Wake, nominalAt: number): number => Math.min(lastOf(wake) + WAKE_KEPT_PAST_MS, nominalAt + WAKE_HOST_KEPT_MS);
+
+/** When a run's wakes are over that each would be at one of `kept`. One due while its host paused the run at its question
+ *  waits for the answer, however long that takes, and a day after. The run's `commands` are read only where one is over by `now`. */
+export async function wakeEnds(kept: readonly number[], now: number, commands: () => Promise<Parameters<typeof heldUntil>[0]>): Promise<(kept: number) => number> {
+  const held = kept.some((at) => now > at) ? heldUntil(await commands()) : undefined;
+  return (at) => (held === undefined ? at : Math.max(at, held + WAKE_KEPT_PAST_MS));
+}
 
 /** The newest firings of the wakes a message tells of (`histories`, each newest first) that their host took and did not
  *  deliver, since the last it did or had no try left for, oldest first. */

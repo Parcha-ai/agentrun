@@ -50,6 +50,7 @@ export async function factoryRunsPage(
   summarize: (rows: readonly RunRow[]) => Promise<Record<string, unknown>[]>,
   now: () => number = Date.now,
   cut: false | ((id: string) => Promise<RunCut>) = async () => "unreadable",
+  hooked = false,
 ) {
   const scope = url.searchParams.get("scope");
   if (scope !== "active" && scope !== "review" && scope !== "needs_person") throw new ApiError("bad_request", "scope is active, review or needs_person");
@@ -79,7 +80,7 @@ export async function factoryRunsPage(
 
   // A wake can change without moving its run. Read it once for selection and display. Look ahead to the
   // next match when possible. Leave that match for the next page, even in the final batch.
-  const wake = cut && await pageWakes(store, cut);
+  const wake = cut && await pageWakes(store, cut, hooked);
   const unreadable: string[] = [];
   const runs: Record<string, unknown>[] = [];
   let next_cursor: string | null = null;

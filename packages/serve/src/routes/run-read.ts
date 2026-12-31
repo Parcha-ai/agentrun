@@ -53,13 +53,15 @@ interface RunReadDeps {
   runCut(runId: string): Promise<RunCut>;
   /** Runs are woken here (AGENTRUN_RUN_WAKES): a completed run that will wake says so. */
   readonly wakes?: boolean;
+  /** This server asks a launch hook's host of a wake (runWakesOf). */
+  readonly hooked?: boolean;
   /** Runs lead teams here (AGENTRUN_RUN_TEAMS): a run says how many workers it started, or whose it is. */
   readonly teams?: boolean;
 }
 
 export function runReadRoutes({
   readSources, keptAnswers, ctx, learning, learningShown, runReadDepsFor, needRun, graphOf,
-  usageOf, exportView, exportBundle, scopedRollouts, rolloutsOf, traceOf, changesOf, log, runCut, wakes = false, teams = false,
+  usageOf, exportView, exportBundle, scopedRollouts, rolloutsOf, traceOf, changesOf, log, runCut, wakes = false, hooked = false, teams = false,
 }: RunReadDeps) {
   /** The run read's costs (A8, store-reads/learning.ts runAllInOverStore): `cost.usd` its own spend, the
    *  job's (its compile turn is learning's), null while unknown; what learning spent for it
@@ -149,7 +151,7 @@ export function runReadRoutes({
   };
 
   /** The wake a completed run has still to come, and the one it missed (run-wake-view.ts), added to this read alone, as withWaiting's. */
-  const wakeNow = async (run: Record<string, unknown>) => (await runWakesOf(readSources.store, [run], runCut)).get(String(run.run_id));
+  const wakeNow = async (run: Record<string, unknown>) => (await runWakesOf(readSources.store, [run], runCut, hooked)).get(String(run.run_id));
 
   /** How many workers `run` leads, or whose it is (run-team-view.ts), added to this read alone: an ended lead's kept answer must not hold it,
    *  and a shared run's bundle, built from the view, never does. */

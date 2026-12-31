@@ -5394,6 +5394,12 @@ export const COMMANDS = [
         "description": "The id of the newest message you know the run holds, or `none` when it has taken no message since its start. When the run holds a newer one, nothing is sent to it: `412 precondition_failed` with `details.reason` `newer_message` and `details.last_message_id`. So a request that arrives late never ends a turn you have not seen."
       },
       {
+        "name": "by_host",
+        "type": "boolean",
+        "required": false,
+        "description": "The launch hook's host pauses the run, and no person stopped it: the wakes the run set stay, and the host is asked of each as it comes due. Read only from a server token with no `AgentRun-Caller`, on a server whose `features.host_stop` is true; without effect otherwise. A stop without it ends them."
+      },
+      {
         "name": "pause",
         "type": "string",
         "enum": [
