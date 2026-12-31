@@ -24,7 +24,8 @@ export const runSource = (run: string): Source => ({ kind: RUN, run });
 
 /** Whether a worker's wait of kind `waits` ("" when it names none) wakes its lead whatever the others do. A turn that broke
  *  off does: the lead can write to the worker. What the worker's person alone can settle does not (an approval, a computer,
- *  its cap, a sign-in: a stop with a `reason`): that is told once no other worker is at work (triggers.ts tellTeam). */
+ *  its cap, a sign-in, a question its host paused it for, told as it was asked: a stop with a `reason`): that is told once no
+ *  other worker is at work (triggers.ts tellTeam). */
 export const wakesLead = (waits: string, reason?: string): boolean => {
   if (waits === "question") return true;
   return waits === "stopped" && reason === undefined;

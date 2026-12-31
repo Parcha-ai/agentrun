@@ -35,7 +35,7 @@
 // key_set_by_server: they are changed where the server is started, as a tool key its launcher sets is, never saved here
 // to no effect.
 // archilRoute holds the routes' rules, so serve's dispatch only calls it and sends the answer, or the ApiError's status.
-import { ARCHIL_DISK_ID, launchDiskKey, type AgentDisk, agentDiskOf, agentDiskRow, agentsOnDisk, ARCHIL_API_KEY_ROW, ARCHIL_S3_URLS, ARCHIL_SETTINGS_ENV, type ArchilSettings, archilPlacementEnabled, placedDiskRegion, archilRegionsEnabled, deletesAgentFolders, archilSettingsFromEnv, archilSettingsIssues, archilSettingsOf, clearArchilSettings, forgetAgentDisk, launchDiskHolder, loadArchilSettings, s3UrlFromOf, saveArchilSettings, serverIdOf, sharedLaunchDiskWords, storeAgentDisk, storedDiskRow, workspaceDiskKey, workspaceOfDisk } from "./archil-settings.js";
+import { noExecRegionOf, ARCHIL_DISK_ID, launchDiskKey, type AgentDisk, agentDiskOf, agentDiskRow, agentsOnDisk, ARCHIL_API_KEY_ROW, ARCHIL_S3_URLS, ARCHIL_SETTINGS_ENV, type ArchilSettings, archilPlacementEnabled, placedDiskRegion, archilRegionsEnabled, deletesAgentFolders, archilSettingsFromEnv, archilSettingsIssues, archilSettingsOf, clearArchilSettings, forgetAgentDisk, launchDiskHolder, loadArchilSettings, s3UrlFromOf, saveArchilSettings, serverIdOf, sharedLaunchDiskWords, storeAgentDisk, storedDiskRow, workspaceDiskKey, workspaceOfDisk } from "./archil-settings.js";
 import { ApiError, type InputIssue, invalid } from "./errors.js";
 import { envValue, type KeyEnv, type KeyMeta, keyMetaOf } from "./key-meta.js";
 import { errLine } from "./line-out.js";
@@ -46,15 +46,24 @@ import { putSealedKey, removeSealedKey } from "./server-keys.js";
 import { clearLastStart } from "./workspace/provider-last-start.js";
 import type { RunState, Store } from "./store/index.js";
 import { ID, unknownFields } from "./validate.js";
+import type { RunCopyPlace } from "./workspace/run-copies.js";
 import { externalKey } from "./agents-store.js";
 import { uuidv7 } from "./ids.js";
-import { copyAgentFolder, type CopiedFile, type NotCopied, readOnly, reserveImportAgent } from "./workspace/disk-import.js";
+import { stands } from "./run-wake-view.js";
+import { wakeOf } from "./run-wakes.js";
+import { runCutValues } from "./run-cut.js";
+import type { SignInReader } from "./run-view.js";
+import { folderGone, filesUnfinished, notAtRest } from "./earlier-run.js";
+import { holdsPlace } from "./given-place.js";
+import { importSources } from "./workspace/import-sources.js";
+import { copyAgentSources, copyAgentFolder, importedAgentId, importAgentKey, reserveImportAgent, type RunReason } from "./workspace/disk-import.js";
 import { ArchilClaimRefused } from "./workspace/archil-claim.js";
 import { type ArchilDisk, type ArchilDiskOptions, archilDisk } from "./workspace/archil-disk.js";
 import { deleteDisk, diskNamed, getDisk, listOneDisk } from "./workspace/archil-disks.js";
 import { listDelegations } from "./workspace/folder-takeover.js";
-import { archilWorkspace, spillFolderOf } from "./workspace/archil.js";
-import { agentDirName } from "./workspace/paths.js";
+import { archilWorkspace, spillFolderOf, syncMetaOf } from "./workspace/archil.js";
+import { DiskBusy, serverFilesKey, type DiskState } from "./store/server-files.js";
+import { agentDirName, serverKey } from "./workspace/paths.js";
 import { WorkspaceError } from "./workspace/workspace.js";
 import { ARCHIL_API_KEY_ENV, type ArchilAccount, archilAccount } from "./workspace/archil-key.js";
 import { launchDiskProblem, noDiskWords } from "./workspace/run-disk.js";
@@ -132,9 +141,11 @@ export async function liveRunsOnDisk(runs: Pick<Store["runs"], "list" | "launch"
 
 export interface ArchilRoutesOptions {
   /** The server's settings and sealed keys, and the runs and agents that used a disk. */
-  readonly store: Pick<Store, "settings" | "sealedKeys" | "runs" | "agents">;
+  readonly store: Pick<Store, "settings" | "sealedKeys" | "runs" | "agents" | "commands" | "triggers" | "runOfOrigin" | "readJournal">;
   /** The server's seal key: there is always one (seal-key.ts bootSealKey, at the start). */
   readonly sealKey: Buffer;
+  /** Reads back the sign-ins a run was handed. A run handed one is not importable without it. */
+  readonly signIns?: () => SignInReader;
   /** Another control plane than the region's, and its fetch, another maker of a disk's file API than archilDisk, and
    *  other waits than GONE_MS and ANSWER_MS: a test's fakes. */
   readonly control?: { readonly baseUrl?: string; readonly fetch?: typeof fetch; readonly makeDisk?: (options: ArchilDiskOptions) => ArchilDisk; readonly goneMs?: number; readonly answerMs?: number };
@@ -353,12 +364,17 @@ export function createArchilRoutes(options: ArchilRoutesOptions) {
     return region;
   }
 
+  // Only "own" records that preparation created the server folder. An
+  // attempted switch may instead have found the caller's folder there.
+  const filesState = async (diskId: string) =>
+    await store.settings.get(serverFilesKey(diskId)) as DiskState | undefined;
+
   /** Delete agents/<agent>/runs/<run> and everything under it (the work folder and exec spill).
    *  On a workspace disk the rest belongs to the users. Elsewhere remove empty parent folders too,
    *  and on a caller's disk scrub legacy learning. A missing folder or a disk Archil confirms
    *  is gone needs no more work. Another workspace's agent disk gives 403 on a named launch.
    *  Archil off or a missing key gives 503. An upstream failure gives 424 so the next DELETE can finish the job. */
-  async function removeRunFolder(agentId: string, runId: string, { diskId, region }: Pick<LaunchDisk, "diskId" | "region">, whose: LaunchDisk["kind"] = "launch"): Promise<void> {
+  async function removeRunFolder(agentId: string, runId: string, { diskId, region }: Pick<LaunchDisk, "diskId" | "region">, whose: LaunchDisk["kind"] = "launch", deletingAgent = false): Promise<void> {
     const regional = archilRegionsEnabled(env);
     const dir = agentDirName(agentId);
     // A legacy launch can name an agent disk explicitly, too. A 404 in the default
@@ -392,12 +408,24 @@ export function createArchilRoutes(options: ArchilRoutesOptions) {
     // own account lookup and failure message. A refused cleanup can be retried on the next DELETE.
     const remove = (what: string, action: (on: (root: string) => Workspace) => Promise<void>) => removeOnDisk(what, diskId, folderRegion, action);
     const what = `The run ${runId}'s folder on the Archil disk ${diskId}, ${whose === "agent" ? "its agent's own" : "which its launch named"},`;
+    const workspace = whose === "workspace" || await workspaceOfDisk(store, diskId) !== undefined;
     await remove(what, async (on) => {
+      const state = await filesState(diskId);
       await on(`agents/${dir}/runs`).remove(runId, { recursive: true, force: true });
-      // A caller can also name the workspace's disk explicitly. Its agent folders are user-visible,
-      // including any files named like the learning folders on older launch disks.
-      if (regional && (whose === "workspace" || (whose === "launch" && await workspaceOfDisk(store, diskId) !== undefined))) return;
-      if (regional && whose === "launch") await removeLearningFolder(on(`agents/${dir}`));
+      if (state?.owned === true) {
+        await on(serverKey(`agents/${dir}/runs`, true)).remove(runId, { recursive: true, force: true });
+        if (deletingAgent) await on(serverKey("agents", true)).remove(dir, { recursive: true, force: true });
+      }
+      // This path keeps the workspace folder, even if a launch named its
+      // disk directly. Only the run and the server's own files go.
+      if (workspace) return;
+      if (deletingAgent && !state?.switched) {
+        const agent = on(`agents/${dir}`);
+        for (const name of ["source-snapshots", ...["source-snapshots", "learning", "workspace"].flatMap(root => [spillFolderOf(root), syncMetaOf(root)])]) {
+          await agent.remove(name, { recursive: true, force: true });
+        }
+      }
+      if (regional && whose === "launch") await removeLearningFolder(on, dir, state);
       for (const [root, name] of [[`agents/${dir}`, "runs"], ["agents", dir]] as const) {
         try {
           await on(root).remove(name, { force: true });
@@ -408,9 +436,16 @@ export function createArchilRoutes(options: ArchilRoutesOptions) {
         }
       }
     });
-    if (!regional && whose === "launch") {
-      await remove(`The agent ${agentId}'s learning folder on the Archil disk ${diskId}`, on => removeLearningFolder(on(`agents/${dir}`)));
+    if (!regional && whose === "launch" && !workspace) {
+      await remove(`The agent ${agentId}'s learning folder on the Archil disk ${diskId}`, async on => removeLearningFolder(on, dir, await filesState(diskId)));
     }
+  }
+
+  /** Delete the copy of run `runId`'s folder that an import made at `place` (workspace/run-copies.ts), and nothing else of
+   *  that agent's. It is refused and retried as removeRunFolder's; a disk that is gone needs no more work. */
+  async function removeRunCopy(runId: string, { diskId, region, agentId }: RunCopyPlace): Promise<void> {
+    await removeOnDisk(`The copy of the run ${runId}'s folder on the Archil disk ${diskId}`, diskId, async () => region,
+      (on) => on(`agents/${agentDirName(agentId)}/runs`).remove(runId, { recursive: true, force: true }));
   }
 
   /** Delete agents/<agent> and everything under it on a workspace's disk: `named` (a run's launch recorded it), else the
@@ -428,7 +463,11 @@ export function createArchilRoutes(options: ArchilRoutesOptions) {
       return false;
     }
     await removeOnDisk(`The agent ${agentId}'s folder on its workspace's Archil disk ${disk.diskId}`, disk.diskId, async (defaultRegion) => disk.region ?? defaultRegion,
-      (on) => on("agents").remove(agentDirName(agentId), { recursive: true, force: true }));
+      async (on) => {
+        const state = await filesState(disk.diskId);
+        await on("agents").remove(agentDirName(agentId), { recursive: true, force: true });
+        if (state?.owned === true) await on(serverKey("agents", true)).remove(agentDirName(agentId), { recursive: true, force: true });
+      });
     return true;
   }
 
@@ -450,7 +489,10 @@ export function createArchilRoutes(options: ArchilRoutesOptions) {
   }
 
   /** Before learning moved to the store, a run on a caller's disk wrote its correction and exec spill here. */
-  async function removeLearningFolder(agent: Workspace): Promise<void> {
+  async function removeLearningFolder(on: (root: string) => Workspace, dir: string, state: DiskState | undefined): Promise<void> {
+    const agent = on(`agents/${dir}`);
+    if (state?.owned === true) await on(serverKey(`agents/${dir}`, true)).remove(spillFolderOf("learning"), { recursive: true, force: true });
+    if (state?.switched) return;
     for (const name of ["learning", spillFolderOf("learning")]) await agent.remove(name, { recursive: true, force: true });
   }
 
@@ -482,14 +524,22 @@ export function createArchilRoutes(options: ArchilRoutesOptions) {
 
   /** Resolve one disk and account per request, even when listing several folders. A missing disk
    *  or Archil off gives 404. An unavailable account gives 503. */
-  async function workspaceDiskFiles(workspace: string | null): Promise<(root: string) => Workspace> {
+  async function workspaceDiskFiles(workspace: string | null) {
     const settings = await loadArchilSettings(store, env);
     const disk = settings && await workspaceDiskOf(store, workspace, settings.region, archilPlacementEnabled(env));
     if (settings === undefined || disk === undefined) throw new ApiError("not_found", "This workspace has no disk yet: make it with POST /v2/workspace/disk (agentrun fs setup).", { details: { reason: "no_workspace_disk" } });
     if (disk.removing) throw new ApiError("unavailable", workspaceDiskDeletingWords(disk.diskId));
     const account = await accountFor(settings, disk.region, "The workspace's Archil disk can't be read");
     const files = (options.control?.makeDisk ?? archilDisk)({ disk: disk.diskId, region: disk.region, s3BaseUrl: account.s3Url, key: account.control.key });
-    return (root) => archilWorkspace(files, root, { region: disk.region });
+    const folder = (root: string) => archilWorkspace(files, root, { region: disk.region });
+    // Check the resolved disk again immediately before a mutation, even after a slow upload.
+    const checkWrite = async () => {
+      const state = await filesState(disk.diskId);
+      if (state && ((state.switched && !state.done) || (state.holder && state.until! > await store.sealedKeys.clock()))) {
+        throw new DiskBusy();
+      }
+    };
+    return Object.assign(folder, { checkWrite });
   }
 
   /** The request's workspace's own disk made (or found, for a workspace whose ensure was cut off) and laid out, with a
@@ -637,20 +687,21 @@ export function createArchilRoutes(options: ArchilRoutesOptions) {
     });
   }
 
-  /** Agent `from_agent_id`'s folder on disk `from_disk` copied onto the request's workspace's own disk, into the folder
+  /** With no from_disk, resolve sources from the run records and check ownership before discovery.
+   *  With from_disk, copy that disk's selected part onto the workspace's own disk, into the folder
    *  of the workspace's agent with external reference `external` (workspace/disk-import.ts). Only a request in a
    *  workspace, and only from a disk that is no workspace's own, no other workspace's agent's own and no other workspace's
    *  launch disk, of an agent in no workspace or this one none of whose runs is another workspace's. `runs` are the runs
    *  the caller attests are this workspace's: each must be a run of the agent, in this workspace or none, that named the
-   *  disk, and of the agent's runs/ only theirs are copied (with home/ and workspace/). The disk read from is opened read
-   *  only. */
-  async function importAgentFolder(workspace: string | null, body: unknown): Promise<{ agent_id: string; disk_id: string; files: CopiedFile[]; not_copied: NotCopied[] }> {
+   *  disk. Only the selected part is imported. */
+  async function importAgentFolder(workspace: string | null, body: unknown) {
     if (workspace === null) throw new ApiError("forbidden", "An import copies into a workspace's disk: send it in a workspace (AgentRun-Workspace).");
     const given = (typeof body === "object" && body !== null && !Array.isArray(body) ? body : {}) as Record<string, unknown>;
     const issues: InputIssue[] = unknownFields(given, BODY_FIELDS.importWorkspaceDiskFolder);
     const { from_disk: fromDisk, from_agent_id: fromAgent, from_region: fromRegion, external, runs } = given;
     const ref = external as Record<string, unknown> | undefined;
-    if (typeof fromDisk !== "string" || !ARCHIL_DISK_ID.test(fromDisk)) issues.push({ field: "from_disk", reason: "invalid", message: "an Archil disk id, dsk-<16 hex digits>" });
+    if (fromDisk === undefined && fromRegion !== undefined) issues.push({ field: "from_region", reason: "invalid", message: "Only an explicit disk takes a region." });
+    if (fromDisk !== undefined && (typeof fromDisk !== "string" || !ARCHIL_DISK_ID.test(fromDisk))) issues.push({ field: "from_disk", reason: "invalid", message: "an Archil disk id, dsk-<16 hex digits>" });
     if (fromRegion !== undefined && (typeof fromRegion !== "string" || !Object.hasOwn(ARCHIL_S3_URLS, fromRegion))) issues.push({ field: "from_region", reason: "invalid", message: `one of ${Object.keys(ARCHIL_S3_URLS).join(", ")}` });
     if (typeof fromAgent !== "string" || !ID.test(fromAgent)) issues.push({ field: "from_agent_id", reason: "invalid", message: "an agent id of this server" });
     if (typeof ref !== "object" || ref === null || !["source", "kind", "id"].every((field) => typeof ref[field] === "string" && ref[field] !== "") || /:/.test(`${ref.source}${ref.kind}`)) {
@@ -661,7 +712,6 @@ export function createArchilRoutes(options: ArchilRoutesOptions) {
     }
     if (issues.length) throw invalid(issues);
     const listed = new Set(runs as string[]);
-    const fromDiskId = fromDisk as string;
     const fromAgentId = fromAgent as string;
     const refKey = externalKey(ref as { source: string; kind: string; id: string });
     const settings = await loadArchilSettings(store, env);
@@ -669,52 +719,120 @@ export function createArchilRoutes(options: ArchilRoutesOptions) {
     const target = await workspaceDiskOf(store, workspace, settings.region, archilPlacementEnabled(env));
     if (target?.removing) throw new ApiError("precondition_failed", workspaceDiskDeletingWords(target.diskId));
     if (target === undefined || target.pending) throw new ApiError("not_found", "This workspace has no disk yet: make it with POST /v2/workspace/disk.");
-    if (fromDiskId === target.diskId) throw new ApiError("bad_request", "from_disk is this workspace's own disk: there is nothing to copy.");
-    const refuse = (why: string): never => { throw new ApiError("forbidden", `${fromAgentId}'s folder on ${fromDiskId} can't be imported here: ${why}.`); };
-    if (await workspaceOfDisk(store, fromDiskId) !== undefined) refuse("the disk is a workspace's own disk");
-    for (const owner of await agentsOnDisk(store, fromDiskId)) {
-      const ownerWorkspace = await store.agents.workspace(owner);
-      if (ownerWorkspace != null && ownerWorkspace !== workspace) refuse("the disk is another workspace's agent's own disk");
+    const sources = fromDisk === undefined
+      ? await importSources(store, workspace, fromAgentId, listed, settings.region, target.region, archilPlacementEnabled(env))
+      : undefined;
+    if (typeof fromDisk === "string") {
+      const fromDiskId = fromDisk;
+      if (fromDiskId === target.diskId) throw new ApiError("bad_request", "from_disk is this workspace's own disk: there is nothing to copy.");
+      const refuse = (why: string): never => { throw new ApiError("forbidden", `${fromAgentId}'s folder on ${fromDiskId} can't be imported here: ${why}.`); };
+      if (await workspaceOfDisk(store, fromDiskId) !== undefined) refuse("the disk is a workspace's own disk");
+      for (const owner of await agentsOnDisk(store, fromDiskId)) {
+        const ownerWorkspace = await store.agents.workspace(owner);
+        if (ownerWorkspace != null && ownerWorkspace !== workspace) refuse("the disk is another workspace's agent's own disk");
+      }
+      const launch = await store.settings.get(launchDiskKey(fromDiskId)) as { workspace?: unknown; shared?: unknown } | null | undefined;
+      if (launch && (launch.shared === true || (launch.workspace !== undefined && launch.workspace !== workspace))) refuse("the disk is held by another workspace");
+      if (await store.agents.get(fromAgentId) === undefined) refuse("no such agent");
+      const agentWorkspace = await store.agents.workspace(fromAgentId);
+      if (agentWorkspace !== null && agentWorkspace !== workspace) refuse("the agent is another workspace's");
+      if ((await store.runs.list({ agentId: fromAgentId, disk: fromDiskId, purged: true, limit: 1 })).length === 0) refuse("no run of the agent used that disk");
+      // The runs listed are the agent's, in this workspace or none (the caller vouches for those), on the disk; and no run of
+      // the agent at all is another workspace's or another tenant's, so the agent's home/ and workspace/ hold no other
+      // workspace's work.
+      const ofAgent = new Map((await store.runs.list({ agentId: fromAgentId, purged: true })).map((run) => [run.id, run]));
+      const ranIn = new Map<string, string | null>();
+      // A run's tenant: its workspace, else the fetch group a backend named for it (fetch-group.ts). A backend's shared agent
+      // of no workspace runs every tenant's starts, and the fetch group is the only tenant name the server holds for those.
+      for (const id of ofAgent.keys()) ranIn.set(id, (await store.runs.fetchScope(id))?.name ?? null);
+      for (const id of listed) {
+        if (!ofAgent.has(id)) refuse(`listed run ${id} is not a run of the agent`);
+        if (ranIn.get(id) !== null && ranIn.get(id) !== workspace) refuse(`listed run ${id} is another workspace's`);
+        if (ofAgent.get(id)!.disk !== fromDiskId) refuse(`listed run ${id} never named the disk`);
+      }
+      for (const ran of ranIn.values()) if (ran !== null && ran !== workspace) refuse("a run of the agent is another workspace's");
     }
-    const launch = await store.settings.get(launchDiskKey(fromDiskId)) as { workspace?: unknown; shared?: unknown } | null | undefined;
-    if (launch && (launch.shared === true || (launch.workspace !== undefined && launch.workspace !== workspace))) refuse("the disk is held by another workspace");
-    if (await store.agents.get(fromAgentId) === undefined) refuse("no such agent");
-    const agentWorkspace = await store.agents.workspace(fromAgentId);
-    if (agentWorkspace !== null && agentWorkspace !== workspace) refuse("the agent is another workspace's");
-    if ((await store.runs.list({ agentId: fromAgentId, disk: fromDiskId, purged: true, limit: 1 })).length === 0) refuse("no run of the agent used that disk");
-    // The runs listed are the agent's, in this workspace or none (the caller vouches for those), on the disk; and no run of
-    // the agent at all is another workspace's or another tenant's, so the agent's home/ and workspace/ hold no other
-    // workspace's work.
-    const ofAgent = new Map((await store.runs.list({ agentId: fromAgentId, purged: true })).map((run) => [run.id, run]));
-    const ranIn = new Map<string, string | null>();
-    // A run's tenant: its workspace, else the fetch group a backend named for it (fetch-group.ts). A backend's shared agent
-    // of no workspace runs every tenant's starts, and the fetch group is the only tenant name the server holds for those.
-    for (const id of ofAgent.keys()) ranIn.set(id, (await store.runs.fetchScope(id))?.name ?? null);
-    for (const id of listed) {
-      if (!ofAgent.has(id)) refuse(`listed run ${id} is not a run of the agent`);
-      if (ranIn.get(id) !== null && ranIn.get(id) !== workspace) refuse(`listed run ${id} is another workspace's`);
-      if (ofAgent.get(id)!.disk !== fromDiskId) refuse(`listed run ${id} never named the disk`);
-    }
-    for (const ran of ranIn.values()) if (ran !== null && ran !== workspace) refuse("a run of the agent is another workspace's");
     const mapped = await store.agents.byExternal(refKey);
     if (mapped && (await store.agents.workspace(mapped.id)) !== workspace) throw new ApiError("not_found", "no agent for this external reference");
-    const agentId = mapped?.id ?? await reserveImportAgent(store.settings, refKey, workspace, uuidv7());
-    if (agentId === undefined) throw new ApiError("not_found", "no agent for this external reference");
-    const make = options.control?.makeDisk ?? archilDisk;
-    const sourceRegion = (fromRegion as string | undefined) ?? settings.region;
-    const sourceAccount = await accountFor(settings, sourceRegion, "The disk to import from can't be read");
-    const targetAccount = await accountFor(settings, target.region, "The workspace's Archil disk can't be written");
-    const from = readOnly(make({ disk: fromDiskId, region: sourceRegion, s3BaseUrl: sourceAccount.s3Url, key: sourceAccount.control.key }));
-    const to = make({ disk: target.diskId, region: target.region, s3BaseUrl: targetAccount.s3Url, key: targetAccount.control.key });
-    try {
-      return { agent_id: agentId, disk_id: target.diskId, ...(await copyAgentFolder(from, fromAgentId, to, agentId, listed)) };
-    } catch (error) {
-      const words = describe(error).split(sourceAccount.control.key()).join("[the key]").split(targetAccount.control.key()).join("[the key]");
-      throw new ApiError("upstream_failed", `The import did not finish (what was written is kept; import again): ${words}`);
+    const { part, run_id: run, move_id: move, dry = false, close = false, cursor = "" } = given;
+    if (part !== "home" && part !== "workspace" && part !== "run" && !((close === true || sources) && part === undefined)) {
+      issues.push({ field: "part", reason: "invalid", message: "Choose home, workspace or run." });
     }
+    const listedRun = typeof run === "string" && listed.has(run);
+    if (part === "run" ? !listedRun && !(sources && run === undefined) : run !== undefined) {
+      issues.push({ field: "run_id", reason: "invalid", message: "Only a run part takes an id from runs." });
+    }
+    if (typeof move !== "string" || !ID.test(move)) issues.push({ field: "move_id", reason: "invalid", message: "Supply an id for the move." });
+    if (typeof dry !== "boolean") issues.push({ field: "dry", reason: "invalid", message: "Supply a boolean." });
+    if (typeof close !== "boolean" || (close && dry)) issues.push({ field: "close", reason: "invalid", message: "Close a move separately from a preview." });
+    const root = part === "run" && typeof run === "string" ? `runs/${run}/work` : part;
+    if (typeof cursor !== "string" || Buffer.byteLength(cursor) > 8192 || (!sources && cursor && (typeof root !== "string" ||
+        !(cursor === root || cursor.startsWith(root + "/") || /^bytes:(?:[a-f0-9]{2})+$/.test(cursor)) ||
+        cursor.split("/").some((name) => !name || name === "." || name === ".." || name.includes("\0"))))) {
+      issues.push({ field: "cursor", reason: "invalid", message: "Supply the last path returned for this part." });
+    }
+    if (issues.length) throw invalid(issues);
+
+    const region = sources ? target.region : (fromRegion as string | undefined) ?? settings.region;
+    if (region !== target.region) throw new ApiError("precondition_failed", "Import requires disks in the same region.");
+    if (noExecRegionOf(target)) throw new ApiError("precondition_failed", "This region has no disk exec for imports.");
+    const account = await accountFor(settings, region, "The disks can't be opened for import");
+    const disk = (options.control?.makeDisk ?? archilDisk)({ disk: target.diskId, region, s3BaseUrl: account.s3Url, key: account.control.key });
+    if (!disk.importExec) throw new ApiError("precondition_failed", "Import requires disk exec with two folder mounts.");
+
+    const runReason = async (run: unknown): Promise<RunReason | undefined> => {
+      if (typeof run !== "string") return;
+      const unreadable = { kind: "for_now", reason: "unreadable" } as const;
+      try {
+        const row = await store.runs.get(run);
+        if (!row) return unreadable;
+        if (await folderGone(store, row)) return { kind: "for_good", reason: "removed" };
+        if (await holdsPlace(store, run)) return { kind: "for_good", reason: "holds_place" };
+        const rest = await notAtRest(store, row);
+        if (rest) return { kind: "for_now", reason: rest === "earlier_run_busy" ? "working" : "saving" };
+        const launch = readLaunchBody((await store.runs.launch(run)).body);
+        if (!launch) return unreadable;
+        if (await filesUnfinished(store, run, launch)) return { kind: "for_now", reason: "saving" };
+        const cut = await runCutValues({ serverSecrets: () => [], signIns: options.signIns?.(), sealKey }, store, run);
+        if (cut === "unreadable") return unreadable;
+      } catch {
+        return unreadable;
+      }
+    };
+    async function wakeSet() {
+      for (const row of await store.triggers.list(fromAgentId)) {
+        const wake = wakeOf(row.target);
+        if (!wake || wake.goal || row.disabled !== null) continue;
+        if (stands(row, false)) return true;
+        const pending = await store.triggers.pending(row.id);
+        if (stands(row, pending.some((firing) => firing.status === "due"))) return true;
+        const atHost = await store.triggers.wakesAtHost((row.target as { run_id: string }).run_id);
+        if (stands(row, atHost.some((firing) => firing.triggerId === row.id))) return true;
+      }
+      return false;
+    }
+    return inTurn(importAgentKey(refKey), async () => {
+      const missing = () => new ApiError("not_found", "no agent for this external reference");
+      const reserved = await importedAgentId(store.settings, refKey, workspace);
+      if (!mapped && !reserved && await store.settings.get(importAgentKey(refKey)) !== undefined) throw missing();
+      const agentId = mapped?.id ?? reserved ?? uuidv7();
+      const hasWake = !close && (!sources || sources.groups.length > 0) && await wakeSet();
+      const job = {
+        disk, region, fromAgent: fromAgentId, agentId, workspace, settings: store.settings,
+        move: move as string, dry: dry === true, close: close === true, cursor: cursor as string,
+        reserve: async () => {
+          if (!mapped && await reserveImportAgent(store.settings, refKey, workspace, agentId) !== agentId) throw missing();
+        },
+      };
+      const result = sources
+        ? await copyAgentSources(job, sources, part as string | undefined, run as string | undefined, runReason)
+        : await copyAgentFolder({ ...job, fromDisk: fromDisk as string, part: root as string, runs: [...listed], runReason: () => runReason(run) });
+      if (hasWake) result.left_out.wake_set = 1;
+      return { agent_id: agentId, disk_id: target.diskId, ...result };
+    });
   }
 
-  return { view, save, off, test, agentView, removeAgentDisk, launchDiskRegion, checkLaunchDisk, removeRunFolder, removeAgentFolder, workspaceDiskView,
+  return { view, save, off, test, agentView, removeAgentDisk, launchDiskRegion, checkLaunchDisk, removeRunFolder, removeRunCopy, removeAgentFolder, workspaceDiskView,
     ensureWorkspaceDisk: (workspace: string | null, agents: readonly string[], signal?: AbortSignal) => inTurn(workspaceDiskKey(workspace), () => ensureWorkspaceDiskNow(workspace, agents, signal)),
     deleteWorkspaceDisk, workspaceDiskFiles, importAgentFolder };
 }

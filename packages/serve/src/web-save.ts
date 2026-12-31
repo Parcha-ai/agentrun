@@ -11,7 +11,7 @@ import { DOWNLOAD_TYPE, extensionOf, MODEL_DOWNLOADS, typeOf } from "./file-type
 import { mediaSeconds } from "./media-duration.js";
 import { clip, hostOf, URL_MAX } from "@parcha/agentrun-web/server";
 import { forModel } from "./result.js";
-import { isWorkspaceError, type Stat, type Workspace, workspaceErrorWords } from "./workspace/index.js";
+import { isWorkspaceError, type Stat, toldPath, type Workspace, workspaceErrorWords } from "./workspace/index.js";
 import { FETCH_USER_AGENT } from "./fetch-user-agent.js";
 import type { Robots } from "./fetch-robots.js";
 import { heldAt, saveOnce } from "./save-once.js";
@@ -339,7 +339,7 @@ export async function webSave(args: unknown, work: Workspace, options: SaveOptio
     }
     const seconds = lengthOf(file.bytes, typed.type);
     onSaved?.(file.url, typed.type, file.bytes);
-    return { ok: true, path: at, bytes: file.bytes.length, content_type: typed.type, ...(seconds === undefined ? {} : { duration_s: seconds }), url: final, ...(overruled ? { overruled } : {}) };
+    return { ok: true, path: toldPath(work, at), bytes: file.bytes.length, content_type: typed.type, ...(seconds === undefined ? {} : { duration_s: seconds }), url: final, ...(overruled ? { overruled } : {}) };
   } finally {
     release();
   }

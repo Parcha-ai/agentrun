@@ -167,7 +167,7 @@ test("a run carrying its own key: a line kept as a blob that holds the key is cu
   assert.equal(seen.read?.[0], big.replace(carried, "[redacted]"), "the line with the key cut in place, the rest as written");
 });
 
-test("a run carrying its own key: a line past the cut's read bound (more percent escapes than it reads) is withheld whole, key or not, and reads back withheld", async (t) => {
+test("a run carrying its own key: a line past the cut's read bound (more percent escapes than it reads) is withheld, key or not, and reads back as the line it was", async (t) => {
   const carried = madeKey();
   const { PERCENT_CAP } = await import("../dist/runner/redact.js");
   // No carried key in it; the cut cannot read that many escapes, so it cannot show none of them spells the key.
@@ -177,7 +177,8 @@ test("a run carrying its own key: a line past the cut's read bound (more percent
   assert.equal(seen.blobs, 0, "withheld before it is named, it is short enough to stay inline");
   if (seen.stored) assert.deepEqual(seen.stored, { carried: false, control: false }, "none of the line reaches the store");
   assert.equal(seen.error, undefined, `the next drive reads the rollout back: ${seen.error}`);
-  assert.equal(seen.read?.[0], "[redacted]", "the line, withheld whole");
+  const line = JSON.parse(escaped);
+  assert.deepEqual(JSON.parse(seen.read?.[0]), { ...line, payload: { ...line.payload, output: "[redacted]" } }, "the output, withheld whole");
 });
 
 /** A rollout line of `rows` of a tool's output with `key` put so it straddles the first blob piece boundary (2 MiB of

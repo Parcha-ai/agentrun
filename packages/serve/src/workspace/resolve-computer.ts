@@ -42,7 +42,8 @@ import type { MountCheck, ReadBackOptions } from "./attach.js";
 import type { AgentComputer, LazySandbox, RunComputer } from "./run-tools.js";
 import { within } from "./computer-reconnect.js";
 import { makeMeta } from "./copy-folder.js";
-import { COPY_SAY_MS, type SyncHow, type CopyLost, emptyMeta, FINAL_SYNC_MS, finalSyncFailedLine, finalSyncWords, folderSaveFailedLine, type FolderStore, earlyAnswers, finalGuarded, type HeldFolder, holdSynced, lostOf, notingStore, type PushFigures, pullFolder, recordMeta, recordMetaOnDisk, recordWords, releaseCopy, savedBeside, type ReleaseCopyBounds, type StoredFolder, storedFolder, syncOf } from "./synced-folder.js";
+import { leavingStore, COPY_SAY_MS, type SyncHow, type CopyLost, emptyMeta, FINAL_SYNC_MS, finalSyncFailedLine, finalSyncWords, folderSaveFailedLine, type FolderStore, earlyAnswers, finalGuarded, type HeldFolder, lostOf, notingStore, type PushFigures, recordMeta, recordMetaOnDisk, recordWords, releaseCopy, savedBeside, type ReleaseCopyBounds, type StoredFolder, storedFolder, syncOf } from "./synced-folder.js";
+import { folderBack, holdFolder } from "./shared-copy.js";
 import { type Workspace, WorkspaceError } from "./workspace.js";
 import { ArchilClaimRefused } from "./archil-claim.js";
 import { openCommands, type OpenCommands, type RunnerClose } from "./open-commands.js";
@@ -237,7 +238,7 @@ export type ClaimSide = {
    *  save it, the computer left to the run's next claim, or to the run's end where there is none. `beside`: that copy
    *  is made while the turn goes on in the computer (synced-folder.ts savedBeside). All absent where the
    *  folder is not copied out of it. Never throws. Absent: always a launch. */
-  reattach?(entry: ProviderEntry, spec: { readonly kind: ComputerSettingKind; readonly keys: Readonly<Record<string, string>>; readonly configuration: KindCapabilities; readonly image?: CallerImage; readonly folder?: MountKind; readonly gpu?: GpuSpec; readonly volumes?: Readonly<Record<string, string>>; readonly size?: ComputerSize; readonly persistent?: true; readonly signal?: AbortSignal }): Promise<(LaunchedComputer & { readonly epoch: number; beside?: true; saving?(): void; saved?(): Promise<boolean>; putBack?(): Promise<void> }) | undefined>;
+  reattach?(entry: ProviderEntry, spec: { readonly kind: ComputerSettingKind; readonly keys: Readonly<Record<string, string>>; readonly configuration: KindCapabilities; readonly image?: CallerImage; readonly folder?: MountKind; readonly gpu?: GpuSpec; readonly volumes?: Readonly<Record<string, string>>; readonly size?: ComputerSize; readonly persistent?: true; readonly signal?: AbortSignal }): Promise<(LaunchedComputer & { readonly epoch: number; beside?: true; readonly left?: ReadonlySet<string>; readonly removed?: ReadonlySet<string>; saving?(): void; saved?(): Promise<boolean>; putBack?(): Promise<void> }) | undefined>;
 };
 
 /** A narrow port of the kernel's hands a computer fills: files, exec and processes where the folder is mounted; a
@@ -764,7 +765,7 @@ export async function resolveComputer(given: ComputerSetting | undefined, mode: 
       const madeInMount = async (own: ComputerClient | undefined): Promise<void> => {
         if (folder !== "archil" || !disk || !metaUnmade || !own) return;
         try {
-          const meta = await disk.readMeta(signal);
+          const meta = await (disk.shared?.own ?? disk).readMeta(signal);
           if (meta) await makeMeta(meta, async (argv) => {
             const ran = await own.call("exec.run", { argv, cwd: WORKSPACE, timeoutMs: 60_000 }, signal ? { signal } : undefined);
             return ran.ok && ran.value.exitCode === 0;
@@ -852,15 +853,18 @@ export async function resolveComputer(given: ComputerSetting | undefined, mode: 
           const at = stepNow();
           let pushed: PushFigures | undefined;
           if (again) {
-            const pulled = await pullFolder(noted, own, signal, () => {
+            const left = new Set(again.left);
+            const pulled = await folderBack(left.size ? leavingStore(noted, left, again.removed) : noted, own, signal, () => {
               held.moves = (held.moves ?? 0) + 1;
               held.moved?.();
               again.saving?.();
             });
+            if (again.left?.size && !pulled.whole && !pulled.leftOut) throw unavailable("The run's folder could not be saved before starting.");
+            left.clear();
             // One saved beside the turn may have been lost, and another computer hold the folder by now.
             if (!again.beside || held.folder === undefined) Object.assign(held, pulled);
           }
-          else held.folder = await holdSynced(noted, own, stored!, signal, (figures) => (pushed = figures));
+          else held.folder = await holdFolder(noted, own, stored!, signal, (figures) => (pushed = figures));
           mark("computer.folder", at, { vendor: entry.id, ...(pushed ? { files: pushed.files, bytes: pushed.bytes, largest: pushed.largest, disk_ms: pushed.diskMs, computer_ms: pushed.computerMs } : {}) });
         } catch (error) {
           computerGone = (error as { code?: unknown } | null)?.code === "gone";

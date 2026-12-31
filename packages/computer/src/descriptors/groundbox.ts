@@ -35,6 +35,7 @@ export const GROUNDBOX = defineProvider({
 	sizes: { sandbox: GROUNDBOX_SIZES, desktop: GROUNDBOX_SIZES },
 	// Its create answers the size the vendor runs the computer at (resources), which its time is priced by.
 	sized: true,
+	sharedMount: true,
 	mounts: [],
 	unmounted: { archil: `Groundbox uses a synced folder unless the operator sets ${GROUNDBOX_ARCHIL_MOUNT}=1 to allow Archil mounts` },
 	mountsWith: { archil: GROUNDBOX_ARCHIL_MOUNT },

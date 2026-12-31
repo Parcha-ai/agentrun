@@ -39,6 +39,12 @@ import { WorkspaceError } from "./workspace.js";
 /** The disk's folder under the data directory: everything the agents make. */
 export const DISK_DIR = "disk";
 
+/** Only the seven kinds of files the server keeps on switched Archil disks use this prefix. Local paths always keep their original keys. */
+export const SERVER_FOLDER = "server";
+export function serverKey(key: string, switched: boolean): string {
+  return switched && !key.startsWith(`${SERVER_FOLDER}/`) ? `${SERVER_FOLDER}/${key}` : key;
+}
+
 function checkId(id: string, what: "agent" | "run"): string {
   if (typeof id !== "string" || !ID.test(id)) throw new Error(`${JSON.stringify(id)} is not a ${what} id (letters, digits, ".", "_" and "-", starting with a letter or digit, at most 128)`);
   return id;
@@ -50,6 +56,9 @@ export const agentDirName = (agentId: string): string =>
 
 /** Agent `agentId`'s folder: `<data>/disk/agents/<agent>`. */
 export const agentFolder = (dataDir: string, agentId: string): string => join(dataDir, DISK_DIR, "agents", agentDirName(agentId));
+
+/** Agent `agentId`'s folder as a key from a disk's root: `agents/<agent>`. */
+export const agentKey = (agentId: string): string => `agents/${agentDirName(agentId)}`;
 
 /** Run `runId`'s folder as a key from a disk's root: `agents/<agent>/runs/<run>/work` (an Archil workspace's root). */
 export const runKey = (agentId: string, runId: string): string => `agents/${agentDirName(agentId)}/runs/${checkId(runId, "run")}/work`;

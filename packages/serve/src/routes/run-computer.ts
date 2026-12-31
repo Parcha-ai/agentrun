@@ -7,7 +7,8 @@ import { execRoute, sizedCall, valueOf } from "../computer-exec.js";
 import { type HeldStore, heldRoute } from "../computer-held-routes.js";
 import { portRoute } from "../computer-ports.js";
 import { computerRoute } from "../computer-routes.js";
-import { type ComputersDeps, execStarted, type HELD_OPERATIONS, heldComputersRoute, heldRunOf, refusePastCap, type RunRead, sizedOf, sizeEnv } from "../computers-held.js";
+import { type ComputersDeps, execStarted, type HELD_OPERATIONS, heldComputersRoute, heldRunOf, refusePastCap, type RunRead, sizedOf } from "../computers-held.js";
+import { heldSizeEnv } from "../computer-size.js";
 import { MAX_PUSH_BYTES, pushAnswer } from "../computers-push.js";
 import { ApiError, invalid } from "../errors.js";
 import { DEFAULT_HARNESS } from "../harness.js";
@@ -119,7 +120,7 @@ export function runComputerRoutes(deps: RunComputerDeps) {
         // exec.run or process.start with the size the computer got as its env (computer-exec.ts sizedCall), as /exec's.
         const run = withinCap(await heldRunOf(call, id));
         const asked = await bodyOf(req);
-        const answer = await heldRoute("callRunComputer", run.run_id, sizedCall(asked, sizeEnv(sizedOf(run))), store, { context: ctx, sealKey: deps.sealKey });
+        const answer = await heldRoute("callRunComputer", run.run_id, sizedCall(asked, heldSizeEnv(sizedOf(run), run.computer?.image)), store, { context: ctx, sealKey: deps.sealKey });
         // A process.start is kept as started as /exec's is, so the computer's release keeps its end (computers-held.ts
         // execStarted): killed and refused when that release began first.
         const started = isObject(asked) && asked.method === "process.start" && isObject(answer) && answer.ok === true && isObject(answer.value) ? answer.value.id : undefined;
@@ -128,10 +129,10 @@ export function runComputerRoutes(deps: RunComputerDeps) {
       }
       if (name === "execHeldComputer") {
         // A command in the background (computer-exec.ts): its process.start sent through that same handler, as the owner's,
-        // with the size the computer got as its env (computers-held.ts sizeEnv).
+        // with the size the computer got as its env (computer-size.ts heldSizeEnv).
         const run = withinCap(await heldRunOf(call, id));
         const onComputer = callsOn(run.run_id);
-        const started = await execRoute(onComputer, run.run_id, await bodyOf(req), sizeEnv(sizedOf(run)));
+        const started = await execRoute(onComputer, run.run_id, await bodyOf(req), heldSizeEnv(sizedOf(run), run.computer?.image));
         // Kept as started, so the computer's release keeps its end for its task and GET; killed and refused when that
         // release began first (computers-held.ts execStarted).
         if (typeof started.process_id === "string") {

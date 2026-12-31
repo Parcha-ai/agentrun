@@ -64,3 +64,12 @@ for (const model of [CODE, 'gpt-6.3-astra']) {
     assert.deepEqual(ran(), [ROOT, `${ROOT}/child_a`, ...admitted].sort(), 'the refused two never ran');
   });
 }
+
+// Nothing of the host's is said to a Codex sub-agent apart: it has the session's own instructions, a fresh one too.
+for (const model of [CODE, CLASSIC, 'gpt-6.3-astra']) {
+  test(`${model}: a sub-agent is given the session's instructions, as the main conversation is`, { skip, timeout: 60_000 }, async (t) => {
+    const w = await oneChild(t, model);
+    const given = new Map(w.bodies.map(({ who, body }) => [who, JSON.stringify(body.input).includes('HOST RULES')]));
+    assert.deepEqual([...given], [[ROOT, true], [`${ROOT}/child_a`, true]]);
+  });
+}

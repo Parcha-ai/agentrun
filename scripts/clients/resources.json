@@ -68,6 +68,8 @@
     "handPullRequestEvent": ["runs", "hand-pull-request-event"],
     "handWakeEvent": ["runs", "hand-wake-event"],
     "stopRun": ["runs", "stop"],
+    "endKeptComputer": ["runs", "end-kept-computer"],
+    "listKeptComputers": ["computers", "kept"],
     "cancelRun": ["runs", "cancel"],
     "raiseRunCap": ["runs", "raise-cap"],
     "deleteRun": ["runs", "delete"],

@@ -106,7 +106,7 @@ export const API_ONLY_ROUTES: ReadonlySet<string> = new Set([
   "listComputers", "listRunningComputers", "getWorkspaceArchil", "getWorkspaceDisk", "ensureWorkspaceDisk", "deleteWorkspaceDisk", "listWorkspaceDiskFiles", "readWorkspaceDiskFile", "writeWorkspaceDiskFile", "deleteWorkspaceDiskFile", "importWorkspaceDiskFolder", "readSealedModelLogin", "writeSealedModelLogin", "deleteSealedModelLogin",
   "getAgentArchil", "deleteAgentArchil", "deleteAgent", "deleteAgentLearning", "deleteRun",
   "getLearningLoop", "listLearningPromotions", "listLearningAudits", "getLearningCost", "getRunLearning",
-  "getRun", "getRunUsage", "getLiveRunUsage", "getRunTrace", "getRunChanges", "listRollouts", "listRunRollouts", "listRuns", "listAllRuns", "getTimeline",
+  "listKeptComputers", "endKeptComputer", "extendKeptComputer", "getRun", "getRunUsage", "getLiveRunUsage", "getRunTrace", "getRunChanges", "listRollouts", "listRunRollouts", "listRuns", "listAllRuns", "getTimeline",
   "sendMessage", "stopRun", "cancelRun", "raiseRunCap", "gradeRun",
   "listRunFiles", "listRunRecordings", "readRunFile", "getRunExport",
   "createFile", "listFiles", "getFile", "uploadFile", "deleteFile",
@@ -360,7 +360,7 @@ export const apiOnlyRefusal = (raw: string): string => `this server serves the r
 export const WORKSPACE_ROUTES: ReadonlySet<string> = new Set([
   ...HELD_COMPUTER_ROUTES,
   ...SCRIPT_ROUTES,
-  "getCaller", "listAllRuns", "listRuns", "getRun", "getTimeline", "listRunFiles", "listRunRecordings", "readRunFile", "getRunExport",
+  "getCaller", "listAllRuns", "listRuns", "listKeptComputers", "endKeptComputer", "extendKeptComputer", "getRun", "getTimeline", "listRunFiles", "listRunRecordings", "readRunFile", "getRunExport",
   "listAgents", "getAgent", "listRevisions", "listAgentPanes", "createAgent", "updateDefinition", "setCurrent",
   "archiveAgent", "unarchiveAgent", "deleteAgent",
   "createEmbeddedPairing", "deleteEmbeddedDevice", "getEmbeddedDevice", "listEmbeddedReservations",

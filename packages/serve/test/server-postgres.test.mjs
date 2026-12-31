@@ -13,6 +13,7 @@ import { createInterface } from "node:readline";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
 import pg from "pg";
+import { endsWith } from "./fixtures/endings.mjs";
 import { agent, client, FAUX, follow, printed, scratch, serve, withEnv } from "./support.mjs";
 import { schedule } from "./trigger-support.mjs";
 import { client as pgClient, connectionsLeft, dropSchema, freshSchema, PG_URL, postgresOnly } from "./store-target.mjs";
@@ -28,7 +29,7 @@ const SEAL = Buffer.alloc(32, 7).toString("base64");
 function cli(t, args, env) {
   const child = spawn(process.execPath, [CLI, ...args], { env, stdio: ["ignore", "pipe", "pipe"] });
   const exited = new Promise((resolve) => child.once("exit", resolve));
-  t.after(async () => {
+  endsWith(t, async () => {
     if (child.exitCode !== null || child.signalCode !== null) return;
     child.kill("SIGTERM");
     await exited;
@@ -79,7 +80,7 @@ async function roleWithoutCreate(t) {
   // A password made here, for a role that lives only as long as the test: none is written in this file.
   const password = randomBytes(18).toString("hex");
   await admin(`CREATE ROLE ${role} LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE PASSWORD '${password}'`);
-  t.after(async () => {
+  endsWith(t, async () => {
     await admin("SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename = $1", [role]);
     await admin(`DROP OWNED BY ${role} CASCADE`);
     await admin(`DROP ROLE IF EXISTS ${role}`);
@@ -97,7 +98,7 @@ async function roleWithoutCreate(t) {
 test("a role with no CREATE on the database starts the server on a schema an administrator made ahead of time and gave it, and the server migrates it", { ...postgresOnly("a deployment's Postgres store"), timeout: 120_000 }, async (t) => {
   const { role, url } = await roleWithoutCreate(t);
   const schema = await freshSchema();
-  t.after(() => dropSchema(schema));
+  endsWith(t, () => dropSchema(schema));
   await admin(`CREATE SCHEMA ${schema} AUTHORIZATION ${role}`);
   const root = await scratch(t);
   const server = cli(t, ["--data", join(root, "agents"), "--port", "0", "--faux", FAUX, "--no-runner"], storeEnv(root, url, schema));
@@ -114,7 +115,7 @@ test("a role with no CREATE on the database starts the server on a schema an adm
 test("a role with no CREATE on the database, on a schema that does not exist, is refused at the server's start, naming the schema and what to do", { ...postgresOnly("a deployment's Postgres store"), timeout: 120_000 }, async (t) => {
   const { url } = await roleWithoutCreate(t);
   const schema = await freshSchema();
-  t.after(() => dropSchema(schema));
+  endsWith(t, () => dropSchema(schema));
   const root = await scratch(t);
   const server = cli(t, ["--data", join(root, "agents"), "--port", "0", "--faux", FAUX, "--no-runner"], storeEnv(root, url, schema));
   const refused = await printed(server, /^Open /m).then(() => undefined, (error) => error);
@@ -227,7 +228,7 @@ test("a least-privilege deployment (a host's three roles): the server as the sch
   // The schema made ahead by an administrator, owned by the migrator. The runtime role reads and writes the migrator's
   // tables through its default privileges, set before the server makes any; the reader is granted nothing.
   const schema = await freshSchema();
-  t.after(() => dropSchema(schema));
+  endsWith(t, () => dropSchema(schema));
   await admin(`CREATE SCHEMA ${schema} AUTHORIZATION ${migrator.role}`);
   await admin(`REVOKE ALL ON SCHEMA ${schema} FROM PUBLIC`);
   await admin(`GRANT USAGE ON SCHEMA ${schema} TO ${runtime.role}`);
@@ -256,7 +257,7 @@ test("a least-privilege deployment (a host's three roles): the server as the sch
   const queued = await api("POST", "/agents/plain/runs", { input: { content: "Again." } });
   assert.equal(queued.status, 202, JSON.stringify(queued.body));
   const runtimeStore = await openPostgresStore({ url: runtime.url, schema, role: "runner" });
-  t.after(() => runtimeStore.close());
+  endsWith(t, () => runtimeStore.close());
   const claim = await runtimeStore.claim(queued.body.run_id, "runner-runtime", { leaseMs: 30_000 });
   await new Promise((resolve) => setTimeout(resolve, 20));
   const [renewed] = await runtimeStore.renewMany([claim], { leaseMs: 30_000 });
@@ -394,7 +395,7 @@ async function replayServer(t, schema, { second = false, hold, leaseMs = 1_500, 
   };
   const child = spawn(process.execPath, [REPLAY_SERVER], { env, stdio: ["ignore", "pipe", "pipe"] });
   const exited = new Promise((resolve) => child.once("exit", resolve));
-  t.after(async () => {
+  endsWith(t, async () => {
     if (child.exitCode !== null || child.signalCode !== null) return;
     child.kill("SIGTERM");
     await exited;
@@ -427,7 +428,7 @@ const listening = (body) => ({ ...schedule("calc", { cron: "0 9 * * 1", timezone
 
 test("two servers on one Postgres schema: the same key at once does one effect and gives one answer, another body is refused, and either replays it", { ...postgresOnly("a deployment's Postgres store"), timeout: 180_000 }, async (t) => {
   const schema = await freshSchema();
-  t.after(() => dropSchema(schema));
+  endsWith(t, () => dropSchema(schema));
   const a = await replayServer(t, schema, { hold: "keep" });
   const b = await replayServer(t, schema, { second: true });
   assert.equal((await a.api("POST", "/agents", agent("calc"))).status, 201);
@@ -504,7 +505,7 @@ async function pastLease(request) {
 
 test("a server killed mid-request on Postgres: before its effect commits nothing is kept and a retry elsewhere does it once; after a run's commit a retry answers that run; after the answer is kept a retry elsewhere replays it, as does a server on an empty data root", { ...postgresOnly("a deployment's Postgres store"), timeout: 240_000 }, async (t) => {
   const schema = await freshSchema();
-  t.after(() => dropSchema(schema));
+  endsWith(t, () => dropSchema(schema));
   // A run's create, killed once the run is committed and before its answer is kept: the run's origin, written in the
   // run's own transaction, is the receipt a retry finds.
   const a1 = await replayServer(t, schema, { hold: "keep" });
@@ -538,7 +539,7 @@ test("a server killed mid-request on Postgres: before its effect commits nothing
   // is kept, the slot's pending row stops holding once its lease ends, and a retry on the other server makes it once.
   const a3 = await replayServer(t, schema);
   const holder = await pgClient();
-  t.after(() => holder.end().catch(() => undefined));
+  endsWith(t, () => holder.end().catch(() => undefined));
   await holder.query("BEGIN");
   await holder.query(`LOCK TABLE ${schema}.triggers IN SHARE MODE`);
   const beforeKey = { "idempotency-key": "trigger-before" };
@@ -584,7 +585,7 @@ test("a server on Postgres imports its data root's kept answers at its start: on
   for (const [slot, entry] of file.entries) if (slot === "/agents\nfile-old") entry.at = Date.now() - 86_400_001;
 
   const schema = await freshSchema();
-  t.after(() => dropSchema(schema));
+  endsWith(t, () => dropSchema(schema));
   const p1 = await replayServer(t, schema);
   assert.equal((await p1.api("POST", "/agents", agent("gone"))).status, 201);
   assert.equal((await p1.api("POST", "/agents/gone/archive")).status, 200);
@@ -632,11 +633,11 @@ test("a server on Postgres imports its data root's kept answers at its start: on
 
 test("the store's replay rows: an import cut short keeps the entries it committed and a second writes the rest once, never over a live row but over one whose lease ran out, and two at once in opposite orders both finish; an answer replays through its window's last instant and a pending row through its lease's", { ...postgresOnly("a deployment's Postgres store"), timeout: 60_000 }, async (t) => {
   const schema = await freshSchema();
-  t.after(() => dropSchema(schema));
+  endsWith(t, () => dropSchema(schema));
   const T = Date.UTC(2026, 11, 1);
   let clock = T;
   const store = await openPostgresStore({ url: PG_URL, schema, testClock: () => clock });
-  t.after(() => store.close());
+  endsWith(t, () => store.close());
   const window = { ttlMs: 86_400_000, leaseMs: 30_000 };
   const entry = (i, body = { agent_id: `a${i}` }) => ({ slot: sha256(`/agents\nk${i}`), path: "/agents", fingerprint: `f${i}`, at: T - 1_000, answer: { status: 201, body, headers: {} }, names: [`agent:a${i}`] });
   const entries = Array.from({ length: 120 }, (_, i) => entry(i));

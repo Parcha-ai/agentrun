@@ -198,10 +198,16 @@ async function bothAllowed(t, harness, putBack) {
   assert.equal(started.status, 202, JSON.stringify(started.body));
   const runId = started.body.run_id;
 
+  // On pi both calls of one answer are asked before the run parks, so the second shows as soon as the first is answered.
+  // What follows is about the second waiting alone: the runner has taken the first's answer and parked again.
+  const tookFirst = async () => {
+    const row = await server.store.runs.get(runId);
+    return row.state === "parked" && row.runner === null && (await server.store.commands(runId, 0)).some((command) => command.kind === "approve" && command.takenAt !== null);
+  };
   const pendingOther = async (than, what) => {
     for (const end = Date.now() + 55_000; ; await new Promise((resolve) => setTimeout(resolve, 100))) {
       const view = (await api("GET", `/runs/${runId}`)).body;
-      if (view.status === "input_required" && view.pending?.kind === "approval" && view.pending.id !== than) return view.pending;
+      if (view.status === "input_required" && view.pending?.kind === "approval" && view.pending.id !== than && (than === undefined || (await tookFirst()))) return view.pending;
       assert.ok(Date.now() < end, `${what}: ${view.status} ${JSON.stringify(view.pending)}`);
     }
   };

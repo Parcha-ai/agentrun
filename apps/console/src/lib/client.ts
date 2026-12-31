@@ -7,6 +7,7 @@ import type { Agent, Definition, SaveWarning } from "./agentForm";
 import type { AgentLearning, Corrections, LearningChange, LearningDiff, LearningFile, LearningProblem, RunLearningResultData, Page } from "./learning";
 import type { ComposioConnection, ComposioToolkit, ComposioTools, McpAuth, McpPreview, McpRefresh, McpServer } from "./mcp";
 import type { RunGraph } from "@/workflow-ui/lib/runGraph";
+import { allAsAsking, asAsking } from "./pausedQuestion";
 import { applyPage } from "./timeline";
 import { isServerRestart, RESTART_BUDGET_MS, restartDelayMs } from "./restart-policy";
 import type { ApiError, ApiKeyMade, ApiKeys, Wrapped, Capabilities, HarnessKeys, HarnessOfferView, ChatGPTSignOut, ChatGPTStart, ChatGPTView, ClaudeLoginSignOut, ClaudeLoginView, LocalModel, ModelGateway, ModelGatewayBody, ModelGatewayTest, EmailAccount, EmailAccountBody, EmailTest, EmailTestBody, FalModelsPage, FalModelsQuery, Firing, GitHubConnectStart, GitHubDisconnected, GitHubRepositories, GitHubStatus, ScanStarted, Suggestion, SuggestionCreated, SuggestionDetail, SuggestionsList, InputIssue, McpPrivateHosts, SecretGrant, SecretGrants, MarketplaceList, TemplateApplied, TemplateApply, TemplateImported, TemplateView, RaiseAnswer, GradeAnswer, GradeBody, Run, RunComputer, RunningComputers, RunLearningRead, LearningAudits, LearningCost, LearningLoop, Promotions, WorkflowRevisions, ReplayStarted, ReplayRead, ComputerHoldAnswer, HandBackOutcome, RunFiles, RunStatus, RunTrace, RunUsage, TimelinePage, TimelineRow, SessionSecrets, SignInForgotten, ToolKeys, ToolSettings, Trigger, TriggerCreate, TriggerDeleted, TriggerInput, TriggerMade, TriggerSecret, TriggerSecretSet, TriggerUpdated, ComposioEvents, ComposioTriggers, Slack, SlackAttempt, SlackBody, Webhook, WebhookAttempt, WebhookRotated, WebhookSaved, Archil, ArchilBody, ArchilTest, WorkspaceDisk, WorkspaceDiskFiles, WorkspaceDiskMade, WorkspaceDiskFile, Computers, ComputerChoices, ComputerKeysBody, ComputerProvider, ComputerTest, Pairing } from "./v2";
@@ -75,6 +76,19 @@ function sleep(ms: number, signal: AbortSignal | undefined): Promise<void> {
     const timer = setTimeout(() => (signal?.removeEventListener("abort", stop), resolve()), ms);
     signal?.addEventListener("abort", stop, { once: true });
   });
+}
+
+/** Unlike a schedule, a message has no fallback zone. Intl accepts numeric offsets too. */
+function writerZone(): string | undefined {
+  try {
+    const zone = Intl.DateTimeFormat().resolvedOptions().timeZone;
+    if (!zone || !/^[A-Za-z]/.test(zone)) return;
+    if (/^Etc\//i.test(zone) || /^(?:UTC|UCT|Universal|Zulu|Greenwich|GMT(?:[+-]?\d+)?)$/i.test(zone)) return;
+    new Intl.DateTimeFormat("en", { timeZone: zone });
+    return zone;
+  } catch {
+    return undefined;
+  }
 }
 
 /** The paths whose 401 is the answer to signing in (a wrong password, a wrong setup code), not a session that ended. */
@@ -160,8 +174,34 @@ export function createClient({ fetch: f = globalThis.fetch.bind(globalThis), bas
   // A learning file reads as text (text/markdown), with its version as the ETag; a refusal is still JSON.
   const asFile = (r: { body: string; etag: string | null }): LearningFile => ({ text: r.body, etag: r.etag });
   const fileAccept = { accept: "text/markdown, application/json" };
+  // Use the console's existing reads. Sends never wait for one, and a late response cannot undo a newer read.
+  let latest = 0;
+  let offered = false;
+  async function capabilities() {
+    const read = ++latest;
+    let caps: Capabilities | undefined;
+    try {
+      caps = await call<Capabilities>("GET", "/capabilities");
+      return caps;
+    } finally {
+      if (read === latest) offered = caps?.features?.messages?.time_zone === true;
+    }
+  }
+
+  // A lost response leaves the key with its sender. Keep just the zone (including its absence) until it lands.
+  const pending = new Map<string, string | undefined>();
+  async function postWords<T>(path: string, body: object, key: string, writer: "person" | "generated" = "person") {
+    if (!pending.has(key)) pending.set(key, writer === "person" && offered ? writerZone() : undefined);
+    const result = await callTagged<T>("POST", path, {
+      body: { ...body, time_zone: pending.get(key) },
+      headers: { "idempotency-key": key },
+    });
+    pending.delete(key);
+    return result;
+  }
+
   return {
-    capabilities: () => call<Capabilities>("GET", "/capabilities"),
+    capabilities,
     /** The session, on a server with accounts or without (`accounts`), with whether it may write a secret. */
     session: () => callTagged<SessionSecrets>("GET", "/auth/session").then((r) => ({ status: r.status, body: r.body as unknown })),
     signIn: (password: string) => call<{ signed_in: boolean }>("POST", "/auth/sign-in", { body: { password } }),
@@ -189,22 +229,25 @@ export function createClient({ fetch: f = globalThis.fetch.bind(globalThis), bas
     stats: () => call<Stats>("GET", "/stats"),
     /** GET /v2/wrapped: a year of the work under the machine the server runs on (403 from any other server). */
     wrapped: (year?: number, signal?: AbortSignal) => call<Wrapped>("GET", `/wrapped${year === undefined ? "" : `?year=${year}`}`, { signal }),
-    listRuns: (limit = 50, cursor?: string | null, filter?: RunsFilter) => call<{ runs: Run[]; next_cursor: string | null }>("GET", `/runs${runsQuery(limit, cursor, filter)}`),
+    listRuns: (limit = 50, cursor?: string | null, filter?: RunsFilter) => call<{ runs: Run[]; next_cursor: string | null }>("GET", `/runs${runsQuery(limit, cursor, filter)}`).then(allAsAsking),
     /** Filtered before pagination; never reads a recent-history page as the active fleet. */
     listFactoryRuns: (scope: import("./v2").FactoryScope, cursor?: string | null, signal?: AbortSignal) => {
       const q = new URLSearchParams({ scope, limit: "50" });
       if (cursor) q.set("cursor", cursor);
-      return call<import("./v2").FactoryRunPage>("GET", `/runs?${q}`, { signal });
+      return call<import("./v2").FactoryRunPage>("GET", `/runs?${q}`, { signal }).then(allAsAsking);
     },
-    /** The runs that need a person, newest start first, failures of any age among them (lib/needs `readNeeded`). */
-    listRunsNeedingPerson: (cursor?: string | null) => {
+    /** The runs that need a person, newest start first, without the failed runs that ended before `failedSince`: the same
+     *  instant with each page, since the cursor belongs to it. Without it, or from a server that doesn't know the parameter,
+     *  failures of any age are among them (lib/needs `readNeeded`). */
+    listRunsNeedingPerson: (cursor?: string | null, failedSince?: string) => {
       const q = new URLSearchParams({ scope: "needs_person", limit: "100" });
+      if (failedSince) q.set("failed_since", failedSince);
       if (cursor) q.set("cursor", cursor);
-      return call<import("./needs").NeedsPage>("GET", `/runs?${q}`);
+      return call<import("./needs").NeedsPage>("GET", `/runs?${q}`).then(allAsAsking);
     },
     /** `filter`: one status and the archived runs only, or (the agent page's) just `archived`: the archived runs only (an
      *  archived agent's runs are all archived with it). */
-    listAgentRuns: (id: string, limit = 50, cursor?: string | null, filter: RunsFilter | boolean = {}) => call<{ runs: Run[]; next_cursor: string | null }>("GET", `${agent(id)}/runs${runsQuery(limit, cursor, typeof filter === "boolean" ? { archived: filter } : filter)}`),
+    listAgentRuns: (id: string, limit = 50, cursor?: string | null, filter: RunsFilter | boolean = {}) => call<{ runs: Run[]; next_cursor: string | null }>("GET", `${agent(id)}/runs${runsQuery(limit, cursor, typeof filter === "boolean" ? { archived: filter } : filter)}`).then(allAsAsking),
     discoverNative: (project: string, runtime?: NativeRuntime) => call<{ machine_id: string; targets: NativeTarget[] }>("POST", "/native/discover", { body: { project, ...(runtime ? { runtime } : {}) } }),
     connectNative: (body: { project: string; runtime: NativeRuntime; selector: NativeSelector }) => call<{ agent: Agent; native: NativeBinding }>("POST", "/native/connect", { body }),
     sourceSync: (id: string) => call<SourceSyncStatus>("GET", `${agent(id)}/source`),
@@ -288,7 +331,7 @@ export function createClient({ fetch: f = globalThis.fetch.bind(globalThis), bas
     restoreWorkflow: async (id: string, readme: string, etag: string) => asFile(await callTagged<string>("POST", `${learningFile(id, readme)}/restore`, { body: {}, headers: { ...fileAccept, "if-match": etag }, text: true })),
     /** Forgets one of an agent's saved browser sign-ins (DELETE /agents/{id}/sign-ins/{key}): every vendor's under the key. */
     forgetSignIn: (id: string, key: string) => call<SignInForgotten>("DELETE", `${agent(id)}/sign-ins/${encodeURIComponent(key)}`),
-    getRun: (id: string) => call<Run>("GET", run(id)),
+    getRun: (id: string) => call<Run>("GET", run(id)).then(asAsking),
     /** An ended run's whole record as a share bundle (`agentrun.share/1`, every string scrubbed): what a judge reads. */
     runExport: (id: string, { signal }: { signal?: AbortSignal } = {}) => call<unknown>("GET", `${run(id)}/export`, { signal }),
     /** The run's recorded learning outcome: what its merge kept, what the checks refused, and its commits; null when it
@@ -309,8 +352,8 @@ export function createClient({ fetch: f = globalThis.fetch.bind(globalThis), bas
      *  owner's take. The first answer wins. The owner's password session only. */
     handBackComputer: (id: string, outcome?: HandBackOutcome) => call<ComputerHoldAnswer>("POST", `${run(id)}/computer/hand-back`, { body: outcome ? { outcome } : {} }),
     /** Hides a run from the runs list (or shows it again), its history kept. The answer is the run. */
-    archiveRun: (id: string) => call<Run>("POST", `${run(id)}/archive`, { body: {} }),
-    unarchiveRun: (id: string) => call<Run>("POST", `${run(id)}/unarchive`, { body: {} }),
+    archiveRun: (id: string) => call<Run>("POST", `${run(id)}/archive`, { body: {} }).then(asAsking),
+    unarchiveRun: (id: string) => call<Run>("POST", `${run(id)}/unarchive`, { body: {} }).then(asAsking),
     /** Raises an agentic run's spend cap (only a raise: above its current cap, else 422). A run paused at its cap goes on
      *  (`resumed`); an ended run is 409 not_continuable. */
     raiseCap: (id: string, maxCostUsd: number, afterMessageId?: string | null) => call<RaiseAnswer>("PATCH", run(id), { body: { max_cost_usd: maxCostUsd, ...(afterMessageId !== undefined ? { after_message_id: afterMessageId } : {}) } }),
@@ -319,8 +362,8 @@ export function createClient({ fetch: f = globalThis.fetch.bind(globalThis), bas
     gradeRun: (id: string, body: GradeBody) => call<GradeAnswer>("PUT", `${run(id)}/grade`, { body }),
     /** Starts a run. The server answers 202 with the run; the same key with the same body answers with that same run.
      *  `labels`: the caller's own, set once here (a race's lane carries its race's). */
-    startRun: async (agentId: string, body: { input: unknown; revision?: string; effort?: string; max_cost_usd?: number; file_ids?: string[]; labels?: Record<string, string> }, idempotencyKey: string) => {
-      const r = await callTagged<Run>("POST", `${agent(agentId)}/runs`, { body, headers: { "idempotency-key": idempotencyKey } });
+    startRun: async (agentId: string, body: { input: unknown; revision?: string; effort?: string; max_cost_usd?: number; file_ids?: string[]; labels?: Record<string, string> }, idempotencyKey: string, writer?: "person" | "generated") => {
+      const r = await postWords<Run>(`${agent(agentId)}/runs`, body, idempotencyKey, writer);
       return { run: r.body, status: r.status };
     },
     getTimeline: (id: string, { after, waitMs, signal }: { after?: number; waitMs?: number; signal?: AbortSignal } = {}) => {
@@ -339,7 +382,7 @@ export function createClient({ fetch: f = globalThis.fetch.bind(globalThis), bas
     /** One send, one key: a retry of the same send reuses its key, so the server keeps the first request's identity. */
     /** `askedAt`: the question this answers, by when it was asked: refused (412) once the run waits on another, or on none. */
     sendMessage: (id: string, content: string, idempotencyKey: string, askedAt?: string) =>
-      call<{ mode: string; message_id: string }>("POST", `${run(id)}/messages`, { body: { content, ...(askedAt ? { question_asked_at: askedAt } : {}) }, headers: { "idempotency-key": idempotencyKey } }),
+      postWords<{ mode: string; message_id: string }>(`${run(id)}/messages`, { content, ...(askedAt ? { question_asked_at: askedAt } : {}) }, idempotencyKey).then((r) => r.body),
     /** A workflow run's graph, live: each node's state, its decisions and tool calls, and the totals. */
     getRunGraph: (id: string, signal?: AbortSignal) => call<RunGraph>("GET", `${run(id)}/graph`, { signal }),
     /** A run's trace: each model request and tool call as a span, with its time, tokens and cost. */

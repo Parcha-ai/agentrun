@@ -5,6 +5,7 @@ import { IDLE_PAUSED_WORDS, idlePaused } from "../idle-pause.js";
 import { KINDS } from "../runner/journal-kinds.js";
 import { HOST_PHASE } from "../timeline/timeline.js";
 import type { Dialect } from "./dialect.js";
+import { isFinalRunState } from "./run-states.js";
 import type { SqliteExecutor } from "./sqlite/connection.js";
 import { readableJson } from "./sqlite/run-launch.js";
 
@@ -30,6 +31,20 @@ export async function opensAt(tx: Tx & { readonly dialect: Dialect }, id: string
   }
   if (end.state !== "stopped" || end.outcome !== "stopped" || (await askedToStop(tx, runId))) return false;
   return (await endMarks(tx, runId)).brokeOff === true;
+}
+
+/** Whether it is run `runId`'s host that says if a wake of its own goes on with it: the run is stopped, or asked to stop and
+ *  its runner has not taken the stop yet, and either its host stopped it (a stop's `by_host`) or, `waitsOnKey`, its spent model key did, with nothing having gone on since and no
+ *  person's stop kept. */
+export async function hostSays(tx: Tx, runId: string, waitsOnKey: () => Promise<boolean>): Promise<boolean> {
+  const end = await endOf(tx, runId);
+  const over = end !== undefined && isFinalRunState(end.state);
+  if (!end || (over && (end.state !== "stopped" || end.outcome !== "stopped"))) return false;
+  const asked = await tx.all<{ kind: string; body: string | null; refused: string | null; taken_at: number | string | null }>("SELECT kind, body, refused, taken_at FROM commands WHERE run_id = ? AND kind IN ('stop', 'cancel', 'steer') ORDER BY id DESC", runId);
+  const last = asked.map((row) => ({ ...row, said: JSON.parse(row.body ?? "null") as { went_on?: unknown; by_host?: unknown } | null }))
+    .find(({ kind, refused, said }) => (kind === "stop" || kind === "cancel" ? said?.went_on !== true : refused === null));
+  if (last?.kind === "stop" || last?.kind === "cancel") return last.kind === "stop" && last.said?.by_host === true && (over || (last.taken_at === null && last.refused === null));
+  return over && (await waitsOnKey());
 }
 
 /** What run `runId`'s newest end says of a turn that nobody stopped (EndData.brokeOff, byItself). */

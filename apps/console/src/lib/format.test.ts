@@ -379,6 +379,12 @@ describe("workspace Markdown", () => {
     expect([...div.querySelectorAll("button")].map(b => b.dataset.runFile)).toEqual(["workspace/x", "x", "workspace/x"]);
   });
 
+  it("opens a file of the run's own folder in its agent's by its whole path, and no other run's", () => {
+    const div = document.createElement("div");
+    div.innerHTML = markdown("[a](/workspace/runs/r1/work/x) [b](/workspace/agents/a/runs/r1/work/x) [c](runs/r1/work/x) [d](/workspace/runs/r2/work/x) [e](/workspace/runs/r1/work/y)", { paths: ["x"], run: "r1" });
+    expect([...div.querySelectorAll("button")].map(b => [b.textContent, b.dataset.runFile])).toEqual([["a", "x"], ["b", "x"], ["c", "x"]]);
+  });
+
   it("resolves only relative links from the document folder", () => {
     const div = document.createElement("div");
     div.innerHTML = markdown("[a](x) [b](sandbox:/workspace/x)", { paths: ["x", "notes/x"], from: "notes" });

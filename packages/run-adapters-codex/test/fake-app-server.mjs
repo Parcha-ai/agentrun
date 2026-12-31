@@ -57,7 +57,9 @@
  * does, each a nested call under an id of Codex's own (`exec-<uuid>`) whose
  * `DynamicToolCall` completion line is written as it answers, then the exec's
  * output (under Codex's "Script completed" header, each call's outcome, as JSON), or an `{ "answer" }` entry's text in its place, as Codex
- * answers an exec itself when its code-mode host is off or could not be started; a `{ "hang": true }` entry leaves the
+ * answers an exec itself when its code-mode host is off or could not be started (with `"written": "asked"` that output
+ * reaches the rollout only once the model has begun to answer the request that holds it, and with `"asks": false` the
+ * turn makes no request after it); a `{ "hang": true }` entry leaves the
  * exec unanswered, as a code-mode host gone quiet does, until `turn/interrupt`. An answer that ends
  * `response.incomplete` is a stream error retried after a backoff, as
  * Codex 0.164's is ("Incomplete response returned, reason: ..."), and one that
@@ -285,13 +287,19 @@ async function stream(text, onPiece) {
 /** Codex's stream retries (its `stream_max_retries` default), and what modelTurn returns for a turn interrupted between them. */
 const STREAM_RETRIES = 5;
 const INTERRUPTED = Symbol('interrupted');
+/** An exec's output whose rollout line waits for the model to begin its answer to the request that holds it. */
+let owed;
+/** Set once an exec says the turn makes no request after it. */
+let asksNoMore = false;
 
 async function modelTurn(turnId) {
   let retries = 0;
   for (;;) {
+    if (asksNoMore) await new Promise(() => {});
     // This request holds every steer recorded so far.
     active?.steers.splice(0);
     const input = thread.lines.filter((l) => l.type === 'response_item').map((l) => l.payload);
+    if (owed) input.push(owed);
     const tools = thread.dynamicTools.map((t) => ({ type: 'function', name: t.name, description: t.description ?? '', parameters: t.inputSchema ?? { type: 'object', properties: {} } }));
     // With `FAKE_CODEX_CUT=drop` a `turn/interrupt` mid-answer drops the request, as Codex does: the turn ends there, and no
     // line of the cut answer is written.
@@ -308,6 +316,10 @@ async function modelTurn(turnId) {
     });
     if (!res) return INTERRUPTED;
     if (!res.ok || !res.body) throw new Error(`the model answered ${res.status}`);
+    if (owed) {
+      write('response_item', owed);
+      owed = undefined;
+    }
     let text = '';
     const calls = [];
     const execs = [];
@@ -421,7 +433,8 @@ async function runScript(turnId, exec) {
   const thrown = script.find((entry) => typeof entry?.throw === 'string')?.throw;
   // An `{ answer }` entry: once its calls are answered, the exec's output is that text alone, as Codex's own answer is when
   // it could not hand the script to its code-mode host ("code-mode host is disabled", "failed to spawn code-mode host …").
-  const answered = script.find((entry) => typeof entry?.answer === 'string')?.answer;
+  const answering = script.find((entry) => typeof entry?.answer === 'string');
+  const answered = answering?.answer;
   // A `{ hang: true }` entry: the exec is never answered, as a code-mode host gone quiet leaves it, until the turn is interrupted.
   if (script.some((entry) => entry?.hang === true)) {
     while (!active?.interrupted) await sleep(20);
@@ -439,8 +452,12 @@ async function runScript(turnId, exec) {
     return { tool, ok: result.success !== false, text: items.map((c) => c.text ?? '').join('') };
   }));
   const output = JSON.stringify(outcomes.map((o) => (o.status === 'fulfilled' ? o.value : { ok: false, text: String(o.reason?.message ?? o.reason) })));
-  if (answered !== undefined) write('response_item', { type: 'custom_tool_call_output', call_id: exec.call_id, output: answered });
-  else if (thrown !== undefined) write('response_item', { type: 'custom_tool_call_output', call_id: exec.call_id, output: [{ type: 'input_text', text: `Script failed\nWall time 0.0 seconds\nScript error:\n${thrown}` }] });
+  if (answered !== undefined) {
+    if (answering.asks === false) asksNoMore = true;
+    const line = { type: 'custom_tool_call_output', call_id: exec.call_id, output: answered };
+    if (answering.written === 'asked') owed = line;
+    else write('response_item', line);
+  } else if (thrown !== undefined) write('response_item', { type: 'custom_tool_call_output', call_id: exec.call_id, output: [{ type: 'input_text', text: `Script failed\nWall time 0.0 seconds\nScript error:\n${thrown}` }] });
   // Under Codex's status header, as its code mode puts it before what the script printed.
   else write('response_item', { type: 'custom_tool_call_output', call_id: exec.call_id, output: [{ type: 'input_text', text: 'Script completed\nWall time 0.0 seconds\nOutput:\n' }, { type: 'input_text', text: output }] });
 }

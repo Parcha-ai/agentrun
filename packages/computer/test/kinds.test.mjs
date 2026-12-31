@@ -440,7 +440,7 @@ test("mountsOf: a descriptor's mounts with the operator's keys, the kinds of mou
 	assert.deepEqual(daytona.mountsWith, { archil: "DAYTONA_ARCHIL_EGRESS" });
 	assert.deepEqual(daytona.keys.find((key) => key.name === "DAYTONA_ARCHIL_EGRESS"), { name: "DAYTONA_ARCHIL_EGRESS", option: "archilEgress", required: false });
 	assert.deepEqual(mountsOf(daytona, () => false), { mounts: ["sync"], unmounted: { archil: daytona.unmounted.archil } }, "hosted Daytona: the synced folder, and why no Archil");
-	assert.match(daytona.unmounted.archil, /Archil's client hangs on its sandboxes/);
+	assert.match(daytona.unmounted.archil, /To mount an Archil folder, set DAYTONA_ARCHIL_EGRESS/);
 	assert.deepEqual(mountsOf(daytona, (name) => name === "DAYTONA_ARCHIL_EGRESS"), { mounts: ["archil", "sync"], unmounted: {} }, "with an egress: the Archil mount too");
 	assert.deepEqual(mountsOf(daytona, (name) => name === "DAYTONA_API_KEY"), mountsOf(daytona, () => false), "only the key mountsWith names turns it on");
 	// No other provider has a mount its keys turn on: each one's mounts are its descriptor's, whatever is set.

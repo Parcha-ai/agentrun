@@ -20,22 +20,25 @@ import type { ModelKeyTarget } from "../run-model-key.js";
 import { SAID_MAX } from "../learning.js";
 import { type BesideRunner, MESSAGE_FILES_ENV } from "../runner/presence.js";
 import type { RunMoment, State, Status } from "../run-view.js";
-import { approve, archiveRun, cancel, cancelStart, type EndRequest, type HostDriven, hostDrivenOf, type LowerCap, lowerCapOf, message, MESSAGE_MODES, type MessageMode, type MessageUploads, modeNotExpected, modeOf, pause as pauseRunOverStore, refuseSuperseded, resume as resumeRunOverStore, type RunsStore, stop as stopRunOverStore, takesAs } from "../runs-over-store.js";
-import { CommandRaced, type LaunchSealed, type Store } from "../store/index.js";
+import { approve, archiveRun, cancel, cancelStart, type EndRequest, type HostDriven, hostDrivenOf, type LowerCap, lowerCapOf, message, MESSAGE_MODES, type MessageMode, type MessageUploads, modeNotExpected, modeOf, NO_MESSAGE, pause as pauseRunOverStore, refuseSuperseded, resume as resumeRunOverStore, type RunsStore, stop as stopRunOverStore, takesAs, sentUnder } from "../runs-over-store.js";
+import { CommandRaced, lastMessageId as newestMessageId, type LaunchSealed, type Store } from "../store/index.js";
 import { staleTurn } from "../turn-budget.js";
 import { reasoned, type RevisionMove, revisionBodyIssues } from "../run-revision-move.js";
 import type { Revision } from "../agent-rows.js";
 import type { TriggerTargets } from "../trigger-targets.js";
 import type { Triggers } from "../triggers.js";
+import { isPause, PAUSES } from "../host-pause.js";
 import { endTeam } from "../team-stop.js";
 import { RUN_STOPPED, WAKE_ARCHIVED, WAKE_CANCELLED, WAKE_WORDS, wakeOf } from "../run-wakes.js";
-import { runTeams, runWakes } from "../env-switch.js";
+import { keepsUnsaved, runTeams, runWakes } from "../env-switch.js";
 import { givePlace } from "../given-place.js";
 import { dayWithMessage, takeZone } from "../person-zone.js";
 import { ID, isObject, type Json, unknownFields } from "../validate.js";
 import { workspaceNow } from "../workspace-scope.js";
 
 export const MAX_MESSAGE = 20_000;
+/** Whether each turn of a run, by its launch, has a budget of its own. */
+const turnBudgets = ({ body }: { readonly body: unknown }): boolean => (body as { features?: { turn_budget_v1?: boolean } } | null)?.features?.turn_budget_v1 === true;
 /** Why MessageCreate's `trigger_firing` is refused from any caller but the launch hook's host (403 forbidden). */
 /** Why an approval's answer with a note is refused on a run that is its host's to drive (answerApproval). */
 const NOTE_REFUSED: Readonly<Record<HostDriven, string>> = {
@@ -44,6 +47,8 @@ const NOTE_REFUSED: Readonly<Record<HostDriven, string>> = {
 };
 const HOST_FIRING_ONLY = "trigger_firing is taken only from the launch hook's host: a request a server token (AGENTRUN_TOKENS) opened, naming no person (no AgentRun-Caller). A key made in the console, a console or owner session, or a server token sent for a person can't deliver a trigger's message.";
 
+const PAUSE_HOST_ONLY = "pause is taken only from the launch hook's host: a request a server token (AGENTRUN_TOKENS) opened, naming no person (no AgentRun-Caller). Nothing was stopped.";
+const HOST_AT_ONCE_ONLY = "at_once is taken only from this server's own token, sent for no person: cancel the run without it, and its computer goes once its files are saved";
 const HOST_REVISION_ONLY = "revision and effort are taken only from the launch hook's host: a request a server token (AGENTRUN_TOKENS) opened, naming no person (no AgentRun-Caller). It decides which version of its agent a run goes on with.";
 
 type Answer = { status: number; body: unknown; headers?: Record<string, string> };
@@ -58,6 +63,8 @@ interface RunCommandDeps<Handed> extends MessageGuards {
   readonly targets: Pick<TriggerTargets, "message">;
   bodyOf(req: IncomingMessage): Promise<Json>;
   byHost(req: IncomingMessage): boolean;
+  /** This server takes `by_host` (the capability host_stop): it has a launch hook, and its runs set wakes. */
+  readonly hostStop: boolean;
   handedBy(req: IncomingMessage): "token" | "owner";
   handedLaunchSecrets(body: Json, by: "token" | "owner"): { body: Json; handed(workspace?: string | null): Promise<Handed> };
   messageSeal(run: RunMoment, handed: Handed, moved?: ModelKeyTarget, on?: Revision): Promise<LaunchSealed | undefined>;
@@ -89,7 +96,8 @@ interface RunCommandDeps<Handed> extends MessageGuards {
   deviceAnswersOn: boolean;
   needRun(id: string): Promise<RunMoment>;
   runStatusState(id: string): Promise<{ status: Status; state: State }>;
-  purgeInTurn(agentId: string, id: string): Promise<void>;
+  /** `copies`: the DELETE says that the copies an import made of the run go too. */
+  purgeInTurn(agentId: string, id: string, copies: boolean): Promise<void>;
   readView(req: IncomingMessage, id: string): Promise<Record<string, unknown> | undefined>;
   idempotent(req: IncomingMessage, path: string, body: Json, work: (origin?: RunOrigin) => Promise<Answer>): Promise<Answer>;
   send(res: ServerResponse, status: number, body: unknown, headers?: Record<string, string>): void;
@@ -118,18 +126,28 @@ function messageBody(runId: string, messageId: string, mode: MessageMode, status
 
 export function runCommandRoutes<Handed extends Parameters<typeof handedSecretValues>[0]>({
   store, beside, needRun, runStatusState, readView, idempotent, keyedMessage, apiOnly, send,
-  bodyOf, refuseHarness, handedBy, handedLaunchSecrets, byHost, byServerToken, messageSeal, keyMove, signInMove, revisionMove,
+  bodyOf, refuseHarness, handedBy, handedLaunchSecrets, byHost, hostStop, byServerToken, messageSeal, keyMove, signInMove, revisionMove,
   triggers, targets, runWrite, cutHeld, heldValues, serverSecrets, beforeSubmit, env, sealKey, purgeInTurn, checkMessage, messageFilesOn, filesUnchecked, messageFiles, deviceAnswersOn,
 }: RunCommandDeps<Handed>) {
+  function atOnceIn(req: IncomingMessage, url: URL): boolean {
+    const asked = url.searchParams.get("at_once");
+    if (asked === null || asked === "false") return false;
+    if (asked !== "true") throw invalid([{ field: "at_once", reason: "wrong_type", message: "at_once is true or false" }]);
+    if (!byHost(req)) throw new ApiError("forbidden", HOST_AT_ONCE_ONLY, { fields: [{ field: "at_once", reason: "forbidden", message: HOST_AT_ONCE_ONLY }] });
+    return true;
+  }
   /** A stop or a cancel, once under its Idempotency-Key. The key's origin is kept on the command itself (sendEnd), so a
    *  retry after a restart, or on another server on the store, finds it there and never ends a turn started since. */
   async function endOnce(req: IncomingMessage, res: ServerResponse, url: URL, run: RunMoment, kind: "stop" | "cancel", end: (request: EndRequest) => Promise<Answer & { replayed?: { readonly sentAt: number } }>) {
     const lastMessageId = url.searchParams.get("last_message_id") ?? undefined;
     if (lastMessageId === "") throw invalid([{ field: "last_message_id", reason: "empty", message: "last_message_id is a message's id, or none for a run that has taken no message since its start" }]);
-    // `by_host`, which an earlier version took, changes nothing: named here for a repeat of a stop that had it.
-    const target = { ...(lastMessageId === undefined ? {} : { last_message_id: lastMessageId }), ...(kind === "stop" && url.searchParams.get("by_host") === "true" ? { by_host: true } : {}) };
+    const pause = kind === "stop" ? url.searchParams.get("pause") : null;
+    if (pause !== null && !byHost(req)) throw new ApiError("forbidden", PAUSE_HOST_ONLY, { fields: [{ field: "pause", reason: "forbidden", message: PAUSE_HOST_ONLY }] });
+    if (pause !== null && !isPause(pause)) throw invalid([{ field: "pause", reason: "invalid", message: `pause is what the run waits for: ${PAUSES.join(", ")}. Nothing was stopped.` }]);
+    const atOnce = kind === "cancel" && atOnceIn(req, url);
+    const target = { ...(atOnce ? { at_once: true } : {}), ...(lastMessageId === undefined ? {} : { last_message_id: lastMessageId }), ...(kind === "stop" && url.searchParams.get("by_host") === "true" ? { by_host: true } : {}), ...(pause === null ? {} : { pause }) };
     const answer = await idempotent(req, `/runs/${run.id}/${kind}`, target, async (origin) => {
-      const { replayed, ...ended } = await end({ ...(origin ? { key: origin.key } : {}), ...(lastMessageId !== undefined ? { lastMessageId } : {}) });
+      const { replayed, ...ended } = await end({ ...(origin ? { key: origin.key } : {}), ...(lastMessageId !== undefined ? { lastMessageId } : {}), ...("by_host" in target && hostStop && byHost(req) ? { byHost: true as const } : {}), ...(pause === null ? {} : { pause }), ...(atOnce ? { atOnce: "asked" as const } : kind === "cancel" && !keepsUnsaved(env) ? { atOnce: "off" as const } : {}) });
       return { ...ended, ...(replayed ? { headers: { "idempotent-replayed": "true" } } : {}) };
     });
     return send(res, answer.status, answer.body, answer.headers);
@@ -157,16 +175,38 @@ export function runCommandRoutes<Handed extends Parameters<typeof handedSecretVa
     }
   }
 
-  /** Ends `run`'s turn and its wakes, for the person who asked. */
+  /** Ends `run`'s turn and its wakes, for the person who asked. A host's pause ends the turn alone: the run goes on later,
+   *  so its wakes stand and its workers work on. Its host's stop (`byHost`) leaves both: each wake asks the host as it
+   *  comes due, and what its team sends waits (triggers.ts). */
   async function stopRun(run: RunMoment, request: EndRequest) {
+    if (request.pause !== undefined) return { ...(await pauseFor(run.id, request)), wakesEnded: 0 };
     let { stopped, replayed } = await stopRunOverStore(store, run, request);
     // The run may be asleep, completed until a wake of its own: a person's stop ends those too. Sent again, it ends the
     // ones a try that broke off left, and none set since.
-    await triggers.restWakes(run.agentId, run.id, RUN_STOPPED, replayed?.sentAt);
+    const wakesEnded = request.byHost ? 0 : await triggers.restWakes(run.agentId, run.id, RUN_STOPPED, replayed?.sentAt);
     // A lead's workers end with it (team-stop.ts).
-    await endTeam(store, run.id, Date.now(), sealKey, replayed?.sentAt);
+    if (!request.byHost) await endTeam(store, run.id, Date.now(), sealKey, replayed?.sentAt);
     if (!stopped) ({ stopped, replayed } = (await endWoken(run, request, (now, asked) => stopRunOverStore(store, now, asked))) ?? { stopped, replayed });
-    return { stopped, replayed };
+    return { stopped, replayed, wakesEnded };
+  }
+
+  /** A host's pause of a run that waits at its question. One at work, one that waits for anything else and one whose turns
+   *  have budgets of their own (the answer is a new turn, which such a run takes with its own alone) is left as it is:
+   *  nothing stopped. So is one whose answer comes meanwhile: the pause is for the newest message the run held before it
+   *  was read. */
+  async function pauseFor(id: string, request: EndRequest) {
+    const commands = await store.commands(id, 0);
+    const held = newestMessageId(commands) ?? NO_MESSAGE;
+    const replayed = sentUnder(commands, "stop", request.key);
+    if (replayed) return { stopped: true, replayed };
+    const run = await needRun(id);
+    if (run.pausedFor === undefined && (run.questionAskedAt === undefined || turnBudgets(await store.runs.launch(id)))) return { stopped: false };
+    try {
+      return await stopRunOverStore(store, run, { lastMessageId: held, ...request });
+    } catch (error) {
+      if (request.lastMessageId === undefined && error instanceof ApiError && error.code === "precondition_failed") return { stopped: false };
+      throw error;
+    }
   }
 
   /** A Stop pressed at the computer run `id` holds (computer-attach.ts personStopped): the page's own stop, with no request.
@@ -179,9 +219,9 @@ export function runCommandRoutes<Handed extends Parameters<typeof handedSecretVa
   async function stop(req: IncomingMessage, res: ServerResponse, url: URL, id: string) {
     const run = await needRun(id);
     return endOnce(req, res, url, run, "stop", async (request) => {
-      const { stopped, replayed } = await stopRun(run, request);
+      const { stopped, replayed, wakesEnded } = await stopRun(run, request);
       const { status, state } = await runStatusState(run.id);
-      return { status: 200, body: { run_id: run.id, stopped, status, state }, replayed };
+      return { status: 200, body: { run_id: run.id, stopped, status, state, ...(wakesEnded > 0 ? { wakes_ended: wakesEnded } : {}) }, replayed };
     });
   }
 
@@ -207,6 +247,7 @@ export function runCommandRoutes<Handed extends Parameters<typeof handedSecretVa
   async function archive(req: IncomingMessage, res: ServerResponse, id: string, operation: "archiveRun" | "unarchiveRun") {
     const run = await needRun(id);
     await archiveRun(store, run.id, operation === "archiveRun");
+    if (operation === "archiveRun") await (await import("../workspace/keep-computer.js")).requestEnd(store.settings, run.id, "archived");
     if (operation === "archiveRun") await triggers.restWakes(run.agentId, run.id, WAKE_ARCHIVED);
     return send(res, 200, await readView(req, run.id));
   }
@@ -216,7 +257,7 @@ export function runCommandRoutes<Handed extends Parameters<typeof handedSecretVa
     return void res.end();
   }
 
-  async function deleteRun(res: ServerResponse, id: string) {
+  async function deleteRun(res: ServerResponse, id: string, copies: boolean) {
     // In its agent's delete turn (an agent's delete or purge, or another purge of one of its runs, finishes first), the
     // run read in that turn, so a DELETE after one that finished is 204 again (purgeRun: a purged run's only work is
     // its learning rows' delete, again).
@@ -224,7 +265,7 @@ export function runCommandRoutes<Handed extends Parameters<typeof handedSecretVa
     if (!row) throw new ApiError("not_found", `no run ${id}`);
     // API-only (api-only.ts) purges a run wherever its token may delete the run's whole agent, which is any agent:
     // another system's, and one made here once archived. One run is less than all of them, so it is served alike.
-    await purgeInTurn(row.agentId, id);
+    await purgeInTurn(row.agentId, id, copies);
     return empty(res);
   }
 
@@ -317,8 +358,7 @@ export function runCommandRoutes<Handed extends Parameters<typeof handedSecretVa
       throw invalid([{ field: "expected_turn_id", reason: "invalid", message: "Send a turn ID with a guarded follow-up." }]);
     }
     if (turn !== undefined) {
-      const { body: launch } = await store.runs.launch(run.id);
-      if (!(launch as { features?: { turn_budget_v1?: boolean } } | null)?.features?.turn_budget_v1) {
+      if (!turnBudgets(await store.runs.launch(run.id))) {
         throw invalid([{ field: "expected_turn_id", reason: "not_allowed", message: "This run does not use turn budgets." }]);
       }
     }

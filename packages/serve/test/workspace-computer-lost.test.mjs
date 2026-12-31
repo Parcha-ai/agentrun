@@ -98,7 +98,7 @@ function syncedComputer() {
  * machine left as it was; `record.releaseFails`: a delete answers a failure. `signal`: the claim's. `runs`: the store's
  * runs, which the claim reads its own row from.
  */
-async function claim({ signal, runs, recreates, kept = false, synced, archil, keys: saved, lazy = false, noExec, onLost, onSandboxLost, image, pins = {} } = {}) {
+async function claim({ signal, runs, recreates, kept = false, synced, archil, keys: saved, lazy = false, noExec, onLost, onSandboxLost, image, pins = {}, resources } = {}) {
   const dir = realpathSync(mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "agentrun-lost-computer-")));
   dirs.push(dir);
   const root = join(dir, "work");
@@ -152,7 +152,7 @@ async function claim({ signal, runs, recreates, kept = false, synced, archil, ke
       record.created.push(spec);
       const id = `c${record.created.length}`;
       held.set(id, synced ? syncedComputer() : fakeComputer(root));
-      return { ok: true, value: { id, name: id } };
+      return { ok: true, value: { id, name: id, ...(resources ? { resources } : {}) } };
     },
     async connect(ref) {
       const client = {
@@ -245,6 +245,43 @@ async function claim({ signal, runs, recreates, kept = false, synced, archil, ke
 }
 
 const STAT = ["files.stat", { path: "/workspace" }];
+
+/** The claim's computer's size (ClaimComputer.size), and how many reads of the store's rows its asks have made. */
+function sizeAsks({ answer, store }) {
+  const { forRun } = store.computerIntervals;
+  const counted = { reads: 0, size: () => answer.size() };
+  store.computerIntervals.forRun = (runId) => (counted.reads++, forRun(runId));
+  return counted;
+}
+const SIZED = { cpus: 4, memoryMb: 8192 };
+
+test("a computer's size is read from the store once, however many commands ask it; a replaced computer's is read once more", async () => {
+  const run = await claim({ resources: SIZED });
+  const asked = sizeAsks(run);
+  for (let command = 0; command < 10; command += 1) assert.deepEqual(await asked.size(), { cpus: 4, memory_gb: 8 });
+  assert.equal(asked.reads, 1);
+  run.record.lose = (id, method) => id === "c1" && method === "files.stat";
+  await run.inCall(...STAT);
+  assert.equal((await run.inCall(...STAT)).ok, true, "c2 serves");
+  for (let command = 0; command < 10; command += 1) assert.deepEqual(await asked.size(), { cpus: 4, memory_gb: 8 });
+  assert.equal(asked.reads, 2);
+  await run.answer.release();
+});
+
+test("a replaced computer whose row could not be written is told no size, never the lost one's", async () => {
+  const run = await claim({ resources: SIZED });
+  assert.deepEqual(await run.answer.size(), { cpus: 4, memory_gb: 8 });
+  const { opened } = run.store.computerIntervals;
+  run.store.computerIntervals.opened = async (row) => {
+    if (row.providerId === "c2") throw new Error("the store is down");
+    return opened(row);
+  };
+  run.record.lose = (id, method) => id === "c1" && method === "files.stat";
+  await run.inCall(...STAT);
+  assert.equal((await run.inCall(...STAT)).ok, true, "c2 serves");
+  assert.equal(await run.answer.size(), null);
+  await run.answer.release();
+});
 
 test("a lost Mode 2 sandbox: the next tool call's computer call starts a new one under the claim, its mount credential minted anew and the lost one's removed, read back, then serves the call", async () => {
   const { record, answer, inCall, paused, store } = await claim();
