@@ -3106,7 +3106,10 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         // booking writes the request's record, then awaits request_start before the request leaves, so the flush here
         // makes that record and everything before it durable first (each send, a retry's included).
         const startMarks = new Map<number, Promise<unknown>>();
+        const modelReports = deps.modelReports?.(spec.session.key);
+        if (!modelReports) await deps.drainModelReports?.();
         const booking = await modelPortFor(writer, {
+          ...(modelReports && { modelReports }),
           key: spec.session.key,
           label: spec.session.label,
           beforeRequest,
@@ -4730,6 +4733,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           // Ended at a question to the person: cut at the next request, or its CLI asked nothing more after it.
           const atQuestion = end === "cut" || askCut.armed;
           const clientStopped = outcome.status === "interrupted" && !outcome.error?.trim() && specNow?.attached !== undefined;
+          await deps.drainModelReports?.();
           if (piMarks && turn !== fromRecord && (spentKey || (clientStopped && session!.stopped))) {
             holding = true;
             const data = { status: outcome.status, stop: null, ...(spentKey ? { keySpent: spentKey } : {}) } satisfies TurnRecordData;
@@ -6010,6 +6014,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         }),
       ]).finally(() => clearTimeout(unanswered));
     }
+    await deps.drainModelReports?.();
     const { patch, repair } = await endPatchOf(base);
     // An unresolved admission can leave a request record after the cost read. Its durable booking decides the cost.
     const { costUsd, costUpperBound } = admissionsComplete ? patch : { costUsd: null, costUpperBound: false };

@@ -368,6 +368,9 @@ export async function recoveriesDone(closedAt: number, drainMs: number, stopBy: 
 }
 
 export interface LoopDeps {
+  /** Only the runner can persist a refused booking. A child can ask it to drain its own records without supplying data. */
+  readonly modelReports?: (key: string) => NonNullable<import("@parcha/agentrun-kernel").ModelPortOptions["modelReports"]>;
+  readonly drainModelReports?: () => Promise<void>;
   /** The run's journal (store.journal(claim)) behind the runner's own fence: after a claim-lost stop, a commit is
    *  refused (ClaimLost) before it reaches the store. */
   journal(claim: Claim): Journal;

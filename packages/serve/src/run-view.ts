@@ -9,10 +9,10 @@
 import { withoutPersonDay } from "./person-day.js";
 import { LIVE_TOOL } from "./device-kinds/index.js";
 import { approvalCardDigest } from "./approval-card.js";
-import { type TimelineEvent, PAID_CALL_REFUSED, chargedTool, isMessageRow, isPersonShellRow, NOTE_SUFFIX, registerLabel, registerTurnEnding, roundEnd, sameRound, scrubUrls, unlandedOf } from "./timeline/index.js";
+import { type EntryLike, type TimelineEvent, PAID_CALL_REFUSED, chargedTool, isMessageRow, isPersonShellRow, NOTE_SUFFIX, registerLabel, registerTurnEnding, roundEnd, sameRound, scrubUrls, unlandedOf } from "./timeline/index.js";
 import type { RevisionKind } from "./agent-rows.js";
 import { CAP_TOLERANCE, FIT_TOLERANCE, roomRefusal, SPEND_CAP_REACHED } from "./cap.js";
-import { coveringRaise, overCapFigures } from "@parcha/agentrun-kernel/kernel/cap";
+import { coveringRaise, overCapFigures, raiseFigure } from "@parcha/agentrun-kernel/kernel/cap";
 import type { Turns } from "./turns.js";
 import type { RunLimits } from "./run-limits.js";
 import type { HostLoginProvider } from "./model-access.js";
@@ -26,8 +26,8 @@ import { builtinHarness } from "./harness-table.js";
 import { cutStrings, redacted, withoutLoopback } from "./key-refusal.js";
 import { pointerHash, type signInReads } from "./sign-ins-store.js";
 import { MIN_SECRET } from "./redact/secrets.js";
-import { costWordsOf, type CostWords, usageParts } from "./runner/metrics.js";
-import type { CostParts } from "@parcha/agentrun-kernel";
+import { bookedCapSpend, costWordsOf, type CostWords, usageParts } from "./runner/metrics.js";
+import type { CostParts, RateOf } from "@parcha/agentrun-kernel";
 
 /** The sign-in read surface a run's served view needs: a run's handed-pointer cut reads only `peek` (the agent's saved
  *  pointer) and `forgotten` (its tombstoned ones), over the store (sign-ins-store.ts signInReads). */
@@ -438,17 +438,48 @@ export const activePauseOf = (entries: readonly JournalEntry[]): string | undefi
  *  name the same message, and the runner's re-claim never sends it twice. */
 export const raiseFollowUpId = (pause: string): string => `agentrun:raise:${pause}`;
 
+/** Only a cut in the pause's spend, lowered after the pause, changes its figures. Compare
+ *  those bookings at the cap's rates, leaving other spend and outstanding holds alone. */
+function releasedAtPause(entries: readonly EntryLike[], pause: number, rates?: () => RateOf | undefined): number {
+  const key = (e: EntryLike) => e.conversationId + ":" + (e.data as { turn: number }).turn;
+  const cuts = new Map<string, number>();
+  for (const e of entries) {
+    if (e.kind !== "runner.modelReport" || Number(e.id) <= pause) continue;
+    const bound = (e.data as { cutUsd?: number })?.cutUsd;
+    if (bound !== undefined) cuts.set(key(e), bound);
+  }
+  if (!cuts.size) return 0;
+  const turns = entries.filter(e => e.kind === "runner.turn" && Number(e.id) < pause && cuts.has(key(e)));
+  const lowered = new Set(turns.map(key));
+  const requests = entries.filter(e => e.kind === "runner.request" && lowered.has(key(e)));
+  const before = turns.map(e => ({ ...e, data: { turn: (e.data as { turn: number }).turn, usd: null,
+    cut: true, bookedUsd: cuts.get(key(e)), rule: "cut", atMost: true } }));
+  const rate = rates?.();
+  const was = bookedCapSpend([...requests, ...before], rate);
+  const now = bookedCapSpend([...requests, ...turns], rate);
+  return was === null || now === null ? 0 : Math.max(0, was - now);
+}
+
 /** The budget card a run parked at its cap shows (pending, kind budget), from its agentrun.budget entry, the same way the
  *  file-backed view built it from the run's pause mark (runs.ts workflowBudgetPending): its cap (the run's launch cap, else
  *  the park's), what it had spent, what it held for steps still running and the least the refused step needs, the raise
  *  offered (recomputed from those by the view's one formula, the holds counted with the spend so it covers them), and the
  *  cap's words at the run's last meaningful row. Undefined when no park is active. */
-export function budgetOf(entries: readonly JournalEntry[], run: Pick<RunView, "meta" | "rows" | "updatedAt">): Pending | undefined {
-  const mark = activeBudget(entries);
-  if (!mark) return undefined;
-  const p = mark.pending;
+export function budgetOf(entries: readonly JournalEntry[], run: Pick<RunView, "meta" | "rows" | "updatedAt">, rates?: () => RateOf | undefined): Pending | undefined {
+  const park = activePark(entries);
+  if (!park) return undefined;
+  const { mark } = park;
+  const p = { ...mark.pending };
   const cap = run.meta.max_cost_usd ?? p.cap_usd;
   const held = p.held_usd ?? 0;
+  const released = releasedAtPause(entries as readonly EntryLike[], Number(park.id), rates);
+  if (released > 0 && p.spent_usd !== undefined && p.needs_usd !== undefined) {
+    const total = p.spent_usd + held + p.needs_usd;
+    p.spent_usd = Math.max(0, p.spent_usd - released);
+    // A separate allowance or key can set its own floor. Only recompute a floor set by this cap.
+    if (!p.allowance && p.least_cap_usd === raiseFigure(cap, total))
+      p.least_cap_usd = raiseFigure(cap, p.spent_usd + held + p.needs_usd);
+  }
   const ceiling = p.ceiling ?? Infinity;
   const offer = p.limit !== "guard" && cap < ceiling && (p.least_cap_usd ?? 0) <= ceiling;
   // A park under a ceiling for the cap that sends a cut request whole (whole_ask) offers at least that cap: a raise below

@@ -347,6 +347,7 @@ export function workflowSpecOf(deps: WorkflowSpecDeps): (claim: WorkflowClaim, r
       const watch = keyWatchOf(heard, provider.key);
       return { providerError: watch.providerError, onResponse: watch.onResponse };
     };
+    const modelReports = run?.modelReports?.(SESSION);
     const redact = mustHold(run?.redact, "A workflow run's spec");
     /** The keys a claim opens, held by the runner's one redactor (run.redact) before a decision can echo one. */
     const holding = async (opening: Promise<NodeJS.ProcessEnv>): Promise<NodeJS.ProcessEnv> => {
@@ -627,6 +628,7 @@ export function workflowSpecOf(deps: WorkflowSpecDeps): (claim: WorkflowClaim, r
         const admission = turnAdmission(read.launch, deps.store, claim);
         const run = runCap({ refusalMoney: refusalMoney(read.launch, deps.store, claim.runId), ...hostDecisionCharger(claimedEnv), ...admission, sessions: sessions as unknown as RunSessions, capUsd: () => effectiveCapUsd, modelOf: capModelOf, freeRequests: freeRequestLimitOf(deps.env ?? process.env, (claimed.revision.body as WorkflowBody).maxRequests), ...(maxRequestsOf((claimed.revision.body as WorkflowBody).maxRequests) === undefined ? {} : { maxRequests: maxRequestsOf((claimed.revision.body as WorkflowBody).maxRequests) }), ...(context.abortSignal ? { stopped: context.abortSignal } : {}), ...(allowances?.length ? { allowances: () => allowances, servedBy } : {}), ...(rateOf ? { rateOf, servedBy } : {}), absorbs: (provider) => absorbed.has(provider) });
         booking = await modelPortFor(writer, {
+          ...(modelReports && { modelReports }),
           key: SESSION,
           label: SESSION,
           // The model booking is the run's rule itself (no second booking); a refusal parks the run through the loop's hook.

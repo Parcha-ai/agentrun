@@ -20,7 +20,7 @@ import type { Duplex } from "node:stream";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
-import type { ConversationId, ToolExecutionResult } from "@earendil-works/pi-durable";
+import type { ConversationId, StorageWrite, ToolExecutionResult } from "@earendil-works/pi-durable";
 import { copyEnv, encode, OPENROUTER_OWN_PAIR, SECRET_NAMES, SECRETS_FD_ENV, SECRETS_LEN_ENV } from "../secrets.js";
 import { openRouterDataChildEnv, openRouterOwnDigests } from "../openrouter-data.js";
 import { commandGrantsAllowed, forRun } from "./run-env.js";
@@ -903,6 +903,12 @@ export function journalTarget(journal: ReturnType<LoopDeps["journal"]>, cut: Hel
   return async (method: string, args: unknown[]): Promise<unknown> => {
     switch (method) {
       case "commit": {
+        // A stage-only commit carries no entry batches.
+        const batches = Array.isArray(args[0]) ? args[0] as StorageWrite[][] : [];
+        for (const batch of batches) {
+          if (batch.some(write => write.type === "entry" && write.value.kind === "runner.modelReport"))
+            throw new ClaimRefused("Only the runner can apply a model report.");
+        }
         await staging;
         if (staged !== undefined) {
           const error = staged;
@@ -3111,6 +3117,8 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
                 return loopDeps.take?.(Number(args[0]));
               case "stillHolds":
                 return (await loopDeps.stillHolds?.()) === true;
+              case "drainModelReports":
+                return loopDeps.drainModelReports?.();
               case "ledgerSettled":
                 // The run's end, before it reads its late stop (LoopDeps.ledgerSettled): this claim's ledger writes, waited
                 // for up to the release's margin, which its end commit's wait then shares (endLedgerWaits). Both on the

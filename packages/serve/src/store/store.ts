@@ -2885,6 +2885,7 @@ export interface Store {
   /** Each computer a run made, from its create to its proven delete. */
   readonly computerIntervals: ComputerIntervals;
   /** Each claim of a run: the turn it works and its attempt at it, and why it let the run go unfinished. */
+  readonly modelReports?: import("./model-reports.js").ModelReports;
   readonly runAttempts: RunAttempts;
   /** The people's own machines paired with this server, and the codes that pair them (spec/computer/attach.md). */
   readonly pairedComputers: PairedComputers;

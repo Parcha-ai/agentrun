@@ -153,6 +153,7 @@ export const PAUSED_WORDS = "Paused.";
 /** What a claim's spec is built from beside the claim: the runner's one redactor (LoopDeps.redact), which holds the keys
  *  the claim opens from the store (redact.ts holdClaimed). */
 export interface WorkflowSpecRun {
+  readonly modelReports?: LoopDeps["modelReports"];
   readonly redact: HeldRedact;
   /** A fresh journal of the claim, for what the spec reads from the run's records at its end (its decisions' booked
    *  cost): a fresh one, since the Harness closes its own before the end is written. */
@@ -476,7 +477,8 @@ function workflowLoop(specOf: (claim: Claim, run: WorkflowSpecRun) => WorkflowRu
     let codeFailed: { readonly code: CodeNodeEndCode; readonly words: string } | undefined;
     let unknownOutcome: string | undefined;
     const context = withAbortSignal(AbortSignal.any([deps.signal, parkController.signal]), BACKGROUND_CONTEXT);
-    spec = await specOf(claim, { redact: deps.redact, journal: () => deps.journal(claim), signal: deps.signal, ...(deps.handBack ? { handBack: deps.handBack } : {}) });
+    if (!deps.modelReports) await deps.drainModelReports?.();
+    spec = await specOf(claim, { modelReports: deps.modelReports, redact: deps.redact, journal: () => deps.journal(claim), signal: deps.signal, ...(deps.handBack ? { handBack: deps.handBack } : {}) });
     claimNow = claim;
     specReady();
     // The run's trace, from its claim's start, once its spec says what the run is of and the routes its requests take.
@@ -631,6 +633,7 @@ function workflowLoop(specOf: (claim: Claim, run: WorkflowSpecRun) => WorkflowRu
   };
 
   async function writeEnd(journal: Journal, context: Context, ended: Carry): Promise<LoopEnd> {
+    await deps.drainModelReports?.();
     const patch = await endPatchOf(spec!, endOf(ended).base);
     // A person's stop that came while the end waited on its patch (up to END_PATCH_MS on a busy store) is this end's, as a
     // stop before it is: the run ends stopped whatever the workflow's own outcome, never completed with the stop taken.
