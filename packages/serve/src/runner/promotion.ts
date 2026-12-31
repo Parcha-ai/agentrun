@@ -74,6 +74,7 @@ import { isCliRecord, piShaped, runEntries, runTimeline } from "../store-reads/j
 import { rootAnswerRow } from "../timeline/index.js";
 import type { McpPin } from "../mcp-gateway.js";
 import { wireName } from "../catalog.js";
+import { AUDIT_READ_TOOLS } from "../learn/audit.js";
 import { runRevision } from "../default-tools.js";
 import { runDiskKept } from "../archil-settings.js";
 import { type ReplayActions, pinAnnotations, type Recorded, recordedCalls, type ReplayCalls, replayCalls, type Skipped, SKIPPED_WRITE, toolClassOf, toolWord, unmarkedWords } from "../learn/replay-calls.js";
@@ -355,8 +356,8 @@ async function checkedRevision(deps: Pick<PromotionDeps, "store"> & { revisionId
   return revision;
 }
 
-/** Whether the run can act. The default browser and private file edits alone do not require
- *  an example. An unreadable recording affords neither exception. */
+/** Unchecked draft delivery and missing replay recordings retain the narrower live-read policy.
+ *  A missing recording affords neither the default browser nor the private edit exception. */
 async function acts(revision: Awaited<ReturnType<typeof checkedRevision>>, launch: RunLaunch, store?: Store, runId?: string): Promise<boolean> {
   const effective = runRevision(revision, launch);
   const body = effective.body as { tools?: string[]; computer?: unknown };
@@ -373,6 +374,29 @@ async function acts(revision: Awaited<ReturnType<typeof checkedRevision>>, launc
     return true;
   }
   return false;
+}
+
+/** Use the same exclusions to decide whether an example is required and which matches can supply it.
+ *  Recovery reads this decision from the reservation, even if the run's disk has changed since. */
+async function checkedStart(revision: Awaited<ReturnType<typeof checkedRevision>>, launch: RunLaunch, store: Store, runId?: string): Promise<NonNullable<PromotionRecord["required"]>> {
+  const effective = runRevision(revision, launch);
+  const { tools = [], computer } = effective.body as { tools?: string[]; computer?: { kind?: string } };
+  const annotations = pinAnnotations(effective.mcpPin as McpPin | null);
+  // A replay may need the original recording even for a read. The audit list describes
+  // effects, while READ_TOOLS decides which calls a replay can run live.
+  const excluded = new Set([...AUDIT_READ_TOOLS, "grep", "glob", "find", "ls", "ask_person"]);
+  const named = (revision.body as { tools?: string[] }).tools;
+  if (computer?.kind !== "browser" && !named?.includes("browser") && launch.defaultTools?.includes("browser")) excluded.add("browser");
+  if (tools.includes("write") || tools.includes("edit")) {
+    const disk = runId ? await runDiskKept(store, runId, launch).catch(() => undefined) : launch.archilDisk;
+    if (disk?.kind === "agent") {
+      excluded.add("write");
+      excluded.add("edit");
+    }
+  }
+  for (const tool of tools) if (tool.startsWith("mcp:") && toolClassOf(tool, annotations) === "read") excluded.add(tool);
+  const action = !!computer || tools.some(tool => !excluded.has(tool));
+  return { action, question: !action && tools.includes("ask_person"), excluded: [...excluded] };
 }
 
 type ServingRead = { readonly serving?: Serving; readonly champion?: PromotionRecord };
@@ -1211,7 +1235,7 @@ async function settleCheck(deps: PromotionDeps, workflow: LearnedWorkflow, diges
   const read = await checkRows(deps, record);
   if (!read) return undefined;
   const bar: CheckBar = record.check ?? { ...(await loopOfRevision(deps)).loop, attempt: 1 };
-  const decided = await decideCheck(deps, name, digest, bar, { ...read, newest }, (was) => sameReplay(was, record), { ...(record.agent_digest ? { agent_digest: record.agent_digest } : {}), ...(record.runs ? { runs: record.runs } : {}), ...(record.replay_id ? { replay_id: record.replay_id } : {}), ...(record.commit ? { commit: record.commit } : {}), ...(record.step_down ? { step_down: record.step_down } : {}) });
+  const decided = await decideCheck(deps, name, digest, bar, { ...read, newest }, (was) => sameReplay(was, record), { ...(record.required ? { required: record.required } : {}), ...(record.agent_digest ? { agent_digest: record.agent_digest } : {}), ...(record.runs ? { runs: record.runs } : {}), ...(record.replay_id ? { replay_id: record.replay_id } : {}), ...(record.commit ? { commit: record.commit } : {}), ...(record.step_down ? { step_down: record.step_down } : {}) });
   if (decided.won) {
     const cancelled = await cancelUnended(deps, record);
     if (cancelled) deps.log(`workflow-first: ${name} at ${digest}: ${plural(cancelled, "replay run")} still at work past the check's deadline cancelled`);
@@ -1264,7 +1288,7 @@ async function judgeRows(deps: Pick<DecideDeps, "shown">, bar: CheckBar, rows: r
 }
 
 /** Hand-backs leave the action to the agent. Only an answered input demonstrates a recorded call. */
-function actionProblem(rows: readonly CheckRow[], sdk: boolean): string | undefined {
+function actionProblem(rows: readonly CheckRow[], sdk: boolean, required: PromotionRecord["required"]): string | undefined {
   if (sdk) {
     const actions = rows.flatMap(row => row.actions?.missing ?? []);
     if (actions.length) return `the connected agent acted through ${listed(actions.map(toolWord))} and the shadow report cannot verify those calls`;
@@ -1274,6 +1298,9 @@ function actionProblem(rows: readonly CheckRow[], sdk: boolean): string | undefi
   if (missing.length) return `it answered without making the recorded calls to ${listed(missing.map(toolWord))}`;
   if (rows.some(row => row.actions?.unreadable)) return "the recording of an agent run could not be read";
   const matched = new Set(answered.flatMap(row => row.actions?.matched ?? []));
+  if (required?.question && !matched.has("ask_person")) return "no answered input matched a recorded ask_person question";
+  if (required?.action && ![...matched].some(tool => !required.excluded.includes(tool)))
+    return "no answered input matched a recorded action";
   const unsupported = skippedToolsOf(rows).filter(one => !matched.has(one.tool));
   if (unsupported.length) return `no answered input made a recorded call to ${listed(unsupported.map(one => toolWord(one.tool)))}`;
   if (rows.some(row => row.outcome === "skipped_write" && !row.skipped)) return "the skipped tool could not be identified";
@@ -1313,7 +1340,7 @@ export async function decideCheck(deps: DecideDeps, name: string, digest: string
     (promotionOf(records, name, digest)?.decided === "replaying" && records.findLast(one => one.workflow === name && one.decided === "promote")?.digest === digest &&
       promotionOf(records, name, down.from)?.decided === "promote");
   const gone = verdict.verdict === "serve" && !serves(await promotionsOf(deps.store.learning, deps.agentId));
-  const actionHold = actionProblem(read.rows, extra.via === "sdk");
+  const actionHold = actionProblem(read.rows, extra.via === "sdk", extra.required);
   const ok = verdict.verdict === "serve" && !gone && !actionHold;
   const stopped = !ok && bar.attempt === 2 && !down;
   const pct = (value: number) => `${(value * 100).toFixed(1)}%`;
@@ -1373,8 +1400,10 @@ async function reserve(deps: PromotionDeps, workflow: LearnedWorkflow, digest: s
   const now = deps.now ?? Date.now;
   const ids = inputs.map(() => uuidv7());
   const launch = replayLaunchOf(deps, keyed);
-  const agent_digest = agentDigest(await checkedRevision(deps));
-  const reserved = await recordPromotion(deps.store.learning, deps.agentId, { workflow: workflow.name, digest, agent_digest, at: iso(now()), decided: "replaying", reason, runs: ids, inputs: inputs.map((one) => one.run), replay_id: uuidv7(), launch, ...seedOf(deps), check, ...extra },
+  const revision = await checkedRevision(deps);
+  const agent_digest = agentDigest(revision);
+  const required = await checkedStart(revision, deps.launch, deps.store, deps.runId);
+  const reserved = await recordPromotion(deps.store.learning, deps.agentId, { workflow: workflow.name, digest, agent_digest, required, at: iso(now()), decided: "replaying", reason, runs: ids, inputs: inputs.map((one) => one.run), replay_id: uuidv7(), launch, ...seedOf(deps), check, ...extra },
     (was, items) => still(was) && replayingOf(items, workflow.name, digest).length === 0);
   if (reserved.won) for (const [i, one] of inputs.entries()) await startReplay(deps, workflow, digest, one.run, one.launch, ids[i]!, launch, deps.runId);
   return reserved;

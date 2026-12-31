@@ -45,7 +45,7 @@ const FIXED = () => "42";
 
 /** An agent that learned `answer`, `graded` runs of the agent's own, and replay runs the
  *  test sets (`replayRun`): rows and launches the read reads, never run. `now` moves with `clock.at`. */
-async function world(t, { graded = 5, denied = [] } = {}) {
+async function world(t, { graded = 5, denied = [], tools = ["read"], computer, start = {} } = {}) {
   const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "learn-replay-settle-"));
   await serverStoreOnTarget();
   const open = () => openStore({ dataDir: dir, role: "server" });
@@ -54,7 +54,7 @@ async function world(t, { graded = 5, denied = [] } = {}) {
     await store.close().catch(() => {});
     rmSync(dir, { recursive: true, force: true });
   });
-  await store.agents.create({ id: "agent-1", name: "Learns" }, { id: "rev-1", kind: "agentic", body: { instructions: "Answer.", tools: ["read"], learning: true } });
+  await store.agents.create({ id: "agent-1", name: "Learns" }, { id: "rev-1", kind: "agentic", body: { instructions: "Answer.", tools, ...(computer ? { computer } : {}), learning: true } });
   const seed = await landWorkflows(store, "agent-1", [{ name: "answer", description: "Answers a question as a number", workflow: FLOW }]);
   const launchOf = (question) => ({ input: { content: `${question}?`, question }, title: question, place: { mode: "runner" }, model: { provider: "anthropic", modelId: "claude-sonnet-5-5" }, learning: startAt(seed) });
   const gradedRuns = Array.from({ length: graded }, (_, i) => `graded-${i}`);
@@ -130,7 +130,7 @@ async function world(t, { graded = 5, denied = [] } = {}) {
   const ask = () => ({
     store: storeOf(store), agentId: "agent-1", context: BACKGROUND_CONTEXT, log: (line) => logs.push(line),
     shown: async () => secretsShown([]),
-    launchOf: async (input) => ({ launch: { ...launchOf("asked"), input }, revisionId: "rev-1" }),
+    launchOf: async (input) => ({ launch: { ...launchOf("asked"), ...start, input }, revisionId: "rev-1" }),
     now: () => clock.at,
   });
   /** The replaying record a reservation writes: `runs` reserved for the graded runs in order, and the launch they run with. */
@@ -441,4 +441,112 @@ test("an unreadable recording holds a run whose start supplied a send tool", asy
   const view = await decision(t, [{ actions: replay.actions }]);
   assert.equal(view.decided, "hold");
   assert.match(view.reason, /recording/);
+});
+
+// Use the real owner reservation and settle through the replay read. Each of the three answers agrees.
+async function examples(t, { tools, computer, start, calls = [], restart = false, omit }) {
+  const w = await world(t, { graded: 3, tools, computer, start });
+  const { replay } = await askReplay(w.ask(), "answer", DIGEST, 3);
+  const booked = (await w.records()).at(-1);
+  if (restart) {
+    await w.reopen();
+    await w.store().agents.addRevision({ agentId: "agent-1", id: "rev-2", kind: "agentic", body: { instructions: "Changed.", tools: [], learning: true } });
+  }
+  const { replayCallsOver } = await import("../dist/runner/promotion.js");
+  const { callKey } = await import("../dist/learn/replay-calls.js");
+  for (const [i, id] of booked.runs.entries()) {
+    const of = booked.inputs[i], names = calls[i] ?? [];
+    const recorded = new Map(names.map(name => [callKey(name, {}), { details: { ok: true }, text: "{}", isError: false }]));
+    const checked = await replayCallsOver(w.store(), id, recorded);
+    for (const name of names) if (name !== omit)
+      await checked.call({ tool: name, label: name }, {}, () => assert.fail("a recorded call must not run live"));
+    w.replayRun(id, of, { actions: checked.actions });
+    await w.said(of, FIXED());
+    await w.said(id, FIXED());
+  }
+  const view = await w.read(replay);
+  return { ...view, required: booked.required };
+}
+
+const privateFolder = { archilDisk: { kind: "agent", diskId: "dsk-0123456789abcdef" } };
+for (const [name, grant, start] of [
+  ["ask_person", ["ask_person"]],
+  ["write", ["write"], privateFolder],
+  ["edit", ["edit"], privateFolder],
+  ["browser", [], { defaultTools: ["browser"] }],
+]) {
+  test(`a matched ${name} cannot stand in for a send`, async t => {
+    const held = await examples(t, { tools: [...grant, "email_send"], start, calls: [[name]], restart: name === "write" });
+    assert.equal(held.decided, "hold", held.reason);
+    assert.match(held.reason, /recorded action/);
+  });
+  test(`one send alongside ${name} is enough even with another action grant`, async t => {
+    const view = await examples(t, { tools: [...grant, "email_send", "email_draft"], start, calls: [[name], ["email_send"]] });
+    assert.equal(view.decided, "promote", view.reason);
+  });
+}
+
+test("a question alone requires its own example", async t => {
+  const tools = ["ask_person"];
+  assert.equal((await examples(t, { tools })).decided, "hold");
+  assert.equal((await examples(t, { tools, calls: [["ask_person"]] })).decided, "promote");
+});
+
+test("a workspace write and a computer's own call count", async t => {
+  const start = { archilDisk: { kind: "workspace", diskId: "dsk-0123456789abcdef", region: "west" } };
+  assert.equal((await examples(t, { tools: ["write"], start })).decided, "hold");
+  assert.equal((await examples(t, { tools: ["write"], start, calls: [["write"]] })).decided, "promote");
+  const computer = { kind: "desktop" };
+  assert.equal((await examples(t, { tools: [], computer })).decided, "hold");
+  assert.equal((await examples(t, { tools: [], computer, calls: [["computer_click"]] })).decided, "promote");
+});
+
+test("a connected server call without a hint counts as an action", async t => {
+  const tools = ["mcp:mail/send"];
+  assert.equal((await examples(t, { tools })).decided, "hold");
+  assert.equal((await examples(t, { tools, calls: [tools] })).decided, "promote");
+});
+
+const workspace = { archilDisk: { kind: "workspace", diskId: "dsk-0123456789abcdef", region: "west" } };
+test("workspace reads and listings require no action example", async t => {
+  const tools = ["read", "ls", "find", "glob", "grep"];
+  const view = await examples(t, { tools, start: workspace });
+  assert.equal(view.decided, "promote", view.reason);
+  assert.equal(view.required.action, false);
+  for (const name of tools) assert.ok(view.required.excluded.includes(name), name);
+});
+
+for (const name of ["read", "ls", "find", "glob", "grep", "email_read", "calendar_events"]) {
+  test(`three matched ${name} calls cannot demonstrate a send`, async t => {
+    const tools = [name, "email_send"], calls = [[name], [name], [name]];
+    const view = await examples(t, { tools, start: workspace, calls });
+    assert.equal(view.decided, "hold", view.reason);
+    assert.match(view.reason, /recorded action/);
+    assert.ok(view.required.excluded.includes(name));
+  });
+}
+
+test("one matched send alongside file reads suffices", async t => {
+  const view = await examples(t, { tools: ["read", "email_send"], start: workspace, calls: [["read"], ["read", "email_send"], ["read"]] });
+  assert.equal(view.decided, "promote", view.reason);
+});
+
+test("the reservation excludes reads even when another claim settles after reopening the store", async t => {
+  const view = await examples(t, { tools: ["read", "email_send"], start: privateFolder, calls: [["read"], ["read"], ["read"]], restart: true });
+  assert.equal(view.decided, "hold", view.reason);
+  assert.equal(view.required.action, true);
+  assert.ok(view.required.excluded.includes("read"));
+});
+
+test("email_search alone needs no example", async t => {
+  const view = await examples(t, { tools: ["email_search"] });
+  assert.equal(view.decided, "promote", view.reason);
+  assert.equal(view.required.action, false);
+});
+
+test("a read that did happen still needs replay even with a matched send", async t => {
+  const tools = ["read", "email_send"];
+  const view = await examples(t, { tools, start: workspace, calls: [tools], omit: "read" });
+  assert.equal(view.decided, "hold");
+  assert.match(view.reason, /recorded calls to read/);
 });

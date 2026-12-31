@@ -652,3 +652,25 @@ test("thirty alternating starts check each of three definitions once on its own 
   assert.deepEqual(checked, saves);
   assert.equal(w.created.length, 6);
 });
+
+test("a claim reserves read exclusions with its own grants before launching any replay", async () => {
+  const flow = { name: "answer", workflow: flowOf() }, digest = workflowDigest(flow);
+  for (const send of [false, true]) {
+    const tools = ["read", "email_read", "calendar_events", "email_search", "ls", ...(send ? ["email_send"] : [])];
+    const w = await replayStoreOf({ newest: digest });
+    w.store.agents.revision = async id => ({ id, body: { instructions: "Answer.", tools, learning: true } });
+    const create = w.store.runs.create;
+    const seen = [];
+    w.store.runs.create = async (...args) => {
+      seen.push((await promotionsOf(w.learning, "a")).at(-1).required);
+      return create(...args);
+    };
+    await w.gateOf()(flow, digest);
+    assert.equal(seen.length, 6, w.logs.join("\n"));
+    for (const required of seen) {
+      assert.equal(required.action, send);
+      assert.equal(required.question, false);
+      for (const name of tools) assert.equal(required.excluded.includes(name), name !== "email_send", name);
+    }
+  }
+});
