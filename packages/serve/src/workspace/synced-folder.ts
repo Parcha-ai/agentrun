@@ -109,10 +109,11 @@ export async function storedFolder(store: FolderStore, listing?: (counts: { read
   listing?.({ pages, entries: listed.length });
   if (bytes > SYNC_MAX_BYTES) throw ownWords(`the run's folder holds ${bytes} bytes, more than ${SYNC_MAX_BYTES}, the most a synced folder holds`);
   const recorded = (await store.readMeta(signal)) ?? { modes: {}, links: {} };
+  const shown = await store.shared?.linksOf(listed, recorded.links, signal);
   const dirs = new Set(listed.filter((entry) => entry.type === "dir").map((entry) => entry.path));
-  const links = Object.entries(recorded.links).filter(([path]) => !dirs.has(path) && folderPathProblem(path) === undefined);
+  const links = Object.entries(shown?.links ?? recorded.links).filter(([path]) => !dirs.has(path) && folderPathProblem(path) === undefined);
   const linked = new Set(links.map(([path]) => path));
-  const entries = listed.filter((entry) => !linked.has(entry.path));
+  const entries = listed.filter((entry) => !linked.has(entry.path) && !shown?.nameless.has(entry.path));
   if (entries.length + links.length > SYNC_MAX_ENTRIES) throw ownWords(tooMany);
   const linkObjects = listed.filter((entry) => linked.has(entry.path)).map((entry) => entry.path);
   return { entries, meta: { modes: recorded.modes, links: Object.fromEntries(links) }, linkObjects };

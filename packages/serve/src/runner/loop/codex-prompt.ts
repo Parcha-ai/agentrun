@@ -9,7 +9,7 @@ import { findData, type Gate } from "../loop.js";
  *  in the main session is this command's, even when Codex assigned its own id. An open session delivers
  *  pending prompts and checks its mirrored thread for placed ones on recover(). An idle one whose last turn was this
  *  prompt's has its answer already (`answer`): it is written on the record, and nothing is asked. */
-export async function codexPromptAtTakeover(root: readonly EntryRecord[], key: string, session: AdapterSession, journal: Gate["journal"], context: Context): Promise<{ command: number; stopped: boolean; again: boolean; answer?: string } | undefined> {
+export async function codexPromptAtTakeover(root: readonly EntryRecord[], key: string, session: AdapterSession, journal: Gate["journal"], context: Context, markedStop: boolean): Promise<{ command: number; stopped: boolean; again: boolean; answer?: string } | undefined> {
   // An open turn can still deliver an answer, and an idle session may have it. Before the first turn, the prompt also
   // carries the original input, so leave both lines to the normal first-input path.
   const over = session.state === "idle" && session.finished !== undefined;
@@ -42,7 +42,7 @@ export async function codexPromptAtTakeover(root: readonly EntryRecord[], key: s
     return answer === undefined ? undefined : { command, stopped: false, again: false, answer };
   }
   // A placed message can still be held after its stop. A stop before the send mark belongs to an earlier turn.
-  if (session.stoppedUnread?.(prompt) || session.stoppedUnread?.() || session.stoppedOnRecord ||
+  if (session.stoppedUnread?.(prompt) || session.stoppedUnread?.() || session.stoppedOnRecord || markedStop ||
       root.slice(root.indexOf(mark) + 1).some((entry) => entry.kind === KINDS.turnEnd && (entry.data as { status?: string }).status === "interrupted")) {
     return { command, stopped: true, again: false };
   }

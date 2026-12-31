@@ -20,7 +20,7 @@ export function besideOf(beside: ReadonlyMap<string, string>, path: string): str
 
 /** `store` as a computer's copy is saved to it, what can't stand at its name saved beside it (`beside`). `kind`: what the
  *  disk has at a path; `empty`: whether a folder there holds nothing. */
-export function besideStore(store: FolderStore, beside: () => Beside, { kind, empty }: { kind(path: string): Promise<"file" | "dir" | undefined>; empty(path: string): Promise<boolean> }): FolderStore {
+export function besideStore(store: FolderStore, beside: () => Beside, { kind, empty }: { kind(path: string): Promise<"file" | "dir" | "link" | undefined>; empty(path: string): Promise<boolean> }): FolderStore {
   const { putStream } = store;
   const inside = (path: string, at: string): boolean => path === at || path.startsWith(`${at}/`);
   /** The entry on the disk that keeps a `making` from standing at `path`. */
