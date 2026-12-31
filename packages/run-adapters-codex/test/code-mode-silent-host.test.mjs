@@ -167,6 +167,38 @@ test('a host silent on a wait: the script it waited on did not finish, and the t
   bookedOnce(run.w, 3);
 });
 
+test('a host Codex gives up on while a call of the script still runs: the call ends once, its outcome is told, and it is not made again', { skip, timeout: 300_000 }, async (t) => {
+  // The script yields with its call out, and the host never answers the wait on it: the adapter does not time a host while a
+  // call runs, so Codex says so itself, on its own clock. The call is out until a moment after the harness has heard it.
+  let returned = false;
+  let run;
+  const call = async () => {
+    await until(() => run.logs.some((line) => /code-mode host went silent/.test(line)), 200_000);
+    await new Promise((r) => setTimeout(r, 1_000));
+    returned = true;
+    return 'charged';
+  };
+  const toldAfter = [];
+  const answers = (k, input) => {
+    if (TOLD.test(input)) return void toldAfter.push(returned);
+    if (k === 0) return [exec('call_open', script('text(await tools.lookup({ q: "slow" }));'))];
+    if (k === 1) return [{ type: 'function_call', name: 'wait', call_id: 'call_wait', arguments: JSON.stringify({ cell_id: '1', yield_time_ms: YIELD_MS }) }];
+    // Asked again at once with Codex's words, the model is still on this request when the harness ends Codex.
+    return new Promise(() => {});
+  };
+  run = await session(t, 'quiet-on-wait', answers, { call });
+  const end = await run.end();
+  assert.equal(end.status, 'completed', JSON.stringify(end));
+  assert.match(request(run.w, run.w.bodies.length - 1), /timed out waiting for/, 'setup: Codex gave up on the host itself');
+  assert.deepEqual(run.w.ran, ['slow'], 'made once');
+  const records = await run.w.store.read('s1');
+  const started = records.filter((r) => r.kind === 'kernel.start' && r.data?.name === 'tool.lookup').map((r) => r.data.stepId);
+  assert.equal(started.length, 1, 'one call in the log');
+  assert.equal(records.filter((r) => r.kind === 'kernel.end' && r.data?.stepId === started[0]).length, 1, 'ended once');
+  assert.match(request(run.w, run.w.bodies.length - 1), /in cell 1 did not finish.*1\. lookup completed\. Its effect is done; it was not run again\./, 'its outcome is told');
+  assert.deepEqual(toldAfter, [true], 'told once, after the call had ended');
+});
+
 /** Where Codex gives up on the host by itself, it asks the model again at once, and the harness ends it at the line that
  *  says so: the model here is still on that request then, as one is. It answers the one that carries the harness's words. */
 const slowTo = (silent, after) => (_k, input) => (TOLD.test(input) ? after : input.includes(silent) ? new Promise(() => {}) : undefined);

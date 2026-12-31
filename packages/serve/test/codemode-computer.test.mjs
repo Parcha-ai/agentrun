@@ -14,6 +14,7 @@ import { facts as codexFacts } from "@parcha/agentrun-harness-codex/facts";
 import { closeOpenSessions, hostTools, MODEL, offeredTools, scriptedOrigin } from "./conformance-pi-adapter.mjs";
 import { queue, STEADY_LEASE, stores, until } from "./runner-support.mjs";
 import { fakeComputer } from "./workspace-fake-computer.mjs";
+import { runUsageOverStore } from "../dist/run-usage.js";
 import { productionCliHarness } from "./production-cli-adapter.mjs";
 
 const { startRunner } = await import("../dist/runner/runner.js");
@@ -703,7 +704,9 @@ test("on Codex, a script that failed reads failed on its exec's result row, as a
   assert.equal(nested?.tool_status, "success", "the call that ran before the error still reads ok");
 });
 
-test("on Codex, a code-mode host gone silent ends its script, not the run: the script's computer call is not made again, the model is told of it, and the run ends well", async (t) => {
+/** A desktop run on Codex whose one script makes a computer call and then has Codex give up on its host: its computer, the
+ *  server's store, and what each request of the model's held. */
+async function silentHostRun(t) {
   const usage = { input_tokens: 100, output_tokens: 10, input_tokens_details: { cached_tokens: 0 } };
   const sse = (item) => new Response([item, { type: "response.completed", response: { id: "resp", object: "response", status: "completed", usage } }].map((event) => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join(""), { status: 200, headers: { "content-type": "text/event-stream" } });
   const asked = [];
@@ -716,12 +719,30 @@ test("on Codex, a code-mode host gone silent ends its script, not the run: the s
     if (!input.includes("did not finish")) return new Promise((_, no) => init.signal?.addEventListener("abort", () => no(init.signal.reason), { once: true }));
     return sse({ type: "response.output_text.delta", item_id: "m_2", output_index: 0, content_index: 0, delta: "done" });
   };
-  const { computer, server } = await codexRun(t, [], { fetch });
+  return { ...(await codexRun(t, [], { fetch })), asked };
+}
+
+test("on Codex, a code-mode host gone silent ends its script, not the run: the script's computer call is not made again, the model is told of it, and the run ends well", async (t) => {
+  const { computer, server, asked } = await silentHostRun(t);
   assert.deepEqual(methodsOf(computer).filter((method) => method === "apps.list"), ["apps.list"], "the call reached the computer once");
   assert.match(asked.at(-1), /did not finish: its runtime stopped answering and was started anew.*1\. computer_op completed/, "the model is told, with what ran");
   const rows = await runTimeline(server, "run-1", ctx);
   const result = rows.find((row) => row.kind === "tool_result" && row.tool_use_id === "call_exec");
   assert.equal(result?.tool_status, "failed", `the silent script's row reads failed: ${rowsSeen(rows)}`);
+});
+
+test("on Codex, the model request out when a silent host's app-server is ended stands in the run's usage once", async (t) => {
+  const { server, asked } = await silentHostRun(t);
+  assert.equal(asked.length, 3, "setup: the script's request, the one out at the restart, and the one after it");
+  const records = (await entriesOf(server)).filter((entry) => entry.kind === "runner.request" || entry.kind === "runner.turn");
+  const turns = (kind) => records.filter((entry) => entry.kind === kind).map((entry) => entry.data.turn);
+  assert.deepEqual(turns("runner.request"), [1, 2, 3], "each request admitted once");
+  assert.deepEqual(turns("runner.turn"), [1, 2, 3], "and booked once");
+  assert.deepEqual(records.filter((entry) => entry.kind === "runner.turn").map((entry) => entry.data.rule), ["answered", "stopped", "answered"], "the one out at the restart as stopped");
+  const [line, ...more] = (await runUsageOverStore(server, "run-1")).lines;
+  assert.deepEqual(more, []);
+  // It reported no usage: counted among the requests, with no token figure of its own.
+  assert.deepEqual([line.requests, line.unmetered_requests, line.tokens.input, line.tokens.output], [3, 1, 200, 20]);
 });
 
 test("on Codex, a script whose shell.run parked on a person's approval and ran once allowed: the exec ends after its call's rows, read as stopped and resumed, never failed, as a codemode script that parked reads on pi", async (t) => {

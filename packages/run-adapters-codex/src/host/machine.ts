@@ -46,19 +46,31 @@ const CELLS_KEPT = 65_536;
 function stderrReader(named: (id: string, cell: string) => void) {
   let tail = "";
   let part = "";
+  /** What becomes of the rest of a line already longer than the tail, as its start said: said too, or dropped with it. */
+  let long: "said" | "dropped" | undefined;
   const say = (text: string) => void (tail = (tail + text).slice(-STDERR_TAIL));
+  /** Whether `line` (a whole one, or a long one's start) is of the cell log, telling `named` the cell it names. */
+  const cellLog = (line: string): boolean => {
+    const said = codexCellLine(line);
+    if (said) named(said.id, said.cell);
+    return said !== undefined;
+  };
   return {
     push(chunk: string): void {
+      if (long) {
+        const end = chunk.indexOf("\n") + 1;
+        if (long === "said") say(end ? chunk.slice(0, end) : chunk);
+        if (!end) return;
+        long = undefined;
+        chunk = chunk.slice(end);
+      }
       const lines = (part + chunk).split("\n");
       part = lines.pop()!;
-      for (const line of lines) {
-        const said = codexCellLine(line);
-        if (said === undefined) say(`${line}\n`);
-        else if (said) named(said.id, said.cell);
-      }
-      // A line with no end in sight is none of the cell log's.
+      for (const line of lines) if (!cellLog(line)) say(`${line}\n`);
+      // A line with no end in sight is not held: its start says which it is, for all of it.
       if (part.length > STDERR_TAIL) {
-        say(part);
+        long = cellLog(part) ? "dropped" : "said";
+        if (long === "said") say(part);
         part = "";
       }
     },
