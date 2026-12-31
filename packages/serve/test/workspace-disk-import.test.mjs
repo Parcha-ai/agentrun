@@ -1640,16 +1640,70 @@ for (const folder of [false, true]) {
   });
 }
 
-for (const broken of [false, true]) {
-  test(`a preview counts one missing link record for a folder with ${broken ? "unreadable" : "no"} sync metadata`, async (t) => {
+for (const empty of [false, true]) {
+  test(`a preview counts one missing link record for a folder with ${empty ? "empty" : "no"} sync metadata`, async (t) => {
     const { send, put } = await preview(t);
     await put("home/a", "a");
     await put("home/b", "b");
-    if (broken) await put("home.sync.json", "{");
+    if (empty) await put("home.sync.json");
     const reply = await send();
     assert.equal(reply.status, 200, reply.text);
     assert.deepEqual(reply.body.left_out, { no_link_record: 1 });
     assert.equal(reply.body.counts.file.count, 2);
+  });
+}
+
+function failHomeRecord(t, disk, base) {
+  const read = disk.getRange.bind(disk);
+  return t.mock.method(disk, "getRange", async (key, ...args) => {
+    if (key === base + "home.sync.json") throw Object.assign(new Error("read failed"), { status: 500 });
+    return read(key, ...args);
+  });
+}
+
+for (const failure of ["invalid JSON", "HTTP 500"]) {
+  for (const files of [true, false]) {
+    test(`a preview counts one unreadable sync record on ${failure} ${files ? "with" : "without"} plain files`, async (t) => {
+      const { disk, base, send, put } = await preview(t);
+      await put("home/");
+      if (files) {
+        await put("home/a", "a");
+        await put("home/b", "b");
+      }
+      await put("home.sync.json", failure === "invalid JSON" ? "{" : "{}");
+      if (failure === "HTTP 500") failHomeRecord(t, disk, base);
+      const reply = await send();
+      assert.equal(reply.status, 200, reply.text);
+      assert.deepEqual(reply.body.left_out, { unreadable: 1 });
+      assert.equal(reply.body.counts.folder.count, 1);
+      assert.equal(reply.body.counts.file.count, files ? 2 : 0);
+    });
+  }
+}
+
+for (const both of [false, true]) {
+  test(`a preview counts an unreadable sync record on ${both ? "both pages" : "the second page alone"} before a metadata-only link`, async (t) => {
+    const { disk, base, send, put } = await preview(t);
+    fillEmpty(disk, base + "home/file-", 201);
+    await put("home.sync.json", JSON.stringify({ links: { virtual: "target" } }));
+    let failure = both ? failHomeRecord(t, disk, base) : undefined;
+    const first = await send();
+    assert.equal(first.body.done, false, first.text);
+    assert.equal(first.body.next, "home/file-199");
+    assert.equal(first.body.counts.file.count, 200);
+    assert.equal(first.body.counts.link.count, 0);
+    assert.deepEqual(first.body.left_out, both ? { unreadable: 1 } : {});
+    failure ??= failHomeRecord(t, disk, base);
+    const last = await send({ cursor: first.body.next });
+    assert.equal(last.body.done, true, last.text);
+    assert.equal(last.body.counts.file.count, 1);
+    assert.equal(last.body.counts.link.count, 0);
+    assert.deepEqual(last.body.left_out, { unreadable: 1 });
+    failure.mock.restore();
+    const retry = await send({ cursor: first.body.next });
+    assert.equal(retry.body.done, true, retry.text);
+    assert.deepEqual(retry.body.left_out, {});
+    assert.deepEqual(retry.body.counts.link, { count: 1, bytes: 6 });
   });
 }
 
@@ -1793,6 +1847,90 @@ for (const [failure, outcome] of [
     assert.deepEqual(last.body.sources.map(s => s.disk_id), [SOURCE]);
   });
 }
+
+async function threeDiskPreview(t, lastFiles = 1) {
+  const { store, old, runOn, source, run, base, disk, send } = await preview(t);
+  const revision = (await store.agents.get(old)).currentRevision;
+  const third = "dsk-00000000000000e2";
+  const secondRun = await runOn(OWN, old, revision, W1);
+  const thirdRun = await runOn(third, old, revision, W1);
+  const middle = source(OWN), last = source(third);
+  const part = `runs/${secondRun}/work`;
+  fillEmpty(disk, base + "home/f", 220);
+  middle.files.set(base + part + "/file", Buffer.from("middle"));
+  fillEmpty(last, base + `runs/${thirdRun}/work/f`, lastFiles);
+  const page = cursor => send({ ...automatic, runs: [run, secondRun, thirdRun], cursor });
+  return { page, disk, middle, last, base, part, record: base + `runs/${secondRun}/sync.json` };
+}
+
+function denyRead(t, disk, method, key) {
+  const read = disk[method].bind(disk);
+  return t.mock.method(disk, method, async (path, ...args) => {
+    if (path === key) throw Object.assign(new Error("unreachable"), { status: 403 });
+    return read(path, ...args);
+  });
+}
+
+test("a preview skips an unreachable run list after finding the cursor on an earlier disk", async (t) => {
+  const { page, middle, base } = await threeDiskPreview(t);
+  const first = await page();
+  assert.equal(first.body.next, "home/f199");
+  denyRead(t, middle, "listPage", base + "runs/");
+  const last = await page(first.body.next);
+  assert.equal(last.status, 200, last.text);
+  assert.equal(last.body.done, true);
+  assert.equal(last.body.left_out.not_reachable, 1);
+  assert.deepEqual(last.body.counts.file, { count: 21, bytes: 0 });
+});
+
+test("a preview skips an unreachable disk at the start cursor for its first path", async (t) => {
+  const { page, middle, part, record } = await threeDiskPreview(t);
+  denyRead(t, middle, "getRange", record);
+  const reply = await page("start:" + part);
+  assert.equal(reply.status, 200, reply.text);
+  assert.equal(reply.body.done, true);
+  assert.equal(reply.body.left_out.not_reachable, 1);
+  assert.deepEqual(reply.body.counts.file, { count: 1, bytes: 0 });
+});
+
+test("a preview retries an unreachable cursor disk and skips a later failure after recovery", async (t) => {
+  const { page, disk, middle, base, record } = await threeDiskPreview(t);
+  const first = await page();
+  assert.equal(first.body.next, "home/f199");
+  const missing = denyRead(t, disk, "listPage", base);
+  retryablePreview(await page(first.body.next));
+  missing.mock.restore();
+  const inside = denyRead(t, disk, "getRange", base + "home.sync.json");
+  retryablePreview(await page(first.body.next));
+  inside.mock.restore();
+  denyRead(t, middle, "getRange", record);
+  const retry = await page(first.body.next);
+  assert.equal(retry.status, 200, retry.text);
+  assert.equal(retry.body.left_out.not_reachable, 1);
+  assert.deepEqual(retry.body.counts.file, { count: 21, bytes: 0 });
+});
+
+test("a preview counts an unreachable middle disk once across three pages and reads each other file once", async (t) => {
+  const { page, disk, middle, last, base, record } = await threeDiskPreview(t, 210);
+  middle.files.set(base + "workspace/file", Buffer.from("discard"));
+  const pages = [await page()];
+  assert.equal(pages[0].body.next, "home/f199");
+  denyRead(t, middle, "getRange", record);
+  for (let i = 0; i < 2; i++) {
+    const reply = await page(pages[i].body.next);
+    assert.equal(reply.status, 200, reply.text);
+    pages.push(reply);
+  }
+  assert.deepEqual(pages.map(p => p.body.done), [false, false, true]);
+  assert.deepEqual(pages.map(p => p.body.left_out.not_reachable ?? 0), [0, 1, 0]);
+  assert.deepEqual(pages.map(p => p.body.counts.file.count), [200, 200, 30]);
+  assert.equal(pages.reduce((sum, p) => sum + p.body.counts.file.bytes, 0), 0);
+  assert.equal(pages.reduce((sum, p) => sum + p.body.counts.folder.count, 0), 2);
+  for (const readable of [disk, last]) {
+    const reads = readable.calls.filter(c => c.op === "getRangeStream").map(c => c.key);
+    assert.deepEqual(reads.sort(), [...readable.files.keys()].sort());
+  }
+});
 
 test("a preview spanning two disks counts the second disk's omissions once", async (t) => {
   const { send, request, put, own } = await splitPreview(t);

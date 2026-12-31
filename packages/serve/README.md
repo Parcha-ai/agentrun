@@ -2363,9 +2363,11 @@ When `compared` is false, `why` lists `no_workspace_disk`, `other_region` or bot
 source folders without mounting them, making a disk or reserving an agent. Missing destination IDs are null.
 Both `same` flags are false and `written` is zero. A listed folder or nonempty file takes precedence over a recorded
 link. The preview asks for the first byte of each zero-byte file without a link record to distinguish empty
-files from unrecorded links. Check `left_out`
-for unreachable disks (`not_reachable`), parts with missing or unreadable sync metadata (`no_link_record`),
-unrecorded links (`link_unrecorded`) and files with an inconclusive read (`unreadable`).
+files from unrecorded links. Check `left_out` for unreachable disks (`not_reachable`) and unrecorded links
+(`link_unrecorded`). A folder with files and missing or empty sync metadata counts once in `no_link_record`.
+The `unreadable` count includes inconclusive file reads and failed reads of sync metadata. The preview
+reads the metadata again on each page, so one folder can contribute to `unreadable` on multiple pages.
+Links stored only in the metadata may be missing from the count when that read fails.
 
 A pending or deleting workspace disk still refuses previews. With both disks in one region, previews still
 require disk exec and compare contents with SHA-256. Copies and closes require a ready workspace disk in

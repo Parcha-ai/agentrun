@@ -73,7 +73,9 @@ async function tree(store: FolderStore, root: string, present: boolean, inferred
   const { signal, deadline } = walk;
   const meta = await store.readMeta(signal).catch(error => {
     if (unreachable(error) || signal.aborted) throw error;
-    return undefined;
+    // Each page needs the record for links with no listed object. Missing or empty records return undefined.
+    count(result.left_out, "unreadable");
+    return null;
   });
   if (Date.now() >= deadline - 5000) return pause(result, walk);
   const links = new Map(Object.entries(meta?.links ?? {}).filter(([name]) => !folderPathProblem(name)));
@@ -129,7 +131,7 @@ async function tree(store: FolderStore, root: string, present: boolean, inferred
       link.bytes += Buffer.byteLength(target);
     } else if (type === "dir") folder.count++;
     else {
-      if (!meta && firstFile) count(result.left_out, "no_link_record");
+      if (meta === undefined && firstFile) count(result.left_out, "no_link_record");
       if (needsRead) {
         walk.reads++;
         pending.push(path);
@@ -218,6 +220,9 @@ export async function previewImport(job: Preview) {
     const { disk, serverFiles, source, group, names, tasks } = scan;
     const subtotal = page(why);
     const before = walk.last;
+    // Only a disk already counted in part needs a retry if it becomes unreachable.
+    if (tasks[0] && cursor === "start:" + tasks[0].path) cursor = "";
+    const resuming = !!cursor;
     try {
       // A disk's summary belongs to its first page, even when an earlier disk used a whole page.
       if (!cursor) {
@@ -260,7 +265,7 @@ export async function previewImport(job: Preview) {
       if (!total.done) break;
     } catch (error) {
       if (error instanceof ApiError) throw error;
-      if (!unreachable(error) || job.cursor) throw importUnknown();
+      if (!unreachable(error) || resuming) throw importUnknown();
       sources.splice(sources.indexOf(source), 1);
       walk.last = before;
       lostAfter.push(before);
