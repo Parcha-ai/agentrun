@@ -7,7 +7,9 @@ import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { test } from "node:test";
-import { givePlace } from "../dist/given-place.js";
+import { givePlace, holdsPlace } from "../dist/given-place.js";
+import { givenUntold } from "../dist/given-untold.js";
+import { pointerHash, saveSignIn } from "../dist/sign-ins-store.js";
 import { saidIn, teamCall } from "../dist/runner/team-rows.js";
 import { sendCommand } from "../dist/runner/commands.js";
 import { WAKE_KEPT_PAST_MS, WAKE_KEPT_TOO_LONG, WAKE_RESTS, wakeTarget } from "../dist/run-wakes.js";
@@ -17,7 +19,8 @@ import { teamWakeId } from "../dist/team-workers.js";
 import { saved } from "../dist/team-tool.js";
 import { localWorkspace } from "../dist/workspace/index.js";
 import { isMessageRow } from "../dist/timeline/index.js";
-import { raw, serverStoreOnTarget } from "./store-target.mjs";
+import { agentOf, box } from "./revision-move-support.mjs";
+import { onPostgres, raw, serverStoreOnTarget } from "./store-target.mjs";
 import { fauxTable } from "./fixtures/faux-table.mjs";
 import { runEntries } from "./goes-on-support.mjs";
 import { agent, follow, scratch, serve, withEnv } from "./support.mjs";
@@ -25,6 +28,8 @@ import { mintSecret } from "../dist/standard-webhooks.js";
 import { openStore } from "../dist/store/index.js";
 import { moneyOf } from "../dist/host-cap.js";
 import { readLaunchBody } from "../dist/run-launch.js";
+import { revisionMoveOf } from "../dist/run-revision-move.js";
+import { TurnSince } from "../dist/runs-over-store.js";
 import { Triggers } from "../dist/triggers.js";
 import { stopMarkerOf } from "../dist/webhooks.js";
 import { armed, fakeClock, hookServer, until } from "./trigger-support.mjs";
@@ -719,7 +724,8 @@ test("a wake left between the two halves of its lead's stop opens no worker: at 
       return rows;
     } });
     assert.deepEqual(await one.call({ action: "stop", name }, { deps: { store: over(one.store(), { triggers }) } }), { stopped: name });
-    assert.equal(reads, 2);
+    // Twice for the stop itself, once for its answer: which others wait for their person.
+    assert.equal(reads, 3);
   };
   const [a, b] = [await one.worker("a"), await one.worker("b")];
   for (const run of [a, b]) await one.is(run);
@@ -945,6 +951,40 @@ async function handedWorker(t) {
   };
   return { ...one, run, put, hand, row, end: () => writeFileSync(go, ""), ended, read, saved };
 }
+
+test("a worker's name never holds a value its lead's run holds: refused before anything is written, and another name starts", { timeout: 240_000 }, async (t) => {
+  const one = await teamed(t);
+  const go = join(one.dir, "go");
+  const boss = await one.start("lead", `Hold second until ${go}.\n${calls([["write", { path: "first.txt", content: "x" }], ["write", { path: "second.txt", content: "x" }]])}`);
+  await until(async () => (await one.store().runs.get(boss)).state === "running", 60_000, "it works");
+  const start = (name) => one.call({ action: "start", agent_id: "w1", name, content: "Hello." }, { run: boss });
+  const before = (await one.store().triggers.all()).length;
+  await sendCommand(one.store(), boss, { kind: "steer", body: { text: "Go on." } }, { launchSealed: () => sealRunLaunch(one.sealKey, boss, { keys: { TOOL_KEY: HANDED } }) });
+  for (const name of [HANDED, `fix ${HANDED}`]) {
+    const said = await start(name);
+    assert.match(said, /not started: that name holds a value that is kept secret/);
+    assert.ok(!said.includes(HANDED), "nor is it said again");
+  }
+  assert.equal((await one.store().triggers.all()).length, before, "no start, and no wake of the team");
+  assert.deepEqual((await one.call({ action: "list" }, { run: boss })).workers, []);
+  assert.equal((await start("fix the key")).name, "fix the key");
+  writeFileSync(go, "");
+});
+
+test("a lead that was handed a browser sign-in starts a worker, by any name that does not hold it", { timeout: 120_000 }, async (t) => {
+  const one = await teamed(t);
+  const pointer = "ctx-the-lead-was-handed-1";
+  const store = one.store();
+  await saveSignIn(store, one.sealKey, { agentId: "lead", name: "site", provider: "browserbase", pointer });
+  const over = (of, own) => new Proxy(of, { get: (_, key) => own[key] ?? (typeof of[key] === "function" ? of[key].bind(of) : of[key]) });
+  const runs = over(store.runs, {
+    get: async (id) => ({ ...(await store.runs.get(id)), ...(id === one.lead ? { signInHanded: [pointerHash(pointer)] } : {}) }),
+    launchWithCensusDigest: async (id) => { const row = await store.runs.launchWithCensusDigest(id); return { ...row, body: { ...row.body, plane: { ...row.body.plane, browser: "browserbase" } } }; },
+  });
+  const start = (name) => one.call({ action: "start", agent_id: "w1", name, content: "Hello." }, { deps: { store: over(store, { runs }) } });
+  assert.match(await start(`use ${pointer}`), /not started: that name holds a value that is kept secret/);
+  assert.equal((await start("look it up")).name, "look it up");
+});
 
 test("a worker's file is read and saved cut of a key the worker was handed, while it works and once its end erased the key", { timeout: 240_000 }, async (t) => {
   const one = await handedWorker(t);
@@ -1357,6 +1397,59 @@ test("a place given to a worker stays with its team, a worker started later too,
   assert.ok((await one.api("GET", `/runs/${later}/export`)).status >= 400);
 });
 
+/** Writes what lead `run`'s launch says it was offered, `undefined` for one from before launches said so. */
+async function offered(one, run, offers, told) {
+  const db = await raw(onPostgres ? `pg:${process.env.AGENTRUN_STORE_SCHEMA}` : join(one.dir, "agents", "store.sqlite"));
+  const { device_answers: _, device_answers_told: _told, ...body } = JSON.parse((await db.get("SELECT body FROM run_launch WHERE run_id = ?", run)).body);
+  await db.run("UPDATE run_launch SET body = ? WHERE run_id = ?", JSON.stringify({ ...body, ...(offers ? { device_answers: offers } : {}), ...(told ? { device_answers_told: told } : {}) }), run);
+  await db.close();
+}
+
+test("a worker is offered nothing that stays with a run unless its lead was, and nothing of it where its lead's launch does not say", { timeout: 240_000 }, async (t) => {
+  const one = await teamed(t, { options: { deviceAnswers: "location,contact,confirm" } });
+  const offers = async (run) => (await one.store().runs.launch(run)).body.device_answers;
+  await offered(one, one.lead, ["location", "confirm"]);
+  assert.deepEqual(await offers(await one.worker("some", "Hello.", { agentId: "w2" })), ["location", "confirm"]);
+  await offered(one, one.lead, undefined);
+  assert.deepEqual(await offers(await one.worker("none", "Hello.", { agentId: "w3" })), ["confirm"]);
+});
+
+test("a worker whose own files end with it asks with the word on files where its lead's may stay, for the lead reads what it answers", { timeout: 240_000 }, async (t) => {
+  const one = await teamed(t, { options: { deviceAnswers: "location,contact,confirm" } });
+  await offered(one, one.lead, ["confirm"], ["location"]);
+  const { device_answers, device_answers_told } = (await one.store().runs.launch(await one.worker("told", "Hello.", { agentId: "w2" }))).body;
+  assert.deepEqual([device_answers, device_answers_told], [["confirm"], ["location"]]);
+});
+
+test("a lead offered nothing that stays with it is not moved to a computer that outlasts it once a worker was given a place; one whose team holds nothing moves", { timeout: 240_000 }, async (t) => {
+  const one = await teamed(t, { options: { deviceAnswers: "location,confirm" } });
+  const free = await one.start("lead");
+  await one.is(free);
+  const asks = await one.worker("asks", `Tag a.\n${calls([["ask_person", { questions: [{ question: "Where are you?", wants: "location" }] }]])}`, { agentId: "w2" });
+  await one.is(asks, "input_required");
+  const { pending } = (await one.api("GET", `/runs/${asks}`)).body;
+  assert.equal((await one.api("POST", `/runs/${asks}/messages`, { answers: [{ question: 0, given: { latitude: 52.52, longitude: 13.38, accuracy_m: 1000, at: "2026-12-28T14:03:00Z" } }], question_asked_at: pending.asked_at })).status, 202);
+  await one.is(asks);
+  // As a lead started while the server offered no place has it: its workers were offered one after the setting changed.
+  for (const run of [one.lead, free]) await offered(one, run, ["confirm"]);
+  // Given in the worker's question, by somebody who was not told of files: it counts at the claim of any other member too.
+  assert.deepEqual(await Promise.all([one.lead, asks, free].map((run) => givenUntold(one.store(), run))), [true, true, false]);
+  const { deps, entry, revision } = agentOf({ computer: box });
+  const next = agentOf({ computer: { ...box, volumes: { "/data": "shared" } } }, "r2").revision;
+  const move = async (id, to = next) => {
+    const [row, { body }] = [await one.store().runs.get(id), await one.store().runs.launch(id)];
+    const moved = await revisionMoveOf(deps, entry, row, readLaunchBody(body), revision, { revision: to, version: 2 }, { asked: "r2", content: "Go on.", keys: [], ownModelKey: false, holds: () => holdsPlace(one.store(), id) });
+    return (afterTurn = `${row.epoch}.${row.endedAt}`) => moved.relaunch(body, { messageId: "m", afterTurn, at: Date.now() }).device_answers;
+  };
+  await assert.rejects(move(one.lead), (error) => error.code === "not_continuable" && /keeps files after a run/.test(error.message));
+  const moved = await move(free);
+  assert.deepEqual(moved(), ["confirm"], "what it may ask for is as it was");
+  // A turn since that was read may have given a worker one.
+  assert.throws(() => moved("9999.1"), TurnSince);
+  // To a computer that ends with the run it moves whatever its team holds.
+  assert.deepEqual((await move(one.lead, agentOf({ computer: box, instructions: "Ask again." }, "r2").revision))("9999.1"), ["confirm"]);
+});
+
 test("a worker is never offered a place shared while it works, and takes none", { timeout: 240_000 }, async (t) => {
   const one = await teamed(t, { options: { deviceAnswers: "location", liveLocation: "1" } });
   const asks = await one.worker("asks", `Tag a.\n${calls([["ask_person", { questions: [{ question: "Where are you?", wants: "location", live: true }] }]])}`, { agentId: "w2" });
@@ -1367,7 +1460,8 @@ test("a worker is never offered a place shared while it works, and takes none", 
   const given = { latitude: 52.52, longitude: 13.38, accuracy_m: 1000, at: "2026-12-28T14:03:00Z" };
   const answer = (more) => one.api("POST", `/runs/${asks}/messages`, { answers: [{ question: 0, given: { ...given, ...more } }], question_asked_at: pending.asked_at });
   const refused = await answer({ live: true });
-  assert.deepEqual([refused.status, refused.body.error?.fields?.[0]?.field], [422, "answers[0].given.live"], JSON.stringify(refused.body));
+  // Its question is one for a single place, for that is all it was offered.
+  assert.deepEqual([refused.status, refused.body.error?.fields?.[0]?.field], [422, "answers[0].given"], JSON.stringify(refused.body));
   assert.equal((await answer({})).status, 202);
   await one.is(asks);
   assert.equal((await one.store().settings.all({ prefix: "run_live_" })).length, 0);

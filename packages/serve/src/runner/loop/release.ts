@@ -2,7 +2,7 @@ import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { type Harness, ROOT_CONVERSATION_ID } from "@earendil-works/pi-durable";
 import type { ParkCause } from "../../workspace/computer-kept.js";
 import { KINDS } from "../journal-kinds.js";
-import { type LoopDeps, type LoopEnd, RELEASE_MARGIN_MS, releaseBoundMs } from "../loop-contract.js";
+import { type LoopDeps, type LoopEnd, RELEASE_MARGIN_MS, releaseBoundMs, LET_GO_ASK_MS } from "../loop-contract.js";
 import type { Gate } from "../loop.js";
 
 type PassRelease = (how: { readonly parked?: ParkCause }) => Promise<void>;
@@ -34,8 +34,8 @@ export function createReleaseWindow(deps: Pick<LoopDeps, "releaseBy" | "releaseB
     };
   } | undefined;
   readonly parked: ParkCause | undefined;
-  /** The loop's first stop was its runner's shutdown: the run goes to another runner's claim, and its release keeps the
-   *  computer for it as a park does (ParkCause "shutdown"). */
+  /** The runner stopped the loop for shutdown or its CLI heard the close first. The release keeps the computer
+   *  for the next claim as a park does (ParkCause "shutdown"). */
   readonly shutDown?: boolean;
   clearParked(): void;
   readonly hostReleased: boolean;
@@ -66,24 +66,48 @@ export function createReleaseWindow(deps: Pick<LoopDeps, "releaseBy" | "releaseB
    *  (releaseBoundMs). A shutdown or a close that comes while the end runs sets it again by the window (stop, closing), as it does
    *  the release's (releaseRearm). So an end on a daemon that never answers (it died mid-run) stops there, and the
    *  claim's release after it (its cut written, the run handed back, the computer let go) lands inside the window. */
-  const endCut = (): AbortSignal => {
-    const began = Date.now();
+  const cutAt = (by: () => number, why: () => Error): AbortSignal => {
     const cut = new AbortController();
-    const by = (): number => deps.releaseBy?.() ?? began + bound();
     let timer: NodeJS.Timeout | undefined;
     const arm = (): void => {
       clearTimeout(timer);
       if (Date.now() < by()) {
-        timer = setTimeout(arm, by() - Date.now());
+        const left = by() - Date.now();
+        // No close yet (letGoCut): the close that comes arms it.
+        if (left === Infinity) return;
+        timer = setTimeout(arm, left);
         timer.unref();
         return;
       }
       endCuts.delete(arm);
-      cut.abort(new Error(`the run's end did not finish within ${by() - began} ms`));
+      cut.abort(why());
     };
     endCuts.add(arm);
     arm();
     return cut.signal;
+  };
+  const endCut = (): AbortSignal => {
+    const began = Date.now();
+    const by = (): number => deps.releaseBy?.() ?? began + bound();
+    // With no close the cut is the end's own time run out, a TimeoutError: the computer's silence (claimCutClient).
+    return cutAt(by, () => {
+      const closeBy = deps.releaseBy?.();
+      const words = `the run's end did not finish within ${(closeBy ?? began + bound()) - began} ms`;
+      return closeBy === undefined ? new DOMException(words, "TimeoutError") : new Error(words);
+    });
+  };
+  /** What the step before a computer is let go and its release leave of the margin to what comes after them. */
+  const letGoSpare = (): number => (deps.releaseMarginMs ?? RELEASE_MARGIN_MS) / 2;
+  /** A cut for the step before a computer is let go (AdapterRun.letGoCut): half the release's margin before the close's
+   *  releaseBy, so the folder's last save, the delete and the hand-back after it have that beside the close's reserve.
+   *  Never with no close. */
+  const letGoCut = (): AbortSignal =>
+    cutAt(() => (deps.releaseBy?.() ?? Infinity) - letGoSpare(), () => new Error("the step before the computer is let go did not finish before the close's cut"));
+  /** AdapterRun.letGoAskMs: LET_GO_ASK_MS, and no later than half the release's margin past releaseBy, as they read now;
+   *  undefined with no close. */
+  const letGoAskMs = (): number | undefined => {
+    const by = deps.releaseBy?.();
+    return by === undefined ? undefined : Math.max(0, Math.min(LET_GO_ASK_MS, by + letGoSpare() - Date.now()));
   };
   /** Ends the hold a shutdown's stop puts on the claim's journal (holdForRelease), while it stands. */
   let releaseHold: (() => void) | undefined;
@@ -207,7 +231,7 @@ export function createReleaseWindow(deps: Pick<LoopDeps, "releaseBy" | "releaseB
   };
 
   return {
-    endCuts, endCut, hookTimer, hooksFor, holdForRelease,
+    endCuts, endCut, letGoCut, letGoAskMs, hookTimer, hooksFor, holdForRelease,
     bindPass(release: PassRelease | undefined) { releaseNow = release; },
     releasePass,
     get releaseRearm() { return releaseRearm; },

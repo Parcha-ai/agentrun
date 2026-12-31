@@ -17,7 +17,7 @@ import { join } from "node:path";
 import { after, test } from "node:test";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { closeOpenSessions, scriptedOrigin } from "./conformance-pi-adapter.mjs";
-import { fakeClock, release, stores, until, within } from "./runner-support.mjs";
+import { fakeClock, release, runsOfLoops, stores, until, within } from "./runner-support.mjs";
 import { PG_URL, postgresOnly, raw } from "./store-target.mjs";
 
 const { RUNNER_LOOPS, startRunner } = await import("../dist/runner/runner.js");
@@ -53,12 +53,21 @@ async function setup(t, { runners = 1 } = {}) {
   const { server } = opened;
   const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "agentrun-step-roundtrips-"));
   const started = [];
-  // Runners a test killed: dead, so never closed (a dead process's loops never end).
+  // Runners a test killed: dead, so never closed. Their runs end once what they wait on is let go.
   const killed = new Set();
+  const runs = runsOfLoops();
+  /** Fails what a killed runner's run waits on (its commits, its requests). */
+  const letGo = [];
   t.after(async () => {
+    // First, so that a runner that dies as it closes waits for nothing either.
+    for (const fail of letGo) fail();
     for (const runner of started) if (!killed.has(runner)) await runner.close().catch(() => {});
-    await release({ server });
-    rmSync(dir, { recursive: true, force: true });
+    try {
+      await runs.ended();
+    } finally {
+      await release({ server });
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
   await server.agents.create({ id: "agent-bash", name: "Bash" }, { id: "rev-bash", kind: "agentic", body: { instructions: "Run it, then say done.", tools: ["bash"] } });
   const run = async (id, { calls, wrap = (journal) => journal, fetchOf = (fetch) => fetch }) => {
@@ -84,7 +93,7 @@ async function setup(t, { runners = 1 } = {}) {
           return typeof value === "function" ? value.bind(target) : value;
         },
       });
-      const runner = startRunner({ store: seen, name, ...timing, live: false, createLoop: createDispatchLoop({ launchOf: (runId) => store.runs.launch(runId), resolve: (_name, given) => createAdapterLoop((claim, row) => adapterRunSpecFromLaunch(given, row, deps, claim)) }) });
+      const runner = startRunner({ store: seen, name, ...timing, live: false, createLoop: runs.of(createDispatchLoop({ launchOf: (runId) => store.runs.launch(runId), resolve: (_name, given) => createAdapterLoop((claim, row) => adapterRunSpecFromLaunch(given, row, deps, claim)) })) });
       started.push(runner);
       return runner;
     };
@@ -95,7 +104,7 @@ async function setup(t, { runners = 1 } = {}) {
     const ran = () => lines(join(folder, "count.txt")).length;
     return { requests, start, ended, ran };
   };
-  return { ...opened, run, killed };
+  return { ...opened, run, killed, letGo };
 }
 
 /** `journal` with its commit replaced by `commit(original, ...args)`; every other member its own, bound to it (its class
@@ -211,7 +220,7 @@ test("on Postgres a tool step waits for a few dozen store round trips, not one p
 });
 
 test("a runner that dies after any one of a tool step's journal commits leaves every commit that returned in the store, and the next claim ends the run with one answer, the call run once", { ...PG, timeout: 600_000 }, async (t) => {
-  const { server, runners: [storeA, storeB], file, run, killed } = await setup(t, { runners: 2 });
+  const { server, runners: [storeA, storeB], file, run, killed, letGo } = await setup(t, { runners: 2 });
   // Where the step's commits are: the journal commits made by the time each model request left, on a run no one stops.
   const reference = { commits: 0, atRequest: [] };
   {
@@ -237,6 +246,11 @@ test("a runner that dies after any one of a tool step's journal commits leaves e
     const a = { name: `a-${id}`, commits: 0, seq: 0, dead: false, kill: () => undefined };
     const hung = [];
     const never = () => (a.released ? Promise.reject(new Error(`${a.name} is dead`)) : new Promise((_, reject) => hung.push(reject)));
+    const fail = () => {
+      a.released = true;
+      for (const reject of hung.splice(0)) reject(new Error(`${a.name} is dead`));
+    };
+    letGo.push(fail);
     const wrap = (journal, name) => (name !== a.name ? journal : withCommit(journal, async (commit, batches, receive, context) => {
       if (a.dead) return never();
       const result = await commit(batches, (index, seq) => ((a.seq = Math.max(a.seq, Number(seq))), receive(index, seq)), context);
@@ -267,8 +281,7 @@ test("a runner that dies after any one of a tool step's journal commits leaves e
     const runnerB = start(`b-${id}`, storeB, SHORT);
     const row = await ended();
     await runnerB.close();
-    a.released = true;
-    for (const reject of hung.splice(0)) reject(new Error(`${a.name} is dead`));
+    fail();
     assert.equal(row.state, "ended", JSON.stringify({ id, state: row.state, summary: row.summary }));
     const records = await journalRecords(server.journal({ runId: id, runner: "reader", epoch: row.epoch, until: 0, from: row.state }), BACKGROUND_CONTEXT);
     const calls = callsOf(records).map((call) => call.status);

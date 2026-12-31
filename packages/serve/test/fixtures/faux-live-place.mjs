@@ -1,8 +1,8 @@
 // A model that asks what its first message says, then does one step for each file the test writes beside it, named by how
-// many answers it has given: "look" reads the shared place, "script" tries to from a program, "ask" asks in words,
+// many answers it has given: "look" reads the shared place, "wait" reads it once they have moved, "script" tries to from a program, "ask" asks in words,
 // "ask live" for the shared place again, "fetch" makes a call the test has set to wait for an approval, and "told" ends
 // with what the last look read, a place of just now or that none is shared, "heard" with what the last
-// message said of the place, and any other text is its last answer. That it was called for a step is a file there too,
+// message said of the place, "words" with each "Word" and its number in any message to it, and any other text is its last answer. That it was called for a step is a file there too,
 // `called-` and the step's name.
 import { readFile, writeFile } from "node:fs/promises";
 
@@ -17,6 +17,7 @@ export default async function reply(context, faux) {
     if (faux.signal?.aborted) return faux.message("", { stopReason: "aborted" });
     const step = await readFile(`${steps}/${count}`, "utf8").catch(() => undefined);
     if (step === "look") return call("person_location", {});
+    if (step === "wait") return call("person_location", { moved_m: 100, wait_s: 60 });
     if (step === "script") return call("codemode", { script: "return JSON.stringify(await tools.person_location({}))" });
     if (step === "ask") return call("ask_person", { questions: [{ question: "Which way?" }] });
     if (step === "ask live") return call("ask_person", { questions });
@@ -30,6 +31,7 @@ export default async function reply(context, faux) {
       const said = text(context.messages.findLast((m) => m.role === "user"));
       return faux.message(said.includes("person_location") ? "To read." : /latitude 52\.52.*It is this one place/.test(said) ? "One place." : "Nothing.");
     }
+    if (step === "words") return faux.message(context.messages.filter((m) => m.role === "user").flatMap((m) => text(m).match(/Word \d+/g) ?? []).join(", ") || "No word.");
     if (step) return faux.message(step);
     await new Promise((resolve) => setTimeout(resolve, 20));
   }

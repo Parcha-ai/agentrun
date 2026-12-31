@@ -202,7 +202,10 @@ async function parseDiff(output: string, redact: Redact, held: readonly string[]
     hunks.push({ path, hunks: pieces.hunks });
   }
   if (fields.length !== 3 || !/^\d+$/.test(fields[1])) return undefined;
-  const omitted = { files: Number(fields[1]) - stats.filesCount, exact: true };
+  const changed = Number(fields[1]);
+  const omitted = { files: changed - stats.filesCount, exact: true };
+  // Up to FILES, a file left out for its name is counted in `omitted` alone.
+  if (changed > FILES) stats.filesCount = changed;
   return { stats, perFileStats, omitted, hunks, lineCapped, skippedLarge, restricted, source, headCommits, rootId: "checkout" };
 }
 

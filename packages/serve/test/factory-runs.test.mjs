@@ -18,13 +18,13 @@ const url = (query = "scope=active") => new URL(`https://run.test/v2/runs?${quer
 // The page hands its rows to its caller together (factoryRunsPage): here each is its id alone.
 const brief = async (rows) => rows.map((row) => ({ run_id: row.id }));
 const launch = { body: { input: { content: "Work." }, title: "Work", place: { mode: "runner" } } };
-async function make(store, id, { state, outcome, agent = "agent-1", revision = "rev-1", labels } = {}) {
+async function make(store, id, { state, outcome, agent = "agent-1", revision = "rev-1", labels, endedAt = T0 + 1000 } = {}) {
   await store.runs.create({ id, agentId: agent, revisionId: revision, ...(labels ? { labels } : {}) }, launch);
   if (!state || state === "queued") return;
   const claim = await store.claim(id, "runner-test", { leaseMs: 60_000 });
   if (state === "running") return;
   if (state === "parked") return store.release(claim, { state: "parked" });
-  await store.runs.update(claim, { state, outcome, endedAt: T0 + 1000 });
+  await store.runs.update(claim, { state, outcome, endedAt });
 }
 
 test("factory active selects old work before limiting history; continuable, parked and archived executions stay visible", async (t) => {
@@ -500,4 +500,160 @@ test("HTTP needs_person shows the run's missed wake, isolates an unreadable firi
   assert.ok((await api("POST", "/runs/miss/messages", { content: "Go on." })).status < 300);
   assert.equal((await api("GET", "/runs/miss")).body.wake_missed, undefined);
   assert.deepEqual(idsOf(await page("/agents/agent-1/runs")), []);
+});
+
+const DAY = 86_400_000;
+/** A week after the runs made at T0: `failed_since` here leaves last week's failures out. */
+const SINCE = T0 + 7 * DAY;
+const since = (ms, more = "") => url(`${needs}&failed_since=${new Date(ms).toISOString()}${more}`);
+/** Each row's summary as needsPerson reads it: a failed row failed, any other one waiting at a question. */
+const stood = async (rows) => rows.map((row) => ({ run_id: row.id, agent_id: row.agentId, status: row.state === "failed" ? "failed" : "input_required", state: "waiting" }));
+const cursorRefused = { code: "bad_request", message: "cursor is not a factory cursor for these filters" };
+
+test("needs_person with failed_since puts a waiting question on the first page, whatever number of older failures started after it", async (t) => {
+  const { store, clock } = await storeOn(t);
+  await agentWithRevision(store);
+  await make(store, "ask", { state: "parked" });
+  for (let n = 0; n < 150; n++) {
+    clock.now++;
+    await make(store, `old-${n}`, { state: "failed" });
+  }
+  const page = await factoryRunsPage(store, since(SINCE, "&limit=100"), {}, stood);
+  assert.deepEqual([idsOf(page), page.next_cursor], [["ask"], null]);
+});
+
+test("needs_person with failed_since leaves out a failure that ended before the time, and lists one that ended at it", async (t) => {
+  const { store } = await storeOn(t);
+  await agentWithRevision(store);
+  await make(store, "second-before", { state: "failed", endedAt: SINCE - 1000 });
+  await make(store, "at", { state: "failed", endedAt: SINCE });
+  assert.deepEqual(idsOf(await factoryRunsPage(store, since(SINCE), {}, stood)), ["at"]);
+  assert.deepEqual((await store.runs.list({ scope: "needs_person", failedSince: SINCE })).map((row) => row.id), ["at"], "chosen in the store's query");
+});
+
+test("needs_person with failed_since takes a time with milliseconds, to the millisecond", async (t) => {
+  const { store } = await storeOn(t);
+  await agentWithRevision(store);
+  const at = "2026-12-30T19:38:00.123Z";
+  await make(store, "before", { state: "failed", endedAt: Date.parse(at) - 1 });
+  await make(store, "at", { state: "failed", endedAt: Date.parse(at) });
+  assert.deepEqual(idsOf(await factoryRunsPage(store, url(`${needs}&failed_since=${at}`), {}, stood)), ["at"]);
+});
+
+test("needs_person goes by a failure's end, not its start: a run started last week that failed since the time is listed", async (t) => {
+  const { store, clock } = await storeOn(t);
+  await agentWithRevision(store);
+  await make(store, "long", { state: "failed", endedAt: SINCE + 5000 });
+  await make(store, "over", { state: "failed" });
+  clock.now = SINCE + 10_000;
+  assert.deepEqual(idsOf(await factoryRunsPage(store, since(SINCE), {}, stood)), ["long"]);
+});
+
+test("needs_person with failed_since takes a failed run whose row holds no end by when it was created", async (t) => {
+  const { store, clock, file } = await storeOn(t);
+  await agentWithRevision(store);
+  await make(store, "created-before", { state: "failed", endedAt: SINCE + 1000 });
+  clock.now = SINCE;
+  await make(store, "created-at", { state: "failed" });
+  const db = await raw(file);
+  try {
+    await db.run("UPDATE runs SET ended_at = NULL WHERE state = 'failed'");
+  } finally {
+    await db.close();
+  }
+  assert.deepEqual(idsOf(await factoryRunsPage(store, since(SINCE), {}, stood)), ["created-at"]);
+  assert.deepEqual((await store.runs.list({ scope: "needs_person", failedSince: SINCE })).map((row) => row.id), ["created-at"]);
+});
+
+test("needs_person with failed_since keeps everything else in the scope, whatever its age", async (t) => {
+  const { store } = await storeOn(t);
+  await agentWithRevision(store);
+  await store.agents.create({ id: "flow", name: "Flow" }, { id: "flow-rev", kind: "workflow", body: { workflow: { v: 2, name: "pause", root: { node: "chain", steps: [] } } } });
+  const shown = new Map();
+  for (const kind of ["question", "approval"]) {
+    await make(store, kind, { state: "parked" });
+    shown.set(kind, { status: "input_required", state: "waiting", pending: { kind } });
+  }
+  await make(store, "broken", { state: "stopped", outcome: "stopped" });
+  shown.set("broken", { status: "input_required", state: "idle", pending: { kind: "stopped", broke_off: true } });
+  await make(store, "escalated", { state: "ended", outcome: "escalated" });
+  await make(store, "missed", { state: "ended", outcome: "completed" });
+  await ownWake(store, "missed", "wake-missed", true);
+  await make(store, "paused", { agent: "flow", revision: "flow-rev" });
+  const claim = await store.claim("paused", "runner-test", { leaseMs: 60_000 });
+  const journal = store.journal(claim);
+  await commitWrites(journal, [{ type: "conversation", value: { id: 1 } }, { type: "entry", value: { id: await journal.mintId(), conversationId: 1, kind: "agentrun.pause", data: { takes: [] } } }], BACKGROUND_CONTEXT);
+  await store.runs.update(claim, { state: "parked", summary: "Paused." });
+  await make(store, "failed", { state: "failed" });
+  const real = summarize(store);
+  const read = (rows) => Promise.all(rows.map(async (row) => (shown.has(row.id) ? { run_id: row.id, agent_id: row.agentId, ...shown.get(row.id) } : (await real([row]))[0])));
+  const page = await factoryRunsPage(store, since(SINCE), {}, read);
+  assert.deepEqual(idsOf(page).sort(), ["approval", "broken", "escalated", "missed", "paused", "question"]);
+});
+
+test("needs_person with failed_since pages by a cursor bound to that time", async (t) => {
+  const { store, clock } = await storeOn(t);
+  await agentWithRevision(store);
+  await make(store, "old", { state: "failed" });
+  clock.now = SINCE;
+  for (const id of ["new-a", "new-b", "new-c"]) {
+    clock.now++;
+    await make(store, id, { state: "failed", endedAt: clock.now });
+  }
+  const first = await factoryRunsPage(store, since(SINCE, "&limit=2"), {}, stood);
+  assert.deepEqual(idsOf(first), ["new-c", "new-b"]);
+  const cursor = `&limit=2&cursor=${first.next_cursor}`;
+  const next = await factoryRunsPage(store, since(SINCE, cursor), {}, stood);
+  assert.deepEqual([idsOf(next), next.next_cursor], [["new-a"], null]);
+  // The same instant written with an offset is the same filter.
+  const offset = new Date(SINCE + 3_600_000).toISOString().replace("Z", "%2B01:00");
+  assert.deepEqual(idsOf(await factoryRunsPage(store, url(`${needs}&failed_since=${offset}${cursor}`), {}, stood)), ["new-a"]);
+  await assert.rejects(factoryRunsPage(store, since(SINCE + 1, cursor), {}, stood), cursorRefused);
+  await assert.rejects(factoryRunsPage(store, url(needs + cursor), {}, stood), cursorRefused);
+  const unbounded = await factoryRunsPage(store, url(needs + "&limit=2"), {}, stood);
+  await assert.rejects(factoryRunsPage(store, since(SINCE, `&limit=2&cursor=${unbounded.next_cursor}`), {}, stood), cursorRefused);
+});
+
+test("needs_person takes failed_since beside the workspace, agent, revision and label", async (t) => {
+  const { store } = await storeOn(t);
+  await store.agents.create({ id: "agent-1", name: "One", workspace: "org:one" }, { id: "rev-1", kind: "agentic", body: { instructions: "Answer." } });
+  await agentWithRevision(store, "other", "rev-2");
+  const labels = { team: "a" };
+  await make(store, "new", { state: "failed", endedAt: SINCE, labels });
+  await make(store, "old", { state: "failed", labels });
+  await make(store, "unlabelled", { state: "failed", endedAt: SINCE });
+  await make(store, "elsewhere", { state: "failed", endedAt: SINCE, labels, agent: "other", revision: "rev-2" });
+  for (const filter of [{ workspace: "org:one" }, { agent: "agent-1" }, { revision: "rev-1" }]) {
+    assert.deepEqual(idsOf(await factoryRunsPage(store, since(SINCE, "&label=team:a"), filter, stood)).filter((id) => id !== "elsewhere"), ["new"], JSON.stringify(filter));
+  }
+  assert.deepEqual(idsOf(await factoryRunsPage(store, since(SINCE, "&label=team:a"), { workspace: "org:one", agent: "agent-1", revision: "rev-1" }, stood)), ["new"]);
+});
+
+test("HTTP failed_since: on both runs lists with scope=needs_person, and 400 naming it for a text that is no time or any other list", async (t) => {
+  const { api, store } = await serve(t, { runner: false });
+  await agentWithRevision(store);
+  await make(store, "old", { state: "failed" });
+  await make(store, "new", { state: "failed", endedAt: SINCE });
+  const at = new Date(SINCE).toISOString();
+  for (const path of ["/runs", "/agents/agent-1/runs"]) {
+    const page = await api("GET", `${path}?${needs}&failed_since=${at}`);
+    assert.equal(page.status, 200, JSON.stringify(page.body));
+    assert.deepEqual(idsOf(page.body), ["new"], path);
+    assert.deepEqual(idsOf((await api("GET", `${path}?${needs}`)).body).sort(), ["new", "old"], `${path}: every failure without it`);
+    const refused = async (query, message) => {
+      const answer = await api("GET", `${path}?${query}`);
+      assert.equal(answer.status, 400, `${path}?${query}: ${JSON.stringify(answer.body)}`);
+      assert.equal(answer.body.error.code, "bad_request");
+      assert.match(answer.body.error.message, message, `${path}?${query}`);
+    };
+    const noTime = /^failed_since is one RFC 3339 date-time with its zone/;
+    for (const text of ["yesterday", "", "2026-12-30", "2026-12-30T19:38:00", "2026-02-30T00:00:00Z", "2026-12-30T19:38:00.1234Z", "2026-12-30T19:38:00+01:00", `${at}&failed_since=${at}`]) {
+      await refused(`${needs}&failed_since=${text}`, noTime);
+    }
+    const elsewhere = /^failed_since goes with scope=needs_person$/;
+    for (const query of ["", "scope=active&", "scope=review&"]) await refused(`${query}failed_since=${at}`, elsewhere);
+  }
+  const light = await api("GET", `/runs?view=light&status=working&failed_since=${at}`);
+  assert.equal(light.status, 400);
+  assert.equal(light.body.error.message, "failed_since goes with scope=needs_person");
 });

@@ -146,14 +146,20 @@ test("no computer is kept for a last save that only left out entries no save can
   assert.equal(shut.said[0].data.left_out, 1);
 });
 
-test("a last save that left out such an entry and a file it could not read has its computer kept, and says no number; over a cap none is kept", async (t) => {
+test("a last save that left out such an entry and a file it could not read has its computer kept, and says no number, over a cap too", async (t) => {
   const unkept = { named: [{ path: "a\\b", dir: false, reason: "name" }], count: 1, entries: 1 };
-  for (const [code, more, keep] of [["refused", {}, [["keep", "running"]]], ["limit", { leftEntries: 3 }, []]]) {
+  for (const [code, more] of [["refused", {}], ["limit", { leftEntries: 3 }]]) {
     const both = await ended(t, () => ({ ok: false, error: { code, message: "one file changed while it was read", unsaved: { paths: ["slow.bin"], left: () => false, unkept, ...more } } }));
-    assert.deepEqual(both.order, [["sync", "running"], ...keep, ["settle"]], code);
+    assert.deepEqual(both.order, [["sync", "running"], ["keep", "running"], ["settle"]], code);
     assert.equal(both.said.length, 1);
     assert.ok(!("left_out" in both.said[0].data), code);
   }
+});
+
+test("a last save of a folder over a cap that left out a file it could not read too has its computer kept, and the run does not say that the rest is saved", async (t) => {
+  const run = await ended(t, () => ({ ok: false, error: { code: "limit", message: "over", unsaved: { paths: ["slow.bin"], left: () => false, leftEntries: 3 } } }));
+  assert.deepEqual(run.order, [["sync", "running"], ["keep", "running"], ["settle"]]);
+  assert.deepEqual(run.said.map(({ data }) => [data.code, data.words, "left_out" in data]), [["limit", "The run's folder holds more than can be saved, so 3 files and folders of it were not saved. Other files written since the last sync may be missing too.", false]]);
 });
 
 test("a last save with a folder that was still changing has its computer kept, and the run says that files may be missing", async (t) => {

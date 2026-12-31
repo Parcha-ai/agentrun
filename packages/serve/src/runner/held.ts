@@ -21,6 +21,7 @@ import type { UploadedFile } from "../uploads.js";
 import type { Answered } from "./message-files.js";
 import type { Workspace } from "../workspace/workspace.js";
 import type { Pieces } from "../workspace/pieced.js";
+import type { LiveAsk } from "../live-place.js";
 import type { GithubAppAccessAt } from "./github-app.js";
 import type { OperatorToken } from "./operator-github.js";
 import type { HarnessInstallEntry, HarnessPins } from "../harness-install.js";
@@ -35,6 +36,7 @@ import type { BrowserHoldWriter } from "../browser-hold.js";
 import type { BrowserWaitWriter } from "../browser-wait-ended.js";
 import type { Refusal } from "@parcha/agentrun-kernel";
 import type { AttachCaller } from "../run-caller.js";
+import type { HeldQuestion } from "./codex-run-front.js";
 
 /** One MCP tool of the claim, its call made by the runner (mcp-run.ts mcpForClaim), with what the gate reads of it. */
 export interface HeldMcpTool {
@@ -210,7 +212,9 @@ export interface Held {
   /** A client's turn on the claim's Codex session: the run's next message, as a console's (codex-run-front.ts attachMessage),
    *  from the person the server named at its attach (`caller`, with the server's proof: the runner checks it), whom its
    *  message check names. `ownKey` as attachMessage's. */
-  codexAttachMessage(text: string, id: string, caller?: AttachCaller, again?: boolean, ownKey?: boolean): Promise<void>;
+  codexAttachMessage(text: string, id: string, caller?: AttachCaller, again?: boolean, ownKey?: boolean, asked?: string | null): Promise<void>;
+  /** The question the claim's run waits on (codex-run-front.ts attachQuestion), for a client of its held session. */
+  codexAttachQuestion(): Promise<HeldQuestion | undefined>;
   /** A client's stop of its message that waits (Store.stopWaiting, on the claim's own run). */
   codexAttachStop(id: string): Promise<boolean>;
   /** A person's `!command` on the claim's Codex session held to a turn's checks before it runs (codex-run-front.ts
@@ -249,8 +253,8 @@ export interface Held {
   wakeCall(args: Record<string, unknown>, callId?: string): Promise<ToolExecutionResult>;
   /** One call of the team tool, for the claim's own run (team-rows.ts). */
   teamCall(args: Record<string, unknown>, callId?: string): Promise<ToolExecutionResult>;
-  /** Where the person who shares it with the claim's own run is now, in words (live-place.ts). */
-  personLocation(): Promise<string>;
+  /** Where the person who shares it with the claim's own run is now, in words, or once they have moved (live-place.ts waitLive). */
+  personLocation(ask?: LiveAsk, signal?: AbortSignal): Promise<string>;
   /** Whether the claim's own run may take a second computer (offload-names.ts). */
   offloadOffered(): Promise<boolean>;
   /** One command on the claim's own run's second computer (workspace/offload-run.ts); `say`: told what it waits for. */

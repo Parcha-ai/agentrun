@@ -244,6 +244,20 @@ export function settingOfDefinition(definition: Definition): { computer: Compute
   return undefined;
 }
 
+/** Whether what a run of `definition` writes on its computer may still be there after the run, for another to read: a
+ *  computer the agent keeps, a board, a sandbox with named volumes. One that does not read counts as such. */
+export function outlastsRun({ computer, place }: Definition): boolean {
+  if (computer === undefined) return place !== undefined && !isObject(place);
+  if (!isObject(computer) || !(COMPUTER_KINDS as readonly unknown[]).includes(computer.kind)) return true;
+  return computer.kind === "embedded" || (computer.persistent ?? false) !== false || computer.volumes !== undefined;
+}
+
+/** Whether what outlasts a run of `definition` stays in files of its workspace: not on a board a person holds, nor where
+ *  the setting doesn't read. */
+export const filesAreWorkspaces = ({ computer, place }: Definition): boolean => computer === undefined
+  ? place === undefined || isObject(place)
+  : isObject(computer) && computer.kind !== "embedded" && (COMPUTER_KINDS as readonly unknown[]).includes(computer.kind);
+
 /** Why `computer` and `place`, both given, are not one setting, at `field`; none when they agree. */
 export function settingConflict(computer: unknown, place: unknown, field: string): InputIssue[] {
   if (!isObject(computer) || !isObject(place) || computerIssues(computer, `${field}.computer`).length) return [];

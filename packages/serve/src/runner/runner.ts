@@ -3170,6 +3170,14 @@ export function startRunner(options: RunnerOptions): Runner {
       // the loops' stop, their tool hosts' release included, share it, so the close is never longer than a deployment's
       // stop grace allows for.
       const stopBy = shutdown.beginStop(closedAt, Date.now(), leaseMs, stopMarginMs, cleanupMs, releaseMarginMs);
+      // A stop in a command may outlive the runner. Start one write before even the stop-row read,
+      // alongside the loops' shutdown and within its single window. A crash during the drain says nothing.
+      const markDrained = async () => {
+        if (shutdown.killed || !store.runAttempts?.drained) return;
+        const claims = live.filter(held => !held.fence.state.ending).map(held => held.claim);
+        if (claims.length) await store.runAttempts.drained(claims);
+      };
+      const marking = markDrained().catch(error => emit({ type: "error", step: "drain", message: message(error) }));
       // A stop or cancel a person sent before the close is the run's end, never a resume: one no delivery has handed on
       // yet (the command poll's tick had not come) is read here, once, for every run still going, and stops its loop as
       // its delivery would. Its end is in the store when the close is done, and the next start never resumes the turn.
@@ -3202,7 +3210,7 @@ export function startRunner(options: RunnerOptions): Runner {
       // Claims are renewed while the loops stop; a loop that never stops is given up at the end of the window the read
       // above began (runnerStopBy). A claim still in flight is waited for up to claimBy, inside that window.
       // One the drain began has the stop's own window: its time began later than the close's.
-      await stopWithin(Promise.all([...live.map((held) => held.done), ...endings, drainClaimsUntil > closedAt ? claiming : until(claimBy, claiming)]));
+      await stopWithin(Promise.all([marking, ...live.map((held) => held.done), ...endings, drainClaimsUntil > closedAt ? claiming : until(claimBy, claiming)]));
       // Nothing of a run outlives its runner: every run's processes still alive at the window's end are killed now, at once.
       // So are those of an earlier hold of a run claimed again, kept beside its new hold until it settles (`replaced`: a
       // lost claim's loop still cleaning up), which leaves that set once it has.

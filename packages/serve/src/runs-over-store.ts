@@ -1,6 +1,9 @@
 import { createHash } from "node:crypto";
-import { LIVE } from "./device-kinds/index.js";
+import { deviceKindsOf } from "./device-answers.js";
+import { LIVE, type Offer, stays } from "./device-kinds/index.js";
+import { namesPaired } from "./workspace/attached-computers.js";
 import { turnRatesOf } from "./turn-rates.js";
+import { dayAtStart, type Starter } from "./person-zone.js";
 import { subagentsSettingOf, type SubagentsSetting } from "./subagents-setting.js";
 import { turnLaunchCap } from "./turn-limits.js";
 import { type CommandWrite, type RevisionChange, RevisionMovedOn, TurnConflict } from "./store/store.js";
@@ -42,9 +45,10 @@ import type { BrowserSendLimits } from "./browser-sends.js";
 import type { AgentlessStart } from "./in-process.js";
 import { heldRefused, holdOf, NO_AGENT } from "./computer-held.js";
 import { type AttachCli, paneCliRefusal, paneHarnessOf, paneMessageRefusal, paneOf, runAttachCliOf } from "./attach-clis.js";
-import { computerOfPlace, settingOfDefinition } from "./computer-setting.js";
+import { computerOfPlace, filesAreWorkspaces, outlastsRun, settingOfDefinition } from "./computer-setting.js";
 import { ApiError, type InputIssue, invalid, unsupported } from "./errors.js";
 import { labelsOf } from "./run-labels.js";
+import { STARTED_BY } from "./wake-run.js";
 import { DEFAULT_HARNESS, harnessOfBody } from "./harness.js";
 import { hostMemory, neverFits } from "./host.js";
 import { NOT_SET_UP } from "./runnable.js";
@@ -86,6 +90,7 @@ import type { WorkspaceDisk } from "./workspace/workspace-disk.js";
 import { paneDiskRefusal } from "./workspace/pane-folder.js";
 import { paneLimitRefusal, paneMaxOf } from "./pane-names.js";
 import { clip } from "@parcha/agentrun-web/server";
+import { plainOtherwise } from "./question-answers.js";
 import { BY_TEAM } from "./team.js";
 import { blankInputIssue, IDEMPOTENCY_TTL_S, inputIssues, isObject, type Json } from "./validate.js";
 import { KEY_BROUGHT } from "./run-wakes.js";
@@ -370,7 +375,7 @@ export async function message(
   store: RunsStore & Pick<Store, "agents" | "runners" | "settings">,
   moment: RunMoment,
   content: string,
-  { by, unshared, requestId, answers = true, midTurn, questionAnswers, origin, said, learn, files, queue, launchSealed, beforeSubmit, firing, steerOnly, receipt, anyMode, completed, lower, questionMark, settings, beside, endsHere, newKey, afterMessageId, relaunch, revision, env }: { /** The person who sent it, as run-caller.ts names a caller. None: a trigger's, or not known. */ by?: string; /** The answer as it is told where the place it gives can't be shared (CommandWrite.unshared). */ unshared?: { readonly content: string; readonly answers: readonly import("./questions.js").Answer[] }; /** With `answers: false`: read at the run's next step, not at its turn's end (a team's message; adapter-loop.ts steer). */ midTurn?: true; /** The message hands a new model key (and the runner beside this server, if any). */ newKey?: NewKey; /** The run moves with this message from the model login it is on (model-access-move.ts): its launch as the message leaves it. */ relaunch?: AccessMove["relaunch"]; /** With `relaunch`: the run moves to another version of its agent (run-revision-move.ts), and only once it completed. */ revision?: RevisionChange; /** What the message names as `after_message_id`, checked in its write. */ afterMessageId?: string | null; /** A lower cap (lowerCapOf), written with the steer as the run opens again from the stop it was read at. */ lower?: LowerCap; beside?: BesideRunner; questionMark?: number; /** With questionMark: CommandWrite.settings. */ settings?: CommandWrite["settings"]; completed?: { epoch: number; endedAt: number; expectedTurnId?: string }; receipt?: (mode: MessageMode, messageId: string) => CommandReceipt; /** With `receipt`: the sender named no mode, so the message is sent as whatever the run takes. */ anyMode?: boolean; requestId?: string; answers?: boolean | "question"; questionAnswers?: import("./questions.js").Answer[]; origin?: unknown; said?: string; learn?: false; /** Its uploads, checked ready (`file_ids`): their ids go on its row, and the runner puts them in the run's inputs/ before it delivers it (runner/message-files.ts). `keep` keeps them from retention, asked once nothing but the write itself can refuse the message. */ files?: MessageUploads; queue?: (command: SteerCommand) => Promise<{ skipped: string } | void>; launchSealed?: LaunchSealed; beforeSubmit?: (runId: string, content: string) => Promise<void> | void; firing?: MessageFiring; steerOnly?: boolean; /** With `steerOnly`: the caller is the runner that holds the run, whose own end refuses the message, so no other runner's build is asked. One of a build before EXPECT_MODE_FLOOR that takes the run over before the message is read treats it as any message. */ endsHere?: boolean; /** The server's: whose harness table says what a run weighs (refuseNeverFits). */ env?: NodeJS.ProcessEnv } = {},
+  { by, unshared, requestId, answers = true, midTurn, questionAnswers, origin, said, learn, personDay, files, queue, launchSealed, beforeSubmit, firing, steerOnly, receipt, anyMode, completed, lower, questionMark, settings, beside, endsHere, newKey, afterMessageId, relaunch, revision, env }: { /** The person who sent it, as run-caller.ts names a caller. None: a trigger's, or not known. */ by?: string; /** The answer as it is told where the place it gives can't be shared (CommandWrite.unshared). */ unshared?: { readonly content: string; readonly answers: readonly import("./questions.js").Answer[] }; /** With `answers: false`: read at the run's next step, not at its turn's end (a team's message; adapter-loop.ts steer). */ midTurn?: true; /** The day it is for the person who wrote it, and whether their words before it had another (person-zone.ts dayWithMessage). */ personDay?: { readonly day: string; readonly changed: boolean }; /** The message hands a new model key (and the runner beside this server, if any). */ newKey?: NewKey; /** The run moves with this message from the model login it is on (model-access-move.ts): its launch as the message leaves it. */ relaunch?: AccessMove["relaunch"]; /** With `relaunch`: the run moves to another version of its agent (run-revision-move.ts), and only once it completed. */ revision?: RevisionChange; /** What the message names as `after_message_id`, checked in its write. */ afterMessageId?: string | null; /** A lower cap (lowerCapOf), written with the steer as the run opens again from the stop it was read at. */ lower?: LowerCap; beside?: BesideRunner; questionMark?: number; /** With questionMark: CommandWrite.settings. */ settings?: CommandWrite["settings"]; completed?: { epoch: number; endedAt: number; expectedTurnId?: string }; receipt?: (mode: MessageMode, messageId: string) => CommandReceipt; /** With `receipt`: the sender named no mode, so the message is sent as whatever the run takes. */ anyMode?: boolean; requestId?: string; answers?: boolean | "question"; questionAnswers?: import("./questions.js").Answer[]; origin?: unknown; said?: string; learn?: false; /** Its uploads, checked ready (`file_ids`): their ids go on its row, and the runner puts them in the run's inputs/ before it delivers it (runner/message-files.ts). `keep` keeps them from retention, asked once nothing but the write itself can refuse the message. */ files?: MessageUploads; queue?: (command: SteerCommand) => Promise<{ skipped: string } | void>; launchSealed?: LaunchSealed; beforeSubmit?: (runId: string, content: string) => Promise<void> | void; firing?: MessageFiring; steerOnly?: boolean; /** With `steerOnly`: the caller is the runner that holds the run, whose own end refuses the message, so no other runner's build is asked. One of a build before EXPECT_MODE_FLOOR that takes the run over before the message is read treats it as any message. */ endsHere?: boolean; /** The server's: whose harness table says what a run weighs (refuseNeverFits). */ env?: NodeJS.ProcessEnv } = {},
 ): Promise<{ mode: MessageMode; messageId: string; skipped?: string; acknowledgement?: CommandReceipt["answer"] }> {
   await refuseWhileNoRunner(store.runners);
   // Before anything is written: a runner of an earlier build would keep what learn: false keeps nothing of.
@@ -420,7 +425,7 @@ export async function message(
     const messageId = newMessageId();
     await files?.keep();
     // Its id kept on its row as a steer's is: a cancel that wins the run refuses the deny, and the run read lists it.
-    const declined = await sendCommand(store, moment.id, { kind: "deny", body: { approval: moment.waitingApprovalId, note: content, by: "message", message_id: messageId, ...(newKey ? KEY_BROUGHT : {}), ...fileIds, ...(said !== undefined ? { said } : {}), ...(learn === false ? { learn } : {}) } }, receipt ? { by, receipt: receipt("answer", messageId), wakesParked: true, ...(launchSealed ? { launchSealed } : {}), ...(afterMessageId === undefined ? {} : { afterMessageId }) } : { by, ...(launchSealed ? { launchSealed } : {}), ...(afterMessageId === undefined ? {} : { afterMessageId }) }).then(
+    const declined = await sendCommand(store, moment.id, { kind: "deny", body: { approval: moment.waitingApprovalId, note: content, by: "message", message_id: messageId, ...(newKey ? KEY_BROUGHT : {}), ...fileIds, ...(personDay !== undefined ? { person_day: personDay.day, ...(personDay.changed ? { person_day_changed: true } : {}) } : {}), ...(said !== undefined ? { said } : {}), ...(learn === false ? { learn } : {}) } }, receipt ? { by, receipt: receipt("answer", messageId), wakesParked: true, ...(launchSealed ? { launchSealed } : {}), ...(afterMessageId === undefined ? {} : { afterMessageId }) } : { by, ...(launchSealed ? { launchSealed } : {}), ...(afterMessageId === undefined ? {} : { afterMessageId }) }).then(
       () => true,
       (error: unknown) => {
         if (error instanceof AnswerTaken) return false;
@@ -439,12 +444,15 @@ export async function message(
   const mode = modeOf(moment);
   // A message that may not answer (a trigger's): one that would is refused here, past every wait, before it is sent.
   if (mode === "answer" && answers === false) throw waitingRefusal();
+  // Words, from whichever door, to a question that words don't answer: the agent is told so after them. Kept on the row beside
+  // its text (`added`), so a person's row and the run's learning are their words alone.
+  const added = mode === "answer" && questionAnswers === undefined ? plainOtherwise(moment.questions) : "";
   const messageId = requestId ?? newMessageId();
   // A message sent as a steer or an answer alone (steerOnly) never opens the run again, nor does its row when the run ends
   // with it untaken: the end refuses it (`reopens: false`, refuseLeftovers) where it would open a completed run again.
   // Its id kept on its row (`message_id`), the one its 202 answers: a steer the run refuses after that 202 (its end, a cancel
   // that wins it) is read back by it (store-view.ts refusedMessagesOf), so its host can say it was never taken.
-  const body: Record<string, unknown> = { text: content, message_id: messageId, ...(newKey ? KEY_BROUGHT : {}), ...fileIds, ...(questionAnswers ? { answers: questionAnswers } : {}), ...(said !== undefined ? { said } : {}), ...(learn === false ? { learn } : {}), ...(answers === false ? { answers: false, ...(midTurn ? { mid_turn: true } : {}) } : {}), ...(origin !== undefined ? { origin } : {}), ...(steerOnly || questionMark !== undefined ? { reopens: false } : {}) };
+  const body: Record<string, unknown> = { text: content + added, message_id: messageId, ...(newKey ? KEY_BROUGHT : {}), ...fileIds, ...(personDay !== undefined ? { person_day: personDay.day, ...(personDay.changed ? { person_day_changed: true } : {}) } : {}), ...(questionAnswers ? { answers: questionAnswers } : {}), ...(added ? { added } : {}), ...(said !== undefined ? { said } : {}), ...(learn === false ? { learn } : {}), ...(answers === false ? { answers: false, ...(midTurn ? { mid_turn: true } : {}) } : {}), ...(origin !== undefined ? { origin } : {}), ...(steerOnly || questionMark !== undefined ? { reopens: false } : {}) };
   // A test's seam (ServeOptions.beforeSubmit): every check above read `moment`; the write below is the run's door.
   await beforeSubmit?.(moment.id, content);
   // Refused before its files are kept: a refused message leaves them to retention. Each write below asks again.
@@ -468,7 +476,7 @@ export async function message(
     await refuseNeverFits(store, moment, env);
     await refuseReopen();
     try {
-      await store.runs.reopen(moment.id, { kind: "steer", body }, { ...moves, ...named, ...(firing ? { firing } : {}), ...(launchSealed ? { launchSealed } : {}), ...(receipt ? { receipt: receipt("follow_up", messageId) } : {}) });
+      await askedAnew(() => store.runs.reopen(moment.id, { kind: "steer", body }, { ...moves, ...named, ...(firing ? { firing } : {}), ...(launchSealed ? { launchSealed } : {}), ...(receipt ? { receipt: receipt("follow_up", messageId) } : {}) }));
       return { mode: "follow_up", messageId };
     } catch (error) {
       if (error instanceof TurnConflict) throw staleTurn();
@@ -532,6 +540,26 @@ export async function message(
   // Answered as what happened: a steer whose run had ended since `moment` was read opened it again, a follow-up.
   const { skipped, reopened } = await steerOrReopen(store, moment, { kind: "steer", body }, launchSealed, firing, queue, steerOnly, receipt && ((as) => receipt(as ?? mode, messageId)), questionMark, anyMode, afterMessageId, env, refuseReopen, settings, by, unshared && { ...body, text: unshared.content, answers: unshared.answers });
   return { mode: reopened ? "follow_up" : mode, messageId, ...(skipped !== undefined ? { skipped } : {}) };
+}
+
+/** A turn of the run ended since its move was asked, so nothing was written. `again` asks up to that end: it throws the
+ *  move's refusal, or lets it be written. */
+export class TurnSince extends Error {
+  constructor(readonly again: () => Promise<void>) { super("a turn ended since the move was asked"); }
+}
+
+/** Writes a move with `write`, asked again by itself where a turn ended meanwhile: whoever sent it sees nothing of that. */
+async function askedAnew(write: () => Promise<unknown>): Promise<void> {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      await write();
+      return;
+    } catch (error) {
+      if (!(error instanceof TurnSince)) throw error;
+      if (attempt === 3) throw new ApiError("unavailable", "The run moved on while this message was written, so nothing was: send it again.", { retry_after_ms: 1000 });
+      await error.again();
+    }
+  }
 }
 
 const revisionMovedOn = (): ApiError => new ApiError("unavailable", "Not sent: the run moved to another version of its agent while this message was written. Send it again.", { retry_after_ms: 1000 });
@@ -951,6 +979,8 @@ export interface StartDeps {
    *  its agent's when it has one now; undefined for neither, or in Mode 1. A disk named in Mode 1 is refused. Absent, no
    *  disk is kept. */
   launchDiskOf?(agentId: string, named: string | undefined, paneDisk?: WorkspaceDisk): Promise<LaunchDisk | undefined>;
+  /** Whether a run whose launch names no disk is given one at its claim. Absent, never. */
+  keepsOnDisks?(): Promise<boolean>;
   /** Match the pane loop's account selection while placement or any regional key is set. */
   readonly archilRegions?: boolean;
   /** EXPERIMENTAL: the disk a pane of agent `agentId` started now keeps its work on (workspace/pane-folder.ts
@@ -1027,6 +1057,8 @@ export interface StartOptions {
   /** The operator's limits on the run's browser sends, as the start's AgentRun-Browser-Sends header named them
    *  (browser-sends.ts), kept with its launch (RunLaunch.browserSends). */
   readonly browserSends?: BrowserSendLimits;
+  /** The person who starts it, for the day their first message is read with (person-zone.ts). */
+  readonly person?: Starter;
   /** Set by a route's own start (in-process.ts AGENTLESS), never a create body. A media program makes an ordinary
    *  paid launch. A held computer (hold: true) has no run folder, refuses agent starts and messages (NO_AGENT),
    *  and keeps its optional lifetime cap in hold.cap. */
@@ -1363,7 +1395,7 @@ async function liveOfCli(store: Store, runId: string, cli: string): Promise<Star
   return { ...live, existing: true };
 }
 
-export async function startRun(store: Store, deps: StartDeps, entry: AgentEntry, body: Json, { trigger, origin, from, title, sealed, keys, firing, ownModelKey, learningNeedsCap, fetchGroup, browserSends, serverToken, still, labels: own, ownRepo }: StartOptions = {}): Promise<StartedRun> {
+export async function startRun(store: Store, deps: StartDeps, entry: AgentEntry, body: Json, { trigger, origin, from, title, sealed, keys, firing, ownModelKey, learningNeedsCap, fetchGroup, browserSends, person, serverToken, still, labels: own, ownRepo }: StartOptions = {}): Promise<StartedRun> {
   if (sourceSyncOf(entry.revision?.body)) {
     // Re-delivery of a firing that already admitted a run is not a new start and needs no new project preparation.
     if (origin) {
@@ -1402,7 +1434,7 @@ export async function startRun(store: Store, deps: StartDeps, entry: AgentEntry,
     }
   }
   const { launch: prepared, revision } = await prepareLaunch(deps, entry, body, { ...(trigger ? { trigger } : {}), ...(from ? { from } : {}), ...(title !== undefined ? { title } : {}), ...(keys ? { keys } : {}), ...(ownModelKey ? { ownModelKey } : {}), ...(learningNeedsCap ? { learningNeedsCap } : {}), ...(ownRepo ? { ownRepo } : {}) });
-  const launch: RunLaunch = browserSends ? { ...prepared, browserSends } : prepared;
+  const launch: RunLaunch = { ...prepared, ...(browserSends ? { browserSends } : {}), ...(ownRepo && prepared.deviceAnswers ? await asLeadIs(store, own?.[STARTED_BY], prepared) : {}), ...dayAtStart(prepared, revision.kind, person) };
   const target = keyTargetOf(launch, revision);
   keyedOrRefused(deps, target, sealed);
   const runId = (deps.newRunId ?? uuidv7)();
@@ -1616,7 +1648,7 @@ const bodyConflict = ({ source, kind, id, version }: InlineAgent["external"]): A
  *  agent already mapped to the reference is the run's (its id, its learning), so a run of a later version learns from the
  *  earlier ones. A different definition under a version already run is 409 external_body_conflict, nothing written; under
  *  `origin`, a key that already started a run gets that run, as startRun's. */
-export async function startInline(store: Pick<Store, "runs" | "runOfOrigin" | "agents" | "settings">, deps: StartDeps, inline: InlineAgent, body: Json, options: Pick<StartOptions, "origin" | "sealed" | "keys" | "fetchGroup" | "browserSends" | "agentless" | "workspace" | "still"> = {}): Promise<RunRow> {
+export async function startInline(store: Pick<Store, "runs" | "runOfOrigin" | "agents" | "settings">, deps: StartDeps, inline: InlineAgent, body: Json, options: Pick<StartOptions, "origin" | "sealed" | "keys" | "fetchGroup" | "browserSends" | "person" | "agentless" | "workspace" | "still"> = {}): Promise<RunRow> {
   const ref = externalKey(inline.external);
   // A reference's first starts that overlap, on any server of the store, share one agent id: each prepares its launch, and
   // in Mode 2 places its files (uploads-archil.ts place), under the id the agent is written with, whichever start's
@@ -1651,7 +1683,7 @@ export async function startInline(store: Pick<Store, "runs" | "runOfOrigin" | "a
 /** The setting that holds the agent id the first starts of reference `ref` in `workspace` share (startInline). */
 export const firstAgentKey = (ref: string, workspace: string | null | undefined): string => `inline.agent.${createHash("sha256").update(JSON.stringify([ref, workspace ?? null])).digest("hex")}`;
 
-async function startInlineOnce(store: Pick<Store, "runs" | "runOfOrigin" | "agents" | "settings">, deps: StartDeps, inline: InlineAgent, body: Json, { origin, sealed, keys, ownModelKey, fetchGroup, browserSends, agentless, workspace, still }: Pick<StartOptions, "origin" | "sealed" | "keys" | "ownModelKey" | "fetchGroup" | "browserSends" | "agentless" | "workspace" | "still">, firstId: () => Promise<string | undefined>): Promise<RunRow> {
+async function startInlineOnce(store: Pick<Store, "runs" | "runOfOrigin" | "agents" | "settings">, deps: StartDeps, inline: InlineAgent, body: Json, { origin, sealed, keys, ownModelKey, fetchGroup, browserSends, person, agentless, workspace, still }: Pick<StartOptions, "origin" | "sealed" | "keys" | "ownModelKey" | "fetchGroup" | "browserSends" | "person" | "agentless" | "workspace" | "still">, firstId: () => Promise<string | undefined>): Promise<RunRow> {
   const { external, revision, stored: storedRevision } = inline;
   const ref = externalKey(external);
   // A version's body never changes here: a different one is refused before anything else is read or written.
@@ -1677,7 +1709,7 @@ async function startInlineOnce(store: Pick<Store, "runs" | "runOfOrigin" | "agen
   // A store revision is the revision the run path reads as a pi Revision (its body is the revision body), as pinnedOf hands
   // one across.
   const { launch: prepared } = await prepareLaunch(deps, entry, body, { revision: (storedRevision ?? revision) as unknown as Revision, ...(keys ? { keys } : {}), ...(ownModelKey ? { ownModelKey } : {}), ...(agentless ? { agentless } : {}) });
-  const launch: RunLaunch = browserSends ? { ...prepared, browserSends } : prepared;
+  const launch: RunLaunch = { ...prepared, ...(browserSends ? { browserSends } : {}), ...dayAtStart(prepared, (storedRevision ?? revision).kind, person) };
   // A pane mounts its agent's one workspace, held by one live pane at a time (Runs.create `pane`, PaneLive): an inline
   // agent's start takes no such hold, so two of its panes would share one checkout. A pane starts on a saved agent.
   if (launch.pane) throw invalid([{ field: "pane", reason: "not_an_option", message: "a pane starts on a saved agent (POST /agents/{agent_id}/runs): an inline agent's run is no pane." }]);
@@ -1705,6 +1737,18 @@ async function startInlineOnce(store: Pick<Store, "runs" | "runOfOrigin" | "agen
   } finally {
     await reserved?.release();
   }
+}
+
+/** What a worker of run `lead` is offered, of what its own start would be (`worker`): its lead reads what it answers, so
+ *  nothing that stays with a run unless the lead was offered it too, and with the word on files where either's outlast it.
+ *  A lead that does not read was offered none. */
+async function asLeadIs(store: Store, lead: string | undefined, { deviceAnswers = [], toldAnswers = [] }: RunLaunch): Promise<Pick<RunLaunch, "deviceAnswers" | "toldAnswers">> {
+  const leads = lead === undefined ? undefined : await store.runs.launch(lead).then((one) => readLaunchBody(one.body), () => undefined);
+  const plain = (offer: Offer): boolean => !stays(offer) || leads?.deviceAnswers?.includes(offer) === true;
+  return {
+    deviceAnswers: deviceAnswers.filter(plain),
+    toldAnswers: deviceKindsOf([...deviceAnswers, ...toldAnswers]).filter((kind) => stays(kind) && (toldAnswers.includes(kind) ? plain(kind) || leads?.toldAnswers?.includes(kind) : leads?.toldAnswers?.includes(kind))),
+  };
 }
 
 /** A run's launch from its create body, with every check the old start made before a run started, in the same order and
@@ -1980,6 +2024,14 @@ export async function prepareLaunch(deps: StartDeps, entry: AgentEntry, body: Js
   // Who it is started for (run-caller.ts): a trigger's run is its trigger's, whoever fired it; any other the request's.
   const startedFor = trigger ? triggerCaller(trigger.id) : callerNow();
   const caller = startedFor !== undefined ? { caller: startedFor } : {};
+  // Where a person is, a contact, when they are free: where what the run writes may outlast it, for others to read, the
+  // question says so first. On a computer that is a person's own, or that was there before the run, none is asked for.
+  const persons = pane !== undefined || existing !== undefined || namesPaired(setting);
+  // A run's folder stays on its disk, whatever its computer does; one with none yet is given its agent's at its claim.
+  const onDisk = !agentless && (archilDisk !== undefined || await deps.keepsOnDisks?.() === true);
+  const outlasts = persons || onDisk || outlastsRun(rbody as { computer?: unknown });
+  const deviceAnswers = (deps.deviceAnswers ?? []).filter((offer) => !(ownRepo && offer === LIVE) && !(outlasts && stays(offer)));
+  const toldAnswers = outlasts && !persons && filesAreWorkspaces(rbody as { computer?: unknown; place?: unknown }) ? (deps.deviceAnswers ?? []).filter((offer) => stays(offer) && !(ownRepo && offer === LIVE)) : [];
   const launch: RunLaunch = {
     ...(nativeLaunch ? { native: nativeLaunch } : {}),
     ...(turnRates && { turnRates }),
@@ -1987,7 +2039,8 @@ export async function prepareLaunch(deps: StartDeps, entry: AgentEntry, body: Js
     ...(heldUsage ? { features: { live_usage_v1: true as const }, heldUsageDigest: heldUsage.digest }
       : hostScope && deps.runFeatures && Object.keys(deps.runFeatures).length ? { features: deps.runFeatures } : {}),
     ...(mediaProgram ? { mediaProgram } : {}),
-    ...(deps.deviceAnswers?.length && revision.kind === "agentic" ? { deviceAnswers: ownRepo ? deps.deviceAnswers.filter((offer) => offer !== LIVE) : deps.deviceAnswers } : {}),
+    // Said too where it is nothing, for a run that must not be asked for more once the server offers it.
+    ...((deviceAnswers.length || outlasts || ownRepo) && revision.kind === "agentic" ? { deviceAnswers, ...(toldAnswers.length ? { toldAnswers } : {}) } : {}),
     input,
     ...(picked.repo !== undefined ? { repo: picked.repo } : {}),
     title: clip(redacted(title.trim().replace(/\s+/g, " "), deps.serverSecrets()), RUN_TITLE_CHARS),

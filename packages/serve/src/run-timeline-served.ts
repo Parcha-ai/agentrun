@@ -10,6 +10,9 @@
 // row's words are; a trigger gone keeps the id the journal wrote.
 import type { Context } from "@earendil-works/chord/context";
 import { sameRound, TRIGGER_LABELS, type TimelineEvent } from "./timeline/index.js";
+import { textOf } from "./heard.js";
+import { withoutPersonDay } from "./person-day.js";
+import { shownMessage } from "./timeline/timeline.js";
 import { isMessageRow, originOf } from "./timeline/origin.js";
 import { ASK_TOOL } from "./tools.js";
 import type { Offer } from "./questions.js";
@@ -25,7 +28,8 @@ import { widestForm } from "./held-form.js";
 import { runCutValues, runErrorWordsOf, underCut } from "./run-cut.js";
 import type { MadeAt } from "./token-made.js";
 import { answersOf, asksOf, CANCEL_PHASE_ID, type SignInReader, shownOf, stopAsked, withApprovalRows, withAsks, withBudgetRows, withOverCap } from "./run-view.js";
-import { LIVE } from "./device-kinds/index.js";
+import { offeredTo, offersLive } from "./device-answers.js";
+import { launchNow } from "./given-untold.js";
 import { launchOf } from "./handed-values.js";
 import { capNowOf, type EndData, KINDS } from "./runner/journal-kinds.js";
 import { redactedOutputWhole } from "./key-refusal.js";
@@ -33,7 +37,7 @@ import { commandRequest } from "./runner/loop.js";
 import { type JournalRecords, journalRecords, requestsOf } from "./runner/journal-reader.js";
 import { decisionsOverStore } from "./store-reads/decisions.js";
 import { runKindAndState } from "./store-reads/runs.js";
-import { callCutsOnce, runTimeline, servedSince, wholeAnswerFor, wholeAnswers, paneReadsAhead, SERVED_JOURNAL } from "./store-reads/journal.js";
+import { callCutsOnce, piShaped, runTimeline, servedSince, wholeAnswerFor, wholeAnswers, paneReadsAhead, SERVED_JOURNAL } from "./store-reads/journal.js";
 import { FINAL_STATES, type Command, type Store } from "./store/store.js";
 
 export type ServedTimelineDeps = {
@@ -87,11 +91,15 @@ const isMessage = (row: TimelineEvent): boolean => isMessageRow(row) && (row.kin
 /** Each message with what its command and its place say of it: the answers picked, linked by the command request, never by
  *  message text (two identical messages can have different answers); and `of`, on each that follows questions asked as a
  *  list (afterChoices) and on each sent with answers, whether or not those can be shown. A message taken again after a
- *  lost runner is the same message, so it says the same. */
-function withQuestionAnswers(rows: TimelineEvent[], commands: readonly Command[], records: JournalRecords, values: readonly string[]) {
+ *  lost runner is the same message, so it says the same. What the server wrote after a person's words for the agent
+ *  (`added`) is not theirs, and their row is without it. */
+function withQuestionAnswers(rows: TimelineEvent[], commands: readonly Command[], records: JournalRecords, values: readonly string[], redact: (text: string) => string) {
   const { marked, asked } = afterChoices(rows);
   const byRequest = new Map<string, { places: number; shown: TimelineEvent["answers"] }>();
+  const addedTo = new Map<string, { words: string; added: string }>();
   for (const command of commands) {
+    const { text, added } = (command.body ?? {}) as { text?: unknown; added?: unknown };
+    if (command.kind === "steer" && typeof added === "string" && typeof text === "string" && text.endsWith(added)) addedTo.set(commandRequest(command.id), { words: redact(text.slice(0, -added.length).trim()), added });
     const answers = (command.body as { answers?: unknown } | null)?.answers;
     if (command.kind !== "steer" || command.refused !== null || command.takenAt === null || !Array.isArray(answers)) continue;
     const shown = redactedOutputWhole(answers, values);
@@ -99,7 +107,7 @@ function withQuestionAnswers(rows: TimelineEvent[], commands: readonly Command[]
     const places = answers.reduce((most: number, one: { question?: unknown } | null) => Math.max(most, Number(one?.question) + 1 || 1), 1);
     byRequest.set(commandRequest(command.id), { places, shown: Array.isArray(shown) ? shown : undefined });
   }
-  if (!byRequest.size && !marked.size) return rows;
+  if (!byRequest.size && !marked.size && !addedTo.size) return rows;
   const requests = requestsOf(records);
   const requestOf = (row: TimelineEvent) => requests.get(Number(row.id.split(":")[1]));
   const ofRequest = new Map<string, number>();
@@ -107,11 +115,21 @@ function withQuestionAnswers(rows: TimelineEvent[], commands: readonly Command[]
     const request = requestOf(row);
     if (request !== undefined) ofRequest.set(request, of);
   }
-  return rows.map(row => {
-    if (!isMessage(row)) return row;
-    const request = requestOf(row);
+  // What stands after the server's line (the names of files), out of the whole message: the row's own cut may have taken it.
+  const namesAfter = (row: TimelineEvent, { words, added }: { words: string; added: string }): string => {
+    const entry = records.entries.find(one => `${one.conversationId}:${one.id}` === row.id);
+    // As its row was read: a CLI harness keeps a message in a shape of its own.
+    const [shaped] = entry ? piShaped([entry as never]) : [];
+    const whole = withoutPersonDay(redact(textOf(shaped?.model?.[0])));
+    return whole.startsWith(words + added) ? whole.slice(words.length + added.length) : "";
+  };
+  return rows.map(served => {
+    if (!isMessage(served)) return served;
+    const request = requestOf(served);
+    const added = request === undefined ? undefined : addedTo.get(request);
+    const row = !added || served.text === null ? served : { ...served, text: shownMessage(added.words + namesAfter(served, added)) };
     const sent = request === undefined ? undefined : byRequest.get(request);
-    const of = marked.get(row) ?? (request === undefined ? undefined : ofRequest.get(request)) ?? (sent && (asked.get(row) ?? sent.places));
+    const of = marked.get(served) ?? (request === undefined ? undefined : ofRequest.get(request)) ?? (sent && (asked.get(served) ?? sent.places));
     return of === undefined ? row : { ...row, ...(sent?.shown ? { answers: sent.shown } : {}), of };
   });
 }
@@ -203,7 +221,7 @@ async function timelineRowsNow(deps: ServedTimelineDeps, store: Store, runId: st
       // or without (TimelineOptions.holds).
       const costWords = deps.costWords !== false;
       const launch = await launchOf(snapshot, runId);
-      const options = { ...(launch?.deviceAnswers?.includes(LIVE) ? { live: true } : {}), redact, holds, webHolds, held, settled: ended, ended: view ? view.state !== "running" : false, ...(costWords ? {} : { costWords }), ...(deps.deviceAnswers?.length ? { deviceAnswers: deps.deviceAnswers } : {}), ...(calls ? { calls: calls === "inputs" ? { ...wholeCalls, noOutput: true as const } : wholeCalls } : {}) };
+      const options = { ...(offersLive(launch) ? { live: true } : {}), redact, holds, webHolds, held, settled: ended, ended: view ? view.state !== "running" : false, ...(costWords ? {} : { costWords }), deviceAnswers: offeredTo(deps.deviceAnswers, launch && (await launchNow(snapshot, runId, launch, process.env))), ...(calls ? { calls: calls === "inputs" ? { ...wholeCalls, noOutput: true as const } : wholeCalls } : {}) };
       const timeline = await wholeAnswers(snapshot, runId, context, await runTimeline(snapshot, runId, context, options), options, wholeAnswerFor(values), since);
       // A run whose booked spend passed its cap says so, by how much, after its usage row (run-view.ts withOverCap, as main's
       // served Timeline did): at the cap as it stands (a raise taken counts, capNowOf).
@@ -211,7 +229,7 @@ async function timelineRowsNow(deps: ServedTimelineDeps, store: Store, runId: st
       const overCap = capNow === undefined ? timeline : withOverCap(timeline, capNow, { costWords });
       // Each pause at its cap shown as the server's row, and the one it stands at now as its waiting row (withBudgetRows).
       const capped = withBudgetRows(overCap, records.entries as never, { ended });
-      const rows = withApprovalRows(withQuestionAnswers(withAsks(capped), commands, records, values), asksOf(records.entries), answersOf(records.entries, { final }), redact);
+      const rows = withApprovalRows(withQuestionAnswers(withAsks(capped), commands, records, values, redact), asksOf(records.entries), answersOf(records.entries, { final }), redact);
       // A workflow's decisions: their rows among the model nodes' by time, each text shown through the cut set, with as many
       // characters held back from a text stored cut as a held value takes in its widest form (main's decisionShown).
       const receipts = await decisionsOverStore(snapshot, runId, context).catch(() => null);
@@ -266,9 +284,9 @@ async function timelineRowsNow(deps: ServedTimelineDeps, store: Store, runId: st
 
 /** The reads servedTimelineRows' rows are built over, made in the snapshot: the run's row and its revision (its kind and
  *  state, no spend), its journal (read once; runTimeline and wholeAnswers read it again by the same calls, which find it
- *  kept), its command rows, its catalog's pins (runTimeline's runCatalog), its launch, its decisions, its learning end
- *  and learning work, and each trigger its journal names (a firing's own origin, or a marker's). Reads and their decoding
- *  alone: no row is rendered here. */
+ *  kept), its command rows, its catalog's pins (runTimeline's runCatalog), its launch and whether it is on a disk by now,
+ *  its decisions, its learning end and learning work, and each trigger its journal names (a firing's own origin, or a
+ *  marker's). Reads and their decoding alone: no row is rendered here. */
 async function timelineReadsAhead(store: Store, runId: string, context: Context, bookings: boolean): Promise<void> {
   const run = await store.runs.get(runId);
   if (bookings && run && !FINAL_STATES.includes(run.state)) await store.runs.timelineActivity(runId);
@@ -278,7 +296,8 @@ async function timelineReadsAhead(store: Store, runId: string, context: Context,
   await store.commands(runId, 0);
   await store.mcp.pin(runId);
   if (run) await store.agents.revision(run.revisionId);
-  await launchOf(store, runId);
+  const launch = await launchOf(store, runId);
+  if (launch) await launchNow(store, runId, launch, process.env);
   await decisionsOverStore(store, runId, context).catch(() => null);
   await runLearningEnd(store, runId);
   await learningChildrenOf(store.settings, runId);

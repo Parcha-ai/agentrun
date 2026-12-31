@@ -1172,6 +1172,9 @@ export type Run = {
     reason: string;
     refused_at: string;
   }>;
+  computer_silent?: {
+    since: string;
+  };
   approvals?: "ask" | "never";
   last_progress_at?: string | null;
   recordings?: Array<{
@@ -1500,6 +1503,7 @@ export type RunCreateInline = {
   effort?: Effort;
   max_cost_usd?: number;
   quote_id?: string;
+  time_zone?: string;
   host_scope?: {
     source: string;
     kind: string;
@@ -1598,6 +1602,12 @@ export type RunFileList = {
   files: Array<RunFile>;
   complete: boolean;
   truncated: boolean;
+  folder_sync_failed?: {
+    reason: "timeout" | "computer_gone" | "failed";
+    message?: string;
+    at: string | null;
+    left_out?: number;
+  };
 };
 
 export type RunFile = {
@@ -1611,6 +1621,7 @@ export type RunFile = {
 
 export type MessageCreate = {
   content: string;
+  time_zone?: string;
   file_ids?: Array<Id>;
   max_cost_usd?: number;
   after_message_id?: string | null;
@@ -1650,6 +1661,7 @@ export type QuestionAnswerCreate = {
     text?: string;
     note?: string;
   }>;
+  time_zone?: string;
   file_ids?: Array<Id>;
   max_cost_usd?: number;
   after_message_id?: string | null;
@@ -1699,6 +1711,7 @@ export type RunCreate = {
   effort?: Effort;
   max_cost_usd?: number;
   quote_id?: string;
+  time_zone?: string;
   host_scope?: {
     source: string;
     kind: string;
@@ -2245,6 +2258,7 @@ export type Features = {
     answer: boolean;
     follow_up: boolean;
     steer_workflow_runs: boolean;
+    time_zone?: boolean;
     revision?: boolean;
     files?: boolean;
     durable_after_message?: boolean;
@@ -2291,6 +2305,7 @@ export type Features = {
   learning?: "on" | "off";
   caller?: boolean;
   caller_revoke?: boolean;
+  computer_silent?: boolean;
   model_key_spent_wait?: boolean;
   replay_only?: boolean;
   tool_quotas?: boolean;
@@ -2412,6 +2427,7 @@ export type Features = {
     public_url?: boolean;
   };
   launch_hook?: boolean;
+  launch_hook_news?: true;
   email?: {
     mode: "account" | "host";
   };
@@ -3334,6 +3350,7 @@ export interface ListRunsParams {
   cursor?: string;
   status?: "queued" | "working" | "paused" | "input_required" | "completed" | "failed" | "cancelled";
   scope?: "active" | "review" | "needs_person";
+  failed_since?: string;
   label?: string;
 }
 export type ListRunsResponse = RunList;
@@ -7571,6 +7588,7 @@ export interface ListAllRunsParams {
   revision?: string;
   status?: "queued" | "working" | "paused" | "input_required" | "completed" | "failed" | "cancelled";
   scope?: "active" | "review" | "needs_person";
+  failed_since?: string;
   archived?: boolean;
   label?: string;
   source?: string;
@@ -10482,7 +10500,7 @@ export const OPERATIONS: Readonly<Record<string, Operation>> = {
   resolveSourceSync: {"method":"POST","path":"/agents/{agent_id}/source/resolve","pathParams":["agent_id"],"multiSegment":[],"query":[],"headers":[],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
   restoreLearningFile: {"method":"POST","path":"/agents/{agent_id}/learning/files/{file}/restore","pathParams":["agent_id","file"],"multiSegment":[],"query":[],"headers":["If-Match"],"body":{"required":true,"types":["application/json"]},"answer":"text","secret":false,"publicFields":[],"tagged":true},
   reviewSourceProject: {"method":"POST","path":"/agents/{agent_id}/source/project-review","pathParams":["agent_id"],"multiSegment":[],"query":[],"headers":[],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
-  listRuns: {"method":"GET","path":"/agents/{agent_id}/runs","pathParams":["agent_id"],"multiSegment":[],"query":["limit","cursor","status","scope","label"],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
+  listRuns: {"method":"GET","path":"/agents/{agent_id}/runs","pathParams":["agent_id"],"multiSegment":[],"query":["limit","cursor","status","scope","failed_since","label"],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   setSourceSync: {"method":"PATCH","path":"/agents/{agent_id}/source","pathParams":["agent_id"],"multiSegment":[],"query":[],"headers":[],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
   startLearnedWorkflowReplay: {"method":"POST","path":"/agents/{agent_id}/learning/workflows/{name}/revisions/{digest}/replays","pathParams":["agent_id","name","digest"],"multiSegment":[],"query":[],"headers":[],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
   unarchiveAgent: {"method":"POST","path":"/agents/{agent_id}/unarchive","pathParams":["agent_id"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
@@ -10655,7 +10673,7 @@ export const OPERATIONS: Readonly<Record<string, Operation>> = {
   handBackRunComputer: {"method":"POST","path":"/runs/{run_id}/computer/hand-back","pathParams":["run_id"],"multiSegment":[],"query":[],"headers":[],"body":{"required":false,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
   getRunLearning: {"method":"GET","path":"/runs/{run_id}/learning","pathParams":["run_id"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   getRunLearningDiff: {"method":"GET","path":"/runs/{run_id}/learning/diff","pathParams":["run_id"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
-  listAllRuns: {"method":"GET","path":"/runs","pathParams":[],"multiSegment":[],"query":["limit","cursor","agent","revision","status","scope","archived","label","source","from","to","model","view","spend"],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
+  listAllRuns: {"method":"GET","path":"/runs","pathParams":[],"multiSegment":[],"query":["limit","cursor","agent","revision","status","scope","failed_since","archived","label","source","from","to","model","view","spend"],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   sendMessage: {"method":"POST","path":"/runs/{run_id}/messages","pathParams":["run_id"],"multiSegment":[],"query":[],"headers":["Idempotency-Key"],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
   pauseRun: {"method":"POST","path":"/runs/{run_id}/pause","pathParams":["run_id"],"multiSegment":[],"query":[],"headers":["Idempotency-Key"],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   raiseRunCap: {"method":"PATCH","path":"/runs/{run_id}","pathParams":["run_id"],"multiSegment":[],"query":[],"headers":[],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},

@@ -12,7 +12,7 @@ import { join } from "node:path";
 import { after, test } from "node:test";
 import { configure, defineExtension, defineTool } from "@earendil-works/pi-durable";
 import { closeOpenSessions, hostTools, MODEL, scriptedOrigin } from "./conformance-pi-adapter.mjs";
-import { sleep, STEADY_LEASE, until } from "./runner-support.mjs";
+import { runsOfLoops, sleep, STEADY_LEASE, until } from "./runner-support.mjs";
 
 const { startRunner } = await import("../dist/runner/runner.js");
 const { createAdapterLoop } = await import("../dist/runner/adapter-loop.js");
@@ -114,11 +114,16 @@ async function wrapRun(t, { capUsd, hold, billed, fetch, tools, onLedger, model,
   const server = await openSqliteStore({ dataDir: dir, role: "server" });
   const store = await openSqliteStore({ dataDir: dir, role: "runner" });
   let runner;
+  const runs = runsOfLoops();
   t.after(async () => {
     await runner?.close();
-    await store.close().catch(() => {});
-    await server.close().catch(() => {});
-    rmSync(dir, { recursive: true, force: true });
+    try {
+      await runs.ended();
+    } finally {
+      await store.close().catch(() => {});
+      await server.close().catch(() => {});
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
   await server.agents.create({ id: "agent-1", name: "Wrap" }, { id: "rev-1", kind: "agentic", body: {} });
   await server.runs.create({ id: "run-1", agentId: "agent-1", revisionId: "rev-1" });
@@ -132,7 +137,7 @@ async function wrapRun(t, { capUsd, hold, billed, fetch, tools, onLedger, model,
     hooks: hooks ?? quiet,
     gate: () => "allow",
   }), { restartLimit: MAX_RESTARTS });
-  runner = startRunner({ store, createLoop: loop, name: "runner-a", ...TIMING });
+  runner = startRunner({ store, createLoop: runs.of(loop), name: "runner-a", ...TIMING });
   const row = await until(async () => {
     const now = await server.runs.get("run-1");
     return now.state !== "running" && now.state !== "queued" && now.runner === null && now;
@@ -646,12 +651,18 @@ test("the wrap-up holds across a claim moved to another runner: it is read from 
   const runnerStores = [await openSqliteStore({ dataDir: dir, role: "runner", now }), await openSqliteStore({ dataDir: dir, role: "runner", now })];
   const runners = [];
   const { tools, ran, letSlowGo, slowStarted } = suiteTools();
+  const runs = runsOfLoops();
   t.after(async () => {
+    // A killed runner's run ends once the call it waits on is over.
     letSlowGo();
     for (const runner of runners) await runner.close().catch(() => {});
-    for (const each of runnerStores) await each.close().catch(() => {});
-    await server.close().catch(() => {});
-    rmSync(dir, { recursive: true, force: true });
+    try {
+      await runs.ended();
+    } finally {
+      for (const each of runnerStores) await each.close().catch(() => {});
+      await server.close().catch(() => {});
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
   await server.agents.create({ id: "agent-1", name: "Wrap" }, { id: "rev-1", kind: "agentic", body: {} });
   await server.runs.create({ id: "run-1", agentId: "agent-1", revisionId: "rev-1" });
@@ -670,13 +681,13 @@ test("the wrap-up holds across a claim moved to another runner: it is read from 
   // once the stores' clock passes the first's claim. On a short real lease a stall lost the first runner its claim while a
   // request was out: it took the run again and booked that request cut at its hold, the run's records reached the wrap-up
   // before slow was asked, slow never started, and a wait on it with no bound hung to the suite's timeout.
-  runners.push(startRunner({ store: runnerStores[0], createLoop: loop, name: "runner-a", ...TIMING }));
+  runners.push(startRunner({ store: runnerStores[0], createLoop: runs.of(loop), name: "runner-a", ...TIMING }));
   let slowOut = false;
   void slowStarted.then(() => (slowOut = true));
   await until(() => slowOut, "the first runner started slow", 20_000);
   runners[0].kill();
   clock.skewMs += STEADY_LEASE.leaseMs * 2;
-  runners.push(startRunner({ store: runnerStores[1], createLoop: loop, name: "runner-b", ...TIMING }));
+  runners.push(startRunner({ store: runnerStores[1], createLoop: runs.of(loop), name: "runner-b", ...TIMING }));
   await until(async () => (await server.runs.get("run-1")).runner === "runner-b", "the second runner took the run", 10_000);
   letSlowGo();
   let row;

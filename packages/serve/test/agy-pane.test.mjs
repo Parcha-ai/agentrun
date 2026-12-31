@@ -743,6 +743,12 @@ test("an agy pane's prompt the run's cap refuses is answered in the cap's words,
   );
 });
 
+test("an agy pane adds no raise command to a refusal that names no sum", () => {
+  const words = "Not sent: the next step doesn't fit what this run may still spend.";
+  const message = "spend_cap_reached (out of budget): " + words;
+  assert.equal(agyCapWords("run-agy-cap", { message, figures: { spentUsd: 0.44, needsUsd: 0.63, leastCapUsd: 1.07 } }), "agentrun: " + words);
+});
+
 test("the pinned agy shows a prompt the run's cap refuses in plain words, never inside its error frame, and the next prompt is asked again", { skip, timeout: 300_000 }, async (t) => {
   const root = scratch(t, "agy-cap-box");
   const base = scratch(t, "agy-cap");
@@ -953,4 +959,21 @@ test("the pinned agy's title request, sent with the first prompt beside its turn
     assert.ok(measured >= counted && measured - counted < 1_000, `${what}: measured ${measured} beside the words, counted ${counted}`);
   }
   await leave();
+});
+
+test("a pane shows the host's raise alone even when it equals the server minimum", async () => {
+  const { memorySessionStore } = await import("../../run-adapters/dist/testing.js");
+  const { runCap } = await import("../../run-adapters/dist/kernel/cap/index.js");
+  for (const rate of [1, 2]) {
+    const cap = runCap({
+      sessions: memorySessionStore(), capUsd: () => 0.05, refusalMoney: async () => ({ host: true, most: 0.05 * rate, rate }),
+      modelOf: () => ({ id: "m", api: "openai", price: { input: 1, output: 0 }, outputCeiling: 1024 }),
+    });
+    const answer = await cap.before({ key: "pane", turn: 1, model: "m", inputTokensMax: 100_000, outputTokensAsked: 1024 });
+    assert.equal(answer.figures.leastCapUsd, 0.10);
+    const words = agyCapWords("run-agy-cap", { ...answer, message: answer.refuse });
+    assert.equal(words, rate === 1
+      ? "agentrun: Not sent: the next step needs at least $0.10, and this run's cap is $0.05. Raise the cap to at least $0.10 to continue."
+      : "agentrun: Not sent: the next step needs at least $0.20, and this run's cap is $0.10. Raise the cap to at least $0.20 to continue.");
+  }
 });

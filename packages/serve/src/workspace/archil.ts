@@ -603,16 +603,18 @@ class ArchilWorkspace implements Workspace {
 
   /** Everything under `dir`, flat: the disk's recursive listing of its prefix, a page (up to 1,000 keys) a call, so a
    *  folder of many folders is a few calls, not one a folder. A folder is its own entry where the disk keeps its key
-   *  ("<key>/"). `after` is the disk's start-after, so a caller passing a folder by starts the next listing past it. */
-  async *listDeep(dir: string, { after }: { readonly after?: string } = {}): AsyncGenerator<readonly Entry[]> {
+   *  ("<key>/"). `after` is the disk's start-after, so a caller passing a folder by starts the next listing past it.
+   *  With `shallow`, the listing is by "/": `dir`'s own files and folders, so what is in a folder costs no page. */
+  async *listDeep(dir: string, { after, shallow }: { readonly after?: string; readonly shallow?: boolean } = {}): AsyncGenerator<readonly Entry[]> {
     const rel = relativeSegments(dir).join("/");
     const prefix = `${this.#key(rel)}/`;
     let token: string | undefined;
     const seen = new Set<string>();
+    const folders = new Set<string>();
     do {
       let page: ArchilListPage;
       try {
-        page = await this.#disk.listPage(prefix, { recursive: true, ...(token !== undefined ? { token } : after !== undefined ? { startAfter: `${prefix}${after}` } : {}) });
+        page = await this.#disk.listPage(prefix, { recursive: !shallow, ...(token !== undefined ? { token } : after !== undefined ? { startAfter: `${prefix}${after}` } : {}) });
       } catch (error) {
         throw this.#failed(error, rel, "list");
       }
@@ -621,6 +623,16 @@ class ArchilWorkspace implements Workspace {
         if (!key.startsWith(prefix) || key === prefix) continue;
         const name = key.slice(prefix.length);
         entries.push(name.endsWith("/") ? { name: name.slice(0, -1), kind: "dir", size: 0, mtimeMs: mtimeMs ?? 0 } : { name, kind: "file", size, mtimeMs: mtimeMs ?? 0 });
+      }
+      if (shallow) {
+        for (const common of page.commonPrefixes) {
+          const name = common.slice(prefix.length).replace(/\/$/, "");
+          if (name !== "" && !folders.has(name)) entries.push({ name, kind: "dir", size: 0, mtimeMs: 0 });
+          folders.add(name);
+        }
+        // A page's files and folders come apart: put back in key order.
+        const key = (entry: Entry) => (entry.kind === "dir" ? `${entry.name}/` : entry.name);
+        entries.sort((a, b) => Buffer.compare(Buffer.from(key(a)), Buffer.from(key(b))));
       }
       yield entries;
       token = page.next;

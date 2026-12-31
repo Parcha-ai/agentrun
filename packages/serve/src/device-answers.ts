@@ -2,7 +2,8 @@
 // may ask for (`wants`) and an answer hands over (`given`). Off by default. The server alone reads the setting: it keeps
 // the kinds on each run it starts, so the run's tool names them on every claim, and it shows and takes only those that
 // are on now. A question that wants something can always be answered in words, so a client that knows none of this can too.
-import { DEVICE_KINDS, type DeviceKind, LIVE, type Offer } from "./device-kinds/index.js";
+import { DEVICE_KINDS, type DeviceKind, LIVE, type Offer, stays, TOLD } from "./device-kinds/index.js";
+import type { RunLaunch } from "./run-launch.js";
 
 export const DEVICE_ANSWERS_ENV = "AGENTRUN_DEVICE_ANSWERS";
 /** A place shared while the agent works (live-place.ts): 1 on; unset, empty or 0 off. */
@@ -25,6 +26,21 @@ export function deviceAnswersFrom(text: string | undefined): readonly DeviceKind
 export const offersOf = (value: unknown): readonly Offer[] => {
   const kinds = deviceKindsOf(value);
   return kinds.includes("location") && (value as unknown[]).includes(LIVE) ? [...kinds, LIVE] : kinds;
+};
+
+type Offered = Pick<RunLaunch, "deviceAnswers" | "toldAnswers">;
+/** What a run was started with: its kinds, and with TOLD those the person is told of files with. */
+export const offersOfRun = ({ deviceAnswers = [], toldAnswers = [] }: Offered): readonly Offer[] =>
+  toldAnswers.length ? [...deviceAnswers, ...toldAnswers, TOLD] : deviceAnswers;
+/** Whether a run's questions may ask for the person's place while it works. */
+export const offersLive = (launch: Offered | undefined): boolean => launch !== undefined && offersOfRun(launch).includes(LIVE);
+
+/** What a run's questions may ask for on a server that offers `server`: what the run was started with (`launch`), and no
+ *  more. A launch that does not say was offered nothing, or is from before launches said so: whether its files outlast it
+ *  is not known, so it asks for nothing that stays with it. */
+export const offeredTo = (server: readonly Offer[] | undefined, launch: Offered | undefined): readonly Offer[] => {
+  if (!launch?.deviceAnswers && !launch?.toldAnswers) return (server ?? []).filter((offer) => !stays(offer));
+  return offersOfRun(launch).filter((offer) => offer === TOLD || server?.includes(offer));
 };
 
 /** Whether the operator turned the live place on. Throws, in words that name both settings, where it can't be. */

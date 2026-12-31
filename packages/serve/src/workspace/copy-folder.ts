@@ -4,11 +4,11 @@
 // stay links, whatever they point at, and are never followed; empty folders and modes are kept. The copy says nothing
 // of being finished: whoever calls it keeps that mark, written last (runner/earlier-folder.ts).
 import { createHash, randomUUID } from "node:crypto";
-import { constants } from "node:fs";
-import { chmod, lstat, mkdir, open, readdir, readlink, rename, rm, rmdir, symlink } from "node:fs/promises";
-import { dirname, join } from "node:path";
+import { constants, type Stats } from "node:fs";
+import { chmod, lstat, open, readdir, readlink, rename, rm, rmdir, symlink } from "node:fs/promises";
 import { setTimeout as sleep } from "node:timers/promises";
 import type { FolderMeta, Result } from "@parcha/agentrun-computer";
+import { foldersOf } from "./local.js";
 import type { FolderStore, StoredEntry } from "./synced-folder.js";
 
 /** What the copy may do with the folder it reads. */
@@ -148,16 +148,27 @@ export async function copyFolder(from: FolderSource, to: FolderTarget, { leave =
 }
 
 const READ_BYTES = 256 * 1024;
+/** The folder of entry `path` ("" for the root), and its name there. */
+const parentOf = (path: string): string => path.slice(0, Math.max(0, path.lastIndexOf("/")));
+const nameOf = (path: string): string => path.slice(path.lastIndexOf("/") + 1);
 const FILE_MODE = 0o644;
 const DIR_MODE = 0o755;
 
 /** A folder of this machine as a FolderStore: its modes and links are the folder's own. A link is read as the link it is
  *  and never followed: a file is opened with O_NOFOLLOW. What is neither a file, a folder nor a link is passed by. */
-export function localFolderStore(root: string): FolderSource & FolderTarget {
+export function localFolderStore(root: string, under?: string): FolderSource & FolderTarget {
+  // Each folder reached name by name from the root (and the root from `under`), and held while something in it is done.
+  const folders = foldersOf(root, under === undefined ? {} : { under });
+  /** `fn` given entry `path`, by a name that stays its folder's while it runs. */
+  const at = <T>(path: string, fn: (entry: string) => Promise<T>, make = false): Promise<T> => folders.inFolder(parentOf(path), (dir) => fn(dir.at(nameOf(path))), make);
   async function* walk(dir: string): AsyncGenerator<{ path: string; type: "file" | "dir" | "link"; size: number; mode: number }> {
-    for (const name of (await readdir(join(root, dir))).sort()) {
+    const names = await folders.inFolder(dir, async ({ self, at: entry }) => {
+      const found: (readonly [string, Stats])[] = [];
+      for (const name of (await readdir(self)).sort()) found.push([name, await lstat(entry(name))]);
+      return found;
+    });
+    for (const [name, at] of names) {
       const path = dir ? `${dir}/${name}` : name;
-      const at = await lstat(join(root, path));
       const mode = at.mode & 0o777;
       if (at.isSymbolicLink()) yield { path, type: "link", size: 0, mode };
       else if (at.isFile()) yield { path, type: "file", size: at.size, mode };
@@ -167,6 +178,11 @@ export function localFolderStore(root: string): FolderSource & FolderTarget {
       }
     }
   }
+  /** The mode set on what was listed there, opened through no link. */
+  const setMode = (path: string, mode: number): Promise<void> => at(path, async (entry) => {
+    const file = await open(entry, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    try { await file.chmod(mode); } finally { await file.close(); }
+  });
   const wrote = async (work: () => Promise<unknown>): Promise<Result<void>> => {
     try {
       await work();
@@ -180,7 +196,7 @@ export function localFolderStore(root: string): FolderSource & FolderTarget {
       for await (const { path, type, size } of walk("")) if (type !== "link") yield { path, type, size };
     },
     async *read(path, size, signal) {
-      const file = await open(join(root, path), constants.O_RDONLY | constants.O_NOFOLLOW);
+      const file = await at(path, (entry) => open(entry, constants.O_RDONLY | constants.O_NOFOLLOW));
       try {
         // Read a chunk at a time by hand: a signal that ends between two chunks is thrown here, where a stream's own error
         // could reach nobody.
@@ -199,15 +215,13 @@ export function localFolderStore(root: string): FolderSource & FolderTarget {
       const modes: Record<string, number> = {};
       const links: Record<string, string> = {};
       for await (const { path, type, mode } of walk("")) {
-        if (type === "link") links[path] = await readlink(join(root, path));
+        if (type === "link") links[path] = await at(path, (entry) => readlink(entry));
         else if (mode !== (type === "dir" ? DIR_MODE : FILE_MODE)) modes[path] = mode;
       }
       return { modes, links };
     },
-    putStream: (path, size, chunks) => wrote(async () => {
-      const at = join(root, path);
-      await mkdir(dirname(at), { recursive: true, mode: DIR_MODE });
-      const part = join(dirname(at), `.agentrun-copy-${randomUUID()}`);
+    putStream: (path, size, chunks) => wrote(() => folders.inFolder(parentOf(path), async (dir) => {
+      const part = dir.at(`.agentrun-copy-${randomUUID()}`);
       try {
         const file = await open(part, "wx", 0o600);
         try {
@@ -222,48 +236,68 @@ export function localFolderStore(root: string): FolderSource & FolderTarget {
         } finally {
           await file.close();
         }
-        await rename(part, at);
+        await rename(part, dir.at(nameOf(path)));
       } catch (error) {
         await rm(part, { force: true });
         throw error;
       }
-    }),
-    mkdir: (path) => wrote(() => mkdir(join(root, path), { recursive: true, mode: DIR_MODE })),
+    }, true)),
+    mkdir: (path) => wrote(() => folders.inFolder(path, async () => {}, true)),
     // The folders' modes last, the deepest first: one its owner may not write is no hindrance to what goes in it.
     meta: (meta) => wrote(async () => {
       for (const [path, target] of Object.entries(meta.links)) {
-        const at = join(root, path);
-        await mkdir(dirname(at), { recursive: true, mode: DIR_MODE });
-        await rm(at, { force: true });
-        await symlink(target, at);
+        await at(path, async (entry) => {
+          await rm(entry, { force: true });
+          await symlink(target, entry);
+        }, true);
       }
       const dirs: string[] = [];
       for await (const { path, type, mode } of walk("")) {
         const want = meta.modes[path] ?? (type === "dir" ? DIR_MODE : FILE_MODE);
         if (type === "link" || mode === want) continue;
         if (type === "dir") dirs.push(path);
-        else if (meta.modes[path] !== undefined) await chmod(join(root, path), want);
+        else if (meta.modes[path] !== undefined) await setMode(path, want);
       }
-      for (const path of dirs.reverse()) await chmod(join(root, path), meta.modes[path] ?? DIR_MODE);
+      for (const path of dirs.reverse()) await setMode(path, meta.modes[path] ?? DIR_MODE);
     }),
   };
 }
 
+/** Folder `at`, which its owner may not read, made one that may be, through no link: held by an open that needs no right
+ *  to it (Linux's O_PATH), its mode changed by that handle's own name. Elsewhere by its path. */
+async function madeEnterable(at: string): Promise<void> {
+  if (process.platform !== "linux") return chmod(at, 0o700);
+  const O_PATH = 0o10000000;
+  const held = await open(at, O_PATH | constants.O_DIRECTORY | constants.O_NOFOLLOW);
+  try { await chmod(`/proc/self/fd/${held.fd}`, 0o700); } finally { await held.close(); }
+}
+
 /** Empties `root` of what a copy that ended part way left in it, all but `own` (CopyFolderOptions.own) and the folders
- *  above it: links are removed, never followed. */
-export async function clearLocalCopy(root: string, own: ReadonlySet<string>): Promise<void> {
-  const clear = async (dir: string): Promise<void> => {
-    for (const name of await readdir(join(root, dir))) {
+ *  above it: links are removed, never followed. `under`: localFolderStore's. */
+export async function clearLocalCopy(root: string, own: ReadonlySet<string>, under?: string): Promise<void> {
+  const folders = foldersOf(root, under === undefined ? {} : { under });
+  const clear = (dir: string): Promise<void> => folders.inFolder(dir, async ({ self, at: entry }) => {
+    for (const name of await readdir(self)) {
       const path = dir ? `${dir}/${name}` : name;
-      const at = join(root, path);
+      const at = entry(name);
       if ((await lstat(at)).isDirectory()) {
-        await chmod(at, 0o700);
-        await clear(path);
-        if (own.has(`${path}/`)) await chmod(at, DIR_MODE);
-        else await rmdir(at);
+        // Held by its own handle: its mode is changed on what was opened, through no link.
+        const folder = await open(at, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW).catch(async (error: NodeJS.ErrnoException) => {
+          if (error.code !== "EACCES") throw error;
+          await madeEnterable(at);
+          return open(at, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
+        });
+        try {
+          await folder.chmod(0o700);
+          await clear(path);
+          if (own.has(`${path}/`)) await folder.chmod(DIR_MODE);
+          else await rmdir(at);
+        } finally {
+          await folder.close();
+        }
       } else if (!own.has(path)) await rm(at, { force: true });
     }
-  };
+  });
   await clear("");
 }
 

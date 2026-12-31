@@ -925,7 +925,7 @@ test("a question read while the connection is still open: the foot waits for the
   asked = true;
   Object.assign(stand.run, { status: "input_required", pending: PORT });
   await shows(run, "Which port?", 20_000);
-  await sleep(300);
+  await shows(run, "waiting for your answer", 20_000);
   assert.match(await run.term.screen(), /waiting for your answer/);
   say(run, "8080");
   await until(() => stand.seen.messages.length === 1, "the answer");

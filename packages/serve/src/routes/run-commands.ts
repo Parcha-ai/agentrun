@@ -9,7 +9,7 @@ import { BODY_FIELDS, MESSAGE_FIELDS, PASSED_OVER } from "../body-fields.js";
 import { ApiError, type InputIssue, invalid, unsupported } from "../errors.js";
 import { cutHanded, handedSecretValues } from "../handed-values.js";
 import { furtherCut, messageRefusal, UNCHECKED_TEXT } from "../message-check.js";
-import { answerText, answerWords, readAnswers, validateAnswers } from "../question-answers.js";
+import { answerText, answerWords, readAnswers, toldWhereAsked, validateAnswers } from "../question-answers.js";
 import type { Answer as QuestionAnswer } from "../questions.js";
 import { DEFAULT_HARNESS } from "../harness.js";
 import type { createIdempotency } from "../idempotency.js";
@@ -31,6 +31,7 @@ import { endTeam } from "../team-stop.js";
 import { RUN_STOPPED, WAKE_ARCHIVED, WAKE_CANCELLED, WAKE_WORDS, wakeOf } from "../run-wakes.js";
 import { runTeams, runWakes } from "../env-switch.js";
 import { givePlace } from "../given-place.js";
+import { dayWithMessage, takeZone } from "../person-zone.js";
 import { ID, isObject, type Json, unknownFields } from "../validate.js";
 import { workspaceNow } from "../workspace-scope.js";
 
@@ -248,7 +249,8 @@ export function runCommandRoutes<Handed extends Parameters<typeof handedSecretVa
     if (run.kind === "workflow") throw unsupported("messages.steer_workflow_runs", "A workflow run takes no messages here: its workflow runs to its end, or a cancel ends it.");
     // A run on a harness this server does not offer (harness-allow.ts) takes no message: it would start a turn.
     await refuseHarness(run.harness ?? DEFAULT_HARNESS);
-    const sent = await bodyOf(req);
+    const { body: sent, zone } = takeZone(await bodyOf(req));
+    const arrived = new Date();
     const { body, handed } = handedLaunchSecrets(sent, handedBy(req));
     // The host's message for a firing the launch hook handed it (triggers.ts handedMessage): the firing is its key, so
     // it takes no Idempotency-Key, and it is the trigger's, so it carries no person's words for learning.
@@ -411,7 +413,7 @@ export function runCommandRoutes<Handed extends Parameters<typeof handedSecretVa
         let kept: typeof answers;
         if (structured && questions) {
           const values = [...cutFor, ...(await heldNow())];
-          kept = cutHanded(answers, values);
+          kept = toldWhereAsked(questions, cutHanded(answers, values));
           validateAnswers(now, asked, kept);
           const own = answerWords(kept);
           if (cutHanded(own, values) !== own || (hostText !== undefined && !furtherCut(own, hostText))) throw messageRefusal(UNCHECKED_TEXT)!;
@@ -439,8 +441,9 @@ export function runCommandRoutes<Handed extends Parameters<typeof handedSecretVa
         const settings = shared && liveBy !== undefined ? await liveRows(store, run.id, liveBy, shared, Date.now()) : undefined;
         const alone = kept?.map((one) => (one.given?.live ? { ...one, given: Object.fromEntries(Object.entries(one.given).filter(([name]) => name !== "live")) } : one));
         const unshared = settings && { content: cutHanded(answerText(questions!, alone!), [...cutFor, ...(await heldNow())]), answers: alone! };
+        const personDay = zone === undefined ? undefined : await dayWithMessage(store, run.id, zone, arrived);
         const sent = () => message(store, now, content, {
-          env, by: liveBy,
+          env, by: liveBy, ...(personDay !== undefined ? { personDay } : {}),
           ...(lower ? { lower, beside } : {}),
           ...(files ? { files, beside } : {}),
           ...(secrets.model !== undefined ? { newKey: { beside } } : {}),

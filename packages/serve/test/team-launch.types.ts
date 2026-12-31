@@ -7,14 +7,14 @@ type MustHold =
   | "toolsLeftOut" | "toolQuotas" | "toolSettings" | "browserSends";
 // `egress` has one value, "open", which only widens. A narrower value would be a limit, so it would move to MustHold.
 type NoLimit =
-  | "deviceAnswers" | "heldUsageDigest" | "hostScope" | "turnRates" | "initialTurnId" | "mediaProgram"
+  | "deviceAnswers" | "toldAnswers" | "heldUsageDigest" | "hostScope" | "turnRates" | "initialTurnId" | "mediaProgram"
   | "sdk" | "cli_learning" | "native" | "input" | "operatorSystem" | "title" | "place" | "harness" | "model"
   | "effort" | "onModelKeySpent" | "ownKey" | "capPricing" | "github" | "modelAccess" | "modelAccessMoved"
   | "modelAccessMoves" | "revisionMoves" | "subagentsDefault" | "subagentsOffered" | "plane" | "defaultTools"
   | "approvers" | "documents" | "boxAllow" | "boxAllowSet" | "egress" | "unreadEgress" | "existingComputer"
   | "filesFromRun" | "heldNetwork" | "files" | "filesPlaced" | "sourceProject" | "learning" | "workflowFirst"
   | "replay" | "audit" | "trigger" | "caller" | "inputOrigin" | "followUp" | "archilDisk" | "hold" | "pane"
-  | "paneName" | "paneMcpPin" | "paneDiskRegion";
+  | "paneName" | "paneMcpPin" | "paneDiskRegion" | "personDay";
 
 type Classified<Field extends MustHold | NoLimit> = Field;
 export type TeamLaunchFields = Classified<keyof RunLaunch>;

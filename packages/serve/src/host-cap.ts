@@ -1,11 +1,10 @@
 // A host may keep its runs' budgets in dollars of its own. The run's cap here is then the host's arithmetic, not the sum
 // a person named. `host_cap` (RunCreate, PATCH /runs/{run_id}) says that sum, and what one of this server's dollars counts
-// as in the host's, for the words and sums of the team tool alone: no admission, key, booking or bill reads it, and no
-// read or refusal gives it back.
+// as in the host's. The team tool and cap refusal words use it. Admission, bookings and pause figures keep their units.
 import type { InputIssue } from "./errors.js";
 import type { RunLimits } from "./run-limits.js";
 import { isObject, type Json } from "./validate.js";
-import { followUpOf } from "@parcha/agentrun-kernel/kernel/cap";
+import { followUpOf, hostRefusal, type RefusalFigures, type RefusalMoney } from "@parcha/agentrun-kernel/kernel/cap";
 
 /** The cap as the run's person named it, `none` when they named none; and the host's dollars one of this server's is. */
 export type HostCap = { readonly usd: number | "none"; readonly rate: number };
@@ -33,7 +32,7 @@ export function hostCapIssues(value: unknown, capUsd: number | undefined, limits
 /** What a run may spend and how its spending is counted, in the dollars its person reads. `most`: none without a cap.
  *  `rate`: what one dollar of booked cost counts as. `host`: its host said so (host_cap). `may`: once a raise came without
  *  host_cap, what the run's cap here lets it spend, counted so; more than `most` where that was not raised with it. */
-export type RunMoney = { readonly most?: number; readonly rate: number; readonly host?: true; readonly may?: number };
+export type RunMoney = RefusalMoney;
 
 /** A run's money as it stands: its launch's, then each raise and each lower cap a message set, in the order written. A
  *  raise without host_cap leaves the host's last one standing, and the rate never falls, so what was spent before a
@@ -62,6 +61,24 @@ export function moneyOf(
   // Under limits.rates the cap is the host's dollars, so what was spent is counted in them too, at the highest rate.
   const rates = Object.values(launch?.limits?.rates ?? {});
   return { ...(cap === undefined ? {} : { most: cap }), rate: rates.length ? Math.max(...rates) : 1 };
+}
+
+/** Read the launch and command history only when wording a refusal. A raise can be the first to send host_cap. */
+export const refusalMoney = (launch: Parameters<typeof moneyOf>[0], store: Pick<import("./store/store.js").Store, "commands">, runId: string) =>
+  async (): Promise<RunMoney> => {
+    let commands;
+    try {
+      commands = await store.commands(runId, 0);
+    } catch {
+      // A raise may have introduced host dollars. Keep the refusal and its figures, but quote no amounts.
+      return { host: true, rate: 1 };
+    }
+    return moneyOf(launch, commands);
+  };
+
+/** A paid refusal made outside the kernel's runCap, including a pause restated after other calls settled. */
+export function saidInMoney(refusal: { text: string; figures: RefusalFigures }, view?: RunMoney): { text: string; figures: RefusalFigures; unraised?: string } {
+  return view?.host ? { ...hostRefusal(refusal.figures, view), figures: refusal.figures } : refusal;
 }
 
 /** To whole cents, a sum that is a cent but for its last binary digits read as that cent. */

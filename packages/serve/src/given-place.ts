@@ -18,7 +18,7 @@ async function marked(store: Pick<Store, "settings">, runId: string): Promise<De
 }
 
 /** Run `runId`, the leads over it, then every other run under the topmost one. */
-async function* teamOf(store: Workers, runId: string): AsyncGenerator<string> {
+export async function* teamOf(store: Workers, runId: string): AsyncGenerator<string> {
   let top = runId;
   const seen = new Set<string>();
   while (!seen.has(top)) {

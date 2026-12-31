@@ -1,7 +1,7 @@
 // A capped run whose process is replaced in the middle of a turn. The new process's first request is bounded by the last
 // recorded bill, so the run goes on to its end under its cap, never resting far below it on the request's bytes. The
-// Claude harness that takes a turn up puts its "[Recovery]" words into the system prompt, so that request is not the
-// recorded one under the same fields; Codex adds its words to the conversation, so its request is. The real pinned CLIs
+// harness that takes a turn up adds its "[Recovery]" words to the end of the conversation, so that request is the recorded
+// one and what came since, and the provider's cache still holds it. The real pinned CLIs
 // behind the session's own proxy; each provider is a local fake that counts nothing (a gateway) and bills a quarter of a
 // token per character. No network.
 import assert from "node:assert/strict";
@@ -15,12 +15,16 @@ import { fakeAnthropic } from "@parcha/agentrun-harness-claude/testing";
 import { findCodex } from "../../run-adapters-codex/dist/binary.js";
 import { cap, quiet, sleep, STEADY } from "./adapter-pi-cap-support.mjs";
 import { closeOpenSessions, hostTools } from "./conformance-pi-adapter.mjs";
+import { runsOfLoops } from "./runner-support.mjs";
 
+const { BACKGROUND_CONTEXT } = await import("@earendil-works/chord/context");
 const { openSqliteStore } = await import("../dist/store/index.js");
 const { startRunner } = await import("../dist/runner/runner.js");
 const { createAdapterLoop } = await import("../dist/runner/adapter-loop.js");
 const { MAX_RESTARTS } = await import("../dist/runner/conformance/harness.js");
 const { sendCommand } = await import("../dist/runner/commands.js");
+const { viewOverStore } = await import("../dist/store-view.js");
+const { servedTimelineRows } = await import("../dist/run-timeline-served.js");
 
 const required = process.env.AGENTRUN_CLAUDE_AGENT_REQUIRE_BINARY === "1";
 let problem;
@@ -47,7 +51,7 @@ const PROGRAMS = {
       const fake = await fakeAnthropic({
         reply: async (request) => ((await next(JSON.stringify(request.messages).match(/"type":"tool_use"/g)?.length ?? 0)) ? { tool: { name: "mcp__hands__read", input: {} } } : { text: "all read" }),
         usage: (request) => {
-          const { whole, read } = bill(request.text, JSON.stringify(request.body.system));
+          const { whole, read } = bill(request.text, JSON.stringify(request.body.messages), request.body);
           return { input_tokens: 0, cache_read_input_tokens: read, cache_creation_input_tokens: whole - read, output_tokens: 200 };
         },
       });
@@ -95,14 +99,20 @@ async function replaced(t, program, { during = "tool", capUsd, again = false, lo
   let atLoss = loss();
   const reads = again ? 4 : 3;
   let provider;
+  const runs = runsOfLoops();
   t.after(async () => {
     release();
     for (const runner of runners) await runner.close().catch(() => {});
     await closeOpenSessions();
-    for (const store of stores) await store.close().catch(() => {});
-    await server.close().catch(() => {});
+    // A killed runner's run ends once the request it waits on is gone.
     await provider?.close();
-    rmSync(dir, { recursive: true, force: true });
+    try {
+      await runs.ended();
+    } finally {
+      for (const store of stores) await store.close().catch(() => {});
+      await server.close().catch(() => {});
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
   let holding = false;
   let cached = 0;
@@ -117,12 +127,12 @@ async function replaced(t, program, { during = "tool", capUsd, again = false, lo
       }
       return false;
     },
-    (text, prompt) => {
+    (text, prompt, body) => {
       const whole = Math.ceil(text.length / 4);
       // A replaced process's first request: all of it newly written to the cache.
       const read = bills.at(-1)?.generation === generation ? Math.min(cached, whole) : 0;
       cached = whole;
-      bills.push({ generation, whole, bytes: Buffer.byteLength(text), prompt });
+      bills.push({ generation, whole, read, bytes: Buffer.byteLength(text), prompt, body });
       return { whole, read };
     },
   );
@@ -152,7 +162,7 @@ async function replaced(t, program, { during = "tool", capUsd, again = false, lo
     cap: { get capUsd() { return limit; }, park: (refusal) => cap.parkOf(refusal, limit), checkRaise: cap.checkRaise, followUpOf: cap.followUpOf },
     runCap: { capUsd: () => limit, modelOf: () => PROGRAMS[program].model, judged: (request, answer) => void asked.push({ request, answer, generation }) },
   }), { restartLimit: MAX_RESTARTS });
-  const start = () => runners.push(startRunner({ store: stores[runners.length], createLoop: loopOf(join(dir, `sessions-${runners.length}`)), name: `runner-${runners.length}`, ...STEADY }));
+  const start = () => runners.push(startRunner({ store: stores[runners.length], createLoop: runs.of(loopOf(join(dir, `sessions-${runners.length}`))), name: `runner-${runners.length}`, ...STEADY }));
   const lose = () => {
     runners.at(-1).kill();
     generation += 1;
@@ -190,7 +200,12 @@ async function replaced(t, program, { during = "tool", capUsd, again = false, lo
     while ((await server.runs.get("run-1")).state === "parked" && Date.now() - from < 10_000) await sleep(20);
     row = await settled();
   }
-  return { row, asked, bills, lines };
+  // What a person is shown of the run, and what a share or an export is made of.
+  const served = JSON.stringify([
+    await viewOverStore(server, "run-1", { origin: "https://run.test", serverSecrets: () => [] }),
+    await servedTimelineRows({ serverSecrets: () => [], keyEnv: () => ({}) }, server, "run-1", BACKGROUND_CONTEXT),
+  ]);
+  return { row, asked, bills, lines, capUsd, served };
 }
 
 /** The first input bound each replaced process gave a request, with the bill of that request. */
@@ -203,6 +218,11 @@ function firstBounds({ bills, lines }) {
 
 function boundedByTheRecord(t, ran, by, processes = 1) {
   assert.equal(ran.row.state, "ended", JSON.stringify(ran.row));
+  const spent = ran.bills.reduce((sum, bill) => sum + price("", { cacheRead: bill.read, cacheWrite: bill.whole - bill.read, output: 200 }), 0);
+  t.diagnostic(`spent ${spent.toFixed(4)} USD of ${ran.capUsd}`);
+  assert.ok(spent <= ran.capUsd, "its cap is not passed");
+  assert.match(ran.served, /was lost/, "the takeover is on its timeline");
+  assert.doesNotMatch(ran.served, /\[Recovery\]|system-reminder/, "the run's page, its share and its export say nothing of the note");
   const first = firstBounds(ran);
   assert.equal(first.length, processes);
   for (const { bound, by: said, bill } of first) {
@@ -214,12 +234,16 @@ function boundedByTheRecord(t, ran, by, processes = 1) {
   }
   for (const one of ran.asked.filter((one) => one.generation > 0 && ran.asked.find((other) => other.generation === one.generation) === one)) {
     assert.equal(one.request.inputTokensCached, undefined, "nothing of it is expected read from the cache");
+    // The provider's cache is gone and all of it is billed as newly written: what was set aside for it covers that.
+    const billed = price("", { cacheWrite: ran.bills.find((bill) => bill.generation === one.generation).whole, output: 200 });
+    t.diagnostic(`held ${one.answer.holdUsd.toFixed(4)} USD, billed ${billed.toFixed(4)} USD`);
+    assert.ok(one.answer.holdUsd >= billed, `held ${one.answer.holdUsd}, billed ${billed}`);
   }
 }
 
 for (const [during, words, capUsd] of [["tool", "while a tool runs", 0.6], ["request", "while a request is open", 0.9]]) {
   test(`Claude: a capped run whose process is replaced ${words} bounds its next request by the last bill and ends under its cap`, { skip, timeout: 90_000 }, async (t) => {
-    boundedByTheRecord(t, await replaced(t, "claude", { during, capUsd }), "recorded_prompt_changed");
+    boundedByTheRecord(t, await replaced(t, "claude", { during, capUsd }), "recorded");
   });
   test(`Codex: a capped run whose process is replaced ${words} bounds its next request by the last bill and ends under its cap`, { skip: codexSkip, timeout: 90_000 }, async (t) => {
     boundedByTheRecord(t, await replaced(t, "codex", { during, capUsd }), "recorded");
@@ -227,7 +251,7 @@ for (const [during, words, capUsd] of [["tool", "while a tool runs", 0.6], ["req
 }
 
 test("Claude: a process replaced a second time in the same turn is bounded by the last bill again", { skip, timeout: 90_000 }, async (t) => {
-  boundedByTheRecord(t, await replaced(t, "claude", { capUsd: 1.2, again: true }), "recorded_prompt_changed", 2);
+  boundedByTheRecord(t, await replaced(t, "claude", { capUsd: 1.2, again: true }), "recorded", 2);
 });
 
 test("Claude: a replaced run that rests for its cap and is raised ends, its requests bounded by the record", { skip, timeout: 90_000 }, async (t) => {
@@ -236,8 +260,26 @@ test("Claude: a replaced run that rests for its cap and is raised ends, its requ
   assert.equal(ran.row.state, "ended", JSON.stringify(ran.row));
   const bounds = ran.lines.filter((line) => /input bound$/.test(line.message) && line.generation === 1);
   t.diagnostic(JSON.stringify(bounds.map(({ bound, by, refused }) => [bound, by, refused ?? false])));
-  // The follow-up of a raise carries no recovery words: its system prompt is the recorded one's.
-  assert.deepEqual(bounds.map(({ by }) => by).slice(0, 2), ["recorded_prompt_changed", "recorded"]);
+  assert.deepEqual(bounds.map(({ by }) => by).slice(0, 2), ["recorded", "recorded"]);
   assert.equal(bounds[0].refused, true);
   assert.ok(bounds[1].bound >= ran.bills.at(-1).whole);
+});
+
+/** What a provider's cache reads of `body` after `before`: the characters the two begin with alike, in the order the cache
+ *  takes them (tools, system, messages), its marks aside. */
+function alike(before, body) {
+  const blocks = (key, value) => (key === "cache_control" ? undefined : key === "content" && typeof value === "string" ? [{ type: "text", text: value }] : value);
+  const [was, now] = [before, body].map(({ tools, system, messages }) => JSON.stringify([tools, system, messages], blocks));
+  let at = 0;
+  while (at < was.length && was[at] === now[at]) at += 1;
+  return { read: at, was: was.length, now: now.length };
+}
+
+test("Claude: the first request of a process that takes a turn up begins with the whole of the last one, so only what came since is billed as new", { skip, timeout: 90_000 }, async (t) => {
+  const { bills } = await replaced(t, "claude", { during: "tool", capUsd: 2 });
+  const at = bills.findIndex((bill) => bill.generation === 1);
+  const { read, was, now } = alike(bills[at - 1].body, bills[at].body);
+  const usd = (cached) => ((cached * RATE.cacheRead + (now - cached) * RATE.cacheWrite) / 4 / 1e6).toFixed(4);
+  t.diagnostic(`last request ${was} characters, the next ${now}, of which ${read} as before: ${usd(read)} USD, and with nothing read ${usd(0)} USD`);
+  assert.ok(read > was * 0.99, `${read} of ${was}`);
 });

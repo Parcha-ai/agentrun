@@ -1,6 +1,7 @@
 // certificate-check, a bundled decision-workflow package: its outcomes, each chosen (template-decision-support.mjs).
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { pdfPrograms, skipIfMissing } from "../../../scripts/test-program.mjs";
 import { scratch, serve, withEnv } from "./support.mjs";
 import { fauxTable, runOf, standIn } from "./template-decision-support.mjs";
 
@@ -10,6 +11,7 @@ import { fauxTable, runOf, standIn } from "./template-decision-support.mjs";
 // its fail line 0.25 and pass line 0.7) takes the second look, which accepts at 0.9 confidence and, at 0.6, under the 0.75
 // gate, sends the page to a person.
 test("certificate-check: clear pages pass or fail on the thresholds, and an unsure one is accepted on a confident second look or goes to a person", { timeout: 240_000 }, async (t) => {
+  if (skipIfMissing(pdfPrograms, t)) return;
   const dir = await scratch(t);
   const clear = { is_certificate: 0.95, looks_altered: 0.1, seal_present: 0.9, signature_present: 0.9, name_consistent: 0.9, date_not_future: 0.9 };
   const fauxJev = fauxTable(dir, {

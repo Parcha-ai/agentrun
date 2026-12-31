@@ -1,14 +1,14 @@
 // A run's video of its computer's screen at its claim (serve/src/workspace/computer-for-claim.ts with computer-record.ts):
 // recorded only where the agent's setting says computer.record: true, through a watch of the recorder's own (beside the
 // live view's, or with no viewer at all), from the claim's attach until its release, the run's end or its park; the claim
-// that resumes a parked run goes on in a new file. The recordings folder is beside the run's work/ folder, never in it.
+// that resumes a parked run goes on in a new file. The recordings folder is in no agent's folder.
 // Every provider is a loopback fake that keeps its computers across claims, and ffmpeg is a stand-in that writes what it
 // reads to its file.
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join, relative } from "node:path";
+import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { after, test } from "node:test";
 import { readBackOf } from "@parcha/agentrun-computer";
@@ -130,13 +130,12 @@ async function until(check, what, ms = 5_000) {
   }
 }
 
-test("the recordings folder is beside the run's work/ folder, never in it", () => {
+test("the recordings folder is in no agent's folder", () => {
   const data = "/data";
   const work = runFolder(data, "a1", "run-1");
   const recordings = recordingsFolder(data, "a1", "run-1");
   assert.match(work, /^\/data\/disk\/agents\/a1-[0-9a-f]+\/runs\/run-1\/work$/);
-  assert.equal(recordings, join(dirname(work), "recordings"), "the same run's folder holds both");
-  assert.ok(relative(work, recordings).startsWith(".."), "not under work/");
+  assert.match(recordings, /^\/data\/recordings\/a1-[0-9a-f]+\/run-1$/);
 });
 
 test("off by default: a desktop or a phone whose setting says no record (or record: false) is never watched for it, and nothing is written", async () => {

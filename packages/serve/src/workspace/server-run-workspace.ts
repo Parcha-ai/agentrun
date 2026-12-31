@@ -14,7 +14,7 @@
 import { lstat } from "node:fs/promises";
 import { agentDiskOf, archilPlacementEnabled, archilRegionsEnabled, type ArchilSettings, loadArchilSettings, runDiskKept } from "../archil-settings.js";
 import { readLaunchBody } from "../run-launch.js";
-import { type Store, StoreLaunchMissing } from "../store/index.js";
+import { type RunRow, type Store, StoreLaunchMissing } from "../store/index.js";
 import type { KeyEnv } from "../key-meta.js";
 import { ArchilClaimRefused } from "./archil-claim.js";
 import { type ArchilDisk, type ArchilDiskOptions, archilDisk } from "./archil-disk.js";
@@ -24,6 +24,7 @@ import type { Processes } from "./attach.js";
 import { type FolderSource, localFolderStore } from "./copy-folder.js";
 import { localWorkspace } from "./local.js";
 import { recordingsKey, runFolder, runKey } from "./paths.js";
+import type { FolderStore } from "./synced-folder.js";
 import type { ProviderTell } from "./provider-error-words.js";
 import { type Workspace, WorkspaceError } from "./workspace.js";
 
@@ -59,7 +60,7 @@ export function readOnlyWorkspace(workspace: Pick<Workspace, "read" | "list" | "
   return {
     read: (path, range) => workspace.read(path, range),
     list: (dir) => workspace.list(dir),
-    ...(listDeep === undefined ? {} : { listDeep: (dir: string, options?: { readonly after?: string }) => listDeep.call(workspace, dir, options) }),
+    ...(listDeep === undefined ? {} : { listDeep: (dir: string, options?: { readonly after?: string; readonly shallow?: boolean }) => listDeep.call(workspace, dir, options) }),
     stat: (path) => workspace.stat(path),
     ...(fileEntry === undefined ? {} : { fileEntry: (path: string) => fileEntry.call(workspace, path) }),
     grep: (pattern, options) => workspace.grep(pattern, options),
@@ -106,7 +107,7 @@ export async function serverRunWorkspace(store: Pick<Store, "runs" | "settings" 
       throw new WorkspaceError("UNAVAILABLE", `the server can't read this run's folder: ${error?.message ?? error}`, { cause: error });
     });
     if (!there?.isDirectory()) return null;
-    workspace = localWorkspace(folder);
+    workspace = localWorkspace(folder, { under: options.data });
   } else {
     const { disk, tell } = await serverDiskOf(store, runId, location!, settings, options);
     // A folder of the file API is there when its parent lists it (the root itself always stats as a folder).
@@ -123,7 +124,7 @@ export async function runFolderSource(store: Pick<Store, "runs" | "settings" | "
   const run = await store.runs.get(runId);
   if (run === undefined || (await serverRunWorkspace(store, runId, options)) === null) return null;
   const settings = await loadArchilSettings(store, options.env);
-  if (settings === undefined) return localFolderStore(runFolder(options.data, run.agentId, runId));
+  if (settings === undefined) return localFolderStore(runFolder(options.data, run.agentId, runId), options.data);
   const location = await diskForRead(store, runId, run.agentId, settings, options.env);
   if (location === undefined) return null;
   const { disk, tell } = await serverDiskOf(store, runId, location, settings, options);
@@ -131,10 +132,20 @@ export async function runFolderSource(store: Pick<Store, "runs" | "settings" | "
   return { entries, read, readMeta };
 }
 
+/** Where run `runId`'s folder is kept on its disk, for the save of a computer kept past the run's end alone;
+ *  undefined where it is on no disk. */
+export async function runFolderStore(store: Pick<Store, "runs" | "settings" | "sealedKeys">, run: Pick<RunRow, "id" | "agentId">, options: Omit<ServerRunWorkspaceOptions, "data">): Promise<FolderStore | undefined> {
+  const settings = await loadArchilSettings(store, options.env);
+  const location = settings && (await diskForRead(store, run.id, run.agentId, settings, options.env));
+  if (!location) return undefined;
+  const { disk, tell } = await serverDiskOf(store, run.id, location, settings, options);
+  return archilWorkspace(disk, runKey(run.agentId, run.id), { tell }).syncStore?.();
+}
+
 /** The server's handle on disk `diskId` for reads of run `runId`'s files: the account key by the one resolver
  *  (archil-key.ts), the disk made with it as the claim makes it, with no exec image (the server's view runs nothing), and
  *  where Archil's words go, cut of the key. A key not saved, or no seal key, is UNAVAILABLE in words naming what to save. */
-async function serverDiskOf(store: Pick<Store, "sealedKeys" | "settings">, runId: string, location: DiskLocation, defaults: ArchilSettings, options: ServerRunWorkspaceOptions): Promise<{ disk: ArchilDisk; tell: ProviderTell }> {
+async function serverDiskOf(store: Pick<Store, "sealedKeys" | "settings">, runId: string, location: DiskLocation, defaults: ArchilSettings, options: Omit<ServerRunWorkspaceOptions, "data">): Promise<{ disk: ArchilDisk; tell: ProviderTell }> {
   try {
     const account = await archilAccount(location.region, { store, defaults, env: options.env, sealKey: options.sealKey });
     const disk = (options.makeDisk ?? archilDisk)({ disk: location.diskId, region: location.region, s3BaseUrl: account.s3Url, key: account.control.key });

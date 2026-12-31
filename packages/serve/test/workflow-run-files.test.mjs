@@ -12,6 +12,7 @@ import { chmod, mkdir, readdir, readFile, rename, rm, symlink, writeFile } from 
 import { request } from "node:http";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
+import { pdfPrograms, skipIfMissing } from "../../../scripts/test-program.mjs";
 import { anthropicPolicy } from "@parcha/agentrun-harness-claude";
 import { flowAgent, follow, scratch, serve, startRun, withEnv } from "./support.mjs";
 
@@ -146,6 +147,7 @@ async function completes(server, runId) {
 const pagesOf = (files) => files.map((file) => file.path).filter((path) => /^pages\/.+\.png$/.test(path));
 
 test("a workflow run's pages are its own files: listed, served as PNGs, and never written into the documents folder", async (t) => {
+  if (skipIfMissing(pdfPrograms, t)) return;
   const dir = await scratch(t);
   const docs = join(dir, "docs");
   await mkdir(docs);
@@ -174,6 +176,7 @@ test("a workflow run's pages are its own files: listed, served as PNGs, and neve
 });
 
 test("a file attached to a workflow run with file_ids is read from its inputs/ on a server with no documents folder", async (t) => {
+  if (skipIfMissing(pdfPrograms, t)) return;
   const dir = await scratch(t);
   const file = join(dir, "attached.pdf");
   pdf(file, "Attached document");
@@ -227,16 +230,19 @@ async function claimedAgain(t, more = {}) {
 }
 
 test("a workflow run claimed again after a pause copies its attached file once, and completes", async (t) => {
+  if (skipIfMissing(pdfPrograms, t)) return;
   await claimedAgain(t);
 });
 
 test("a workflow run in a process of its own, claimed again after a pause: its runner places the attached file once, and the run completes in its own folder", async (t) => {
+  if (skipIfMissing(pdfPrograms, t)) return;
   const lines = [];
   await claimedAgain(t, { childRuns: { log: (line) => void lines.push(line) } });
   assert.ok(lines.some((line) => /child\.spawn/.test(line)), `each claim ran in a process of its own: ${lines.slice(0, 20).join("\n")}`);
 });
 
 test("a workflow run whose workflow begins in a process of its own is marked there: paused after drawing its second page and resumed, in a process of its own again, it decides on that page from its own folder", async (t) => {
+  if (skipIfMissing(pdfPrograms, t)) return;
   const dir = await scratch(t);
   for (const name of ["a", "b"]) pdf(join(dir, `${name}.pdf`), `Document ${name}`);
   // Each decision is filed in calls.jsonl as it is asked, then answered 3 s later: a pause sent meanwhile is applied at
@@ -278,6 +284,7 @@ test("a workflow run whose workflow begins in a process of its own is marked the
 });
 
 test("an image in the documents folder passed straight to a decision loads from there, read-only, and opens from the run's files by the ref its receipt names", async (t) => {
+  if (skipIfMissing("gs", t)) return;
   const dir = await scratch(t);
   const docs = join(dir, "docs");
   await mkdir(join(docs, "scans"), { recursive: true });
@@ -302,6 +309,7 @@ test("an image in the documents folder passed straight to a decision loads from 
 });
 
 test("a decision's image loads from the run's folder first, then the documents folder, and never from outside either", async (t) => {
+  if (skipIfMissing("gs", t)) return;
   const { imageLoader } = await import("../dist/pdf-pages.js");
   const dir = await scratch(t);
   const [work, docs] = [join(dir, "work"), join(dir, "docs")];
@@ -333,6 +341,7 @@ test("a decision's image loads from the run's folder first, then the documents f
 });
 
 test("keep, on a run's folder that misses the image: something already at its ref is never replaced, and a disk that fails fails the load", async (t) => {
+  if (skipIfMissing("gs", t)) return;
   const { imageLoader } = await import("../dist/pdf-pages.js");
   const { WorkspaceError } = await import("../dist/workspace/index.js");
   const dir = await scratch(t);
@@ -469,12 +478,14 @@ function sawTheOldPage({ row, seen }) {
 }
 
 test("a workflow run that began before runs had folders of their own keeps the folder it began in: its decision sees the page drawn there, and no run folder is made", async (t) => {
+  if (skipIfMissing(pdfPrograms, t)) return;
   const got = await begunBefore(t);
   sawTheOldPage(got);
   assert.ok(!existsSync(got.folder), "the run's claim on this build opens no folder of its own");
 });
 
 test("a workflow run begun on the build whose mark was a file beside its run folder keeps its run folder: resumed, its decision sees the page drawn there, and its journal is marked", async (t) => {
+  if (skipIfMissing(pdfPrograms, t)) return;
   const got = await begunBefore(t, undefined, { fileMarkBuild: true });
   sawTheOldPage(got);
   assert.ok(existsSync(join(got.folder, "pages")), "its page is in its run folder");
@@ -483,6 +494,7 @@ test("a workflow run begun on the build whose mark was a file beside its run fol
 });
 
 test("a workflow run that began before runs had folders of their own keeps the folder it began in, even where its runner made it a run folder at an earlier claim", async (t) => {
+  if (skipIfMissing(pdfPrograms, t)) return;
   // A runner of the build before made the folder of every run it claimed for a process of its own (run-child-host.ts
   // heldFor inputs), workflow runs too, though the run worked in /tmp.
   sawTheOldPage(await begunBefore(t, (data) => mkdir(runFolder(data, "agent-1", "run-1"), { recursive: true })));
@@ -521,6 +533,7 @@ test("a workflow claim in a run's own process places nothing: its runner placed 
 
 // The mark: a run that began on this build, parked mid-workflow, must resume in its own folder.
 test("a run begun on this build, parked after drawing its page and resumed by another runner, still works in its own folder (the mark)", async (t) => {
+  if (skipIfMissing(pdfPrograms, t)) return;
   const data = await scratch(t);
   const docs = await scratch(t);
   pdf(join(docs, "doc.pdf"), "Begun on this build");
@@ -576,6 +589,7 @@ async function noRunFolder(t, temp, workflow, input, more = {}, runnerMore = {})
 }
 
 test("a run with no run folder on this machine never reads the shared temporary folder: a file planted there is no file of its, and the folder of its own it worked in goes with its end", async (t) => {
+  if (skipIfMissing("gs", t)) return;
   const temp = await scratch(t);
   png(join(temp, "planted.png"), "Planted");
   const { row, seen } = await noRunFolder(t, temp, imageJudge, { ref: "planted.png" });
@@ -602,6 +616,7 @@ test("a run with no run folder on this machine makes its own folder the server u
 });
 
 test("a run with no run folder on this machine refuses a real folder of its name that is open to others, and leaves it, its runner's end too", async (t) => {
+  if (skipIfMissing("gs", t)) return;
   const { removingWorkflowTemp } = await import("../dist/runner/workflow-temp.js");
   const temp = await scratch(t);
   const own = runTempFolder(temp, "run-1");
@@ -622,6 +637,7 @@ test("a run with no run folder on this machine refuses a real folder of its name
 });
 
 test("a run with no run folder on this machine refuses a folder of its name that is not the server's own: a link there is never followed", async (t) => {
+  if (skipIfMissing("gs", t)) return;
   const temp = await scratch(t);
   const elsewhere = await scratch(t);
   png(join(elsewhere, "page.png"), "Elsewhere");
@@ -684,6 +700,7 @@ function sawItsPage({ row, seen }) {
 }
 
 test("on Archil, a run begun in a folder of its own under the temporary folder keeps it: parked after drawing its page and resumed by another runner, it finds its page there, and the folder goes with its end", async (t) => {
+  if (skipIfMissing(pdfPrograms, t)) return;
   const got = await onArchil(t);
   sawItsPage(got);
   assert.ok(!existsSync(got.folder), "no run folder in the data directory");
@@ -691,6 +708,7 @@ test("on Archil, a run begun in a folder of its own under the temporary folder k
 });
 
 test("on Archil, a run begun in a folder of its own under the temporary folder that is gone when it resumes (another machine's claim, a restart, a cleanup) works in a fresh folder of its own, never in the shared temporary folder: a page planted there under its page's name is no page of its", async (t) => {
+  if (skipIfMissing(pdfPrograms, t)) return;
   // The run's folder gone, and a page laid in the shared temporary folder under the name its page has there.
   const got = await onArchil(t, { between: async ({ own, temp }) => {
     await rename(join(own, "pages"), join(temp, "pages"));
@@ -703,12 +721,14 @@ test("on Archil, a run begun in a folder of its own under the temporary folder t
 });
 
 test("on Archil, a run begun in the shared temporary folder before runs had folders of their own keeps it: resumed, it finds its page where it drew it, and is made no folder of its own", async (t) => {
+  if (skipIfMissing(pdfPrograms, t)) return;
   const got = await onArchil(t, { buildBefore: true });
   sawItsPage(got);
   assert.ok(!existsSync(got.own), "its claims made it no folder of its own");
 });
 
 test("on Archil, a run begun on the build whose mark was its own folder under the temporary folder keeps that folder: resumed, it finds its page there, its journal is marked, and the folder goes with its end", async (t) => {
+  if (skipIfMissing(pdfPrograms, t)) return;
   const got = await onArchil(t, { folderMarkBuild: true });
   sawItsPage(got);
   assert.ok(!existsSync(join(got.temp, "pages")), "nothing was drawn in the shared temporary folder");
@@ -717,6 +737,7 @@ test("on Archil, a run begun on the build whose mark was its own folder under th
 });
 
 test("a run with no run folder on this machine given a documents folder works in it, and its calls find a document there as one of its work files: its pages keep the names they had before runs had folders of their own", async (t) => {
+  if (skipIfMissing(pdfPrograms, t)) return;
   const { pagesStem } = await import("../dist/pdf-pages.js");
   const data = await scratch(t);
   const docs = await scratch(t);
