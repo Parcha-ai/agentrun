@@ -88,12 +88,21 @@ function price(row: Row) {
   return "$" + (Number(cents) === rate ? cents : rate) + " an hour, ";
 }
 const terms = (row: Row) => "Kept computer " + row.name + ": 2 processors, 4 GB, " + price(row) + "until " + new Date(row.until).toISOString().slice(11, 16) + " UTC.";
+const endReason: Record<Why, string> = {
+  agent: "you asked to end it", person: "a person asked to end it", time: "its time was up",
+  balance: "the balance ran out", limit: "the limit was reached", refused: "refused by the host",
+  archived: "the run or its agent was archived", deleted: "the run or its agent was deleted",
+  lost: "the computer could no longer be reached", failed: "the computer could not start",
+};
+const endedWords = (name: string, why: Why) => "Kept computer " + name + " ended: " + endReason[why] + ".";
+const refusal = (name: string, why: Why) => why === "refused" ? endReason.refused : endedWords(name, why);
+
 export type KeepNote = { words: string; id: string; ended: boolean; interruption?: string | boolean };
 export async function keepNote(settings: Settings, run: string): Promise<KeepNote | undefined> {
   const row = await read(settings, run);
   if (!row) return;
   const { id, name, why, interrupted } = row;
-  if (row.state === "ended" && !row.noted) return { id, ended: true, words: "Kept computer " + name + " ended: " + (why === "refused" ? "refused by the host" : why) + "." };
+  if (row.state === "ended" && !row.noted) return { id, ended: true, words: endedWords(name, why!) };
   if (row.state !== "living") return;
   const quote = JSON.stringify(row.because).replace(/[<>\u0085\u2028\u2029]/g, c => "\\u" + c.charCodeAt(0).toString(16).padStart(4, "0"));
   const words = "Kept computer " + name + " since " + new Date(row.stood_at!).toISOString() + ", " + price(row) + "until " + new Date(row.until).toISOString() + ". You wrote: " + quote +
@@ -160,6 +169,10 @@ export async function takeKept(deps: Deps, launch: ClaimLaunch, specOf: Computer
   };
   const from = now();
   const current = await read(settings, run);
+  if (current?.state === "ended" && current.told_grep === undefined) {
+    if (current.hosted && current.piece === 0 && current.why && ["refused", "balance", "time", "limit"].includes(current.why)) return no(refusal(current.name, current.why));
+    return no(busy);
+  }
   if (current && current.state !== "ended") {
     if (current.name !== request.name) return no("This run already keeps " + current.name + ". End it first.");
     if (current.state !== "living" || current.active || from >= due(current)) return no(busy);
@@ -191,10 +204,12 @@ export async function takeKept(deps: Deps, launch: ClaimLaunch, specOf: Computer
   if (current?.state === "living") {
     if (current.provider !== entry.id || current.hosted !== hosted || JSON.stringify(current.network) !== JSON.stringify(spec.network)) return no("The kept computer has a different network or host.");
     const limit = hosted ? current.latest : Math.min(latest, current.made_at + DAY);
-    row = { ...current, message_id: undefined, wake_id: undefined, ...turn, call_id, caller, active, because: request.because, latest: limit, requested: until, until: Math.min(until, limit), paid_to: hosted ? current.paid_to : limit };
+    // A longer request goes to the host on renewal. Reuse alone grants no more time.
+    const granted = hosted ? Math.max(floor, current.paid_to) : limit;
+    row = { ...current, message_id: undefined, wake_id: undefined, ...turn, call_id, caller, active, because: request.because,
+      latest: limit, requested: until, until: Math.min(until, limit, granted), paid_to: hosted ? current.paid_to : limit };
     if (!await settings.replaceIf(key(run), current, row)) return no(busy);
   } else {
-    if (current && current.told_grep === undefined) return no(busy);
     const id = "keep_" + randomBytes(13).toString("hex");
     const labels = { ...runLabels(run, epoch, launch.server, startedAt), [RUN_ROLE_LABEL]: "keep", [LABEL]: id };
     row = { id, labels, run, workspace, caller, call_id, ...turn, name: request.name, because: request.because, provider: entry.id,
@@ -209,8 +224,7 @@ export async function takeKept(deps: Deps, launch: ClaimLaunch, specOf: Computer
     let yes = now();
     if (hosted) {
       const grant = await check(deps, row).catch(() => undefined);
-      if (!grant || typeof grant === "string") return fail(grant ?? "failed", !grant ? "The host did not answer." :
-        grant === "refused" ? "refused by the host" : "Kept computer " + row.name + " ended: " + grant + ".");
+      if (!grant || typeof grant === "string") return fail(grant ?? "failed", grant ? refusal(row.name, grant) : "The host did not answer.");
       yes = now();
       const next = await update(settings, run, one => one.id === id && one.state === "making" ? allowed(one, grant) : undefined);
       if (!next) return no(busy);
@@ -353,8 +367,11 @@ async function look(deps: Deps, initial: Row, renew: boolean) {
       else if (runRow.archivedAt || agent.archivedAt) await stop("archived");
       else if (now() >= due(row)) await stop(row.denied ?? "time");
     }
+    // A missing provider is permanent here. A failed connection or list still needs deletion proof.
+    const available = deps.computers.kinds.PROVIDERS.find(entry => entry.secondComputer)?.id === row.provider &&
+      typeof deps.computers.providers[row.provider] === "function";
     if (renew) {
-      if (row.state !== "living") return;
+      if (row.state !== "living" || !available) return;
       await save(one => ({ ...one, askedAt: now() }));
       const answer = await check(deps, row);
       if (answer === "refused") await stop(answer);
@@ -364,6 +381,11 @@ async function look(deps: Deps, initial: Row, renew: boolean) {
     }
     if (row.state !== "ended" && !row.computer && !row.issued) {
       await save(one => ({ ...stopped(one, "failed", now()), state: "ended" }));
+    }
+    if (row.state !== "ended" && !available) {
+      if (now() < due(row)) return;
+      await save(one => ({ ...one, state: "ended", why: "lost", active: undefined,
+        ended_at: Math.min(one.alive_at, one.ended_at ?? Infinity, due(one)) }));
     }
     if (row.state !== "ended") {
       const found = await offloadProvider(deps, []);

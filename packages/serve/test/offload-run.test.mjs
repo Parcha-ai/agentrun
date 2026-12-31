@@ -644,6 +644,7 @@ test("a later command refreshes tracked files and leaves generated folders", asy
 });
 
 test("a page lives between calls and its screenshot comes back", { timeout: 60000 }, async t => {
+  if (spawnSync("firefox-esr", ["--version"]).error?.code === "ENOENT") return t.skip("firefox-esr is not installed");
   const one = keptWorld(t);
   const serve = 'python3 -c \'import http.server as h; s=h.HTTPServer(("127.0.0.1",0),h.SimpleHTTPRequestHandler); open("address","w").write(str(s.server_port)); s.serve_forever()\' >server.log 2>&1 & for i in {1..100}; do test -s address && exit 0; sleep .02; done; cat server.log; exit 1';
   const up = await one.run({ keep, command: serve }, { limits: { runMs: 3000 } });
@@ -815,4 +816,10 @@ test("keep off reads no note through the runner channel", async t => {
   };
   assert.equal(await remote.keepNote(), undefined);
   assert.equal(reads, 0);
+});
+
+test("the end step names the kept computer", async () => {
+  await import("../dist/offload-label.js");
+  const { labelOf } = await import("../dist/timeline/labels.js");
+  assert.equal(labelOf("offload", { end: "demo" }, { text: "done" }), "Asked to end the kept computer demo");
 });

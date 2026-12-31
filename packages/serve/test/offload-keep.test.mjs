@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import { test } from "node:test";
-import { claimOf, computersOf, heldBy, started, vendor, ROLE } from "./offload-support.mjs";
+import { claimOf, computersOf, heldBy, ledgerOf, started, vendor, ROLE } from "./offload-support.mjs";
 import { storeOn, T0 } from "./store-helpers.mjs";
 import { hookServer } from "./trigger-support.mjs";
 import { mintSecret } from "../dist/standard-webhooks.js";
@@ -43,7 +43,7 @@ async function setup(t, on = {}, host, apart = false) {
   const claim = (options = {}) => claimOf(store, account, { clock, epoch: holds["run-1"].epoch, more: { sealKey }, ...options });
   const take = async (args = keep, own = undefined) => (own ?? await claim()).offload.keep(args, { data: deps.data, call_id: "call-1", workspace: "ws-1", caller: "user:x" });
   const pass = async () => (await steps()).keepPass(deps);
-  return { clock, store, account, holds, claim, take, pass, sent, deps, row: () => store.settings.get(key) };
+  return { clock, store, real, account, holds, claim, take, pass, sent, deps, row: () => store.settings.get(key) };
 }
 
 test("only one named computer, reused after rest, release and a change of runner, with no usage or exposed service", async t => {
@@ -528,11 +528,112 @@ test("a host limit bounds a person's extension and the last refusal gives the en
 
 test("a limit is a plain end reason in both the read and the note", async t => {
   const one = await setup(t, {}, () => [200, { verdict: "refuse", why: "limit", message: "private" }]);
-  assert.deepEqual(await one.take(), { ok: false, words: "Kept computer demo ended: limit." });
+  assert.deepEqual(await one.take(), { ok: false, words: "Kept computer demo ended: the limit was reached." });
   const { keptRead, keepNote } = await steps();
+  assert.deepEqual(await one.take(), { ok: false, words: "Kept computer demo ended: the limit was reached." });
   assert.equal((await keptRead(one.store.settings, "run-1")).why, "limit");
-  assert.equal((await keepNote(one.store.settings, "run-1")).words, "Kept computer demo ended: limit.");
+  assert.equal((await keepNote(one.store.settings, "run-1")).words, "Kept computer demo ended: the limit was reached.");
   assert.equal(one.account.specs().length, 0);
   await one.pass();
   assert.equal(one.sent.at(-1).stood_at, null);
+});
+
+test("an absent provider ends the row at its deadline and reports the last sign of life", async t => {
+  const one = await setup(t, {}, (_, clock) => yes(clock));
+  await (await one.take()).computer.close();
+  const row = await one.row();
+  await one.store.settings.replaceIf(key, row, { ...row, provider: "removed" });
+  one.clock.at += 2 * minute;
+  await one.pass();
+  assert.equal((await one.row()).state, "living");
+  one.clock.at = row.paid_to;
+  await one.pass();
+  const ended = await one.row();
+  assert.deepEqual([ended.state, ended.why, ended.ended_at], ["ended", "lost", row.alive_at]);
+  assert.ok(ended.told_grep);
+  assert.deepEqual(one.sent.map(q => q.kind), ["computer_keep", "computer_kept_ended"]);
+  assert.equal(one.sent.at(-1).why, "lost");
+  assert.equal(one.sent.at(-1).ended_at, row.alive_at);
+  assert.ok(!one.account.names().includes("releaseById"));
+});
+
+test("a second call in one turn shows only the time granted and keeps the longer request for renewal", async t => {
+  const one = await setup(t, {}, (_, clock) => yes(clock));
+  const own = await one.claim();
+  await (await one.take({ ...keep, minutes: 2 }, own)).computer.close();
+  const second = await own.offload.keep(keep, { data: one.deps.data, workspace: "ws-1", call_id: "second" });
+  assert.equal(second.ok, true);
+  await second.computer.close();
+  assert.match(second.computer.note, /until 05:04 UTC/);
+  const row = await one.row();
+  assert.equal(row.until, row.paid_to);
+  assert.equal(row.requested, T0 + 40 * minute);
+  one.clock.at += minute;
+  await one.pass();
+  assert.equal(one.sent.at(-1).until, row.requested);
+  assert.equal(one.sent.at(-1).call_id, "second");
+});
+
+test("a refused first piece gives the same answer on the next try before acknowledgement", async t => {
+  const one = await setup(t, {}, () => [200, { verdict: "refuse", why: "refused", message: "private" }]);
+  for (let i = 0; i < 2; i++) assert.deepEqual(await one.take(), { ok: false, words: "refused by the host" });
+  assert.equal(one.sent.length, 1);
+  assert.equal(one.account.specs().length, 0);
+});
+
+test("end notes say why in plain words and the API keeps the code", async t => {
+  const one = await setup(t);
+  const { keepNote, keptRead } = await steps();
+  await (await one.take()).computer.close();
+  for (const [why, words] of Object.entries({
+    agent: "you asked to end it", person: "a person asked to end it", time: "its time was up",
+    balance: "the balance ran out", limit: "the limit was reached", refused: "refused by the host",
+    archived: "the run or its agent was archived", deleted: "the run or its agent was deleted",
+    lost: "the computer could no longer be reached", failed: "the computer could not start",
+  })) {
+    const row = await one.row();
+    await one.store.settings.replaceIf(key, row, { ...row, state: "ended", why });
+    assert.equal((await keepNote(one.store.settings, row.run)).words, "Kept computer demo ended: " + words + ".");
+    assert.equal((await keptRead(one.store.settings, row.run)).why, why);
+  }
+});
+
+test("kept time adds no usage or cost to either turn or the time between them", async t => {
+  const one = await setup(t);
+  const { runUsageOverStore } = await import("../dist/run-usage.js");
+  const usage = () => runUsageOverStore(one.real, "run-1");
+  const before = await usage();
+  assert.ok(before);
+  for (const epoch of [1, 2]) {
+    one.holds["run-1"].epoch = epoch;
+    const meter = ledgerOf();
+    const own = await one.claim({ ledger: meter.ledger });
+    const had = await one.take(keep, own);
+    assert.equal(had.ok, true);
+    one.clock.at += minute;
+    await had.computer.close();
+    await own.release();
+    one.clock.at += minute;
+    await one.pass();
+    assert.equal(meter.spent(), 0);
+    assert.equal(meter.held(), 0);
+    assert.deepEqual(meter.booked, []);
+    const after = await usage();
+    assert.deepEqual(after.lines, before.lines);
+    assert.deepEqual(after.total, before.total);
+    assert.deepEqual(after.computer_intervals, before.computer_intervals);
+    assert.deepEqual(await one.store.computerIntervals.forRun("run-1"), []);
+  }
+});
+
+for (const lifetime of [4 * minute, 86400000]) test("the reported end is bounded by " + (lifetime === 86400000 ? "24 hours" : "paid time"), async t => {
+  const one = await setup(t, {}, () => [200, { verdict: "allow", latest: T0 + 2 * 86400000, paid_to: T0 + (lifetime === 86400000 ? 2 * lifetime : lifetime), usd_per_hour: 1 }]);
+  await (await one.take()).computer.close();
+  const { extendKept } = await steps();
+  await extendKept(one.store.settings, "run-1", (await one.row()).id, T0 + 2 * 86400000);
+  one.clock.at = T0 + lifetime + minute;
+  await one.pass();
+  assert.equal((await one.row()).ended_at, T0 + lifetime);
+  assert.equal(one.sent.at(-1).kind, "computer_kept_ended");
+  assert.equal(one.sent.at(-1).ended_at, T0 + lifetime);
 });
