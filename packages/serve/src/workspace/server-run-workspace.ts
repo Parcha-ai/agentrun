@@ -23,7 +23,8 @@ import { archilWorkspace } from "./archil.js";
 import type { Processes } from "./attach.js";
 import { type FolderSource, localFolderStore } from "./copy-folder.js";
 import { localWorkspace } from "./local.js";
-import { recordingsKey, runFolder, runKey } from "./paths.js";
+import { serverFilesOn } from "../store/server-files.js";
+import { recordingsKey, runFolder, runKey, serverKey } from "./paths.js";
 import type { FolderStore } from "./synced-folder.js";
 import type { ProviderTell } from "./provider-error-words.js";
 import { type Workspace, WorkspaceError } from "./workspace.js";
@@ -128,7 +129,7 @@ export async function runFolderSource(store: Pick<Store, "runs" | "settings" | "
   const location = await diskForRead(store, runId, run.agentId, settings, options.env);
   if (location === undefined) return null;
   const { disk, tell } = await serverDiskOf(store, runId, location, settings, options);
-  const { entries, read, readMeta } = archilWorkspace(disk, runKey(run.agentId, runId), { tell }).syncStore();
+  const { entries, read, readMeta } = archilWorkspace(disk, runKey(run.agentId, runId), { tell, serverFiles: await serverFilesOn(store, location.diskId) }).syncStore();
   return { entries, read, readMeta };
 }
 
@@ -139,7 +140,7 @@ export async function runFolderStore(store: Pick<Store, "runs" | "settings" | "s
   const location = settings && (await diskForRead(store, run.id, run.agentId, settings, options.env));
   if (!location) return undefined;
   const { disk, tell } = await serverDiskOf(store, run.id, location, settings, options);
-  return archilWorkspace(disk, runKey(run.agentId, run.id), { tell }).syncStore?.();
+  return archilWorkspace(disk, runKey(run.agentId, run.id), { tell, serverFiles: await serverFilesOn(store, location.diskId) }).syncStore?.();
 }
 
 /** The server's handle on disk `diskId` for reads of run `runId`'s files: the account key by the one resolver
@@ -170,5 +171,5 @@ export async function serverRecordingsWorkspace(store: Pick<Store, "runs" | "set
   const location = await diskForRead(store, runId, run.agentId, settings, options.env);
   if (location === undefined) return null;
   const { disk, tell } = await serverDiskOf(store, runId, location, settings, options);
-  return readOnlyWorkspace(archilWorkspace(disk, recordingsKey(run.agentId, runId), { tell }));
+  return readOnlyWorkspace(archilWorkspace(disk, serverKey(recordingsKey(run.agentId, runId), await serverFilesOn(store, location.diskId)), { tell }));
 }

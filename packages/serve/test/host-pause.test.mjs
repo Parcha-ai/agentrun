@@ -14,7 +14,8 @@ import { WAITS_ON_A_PERSON } from "../dist/runs-over-store.js";
 import { liveKey } from "../dist/store/live-place-keys.js";
 import { stoppedByTeam } from "../dist/team.js";
 import { teamWakeId } from "../dist/team-workers.js";
-import { RUN_STOPPED, WAKE_CANCELLED, wakeTarget } from "../dist/run-wakes.js";
+import { RUN_STOPPED, WAKE_CANCELLED, WAKE_KEPT_TOO_LONG, wakeTarget } from "../dist/run-wakes.js";
+import { mintSecret } from "../dist/standard-webhooks.js";
 import { isMessageRow } from "../dist/timeline/index.js";
 import { serverStoreOnTarget } from "./store-target.mjs";
 import { agent, call, cookieOf, follow, scratch, serve, withEnv } from "./support.mjs";
@@ -227,6 +228,59 @@ test("a wake that came due days before the answer to a paused question is kept, 
   await until(async () => (await at.tick(), (await at.told(run)).some((text) => text.includes("Look again."))), MIN, "the wake is told");
   assert.deepEqual((await at.told(run)).slice(0, 2), [ASK, "Blue."], "after the answer");
 });
+
+for (const [what, paused, later] of [["is brought once, after the answer to its paused question", true, 0], ["is refused a day after that answer, and said as missed", true, 25 * 60 * MIN], ["is refused where the run was not paused", false, 0]]) {
+  test(`a wake due days ago that its host brings ${what}`, { timeout: 300_000 }, async (t) => {
+    const hook = await hookServer(t, (res) => (later ? res.writeHead(503, { "content-type": "application/json" }).end(JSON.stringify({ code: "wake_not_yet", wake: "keep", retry_after_s: 60 })) : res.writeHead(202).end()));
+    const at = await hosting(t, { launchHook: { url: hook.url, secret: mintSecret() } });
+    const run = await at.start("w1", paused ? ASK : "Say hello.");
+    await at.is(run, paused ? "input_required" : "completed");
+    if (paused) await at.pause(run);
+    const wake = await at.wake(run, "trg_dayspast", -3 * 86_400_000, 30 * 86_400);
+    const fired = async () => (await at.store.triggers.firings(wake))[0];
+    await until(async () => (await at.tick(), await fired()), MIN, "the wake is due");
+    if (paused) {
+      await at.say(run, "Blue.");
+      await at.is(run);
+      await until(async () => (await at.tick(), hook.got.length), MIN, "its host is asked");
+    }
+    if (later) await at.tick(later);
+    if (later || !paused) await until(async () => (await at.tick(), (await fired()).status === "skipped"), MIN, "its time is over");
+    const { key } = await fired();
+    const bring = () => at.api("POST", `/runs/${run}/messages`, { content: "Look again.", trigger_firing: { trigger_id: wake, firing_id: key } });
+    if (later || !paused) {
+      assert.equal((await bring()).status, 422);
+      assert.equal((await at.read(run)).wake_missed?.reason, WAKE_KEPT_TOO_LONG);
+      return assert.ok(!(await at.told(run)).includes("Look again."));
+    }
+    await until(async () => (await fired()).state.kind === "awaiting_host_delivery", MIN, "its host has it");
+    for (const replayed of [null, "true"]) {
+      const { status, body, headers } = await bring();
+      assert.deepEqual([status, headers.get("idempotent-replayed")], [202, replayed], JSON.stringify(body));
+    }
+    await until(async () => (await at.told(run)).length === 3, MIN, "it is the run's next turn");
+    assert.equal((await at.told(run)).filter((text) => text.includes("Look again.")).length, 1);
+  });
+}
+
+for (const [who, query] of [["its host", "?by_host=true"], ["a person", ""]]) {
+  test(`a stop by ${who} of a run paused at its question ${query ? "leaves its wake to that host, which is asked of it" : "ends its wake, and its host is not asked"}`, { timeout: 240_000 }, async (t) => {
+    const hook = await hookServer(t, (res) => res.writeHead(503, { "content-type": "application/json" }).end(JSON.stringify({ code: "wake_not_yet", wake: "keep", retry_after_s: 900 })));
+    const at = await hosting(t, { launchHook: { url: hook.url, secret: mintSecret() } });
+    const run = await at.start("lead", ASK);
+    await at.is(run, "input_required");
+    await at.pause(run);
+    const wake = await at.wake(run);
+    assert.equal((await at.api("POST", `/runs/${run}/stop${query}`)).status, 200);
+    const row = async () => (await at.store.triggers.get(wake)).disabled?.detail;
+    assert.equal(await row(), query ? undefined : RUN_STOPPED);
+    await at.tick(11 * MIN);
+    if (query) await until(async () => (await at.tick(), hook.got.length > 0), MIN, "its host is asked");
+    else for (let i = 0; i < 3; ++i) await at.tick();
+    assert.equal(hook.got.length, query ? 1 : 0);
+    assert.equal(await row(), query ? undefined : RUN_STOPPED);
+  });
+}
 
 test("the keys a launch handed a run are gone after the pause, as after a stop, and the message that goes on hands them again", { timeout: 300_000 }, async (t) => {
   withEnv(t, {}, ["PARALLEL_API_KEY"]);

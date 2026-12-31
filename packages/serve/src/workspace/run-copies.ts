@@ -1,0 +1,49 @@
+// What the settings say of the copies an import (disk-import.ts) made of a run's folder on other disks: one row for each
+// disk and agent folder, written before the first file there. The run's delete removes each copy, then the rows.
+//
+// The import writes its row, then asks whether the run is being deleted; the delete marks the run (folderGoingKey), then
+// reads the rows. So either the import finds the mark and writes nothing, or the delete finds the row and the time until
+// which its page may still write, and refuses until then. The time is in the row: any server can read it, after a
+// restart too.
+import { createHash, randomUUID } from "node:crypto";
+import type { Settings } from "../store/index.js";
+import { ApiError } from "../errors.js";
+
+/** Where a copy is: `region` of disk `diskId`, the folder of agent `agentId`. */
+export type RunCopyPlace = { readonly diskId: string; readonly region: string; readonly agentId: string };
+/** `until`: when no page can write there any more (0: none is under way). `page`: the last page's own id. */
+type RunCopy = RunCopyPlace & { readonly until: number; readonly page: string };
+
+/** How long after a page's deadline its row still counts it as writing: what two machines' clocks may differ by. */
+const CLOCKS_MS = 10_000;
+const prefixOf = (runId: string): string => `run_folder_copy:${runId}:`;
+
+/** A page's row for its run. */
+export interface CopyPage {
+  /** The page wrote nothing: the row as it was before it. */
+  undo(): Promise<unknown>;
+  /** The page's program ended. */
+  over(): Promise<unknown>;
+}
+
+/** Says that a page writes run `runId`'s folder at `place` until `deadline`. Undefined: another page changed the row
+ *  meanwhile, and nothing was written. */
+export async function openCopyPage(settings: Settings, runId: string, { diskId, region, agentId }: RunCopyPlace, deadline: number): Promise<CopyPage | undefined> {
+  const key = prefixOf(runId) + createHash("sha256").update(JSON.stringify([diskId, region, agentId])).digest("hex").slice(0, 32);
+  const was = await settings.get(key) as RunCopy | undefined;
+  const row: RunCopy = { diskId, region, agentId, until: Math.max(deadline + CLOCKS_MS, was?.until ?? 0), page: randomUUID() };
+  if (!await settings.replaceManyIf([{ key, was, value: row }])) return undefined;
+  // Another page may still write there: its time stays.
+  const shared = was !== undefined && was.until > Date.now();
+  return {
+    undo: () => was === undefined ? settings.removeIf(key, row) : settings.replaceIf(key, row, was),
+    over: async () => shared || settings.replaceIf(key, row, { ...row, until: 0 }),
+  };
+}
+
+/** The copies of run `runId`'s folder, for its delete, which marked the run first. Refused while a page may still write one. */
+export async function runCopies(settings: Pick<Settings, "all">, runId: string): Promise<{ readonly key: string; readonly place: RunCopyPlace }[]> {
+  const rows = (await settings.all({ prefix: prefixOf(runId) })).map(({ key, value }) => ({ key, place: value as RunCopy }));
+  if (rows.some(({ place }) => place.until > Date.now())) throw new ApiError("unavailable", `The run ${runId}'s folder is being copied to another disk`);
+  return rows;
+}

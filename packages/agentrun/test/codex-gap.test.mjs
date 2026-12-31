@@ -849,7 +849,9 @@ test("a stopped run whose end waits (its computer held): the message goes with t
 });
 
 test("the connection lost while the run still ends, which reads as at work with no session: the message goes all the same, once, and does not wait for the end", { timeout: 90_000 }, async (t) => {
-  const { out, seen, answer, notices } = await attach(t, "over-lost", { sends: RUN_OVER, dropAfterMs: 1_000, drop: "lost", awayMs: 25_000, take: () => TOOK }, { SAY: "1", INPUTS: JSON.stringify([words("go on")]), STAY_MS: "60000" });
+  // The session stays away after it takes the message. If it came back at once, a dial could find it before the answer is read,
+  // and the end would rightly go unsaid.
+  const { out, seen, answer, notices } = await attach(t, "over-lost", { sends: RUN_OVER, dropAfterMs: 1_000, drop: "lost", awayMs: 15_000, take: () => ({ ...TOOK, away: true }) }, { SAY: "1", INPUTS: JSON.stringify([words("go on")]), STAY_MS: "60000" });
   assert.equal(out.code, 0, out.err);
   assert.deepEqual(seen.posts, [{ key: "mine-0", content: "go on", expect_mode: "follow_up" }]);
   assert.ok(seen.postedAt[0] - seen.droppedAt < 15_000, `${seen.postedAt[0] - seen.droppedAt} ms after the connection was lost`);

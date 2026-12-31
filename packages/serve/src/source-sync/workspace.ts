@@ -11,7 +11,8 @@ import { archilAccount } from "../workspace/archil-key.js";
 import { archilWorkspace } from "../workspace/archil.js";
 import { openBeneath } from "../workspace/beneath.js";
 import { localWorkspace } from "../workspace/local.js";
-import { DISK_DIR, relativeSegments, runKey, skipSegments, sourceSnapshotsKey, sourceRunControlKey } from "../workspace/paths.js";
+import { serverFilesOn } from "../store/server-files.js";
+import { DISK_DIR, relativeSegments, serverKey, runKey, skipSegments, sourceSnapshotsKey, sourceRunControlKey } from "../workspace/paths.js";
 import { launchDiskProblem, runDiskOf } from "../workspace/run-disk.js";
 import { readOnlyWorkspace } from "../workspace/server-run-workspace.js";
 import { type Workspace, WorkspaceError } from "../workspace/workspace.js";
@@ -81,7 +82,7 @@ async function backend(store: SourceStore, agentId: string, options: SourceWorks
   const defaults = await loadArchilSettings(store, options.env);
   if (!defaults) {
     if (target.launch?.archilDisk) throw new SnapshotError("prerequisite", "Restore this run's Archil configuration before opening its pinned project.");
-    return { mode: "local" as const, open: (key: string) => localFolder(options.data, key), end: async () => {}, launchDisk: undefined };
+    return { mode: "local" as const, serverFiles: false, open: (key: string) => localFolder(options.data, key), end: async () => {}, launchDisk: undefined };
   }
   if (target.requirePinned && !target.launch?.archilDisk) throw new SnapshotError("prerequisite", "An admitted source project must name its original Archil disk.");
   const placement = archilPlacementEnabled(options.env);
@@ -108,19 +109,22 @@ async function backend(store: SourceStore, agentId: string, options: SourceWorks
   }
   const disk = (options.control?.makeDisk ?? archilDisk)({ disk: launchDisk.diskId, region: settings.region, s3BaseUrl: settings.s3Url,
     key: control.key, ...(options.control?.baseUrl ? { baseUrl: options.control.baseUrl } : {}) });
+  const serverFiles = await serverFilesOn(store, launchDisk.diskId);
   const opened: ReturnType<typeof archilWorkspace>[] = [];
-  const open = (key: string): Workspace => {
-    const work = archilWorkspace(disk, key, { region, image: { baseImage: settings.image ?? DEFAULT_ARCHIL_EXEC_IMAGE } }); opened.push(work); return work;
+  const open = (key: string, sweep = true): Workspace => {
+    const work = archilWorkspace(disk, key, { serverFiles, region, image: { baseImage: settings.image ?? DEFAULT_ARCHIL_EXEC_IMAGE } });
+    if (sweep) opened.push(work);
+    return work;
   };
   let ended: Promise<void> | undefined;
-  return { mode: "archil" as const, launchDisk, open, end: () => ended ??= (async () => { if (!target.readOnly) for (const work of opened) await work.sweep(); })() };
+  return { mode: "archil" as const, serverFiles, launchDisk, open, end: () => ended ??= (async () => { if (!target.readOnly) for (const work of opened) await work.sweep(); })() };
 }
 
 /** Immutable cache on the agent's disk, or the caller's explicit pinned run disk. Account credentials stay in the
  * resolver's closure; no secret or large snapshot is written to settings. Mode 2 never falls back to local files. */
 export async function sourceWorkspace(store: SourceStore, agentId: string, options: SourceWorkspaceOptions, target: RunTarget = {}): Promise<SourceWorkspace> {
   const place = await backend(store, agentId, options, target);
-  const workspace = place.open(sourceSnapshotsKey(agentId));
+  const workspace = place.open(serverKey(sourceSnapshotsKey(agentId), place.serverFiles));
   return { mode: place.mode, workspace: target.readOnly ? readOnlyWorkspace(workspace) : workspace,
     ...(place.launchDisk ? { launchDisk: place.launchDisk } : {}), end: place.end };
 }
@@ -135,7 +139,7 @@ export function sourceSnapshotReader(store: SourceStore, agentId: string, option
  * nothing and gives no private file access to model tools. Missing pinned Mode 2 storage is a refusal. */
 export async function sourceRunControl(store: SourceStore, target: { agentId: string; runId: string; launch: RunLaunch }, options: SourceWorkspaceOptions): Promise<SourceWorkspace> {
   const place = await backend(store, target.agentId, options, { ...target, requirePinned: true, readOnly: true });
-  return { mode: place.mode, workspace: readOnlyWorkspace(place.open(sourceRunControlKey(target.agentId, target.runId))),
+  return { mode: place.mode, workspace: readOnlyWorkspace(place.open(serverKey(sourceRunControlKey(target.agentId, target.runId), place.serverFiles))),
     ...(place.launchDisk ? { launchDisk: place.launchDisk } : {}), end: async () => {} };
 }
 
@@ -147,7 +151,7 @@ export async function captureManagedProject(store: SourceStore, target: {
 } & Omit<ProjectCaptureOptions, "git">, options: SourceWorkspaceOptions) {
   const signal = target.signal ?? options.signal;
   const place = await backend(store, target.agentId, options, { ...target, requirePinned: true });
-  const controlKey = sourceRunControlKey(target.agentId, target.runId), control = place.open(controlKey);
+  const controlKey = serverKey(sourceRunControlKey(target.agentId, target.runId), place.serverFiles), control = place.open(controlKey);
   const name = `capture-${randomUUID()}`, scratch = place.open(`${controlKey}/${name}`); let opened = false;
   try {
     return await captureProject({ ...target, ...(signal ? { signal } : {}), git: async (work, given) => {
@@ -289,8 +293,8 @@ export interface SourceRunPlacement extends SourceWorkspace {
 export async function openRunPlacement(store: SourceStore & Pick<Store, "runs">, target: { agentId: string; runId: string; launch: RunLaunch }, options: SourceWorkspaceOptions): Promise<SourceRunPlacement> {
   if (await store.runs.get(target.runId)) throw new SnapshotError("unsafe_resume", "An admitted run's project cannot be prepared again.");
   const place = await backend(store, target.agentId, options, target), key = runKey(target.agentId, target.runId);
-  const controlKey = sourceRunControlKey(target.agentId, target.runId);
-  const workspace = place.open(key), control = place.open(controlKey), parent = place.open(key.slice(0, key.lastIndexOf("/")));
+  const controlKey = serverKey(sourceRunControlKey(target.agentId, target.runId), place.serverFiles);
+  const workspace = place.open(key), control = place.open(controlKey);
   const existing = await workspace.list("").catch(error => { if (error instanceof WorkspaceError && error.code === "NOT_FOUND") return []; throw error; });
   if (existing.length && (!target.launch.filesPlaced || existing.some(entry => entry.name !== "inputs" || entry.kind !== "dir"))) {
     throw new SnapshotError("conflict", "This run's project folder is not an empty, exclusively reserved destination.");
@@ -304,8 +308,10 @@ export async function openRunPlacement(store: SourceStore & Pick<Store, "runs">,
       if (await store.runs.get(target.runId)) throw new SnapshotError("unsafe_resume", "The admitted run keeps its project; placement rollback was refused.");
       // Workspace roots are deliberately not removable on Archil. The server's private parent can remove these
       // two named children without granting a model any access to siblings, receipts or another run.
-      await parent.remove(key.slice(key.lastIndexOf("/") + 1), { recursive: true, force: true });
-      await parent.remove(controlKey.slice(controlKey.lastIndexOf("/") + 1), { recursive: true, force: true });
+      for (const child of [key, controlKey]) {
+        const cut = child.lastIndexOf("/");
+        await place.open(child.slice(0, cut), false).remove(child.slice(cut + 1), { recursive: true, force: true });
+      }
       undone = true;
     },
   };
