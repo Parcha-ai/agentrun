@@ -29,6 +29,7 @@ import { chargeWithin, FIT_TOLERANCE, paidRefusal, SPEND_CAP_REACHED } from "@pa
 import { evidenceOf, limitsOf, priceParts, type AmendCharge, type ReceiptLimits, type ReportedPrice } from "@parcha/agentrun-kernel";
 import { runnerLine } from "../line-out.js";
 import { logLine } from "../print.js";
+import { moneyOf, saidInMoney, type HostCap } from "../host-cap.js";
 import { learningCeilingOf } from "../learning-work.js";
 import { SERVED_PROVIDERS } from "../model-charger.js";
 import { computeStretchOf } from "../compute-cost.js";
@@ -393,7 +394,7 @@ type LedgerStore = Pick<Store, "runs" | "settings" | "commands">;
 const owners = new WeakMap<LedgerStore, Map<string, WeakRef<Owner>>>();
 const admitting = new AsyncLocalStorage<{ owner: object; request?: TurnAsk }>();
 export function protectedLedger(store: LedgerStore, claim: Claim,
-    launch: Pick<import("../run-launch.js").RunLaunch, "turnRates" | "maxCostUsd" | "limits">, log?: (line: string) => void) {
+    launch: Pick<import("../run-launch.js").RunLaunch, "turnRates" | "maxCostUsd" | "limits" | "hostCap">, log?: (line: string) => void) {
   const rate = turnRate(launch.turnRates, claim.runId, true);
   const key = JSON.stringify([claim.runId, claim.epoch]);
   let ledgers = owners.get(store);
@@ -401,12 +402,12 @@ export function protectedLedger(store: LedgerStore, claim: Claim,
   const active = ledgers.get(key)?.deref();
   if (active) return active;
   if (ledgers.size > 64) for (const [id, ref] of ledgers) if (!ref.deref()) ledgers.delete(id);
-  const ledger = runnerLedger(store, claim, launch.maxCostUsd, log, rate, () => store.runs.turnBudget(claim), launch.limits);
+  const ledger = runnerLedger(store, claim, launch.maxCostUsd, log, rate, () => store.runs.turnBudget(claim), launch.limits, undefined, launch.hostCap);
   ledgers.set(key, new WeakRef(ledger));
   return ledger;
 }
 
-export function runnerLedger(store: Pick<Store, "settings" | "commands"> & Partial<Pick<Store, "toolAdmissions" | "readJournal" | "runs" | "runAttempts" | "usageSnapshots">>, claim: Claim, launchCapUsd: number | undefined, log: (line: string) => void = () => {}, rateOf?: Rate, turnBudget?: () => ReturnType<Store["runs"]["turnBudget"]>, limits?: RunLimits, childSpend?: (host: BesideHost, byMicros: Map<string, number>) => Promise<number | null>): RunnerLedger & TurnReservations {
+export function runnerLedger(store: Pick<Store, "settings" | "commands"> & Partial<Pick<Store, "toolAdmissions" | "readJournal" | "runs" | "runAttempts" | "usageSnapshots">>, claim: Claim, launchCapUsd: number | undefined, log: (line: string) => void = () => {}, rateOf?: Rate, turnBudget?: () => ReturnType<Store["runs"]["turnBudget"]>, limits?: RunLimits, childSpend?: (host: BesideHost, byMicros: Map<string, number>) => Promise<number | null>, hostCap?: HostCap): RunnerLedger & TurnReservations {
   const key = runnerLedgerKey(claim.runId);
   // An ordinary step's host booking id joins `booked` once, and only on a ledger the cap reads its child's spend beside
   // (childSpend, a hosted Jev binding): every other run's row is written as before. Undefined when nothing is added.
@@ -572,10 +573,10 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands"> & Parti
   // A held Jev decision may use the shared pool and TypeSafe's allowance, never the part
   // of another provider's allowance that provider has yet to draw. Rates are already applied.
   const capNow = async (at: Row, journalBy: ReadonlyMap<string, number>, tag?: string) => {
-    if (launchCapUsd === undefined) return undefined;
+    if (launchCapUsd === undefined) return { cap: undefined, commands: [] };
     const commands = await store.commands(claim.runId, 0);
     const cap = capOf(launchCapUsd, commands)!;
-    if (tag !== "operator_jev" || !limits) return cap;
+    if (tag !== "operator_jev" || !limits) return { cap, commands };
     const paid = { ...at.by };
     for (const step of Object.values(at.open)) if (step.by) paid[step.by] = (paid[step.by] ?? 0) + step.usd;
     // The journal share is in the same rated micros as settled and open steps.
@@ -585,7 +586,7 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands"> & Parti
       const used = (paid[a.provider] ?? 0) + (journalBy.get(a.provider) ?? 0);
       return sum + Math.max(0, micro(a.usd) - used);
     }, 0);
-    return cap - reserved / 1e6;
+    return { cap: cap - reserved / 1e6, commands };
   };
   const settledRead = async (): Promise<LedgerRead> => {
     const at = await readRow();
@@ -597,7 +598,7 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands"> & Parti
     // Admission's own cap read (capNow): undefined exactly when the run has no cap, which is when its learning room is
     // the guard's (learning-end.ts guardBound); turnSpendOf reads it only for whether it is undefined, so a step's tag
     // never changes which of the run's or the turn's spend this reads.
-    const explicit = await capNow(at, turn.journalBy ?? new Map());
+    const { cap: explicit } = await capNow(at, turn.journalBy ?? new Map());
     const { own, credit } = turnSpendOf(at, turn, explicit);
     // The bookings `own` holds, from the same row: with a cap, every charge kept by booking (`own` is the run's settled);
     // under the guard, the cut's turn's, and only while the row's own turn is the cut's (reconcileBookings keeps it), as
@@ -672,7 +673,7 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands"> & Parti
       const journalBy = turn?.journalBy ?? new Map<string, number>();
       const beside = launchCapUsd !== undefined && !turn && request.tag === "operator_jev" && childSpend ? await childSpend({ booked: hostBooked(at) }, journalBy) : 0;
       if (beside === null) throw new CapRefusal(`${SPEND_CAP_REACHED}: Not sent: the run has unpriced work.`);
-      const explicit = await capNow(at, journalBy, request.tag);
+      const { cap: explicit, commands } = await capNow(at, journalBy, request.tag);
       const read = turnSpendOf(at, turn, explicit);
       at = read.at;
       const cap = turn && explicit !== undefined && meter === "tokens" && options?.compiling?.()
@@ -713,13 +714,16 @@ export function runnerLedger(store: Pick<Store, "settings" | "commands"> & Parti
           const least = request.least?.usd;
           if (typeof least === "number" && Number.isFinite(least) && least >= 0 && reservationMicros(least, rate) <= room) held = Math.max(least, rate === undefined ? room / 1e6 : room / 1e6 / rate);
           else {
-            const { text, figures } = paidRefusal(cap, settled / 1e6, (spent - settled) / 1e6, request.name, counted(request.holdUsd), request.basis);
+            const refusal = paidRefusal(cap, settled / 1e6, (spent - settled) / 1e6, request.name, counted(request.holdUsd), request.basis);
+            const { text, figures, unraised } = saidInMoney(refusal, moneyOf({ hostCap }, commands));
             if (turn?.raiseUnavailable) throw Object.assign(turn.raiseUnavailable(), { figures });
             let transient = 0;
             if (meter === "tokens") {
               for (const id of handingOff) transient += at.open[id]?.usd ?? 0;
             }
-            throw new CapRefusal(text, figures, bookedMicros <= room + Math.min(transient, open));
+            const error = new CapRefusal(text, figures, bookedMicros <= room + Math.min(transient, open));
+            if (unraised) Object.assign(error, { unraised });
+            throw error;
           }
         }
       }

@@ -26,7 +26,8 @@ Esc closes the list. Once it is closed, Esc stops one turn or waiting message as
 - `/session` shows the run ID, the model when known and the command to reattach.
 - `/quit` leaves the terminal while the run continues.
 
-These commands stay in the terminal. It cannot show Pi's changelog. Paths and unrecognized prompt names go to the run as typed.
+These commands stay in the terminal. Each runs only when the line is that word alone (`/exit` is `/quit`); a line with
+more on it goes to the run as a message. It cannot show Pi's changelog. Paths and unrecognized prompt names go to the run as typed.
 
 ## Which pi runs take a terminal
 

@@ -82,7 +82,10 @@ const pauseOn = async (error: unknown, pause: Ledger["pause"] = ledgers.getStore
  *  which name no step), which is told and pauses as ever. */
 export const unraisedOf = (error: unknown): string | undefined => {
   const figures = roomOf(error)?.figures;
-  return figures?.step ? unraisedRefusal({ ...figures, step: figures.step }) : undefined;
+  if (!figures?.step) return undefined;
+  // A host-priced refusal carries both sentences. Its numeric fields are still in admission units.
+  const { unraised } = error as { unraised?: unknown };
+  return typeof unraised === "string" ? unraised : unraisedRefusal({ ...figures, step: figures.step });
 };
 /** What a paid call refused for room on a run no raise will come to lacked (PaidCallRefused), from its refusal's
  *  figures: under call `call`, charged by `by` unless its allowance names its provider. */
@@ -205,6 +208,8 @@ let paidSeq = 0;
 /** Whether the current work runs inside a call's ledger (bookedIn): a host tool call of the run's, or a workflow call
  *  node's tool. A lost sandbox is started again only for one (computer-for-claim.ts lostAware), never for the run's end. */
 export const inToolCall = (): boolean => ledgers.getStore() !== undefined;
+/** `work` as no part of the tool call it is started in: it books nothing on it, and what it hears tells that call nothing. */
+export const outsideCall = <T>(work: () => T): T => ledgers.exit(work);
 
 /** `work`, a step of a tool call whose answer is read only until `unread` aborts: the call was answered without it. */
 export const readUntil = <T>(unread: AbortSignal, work: () => T): T => {

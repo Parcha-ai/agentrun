@@ -18,8 +18,9 @@ import { CUT_MS, cutInWorker, CutUnserved } from "./cut-pool.js";
 import { fileUnderCut } from "./file-under-cut.js";
 import { cutFileText } from "./run-file-cut.js";
 import { type RunCut, underCut } from "./run-cut.js";
+import { folderUnsavedKey } from "./store/folder-unsaved-mark.js";
 import { graphPaused } from "./run-pause-state.js";
-import { CANCEL_PHASE_ID, usageWordsOf, WITHHELD_SIGN_IN } from "./run-view.js";
+import { CANCEL_PHASE_ID, type FolderSyncFailed, usageWordsOf, WITHHELD_SIGN_IN } from "./run-view.js";
 import { ChangeClock, type Page, RowLog } from "./rows.js";
 import { logLine } from "./log-line.js";
 import { cutsAsText, fileEntry, FILE_LIST_CAP, fileListOf, listFiles, RUN_FILE_CUT_MAX, sendFile, type FileView } from "./run-files.js";
@@ -34,7 +35,7 @@ import { isWorkspaceError, type Workspace } from "./workspace/index.js";
 import { RECORDINGS } from "./workspace/paths.js";
 
 /** The store slice these reads need. */
-export type RunReadsStore = Pick<Store, "runs" | "agents">;
+export type RunReadsStore = Pick<Store, "runs" | "agents" | "settings">;
 
 /** What the run read routes need beyond the store: the run's Workspace for a server-side read (Mode 1 local, Mode 2 Archil
  *  read, or null when the run has no folder), the environment the plane re-check reads, and the run's open browser viewer
@@ -83,12 +84,18 @@ export interface RunReadsDeps {
  *  of deps.cutValues' values, read again after the names are cut: underCut), so a run that named a file by a held value
  *  (a cache keyed by a key) can be listed to a model by its names alone. Every file is named, whatever its type: a file a
  *  cut read doesn't answer (audio, an image) is one a grader is told of by its name. A run whose cut is its census's (its
- *  end erased what its caller handed it) names none. */
-export async function listRunFiles(store: RunReadsStore, runId: string, deps: RunReadsDeps, cut: string | null = null): Promise<{ run_id: string; files: (FileView & { name?: string })[]; complete: true; truncated: boolean }> {
+ *  end erased what its caller handed it) names none. Where the run's last save of its folder did not land (its view's
+ *  `folder_sync_failed`), the list says so and is not `complete`: asked before the folder is read and once more after,
+ *  so a save that fails or lands while it is read never makes a list with files missing read as whole. Its message may
+ *  name a file, so with `cut` it is cut as the names are, and left out where they are. */
+export async function listRunFiles(store: RunReadsStore, runId: string, deps: RunReadsDeps, cut: string | null = null): Promise<{ run_id: string; files: (FileView & { name?: string })[]; complete: boolean; truncated: boolean; folder_sync_failed?: Omit<FolderSyncFailed, "message"> & { message?: string } }> {
   if (cut !== null && cut !== "run") throw new ApiError("bad_request", `cut must be "run", not ${JSON.stringify(cut)}`);
   // Withheld (its browser sign-in this server can't read) refuses its files too, before any is read: a page it saved signed
   // in is what it saw (store-view's `unshown`), as the graph refuses and the base's filesShown did.
   if (await deps.withheld(store, runId)) throw new ApiError("forbidden", WITHHELD_SIGN_IN);
+  // The run's journal is read for it only where a copy that did not land left its mark (store/folder-unsaved-mark.ts).
+  const unsaved = async () => ((await store.settings.get(folderUnsavedKey(runId))) === undefined ? undefined : (await deps.runFacts(store, runId))?.folderSyncFailed);
+  const before = await unsaved();
   const { files, deep } = await unlessPurged(store, runId, deps, async () => {
     const workspace = await deps.runWorkspace(store, runId);
     // A folder the run made named recordings is not listed: the route's recordings/ is the run's recordings.
@@ -102,14 +109,20 @@ export async function listRunFiles(store: RunReadsStore, runId: string, deps: Ru
     return found;
   });
   files.sort((a, b) => a.path.localeCompare(b.path));
-  const { files: listed, complete, truncated } = fileListOf(files, deep);
-  if (cut === null) return { run_id: runId, files: listed, complete, truncated };
+  const { files: listed, truncated } = fileListOf(files, deep);
+  const lost = before ?? (await unsaved());
+  const state = (failed: Omit<FolderSyncFailed, "message"> & { message?: string } | undefined) => ({ complete: failed === undefined, truncated, ...(failed === undefined ? {} : { folder_sync_failed: failed }) });
+  if (cut === null) return { run_id: runId, files: listed, ...state(lost) };
   // Once the run's end erased what its caller handed it (censusDigest), its cut no longer holds those values: its census
   // says where they sat in each file's text, never in a name, so no file is named (a grader counts them, as from a server
   // that doesn't know `cut`).
-  const named = await underCut(() => deps.cutValues(store, runId), async (held) => (held === "unreadable" ? undefined : held.censusDigest !== undefined ? listed : listed.map((file) => ({ ...file, name: cutFileText(file.path, held.values) }))));
+  const named = await underCut(() => deps.cutValues(store, runId), async (held) => {
+    if (held === "unreadable") return undefined;
+    if (held.censusDigest !== undefined) return { files: listed, ...state(lost && { reason: lost.reason, at: lost.at, ...(lost.left_out === undefined ? {} : { left_out: lost.left_out }) }) };
+    return { files: listed.map((file) => ({ ...file, name: cutFileText(file.path, held.values) })), ...state(lost && { ...lost, message: cutFileText(lost.message, held.values) }) };
+  });
   if (named === undefined) throw new ApiError("forbidden", WITHHELD_SIGN_IN);
-  return { run_id: runId, files: named, complete, truncated };
+  return { run_id: runId, ...named };
 }
 
 

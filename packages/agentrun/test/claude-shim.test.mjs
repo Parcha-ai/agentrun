@@ -859,7 +859,10 @@ const PLAIN = { history: fixture("history.jsonl"), open: false };
 const TAKES = { ...PLAIN, again: true };
 const LOST = /lost before it answered; it may still have taken this message/;
 const typedTurn = (content, uuid = "0a0a0a0a-1111-4222-8333-444444444444") => ({ type: "user", uuid, message: { role: "user", content } });
-const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+/** No less than `ms` by the clock: a timer may go off a millisecond before that, and the rows below compare with it. */
+const sleep = async (ms) => {
+  for (const end = Date.now() + ms, left = () => end - Date.now(); left() > 0; ) await new Promise((resolve) => setTimeout(resolve, left()));
+};
 /** A shim with its turn `content` sent and not yet answered. */
 async function inFlight(t, { history = TAKES, content = "in flight", ...options } = {}) {
   const hub = standIn(history);
@@ -1713,6 +1716,71 @@ test("a run paused with nothing to do: the TUI stays, nothing dials by itself, a
   hub.send({ ack: hub.got[0].ack });
   assert.equal((await answered).status, 200);
   assert.deepEqual(asked, [false, false, true]);
+});
+
+test("Esc alone leaves a paused run asleep", async (t) => {
+  const made = await shimOf(t);
+  made.hub.sockets.at(-1).close(1000, "the run is paused");
+  await until(() => made.shim.paused);
+  await pressEsc(made, "esc");
+  const [answer] = (await made.events()).data;
+  assert.equal(answer.payload.response.subtype, "error");
+  assert.equal(made.hub.attaches, 1);
+  assert.equal(made.shim.paused, true);
+});
+
+for (const { name, before, stops, after = [], late = false, cut = false } of [
+  { name: "one turn", before: ["one"], stops: 1 },
+  { name: "another turn after Esc", before: ["one"], stops: 1, after: ["two"] },
+  { name: "another turn before Esc", before: ["one", "two"], stops: 1 },
+  { name: "two turns and two Escs", before: ["one", "two"], stops: 2 },
+  { name: "a turn already answered after holdMs", before: ["one"], stops: 1, late: true },
+  { name: "a cut line", before: ["one", "two"], stops: 1, after: ["three"], cut: true },
+]) test(`Esc while waiting for the run: ${name}`, async (t) => {
+  const hub = standIn();
+  const attach = hub.attach;
+  const back = Promise.withResolvers();
+  hub.attach = async () => {
+    if (hub.attaches) await back.promise;
+    return attach();
+  };
+  const made = await shimOf(t, hub, { holdMs: late ? 20 : 5_000 });
+  const { shim, post, events } = made;
+  if (cut) hub.drop(1006);
+  else hub.sockets.at(-1).close(1000, "the run is paused");
+  await until(() => cut ? hub.sockets[0].readyState === 3 : shim.paused);
+  const replies = [];
+  const type = async (uuid) => {
+    replies.push(post(userSaid(uuid, uuid)));
+    await until(() => shim.unsent.includes(uuid));
+  };
+  for (const uuid of before) await type(uuid);
+  if (late) assert.equal((await replies[0]).status, 200);
+  const ids = Array.from({ length: stops }, (_, i) => `esc-${i}`);
+  for (const id of ids) await pressEsc(made, id);
+  const words = "agentrun: your message was not sent: you stopped it before the run was back";
+  const shown = (await events("limit=500&sort_order=asc")).data.map((event) => event.payload);
+  const waiting = shim.unsent;
+  for (const uuid of after) await type(uuid);
+  const sent = [...before.slice(stops), ...after];
+  const { history } = hub;
+  hub.history = undefined;
+  back.resolve();
+  await until(() => hub.attaches === 2);
+  hub.send(history);
+  await until(() => shim.unsent.length === 0);
+  for (const { ack } of hub.got) hub.send({ ack });
+  await Promise.all(replies);
+  assert.deepEqual(hub.got.map(({ event }) => event), sent.map((uuid) => userSaid(uuid, uuid)));
+  assert.deepEqual(shown.filter((p) => p.type === "control_response").map((p) => p.response), ids.map((request_id) => ({ subtype: "success", request_id })));
+  assert.deepEqual(waiting, before.slice(stops));
+  if (!late) for (const reply of replies.slice(0, stops)) {
+    const { status, json } = await reply;
+    assert.deepEqual([status, json.error.message], [422, words]);
+  }
+  if (late) assert.equal(shown.at(-1).type, "result");
+  for (const reply of replies.slice(stops)) assert.equal((await reply).status, 200);
+  assert.equal((await events()).data.filter(({ payload }) => payload.content === words).length, late ? 1 : 0);
 });
 
 const PAUSED = "agentrun: the run is paused after 10 minutes with nothing to do. A message wakes it. So does your next message here.";
@@ -3641,6 +3709,28 @@ test("words typed before a held question was shown never answer it: sent before 
   assert.match(back.body, /your message was not sent: the run asks you: Sure\? Your next message here is the answer\./);
   assert.equal(hub.got.length, 2, "nothing of it reached the run");
   assert.equal((await typed("yes")).frame.question_asked_at, LATER_AT);
+});
+
+test("Esc on an unsent answer leaves the held question for the next answer typed before reconnecting", async (t) => {
+  const hub = standIn(HELD);
+  const back = Promise.withResolvers();
+  const made = await shimOf(t, hub, { attach: async () => {
+    if (hub.attaches) await back.promise;
+    return hub.attach();
+  } });
+  hub.send(heldAsk());
+  hub.drop(1006);
+  const first = made.post(userSaid("first", "Blue"));
+  await until(() => made.shim.unsent.includes("Blue"));
+  await pressEsc(made, "esc");
+  assert.equal((await first).status, 422);
+  const second = made.post(userSaid("second", "Green"));
+  await until(() => made.shim.unsent.includes("Green"));
+  back.resolve();
+  await until(() => hub.got.length > 0);
+  hub.send({ ack: hub.got[0].ack });
+  assert.equal((await second).status, 200);
+  assert.deepEqual(hub.got.map(({ event, question_asked_at }) => [event, question_asked_at]), [[userSaid("second", "Green"), AT]]);
 });
 
 test("an answer the run refused leaves the question to the next message; one the run says it is past does not", async (t) => {

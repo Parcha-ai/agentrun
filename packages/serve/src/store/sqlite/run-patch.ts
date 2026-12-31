@@ -11,6 +11,7 @@ import { type Dialect, settledBody, SQLITE } from "../dialect.js";
 import type { SqliteExecutor, SqliteValue, StoreConnection } from "./connection.js";
 import { enqueueChannelPostForRun, recordChannelTold } from "../channel-outbox.js";
 import { claimFence, storeNow, type StoreNow } from "../fence.js";
+import { personSteer, restoreWorkerStart } from "./team-start.js";
 import { readableJson, readLaunch, writeLaunch } from "./run-launch.js";
 import { record, runEndOfLaunch } from "../../learn/ledger.js";
 import { logLine } from "../../print.js";
@@ -433,6 +434,9 @@ export async function refuseLeftovers(tx: Pick<SqliteExecutor, "run" | "get" | "
     if (reopened) {
       if (wait) await tx.run("UPDATE runs SET backoff_until = ? WHERE id = ?", now + wait, runId);
       await tx.run(`UPDATE commands SET taken_at = ?, refused = ?, ${settledBody(dialect)} WHERE run_id = ? AND taken_at IS NULL AND kind <> 'steer'`, now, endedReason(state), runId);
+      // A message already waiting as the stop arrived opens the worker here, after withdrawn messages are gone.
+      const waiting = await tx.all<{ body: string }>("SELECT body FROM commands WHERE run_id = ? AND kind = 'steer' AND taken_at IS NULL AND refused IS NULL", runId);
+      if (waiting.some(({ body }) => personSteer("steer", JSON.parse(body)))) await restoreWorkerStart(tx, dialect, runId, now);
       // The run goes on after every stop it had, though the message's row is older than the last one's (team.ts stoppedByTeam).
       for (const { id, body } of await tx.all<{ id: number; body: string }>("SELECT id, body FROM commands WHERE run_id = ? AND kind = 'stop'", runId)) {
         await tx.run("UPDATE commands SET body = ? WHERE id = ? AND run_id = ?", JSON.stringify({ ...(JSON.parse(body) as object | null), went_on: true }), id, runId);

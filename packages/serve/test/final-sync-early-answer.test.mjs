@@ -165,12 +165,13 @@ const results = (body) => (body?.messages ?? []).flatMap((message) => (Array.isA
 /** run-1 in a synced sandbox: `commands` commands, each writing `files` files and cut at its limit of a second, then the
  *  model's answer, or its question to the person (`park`), at once. Each write of one of those files to the run's disk
  *  starts with a delay of `putMs` (adjustable through `puts.delayMs`), and none but the first `landing` ever lands.
+ *  `heldAt`: the disk takes that many of them and then holds still until the run waits for its files before an end or a park.
  *  `soon`: the commands end by themselves, within their limit.
  *  `output`: what each command says. `cap`: the run's cost cap has room for its computer's first hold and for no request
  *  beside it. `idle`: clients are attached to the run's session, and none of them has anything left to say after its first
  *  turn.
  *  `deps`: more of the claim's computer's deps. `where` runs it: the runner's own loop ("runner") or a process of its own ("process"). */
-async function started(t, { where = "runner", files, putMs, commands = 1, park = false, soon = false, landing = Infinity, output = "", cap = false, idle = false, deps: more = {} }) {
+async function started(t, { where = "runner", files, putMs, commands = 1, park = false, soon = false, landing = Infinity, heldAt = Infinity, output = "", cap = false, idle = false, deps: more = {} }) {
   const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "early-answer-"));
   const server = await openSqliteStore({ dataDir: dir, role: "server" });
   const store = await openSqliteStore({ dataDir: dir, role: "runner" });
@@ -191,6 +192,8 @@ async function started(t, { where = "runner", files, putMs, commands = 1, park =
     },
     text: "done",
   });
+  /** When the run entered its before-end wait (after deciding to pause or park, before the park is written). */
+  const beforeEnd = { at: undefined };
   let runner;
   let over = false;
   /** The loops' runs that have not ended yet. */
@@ -230,7 +233,9 @@ async function started(t, { where = "runner", files, putMs, commands = 1, park =
         if (file) outputs.set(file, Buffer.from(disk.files.get(key)).toString());
         return wrote;
       }
-      const stuck = ++puts.begun > landing;
+      const nth = ++puts.begun;
+      const stuck = nth > landing;
+      while (nth > heldAt && beforeEnd.at === undefined && !over) await sleep(50);
       if (!over && (!puts.done.has(name) || !puts.skipRepeatDelay)) await sleep(puts.delayMs);
       while (stuck && !over) await sleep(50);
       const wrote = await write(key, body);
@@ -242,8 +247,6 @@ async function started(t, { where = "runner", files, putMs, commands = 1, park =
   const control = archilControlFetch();
   const box = sandbox(dir, files, Buffer.from(output));
   const [lines, events] = [[], []];
-  /** When the run entered its before-end wait (after deciding to pause or park, before the park is written). */
-  const beforeEnd = { at: undefined };
   const log = (line) => void lines.push(String(line));
   const env = { PATH: process.env.PATH, TMPDIR: dir, ANTHROPIC_BASE_URL: gw.url, NODE_TEST_CONTEXT: process.env.NODE_TEST_CONTEXT ?? "1", ...PRICES };
   const computerDeps = { kinds: KINDS, providers: { daytona: () => box.provider }, spec: () => ({ image: "agentrun/computer:test", lifetimeMs: 600_000, network: "none", cpus: 2, memoryMb: 4096 }), check: { readBackOf }, keepsUnsaved: true, log, ...more };
@@ -506,9 +509,9 @@ describe("what comes after a command's early answer", { concurrency: 4 }, () => 
   const PARKS = { "a question": { park: true }, "idle clients": { idle: true }, "the cost cap": { cap: true } };
   for (const [why, how] of Object.entries(PARKS)) {
     test(`a park on ${why}: at the first moment the run reads as parked, every file is in the store`, { timeout: 300_000 }, async (t) => {
-      // Fifty batches still leave more than the last copy's limit at the answer (checked below).
+      // What is left once the run waits takes longer than the last copy's limit (checked below).
       const putMs = 260;
-      const run = await started(t, { files: 400, putMs, ...how });
+      const run = await started(t, { files: 400, putMs, heldAt: 100, ...how });
       const first = await run.parkedFirst();
       // The cap parks the run before the model is sent the answer.
       if (why !== "the cost cap") answeredEarly(run, putMs);
@@ -524,7 +527,7 @@ describe("what comes after a command's early answer", { concurrency: 4 }, () => 
       // Registered ahead of started()'s clean-up: Node skips the hooks after one that throws.
       let look;
       t.after(() => clearInterval(look));
-      const run = await started(t, { files: 400, putMs: 400, ...how });
+      const run = await started(t, { files: 400, putMs: 400, heldAt: 100, ...how });
       await until(() => run.seen.killed > 0, "the command is stopped at its limit", 60_000);
       // The cap parks the run before the model is sent the answer; else the model is sent it, replies, and the wait begins.
       await until(() => run.beforeEnd.at !== undefined, `the run enters the wait before parking on ${why}`, 60_000);

@@ -138,6 +138,8 @@ export const WAKE_AGENT_ARCHIVED = "Its agent was archived, so this wake was tur
 export const AGENT_ARCHIVED = "agent_archived";
 /** Why a wake that the run did not set (Wake.goal) doesn't come. */
 export const WAKE_NOT_ITS_OWN = "An earlier version of the server set this wake, not the run: it opens nothing.";
+/** Why a wake doesn't come that had only waits of the run's workers to tell, each settled by their person since. */
+export const WAKE_WAITS_OVER = "The workers it was to tell of wait for nobody any more.";
 export const WAKE_REMOVED = "A person removed this wake.";
 export const WAKE_TURNED_OFF = "A person turned this wake off.";
 /** Why a worker didn't start whose start was due as a person turned it off. */

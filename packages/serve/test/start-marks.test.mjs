@@ -83,8 +83,13 @@ const until = async (done, what, ms = 60_000) => {
   }
 };
 
+/** The fields of each save's line but how long its listing took, which every one of these saves says. */
+const syncLines = (lines) => stepMarksOf(lines.join("\n")).filter((one) => one.step === "computer.sync").map(({ fields: { list_ms, ...rest } }) => {
+  assert.match(String(list_ms), /^\d+$/);
+  return rest;
+});
 /** Each step's fields as `name=value`, every one a label, a count or an ordinal: never a path, a name or a key. */
-const FIELD = /^(vendor=[a-z0-9-]+|count=\d+|mode=[a-z0-9_]+|from=[a-z_]+|epoch=\d+|kept=1|lazy=1|pages=\d+|entries=\d+|ordinal=\d+|caller=(setup|attach_to|following|attached_in|hands|remake)|why=[a-z]+(\.[a-z]+)*|listed=\d+|put=\d+|coalesced=[01]|failed=1|bytes=\d+|files=\d+|largest=\d+|disk_ms=\d+|computer_ms=\d+)$/;
+const FIELD = /^(vendor=[a-z0-9-]+|count=\d+|mode=[a-z0-9_]+|from=[a-z_]+|epoch=\d+|kept=1|lazy=1|pages=\d+|entries=\d+|ordinal=\d+|caller=(setup|attach_to|following|attached_in|hands|remake)|why=[a-z]+(\.[a-z]+)*|listed=\d+|list_ms=\d+|put=\d+|coalesced=[01]|failed=1|bytes=\d+|files=\d+|largest=\d+|disk_ms=\d+|computer_ms=\d+)$/;
 
 /** The computerd calls a sync is asked by (mount-archil.ts syncingClient): one that may change the folder, or a read that
  *  saw its process end; `claim`, the claim's own (its release's final one). */
@@ -511,7 +516,7 @@ test("each sync of a synced folder is said: the call that asked it, the entries 
   const raw = { call: async () => ({ ok: true, value: {} }), close() {} };
   const sync = syncOf({ folder }, mark);
   const client = syncingClient(raw, sync);
-  const syncs = () => stepMarksOf(lines.join("\n")).filter((one) => one.step === "computer.sync").map((one) => one.fields);
+  const syncs = () => syncLines(lines);
   // One call, one sync.
   const first = client.call("files.write", { path: "/workspace/x", data: "" });
   await until(() => gates.length === 1, "the first sync runs");
@@ -569,7 +574,7 @@ test("a sync's line says the bytes it read out of the computer and the time it w
   const done = { ok: true, value: undefined };
   const store = { async *entries() {}, async *read() {}, async readMeta() {}, async put(path) { put.push(path); return done; }, async mkdir() { return done; }, async remove() { return done; }, async meta() { return done; } };
   const sync = syncOf({ folder: await holdSynced(store, client, { entries: [], linkObjects: [], meta: { modes: {}, links: {} } }) }, mark);
-  const syncs = () => stepMarksOf(lines.join("\n")).filter((one) => one.step === "computer.sync").map((one) => one.fields);
+  const syncs = () => syncLines(lines);
   assert.equal((await sync()).ok, true);
   assert.deepEqual(syncs(), [{ why: "claim", listed: "0", put: "0", coalesced: "0" }]);
   files = [...bodies].map(([path, body], n) => ({ path: `/workspace/${path}`, type: "file", size: body.length, mode: 0o644, mtimeMs: 1_000 + n * 10_000 }));
@@ -581,8 +586,9 @@ test("a sync's line says the bytes it read out of the computer and the time it w
   assert.equal((await second).ok, true);
   const took = performance.now() - began;
   assert.deepEqual(put.toSorted(), ["a.txt", "b.txt"]);
-  const { fetch_bytes, fetch_ms, ...rest } = syncs()[1];
-  assert.deepEqual([fetch_bytes, rest], ["3001", { why: "claim", listed: "2", put: "2", coalesced: "0" }]);
+  const { fetch_bytes, fetch_ms, slowest_ms, ...rest } = syncs()[1];
+  assert.deepEqual([fetch_bytes, rest], ["3001", { why: "claim", listed: "2", put: "2", coalesced: "0", files: "2", way: "line", requests: "3" }]);
+  assert.ok(Number(slowest_ms) >= 119 && Number(slowest_ms) <= Math.ceil(took), `its slowest request took ${slowest_ms} ms`);
   assert.ok(Number(fetch_ms) >= 119 && Number(fetch_ms) <= Math.ceil(took), `waited ${fetch_ms} ms of the sync's ${took}`);
 });
 
