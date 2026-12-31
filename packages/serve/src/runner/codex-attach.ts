@@ -47,6 +47,7 @@ import type { PaneGithub } from "./pane-bridge.js";
 import { heldRedactor, keepText } from "./redact.js";
 import { proxyLogLine } from "./proxy-log.js";
 import type { SubagentPolicy } from "../subagents-setting.js";
+import { Fenced } from "../store/store.js";
 
 /** Where the session's process works: the sandbox's folder, the run's folder mounted. */
 export const BOX_CWD = "/workspace";
@@ -849,6 +850,77 @@ export function attachPolicy(make: (tools: readonly string[]) => ProviderPolicy,
   };
 }
 
+/** How long identical bridge connection refusals are coalesced before their count is written (ms). */
+export const BRIDGE_REFUSAL_WINDOW_MS = 60_000;
+const BRIDGE_REFUSAL_KEYS_MAX = 64;
+
+function cleanRefusalTag(value: unknown): string | undefined {
+  if (typeof value === "number" && Number.isFinite(value)) return String(value);
+  if (typeof value !== "string") return undefined;
+  const trimmed = value.replace(/[\r\n\t]+/g, " ").trim().slice(0, 80);
+  return trimmed.length > 0 ? trimmed : undefined;
+}
+
+/** Classifies a bridge `underClaim` failure for the log: claim gone, session closing, or the error's code/name alone
+ *  (never its message, headers, or bearer token). */
+export function bridgeRefusalCause(error: unknown, ending: AbortSignal): string {
+  if (error instanceof Fenced) return "claim gone";
+  const record = error !== null && typeof error === "object" ? error as { name?: unknown; code?: unknown; errcode?: unknown } : undefined;
+  const name = cleanRefusalTag(record?.name);
+  if (name === "Fenced" || name === "ClaimLost") return "claim gone";
+  if (ending.aborted && (error === ending.reason || name === "AbortError")) return "session closing";
+  const code = cleanRefusalTag(record?.code) ?? cleanRefusalTag(record?.errcode);
+  if (code && name && name !== "Error") return `${name} (${code})`;
+  if (code) return code;
+  if (name) return name;
+  return "unknown";
+}
+
+/** Logs each bridge refusal once, coalescing identical refusals within `windowMs` into one summary line with its count. */
+export function bridgeRefusalLogger(log?: (line: string) => void, { windowMs = BRIDGE_REFUSAL_WINDOW_MS }: { windowMs?: number } = {}): {
+  record(action: "refused" | "cut after upgrade", cause: string): void;
+  flush(): void;
+} {
+  const pending = new Map<string, { line: string; extra: number; timer: ReturnType<typeof setTimeout> }>();
+  const flushEntry = (entry: { line: string; extra: number; timer: ReturnType<typeof setTimeout> }, suffix: string) => {
+    clearTimeout(entry.timer);
+    if (entry.extra > 0) log?.(`${entry.line} (${entry.extra} ${suffix}, ${entry.extra + 1} total)`);
+  };
+  return {
+    record(action, cause) {
+      if (!log) return;
+      const key = `${action}\0${cause}`;
+      const existing = pending.get(key);
+      if (existing) {
+        existing.extra += 1;
+        return;
+      }
+      if (pending.size >= BRIDGE_REFUSAL_KEYS_MAX) {
+        const oldestKey = pending.keys().next().value as string;
+        const oldest = pending.get(oldestKey)!;
+        pending.delete(oldestKey);
+        flushEntry(oldest, "more");
+      }
+      const line = `codex-attach: bridge connection ${action} (${cause})`;
+      log(line);
+      const entry = {
+        line,
+        extra: 0,
+        timer: setTimeout(() => {
+          pending.delete(key);
+          if (entry.extra > 0) log(`${entry.line} (${entry.extra} more in the last minute, ${entry.extra + 1} total)`);
+        }, windowMs),
+      };
+      entry.timer.unref();
+      pending.set(key, entry);
+    },
+    flush() {
+      for (const entry of pending.values()) flushEntry(entry, "more");
+      pending.clear();
+    },
+  };
+}
+
 /** Starts the pane's Codex session: the bridge, the run's model proxy, app-server behind its token over `home`, the front,
  *  then the hand-over. No sandbox is made until the session needs one. A failure at any step leaves nothing running and
  *  throws. */
@@ -937,6 +1009,7 @@ export async function startCodexAttach(opts: CodexAttachOptions): Promise<CodexA
 
     // Refuse before the WebSocket opens. Check the key before asking the store about the lease.
     const connections = new Set<() => Promise<void>>();
+    const refusalLog = bridgeRefusalLogger(log);
     const expected = Buffer.from(`Bearer ${bridgeToken}`);
     const bridge = new WebSocketServer({
       host: "127.0.0.1", port: 0,
@@ -947,7 +1020,8 @@ export async function startCodexAttach(opts: CodexAttachOptions): Promise<CodexA
         void underClaim(async () => {
           upgraded = true;
           done(true);
-        }).catch(() => {
+        }).catch((error: unknown) => {
+          refusalLog.record(upgraded ? "cut after upgrade" : "refused", bridgeRefusalCause(error, endingBridge));
           // Once the upgrade was accepted a failed transaction must close it, never answer twice.
           if (upgraded) req.socket.destroy();
           else done(false, 403);
@@ -965,6 +1039,7 @@ export async function startCodexAttach(opts: CodexAttachOptions): Promise<CodexA
       endingBridge.removeEventListener("abort", revoke);
       await closing;
       await new Promise<void>((resolve) => bridge.close(() => resolve()));
+      refusalLog.flush();
     });
     endingBridge.throwIfAborted();
     const bridgePort = (bridge.address() as AddressInfo).port;
