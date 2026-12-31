@@ -166,7 +166,7 @@ export function ScreenPanel({ runId, screen, machine, opens, followUp, metered, 
   followUp: boolean;
   /** Whether the run's computer's provider is metered (GET /computers). */
   metered: boolean;
-  /** What a waiting run waits on its person for (its pending's kind): said with a desktop or phone kept at its park. */
+  /** What a waiting run waits on its person for: said with a desktop or phone kept at its park. */
   waitsFor?: WaitsFor;
   /** Until when a waiting run's desktop or phone is kept for its resume, from its park's row on the timeline (keptUntilOf). */
   keptUntil?: string;
@@ -369,11 +369,12 @@ export function ScreenPanel({ runId, screen, machine, opens, followUp, metered, 
   );
 }
 
-/** What a waiting run waits on its person for: its pending's kind. */
-export type WaitsFor = "approval" | "question" | "budget" | "browser" | "computer" | "model_key_spent";
+/** What a waiting run waits on its person for. A turn limit waits for a message. */
+export type WaitsFor = "approval" | "question" | "budget" | "message" | "browser" | "computer" | "model_key_spent";
 const WAITING: Record<WaitsFor, string> = {
   approval: "Waiting for your approval.",
   question: "Waiting for your answer.",
+  message: "Waiting for your next message.",
   budget: "Waiting for you to raise the spend cap.",
   browser: "Waiting for you.",
   computer: "Waiting for you.",

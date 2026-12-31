@@ -301,6 +301,49 @@ test("a worker ends while its lead rests for want of a computer: the lead is tol
   assert.deepEqual(await firings(), [["sent", null]]);
 });
 
+test("a worker's end kept while its lead rests for want of a computer is told once, also when another worker's end opens the lead", { timeout: 240_000 }, async (t) => {
+  const desktop = fakeDesktopProvider({ resources: { cpus: 2, memoryMb: 4096 } });
+  const computer = { kind: "desktop", provider: "e2b" };
+  const provider = await desktop.load();
+  let none = false;
+  let refused = 0;
+  const made = [];
+  const create = async (spec, context) => {
+    if (none) return (refused++, { ok: false, error: { code: "limit", message: "none free" } });
+    const got = await provider.create(spec, context);
+    made.push(context.requestId);
+    return got;
+  };
+  const one = await teamed(t, {
+    env: { E2B_API_KEY: "fake-test-key" }, agents: { lead: { computer }, w1: { computer } },
+    options: { computers: { load: async () => ({ ...provider, create }) }, runnerTiming: { computerBackoffMs: 5 } },
+  });
+  const hold = join(one.dir, "worker-goes-on"), holdB = join(one.dir, "b-goes-on");
+  const task = (file) => calls([team({ action: "list" })], `Hold until ${file}.`);
+  await one.say(calls([["wake", { action: "set", reason: "look again", in_s: 86_400 }], team({ action: "start", agent_id: "w1", name: "a", content: task(hold) }), team({ action: "start", agent_id: "w1", name: "b", content: task(holdB) })]));
+  const worker = await one.started("a"), b = await one.started("b");
+  await one.is(one.lead);
+  await until(() => [worker, b].every((id) => made.some((request) => request.includes(id))), 60_000, "both have their computer");
+  none = true;
+  writeFileSync(hold, "");
+  await one.is(worker);
+  const firings = async () => (await one.store().triggers.firings(teamWakeId(one.lead))).map(({ status, reason }) => [status, reason]);
+  await until(async () => (await one.tick(), (await firings()).some(([status]) => status === "skipped")), 60_000, "the lead rests, its news kept");
+  const rests = (await one.api("GET", `/runs/${one.lead}`)).body;
+  assert.deepEqual([rests.status, rests.pending.broke_off, refused >= 4], ["input_required", true, true]);
+  assert.deepEqual(await firings(), [["skipped", TOLD_AT_NEXT_OPENING]]);
+  const ends = async () => (await one.messages(one.lead)).filter((text) => text.includes(`Run ${worker} ended`)).length;
+  assert.equal(await ends(), 0, "not told yet");
+  none = false;
+  writeFileSync(holdB, "");
+  await one.is(b);
+  const endsOf = async (id) => (await one.messages(one.lead)).join("\n").split(`Run ${id} ended`).length - 1;
+  await until(async () => (await one.tick(), (await endsOf(b)) > 0), 60_000, "the lead is told of b");
+  for (let n = 0; n < 3; n++) await one.tick();
+  await one.is(one.lead);
+  assert.deepEqual([await endsOf(worker), await endsOf(b)], [1, 1]);
+});
+
 test("a lead starts a worker, is told of its end and its message by id alone, and reads both", { timeout: 240_000 }, async (t) => {
   const one = await teamed(t);
   const task = `Tag w.\n${calls([team({ action: "list" }), team({ action: "start", agent_id: "w1", name: "deeper", content: "x" }), team({ action: "message", to: "lead", content: "the secret letter" })])}`;
@@ -435,6 +478,22 @@ test("a worker its own wakes opened three times with no answer waits for its per
   for (let n = 0; n < 2; n++) await one.tick();
   assert.deepEqual([await told(), await ends()], [1, [true, true, true, false]]);
   assert.doesNotMatch(await one.state("a"), /^sleeps/);
+});
+
+test("a held worker's repeating wake waits for its person, and its lead hears of the worker once, however often that wake's time comes", { timeout: 280_000 }, async (t) => {
+  const instructions = `${calls([["wake", { action: "set", reason: "Look again.", in_s: 60 }]])}\nEvery turn so.\nEnd interrupted.`;
+  const one = await teamed(t, { options: { harnessTable: fauxTable(new URL("./fixtures/faux-goes-on.mjs", import.meta.url).pathname) }, agents: { lead: { harness: "claude-agent" }, w2: { harness: "claude-agent", tools: ["wake"], instructions } } });
+  const run = await one.worker("a", "Hello.", { agentId: "w2" });
+  const told = async () => (await one.messages(one.lead)).filter((text) => text.includes(`Run ${run}`)).length;
+  const ends = async () => (await runEntries(one.store(), run)).filter(({ kind }) => kind === "agentrun.end").length;
+  await until(async () => (await one.tick(), (await ends()) > 3 && (await told()) > 0), 180_000, "held, and the lead hears of it");
+  const due = one.clock.now() + 1_000;
+  await one.store().triggers.create({ id: "again", agentId: "w2", name: "again", enabled: true, source: { kind: "schedule", every_s: 60, start_at: new Date(due).toISOString() }, target: wakeTarget(run, { by: "run", reason: "Look again." }), nextAt: due, catchupWindowS: 3600 });
+  const fired = async () => (await one.store().triggers.firings("again")).map(({ status }) => status);
+  await until(async () => (await one.tick(), (await fired()).length > 2), 60_000, "its time comes three times");
+  for (let n = 0; n < 2; n++) await one.tick();
+  assert.deepEqual([[...new Set(await fired())], (await one.store().triggers.get("again")).enabled], [["due"], true], "it waits");
+  assert.deepEqual([await told(), await ends()], [1, 4]);
 });
 
 test("a worker with a model key of its own whose turn broke off is not opened by its wake, which brings none: its lead hears of the stop, once", { timeout: 240_000 }, async (t) => {

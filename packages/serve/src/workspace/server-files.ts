@@ -131,7 +131,7 @@ def roots():
         if len(matched) > len(known):
             raise ValueError('Ambiguous agent folders.')
         names = ['source-snapshots', 'agent.sync.json']
-        for name in ['workspace', 'learning', 'source-snapshots']:
+        for name in ['home', 'workspace', 'learning', 'source-snapshots']:
             names.extend([name + '.exec-out', name + '.sync.json'])
         for name in names:
             yield base + '/' + name

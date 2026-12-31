@@ -5,6 +5,7 @@
 // What the run is told is the server's own sentence (wakeInput). The reason the run gave stands in the block that marks a
 // trigger's payload untrusted, as its own note: words of a stranger that the run copied into its reason never come back to
 // it as a person's. An earlier server sends `target.input`, which holds the server's sentence and no reason.
+import { createHash } from "node:crypto";
 import type { Json } from "./validate.js";
 
 /** validate.ts's, which the store can't import: it reaches the model table, and that the store. */
@@ -146,6 +147,11 @@ export const WAKE_TURNED_OFF = "A person turned this wake off.";
 export const START_TURNED_OFF = "A person turned it off before it started.";
 /** `disabled.reason` of a wake the server put to rest: the run can't be woken, `detail` says why. */
 export const WAKE_RESTS = "wake_rests";
+/** `disabled.reason` of a trigger its failures in a row turned off. A wake is not turned off so (store settle), but
+ *  one may read so, and goes on or rests as its run does (triggers.ts wakesGoOn, restWakes). */
+export const AUTO_PAUSED = "auto_paused";
+/** The key of the firing of trigger `triggerId` that is `what`, fired by `by`: the same one for the same moment. */
+export const firingKey = (by: string, triggerId: string, what: string) => `fir_${createHash("sha256").update(`${by}\n${triggerId}\n${what}`).digest("hex").slice(0, 32)}`;
 /** `disabled.reason` of a wake a person removed: kept in the store, so the run can't set it again behind that person's
  *  back, served as gone, and deleted with its run. */
 export const REMOVED_BY_PERSON = "removed_by_person";

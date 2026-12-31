@@ -15,7 +15,7 @@ export type RunCopyPlace = { readonly diskId: string; readonly region: string; r
 type RunCopy = RunCopyPlace & { readonly until: number; readonly page: string };
 
 /** How long after a page's deadline its row still counts it as writing: what two machines' clocks may differ by. */
-const CLOCKS_MS = 10_000;
+export const CLOCKS_MS = 10_000;
 const prefixOf = (runId: string): string => `run_folder_copy:${runId}:`;
 
 /** A page's row for its run. */

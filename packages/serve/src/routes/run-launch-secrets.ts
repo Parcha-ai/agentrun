@@ -186,7 +186,7 @@ export function runLaunchSecrets({ store, mcpStore, mcpServers, options, stoppin
       const held = opened ?? {};
       const mcp = handed.mcp ?? (on ? undefined : held.mcp);
       // A run moved back to its host's login holds no model key: one it still held is only cut from here on (`retired`).
-      const model = handed.model !== undefined && origin ? { key: handed.model, origin } : moved?.hostLogin ? undefined : held.model;
+      const model = handed.model !== undefined && origin ? { key: handed.model, origin, fromMessage: true as const } : moved?.hostLogin ? undefined : held.model;
       const keys = handed.keys ?? (on ? undefined : held.keys);
       // A message that hands no token keeps the run's; one that hands one replaces it from the run's next claim on, an
       // empty one with none.

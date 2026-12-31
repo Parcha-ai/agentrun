@@ -3542,7 +3542,7 @@ export class HostedProvider implements ComputerProvider {
 	 * is not deleted before its deadline (#standsUnsaved). Where the host parks by pause, stop parks a run's
 	 * computer and detach keeps an agent's own.
 	 */
-	async release(ref: ComputerRef, how: ReleaseHow, { signal, claim }: ReleaseContext = {}): Promise<Result<void>> {
+	async release(ref: ComputerRef, how: ReleaseHow, { signal, claim, afterCheckin }: ReleaseContext = {}): Promise<Result<void>> {
 		const problem = this.#refProblem(ref);
 		if (problem) return this.#fail("invalid", problem);
 		if (this.#ledger && (how === "detach" || how === "stop")) {
@@ -3585,7 +3585,7 @@ export class HostedProvider implements ComputerProvider {
 				return this.#delete(ref, machine, signal);
 			});
 		}
-		const done = await this.#delete(ref, found.value, signal);
+		const done = await this.#delete(ref, found.value, signal, afterCheckin);
 		if (done.ok && this.#ledger && found.value.labels[OWNER_LABEL] !== undefined) await this.#forget(ref);
 		return done;
 	}
@@ -3609,7 +3609,7 @@ export class HostedProvider implements ComputerProvider {
 		return done.ok ? this.#settle(ref, signal) : done;
 	}
 
-	async #delete(ref: ComputerRef, machine: Machine, signal?: AbortSignal): Promise<Result<void>> {
+	async #delete(ref: ComputerRef, machine: Machine, signal?: AbortSignal, afterCheckin?: ReleaseContext["afterCheckin"]): Promise<Result<void>> {
 		// Never signalled, as the delete: a release after an abort still saves.
 		const saved = sharesDisk(machine) ? await this.#letGoOf(ref, machine) : undefined;
 		if (saved && !saved.ok) {
@@ -3618,7 +3618,7 @@ export class HostedProvider implements ComputerProvider {
 		}
 		this.#measuring.get(ref.id)?.abort();
 		this.#end(ref.name);
-		const { letGo, gone: done } = await this.#remove(ref, machine, signal, saved);
+		const { letGo, gone: done } = await this.#remove(ref, machine, signal, saved, afterCheckin);
 		if (letGo.ok) return done;
 		if (!done.ok) return this.#fail(done.error.code, `${done.error.message}; and ${letGo.error.message}`);
 		this.#onNote?.({ computer: ref.name, note: `${ref.name} was deleted, and ${letGo.error.message}` });
@@ -3739,8 +3739,9 @@ export class HostedProvider implements ComputerProvider {
 	 * undefined; `done`, how that went where it was done already), then the host's delete, then the wait until get answers
 	 * none for it. The callers word what failed.
 	 */
-	async #remove(ref: ComputerRef, machine: Machine | undefined, signal?: AbortSignal, done?: Result<void>): Promise<{ letGo: Result<void>; gone: Result<void> }> {
+	async #remove(ref: ComputerRef, machine: Machine | undefined, signal?: AbortSignal, done?: Result<void>, afterCheckin?: ReleaseContext["afterCheckin"]): Promise<{ letGo: Result<void>; gone: Result<void> }> {
 		const letGo = done ?? (await this.#letGoOf(ref, machine, signal));
+		if (afterCheckin) await afterCheckin();
 		await this.#revoke(ref.name);
 		const killed = await this.#kill(ref.id);
 		return { letGo, gone: killed.ok ? await this.#settle(ref, signal) : killed };

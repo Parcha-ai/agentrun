@@ -202,7 +202,7 @@ function adapterEvent(event: unknown, hostName: (name: string) => string): Adapt
   const e = event as { type?: string; delta?: unknown; name?: unknown; callId?: unknown; args?: unknown; isError?: unknown; result?: unknown; truncated?: unknown };
   if (e?.type === "child") return event as ChildEvent;
   if (e?.type === "text_end") return { type: "text_end" };
-  if (e?.type === "text" && typeof e.delta === "string") return { type: "text", delta: e.delta };
+  if (e?.type === "text" && typeof e.delta === "string") return { type: "text", delta: e.delta, ...((e as { found?: unknown }).found === true ? { found: true } : {}) };
   if (e?.type === "tool_start" && typeof e.name === "string") return { type: "tool_start", callId: String(e.callId ?? ""), name: hostName(e.name), args: e.args };
   if (e?.type === "tool_end" && typeof e.name === "string") return { type: "tool_end", callId: String(e.callId ?? ""), name: hostName(e.name), isError: e.isError === true, ...(typeof e.result === "string" ? { result: e.result } : {}), ...(e.truncated === true ? { truncated: true as const } : {}) };
   if (e?.type === "notice" && typeof (e as { text?: unknown }).text === "string") return { type: "notice", text: (e as { text: string }).text };
@@ -239,6 +239,13 @@ export async function resumedRollout(journal: NativeJournal, now: Pick<SessionSp
   const thread = journal.records<ThreadRecord>(THREAD_STREAM).at(-1)?.data;
   const restored = thread ? (await journal.read<string>(rolloutStream(thread.threadId))).map((r) => r.data) : [];
   return thread && isSessionMeta(restored[0]) && isRolloutPath(thread.path, thread.threadId) && !startsOver(thread, now) ? restored : [];
+}
+
+// Codex children inherit developer instructions even without the lead's history. Scope only the
+// standalone section emitted by serve's outputContract, while system sections are still separate.
+function scopeAnswerForm(section: string): string {
+  if (!section.startsWith("End your final answer with exactly one ```json block that matches this JSON Schema:\n\n```json\n{") || !section.endsWith("}\n```")) return section;
+  return "Only the lead must use the following format for the run's final answer. If you are a sub-agent, answer your lead in plain words.\n\n" + section;
 }
 
 export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
@@ -424,7 +431,7 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
         // A host tool's result within the host's bound reaches the model whole (CODEX_TOOL_OUTPUT_TOKENS).
         config: { skills: { bundled: { enabled: false } }, include_permissions_instructions: false, tool_output_token_limit: CODEX_TOOL_OUTPUT_TOKENS },
         model: modelFor(spec),
-        ...(spec.system.length ? { instructions: spec.system.join("\n\n") } : {}),
+        ...(spec.system.length ? { instructions: (options.subagents ? spec.system.map(scopeAnswerForm) : spec.system).join("\n\n") } : {}),
         ...(spec.withdrawable ? { withdrawable: spec.withdrawable } : {}),
         ...(spec.conversation !== undefined ? { conversation: spec.conversation } : {}),
         ...(effort ? { effort } : {}),
@@ -798,14 +805,14 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
           return placedWithoutReceipt(id);
         },
         resendsOnRecovery: placedWithoutReceipt,
-        async finished(id) {
+        async finished(id, { joined = false } = {}) {
           if (!between() || session.state !== "idle") return undefined;
           // The turn's own end first: one that was cut or failed has no whole answer, whatever Codex wrote of it.
           const end = turnsIn(drive).at(-1)?.data as { status?: TurnStatus; stopReason?: string } | undefined;
           if (end?.status !== "completed" || end.stopReason !== undefined) return undefined;
           const { idle, lastTurn, lastTurnClientIds, dangling, lastAgentMessage } = summarizeRollout(await resumedRollout(new NativeJournal(drive), spec));
-          const alone = lastTurnClientIds.size === 1 && lastTurnClientIds.has(id);
-          return idle && lastTurn === "completed" && alone && dangling.length === 0 && lastAgentMessage?.trim() ? lastAgentMessage : undefined;
+          const its = lastTurnClientIds.has(id) && (joined || lastTurnClientIds.size === 1);
+          return idle && lastTurn === "completed" && its && dangling.length === 0 && lastAgentMessage?.trim() ? lastAgentMessage : undefined;
         },
         async recover() {
           if (session.state !== "open_turn") throw new Error("agentrun-harness-codex: there is no turn to recover");

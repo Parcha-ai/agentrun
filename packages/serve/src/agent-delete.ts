@@ -1,3 +1,4 @@
+import { stopCommands } from "./workspace/command-watch.js";
 // DELETE /v2/agents/{agent_id} deletes an agent another system owns whole (deleteExternalAgent), for a host that must
 // delete what it sent, and purges an archived agent made here (purgeAgent). DELETE /v2/runs/{run_id} purges one run with
 // the runs made from it (purgeRun). An owner must be able to delete what a run read, and what it cost stays in every
@@ -117,6 +118,7 @@ export async function deleteExternalAgent(host: AgentDeleteHost, agentId: string
   await host.refuseCopied?.((await host.store.runs.every(agentId)).map((run) => run.id));
   // 1. No new run, then none in flight.
   await host.refuse(agentId);
+  for (const run of await host.store.runs.every(agentId)) await stopCommands(host.store, run.id, "cancel");
   await stopRuns(host, agentId);
   await host.at?.("after_step_1", agentId);
   await requireSourceIOIdle(host.store, agentId);
@@ -293,6 +295,7 @@ async function checkUsage(host: AgentDeleteHost, runs: string[]): Promise<void> 
  *  it) is 409 run_not_final, as a run read live is (`purged`: the run or agent the DELETE names; `alone`: its agent's disk
  *  stays, AgentDeleteHost.forgetRun). */
 async function purgeOneOrRefuse(host: AgentDeleteHost, agentId: string, runId: string, purged: string, alone: boolean): Promise<void> {
+  await stopCommands(host.store, runId, "cancel");
   const kept = await host.kept(runId);
   await host.forgetRun(agentId, runId, alone);
   await host.at?.("run_forgotten", runId);

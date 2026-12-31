@@ -254,8 +254,8 @@ export interface SessionSpec {
  *  price, so the side request still fits under the cap after it. Absent: none kept back. */
 export type OutputShare = { readonly inFlight: number; readonly least: number; readonly most: number; readonly beside?: number };
 
-/** A request's bounds by itself, where the session's earlier answers may have set its own lower: what a new run that
- *  carries the same input is held at. Its input's (its bytes or a count of it), the least output it may be limited to, and
+/** A request's bounds by itself, where the session's earlier bills may have set its own lower. Its input's (its bytes or
+ *  a count of it, sealed reasoning at its answer's output where that is on record), the least output it may be limited to, and
  *  what it asks where that is not what the request itself asks (a share of what the run has left). */
 export interface RequestAlone {
   readonly inputTokensMax: number;
@@ -425,6 +425,8 @@ export interface ModelUsage {
   /** The host of the deployment the response's gateway says served the request (LiteLLM's api_base, the model proxy's
    *  `servedHostOf`): kept on its booking so a reader can say whose money it drew. */
   servedHost?: string;
+  /** The hashes of the sealed reasoning items the answer made, for its booking alone (ModelPort.sealedAnswers). */
+  sealed?: readonly string[];
   /** A response its client stopped part way, its cost unknown, with what of it the client was sent (the model proxy's
    *  `stoppedAfterBytes`: its content's UTF-8 bytes where the policy reads it): the host counts it by what streamed
    *  (`Admission.stoppedUsd`), never more than its hold. */
@@ -467,6 +469,8 @@ export interface ModelPort {
   /** The last of the session's own requests on this model, conversation and thread that was answered with a bill: its mark
    *  and the input billed. None where that request's record has no mark. */
   lastAnswered?(model: string, of: { conversation?: string; thread?: string }): import("./host/overhead.js").RecordedRequest | undefined;
+  /** The sealed reasoning items of the session's recorded answers, by hash, each with the output its answer was billed. */
+  sealedAnswers?(): Iterable<import("./host/overhead.js").RecordedSealed>;
   /** The note `note` gave back: the request that took it left before its admission (its client gone, a refusal or an
    *  error before `beforeRequest`), so it was never sent, and the host may give it to the next request at once. */
   noteReturned?(note: string): void;
@@ -705,7 +709,9 @@ export type PlanRefusal = { readonly why: "plan_limit"; readonly limit: PlanLimi
  *  `tool_end`: its turn's `turn_end` closes it. */
 export type AdapterEvent =
   | ChildEvent
-  | ({ type: "text"; delta: string } & InConversation)
+  /** `found`: the open turn's last message, whole, read back from the session's records as another process takes the turn
+   *  over. The host may have it from the process before. */
+  | ({ type: "text"; delta: string; found?: true } & InConversation)
   /** The model's message ended inside the turn, and another may follow in it (a CLI that resumes a cut answer itself):
    *  what it said so far is one message. */
   | ({ type: "text_end" } & InConversation)
@@ -827,8 +833,8 @@ export interface AdapterSession {
   resendsOnRecovery?(id: string): Promise<boolean>;
   /** The answer of the session's last turn, where that turn was the message of this id alone, the program's history has the
    *  message, and the turn completed with an answer. Undefined where any of that is missing. Absent when the session
-   *  cannot tell. */
-  finished?(id: string): Promise<string | undefined>;
+   *  cannot tell. `joined`: other messages may have joined that turn. */
+  finished?(id: string, options?: { readonly joined?: boolean }): Promise<string | undefined>;
   /** The session's own model route, for a request the host sends beside the harness's own (a learned workflow's model
    *  node): its model proxy's address with a side key minted for `label` (ModelProxy.sideKey), the model its policy
    *  takes and the API it speaks. Undefined while no proxy is up (no turn has attached one yet). Every model request of

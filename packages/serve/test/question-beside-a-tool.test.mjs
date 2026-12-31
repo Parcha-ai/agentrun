@@ -21,7 +21,8 @@ const { DATA_ENV } = await import("../dist/server-fs.js");
 const { message } = await import("../dist/runs-over-store.js");
 const { servedTimelineRows } = await import("../dist/run-timeline-served.js");
 const { askPerson } = await import("../dist/tools.js");
-const { viewOverStore } = await import("../dist/store-view.js");
+const { WITHDRAWN_BY_STOP } = await import("../dist/store/store.js");
+const { refusedMessagesOf, viewOverStore } = await import("../dist/store-view.js");
 const { pendingOf, withAsks } = await import("../dist/run-view.js");
 const { timelineOf } = await import("../dist/timeline/index.js");
 const { askedInOpenTurn, childRow, piShaped, runTimeline, turnEndedOnAsk } = await import("../dist/store-reads/journal.js");
@@ -185,8 +186,8 @@ test("a failed removal reports the late file after later cleanups run", async (t
  *  lost as the first call's end is kept. `beside`: how long a call beside the question may keep its turn waiting.
  *  `stopped`: the first write (with `approval` the first read) goes on until its turn is stopped, and ends well a moment later; the run's terminal is attached
  *  while `here.now`. `unread`: a kind of entry the first runner's reads leave out. `oldEnd`: the first
- *  runner writes the run's end as an earlier version does. */
-async function open(t, harness, round, { approval = false, cap = false, lose = false, hang = false, paid = false, then, origin, held: waitsFor, older = false, stopped = false, beside, settleMs, parkSiblingsMs, copied, unread, oldEnd = false } = {}) {
+ *  runner writes the run's end as an earlier version does. `first`: a message sent before the first answer comes. */
+async function open(t, harness, round, { approval = false, cap = false, lose = false, hang = false, paid = false, then, origin, held: waitsFor, older = false, stopped = false, beside, settleMs, parkSiblingsMs, copied, unread, oldEnd = false, first } = {}) {
   const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "question-beside-"));
   const opened = await stores({ runners: 2, t });
   const { server } = opened;
@@ -346,6 +347,7 @@ async function open(t, harness, round, { approval = false, cap = false, lose = f
     return row;
   };
   await until(() => llm.seen.length >= 1, "the first request");
+  if (first) await command("steer", { text: first, message_id: "m-0" });
   llm.go();
   return {
     ran, here,
@@ -376,6 +378,7 @@ async function open(t, harness, round, { approval = false, cap = false, lose = f
       assert.equal(claim?.from, "parked");
       await server.renew(claim, { leaseMs: 0 });
     },
+    refused: async () => refusedMessagesOf(await server.refusedMessages(RUN), (text) => text),
     raise: async () => ((shut = false), command("raise", { capUsd: 50 })),
     // The message as the API's route takes it while an approval waits.
     messageAtApproval: async (text) => {
@@ -683,6 +686,20 @@ for (const harness of Object.keys(PROGRAMS)) describe(`${harness}: a question be
     t.diagnostic(`stopped after ${took} ms, requests ${seen.sent}`);
     assert.deepEqual([seen.state, seen.calls], ["stopped", [ASKED, "write:failed"]]);
     assert.ok(took < 6_000, `stopped ${took} ms after it was asked for`);
+  });
+
+  // The stop comes before the next runner has read any row, so no turn has the answer. `first`: a message sent before the question.
+  for (const first of [undefined, SECOND]) test(`answered, then stopped before the answer reached the turn${first ? ", a message sent before the question" : ""}: the answer is not used, ${first ? "the message is the next turn" : "the run stays stopped"}`, { timeout: 120_000 }, async (t) => {
+    const run = await open(t, harness, ["ask-1", "write-1"], { lose: true, hang: true, first });
+    await until(async () => run.hung.length > 0 && (await run.timeline()).some((one) => one.kind === "tool_result" && one.tool_name === "ask_person"), "the question asked, the other call running");
+    await run.answerWhileRunning();
+    await run.loseRunner(() => run.command("stop", {}));
+    if (first) await until(() => run.llm.seen.length >= 2, "the message's request");
+    const seen = await run.look("stopped");
+    assert.deepEqual([seen.state, seen.sent, seen.words.at(-1)], first ? ["ended", 2, 0] : ["stopped", 1, 0], "no request has the answer");
+    if (first) assert.equal(wordsOf(run, first).at(-1), 1, "the message is asked once");
+    assert.deepEqual((await run.refused()).map((one) => [one.message_id, one.reason, one.content]), [["m-1", WITHDRAWN_BY_STOP, WORDS]], "the answer is named as not used, with its words");
+    assert.equal(run.hung.length, 1, "the call ran once");
   });
 
   if (harness !== "opencode") test("the request with the answer finds the model busy: it is asked again with the answer, once", { timeout: 120_000 }, async (t) => {

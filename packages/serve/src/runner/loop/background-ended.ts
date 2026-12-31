@@ -38,7 +38,8 @@ export type StoppedData = { readonly key: string; readonly ranMs: number };
 export const idOfKey = (key: string): string => key.split("@")[0]!;
 const notedOf = (entry: Row): readonly string[] => {
   const { stopped, lost } = (entry.data ?? {}) as { stopped?: unknown; lost?: unknown };
-  return [stopped, lost].filter((key) => typeof key === "string");
+  const keys = (entry.data as { commands?: unknown } | undefined)?.commands;
+  return [stopped, lost, ...Array.isArray(keys) ? keys : []].filter((key): key is string => typeof key === "string");
 };
 
 /** The keys of the ends a tool's answer gave the model. pi's result entry is what the model's context holds, so it counts
@@ -136,3 +137,6 @@ export function backgroundWords(ends: readonly BackgroundEnd[], redact: (text: s
     ]),
   ].join("\n")).join("\n\n");
 }
+
+export const commandDescription = (seconds: number): string =>
+  `It can run for up to ${seconds} seconds after this turn and its end wakes you. It can be cut off early, so write results to files as you go. A program started with & in bash does not continue. A server or watcher can keep the computer running at your expense for the whole time. Stop it before answering unless you need it.`;

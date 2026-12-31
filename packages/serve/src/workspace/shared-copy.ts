@@ -13,7 +13,7 @@ const RUNS = "runs";
 /** The record of the modes and links of an agent's folder, in that folder: it goes where the folder goes. */
 export const AGENT_META = "agent.sync.json";
 /** What the server keeps in an agent's folder beside the agent's own files: neither copied nor changed by a run. */
-export const SERVERS_NAMES: ReadonlySet<string> = new Set(["source-snapshots", AGENT_META, ...["source-snapshots", "learning", "workspace"].flatMap((name) => [`${name}.exec-out`, `${name}.sync.json`])]);
+export const SERVERS_NAMES: ReadonlySet<string> = new Set(["source-snapshots", AGENT_META, ...["source-snapshots", "learning", "workspace", "home"].flatMap((name) => [`${name}.exec-out`, `${name}.sync.json`])]);
 
 /** Whether `path` of its agent's folder is copied for run `runId`: all but the server's own and what is another run's. */
 export const partOf = (runId: string) => (path: string): boolean => {
