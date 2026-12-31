@@ -6,6 +6,7 @@ import { activePauseOf } from "../dist/run-view.js";
 import { foldCapRaiseState } from "../dist/runner/cap-raise-state.js";
 import { sendCommand } from "../dist/runner/commands.js";
 import { KINDS } from "../dist/runner/journal-kinds.js";
+import { wakeCall } from "../dist/runner/wake-rows.js";
 import { startFauxGateway } from "./fixtures/faux-gateway.mjs";
 import { atTestEnd, dropSchema, freshSchema, onPostgres, PG_URL } from "./store-target.mjs";
 import { agent, follow, serve, startInProcessRunner, withEnv } from "./support.mjs";
@@ -34,19 +35,20 @@ const until = async (done, what) => {
  *  but the one `up` starts: `holdPause` makes it wait before it records a pause; `asItParks` runs as it lets go a claim parked at the cap;
  *  `raiseLate` holds a raise it takes until a pause is recorded, at most a second: "handed" (left out of the claim's first read),
  *  "read" or "written" (held before or after it reads the run's state); `parksAtRaise` parks the run as it has recorded one, its
- *  follow-up unsent, and ends the runner. */
-async function setup(t, gatewayOptions = {}) {
+ *  follow-up unsent, and ends the runner; `diesAt` ends it with its claim held, as its raise entry ("raise") or its
+ *  follow-up's submission ("followUp") has landed; `failsPause` fails its first write of a pause, as the error of that name where it is one. */
+async function setup(t, gatewayOptions = {}, harness = "pi") {
   await serverStore();
   const gateway = await startFauxGateway({ text: "Answered.", usage: { input: 166_000, output: 2 }, ...gatewayOptions });
   t.after(() => gateway.close());
-  withEnv(t, { AGENT_MODEL_BASE_URL: gateway.url, AGENT_MODEL: "gpt-6.1-terra", AGENT_MODEL_PRICE: "30,100" },
+  withEnv(t, { AGENT_MODEL_BASE_URL: gateway.url, AGENT_MODEL: harness === "pi" ? "gpt-6.1-terra" : "claude-sonnet-5-5", AGENT_MODEL_PRICE: "30,100" },
     ["AGENT_MODEL_API_KEY", "ANTHROPIC_API_KEY", "OPENAI_API_KEY", "OPENROUTER_API_KEY"]);
   const server = await serve(t, { faux: undefined, runner: false });
   const { api, store } = server;
 
   let current;
-  const up = async ({ holdPause = false, asItParks, raiseLate, parksAtRaise = false, timing } = {}) => {
-    let release, pausing = false, paused = false, late = false, ran;
+  const up = async ({ holdPause = false, asItParks, raiseLate, parksAtRaise = false, diesAt, failsPause = false, timing } = {}) => {
+    let release, pausing = false, paused = false, late = false, failed = false, ran;
     const held = new Promise((resolve) => (release = resolve));
     const watchRunnerStore = (opened) => {
       if (asItParks) {
@@ -80,9 +82,19 @@ async function setup(t, gatewayOptions = {}) {
           return async (...args) => {
             const text = JSON.stringify(args[0]);
             const pause = text.includes('"agentrun.budget"');
+            if (pause && failsPause && !failed) {
+              failed = true;
+              throw Object.assign(new Error("the store could not write the pause"), typeof failsPause === "string" ? { name: failsPause } : {});
+            }
             if (pause && holdPause) (pausing = true, await held);
             const committed = await value.apply(target, args);
             paused ||= pause;
+            const landed = { raise: () => text.includes('"agentrun.raise"'), followUp: () => text.includes('"type":"submission"') && text.includes("agentrun:raise:") };
+            if (diesAt && !late && landed[diesAt]()) {
+              late = true;
+              runner.kill();
+              await held;
+            }
             if (parksAtRaise && text.includes('"agentrun.raise"')) {
               await opened.release(claim[0], { state: "parked", messagesWait: true });
               late = true;
@@ -96,13 +108,13 @@ async function setup(t, gatewayOptions = {}) {
     };
     const close = await startInProcessRunner(server.data, { faux: undefined, watchRunnerStore, ...(timing ? { runnerTiming: timing } : {}) });
     let closed;
-    const runner = { release, pausing: () => pausing, late: () => late, kill: close.kill, down: () => (closed ??= (release(), close())) };
+    const runner = { release, pausing: () => pausing, late: () => late, failed: () => failed, kill: close.kill, down: () => (closed ??= (release(), close())) };
     t.after(runner.down);
     current = runner;
     return runner;
   };
 
-  assert.equal((await api("POST", "/agents", agent("spender", { harness: "pi", max_cost_usd: 5 }))).status, 201);
+  assert.equal((await api("POST", "/agents", agent("spender", { harness, max_cost_usd: 5 }))).status, 201);
   const started = await api("POST", "/agents/spender/runs", { input: { content: "Remember heron." }, model_key: KEY });
   assert.equal(started.status, 202, JSON.stringify(started.body));
   const runId = started.body.run_id;
@@ -146,7 +158,7 @@ async function setup(t, gatewayOptions = {}) {
   };
   /** A message accepted just before a pause lands on the run after it: written past the route, which refuses one then. */
   let queued;
-  const queue = async (text) => (queued = await sendCommand(store, runId, { kind: "steer", body: { text, message_id: "queued" } }));
+  const queue = async (text, id = "queued") => (queued = await sendCommand(store, runId, { kind: "steer", body: { text, message_id: id } }));
   /** The run waiting at its cap on the message `first ask`, one request sent. */
   const paused = async (options) => {
     const runner = await up(options);
@@ -346,4 +358,261 @@ test("the view and the runner end a pause at the run's end, however it ended, an
   }
   // A sub-agent's turn and tool call ending, on a conversation of its own.
   assert.deepEqual(both({ id: 3, conversationId: 4, kind: KINDS.turnEnd, data: { status: "completed" } }, { id: 5, conversationId: 4, kind: KINDS.callEnd, data: { status: "refused" } }), ["2", "2"]);
+});
+
+/** The host's usual order: a person's message is written first, the raise behind it, and both rows stand before a runner
+ *  takes the run. The message finds its run stopped at its cap, or was sent while the turn was at work and still unread
+ *  when the run paused there. pi with an enough raise of a stopped run is "a raise before the reopened run is claimed is
+ *  taken", above. */
+const LATE = "Also say the word crane.";
+for (const harness of ["pi", "claude-agent"]) for (const found of ["stopped", "unread", "parking"]) for (const enough of [true, false]) {
+  if (harness === "pi" && found === "stopped" && enough) continue;
+  const where = { stopped: "sent to a run stopped at its cap", unread: "sent while the turn was at work, unread at the pause", parking: "landing untaken as the run parks at its cap" }[found];
+  const then = enough ? "is read once, in one turn" : "stands unread while the run pauses anew and is let go, and the next raise answers it once";
+  test(`${harness}: a message ${where}, the raise behind it, ${enough ? "enough" : "too small"}: the message ${then}`, { timeout: 200_000 }, async (t) => {
+    let letGo;
+    const first = new Promise((resolve) => (letGo = resolve));
+    // Unread: the first answer calls a tool, so its turn asks again, and waits until the message is in.
+    const at = await setup(t, found !== "unread" ? {} : {
+      call: (request) => (JSON.stringify(request.body).includes("toolu_") || JSON.stringify(request.body).includes("no_such_tool") ? undefined : { name: "no_such_tool", input: {} }),
+      wait: () => first,
+    }, harness);
+    const said = (request) => JSON.stringify(request.body.messages ?? request.body.input).split(LATE).length - 1;
+    const row = async () => (await at.store.commands(at.runId, 0)).find((one) => one.kind === "steer" && one.body.text === LATE);
+    const atRest = async () => (await at.state()) === "parked" && (await at.store.runs.get(at.runId)).runner === null && (await at.read()).pending?.kind === "budget";
+    // Parking: the row is written as the claim lets go, past the route, which refuses a message from then on.
+    await at.up(found === "parking" ? { asItParks: () => at.queue(LATE) } : {});
+    if (found === "parking") {
+      await follow(at.api, at.runId, ["completed", "failed"]);
+      assert.equal((await at.send("first ask")).status, 202);
+      await until(atRest, "paused at the cap");
+      await until(row, "queued");
+      await at.running().down();
+      assert.equal((await row()).takenAt, null, "untaken at the pause");
+    } else if (found === "stopped") {
+      await follow(at.api, at.runId, ["completed", "failed"]);
+      assert.equal((await at.send("first ask")).status, 202);
+      await until(atRest, "paused at the cap");
+      await at.stop();
+      await at.running().down();
+      assert.equal((await at.send(LATE)).status, 202);
+    } else {
+      await until(() => at.posts().length === 1, "asked");
+      assert.equal((await at.send(LATE)).status, 202);
+      // The runner has handed it to the turn: what the loop does with it is its own.
+      await new Promise((resolve) => setTimeout(resolve, 2_000));
+      letGo();
+      await until(atRest, "paused at the cap");
+      await at.running().down();
+    }
+    const before = at.posts().length;
+    const pauses = await at.pauses();
+    t.diagnostic(`at the first pause the message's row is ${(await row()).takenAt === null ? "untaken" : "taken"}`);
+    assert.equal(before, 1, "one request before the raise");
+    await at.raise(enough ? 30 : 5.01);
+    await at.up();
+    if (!enough) {
+      await until(async () => (await at.pauses()) > pauses && (await atRest()), "paused anew and let go");
+      await new Promise((resolve) => setTimeout(resolve, 1_500));
+      assert.equal(at.posts().length, before, "nothing sent past the cap");
+      assert.equal((await row()).refused, null);
+      t.diagnostic(`at the second pause the message's row is ${(await row()).takenAt === null ? "untaken" : "taken"}`);
+      await at.raise(30);
+    }
+    await at.completed();
+    await until(async () => (await at.store.runs.get(at.runId)).runner === null, "let go");
+    const after = at.posts().slice(before);
+    t.diagnostic(`requests after the raise: ${after.length}, the message in each: ${after.map(said).join(",")}`);
+    assert.equal(said(after.at(-1)), 1, "the model read it once");
+    assert.equal((await row()).refused, null);
+    assert.deepEqual((await at.read()).refused_messages ?? [], []);
+  });
+}
+
+/** The same order, where the claim the raise wakes is refused further on: past one step it covered, or with a second
+ *  message behind the first. pi starts nothing queued behind a refused turn. */
+const SECOND = "And add the word wren.";
+for (const harness of ["pi", "claude-agent"]) for (const [what, messages, usd, wake] of [
+  ["a message landing untaken as the run parks, the raise enough for one step alone", [LATE], 10.01],
+  ["two messages landing untaken as the run parks, the raise too small", [LATE, SECOND], 5.01],
+  ["a message landing untaken as the run parks, the raise too small, its wake set", [LATE], 5.01, true],
+]) if (!wake || harness === "pi") test(`${harness}: ${what}: the run pauses anew and is let go, and the next raise answers each once`, { timeout: 200_000 }, async (t) => {
+  // The message's first step calls a tool, so its turn asks again.
+  const tool = (request) => { const body = JSON.stringify(request.body); return body.includes(LATE) && !body.includes("no_such_tool") ? { name: "no_such_tool", input: {} } : undefined; };
+  const at = await setup(t, messages.length === 1 ? { call: tool } : {}, harness);
+  const wakes = async () => (await at.store.triggers.all('"wake"')).map(({ id, enabled, nextAt, source }) => ({ id, enabled, nextAt, source }));
+  const atRest = async () => (await at.state()) === "parked" && (await at.store.runs.get(at.runId)).runner === null && (await at.read()).pending?.kind === "budget";
+  await at.up({ asItParks: async () => { for (const [n, words] of messages.entries()) await at.queue(words, `queued-${n}`); } });
+  await follow(at.api, at.runId, ["completed", "failed"]);
+  assert.equal((await at.send("first ask")).status, 202);
+  await until(atRest, "paused at the cap");
+  await at.running().down();
+  const pauses = await at.pauses();
+  // With `wake`, one of the run's own, written as its runner writes what its wake tool sets.
+  if (wake) await wakeCall(at.store, { runId: at.runId, agentId: "spender", labels: {} }, { action: "set", reason: "Look again.", in_s: 36_000 }, "call-wake", Date.now());
+  const [was, before] = [await wakes(), at.posts().length];
+  assert.deepEqual(was.map((one) => one.enabled), wake ? [true] : []);
+  await at.raise(usd);
+  await at.up();
+  await until(async () => (await at.pauses()) > pauses && (await atRest()), "paused anew and let go");
+  await new Promise((resolve) => setTimeout(resolve, 1_500));
+  assert.equal(at.posts().length - before, usd === 10.01 ? 1 : 0, "nothing sent past the cap");
+  assert.deepEqual(await wakes(), was, "the wake as it was set");
+  await at.raise(60);
+  await at.completed();
+  const last = JSON.stringify(at.posts().at(-1).body.messages ?? at.posts().at(-1).body.input);
+  assert.deepEqual(messages.map((words) => last.split(words).length - 1), messages.map(() => 1), "the model read each once");
+  assert.deepEqual((await at.read()).refused_messages ?? [], []);
+});
+
+/** A stopped run has no pause for a raise to answer, so no follow-up is sent: the message's turn is the claim's own. */
+for (const [steps, usd] of [["one step", 10.01], ["several steps", 20]]) test(`pi: a message sent to a run stopped at its cap, the raise behind it enough for ${steps} of the message's turn: the run pauses anew and is let go, and the next raise answers it once`, { timeout: 200_000 }, async (t) => {
+  // The message's turn calls a tool at every step until the last raise.
+  let working = true;
+  const at = await setup(t, { call: (request) => (working && JSON.stringify(request.body).includes(LATE) ? { name: "no_such_tool", input: {} } : undefined) });
+  const atRest = async () => (await at.state()) === "parked" && (await at.store.runs.get(at.runId)).runner === null && (await at.read()).pending?.kind === "budget";
+  await at.paused();
+  await at.stop();
+  await at.running().down();
+  assert.equal((await at.send(LATE)).status, 202);
+  assert.equal((await at.raise(usd)).resumed, false);
+  const pauses = await at.pauses();
+  await at.up();
+  await until(async () => (await at.pauses()) > pauses && (await atRest()), "paused anew and let go");
+  await new Promise((resolve) => setTimeout(resolve, 1_500));
+  const sent = at.posts().length;
+  t.diagnostic(`requests sent before the run paused anew: ${sent - 1}`);
+  assert.ok(steps === "one step" ? sent === 2 : sent > 2, `${sent - 1} steps, nothing past the cap`);
+  assert.ok((await at.read()).cost.usd <= usd);
+  assert.equal(at.asked().filter((text) => RAISED.test(text)).length, 0, "no follow-up: the raise answered no pause");
+  working = false;
+  await at.raise(60);
+  await at.completed();
+  assert.equal(at.posts().length, sent + 1);
+  assert.equal(count(at.asked(), LATE), 1);
+  assert.deepEqual((await at.read()).refused_messages ?? [], []);
+});
+
+/** The same order, the runner the raise wakes lost after the raise entry's commit: the next claim sends the follow-up. */
+for (const [lost, options] of [
+  ["before its follow-up is sent", { diesAt: "raise" }],
+  ["with its follow-up queued behind the message's turn", { diesAt: "followUp" }],
+]) test(`pi: a message, then a raise too small for its turn, the runner lost ${lost}: the run pauses anew and is let go, and the next raise answers it once`, { timeout: 200_000 }, async (t) => {
+  const at = await setup(t);
+  const atRest = async () => (await at.state()) === "parked" && (await at.store.runs.get(at.runId)).runner === null && (await at.read()).pending?.kind === "budget";
+  await at.up({ asItParks: () => at.queue(LATE) });
+  await follow(at.api, at.runId, ["completed", "failed"]);
+  assert.equal((await at.send("first ask")).status, 202);
+  await until(atRest, "paused at the cap");
+  await until(() => at.queued() !== undefined, "queued");
+  await at.running().down();
+  const pauses = await at.pauses();
+  await at.raise(5.01);
+  // A pause the lost runner would still write is held, so the next claim is the one that finds the turn refused.
+  const lease = { leaseMs: 3_000, renewEveryMs: 500, stopMarginMs: 500 };
+  const first = await at.up({ ...options, holdPause: true, timing: lease });
+  await until(() => first.late(), "the runner lost");
+  await at.up({ timing: lease });
+  await until(async () => (await at.pauses()) > pauses && (await atRest()), "paused anew and let go");
+  await new Promise((resolve) => setTimeout(resolve, 1_500));
+  assert.equal(at.posts().length, 1, "nothing sent past the cap");
+  await at.raise(60);
+  await at.completed();
+  assert.equal(count(at.asked(), LATE), 1);
+  assert.deepEqual((await at.read()).refused_messages ?? [], []);
+});
+
+/** The message and the raise are two requests: the raise may come once the run has parked again on the message's first one. */
+for (const [when, parking] of [["once the runner has let the parked run go", false], ["while the run parks", true]]) test(`pi: a message sent to a run stopped at its cap, the run parked again, then a raise for one step ${when}: the run pauses anew and is let go, and the next raise answers it once`, { timeout: 200_000 }, async (t) => {
+  // Every step from the raise to the last one calls a tool, so the turn asks again.
+  let working = false;
+  const at = await setup(t, { call: () => (working ? { name: "no_such_tool", input: {} } : undefined) });
+  const atRest = async () => (await at.state()) === "parked" && (await at.store.runs.get(at.runId)).runner === null && (await at.read()).pending?.kind === "budget";
+  const raiseStep = async () => {
+    assert.equal(at.posts().length, 1, "the message's first request was refused");
+    working = true;
+    assert.equal((await at.raise(10.01)).resumed, true, "it answers the new pause");
+  };
+  await at.paused();
+  await at.stop();
+  await at.running().down();
+  assert.equal((await at.send(LATE)).status, 202);
+  const pauses = await at.pauses();
+  await at.up(parking ? { asItParks: raiseStep } : {});
+  if (!parking) {
+    await until(async () => (await at.pauses()) === pauses + 1 && (await atRest()), "parked again");
+    await raiseStep();
+  }
+  await until(async () => (await at.pauses()) === pauses + 2 && (await atRest()), "paused anew and let go");
+  await new Promise((resolve) => setTimeout(resolve, 1_500));
+  assert.equal(at.posts().length, 2, "one step, nothing past the cap");
+  working = false;
+  await at.raise(60);
+  await at.completed();
+  assert.equal(at.posts().length, 3);
+  assert.equal(count(at.asked(), LATE), 1);
+  assert.deepEqual((await at.read()).refused_messages ?? [], []);
+});
+
+/** A refusal no raise can fix, here booked spend past the raised cap. */
+for (const [what, messages] of [["with no message ahead of the raise", []], ["with a message landing untaken as the run parks", [LATE]]]) test(`pi: a raised turn refused for good, ${what}: the run ends failed and is let go`, { timeout: 200_000 }, async (t) => {
+  // The first step after the raise calls a tool and is billed far past the raised cap.
+  let raised = false, dear = false;
+  const at = await setup(t, {
+    call: () => (raised && !dear ? ((dear = true), { name: "no_such_tool", input: {} }) : undefined),
+    usage: { get input() { return dear ? 1_000_000 : 166_000; }, output: 2 },
+  });
+  const atRest = async () => (await at.state()) === "parked" && (await at.store.runs.get(at.runId)).runner === null && (await at.read()).pending?.kind === "budget";
+  await at.up(messages.length ? { asItParks: () => at.queue(LATE) } : {});
+  await follow(at.api, at.runId, ["completed", "failed"]);
+  assert.equal((await at.send("first ask")).status, 202);
+  await until(atRest, "paused at the cap");
+  await at.running().down();
+  raised = true;
+  await at.raise(10.01);
+  await at.up();
+  await until(async () => (await at.read()).status === "failed" && (await at.store.runs.get(at.runId)).runner === null, "failed and let go");
+  const run = await at.read();
+  t.diagnostic(`the run's end: ${JSON.stringify([run.status, run.state, (await at.store.runs.get(at.runId)).summary])}`);
+  assert.match((await at.store.runs.get(at.runId)).summary, /over its cap of \$10\.01/);
+  assert.equal(at.posts().length, 2, "nothing sent past the cap");
+});
+
+/** The new pause's write failing once, in a claim that goes on being held. */
+for (const [what, messages] of [["with no message ahead of the raise", []], ["with a message landing untaken as the run parks", [LATE]]]) test(`pi: a raise too small and the new pause's write failing, ${what}: the run ends failed and is let go`, { timeout: 200_000 }, async (t) => {
+  const at = await setup(t);
+  const atRest = async () => (await at.state()) === "parked" && (await at.store.runs.get(at.runId)).runner === null && (await at.read()).pending?.kind === "budget";
+  await at.up(messages.length ? { asItParks: () => at.queue(LATE) } : {});
+  await follow(at.api, at.runId, ["completed", "failed"]);
+  assert.equal((await at.send("first ask")).status, 202);
+  await until(atRest, "paused at the cap");
+  await at.running().down();
+  await at.raise(5.01);
+  const runner = await at.up({ failsPause: true });
+  await until(async () => (await at.read()).status === "failed" && (await at.store.runs.get(at.runId)).runner === null, "failed and let go");
+  assert.equal(runner.failed(), true, "a write of the pause failed");
+  t.diagnostic(`the run's end: ${JSON.stringify((await at.store.runs.get(at.runId)).summary)}`);
+  assert.match((await at.store.runs.get(at.runId)).summary, /the store could not write the pause/);
+  assert.equal(at.posts().length, 1, "nothing sent past the cap");
+});
+
+test("pi: a message landing untaken as the run parks, the raise too small, the new pause's write failing with a fault a retry mends: the run pauses anew and is let go, and the next raise answers it once", { timeout: 200_000 }, async (t) => {
+  const at = await setup(t);
+  const atRest = async () => (await at.state()) === "parked" && (await at.store.runs.get(at.runId)).runner === null && (await at.read()).pending?.kind === "budget";
+  await at.up({ asItParks: () => at.queue(LATE) });
+  await follow(at.api, at.runId, ["completed", "failed"]);
+  assert.equal((await at.send("first ask")).status, 202);
+  await until(atRest, "paused at the cap");
+  await at.running().down();
+  const pauses = await at.pauses();
+  await at.raise(5.01);
+  const runner = await at.up({ failsPause: "StoreBusy" });
+  await until(async () => (await at.pauses()) > pauses && (await atRest()), "paused anew and let go");
+  assert.equal(runner.failed(), true, "a write of the pause failed");
+  await new Promise((resolve) => setTimeout(resolve, 1_500));
+  assert.equal(at.posts().length, 1, "nothing sent past the cap");
+  await at.raise(60);
+  await at.completed();
+  assert.equal(count(at.asked(), LATE), 1);
+  assert.deepEqual((await at.read()).refused_messages ?? [], []);
 });
