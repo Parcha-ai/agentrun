@@ -1,5 +1,0 @@
----
-packages: @parcha/agentrun-serve, @parcha/agentrun-kernel
-kind: fix
----
-An agy pane on OpenRouter now books a request a person stopped part way (an Esc) at what OpenRouter charged for it, read from OpenRouter's record of the request (`GET /api/v1/generation`), instead of the stop's upper bound. The bound counts unseen thinking at the fastest speed the model can run, so it was about four times what OpenRouter charged for an Esc during Gemini's thinking. The record arrives some seconds after the stop. The booking waits for it up to 45 seconds and keeps the request's hold on the cap meanwhile. When the record doesn't arrive in time, states no cost, or OpenRouter refuses or fails the lookup, the request is booked at the bound as before, never at $0. The run's end waits at most 10 seconds for these lookups, then books any still waiting at the bound. A record above the bound is booked as reported, because that is what was charged; if it takes the run past its cap, the next request is refused for room. Codex, Claude Code and pi panes, and any route other than OpenRouter, keep booking a stop at its bound.
