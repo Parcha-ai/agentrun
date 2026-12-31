@@ -21,6 +21,16 @@ export function heldUntil(commands: readonly (StopRow & { readonly createdAt: nu
   return pause && (commands.find(({ id, kind, refused }) => id > pause.id && (kind === "steer" || kind === "raise") && !refused)?.createdAt ?? Infinity);
 }
 
+/** Whether a run's `pending` is a question to its person: an open one, or the one its host paused it at. */
+export const asksQuestion = (pending: unknown): boolean => {
+  const { kind, pause } = (pending ?? {}) as { kind?: unknown; pause?: unknown };
+  return kind === "question" || (kind === "stopped" && pause === "question");
+};
+
+/** pausedFor of a run by its row too: one cancelled at its pause waits for nothing, and no command of it says so. */
+export const pausedRun = ({ state, outcome }: { readonly state: string; readonly outcome?: string | null }, commands: readonly StopRow[]): PausedFor | undefined =>
+  state === "stopped" && outcome !== "cancelled" ? pausedFor(commands) : undefined;
+
 /** What a run whose turn is stopped waits for by its host's pause, of its command rows: every stop that nothing went on
  *  after is that pause, and one of them reached its turn. */
 export function pausedFor(commands: readonly StopRow[]): PausedFor | undefined {

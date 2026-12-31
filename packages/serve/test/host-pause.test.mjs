@@ -485,6 +485,14 @@ test("a worker its host paused at its question reads the same to its lead as one
   for (const run of [awake, asleep]) assert.equal((await at.told(run)).length, 1, "a lead's message answers no question");
   for (const run of [awake, asleep]) assert.deepEqual(await news(run), [`Run ${run} asks a question.`], "its lead heard that it asks, once, and of no stop");
   assert.equal((await at.store.triggers.get(teamWakeId(lead))).disabled, null, "its lead still waits for it");
+  // Cancelled at its pause it has ended, and its lead waits for it no more.
+  const gone = await at.worker(lead, "gone", ASK);
+  await at.is(gone, "input_required");
+  await at.pause(gone);
+  assert.equal((await at.listed(lead, "gone")).state, "asks");
+  assert.ok((await at.api("POST", `/runs/${gone}/cancel`)).status < 300);
+  assert.equal((await at.listed(lead, "gone")).state, "ended: cancelled");
+  assert.equal((await at.api("POST", `/runs/${gone}/stop?pause=question`)).body.stopped, false);
   // Stopped by its person it is no longer one that asks: its lead can't write to it, and hears that it ended.
   await at.pause(awake);
   assert.equal((await at.api("POST", `/runs/${awake}/stop`)).body.stopped, true);

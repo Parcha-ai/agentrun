@@ -2668,7 +2668,8 @@ class SqliteStore implements Store, LeaseStore {
         const listed = d.jsonText(listing, ["item", "status"]);
         const status = `COALESCE(runs.list_status, CASE WHEN runs.state = 'stopped' THEN NULL WHEN ${listed} = 'input_required' AND ${pending("kind")} <> 'stopped' THEN 'input_required'
               WHEN runs.state = 'running' THEN 'working' WHEN runs.state = 'queued' THEN 'queued' WHEN ${listed} IN ('working', 'queued') THEN ${listed} END)`;
-        // 1 asks, 2 waits for something else, 3 works, 4 is queued. A turn a person stopped waits for nobody.
+        // 1 asks, 2 waits for something else, 3 works, 4 is queued. A turn a person stopped waits for nobody, one its host
+        // paused at its question asks.
         const place = `CASE status WHEN 'input_required' THEN CASE kind WHEN 'question' THEN 1 WHEN 'stopped' THEN NULL ELSE CASE WHEN kind IS NOT NULL THEN 2 END END
               WHEN 'working' THEN 3 WHEN 'queued' THEN 4 END`;
         const marks = agentIds.map(() => "?").join(", ");
@@ -2685,7 +2686,7 @@ class SqliteStore implements Store, LeaseStore {
                       MAX(CASE WHEN turn = 1 THEN id END) AS top
                  FROM (SELECT id, agent_id, place, ROW_NUMBER() OVER (PARTITION BY agent_id ORDER BY place, COALESCE(since, '') DESC, started_at DESC, id DESC) AS turn
                          FROM (SELECT id, agent_id, started_at, ${place} AS place, CASE WHEN status = 'input_required' THEN since END AS since FROM (
-                               SELECT runs.id, runs.agent_id, runs.started_at, ${status} AS status, ${pending("kind")} AS kind, ${since} AS since
+                               SELECT runs.id, runs.agent_id, runs.started_at, ${status} AS status, CASE WHEN ${pending("pause")} = 'question' THEN 'question' ELSE ${pending("kind")} END AS kind, ${since} AS since
                                  FROM (SELECT id FROM runs WHERE list_status IN ('input_required', 'working', 'queued')
                                        UNION ALL SELECT id FROM runs WHERE listing_mark < list_mark AND list_status IS NULL) AS going
                                       CROSS JOIN runs JOIN agents ON agents.id = runs.agent_id

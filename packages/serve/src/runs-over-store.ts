@@ -92,7 +92,7 @@ import { paneLimitRefusal, paneMaxOf } from "./pane-names.js";
 import { clip } from "@parcha/agentrun-web/server";
 import { plainOtherwise } from "./question-answers.js";
 import { BY_TEAM } from "./team.js";
-import { type PausedFor, pausedFor } from "./host-pause.js";
+import { type PausedFor, pausedRun } from "./host-pause.js";
 import { blankInputIssue, IDEMPOTENCY_TTL_S, inputIssues, isObject, type Json } from "./validate.js";
 import { KEY_BROUGHT } from "./run-wakes.js";
 
@@ -231,7 +231,10 @@ export async function stop(store: RunsStore, moment: RunMoment, request: EndRequ
     // stop on it (stopKeyWait), which judges that itself, since the end may have come after `moment` was read.
     if (sent === "final") {
       // A pause only ends a turn. Asked again of the run it paused, it answers as the first time.
-      if (request.pause !== undefined) return { stopped: pausedFor(await store.commands(moment.id, 0)) === request.pause, atRest: true };
+      if (request.pause !== undefined) {
+        const row = await store.runs.get(moment.id);
+        return { stopped: row !== undefined && pausedRun(row, await store.commands(moment.id, 0)) === request.pause, atRest: true };
+      }
       const kept = await store.runs.stopKeyWait(moment.id, endBody(request), after);
       // A message opened it between the two writes: this stop comes after that message, and ends its turn.
       if (kept === undefined && tries < PAUSE_TRIES) continue;

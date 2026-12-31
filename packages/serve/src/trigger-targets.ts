@@ -24,7 +24,7 @@ import { isObject, type Json } from "./validate.js";
 import type { RevisionMove } from "./run-revision-move.js";
 import { idlePaused } from "./idle-pause.js";
 import { offReason, RUN_STOPPED, WAKE_BEHIND_TURN, wakeOf } from "./run-wakes.js";
-import { pausedFor } from "./host-pause.js";
+import { pausedFor, pausedRun } from "./host-pause.js";
 import { knownWorkerLimits, startRowId, TEAM_STOPPED, teamOf, WorkerLimitsRefused, WORKER_LABEL, WORKER_STOPPED } from "./team.js";
 import { moneyNow } from "./team-workers.js";
 import { STARTED_BY } from "./wake-run.js";
@@ -336,11 +336,12 @@ export function triggerTargets(store: Store & RunsStore, deps: TriggerTargetDeps
     // paused waits for that person as at its open question.
     const shut = async (): Promise<string | undefined> => {
       if (conversation !== undefined) return undefined;
-      const state = (await store.runs.get(run.id))?.state;
-      if (state === undefined || (isFinalRunState(state) && state !== "stopped")) return undefined;
+      const row = await store.runs.get(run.id);
+      const state = row?.state;
+      if (row === undefined || state === undefined || (isFinalRunState(state) && state !== "stopped")) return undefined;
       const commands = await store.commands(run.id, 0);
       if (state !== "stopped" && !commands.some((row) => row.kind === "stop" && row.takenAt === null && row.refused === null)) return undefined;
-      return pausedFor(commands) ? WAITS_ON_A_PERSON : RUN_STOPPED;
+      return (state === "stopped" ? pausedRun(row, commands) : pausedFor(commands)) ? WAITS_ON_A_PERSON : RUN_STOPPED;
     };
     // But a wake of the run's own may open a turn that broke off, and a run paused idle (store.triggers.opensEnd); the write asks again.
     const opens = wake !== undefined && (await store.triggers.opensEnd(triggerId, run.id));

@@ -6,7 +6,7 @@ import { OFF_BY_PERSON, offReason, WAKE_RESTS, wakeOf, wakeTarget } from "./run-
 import { sleeps } from "./runner/wake-rows.js";
 import { moneyOf, type RunMoney } from "./host-cap.js";
 import { readLaunchBody } from "./run-launch.js";
-import { pausedFor } from "./host-pause.js";
+import { pausedRun } from "./host-pause.js";
 import { isFinalRunState } from "./store/run-states.js";
 import type { WaitsFor } from "./run-view.js";
 import { type RunRow, type Store, StoreLaunchMissing, type TriggerRow } from "./store/index.js";
@@ -77,7 +77,7 @@ export async function standing(store: Workers, { row, run, incoming }: Worker, n
   }
   if (isFinalRunState(run.state)) {
     // Its host paused it at its question: it asks, as while its turn is open.
-    if (run.state === "stopped" && pausedFor(await store.commands(run.id, 0)) === "question") return { state: "asks", open: true };
+    if (run.state === "stopped" && pausedRun(run, await store.commands(run.id, 0)) === "question") return { state: "asks", open: true };
     // Asleep on a wake of its own, one whose time came and is not told yet too, or on the server's: not ended.
     if (await sleeps(store, run, now)) {
       const next = (await store.triggers.list(run.agentId)).filter((one) => one.enabled && wakeOf(one.target) && (one.target as { run_id?: unknown }).run_id === run.id && one.nextAt !== null).map((one) => one.nextAt!);
