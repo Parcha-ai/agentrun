@@ -4893,6 +4893,9 @@ class SqliteStore implements Store, LeaseStore {
       if (kind === "stop" || kind === "cancel") {
         await tx.dialect.lockRow(tx, "runs", "id", runId);
         await tx.run(...endsLive(runId, "stop"));
+        // A run that waits for its next try with no runner is ended now, not after that wait. Once for each stop: a claim
+        // that could not end it sets a wait of its own.
+        await tx.run("UPDATE runs SET backoff_until = NULL WHERE id = ? AND state = 'running' AND runner IS NULL AND backoff_until IS NOT NULL", runId);
       }
       if (isWords(kind, body)) await endLiveOfOther(tx, runId, by, afterMessageId !== undefined);
       [body, settings] = await sharedOrNot(tx, runId, by, body, unshared, settings);

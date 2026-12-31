@@ -435,6 +435,10 @@ export interface LoopDeps {
    *  another daemon than this runner's (ComputerForClaimDeps.passOn). A stop or cancel already sent ends the run first.
    *  False, with nothing done, for a run a runner of this build passed on before: its computer's refusal then stands. */
   passOn?: () => Promise<boolean>;
+  /** Hands the run back to ask for its computer again after a wait, its turn going on then: told at the run's first call of
+   *  a computer its provider refused for the moment, with nothing sent to it (ComputerForClaimDeps.waitForComputer). A stop
+   *  or cancel already sent ends the run first. False, with nothing done, once the turn's tries are used up. */
+  waitForComputer?: () => Promise<boolean>;
   /** Whether the run is handed back for its runner's close (runner.ts closesUnder): the runner closes, or begins to within
    *  RUN_GONE_CLOSE_WAIT_MS, and the claim is neither lost nor stopped by any stop but the shutdown's, before that wait or
    *  in it; if so it is marked stopped for the shutdown, so its release cuts it drain. Asked by a loop whose CLI ended or

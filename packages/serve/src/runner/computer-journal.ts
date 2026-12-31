@@ -29,6 +29,21 @@ export async function hadComputer(journal: JournalReads, context: Context): Prom
   return (await journalEntries(journal, context)).some((entry) => entry.kind === KINDS.computerMade);
 }
 
+/** Whether the run was refused a computer (KINDS.computerRefused) and has had none since: its claims then start one before
+ *  they ask a model, so that a provider with none free costs the run no request. */
+export async function refusedLast(journal: JournalReads, context: Context): Promise<boolean> {
+  return (await journalEntries(journal, context)).findLast(({ kind }) => kind === KINDS.computerMade || kind === KINDS.computerRefused)?.kind === KINDS.computerRefused;
+}
+
+/** What a run's read says while its turn waits to ask for a computer its provider refused: why (PassingRefusal), since when,
+ *  and when it asks next. `nextTryAt`: until when no runner takes the run. Undefined once it has a computer or ended. */
+export async function computerWaitOf(journal: JournalReads, nextTryAt: number, context: Context): Promise<{ reason: string; since: string; next_try_at: string } | undefined> {
+  const steps = (await journalEntries(journal, context)).filter(({ kind }) => kind === KINDS.computerMade || kind === KINDS.computerRefused || kind === KINDS.end);
+  const refused = steps.slice(steps.findLastIndex(({ kind }) => kind !== KINDS.computerRefused) + 1).map(({ data }) => data as unknown as { reason: string; at: number });
+  if (refused.length === 0) return undefined;
+  return { reason: refused.at(-1)!.reason, since: new Date(refused[0]!.at).toISOString(), next_try_at: new Date(nextTryAt).toISOString() };
+}
+
 /** The kind of the run's computer when an earlier claim's deny turned it off for the rest of the run (KINDS.computerOff,
  *  recordComputerOff): a claim that finds it starts no computer, and its gate refuses each call of that computer's tools
  *  short (RunGate.turnOff). Undefined while the run's computer is on. */

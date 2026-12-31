@@ -80,8 +80,11 @@ const seconds = (ms: number): string => {
  *  it was not seen to end. The host's own words alone, never what a command said. */
 export function cutWordsOf(entries: Entries): (callId: string) => string | undefined {
   const commands = commandsOf(entries);
+  // A call that waited for a computer no provider had: none was made, so none of its steps there was sent.
+  const refused = new Set(entries.flatMap(({ kind, data }) => (kind === KINDS.computerRefused ? ((data as { calls?: readonly string[] }).calls ?? []) : [])));
   return (callId) => {
     const its = commands.filter((one) => one.callId === callId);
+    if (its.length === 0 && refused.has(callId)) return "interrupted: no computer could be started for this call then, so nothing it was to do in the computer was done. Run it again if it is still needed.";
     if (its.length === 0 || its.some(({ ended }) => ended === undefined)) return undefined;
     const stopped = its.filter(({ ended }) => ended === "stopped");
     const after = "What it had done by then is done: look at that before you run it again.";

@@ -131,6 +131,11 @@ export const KINDS = {
    *  entry is how that claim knows the run had one when nothing of the earlier claim's is left to let go (a server's
    *  stop, a park): computer-journal.ts hadComputer. Neither a call nor a message, and never on the Timeline. */
   computerMade: "agentrun.computer.made",
+  /** A computer of the run's own was refused at its start for its provider's moment (`reason`: computer-capacity.ts
+   *  PassingRefusal; `at`), before anything of the run was sent to it (`calls`: the tool calls that waited for it). While it is newer than every computerMade, each claim
+   *  of the run asks for its computer before it asks a model: computer-journal.ts refusedLast. Neither a call nor a message,
+   *  and never on the Timeline. */
+  computerRefused: "agentrun.computer.refused",
   /** The run's computer is off for the rest of the run (`computer`: its kind): written on the root by the claim's gate at
    *  the first deny of a call of that computer's own tools (tool-gate.ts RunGate.computerOff), whose refusal said so. A
    *  later claim of the run starts no computer and refuses each call of its tools short: computer-journal.ts
@@ -621,6 +626,8 @@ export interface EndData {
   /** On a stopped end: the turn broke off by itself, or reached its model login's plan limit, seen by the claim that ran it,
    *  and nobody stopped it: a wake the run set on itself may open it (store/own-wake.ts opensAt). Absent: not known, so none. */
   readonly brokeOff?: true;
+  /** With `brokeOff`: the turn ended as its computer was refused, past its tries. It is no wake that got no answer. */
+  readonly noComputer?: true;
   /** On a stopped end: the turn broke off by itself, seen by the claim that ran it, and nobody stopped it, whether or not a wake
    *  may open it (`brokeOff`): what the run's read says (store-view.ts). Absent: not known. */
   readonly byItself?: true;

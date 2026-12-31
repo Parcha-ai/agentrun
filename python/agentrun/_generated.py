@@ -1362,6 +1362,7 @@ __all__ = [
     "RunComputerHeld",
     "RunComputerImage",
     "RunComputerSilent",
+    "RunComputerWait",
     "RunCreate",
     "RunCreateArchilDisk",
     "RunCreateComputer",
@@ -8570,6 +8571,7 @@ class Run(_RunRequired, total=False):
     recordings: list[RunRecordingsItem]
     input: dict[str, Any] | None
     file_ids: list[str]
+    computer_wait: RunComputerWait
     one_file_system: str
     not_exportable: str
     warnings: list[InputIssue]
@@ -8890,6 +8892,12 @@ class RunRecordingsItem(TypedDict):
     seconds: float
     bytes: int
     finished: bool
+
+
+class RunComputerWait(TypedDict):
+    reason: Literal["capacity", "unreached", "rate_limited"]
+    since: str
+    next_try_at: str
 
 
 class RunClaim(TypedDict):
@@ -12787,6 +12795,7 @@ class Features(_FeaturesRequired, total=False):
     files_from_run: bool
     existing_computer: bool
     run_files_incomplete: bool
+    computer_wait: bool
     run_mcp_grants: bool
     media_program: bool
     inline_media_program: bool

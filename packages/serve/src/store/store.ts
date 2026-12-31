@@ -60,8 +60,8 @@ export const STOPPED_WHILE_SENDING = "the run was stopped as this message was be
  *  takes no more. */
 export const UNANSWERED_AT_CANCEL = "The run was cancelled before this message was answered: send it in a new run.";
 
-/** Why a message is refused that no turn could take, claim after claim (run-patch.ts messageWait): the run stays
- *  ended, or waiting, as it was. */
+/** Why a message is refused that no turn could take, claim after claim (run-patch.ts messageWait), or before the run's tries
+ *  for a computer were used up (refuseLeftovers): the run stays ended, or waiting, as it was. */
 export const NEVER_DELIVERED = "this message could not be delivered to the run, so it did not run: send it again";
 
 /** Whether `refused` is a reason the write that ended the run in `state` gave a row it refused: its own (endedReason), a

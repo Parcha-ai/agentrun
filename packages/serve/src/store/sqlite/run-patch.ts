@@ -420,6 +420,14 @@ export async function refuseLeftovers(tx: Pick<SqliteExecutor, "run" | "get" | "
   }
   if (state === "stopped") await withdrawBeforeTurn(tx, runId, now, dialect, endEntry, takes);
   if (state === "stopped") await nameUntaken(tx, runId, now);
+  // A run that rests since no computer could be started (EndData.noComputer) has tried as long as it may for the messages
+  // waiting here: each is refused, and none starts those tries again.
+  if (state === "stopped" && endEntry !== undefined) {
+    const end = await tx.get<{ record: string }>("SELECT record FROM pi_entries WHERE run_id = ? AND id = ?", runId, endEntry);
+    if (end && (JSON.parse(end.record) as { data?: { noComputer?: unknown } | null }).data?.noComputer === true) {
+      await tx.run("UPDATE commands SET taken_at = ?, refused = ? WHERE run_id = ? AND taken_at IS NULL AND refused IS NULL AND kind = 'steer'", now, NEVER_DELIVERED, runId);
+    }
+  }
   // A steer sent as one alone (`reopens: false`: its host held no turn for it) never opens the run again: it is refused
   // with the rest, unless another message's row opens the run, which it then joins.
   if (state === "ended" || state === "stopped") {
