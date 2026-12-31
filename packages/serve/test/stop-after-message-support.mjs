@@ -314,3 +314,14 @@ export const settledOnce = async (talk) => {
 
 // Claude Code's request waits until the log's write of the message it holds is over.
 export const claude = SUBJECTS["Claude Code"];
+
+/** The run lost to its runner as an entry like `words` is written to its journal; with none, as pi's own record says that a
+ *  task of its turn is to end. The claim it had. */
+export const lostAt = async (talk, words) => {
+  const { epoch } = await talk.server.store.runs.get(talk.id);
+  const db = await storeOf(talk.server.data);
+  await onWrite(db, "lose_claim", words === undefined ? "UPDATE ON pi_tasks" : "INSERT ON pi_entries", `NEW.run_id = '${talk.id}' AND ${words === undefined ? "NEW.abort_requested = 1" : `NEW.record LIKE '${words}'`}`,
+    `UPDATE runs SET runner = NULL, claimed_until = 0, epoch = epoch + 1 WHERE id = NEW.run_id AND epoch = ${epoch}`);
+  await db.close();
+  return epoch;
+};

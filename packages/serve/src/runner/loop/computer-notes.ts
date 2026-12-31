@@ -83,21 +83,34 @@ export function cliStoppedAnswer(entries: readonly Row[], redact: (text: string)
 /** Said where a person stopped a turn between two of its steps. */
 const STOPPED_WORK = "(The person stopped the work above here.)";
 
+/** Whether a turn's end stands before the row at `at`, with nothing of a turn between the two. */
+const endsAt = (entries: readonly Row[], at: number): boolean =>
+  entries.slice(0, at).findLast(({ kind }) => kind === KINDS.turnEnd || kind === KINDS.input || kind === REQUEST_STARTED || kind.startsWith("pi."))?.kind === KINDS.turnEnd;
+
 /** pi's, asked as a stop ends its turn, over that turn's rows from the newest back: the answer the stop cut (pi keeps
  *  what was written and leaves it out of its next request). With none, where a person stopped it (`byPerson`): that no
  *  work began on the messages after its last step, or that the work ends here. A cut call's result says so itself. */
 export function piStoppedAnswer(entries: readonly Row[], redact: (text: string) => string, byPerson = false): ComputerNote | undefined {
-  let [messages, asked, cutCall, late] = [0, false, false, false];
+  let [messages, asked, cutCall, late, over, requested] = [0, false, false, false, false, false];
   let newest: number | undefined;
-  for (const { id, kind, data, model } of entries.toReversed()) {
+  for (const [at, { id, kind, data, model }] of [...entries.entries()].reverse()) {
     const { status, summary, requestId, answer, diagnostics } = (data ?? {}) as { status?: unknown; summary?: unknown; requestId?: unknown; answer?: unknown; diagnostics?: readonly { code?: unknown }[] };
+    // The stop's own row, written as it was pressed: ahead of the turn's end. A message between the two is the next turn's.
+    // An earlier turn's row has that turn's end before it, or a request of a later turn after it.
+    if (kind === HOST_PHASE && summary === HELD_FOR_CLIENTS && over && (messages === 0 || (!requested && !endsAt(entries, at)))) {
+      [late, messages] = [late || messages > 0, 0];
+      continue;
+    }
     if (kind === KINDS.end || kind === HOLD_TURN || (kind === HOST_PHASE && summary === HELD_FOR_CLIENTS) || (kind === COMPUTER_NOTE && answer !== undefined)) break;
     // A message no person typed counts too, but not the job as a learned workflow took it (an input with no request id).
     if (kind === "pi.user" || (kind === KINDS.input && requestId !== undefined)) [messages, asked, newest] = [messages + 1, false, newest ?? id];
+    // The end of the turn before, this one's read already.
+    else if (kind === KINDS.turnEnd && over && messages > 0) break;
     else if (kind === REQUEST_STARTED || (kind === KINDS.turnEnd && status === "interrupted")) {
       // A message after either one came as the turn was ending: it is the next turn's, and a line after it would be on that.
-      [late, messages] = [late || messages > 0, 0];
+      [late, messages, over] = [late || messages > 0, 0, over || kind === KINDS.turnEnd];
       asked ||= kind === REQUEST_STARTED;
+      requested ||= asked;
     } else if (kind === KINDS.turnEnd) break;
     else if (kind === "pi.tool-result") [newest, cutCall] = [newest ?? id, cutCall || diagnostics?.some(({ code }) => code === "aborted") === true];
     else if (kind === "pi.assistant") {

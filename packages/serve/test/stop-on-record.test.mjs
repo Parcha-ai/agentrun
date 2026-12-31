@@ -1,15 +1,15 @@
 // What stands on a run's record as a person stops a turn at work (runner/adapter-loop.ts): the stop at once, however long the
 // turn's command runs on, whether its runner goes on, closes or loses the run, and a message that is on the record as its
-// runner closes, taken with its row (runner/loop.ts). On Claude Code and Codex, with the sessions, the model and the runners
+// runner closes, taken with its row (runner/loop.ts). On Claude Code, Codex and pi, with the sessions, the model and the runners
 // of stop-right-after-a-message.test.mjs (stop-after-message-support.mjs).
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
-import { readFile } from "node:fs/promises";
+import { readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
 import { Harness } from "@earendil-works/pi-durable";
 import { streamingSandbox } from "./fixtures/streaming-sandbox.mjs";
-import { dueWake } from "./goes-on-support.mjs";
+import { dueWake, hasWoken } from "./goes-on-support.mjs";
 import { quickClock } from "./trigger-support.mjs";
 import { launchBody } from "../dist/run-launch.js";
 import { HELD_FOR_CLIENTS, KINDS } from "../dist/runner/journal-kinds.js";
@@ -17,7 +17,8 @@ import { Gate } from "../dist/runner/loop.js";
 import { runFolder } from "../dist/workspace/index.js";
 // Named so the Postgres job runs this file too (scripts/test-pg-files.mjs).
 import {} from "./store-target.mjs";
-import { AS_CODEX, claude, heldIn, lost, modelFor, onRunners, pause, settledOnce, SUBJECTS, talking, until, wordsIn } from "./stop-after-message-support.mjs";
+import { scratch } from "./support.mjs";
+import { AS_CODEX, claude, heldIn, lost, lostAt, modelFor, onRunners, onWrite, pause, settledOnce, storeOf, SUBJECTS, talking, until, wordsIn } from "./stop-after-message-support.mjs";
 
 /** The run's runner closes while the row of `words` is being written; the close ends once the row is in. Fulfilled as the row
  *  waits. */
@@ -237,3 +238,199 @@ for (const name of ["Claude Code", "Codex"]) {
     assert.deepEqual([(await talk.asked()).at(-1), await stops()], ["drop 2", 0]);
   });
 }
+
+/** A model for pi, in the process: "say 1" sets a wake, and "drop 2" runs a command (\`command\`) or is never answered. */
+async function piModel(t, command) {
+  const dir = await scratch(t);
+  const [model, asked] = [join(dir, "model.mjs"), join(dir, "asked.jsonl")];
+  await writeFile(asked, "");
+  await writeFile(model, `import { appendFileSync, existsSync } from "node:fs";
+const wordsIn = ${wordsIn};
+export default function reply({ messages }, faux) {
+  appendFileSync(${JSON.stringify(asked)}, JSON.stringify({ messages }) + "\\n");
+  const words = wordsIn({ messages }).at(-1);
+  const call = (name, input) => faux.message(faux.toolCall(name, input), { stopReason: "toolUse" });
+  const ran = messages.at(-1)?.role === "toolResult";
+  if (words === "say 1" && !ran) return call("wake", { action: "set", reason: "Look again.", in_s: 36_000 });
+  if (words === "say 5") return (async () => {
+    while (!existsSync(${JSON.stringify(join(dir, "answers"))})) await new Promise((resolve) => setTimeout(resolve, 20));
+    return faux.message("On say 5: done.");
+  })();
+  if (words !== "drop 2" || ran) return faux.message("On " + words + ": done.");
+  if (${command}) return call("bash", { command: "echo began >> work.txt; for i in $(seq 1200); do [ -e end.txt ] && break; echo on >> work.txt; sleep 0.1; done" });
+  return new Promise((resolve) => {
+    const cut = () => resolve(faux.message("", { stopReason: "aborted" }));
+    faux.signal?.aborted ? cut() : faux.signal?.addEventListener("abort", cut, { once: true });
+  });
+}
+`);
+  return { faux: model, answers: () => writeFile(join(dir, "answers"), ""), bodies: async () => (await readFile(asked, "utf8")).split("\n").filter(Boolean).map((line) => JSON.parse(line)) };
+}
+
+/** pi at work on "drop 2", on runners of the test's own; its first turn set a wake. A command of it ends once it is told to
+ *  and `obeys` was called, no sooner. `runner`: more of its runners' own options. */
+async function piAtWork(t, command, runner = {}) {
+  let data, faux, folder, answers;
+  const obeys = Promise.withResolvers();
+  t.after(() => obeys.resolve());
+  const box = async (launch) => {
+    folder = runFolder(data, launch.agentId, launch.runId);
+    const one = streamingSandbox(folder);
+    const { overrides } = one.computer.computer;
+    const { "process.signal": signal } = overrides;
+    overrides["process.signal"] = async (args) => (await obeys.promise, signal(args));
+    return one;
+  };
+  const on = onRunners(t, {
+    ...SUBJECTS.pi,
+    model: async (t) => { const model = await piModel(t, command); ({ faux, answers } = model); return model; },
+    options: ({ faux }) => ({ faux, fauxDocker: true, at: (server) => void (data = server.data) }),
+    agent: { ...SUBJECTS.pi.agent, tools: ["bash", "wake"] },
+    env: (...given) => ({ ...SUBJECTS.pi.env(...given), AGENTRUN_RUN_WAKES: "1", AGENTRUN_SERVE_CODEX_STANDIN: JSON.stringify({ attachIdleMs: 1_500 }) }),
+  }, undefined, { get faux() { return faux; }, fauxDocker: true, computerForClaim: box, runnerTiming: { drainMs: 0 }, ...runner });
+  const talk = await talking(t, on.subject, { runner: false });
+  await talk.begins("drop 2");
+  if (command) await pause(1_000);
+  return { ...on, talk, answers, ends: () => writeFile(join(folder, "end.txt"), ""), obeys: () => obeys.resolve(), posted: await talk.posted(), stops: () => heldIn(talk, HELD_FOR_CLIENTS) };
+}
+
+for (const [at, command] of [["the model is asked", false], ["a command runs", true]]) {
+  for (const from of ["its terminal", "the run's page"]) for (const how of ["is lost", "closes"]) {
+    test(`pi: a person's stop from ${from} while ${at}, and its runner ${how}: the run rests, its wake waits, and the next message is answered once in the same run`, { timeout: 300_000, skip: SUBJECTS.pi.skip }, async (t) => {
+      const { talk, obeys, posted, closes, next } = await piAtWork(t, command);
+      const { runs } = talk.server.store;
+      await hasWoken(talk.server, talk.id);
+      const { epoch } = await runs.get(talk.id);
+      if (from === "its terminal" && how === "is lost") await lostAt(talk);
+      const stopped = (from === "its terminal" ? talk.stop() : talk.api("POST", "/stop", {})).catch(() => {});
+      if (how === "closes") {
+        await pause(100);
+        setTimeout(obeys, 2_000);
+        await closes();
+        await next();
+      } else {
+        if (from === "the run's page") await lost(talk);
+        setTimeout(obeys, 500);
+      }
+      await until(async () => (await runs.get(talk.id)).epoch > epoch + 1 || (await runs.get(talk.id)).state !== "running", "the next runner has the run, or it rests", 90_000);
+      await stopped;
+      const over = async () => ["parked", "stopped", "failed", "ended"].includes((await runs.get(talk.id)).state);
+      await until(over, "the run at rest", 60_000);
+      assert.equal((await runs.get(talk.id)).state, from === "its terminal" ? "parked" : "stopped", "the run rests");
+      const became = await dueWake(talk.server, "one", talk.id);
+      await pause(1_500);
+      assert.equal(await talk.posted(), posted, "nothing is asked for the stopped turn, and no wake comes");
+      assert.notEqual((await became())[0], "sent");
+      assert.equal((await talk.api("POST", "/messages", { content: "say 3" })).status, 202);
+      await talk.answered("say 3");
+      assert.equal((await talk.asked()).filter((words) => words === "say 3").length, 1, "asked once");
+      assert.equal((await talk.texts("user_message")).filter((text) => text.includes("say 3")).length, 1, "on the timeline once");
+      assert.equal((await talk.asked()).filter((words) => words === "drop 2").length, 1, "the stopped turn is not taken up");
+      if (!command) assert.equal((await talk.last()).split("stopped before any work on it began").length - 1, 1, "the model is told once that it was stopped");
+    });
+  }
+  test(`pi: its runner closes while ${at}, and nobody stopped it: the turn goes on, and no stop is on the record`, { timeout: 300_000, skip: SUBJECTS.pi.skip }, async (t) => {
+    const { talk, obeys, stops, closes, next } = await piAtWork(t, command);
+    const { epoch } = await talk.server.store.runs.get(talk.id);
+    obeys();
+    await closes();
+    await next();
+    await until(async () => (await talk.server.store.runs.get(talk.id)).epoch > epoch, "the next runner has the run", 90_000);
+    await until(async () => (await talk.asked()).filter((words) => words === "drop 2").length === 2, "the turn goes on", 60_000);
+    assert.equal(await stops(), 0);
+  });
+}
+
+/** How many messages wait with pi for the turn at work to be over. */
+const waitWithPi = async ({ server: { data }, id }) => {
+  const db = await storeOf(data);
+  const { n } = await db.get("SELECT count(*) AS n FROM pi_submissions WHERE run_id = ? AND status = 'queued'", id);
+  await db.close();
+  return Number(n);
+};
+/** The next runner has the run, once the claim of `epoch` is lost. */
+const lostTo = (talk, epoch) => until(async () => (await talk.server.store.runs.get(talk.id)).epoch > epoch + 1, "the next runner has the run", 60_000);
+
+/** Each of `words` has one request and one answer in the run, and stands on its timeline once. */
+const eachOnce = async (t, talk, words) => {
+  for (const one of words) await talk.answered(one);
+  await pause(1_000);
+  const [asked, said, answers] = [await talk.asked(), await talk.texts("user_message"), await talk.texts("final_answer")];
+  t.diagnostic(JSON.stringify(asked));
+  for (const one of words) assert.deepEqual([asked, said, answers].map((all) => all.filter((text) => text.includes(one)).length), [1, 1, 1], one);
+  assert.equal(asked.filter((one) => one === "drop 2").length, 1, "the stopped turn is not taken up");
+};
+
+for (const [at, command] of [["the model is asked", false], ["a command runs", true]]) {
+  for (const waiting of [["say 3"], ["say 3", "say 4"]]) test(`pi: ${waiting.length === 1 ? "a message waits" : "two messages wait"} while ${at}, and a person's stop, its runner lost: each is answered once in the same run`, { timeout: 300_000, skip: SUBJECTS.pi.skip }, async (t) => {
+    const { talk, obeys } = await piAtWork(t, command);
+    for (const words of waiting) assert.equal(await talk.say(words), undefined);
+    await until(async () => (await waitWithPi(talk)) === waiting.length, "the messages with pi");
+    const epoch = await lostAt(talk);
+    void talk.stop().catch(() => {});
+    setTimeout(obeys, 500);
+    await lostTo(talk, epoch);
+    await eachOnce(t, talk, waiting);
+  });
+  test(`pi: a message right after a person's stop while ${at}, its runner lost as it has the message: it is answered once in the same run`, { timeout: 300_000, skip: SUBJECTS.pi.skip }, async (t) => {
+    const { talk, obeys } = await piAtWork(t, command);
+    const { epoch } = await talk.server.store.runs.get(talk.id);
+    const db = await storeOf(talk.server.data);
+    await onWrite(db, "lose_claim", "INSERT ON pi_submissions", `NEW.run_id = '${talk.id}'`, `UPDATE runs SET runner = NULL, claimed_until = 0, epoch = epoch + 1 WHERE id = NEW.run_id AND epoch = ${epoch}`);
+    await db.close();
+    void talk.stop().catch(() => {});
+    void talk.say("say 3").catch(() => {});
+    setTimeout(obeys, 500);
+    await until(async () => (await talk.server.store.runs.get(talk.id)).epoch > epoch, "the runner is lost", 60_000);
+    await eachOnce(t, talk, ["say 3"]);
+    // What is said of the stopped message stands before the next one, never on it.
+    const [last, line] = [await talk.last(), "stopped before any work on it began"];
+    assert.equal(last.split(line).length - 1, command ? 0 : 1);
+    assert.ok(last.lastIndexOf(line) < last.lastIndexOf("say 3"), "the next message is not told as stopped");
+  });
+}
+test("pi: a person's stop as a turn's answer ends, a message in that turn, its runner lost: the message is not asked again, and the next one is answered", { timeout: 300_000, skip: SUBJECTS.pi.skip }, async (t) => {
+  // The cut comes once the answer is on the record.
+  const answered = Promise.withResolvers();
+  t.after(() => answered.resolve());
+  const { open } = Harness;
+  t.mock.method(Harness, "open", async (...args) => {
+    const harness = await open.apply(Harness, args);
+    const { root } = harness;
+    harness.root = async (...asked) => {
+      const conversation = await root.apply(harness, asked);
+      if (!Object.hasOwn(conversation, "abort")) {
+        const { abort } = conversation;
+        conversation.abort = async (...given) => (await answered.promise, abort.apply(conversation, given));
+      }
+      return conversation;
+    };
+    return harness;
+  });
+  const { talk, ends, answers, stops } = await piAtWork(t, true, { childRuns: undefined }); // this process holds its runner's answer
+  assert.equal(await talk.say("say 5"), undefined);
+  await pause(500);
+  await ends();
+  await until(async () => (await talk.asked()).at(-1) === "say 5", "the model asked with the message");
+  await lostAt(talk, "%On say 5: done%");
+  void talk.stop().catch(() => {});
+  await until(async () => (await stops()) === 1, "the stop on the record");
+  await answers();
+  await talk.answered("say 5");
+  answered.resolve();
+  assert.equal((await talk.api("POST", "/messages", { content: "say 3" })).status, 202);
+  await eachOnce(t, talk, ["say 5", "say 3"]);
+});
+
+test("pi: the message after a person's stop at work, its runner lost: that turn goes on, and is answered in the same run", { timeout: 300_000, skip: SUBJECTS.pi.skip }, async (t) => {
+  const { talk, answers, stops } = await piAtWork(t, false);
+  await talk.stop();
+  await until(async () => (await stops()) === 1, "the stop on the record");
+  await talk.begins("say 5");
+  const epoch = await lost(talk);
+  await lostTo(talk, epoch);
+  await until(async () => (await talk.asked()).filter((words) => words === "say 5").length === 2, "the turn goes on", 60_000);
+  await answers();
+  await talk.answered("say 5");
+  assert.deepEqual([(await talk.asked()).filter((words) => words === "drop 2").length, await stops()], [1, 1]);
+});

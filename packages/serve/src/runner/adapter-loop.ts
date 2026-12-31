@@ -2299,6 +2299,8 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
   let leftByStop = (_id: string): boolean => false;
   /** Whether the message of this id went with a turn that a person stopped before this claim, which this claim settled. */
   let stoppedWithTurn = (_id: string): boolean => false;
+  /** pi's turn that a client stopped, once its hold row is on the record, and the messages that row gives back. */
+  let piStop: { readonly turn: unknown; readonly givenBack: readonly string[] } | undefined;
   /** A person's stop that this claim read in the session's own record alone: said at that turn's end. */
   let stopFound = false;
   const pressedNow = (): boolean => pressedIn !== undefined && pressedIn === turnNow;
@@ -2307,9 +2309,16 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
   const escape = async (): Promise<() => Promise<void>> => {
     if (turnNow === undefined) escapedFirst = true;
     else escapedIn = pressedIn = turnNow;
-    // A CLI's turn: at once, not at the turn's end, which a call that lets go late holds up. A claim that takes the turn up
-    // from then on finds it stopped.
-    return async () => cliRecord?.stopped(() => stopLeaves(true));
+    // At once, not at the turn's end, which a call that lets go late holds up. A claim that takes the turn up from then on
+    // finds it stopped. pi's own is written ahead of the cut, whose mark in pi's record names nobody.
+    if (cliRecord || specNow?.record === "loop") return async () => cliRecord?.stopped(() => stopLeaves(true));
+    if (!harness || !root || turnNow === undefined || session?.state !== "open_turn" || piStop?.turn === turnNow || specNow?.attached?.held() !== true) return async () => {};
+    const [on, conversation, givenBack] = [harness, root.id, stopLeaves(true)];
+    piStop = { turn: turnNow, givenBack };
+    const written = on.commit((tx) => tx.appendEntry(conversation, heldRow(givenBack, now()) as never), context);
+    // Its failure is the caller's, who waits for it once the turn is told to stop, and the row is the turn's end's to write.
+    written.catch(() => void (piStop = undefined));
+    return async () => void (await written);
   };
 
   /** The turn that ends next was stopped so, before its model was asked. */
@@ -4505,6 +4514,8 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         // its session recovers that turn as any open turn.
         let endBeforeReopen: EndData | undefined;
         let stoppedTurn = false;
+        /** The messages given back by a stop of pi's open turn that an earlier claim put on the record. */
+        let piStopFound: readonly string[] | undefined;
         stopFound = false;
         // Woken from a pause for fresh usage: with no message placed, the run ends on the turn that was refused.
         let usagePaused = false;
@@ -4559,6 +4570,12 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
             await session!.settleOpenTurn({ stopped: true, givenBack: [...given] });
             stoppedTurn = true;
             stoppedWithTurn = (id) => !given.has(id) && hadBefore.holds?.(id) === true;
+          }
+          // pi's: its own record says the turn was cut, and the run's that a person did it.
+          if (piMarks && !endsRoot && claim.from === "running" && session!.state === "open_turn" && heldForClients(foundEntries)) {
+            stopFound = true;
+            piStopFound = givenBackIn(foundEntries);
+            await session!.settleOpenTurn();
           }
           // A person's stop reaches the calls that turn left unstarted too: read from the end itself, so a claim lost here
           // leaves the next one to answer them the same way.
@@ -5090,6 +5107,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         };
         let turn: Promise<TurnEnd | "lapsed"> = alone ? new Promise<never>(() => {}) : firstFromClient ? firstClientTurn(gate) : fromRecord ?? (placed ? session!.turnEnd() : usagePaused ? Promise.resolve({ status: "failed" }) : idleTurnOf(harness, root));
         const firstTurn = takenUp ? turn : undefined;
+        if (piStopFound) piStop = { turn, givenBack: piStopFound };
         // Set on every way out of the loop below but parkOn's, which returns before it is read.
         let data!: EndData;
         /** The first client's message, waited for while the run holds for its clients (codex-run-front.ts
@@ -5249,7 +5267,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           // session puts beside it in the next message (kernel drive.ts carrying).
           const unbegun = !record && stoppedUnbegun ? { model: [{ role: "user" as const, content: [{ type: "text" as const, text: stoppedLine(1) }], timestamp: now() }] } : {};
           // On the record since the stop was asked, by this claim or an earlier one: said again only where it gives back others.
-          const kept = record?.stopKept();
+          const kept = record ? record.stopKept() : piStop?.turn === turn && !stoppedUnbegun ? piStop.givenBack : undefined;
           const markHeld = () => markOn.commit((tx) => tx.appendEntry(markRootId, { ...heldRow(givenBack, now(), kept), ...unbegun }), context);
           // A session that takes no steer: the calls the turn had not begun are answered as stopped, so nothing that comes
           // next runs them, and the next message goes on in the turn.
