@@ -7097,8 +7097,9 @@ as it was: the same firing goes in once the setting is on, while its time lasts.
 A lead's wake that tells of its workers has `news` beside its `input`, one entry for each thing its text tells, so a
 host needn't read the text: `{"run_id": "...", "ended": "completed"}` (or `failed`, `cancelled`), with `"capped":
 true` when the worker's spend cap stopped it; `{"run_id": "...", "waits": "question"}` or `"stopped"`; `{"team":
-"not_started"}` or `"not_delivered"`, for a start or a message of the team that came to nothing. Each worker that
-waits for its person has one as well, with what it waits for: `"waits": "approval"`, `"budget"`, `"browser"`,
+"not_started"}` or `"not_delivered"`, for a start or a message of the team that came to nothing. This includes a start
+or message the host accepted without starting the run or delivering the message by `start_by`. The lead hears of each
+missed window once, even when another worker is still working. Each worker that waits for its person has one as well, with what it waits for: `"waits": "approval"`, `"budget"`, `"browser"`,
 `"computer"`, `"question"`, `"model_key_spent"`, `"model_login"`, or `"person"` where that can't be read. The list is
 whole or absent: it is left out when the wake tells of no worker, when all it says is that workers wait no longer, or
 when it holds news an earlier version of the server wrote. A kind the host doesn't know is to be kept as news. `GET /v2/capabilities` says `features.launch_hook_news:
@@ -7964,9 +7965,18 @@ waits for a person's answer (that point is thrown away); or `"over"`. The newest
 answer's own place was, and one sooner than 5 seconds after the last, or while the server still takes one, is `429` with
 `Retry-After`. `DELETE` is never refused for that. The agent reads the newest
 with `person_location`, a tool a run has only where this is on: how old it is by its own `at` (or its arrival, if that is
-earlier), that it is old after two minutes, and that the person no longer shares it. The same point sent again keeps the
-sharing alive and makes it no younger. One that was already old when the answer gave it is told as the last known place until
-a newer one comes. A question or an approval in between ends nothing, and neither does a message of the person's own: a
+earlier), that it is old after two minutes, and that the person no longer shares it. To follow them it can wait there, a
+minute at most in one call. The first call for a sharing answers at once, for there is no starting place yet. After it,
+`moved_m` answers once they are that many metres from the starting place, which is where it read them first, or last
+without `moved_m`, or where they were at the last move it was told; a wait that runs out keeps it, so small steps add up
+(a rough place tells no move under about 1000 m, and no place one smaller than its own `accuracy_m`; that a wait ran out
+does not mean they stand still, for a phone may work out a rough place only every fifteen minutes or so). `wait_s`
+answers once that many seconds are over, and either at once when the sharing ends or a message comes for the agent. Each
+call that runs out is one step of the model: following somebody for an hour can take sixty or more, and the run's spend
+limit holds it. The server looks in the store for that every five seconds; the client sends no more than without it. The
+same point sent again keeps the sharing alive and makes it no younger. One that was already old when the answer gave it
+is told as the last known place until a newer one comes. A question or an approval in between ends nothing, and neither
+does a message of the person's own: a
 sharing goes on with it to the end of its hour. Sharing ends for good when the agent is done (its answer, a failure, a
 pause at its cap), with a stop or a cancel, when anybody but the person who shares writes to the run (another person, a
 trigger, a wake, a worker's news, a sender not known) and before the agent reads that, an hour after the answer, after
