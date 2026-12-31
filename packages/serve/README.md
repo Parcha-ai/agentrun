@@ -2352,6 +2352,27 @@ the new box even when the old account's key is missing.
 Keep the original region's key in its regional environment variable when changing the default or stand-alone
 box region. If that key is missing, cleanup stays pending for a later sweep. A credential also expires at its own TTL.
 
+**Previewing a workspace disk import (experimental).** A preview of an import lists the source where nothing
+can be compared yet. Send `POST /v2/workspace/disk/import` with the server's token and `AgentRun-Workspace`.
+Include `dry: true`, `from_agent_id`, the `runs` you vouch for, the destination agent's `external` reference and
+a `move_id`. Omit `from_disk` to discover the disks and preview home, workspace and the listed runs' work folders.
+With `from_disk`, choose a `part` (`home`, `workspace` or `run` with a listed `run_id`) and give `from_region`
+if the source is outside the default region. Follow `next` as `cursor` until `done`.
+
+When `compared` is false, `why` lists `no_workspace_disk`, `other_region` or both. Serve lists the selected
+source folders without mounting them, making a disk or reserving an agent. Missing destination IDs are null.
+Both `same` flags are false and `written` is zero. A listed folder or nonempty file takes precedence over a recorded
+link. The preview asks for the first byte of each zero-byte file without a link record to distinguish empty
+files from unrecorded links. Check `left_out` for unreachable disks (`not_reachable`) and unrecorded links
+(`link_unrecorded`). A folder with files and missing or empty sync metadata counts once in `no_link_record`.
+The `unreadable` count includes inconclusive file reads and failed reads of sync metadata. The preview
+reads the metadata again on each page, so one folder can contribute to `unreadable` on multiple pages.
+Links stored only in the metadata may be missing from the count when that read fails.
+
+A pending or deleting workspace disk still refuses previews. With both disks in one region, previews still
+require disk exec and compare contents with SHA-256. Copies and closes require a ready workspace disk in
+the same region as the sources.
+
 **Archil disks: one per agent.** In Mode 2 every agent has its own disk. It is made on the agent's first run that uses
 it, in the agent's selected region, named `agentrun-<server id>-i-<agent id>` (an id with
 characters Archil doesn't take, or past 46 of them, is `h-` with its first 21 safe characters and 24 hex digits of its
@@ -4200,6 +4221,10 @@ A variable gives the provider's price in US dollars an hour (a contract rate; th
 or a variable that is not a non-negative decimal, has no price: its time is booked as an unknown cost, and under a cap
 every browser call is refused. Under a cap the browser's time is held before it runs (see [Spend cap](#spend-cap)).
 
+Every sub-agent of a Codex or Claude Code run uses the run's one browser session. With `AGENTRUN_BROWSER_CHILD_TABS=1` on
+the runners, each browses in a tab of its own there, which closes when its work is done; unset, they share the one tab.
+Set it on all runners of a store together.
+
 #### The browser's live view
 
 The owner watches a run's browser live from the console, and takes it over: the same view for every vendor (pi-browser's
@@ -5774,7 +5799,8 @@ files may be missing (`folder_sync_failed`).
 A runner can finish saving a sandbox folder after a turn completes, fails, stops, is cancelled or pauses. The turn settles immediately. Time spent solely on saving is excluded from usage and charges. The single run read shows `saving` until the save ends. A successful save clears `folder_sync_failed`.
 
 - A message or due wake can take the sandbox back. After workspace edits, the runner saves the copy before work starts. While the wake waits, the runner saves once and leaves the sandbox available until its deadline. A wake first due later starts with the saved files in a new sandbox.
-- Workspace disk edits take precedence. A private copy saves the other files. An edited mount waits for pickup or expiry without showing `saving`. Both report `changed_on_disk` once. Retry a disk edit that returns 409 `home_busy` after the save.
+- With the switch on or off, a kept computer with a private copy of the run’s folder makes that folder read-only through the workspace disk API. Retry a write or delete that returns 409 `home_busy` once the run continues or its computer is no longer kept.
+- An edited mount reports `changed_on_disk` once and waits for pickup or expiry without showing `saving`.
 - The server's own token without a caller can request immediate release with `POST /v2/runs/{run_id}/cancel?at_once=true`. Check `features.cancel_at_once` for support.
 - For a copy of the agent's shared folder, the background save and a message taking the sandbox back use the same rules. Only this run's changes are saved. A file removed through the workspace stays removed. When both versions changed, the disk version keeps its name and the run's version is saved beside it.
 - Each agent can keep three sandboxes for saves and each workspace ten, for ten minutes each or two with a GPU or no computer interval. Each runner saves two at a time. Runs with `live_usage_v1` keep none. The sandbox must respond and its programs must end. If its time cannot be priced separately, a failed final save leaves the sandbox for the next message until the deadline. A save with only unsupported or oversized entries left keeps none.
@@ -7135,6 +7161,19 @@ the last try, the streak stays unchanged and the notice has `auto_paused: false`
 made the firing's, `started`, while its trigger has room for it. A start that lands just as the server records the
 hook's answer keeps the firing `started` with its run: the answer doesn't set it back to `sent`, fail it or count it.
 
+A `503` with a `Retry-After` header, in seconds or as an HTTP-date, asks for a moment. The firing is asked again after
+that time, 5 minutes later at most, and it isn't counted as a try. That holds for an hour from the first such answer for
+the firing, a restart included; after it, the same answer is a failed try as above. A `Retry-After` that can't be read,
+or names no wait (zero, a past date), is as none. Meanwhile the firing reads `due` with `retry_at`, and holds back what
+a firing waiting on a retry does: later firings of its trigger are skipped where the overlap check applies, a
+conversation's later events wait behind it, and it is one of the trigger's firings due. It holds for a message too, a
+run's own wake included, unless the host answers the wake with a `wake` word, which is read as before.
+
+A person who turns the trigger off (`PATCH` with `enabled: false`) while a firing waits this way has nothing start by it:
+at its next turn it is `skipped`, `A person turned it off before it started.`, and the host isn't asked again. Turned on
+again before that turn, it goes on. A trigger the server turned off (after failures, or a one-time schedule that fired)
+keeps its waiting firing.
+
 A host that took a firing and will start no run for it releases it, so the trigger's room is free at once and not at
 `start_by`: `POST /v2/triggers/{trigger_id}/firings/{firing_id}/release` with `error`, its words (1 to 500 characters),
 and optionally `reason`, what ended its job.
@@ -7169,7 +7208,7 @@ opens a completed run again. The firing is the message's key: a second delivery 
 `message_id` (`idempotent-replayed: true`), the request takes no `Idempotency-Key`, `said` or `learn`, and a firing not
 handed for that run is refused with 422 `not_due`. The host can deliver it before it answers or after: a 2xx records
 the firing `sent` to `run_id` with a `start_by` 10 minutes on, until which it takes that one delivery. A 429, a 5xx or
-no answer is a failed try, as for a start. Any other answer is final: the firing is `skipped`, its `reason` the `code`
+no answer is a failed try, as for a start, and a 503 with a `Retry-After` waits as a start's does. Any other answer is final: the firing is `skipped`, its `reason` the `code`
 of the host's JSON answer (`{"code": "blocked"}`), else `hook_failed` and the status. A host that does not know
 `kind: "message"` answers 4xx (`unknown_kind`, say), so the event is skipped and never delivered past it.
 
@@ -9816,15 +9855,29 @@ closed on a store fault was handed back for ever, fatal faults too. A hand-back 
 died, `died` is set and `fault` is not. Postgres gets the column from migration `0042_run_attempts_fault.sql`, additive
 in the same way as 0041; a SQLite store gets it at the server's open, and a runner waits for that server.
 
+A turn whose computer its provider will not start just now waits for it. That is a provider at capacity, one not reached
+past the launch's tries, or one that keeps rate-limiting the start. The refusal comes either as the claim starts the
+computer or at the run's first tool call that uses it, and always before anything was sent to the computer. The run is
+handed back as a `retry` cut and is claimable again 30 s later, then 60 s, then 120 s, each up to a quarter longer by
+chance. The timeline line that says so also records the refusal, so the claims after it start the computer before they ask
+the model: a refusal costs no further model request. The turn then goes on from what is written, and the
+call that waited is told that nothing of it was done.
+
+The fourth refused start in a turn ends it. A run that never set a wake on itself fails, `computer_unavailable` in the
+server's words. One that did rests instead: its turn reads as broken off, its wakes stand, and its next wake or message
+opens it. That end is not one of the three wakes in a row that gave no answer. The messages still waiting at it are
+refused, so none of them starts the tries again. A wake of the run's own that waits then, and a team's message, are told
+with the message or wake that opens the run next, and until then the wake's own row says that the run was not told. Of a
+wake that comes by the clock only the newest message is kept, besides one that tells of other wakes too. A message is
+dropped once every wake it tells of was put to rest or removed. A stop or a cancel takes the wait away, so the next claim
+comes at once and ends the turn. While the turn waits, the run's read says so in `computer_wait`.
+
 A claim that resumes a cut turn (a takeover from a lost runner, or a hand-back) of a run that had a sandbox starts the
-sandbox at the claim, not at the run's first tool call that uses it, after letting the earlier claims' machines go. When
-the provider refuses that start, the run is handed back as a `retry` cut with nothing of the turn written on the claim.
-A refusal here means the provider was at capacity, could not be reached past the launch's tries, kept rate-limiting it,
-or refused it for any other reason, its image included. The run is claimable again 30 s later, then 60 s, then 120 s.
-The fourth refused start in a turn ends the run failed, `computer_unavailable` in the server's words, as a first claim's
-refused start ends it. These hand-backs count with a turn's self-closed Sessions, in the store's count of `retry` cuts
-with neither `died` nor `fault`, so no new column is needed. A computer this server can't offer, or one lost past its
-recreates, still ends the run at once. A runner's `computerBackoffMs` option sets the first wait.
+sandbox at the claim too, after letting the earlier claims' machines go. There a start refused for any other reason, its
+image included, waits the same way. On any other claim such a refusal ends the run at once. The hand-backs count with a
+turn's self-closed Sessions, in the store's count of `retry` cuts with neither `died` nor `fault`, so no new column is
+needed. A computer this server can't offer, or one lost past its recreates, ends the run at once. A runner's
+`computerBackoffMs` option sets the first wait.
 
 A turn is the work one claim starts afresh: the run's first, a follow-up's, or a resume after a park. A claim is a redo
 only of the claim it takes over, and only when that claim wrote its row. A runner of an earlier build, running beside

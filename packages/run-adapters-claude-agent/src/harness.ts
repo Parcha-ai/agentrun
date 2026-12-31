@@ -44,6 +44,7 @@ import { sandboxSpawn } from './spawn.js';
 import { MCP_OUTPUT_TOKENS, toolServer } from './host/tool-server.js';
 import { AGENT_TOOLS, AGENT_TOOLS_WERE, Children, type HarnessSubagents } from './children.js';
 import { answerCutAgents, answeredCalls, releasedSearches, resumeDanglingCalls, danglingSearches, resumeDanglingSearches, searchKey, WEB_SEARCH } from './resume.js';
+import type { SentInto } from './sent-into.js';
 import { BARRIER_MS, JournalSessionStore, toolUseIds, type BarrierTimers } from './store.js';
 import { MCP_SERVER, SYNTHETIC_MODEL, TranscriptBuilder, type TurnEnd } from './transcript.js';
 import { EDIT_HUNKS_META, NOTE, RUNNER_ID, type AttachTap } from './attach.js';
@@ -160,6 +161,9 @@ export type ClaudeBuiltins = boolean | readonly string[] | { readonly type: 'pre
 export interface ClaudeCodeHarnessOptions {
   /** What the host has to say to the model with the session's next message (SessionIO.hostNotes). */
   hostNotes?: HostNotes;
+  /** The messages sent into a running turn, which its requests wait for (adapter.ts). Absent: the host sees no request's
+   *  body (a login's). */
+  sentInto?: SentInto;
   /**
    * The session's attachment. It must return a machine branded by the session
    * factory. A missing attachment or unbranded machine fails the drive with
@@ -630,6 +634,7 @@ export function claudeCodeHarness(options: ClaudeCodeHarnessOptions = {}): Harne
         ...(options.log ? { log: (message: string, fields?: Record<string, unknown>) => log(`claude-agent gateway: ${message}`, fields) } : {}),
       });
 
+      options.sentInto?.clear();
       const abort = new AbortController();
       const stop = () => abort.abort(ctx.signal.reason);
       ctx.signal.addEventListener('abort', stop, { once: true });
@@ -1160,7 +1165,16 @@ export function claudeCodeHarness(options: ClaudeCodeHarnessOptions = {}): Harne
           // written there, after the tool call it was sent during, never when it was only queued.
           const carried = [...placed.map((p) => p.id), ...(how.covers ?? [])];
           // The log holds it by then: a stop drops a line that is only held, and the next turn resumes without it.
-          if (carried.length) void store.whenUser(uuid).then(() => store.flush()).then(() => ctx.live({ type: 'message_taken', ids: carried }), () => undefined);
+          if (carried.length) {
+            const told = store.whenUser(uuid).then(() => {
+              const written = store.flush().then(() => ctx.live({ type: 'message_taken', ids: carried, ...(options.sentInto && store.tookIntoTurn(uuid) ? { next: true } : {}) }));
+              options.sentInto?.writes(written);
+              return written;
+            });
+            // One that could not be written ends the drive there.
+            told.catch((error: unknown) => ctx.halt?.(error instanceof Error ? error : new Error(String(error))));
+            options.sentInto?.sent(how.priority ? cliText : undefined, told);
+          }
           if (words.length) void store.whenUser(uuid).then(() => store.flush()).then(() => options.hostNotes!.told(words)).catch(() => undefined);
           // On a login, the request this message makes is admitted before the CLI has it (loginBooking).
           await booking?.sending();

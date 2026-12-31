@@ -110,6 +110,9 @@ export const KEEP_UNSAVED_ENV = "AGENTRUN_KEEP_UNSAVED_FILES";
 /** A run works on its agent's one folder (workspace/run-places.ts), read by the server at the run's start. */
 export const ONE_FILE_SYSTEM_ENV = "AGENTRUN_ONE_FILE_SYSTEM";
 
+/** Each sub-agent of a Codex or Claude Code run browses in a tab of its own (tools.ts browserTool), read on the runner. */
+export const BROWSER_CHILD_TABS_ENV = "AGENTRUN_BROWSER_CHILD_TABS";
+
 export const KEEP_ENV = "AGENTRUN_KEEP";
 
 /** What each setting means on, and off where off needs saying: the words a refused value answers. */
@@ -130,6 +133,7 @@ const SWITCHES = {
   [OWNED_COMPUTERS_ENV]: ["a person pairs a computer of their own, for what they start alone; only when every server and runner of the store is new", "none is paired, dials in or runs anything; those paired stay in the store until their backend removes them"],
   [ONE_FILE_SYSTEM_ENV]: ["a new run starts in its agent's folder, with a folder of its own in it", "a new run starts in its own folder"],
   [KEEP_UNSAVED_ENV]: ["a run whose folder's last save failed keeps its sandbox until its files are saved, ten minutes at most", "that sandbox goes with the run's end"],
+  [BROWSER_CHILD_TABS_ENV]: ["each sub-agent of a Codex or Claude Code run browses in a tab of its own", "they share the run's one tab"],
   [WORKSPACE_MCP_PUBLIC_HTTPS_ENV]: ["a workspace saves a per_run MCP server at any public https origin", "at the operator's MCP origins alone"],
 } as const satisfies Record<string, readonly [string, string?]>;
 
@@ -220,6 +224,16 @@ export function oneFileSystemOn(env: NodeJS.ProcessEnv): boolean {
 export function keepsUnsaved(env: NodeJS.ProcessEnv): boolean {
   try {
     return switchFrom(KEEP_UNSAVED_ENV, env);
+  } catch {
+    return false;
+  }
+}
+
+/** Whether a sub-agent of a Codex or Claude Code run browses in a tab of its own (AGENTRUN_BROWSER_CHILD_TABS on). The CLI
+ *  refuses any other value at start; one met later reads as off. */
+export function browserChildTabs(env: NodeJS.ProcessEnv): boolean {
+  try {
+    return switchFrom(BROWSER_CHILD_TABS_ENV, env);
   } catch {
     return false;
   }

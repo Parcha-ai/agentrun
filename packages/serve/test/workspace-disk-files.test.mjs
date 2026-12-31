@@ -173,12 +173,13 @@ test("a file under desk/ or an agent's folder is deleted (204), then gone; elsew
   assert.match(failed.json.error.message, /desk\/notes\/keep\.md/);
 });
 
-test("a file of an ended run whose sandbox is kept for files not saved: a confirmed change by hand is recorded, and waits (409, retryable) while that sandbox's files are being saved", { timeout: 120_000 }, async (t) => {
+test("a shared copy kept for files not saved: a confirmed change by hand is recorded, and waits (409, retryable) while that sandbox's files are being saved", { timeout: 120_000 }, async (t) => {
+  await serverStoreOnTarget();
   const env = await setup(t), { store } = env;
   const agentId = (await env.api("POST", "/agents", { definition: { version: 1, name: "Billing", instructions: "Answer.", skills: [], tools: [] } })).body.agent_id;
   const made = await env.api("POST", "/workspace/disk"), disk = env.disks.get(made.body.workspace_disk.disk_id);
   const { currentRevision: revisionId } = await store.agents.get(agentId);
-  await store.runs.create({ id: "run-kept", agentId, revisionId }, { body: launchBody({ input: { content: "Answer." }, title: "Answer", place: { mode: "runner" } }) });
+  await store.runs.create({ id: "run-kept", agentId, revisionId }, { body: launchBody({ oneFileSystem: "agent", input: { content: "Answer." }, title: "Answer", place: { mode: "runner" } }) });
   const run = await store.runs.get("run-kept"), now = await store.sealedKeys.clock();
   const kept = { id: "c1", provider: "daytona", kind: "sandbox", name: "n", epoch: 1, started: run.startedAt, until: now + 600_000, folder: "sync" };
   await store.settings.put(keptKeyOf("run-kept"), kept);

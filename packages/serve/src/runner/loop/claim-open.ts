@@ -1,6 +1,7 @@
 import type { Context } from "@earendil-works/chord/context";
 import type { JsonValue } from "@earendil-works/chord/json";
 import { type Conversation, type ConversationId, type ConversationRecord, defineDoc, type Harness, ROOT_CONVERSATION_ID, type Tx } from "@earendil-works/pi-durable";
+import type { PassingRefusal } from "../../computer-capacity.js";
 import type { SandboxEvent } from "../../sandbox-policy.js";
 import { HOST_PHASE, type HostStep } from "../../timeline/index.js";
 import { KINDS } from "../journal-kinds.js";
@@ -137,7 +138,19 @@ export function createClaimOpen(live: {
         if (!rootMade && queueIfMissing(await phasing.conversation(ROOT_CONVERSATION_ID, live.context), entry)) return;
         await phasing.commit((tx) => tx.appendEntry(ROOT_CONVERSATION_ID, entry), live.context);
       };
-      return { phase, computerMade };
+      /** The claim's computer was refused at its start, for its provider's moment (AdapterRun.computerRefused): a phase row,
+       *  which every runner reads past. */
+      const computerRefused = async (summary: string, reason: PassingRefusal, calls: readonly string[]): Promise<void> => {
+        const entry = { kind: HOST_PHASE, data: { summary, at: Date.now(), refused: { reason, ...(calls.length > 0 ? { calls: [...calls] } : {}) } } };
+        if (!rootMade && queueIfMissing(await phasing.conversation(ROOT_CONVERSATION_ID, live.context), entry)) {
+          rootMaking = phasing.root(live.context);
+          await rootMaking;
+          if (!beforeRoot.includes(entry)) return;
+          beforeRoot.splice(beforeRoot.indexOf(entry), 1);
+        }
+        await phasing.commit((tx) => tx.appendEntry(ROOT_CONVERSATION_ID, entry), live.context);
+      };
+      return { phase, computerMade, computerRefused };
     }
 
     return {
