@@ -151,7 +151,10 @@ test("a line typed is a command for the run (a prompt; while it works a steer; w
   assert.deepEqual(commandFor("/usr/bin is where"), { send: { type: "prompt", message: "/usr/bin is where" } }, "a path is text");
   assert.deepEqual(commandFor("/review the diff"), { send: { type: "prompt", message: "/review the diff" } }, "a name of no one's here goes as typed");
   assert.equal(commandFor("   "), undefined);
-  for (const line of ["!ls -la", "!! env", "/model gpt-x", "/thinking high", "/compact keep the plan", "/raise-cap 5", "/login", "/logout", "/settings", "/scoped-models", "/reload", "/trust", "/bug"]) assert.deepEqual(commandFor(line), { refused: NOT_OFFERED }, line);
+  assert.deepEqual(commandFor("!ls -la"), { shell: "ls -la" });
+  assert.match(commandFor("!! env").refused, /cannot hide.*model/i);
+  assert.match(commandFor("!  ").refused, /command/);
+  for (const line of ["/model gpt-x", "/thinking high", "/compact keep the plan", "/raise-cap 5", "/login", "/logout", "/settings", "/scoped-models", "/reload", "/trust", "/bug"]) assert.deepEqual(commandFor(line), { refused: NOT_OFFERED }, line);
   for (const line of ["/new", "/resume", "/tree", "/fork", "/clone", "/import", "/name the plan", "/export", "/share"]) assert.deepEqual(commandFor(line), { refused: NEW_RUN }, line);
   assert.equal(NOT_OFFERED, "agentrun: the run decides this itself. From this terminal you can send it messages, and stop it with Esc");
   assert.equal(NEW_RUN, "agentrun: a new conversation is a new run: start one with agentrun pi");
@@ -702,7 +705,7 @@ test("the commands the run decides are refused here in the hub's words, without 
   const hub = await hubOf(t);
   const { term } = await tuiOf(t, hub);
   await until(async () => (await term.screen()).includes("Fixed add"), "the history");
-  for (const line of ["/model gpt-x", "/new", "!ls -la"]) {
+  for (const line of ["/model gpt-x", "/new", "/compact"]) {
     await term.type(line);
     await term.type("\r");
   }
@@ -712,7 +715,8 @@ test("the commands the run decides are refused here in the hub's words, without 
   assert.equal(count(screen, "the run decides this itself"), 2, screen);
   assert.equal(count(screen, "a new conversation is a new run: start one with agentrun pi"), 1, screen);
   assert.match(screen, /Esc stops the turn/);
-  assert.doesNotMatch(screen, /\/compact|\/resume|\/tree|Shift\+Tab|!command/, "help says only what is left");
+  assert.doesNotMatch(screen, /\/compact|\/resume|\/tree|Shift\+Tab/, "help says only what is left");
+  assert.match(screen, /!command.*sandbox/);
   assert.deepEqual(hub.got, [], "nothing sent");
 });
 
@@ -2450,7 +2454,7 @@ test("locally refused commands and a refused Esc do not restore text into the ed
   hub.acks = false;
   const { term } = await tuiOf(t, hub);
   await until(async () => (await term.screen()).includes("Working."), "working");
-  await term.type("!ls");
+  await term.type("/model");
   await term.type("\r");
   await until(async () => (await term.screen()).replace(/\s+/g, " ").includes(NOT_OFFERED), "local refusal");
   await term.type("\r");
@@ -2526,6 +2530,98 @@ test("a message refused as the run ends stays in the editor without sending itse
   assert.equal(posts.length, 1);
   assert.equal(posts[0].text, "finish the report");
   assert.equal(hub.got.length, 1, "not sent again over WebSocket");
+});
+
+for (const open of [true, false]) test("Esc targets " + (open ? "the turn before the command" : "the command alone") + " and a bash result is drawn once", async (t) => {
+  const hub = await hubOf(t, { history: [], open });
+  hub.acks = false;
+  const { term } = await tuiOf(t, hub);
+  await settle();
+  await term.type("!git status");
+  await term.type("\r");
+  assert.equal(hub.got[0]?.event.type, "user_shell");
+  const { event, ack } = hub.got[0];
+  assert.equal(event.command, "git status");
+  assert.match(await term.screen(), /\$ git status/);
+  if (open) {
+    await term.type("\x1b");
+    assert.deepEqual(hub.got[1].event, { type: "abort" });
+    hub.send({ ack: hub.got[1].ack });
+    hub.live({ type: "agent_settled", aborted: true });
+    await settle();
+  }
+  await term.type("\x1b");
+  assert.deepEqual(hub.got.slice(1).map((f) => f.event.type), open ? ["abort", "abort_shell"] : ["abort_shell"]);
+  assert.equal(hub.got.at(-1).event.id, event.id);
+  const message = { role: "bashExecution", id: "server-1", command: event.command, output: "first line\n" + "more\n".repeat(30) + "last line", exitCode: 7 };
+  hub.live({ type: "shell_started", request: event.id, id: message.id });
+  const direct = { type: "shell_result", request: event.id, message };
+  const echo = { type: "message_end", message };
+  if (open) hub.live(echo, direct);
+  else hub.live(direct, echo);
+  hub.send({ ack });
+  await until(async () => (await term.screen()).includes("(exit 7)"), "the nonzero exit");
+  const preview = await term.screen();
+  assert.equal(count(preview, "$ git status"), 1);
+  assert.equal(count(preview, "last line"), 1);
+  assert.doesNotMatch(preview, /first line/);
+  await term.type("\x0f");
+  await until(async () => (await term.screen()).includes("first line"), "expanded output");
+  hub.history = { history: [message], open: false };
+  hub.drop(1006);
+  await until(() => hub.sockets.length === 2, "rejoin");
+  await settle();
+  assert.equal(count(await term.screen(), "$ git status"), 1);
+});
+
+test("a refused shell command is restored and never sent as text", async (t) => {
+  const hub = await hubOf(t);
+  hub.acks = false;
+  const { term } = await tuiOf(t, hub);
+  await until(async () => (await term.screen()).includes("Fixed"), "history");
+  await term.type("!ls");
+  await term.type("\r");
+  assert.equal(hub.got[0]?.event.type, "user_shell");
+  hub.send({ ack: hub.got[0].ack, error: { message: "Permission withdrawn" } });
+  await until(async () => (await term.screen()).includes("Permission withdrawn"), "refusal");
+  assert.match(await term.screen(), /!ls/);
+  await term.type("\r");
+  assert.deepEqual(hub.got.map((f) => f.event.type), ["user_shell", "user_shell"]);
+});
+
+test("a shell line stays in the editor while paused, disconnected or ended", () => {
+  for (const mode of ["paused", "completed", "reconnecting"]) {
+    const screen = new PiScreen({ terminal: terminal(), send: assert.fail, wake: assert.fail, post: assert.fail, runId: "test" });
+    if (mode === "reconnecting") screen.detached(mode);
+    else screen.pause(mode);
+    screen.submit("!pwd", false);
+    assert.equal(screen.editor.getText(), "!pwd");
+    assert.equal(screen.queued, undefined);
+  }
+});
+
+test("Esc stops a waiting message before the newest of two commands, and !! stays local", async (t) => {
+  const hub = await hubOf(t, { history: [], open: false });
+  hub.acks = false;
+  const { term } = await tuiOf(t, hub);
+  await settle();
+  for (const line of ["!first", "!second", "queued"]) {
+    await term.type(line);
+    await term.type("\r");
+  }
+  assert.deepEqual(hub.got.map((f) => f.event.type), ["user_shell", "user_shell", "prompt"]);
+  for (let i = 0; i < 3; i++) {
+    await term.type("\x1b");
+    hub.send({ ack: hub.got.at(-1).ack });
+    await settle();
+  }
+  const [first, second, , ...stops] = hub.got;
+  assert.deepEqual(stops.map((f) => f.event), [{ type: "abort" }, { type: "abort_shell", id: second.event.id }, { type: "abort_shell", id: first.event.id }]);
+  await term.type("!!private");
+  await term.type("\r");
+  assert.equal(hub.got.length, 6);
+  assert.match(await term.screen(), /cannot hide.*model/);
+  assert.match(await term.screen(), /!!private/);
 });
 
 const MAYBE = "it may still have taken this message";
@@ -2609,6 +2705,99 @@ for (const [name, steps] of Object.entries({
     }
   });
 }
+
+const bashResult = (id) => ({ role: "bashExecution", command: "npm test", id, output: "done\n", exitCode: 0 });
+const shellLost = "The connection was lost while \x60npm test\x60 ran. Its result appears here if it ran.";
+for (const [name, { started = true, after, live, warns }] of Object.entries({
+  "the earlier copy alone is present": { after: ["old"], warns: 1 },
+  "another command has the same text": { after: ["old", "other"], warns: 1 },
+  "the matching id is present": { after: ["old", "mine"], warns: 0 },
+  "the matching id arrives with the live frames": { after: ["old"], live: true, warns: 0 },
+  "before the id arrived, only the earlier copy is present": { started: false, after: ["old"], warns: 1 },
+  "before the id arrived, both copies are present": { started: false, after: ["old", "mine"], warns: 0 },
+})) test("lost shell reply when " + name, async () => {
+  let sent;
+  const screen = new PiScreen({ terminal: terminal(), runId: "run-1", send: (event) => (sent = event, new Promise(() => {})) });
+  screen.frame({ history: [bashResult("old")] });
+  screen.submit("!npm test");
+  if (started) screen.frame({ message: { type: "shell_started", request: sent.id, id: "mine" } });
+  screen.detached("reconnecting");
+  screen.frame({ history: after.map(bashResult) });
+  if (live) screen.frame({ message: { type: "message_end", message: bashResult("mine") } });
+  await settle();
+  assert.equal(count(chatText(screen), shellLost), warns);
+  screen.frame({ history: after.map(bashResult) });
+  await settle();
+  assert.equal(count(chatText(screen), shellLost), 0, "only once");
+});
+
+test("lost shell reply after Esc gives one command warning and no message warning", async (t) => {
+  const hub = await hubOf(t);
+  hub.acks = false;
+  const { term } = await tuiOf(t, hub);
+  await until(async () => (await term.screen()).includes("Fixed add"), "attached");
+  await term.type("!npm test");
+  await term.type("\r");
+  await term.type("\x1b");
+  assert.equal(hub.got[1].event.type, "abort_shell");
+  hub.history = { history: [user("joined again")], open: false };
+  hub.drop(1006);
+  await until(async () => (await term.screen()).includes("joined again"), "new history");
+  await settle();
+  const text = (await term.screen()).replace(/\s+/g, " ");
+  assert.equal(count(text, MAYBE), 0);
+  assert.equal(count(text, shellLost), 1);
+  assert.equal(hub.got.length, 2);
+});
+
+test("shell input explains attaching and a stop still on its way", () => {
+  const screen = new PiScreen({ terminal: terminal(), runId: "run-1", send: assert.fail });
+  screen.submit("!pwd");
+  assert.equal(screen.editor.getText(), "!pwd");
+  assert.match(chatText(screen), /still attaching/);
+  screen.editor.setText("");
+  screen.frame({ history: [] });
+  screen.stopRequest = { kept: true };
+  screen.submit("!pwd");
+  assert.equal(screen.editor.getText(), "!pwd");
+  assert.match(chatText(screen), /stop is still on its way/);
+  assert.doesNotMatch(chatText(screen), /disconnected/);
+});
+
+test("shell input recalls only locally typed commands, including a refusal", async () => {
+  const screen = new PiScreen({ terminal: terminal(), runId: "run-1", send: async () => refuse });
+  screen.frame({ history: [goOn, bashResult("theirs")] });
+  screen.submit("!pwd");
+  await settle(0);
+  assert.equal(screen.editor.getText(), "!pwd");
+  screen.editor.setText("");
+  screen.frame({ history: [goOn, bashResult("theirs")] });
+  screen.editor.handleInput("\x1b[A");
+  assert.equal(screen.editor.getText(), "!pwd");
+  screen.editor.handleInput("\x1b[A");
+  assert.equal(screen.editor.getText(), "go on");
+});
+
+test("shell input recalls a successful command and reports a refused stop", async (t) => {
+  const hub = await hubOf(t);
+  hub.acks = false;
+  const { term } = await tuiOf(t, hub);
+  await until(async () => (await term.screen()).includes("Fixed add"), "attached");
+  await term.type("!npm test");
+  await term.type("\r");
+  const { event, ack } = hub.got[0];
+  await term.type("\x1b");
+  assert.equal(hub.got[1].event.type, "abort_shell");
+  hub.send({ ack: hub.got[1].ack, error: { message: "Stop refused" } });
+  await until(async () => (await term.screen()).includes("Stop refused"), "refusal");
+  hub.live({ type: "shell_result", request: event.id, message: bashResult("mine") });
+  hub.send({ ack });
+  await until(async () => (await term.screen()).includes("done"), "completed");
+  await term.type("\x1b[A");
+  await term.type("\r");
+  assert.equal(hub.got[2].event.type, "user_shell");
+  assert.equal(hub.got[2].event.command, "npm test");
+});
 
 const NOT_SENT_LINE = "Your message was not sent.";
 const promises = /(Waking the run|Attaching|Reconnecting): your message is sent/;
@@ -2971,4 +3160,102 @@ test("a kept stop asked about on a connection whose history then goes unread is 
   hub.tell();
   await until(() => hub.got.length === 1, "the stop");
   assert.deepEqual(hub.got[0].event, { type: "abort" });
+});
+
+async function runningShell(t) {
+  const hub = await hubOf(t, inTurn(whole, { history: [user("back online")], open: false }));
+  hub.acks = false;
+  const dial = heldDial(hub);
+  const { term } = await tuiOf(t, hub, { attach: dial.attach });
+  await until(async () => (await term.screen()).includes("Fixed add"), "the history");
+  await term.type("!npm test");
+  await term.type("\r");
+  await until(() => hub.got.length === 1, "the command");
+  const { event } = hub.got[0];
+  assert.equal(event.type, "user_shell");
+  hub.live({ type: "shell_started", request: event.id, id: "mine" });
+  return { hub, term, dial };
+}
+
+const unknownShell = "The connection was lost. The result is not known here yet.";
+
+test("a running shell survives an unread history as one warning below the next history", async (t) => {
+  const { hub, term, dial } = await runningShell(t);
+  hub.send(unreadFrame);
+  await dial.waiting(2);
+  dial.go();
+  await until(async () => (await term.screen()).includes("back online"), "the new history");
+  await settle();
+  const screen = await term.screen();
+  assert.equal(count(screen, shellLost), 1);
+  assert.ok(screen.indexOf(shellLost) > screen.indexOf("back online"));
+  assert.ok(!screen.includes(unknownShell));
+  assert.equal(hub.got.length, 1);
+});
+
+test("a running shell shows the lost connection inside its box until history arrives", async (t) => {
+  const { hub, term, dial } = await runningShell(t);
+  hub.drop(1006);
+  await dial.waiting(2);
+  const screen = await term.screen();
+  const box = screen.slice(screen.lastIndexOf("$ npm test")).split(/─{3,}/)[0];
+  assert.ok(box.includes(unknownShell), box);
+  assert.ok(!box.includes("Running..."));
+  dial.go();
+  await until(async () => (await term.screen()).includes("back online"), "the new history");
+  assert.ok(!(await term.screen()).includes(unknownShell));
+});
+
+test("a running shell lost before Esc leaves the queued line in the editor and one warning after reconnect", async (t) => {
+  const { hub, term, dial } = await runningShell(t);
+  hub.drop(1006);
+  await dial.waiting(2);
+  await term.type("keep this draft");
+  await term.type("\r");
+  await term.type("\x1b");
+  await givenBack(term, "keep this draft");
+  dial.go();
+  await until(async () => (await term.screen()).includes("back online"), "the new history");
+  await settle();
+  await givenBack(term, "keep this draft");
+  const screen = await term.screen();
+  assert.equal(count(screen, shellLost), 1);
+  assert.ok(screen.indexOf(shellLost) > screen.indexOf("back online"));
+  assert.deepEqual(hub.got.map(({ event }) => event.type), ["user_shell"]);
+});
+
+test("a shell ended by a signal is marked separately from an unknown exit", () => {
+  const screen = new PiScreen({ terminal: terminal(), runId: "run-1", send: assert.fail });
+  screen.frame({ history: [{ ...bashResult("unknown"), exitCode: undefined }] });
+  assert.doesNotMatch(chatText(screen), /ended by a signal/);
+  const message = { ...bashResult("signal"), output: "partial", exitCode: null };
+  screen.frame({ message: { type: "message_end", message } });
+  assert.match(chatText(screen), /partial\n\[ended by a signal\]/);
+  screen.frame({ history: [message] });
+  assert.equal(count(chatText(screen), "[ended by a signal]"), 1);
+});
+
+test("leaving while a command runs doesn't say that the connection was lost", async () => {
+  const screen = new PiScreen({ terminal: terminal(), runId: "run-1", send: () => new Promise(() => {}) });
+  screen.start();
+  screen.frame({ history: [] });
+  screen.submit("!npm test");
+  await screen.stop();
+  assert.match(chatText(screen), /\$ npm test\n.*The terminal closed before the result came\./s);
+  assert.doesNotMatch(chatText(screen), /connection was lost/);
+});
+
+test("the words about a command left running are drawn before the screen stops", async () => {
+  const term = { ...terminal(), drainInput: () => new Promise((resolve) => setTimeout(resolve, 50)) };
+  let raw = "";
+  const write = term.write;
+  term.write = (data) => { raw += data; write(data); };
+  const screen = new PiScreen({ terminal: term, runId: "run-1", send: () => new Promise(() => {}) });
+  screen.start();
+  screen.frame({ history: [] });
+  screen.submit("!npm test");
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  assert.match(raw, /npm test/);
+  await screen.stop();
+  assert.match(raw, /The terminal closed before the result came\./);
 });

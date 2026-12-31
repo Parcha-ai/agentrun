@@ -1147,13 +1147,9 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
         // the model's bash call goes: asked as `bash` with its command, counted with the journal's calls of it.
         // Claude Code's TUI refuses a `!command` itself, and so do the commands behind Grok Build's and Muse Code's: their screens take none.
         ...(attachCli === CLAUDE_CLI ? { screen: "claude" as const } : followsRecord(attachCli) ? { screen: "pi" as const } : {}),
-        ...(attachCli !== CLAUDE_CLI && !followsRecord(attachCli) && tools.shell === "computer" && granted.includes("bash")
+        ...(attachCli !== CLAUDE_CLI && !followsRecord(attachCli)
           ? {
-              shell: computerShell(tools.hands, tools.cwd, async (command) => {
-                const callId = `user-shell-${randomUUID()}`;
-                const refused = gateWords(await gate({ callId, tool: "bash" as never, args: { command } }, { ran: async (tool) => toolCalls(await agentEntriesOf(deps.journal(claim), context), tool) }));
-                return refused !== undefined ? { refused } : { release: () => gate.release(callId) };
-              }, redact, () => [...(run.redact.heldValues?.() ?? []), ...(cut.heldValues?.() ?? [])]),
+              ...shellForRun(tools, granted, gate, () => agentEntriesOf(deps.journal(claim), context), redact, () => [...(run.redact.heldValues?.() ?? []), ...(cut.heldValues?.() ?? [])]),
               // A command that ran, on the run's root as the person's row (USER_SHELL): the command and output the front
               // hands over are the record's, already cut; cut once more here, as every entry a person wrote is.
               shellRow: async (row) => {
@@ -1630,6 +1626,25 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
     ...(projectCheckpoint ? { projectCheckpoint } : {}),
     endCheckout: () => holds.endCheckout(),
     backgroundEnded: () => (tools?.backgroundEnded() ?? 0) + (projectCheckpoint?.backgroundEnded() ?? 0),
+  };
+}
+
+/** The same grant, gate, quota and execution environment for both terminal protocols. */
+export function shellForRun(
+  tools: Pick<import("../workspace/run-tools.js").RunTools, "hands" | "cwd" | "shell">,
+  granted: readonly string[],
+  gate: import("./adapter-loop.js").SpecGate & { release(callId: string): void },
+  entries: () => ReturnType<typeof agentEntriesOf>,
+  redact: (text: string) => string,
+  held: () => readonly string[],
+): { shell?: RunShell } {
+  if (tools.shell !== "computer" || !granted.includes("bash")) return {};
+  return {
+    shell: computerShell(tools.hands, tools.cwd, async (command) => {
+      const callId = `user-shell-${randomUUID()}`;
+      const refused = gateWords(await gate({ callId, tool: "bash" as never, args: { command } }, { ran: async (tool) => toolCalls(await entries(), tool) }));
+      return refused !== undefined ? { refused } : { release: () => gate.release(callId) };
+    }, redact, held),
   };
 }
 

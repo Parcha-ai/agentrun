@@ -19,7 +19,7 @@ the same history.
 ## Terminal commands
 
 Type `/` at the start of a message to see Pi's command list. Tab completes the selection and Enter runs it.
-Esc closes the list. Once it is closed, Esc stops one turn or waiting message as described below.
+Esc closes the list. Once it is closed, each Esc stops one thing as described below.
 
 - `/help` explains the terminal and `/hotkeys` lists its shortcuts.
 - `/copy` copies the last answer to your local clipboard.
@@ -28,6 +28,38 @@ Esc closes the list. Once it is closed, Esc stops one turn or waiting message as
 
 These commands stay in the terminal. Each runs only when the line is that word alone (`/exit` is `/quit`); a line with
 more on it goes to the run as a message. It cannot show Pi's changelog. Paths and unrecognized prompt names go to the run as typed.
+
+## A person's `!command`
+
+Type `!git status` to run Git in the run's sandbox. Pi shows the command while it runs and a preview of its output
+when it ends. Ctrl+O expands the saved output. A failed command shows its exit code. The command and output are
+visible to everyone who can read the timeline and go to the model at its next request. They start no turn.
+Pi refuses `!!command` because this terminal cannot hide the output from the model.
+
+The run needs a sandbox with bash granted. Personal computers and computers kept between runs are excluded.
+Each command passes the same caller and text checks as a message, then the spending limit check and the run's bash gate.
+A command doesn't begin once the run's limit is used up: the line stays in the editor. When the run pauses at its
+limit the terminal closes and names the command that raises it; attach again after that.
+A refusal adds nothing to the timeline or the model's conversation. A command already running goes on.
+
+A command that redaction would change, or that needs approval, stays in the editor with a reason. The same
+applies while the run is paused, reconnecting or over. A command cannot wake the run.
+
+Up to four commands per terminal can run at once. They share the run's bash environment, folder, network policy,
+execution limit and computer meter. Ending the run interrupts the command. Leaving the terminal lets it finish.
+A runner that finds an unfinished command reports the interruption without running it again.
+
+The terminal sends `user_shell` with a command and a client ID. With no turn or waiting message, Esc sends
+`abort_shell` for the newest running command on that connection. Both require an ack. The requester learns the
+record ID from `shell_started` and gets `shell_result` even if the journal write is waiting behind a tool call.
+Every terminal sees one `bashExecution` message with that ID in history or a live `message_end`. The requester
+uses the ID to avoid drawing it twice.
+
+The run cuts the output before shortening it. A durable Pi write holds the same `<user_shell_command>` record as
+Codex and supplies the timeline's `user_shell` call and result. It lands immediately at rest or at a safe turn
+boundary. Aborting a turn leaves a waiting write in place. It stays out of the message queue. The up arrow
+recalls commands typed in this terminal, including refused commands. Results from the server add nothing to
+that history. After a disconnect the terminal names any command whose result is still missing when it reconnects.
 
 ## Which pi runs take a terminal
 
@@ -84,8 +116,7 @@ no `{live}` frames.
   ran and not read yet runs after it, as a turn of its own. An Esc that comes before a message's turn has begun, with no
   other turn running, stops that message: the model is not asked for it, and the next message is sent with its words.
   The terminal sends one `abort` for a message it has just sent and whose turn it has not seen begin. A message stopped
-  like that reads "Operation aborted" beneath, live and in the history. With nothing sent and no turn running, Esc sends
-  nothing.
+  like that reads "Operation aborted" beneath, live and in the history. When neither a turn nor a message remains, Esc can stop a command as described above.
 - A sandbox pi run may start blank: it waits for its first terminal (120 s), and that terminal's first message is its
   first turn. Between turns it holds while a client is attached, and 30 s past the last one.
 
@@ -95,21 +126,21 @@ The run's front (`runner/codex-run-front.ts`) screens each pi client with the ru
 by the same code as Claude's (`runner/claude-run-screen.ts`, whose rules are unchanged).
 
 - **Out.** The hub's frames alone (`history`, `message`, `ack`, and `live`), each built again from its own fields. Only the events above, and only user,
-  assistant and tool result messages. Every message is redacted whole by the run's redactor, each one apart, and a
+  assistant, tool result and bash execution messages. Every message is redacted whole by the run's redactor, each one apart, and a
   history is checked whole once more: one a held value runs across goes as no history, with an error saying so. Live
   answer pieces pass through `liveAnswer` (`runner/live-answer.ts`) per client, answer and text block so held values and
   partial secret shapes are redacted or held back before sending, and dropped on clear or answer end. A message the
   redactor leaves no longer JSON, or a live frame past 4 MiB, goes in its shape with its words withheld,
   keeping only `type`, `role`, `toolCallId`, `toolName`, `id`, `stopReason` and `isError`.
 - **In.** `{event, ack}` alone. A turn needs an ack and is its text alone (else refused: the run takes text alone from a
-  terminal) of at most 20,000 characters, the door's own bound. `abort` goes with or without an ack. Any other command
+  terminal) of at most 20,000 characters, the door's own bound. `abort` goes with or without an ack. Shell commands and their stops carry IDs as described above. Any other command
   reaches the hub as its name alone. At most 256 acks of one client wait at once, and an ack still waiting, sent again,
   is dropped.
 
 ## What is refused, in words
 
 - A new conversation (`new_session`, `fork`, `switch_session` and pi's other session commands): a new run.
-- `set_model`, `compact`, `bash`, and every other command: the run decides these itself.
+- `set_model`, `compact`, the raw `bash` RPC and other unsupported commands: the run decides these itself.
 - An image, or any field beside the text: the run takes text alone from a terminal.
 - A turn past 20,000 characters, and one past 256 still waiting.
 

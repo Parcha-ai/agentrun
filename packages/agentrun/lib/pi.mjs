@@ -60,6 +60,7 @@ export const PI = {
     ["--continue", "attach to the run last open in this folder, as --run does"],
     ["--task TEXT", "the run's first message, its first turn (default: none: the run waits for the TUI's first message); with --run or --continue, its next one"],
     ["--max-cost-usd USD", "the run's cap"],
+    ["!command", "run a command in the attached sandbox with bash granted and share its output with the model"],
   ],
   options: { agent: { type: "string" }, run: { type: "string" }, continue: { type: "boolean" }, task: { type: "string" }, "max-cost-usd": { type: "string" } },
   /** The TUI's module: all of pi-coding-agent, a second or more to import, so never loaded with the CLI's other commands. */

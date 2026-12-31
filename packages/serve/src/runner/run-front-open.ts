@@ -21,6 +21,7 @@ import { startsTurn } from "../store-view.js";
 import { cutAhead } from "./run-cut-pool.js";
 
 export interface RunFrontOpen {
+  readonly shellBudget?: RunFrontOptions["shellBudget"];
   /** The CLI whose TUI the run's session takes (RUN_ATTACH_CLIS): the hand-over's. */
   readonly cli: AttachCli;
   readonly claim: Claim;
@@ -40,7 +41,7 @@ export interface RunFrontOpen {
   /** Whether the run is parking idle: its clients are told it paused (RUN_PAUSED). */
   readonly pausedIdle: () => boolean;
   /** What differs by harness: its screen, a person's `!command` shell and its row, its bounds, its notice. */
-  readonly options: Pick<RunFrontOptions, "screen" | "shell" | "shellRow" | "firstMs" | "graceMs" | "idleMs" | "heldSinceEnd" | "heldAt" | "woken" | "alive" | "backgroundMs" | "notice">;
+  readonly options: Pick<RunFrontOptions, "screen" | "shell" | "shellStop" | "shellRefusal" | "shellRow" | "firstMs" | "graceMs" | "idleMs" | "heldSinceEnd" | "heldAt" | "woken" | "alive" | "backgroundMs" | "notice">;
   readonly log: (line: string) => void;
   /** Whether the run spends on a model key its caller handed it (claim-secrets.ts everHeld), asked at each turn a client sends. */
   readonly ownKey: () => boolean;
@@ -89,6 +90,7 @@ export async function openRunFront(session: AttachableSession, interrupt: () => 
       ...(open.diff ? { diff: open.diff } : {}),
     },
     ...open.options,
+    shellBudget: open.shellBudget,
     pressed: open.pressed,
     listen: fd !== undefined ? { fd } : { bind: live?.bind ?? "127.0.0.1" },
     redact,

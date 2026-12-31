@@ -16,6 +16,7 @@ import { test } from "node:test";
 import { WebSocket, WebSocketServer } from "ws";
 import { MODEL, scriptedOrigin } from "./conformance-pi-adapter.mjs";
 import { queue, release, runsOfLoops, STEADY_LEASE, stores } from "./runner-support.mjs";
+import { meteredShell } from "./fixtures/metered-shell.mjs";
 import { streamingSandbox } from "./fixtures/streaming-sandbox.mjs";
 import { loseClaim, raw, releasedRunners } from "./store-target.mjs";
 import { wakeAtPause } from "./goes-on-support.mjs";
@@ -26,7 +27,12 @@ import { putAgentAttach, readAgentAttach } from "../dist/agent-attach.js";
 import { launchBody } from "../dist/run-launch.js";
 import { callerProof } from "../dist/run-caller.js";
 import { MAX_MESSAGE } from "../dist/routes/run-commands.js";
-import { runFolder } from "../dist/workspace/index.js";
+import { localWorkspace, runFolder } from "../dist/workspace/index.js";
+import { runHands } from "../dist/workspace/run-tools.js";
+import { computerShell } from "../dist/runner/cli-run-spec.js";
+import { BACKGROUND_CONTEXT as ctx } from "@earendil-works/chord/context";
+import { createModels } from "@earendil-works/pi-ai/models";
+import { createRegistry, Harness, MemoryStorage } from "@earendil-works/pi-durable";
 import { SECRETS_FD_ENV } from "../dist/secrets.js";
 import { heldRedactor, secretRedactor } from "../dist/runner/redact.js";
 import { heldFor } from "../dist/runner/run-child-host.js";
@@ -158,7 +164,7 @@ test("in: a turn with an ack, its text alone and within the door's bound; abort;
 
 const TIMING = { ...STEADY_LEASE, pollMs: 20, commandPollMs: 30 };
 
-async function piFront(t, { input = "List the files.", inputOrigin, script = [{ say: "the key is hold-me" }], submit = async () => {}, interrupt = async () => {}, redactor = redact } = {}) {
+async function piFront(t, { shellBudget, shell, shellStop, check, wrote, input = "List the files.", inputOrigin, script = [{ say: "the key is hold-me" }], submit = async () => {}, interrupt = async () => {}, redactor = redact } = {}) {
   const { server, runners: [store] } = await stores({ runners: 1 });
   const runs = runsOfLoops();
   await queue(server, "run-1");
@@ -197,7 +203,8 @@ async function piFront(t, { input = "List the files.", inputOrigin, script = [{ 
   let stops = 0;
   const front = await startRunFront({
     session: await session,
-    door: { submit: async (text, id, caller) => (turns.push({ text, id, caller }), submit(text, id, caller)), interrupt: async () => (stops += 1, order.push("stopped"), await interrupt()) },
+    shellBudget, shell, shellStop,
+    door: { check, wrote, submit: async (text, id, caller) => (turns.push({ text, id, caller }), submit(text, id, caller)), interrupt: async () => (stops += 1, order.push("stopped"), await interrupt()) },
     pressed: async () => void order.push("pressed"),
     listen: { bind: "127.0.0.1" },
     redact: redactor,
@@ -1241,4 +1248,368 @@ for (const [stopped, lost] of [[false, false], [true, false], [true, true]]) tes
     await loseClaim(served.data, id);
   };
   await wakeAtPause(served, { run: id, agentId: "goer", asked: () => notedRequests(file).length, paused: () => paused(served.api, id), opens: !stopped, back: stopped ? [comes, comesAndStopsATurn, comesAndIsLost] : [comes] });
+});
+
+const shellModel = new URL("./fixtures/faux-shell.mjs", import.meta.url).pathname;
+const bang = (id, command = "pwd") => ({ event: { type: "user_shell", id, command }, ack: id });
+const piShell = (run) => ({ cwd: "/workspace", maxMs: 600_000, admit: async () => ({ release() {} }), run });
+const bashMessages = (client) => events(client, "message_end").map((e) => e.message).filter((m) => m.role === "bashExecution");
+
+test("Pi checks the caller each time, cuts output, and refuses changed text and revoked access", async (t) => {
+  const seen = [], wrote = [], ran = [];
+  const caller = "token:t1/user:reader";
+  const proof = callerProof(Buffer.alloc(32, 9), "run-1", caller);
+  let writable = true;
+  const { front, go, turns } = await piFront(t, {
+    check: async (text, who) => {
+      seen.push(who);
+      if (!writable) throw new Error("write access withdrawn");
+      return redact(text);
+    },
+    wrote: async (who) => void wrote.push(who),
+    shell: piShell(async (text, { timeoutMs }) => (ran.push([text, timeoutMs]), { output: "ok hold-me", exitCode: 2, timedOut: false })),
+  });
+  go();
+  const first = await dialPi(t, front, { "agentrun-caller": caller, "agentrun-caller-proof": proof });
+  const second = await dialPi(t, front);
+  first.send(bang("one"));
+  await until(() => first.answer("one"), "command");
+  assert.deepEqual(first.answer("one"), { ack: "one" });
+  await until(() => bashMessages(second).length, "second terminal");
+  first.send(bang("two", "echo hold-me"));
+  await until(() => first.answer("two"), "changed command");
+  assert.match(first.answer("two").error.message, /not run/);
+  writable = false;
+  first.send(bang("three"));
+  await until(() => first.answer("three"), "revoked");
+  assert.match(first.answer("three").error.message, /withdrawn/);
+  assert.deepEqual(seen, Array(3).fill({ caller, proof }));
+  assert.deepEqual(wrote, [{ caller, proof }]);
+  assert.deepEqual(ran, [["pwd", 600_000]]);
+  assert.deepEqual(turns, []);
+  const late = await dialPi(t, front);
+  assert.doesNotMatch(JSON.stringify([first.got, second.got, late.got]), /hold-me/);
+  assert.equal(bashMessages(second).length, 1);
+  assert.equal(bashMessages(second)[0].output, "ok [redacted]");
+  assert.deepEqual(late.got[0].history.filter((m) => m.role === "bashExecution"), bashMessages(second));
+});
+
+test("Pi runs four commands and stops only the named one, even on a repeated stop", async (t) => {
+  const pending = new Map(), stopped = [];
+  const { front, go, stops } = await piFront(t, { check: async (text) => text, shell: piShell((command, { signal }) => new Promise((resolve, reject) => {
+    pending.set(command, () => resolve({ exitCode: 0, output: command, timedOut: false }));
+    signal.addEventListener("abort", () => (stopped.push(command), reject(signal.reason)));
+  })) });
+  go();
+  const one = await dialPi(t, front);
+  for (const id of ["a", "b", "c", "d", "e"]) one.send(bang(id, id));
+  await until(() => one.answer("e"), "fifth refused");
+  assert.match(one.answer("e").error.message, /at most 4/);
+  await until(() => pending.size === 4, "four executions");
+  assert.equal(front.busy(), true);
+  const other = await dialPi(t, front);
+  other.send({ event: { type: "abort_shell", id: "a" }, ack: "foreign" });
+  await until(() => other.answer("foreign"), "foreign stop");
+  assert.deepEqual(stopped, []);
+  one.send({ event: { type: "abort_shell", id: "b" }, ack: "stop" });
+  await until(() => one.answer("b"), "interruption");
+  one.send({ event: { type: "abort_shell", id: "b" }, ack: "late" });
+  await until(() => one.answer("late"), "stale stop");
+  assert.deepEqual(stopped, ["b"]);
+  assert.equal(stops(), 0);
+  await until(() => bashMessages(one).length === 1, "stopped command");
+  assert.equal(bashMessages(one).find((m) => m.command === "b").output, "[interrupted: the command was stopped in the box]\n");
+  one.ws.close();
+  await until(() => one.ws.readyState === WebSocket.CLOSED, "terminal left");
+  for (const finish of pending.values()) finish();
+  await until(() => bashMessages(other).length === 4, "all records");
+  assert.deepEqual(stopped, ["b"], "leaving does not stop running commands");
+});
+
+test("Pi refuses a command without a computer and starts no turn", async (t) => {
+  const { front, go, turns } = await piFront(t);
+  go();
+  const one = await dialPi(t, front);
+  one.send(bang("one"));
+  await until(() => one.answer("one"), "refusal");
+  assert.match(one.answer("one").error.message, /no computer/);
+  assert.deepEqual(turns, []);
+  assert.deepEqual(bashMessages(one), []);
+});
+
+for (const permission of ["missing", "deny", "ask", "allow"]) test("Pi sandbox shell through the attach route with bash " + permission, async (t) => {
+  const { api, store, url, token, data } = await sandboxServe(t, { faux: shellModel });
+  const definition = agent("shell", { computer: { kind: "sandbox", provider: "docker" }, tools: permission === "missing" ? [] : ["bash"],
+    ...(permission === "deny" || permission === "ask" ? { tool_settings: { bash: { permission } } } : {}) });
+  const created = await api("POST", "/agents", definition);
+  assert.equal(created.status, 201, JSON.stringify(created.body));
+  const id = await blankRun(api, store, "shell");
+  const one = await attachPi(t, url, token, id);
+  const folder = runFolder(data, "shell", id);
+  await writeFile(join(folder, "input.txt"), "visible\n" + CUT_KEY);
+  one.send(bang("cmd", "touch ran && cat input.txt"));
+  await until(() => one.answer("cmd"), "command answer");
+  if (permission === "allow") {
+    assert.deepEqual(one.answer("cmd"), { ack: "cmd" });
+    await until(() => bashMessages(one).length, "result");
+    assert.match(bashMessages(one)[0].output, /visible/);
+    assert.ok(!JSON.stringify(one.got).includes(CUT_KEY));
+    assert.equal(existsSync(join(folder, "ran")), true);
+    const rows = (await api("GET", "/runs/" + id + "/timeline")).body.rows;
+    assert.deepEqual(rows.filter((r) => r.source === "user_shell").map((r) => r.kind), ["tool_use", "tool_result"]);
+    assert.ok(!JSON.stringify(rows).includes(CUT_KEY));
+    assert.deepEqual(events(one, "agent_start"), []);
+    await modelSees(one, "visible");
+  } else {
+    assert.match(one.answer("cmd").error.message, permission === "missing" ? /no computer/ : /not run/);
+    assert.equal(existsSync(join(folder, "ran")), false);
+    assert.deepEqual(bashMessages(one), []);
+  }
+  await one.close();
+});
+
+test("Pi shell on a metered sandbox at rest until disconnect", async (t) => {
+  const metered = meteredShell();
+  let claim;
+  const { api, store, url, token, data } = await sandboxServe(t, { computerForClaim: (...args) => claim(...args) });
+  claim = metered.at(data);
+  const made = await api("POST", "/agents", agent("paid", { computer: { kind: "sandbox", provider: "docker" }, tools: ["bash"] }));
+  assert.equal(made.status, 201);
+  const run = await api("POST", "/agents/paid/runs", { input: { content: "" }, max_cost_usd: 20 });
+  assert.equal(run.status, 202, JSON.stringify(run.body));
+  const id = run.body.run_id;
+  const one = await attachPi(t, url, token, id);
+  one.send(bang("measured", "echo measured"));
+  await until(() => one.answer("measured"), "command");
+  assert.deepEqual(one.answer("measured"), { ack: "measured" });
+  await until(() => bashMessages(one).length, "entry");
+  assert.equal(bashMessages(one)[0].output, "measured\n");
+  await one.close();
+  await metered.settled(store, id);
+});
+
+async function modelSees(client, expected) {
+  client.send({ event: { type: "prompt", message: "report now" }, ack: "next" });
+  await until(() => events(client, "message_end").some((e) => e.message.role === "assistant"), "model reply");
+  const message = events(client, "message_end").find((e) => e.message.role === "assistant").message;
+  assert.equal(message.content.map((part) => part.text).join(""), "1 records, " + expected + ", before");
+}
+
+test("Pi shell checks text once and the claim signal kills the sandbox process", async (t) => {
+  const folder = mkdtempSync(join(tmpdir(), "shell-"));
+  const box = streamingSandbox(folder);
+  t.after(async () => { await box.release(); rmSync(folder, { recursive: true, force: true }); });
+  const { hands, cwd } = await runHands(localWorkspace(folder), box.computer, { mode: 1, context: ctx });
+  const shell = computerShell(hands, cwd, async () => ({ release() {} }), redact, () => []);
+  const stopped = new AbortController();
+  const checks = [];
+  const { front, go } = await piFront(t, {
+    shell, shellStop: stopped.signal, check: async (text) => (checks.push(text), text),
+  });
+  go();
+  const one = await dialPi(t, front);
+  const command = "echo $$ > pid && exec sleep 60";
+  one.send(bang("running", command));
+  await until(() => existsSync(join(folder, "pid")), "sandbox process");
+  const pid = Number(await readFile(join(folder, "pid"), "utf8"));
+  assert.ok(pid > 1);
+  await new Promise((resolve) => setTimeout(resolve, 2300));
+  process.kill(pid, 0);
+  stopped.abort();
+  await until(() => one.answer("running") && bashMessages(one).length, "command ended");
+  assert.match(bashMessages(one)[0].output, /interrupted/);
+  await until(() => {
+    try { process.kill(pid, 0); return false; }
+    catch (error) { return error.code === "ESRCH"; }
+  }, "process gone before the sandbox is released", 5_000);
+  one.send(bang("blocked", "touch blocked"));
+  await until(() => one.answer("blocked"), "next command refused");
+  assert.match(one.answer("blocked").error.message, /stopped/);
+  assert.equal(existsSync(join(folder, "blocked")), false);
+  assert.deepEqual(checks, [command]);
+});
+
+for (const kind of ["paired", "outlives"]) test("Pi shell refuses a personal or kept computer: " + kind, async (t) => {
+  const { api, url, token, data, store } = await sandboxServe(t, {
+    computerForClaim: async (launch) => ({ ...streamingSandbox(runFolder(data, launch.agentId, launch.runId)), [kind]: true }),
+  });
+  const id = await shellRun(api, store);
+  const one = await attachPi(t, url, token, id);
+  one.send(bang("test", "touch ran"));
+  await until(() => one.answer("test"), "refused");
+  assert.match(one.answer("test").error.message, /personal computers.*kept/);
+  assert.equal(existsSync(join(runFolder(data, "shell", id), "ran")), false);
+  await one.close();
+});
+
+async function shellRun(api, store) {
+  const made = await api("POST", "/agents", agent("shell", { computer: { kind: "sandbox", provider: "docker" }, tools: ["bash"] }));
+  assert.equal(made.status, 201);
+  return blankRun(api, store, "shell");
+}
+
+for (const queued of [false, true]) test("Pi shell on another claim " + (queued ? "keeps a write queued before Esc" : "reports interruption without repeating the command"), async (t) => {
+  const { api, store, url, token, data } = await sandboxServe(t, { faux: shellModel, ...(queued ? { childRuns: {} } : {}) });
+  const id = await shellRun(api, store);
+  const one = await attachPi(t, url, token, id);
+  const marker = join(runFolder(data, "shell", id), "count");
+  if (queued) {
+    one.send({ event: { type: "prompt", message: "wait here" }, ack: "wait" });
+    await until(() => events(one, "agent_start").length, "turn started");
+    one.send(bang("test", "echo visible"));
+    await until(() => one.answer("test"), "shell result");
+    assert.deepEqual(one.answer("test"), { ack: "test" });
+    assert.deepEqual(bashMessages(one), [], "held behind the open turn");
+    one.send({ event: { type: "abort" }, ack: "stop" });
+    await until(() => events(one, "agent_settled").length, "turn ended");
+  } else {
+    one.send(bang("test", "echo once >> count && sleep 30"));
+    await until(() => existsSync(marker) || one.answer("test"), "command began");
+    assert.equal(existsSync(marker), true);
+  }
+  const { epoch } = await store.runs.get(id);
+  await loseClaim(data, id);
+  await until(async () => (await store.runs.get(id)).epoch > epoch + 1, "claimed again", 60_000);
+  const again = await attachPi(t, url, token, id);
+  await modelSees(again, queued ? "visible" : "interrupted");
+  const messages = [...again.got[0].history, ...bashMessages(again)].filter((m) => m.role === "bashExecution");
+  assert.equal(messages.length, 1);
+  assert.match(messages[0].output, queued ? /visible/ : /interrupted/);
+  const rows = (await api("GET", "/runs/" + id + "/timeline")).body.rows.filter((r) => r.source === "user_shell");
+  assert.deepEqual(rows.map((r) => r.kind), ["tool_use", "tool_result"]);
+  if (!queued) {
+    assert.match(JSON.stringify(rows[1]), /interrupted/);
+    assert.equal(await readFile(marker, "utf8"), "once\n");
+  }
+  await again.close();
+});
+
+// Open a new adapter and registry against the same durable storage for each claim.
+async function openShellSession(journal, prepare) {
+  let models = createModels();
+  const registry = createRegistry();
+  const harness = await Harness.open(journal, { registry, models: () => models }, ctx);
+  const run = { harness, registry, setModels(next) { models = next; } };
+  const adapter = piAdapter({ run, redact: heldRedactor(redact), model: MODEL, attach: true,
+    provider: { api: "anthropic-messages", origin: "https://faux.invalid", credential: () => "not-a-secret" } });
+  await prepare?.(harness);
+  const session = await adapter.open({ key: "root", label: "root", system: [], tools: [], context: "fresh" },
+    { signal: new AbortController().signal, models: {}, onEvent() {} });
+  return { session, close: async () => { await session.close(); await harness.close(ctx); } };
+}
+
+test("Pi shell recovery opens a long conversation without paging through its entries", async (t) => {
+  let pages = 0;
+  const opened = await openShellSession(new MemoryStorage(), async (harness) => {
+    const root = await harness.root(ctx);
+    await root.commit(async (tx) => {
+      const input = await tx.appendEntry(root.id, { kind: "pi.user", data: {} });
+      const answer = await tx.appendEntry(root.id, { kind: "pi.assistant", data: {} });
+      await tx.createSubmission({ conversationId: root.id, requestId: "agentrun:input", type: "input", status: "done", entry: input.id, answer: answer.id });
+      for (let i = 0; i < 512; i++) await tx.appendEntry(root.id, { kind: "note", data: { i } });
+    }, ctx);
+    const entries = root.entries.bind(root);
+    t.mock.method(root, "entries", (...args) => { pages++; return entries(...args); });
+    t.mock.method(harness, "root", async () => root);
+  });
+  t.after(opened.close);
+  assert.deepEqual(opened.session.interruptedShells, []);
+  assert.equal(pages, 0);
+});
+
+test("Pi shell recovery retries a failed record on the next open and leaves the front usable", async (t) => {
+  const journal = new MemoryStorage();
+  // This test owns the storage across claims. Each Harness closes its own handle.
+  const closeStorage = journal.close.bind(journal);
+  t.mock.method(journal, "close", async () => {});
+  t.after(() => closeStorage(ctx));
+  const first = await openShellSession(journal);
+  await first.session.shellStarted("lost", "pwd");
+  await first.session.shellStarted("other", "ls");
+  await first.close();
+  const log = [], messages = [];
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    const { session, close } = await openShellSession(journal);
+    try {
+      assert.deepEqual(session.interruptedShells.map((one) => one.id), attempt === 1 ? ["lost", "other"] : attempt === 2 ? ["lost"] : []);
+      const record = session.record;
+      if (attempt === 1) session.record = async (...args) => {
+        if (args[2] === "lost") throw new Error("write failed");
+        return record(...args);
+      };
+      const front = await startRunFront({ session, screen: "pi", listen: { bind: "127.0.0.1" }, redact,
+        log: (line) => log.push(line), door: { submit: async (text) => void messages.push(text), interrupt: async () => {} } });
+      try {
+        const one = await dialPi(t, front);
+        const ids = one.got[0].history.filter((m) => m.role === "bashExecution").map((m) => m.id);
+        assert.deepEqual(ids, attempt === 1 ? ["other"] : ["other", "lost"]);
+        if (attempt === 1) {
+          one.send({ event: { type: "prompt", message: "still here" }, ack: "usable" });
+          await until(() => one.answer("usable"), "message accepted");
+          assert.deepEqual(messages, ["still here"]);
+        }
+      } finally { await front.close(); }
+    } finally { await close(); }
+  }
+  assert.equal(log.filter((line) => line.includes("record did not reach")).length, 1);
+});
+
+import { shellBudgetTests } from "./fixtures/shell-budget.mjs";
+
+shellBudgetTests("Pi shell budget", async (t, { shellBudget, check, admit, run }) => {
+  const { front, go } = await piFront(t, { shellBudget, check, shell: { ...piShell(run), admit } });
+  go();
+  const client = await dialPi(t, front);
+  let next = 0;
+  return () => {
+    const id = String(++next);
+    client.send(bang(id));
+    const done = (async () => {
+      await until(() => client.answer(id), "command answer");
+      const error = client.answer(id).error;
+      if (error) {
+        assert.deepEqual(bashMessages(client), []);
+        assert.deepEqual(events(client, "shell_result"), []);
+        return error.message;
+      }
+      return events(client, "shell_result").find(event => event.request === id).message.output;
+    })();
+    return { done, stop: async () => {
+      await until(() => events(client, "shell_started").some(event => event.request === id), "command started");
+      client.send({ event: { type: "abort_shell", id }, ack: "stop" });
+    } };
+  };
+});
+
+test("Pi shell budget on the attach route refuses without a row and accepts a retry after a raise", { timeout: 120_000 }, async t => {
+  const { sendCommand } = await import("../dist/runner/commands.js");
+  let paid;
+  const { api, store, url, token, data } = await sandboxServe(t, {
+    faux: shellModel,
+    computerForClaim: async (launch, _store, deps) => {
+      paid = deps.compute.ledger.paid;
+      return streamingSandbox(runFolder(data, launch.agentId, launch.runId));
+    },
+  });
+  const made = await api("POST", "/agents", agent("shell", { computer: { kind: "sandbox", provider: "docker" }, tools: ["bash"] }));
+  assert.equal(made.status, 201);
+  const run = await api("POST", "/agents/shell/runs", { input: { content: "" }, max_cost_usd: 1 });
+  assert.equal(run.status, 202);
+  const id = run.body.run_id;
+  const one = await attachPi(t, url, token, id);
+  await paid.admit({ id: "time", name: "computer", tool: "compute", holdUsd: 1, basis: "time", hold: true });
+  await paid.settle("time", 1);
+  one.send(bang("first", "touch before"));
+  await until(() => one.answer("first"), "refusal");
+  assert.match(one.answer("first").error?.message ?? "", /spending limit is used up/);
+  assert.equal(existsSync(join(runFolder(data, "shell", id), "before")), false);
+  assert.deepEqual((await api("GET", "/runs/" + id + "/timeline")).body.rows.filter(row => row.source === "user_shell"), []);
+  const raise = await sendCommand(store, id, { kind: "raise", body: { capUsd: 2 } });
+  await until(async () => (await store.commands(id, 0)).some(row => row.id === raise.id && row.takenAt !== null), "raise committed");
+  one.send(bang("next", "echo visible"));
+  await until(() => bashMessages(one).length, "command recorded");
+  assert.equal(bashMessages(one).length, 1);
+  assert.equal(bashMessages(one)[0].output, "visible\n");
+  await modelSees(one, "visible");
+  await one.close();
 });

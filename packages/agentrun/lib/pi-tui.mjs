@@ -157,7 +157,9 @@ class CommandCompletion extends T.CombinedAutocompleteProvider {
 const HELP = [
   "Type / to list commands. Tab completes a command, Enter runs it and Esc closes the list.",
   "Enter sends a message to the run; while it works, Enter steers its turn and Alt+Enter queues a message for after it.",
-  "Esc stops the turn. Ctrl+O shows tools' whole output. Ctrl+D or /quit leaves, and the run goes on.",
+  "!command runs in the run's sandbox. Its output goes to the model and the timeline. This terminal cannot hide !! commands from the model.",
+  "Esc stops the turn. With no turn it stops a waiting message, then the latest running command.",
+  "Ctrl+O shows the full output kept for a command or tool. Ctrl+D or /quit leaves, and the run goes on.",
   "The run decides its model, thinking and context itself, and a new conversation is a new run: agentrun pi.",
 ].join("\n");
 
@@ -174,14 +176,17 @@ export function plainNotes(content, isError) {
 }
 
 /** What a submitted line asks: `{ send }` a command for the run (`prompt`, `steer` while it works, `follow_up` with
- *  Alt+Enter), `{ local }` this TUI's own, `{ refused }` the words for a command the run takes from no
+ *  Alt+Enter), `{ shell }` a sandbox command, `{ local }` this TUI's own, `{ refused }` the words for a command the run takes from no
  *  terminal, or undefined for nothing. A slash command of no one's here goes as typed, text for the model (a path, a
  *  prompt's name). */
 export function commandFor(text, { working = false, followUp = false } = {}) {
   const trimmed = text.trim();
   if (!trimmed) return undefined;
-  // pi's `!command` runs a command beside pi: here that is the run's sandbox, which takes commands from its agent alone.
-  if (trimmed.startsWith("!")) return { refused: NOT_OFFERED };
+  if (trimmed.startsWith("!!")) return { refused: "This terminal cannot hide a command or its output from the model." };
+  if (trimmed.startsWith("!")) {
+    const shell = trimmed.slice(1).trim();
+    return shell ? { shell } : { refused: "Type a command after ! to run it in the sandbox." };
+  }
   const name = /^\/([^\s/]+)(?:\s|$)/.exec(trimmed)?.[1];
   // This terminal's own commands take no words: a line with more on it is a message.
   const alone = trimmed === `/${name}`;
@@ -538,6 +543,10 @@ export class PiScreen {
     this.attached = false;
     this.working = false;
     this.expanded = false;
+    this.shells = new Map();
+    this.drawnShells = new Set();
+    this.shellCounts = new Map();
+    this.lostShells = [];
     this.park = undefined;
     this.parkId = undefined;
     this.blocked = false;
@@ -596,6 +605,17 @@ export class PiScreen {
       // still winds down: the run keeps the stop for it. One the turn has read already was stopped with it.
       const turn = this.working && !this.stopped;
       const next = turn ? undefined : this.unbegun.find((one) => !one.stopped && !(this.working && one.drawn));
+      if (!turn && !next && this.synced && !this.stopRequest?.kept) {
+        const shell = [...this.shells.values()].findLast((one) => !one.stopped);
+        if (shell) {
+          shell.stopped = true;
+          void this.send({ type: "abort_shell", id: shell.id }).then(({ error, disconnected }) => {
+            if (disconnected) return;
+            if (error) shell.stopped = false, this.refusal(error, "abort_shell");
+          });
+          return;
+        }
+      }
       // With neither left to stop, the Esc is the waiting message's.
       if (this.stopRequest?.kept || (turn ? this.stopRequest : !next)) return this.takeBack();
       const text = next?.text ?? this.lastUser;
@@ -630,6 +650,8 @@ export class PiScreen {
   /** Stops the screen, as pi's own quit does: the keyboard protocol off first and the key events still on their way read
    *  and dropped (up to 1 s), so a leave's own key release (Ctrl+D's `CSI 100;5:3u`) never reaches the shell after. */
   async stop() {
+    this.clearShells("The terminal closed before the result came.");
+    this.ui.requestRender(); // Drawn while the input drains: a stopped screen draws nothing more.
     await this.ui.terminal.drainInput?.(1000);
     this.ui.stop();
   }
@@ -886,6 +908,7 @@ export class PiScreen {
 
   /** The connection went: the editor stays, and nothing is sent until the next history is drawn. */
   detached(why) {
+    this.clearShells();
     this.synced = false;
     this.previews.clear();
     this.setLink(why);
@@ -964,8 +987,85 @@ export class PiScreen {
     }
   }
 
+  /** The commands still running here are let go: `why` is said in the box of each, whose result did not come. */
+  clearShells(why = "The connection was lost. The result is not known here yet.") {
+    clearImmediate(this.shellNotice);
+    for (const { component, command, recordId, before } of this.shells.values()) {
+      this.lostShells.push({ command, recordId, before });
+      component.appendOutput(why);
+      component.setComplete(undefined, false);
+    }
+    this.shells.clear();
+    this.drawnShells.clear();
+    this.shellCounts.clear();
+  }
+
+  /** Let the live frames arriving with this history settle before warning about missing results. */
+  reportLostShells() {
+    for (const { command, recordId, before } of this.lostShells.splice(0)) {
+      const arrived = recordId !== undefined ? this.drawnShells.has(recordId) : (this.shellCounts.get(command) ?? 0) > before;
+      if (!arrived) this.say("The connection was lost while `" + command + "` ran. Its result appears here if it ran.", "warning");
+    }
+  }
+
+  bash(command) {
+    const component = new P.BashExecutionComponent(inertPlain(command), this.ui);
+    component.setExpanded(this.expanded);
+    this.chat.addChild(component);
+    this.ui.requestRender();
+    return component;
+  }
+
+  finishShell(message, request) {
+    if (this.drawnShells.has(message.id)) return;
+    this.drawnShells.add(message.id);
+    this.shellCounts.set(message.command, (this.shellCounts.get(message.command) ?? 0) + 1);
+    // The journal echo and the direct answer may arrive in either order.
+    const own = this.shells.get(request) ?? [...this.shells.values()].find((one) => one.recordId === message.id);
+    const component = own?.component ?? this.bash(message.command);
+    if (own) this.shells.delete(own.id);
+    component.appendOutput(inert(message.output));
+    if (message.exitCode === null) {
+      const newline = message.output && !message.output.endsWith("\n") ? "\n" : "";
+      component.appendOutput(newline + "[ended by a signal]");
+    }
+    component.setComplete(message.exitCode ?? undefined, message.output.startsWith("[interrupted:"));
+    this.ui.requestRender();
+  }
+
+  async runShell(text, command) {
+    if (!this.synced || this.park || this.stopRequest?.kept) {
+      this.giveBack(text);
+      const why = this.park?.mode === "paused" ? "The run is paused"
+        : this.park?.mode === "completed" ? "The run has ended"
+        : this.park ? "The run is waiting for an answer"
+        : this.synced ? "A stop is still on its way"
+        : this.attached || this.link === "reconnecting" ? "The terminal is reconnecting"
+        : "The terminal is still attaching";
+      return this.say(why + ", so the command stays in the editor.", "warning");
+    }
+    const id = this.id();
+    const component = this.bash(command);
+    const before = this.unread ? Infinity : this.shellCounts.get(command) ?? 0;
+    this.shells.set(id, { id, command, before, component });
+    const answer = await this.send({ type: "user_shell", id, command });
+    if (!this.shells.delete(id)) return;
+    component.setComplete(undefined, true);
+    this.chat.removeChild(component);
+    if (answer.error && (!answer.disconnected || answer.unsent)) {
+      this.giveBack(text);
+      this.refusal(answer.error, "user_shell");
+    } else this.say("The command's result is unknown. Check before repeating it.", "warning");
+  }
+
   submit(text, followUp) {
     const asked = commandFor(text, { working: this.working, followUp });
+    if (text.trimStart().startsWith("!")) {
+      this.remember(text);
+      if (asked.shell) return void this.runShell(text, asked.shell);
+      this.giveBack(text);
+      return this.say(asked.refused, "warning");
+    }
     // Paused: Enter wakes the run, and a message goes to it once it is back.
     if (this.park?.mode === "paused" && (!asked || asked.send)) {
       if (asked) {
@@ -1122,6 +1222,7 @@ export class PiScreen {
   /** The chat drawn anew from the run's history, as pi's interactive mode draws a session it opens. A history the run
    *  could not read is said so, never drawn as an empty conversation. */
   history(frame) {
+    this.clearShells();
     this.streaming = undefined;
     this.chat.clear();
     this.copyable = "";
@@ -1165,6 +1266,7 @@ export class PiScreen {
       }));
     }
     this.seen();
+    if (this.lostShells.length) this.shellNotice = setImmediate(() => this.reportLostShells());
     // A history can hold fewer of the earlier copies (a cut one does); one that could not be read says nothing.
     if (!this.unread) for (const one of this.out) one.before = Math.min(one.before, this.mine.get(one.text) ?? 0);
     // Its first copy may still be on the way: one more than this history has.
@@ -1215,6 +1317,8 @@ export class PiScreen {
 
   addMessage(message) {
     switch (message.role) {
+      case "bashExecution":
+        return this.finishShell(message);
       case "user": {
         this.lastUser = undefined;
         const text = userText(message);
@@ -1266,6 +1370,15 @@ export class PiScreen {
   /** One of the run's live events (the attach frames' pi events), drawn as pi's interactive mode draws it. */
   event(event) {
     switch (event.type) {
+      case "shell_started": {
+        const shell = this.shells.get(event.request);
+        if (shell) shell.recordId = event.id;
+        return;
+      }
+      case "shell_result":
+        this.finishShell(event.message, event.request);
+        if (event.warning) this.say(event.warning, "warning");
+        return;
       case "agent_start":
         this.working = true;
         // Esc can also fall between the echo and agent_start.
@@ -1355,7 +1468,7 @@ export async function runPiTui({ runId, back, attach, post, terminal = new T.Pro
   const waiting = new Map();
   /** Sends `command` under an ack of its own: resolves with the run's answer, `{ ack }` or `{ ack, error }`. */
   const send = (command) => new Promise((resolve) => {
-    if (socket?.readyState !== 1) return resolve({ disconnected: true, error: { message: "agentrun: not connected to the run: send it again in a moment" } });
+    if (socket?.readyState !== 1) return resolve({ disconnected: true, unsent: true, error: { message: "agentrun: not connected to the run: send it again in a moment" } });
     const ack = screen.id();
     waiting.set(ack, resolve);
     socket.send(JSON.stringify({ event: command, ack }));
@@ -1538,6 +1651,7 @@ export async function runPiTui({ runId, back, attach, post, terminal = new T.Pro
       // Detached first, so what the waiting messages are told is said again under the next history.
       if (paused && !parked) pause();
       else if (again && !unread) screen.detached("reconnecting");
+      else if (again) screen.clearShells();
       for (const resolve of waiting.values()) resolve({ disconnected: true, lostAck: true, error: { message: LOST } });
       waiting.clear();
       if (leaving) return;

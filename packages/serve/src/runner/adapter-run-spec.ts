@@ -1283,8 +1283,10 @@ async function adapterSpec(launch: RunLaunch, run: AdapterRun, given: AdapterSpe
       try {
         // A client's stop is the session's interrupt of its turn, and the run ends with it. The run's one redactor (`cut`,
         // run.redact) cuts a client's words before they are written, and every frame a client is sent.
+        const { shellForRun } = await import("./cli-run-spec.js");
         opened = await openRunFront(session, () => session.interrupt(), {
           pressed: run.escape,
+          shellBudget: run.ledger.shellBudget,
           cli: attachCli,
           claim,
           ownKey: () => runKey?.everHeld() ?? false,
@@ -1299,6 +1301,10 @@ async function adapterSpec(launch: RunLaunch, run: AdapterRun, given: AdapterSpe
           pausedIdle: () => pausedIdle,
           options: {
             screen: "pi",
+            ...(existing || computer.outlives || computer.paired
+              ? { shellRefusal: "agentrun: ! commands are unavailable on personal computers and computers kept between runs." }
+              : shellForRun(tools, granted, gate, () => agentEntriesOf(deps.journal(claim), context), cut, () => cut.heldValues?.() ?? [])),
+            ...(claimSignal ? { shellStop: claimSignal } : {}),
             ...(input.trim() ? {} : { firstMs: bounds?.attachFirstMs ?? ATTACH_FIRST_MS }),
             ...(bounds?.attachGraceMs ? { graceMs: bounds.attachGraceMs } : {}),
             // A background command still running holds the run past the grace: the loop's look says so (adapter-loop.ts).
