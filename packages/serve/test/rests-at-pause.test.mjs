@@ -10,7 +10,9 @@ const ASK = ["agentrun.ask", { callId: "a" }];
 const CAP = ["agentrun.budget", { pending: {} }];
 const STALE = ["agentrun.phase", { summary: STALE_USAGE }];
 const QUESTION = ["agentrun.person.asked", { callId: "q" }];
-const call = (id, phase, status = "running") => ({ id, kind: "pi.tool", conversationId: 1, state: { status, checkpoint: { phase } } });
+const call = (id, phase, status = "running", input = { callId: `call-${id}` }) => ({ id, kind: "pi.tool", conversationId: 1, input, state: { status, checkpoint: { phase } } });
+/** A call nested in call `parent`. */
+const nested = (id, phase, parent, callId) => call(id, phase, "running", { kind: "nested", parent, call: { id: callId } });
 /** A run's record: the root's entries in order, pi's tasks, and the task whose sub-agent has a conversation. */
 const record = ({ entries, tasks = [], childOf }) => {
   const all = (items) => async () => ({ items });
@@ -39,6 +41,11 @@ for (const [what, given, rests] of [
   ["an approval, a call at its gate beside it", { entries: [REQUEST, ASK], tasks: [call(5, "call")] }, true],
   ["an approval, a call that ended beside it", { entries: [REQUEST, ASK], tasks: [call(5, "execute", "terminal")] }, true],
   ["an approval, a call that runs beside it", { entries: [REQUEST, ASK], tasks: [call(5, "call"), call(6, "execute")] }, false],
+  ["a nested call's approval", { entries: [REQUEST, ASK], tasks: [call(5, "execute"), nested(6, "execute", 5, "b"), nested(7, "call", 6, "a")] }, true],
+  ["a nested call's approval, a call that runs beside the outer one", { entries: [REQUEST, ASK], tasks: [call(5, "execute"), nested(7, "call", 5, "a"), call(8, "execute")] }, false],
+  ["a nested call's approval, a call that runs beside it", { entries: [REQUEST, ASK], tasks: [call(5, "execute"), nested(7, "call", 5, "a"), nested(8, "execute", 5, "b")] }, false],
+  ["a sub-agent's approval", { entries: [REQUEST, ASK], tasks: [call(6, "execute"), { ...call(7, "call", "running", { callId: "a" }), conversationId: 2 }], childOf: 6 }, true],
+  ["a sub-agent's approval, a call of its own that runs beside it", { entries: [REQUEST, ASK], tasks: [call(6, "execute"), { ...call(7, "call", "running", { callId: "a" }), conversationId: 2 }, { ...call(8, "execute"), conversationId: 2 }], childOf: 6 }, false],
   ["an approval, a sub-agent at work beside it", { entries: [REQUEST, ASK], tasks: [call(6, "execute")], childOf: 6 }, false],
   ["its cap, its sub-agent waiting too", { entries: [REQUEST, CAP], tasks: [call(6, "execute")], childOf: 6 }, true],
   ["its cap, a call that runs beside its sub-agent", { entries: [REQUEST, CAP], tasks: [call(6, "execute"), call(7, "execute")], childOf: 6 }, false],

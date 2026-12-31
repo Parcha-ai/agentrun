@@ -49,16 +49,28 @@ const endsOnPause = (entries: readonly EntryRecord[]): EntryRecord | undefined =
   return undefined;
 };
 
-/** Whether the run rests, by its record: it ends on a pause, and no call of pi's has begun and not ended. At its cap, a
- *  sub-agent waits as its run does, and so does the call it is of. */
+/** Whether the run rests, by its record: it ends on a pause, and no call of pi's has begun and not ended. A call that waits
+ *  for its answer is not at work, nor is any call it is nested in, nor the call of the sub-agent that made it. At its cap,
+ *  a sub-agent waits as its run does, and so does the call it is of. */
 export async function restsAtPause(journal: JournalReads, context: Context): Promise<boolean> {
   const { entries, tasks } = await journalRecords(journal, context);
   const pause = endsOnPause(entries);
   if (!pause) return false;
-  const begun = tasks.filter(({ kind, state }) => kind === "pi.tool" && state.status !== "terminal" && state.status !== "completing" && (state as { checkpoint?: { phase?: unknown } }).checkpoint?.phase === "execute");
-  if (begun.length === 0 || (pause.kind !== KINDS.budget && !isUsagePause(pause))) return begun.length === 0;
-  const waits = new Set((await journalConversations(journal, context)).map(({ owner }) => Number(owner?.taskId)));
-  return begun.every(({ id }) => waits.has(Number(id)));
+  const calls = tasks.filter(({ kind }) => kind === "pi.tool");
+  const waits = new Set<number>();
+  const asked = new Set(entries.flatMap(({ kind, data }) => (kind === KINDS.ask || kind === KINDS.personAsked ? [(data as unknown as AskData).callId] : [])));
+  for (const { kind, data } of entries) if (kind === KINDS.answer) asked.delete((data as unknown as AnswerData).callId);
+  type Input = { readonly kind?: string; readonly callId?: string; readonly parent?: unknown; readonly call?: { readonly id?: string } };
+  const inputOf = ({ input }: (typeof calls)[number]) => (input ?? {}) as Input;
+  const byId = new Map(calls.map((call) => [Number(call.id), call]));
+  const madeBy = new Map((await journalConversations(journal, context)).flatMap(({ id, owner }) => (owner ? [[Number(id), Number(owner.taskId)] as const] : [])));
+  for (const call of calls) {
+    const input = inputOf(call);
+    if (!asked.has((input.kind === "nested" ? input.call?.id : input.callId) ?? "")) continue;
+    for (let at: typeof call | undefined = call; at; at = byId.get(Number(inputOf(at).parent ?? madeBy.get(Number(at.conversationId))))) waits.add(Number(at.id));
+  }
+  if (pause.kind === KINDS.budget || isUsagePause(pause)) for (const task of madeBy.values()) waits.add(task);
+  return !calls.some(({ id, state }) => state.status !== "terminal" && state.status !== "completing" && (state as { checkpoint?: { phase?: unknown } }).checkpoint?.phase === "execute" && !waits.has(Number(id)));
 }
 
 /** How long a turn's end waits for the runner to hand on the rows it has not yet (LoopDeps.deliverNow). */
