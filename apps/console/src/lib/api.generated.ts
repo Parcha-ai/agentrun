@@ -52,7 +52,7 @@ export interface components {
           destructive?: true;
         } | {
           kind: "budget";
-          limit?: "user" | "guard";
+          limit?: "turn" | "run" | "user" | "guard";
           cap_usd: number;
           spent_usd?: number;
           held_usd?: number;
@@ -845,6 +845,7 @@ export interface components {
       follow_up: boolean;
       steer_workflow_runs: boolean;
       time_zone?: boolean;
+      turn_cost?: boolean;
       revision?: boolean;
       files?: boolean;
       durable_after_message?: boolean;
@@ -1144,6 +1145,7 @@ export interface components {
     time_zone?: string;
     file_ids?: components["Id"][];
     max_cost_usd?: number;
+    max_turn_cost_usd?: number;
     after_message_id?: string | null;
     question_asked_at?: string;
     follow_up_after?: string;
@@ -1582,7 +1584,7 @@ export interface components {
       destructive?: true;
     } | {
       kind: "budget";
-      limit?: "user" | "guard";
+      limit?: "turn" | "run" | "user" | "guard";
       cap_usd: number;
       spent_usd?: number;
       held_usd?: number;
@@ -2355,7 +2357,7 @@ export interface components {
       destructive?: true;
     } | {
       kind: "budget";
-      limit?: "user" | "guard";
+      limit?: "turn" | "run" | "user" | "guard";
       cap_usd: number;
       spent_usd?: number;
       held_usd?: number;
@@ -9096,6 +9098,7 @@ export interface operations {
   raiseRunCap: {
     body: {
       after_message_id?: string | null;
+      max_turn_cost_usd?: number;
       ceiling_usd?: number;
       host_cap?: {
         usd: number | "none";

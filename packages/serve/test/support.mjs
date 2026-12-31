@@ -813,14 +813,17 @@ function budgetSaysItsLeast(body, where, hostCaps) {
     if (pending?.kind !== "budget" || pending.spent_usd === undefined) continue;
     const host = hostCaps.get(run.run_id ?? run.id);
     const least = pending.least_cap_usd;
-    assert.ok(Number.isFinite(least) && least > pending.cap_usd, `${where}: missing or insufficient minimum`);
+    const turn = pending.limit === "turn";
+    assert.ok(Number.isFinite(least) && least > (turn ? 0 : pending.cap_usd), `${where}: missing or insufficient minimum`);
     const expected = host ? Math.ceil(least * host.rate * 100 - 1e-10) / 100 : least;
-    if (host && (host.usd === "none" || expected <= Math.min(host.usd, host.lowered ?? Infinity))) {
+    if (!turn && host && (host.usd === "none" || expected <= Math.min(host.usd, host.lowered ?? Infinity))) {
       assert.equal(pending.said, "Not sent: the next step doesn't fit what this run may still spend.");
       continue;
     }
-    const named = Number(/Raise the cap to at least \$(\d+\.\d\d)\b/.exec(pending.said ?? "")?.[1]);
-    assert.equal(named, expected, `${where}: least_cap_usd and the quoted raise disagree: ${JSON.stringify(pending)}`);
+    // A pause at a turn's figure names the least figure for a turn, which a message carries: no raise lifts that one.
+    const words = turn ? /a figure for its turn of at least \$(\d+\.\d\d)\b/ : /Raise the cap to at least \$(\d+\.\d\d)\b/;
+    const named = Number(words.exec(pending.said ?? "")?.[1]);
+    assert.equal(named, expected, `${where}: least_cap_usd and the quoted minimum disagree: ${JSON.stringify(pending)}`);
   }
 }
 
@@ -1101,7 +1104,7 @@ export async function follow(api, runId, until, { after = 0, deadlineMs = 30_000
  *  `asked` lists every request's method and path, `bodies` each POST's JSON body, `models` the model each asked for,
  *  `authorizations` each POST's authorization header.
  *  `incomplete`: each answer stops at its length instead (response.incomplete, max_output_tokens: pi's stopReason "length"). */
-export async function responsesEndpoint(t, text, tokens, { incomplete = false, replies = [] } = {}) {
+export async function responsesEndpoint(t, text, tokens, { incomplete = false, replies = [], wait } = {}) {
   const asked = [];
   const bodies = [];
   const models = [];
@@ -1112,9 +1115,10 @@ export async function responsesEndpoint(t, text, tokens, { incomplete = false, r
     if (req.method === "POST") authorizations.push(req.headers.authorization ?? null);
     const chunks = [];
     req.on("data", (chunk) => chunks.push(chunk));
-    req.on("end", () => {
+    req.on("end", async () => {
       if (req.method === "POST") bodies.push(JSON.parse(Buffer.concat(chunks).toString("utf8") || "null"));
       if (req.method === "POST") models.push(bodies.at(-1)?.model);
+      if (wait && req.method === "POST") await wait(bodies.length);
       // `replies` answers the requests in turn ({ text, incomplete } each); past them, `text` and `incomplete` answer. An
       // `incomplete` that is a string is the provider's reason (content_filter); true, the output limit's.
       const { text: said = text, incomplete: cut = incomplete } = replies[bodies.length - 1] ?? {};

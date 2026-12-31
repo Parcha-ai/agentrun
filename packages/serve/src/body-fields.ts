@@ -18,7 +18,7 @@ export const PASSED_OVER = ["goal"] as const;
 export const DEFINITION_BODY_FIELDS = ["definition", "skills", "note"] as const;
 
 /** A message to a run, beside the launch secrets. */
-export const MESSAGE_FIELDS = ["content", "answers", "file_ids", "said", "learn", "question_asked_at", "expect_mode", "follow_up_after", "resolve_only", "max_cost_usd", "after_message_id", "model_access", "revision", "effort"] as const;
+export const MESSAGE_FIELDS = ["content", "answers", "file_ids", "said", "learn", "question_asked_at", "expect_mode", "follow_up_after", "resolve_only", "max_cost_usd", "after_message_id", "model_access", "revision", "effort", "max_turn_cost_usd"] as const;
 
 /** The zone of the person who starts a run or writes to it: taken off the body before its fields are checked
  *  (person-day.ts takeZone). */
@@ -53,7 +53,7 @@ export const BODY_FIELDS = {
   createInlineRun: ["external", ...DEFINITION_BODY_FIELDS, ...RUN_FIELDS.filter((field) => field !== "revision" && field !== "mcp_grants"), ...HANDED_SECRET_FIELDS, ...ZONE_FIELDS],
   // A host's message for a firing (trigger_firing), as createRun's run for one.
   sendMessage: [...MESSAGE_FIELDS, ...HANDED_SECRET_FIELDS, ...ZONE_FIELDS, "trigger_firing"],
-  raiseRunCap: ["max_cost_usd", "host_cap", "limits", "ceiling_usd", "after_message_id"],
+  raiseRunCap: ["max_cost_usd", "host_cap", "limits", "ceiling_usd", "after_message_id", "max_turn_cost_usd"],
   createFile: ["path", "size_bytes", "content_type", "sha256"],
   setCurrent: ["revision"],
   gradeRun: ["correct", "expected", "source", "label"],
