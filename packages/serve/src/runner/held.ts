@@ -375,8 +375,7 @@ export function keepNotesFor(env: NodeJS.ProcessEnv | undefined, store: Pick<imp
     },
     async keepNoted(note) {
       if (env?.[KEEP_ENV] !== "1") return;
-      try { await (await import("../workspace/keep-computer.js")).keepNoted(store.settings, run, note); }
-      catch { log("Could not record the kept computer notice."); }
+      try { await (await import("../workspace/keep-computer.js")).keepNoted(store.settings, run, note); } catch { log("Could not record the kept computer notice."); }
     },
   };
 }

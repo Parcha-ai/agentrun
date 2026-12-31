@@ -160,9 +160,7 @@ export function runReadRoutes({
   const atRest = (run: Record<string, unknown>) => run.poll_after_ms === 0 || ["stopped", "model_key_spent"].includes(String((run.pending as { kind?: unknown } | null | undefined)?.kind));
 
   async function getRun(res: ServerResponse, url: URL, id: string, origin: string, ended: boolean, trusted: boolean, showKeep: boolean) {
-    const kept_computer = showKeep ? await keptRead(readSources.store.settings, id).catch(() => {
-      log?.("Could not read the kept computer.");
-    }) ?? undefined : undefined;
+    const kept_computer = showKeep ? await keptRead(readSources.store.settings, id).catch(() => void log?.("Could not read the kept computer.")) ?? undefined : undefined;
     const shape = url.searchParams.get("claims");
     if (shape !== null && shape !== "whole") throw new ApiError("bad_request", "claims is whole, or absent");
     // The run may have ended or stopped since `ended` was read; one at work pays no read for its claims.
