@@ -38,14 +38,14 @@ const all = (name, body, programs = PROGRAMS) => { for (const harness of program
  *  ("words"), or a tool call whose own request then gets nothing ("call"). `first`: request 1 waits for `letGo(1)`, and
  *  is then "refused" for the key, as every later one is, or "answered", as every later one is at once; request `reads`
  *  is then given the read tool's call instead. */
-async function running(t, harness, { lost = false, second = "answer", rounds = 1, unlisted = false, output, opened, first, harnessTable, stopBeforeInput, reads } = {}) {
+async function running(t, harness, { lost = false, second = "answer", rounds = 1, unlisted = false, output, opened, first, harnessTable, stopBeforeInput, reads, text = "Answered." } = {}) {
   await serverStoreOnTarget();
   withEnv(t, { AGENTRUN_SERVE_HARNESSES: PROGRAMS.join() });
   const gates = Array.from({ length: rounds }, () => Promise.withResolvers());
   const asked = [];
   const keyOf = ({ headers }) => headers["x-api-key"] ?? headers.authorization?.replace(/^Bearer /, "");
   const gw = await startFauxGateway({
-    text: "Answered.",
+    text,
     ...(output ? { usage: { output } } : {}),
     wait: (request) => gates[asked.push(request) - 1]?.promise,
     hang: (request) => (opened ? asked.length === (opened === "call" ? 2 : 1) && opened !== "words" : second === "hold" && keyOf(request) === KEY_TWO),
@@ -568,6 +568,91 @@ for (const when of ["before", "after"]) test(`codex: a second runner lost ${when
   await completed();
   assert.equal(at.posts().length, 2, "nothing asked again");
   assert.deepEqual(await answers(), ["Answered."]);
+});
+
+for (const [turn, text] of [["first"], ["next"], ["joined"], ["first", `Answered. ${KEY_ONE}`]]) for (const [point, last] of [["first", "log"], ["second", "before"], ["third", "after"]]) test(`codex: a finished ${turn} turn${text ? ", a held value in its answer," : ""} that a second runner takes over at the ${point} point has its answer once`, { timeout: 120_000 }, async (t) => {
+  const commit = RunStorage.prototype.commit;
+  const at = await running(t, "codex", { first: "answered", output: 1_000, ...(text ? { text } : {}), ...(turn === "joined" ? { reads: 1, rounds: 2 } : {}) });
+  const completed = () => until(async () => (await at.read()).status === "completed" && (await at.store.runs.get(at.id)).runner === null, 60_000, "the answer");
+  const requests = turn === "first" ? 1 : 2;
+  await at.request(1);
+  if (turn === "next") {
+    at.letGo();
+    await completed();
+  }
+  if (turn === "joined") {
+    await at.taken(await at.say("Also say the word crane."));
+    at.letGo(1);
+    await at.request(2);
+  }
+  let lost = false;
+  let step;
+  const isLast = ({ value }) => {
+    if (last !== "log") return value?.kind === "agentrun.message" && value.data.role === "model";
+    if (value?.kind === "kernel.start" && value.data.name === "journal" && JSON.stringify(value.data.input.streams).includes("task_complete")) step = value.data.stepId;
+    return value?.kind === "kernel.end" && value.data.stepId === step;
+  };
+  t.mock.method(RunStorage.prototype, "commit", async function (batches, ...rest) {
+    if (lost || !batches.flat().some(isLast)) return commit.call(this, batches, ...rest);
+    lost = true;
+    if (last !== "before") await commit.call(this, batches, ...rest);
+    await at.crashRunner();
+    throw new Error("the runner died");
+  });
+  if (turn === "next") await at.say("Also say the word crane.", KEY_ONE);
+  else at.letGo(requests);
+  await until(() => lost, 60_000, "the runner lost");
+  await at.lapse();
+  await completed();
+  const { rows } = (await at.api("GET", `/runs/${at.id}/timeline`)).body;
+  const answers = rows.filter((row) => row.text?.startsWith("Answered."));
+  const answer = text ? "Answered. [redacted]" : "Answered.";
+  assert.deepEqual(answers.map((row) => [row.kind, row.text]), Array(turn === "next" ? 2 : 1).fill(["final_answer", answer]));
+  assert.equal((await at.read()).result?.final_answer, answer, "the run's own read has it");
+  assert.equal(at.posts().length, requests, "nothing asked again");
+  assert.equal((await at.store.runs.get(at.id)).costUsd.toFixed(3), (requests * 0.05).toFixed(3), "each answer paid for once");
+});
+
+for (const turn of ["first", "next"]) test(`codex: a person's stop as a ${turn} turn finishes, its runner lost: the turn is stopped with no answer, paid for once, and the next message is asked once`, { timeout: 120_000 }, async (t) => {
+  const commit = RunStorage.prototype.commit;
+  const at = await running(t, "codex", { first: "answered", output: 1_000 });
+  const rests = (state) => until(async () => { const run = await at.store.runs.get(at.id); return run.state === state && run.runner === null; }, 60_000, `the run at rest as ${state}`);
+  const requests = turn === "first" ? 1 : 2;
+  await at.request(1);
+  if (turn === "next") {
+    at.letGo();
+    await until(async () => (await at.read()).status === "completed" && (await at.store.runs.get(at.id)).runner === null, 60_000, "the answer");
+  }
+  let lost = false;
+  let step;
+  const isLast = ({ value }) => {
+    if (value?.kind === "kernel.start" && value.data.name === "journal" && JSON.stringify(value.data.input.streams).includes("task_complete")) step = value.data.stepId;
+    return value?.kind === "kernel.end" && value.data.stepId === step;
+  };
+  t.mock.method(RunStorage.prototype, "commit", async function (batches, ...rest) {
+    if (lost || !batches.flat().some(isLast)) return commit.call(this, batches, ...rest);
+    lost = true;
+    await commit.call(this, batches, ...rest);
+    await at.crashRunner();
+    throw new Error("the runner died");
+  });
+  if (turn === "next") await at.say("Also say the word crane.", KEY_ONE);
+  else at.letGo(requests);
+  await until(() => lost, 60_000, "the runner lost");
+  assert.equal((await at.api("POST", `/runs/${at.id}/stop`, {})).status, 200);
+  await at.lapse();
+  await rests("stopped");
+  const answers = async () => (await at.api("GET", `/runs/${at.id}/timeline`)).body.rows.filter((row) => row.text?.startsWith("Answered.")).length;
+  assert.equal(await answers(), requests - 1, "the stopped turn has no answer");
+  assert.equal(at.posts().length, requests, "nothing asked again");
+  assert.equal((await at.store.runs.get(at.id)).costUsd.toFixed(3), (requests * 0.05).toFixed(3), "each request paid for once");
+  at.letGo();
+  // This build has no release number, so a runner the server did not start itself reads as an earlier one until its row goes.
+  for (const row of await at.store.runners.list()) await at.store.runners.remove(row.runner, row.incarnation);
+  await at.say("Say the word stork.", KEY_ONE);
+  await until(async () => await answers() === requests && (await at.store.runs.get(at.id)).runner === null, 60_000, "the next message's answer");
+  assert.equal(at.posts().length, requests + 1, "one request, the next message's");
+  await at.settled(requests + 1);
 });
 
 test("codex: a message that waited behind an answered follow-up is the next turn when another runner takes over", { timeout: 120_000 }, async (t) => {

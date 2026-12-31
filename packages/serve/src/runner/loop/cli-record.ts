@@ -278,6 +278,13 @@ export async function openCliRecord(harness: Harness, journal: Gate["journal"], 
     else if (entry.kind === KINDS.turnEnd && turnsOpen > 0) turnsOpen -= 1;
     if ((entry.kind === KINDS.message || entry.kind === KINDS.input) && typeof data.requestId === "string") followUps.add(data.requestId);
   }
+  /** What the model said last in the turn the record left open, as it stands there; none once a call or a message followed. */
+  let saidLast: string | undefined;
+  for (const { kind, data } of own) {
+    const { role, text: words } = (data ?? {}) as { role?: unknown; text?: unknown };
+    if (kind === KINDS.message && role === "model" && typeof words === "string") saidLast = words;
+    else if ([KINDS.message, KINDS.input, KINDS.turnStart, KINDS.callStart].includes(kind as never)) saidLast = undefined;
+  }
   for (const callId of openNow()) {
     if (nesting.has(callId) || (rerunsSafe && safe.has(callId))) continue;
     const known = cutWords(callId);
@@ -372,6 +379,8 @@ export async function openCliRecord(harness: Harness, journal: Gate["journal"], 
       }
       if (event.type === "text" || event.type === "tool_start") cutError = undefined;
       if (event.type === "text") {
+        // The record has it already.
+        if (event.found && saidLast?.trim() === event.delta.trim()) return;
         if (answer === undefined) {
           if (stopped === undefined) text += event.delta;
         }

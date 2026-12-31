@@ -202,7 +202,7 @@ function adapterEvent(event: unknown, hostName: (name: string) => string): Adapt
   const e = event as { type?: string; delta?: unknown; name?: unknown; callId?: unknown; args?: unknown; isError?: unknown; result?: unknown; truncated?: unknown };
   if (e?.type === "child") return event as ChildEvent;
   if (e?.type === "text_end") return { type: "text_end" };
-  if (e?.type === "text" && typeof e.delta === "string") return { type: "text", delta: e.delta };
+  if (e?.type === "text" && typeof e.delta === "string") return { type: "text", delta: e.delta, ...((e as { found?: unknown }).found === true ? { found: true } : {}) };
   if (e?.type === "tool_start" && typeof e.name === "string") return { type: "tool_start", callId: String(e.callId ?? ""), name: hostName(e.name), args: e.args };
   if (e?.type === "tool_end" && typeof e.name === "string") return { type: "tool_end", callId: String(e.callId ?? ""), name: hostName(e.name), isError: e.isError === true, ...(typeof e.result === "string" ? { result: e.result } : {}), ...(e.truncated === true ? { truncated: true as const } : {}) };
   if (e?.type === "notice" && typeof (e as { text?: unknown }).text === "string") return { type: "notice", text: (e as { text: string }).text };
@@ -798,14 +798,14 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
           return placedWithoutReceipt(id);
         },
         resendsOnRecovery: placedWithoutReceipt,
-        async finished(id) {
+        async finished(id, { joined = false } = {}) {
           if (!between() || session.state !== "idle") return undefined;
           // The turn's own end first: one that was cut or failed has no whole answer, whatever Codex wrote of it.
           const end = turnsIn(drive).at(-1)?.data as { status?: TurnStatus; stopReason?: string } | undefined;
           if (end?.status !== "completed" || end.stopReason !== undefined) return undefined;
           const { idle, lastTurn, lastTurnClientIds, dangling, lastAgentMessage } = summarizeRollout(await resumedRollout(new NativeJournal(drive), spec));
-          const alone = lastTurnClientIds.size === 1 && lastTurnClientIds.has(id);
-          return idle && lastTurn === "completed" && alone && dangling.length === 0 && lastAgentMessage?.trim() ? lastAgentMessage : undefined;
+          const its = lastTurnClientIds.has(id) && (joined || lastTurnClientIds.size === 1);
+          return idle && lastTurn === "completed" && its && dangling.length === 0 && lastAgentMessage?.trim() ? lastAgentMessage : undefined;
         },
         async recover() {
           if (session.state !== "open_turn") throw new Error("agentrun-harness-codex: there is no turn to recover");
