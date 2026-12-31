@@ -89,7 +89,7 @@ import { byProvider, noteStart, type StartNote } from "./provider-last-start.js"
 import { bookOwed, type ComputeLedger, type ComputeMeter, computeMeter, type ComputeMeterOptions, teeMeter, unsized } from "../compute-cost.js";
 import { type OwnedComputerRow, StoreLaunchMissing } from "../store/index.js";
 import { readLaunchBody } from "../run-launch.js";
-import { bounded, capKeepKeyOf, capKeepOf, deleteKept, endedOrRevoked, endKept, finishedKept, HANDOVER_KEEP_MS, heldElsewhere, KEEP_MS, keepKept, keepWithdrawn, type Kept, KEPT_DELETE_MS, KEPT_METHODS, keptBy, type KeptHolder, keptTaken, keptUnsaved, noteUnsaved, ownUntil, type ParkCause, type ParkedEnd, pinnedOf, readKept, restampKept, restoreKept, returningWords, SAVE_KEPT_MS, SAVE_STAMP_MS, savingKept, stillKept, TAKE_PAUSED_MS, takeHandedOver, takeKept, takenOver, unsavedKeepKeyOf, unsavedKeepOver, untakeKept, type Untold, waitingKept, wakingKept } from "./computer-kept.js";
+import { bounded, capKeepKeyOf, capKeepOf, deleteKept, endedOrRevoked, endKept, finishedKept, HANDOVER_KEEP_MS, heldElsewhere, KEEP_MS, keepKept, keepWithdrawn, type Kept, KEPT_DELETE_MS, KEPT_METHODS, keptBy, type KeptHolder, keptTaken, keptUnsaved, recordedDaemon, noteUnsaved, ownUntil, type ParkCause, type ParkedEnd, pinnedOf, readKept, restampKept, restoreKept, returningWords, SAVE_KEPT_MS, SAVE_STAMP_MS, savingKept, stillKept, TAKE_PAUSED_MS, takeHandedOver, takeKept, takenOver, unsavedKeepKeyOf, unsavedKeepOver, untakeKept, type Untold, waitingKept, wakingKept } from "./computer-kept.js";
 import { expiryResult, keeperResult, type KeptResult, noKeptReason, provesReplacement, replacementOf, restoredResult } from "./kept-result.js";
 import { type ProviderLedger, storeLedger } from "./computer-ledger.js";
 import { type Left, leaveComputer, takeLeft } from "./computer-left.js";
@@ -2402,23 +2402,6 @@ async function keptLaunch(provider: ComputerProvider, kept: Pick<Kept, "id" | "n
     return undefined;
   }
   return providerComputer(provider, ref, connected.value, ended, undefined, attaches);
-}
-
-/** `provider`, told the daemon version the server recorded putting in the computer `id` (Kept.daemon): its attach and
- *  connect of that computer, this claim's later ones included, expect exactly that version. Every other computer is held
- *  to the provider's own. */
-function recordedDaemon(provider: ComputerProvider, id: string, daemonVersion: string | undefined): ComputerProvider {
-  if (daemonVersion === undefined) return provider;
-  const attach: ComputerProvider["attach"] = (target, context) => provider.attach(target, "id" in target && target.id === id ? { ...context, daemonVersion } : context);
-  const connect: ComputerProvider["connect"] = (ref, context) => provider.connect(ref, ref.id === id ? { ...context, daemonVersion } : context);
-  return new Proxy(provider, {
-    get(target, name) {
-      if (name === "attach") return attach;
-      if (name === "connect") return connect;
-      const value: unknown = Reflect.get(target, name, target);
-      return typeof value === "function" ? value.bind(target) : value;
-    },
-  });
 }
 
 /** `provider`, whose every connect tells `failed` the code of each save of a mounted folder that failed. */

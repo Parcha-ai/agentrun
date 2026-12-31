@@ -1075,6 +1075,48 @@ test("a desktop's last copy at the run's end, its connection dead: it connects a
   assert.deepEqual(seen.released, ["c1"]);
 });
 
+/** The pings the claim's one computer was sent, and the fields its saves' lines end with. */
+const pingsOf = (seen) => sentAs(seen, "ping");
+const pingSaid = (seen) => seen.lines.map((line) => /step=computer\.sync .*\bping_ms=(\S+)/.exec(line)?.[1]).filter(Boolean);
+
+// Given up once its own time is over while the save goes on, or as the save ends with the ping still out.
+for (const [given, readMs] of [["after its own time", 8_400], ["as the save ends", 4_000]]) test(`a save whose ping is never answered, given up ${given}, ends well: the computer is neither silent nor lost for it, nothing is connected again and nothing new is made`, { timeout: 40_000 }, async (t) => {
+  const { seen, answer, call, machine, disk } = await claim(t, { synced: true });
+  writeFileSync(join(machine.root, "slow.txt"), "read slowly");
+  machine.hold = (method) => (method === "ping" ? new Promise(() => {}) : method === "files.read" ? pause(readMs) : undefined);
+  const connects = seen.connects;
+  assert.equal((await answer.finalSync.sync()).ok, true);
+  assert.ok(disk.files.has(`${SYNCED}/slow.txt`));
+  assert.deepEqual([pingsOf(seen), pingSaid(seen)], [1, ["none"]], "one ping, given up");
+  machine.hold = undefined;
+  assert.equal((await call(...STAT)).ok, true);
+  assert.deepEqual([seen.connects, seen.created, seen.released, seen.notes], [connects, ["c1"], [], []]);
+  assert.ok(!seen.lines.some((line) => /computer_(?:quiet|silent|reconnect|lost)/.test(line)), seen.lines.join("\n"));
+  await answer.release();
+});
+
+test("a loss that a save's ping finds is still told to the tool call that finds it next, and only then is a new computer made", { timeout: 40_000 }, async (t) => {
+  const { seen, answer, call, as, machine, disk } = await claim(t, { synced: true });
+  assert.equal((await call(...STAT)).ok, true);
+  writeFileSync(join(machine.root, "a.txt"), "a file");
+  const store = gate();
+  disk.hold = store.shut;
+  const save = as("saves", () => answer.finalSync.sync());
+  await pause(1_000);
+  machine.cut();
+  await pause(3_400);
+  assert.deepEqual(seen.created, ["c1"], "the ping makes no new one");
+  disk.hold = undefined;
+  store.open();
+  await save;
+  const next = await call(...STAT);
+  assert.equal(next.ok, false);
+  assert.match(next.error.message, /lost before this call ran/);
+  assert.equal((await call(...STAT)).ok, true);
+  assert.deepEqual(seen.created, ["c1", "c2"]);
+  await answer.release();
+});
+
 test("a desktop that is gone at the run's end: its last copy fails, so the run says files may be missing, and it is deleted", async (t) => {
   const { seen, answer, machine } = await desktop(t);
   writeFileSync(join(machine.root, "last.txt"), "made at the end");

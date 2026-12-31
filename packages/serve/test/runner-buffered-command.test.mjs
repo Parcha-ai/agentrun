@@ -231,7 +231,7 @@ test("a buffered row whose delivery always throws is tried REPLAY_TRIES times in
     assert.deepEqual(tries, Array(REPLAY_TRIES).fill(11), `tried ${REPLAY_TRIES} times in all, never more`);
     assert.equal(value.triedThen, REPLAY_TRIES, "it had stopped trying before the loop ended");
     assert.equal(warned.filter((line) => / times and not delivered/.test(line)).length, 1, `left said once: ${JSON.stringify(warned)}`);
-    assert.match(warned.find((line) => / times and not delivered/.test(line)), new RegExp(`tried ${REPLAY_TRIES} times and not delivered \\(this row can never be delivered\\); it and the 0 after it are left untaken, for the run's next claim`));
+    assert.match(warned.find((line) => / times and not delivered/.test(line)), new RegExp(`tried ${REPLAY_TRIES} times and not delivered \\(this row can never be delivered, at [^\\n]*runner-buffered-command[^\\n]*\\); it and the 0 after it are left untaken, for the run's next claim`));
     assert.equal(warned.length, 2, `one line as it starts trying again, one as it gives the row up: ${JSON.stringify(warned)}`);
     assert.deepEqual(seen, []);
     assert.deepEqual(value.ended, { state: "ended" });
