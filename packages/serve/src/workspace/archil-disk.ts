@@ -148,7 +148,19 @@ export class ArchilDiskMissing extends Error {
 /** A part of a multipart upload, as the disk took it. */
 export type UploadedPart = { readonly partNumber: number; readonly etag: string };
 
+export type ImportExec = {
+  readonly command: string;
+  readonly disks: {
+    /** Omitted only to remove staging files from the target. */
+    readonly source?: { disk: string; subdirectory: string; readOnly: true };
+    /** Omitted only to read the source when the target folder does not exist. */
+    readonly target?: { disk: string; subdirectory: string; readOnly: false; queueMs: number };
+  };
+};
+
 export interface ArchilDisk {
+  /** A provider that can mount an agent folder from another disk read-only beside this one. */
+  importExec?(request: ImportExec): Promise<ArchilExecAnswer>;
   readonly id: string;
   /** GET `key` with the Range header `range` ("bytes=a-b"): the bytes a to b (fewer at the object's end), with status
    *  206, or 200 when the gateway ignored the range (the bytes before a are dropped as they stream, and none after b
@@ -203,6 +215,8 @@ export type ArchilDiskOptions = {
   readonly baseUrl?: string;
   /** How long one try of a ranged read may take (default 60 s). */
   readonly readTimeoutMs?: number;
+  /** A preview probes a listed empty file once, including when a link answers 501. */
+  readonly singleStreamAttempt?: boolean;
 };
 
 const LOOPBACK = /^(?:127\.\d+\.\d+\.\d+|localhost|\[::1\])$/; // key-gate: loopback-rule names loopback hosts to allow plain http only to them, in tests
@@ -607,7 +621,7 @@ class SdkArchilDisk implements ArchilDisk {
       return signal === undefined ? idle.signal : AbortSignal.any([idle.signal, signal]);
     };
     const at = Date.now();
-    const tries = new Tries(READ_TRIES, READ_WAIT_MS, signal);
+    const tries = new Tries(this.#options.singleStreamAttempt ? 1 : READ_TRIES, READ_WAIT_MS, signal);
     const [first, last] = rangeOf(range);
     /** The bytes handed on, and the version of the object they are of. */
     let sent = 0;
@@ -891,6 +905,11 @@ class SdkArchilDisk implements ArchilDisk {
     return grepAnswer(exec, answer.stdout, answer.stderr);
   }
 
+  async importExec({ command, disks }: ImportExec): Promise<ArchilExecAnswer> {
+    const { client } = await this.#sdk();
+    return client.exec({ command, disks, network: DENY_EGRESS });
+  }
+
   async exec(request: ArchilExecRequest): Promise<ArchilExecAnswer> {
     const { client } = await this.#sdk();
     // The image's own fields, picked by name; the command and the folder mount are set last, so nothing an image
@@ -911,7 +930,7 @@ class SdkArchilDisk implements ArchilDisk {
       // The network's one field, picked by name, as the image's are.
       ...(request.network === undefined ? {} : { network: { egress: { default: request.network.egress.default } } }),
       command: request.command,
-      disks: Object.fromEntries(Object.entries(request.mounts).map(([name, subdirectory]) => [name, { disk: this.id, subdirectory, queueMs: request.queues?.[name] ?? request.queueMs }])),
+      disks: Object.fromEntries(Object.entries(request.mounts).map(([name, subdirectory]) => [name, { disk: this.id, ...(subdirectory === "" ? {} : { subdirectory }), queueMs: request.queues?.[name] ?? request.queueMs }])),
     }).catch((error: unknown) => this.#after(error));
     return { exitCode: answer.exitCode, stdout: answer.stdout, stderr: answer.stderr };
   }

@@ -199,3 +199,17 @@ for (const [what, kept, placed] of [["places no inputs: its mount would refuse t
     assert.equal(runner.disk.files.has(message), placed);
   });
 }
+
+test("What the server keeps for an agent lies in a folder of its own.", async t => {
+  const runner = await runnerOn(t);
+  await runner.store.settings.put("archil.server-files." + DISK.diskId, { switched: true });
+  const old = SPILL + "/left";
+  const next = "server/" + old;
+  for (const path of [old, next]) await runner.disk.putObject(path, Buffer.from("data"));
+  const side = runner.claimOf(1);
+  t.after(() => side.release());
+  await toFirstMessage(side);
+  assert.ok(runner.disk.files.has(old));
+  assert.ok(!runner.disk.files.has(next));
+  assert.equal((await runner.given[0].mountSpec()).folder, runKey(AGENT, RUN));
+});

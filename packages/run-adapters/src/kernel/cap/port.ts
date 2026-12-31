@@ -6,11 +6,11 @@
 import type { InputRead } from "../../booking.js";
 import { modelMeter, paidMeter, type RateMeter, type Reservation, type Refusal, type BeforeRequest } from "../../runner.js";
 import { CapRefused } from "./errors.js";
-import { FIT_TOLERANCE, inputBound, mostOutput, pricingOf } from "./price.js";
+import { CAP_TOLERANCE, FIT_TOLERANCE, inputBound, mostOutput, pricingOf } from "./price.js";
 import { capRule, isFigure, priced } from "./rule.js";
 import { allowanceRefusal, CAP_REFUSAL_CODE, KEY_RAISE_AWAITED, leastMoney, money, raiseFigure, roomLeftUsd, roomRefusal, SPEND_CAP_REACHED, unmeasured } from "./words.js";
 import type { OutputShare, RequestAlone } from "../../types.js";
-import type { AllowanceRoom, CapModel, ModelCapRequest } from "./types.js";
+import type { AllowanceRoom, CapModel, ModelCapRequest, TurnFigure } from "./types.js";
 
 /** The cap's refusal as the runner takes it: its words, its code, and what the run's end is decided from (parkOf): for
  *  good, or for room with its figures. */
@@ -62,6 +62,11 @@ export interface BeforeRequestOptions {
   readonly routedRate?: TurnBudget["routedRate"];
   /** The run's cap, read before every request. Undefined: no cap, nothing refused. */
   capUsd(): number | undefined;
+  /** What the run's turn may cost beside its cap, read with the cap. A step goes out only if it fits both: the one that
+   *  leaves it less room judges it. A tie goes to the turn. A turn cut carries `limit: "turn"` even after a raise.
+   *  Undefined means the cap alone. Only runs with a cap and without a turn budget (`turn`) take a figure.
+   *  With no cap nothing is checked, so the host refuses a figure there. */
+  turnFigure?(): TurnFigure | undefined;
   /** While learning, the host can fund spend beyond the user's run cap. */
   learningCeilingUsd?(capUsd: number): number;
   /** A model as the cap prices it, by its id and the route its request came by (ModelRequest.route; absent, the
@@ -275,7 +280,22 @@ export function beforeRequestOf(options: BeforeRequestOptions): BeforeRequest {
     // charged_by, a model's chargedBy), then the pool. Unknown figures are the rule's to refuse, never room here.
     const allowances = options.allowances?.();
     const room: AllowanceRoom | undefined = allowances?.length && spentUsd !== null && heldUsd !== null ? allowanceRoomOf(allowances, capUsd, provider, spentUsd, heldUsd, ownSpentBy, flights) : undefined;
-    const within = { ...(room ? { room } : {}), ...(request.spentAtMost ? { spentAtMost: true as const } : {}) };
+    // The turn's figure (TurnFigure), where it leaves the step no more room than the cap (on a run with allowances, than
+    // what the step may draw): the step is then judged by the same rule under the figure, on the turn's own spend. Every
+    // figure of the step (its output, its refusal, its cut) is read off that one limit. The model key stays the run's.
+    const figure = options.turnFigure?.();
+    const turnSpentUsd = figure && spentUsd !== null ? Math.max(0, spentUsd - figure.fromUsd) : null;
+    const byTurn = figure !== undefined && turnSpentUsd !== null && heldUsd !== null &&
+      figure.usd - turnSpentUsd - heldUsd <= (room ? roomLeftUsd(room) : capUsd - spentUsd! - heldUsd) + CAP_TOLERANCE;
+    const limitUsd = byTurn ? figure.usd : capUsd;
+    const limitSpentUsd = byTurn ? turnSpentUsd : spentUsd;
+    const limitRoom = byTurn ? undefined : room;
+    const within = { ...(byTurn ? { turn: true as const } : {}), ...(limitRoom ? { room: limitRoom } : {}), ...(request.spentAtMost ? { spentAtMost: true as const } : {}) };
+    // On a run whose turn has a figure, the cap's own refusal says it was the run's.
+    const named = <T extends object>(answer: T): T => {
+      const figures = (answer as { figures?: Refusal["figures"] }).figures;
+      return figure && !byTurn && figures ? { ...answer, figures: { ...figures, limit: "run" as const } } : answer;
+    };
     // A paid tool call (a web search's request, a monid call): held at its price, by the rule's tool judgement (main's
     // paidCall), its words naming it, beside the run's spend and holds.
     if (request.paid) {
@@ -285,10 +305,10 @@ export function beforeRequestOf(options: BeforeRequestOptions): BeforeRequest {
         const fee = request.feeUsd ?? 0;
         const least = request.paid.least;
         const toolHold = rate === undefined ? fee : fee * rate;
-        const judged = capRule.judge({ kind: "tool", id: `turn-${request.turn}`, name: request.paid.name, holdUsd: toolHold, basis: request.paid.basis, ...(least ? { least: rate === undefined ? least : { ...least, usd: least.usd * rate } } : {}) }, { capUsd, spentUsd, heldUsd, ...within });
+        const judged = capRule.judge({ kind: "tool", id: `turn-${request.turn}`, name: request.paid.name, holdUsd: toolHold, basis: request.paid.basis, ...(least ? { least: rate === undefined ? least : { ...least, usd: least.usd * rate } } : {}) }, { capUsd: limitUsd, spentUsd: limitSpentUsd, heldUsd, ...within });
         return { holdUsd: rate === undefined ? judged.heldUsd : judged.heldUsd === toolHold ? fee : judged.heldUsd / rate };
       } catch (error) {
-        if (error instanceof CapRefused) return refusalOf(error);
+        if (error instanceof CapRefused) return named(refusalOf(error));
         throw error;
       }
     }
@@ -308,7 +328,7 @@ export function beforeRequestOf(options: BeforeRequestOptions): BeforeRequest {
     // Summed in another order than the run's total, the off-key part can pass it by a float's tail: never below $0.
     const keySpent = isFigure(request.spentUsd) ? Math.max(0, request.spentUsd - absorbedUsd - offKeySpent) : null;
     const key = isFigure(keyUsd) && keySpent !== null ? { capUsd: keyUsd, spentUsd: request.keySpentUsd ?? keySpent, heldUsd: keyHeld } : undefined;
-    const capLeft = room ? roomLeftUsd(room) + inFlight : capUsd - (spentUsd ?? 0);
+    const capLeft = limitRoom ? roomLeftUsd(limitRoom) + inFlight : limitUsd - (limitSpentUsd ?? 0);
     // Size the share in turn dollars. The key check prices requests, spend and flights in key dollars.
     const keyRate = key && options.keyRateOf?.(provider);
     const toTurn = keyRate ? (rate ?? 1) / keyRate : 1;
@@ -325,7 +345,7 @@ export function beforeRequestOf(options: BeforeRequestOptions): BeforeRequest {
     // back for a side request, this request's own hold (the cut answer is billed before the step is asked again), and the
     // host's keep-back. Not its whole ask: a step cut at 5,000 tokens rarely needs 65,000.
     const shareCut = share && request.outputShare && capLeft <= unspent && share.outputAsked !== undefined && share.outputAsked < Math.min(asked.outputAsked ?? request.outputShare.most, request.outputShare.most);
-    const besideShare = room ? capUsd - capLeft : spentUsd !== null && isFigure(toolHeld) ? spentUsd + toolHeld : undefined;
+    const besideShare = limitRoom ? limitUsd - capLeft : limitSpentUsd !== null && isFigure(toolHeld) ? limitSpentUsd + toolHeld : undefined;
     const judgeAt = (input: number | undefined, park = true) => {
       try {
         const sized: ModelCapRequest = { ...asked, ...share, inputTokens: input, ...(alone === undefined ? {} : { alone }) };
@@ -346,7 +366,8 @@ export function beforeRequestOf(options: BeforeRequestOptions): BeforeRequest {
         // judged as before. Nor is a request that answers no turn (a side call, or one `unanswered`: a title, a summary),
         // whose cut never ends the run's answer: it is sent with less output as before, never parking the run.
         const parkWhole = (): CapRefused | undefined => {
-          const whole = park && options.keyGrows && !request.outputShare && !request.side && !request.unanswered && !turn?.raiseUnavailable ? priced(sized) : undefined;
+          // Nor for a turn's figure: no ceiling raises it.
+          const whole = park && !byTurn && options.keyGrows && !request.outputShare && !request.side && !request.unanswered && !turn?.raiseUnavailable ? priced(sized) : undefined;
           if (whole?.asked === undefined || spentUsd === null || heldUsd === null) return undefined;
           const wholeUsd = whole.cost(whole.asked);
           const capOf = (needsUsd: number) => (room ? allowanceRefusal(capUsd, spentUsd, heldUsd, room, needsUsd) : roomRefusal(capUsd, spentUsd, heldUsd, needsUsd, request.spentAtMost));
@@ -365,13 +386,13 @@ export function beforeRequestOf(options: BeforeRequestOptions): BeforeRequest {
         };
         let judged: ReturnType<typeof capRule.judge>;
         try {
-          const capped = capRule.judge(sized, { capUsd, spentUsd, heldUsd, ...(keepUsd === undefined ? {} : { keepUsd }), ...within });
+          const capped = capRule.judge(sized, { capUsd: limitUsd, spentUsd: limitSpentUsd, heldUsd, ...(keepUsd === undefined ? {} : { keepUsd }), ...within });
           // Under a model key's own budget, judged against it too (its spend, its requests in flight): the less output of
           // the two, and one the key cannot hold at its least is refused for room, in the key's words, never at the gateway.
           const limited = key ? keyJudged(keyRequest, capped, key, options.keyGrows?.() === true && spentUsd !== null && heldUsd !== null ? { capUsd, spentUsd, heldUsd } : undefined) : capped;
           // Reprice the shorter hold at the turn rate and keep the cap's cost of sending the original ask.
           judged = keyRate && limited !== capped && limited.outputTokensMax !== undefined
-            ? { ...capRule.judge({ ...sized, outputAsked: limited.outputTokensMax }, { capUsd, spentUsd, heldUsd, ...within }), uncutUsd: capped.uncutUsd }
+            ? { ...capRule.judge({ ...sized, outputAsked: limited.outputTokensMax }, { capUsd: limitUsd, spentUsd: limitSpentUsd, heldUsd, ...within }), uncutUsd: capped.uncutUsd }
             : limited;
         } catch (error) {
           // Refused for room at its least: for the cap that sends its whole ask, where its host raises that far.
@@ -386,7 +407,7 @@ export function beforeRequestOf(options: BeforeRequestOptions): BeforeRequest {
         // sends it whole once the cut answer is billed (beside what the run had spent and held as it was admitted, on a run
         // with allowances all of the cap but what its allowance and the pool left it, and this request's own hold: the most
         // its cut answer bills before the request is asked again).
-        const taken = room ? capUsd - roomLeftUsd(room) : spentUsd !== null && heldUsd !== null ? spentUsd + heldUsd : undefined;
+        const taken = limitRoom ? limitUsd - roomLeftUsd(limitRoom) : limitSpentUsd !== null && heldUsd !== null ? limitSpentUsd + heldUsd : undefined;
         const shareRaise = shareCut ? shareRaiseUsd(asked, request.outputShare!, share!, judged.outputTokensMax ?? share!.outputAsked!) : undefined;
         const raiseFrom = shareCut
           ? besideShare !== undefined && shareRaise !== undefined ? besideShare + inFlight + besideUsd + judged.heldUsd + shareRaise + keepBack : undefined
@@ -408,7 +429,7 @@ export function beforeRequestOf(options: BeforeRequestOptions): BeforeRequest {
         };
         // Any spend clamp can cut the answer, even above the no-usage booking ceiling.
         const base = baseOf(sized.model);
-        const capCut = raiseFrom === undefined ? undefined : { capUsd, raiseToUsd: raiseFigure(capUsd, raiseFrom), ...(again ? { again } : {}) };
+        const capCut = raiseFrom === undefined ? undefined : { capUsd: limitUsd, raiseToUsd: raiseFigure(limitUsd, raiseFrom), ...(byTurn ? { limit: "turn" as const } : {}), ...(again ? { again } : {}) };
         // On a run with rates, what is held and booked for it is its provider's dollars: the host's figure at its rate.
         const modelRate = sized.rate;
         const provided = modelRate === undefined ? { holdUsd: judged.heldUsd, stoppedUsd: judged.stoppedUsd } : { holdUsd: judged.heldUsd / modelRate, stoppedUsd: (streamed: number, read?: InputRead, seenOnly?: boolean, cachedInput?: number) => judged.stoppedUsd(streamed, read, seenOnly, cachedInput) / modelRate };
@@ -425,7 +446,7 @@ export function beforeRequestOf(options: BeforeRequestOptions): BeforeRequest {
         return { holdUsd: provided.holdUsd, ...(judged.outputTokensMax === undefined ? {} : { outputTokensMax: judged.outputTokensMax }), stoppedUsd: provided.stoppedUsd, ...(capCut ? { capCut } : {}), ...(noUsageUsd !== undefined && noUsageUsd < provided.holdUsd ? { noUsageUsd } : {}) };
       } catch (error) {
         // Its words, and what the run's end is decided from (parkOf): for good, or for room with its figures.
-        if (error instanceof CapRefused) return refusalOf(error);
+        if (error instanceof CapRefused) return named(refusalOf(error));
         throw error;
       }
     };

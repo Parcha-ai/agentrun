@@ -15,6 +15,7 @@ import { after, test } from "node:test";
 import { BACKGROUND_CONTEXT as ctx } from "@earendil-works/chord/context";
 import { closeOpenSessions, piAdapterSpec, scriptedOrigin } from "./conformance-pi-adapter.mjs";
 import { cap, quiet, rootEntries, SONNET, sleep, STEADY } from "./adapter-pi-cap-support.mjs";
+import { runsOfLoops } from "./runner-support.mjs";
 
 after(closeOpenSessions);
 
@@ -52,6 +53,7 @@ async function lostRun(t, { capUsd, runCap, held, losses, endOfRun }) {
   /** The requests and commits held on a lost runner, each failed at the end; once it ends, one asked fails at once. */
   const hung = [];
   let ending = false;
+  const runs = runsOfLoops();
   const hold = () => (ending ? Promise.reject(new Error("the test ended")) : new Promise((_, reject) => hung.push(reject)));
   t.after(async () => {
     // What the lost runners hold fails first (their held requests, their frozen commits), so their close ends too, and
@@ -59,9 +61,13 @@ async function lostRun(t, { capUsd, runCap, held, losses, endOfRun }) {
     ending = true;
     for (const fail of hung.splice(0)) fail(new Error("the test ended"));
     for (const runner of runners) await runner.close().catch(() => {});
-    for (const store of stores) await store.close().catch(() => {});
-    await server.close().catch(() => {});
-    rmSync(dir, { recursive: true, force: true });
+    try {
+      await runs.ended();
+    } finally {
+      for (const store of stores) await store.close().catch(() => {});
+      await server.close().catch(() => {});
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
   await server.agents.create({ id: "agent-1", name: "Learns" }, { id: "rev-1", kind: "agentic", body: { instructions: "Answer.", tools: [], learning: true } });
   const seed = await seedOf(dir, server, "agent-1");
@@ -131,7 +137,7 @@ async function lostRun(t, { capUsd, runCap, held, losses, endOfRun }) {
         stop: async (reason) => (mine ? loop.stop(reason) : release({ state: "interrupted" })),
       };
     };
-    const runner = startRunner({ store, createLoop, name, ...STEADY });
+    const runner = startRunner({ store, createLoop: runs.of(createLoop), name, ...STEADY });
     runners.push(runner);
     return runner;
   };

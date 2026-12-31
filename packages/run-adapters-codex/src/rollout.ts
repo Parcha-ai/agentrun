@@ -90,6 +90,21 @@ export interface RolloutSummary {
   lastAgentMessage?: string;
 }
 
+/** How many of the last `most` messages of the person end the thread with nothing of the model's on them: no answer and no
+ *  call. Those before a host's note (hostNoteText) were spoken of where they stood, and those before a summary are in it. */
+export function unworkedAtEnd(lines: readonly string[], most: number): number {
+  let messages = 0;
+  for (const raw of most ? lines.toReversed() : []) {
+    const line = parseLine(raw);
+    const p = line?.payload;
+    if (line?.type === 'compacted') break;
+    if (line?.type === 'event_msg' && p?.type === 'item_completed' && (p.item as { type?: unknown } | undefined)?.type === 'UserMessage' && ++messages === most) break;
+    if (line?.type !== 'response_item' || p?.type === 'reasoning') continue;
+    if (p?.type !== 'message' || p.role === 'assistant' || textOf(p.content).startsWith('<system-reminder>')) break;
+  }
+  return messages;
+}
+
 export function parseLine(line: string): RolloutLine | undefined {
   try {
     const value = JSON.parse(line) as RolloutLine;
@@ -97,6 +112,42 @@ export function parseLine(line: string): RolloutLine | undefined {
   } catch {
     return undefined;
   }
+}
+
+/** A read can stop between a user item and its receipt. Keep just that item until the next
+ *  nonempty line so both appends run synchronously in the same journal batch. One per thread. */
+export class RolloutMirror {
+  private pending: string | undefined;
+
+  constructor(private readonly write: (line: string, client?: string) => void) {}
+
+  push(lines: readonly string[]): void {
+    for (const line of lines) {
+      if (!line) continue;
+      if (this.pending) {
+        this.write(this.pending, userReceipt(line));
+        this.pending = undefined;
+      }
+      const item = line.includes('"user"') ? parseLine(line) : undefined;
+      if (item?.type === 'response_item' && item.payload?.type === 'message' && item.payload.role === 'user') this.pending = line;
+      else this.write(line);
+    }
+  }
+
+  /** Keep an unreceipted message at a turn boundary or stop. After a crash recovery will send it again. */
+  flush(): void {
+    if (!this.pending) return;
+    this.write(this.pending);
+    this.pending = undefined;
+  }
+}
+
+function userReceipt(next: string): string | undefined {
+  if (!next.includes('client_id')) return;
+  const receipt = parseLine(next);
+  if (receipt?.type !== 'event_msg' || receipt.payload?.type !== 'item_completed') return;
+  const item = receipt.payload.item as { type?: unknown; client_id?: unknown } | undefined;
+  if (item?.type === 'UserMessage' && typeof item.client_id === 'string') return item.client_id;
 }
 
 /** Whether a line is the rollout's `session_meta` (its first line: without it there is no thread to resume). */

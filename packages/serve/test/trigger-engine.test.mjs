@@ -12,7 +12,8 @@ import { sealedSettingsOverStore } from "../dist/sealed-settings-store.js";
 import { firingKey } from "../dist/triggers.js";
 import { storeOn } from "./store-helpers.mjs";
 import { armed, body, held, heldHost, hookBody, hostRun, overStore, run9, storeReads, through, toRun9, until } from "./trigger-engine-support.mjs";
-import { onlyLooks } from "./trigger-support.mjs";
+import { ensureTeamWake, teamWakeId } from "../dist/team-workers.js";
+import { hookServer, onlyLooks } from "./trigger-support.mjs";
 
 const { engine, shared } = overStore(storeOn);
 
@@ -1328,4 +1329,72 @@ test("a time kept while the timer's read of the store was already out is not for
   assert.ok(triggers.passed.has(keys[0]));
   turn[1].resolve();
   await still(triggers);
+});
+
+/** The server comes back to 21 team messages whose host missed delivery, and another agent's due start. */
+async function fullTeamWake(t) {
+  const on = await shared(t, past(0));
+  const { store } = on;
+  const lead = "run-lead";
+  const end = async (command) => {
+    const claim = await store.claim(lead, "runner-b", { leaseMs: 60_000 });
+    if (command) await store.take(claim, command.id);
+    await store.runs.update(claim, { state: "ended" });
+  };
+  await store.runs.create({ id: lead, agentId: "b", revisionId: "rev-b" });
+  await end();
+  await ensureTeamWake(store, { runId: lead, agentId: "b" });
+  await run9(store);
+  const source = { kind: "schedule", at: past(-900) };
+  const due = async (id, target) => {
+    await store.triggers.create({ id, agentId: "a", name: id, enabled: false, source, target, nextAt: null, catchupWindowS: 3600 });
+    const key = firingKey("schedule", id, source.at);
+    await store.triggers.record(id, [{ key, by: "schedule", nominalAt: Date.parse(source.at), status: "due" }]);
+    return key;
+  };
+  const expected = [];
+  const wake = teamWakeId(lead);
+  for (let i = 0; i < 21; i++) {
+    const id = `trg-message-${i}`;
+    const key = await due(id, { ...toRun9, team: { lead, name: "worker", from: "lead" } });
+    await store.triggers.settle(id, key, { status: "sent", runId: "run-9", startBy: T - 1000 });
+    expected.push(firingKey("run", wake, key));
+  }
+  const other = await due("trg-other", daily.target);
+  const host = await hookServer(t);
+  const { triggers, clock } = await engine(t, { wakes: true, launchHook: { url: host.url, secret: mintSecret() } }, { on });
+  assert.equal((await store.triggers.pending(wake)).length, 20);
+  return { store, triggers, clock, host, lead, wake, expected, other, end };
+}
+
+test("a full team wake lets another agent start on the same pass", async (t) => {
+  const { store, triggers, clock, other } = await fullTeamWake(t);
+  const firing = { trigger_id: "trg-other", firing_id: other };
+  await until(async () => (await store.triggers.firing("trg-other", other)).status === "sent", "the unrelated start without another tick");
+  await triggers.handedStart(firing, "a", hostRun(store, other, "run-other"));
+  assert.equal((await store.triggers.firing("trg-other", other)).runId, "run-other");
+  assert.equal(clock.now(), T);
+});
+
+test("a full team wake tells all 21 missed deliveries once as room opens", async (t) => {
+  const { store, triggers, clock, host, lead, wake, expected, end } = await fullTeamWake(t);
+  const told = [];
+  for (const seconds of [31, 62, 93, 124]) {
+    await until(() => clock.timer, "the next pass");
+    assert.ok(clock.timer.at > clock.now(), "a full queue does not spin on an expired window");
+    clock.to(past(seconds));
+    await still(triggers);
+    const [hand] = await store.triggers.wakesAtHost(lead);
+    if (!hand) continue;
+    const sent = host.got.find(({ sent }) => sent.firing_id === hand.key).sent;
+    await triggers.handedMessage({ trigger_id: sent.trigger_id, firing_id: sent.firing_id }, lead, async ({ key, admittedAt, wake: { told: others } }) => {
+      assert.deepEqual(sent.news, Array.from({ length: others.length + 1 }, () => ({ team: "not_delivered" })));
+      const command = await store.runs.reopen(lead, { kind: "steer", body: { text: sent.input.content } }, { firing: { triggerId: wake, key, admittedAt, told: others } });
+      told.push(key, ...others.map((one) => one.key));
+      await end(command);
+    });
+  }
+  assert.deepEqual(told.sort(), expected.sort());
+  assert.deepEqual(await store.triggers.pending(wake), []);
+  assert.deepEqual(await store.triggers.teamAtHost(), []);
 });

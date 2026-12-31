@@ -213,6 +213,9 @@ async function getJson(client, path, reached, deadline, pace) {
   }
 }
 
+/** The question run `run` (GET /runs/{id}) waits on: one it asks with its turn open, or one its host paused it at. */
+export const questionOf = (run) => (run?.pending?.kind === "question" || (run?.pending?.kind === "stopped" && run.pending.pause === "question") ? run.pending : undefined);
+
 /** The run printed, a line on stderr for one that waits on a person, and its exit code. An ended run's learning receipt
  *  (`learning_receipt.text`, what learning did on it) is one line on stderr after it, so stdout stays the run's JSON. */
 function settle(client, run, id) {
@@ -222,7 +225,7 @@ function settle(client, run, id) {
   if (!PERSON.has(run.status)) return EXIT[run.status];
   const go = `then \`agentrun runs wait ${id}\``;
   const why = run.status === "paused" ? `is paused: resume it with \`agentrun runs resume ${id}\``
-    : run.pending?.kind === "question" ? `asked a question: answer it with \`agentrun runs message ${id} --content TEXT\``
+    : questionOf(run) ? `asked a question: answer it with \`agentrun runs message ${id} --content TEXT\``
     : run.pending?.kind === "budget" ? capWords(id, run.pending)
     : run.pending?.kind === "stopped" ? `was stopped by a person: send it a message with \`agentrun runs message ${id} --content TEXT\``
     : run.pending?.kind ? `waits on a person (${run.pending.kind})`

@@ -141,6 +141,13 @@ export const unreachedEnd = (label: string, kind: string, words: string): string
 export const unreachedEndMessage = (summary: string | null | undefined): string | undefined =>
   typeof summary === "string" && summary.startsWith(CAPACITY_END) && UNREACHED_TAILS.some((tail) => summary.endsWith(tail)) && summary.includes(" could not start a ") ? summary.slice(CAPACITY_END.length) : undefined;
 
+/** Why a computer was refused for its provider's moment, which passes by itself: a later try may be given one. */
+export type PassingRefusal = typeof CAPACITY_REASON | typeof UNREACHED_REASON | typeof RATE_LIMITED_REASON;
+
+/** The passing refusal a run's end in `summary` tells; undefined for any other: a key, a setting, a ban, a loss. */
+export const passingRefusal = (summary: string | null | undefined): PassingRefusal | undefined =>
+  capacityEndMessage(summary) !== undefined ? CAPACITY_REASON : unreachedEndMessage(summary) !== undefined ? UNREACHED_REASON : rateLimitedEndMessage(summary) !== undefined ? RATE_LIMITED_REASON : undefined;
+
 /** The run's error's `details.reason` for a computer its provider would not start for any other reason than capacity or
  *  an unreached provider (a key refused, a setting it rejects, a workspace to pick): what a client matches, not the
  *  words. Not retryable: the same start fails the same way until its owner changes something. Only a phone that gave no

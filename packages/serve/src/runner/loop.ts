@@ -14,7 +14,7 @@
 // the answer. A lost claim or a shutdown seals the journal and ends the loop interrupted, writing nothing more, so the
 // next claim resumes where the journal stands.
 import type { Context } from "@earendil-works/chord/context";
-import { RUNNER_RECORDS, type SessionRecord } from "@parcha/agentrun-kernel";
+import { RUNNER_RECORDS, type CapCut, type SessionRecord } from "@parcha/agentrun-kernel";
 import { type CommitResult, type ConversationId, type EntryRecord, ROOT_CONVERSATION_ID, type StorageWrite } from "@earendil-works/pi-durable";
 import type { KernelHooks, ToolCall } from "./conformance/subject.js";
 import { type CallStartData, type ChildData, KINDS, type TurnRecordData } from "./journal-kinds.js";
@@ -301,12 +301,12 @@ export function heldStateOf(value: unknown): HeldState | undefined {
  *  answer's request was booked with among the root session's `records`, runner.ts afterRequest). Unfinished, so the
  *  run never reads ended. A cut answer the run went on from (a later turn answered after it) is not its last, and
  *  changes nothing. */
-export type AnswerCut = { readonly by: "limit"; readonly outputTokens?: number } | { readonly by: "cap"; readonly outputTokens?: number; readonly capCut: { readonly capUsd: number; readonly raiseToUsd: number } };
+export type AnswerCut = { readonly by: "limit"; readonly outputTokens?: number } | { readonly by: "cap"; readonly outputTokens?: number; readonly capCut: Readonly<CapCut> };
 export function cutOf(entries: readonly EntryRecord[], records: readonly SessionRecord[] = []): AnswerCut | undefined {
   // The newest model answer: pi's assistant entry, or a CLI record's model message (its turn_end's stop reason).
   const last = [...entries].reverse().find((entry) => entry.kind === "pi.assistant" || (entry.kind === KINDS.message && (entry.data as { role?: unknown } | undefined)?.role === "model"));
   if (last?.kind === KINDS.message) {
-    const said = last.data as { stopReason?: string; outputTokens?: number; capCut?: { capUsd?: unknown; raiseToUsd?: unknown } };
+    const said = last.data as { stopReason?: string; outputTokens?: number; capCut?: unknown };
     if (said.stopReason !== "length") return undefined;
     const tokens = said.outputTokens !== undefined ? { outputTokens: said.outputTokens } : {};
     // Cut at the output the run's cap limited it to: the cap's cut, named with the cap that lets it finish.
@@ -324,8 +324,8 @@ export function cutOf(entries: readonly EntryRecord[], records: readonly Session
 
 /** A cap cut from a record's `capCut`, the cap and the least cap that finishes the answer, when it is one. */
 function capCutOf(value: unknown, tokens: { outputTokens?: number }): AnswerCut | undefined {
-  const { capUsd, raiseToUsd } = (value ?? {}) as { capUsd?: unknown; raiseToUsd?: unknown };
-  return typeof capUsd === "number" && Number.isFinite(capUsd) && typeof raiseToUsd === "number" && Number.isFinite(raiseToUsd) ? { by: "cap", capCut: { capUsd, raiseToUsd }, ...tokens } : undefined;
+  const { capUsd, raiseToUsd, limit } = (value ?? {}) as Partial<CapCut>;
+  return typeof capUsd === "number" && Number.isFinite(capUsd) && typeof raiseToUsd === "number" && Number.isFinite(raiseToUsd) ? { by: "cap", capCut: { capUsd, raiseToUsd, ...(limit === "turn" ? { limit } : {}) }, ...tokens } : undefined;
 }
 
 /** The words a run cut so (cutOf) fails in: loop-contract's cutAtLimit, or cutByCap with the cap that lets it finish. */
@@ -342,8 +342,13 @@ export function cutLast(entries: readonly EntryRecord[]): string | undefined {
  *  contract's retry checks against the agent's output schema (adapter-loop.ts). */
 export function lastAnswerText(entries: readonly { kind: string; data?: unknown }[]): string {
   const last = [...entries].reverse().find((entry) => entry.kind === "pi.assistant" || (entry.kind === KINDS.message && (entry.data as { role?: unknown } | undefined)?.role === "model"));
-  if (last?.kind === KINDS.message) return String((last.data as { text?: unknown }).text ?? "");
-  const content = (last as { model?: { content?: unknown }[] } | undefined)?.model?.[0]?.content;
+  return last ? textOfMessage(last) : "";
+}
+
+/** A message entry's text: a CLI record's, or a pi one's text blocks, joined as the Timeline joins them. */
+function textOfMessage(entry: { kind: string; data?: unknown }): string {
+  if (entry.kind === KINDS.message) return String((entry.data as { text?: unknown }).text ?? "");
+  const content = (entry as { model?: { content?: unknown }[] }).model?.[0]?.content;
   if (typeof content === "string") return content;
   return Array.isArray(content) ? content.filter((block) => block?.type === "text" && typeof block.text === "string").map((block) => block.text as string).join("\n") : "";
 }
@@ -352,8 +357,18 @@ export function lastAnswerText(entries: readonly { kind: string; data?: unknown 
  *  nests calls, `<callId>/<key>`, or a workflow callback its learned_workflow call): the model made the call it is in. */
 const inAnother = (data: CallStartData | undefined): boolean => data?.parent !== undefined || data?.parentCallId !== undefined || String(data?.callId ?? "").includes("/");
 
+/** Whether person's message `entry` asks for words back: a CLI's own command (`/compact`) shows nothing by design. A path
+ *  (`/reports/may.md is ready`) is no command: a command's name ends at a space or with the message. */
+export const asksWords = (entry: { kind: string; data?: unknown }): boolean => !/^\s*\/[\w:-]+(?:\s|$)/.test(textOfMessage(entry));
+
+/** A person's message that joined a CLI's turn in flight: what the turn said before it is no answer to it. */
+export const joinedTurn = (entry: { kind: string; data?: unknown }): boolean => {
+  const data = entry.data as { role?: unknown; origin?: unknown } | undefined;
+  return entry.kind === KINDS.message && data?.role === "steer" && data.origin === undefined && asksWords(entry);
+};
+
 /** Whether the turn the run would end on ended of the model's own accord with no answer: nothing said after its last
- *  call. On pi, its newest assistant message stopped (stop reason "stop") with no text and no call: the model's last
+ *  call, or after the last message of a person's that joined it (joinedTurn). On pi, its newest assistant message stopped (stop reason "stop") with no text and no call: the model's last
  *  call, if it made one, had its result, and the model said nothing after it. On a CLI's record (`cli`), the same rule,
  *  one for every CLI harness: its newest turn (KINDS.turnStart), ended on the record (KINDS.turnEnd), has no model
  *  message with text after its last call's start (KINDS.callStart; a call that runs inside another, its start naming
@@ -379,7 +394,7 @@ export function saidNothing(entries: readonly EntryRecord[], cli: boolean): bool
     // A turn its model's output limit cut (its end keeps the cut) did not end of the model's own accord.
     if ((ended?.data as TurnRecordData | undefined)?.cut === "length") return false;
     const turn = entries.slice(opened + 1);
-    const called = turn.findLastIndex((entry) => entry.kind === KINDS.callStart && !inAnother(entry.data as CallStartData | undefined));
+    const called = turn.findLastIndex((entry) => joinedTurn(entry) || (entry.kind === KINDS.callStart && !inAnother(entry.data as CallStartData | undefined)));
     return !turn.slice(called + 1).some((entry) => {
       if (entry.kind !== KINDS.message) return false;
       const said = entry.data as { role?: unknown; text?: unknown; stopReason?: unknown } | undefined;

@@ -15,12 +15,12 @@ import { text } from "node:stream/consumers";
 import { test } from "node:test";
 import { WebSocket, WebSocketServer } from "ws";
 import { MODEL, scriptedOrigin } from "./conformance-pi-adapter.mjs";
-import { queue, STEADY_LEASE, stores } from "./runner-support.mjs";
+import { queue, release, runsOfLoops, STEADY_LEASE, stores } from "./runner-support.mjs";
 import { streamingSandbox } from "./fixtures/streaming-sandbox.mjs";
 import { loseClaim, raw, releasedRunners } from "./store-target.mjs";
-import { wakeAtPause } from "./goes-on-support.mjs";
+import { dueWake, runEntries, wakeAtPause } from "./goes-on-support.mjs";
 import { notedRequests, REQUESTS_ENV } from "./fixtures/faux-requests.mjs";
-import { agent, FAST_BEATS, follow, serve, withEnv } from "./support.mjs";
+import { agent, FAST_BEATS, follow, scratch, serve, withEnv } from "./support.mjs";
 import { RUN_ATTACH_CLIS, runAttachCliOf, runAttachHarnessOf } from "../dist/attach-clis.js";
 import { putAgentAttach, readAgentAttach } from "../dist/agent-attach.js";
 import { launchBody } from "../dist/run-launch.js";
@@ -160,6 +160,7 @@ const TIMING = { ...STEADY_LEASE, pollMs: 20, commandPollMs: 30 };
 
 async function piFront(t, { input = "List the files.", inputOrigin, script = [{ say: "the key is hold-me" }], submit = async () => {}, interrupt = async () => {}, redactor = redact } = {}) {
   const { server, runners: [store] } = await stores({ runners: 1 });
+  const runs = runsOfLoops();
   await queue(server, "run-1");
   let holding = true;
   let opened;
@@ -180,8 +181,17 @@ async function piFront(t, { input = "List the files.", inputOrigin, script = [{ 
       attached: { held: () => holding, used: () => {} },
     };
   });
-  const runner = startRunner({ store, createLoop, name: "runner-a", ...TIMING });
-  t.after(async () => ((holding = false), await runner.close()));
+  const runner = startRunner({ store, createLoop: runs.of(createLoop), name: "runner-a", ...TIMING });
+  t.after(async () => {
+    holding = false;
+    go();
+    await runner.close();
+    try {
+      await runs.ended();
+    } finally {
+      await release({ server });
+    }
+  });
   const turns = [];
   const order = [];
   let stops = 0;
@@ -1037,6 +1047,7 @@ test("pi front streams live assistant text ahead of message_end for present clie
   };
 
   const { server, runners: [store] } = await stores({ runners: 1 });
+  const runs = runsOfLoops();
   await queue(server, "run-1");
   let holding = true;
   let opened;
@@ -1056,8 +1067,17 @@ test("pi front streams live assistant text ahead of message_end for present clie
       attached: { held: () => holding, used: () => {} },
     };
   });
-  const runner = startRunner({ store, createLoop, name: "runner-a", ...TIMING });
-  t.after(async () => ((holding = false), await runner.close()));
+  const runner = startRunner({ store, createLoop: runs.of(createLoop), name: "runner-a", ...TIMING });
+  t.after(async () => {
+    holding = false;
+    go();
+    await runner.close();
+    try {
+      await runs.ended();
+    } finally {
+      await release({ server });
+    }
+  });
   const front = await startRunFront({
     session: await session,
     door: { submit: async () => {}, interrupt: async () => {} },
@@ -1127,6 +1147,7 @@ test("pi front: abort mid-stream drops held-back tail and sends no live pieces a
     });
   };
   const { server, runners: [store] } = await stores({ runners: 1 });
+  const runs = runsOfLoops();
   await queue(server, "run-1");
   let holding = true;
   let opened;
@@ -1146,8 +1167,17 @@ test("pi front: abort mid-stream drops held-back tail and sends no live pieces a
       attached: { held: () => holding, used: () => {} },
     };
   });
-  const runner = startRunner({ store, createLoop, name: "runner-a", ...TIMING });
-  t.after(async () => ((holding = false), await runner.close()));
+  const runner = startRunner({ store, createLoop: runs.of(createLoop), name: "runner-a", ...TIMING });
+  t.after(async () => {
+    holding = false;
+    go();
+    await runner.close();
+    try {
+      await runs.ended();
+    } finally {
+      await release({ server });
+    }
+  });
   const front = await startRunFront({
     session: await session,
     door: { submit: async () => {}, interrupt: async () => { await interruptRun?.(); return true; } },
@@ -1211,4 +1241,40 @@ for (const [stopped, lost] of [[false, false], [true, false], [true, true]]) tes
     await loseClaim(served.data, id);
   };
   await wakeAtPause(served, { run: id, agentId: "goer", asked: () => notedRequests(file).length, paused: () => paused(served.api, id), opens: !stopped, back: stopped ? [comes, comesAndStopsATurn, comesAndIsLost] : [comes] });
+});
+
+test("a pi run whose first request its cap refused, raised with a terminal, then paused idle with a wake set: a further raise pauses it again with nothing asked, a message opens one turn, and the wake one", { timeout: 300_000, skip: !existsSync("/usr/bin/setpriv") && "no setpriv here" }, async (t) => {
+  const hold = join(await scratch(t), "hold");
+  withEnv(t, { AGENTRUN_RUN_WAKES: "1", FAUX_HOLD: hold });
+  const served = await sandboxServe(t, { childRuns: {}, faux: new URL("./fixtures/faux-wake-ask-priced.mjs", import.meta.url).pathname, envWith: { AGENTRUN_SERVE_CODEX_STANDIN: JSON.stringify(PAUSE_BOUNDS) } });
+  await releasedRunners(served);
+  const { api, store, url, token } = served;
+  const words = `Turns ${JSON.stringify([[], [["wake", { action: "set", reason: "Look again.", in_s: 36_000 }]]])}`;
+  const made = await api("POST", "/agents/goer/runs", { input: { content: words }, max_cost_usd: 0.05 });
+  assert.equal(made.status, 202, JSON.stringify(made.body));
+  const id = made.body.run_id;
+  await until(async () => { const run = await read(api, id); return run.pending?.kind === "budget" && run.claim === null; }, "paused at its cap", 120_000);
+  assert.equal((await api("PATCH", `/runs/${id}`, { max_cost_usd: 3 })).body.resumed, true);
+  // The raised turn's request waits for the terminal: a turn over with none attached ends the run, never pauses it.
+  const tui = await attachPi(t, url, token, id, WAKE);
+  await writeFile(hold, "");
+  await until(() => answered(tui, "Turn 2 over."), "the raised turn", 120_000);
+  await paused(api, id);
+  const asked = async () => (await runEntries(store, id)).filter((entry) => entry.kind === "runner.request").length;
+  const before = [await asked(), (await store.runs.get(id)).epoch];
+  const raised = await api("PATCH", `/runs/${id}`, { max_cost_usd: 5 });
+  assert.equal(raised.status, 200, JSON.stringify(raised.body));
+  await until(async () => (await store.runs.get(id)).epoch > before[1] && (await store.commands(id, 0)).at(-1).takenAt !== null, "the raise taken", 90_000);
+  await paused(api, id);
+  assert.equal(await asked(), before[0], "nothing asked");
+  assert.equal((await api("POST", `/runs/${id}/messages`, { content: "And now?" })).status, 202);
+  await until(async () => (await asked()) === before[0] + 1, "the message's turn", 60_000);
+  await paused(api, id);
+  const became = await dueWake(served, "goer", id);
+  await until(async () => (await became())[0] !== "due", "what became of the wake", 90_000);
+  assert.deepEqual(await became(), ["sent", null]);
+  await until(async () => (await asked()) > before[0] + 1, "the wake's turn", 60_000);
+  await paused(api, id);
+  assert.equal(await asked(), before[0] + 2, "one turn");
+  assert.ok(!(await read(api, id)).error);
 });

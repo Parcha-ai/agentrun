@@ -22,21 +22,21 @@ const models = { beforeRequest: async () => {}, afterRequest: async () => {} };
 
 /** A session on the scripted SDK whose input makes one `wait` call, held until `release()`; after the call the "model"
  *  says the last steer it was given, else "no steer". Anything else it is handed it echoes. */
-async function session(t, key = 'step:steer') {
+async function session(t, key = 'step:steer', { around = (sdk) => sdk, onReply } = {}) {
   let release;
   let inside;
   const started = new Promise((resolve) => (inside = resolve));
   const released = new Promise((resolve) => (release = resolve));
   const wait = { name: 'wait', description: 'Wait.', inputSchema: { type: 'object' }, replay: 'safe', call: async () => { inside(); await released; return { text: 'waited' }; } };
   const seen = [];
-  const sdk = fakeSdk({ mirrorLagMs: 10, script: (text) => (text.endsWith('go') ? 'call wait {}' : undefined), reply: ({ steers }) => steers.at(-1) ?? 'no steer', onMessage: (m) => seen.push(m) });
+  const sdk = fakeSdk({ mirrorLagMs: 10, script: (text) => (text.endsWith('go') ? 'call wait {}' : undefined), reply: ({ steers }) => (onReply?.(), steers.at(-1) ?? 'no steer'), onMessage: (m) => seen.push(m) });
   const adapter = claudeAgentAdapter({
     model: 'claude-test',
     provider: { origin: 'https://faux.invalid', credential: () => 'not-a-secret' },
     price: () => 0,
     sessionsDir: join(ROOT, `s${n++}`),
     standIn: { command: process.execPath },
-    sdk,
+    sdk: around(sdk),
   });
   const store = memorySessionStore();
   const events = [];
@@ -45,6 +45,8 @@ async function session(t, key = 'step:steer') {
   return { s, store, key, events, seen, started, release };
 }
 
+/** The turn's end, or 'still open' where it does not come. */
+const endOf = (s) => Promise.race([s.turnEnd(), new Promise((resolve) => setTimeout(resolve, 10_000, { status: 'still open' }).unref())]);
 const said = (events) => events.filter((e) => e.type === 'text').map((e) => e.delta).join('');
 
 test('claude-agent declares that it steers: a message sent while it works lands mid-turn', () => {
@@ -71,6 +73,55 @@ test('a steer placed while a tool call runs reaches the model at its next step, 
   const folded = foldSession(key, await store.read(key));
   assert.deepEqual(folded.submissions.filter((x) => x.id === 'req-1').map((x) => x.kind), ['steer'], 'one submission, a steer');
   assert.deepEqual(pendingSubmissions(folded), [], 'nothing left pending');
+});
+
+test('a turn that takes more messages than its result names (64) ends, with each of them read, and the next message has its answer', async (t) => {
+  const { s, events, seen, started, release } = await session(t);
+  await s.send('go');
+  await started;
+  const texts = Array.from({ length: 70 }, (_, i) => `news ${i}`);
+  await Promise.all(texts.map((text, i) => s.steer(text, `news-${i}`)));
+  release();
+  assert.equal((await endOf(s)).status, 'completed', 'the turn ends');
+  assert.deepEqual(texts.filter((text) => seen.filter((m) => m.text === text).length !== 1), [], 'the model was handed each once');
+  assert.deepEqual(texts.filter((_, i) => !events.some((e) => e.type === 'message_taken' && e.ids.includes(`news-${i}`))), [], 'and the session says so of each');
+  await s.send('what is next');
+  assert.equal((await s.turnEnd()).status, 'completed');
+  assert.match(said(events), /echo: what is next$/);
+});
+
+for (const [what, count, early] of [
+  ['a turn that takes more messages than its result names (64), and one more sent as its answer is written', 70, false],
+  ["one more sent as a turn's answer is written, which the CLI says it took before that turn's result, and the result does not name", 1, true],
+]) test(`${what}: the turn goes on until that one has its answer, once`, async (t) => {
+  let sendLate;
+  const sent = new Map();
+  let first = true;
+  // The turn's result waits until the CLI was sent the late message.
+  const around = (sdk) => ({ ...sdk, query: ({ prompt, options }) => {
+    const q = sdk.query({ options, prompt: (async function* () { for await (const m of prompt) { sent.set(m.message.content, m.uuid); yield m; } })() });
+    const read = async function* () {
+      for await (const m of q) {
+        if (m.type === 'result' && first) {
+          first = false;
+          for (const end = Date.now() + 20_000; !sent.has('one more'); await new Promise((resolve) => setTimeout(resolve, 5))) assert.ok(Date.now() < end, 'the late message was sent');
+          if (early) yield { type: 'command_lifecycle', command_uuid: sent.get('one more'), state: 'started' };
+        }
+        yield m;
+      }
+    };
+    return new Proxy(q, { get: (target, name) => (name === Symbol.asyncIterator ? read : typeof target[name] === 'function' ? target[name].bind(target) : target[name]) });
+  } });
+  const { s, events, seen, started, release } = await session(t, `step:late-${count}`, { around, onReply: () => sendLate?.() });
+  await s.send('go');
+  await started;
+  await Promise.all(Array.from({ length: count }, (_, i) => s.steer(`news ${i}`, `news-${i}`)));
+  sendLate = () => { sendLate = undefined; void s.steer('one more', 'late'); };
+  release();
+  assert.equal((await endOf(s)).status, 'completed');
+  assert.match(said(events), /echo: one more$/, 'its answer is there as the turn ends');
+  assert.equal(seen.filter((m) => m.text === 'one more').length, 1, 'the model was handed it once');
+  assert.equal(events.filter((e) => e.type === 'turn_end').length, 1, 'and the session said one end');
 });
 
 test('a steer placed again under the same id (a runner lost after placing it hands the row on again) places nothing and starts no turn, and the session says the model has it', async (t) => {
@@ -145,6 +196,8 @@ test('two messages at once right after a stop, one of them the message the stop 
     await stopped;
     assert.equal(s.state, 'open_turn', name);
     await Promise.all(ids.map((id) => (id === 'req-1' ? again(s, events, id) : s.steer(`words of ${id}`, id))));
+    // Neither starts anything in a turn a stop ended: its host takes it up.
+    if (s.state === 'open_turn') await s.recover();
     for (let end = await s.turnEnd(); ; ) {
       assert.equal(end.status, 'completed', name);
       const next = await s.turnEnd();

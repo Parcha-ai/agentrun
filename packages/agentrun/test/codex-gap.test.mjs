@@ -352,10 +352,16 @@ test("a run whose session closes before its end is written is read until it is: 
 const words = (text) => [{ type: "text", text, text_elements: [] }];
 const ASKED_AT = "2026-12-24T05:00:00.000Z";
 const ASKS = { status: 200, body: { run_id: "run-7", status: "input_required", pending: { kind: "question", question: "Which colour?", asked_at: ASKED_AT } } };
+const PAUSED_ASKS = { status: 200, body: { ...ASKS.body, pending: { ...ASKS.body.pending, kind: "stopped", pause: "question" } } };
 const DONE = { status: 200, body: { run_id: "run-7", status: "completed" } };
 const TOOK = { status: 202 };
 const SAY_ASKS = "The run asks: Which colour? Your next message here is the answer.";
 const SAY_DONE = "The run is finished. Your next message here goes on with it.";
+
+test("a run its host paused at its question waits for that answer, and is not a stopped one", () => {
+  for (const stays of [false, true]) assert.deepEqual(waitsFor(PAUSED_ASKS.body, stays), waitsFor(ASKS.body, stays));
+  assert.equal(waitsFor({ ...ASKS.body, pending: { kind: "stopped" } }, true).words, "The run was stopped. Your next message here goes on with it.");
+});
 
 test("a message the run did not take goes back into its box with the run's words; one with a picture is not sent", { timeout: 60_000 }, async (t) => {
   const refusal = { status: 409, body: { error: { code: "question_moved_on", message: "The run asks something else now." } } };
@@ -843,7 +849,9 @@ test("a stopped run whose end waits (its computer held): the message goes with t
 });
 
 test("the connection lost while the run still ends, which reads as at work with no session: the message goes all the same, once, and does not wait for the end", { timeout: 90_000 }, async (t) => {
-  const { out, seen, answer, notices } = await attach(t, "over-lost", { sends: RUN_OVER, dropAfterMs: 1_000, drop: "lost", awayMs: 25_000, take: () => TOOK }, { SAY: "1", INPUTS: JSON.stringify([words("go on")]), STAY_MS: "60000" });
+  // The session stays away after it takes the message. If it came back at once, a dial could find it before the answer is read,
+  // and the end would rightly go unsaid.
+  const { out, seen, answer, notices } = await attach(t, "over-lost", { sends: RUN_OVER, dropAfterMs: 1_000, drop: "lost", awayMs: 15_000, take: () => ({ ...TOOK, away: true }) }, { SAY: "1", INPUTS: JSON.stringify([words("go on")]), STAY_MS: "60000" });
   assert.equal(out.code, 0, out.err);
   assert.deepEqual(seen.posts, [{ key: "mine-0", content: "go on", expect_mode: "follow_up" }]);
   assert.ok(seen.postedAt[0] - seen.droppedAt < 15_000, `${seen.postedAt[0] - seen.droppedAt} ms after the connection was lost`);
@@ -1114,7 +1122,7 @@ describe("rows that only wait", { concurrency: true }, () => {
     assert.ok(!seen.requests.includes("turn/start"));
   });
 
-  for (const [name, readAway, drop, notice, at] of [["asks a question", ASKS, "close", SAY_ASKS, ASKED_AT], ["is finished", DONE, ENDED, SAY_DONE, undefined]])
+  for (const [name, readAway, drop, notice, at] of [["asks a question", ASKS, "close", SAY_ASKS, ASKED_AT], ["was paused at its question by its host", PAUSED_ASKS, ENDED, SAY_ASKS, ASKED_AT], ["is finished", DONE, ENDED, SAY_DONE, undefined]])
     test(`a run that ${name}: the TUI stays and is told, and the next message typed is handed to the run once, said back as sent`, { timeout: 60_000 }, async (t) => {
       const { out, seen, notices, got, events } = await attach(t, `waits-${name.split(" ")[0]}`, { drop, awayMs: 60_000, readAway, take: () => TOOK }, { AT: notice, INPUTS: JSON.stringify([words("red it is")]) });
       assert.equal(out.code, 0, out.err);

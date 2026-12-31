@@ -1,8 +1,9 @@
 // A fake Archil disk behind ArchilDisk (serve/src/workspace/archil-disk.ts), in memory, for ArchilWorkspace's tests.
 // It answers the way the disk's file API and serverless exec do, as far as the SDK, Archil's docs and one live run on
 // a dev disk showed:
-// - a disk is a filesystem: a file where a directory has to be, or a directory where a file is put, is refused (a 400;
-//   the real code is not documented, and the workspace does not read it);
+// - a disk is a filesystem: a file put where a directory is, is refused 409 OperationAborted, "names an existing
+//   directory", as a live run showed; a file where a directory has to be is refused as a link there is, 409 "an existing
+//   object blocks the path" (not seen live);
 // - a put or an append is invisible until it is acknowledged: the bytes are staged, the call waits on `hold` (a promise
 //   a test can keep pending), and only then are they committed, at once, and the call resolves;
 // - a create (createObject: a PUT with If-None-Match: *, as a live probe showed Archil honour it) is a put that commits
@@ -54,6 +55,8 @@ export class FakeDiskError extends Error {
     this.code = code;
   }
 }
+
+const inTheWay = (key) => new FakeDiskError(409, "OperationAborted", `Cannot create the object: an existing object at /${key} blocks the path. Delete or rename it first.`);
 
 const parentsOf = (key) => {
   const parts = key.split("/");
@@ -240,9 +243,9 @@ export class FakeArchilDisk {
   /** `key` may be a file: no directory there, and no file or link on the way to it. */
   #checkFile(key) {
     const link = this.#linkOnTheWay(key);
-    if (link !== undefined) throw new FakeDiskError(409, "OperationAborted", `Cannot create the object: an existing object at /${link} blocks the path. Delete or rename it first.`);
-    if (this.dirs.has(key)) throw new FakeDiskError(400, "InvalidRequest", `${key} is a directory`);
-    for (const parent of parentsOf(key)) if (this.files.has(parent)) throw new FakeDiskError(400, "InvalidRequest", `${parent} is not a directory`);
+    if (link !== undefined) throw inTheWay(link);
+    if (this.dirs.has(key)) throw new FakeDiskError(409, "OperationAborted", "The destination key names an existing directory. Remove its contents (or the directory marker itself) before writing to this key.");
+    for (const parent of parentsOf(key)) if (this.files.has(parent)) throw inTheWay(parent);
   }
 
   #makeParents(key) {
@@ -293,15 +296,14 @@ export class FakeArchilDisk {
     if (key.endsWith("/")) {
       const dir = key.slice(0, -1);
       const link = this.#linkOnTheWay(dir) ?? (this.links.has(dir) ? dir : undefined);
-      if (link !== undefined) throw new FakeDiskError(409, "OperationAborted", `Cannot create the object: an existing object at /${link} blocks the path. Delete or rename it first.`);
-      if (this.files.has(dir)) throw new FakeDiskError(400, "InvalidRequest", `${dir} is a file`);
-      for (const parent of parentsOf(dir)) if (this.files.has(parent)) throw new FakeDiskError(400, "InvalidRequest", `${parent} is not a directory`);
+      if (link !== undefined) throw inTheWay(link);
+      for (const at of [...parentsOf(dir), dir]) if (this.files.has(at)) throw inTheWay(at);
       await this.#ack();
       this.#makeParents(dir);
       this.dirs.add(dir);
       return;
     }
-    if (this.links.has(key)) throw new FakeDiskError(409, "OperationAborted", `Cannot create the object: an existing object at /${key} blocks the path. Delete or rename it first.`);
+    if (this.links.has(key)) throw inTheWay(key);
     this.#checkFile(key);
     await this.#ack();
     this.#checkFile(key);
@@ -309,7 +311,17 @@ export class FakeArchilDisk {
     this.files.set(key, staged);
   }
 
+  /** Its refusals are the seam's own (archil-disk.ts S3CallError): Archil's words are in the error's body alone. */
   async createObject(key, body) {
+    try {
+      return await this.#create(key, body);
+    } catch (error) {
+      if (error instanceof FakeDiskError) Object.assign(error, { body: error.message, message: `S3 PutObject (If-None-Match: *) failed: ${error.status} ${error.code}` });
+      throw error;
+    }
+  }
+
+  async #create(key, body) {
     this.#record({ op: "createObject", key, size: body.length });
     this.#refuseParentless(key);
     this.#refuseHeld(key);
@@ -330,7 +342,7 @@ export class FakeArchilDisk {
     if (body.length > APPEND_MAX) throw new FakeDiskError(400, "EntityTooLarge", `an append takes at most ${APPEND_MAX} bytes`);
     this.#refuseParentless(key);
     this.#refuseHeld(key);
-    if (this.links.has(key)) throw new FakeDiskError(409, "OperationAborted", `Cannot create the object: an existing object at /${key} blocks the path. Delete or rename it first.`);
+    if (this.links.has(key)) throw inTheWay(key);
     this.#checkFile(key);
     const staged = Uint8Array.from(body);
     await this.#ack();
@@ -371,7 +383,7 @@ export class FakeArchilDisk {
     for (const [at, body] of bodies.entries()) if (at < bodies.length - 1 && body.length < 5 * 1024 * 1024) throw new FakeDiskError(400, "EntityTooSmall", `part ${at + 1} of ${uploadId} is under 5 MiB`);
     this.#refuseParentless(key);
     this.#refuseHeld(key);
-    if (this.links.has(key)) throw new FakeDiskError(409, "OperationAborted", `Cannot create the object: an existing object at /${key} blocks the path. Delete or rename it first.`);
+    if (this.links.has(key)) throw inTheWay(key);
     this.#checkFile(key);
     await this.#ack();
     this.#checkFile(key);

@@ -6,6 +6,8 @@
 // It is set once per process, at the run's start, and read by the few functions that would open a sealed value: with no
 // seal key (a run's process) they ask it; with one (a runner, a test's in-process runner) they never do.
 import type { Web } from "@parcha/agentrun-web";
+import type { KeepNote } from "../workspace/keep-computer.js";
+import { KEEP_ENV } from "../env-switch.js";
 import type { HeldStateSeed } from "@parcha/agentrun-harness-codex";
 import type { PlanReader } from "../chatgpt-plan.js";
 import type { Tier } from "../model.js";
@@ -21,6 +23,7 @@ import type { UploadedFile } from "../uploads.js";
 import type { Answered } from "./message-files.js";
 import type { Workspace } from "../workspace/workspace.js";
 import type { Pieces } from "../workspace/pieced.js";
+import type { LiveAsk } from "../live-place.js";
 import type { GithubAppAccessAt } from "./github-app.js";
 import type { OperatorToken } from "./operator-github.js";
 import type { HarnessInstallEntry, HarnessPins } from "../harness-install.js";
@@ -103,6 +106,9 @@ export interface HeldComputerAsk {
   readonly onComputerNote?: (words: string) => void;
   /** The claim made the run's own computer, of this kind (ComputerForClaimDeps.onMade): the run's journal records it. */
   readonly onMade?: (kind: string) => Promise<void>;
+  /** ComputerForClaimDeps.onRefused and refusedLast: the run's journal records a refused start, and says of one before. */
+  readonly onRefused?: (words: string, reason: import("../computer-capacity.js").PassingRefusal, calls: readonly string[]) => Promise<void>;
+  readonly refusedLast?: () => Promise<boolean>;
   /** The claim's sandbox was found lost (ComputerForClaimDeps.onSandboxLost): its background commands end with it. */
   readonly onSandboxLost?: () => void;
   /** The run's sandbox starts at the claim, not at its first call (ComputerForClaimDeps.startNow). */
@@ -254,10 +260,13 @@ export interface Held {
   wakeCall(args: Record<string, unknown>, callId?: string): Promise<ToolExecutionResult>;
   /** One call of the team tool, for the claim's own run (team-rows.ts). */
   teamCall(args: Record<string, unknown>, callId?: string): Promise<ToolExecutionResult>;
-  /** Where the person who shares it with the claim's own run is now, in words (live-place.ts). */
-  personLocation(): Promise<string>;
+  /** Where the person who shares it with the claim's own run is now, in words, or once they have moved (live-place.ts waitLive). */
+  personLocation(ask?: LiveAsk, signal?: AbortSignal): Promise<string>;
   /** Whether the claim's own run may take a second computer (offload-names.ts). */
   offloadOffered(): Promise<boolean>;
+  keepOffered(): Promise<boolean>;
+  keepNote(): Promise<KeepNote | undefined>;
+  keepNoted(note: KeepNote): Promise<void>;
   /** One command on the claim's own run's second computer (workspace/offload-run.ts); `say`: told what it waits for. */
   offloadCall(args: Record<string, unknown>, callId?: string, signal?: AbortSignal, say?: (words: string) => void): Promise<ToolExecutionResult>;
   /** Whether the claim's own run has a wake standing (wake-rows.ts wakeStands). */
@@ -358,3 +367,20 @@ export function heldEndOfRun(): EndOfRunTurn {
  *  alone crosses; the runner reads its entry, folder and pins itself. */
 export const heldInstall = async (entry: HarnessInstallEntry, _dir: string, _pins: () => Promise<HarnessPins>, given: { signal?: AbortSignal } = {}): Promise<void> =>
   heldOrThrow("a harness's install").install(entry.id, given.signal);
+
+export function keepNotesFor(env: NodeJS.ProcessEnv | undefined, store: Pick<import("../store/store.js").Store, "settings">,
+  run: string, cut: (words: string) => string, log: (line: string) => void): Pick<Held, "keepNote" | "keepNoted"> {
+  return {
+    async keepNote() {
+      if (env?.[KEEP_ENV] !== "1") return;
+      try {
+        const note = await (await import("../workspace/keep-computer.js")).keepNote(store.settings, run);
+        return note && { ...note, words: cut(note.words) };
+      } catch { log("Could not read the kept computer."); }
+    },
+    async keepNoted(note) {
+      if (env?.[KEEP_ENV] !== "1") return;
+      try { await (await import("../workspace/keep-computer.js")).keepNoted(store.settings, run, note); } catch { log("Could not record the kept computer notice."); }
+    },
+  };
+}

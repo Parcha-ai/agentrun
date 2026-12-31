@@ -8,7 +8,7 @@ export { SDK_MISSING } from "./vendor-sdk.js";
 export { type CallOptions, DaemonClient, type DaemonStream, findNodes, refusedStep, type UiActOptions, type UiQuery, UiSession, UNASKED_BYTES, UNASKED_LINES, UnaskedRecord } from "./client.js";
 export { type ActionFailure, actStepsMs, batchMs, type CheckActionsOptions, checkActions, DEFAULT_ACTION_MS, DEFAULT_DRAG_MS, isKey, KEY_SETTLE_MS, TAP_GAP_MS, UI_CLICK_GAP_MS, UI_RIGHT_CLICK_MS, UI_SCROLL_GAP_MS, UI_SIGN_MS, UI_TYPE_FOCUS_MS } from "./actions.js";
 export { pullTar, pullTarStream, pushTar, readFile, writeFile, type PulledTar } from "./files.js";
-export { type FolderMeta, FolderSync, folderPathProblem, SYNC_MAX_BYTES, SYNC_MAX_ENTRIES, type SyncCounts, type SyncSink } from "./sync-folder.js";
+export { type FolderMeta, FolderSync, folderPathProblem, SYNC_MAX_BYTES, SYNC_MAX_ENTRIES, type SyncCounts, type SyncKnown, type SyncSink } from "./sync-folder.js";
 export { ByteBudget, type Release, SYNC_BUDGET_BYTES, SYNC_WINDOW_BYTES, syncBudget } from "./sync-budget.js";
 export { type TarEntry, TarReader, tarEntry, type WholeTarEntry, tarOf, tarStream, untar, untarPieces, untarStream } from "./tar.js";
 export { listProcesses, readAll, type ReadAllResult } from "./processes.js";
@@ -82,6 +82,7 @@ export {
 	archilRelease,
 	archilSync,
 	type ArchilForce,
+	type MountDistance,
 	type ArchilTakeOver,
 	type ForcedMount,
 	type FolderHolder,
@@ -130,6 +131,7 @@ export { DAEMON_IN_COMPUTER, DEADLINE_LABEL, helloDrift, type HelloExpected, WOR
 export { drift, hostOf, inspectDrift, mountOf, networkOf, type DockerHost, type DockerInfo, type DockerInspect, type DriftExpected } from "./docker/inspect.js";
 export { type ReleasedOlder, type ReleasedUnheld, releaseOlder, type ReleaseOlderOptions, releaseUnheld, runServerMatches, sweep, type SweepOptions, type Swept, type UnheldHooks } from "./janitor.js";
 export { EPOCH_LABEL, epochOf, epochProblem, IDLE_TTL_LABEL, OWNER_LABEL, OWNER_SERVER_LABEL, ownerFilter, ownerLabels, ownerOf, RUN_HASH_LABEL, RUN_LABEL, RUN_ROLE_LABEL, RUN_START_LABEL, runHash, runHashOf, runLabels, runProblem, RUN_SERVER_LABEL } from "./labels.js";
+export { requestEnded } from "./create-requests.js";
 export { waitUntil, type WaitOptions } from "./wait.js";
 export {
 	type BuiltinProviderId,
@@ -147,7 +149,7 @@ export {
 } from "./providers.js";
 export { DAEMON_VERSION } from "./daemon-version.js";
 export { CALL_OPERATIONS, type CallOperationName, connectOf, type DescriptorKey, type DescriptorSetting, defineProvider, descriptorProblems, dialImages, dialVolumes, dialVolumesRefusal,type HostCommand, ISOLATIONS, mountsOf, type ParkedConfiguration, type ProviderCalls, type ProviderDescriptor, type ProviderSecrets } from "./descriptor.js";
-export { boxDevImageRef, withConfiguredImage } from "./box-image.js";
+export { BOX_DEV_IMAGE, boxDevImageRef, boxImageRef, withConfiguredImage } from "./box-image.js";
 export {
 	AGENT37,
 	AGENT37_BASE_TEMPLATE,

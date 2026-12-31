@@ -126,6 +126,16 @@ test("a park keeps what a sub-agent says while its earlier words are written, an
   assert.ok(said().length > 3);
 });
 
+test("a sub-agent a stop had cut, working again, is closed by a later end without that stop's mark", async () => {
+  const { open, entries } = fixture();
+  // As a run's end writes one a person's stop cut.
+  entries.push({ id: 1, conversationId: 1, kind: KINDS.child, data: { id: "a", conversation: 2, state: "unknown", stopped: true } });
+  const record = await open();
+  record.onEvent({ type: "child", id: "a", state: "running" });
+  await record.written();
+  assert.deepEqual(record.cutChildren().map(({ state, stopped }) => [state, stopped]), [["unknown", undefined]]);
+});
+
 test("a park waits for the writes under way no longer than its limit", { timeout: 10_000 }, async () => {
   const { open, entries, hold } = fixture();
   const record = await open();

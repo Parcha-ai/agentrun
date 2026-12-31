@@ -1024,9 +1024,10 @@ for (const [where, more] of [["in the runner", {}], ["in a run's own process", {
     const attaches = JSON.stringify(await store.agentAttaches.of(id));
     tui.send({ event: { type: "control_request", request_id: "esc-1", request: { subtype: "interrupt" } } });
     if (twice) {
-      // As the message's turn starts: its record says the turn covers the message before its CLI is started to read it.
+      // As the message's turn starts: the stop gave it back, and its record has it as a prompt of its own before its CLI is
+      // started to read it.
       await until(() => results(tui) >= 1, "the stopped turn's end", 60_000);
-      await until(() => written(({ kind, data }) => kind === "kernel.start" && data.name === "covers" && data.input.ids.includes(typed)), "the message's turn starting", 60_000);
+      await until(() => written(({ kind, data }) => kind === "kernel.submission" && data.kind === "prompt" && data.id.startsWith(`${typed}:`)), "the message's turn starting", 60_000);
       tui.send({ event: { type: "control_request", request_id: "esc-2", request: { subtype: "interrupt" } } });
       await until(async () => (await api("GET", `/runs/${id}`)).body.state === "idle" && (await api("GET", `/runs/${id}/timeline`)).body.rows.some((row) => row.kind === "user_message" && JSON.stringify(row).includes("typed before the Esc")), "the message on the run's record, the run between turns", 60_000);
       assert.ok(!fake.messages().some((asked) => JSON.stringify(asked.messages).includes("typed before the Esc")), "its model is never asked for it");

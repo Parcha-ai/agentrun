@@ -185,7 +185,7 @@ test("call and exec keep sizing, registration and the watcher in order", async (
   };
   const argv = ["example"];
   const params = { argv, env: { AGENTRUN_CPUS: "2", KEEP: "yes" } };
-  const env = { AGENTRUN_CPUS: "2", AGENTRUN_MEMORY_MB: "1536", AGENTRUN_DISK_GB: "8", AGENTRUN_SIZE: "small", KEEP: "yes" };
+  const env = { AGENTRUN_CPUS: "2", AGENTRUN_MEMORY_MB: "1536", AGENTRUN_DISK_GB: "8", AGENTRUN_SIZE: "small", OMP_NUM_THREADS: "3", KEEP: "yes" };
   wire(await send("call", { method: "process.start", params }), 200, processAnswer);
   wire(await send("exec", params), 200, { id: "sample", process_id: "job", pid: 31 });
   assert.deepEqual(calls, Array(2).fill(["callRunComputer", "sample", { method: "process.start", params: { argv, env } }]));

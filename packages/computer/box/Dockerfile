@@ -3,6 +3,7 @@
 # tools, plus what keeps the run's work folder on the owner's Archil disk:
 #
 #   - the archil client at /usr/bin/archil, 0.10.1 (the version the live checks ran), checked by sha256;
+#   - on amd64, Archil 1.2.0 unpacked separately under /opt/archil-shared for whole disks;
 #   - the root helper, this folder's agentrun-archil, at /usr/local/sbin/agentrun-archil, root:root 0755;
 #   - the tool user agentrun-tool, uid and gid 2510, which computerd runs every tool as;
 #   - FUSE (fuse3, and the client's own FUSE library). No firewall: init and every tool run in a network namespace of

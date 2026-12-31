@@ -221,7 +221,7 @@ async function server({ setting = E2B_DESKTOP, mode = 1, groups = DESKTOP_GROUPS
   // process's own clock, where it is not the store's. `log`: where it says what it did. One start over the left removes
   // kept across its passes, as startJanitor keeps one.
   const leftStart = {};
-  const janitor = ({ self, runners, now = () => clock.now, log, deleteMs } = {}) => sweepKeptComputers({ store: runners ? { ...store, runners } : store, computers: { kinds: KINDS, providers, keyOf: (name) => getSealedKey(store, sealKey, name) }, env: {}, sealKey, ...mountControl, now, leftStart, ...(self ? { self } : {}), ...(log ? { log } : {}), ...(deleteMs ? { deleteMs } : {}) });
+  const janitor = ({ self, runners, now = () => clock.now, log, deleteMs, keepsUnsaved } = {}) => sweepKeptComputers({ store: runners ? { ...store, runners } : store, computers: { keepsUnsaved, kinds: KINDS, providers, keyOf: (name) => getSealedKey(store, sealKey, name) }, env: {}, sealKey, ...mountControl, now, leftStart, ...(self ? { self } : {}), ...(log ? { log } : {}), ...(deleteMs ? { deleteMs } : {}) });
   // A full janitor pass as the runner process runs it (startJanitor's first: the kept pass, then every provider's sweep),
   // as runner `self` reading `runners`; one vendor account behind every provider, as a dial vendor's (or one Docker
   // engine) both runners list. The store without its agents, so no server id is minted. What it logged.
@@ -1688,6 +1688,32 @@ test("Mode 2, the parking runner's own timer whose delete fails removes the moun
   assert.equal(one.mounts.revoked, 1);
   assert.equal((await readKept(one.store.settings, "run-1"))?.ending, true);
   assert.equal(logged.filter((line) => line.includes("the vendor is down")).length, 1, logged.join("\n"));
+});
+
+for (const check of ["off", "lagging", "still listed"]) test(`mount removal read-back: ${check}`, async t => {
+  let reads = 0;
+  const archil = archilControlFetch({
+    existing: [{ type: "token", identifier: "tok-3", nickname: "agentrun:run-1:3", disk: DISK }],
+    answer: ({ method }) => {
+      if (method === "DELETE") return { status: 200, body: {} };
+      if (method === "GET") reads++;
+    },
+  });
+  const one = await server({ mode: 2, archil });
+  await (await one.claim(3)).park();
+  one.store.runs.set("run-1", "stopped");
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const pass = one.janitor({ keepsUnsaved: check !== "off" });
+  await new Promise(resolve => setImmediate(resolve));
+  const before = reads;
+  if (check === "lagging") archil.users.delete("tok-3");
+  t.mock.timers.tick(3000);
+  const { failed } = await pass;
+  assert.deepEqual([before, reads], check === "off" ? [1, 1] : [2, 3]);
+  if (check === "still listed") {
+    assert.match(failed[0], /still lists/);
+    assert.equal((await readKept(one.store.settings, "run-1")).ending, true);
+  } else assert.deepEqual(failed, []);
 });
 
 test("Mode 2, the janitor's pass whose mount remove Archil refuses: the kept desktop is deleted, the row left ending and said, and the next pass removes it", async () => {
@@ -4360,12 +4386,15 @@ async function closingFirst(launch = {}, deps = {}, ran = 0) {
   return { one, a };
 }
 
+const NO_SECRETS = async () => ({ body: null, sealed: null });
+const saveCompute = () => ({ ledger: ledgerOf().ledger, env: { AGENTRUN_COMPUTE_USD_PER_VCPU_SECOND_DAYTONA: "0.00001" }, every: ticker().every });
 test("the time a computer is kept past its run's end for files that end could not save is in no interval: it counts again from when the next message's claim takes it back", async () => {
   const { runnerCloseOf } = await import("../dist/workspace/open-commands.js");
   const { ledger } = ledgerOf();
   const env = { AGENTRUN_COMPUTE_USD_PER_VCPU_SECOND_DAYTONA: "0.00001", AGENTRUN_COMPUTE_USD_PER_GIB_SECOND_DAYTONA: "0.000002" };
   const [first, next] = [ticker(), ticker()];
   const one = await syncedServer();
+  one.store.runs.launch = NO_SECRETS;
   const claim = (epoch, every, holder) => one.claim(epoch, { hadComputer: async () => epoch > 3, close: runnerCloseOf(new AbortController().signal), keepsUnsaved: true, spec: SIZED, compute: { ledger, env, every } }, { holder, agentId: "agent-1" });
   const records = async () => (await intervalsOf(one)).map((row) => [row.providerId, row.startedAt, row.endedAt, row.bookedMs]);
   const a = await claim(3, first.every, RUNNER_A);
@@ -4401,8 +4430,9 @@ for (const [how, last] of [["the run ends", true], ["the run parks", false]])
     const { client } = one.account.computer;
     const call = client.call;
     let [away, saves] = [true, 0];
+    one.store.runs.launch = NO_SECRETS;
     client.call = (method, ...rest) => (method === "mount.sync" ? (saves++, Promise.resolve({ ok: true, value: { exitCode: away ? 1 : 0 } })) : call.call(client, method, ...rest));
-    const turn = (epoch) => one.claim(epoch, { providers, workspace, startNow: true, hadComputer: async () => epoch > 5, keepsUnsaved: true, close: runnerCloseOf(new AbortController().signal), settings: withArchilRegion({}, claim), ...archilMount(claim) }, { agentId: "agent-1" });
+    const turn = (epoch) => one.claim(epoch, { providers, workspace, startNow: true, hadComputer: async () => epoch > 5, keepsUnsaved: true, spec: SIZED, compute: saveCompute(), close: runnerCloseOf(new AbortController().signal), settings: withArchilRegion({}, claim), ...archilMount(claim) }, { agentId: "agent-1" });
     const a = await turn(5);
     assert.equal(a.savedBeside, undefined);
     assert.equal((await a.finalSync.sync({ last: true })).ok, false);
@@ -5517,6 +5547,56 @@ for (const [name, method, hadOne, options, launch = {}] of [
   });
 }
 
+/** `one`'s vendor, a create of it given to `said` first: what the claim hands a create to say how far it is. */
+function measuring(one, said) {
+  const { create } = one.account.provider;
+  one.account.provider.create = async (spec, context) => {
+    const answer = await create(spec, context);
+    said(context.mountDistance);
+    return answer;
+  };
+}
+const SANDBOXED = { setting: SANDBOX.setting, groups: SANDBOX.groups, keys: {} };
+/** Daytona takes an image its setting names. */
+const OWN_IMAGES = { setting: { kind: "sandbox", provider: "daytona" }, groups: SANDBOX.groups, keys: { DAYTONA_API_KEY: "fake-test-key" } };
+/** The step lines of `step` among `lines`, each without its time. */
+const stepsNamed = (lines, step) => lines.filter((line) => line.includes(` event=step run=run-1 step=${step} `)).map((line) => line.slice(line.indexOf("step=")));
+
+test("a resumed claim's release of older computers says its step before the new one's create, once, and also where that start fails", async () => {
+  for (const fails of [false, true]) {
+    // Nothing kept: the claim finds no older machine to let go, and says the step all the same.
+    const one = await server(SANDBOXED);
+    if (fails) one.account.provider.create = async () => ({ ok: false, error: { code: "refused", message: "no" } });
+    const logged = [];
+    const claimed = one.claim(5, { hadComputer: async () => true, log: (line) => void logged.push(line) }, { ...RESUMED });
+    if (fails) await assert.rejects(claimed);
+    else await (await claimed).release();
+    const steps = logged.flatMap((line) => / event=step run=run-1 step=(computer\.release_older|computer\.create) /.exec(line)?.[1] ?? []);
+    // A create its provider refused says its own step too, after the release's.
+    assert.deepEqual(steps, ["computer.release_older", "computer.create"], logged.join("\n"));
+  }
+});
+
+test("how far a mounted computer is from its files is one step line: the measured ms or why not, the provider's id, and whose image where the claim knows it", async () => {
+  const { boxImageRef } = await import("@parcha/agentrun-computer");
+  // [measured, the image the provider prepares, the one the setting names, the line's fields]
+  for (const [measured, prepared, named, fields] of [
+    [{ ms: 12 }, undefined, undefined, "ms=12 provider=docker"],
+    [{ why: "refused" }, undefined, undefined, "provider=docker why=refused"],
+    [{ ms: 0 }, boxImageRef(), undefined, "ms=0 provider=docker image=box"],
+    [{ ms: 3 }, undefined, "registry.example/mine:1", "ms=3 provider=daytona image=own"],
+  ]) {
+    const own = named !== undefined;
+    const one = await server(own ? { ...OWN_IMAGES, setting: { ...OWN_IMAGES.setting, image: named } } : SANDBOXED);
+    if (prepared) one.account.provider.prepareImage = async () => ({ ok: true, value: prepared });
+    measuring(one, (tell) => tell(measured));
+    const logged = [];
+    const claimed = await one.claim(3, { ...(own ? { noFolder: true, startNow: true } : {}), log: (line) => void logged.push(line) });
+    assert.deepEqual(stepsNamed(logged, "computer.mount_distance"), [`step=computer.mount_distance ${fields}`], logged.join("\n"));
+    await claimed.release();
+  }
+});
+
 // A box kept through its run's park holds the daemon the server of that day put in it. A later version's claim takes it
 // back only where it reports the version the kept row records (Kept.daemon), as written by the server that made it.
 const OLDER = "0.0.1-earlier";
@@ -5895,7 +5975,8 @@ async function leftBehind(how) {
   const { runnerCloseOf } = await import("../dist/workspace/open-commands.js");
   const one = await syncedServer();
   const wire = wired(one);
-  const claim = (as, epoch, holder) => ((wire.as = as), one.claim(epoch, { hadComputer: async () => epoch > 3, close: runnerCloseOf(new AbortController().signal), keepsUnsaved: true }, { holder, agentId: "agent-1" }));
+  if (how === "park") one.store.runs.launch = NO_SECRETS;
+  const claim = (as, epoch, holder) => ((wire.as = as), one.claim(epoch, { ...(how === "park" && { spec: SIZED, compute: saveCompute() }), hadComputer: async () => epoch > 3, close: runnerCloseOf(new AbortController().signal), keepsUnsaved: true }, { holder, agentId: "agent-1" }));
   if (how === "park") {
     const before = await claim("earlier", 3, RUNNER_A);
     one.account.computer.plant.file("/workspace/last.txt", "whole\n");
@@ -5953,6 +6034,7 @@ async function endedWithSwitchOn(t, { files, silent }) {
   const { registerComputerRelease } = await import("../dist/runner/final-sync.js");
   const { runnerCloseOf } = await import("../dist/workspace/open-commands.js");
   const one = await syncedServer();
+  one.store.runs.launch = NO_SECRETS;
   const on = clocks(t, one);
   const client = one.account.computer.client;
   const send = client.call.bind(client);
@@ -6079,4 +6161,32 @@ test("the checkout's removal tried again through the computer the run's folder i
   t.mock.timers.reset();
   assert.deepEqual(deletes(one.account), ["c1"]);
   assert.equal(lines.filter((line) => line.startsWith("the run's checkout stayed in its folder: ")).length, 1, lines.join("\n"));
+});
+
+test("on a host that can sleep, a sandbox too busy to sleep ends at the keep deadline and the run says why it has a new one", async t => {
+  const one = await server({ ...SANDBOX, parks: "pause" });
+  const { provider } = one.account;
+  const release = provider.release;
+  provider.release = (ref, how) => how === "stop" ? Promise.resolve({ ok: false, error: { code: "refused", message: "busy: a tool program is still running" } }) : release(ref, how);
+  const logs = [];
+  const first = await one.claim(3, { log: line => logs.push(line) });
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  try {
+    assert.equal(await first.park("approval"), true);
+    assert.match(logs.join("\n"), /left running.*pause failed.*busy/);
+    one.clock.now += KEEP_MS - 1;
+    t.mock.timers.tick(KEEP_MS - 1);
+    assert.ok(one.account.computers.has("c1"));
+    one.clock.now++;
+    t.mock.timers.tick(1);
+  } finally {
+    t.mock.timers.reset();
+  }
+  await until(() => !one.account.computers.has("c1"), "the parking runner's timer deleted the busy sandbox");
+  assert.deepEqual(deletes(one.account), ["c1"]);
+  const said = [];
+  const next = await one.claim(5, { hadComputer: async () => true, onConnected: words => said.push(computerReadyWords(words)) });
+  assert.equal(said.length, 1);
+  assert.match(said[0], /The time to keep the sandbox has expired\. It's a new sandbox: the one before is gone/);
+  await next.release();
 });
