@@ -1,7 +1,7 @@
 import { OWNED_TEXT_MAX } from "./workspace/owned-computers.js";
 import { TEAM_AGENTS_MAX } from "./team-list.js";
 import { POLICY_VERSION, sandboxSchema } from "./timeline/sandbox.js";
-import { DEVICE_KINDS, kindSpec, LIVE as LIVE_OFFER, LIVE_TOOL, type Offer, STAYING } from "./device-kinds/index.js";
+import { DEVICE_KINDS, IN_FILES, kindSpec, LIVE as LIVE_OFFER, LIVE_TOOL, type Offer, STAYING, stays } from "./device-kinds/index.js";
 import { SUBAGENTS_DEFAULT, SUBAGENTS_MAX_DEPTH, SUBAGENTS_MAX_THREADS } from "./subagents-setting.js";
 import { ARTIFACT_KINDS, ARTIFACT_PROBLEMS } from "./run-artifact.js";
 import {CLI_LEARNING_BINDING,CLI_LEARNING_RUN,CLI_LEARNING_PATHS} from "./cli-learning/schema.js";
@@ -5834,7 +5834,13 @@ function withDeviceAnswers(schemas: Record<string, Json>, offers: readonly Offer
   const wants = { type: "string", enum: [...kinds], description: "What the person can hand over from their device as the answer; never beside options. A client shows a control for it only for a kind features.device_answers lists, and any other question of this kind as a question in words: words always answer it.", "x-agentrun-serve": "deviceanswers/1" };
   const mark = { "x-agentrun-serve": "deviceanswers/1" };
   const marked = (fields: object) => Object.fromEntries(Object.entries(fields).map(([name, schema]) => [name, { ...(schema as object), ...mark }]));
-  const asks: Record<string, Json> = Object.assign({ wants }, ...kinds.map((kind) => marked(kindSpec(kind).asks?.served ?? {})), ...kinds.map((kind) => (live && kindSpec(kind).live ? { live: { ...kindSpec(kind).live!.served, ...LIVE_MARK } } : {})));
+  // Where a run's files outlast it: another name for the same, so a client that doesn't know it asks in words.
+  const inFiles = kinds.filter(stays);
+  const toldAsks = inFiles.length ? {
+    wants_told: { type: "string", enum: inFiles, description: "In place of `wants`, where the answer may stay in files: what the person can hand over, with the fields of that kind beside it. A client shows a control for it only if it says first, in sight of the person, what `stays` means; any other shows a question in words, which words always answer.", ...mark },
+    stays: { type: "string", enum: [IN_FILES], description: "Beside `wants_told`, where the answer may stay. `workspace_files`: in files of the run's workspace, for its people and agents to use later. A client that doesn't know the word shows a question in words.", ...mark },
+  } : {};
+  const asks: Record<string, Json> = Object.assign({ wants, ...toldAsks }, ...kinds.map((kind) => marked(kindSpec(kind).asks?.served ?? {})), ...kinds.map((kind) => (live && kindSpec(kind).live ? { live: { ...kindSpec(kind).live!.served, ...LIVE_MARK } } : {})));
   const shapes = kinds.map((kind) => {
     const { given, live: more } = kindSpec(kind);
     return live && more ? { ...given, properties: { ...(given.properties as Json), live: { ...more.given, ...LIVE_MARK } } } : given;
@@ -5848,7 +5854,7 @@ function withDeviceAnswers(schemas: Record<string, Json>, offers: readonly Offer
   const fields: string[] = [];
   const put = (name: string, at: Record<string, Json>, field: "answers" | "questions") => {
     if (!at[field]) return;
-    const more: Record<string, Json> = field === "answers" ? { given: given as unknown as Json } : asks;
+    const more: Record<string, Json> = field === "answers" ? { given: given as unknown as Json, ...(inFiles.length ? { told: { type: "string", enum: [IN_FILES], description: "Beside `given`, for a question with `stays`: that word, where the person read what it means before they gave this. Without it the answer is refused (422 at `answers[i].told`) and the question stays open.", ...mark } as unknown as Json } : {}) } : asks;
     at[field] = add(at[field], more);
     fields.push(...Object.keys(more).map((one) => `${name}.${field}.${one}`));
   };
