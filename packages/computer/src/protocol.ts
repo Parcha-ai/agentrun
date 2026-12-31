@@ -1116,7 +1116,7 @@ export interface ComputerClient {
 	/** `keepAnswer`: a save that fails after this call keeps the call's own answer on its error (ComputerError.answer).
 	 *  `saveFailed` fires once the caller already fails for a save that did not land: from then the call asks for no save,
 	 *  waits no more for one, and answers as the computer did. Only a client that saves (syncingClient) reads them, and
-	 *  only a caller that hands a command's output on gives them. */
+	 *  only a caller that hands a command's output on, or tells a failed save from a failed call, gives them. */
 	call<M extends DaemonMethod>(method: M, params: DaemonMethods[M]["params"], options?: { signal?: AbortSignal; keepAnswer?: true; saveFailed?: AbortSignal }): Promise<Result<DaemonMethods[M]["result"]>>;
 	/** What the computer has sent on this connection that answers no request, where the client counts it; undefined for none.
 	 *  A caller that leaves a connection still up reads it here: no error says it. */

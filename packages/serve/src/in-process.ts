@@ -21,6 +21,9 @@ export const MEDIA_SOURCE = "media";
  *  (routes/run-create.ts): a workspace that took such a reference first would own the server's shared agent. */
 export const SERVER_SOURCES: ReadonlySet<string> = new Set([HELD_SOURCE, MEDIA_SOURCE]);
 
+/** A tool read omits the computer a run keeps for itself. */
+export const MCP_CALL = Symbol("agentrun.mcp-call");
+
 /** On a route's own call in process (`where` "request"), never one off the wire or an MCP tool's: the call is part of the
  *  request that made it, so load shedding (load-shed.ts) counts that request alone, not its calls again. */
 export const ROUTE_CALL: unique symbol = Symbol("agentrun.route-call");
@@ -106,7 +109,7 @@ export function inProcess(route: Route, caller: IncomingMessage, requestId: stri
     const body = call.raw !== undefined ? [call.raw] : call.body === undefined ? [] : [Buffer.from(JSON.stringify(call.body))];
     const type = call.raw !== undefined ? { "content-type": "application/octet-stream" } : call.body === undefined ? {} : { "content-type": "application/json" };
     const headers = { ...from, accept: "application/json", ...type, ...call.headers };
-    const req = Object.assign(Readable.from(body), { method: call.method, url: target, headers, ...(where === "request" ? { [ROUTE_CALL]: true } : {}), ...(call.agentless && where === "request" ? { [AGENTLESS]: call.agentless } : {}) }) as unknown as IncomingMessage;
+    const req = Object.assign(Readable.from(body), { method: call.method, url: target, headers, ...(where === "request" ? { [ROUTE_CALL]: true } : { [MCP_CALL]: true }), ...(call.agentless && where === "request" ? { [AGENTLESS]: call.agentless } : {}) }) as unknown as IncomingMessage;
     const res = new Answer(limit, requestId);
     try {
       await route(req, res as unknown as ServerResponse, new URL(target, "http://serve"), call.path);

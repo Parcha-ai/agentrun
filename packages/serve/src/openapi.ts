@@ -1873,6 +1873,13 @@ const COMPUTER_CALL_ANSWER = {
     closed({ ok: { const: false }, error: { type: "object", additionalProperties: true, required: ["code", "message"], properties: { code: { type: "string" }, message: { type: "string" } }, description: "The computer's error: its code, its words and its data." } }),
   ],
 };
+const KEPT_FIELDS = {
+  id: { type: "string" }, name: { type: "string" }, because: { type: "string" },
+  state: { enum: ["making", "living", "ending", "ended"] }, made_at: { type: "integer" }, until: { type: "integer" },
+  cpus: { type: "integer" }, memory_mb: { type: "integer" }, usd_per_hour: { type: ["number", "null"] },
+};
+const KEPT_END = { why: { enum: ["agent", "person", "time", "balance", "limit", "refused", "archived", "deleted", "lost", "failed"] }, ended_at: { type: "integer" } };
+const KEPT_COMPUTER = closedWith(KEPT_FIELDS, KEPT_END);
 /** heldcomputers/1: a computer from the best provider here, held for its caller (computers-held.ts). */
 const HELD_MARK = { "x-agentrun-serve": "heldcomputers/1" };
 const HELD_KIND: Json = { enum: [...HELD_KINDS], description: "The kind of computer: a sandbox (a shell and files), a desktop (a screen, a pointer and keys), or a phone." };
@@ -3576,6 +3583,34 @@ const EXTENSIONS: Record<string, Record<string, Json>> = {
       ],
       responses: { "200": json(WRAPPED, "The year, read now."), ...errors(400, 401, 403, 429, 500, 503) },
       "x-agentrun-serve": "wrapped/1",
+    },
+  },
+  "/kept-computers": {
+    get: {
+      operationId: "listKeptComputers", tags: ["computers"], summary: "List computers kept between turns",
+      description: "The workspace's kept computers through ending. Times are UTC milliseconds.",
+      responses: { "200": json(closed({ kept_computers: { type: "array", items: closedWith({ ...KEPT_FIELDS, run_id: ref("schemas/Id") }, KEPT_END) } }), "Kept computers."), ...errors(401, 403, 429, 500) },
+      "x-agentrun-serve": "keep/1",
+    },
+  },
+  "/runs/{run_id}/kept-computer/until": {
+    post: {
+      operationId: "extendKeptComputer", tags: ["runs"], summary: "Extend a kept computer",
+      description: "Server token alone, without AgentRun-Caller. Move the deadline forward in UTC milliseconds up to 24 hours from creation, subject to the host limit. A stale id or a computer ending or ended gets 409.",
+      parameters: [ref("parameters/RunId")],
+      requestBody: { required: true, content: { "application/json": { schema: closed({ id: { type: "string", minLength: 1 }, until: { type: "integer" } }) } } },
+      responses: { "200": json(KEPT_COMPUTER, "Current terms."), ...errors(400, 401, 403, 404, 409, 410, 429, 500) },
+      "x-agentrun-serve": "keep/1",
+    },
+  },
+  "/runs/{run_id}/kept-computer/end": {
+    post: {
+      operationId: "endKeptComputer", tags: ["runs"], summary: "End a kept computer",
+      description: "Repeat with the same id to read the end again. A different id gets 409 kept_computer_changed.",
+      parameters: [ref("parameters/RunId")],
+      requestBody: { required: true, content: { "application/json": { schema: closed({ id: { type: "string", minLength: 1 } }) } } },
+      responses: { "202": json(KEPT_COMPUTER, "End requested."), ...errors(400, 401, 403, 404, 409, 410, 429, 500) },
+      "x-agentrun-serve": "keep/1",
     },
   },
   "/runs/{run_id}/graph": {
@@ -7709,7 +7744,7 @@ export function openapiDocument(capabilityOf: (operationId: string) => string | 
   (schemas.Run as { properties: Json }).properties.host_scope = {
     ...runCreate.properties.host_scope, description: "Original run reference on a trusted server-token read without AgentRun-Caller.",
   };
-  fields.push("Run.host_scope");
+  fields.push("Run.host_scope", "Run.kept_computer");
   const agentCreate = schemas.AgentCreate as Json & { properties: Record<string, Json> };
   const { revision: _pinned, trigger_firing: _firing, mcp_grants: _paneGrants, ...runFields } = runCreate.properties;
   schemas.ExternalRef = { ...EXTERNAL_REF, "x-agentrun-serve": "inlineagent/1" };
@@ -7815,6 +7850,7 @@ export function openapiDocument(capabilityOf: (operationId: string) => string | 
   definition.properties.input_schema = { ...definition.properties.input_schema, "x-agentrun-serve-note": "An agentic definition's alone (a workflow's input is its workflow's own schema): a JSON Schema object schema (`type: object`), at most 64 KiB, refused at save when it does not compile. Every run's `input` is checked against it with the full compiler, by POST /agents/{agent_id}/runs, a trigger's start_run target (at save and when it fires) and a template's triggers, and refused 422 `input_invalid` with an issue at each path (`input.company`, `input.topics.1`). `content` is reserved: named, it is `{type: string}`; it is always taken as text (the run's message). It is required when the schema has no field of its own; when the schema's own fields are all optional, a run gives `content` or one of them, and an input with none is refused at `input.content`. The run's first message is `content`, then the other fields as one fenced json block under the line `Input:`. Absent: `{content: string}`. An edit that leaves the field out keeps the agent's. A template's `inputs` are set here at apply." };
   // A run held open between turns for an attached terminal (store-view.ts turnHeld): working and idle, with its turn's answer.
   const runRead = schemas.Run as Json & { properties: Record<string, Json> };
+  runRead.properties.kept_computer = { ...KEPT_COMPUTER, "x-agentrun-serve": "keep/1", description: "On a single run read. Absent means none. Times are UTC milliseconds." };
   runRead.properties.result = { ...runRead.properties.result, "x-agentrun-serve-note": "Also set on a run that is `working` and `idle` while a terminal attached to it keeps it open between turns, once a turn has ended: `output` is null and `final_answer` is that turn's answer, as a completed run's is. It is null again once the next turn starts, and when no runner holds the run. `agentrun runs wait` returns on it." };
   const runResult = schemas.RunResult as Json & { properties: Record<string, Json> };
   runResult.properties.output = { ...runResult.properties.output, "x-agentrun-serve-note": "A workflow run's output, as its workflow ended; an agentic run's, its final answer's json block (its last fenced one, or the whole answer when it is one JSON object) when it meets the agent's output_schema, else null (no schema, no block, not JSON, or a value the schema refuses). The runner gives the model the schema in its instructions on every harness, and asks once more, in the same session under the same cap, when the answer misses it; output_error says why one still missed." };

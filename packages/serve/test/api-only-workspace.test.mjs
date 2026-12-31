@@ -131,6 +131,9 @@ async function bytes(server, workspace, { path, id, body = "hello" }) {
  *  catalog, tested on its own. `apart`: the file that tests its tenancy, which needs a scan's run
  *  (suggestions-workspace.test.mjs). */
 const TABLE = {
+  listKeptComputers: { apart: "keep-api.test.mjs" },
+  extendKeptComputer: { method: "POST", path: "/v2/runs/{run}/kept-computer/until", row: "run", body: { id: "absent", until: 1 } },
+  endKeptComputer: { method: "POST", path: "/v2/runs/{run}/kept-computer/end", row: "run", body: { id: "absent" } },
   getRun: { method: "GET", path: "/v2/runs/{run}", row: "run" },
   getTimeline: { method: "GET", path: "/v2/runs/{run}/timeline", row: "run" },
   listRunFiles: { method: "GET", path: "/v2/runs/{run}/files", row: "run" },

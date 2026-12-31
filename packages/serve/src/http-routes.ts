@@ -81,6 +81,9 @@ export const ROUTES: readonly Route[] = [
   { method: "POST", pattern: /^\/runs$/, name: "createInlineRun" },
   { method: "POST", pattern: /^\/runs\/media$/, name: "createMediaRun" },
   { method: "GET", pattern: /^\/runs\/([^/]+)$/, name: "getRun" },
+  { method: "GET", pattern: /^\/kept-computers$/, name: "listKeptComputers" },
+  { method: "POST", pattern: /^\/runs\/([^/]+)\/kept-computer\/end$/, name: "endKeptComputer" },
+  { method: "POST", pattern: /^\/runs\/([^/]+)\/kept-computer\/until$/, name: "extendKeptComputer" },
   { method: "PATCH", pattern: /^\/runs\/([^/]+)$/, name: "raiseRunCap" },
   // A run purged, its cost kept, with the runs made from it (agent-delete.ts purgeRun).
   { method: "DELETE", pattern: /^\/runs\/([^/]+)$/, name: "deleteRun" },
