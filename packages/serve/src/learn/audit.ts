@@ -287,14 +287,14 @@ export type ServingLine = {
   readonly check: { readonly n: number; readonly agreed: number; readonly alone: number; readonly attempt: 1 | 2 } | null;
   readonly audit: AuditLine | null;
 };
-export function servingLinesOf(records: readonly PromotionRecord[], rows: readonly AuditRow[], loop: Pick<AuditLoop, "hold_window" | "hold_disagree">, costStop: CostStop): ServingLine[] {
-  return servingOf(records).map(({ workflow, digest }) => {
+export function servingLinesOf(records: readonly PromotionRecord[], rows: readonly AuditRow[], loop: Pick<AuditLoop, "hold_window" | "hold_disagree">, costStop: CostStop, expected?: string): ServingLine[] {
+  return servingOf(records, expected).map(({ workflow, digest }) => {
     const own = records.filter((one) => one.workflow === workflow);
     const newest = own.at(-1);
     const checked = own.findLast((one) => one.check?.n !== undefined)?.check;
     const at = digest ?? newest?.digest;
     return {
-      state: servingStateOf(records, workflow, costStop),
+      state: servingStateOf(records, workflow, costStop, expected),
       // `alone`: the inputs answered alone that could be compared (an unread verdict counts on neither side: CheckRecord.unread).
       check: checked ? { n: checked.n!, agreed: checked.agreed ?? 0, alone: (checked.alone ?? 0) - (checked.unread ?? 0), attempt: checked.attempt } : null,
       audit: at === undefined ? null : auditLineOf(rows, workflow, at, promotionStartOf(records, workflow, at)?.at ?? null, loop),

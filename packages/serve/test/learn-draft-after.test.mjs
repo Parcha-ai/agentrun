@@ -212,7 +212,7 @@ async function checkStoreOf({ runs, learning: setting, calls = {}, paths = {}, u
   const launches = new Map();
   for (let i = 0; i < runs; i++) {
     const id = `own-${i}`;
-    rows.set(id, { id, state: "ended", metrics: { path: paths[id] ?? "agent", ...(calls[id] ? { workflow_calls: calls[id] } : {}) }, archivedAt: null });
+    rows.set(id, { id, revisionId: "rev", state: "ended", metrics: { path: paths[id] ?? "agent", ...(calls[id] ? { workflow_calls: calls[id] } : {}) }, archivedAt: null });
     launches.set(id, { input: { question: `Question ${i}` }, title: `Question ${i}`, place: { mode: "runner" }, caller: CALLER, learning: LEARNING });
     if (!ungraded.includes(id)) await putGrade(learning, "a", { run: id, correct: true, expected: { question: `Question ${i}` }, source: "eval", at: `t${i}`, path: "agent", ...(grades[id] ?? {}) });
   }
@@ -367,7 +367,9 @@ test("only agents whose tools read can call a draft", async t => {
   };
   assert.deepEqual(await offered({ instructions: "Read.", tools: ["web_fetch"] }), [{ ...flow, draft: true }]);
   assert.deepEqual(await offered({ instructions: "Read.", tools: ["web_fetch"] }, { defaultTools: ["browser"] }), [{ ...flow, draft: true }]);
-  for (const extra of [{ tools: ["email_send"] }, { tools: ["mcp:mail/send"] }, { tools: ["browser"] }, { tools: ["bash"] }, { tools: ["unknown"] }, { computer: { kind: "desktop" } }])
+  for (const computer of [{ computer: { kind: "none" } }, { place: { mode: "runner" } }])
+    assert.deepEqual(await offered({ instructions: "Read.", tools: ["web_fetch"], ...computer }), [{ ...flow, draft: true }]);
+  for (const extra of [{ place: { mode: "sandbox", box: "box" } }, { tools: ["email_send"] }, { tools: ["mcp:mail/send"] }, { tools: ["browser"] }, { tools: ["bash"] }, { tools: ["unknown"] }, { computer: { kind: "desktop" } }])
     assert.deepEqual(await offered({ instructions: "Work.", ...extra }), []);
   const files = { instructions: "Save.", tools: ["write", "edit"] };
   const diskId = "dsk-0123456789abcdef";

@@ -45,7 +45,7 @@ const FIXED = () => "42";
 
 /** An agent that learned `answer`, `graded` runs of the agent's own, and replay runs the
  *  test sets (`replayRun`): rows and launches the read reads, never run. `now` moves with `clock.at`. */
-async function world(t, { graded = 5, denied = [], tools = ["read"], computer, start = {} } = {}) {
+async function world(t, { graded = 5, denied = [], tools = ["read"], computer, definition = {}, start = {} } = {}) {
   const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "learn-replay-settle-"));
   await serverStoreOnTarget();
   const open = () => openStore({ dataDir: dir, role: "server" });
@@ -54,11 +54,12 @@ async function world(t, { graded = 5, denied = [], tools = ["read"], computer, s
     await store.close().catch(() => {});
     rmSync(dir, { recursive: true, force: true });
   });
-  await store.agents.create({ id: "agent-1", name: "Learns" }, { id: "rev-1", kind: "agentic", body: { instructions: "Answer.", tools, ...(computer ? { computer } : {}), learning: true } });
+  await store.agents.create({ id: "agent-1", name: "Learns" }, { id: "rev-1", kind: "agentic", body: { instructions: "Answer.", tools, ...definition, ...(computer ? { computer } : {}), learning: true } });
   const seed = await landWorkflows(store, "agent-1", [{ name: "answer", description: "Answers a question as a number", workflow: FLOW }]);
   const launchOf = (question) => ({ input: { content: `${question}?`, question }, title: question, place: { mode: "runner" }, model: { provider: "anthropic", modelId: "claude-sonnet-5-5" }, learning: startAt(seed) });
   const gradedRuns = Array.from({ length: graded }, (_, i) => `graded-${i}`);
   // `denied`: the graded runs (by index) whose start denied a tool (RunCreate tool_settings), as their launch keeps it.
+  const versions = new Map();
   const old = new Map(gradedRuns.map((run, i) => [run, { ...launchOf(`Question ${i}`), ...(denied.includes(i) ? { tool_settings: { browser: { permission: "deny" } } } : {}) }]));
   const fake = new Map();
   /** How many more runs a create makes before the server "stops" (`left`, undefined: no stop). */
@@ -75,7 +76,7 @@ async function world(t, { graded = 5, denied = [], tools = ["read"], computer, s
         gate.reached?.();
         await gate.hold;
       }
-      if (old.has(id)) return { id, agentId: "agent-1", revisionId: "rev-1", state: "ended", outcome: null, metrics: { path: "agent" }, archivedAt: null, importedFrom: null, costUsd: 0.01, startedAt: 1, endedAt: 2 };
+      if (old.has(id)) return { id, agentId: "agent-1", revisionId: versions.get(id) ?? "rev-1", state: "ended", outcome: null, metrics: { path: "agent" }, archivedAt: null, importedFrom: null, costUsd: 0.01, startedAt: 1, endedAt: 2 };
       const one = fake.get(id);
       return one ? { id, agentId: "agent-1", revisionId: "rev-1", state: one.state, metrics: { path: "replay", replay: { outcome: one.outcome, actions: one.actions, skipped: one.skipped }, guards: one.guards }, archivedAt: null, importedFrom: null, costUsd: one.costUsd, startedAt: 1, endedAt: 2 } : inner.runs.get(id);
     };
@@ -84,7 +85,7 @@ async function world(t, { graded = 5, denied = [], tools = ["read"], computer, s
       const one = fake.get(id);
       return one ? { runId: id, body: { ...old.get(one.of), replay: { of: one.of, workflow: "answer", digest: DIGEST } }, sealed: null, createdAt: 1 } : inner.runs.launch(id);
     };
-    runs.list = async (...args) => [...[...old.keys()].reverse().map((id) => ({ id, agentId: "agent-1", revisionId: "rev-1", state: "ended", outcome: null, metrics: { path: "agent" }, archivedAt: null, importedFrom: null, costUsd: 0.01, startedAt: 1, endedAt: 2 })), ...(await inner.runs.list(...args))];
+    runs.list = async (...args) => [...[...old.keys()].reverse().map((id) => ({ id, agentId: "agent-1", revisionId: versions.get(id) ?? "rev-1", state: "ended", outcome: null, metrics: { path: "agent" }, archivedAt: null, importedFrom: null, costUsd: 0.01, startedAt: 1, endedAt: 2 })), ...(await inner.runs.list(...args))];
     runs.create = async (...args) => {
       if (creates.left !== undefined && creates.left-- <= 0) throw new Error("the server stopped mid-launch");
       return inner.runs.create(...args);
@@ -144,7 +145,7 @@ async function world(t, { graded = 5, denied = [], tools = ["read"], computer, s
   };
   const records = async () => promotionsOf(store.learning, "agent-1");
   const read = (id) => replayView(ask(), "answer", DIGEST, id);
-  return { store: () => store, seed, gradedRuns, replayRun, said, reserve, reopen, records, read, ask, clock, gate, logs, creates };
+  return { versions, old, store: () => store, seed, gradedRuns, replayRun, said, reserve, reopen, records, read, ask, clock, gate, logs, creates };
 }
 
 test("two reads settling one replay at once write it once: a newer replay of the same revision started meanwhile stays replaying", async (t) => {
@@ -368,7 +369,7 @@ test("the check counts each successful send and excludes failed calls after the 
   assert.match(view.reason, /computer_click/);
 });
 
-test("an answered ask_person question must be included before a matching answer can serve", async t => {
+test("omitting an answered ask_person question holds a matching answer", async t => {
   const { replayRecordedFor, replayCallsOver } = await import("../dist/runner/promotion.js");
   const w = await world(t, { graded: 1 });
   const [of] = w.gradedRuns;
@@ -444,8 +445,8 @@ test("an unreadable recording holds a run whose start supplied a send tool", asy
 });
 
 // Use the real owner reservation and settle through the replay read. Each of the three answers agrees.
-async function examples(t, { tools, computer, start, calls = [], restart = false, omit }) {
-  const w = await world(t, { graded: 3, tools, computer, start });
+async function examples(t, { tools, computer, definition, start, calls = [], restart = false, omit }) {
+  const w = await world(t, { graded: 3, tools, computer, definition, start });
   const { replay } = await askReplay(w.ask(), "answer", DIGEST, 3);
   const booked = (await w.records()).at(-1);
   if (restart) {
@@ -475,18 +476,18 @@ for (const [name, grant, start] of [
   ["edit", ["edit"], privateFolder],
   ["browser", [], { defaultTools: ["browser"] }],
 ]) {
-  test(`a matched ${name} cannot stand in for a send`, async t => {
+  test(`comparison alone — a matched ${name} cannot stand in for a send`, async t => {
     const held = await examples(t, { tools: [...grant, "email_send"], start, calls: [[name]], restart: name === "write" });
     assert.equal(held.decided, "hold", held.reason);
     assert.match(held.reason, /recorded action/);
   });
-  test(`one send alongside ${name} is enough even with another action grant`, async t => {
+  test(`comparison alone — one send alongside ${name} is enough even with another action grant`, async t => {
     const view = await examples(t, { tools: [...grant, "email_send", "email_draft"], start, calls: [[name], ["email_send"]] });
     assert.equal(view.decided, "promote", view.reason);
   });
 }
 
-test("a question alone requires its own example", async t => {
+test("comparison alone — a question alone requires its own example", async t => {
   const tools = ["ask_person"];
   assert.equal((await examples(t, { tools })).decided, "hold");
   assert.equal((await examples(t, { tools, calls: [["ask_person"]] })).decided, "promote");
@@ -517,7 +518,7 @@ test("workspace reads and listings require no action example", async t => {
 });
 
 for (const name of ["read", "ls", "find", "glob", "grep", "email_read", "calendar_events"]) {
-  test(`three matched ${name} calls cannot demonstrate a send`, async t => {
+  test(`comparison alone — three matched ${name} calls cannot demonstrate a send`, async t => {
     const tools = [name, "email_send"], calls = [[name], [name], [name]];
     const view = await examples(t, { tools, start: workspace, calls });
     assert.equal(view.decided, "hold", view.reason);
@@ -526,12 +527,12 @@ for (const name of ["read", "ls", "find", "glob", "grep", "email_read", "calenda
   });
 }
 
-test("one matched send alongside file reads suffices", async t => {
+test("comparison alone — one matched send alongside file reads suffices", async t => {
   const view = await examples(t, { tools: ["read", "email_send"], start: workspace, calls: [["read"], ["read", "email_send"], ["read"]] });
   assert.equal(view.decided, "promote", view.reason);
 });
 
-test("the reservation excludes reads even when another claim settles after reopening the store", async t => {
+test("comparison alone — the reservation excludes reads even when another claim settles after reopening the store", async t => {
   const view = await examples(t, { tools: ["read", "email_send"], start: privateFolder, calls: [["read"], ["read"], ["read"]], restart: true });
   assert.equal(view.decided, "hold", view.reason);
   assert.equal(view.required.action, true);
@@ -544,9 +545,120 @@ test("email_search alone needs no example", async t => {
   assert.equal(view.required.action, false);
 });
 
-test("a read that did happen still needs replay even with a matched send", async t => {
+test("comparison alone — a read that did happen still needs replay even with a matched send", async t => {
   const tools = ["read", "email_send"];
   const view = await examples(t, { tools, start: workspace, calls: [tools], omit: "read" });
   assert.equal(view.decided, "hold");
   assert.match(view.reason, /recorded calls to read/);
+});
+
+for (const [name, definition, tools, acts] of [
+  ["no computer", { computer: { kind: "none" } }, ["web_fetch"], false],
+  ["runner place", { place: { mode: "runner" } }, ["web_fetch"], false],
+  ["send", {}, ["email_send"], true], ["runner shell", {}, ["bash"], true],
+  ["Claude Code", { harness: "claude-agent" }, [], true], ["Codex", { harness: "codex" }, [], true],
+  ["sandbox place", { place: { mode: "sandbox", box: "box" } }, [], true],
+]) test(`a read alone ${acts ? "holds" : "promotes"} a draft with ${name}`, async t => {
+  const body = definition.place ? definition : { computer: { kind: "none" }, ...definition };
+  const view = await examples(t, { tools, definition: body, calls: [["web_fetch"]] });
+  assert.equal(view.decided, acts ? "hold" : "promote", view.reason);
+  assert.equal(view.required.action, acts);
+});
+
+async function changed(t) {
+  const w = await world(t, { graded: 4 });
+  await w.store().agents.addRevision({ agentId: "agent-1", id: "current", kind: "agentic",
+    body: { instructions: "Answer briefly.", tools: ["read"], learning: { serve_after: 2 } } });
+  const ask = w.ask(), base = await ask.launchOf({ question: "Now?" });
+  const launch = { ...base.launch, caller: "token:default" };
+  for (const value of w.old.values()) value.caller = launch.caller;
+  const gate = promotionGate({ ...ask, revisionId: "current", launch, runId: "now" });
+  return { ...w, claim: () => gate({ name: "answer", workflow: JSON.stringify(FLOW) }, DIGEST),
+    current: i => w.versions.set(w.gradedRuns[i], "current"),
+    replay: inputs => askReplay({ ...ask, launchOf: async input => ({ revisionId: "current", launch: { ...launch, input } }) }, "answer", DIGEST, inputs) };
+}
+
+test("the first check waits for the current instructions and promotes on matching answers", async t => {
+  const w = await changed(t);
+  assert.equal(await w.claim(), undefined);
+  assert.deepEqual(await w.records(), []);
+  assert.equal(w.logs.filter(line => line.includes("0 of 2")).length, 1, w.logs.join("\n"));
+  w.current(2);
+  await w.claim();
+  assert.deepEqual(await w.records(), []);
+  w.current(3);
+  await w.claim();
+  const booked = (await w.records()).at(-1);
+  assert.deepEqual(booked.inputs, ["graded-3", "graded-2"]);
+  for (const [i, id] of booked.runs.entries()) {
+    w.replayRun(id, booked.inputs[i], { actions: { matched: [], missing: [] } });
+    await w.said(booked.inputs[i], FIXED());
+    await w.said(id, FIXED());
+  }
+  assert.equal((await w.read(booked.replay_id)).decided, "promote");
+  assert.ok(await w.claim());
+});
+
+for (const mode of ["claim", 2, "held"]) test(`a check selects matching definitions before limiting inputs (${mode})`, async t => {
+  const w = await changed(t);
+  if (mode === "held") await recordPromotion(w.store().learning, "agent-1", {
+    workflow: "answer", digest: DIGEST, at: "t1", decided: "hold", reason: "Held.", inputs: w.gradedRuns.toReversed(),
+  }, () => true);
+  w.current(0);
+  w.current(1);
+  if (mode === "claim") await w.claim();
+  else await w.replay(mode);
+  assert.deepEqual((await w.records()).at(-1).inputs, ["graded-1", "graded-0"]);
+});
+
+test("an owner replay without a matching answer refuses without reserving", async t => {
+  const w = await changed(t);
+  await assert.rejects(w.replay(2), /under the current definition/);
+  assert.deepEqual(await w.records(), []);
+});
+
+for (const [name, patch] of Object.entries({
+  tools: { tools_left_out: [{ tool: "read", why: "unavailable" }] },
+  instructions: { operator_system: "Answer fully." },
+  computer: { place: { mode: "sandbox", box: "box" } },
+  "unreadable tools": { tools_left_out: ["read"] },
+  "extra tools": { pane: "pi", pane_mcp_pin: { mail: { url: "https://mail.example/mcp", tools: [{ name: "send", inputSchema: {} }] } } },
+})) test(`a run whose start changes its ${name} cannot fill the window`, async t => {
+  const w = await changed(t);
+  w.current(2);
+  w.current(3);
+  Object.assign(w.old.get("graded-3"), patch);
+  await w.claim();
+  assert.deepEqual(await w.records(), []);
+});
+
+for (const conflict of [false, true]) test(`an owner replay ${conflict ? "refuses a different harness" : "uses the newest operator instructions in its actual run"}`, async t => {
+  const w = await world(t, { graded: 2 });
+  Object.assign(w.old.get("graded-1"), { operator_system: "Use metric units.", harness: conflict ? "codex" : "pi" });
+  const replay = askReplay(w.ask(), "answer", DIGEST, 2);
+  if (conflict) return assert.rejects(replay, /cannot start with the same settings/);
+  await replay;
+  const booked = (await w.records()).at(-1);
+  assert.deepEqual(booked.inputs, ["graded-1"]);
+  assert.equal((await w.store().runs.launch(booked.runs[0])).body.operator_system, "Use metric units.");
+});
+
+test("an owner replay takes settings from workflow answers and inputs from the earlier agent runs", async t => {
+  const w = await world(t, { graded: 202 }), ask = w.ask();
+  const operatorSystem = "Use metric units.";
+  for (const launch of w.old.values()) launch.operator_system = operatorSystem;
+  const { agentDigest } = await import("../dist/learn/promote.js");
+  const agent_digest = agentDigest(await w.store().agents.revision("rev-1"), { operatorSystem });
+  await recordPromotion(w.store().learning, "agent-1", { workflow: "answer", digest: DIGEST, agent_digest, commit: w.seed, at: new Date(T0).toISOString(), decided: "promote", reason: "Checked." }, () => true);
+  assert.equal(championOf(await w.records(), "answer")?.agent_digest, agent_digest);
+  const rows = await ask.store.runs.list({ agentId: "agent-1" });
+  for (const row of rows.slice(0, 200)) row.metrics = { path: "workflow", workflow: "answer", workflow_digest: DIGEST };
+  ask.store.runs.list = async ({ limit }) => rows.slice(0, limit);
+  // An owner can replay the revision once an audit holds it.
+  await recordPromotion(w.store().learning, "agent-1", { workflow: "answer", digest: DIGEST, commit: w.seed, at: new Date(T0 + 1).toISOString(), decided: "hold", reason: "Audit disagreement." }, () => true);
+  await askReplay(ask, "answer", DIGEST, 2);
+  const booked = (await w.records()).at(-1);
+  assert.deepEqual(booked.inputs, ["graded-1", "graded-0"]);
+  const launches = await Promise.all(booked.runs.map(id => w.store().runs.launch(id)));
+  assert.deepEqual(launches.map(run => [run.body.replay.of, run.body.operator_system]), [["graded-1", operatorSystem], ["graded-0", operatorSystem]]);
 });

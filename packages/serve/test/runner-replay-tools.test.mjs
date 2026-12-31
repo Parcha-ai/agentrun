@@ -80,7 +80,7 @@ function captureLines(t) {
 
 /** An agent granted the fake server's add and delete_thing (per_run: every call needs the token a run is handed), that
  *  learned `tidy`; `prior` real runs of it before, each deleting a thing (`deletes` of the one its job names). */
-async function world(t, { prior = 5, deletes = (id) => id, tools = [ADD, DELETE], workflow = flow, learning = true } = {}) {
+async function world(t, { prior = 5, deletes = (id) => id, tools = [ADD, DELETE], workflow = flow, learning = { serve_after: prior } } = {}) {
   const lines = captureLines(t);
   const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "runner-replay-tools-"));
   await serverStoreOnTarget();

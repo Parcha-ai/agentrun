@@ -245,3 +245,18 @@ test("(w) a shadow run sends no webhook of any kind and is in no run list: the h
     assert.ok(ids.includes(served) && !ids.includes(shadow.id), `${path}: ${JSON.stringify(ids)}`);
   }
 });
+
+test("both learning reads show checking until the changed instructions pass a check", async t => {
+  const { api, store, main } = await world(t, { serve_after: 2 });
+  const expect = async (state, digest) => {
+    const line = (await api("GET", "/agents/source/learning/promotions")).body.serving[0];
+    const flow = (await api("GET", "/agents/source/learning")).body.workflows[0];
+    assert.deepEqual([line.state, line.digest, line.champion?.digest ?? null, flow.status], [state, digest, digest, state]);
+  };
+  await expect("serving", DIGEST);
+  await store.agents.addRevision({ agentId: "source", id: "changed", kind: "agentic", body: { instructions: "Explain.", learning: { serve_after: 2 } } });
+  await expect("checking", null);
+  await putPromotions(store, "source", [{ workflow: "answer", digest: DIGEST, agent_digest: await currentDigest(store, "source"),
+    at: new Date().toISOString(), decided: "promote", reason: "Checked.", commit: main }]);
+  await expect("serving", DIGEST);
+});

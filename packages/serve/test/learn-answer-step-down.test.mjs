@@ -76,7 +76,7 @@ async function worldOf(t, { learning = ON, tools = ["web_fetch"], runs = 4, call
   const created = [];
   for (let i = 0; i < runs; i++) {
     const id = `own-${i}`;
-    rows.set(id, { id, state: "ended", startedAt: 1_000 + i, metrics: { path: paths[id] ?? "agent", ...(calls[id] ? { workflow_calls: calls[id] } : {}) }, archivedAt: null, disk: null });
+    rows.set(id, { id, revisionId: "rev", state: "ended", startedAt: 1_000 + i, metrics: { path: paths[id] ?? "agent", ...(calls[id] ? { workflow_calls: calls[id] } : {}) }, archivedAt: null, disk: null });
     launches.set(id, { ...AUDITABLE, input: { content: `Request ${i}` }, title: `Request ${i}` });
     if (grades[id]) await putGrade(db.learning, "a", { run: id, source: "eval", at: `t${i}`, path: "agent", ...grades[id] });
   }
@@ -120,7 +120,7 @@ async function worldOf(t, { learning = ON, tools = ["web_fetch"], runs = 4, call
     return (await gateOf(launch, extra)(flow, workflowDigest(flow)))?.workflow;
   };
   const saves = async () => (await db.learning.saves("a", { limit: 50 })).saves.length;
-  return { db, agent_digest, store, logs, created, main, text, laid, promote, gateOf, claim, saves, landed, records: () => promotionsOf(db.learning, "a") };
+  return { db, rows, agent_digest, store, logs, created, main, text, laid, promote, gateOf, claim, saves, landed, records: () => promotionsOf(db.learning, "a") };
 }
 
 const S = typeof stepDown.stepDownText === "function" ? stepDown.stepDownText(P) : undefined;
@@ -215,7 +215,7 @@ test("never where audits can't run: an agent that can call a tool that writes, a
 
 test("the fast-answer revision is checked as a promotion is, on the agent's own answers alone: never a run a workflow answered or one answered through any revision of it, unless graded", async (t) => {
   const w = await worldOf(t, {
-    runs: 6,
+    runs: 7,
     learning: { ...ON, serve_after: 6 },
     // own-1: the agent called the revision it steps down from, as its unchecked draft, and kept its answer (ungraded): it
     // would agree with itself, out. own-2: the same, graded right: in. own-3: the agent's call handed back, its own
@@ -232,7 +232,7 @@ test("the fast-answer revision is checked as a promotion is, on the agent's own 
   assert.equal(record?.decided, "replaying", w.logs.join("\n"));
   assert.deepEqual(record.step_down, { from: P_DIGEST });
   assert.deepEqual({ ...record.check }, { ...BAR, compile_after: 6 }, "the same bar a promotion's check has");
-  assert.deepEqual([...record.inputs].sort(), ["own-0", "own-2", "own-3", "own-5"]);
+  assert.deepEqual([...record.inputs].sort(), ["own-0", "own-2", "own-3", "own-5", "own-6"]);
 });
 
 test("held at its check, the promoted revision keeps serving, no recompile is asked, the folder goes back to it, and it is not stepped down again", async (t) => {
@@ -428,4 +428,17 @@ test("a step back also requires a check under the current instructions", async t
   await recordPromotion(w.db.learning, "a", { workflow: NAME, digest: P_DIGEST, at: iso(3000), decided: "promote", reason: "Earlier check.", commit: w.landed.commit }, () => true);
   await recordPromotion(w.db.learning, "a", { workflow: NAME, digest: S_DIGEST, agent_digest: w.agent_digest, at: iso(4000), decided: "promote", reason: "Checked.", commit: await w.main(), step_down: { from: P_DIGEST } }, () => true);
   assert.equal(await w.claim({ ...AUDITABLE, trigger: { id: "hook", kind: "webhook" } }), undefined);
+});
+
+test("a step-down waits for matching runs and looks past newer answers under other instructions", async t => {
+  const w = await worldOf(t, { runs: 6 });
+  await w.db.agents.addRevision({ agentId: "a", id: "other", kind: "agentic", body: { instructions: "Explain." } });
+  for (const i of [3, 4, 5]) w.rows.get(`own-${i}`).revisionId = "other";
+  await w.promote();
+  await w.claim();
+  await w.claim();
+  assert.deepEqual(w.created, []);
+  w.rows.get("own-3").revisionId = "rev";
+  await w.claim();
+  assert.deepEqual((await w.records()).at(-1).inputs, ["own-3", "own-2", "own-1", "own-0"]);
 });

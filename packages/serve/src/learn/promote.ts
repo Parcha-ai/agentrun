@@ -11,6 +11,10 @@ import { isDeepStrictEqual } from "node:util";
 import type { RunPath } from "../learning-cost.js";
 import type { FeedbackRound, OpenedRound } from "../runner/feedback-round.js";
 import type { LearningRecord, LearningRecordWrite, Settings, Store } from "../store/store.js";
+import { settingOfDefinition } from "../computer-setting.js";
+import { runRevision } from "../default-tools.js";
+import { harnessOfBody } from "../harness.js";
+import type { RunLaunch } from "../run-launch.js";
 import { answerJson } from "../answer-json.js";
 import { pathSegments } from "../learning-setting.js";
 import { isObject } from "../validate.js";
@@ -72,11 +76,18 @@ export interface ReplayScore {
 /** Change the version whenever the evidence needed to serve changes. */
 const checkedDigest = (definition: unknown, rule: number) => createHash("sha256").update(canonical({ rule, definition })).digest("hex");
 
-export function agentDigest(revision: Pick<RevisionRow, "body" | "skills" | "mcpPin">): string {
-  const body = revision.body as AgenticBody;
-  if (typeof body?.instructions !== "string") throw new Error("Missing agent instructions");
-  const { instructions, tools, toolSettings, approvals, skills, computer } = body;
-  return checkedDigest({ instructions, tools, toolSettings, approvals, skills, files: revision.skills, mcp: revision.mcpPin, computer: !!computer }, 3);
+export function agentDigest(revision: Pick<RevisionRow, "body" | "skills" | "mcpPin">, launch?: RunLaunch): string {
+  // Server defaults are outside the saved tool list. A start can remove a named tool or grant its own.
+  const { defaultTools: _, ...overrides } = launch ?? {};
+  const effective = runRevision(revision, overrides);
+  const body = effective.body as AgenticBody;
+  if (typeof body?.instructions !== "string" || launch?.existingComputer || launch?.revisionMoves?.length) throw new Error("Unknown agent definition");
+  const { instructions, tools, toolSettings, approvals, skills } = body;
+  const setting = settingOfDefinition({ place: launch?.place, ...body })?.computer;
+  const computer = setting && setting.kind !== "none" ? { kind: setting.kind,
+    surface: "surface" in setting ? setting.surface ?? "tools" : "tools", exec: "exec" in setting ? setting.exec ?? true : true } : null;
+  return checkedDigest({ instructions, tools, toolSettings, approvals, skills, files: revision.skills, mcp: effective.mcpPin, computer,
+    harness: launch?.harness ?? harnessOfBody(body), operator: launch?.operatorSystem, quotas: launch?.toolQuotas, subagents: launch?.subagents ?? body.subagents }, 4);
 }
 
 /** A connected revision binds a runtime. The start supplies the definition checked on this turn. */
@@ -480,10 +491,11 @@ export function replayingOf(records: readonly PromotionRecord[], workflow: strin
 /** What each learned workflow with a record serves, by name: `digest`, its champion's (championOf; null: none serves,
  *  the agent takes its runs), and `replaying`, the revision other than it whose check is at work (null: none). What the
  *  promotions list says beside the records (GET /agents/{id}/learning/promotions). */
-export function servingOf(records: readonly PromotionRecord[]): { workflow: string; digest: string | null; replaying: string | null }[] {
+export function servingOf(records: readonly PromotionRecord[], expected?: string): { workflow: string; digest: string | null; replaying: string | null }[] {
   const names = [...new Set(records.map((one) => one.workflow))].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
   return names.map((workflow) => {
-    const digest = championOf(records, workflow)?.digest ?? null;
+    const champion = championOf(records, workflow);
+    const digest = expected && champion?.agent_digest !== expected ? null : champion?.digest ?? null;
     return { workflow, digest, replaying: replayingOf(records, workflow, digest)[0]?.digest ?? null };
   });
 }
@@ -499,10 +511,11 @@ export type ServingState = "serving" | "checking" | "held" | "stopped";
 /** Whether the money rule stops `workflow` at `digest` from running first: runner/workflow-first.ts costStopOf over the
  *  agent's runs, the decision a run's claim reads (workflowFirstOf). */
 export type CostStop = (workflow: string, digest: string) => boolean;
-export function servingStateOf(records: readonly PromotionRecord[], workflow: string, costStop: CostStop): ServingState {
+export function servingStateOf(records: readonly PromotionRecord[], workflow: string, costStop: CostStop, expected?: string): ServingState {
   const newest = records.findLast((one) => one.workflow === workflow);
   if (newest === undefined || newest.decided === "replaying") return "checking";
   const champion = championOf(records, workflow);
+  if (champion && expected && champion.agent_digest !== expected) return "checking";
   if (champion) return costStop(workflow, champion.digest) ? "stopped" : "serving";
   return newest.decided === "hold" && (newest.check?.stopped || newest.audit?.stopped) ? "stopped" : "held";
 }
@@ -513,8 +526,8 @@ export function servingStateOf(records: readonly PromotionRecord[], workflow: st
  *  (`shown.text`: a reason, a digest, a run id). Numbers and the rest as they are. A replaying record's `launch` (a run
  *  launch: its notes, model and plane) never leaves: aggregates only; nor does a promote's `decided_save`, which the hold
  *  rule alone reads. */
-export function promotionsShown(records: readonly PromotionRecord[], shown: { readonly text: (text: string) => string; readonly name: (name: string) => string }): { promotions: PromotionRecord[]; serving: ReturnType<typeof servingOf> } {
-  return { promotions: records.map(({ launch: _, decided_save: _save, agent_digest: _agent, required: _required, ...one }) => shownDeep(one, shown) as PromotionRecord), serving: servingOf(records).map((one) => shownDeep(one, shown) as ReturnType<typeof servingOf>[number]) };
+export function promotionsShown(records: readonly PromotionRecord[], shown: { readonly text: (text: string) => string; readonly name: (name: string) => string }, expected?: string): { promotions: PromotionRecord[]; serving: ReturnType<typeof servingOf> } {
+  return { promotions: records.map(({ launch: _, decided_save: _save, agent_digest: _agent, required: _required, ...one }) => shownDeep(one, shown) as PromotionRecord), serving: servingOf(records, expected).map((one) => shownDeep(one, shown) as ReturnType<typeof servingOf>[number]) };
 }
 
 /** `value` cut as the promotions read cuts its records (promotionsShown), at any depth and under any field: a workflow's

@@ -55,7 +55,7 @@ function memorySettings() {
  *  `replaying`: a promotion record already replaying with its runs (rows given). For the challenger and deadline checks.
  *  `path`: the path each graded run took (`agent`, or `workflow`: one a learned workflow answered alone). Its runs list
  *  newest first (a check's inputs, runner/promotion.ts checkInputs), and its revision's definition says `learning`. */
-async function replayStoreOf({ graded = 6, rows: given = [], records = [], newest, champion, raced = [], creating, path = "agent", learning: setting = true, sourceBinding, denied = [] } = {}) {
+async function replayStoreOf({ graded = 6, rows: given = [], records = [], newest, champion, raced = [], creating, path = "agent", learning: setting = { serve_after: graded || 6 }, sourceBinding, denied = [] } = {}) {
   const learning = learningRowsOf();
   const rows = new Map(given.map((row) => [row.id, row]));
   const launches = new Map(given.filter((row) => row.launch).map((row) => [row.id, row.launch]));
@@ -76,9 +76,9 @@ async function replayStoreOf({ graded = 6, rows: given = [], records = [], newes
     settings: memorySettings(),
     runs: {
       // Each row is agent a's unless it names its own agent, as a given row may.
-      get: async (id) => (rows.has(id) ? { agentId: "a", ...rows.get(id) } : undefined),
+      get: async (id) => (rows.has(id) ? { agentId: "a", revisionId: "rev", ...rows.get(id) } : undefined),
       // Newest first, the agent's own, filtered and limited as the store's list is.
-      list: async ({ agentId, state, archived, limit } = {}) => [...rows.values()].reverse().map((row) => ({ agentId: "a", outcome: null, importedFrom: null, ...row }))
+      list: async ({ agentId, state, archived, limit } = {}) => [...rows.values()].reverse().map((row) => ({ agentId: "a", revisionId: "rev", outcome: null, importedFrom: null, ...row }))
         .filter((row) => (agentId === undefined || row.agentId === agentId) && (state === undefined || row.state === state) && (archived === undefined || ((row.archivedAt ?? null) !== null) === archived)).slice(0, limit),
       launch: async (id) => (launches.has(id) ? { runId: id, body: launchBody(launches.get(id)), sealed: null } : Promise.reject(new Error(`no run ${id}`))),
       // A run id is the row's key: a second create under it is refused, as the store's primary key does. `raced`: ids
@@ -127,7 +127,7 @@ test("two revisions claimed at once: one challenger reserved, one set of replay 
 test("a check passes over the inputs of runs whose start denied tools", async () => {
   const flow = flowOf();
   const digest = workflowDigest({ workflow: flow });
-  const open = await replayStoreOf({ newest: digest, denied: [0, 2] });
+  const open = await replayStoreOf({ newest: digest, learning: { serve_after: 4 }, denied: [0, 2] });
   assert.equal(await open.gateOf()({ name: "answer", workflow: flow }, digest), undefined);
   const [record] = (await promotionsOf(open.learning, "a")).filter((one) => one.decided === "replaying");
   assert.deepEqual([...record.inputs].sort(), ["graded-1", "graded-3", "graded-4", "graded-5"], "graded-0 and graded-2 denied tools at their start");
@@ -138,7 +138,7 @@ test("a check passes over the inputs of runs whose start denied tools", async ()
 test("a check passes over the inputs of runs that hold where a person is, and of those it can't tell of", async () => {
   const flow = flowOf();
   const digest = workflowDigest({ workflow: flow });
-  const { learning, created, gateOf, store } = await replayStoreOf({ newest: digest });
+  const { learning, created, gateOf, store } = await replayStoreOf({ newest: digest, learning: { serve_after: 4 } });
   await store.settings.putIfAbsent("run_holds_place:graded-1", true);
   store.commands = async (id) => (id === "graded-4" ? Promise.reject(new Error("unreadable")) : []);
   assert.equal(await gateOf()({ name: "answer", workflow: flow }, digest), undefined);
@@ -261,17 +261,14 @@ test("a revision with no record that is not the agent's newest starts no check",
 });
 
 // A check's label is the agent's own recorded answer: a run a learned workflow answered alone (path workflow) has none
-// of the agent's, so it is never a check input. With only those, the check has nothing to run on: it is never promoted
-// unchecked (review on #3032: the no-input promotion raced a newer revision's check), it stops, its record naming why;
-// with the agent's own runs, each is an input.
+// of the agent's, so it is never a check input. With only those, the check waits.
 test("runs a workflow answered alone are no check input; the agent's own completed runs each get a check run", async () => {
   const text = flowOf();
   const digest = workflowDigest({ workflow: text });
   const served = await replayStoreOf({ path: "workflow" });
   assert.equal(await served.gateOf()({ name: "answer", workflow: text }, digest), undefined, "nothing to check it on: it never serves");
-  const stopped = (await promotionsOf(served.learning, "a")).at(-1);
-  assert.deepEqual([stopped.decided, stopped.check?.n, stopped.check?.stopped, served.created], ["hold", 0, true, []], `${JSON.stringify(stopped)}\n${served.logs.join("\n")}`);
-  assert.equal(stopped.reason, "nothing to check it on: the agent has no completed run of its own to check it against. It is not promoted, and it stops: nothing compiles again until a correction or compile_after new runs of the agent's own restart it");
+  assert.deepEqual([await promotionsOf(served.learning, "a"), served.created], [[], []]);
+  assert.ok(served.logs.some(line => line.includes("0 of 6")));
   const { learning, created, logs, gateOf } = await replayStoreOf({ path: "agent" });
   assert.equal(await gateOf()({ name: "answer", workflow: text }, digest), undefined, "it does not serve while it is checked");
   const record = (await promotionsOf(learning, "a")).at(-1);
@@ -658,7 +655,7 @@ test("a claim reserves read exclusions with its own grants before launching any 
   for (const send of [false, true]) {
     const tools = ["read", "email_read", "calendar_events", "email_search", "ls", ...(send ? ["email_send"] : [])];
     const w = await replayStoreOf({ newest: digest });
-    w.store.agents.revision = async id => ({ id, body: { instructions: "Answer.", tools, learning: true } });
+    w.store.agents.revision = async id => ({ id, body: { instructions: "Answer.", tools, learning: { serve_after: 6 } } });
     const create = w.store.runs.create;
     const seen = [];
     w.store.runs.create = async (...args) => {
@@ -673,4 +670,34 @@ test("a claim reserves read exclusions with its own grants before launching any 
       for (const name of tools) assert.equal(required.excluded.includes(name), name !== "email_send", name);
     }
   }
+});
+
+for (const [name, before, after, recheck] of [
+  ["browser to desktop", { kind: "browser" }, { kind: "desktop" }, true],
+  ["exec", { kind: "desktop", exec: true }, { kind: "desktop", exec: false }, true],
+  ["surface", { kind: "phone" }, { kind: "phone", surface: "code" }, true],
+  ["explicit defaults", { kind: "desktop" }, { kind: "desktop", exec: true, surface: "tools", provider: "other", record: true }, false],
+  ["no computer", undefined, { kind: "none" }, false],
+]) test(`computer definition governs rechecking for ${name}`, async () => {
+  const flow = { name: "answer", workflow: flowOf() }, digest = workflowDigest(flow);
+  const def = computer => ({ body: { instructions: "Answer.", computer, learning: { serve_after: 1 } } });
+  const w = await replayStoreOf({ graded: 1, records: [{ workflow: flow.name, digest, at: new Date(0).toISOString(),
+    decided: "promote", reason: "Checked.", agent_digest: agentDigest(def(before)) }] });
+  w.store.agents.revision = async () => def(after);
+  assert.equal(!!await w.gateOf()(flow, digest), !recheck);
+  assert.equal(w.created.length, Number(recheck));
+});
+
+for (const kind of ["other revision", "other operator instructions", "workflow answers"]) test(`a first check limits launches past ${kind}`, async () => {
+  const served = kind === "workflow answers", w = await replayStoreOf({ graded: served ? 302 : 300, learning: { serve_after: 2 } });
+  const flow = { name: "answer", workflow: flowOf() }, { launch } = w.store.runs;
+  let reads = 0;
+  w.store.agents.revision = async id => ({ id, body: { instructions: id, learning: { serve_after: 2 } } });
+  w.store.runs.launch = id => { reads++; return launch(id); };
+  if (served) for (const row of [...w.rows.values()].slice(2)) row.metrics.path = "workflow";
+  if (kind === "other operator instructions") for (const launch of w.launches.values()) launch.operatorSystem = "Use metric units.";
+  assert.equal(await w.gateOf(Date.now, kind === "other revision" ? "current" : "rev")(flow, workflowDigest(flow)), undefined);
+  const records = await promotionsOf(w.learning, "a");
+  if (served) assert.deepEqual([records[0]?.inputs, w.created.length], [["graded-1", "graded-0"], 2]);
+  else assert.deepEqual([reads, w.created, records], [kind === "other revision" ? 0 : 200, [], []]);
 });

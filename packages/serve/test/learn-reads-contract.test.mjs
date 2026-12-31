@@ -275,7 +275,7 @@ async function ledger(t, seen) {
   await ended("ledger", "run-01", 1, 1, { path: "agent" });
   await ended("ledger", "run-02", 2, 1.3, { path: "agent" }, { rows: await compileRound("run-02", "ledger", at(2), { kept: true }) });
   for (const [id, minute] of [["replay-1", 3], ["replay-2", 4]]) await ended("ledger", id, minute, 0.3, { path: "replay", workflow: "answer", workflow_digest: DIGEST, replay: { of: "run-01", outcome: "answered" } }, { launch: { ...body, replay: { of: "run-01", workflow: "answer", digest: DIGEST } } });
-  assert.equal((await decided(store, "ledger", "answer", DIGEST, { answer: 42, now: at(5) })).decided, "promote");
+  assert.equal((await decided(store, "ledger", "answer", DIGEST, { answer: 42, now: at(5), extra: { agent_digest: await currentDigest(store, "ledger") } })).decided, "promote");
   for (let i = 0; i < 20; i++) await ended("ledger", `served-${String(i + 1).padStart(2, "0")}`, 6 + i, 0.1, servedBy);
   assert.equal((await decided(store, "ledger", "second", await digestOf("second"), { answer: 41, now: at(30) })).decided, "hold");
   await ended("ledger", "run-03", 31, 1, { path: "agent" }, { rows: await compileRound("run-03", "ledger", at(31), { kept: false }) });
