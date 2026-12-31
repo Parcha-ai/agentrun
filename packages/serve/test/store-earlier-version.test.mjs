@@ -96,6 +96,13 @@ for (const [what, make, named] of SHAPES) {
   });
 }
 
+test("once this version's store is set up, a file an agent wrote among its runs is the agent's, and the server starts", async (t) => {
+  const dir = dataDir(t);
+  await (await openSqliteStore({ dataDir: dir, role: "server" })).close();
+  sqlite(join(dir, "disk", "agents", "a1", "runs", "run-1", "run.sqlite"));
+  await (await openSqliteStore({ dataDir: dir, role: "server" })).close();
+});
+
 test("a disk mounted as the data directory opens though its lost+found is root's and closed, and an earlier version's file beside it is still found", async (t) => {
   const dir = dataDir(t);
   const lost = join(dir, "lost+found");

@@ -480,7 +480,10 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
   // What was said of the cap a woken run waits at: said once, however often it is dialed, and to each turn typed meanwhile.
   let atCap;
   let wake;
-  let live = [];
+  const live = [];
+  const resumeWaiting = () => {
+    for (const { resolve } of live.splice(0)) resolve();
+  };
   // The turns that wait for it, by their first words: for the one who closes the terminal first.
   const held = new Map();
   // The turns the run refused because it is ending, and the line that still stood `endingMs` after such a refusal: a turn
@@ -791,7 +794,7 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
       started = true;
       paused = false;
       atCap = away = unsure = undefined;
-      for (const resolve of live.splice(0)) resolve();
+      resumeWaiting();
       return settleFirst.resolve();
     }
     if (isObject(frame.message)) {
@@ -928,7 +931,7 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
     away = { ...now, end: now.end ?? away?.end, asks, words };
     // Paused before, and gone on without this terminal: what was typed for the wake is answered by what the run is now.
     paused = false;
-    if (words) for (const resolve of live.splice(0)) resolve();
+    if (words) resumeWaiting();
     await (now.ended ? untilWoken() : new Promise((resolve) => setTimeout(resolve, awayMs)));
   };
 
@@ -949,7 +952,7 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
           if (waits && waits !== atCap) note(`agentrun: the run ${waits}`);
           atCap = waits;
           // A turn that waits for the wake is answered now: no session comes before the cap is raised.
-          if (atCap) for (const resolve of live.splice(0)) resolve();
+          if (atCap) resumeWaiting();
           // A stale wake can find the run still paused. Otherwise retry while the session starts,
           // or at once for a turn typed here. Only a waiting turn asks to wake the run.
           if (live.length || (!now.paused && !waits)) {
@@ -1048,6 +1051,14 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
       let cutBefore;
       if (payload.request?.subtype === "interrupt") {
         typings += 1;
+        // Before the first send, Esc can settle the waiting POST here. A retry may already be at the run.
+        const at = live.findIndex((one) => one.unsent);
+        if (at !== -1) {
+          const [{ resolve }] = live.splice(at, 1);
+          resolve("agentrun: your message was not sent: you stopped it before the run was back");
+          push({ type: "control_response", response: { subtype: "success", request_id: payload.request_id } });
+          return undefined;
+        }
         // Each is of one thing: the turn, then the messages behind it one by one.
         const of = (works || joined) && !stopping ? undefined : nextUp();
         if (of !== undefined) unbegun.set(of, payload.request_id);
@@ -1134,16 +1145,24 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
       // `takesAgain` false: the line closed during that wait, and the next history says whether it may still go.
       const late = () => ending.has(payload) && stands !== undefined && stands === socket && !paused && !away;
       if ((busy === undefined || !takesAgain) && !late()) {
-        do await new Promise((resolve) => {
-          live.push(resolve);
-          // An end can take its time (a last save, a computer its owner still holds), the line up meanwhile.
-          if (ending.has(payload)) setTimeout(() => {
-            if (!live.includes(resolve) || paused || away || socket?.readyState !== 1) return;
-            stands = socket;
-            for (const one of live.splice(0)) one();
-          }, endingMs).unref();
-        });
-        while (!shut && !paused && away && !away.words);
+        do {
+          const refusal = await new Promise((resolve) => {
+            const entry = { resolve, unsent: !again && !ending.has(payload) };
+            live.push(entry);
+            // An end can take its time (a last save, a computer its owner still holds), the line up meanwhile.
+            if (ending.has(payload)) setTimeout(() => {
+              if (!live.includes(entry) || paused || away || socket?.readyState !== 1) return;
+              stands = socket;
+              resumeWaiting();
+            }, endingMs).unref();
+          });
+          if (refusal) {
+            held.delete(payload);
+            typedAt.delete(payload.uuid);
+            if (question && marks.get(payload)?.at === question.at) question.open = true;
+            return refusal;
+          }
+        } while (!shut && !paused && away && !away.words);
       }
       while (keeping) await keeping;
       if (shut) return "agentrun: closed";
@@ -1240,7 +1259,7 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
       answered = undefined;
       // Not taken, its question stands for the next message, unless the run is past it.
       if (!moved && was.at && question?.at === was.at) question.open = true;
-      for (const resolve of live.splice(0)) resolve();
+      resumeWaiting();
       return `agentrun: ${refused ?? (sent.asks ? ASKS_NOW : `your message was not sent${again ? " a second time: the run has gone on meanwhile, maybe with it" : ": the run has gone on meanwhile, or could not be read"}. See where it is now, then send it again`)}`;
     }
     if (id) typed.set(id, firstWords(payload.message?.content));
@@ -1453,7 +1472,7 @@ export async function startClaudeShim({ runId, attach, started: startedOn, log =
     clearTimeout(settling);
     clearTimeout(naming);
     wake?.(false);
-    for (const resolve of live.splice(0)) resolve();
+    resumeWaiting();
     for (const settle of acks.values()) settle({ error: { message: "agentrun: closed" } });
     try {
       socket?.close(1000);

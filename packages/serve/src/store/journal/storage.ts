@@ -47,7 +47,7 @@ import { wakeCommands } from "../command-wake.js";
 import { FINAL_SQL, isFinalRunState } from "../run-states.js";
 import { PI_TABLE as T } from "../schema.js";
 import { type Dialect, settledBody, SQLITE } from "../dialect.js";
-import { FOLDER_SYNC_FAILED } from "../../timeline/timeline.js";
+import { FOLDER_SYNC_FAILED, FOLDER_SYNC_LANDED } from "../../timeline/timeline.js";
 import { lightMaxOf, lightRecord } from "./light-record.js";
 import { isStateHead, stateStub, withoutStateColumn } from "./state-record.js";
 import type { StoreConnection, Tx } from "../sqlite/connection.js";
@@ -156,7 +156,21 @@ export type CopyLostNote = { readonly words: string; readonly code: string; read
  *  run reopened, claimed again or purged since takes nothing. The run's row keeps its state, end, cost and metrics, and no
  *  ledger is written; only its listing mark moves, as with every commit. False: refused, nothing written. */
 export async function writeCopyLostAfterEnd(tx: SqliteExecutor & { readonly dialect: Dialect }, claim: { readonly runId: string; readonly epoch: number }, note: CopyLostNote): Promise<boolean> {
-  const { runId, epoch } = claim;
+  const { words, code, timed_out, deadline_ms, provider, at, left_out } = note;
+  return writeAfterEnd(tx, claim, { kind: FOLDER_SYNC_FAILED, data: { words, code, timed_out, deadline_ms, provider, at, ...(left_out === undefined ? {} : { left_out }) } });
+}
+
+/** That such a run's folder is saved now, out of the same `computer` (FOLDER_SYNC_LANDED). */
+export type FolderSavedNote = { readonly words: string; readonly computer: string; readonly at: number };
+
+/** Takes that note back, by the same rule: only while the run stands at the end `claim` wrote. `left`: what no save can take
+ *  of it, said anew in the same commit. */
+export async function writeFolderSavedAfterEnd(tx: SqliteExecutor & { readonly dialect: Dialect }, claim: { readonly runId: string; readonly epoch: number }, note: FolderSavedNote, left?: CopyLostNote): Promise<boolean> {
+  const { words, computer, at } = note;
+  return (await writeAfterEnd(tx, claim, { kind: FOLDER_SYNC_LANDED, data: { words, computer, at } })) && (left === undefined || writeCopyLostAfterEnd(tx, claim, left));
+}
+
+async function writeAfterEnd(tx: SqliteExecutor & { readonly dialect: Dialect }, { runId, epoch }: { readonly runId: string; readonly epoch: number }, entry: { readonly kind: string; readonly data: Record<string, JsonValue> }): Promise<boolean> {
   // A commit's own lock order: the run's row, then its journal's key.
   await tx.run(`SELECT 1 FROM runs WHERE id = ?${tx.dialect.shareLock}`, runId);
   await tx.dialect.lockKey(tx as never, `journal:${runId}`);
@@ -165,12 +179,11 @@ export async function writeCopyLostAfterEnd(tx: SqliteExecutor & { readonly dial
   if (!metadata) return false;
   const id = Number(metadata.next_id);
   const seq = Number(metadata.next_seq);
-  const { words, code, timed_out, deadline_ms, provider, at, left_out } = note;
   await tx.run(`INSERT INTO ${T.recordIds} (run_id, id, record_type) VALUES (?, ?, ?)`, runId, id, "entry");
   await tx.run(`INSERT INTO ${T.entries} (run_id, id, conversation_id, head, commit_seq, record) VALUES (?, ?, ?, ?, ?, ?)`, runId, id, ROOT_CONVERSATION, null, seq,
-    encodeJson({ id, conversationId: ROOT_CONVERSATION, kind: FOLDER_SYNC_FAILED, data: { words, code, timed_out, deadline_ms, provider, at, ...(left_out === undefined ? {} : { left_out }) } }));
+    encodeJson({ id, conversationId: ROOT_CONVERSATION, ...entry }));
   await tx.run(`UPDATE ${T.metadata} SET next_id = ?, next_seq = ? WHERE run_id = ?`, String(id + 1), seq + 1, runId);
-  await markFolderUnsaved(tx, runId, at);
+  if (entry.kind === FOLDER_SYNC_FAILED) await markFolderUnsaved(tx, runId, Number(entry.data.at));
   await tx.run("UPDATE runs SET list_mark = list_mark + 1 WHERE id = ?", runId);
   return true;
 }

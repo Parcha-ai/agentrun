@@ -56,6 +56,9 @@ host's input entry. It sends no other attribution details. Older clients can ign
 and a message sent with an API key have no such field.
 While a message waits for its turn, `queue_update` shows it without its origin.
 
+When the frame's `error` says the conversation could not be read, `agentrun pi` attaches again by itself, up to three
+times in a row, with what is on the screen left there, and only then says so.
+
 `agentrun pi` shows the full text of these inputs in dim type under "agentrun: this came in through a trigger:"
 or "agentrun: the server wrote this:". They stay out of the person's message boxes and up-arrow history.
 They never confirm delivery of a person's message with the same words.
@@ -129,6 +132,8 @@ A sandbox pi run with nothing to do for 10 minutes, a terminal open or not yet l
 
 - `agentrun pi` stays open and says "paused, press Enter to wake it". Enter wakes the run with the same conversation.
   Text typed there is sent once the run is back.
+- Esc takes a message that still waits for the run back into the editor, unsent, once no turn and no sent message is
+  left to stop; a wake already begun goes on.
 - A message from the console, the API or a trigger wakes it too.
 - So does a wake the run set on itself, while its read says `takes_wakes: true` (its last turn completed).
 - A terminal that reconnects by itself does not wake it. Only a person's action does.
