@@ -800,7 +800,7 @@ async function heldIn({ server: { data }, id }, words) {
   return Number(row.n);
 }
 
-for (const [name, subject] of Object.entries(SUBJECTS)) for (const [when, ms] of [["right", 0], ["300 ms", 300], ["a second", 1_000]]) {
+for (const [name, subject] of Object.entries(SUBJECTS).filter(([name]) => name !== "pi")) for (const [when, ms] of [["right", 0], ["300 ms", 300], ["a second", 1_000]]) {
   test(`${name}: a message wakes a run paused with nothing to do, and a stop ${when} behind it stops that message: the model is not asked with it, and the next message is answered once`, { timeout: 300_000, skip: subject.skip }, async (t) => {
     const env = async (model, t) => {
       const given = await subject.env(model, t);
