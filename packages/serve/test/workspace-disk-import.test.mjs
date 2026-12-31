@@ -1723,6 +1723,27 @@ test("a deleted run leaves no copy, and its neighbour's stay", async (t) => {
   assert.deepEqual(await copiesOf(store, run), []);
 });
 
+for (const again of ["move", "another"]) {
+  test(`a run's copy with no row is on record once the import runs again as ${again === "move" ? "the same move" : "a new one"}, which writes no file, and the run's delete then removes both copies`, async (t) => {
+    const { run, neighbour, store, dest, remove, noFolder, copy } = await copied(t);
+    const [{ key, value: before }] = await store.settings.all({ prefix: `run_folder_copy:${run}:` });
+    await store.settings.remove(key);
+    assert.deepEqual(await copiesOf(store, run), []);
+    const file = join(dest, `runs/${run}/work/a/out.txt`);
+    const { ino, ctimeMs } = lstatSync(file);
+    const reply = await copy(run, { move_id: again });
+    assert.equal(reply.status, 200, reply.text);
+    assert.deepEqual([reply.body.written, reply.body.done, reply.body.same], [0, true, true], reply.text);
+    assert.deepEqual([lstatSync(file).ino, lstatSync(file).ctimeMs], [ino, ctimeMs]);
+    assert.deepEqual((await copiesOf(store, run)).map((row) => ({ ...row, page: "" })), [{ ...before, page: "" }]);
+    const done = await remove(`/v2/runs/${run}`);
+    assert.equal(done.status, 204, done.text);
+    noFolder(run);
+    assert.deepEqual(await copiesOf(store, run), []);
+    assert.equal(existsSync(join(dest, `runs/${neighbour}/work/a/out.txt`)), true);
+  });
+}
+
 test("a preview and a part that is no run keep no row of a copy", async (t) => {
   const { store, run, put, src, send, reserve } = await folders(t);
   await reserve();
