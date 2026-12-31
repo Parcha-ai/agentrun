@@ -2234,8 +2234,7 @@ passes the binding's conformance cases (below) needs no change here.
   work. E2B's says `prepareImage` as well, and it answers our public box template by name
   (`<publisher>/agentrun-archil-<recipe hash>`, which the release builds and makes public), with no call, so an E2B
   sandbox and desktop are ready once the key works; the desktop mounts the folder too (it has files and exec). Docker's
-  sandbox is refused, since it cannot mount the disk. Daytona's is refused on Daytona's hosted cloud, where Archil's
-  client hangs on its sandboxes. On a self-hosted Daytona target whose sandboxes reach Archil through an Archil egress
+  sandbox is refused, since it cannot mount the disk. Daytona uses a synced folder by default. On a self-hosted Daytona target whose sandboxes reach Archil through an Archil egress
   relay, save the relay's address as `DAYTONA_ARCHIL_EGRESS` (Settings → Computers, beside `DAYTONA_API_KEY`) and name
   a snapshot of `box/Dockerfile` in `AGENTRUN_DAYTONA_SNAPSHOT` (below): the Daytona sandbox then mounts the run's
   folder and is ready. With the relay but no snapshot named, it is refused, saying to name one. A boxd sandbox takes no

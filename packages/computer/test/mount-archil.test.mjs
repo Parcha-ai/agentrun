@@ -1056,3 +1056,216 @@ test("syncingClient: once saveFailed fires, a call makes no save and one waiting
 	later.abort();
 	assert.deepEqual(await waiting, answer);
 });
+
+const { folder: _folder, ...base } = MOUNT;
+const shared = { ...base, shared: true, cwd: "agents/a1", hidden: [".private"], readOnly: ["desk"] };
+
+test("a shared disk needs its agent cwd, distinct top-level names and claim labels, never a folder or view", () => {
+	assert.deepEqual(archilRefusals({ ...SPEC, mount: shared }), []);
+	assert.deepEqual(computer.checkMount(shared, ["archil"]), []);
+	for (const change of [{ cwd: undefined }, { cwd: "agents/.." }, { cwd: "agents/a/b" }, { folder: MOUNT.folder },
+		{ view: false }, { viewToken: TOKEN }, { hidden: ["../x"] }, { hidden: [".."] }, { hidden: ["repos"] },
+		{ readOnly: ["agents"] }, { readOnly: [".private"] }, { readOnly: "x" }]) {
+		const mount = { ...shared, ...change };
+		const refused = archilRefusals({ ...SPEC, mount });
+		assert.ok(refused.length);
+		assert.ok(computer.checkMount(mount, ["archil"]).length);
+		noToken(refused, "refusal");
+	}
+	assert.deepEqual(archilRefusals({ ...SPEC, mount: shared, labels: {} }).map(r => r.field), ["labels", "labels"]);
+});
+
+test("whole disk and folder labels and mount tables cannot stand in for each other", () => {
+	const labels = { ...LABELS, ...archilLabels(shared) };
+	const { token, ...source } = shared;
+	noToken(labels, "labels");
+	assert.deepEqual(recordedMount(labels), source);
+	for (const extra of [{ agent: "a1" }, { folder: MOUNT.folder }, { cwd: "../x" }, { hidden: [".."] }, { token }, { view: true }]) {
+		assert.equal(recordedMount({ ...labels, [MOUNT_LABEL]: JSON.stringify({ ...source, ...extra }) }), undefined);
+	}
+	const want = { ...source, epoch: 3, exclusive: false };
+	assert.deepEqual(computer.readBackOf(shared, 3), want);
+	const table = [`${base.disk}[${base.region}] /workspace fuse.archil rw,nosuid,nodev`,
+		...["repos", "desk"].map(n => `${base.disk} /workspace/${n} fuse.archil ro,nosuid,nodev`),
+		"agentrun-hidden /workspace/.private tmpfs ro,nosuid,nodev,mode=700"].join("\n");
+	const read = (mounts, recorded = source) => archilReadBack({ mounts, epoch: 3, served: true, recorded });
+	assert.deepEqual(read(table), want);
+	for (const bad of [table.replace("repos", "else"), table.replace("ro,", "rw,"), table.replace("nodev", "dev"), table.replace("private", "visible"), table.replace(base.disk, "another"), table + "\n" + table]) {
+		assert.ok(computer.mountDrift(want, read(bad)).length);
+	}
+	const exclusive = computer.readBackOf(MOUNT, 3);
+	assert.ok(computer.mountDrift(exclusive, read(table, exclusive)).length);
+	assert.ok(computer.mountDrift(want, read(`${base.disk}:/${MOUNT.folder} /workspace fuse.archil rw`)).length);
+});
+
+test("share goes directly to serve without takeover or force, even on a held error", async () => {
+	for (const exitCode of [0, 4]) {
+		const root = fakeRoot({ share: { exitCode, output: "held by another client " + TOKEN } });
+		const answer = await archilMount({ root, mount: shared, self: { id: "one" }, timeoutMs: 1000,
+			releaseOlder: () => assert.fail("no takeover"), egress: archilEgressOf("192.0.2.40:18100:42050") });
+		assert.equal(answer.ok, exitCode === 0);
+		assert.deepEqual(root.verbs(), exitCode ? ["preflight", "share"] : ["preflight", "share", "serve"]);
+		assert.deepEqual(root.calls[1].argv, [ARCHIL_HELPER, "share", base.disk, base.region, shared.cwd, "readOnly=desk", "hidden=.private", "egress=192.0.2.40:18100:42050"]);
+		assert.equal(root.calls[1].stdin, TOKEN + "\n");
+		noToken(answer, "share result");
+	}
+});
+
+test("a conflicting create in flight reports a different Archil mount without either credential", async () => {
+	const { specDiffer } = await import("../dist/create-requests.js");
+	for (const mount of [MOUNT, shared]) {
+		const diff = specDiffer({ ...SPEC, mount }, { ...SPEC, mount: { ...mount, token: VIEW_TOKEN } });
+		assert.match(diff.join(" "), /mount/);
+		noToken(diff, "in-flight mismatch");
+	}
+});
+
+test("a failed shared serve lets go, and invalid shared specs run no preflight", async () => {
+	const root = fakeRoot({ serve: { exitCode: 4, output: "failed" } });
+	const attempt = mount => archilMount({ mount, root, timeoutMs: 1000, releaseOlder: () => assert.fail() });
+	for (const mount of [{ ...shared, cwd: undefined }, { ...shared, folder: MOUNT.folder }]) {
+		assert.equal((await attempt(mount)).ok, false);
+		assert.deepEqual(root.calls, []);
+	}
+	assert.equal((await attempt(shared)).ok, false);
+	assert.deepEqual(root.verbs(), ["preflight", "share", "serve", "checkin"]);
+});
+
+test("a lost disk supersedes nonzero exit and sync errors, a failed read keeps its own code", async () => {
+	const { sharedCommands } = await import("../dist/mount-archil.js");
+	const lines = [`${base.disk} /workspace fuse.archil rw,nodev,nosuid`, `${base.disk} /workspace/repos fuse.archil ro,nodev,nosuid`].join("\n");
+	for (const command of [ok({ exitCode: 7 }), fail("refused", "sync failed")]) {
+		let before = true;
+		const client = sharedCommands({ async call(method) {
+			if (method === "files.read") return ok({ data: Buffer.from(before ? lines : "").toString("base64"), eof: true });
+			before = false;
+			return command;
+		} }, { ...base, shared: true, cwd: "agents/a1" });
+		const result = await client.call("exec.run", { argv: ["false"] });
+		assert.match(result.error.message, /may be missing/);
+	}
+	const client = sharedCommands({ call: async () => fail("timeout", "cannot read") }, shared);
+	assert.equal((await client.call("exec.run", { argv: ["false"] })).error.code, "timeout");
+});
+
+async function checkedClient() {
+	const { sharedCommands } = await import("../dist/mount-archil.js");
+	const lines = [base.disk + " /workspace fuse.archil rw,nodev,nosuid", base.disk + " /workspace/repos fuse.archil ro,nodev,nosuid"].join("\n");
+	const box = { looks: 0, mounted: true, answer: ok({}) };
+	box.client = sharedCommands({ async call(method, params) {
+		if (method !== "files.read" || params.path !== "/proc/self/mounts") return box.answer;
+		box.looks++;
+		return ok({ data: Buffer.from(box.mounted ? lines : "").toString("base64"), eof: true });
+	} }, { ...base, shared: true, cwd: "agents/a1" });
+	return box;
+}
+
+for (const method of ["files.read", "files.write", "files.list"]) {
+	test(method + " checks a shared disk exactly once on failure and never on success", async () => {
+		const box = await checkedClient();
+		const call = () => box.client.call(method, { path: "/workspace/agents/a1/file" });
+		assert.equal(await call(), box.answer);
+		assert.equal(box.looks, 0);
+		box.answer = fail("not_found", "no file");
+		assert.equal(await call(), box.answer);
+		box.mounted = false;
+		const lost = await call();
+		assert.equal(lost.error.code, "stale");
+		assert.match(lost.error.message, /disk is not mounted/);
+		assert.equal(box.looks, 2);
+	});
+}
+
+test("a long process checks its shared disk at start and on end or error, never on intermediate reads or waits", async () => {
+	const box = await checkedClient();
+	const call = method => box.client.call(method, { id: "p1" });
+	await call("process.start");
+	assert.equal(box.looks, 1);
+	box.answer = ok({ exited: false, running: true });
+	for (let i = 0; i < 100; i++) await call("process.read");
+	await call("process.wait");
+	assert.equal(box.looks, 1);
+	box.answer = ok({ exited: true, running: false });
+	await call("process.read");
+	assert.equal(box.looks, 2);
+	await call("process.wait");
+	assert.equal(box.looks, 3);
+	box.answer = fail("timeout", "no answer");
+	assert.equal(await call("process.read"), box.answer);
+	assert.equal(box.looks, 4);
+	box.mounted = false;
+	assert.match((await call("process.read")).error.message, /may be missing/);
+	assert.equal(box.looks, 5);
+});
+
+test("shared lifecycle release delegates the final sync to the helper after programs end", async () => {
+	const root = fakeRoot();
+	const client = { call: () => assert.fail("nothing syncs before the programs end") };
+	assert.deepEqual(await archilRelease({ root, client, shared: true, timeoutMs: 1000 }), ok(undefined));
+	assert.deepEqual(root.calls.map(c => c.argv), [[ARCHIL_HELPER, "checkin", "end"]]);
+});
+
+test("explicit remount reports ended background programs once, with no helper output forwarded", async () => {
+	const SELF = { id: "c", name: "c" };
+	const root = fakeRoot({ share: { exitCode: 0, output: "Background programs were ended.\n" + TOKEN } });
+	const notes = [];
+	const result = await archilMount({ root, mount: shared, self: SELF, remount: true, onNote: note => notes.push(note), timeoutMs: 1000 });
+	assert.equal(result.ok, true);
+	assert.equal(root.calls[1].argv.at(-1), "restart");
+	assert.deepEqual(notes, [{ computer: SELF.name, note: "Background programs were ended." }]);
+});
+
+test("on a host that can sleep, a sleep that ended programs before sync failed reports the note once and the sync error separately", async () => {
+	const root = fakeRoot({ checkin: { exitCode: 4, output: "Background programs were ended.\nshared disk sync failed" } });
+	const notes = [];
+	const result = await archilRelease({ root, shared: true, timeoutMs: 1000, onNote: note => notes.push(note) });
+	assert.deepEqual(notes, ["Background programs were ended."]);
+	assert.match(result.error.message, /shared disk sync failed/);
+	assert.doesNotMatch(result.error.message, /Background programs/);
+});
+
+test("a shared disk reads back from its table even when sync failed", () => {
+	const { token, ...recorded } = { ...base, shared: true, cwd: "agents/a1" };
+	const mounts = [base.disk + " /workspace fuse.archil rw,nodev,nosuid", base.disk + " /workspace/repos fuse.archil ro,nodev,nosuid"].join("\n");
+	assert.deepEqual(archilReadBack({ mounts, recorded, served: false, epoch: 3 }), { ...recorded, epoch: 3, exclusive: false });
+});
+
+for (const stage of ["before", "cancel before", "after", "after abort", "after timeout", "file failure"]) {
+	test(`a hung shared mount read is bounded (${stage})`, async t => {
+		const { sharedCommands } = await import("../dist/mount-archil.js");
+		const stop = new AbortController();
+		const after = stage.startsWith("after");
+		const file = stage === "file failure";
+		let calls = 0;
+		let readSignal;
+		const client = sharedCommands({ async call(method, params, options) {
+			if (method !== "files.read") {
+				calls++;
+				if (file) return fail("not_found", "no file");
+				if (stage === "after abort" || stage === "after timeout") {
+					stop.abort();
+					return fail(stage === "after abort" ? "aborted" : "timeout", "stopped");
+				}
+				return ok({ exitCode: 0 });
+			}
+			if (after && !calls) {
+				const lines = [base.disk + " /workspace fuse.archil rw,nodev,nosuid", base.disk + " /workspace/repos fuse.archil ro,nodev,nosuid"];
+				return ok({ data: Buffer.from(lines.join("\n")).toString("base64"), eof: true });
+			}
+			readSignal = options?.signal;
+			if (readSignal?.aborted) return fail("aborted", "the read began cancelled");
+			if (stage === "cancel before") queueMicrotask(() => stop.abort());
+			return new Promise(() => {});
+		} }, { ...base, shared: true, cwd: "agents/a1" }, 25);
+		let timer;
+		const hung = new Promise(resolve => { timer = setTimeout(() => resolve(fail("refused", "the mount read never ended")), 500); });
+		t.after(() => clearTimeout(timer));
+		const call = file ? client.call("files.list", { path: "/workspace" }, { signal: stop.signal }) : client.call("exec.run", { argv: ["pwd"] }, { signal: stop.signal });
+		const { error } = await Promise.race([call, hung]);
+		assert.equal(calls, after || file ? 1 : 0);
+		assert.match(error.message, after ? /not known.*may be missing/i : file ? /not known/i : /command did not start/i);
+		assert.doesNotMatch(error.message, /not mounted|no longer mounted/i);
+		assert.equal(error.code, stage === "cancel before" ? "aborted" : "timeout");
+		assert.equal(readSignal.aborted, true);
+	});
+}
