@@ -41,7 +41,7 @@ async function setup(t, fakeOptions = {}) {
 
 /** A claim of run `runId` of agent `agentId`, epoch `epoch`, with the disk its launch names (if any); the disk the claim
  *  makes is captured, not made. */
-async function claimOf({ store, control, placement }, { agentId, runId = `run-${agentId}`, epoch = 1, launch, signal = new AbortController().signal }) {
+async function claimOf({ store, control, placement }, { agentId, runId = `run-${agentId}`, epoch = 1, launch, untold, signal = new AbortController().signal }) {
   const made = [];
   const claim = await archilClaim({
     settings: await loadArchilSettings(store),
@@ -51,7 +51,7 @@ async function claimOf({ store, control, placement }, { agentId, runId = `run-${
     signal,
     makeDisk: (options) => { made.push(options); return { id: options.disk }; },
     mount: { runId, epoch, ttlMs: 3_600_000 }, control: { baseUrl: control.baseUrl, fetch: control.fetch },
-    run: { agentId, ...(launch ? { launch } : {}), store },
+    run: { agentId, ...(launch ? { launch } : {}), ...(untold ? { untold } : {}), store },
   });
   return { claim, disk: made[0].disk };
 }
@@ -803,6 +803,17 @@ test("a run with no launch disk keeps its agent's disk on its first claim: a reo
   assert.notEqual(other.diskId, first.diskId);
   await assert.rejects(diskFor(env, { agentId: "agent-a", runId: "run-r" }), (error) => error instanceof ArchilClaimRefused && /has been removed/.test(error.message));
   assert.deepEqual(await diskFor(env, { agentId: "agent-a", runId: "run-s" }), other);
+});
+
+test("a run given something its giver was not told may stay in files is put on no first disk, and none is made for it", async (t) => {
+  const env = await setup(t), asked = [];
+  const untold = (answer) => async () => (asked.push(answer), answer);
+  await assert.rejects(claimOf(env, { agentId: "agent-a", runId: "run-g", untold: untold(true) }), (error) => error instanceof ArchilClaimRefused && /not told that it may stay there: start a new run/.test(error.message));
+  assert.deepEqual([posts(env.control, "/api/disks"), await env.store.settings.get(`${ARCHIL_SETTINGS_KEY}.run.run-g`)], [[], undefined]);
+  await claimOf(env, { agentId: "agent-a", runId: "run-h", untold: untold(false) });
+  // On its disk already, it goes on there.
+  await claimOf(env, { agentId: "agent-a", runId: "run-h", untold: untold(true) });
+  assert.deepEqual(asked, [true, false]);
 });
 
 test("the remove route keeps a pending disk's mark while it counts the live runs, and a refused removal restores it", async (t) => {

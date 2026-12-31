@@ -91,7 +91,7 @@ files in `dev/`, so a box change also makes a new dev image. Each release's `box
 `ghcr.io/parcha-ai/agentrun-box-dev:<dev recipe hash>` after the box image and its template, passing the box image it
 just published as `BOX_IMAGE`.
 An agent picks it with `computer: { kind: "sandbox", provider: "archil", image: "dev" }`, and its sandbox starts from
-that image (`src/box-image.ts` `boxDevImageRef`). Archil is the one provider with a `dev` configuration; every
+that image (`src/box-image.ts` `boxDevImageRef`). A run's second computer (`AGENTRUN_OFFLOAD`) starts from it too. Archil is the one provider with a `dev` configuration; every
 provider with a fixed image list refuses `dev`. Daytona, Modal and E2B take an image the caller names, so on them `dev`
 means a snapshot, image or template called `dev` in that account, never this image. To build it locally from the
 repository's root:

@@ -666,6 +666,16 @@ export function keptMountRevoke(deps: {
   };
 }
 
+/** The provider a kept row names, made with this server's keys; undefined where this server can't make it. */
+export const keptProviders = (deps: Pick<JanitorDeps, "computers" | "env" | "sealKey"> & { readonly store: Pick<Store, "computerLedger" | "sealedKeys"> & Partial<Pick<Store, "settings">> }, secrets?: Set<string>) =>
+  async (id: string, region?: string): Promise<ComputerProvider | undefined> => {
+    const { computers, store } = deps;
+    const make = Object.hasOwn(computers.providers, id) ? computers.providers[id] : undefined;
+    if (!make || !computers.kinds.PROVIDERS.some((entry) => entry.id === id)) return undefined;
+    const options = await cleanupProviderOptions(id, region, deps, key => secrets?.add(key));
+    return options.ok ? make(options.options, { ledger: storeLedger(store.computerLedger, id) }) : undefined;
+  };
+
 /** The pass over the desktops and phones kept at a run's park (computer-kept.ts sweepKept): one past its time, or whose
  *  run ended, is ended through its provider, made with this server's keys, whatever its lifetime (a vendor's own end is
  *  hours away); one pinned to another runner still there (the store's runners) is left to that runner. One that held the
@@ -690,12 +700,7 @@ export async function sweepKeptComputers(deps: Pick<JanitorDeps, "computers" | "
     return { ended: [], failed: [`the store's clock could not be read, so no kept computer's time could be judged this pass: ${error instanceof Error ? error.message : String(error)}`] };
   }
   const revokeMount = keptMountRevoke({ settings, sealedKeys: store.sealedKeys, env: deps.env, sealKey: deps.sealKey, ...(deps.mountControl ? { mountControl: deps.mountControl } : {}), ...(deps.log ? { log: deps.log } : {}) }, async () => now, secrets);
-  const providerOf = async (id: string, region?: string): Promise<ComputerProvider | undefined> => {
-    const make = Object.hasOwn(computers.providers, id) ? computers.providers[id] : undefined;
-    if (!make || !computers.kinds.PROVIDERS.some((entry) => entry.id === id)) return undefined;
-    const options = await cleanupProviderOptions(id, region, deps, key => secrets?.add(key));
-    return options.ok ? make(options.options, { ledger: storeLedger(store.computerLedger, id) }) : undefined;
-  };
+  const providerOf = keptProviders(deps, secrets);
   const bound = deps.deleteMs === undefined ? {} : { deleteMs: deps.deleteMs };
   const kept = await sweepKept({ settings, runs: store.runs, now, providerOf, log: deps.log, deleted: (provider, id) => writes.ended(provider, id), revokeMount, ...bound, ...(store.runners ? { runners: store.runners } : {}), ...(deps.self ? { self: deps.self } : {}), ...(deps.only === undefined ? {} : { only: deps.only }) });
   if (deps.only !== undefined) return kept;

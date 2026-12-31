@@ -1986,7 +1986,7 @@ shares: frames come as the page changes. `GET /v2/computers` says per kind wheth
   records with no viewer open, and it never holds up the live view or the agent: a frame that comes while the encoder is
   still busy replaces the one waiting.
 - **Where it goes.** `recordings/<computer>.mp4` in the run's folder on the machine that runs it
-  (`<data>/disk/agents/<agent>/runs/<run>/recordings`, beside the run's `work/` folder, never in it, so the agent can't
+  (`<data>/recordings/<agent>/<run>`, in no agent's folder, so the agent can't
   read or change it). It is kept with the run's files. A phone whose frames change from PNG to JPEG, and a resumed run,
   go on in `<computer>-2.mp4` and so on.
 - **Reading it.** The run read (`GET /v2/runs/{run_id}`) lists them in `recordings`: each one's `path`, `computer`,
@@ -5576,7 +5576,10 @@ launch hook's host to say, below. The agent calls it so:
 { "command": "pnpm install && pnpm test", "size": 16, "files": ["reports/junit.xml"] }
 ```
 
-`size` is 4, 8 or 16 processors, with 4 GiB of memory each. The git repository the run's folder is in is copied to the
+`size` is 4, 8 or 16 processors, with 4 GiB of memory each. The computer starts from the dev box image: Node, Python, Go,
+C compilers, pnpm, bun, uv, tmux, and PostgreSQL and Valkey, which `agentrun-dev-services start` starts. Where the provider
+can't get that image, the computer starts from the plain box image (Node, npm, Python and git) and the answer says so;
+where it can't get that one either, the call is refused and none is made. The git repository the run's folder is in is copied to the
 computer: the files git tracks and the new ones it does not ignore, at most 300 MB and 50,000 files.
 Where it fits, git's history goes along, with whatever was ever committed. Git's settings and hooks, files whose names say they hold secrets (`.env*`, `*.pem`, `id_*`, `.npmrc`,
 `.netrc` and the like), files that hold a value the server keeps secret, and links that lead out of the repository stay
@@ -5646,7 +5649,9 @@ the lead's folder under `team/<worker>/`, at a place the server chooses, over no
 
 At most 5 workers are open at once, 20 are started in all, and a team sends 200 messages. A lead with a spend cap gives
 each worker a cap that fits in what is left of it. A worker may list its team and message it, and starts nobody. A
-person's stop of the lead ends its workers. The lead's run says how many workers it started, as `team: {workers}`, and a
+person's stop of the lead ends its workers. When a person messages a stopped worker, the lead can message it again.
+A stopped lead hears only about workers that finish after a person messages the lead again.
+The lead's run says how many workers it started, as `team: {workers}`, and a
 worker's whose it is, as `team: {lead, name}`, on its own read and in the runs lists; a shared run says neither.
 
 #### A computer that dials in outlives its runner's stop: `AGENTRUN_DIAL_HANDOVER=1`
@@ -7090,12 +7095,16 @@ with 409 `not_continuable`, `details.reason` `run_working`, no failure is counte
 `firing_id` once that turn is over. On a server without `AGENTRUN_RUN_WAKES` it is refused with `wakes_off` and stays
 as it was: the same firing goes in once the setting is on, while its time lasts.
 
-A lead's wake that tells of its workers has `news` beside its `input`, one entry for each thing that woke it, so a host
-needn't read the text: `{"run_id": "...", "ended": "completed"}` (or `failed`, `cancelled`), with `"capped": true` when the
-worker's spend cap stopped it; `{"run_id": "...", "waits": "question"}` or `"stopped"`; `{"team": "not_started"}` or
-`"not_delivered"`, for a start or a message of the team that came to nothing. A worker that only waits for its
-person woke nobody: the text alone names it. The list is whole or absent: it is left out when the wake tells of no worker,
-or holds news an earlier version of the server wrote. A kind the host doesn't know is to be kept as news. `GET /v2/capabilities` says `features.launch_hook_news: true` on a server that sends it.
+A lead's wake that tells of its workers has `news` beside its `input`, one entry for each thing its text tells, so a
+host needn't read the text: `{"run_id": "...", "ended": "completed"}` (or `failed`, `cancelled`), with `"capped":
+true` when the worker's spend cap stopped it; `{"run_id": "...", "waits": "question"}` or `"stopped"`; `{"team":
+"not_started"}` or `"not_delivered"`, for a start or a message of the team that came to nothing. This includes a start
+or message the host accepted without starting the run or delivering the message by `start_by`. The lead hears of each
+missed window once, even when another worker is still working. Each worker that waits for its person has one as well, with what it waits for: `"waits": "approval"`, `"budget"`, `"browser"`,
+`"computer"`, `"question"`, `"model_key_spent"`, `"model_login"`, or `"person"` where that can't be read. The list is
+whole or absent: it is left out when the wake tells of no worker, when all it says is that workers wait no longer, or
+when it holds news an earlier version of the server wrote. A kind the host doesn't know is to be kept as news. `GET /v2/capabilities` says `features.launch_hook_news:
+true` on a server that sends it.
 
 A conversation's events reach the host in order: its next event is handed only once the one before it was answered,
 2xx or final. While an earlier event waits on its retry (the host answered 429 or 5xx), the next one waits behind it,
@@ -7922,14 +7931,24 @@ is not exported (`409 not_exportable`), nor is any run of its team: each says `n
 that shares a run in another way, and nothing is learned from them. Unset, the tool, the routes and the served document are as
 they were.
 
-A place, a contact and free times (below) are asked for only where what the run writes ends with the run. A terminal, a
-computer the agent keeps between its runs, a board, a sandbox with named volumes, a computer that was there already
-(`computer` in the start) and a computer setting that does not read are not offered them: there the agent asks in words. A
-worker of a team is offered them only where its lead is, and a run that is offered them, or whose team was given one,
-does not move to a version whose computer keeps files. Two things stay with the operator. What the agent sends to a tool
-or a connected server is kept there by its own rules. And where `GET /v2/capabilities` says `run_isolation: "process"`,
-a run can read what the server's own user can, other runs' folders and the data directory included: offer these there to
-nobody but the server's owner.
+A place, a contact and free times (below) stay in what the agent writes down. Where a run's files outlast it, the question
+says so before anything is given: on a computer the agent keeps between its runs, in a sandbox with named volumes, and on
+a server that keeps its runs' files on disks of a workspace. It then has no `wants`: it has `wants_told: "location"` (or
+`contact`, or `free_times`) and `stays: "workspace_files"`, beside the same fields as ever. A client that knows them tells
+the person that the answer may stay in this workspace's files, for its people and agents to use later, and says that it
+did: `"told": "workspace_files"` beside `given`. Without it the answer is refused (`422` at `answers[0].told`), nothing of
+it is kept, and the question stays open. Words need no `told`, and where the question has no `stays` it changes
+nothing. A client that does not know `wants_told` asks in words. A terminal, a person's own computer, a board, a computer
+that was there already (`computer` in the start) and a computer setting that does not read are not offered them at all:
+there the agent asks in words. A worker of a team is offered them only where its lead is, with `stays` where the files of
+either outlast it, and a run that is offered them without `stays`, or whose team was given one, does not move to a version
+whose computer keeps files. What a run is offered stands from its start. Where disks are set up after that, a run
+started before is asked for none of them, also by a question that is open already; one that was given something by then,
+or whose team was, is refused its disk and goes on no more: its next message is given back (`refused_messages`) in words
+that say to start a new run. Two things stay with the operator. What the agent sends to a tool or a connected server is
+kept there by its own rules. And where `GET /v2/capabilities` says `run_isolation: "process"`, a run can read what the
+server's own user can, other runs' folders and the data directory included: offer these there to nobody but the server's
+owner.
 
 Such a question can also ask to follow the person while the agent works (experimental). `AGENTRUN_LIVE_LOCATION=1` beside
 `AGENTRUN_DEVICE_ANSWERS=location` turns it on (`features.live_location`); without `location` the server does not start. All
@@ -7947,9 +7966,18 @@ waits for a person's answer (that point is thrown away); or `"over"`. The newest
 answer's own place was, and one sooner than 5 seconds after the last, or while the server still takes one, is `429` with
 `Retry-After`. `DELETE` is never refused for that. The agent reads the newest
 with `person_location`, a tool a run has only where this is on: how old it is by its own `at` (or its arrival, if that is
-earlier), that it is old after two minutes, and that the person no longer shares it. The same point sent again keeps the
-sharing alive and makes it no younger. One that was already old when the answer gave it is told as the last known place until
-a newer one comes. A question or an approval in between ends nothing, and neither does a message of the person's own: a
+earlier), that it is old after two minutes, and that the person no longer shares it. To follow them it can wait there, a
+minute at most in one call. The first call for a sharing answers at once, for there is no starting place yet. After it,
+`moved_m` answers once they are that many metres from the starting place, which is where it read them first, or last
+without `moved_m`, or where they were at the last move it was told; a wait that runs out keeps it, so small steps add up
+(a rough place tells no move under about 1000 m, and no place one smaller than its own `accuracy_m`; that a wait ran out
+does not mean they stand still, for a phone may work out a rough place only every fifteen minutes or so). `wait_s`
+answers once that many seconds are over, and either at once when the sharing ends or a message comes for the agent. Each
+call that runs out is one step of the model: following somebody for an hour can take sixty or more, and the run's spend
+limit holds it. The server looks in the store for that every five seconds; the client sends no more than without it. The
+same point sent again keeps the sharing alive and makes it no younger. One that was already old when the answer gave it
+is told as the last known place until a newer one comes. A question or an approval in between ends nothing, and neither
+does a message of the person's own: a
 sharing goes on with it to the end of its hour. Sharing ends for good when the agent is done (its answer, a failure, a
 pause at its cap), with a stop or a cancel, when anybody but the person who shares writes to the run (another person, a
 trigger, a wake, a worker's news, a sender not known) and before the agent reads that, an hour after the answer, after
@@ -7972,7 +8000,9 @@ requests go past the server (Cursor): there a question can ask for one place alo
 `AGENTRUN_SUBAGENTS_HARNESSES` names its harness, an agent that is to follow a person needs
 `subagents: {"enabled": false}`. The place in the answer itself stays in the run, as one given once does, and the
 model keeps what it read in its own context: such a run is not exported and not learned from. The harness's own session
-files in the run's folder may hold what the tool answered.
+files may hold what the tool answered while the run is at work. They lie apart from the run's files, on its runner alone,
+and are removed when the runner lets go of the run. Where the run's files outlast it, a question that asks to follow the
+person has `stays` too, and what the agent wrote down of where they were stays there after the sharing.
 
 With `contact` in the same setting (`AGENTRUN_DEVICE_ANSWERS=location,contact`) a question can ask for one contact
 (experimental): `wants: "contact"`, and in `fields` the `phone` or `email` it needs beside the name. A client answers with
@@ -10032,8 +10062,10 @@ whether the answer is booked before or after the call. A more expensive answer c
 the gate may still refuse the call. A paid tool also needs room for its own charge. The figure is never below
 `fresh_needs_usd` and is absent when unknown, for a paid call's refusal and on a plan.
 
-`least_cap_usd` is the very figure the words name ("Raise the cap to at least $X"), in whole
-cents and above the cap, carried from the refusal that wrote them, so a client shows it without parsing the sentence. The
+`least_cap_usd` gives the minimum raise in whole cents above the cap. Use this field for a raise. A host that sends
+`host_cap` gives the whole run's cap in its own dollars. The refusal then quotes amounts in those dollars, rounding
+holds, needs and the raise up to cents. It omits amounts when the host names no cap or when the converted minimum
+would not raise the displayed cap. The numeric fields keep the units of `max_cost_usd`. The
 offered raise, `suggested_cap_usd`, is `spent_usd` + 10 × `needs_usd` rounded up to a whole dollar, and always above the
 cap, so a `PATCH` with it (below) resumes the run; it is absent with the other figures. The figures come from the refusal's own start mark, so a
 server started again says them too, shown as `cost.usd` is (to a millionth of a dollar), except `spent_usd` once the paused process is gone: the refusal counted requests

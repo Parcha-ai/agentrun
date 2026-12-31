@@ -1,5 +1,7 @@
 import { createHash } from "node:crypto";
+import { deviceKindsOf } from "./device-answers.js";
 import { LIVE, type Offer, stays } from "./device-kinds/index.js";
+import { namesPaired } from "./workspace/attached-computers.js";
 import { turnRatesOf } from "./turn-rates.js";
 import { dayAtStart, type Starter } from "./person-zone.js";
 import { subagentsSettingOf, type SubagentsSetting } from "./subagents-setting.js";
@@ -43,7 +45,7 @@ import type { BrowserSendLimits } from "./browser-sends.js";
 import type { AgentlessStart } from "./in-process.js";
 import { heldRefused, holdOf, NO_AGENT } from "./computer-held.js";
 import { type AttachCli, paneCliRefusal, paneHarnessOf, paneMessageRefusal, paneOf, runAttachCliOf } from "./attach-clis.js";
-import { computerOfPlace, outlastsRun, settingOfDefinition } from "./computer-setting.js";
+import { computerOfPlace, filesAreWorkspaces, outlastsRun, settingOfDefinition } from "./computer-setting.js";
 import { ApiError, type InputIssue, invalid, unsupported } from "./errors.js";
 import { labelsOf } from "./run-labels.js";
 import { STARTED_BY } from "./wake-run.js";
@@ -88,6 +90,7 @@ import type { WorkspaceDisk } from "./workspace/workspace-disk.js";
 import { paneDiskRefusal } from "./workspace/pane-folder.js";
 import { paneLimitRefusal, paneMaxOf } from "./pane-names.js";
 import { clip } from "@parcha/agentrun-web/server";
+import { plainOtherwise } from "./question-answers.js";
 import { BY_TEAM } from "./team.js";
 import { blankInputIssue, IDEMPOTENCY_TTL_S, inputIssues, isObject, type Json } from "./validate.js";
 import { KEY_BROUGHT } from "./run-wakes.js";
@@ -441,12 +444,15 @@ export async function message(
   const mode = modeOf(moment);
   // A message that may not answer (a trigger's): one that would is refused here, past every wait, before it is sent.
   if (mode === "answer" && answers === false) throw waitingRefusal();
+  // Words, from whichever door, to a question that words don't answer: the agent is told so after them. Kept on the row beside
+  // its text (`added`), so a person's row and the run's learning are their words alone.
+  const added = mode === "answer" && questionAnswers === undefined ? plainOtherwise(moment.questions) : "";
   const messageId = requestId ?? newMessageId();
   // A message sent as a steer or an answer alone (steerOnly) never opens the run again, nor does its row when the run ends
   // with it untaken: the end refuses it (`reopens: false`, refuseLeftovers) where it would open a completed run again.
   // Its id kept on its row (`message_id`), the one its 202 answers: a steer the run refuses after that 202 (its end, a cancel
   // that wins it) is read back by it (store-view.ts refusedMessagesOf), so its host can say it was never taken.
-  const body: Record<string, unknown> = { text: content, message_id: messageId, ...(newKey ? KEY_BROUGHT : {}), ...fileIds, ...(personDay !== undefined ? { person_day: personDay.day, ...(personDay.changed ? { person_day_changed: true } : {}) } : {}), ...(questionAnswers ? { answers: questionAnswers } : {}), ...(said !== undefined ? { said } : {}), ...(learn === false ? { learn } : {}), ...(answers === false ? { answers: false, ...(midTurn ? { mid_turn: true } : {}) } : {}), ...(origin !== undefined ? { origin } : {}), ...(steerOnly || questionMark !== undefined ? { reopens: false } : {}) };
+  const body: Record<string, unknown> = { text: content + added, message_id: messageId, ...(newKey ? KEY_BROUGHT : {}), ...fileIds, ...(personDay !== undefined ? { person_day: personDay.day, ...(personDay.changed ? { person_day_changed: true } : {}) } : {}), ...(questionAnswers ? { answers: questionAnswers } : {}), ...(added ? { added } : {}), ...(said !== undefined ? { said } : {}), ...(learn === false ? { learn } : {}), ...(answers === false ? { answers: false, ...(midTurn ? { mid_turn: true } : {}) } : {}), ...(origin !== undefined ? { origin } : {}), ...(steerOnly || questionMark !== undefined ? { reopens: false } : {}) };
   // A test's seam (ServeOptions.beforeSubmit): every check above read `moment`; the write below is the run's door.
   await beforeSubmit?.(moment.id, content);
   // Refused before its files are kept: a refused message leaves them to retention. Each write below asks again.
@@ -973,6 +979,8 @@ export interface StartDeps {
    *  its agent's when it has one now; undefined for neither, or in Mode 1. A disk named in Mode 1 is refused. Absent, no
    *  disk is kept. */
   launchDiskOf?(agentId: string, named: string | undefined, paneDisk?: WorkspaceDisk): Promise<LaunchDisk | undefined>;
+  /** Whether a run whose launch names no disk is given one at its claim. Absent, never. */
+  keepsOnDisks?(): Promise<boolean>;
   /** Match the pane loop's account selection while placement or any regional key is set. */
   readonly archilRegions?: boolean;
   /** EXPERIMENTAL: the disk a pane of agent `agentId` started now keeps its work on (workspace/pane-folder.ts
@@ -1426,7 +1434,7 @@ export async function startRun(store: Store, deps: StartDeps, entry: AgentEntry,
     }
   }
   const { launch: prepared, revision } = await prepareLaunch(deps, entry, body, { ...(trigger ? { trigger } : {}), ...(from ? { from } : {}), ...(title !== undefined ? { title } : {}), ...(keys ? { keys } : {}), ...(ownModelKey ? { ownModelKey } : {}), ...(learningNeedsCap ? { learningNeedsCap } : {}), ...(ownRepo ? { ownRepo } : {}) });
-  const launch: RunLaunch = { ...prepared, ...(browserSends ? { browserSends } : {}), ...(ownRepo && prepared.deviceAnswers ? { deviceAnswers: await asLeadIs(store, own?.[STARTED_BY], prepared.deviceAnswers) } : {}), ...dayAtStart(prepared, revision.kind, person) };
+  const launch: RunLaunch = { ...prepared, ...(browserSends ? { browserSends } : {}), ...(ownRepo && prepared.deviceAnswers ? await asLeadIs(store, own?.[STARTED_BY], prepared) : {}), ...dayAtStart(prepared, revision.kind, person) };
   const target = keyTargetOf(launch, revision);
   keyedOrRefused(deps, target, sealed);
   const runId = (deps.newRunId ?? uuidv7)();
@@ -1731,11 +1739,16 @@ async function startInlineOnce(store: Pick<Store, "runs" | "runOfOrigin" | "agen
   }
 }
 
-/** Of `offers`, what a worker of run `lead` is offered: its lead reads what it answers, so nothing that stays with a run
- *  unless the lead was offered it too. A lead that does not read was offered none. */
-async function asLeadIs(store: Store, lead: string | undefined, offers: readonly Offer[]): Promise<readonly Offer[]> {
-  const leads = lead === undefined ? undefined : await store.runs.launch(lead).then((one) => readLaunchBody(one.body)?.deviceAnswers, () => undefined);
-  return offers.filter((offer) => !stays(offer) || leads?.includes(offer));
+/** What a worker of run `lead` is offered, of what its own start would be (`worker`): its lead reads what it answers, so
+ *  nothing that stays with a run unless the lead was offered it too, and with the word on files where either's outlast it.
+ *  A lead that does not read was offered none. */
+async function asLeadIs(store: Store, lead: string | undefined, { deviceAnswers = [], toldAnswers = [] }: RunLaunch): Promise<Pick<RunLaunch, "deviceAnswers" | "toldAnswers">> {
+  const leads = lead === undefined ? undefined : await store.runs.launch(lead).then((one) => readLaunchBody(one.body), () => undefined);
+  const plain = (offer: Offer): boolean => !stays(offer) || leads?.deviceAnswers?.includes(offer) === true;
+  return {
+    deviceAnswers: deviceAnswers.filter(plain),
+    toldAnswers: deviceKindsOf([...deviceAnswers, ...toldAnswers]).filter((kind) => stays(kind) && (toldAnswers.includes(kind) ? plain(kind) || leads?.toldAnswers?.includes(kind) : leads?.toldAnswers?.includes(kind))),
+  };
 }
 
 /** A run's launch from its create body, with every check the old start made before a run started, in the same order and
@@ -2011,10 +2024,14 @@ export async function prepareLaunch(deps: StartDeps, entry: AgentEntry, body: Js
   // Who it is started for (run-caller.ts): a trigger's run is its trigger's, whoever fired it; any other the request's.
   const startedFor = trigger ? triggerCaller(trigger.id) : callerNow();
   const caller = startedFor !== undefined ? { caller: startedFor } : {};
-  // Where a person is, a contact, when they are free: nothing that stays with a run is asked for where what the run writes
-  // may outlast it, for others to read.
-  const outlasts = pane !== undefined || existing !== undefined || outlastsRun(rbody as { computer?: unknown });
+  // Where a person is, a contact, when they are free: where what the run writes may outlast it, for others to read, the
+  // question says so first. On a computer that is a person's own, or that was there before the run, none is asked for.
+  const persons = pane !== undefined || existing !== undefined || namesPaired(setting);
+  // A run's folder stays on its disk, whatever its computer does; one with none yet is given its agent's at its claim.
+  const onDisk = !agentless && (archilDisk !== undefined || await deps.keepsOnDisks?.() === true);
+  const outlasts = persons || onDisk || outlastsRun(rbody as { computer?: unknown });
   const deviceAnswers = (deps.deviceAnswers ?? []).filter((offer) => !(ownRepo && offer === LIVE) && !(outlasts && stays(offer)));
+  const toldAnswers = outlasts && !persons && filesAreWorkspaces(rbody as { computer?: unknown; place?: unknown }) ? (deps.deviceAnswers ?? []).filter((offer) => stays(offer) && !(ownRepo && offer === LIVE)) : [];
   const launch: RunLaunch = {
     ...(nativeLaunch ? { native: nativeLaunch } : {}),
     ...(turnRates && { turnRates }),
@@ -2023,7 +2040,7 @@ export async function prepareLaunch(deps: StartDeps, entry: AgentEntry, body: Js
       : hostScope && deps.runFeatures && Object.keys(deps.runFeatures).length ? { features: deps.runFeatures } : {}),
     ...(mediaProgram ? { mediaProgram } : {}),
     // Said too where it is nothing, for a run that must not be asked for more once the server offers it.
-    ...((deviceAnswers.length || outlasts || ownRepo) && revision.kind === "agentic" ? { deviceAnswers } : {}),
+    ...((deviceAnswers.length || outlasts || ownRepo) && revision.kind === "agentic" ? { deviceAnswers, ...(toldAnswers.length ? { toldAnswers } : {}) } : {}),
     input,
     ...(picked.repo !== undefined ? { repo: picked.repo } : {}),
     title: clip(redacted(title.trim().replace(/\s+/g, " "), deps.serverSecrets()), RUN_TITLE_CHARS),

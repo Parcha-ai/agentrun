@@ -27,6 +27,8 @@ async function fixture(t, { blockClaim = false, commandsOf = async () => new Map
   const base = observed(raw, recorder());
   let rows = [];
   let wake;
+  /** The close's write of its drain: real I/O, which the test's clock doesn't wait for. */
+  let marked;
   /** The claim the runner's loop started on. */
   let claimed;
   const store = {
@@ -50,7 +52,14 @@ async function fixture(t, { blockClaim = false, commandsOf = async () => new Map
       async renew() { return true; },
       async remove() { note("remove presence"); },
     },
-    runAttempts: { ...raw.runAttempts, async lapsed() { note("lapse"); } },
+    runAttempts: {
+      ...raw.runAttempts,
+      async lapsed() { note("lapse"); },
+      drained(claims) {
+        marked = raw.runAttempts.drained(claims);
+        return marked;
+      },
+    },
     watchCommands(listener) { wake = listener; return () => note("unwatch"); },
     commands: async () => rows,
     commandsOf,
@@ -94,7 +103,7 @@ async function fixture(t, { blockClaim = false, commandsOf = async () => new Map
   await turn();
   const close = () => runner.close((by) => note(`stop by ${by - start}`)).then(() => note("closed"));
   const tick = async (ms) => { t.mock.timers.tick(ms); await turn(); };
-  const attempts = async () => (await server.runAttempts.forRun(id)).map((a) => [a.epoch, a.cut]);
+  const attempts = async () => { await marked; return (await server.runAttempts.forRun(id)).map((a) => [a.epoch, a.cut]); };
   const send = (...kinds) => {
     rows = kinds.map((kind, i) => ({ kind, id: i + 1, takenAt: null }));
     wake({ runId: id, what: "written" });
@@ -178,7 +187,8 @@ test("a slow release keeps renewing until the original close bound and invalidat
     [3_000, "renew"], [4_000, "renew"], [5_000, "renew"], [6_000, "renew"], [7_000, "renew"],
     [8_000, "renew"], [8_000, "kill loop"], [8_000, "unwatch"], [8_000, "remove presence"], [8_000, "closed"],
   ]);
-  assert.deepEqual(await attempts(), [[1, null]]);
+  // The release never landed, so the drain written as the close began is what the claim says.
+  assert.deepEqual(await attempts(), [[1, "drain"]]);
 });
 
 // The close reads its runs' ends (closingEnds) after the stop's window is fixed (beginStop) and before it waits for the
