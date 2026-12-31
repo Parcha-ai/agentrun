@@ -3182,7 +3182,7 @@
   "packages/serve/test/stop-ends-while-copying.test.mjs": 140.3,
   "packages/serve/test/stop-past-message.test.mjs": 204,
   "packages/serve/test/stop-pending.test.mjs": 12.5,
-  "packages/serve/test/stop-right-after-a-message.test.mjs": 89.9,
+  "packages/serve/test/stop-right-after-a-message.test.mjs": 977,
   "packages/serve/test/stop-signal-run.test.mjs": 0,
   "packages/serve/test/stop-signals.test.mjs": 0,
   "packages/serve/test/stop-store-closed.test.mjs": 1.7,

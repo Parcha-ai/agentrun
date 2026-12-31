@@ -107,7 +107,10 @@ function hunksOf(patch: unknown): EditHunk[] | undefined {
 export type PiAnswer = ToolAnswer & { readonly hunks?: EditHunk[] };
 /** A call's world as the kernel registry gives it to an executor: what an executor here reads of it (its signal, where
  *  output streamed goes, and the call's model, whose image limits read uses). */
-export type PiCall = Pick<ToolCall, "signal" | "output" | "model">;
+export type PiCall = Pick<ToolCall, "signal" | "output" | "model"> & {
+  /** The registry rethrows the signal's reason, so pass bash's retained text back on this call before throwing. */
+  abortedOutput?(text: string): void;
+};
 export type PiExecutor = (args: unknown, call: PiCall) => Promise<PiAnswer>;
 
 /** The call's model as pi names one ({ provider, modelId }), when the call gives one: a pi-ai Model (its `id`), as the
@@ -169,7 +172,10 @@ export function piExecutor(tool: ToolRegistration, env: ExecutionEnv, context: C
     try {
       result = (await tool.execute((tool.prepareArguments ? tool.prepareArguments(args) : args) as never, guarded, withAbortSignal(signal, context))) as typeof result;
     } catch (error) {
-      if (signal.aborted) throw error;
+      if (signal.aborted) {
+        if (tool.name === "bash") call.abortedOutput?.(out.text());
+        throw error;
+      }
       return { text: out.text(), isError: true, error: (error as Error)?.message ?? String(error), diagnostics: notes };
     }
     const images = imagesOf(result.output);

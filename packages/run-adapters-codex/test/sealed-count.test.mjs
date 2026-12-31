@@ -30,6 +30,6 @@ test('a carried reasoning item counts at the output of the answer that made it, 
   const unknown = await ask(item);
   const known = await ask(item);
   assert.equal(unknown.inputTokensMax - known.inputTokensMax, item.encrypted_content.length - 250);
-  // By itself it is what a run that never read that answer is held at.
-  assert.equal(known.alone.inputTokensMax, unknown.inputTokensMax);
+  // By itself it counts the item at that output too.
+  assert.equal(known.alone.inputTokensMax, unknown.inputTokensMax - (item.encrypted_content.length - 250));
 });

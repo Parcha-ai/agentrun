@@ -343,6 +343,7 @@ export async function savedModelKeys(deps: ClaimSecretsDeps): Promise<NodeJS.Pro
  *  new key replaces it, or a run that started on the server's key takes its first); `everHeld()`, whether the claim ever
  *  held one, so spend after the turn never falls to the server's key for a run that brought its own. */
 export interface ClaimModelKey extends HeldModelKey {
+  fromMessage(): boolean;
   fresh(): Promise<void>;
   everHeld(): boolean;
   /** Calls `listener` with the key now and with each new one fresh() opens: the run's redactors hold every key it held. */
@@ -430,6 +431,7 @@ export async function claimModelKey(deps: { readonly store: { readonly runs: Run
   return {
     origin,
     key: () => held?.key,
+    fromMessage: () => held?.fromMessage === true,
     everHeld: () => ever,
     // A message that hands no key keeps the run's (the server's write keeps it), so none here is a run whose launch holds
     // none (yet, or no longer). A key for another origin is never taken. Fail-closed: a launch that cannot be read is read
@@ -505,12 +507,11 @@ export function layGatewayRunKey(env: NodeJS.ProcessEnv, runKey: HeldModelKey | 
  *  model key, and no saved key is read for it. */
 export const keyedAtClaim = (runKey: ClaimModelKey | undefined): boolean => runKey?.key() !== undefined;
 
-/** Whether the run still holds the key it held at its claim, asked at each request: a key minted with the run's launch,
- *  whose budget its limits say (run-limits.ts modelKeyUsdOf). A key a message hands it later is that turn's, budgeted
- *  by its caller apart from the launch and with none of the run's earlier spend on it, so it reads false. */
+/** Only the launch key carries the launch model budget. A message key can be the first one a new claim opens.
+ *  Keep the first-key comparison for older seals, which carry no mark when a message replaces the key. */
 export const onClaimKey = (runKey: ClaimModelKey | undefined): (() => boolean) => {
   const first = runKey?.key();
-  return () => first !== undefined && runKey?.key() === first;
+  return () => first !== undefined && runKey?.key() === first && !runKey.fromMessage?.();
 };
 
 /** Whether the server has a gateway (AGENT_MODEL_BASE_URL) and holds no key for it, in the runner's environment or saved:
