@@ -34,6 +34,7 @@ import { WAKE_HEADER } from "../idle-pause.js";
 import { type AttachCaller, CALLER_PROOF_HEADER, provenCaller, SESSION_CALLER } from "../run-caller.js";
 import { CLAUDE_SCREEN, type ScreenRules, screenClient } from "./claude-run-screen.js";
 import { PI_SCREEN } from "./pi-run-screen.js";
+import { shellLimit, type ShellBudget } from "./shell-budget.js";
 import { codexCapWords } from "./cap-terminal.js";
 import { type CutAhead, frameQueue } from "./run-front-queue.js";
 import { MIN_SECRET } from "../redact/secrets.js";
@@ -173,6 +174,7 @@ export function onceNotice(): { readonly notice: NonNullable<RunFrontOptions["no
 }
 
 export interface RunFrontOptions {
+  readonly shellBudget?: ShellBudget;
   readonly session: AttachableSession;
   readonly door: AttachDoor;
   /** Where it listens: a listening socket its runner made and handed this process (`fd`), else `bind` on a port the
@@ -679,7 +681,12 @@ export async function startRunFront(opts: RunFrontOptions): Promise<RunFront> {
         // in it is live shell (a glob), and a cut that took punctuation with a long token can pair a quote anew. What is
         // shown is the cut text alone.
         if (!("refused" in checked) && checked.text !== command) toRun = checked.text;
-        const admitted = "refused" in checked ? checked : checked.text !== command ? { refused: ALTERED } : shell ? await shell.admit(checked.text) : { refused: opts.shellRefusal ?? NO_COMPUTER };
+        const limit = !("refused" in checked) && checked.text === command && opts.shellBudget
+          ? await shellLimit(opts.shellBudget, signal) : undefined;
+        const admitted = "refused" in checked ? checked
+          : checked.text !== command ? { refused: ALTERED }
+          : limit ? { refused: limit }
+          : shell ? await shell.admit(checked.text) : { refused: opts.shellRefusal ?? NO_COMPUTER };
         if ("refused" in admitted) output = `${admitted.refused}\n`;
         else if (shell && !("refused" in checked)) {
           toRun = checked.text;
@@ -696,7 +703,9 @@ export async function startRunFront(opts: RunFrontOptions): Promise<RunFront> {
           output = done.timedOut ? `${done.output}${done.output.endsWith("\n") || !done.output ? "" : "\n"}[timed out after ${Math.round(timeoutMs / 1000)} s]\n` : done.output;
         }
       } catch (error) {
-        output = signal.aborted ? "[interrupted: the command was stopped in the box]\n" : `agentrun: the command's result did not come back from the box (check what it did before running it again): ${wordsOf(error, opts.redact)}\n`;
+        output = signal.aborted
+          ? ran ? "[interrupted: the command was stopped in the box]\n" : "[interrupted: the command was stopped before it began]\n"
+          : `agentrun: the command's result did not come back from the box (check what it did before running it again): ${wordsOf(error, opts.redact)}\n`;
         release?.();
       } finally {
         // Codex releases its slot when exec ends. Pi waits through the durable write.

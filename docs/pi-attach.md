@@ -37,9 +37,13 @@ visible to everyone who can read the timeline and go to the model at its next re
 Pi refuses `!!command` because this terminal cannot hide the output from the model.
 
 The run needs a sandbox with bash granted. Personal computers and computers kept between runs are excluded.
-Each command passes the same caller and text checks as a message once, then the run's bash gate. A command that
-redaction would change, or that needs approval, stays in the editor with a reason. The same applies while the run
-is paused, reconnecting or over. A command cannot wake the run.
+Each command passes the same caller and text checks as a message, then the spending limit check and the run's bash gate.
+A command doesn't begin once the run's limit is used up: the line stays in the editor. When the run pauses at its
+limit the terminal closes and names the command that raises it; attach again after that.
+A refusal adds nothing to the timeline or the model's conversation. A command already running goes on.
+
+A command that redaction would change, or that needs approval, stays in the editor with a reason. The same
+applies while the run is paused, reconnecting or over. A command cannot wake the run.
 
 Up to four commands per terminal can run at once. They share the run's bash environment, folder, network policy,
 execution limit and computer meter. Ending the run interrupts the command. Leaving the terminal lets it finish.

@@ -525,7 +525,8 @@ export async function piAttachHub(root: Conversation, context: Context, window?:
             // The server's id identifies this result on every screen. It also identifies the durable write.
             toMember(member, { message: { type: "shell_started", request, id } });
             void door.shell(id, event.command, stop).then((done) => {
-              if ("refused" in done) return answer(done.refused);
+              // The shell returns the complete line shown in the terminal, already redacted.
+              if ("refused" in done) return toMember(member, { ack, error: { message: done.refused } });
               const { command, output, exitCode } = done.row;
               // The requester sees the result now even if the transcript waits behind an open tool call.
               toMember(member, { message: { type: "shell_result", request, message: { role: "bashExecution", id, command, output, exitCode }, warning: done.warning } });

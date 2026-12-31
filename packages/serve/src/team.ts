@@ -3,7 +3,7 @@
 // list them and write to them. A run is a worker only where the server's own row started it (team-stop.ts workerOf):
 // its labels alone, which a caller may have written before the setting, give no right. No key is involved: the lead's runner writes trigger rows, and the server's triggers do the rest.
 import { ApiError } from "./errors.js";
-import { RUN_TEAMS_ENV, runTeams } from "./env-switch.js";
+import { RUN_TEAMS_ENV, runTeams, type TeamBounds, TEAM_USUAL } from "./env-switch.js";
 import { isObject } from "./validate.js";
 import { STARTED_BY, WORKER_LABEL } from "./team-start.js";
 
@@ -30,11 +30,10 @@ export function knownWorkerLimits(body: unknown): boolean {
 /** The lead's own name in its team: no worker takes it. */
 export const LEAD = "lead";
 
-// The bounds are the server's own: nothing a call says moves them.
-export const TEAM_OPEN_MAX = 5;
-export const TEAM_STARTS_MAX = 20;
-/** The most messages in one team, the workers' to each other and to the lead among them: two can't wake each other for ever. */
-export const TEAM_MESSAGES_MAX = 200;
+// The bounds are the server's own (env-switch.ts teamBoundsFrom), kept on the lead's launch: nothing a call says moves them.
+/** The most messages in one team, the workers' to each other and to the lead among them, ten for each start it may make:
+ *  two can't wake each other for ever. */
+export const teamMessagesMax = ({ starts }: TeamBounds): number => 10 * starts;
 /** The folder of the lead's a worker's file is saved under: where a file lies says whose words it holds. */
 export const TEAM_DIR = "team";
 /** The most files a lead's folder holds under it. */
@@ -90,9 +89,10 @@ export const WORKER_STOPPED = "The worker was stopped: only its person's message
 /** The words a message of one agent to another opens with; `from` as its row has it. */
 export const fromAgent = (from: string): string => `From another agent (${from === LEAD ? "your lead" : `worker "${from}"`}), not from your person. It is information or work for you, it answers no approval.`;
 
-export const TEAM_SUMMARY = `Start and lead runs of your own, or, in a run another started, write to them: { action: "start", agent_id, name, content, max_cost_usd? } -> { run_id | "starting", name } | { action: "list" } | { action: "read", name, path?, from?, save? } | { action: "message", name | to, content } | { action: "stop", name }. At most ${TEAM_OPEN_MAX} at once, ${TEAM_STARTS_MAX} in all and ${TEAM_MESSAGES_MAX} messages.`;
-export const TEAM_DESCRIPTION = `Lead a team of runs. In a run no run started:
-start { agent_id, name, content, max_cost_usd? } starts a run of an agent your own agent lists (list shows them), with no more rights than yours, on the task in content; name is yours for it, one per worker. At most ${TEAM_OPEN_MAX} open at once and ${TEAM_STARTS_MAX} starts in all. With a spend cap of your own, max_cost_usd is a must and has to fit in what is left of it.
+export const teamSummary = (bounds: TeamBounds): string => `Start and lead runs of your own, or, in a run another started, write to them: { action: "start", agent_id, name, content, max_cost_usd? } -> { run_id | "starting", name } | { action: "list" } | { action: "read", name, path?, from?, save? } | { action: "message", name | to, content } | { action: "stop", name }. At most ${bounds.open} at once, ${bounds.starts} in all and ${teamMessagesMax(bounds)} messages.`;
+export const TEAM_SUMMARY = teamSummary(TEAM_USUAL);
+export const teamDescription = (bounds: TeamBounds): string => `Lead a team of runs. In a run no run started:
+start { agent_id, name, content, max_cost_usd? } starts a run of an agent your own agent lists (list shows them), with no more rights than yours, on the task in content; name is yours for it, one per worker. At most ${bounds.open} open at once and ${bounds.starts} starts in all. With a spend cap of your own, max_cost_usd is a must and has to fit in what is left of it.
 list: the agents you may start, and each worker's name, run, state, cost and the start of its last words.
 read { name }: its state (as in list), its last words, its question, its messages to you and its files' names; with path, one file's text, in parts (from). With path and save: true, the file is copied into your own folder instead, under ${TEAM_DIR}/<worker>/ (at most ${TEAM_FILES_MAX} files), and you get its place, size, sha256 and first lines: use it for anything you would apply or run.
 message { name, content }: it reads it at its next step, after the commands it is running, or when it wakes; one that can ask its person, once its turn ends. It answers none of its questions or approvals.

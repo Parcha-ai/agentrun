@@ -6,6 +6,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 
 const { saidNothing } = await import("../dist/runner/loop.js");
+const { someoneWrote } = await import("../dist/runner/adapter-loop.js");
 const { KINDS } = await import("../dist/runner/journal-kinds.js");
 
 const turn = { kind: KINDS.turnStart, data: {} };
@@ -51,4 +52,28 @@ test("a turn its output limit cut, or one with no end on the record, never said 
 
 test("only the newest turn is read: an earlier turn's text after its call is not this turn's answer", () => {
   assert.equal(saidNothing([person("Go."), turn, call("c1"), said("Answer 1."), end(), person("More."), turn, said("Checking."), call("c2"), end()], true), true);
+});
+
+test("what a turn said before a person's message joined it is no answer to it; a trigger's message, and a CLI's own command, ask for none", () => {
+  const joins = (text, origin) => ({ kind: KINDS.message, data: { role: "steer", text, ...(origin ? { origin } : {}) } });
+  assert.equal(cli(said("Let me"), joins("And the date?"), end()), true);
+  assert.equal(cli(said("Let me"), joins("And the date?"), said("Both."), end()), false);
+  assert.equal(cli(said("Hello."), joins("/compact"), end()), false);
+  assert.equal(cli(said("Hello."), joins("/reports/may.md is ready; read it"), end()), true);
+  assert.equal(cli(said("Hello."), joins("It is time.", { kind: "trigger", trigger_id: "t1" }), end()), false);
+});
+
+test("who wrote in a run: a message that joined a turn opens none, whoever opens the newest one is read as ever", () => {
+  const joins = (text, origin) => ({ kind: KINDS.message, data: { role: "steer", text, ...(origin ? { origin } : {}) } });
+  const wake = { kind: KINDS.message, data: { role: "person", text: "It is time.", origin: { kind: "trigger", trigger_id: "t1", source: "schedule", owner: true } } };
+  const first = [person("Go."), turn];
+  assert.equal(someoneWrote([...first, joins("And the date?"), end()]), false);
+  assert.equal(someoneWrote([...first, joins("/compact"), end()]), true);
+  assert.equal(someoneWrote([...first, joins("/reports/may.md is ready; read it"), end()]), false);
+  assert.equal(someoneWrote([...first, said("Hello."), end(), joins("And the date?"), turn, end()]), true, "it opened a turn of its own");
+  assert.equal(someoneWrote([...first, joins("It is time.", wake.data.origin), end()]), true);
+  assert.equal(someoneWrote([...first, said("Hello."), end(), person("More."), turn, end()]), true);
+  // A run that a person wrote in while it worked and that wakes later, or whose wake a person writes in: the wake may show nothing.
+  assert.equal(someoneWrote([...first, joins("And the date?"), said("Both."), end(), wake, turn, end()]), true);
+  assert.equal(someoneWrote([...first, said("Hello."), end(), wake, turn, joins("And the date?"), end()]), true);
 });

@@ -890,9 +890,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           RUN_ID: ${{ github.run_id }}
-        # A run GITHUB_TOKEN cancels starts no workflow_run workflow, so release-retry is dispatched for it first (a dispatch
-        # is the one event that token starts a workflow with): it waits for this run to stop, then re-runs it. The cancel
-        # stops this step too, so it comes last.
+        # release-retry is dispatched first: it waits for this run to stop, then re-runs it. The cancel stops this step too, so
+        # it comes last.
         run: |
           gh workflow run release-retry.yml --ref main -f run_id="$RUN_ID" || echo "::warning::release-retry could not be dispatched for run $RUN_ID: re-run its cancelled jobs by hand"
           gh run cancel "$RUN_ID"
@@ -1476,3 +1475,22 @@ jobs:
           GH_TOKEN: ${{ steps.token.outputs.token }}
           APP_SLUG: ${{ steps.token.outputs.app-slug }}
         run: node agentrun/scripts/release-website.mjs --tag "$RELEASE_TAG" --website website
+
+  # A first attempt in which a job failed asks release-retry.yml to re-run its failed jobs, once every other job but the website
+  # has ended: that run waits for this one to stop. The website never fails a release (above), so it asks for no second try, and
+  # this job doesn't wait for it. Nothing else would ask: GitHub tells no workflow_run workflow of a run GITHUB_TOKEN started, and
+  # the cut starts every release with it. A cancelled run is pypi-watchdog's to ask for, or nobody's: a person cancelled it.
+  second-try:
+    needs: [gate, verify, publish, fresh-install, pypi-build, pypi-smoke, pypi, pypi-watchdog, image, image-index, image-release, box, chart, chart-public, github-release]
+    if: github.repository == 'Parcha-ai/agentrun' && github.event.repository.private == false && failure() && github.run_attempt == 1
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: write
+    steps:
+      - name: Ask release-retry to re-run the failed jobs
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
+        run: gh workflow run release-retry.yml --ref main -f run_id="$RUN_ID"

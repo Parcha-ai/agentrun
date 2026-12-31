@@ -15,7 +15,7 @@ import { text } from "node:stream/consumers";
 import { test } from "node:test";
 import { WebSocket, WebSocketServer } from "ws";
 import { MODEL, scriptedOrigin } from "./conformance-pi-adapter.mjs";
-import { queue, STEADY_LEASE, stores } from "./runner-support.mjs";
+import { queue, release, runsOfLoops, STEADY_LEASE, stores } from "./runner-support.mjs";
 import { meteredShell } from "./fixtures/metered-shell.mjs";
 import { streamingSandbox } from "./fixtures/streaming-sandbox.mjs";
 import { loseClaim, raw, releasedRunners } from "./store-target.mjs";
@@ -164,8 +164,9 @@ test("in: a turn with an ack, its text alone and within the door's bound; abort;
 
 const TIMING = { ...STEADY_LEASE, pollMs: 20, commandPollMs: 30 };
 
-async function piFront(t, { shell, shellStop, check, wrote, input = "List the files.", inputOrigin, script = [{ say: "the key is hold-me" }], submit = async () => {}, interrupt = async () => {}, redactor = redact } = {}) {
+async function piFront(t, { shellBudget, shell, shellStop, check, wrote, input = "List the files.", inputOrigin, script = [{ say: "the key is hold-me" }], submit = async () => {}, interrupt = async () => {}, redactor = redact } = {}) {
   const { server, runners: [store] } = await stores({ runners: 1 });
+  const runs = runsOfLoops();
   await queue(server, "run-1");
   let holding = true;
   let opened;
@@ -186,14 +187,23 @@ async function piFront(t, { shell, shellStop, check, wrote, input = "List the fi
       attached: { held: () => holding, used: () => {} },
     };
   });
-  const runner = startRunner({ store, createLoop, name: "runner-a", ...TIMING });
-  t.after(async () => ((holding = false), await runner.close()));
+  const runner = startRunner({ store, createLoop: runs.of(createLoop), name: "runner-a", ...TIMING });
+  t.after(async () => {
+    holding = false;
+    go();
+    await runner.close();
+    try {
+      await runs.ended();
+    } finally {
+      await release({ server });
+    }
+  });
   const turns = [];
   const order = [];
   let stops = 0;
   const front = await startRunFront({
     session: await session,
-    shell, shellStop,
+    shellBudget, shell, shellStop,
     door: { check, wrote, submit: async (text, id, caller) => (turns.push({ text, id, caller }), submit(text, id, caller)), interrupt: async () => (stops += 1, order.push("stopped"), await interrupt()) },
     pressed: async () => void order.push("pressed"),
     listen: { bind: "127.0.0.1" },
@@ -1044,6 +1054,7 @@ test("pi front streams live assistant text ahead of message_end for present clie
   };
 
   const { server, runners: [store] } = await stores({ runners: 1 });
+  const runs = runsOfLoops();
   await queue(server, "run-1");
   let holding = true;
   let opened;
@@ -1063,8 +1074,17 @@ test("pi front streams live assistant text ahead of message_end for present clie
       attached: { held: () => holding, used: () => {} },
     };
   });
-  const runner = startRunner({ store, createLoop, name: "runner-a", ...TIMING });
-  t.after(async () => ((holding = false), await runner.close()));
+  const runner = startRunner({ store, createLoop: runs.of(createLoop), name: "runner-a", ...TIMING });
+  t.after(async () => {
+    holding = false;
+    go();
+    await runner.close();
+    try {
+      await runs.ended();
+    } finally {
+      await release({ server });
+    }
+  });
   const front = await startRunFront({
     session: await session,
     door: { submit: async () => {}, interrupt: async () => {} },
@@ -1134,6 +1154,7 @@ test("pi front: abort mid-stream drops held-back tail and sends no live pieces a
     });
   };
   const { server, runners: [store] } = await stores({ runners: 1 });
+  const runs = runsOfLoops();
   await queue(server, "run-1");
   let holding = true;
   let opened;
@@ -1153,8 +1174,17 @@ test("pi front: abort mid-stream drops held-back tail and sends no live pieces a
       attached: { held: () => holding, used: () => {} },
     };
   });
-  const runner = startRunner({ store, createLoop, name: "runner-a", ...TIMING });
-  t.after(async () => ((holding = false), await runner.close()));
+  const runner = startRunner({ store, createLoop: runs.of(createLoop), name: "runner-a", ...TIMING });
+  t.after(async () => {
+    holding = false;
+    go();
+    await runner.close();
+    try {
+      await runs.ended();
+    } finally {
+      await release({ server });
+    }
+  });
   const front = await startRunFront({
     session: await session,
     door: { submit: async () => {}, interrupt: async () => { await interruptRun?.(); return true; } },
@@ -1288,7 +1318,7 @@ test("Pi runs four commands and stops only the named one, even on a repeated sto
   assert.deepEqual(stopped, ["b"]);
   assert.equal(stops(), 0);
   await until(() => bashMessages(one).length === 1, "stopped command");
-  assert.match(bashMessages(one).find((m) => m.command === "b").output, /interrupted/);
+  assert.equal(bashMessages(one).find((m) => m.command === "b").output, "[interrupted: the command was stopped in the box]\n");
   one.ws.close();
   await until(() => one.ws.readyState === WebSocket.CLOSED, "terminal left");
   for (const finish of pending.values()) finish();
@@ -1522,4 +1552,64 @@ test("Pi shell recovery retries a failed record on the next open and leaves the 
     } finally { await close(); }
   }
   assert.equal(log.filter((line) => line.includes("record did not reach")).length, 1);
+});
+
+import { shellBudgetTests } from "./fixtures/shell-budget.mjs";
+
+shellBudgetTests("Pi shell budget", async (t, { shellBudget, check, admit, run }) => {
+  const { front, go } = await piFront(t, { shellBudget, check, shell: { ...piShell(run), admit } });
+  go();
+  const client = await dialPi(t, front);
+  let next = 0;
+  return () => {
+    const id = String(++next);
+    client.send(bang(id));
+    const done = (async () => {
+      await until(() => client.answer(id), "command answer");
+      const error = client.answer(id).error;
+      if (error) {
+        assert.deepEqual(bashMessages(client), []);
+        assert.deepEqual(events(client, "shell_result"), []);
+        return error.message;
+      }
+      return events(client, "shell_result").find(event => event.request === id).message.output;
+    })();
+    return { done, stop: async () => {
+      await until(() => events(client, "shell_started").some(event => event.request === id), "command started");
+      client.send({ event: { type: "abort_shell", id }, ack: "stop" });
+    } };
+  };
+});
+
+test("Pi shell budget on the attach route refuses without a row and accepts a retry after a raise", { timeout: 120_000 }, async t => {
+  const { sendCommand } = await import("../dist/runner/commands.js");
+  let paid;
+  const { api, store, url, token, data } = await sandboxServe(t, {
+    faux: shellModel,
+    computerForClaim: async (launch, _store, deps) => {
+      paid = deps.compute.ledger.paid;
+      return streamingSandbox(runFolder(data, launch.agentId, launch.runId));
+    },
+  });
+  const made = await api("POST", "/agents", agent("shell", { computer: { kind: "sandbox", provider: "docker" }, tools: ["bash"] }));
+  assert.equal(made.status, 201);
+  const run = await api("POST", "/agents/shell/runs", { input: { content: "" }, max_cost_usd: 1 });
+  assert.equal(run.status, 202);
+  const id = run.body.run_id;
+  const one = await attachPi(t, url, token, id);
+  await paid.admit({ id: "time", name: "computer", tool: "compute", holdUsd: 1, basis: "time", hold: true });
+  await paid.settle("time", 1);
+  one.send(bang("first", "touch before"));
+  await until(() => one.answer("first"), "refusal");
+  assert.match(one.answer("first").error?.message ?? "", /spending limit is used up/);
+  assert.equal(existsSync(join(runFolder(data, "shell", id), "before")), false);
+  assert.deepEqual((await api("GET", "/runs/" + id + "/timeline")).body.rows.filter(row => row.source === "user_shell"), []);
+  const raise = await sendCommand(store, id, { kind: "raise", body: { capUsd: 2 } });
+  await until(async () => (await store.commands(id, 0)).some(row => row.id === raise.id && row.takenAt !== null), "raise committed");
+  one.send(bang("next", "echo visible"));
+  await until(() => bashMessages(one).length, "command recorded");
+  assert.equal(bashMessages(one).length, 1);
+  assert.equal(bashMessages(one)[0].output, "visible\n");
+  await modelSees(one, "visible");
+  await one.close();
 });

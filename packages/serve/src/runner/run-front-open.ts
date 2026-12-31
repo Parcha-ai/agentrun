@@ -21,6 +21,7 @@ import { startsTurn } from "../store-view.js";
 import { cutAhead } from "./run-cut-pool.js";
 
 export interface RunFrontOpen {
+  readonly shellBudget?: RunFrontOptions["shellBudget"];
   /** The CLI whose TUI the run's session takes (RUN_ATTACH_CLIS): the hand-over's. */
   readonly cli: AttachCli;
   readonly claim: Claim;
@@ -89,6 +90,7 @@ export async function openRunFront(session: AttachableSession, interrupt: () => 
       ...(open.diff ? { diff: open.diff } : {}),
     },
     ...open.options,
+    shellBudget: open.shellBudget,
     pressed: open.pressed,
     listen: fd !== undefined ? { fd } : { bind: live?.bind ?? "127.0.0.1" },
     redact,
