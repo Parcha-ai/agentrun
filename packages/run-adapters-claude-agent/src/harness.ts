@@ -678,11 +678,10 @@ export function claudeCodeHarness(options: ClaudeCodeHarnessOptions = {}): Harne
          */
         const calls = new Set<Promise<unknown>>();
         const input = new MessageQueue<CliUserMessage>();
-        /** User messages sent and not yet consumed by a turn (by `uuid`). */
-        const outstanding = new Set<string>();
-        /** The submissions on their way to the CLI, and those each sent message carries (by its `uuid`). */
+        /** User messages sent and not yet consumed by a turn (by `uuid`), each with the submissions it carries. */
+        const outstanding = new Map<string, string[]>();
+        /** The submissions on their way to the CLI. */
         const leaving = new Set<string>();
-        const carriedBy = new Map<string, string[]>();
         /** A turn the CLI started itself, with what was sent still unanswered: the session's turn goes on past its end. */
         const goesOnUnasked = (end: TurnEnd) => end.unasked === true && outstanding.size > 0;
         // A turn can end with handlers still waiting for lines the CLI will never send.
@@ -1182,8 +1181,7 @@ export function claudeCodeHarness(options: ClaudeCodeHarnessOptions = {}): Harne
           if (words.length) void store.whenUser(uuid).then(() => store.flush()).then(() => options.hostNotes!.told(words)).catch(() => undefined);
           // On a login, the request this message makes is admitted before the CLI has it (loginBooking).
           await booking?.sending();
-          outstanding.add(uuid);
-          carriedBy.set(uuid, carried);
+          outstanding.set(uuid, carried);
           for (const { id } of placed) leaving.delete(id);
           machine.message?.();
           input.push(cliUserMessage(cliText, uuid, how.priority, cut ? [cut, ...words] : words));
@@ -1440,7 +1438,7 @@ export function claudeCodeHarness(options: ClaudeCodeHarnessOptions = {}): Harne
                 options.attach?.turnGoesOn();
               } else {
                 // What the CLI has and this turn did not take stays open: its end names it.
-                transcript.endTurn(end, [...new Set([...[...outstanding].flatMap((u) => carriedBy.get(u) ?? []), ...leaving])]);
+                transcript.endTurn(end, [...new Set([...[...outstanding.values()].flat(), ...leaving])]);
                 // A failed turn (a refused or failed model call) says so on the live stream too, not only in the log.
                 if (end.status === 'failed') ctx.live({ type: 'error', message: end.error ?? 'the turn failed' });
                 // A turn the CLI started itself (`unasked`) answered no message.
