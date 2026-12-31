@@ -628,7 +628,7 @@ Optional peer/dependency names absent from this lockfile: `encoding`, `supports-
 | which | 2.0.2 | ISC | agentrun, client, eve, run-adapters-claude-agent, serve, slack | no | 1 |
 | wrap-ansi | 7.0.0 | MIT | agentrun, computer, serve | no | 1 |
 | wrappy | 1.0.2 | ISC | agentrun, client, eve, run-adapters-claude-agent, serve, slack | no | 1 |
-| ws | 8.23.1 | MIT | agentrun, decisions, import, pi-browser, serve, slack | no | 1 |
+| ws | 8.23.4 | MIT | agentrun, decisions, import, pi-browser, serve, slack | no | 1 |
 | xml-naming | 0.3.1 | MIT | agentrun, serve | no | 1 |
 | xtend | 4.0.2 | MIT | agentrun, serve | no | 1 |
 | y18n | 5.0.8 | ISC | agentrun, computer, serve | no | 1 |
