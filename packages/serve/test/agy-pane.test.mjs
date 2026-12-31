@@ -977,3 +977,9 @@ test("a pane shows the host's raise alone even when it equals the server minimum
       : "agentrun: Not sent: the next step needs at least $0.20, and this run's cap is $0.10. Raise the cap to at least $0.20 to continue.");
   }
 });
+
+test("agy names a turn cut without offering a run cap raise", () => {
+  const words = agyCapCutWords("run-agy-cap", { capUsd: 0.3, raiseToUsd: 0.68, limit: "turn" }, 9_853);
+  assert.match(words, /turn.*\$0\.30.*9,853.*\$0\.68/);
+  assert.doesNotMatch(words, /raise|run's cap/i);
+});

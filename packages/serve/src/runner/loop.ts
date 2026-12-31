@@ -14,7 +14,7 @@
 // the answer. A lost claim or a shutdown seals the journal and ends the loop interrupted, writing nothing more, so the
 // next claim resumes where the journal stands.
 import type { Context } from "@earendil-works/chord/context";
-import { RUNNER_RECORDS, type SessionRecord } from "@parcha/agentrun-kernel";
+import { RUNNER_RECORDS, type CapCut, type SessionRecord } from "@parcha/agentrun-kernel";
 import { type CommitResult, type ConversationId, type EntryRecord, ROOT_CONVERSATION_ID, type StorageWrite } from "@earendil-works/pi-durable";
 import type { KernelHooks, ToolCall } from "./conformance/subject.js";
 import { type CallStartData, type ChildData, KINDS, type TurnRecordData } from "./journal-kinds.js";
@@ -301,12 +301,12 @@ export function heldStateOf(value: unknown): HeldState | undefined {
  *  answer's request was booked with among the root session's `records`, runner.ts afterRequest). Unfinished, so the
  *  run never reads ended. A cut answer the run went on from (a later turn answered after it) is not its last, and
  *  changes nothing. */
-export type AnswerCut = { readonly by: "limit"; readonly outputTokens?: number } | { readonly by: "cap"; readonly outputTokens?: number; readonly capCut: { readonly capUsd: number; readonly raiseToUsd: number } };
+export type AnswerCut = { readonly by: "limit"; readonly outputTokens?: number } | { readonly by: "cap"; readonly outputTokens?: number; readonly capCut: Readonly<CapCut> };
 export function cutOf(entries: readonly EntryRecord[], records: readonly SessionRecord[] = []): AnswerCut | undefined {
   // The newest model answer: pi's assistant entry, or a CLI record's model message (its turn_end's stop reason).
   const last = [...entries].reverse().find((entry) => entry.kind === "pi.assistant" || (entry.kind === KINDS.message && (entry.data as { role?: unknown } | undefined)?.role === "model"));
   if (last?.kind === KINDS.message) {
-    const said = last.data as { stopReason?: string; outputTokens?: number; capCut?: { capUsd?: unknown; raiseToUsd?: unknown } };
+    const said = last.data as { stopReason?: string; outputTokens?: number; capCut?: unknown };
     if (said.stopReason !== "length") return undefined;
     const tokens = said.outputTokens !== undefined ? { outputTokens: said.outputTokens } : {};
     // Cut at the output the run's cap limited it to: the cap's cut, named with the cap that lets it finish.
@@ -324,8 +324,8 @@ export function cutOf(entries: readonly EntryRecord[], records: readonly Session
 
 /** A cap cut from a record's `capCut`, the cap and the least cap that finishes the answer, when it is one. */
 function capCutOf(value: unknown, tokens: { outputTokens?: number }): AnswerCut | undefined {
-  const { capUsd, raiseToUsd } = (value ?? {}) as { capUsd?: unknown; raiseToUsd?: unknown };
-  return typeof capUsd === "number" && Number.isFinite(capUsd) && typeof raiseToUsd === "number" && Number.isFinite(raiseToUsd) ? { by: "cap", capCut: { capUsd, raiseToUsd }, ...tokens } : undefined;
+  const { capUsd, raiseToUsd, limit } = (value ?? {}) as Partial<CapCut>;
+  return typeof capUsd === "number" && Number.isFinite(capUsd) && typeof raiseToUsd === "number" && Number.isFinite(raiseToUsd) ? { by: "cap", capCut: { capUsd, raiseToUsd, ...(limit === "turn" ? { limit } : {}) }, ...tokens } : undefined;
 }
 
 /** The words a run cut so (cutOf) fails in: loop-contract's cutAtLimit, or cutByCap with the cap that lets it finish. */

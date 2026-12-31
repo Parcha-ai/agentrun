@@ -102,6 +102,8 @@ export const AGENTRUN_ENV: readonly string[] = [
   "AGENT_FAL_ESTIMATE",
   // The browser's rate, which the run reads before holding and booking session time.
   "AGENTRUN_BROWSER_USD_PER_HOUR_BROWSERBASE", "AGENTRUN_BROWSER_USD_PER_HOUR_KERNEL", "AGENTRUN_BROWSER_USD_PER_HOUR_CDP",
+  // Whether a sub-agent browses in a tab of its own (tools.ts browserTool).
+  "AGENTRUN_BROWSER_CHILD_TABS",
   // The faux browser's switches a test sets for the run it starts.
   "FAUX_BROWSER_LOG", "FAUX_BROWSER_PERSON_MS",
 ];

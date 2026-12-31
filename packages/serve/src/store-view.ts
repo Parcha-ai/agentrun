@@ -87,6 +87,7 @@ import { allowancesUsedOf, type BookedSpend, bookedDecisionsOf, bookedSpend, cli
 import { journalEmpty, journalRecords, recordOf, sessionEntriesOf } from "./runner/journal-reader.js";
 import { capNowOf, type EndData, HELD_FOR_CLIENTS, HOLD_TURN, KINDS, loweringOf, paneBudgetNowOf, PANE_TURN, planLimitNowOf, toolCalls } from "./runner/journal-kinds.js";
 import { type FailureCause, isFailureCause } from "./runner/failure-cause.js";
+import { computerWaitOf } from "./runner/computer-journal.js";
 import { agentEntriesOf } from "./runner/loop.js";
 import { builtinHarness } from "./harness-table.js";
 import { wireName } from "./catalog.js";
@@ -113,12 +114,13 @@ import { computerAsk as computerAskOf, COMPUTER_HANDOVER_KIND, holdFinishingIn }
 import { heldIn } from "./computer-held.js";
 import type { PendingAsk } from "./browser-person.js";
 import { approvalsOf, type Approvals } from "./approvals.js";
-import { type Command, FINAL_STATES, type KeptListing, lastMessageId, type RunListing, type RunRow, stopHolds, stoppedByPerson, type Store } from "./store/store.js";
+import { type Command, FINAL_STATES, type KeptListing, lastMessageId, type RunListing, type RunRow, stopHolds, stoppedByPerson, type Store, TOLD_AT_NEXT_OPENING } from "./store/store.js";
 import { LISTING_HELD, LISTING_KEYED } from "./store/schema.js";
 import { createHash } from "node:crypto";
 import { type RecordingView, shownRecordings } from "./run-recordings.js";
 import { workflowReport, type WorkflowBody } from "./workflow-run.js";
-import { stoppedByTeam, stopsStanding } from "./team.js";
+import { stoppedAtComputer, stoppedByTeam } from "./team.js";
+import { pausedFor as pausedForOf, stopsStanding } from "./host-pause.js";
 import { runArtifactOf, withArtifactFile } from "./run-artifact.js";
 import { learningWorkOf, type OwnLearning } from "./learning-work.js";
 import { readAudits } from "./learn/audit.js";
@@ -127,6 +129,7 @@ import { factoryChildren, factoryGithub, factoryLastActivity, factoryObservation
 import { ByteLru } from "./byte-lru.js";
 import { endRepairKey, endRepairMarkOf, endRepairStateOf } from "./runner/end-repair.js";
 import { appliedPause, pauseState, type PauseState } from "./run-pause-state.js";
+import { savesSince } from "./workspace/computer-kept.js";
 
 /** What the store-backed view needs beside the store: where its console lives, every secret it never shows (read now, so
  *  one rotated is cut at once), and the agents' saved sign-ins (for the handed-pointer cut). The server passes the same it
@@ -793,7 +796,9 @@ async function storeRunIn(store: Store, runId: string, deps: ViewDeps, cut: Awai
   // the stop claims the run with that turn still open, and it reads stopped under that claim too, never working between the
   // stop's answer and its end.
   const commands = terminal ? [] : await commandsNow();
-  const asked = !terminal && stopAsked(row, runRow, commands) && (!working || standsOnPerson(approvals, records.entries, commands));
+  // A host's pause is asked of a run at its question alone, so such a turn has none in flight either.
+  const asked = !terminal && stopAsked(row, runRow, commands) && (!working || standsOnPerson(approvals, records.entries, commands) || pausedForOf(commands) !== undefined);
+  const pausedFor = stoppedByPerson(runRow, row.kind) || asked ? pausedForOf(commands) : undefined;
   const afterMessageId = lastMessageId(await commandsNow()); // an ended run says it too
   // A call asked before an end in the journal reads withdrawn in that end's words; a stopped or failed run's (states no
   // reopen leaves) whose journal holds no end, by its row (answersOf `final`); every call still waiting once a stop is
@@ -817,7 +822,7 @@ async function storeRunIn(store: Store, runId: string, deps: ViewDeps, cut: Awai
     ...(limits ? { limits, allowances_used: allowancesUsedOf(limits, records.entries as readonly EntryLike[], launch!.features?.turn_budget_v1 ? turnRate(launch!.turnRates, runId) : rateOfLimits(launch!.limits), process.env, rest) } : {}),
     ...(Object.keys(answers).length ? { approvals: answers } : {}),
     ...(stoppedByPerson(runRow, row.kind) ? { stop_ended: true as const } : {}),
-    ...(stoppedByPerson(runRow, row.kind) || asked ? { stopped_after: usersOf(rows), ...(stoppedByTeam(commands) ? { stopped_by_team: true as const } : {}) } : {}),
+    ...(stoppedByPerson(runRow, row.kind) || asked ? { stopped_after: usersOf(rows), ...(stoppedByTeam(commands) ? { stopped_by_team: true as const } : {}), ...(pausedFor ? { paused_for: pausedFor } : {}), stopped_at_computer: stoppedAtComputer(commands) } : {}),
   };
   // The budget card the run shows while it stands parked at its cap, from its journal's agentrun.budget park (none once a
   // raise clears it). Read over the same meta cap and rows the card's figures and time come from.
@@ -866,6 +871,15 @@ async function storeRunIn(store: Store, runId: string, deps: ViewDeps, cut: Awai
     ((command.kind === "steer" && budget?.kind !== "budget" && (idlePaused(stored) || ((openedAgain || body?.answers !== false) && body?.wakes !== false))) || (command.kind === "raise" && budget?.kind === "budget"));
   };
   const submitted = terminal || row.kind !== "agentic" || (working && !opens) ? 0 : (await commandsNow()).filter(pending).length;
+  // What a person answered that its runner has not taken yet (RunView.answersSent): the one place that says so.
+  const untaken = commands.filter((command) => command.takenAt === null && command.refused === null);
+  const answersSent = {
+    calls: new Set(untaken.flatMap((command) => {
+      const call = command.kind === "approve" || command.kind === "deny" ? (command.body as { approval?: unknown } | null)?.approval : undefined;
+      return typeof call === "string" ? [call] : [];
+    })),
+    raise: budget?.kind === "budget" && untaken.some((command) => command.kind === "raise"),
+  };
   const outcome = terminal ? STATUS_OF[row.state as Exclude<RunReadState, "running">] : undefined;
   // A cancel the person asked for reads cancelled from the 202 on, while the runner is still cutting the turn: its command
   // row (not refused) is the request, so a poll never reads working or completed between the request and the end.
@@ -886,6 +900,8 @@ async function storeRunIn(store: Store, runId: string, deps: ViewDeps, cut: Awai
     working,
     ...(!terminal && live && heldForClients(records.entries) ? { held: true } : {}),
     submitted,
+    ...(answersSent.calls.size || answersSent.raise ? { answersSent } : {}),
+    ...(untaken.some((command) => command.kind === "steer") ? { messageSent: true as const } : {}),
     updatedAt: iso(updatedAtMs),
     rows,
     ofChild: childRow(records.entries as never),
@@ -1446,6 +1462,7 @@ async function viewOfRun(store: Store, runId: string, deps: ViewDeps, run: Store
   // while the run's sign-in can't be read back.
   const ownOutput = row.kind === "workflow" || launch?.mediaProgram ? output : status === "completed" && structured && "value" in structured ? structured.value : null;
   const served = part === "view";
+  const savesFrom = served && run.folderSyncFailed ? await savesSince(store.settings, run.runRow, await store.sealedKeys.clock()) : undefined;
   const servedOutput = served && !unshown && ownOutput !== null && ownOutput !== undefined ? outputOnce(store, runId, ownOutput, values, run.since) : null;
   // A run its cap ended once its cost passed it (spend_cap_reached) keeps the answer it paid for, as main kept it: the
   // response that crossed the cap was answered and billed, so its text is the run's answer, cut as it came. So does a run
@@ -1508,10 +1525,13 @@ async function viewOfRun(store: Store, runId: string, deps: ViewDeps, run: Store
   // (loginStopOf), its code alone on a withheld run.
   const redactor = redactorOf(values);
   const loginStop = stoppedTurn(view, { status, state }) ? loginStopOf(run, runRow.summary, unshown || !runRow.summary ? undefined : shownWords(runRow.summary)) : {};
-  const pending: Pending = !unshown && status === "input_required" && state === "waiting" ? (approvalOf(view, redactor) ?? run.budget ?? browserPending(run.browserAsk, redactor) ?? computerPending(run.computerAsk, redactor) ?? pendingOf(run.rows, view.ofChild)) : stoppedTurn(view, { status, state }) ? (run.keySpent ? { kind: "model_key_spent", said: redactor(run.keySpent.said), at: run.keySpent.at } : { kind: "stopped", ...loginStop, ...(loginStop.reason ? {} : run.view.meta.stopped_by_team ? { by_team: true as const } : run.view.meta.broke_off ? { broke_off: true as const } : {}) }) : null;
+  const pending: Pending = !unshown && status === "input_required" && state === "waiting" ? (approvalOf(view, redactor) ?? run.budget ?? browserPending(run.browserAsk, redactor) ?? computerPending(run.computerAsk, redactor) ?? pendingOf(run.rows, view.ofChild)) : stoppedTurn(view, { status, state }) ? (run.keySpent ? { kind: "model_key_spent", said: redactor(run.keySpent.said), at: run.keySpent.at } : { kind: "stopped", ...loginStop, ...(!loginStop.reason && run.view.meta.stopped_at_computer !== undefined ? { at_computer: true as const, at: iso(run.view.meta.stopped_at_computer) } : {}), ...(loginStop.reason ? {} : run.view.meta.stopped_by_team ? { by_team: true as const } : run.view.meta.paused_for ? { pause: run.view.meta.paused_for, ...(unshown ? {} : askedAtPause(view)) } : run.view.meta.broke_off ? { broke_off: true as const } : {}) }) : null;
   // A run looking back reads its job's end, and is settled only once its look-back's end is in.
   const settled = terminal && ended && !run.lookingBack;
 
+  // A run no runner may take yet: its journal says whether it waits for a computer.
+  const waits = served && runRow.state === "running" && runRow.runner === null && runRow.backoffUntil !== null && runRow.backoffUntil > (deps.now ?? Date.now)()
+    ? await computerWaitOf(store.readJournal(runId, SERVED_JOURNAL), runRow.backoffUntil, BACKGROUND_CONTEXT) : undefined;
   const holds = await showsPlace(store, runId, runRow.labels, STAYING.some((kind) => launch?.deviceAnswers?.includes(kind) || launch?.toldAnswers?.includes(kind))) ?? ((await filesUnfinished(store, runId, launch)) ? FILES_INCOMPLETE : undefined);
   return {
     ...(run.cli_learning && !unshown ? {cli_learning:redactedOutput(run.cli_learning,values)}:{}),
@@ -1542,6 +1562,7 @@ async function viewOfRun(store: Store, runId: string, deps: ViewDeps, run: Store
     // value offers no input back), for a withheld run, and for one whose launch holds no input object.
     input: served && !unshown && isObject(launch?.input) && (await inputWhole(store, runId, launch?.input, values, run.since)) && (await personClean(store, runId, launch?.input, run.since)) ? launch?.input : null,
     file_ids: [...(launch?.files ?? [])],
+    ...(waits ? { computer_wait: waits } : {}),
     ...(launch?.oneFileSystem ? { one_file_system: launch.oneFileSystem } : launch?.oneFileSystemUnread ? { one_file_system: "unknown" as const } : {}),
     ...(holds ? { not_exportable: holds } : {}),
     place: launch?.place ?? { mode: "runner" },
@@ -1567,6 +1588,7 @@ async function viewOfRun(store: Store, runId: string, deps: ViewDeps, run: Store
     ...budgetStopOf(status, run.windDown),
     // The paid calls it went on without, on a run no raise will come to (paidrefused/1): no wind-down for its cap.
     paid_calls_refused: run.paidCallsRefused,
+    ...(savesFrom === undefined ? {} : { saving: { state: "saving", since: iso(savesFrom) } }),
     // The newest final copy of its folder that did not land (foldersync/1): its status and result stay the run's own.
     ...(run.folderSyncFailed ? { folder_sync_failed: run.folderSyncFailed } : {}),
     // The messages it refused after their 202 said they were written (refusedMessagesOf), on the run read alone: each reason
@@ -1663,8 +1685,16 @@ export async function summaryOverStore(store: Store, runId: string, deps: ViewDe
   return run && summaryOfView(await viewOfRun(store, runId, deps, run, undefined, "summary"));
 }
 
+/** The question a run its host paused was paused at, as `pending` shows an open one. */
+function askedAtPause(view: RunView) {
+  const asked = pendingOf(view.rows, view.ofChild);
+  if (asked?.kind !== "question") return {};
+  const { kind: _, ...question } = asked;
+  return question;
+}
+
 function listedPending(pending: Pending) {
-  if (pending?.kind !== "question" || !pending.questions) return pending;
+  if ((pending?.kind !== "question" && pending?.kind !== "stopped") || !pending.questions) return pending;
   const { questions, ...rest } = pending;
   const [q] = questions;
   if (!q) return rest;
@@ -1832,7 +1862,7 @@ export const REFUSED_WITHHELD = "The run refused this message before taking it."
 export function refusedMessagesOf(commands: readonly Command[], words: (text: string) => string): RefusedMessage[] {
   const refused: RefusedMessage[] = [];
   for (const command of commands) {
-    if (!isObject(command.body) || command.refused === null) continue;
+    if (!isObject(command.body) || command.refused === null || command.refused === TOLD_AT_NEXT_OPENING) continue;
     if (command.kind !== "steer" && !(command.kind === "deny" && command.body.by === "message")) continue;
     const id = command.body.message_id;
     if (typeof id !== "string" || !id) continue;
@@ -1872,9 +1902,11 @@ export async function momentOverStore(store: Store, runId: string, deps: ViewDep
   // not open it), else the run's own archive time.
   const archived = (await store.agents.get(run.row.agent))?.archivedAt ? "agent" : run.row.archivedAt ? "run" : undefined;
   const moment = momentOf(run.view, factsOf(run), run.live, !run.unshown);
-  const loginStopped = stoppedTurn(run.view, statusOf(run.view, factsOf(run))) && loginStopOf(run, run.runRow.summary, undefined).reason !== undefined;
+  const stopped = stoppedTurn(run.view, statusOf(run.view, factsOf(run)));
+  const loginStopped = stopped && loginStopOf(run, run.runRow.summary, undefined).reason !== undefined;
+  const pausedFor = stopped ? run.view.meta.paused_for : undefined;
   const waitsFor = waitsForOf(run, moment, loginStopped);
-  return { ...moment, ...(waitsFor ? { waitsFor } : {}), ...(loginStopped ? { loginStopped } : {}), ...(run.keySpent ? { keySpent: true as const } : {}), ...(run.paneCeilingUsd !== undefined ? { paneCeilingUsd: run.paneCeilingUsd } : {}), ...(archived ? { archived } : {}) };
+  return { ...moment, ...(waitsFor ? { waitsFor } : {}), ...(loginStopped ? { loginStopped } : {}), ...(pausedFor ? { pausedFor } : {}), ...(run.keySpent ? { keySpent: true as const } : {}), ...(run.paneCeilingUsd !== undefined ? { paneCeilingUsd: run.paneCeilingUsd } : {}), ...(archived ? { archived } : {}) };
 }
 
 /** A run's timeline rows as the VIEW renders them (storeRunOf's view.rows: withAsks, so a run waiting on a question carries

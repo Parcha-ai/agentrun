@@ -10,7 +10,7 @@ import { test } from "node:test";
 import { browserSendMeter, refusalWords, runnerSendDay } from "../dist/browser-sends.js";
 import { teamCall } from "../dist/runner/team-rows.js";
 import { readLaunchBody } from "../dist/run-launch.js";
-import { knownWorkerLimits, startRowId, TEAM_STOPPED } from "../dist/team.js";
+import { knownWorkerLimits, LEAD_PAUSED, startRowId, TEAM_STOPPED } from "../dist/team.js";
 import { endTeam } from "../dist/team-stop.js";
 import { ensureTeamWake, teamWakeGoesOn, teamWakeId, waitingWorkers } from "../dist/team-workers.js";
 import { OFF_BY_PERSON, REMOVED_BY_PERSON, WAKE_RESTS } from "../dist/run-wakes.js";
@@ -437,6 +437,28 @@ test("a host's final no is told to the lead with its words, tried once, and a bu
   assert.deepEqual((await at.listed("b")).messages_not_delivered, ["team_words_refused: Not sent."]);
   await leadTold("A message in your team was not delivered", { team: "not_delivered" });
   assert.equal(at.sent("message").length, 1);
+});
+
+test("a team's news its lead's host asks a moment for is asked again with no try counted, then told", { timeout: 200_000 }, async (t) => {
+  const at = await hosted(t);
+  at.host.no = { start: answers(409, { code: "team_cap_over", message: "Over." }) };
+  at.host.news = (res) => res.writeHead(503, { "retry-after": "30" }).end();
+  await at.call({ action: "start", agent_id: "w1", name: "a", content: "x" });
+  const hands = () => at.hook.got.map((one) => one.sent).filter((one) => one.made_by_run && one.run_id === at.lead);
+  const newsFiring = async () => (await at.store.triggers.firings(teamWakeId(at.lead))).find((one) => one.key === hands()[0]?.firing_id);
+  // More hands than the tries a firing has: each one a wait.
+  await until(async () => (await at.tick(), hands().length >= 7), 90_000, "asked again and again");
+  const waiting = await newsFiring();
+  assert.deepEqual([waiting.status, waiting.attempts, waiting.error], ["due", 0, null], JSON.stringify(waiting));
+  at.host.news = undefined;
+  const before = hands().length;
+  const wake = await until(async () => (await at.tick(), hands()[before]), 60_000, "asked once more, and taken");
+  assert.equal(new Set(hands().map((one) => one.firing_id)).size, 1, "one firing");
+  const brought = await at.take(wake);
+  assert.ok(brought.status < 300, JSON.stringify(brought.body));
+  await until(async () => (await at.told(at.lead)).some((text) => text.includes("A worker you started did not start")), 60_000, "the lead read it");
+  await follow(at.api, at.lead, ["completed"], { deadlineMs: 60_000 });
+  assert.equal((await at.store.triggers.get(teamWakeId(at.lead))).failuresInARow, 0);
 });
 
 test("a refused start tried again counts as open and against the cap before it is looked at, and frees its place when its host never runs it", { timeout: 200_000 }, async (t) => {
@@ -1273,4 +1295,82 @@ test("host window: a stopped lead hears nothing", { timeout: 200_000 }, async (t
   assert.equal((await at.store.triggers.get(teamWakeId(at.lead))).disabled.reason, WAKE_RESTS);
   assert.deepEqual(await at.store.triggers.firings(teamWakeId(at.lead)), []);
   assert.deepEqual(leadHands(at), []);
+});
+
+/** The lead at work on a message, and stopped in the middle of it: by its host, or with no `query` by a person. */
+async function leadStopped(t, at, { query = "?by_host=true", before = async () => {} } = {}) {
+  const gate = join(await scratch(t), "gate");
+  assert.equal((await at.api("POST", `/runs/${at.lead}/messages`, { content: `Calls ${JSON.stringify([["team", { action: "list" }]])}\nHold until ${gate}.` })).status, 202);
+  await follow(at.api, at.lead, ["working"], { deadlineMs: 60_000 });
+  await before();
+  const { status, body } = await at.api("POST", `/runs/${at.lead}/stop${query}`);
+  assert.deepEqual([status, body.stopped], [200, true], JSON.stringify(body));
+  writeFileSync(gate, "");
+  await until(async () => (await at.store.runs.get(at.lead)).state === "stopped", 60_000, "the stop's end is written");
+}
+const starts = (at, name) => at.sent(undefined).filter((one) => one.team.name === name);
+
+test("a lead its host paused keeps its workers, and hears once of one that ended meanwhile, after somebody went on with it", { timeout: 280_000 }, async (t) => {
+  const at = await leading(t, ["a", "b"]);
+  await leadStopped(t, at);
+  assert.deepEqual([(await at.listed("a")).state, await at.stands()], ["working", [true, null]]);
+  at.host.news = answers(503, { code: "wake_not_yet", wake: "keep", retry_after_s: 60 });
+  await at.end("a");
+  await until(async () => (await at.tick(), at.handed("a") === 1), 60_000, "its host is asked");
+  assert.deepEqual([(await at.store.runs.get(at.lead)).state, await at.stands()], ["stopped", [true, null]]);
+  assert.equal(await at.write(), 202);
+  at.host.news = undefined;
+  const hands = () => at.hook.got.map((one) => one.sent).filter((one) => one.made_by_run && one.run_id === at.lead && one.input.content.includes(at.runs.a)).length;
+  const kept = hands();
+  await until(async () => (await at.tick(), hands() > kept), 60_000, "handed again");
+  for (let n = 0; n < 3; n++) (await sleep(500), await at.tick());
+  assert.deepEqual([hands(), at.handed("a")], [kept + 1, 1], "the same firing, taken once");
+  assert.equal((await at.listed("b")).state, "working");
+});
+
+test("a start and a message on their way as a lead's host pauses it wait, and go once after somebody went on with it", { timeout: 280_000 }, async (t) => {
+  const at = await hosted(t);
+  const a = await at.worker("a");
+  await follow(at.api, a, ["completed"], { deadlineMs: 60_000 });
+  await leadStopped(t, at, { before: async () => {
+    await at.call({ action: "start", agent_id: "w1", name: "b", content: "Hello." });
+    await at.call({ action: "message", name: "a", content: "Wait for me." });
+  } });
+  for (let n = 0; n < 3; n++) (await at.tick(), await sleep(300));
+  assert.deepEqual([starts(at, "b").length, at.sent("message").length], [0, 0]);
+  const [due] = await at.store.triggers.firings(startRowId(at.lead, "b"));
+  assert.deepEqual([due.status, due.reason, due.attempts], ["due", LEAD_PAUSED, 0]);
+  assert.equal((await at.listed("b")).state, "starting");
+  assert.equal((await at.api("POST", `/runs/${at.lead}/messages`, { content: "Calls []" })).status, 202);
+  await follow(at.api, at.lead, ["completed"], { deadlineMs: 60_000 });
+  await until(async () => (await at.tick(), starts(at, "b").length > 0 && at.sent("message").length > 0 && (await at.told(a)).some((text) => text.endsWith("Wait for me."))), 90_000, "both go");
+  for (let n = 0; n < 3; n++) (await at.tick(), await sleep(300));
+  assert.deepEqual([starts(at, "b").length, at.sent("message").length], [1, 1], "once");
+});
+
+for (const [what, end] of [
+  ["a person's stop", (at) => at.api("POST", `/runs/${at.lead}/stop`)],
+  ["a cancel", (at) => at.api("POST", `/runs/${at.lead}/cancel`)],
+]) {
+  test(`${what} of a lead its host paused ends its team, a start on its way too`, { timeout: 280_000 }, async (t) => {
+    const at = await leading(t, ["a"]);
+    await leadStopped(t, at, { before: () => at.call({ action: "start", agent_id: "w1", name: "b", content: "Hello." }) });
+    await at.tick();
+    assert.ok((await end(at)).status < 300);
+    await until(async () => (await at.listed("a")).state === "ended: stopped", 60_000, "its worker ends");
+    assert.equal((await at.store.triggers.get(startRowId(at.lead, "b"))).disabled?.reason, TEAM_STOPPED);
+    // Its host's pause after it brings none back.
+    await at.api("POST", `/runs/${at.lead}/stop?by_host=true`);
+    for (let n = 0; n < 2; n++) (await at.tick(), await sleep(300));
+    assert.equal(starts(at, "b").length, 0);
+  });
+}
+
+test("a stop of a lead without its host's word ends its workers, with a server token too", { timeout: 280_000 }, async (t) => {
+  const at = await leading(t, ["a"]);
+  await leadStopped(t, at, { query: "" });
+  await until(async () => (await at.listed("a")).state === "ended: stopped", 60_000, "its worker ends");
+  await at.api("POST", `/runs/${at.lead}/stop?by_host=true`);
+  await at.tick();
+  assert.equal((await at.listed("a")).state, "ended: stopped");
 });

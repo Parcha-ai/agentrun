@@ -23,8 +23,8 @@ import type { AttachableComputer, MountCheck } from "./attach.js";
 import { heldFilesWorkspace } from "./held-files.js";
 import { localWorkspace, makeFolderUnder } from "./local.js";
 import { refuseLinkedFolders } from "./folder-links.js";
-import { agentFolder, agentWorkspaceFolder, agentWorkspaceKey, runFolder, runKey } from "./paths.js";
-import { type Mounts, mountedKey, placesOf, type RunPlaces } from "./run-places.js";
+import { agentFolder, agentKey, agentWorkspaceFolder, agentWorkspaceKey, runFolder, runKey } from "./paths.js";
+import { type Mounts, mountedKey, placesBy, type RunPlaces } from "./run-places.js";
 import { type Workspace, WorkspaceError } from "./workspace.js";
 import type { Redact } from "../runner/redact.js";
 
@@ -63,6 +63,8 @@ export type RunWorkspaceOptions = {
   /** The run works on its agent's one folder (run-launch.ts oneFileSystem): a computer that mounts mounts that one, the
    *  run's own inside it. */
   readonly mounts?: Mounts;
+  /** The same on an Archil disk: a computer that copies has a copy of that folder, the run's own inside it. */
+  readonly copies?: true;
 } & (
   | { readonly mode: 1; /** The data directory. */ readonly data: string }
   | {
@@ -81,7 +83,7 @@ export type RunWorkspaceOptions = {
 
 export interface RunWorkspace {
   readonly workspace: Workspace;
-  /** Where the run's files are in a computer that mounts its agent's one folder (RunWorkspaceOptions.mounts). */
+  /** Where the run's files are in a computer that mounts its agent's one folder (RunWorkspaceOptions.mounts, copies). */
   readonly places?: RunPlaces;
   /** Mode 2: this open made the run's folder (none was there), so nothing is in it yet and placeRunInputs looks for
    *  nothing there. Absent when the folder was there (a resumed or retried claim) and in Mode 1, whose reads are local. */
@@ -124,9 +126,9 @@ export function openedAtUse(open: () => Promise<RunWorkspace>): { workspace(): P
 
 /** The Workspace of run `runId` of agent `agentId` for this claim: Mode 2's spill folder swept first. */
 export async function openRunWorkspace(options: RunWorkspaceOptions): Promise<RunWorkspace> {
-  const { agentId, runId, log, mounts } = options;
-  if (mounts && options.folder === "agent") throw new TypeError("a run on its agent's one folder has a folder of its own in it");
-  const places = mounts && placesOf(agentId, runId, mounts);
+  const { agentId, runId, log, mounts, copies } = options;
+  if ((mounts || copies) && options.folder === "agent") throw new TypeError("a run on its agent's one folder has a folder of its own in it");
+  const places = placesBy(agentId, runId, { ...(mounts ? { mounts } : {}), ...(copies ? { copies } : {}) });
   if (options.mode === 1) {
     if (options.view) throw new TypeError("a workspace disk's view is on Archil: Mode 2 alone");
     // The run's folder, made here at the claim (the server's start made it before the per-run process ran): a fresh run has
@@ -153,8 +155,10 @@ export async function openRunWorkspace(options: RunWorkspaceOptions): Promise<Ru
   };
   if (options.view && options.folder !== "agent") throw new TypeError("a workspace disk's view goes with an agent's workspace alone");
   const workspace = archilWorkspace(claim.disk, options.folder === "agent" ? agentWorkspaceKey(agentId) : runKey(agentId, runId), {
+    serverFiles: claim.serverFiles === true,
     ...(options.view ? { view: true } : {}),
     ...(mounts && places ? { mounts: { key: mountedKey(agentId, mounts), places } } : {}),
+    ...(copies && places ? { copies: { key: agentKey(agentId), runId, places } } : {}),
     ...(claim.image === undefined ? {} : { image: claim.image }),
     onCleanupFailed: say,
     // Archil's own words, when a call on the run's folder fails, to the runner's log under the run; the run reads serve's.

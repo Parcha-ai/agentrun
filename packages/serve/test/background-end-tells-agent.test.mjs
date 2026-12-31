@@ -73,13 +73,35 @@ async function pricedTurn(models) {
   await models.afterRequest({ input: 1_000, output: 1_000, cacheRead: 0, usd: 0.002 }, ticket);
 }
 
+for (const [when, readMs] of [["", 0], [", the Esc while the record is still read as the turn begins", 150]]) test(`an end that comes after an Esc, before the stopped turn has ended, goes into no turn that is over: it is the run's next turn${when}`, { timeout: 30_000 }, async (t) => {
+  const box = computer();
+  box.start("1", "bash suite.sh", "");
+  box.start("2", "npm run dev", "");
+  armBackground(box.hands);
+  const run = await scenario(t, { box, open: true, steers: "being placed", withdraws: true });
+  run.readMs = readMs;
+  await until(() => run.sends.length === 1, "the job's turn");
+  await run.escape();
+  box.end("1", 1, "failed\n");
+  await quiet(readMs * 5 + 200);
+  assert.deepEqual([run.steers.length, run.sends.length], [0, 1]);
+  run.readMs = 0;
+  run.esc();
+  await until(() => run.sends.length === 2, "the end's turn");
+  assert.match(run.sends[1].text, /^Background process 1 ended/);
+  assert.deepEqual([run.steers.length, box.procs[1].running], [0, true]);
+  const { data } = (await run.entries()).find(({ kind }) => kind === KINDS.turnEnd);
+  assert.deepEqual([data.status, data.byPerson], ["interrupted", true], "the record says who stopped it");
+  await run.release();
+});
+
 /** How long after its turn's end a first steer is placed, by `steers`. */
 const PLACED_AFTER = { "being placed": 200, "landing in the hold": 600 };
 
 /** A CLI session that is idle between turns (or has its first turns open, `open` of them; true is one), and the run's loop over it, a client
  *  attached until `state.release()`. `cap`: the run's cap as it is read, each turn then one priced request. `real`: a
  *  harness's own adapter in place of the session in the test's hand (`state.session`, once it is open). */
-async function scenario(t, { box, open = false, steers = false, cap, redact = (text) => text, on, nobody = false, real, later = false, tools = [], resumes, rests = false, endPatch = async () => ({ costUsd: 0, metrics: {} }), deliverNow, priced = PRICED }) {
+async function scenario(t, { box, open = false, steers = false, withdraws = false, cap, redact = (text) => text, on, nobody = false, real, later = false, tools = [], resumes, delivered = Promise.resolve(), rests = false, endPatch = async () => ({ costUsd: 0, metrics: {} }), deliverNow, priced = PRICED }) {
   const clock = on?.clock ?? { now: T0 };
   const { store } = on ?? (await storeOn(t, { clock }));
   if (!on) await queued(store);
@@ -140,11 +162,12 @@ async function scenario(t, { box, open = false, steers = false, cap, redact = (t
           await answer("Answer.");
         },
         async settleOpenTurn() { phase = "idle"; },
+        ...(withdraws ? { async stopUnread() {} } : {}),
         async interrupt() {}, async close() {},
       };
     },
   };
-  const loop = createAdapterLoop(() => ({
+  const loop = createAdapterLoop((_claim, { escape }) => (state.escape = escape, {
     adapter, record: "loop", hooks, input: "Job", agentId: "agent-1",
     session: { key: "root", label: "root", system: [], tools, context: "fresh" },
     runCap: { capUsd: () => cap?.(), modelOf: () => (cap ? priced : undefined) },
@@ -154,7 +177,7 @@ async function scenario(t, { box, open = false, steers = false, cap, redact = (t
     hands: box.hands, computerNote: box.replaced ? "The computer was replaced." : undefined, backgroundLookMs: LOOK_MS, ...(steers === "landing in the hold" ? { stopSettleMs: 50 } : {}),
     endPatch,
   }), { now: () => clock.now })({
-    journal: () => journal, signal: lost.signal, delivered: Promise.resolve(),
+    journal: () => journal, signal: lost.signal, delivered,
     flush: () => store.flush(), redact: heldRedactor(redact), ...(deliverNow ? { deliverNow } : {}),
   });
   t.mock.method(console, "warn", () => {});
@@ -362,6 +385,28 @@ test("an end read in a turn that failed, its runner lost before the run ended: a
   await quiet();
   assert.equal((await second.entries()).find((entry) => entry.kind === KINDS.turnEnd).data.status, "failed");
   assert.equal((await second.told()).length, 1);
+  await second.release();
+});
+
+for (const stops of [false, true]) test(`a later claim takes a lost runner's turn up once its waiting message is placed${stops ? ", or at once where a person stops it" : ", so its first request has it"}`, { timeout: 30_000 }, async (t) => {
+  const box = computer();
+  const first = await scenario(t, { box, open: true });
+  await until(() => first.sends.length === 1, "the job's turn");
+  await lose(first);
+  first.clock.now += 120_000;
+  const handed = Promise.withResolvers();
+  const second = await scenario(t, { box, on: first, resumes: true, steers: true, delivered: handed.promise });
+  await quiet(500);
+  assert.deepEqual(second.sends, [], "its row still on its way, the turn is not taken up");
+  if (stops) {
+    second.loop.stop({ kind: "command", commandId: (await first.store.command("run-1", { kind: "stop", body: {} })).id });
+    await Promise.race([second.ended, quiet(10_000).then(() => assert.fail("the claim waits on"))]);
+    return assert.deepEqual([second.steers, second.sends], [[], []], "nor taken up then");
+  }
+  await second.loop.command({ id: (await first.store.command("run-1", { kind: "steer", body: { text: "And this.", message_id: "m-1" } })).id, kind: "steer", body: { text: "And this.", message_id: "m-1" } });
+  handed.resolve();
+  await until(() => second.sends.length >= 1, "the turn taken up").then(() => quiet(300));
+  assert.deepEqual(second.sends, [{ text: "And this.", again: true }], "answered once, the answer below the message");
   await second.release();
 });
 
@@ -610,6 +655,7 @@ test("an Esc after the model took a person's message stops the turn alone: the r
   const { id } = await run.store.command("run-1", { kind: "steer", body });
   await run.loop.command({ id, kind: "steer", body });
   await until(() => run.steers.length === 1, "the message steered");
+  run.io.onEvent({ type: "text", delta: "I read it." });
   run.esc();
   let ended = false;
   void run.ended.then(() => (ended = true));

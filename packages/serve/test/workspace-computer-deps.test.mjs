@@ -79,7 +79,7 @@ function memoryStore() {
     agents: { revision: async () => undefined },
     sealedKeys: { get: async (name) => keys.get(name), put: async (name, sealed) => void keys.set(name, sealed), remove: async (name) => void keys.delete(name), all: async () => [...keys].map(([name]) => ({ name })) },
     computerLedger: { put: async (p, id, labels, detail) => void ledger.set(`${p}/${id}`, { sessionId: id, labels, detail }), get: async (p, id) => ledger.get(`${p}/${id}`), list: async () => [...ledger.values()], remove: async (p, id) => void ledger.delete(`${p}/${id}`) },
-    settings: { get: async (key) => saved.get(key), putIfAbsent: async (key, value) => (saved.has(key) ? saved.get(key) : (saved.set(key, value), value)), all: async () => [] },
+    settings: { get: async (key) => saved.get(key), putIfAbsent: async (key, value) => (saved.has(key) ? saved.get(key) : (saved.set(key, value), value)), all: async () => [], remove: async (key) => void saved.delete(key) },
     runs: { get: async (id) => ({ id, startedAt: STARTED }), launch: async (runId) => ({ runId, body: { input: { content: "Go." }, title: "t" }, sealed: null, createdAt: 0 }) },
   };
 }

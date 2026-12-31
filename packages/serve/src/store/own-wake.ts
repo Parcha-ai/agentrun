@@ -5,6 +5,7 @@ import { IDLE_PAUSED_WORDS, idlePaused } from "../idle-pause.js";
 import { KINDS } from "../runner/journal-kinds.js";
 import { HOST_PHASE } from "../timeline/timeline.js";
 import type { Dialect } from "./dialect.js";
+import { isFinalRunState } from "./run-states.js";
 import type { SqliteExecutor } from "./sqlite/connection.js";
 import { readableJson } from "./sqlite/run-launch.js";
 
@@ -12,9 +13,12 @@ type Tx = Pick<SqliteExecutor, "get" | "all">;
 
 /** Whether run `runId` was last asked to stop, nothing having gone on with it since: no message or raise after it, nor one
  *  that waited at it (`went_on`, run-patch.ts refuseLeftovers). */
-const askedToStop = async (tx: Pick<Tx, "all">, runId: string): Promise<boolean> =>
+const askedToStop = async (tx: Pick<Tx, "all">, runId: string, byPerson = false): Promise<boolean> =>
   (await tx.all<{ body: string | null }>(`SELECT body FROM commands WHERE run_id = ? AND kind IN ('stop', 'cancel') AND ((taken_at IS NULL AND refused IS NULL)
-    OR id > COALESCE((SELECT MAX(id) FROM commands WHERE run_id = ? AND kind IN ('steer', 'raise') AND refused IS NULL), 0))`, runId, runId)).some(({ body }) => (JSON.parse(body ?? "null") as { went_on?: unknown } | null)?.went_on !== true);
+    OR id > COALESCE((SELECT MAX(id) FROM commands WHERE run_id = ? AND kind IN ('steer', 'raise') AND refused IS NULL), 0))`, runId, runId)).some(({ body }) => {
+    const said = JSON.parse(body ?? "null") as { went_on?: unknown; by_host?: unknown } | null;
+    return said?.went_on !== true && !(byPerson && said?.by_host === true);
+  });
 
 /** Whether trigger `id`, a wake that run `runId` set itself and that stands, may open the run: it opens a turn that its own
  *  claim saw break off (EndData.brokeOff), unless the run was asked to stop. So does it a run paused idle after a turn that completed (pauseOpens), with nothing waiting for it. */
@@ -30,6 +34,30 @@ export async function opensAt(tx: Tx & { readonly dialect: Dialect }, id: string
   }
   if (end.state !== "stopped" || end.outcome !== "stopped" || (await askedToStop(tx, runId))) return false;
   return (await endMarks(tx, runId)).brokeOff === true;
+}
+
+/** Whether run `runId` is held: its last turn broke off by itself and no wake of its own may open it (no `brokeOff` on that
+ *  end), and no person asked it to stop, cancelled or archived it since: its host's stop (`by_host`) leaves it held. Only a
+ *  person's message goes on with it, so a wake of its own that comes due waits for that turn. */
+export async function heldBackAt(tx: Tx & { readonly dialect: Dialect }, runId: string): Promise<boolean> {
+  const stopped = await tx.get("SELECT 1 AS stopped FROM runs WHERE id = ? AND state = 'stopped' AND outcome = 'stopped' AND archived_at IS NULL", runId);
+  if (!stopped || (await askedToStop(tx, runId, true))) return false;
+  const { byItself, brokeOff } = await endMarks(tx, runId);
+  return byItself === true && brokeOff !== true;
+}
+
+/** Whether it is run `runId`'s host that says if a wake of its own goes on with it: the run is stopped, or asked to stop and
+ *  its runner has not taken the stop yet, and either its host stopped it (a stop's `by_host`) or, `waitsOnKey`, its spent model key did, with nothing having gone on since and no
+ *  person's stop kept. */
+export async function hostSays(tx: Tx, runId: string, waitsOnKey: () => Promise<boolean>): Promise<boolean> {
+  const end = await endOf(tx, runId);
+  const over = end !== undefined && isFinalRunState(end.state);
+  if (!end || (over && (end.state !== "stopped" || end.outcome !== "stopped"))) return false;
+  const asked = await tx.all<{ kind: string; body: string | null; refused: string | null; taken_at: number | string | null }>("SELECT kind, body, refused, taken_at FROM commands WHERE run_id = ? AND kind IN ('stop', 'cancel', 'steer') ORDER BY id DESC", runId);
+  const last = asked.map((row) => ({ ...row, said: JSON.parse(row.body ?? "null") as { went_on?: unknown; by_host?: unknown } | null }))
+    .find(({ kind, refused, said }) => (kind === "stop" || kind === "cancel" ? said?.went_on !== true : refused === null));
+  if (last?.kind === "stop" || last?.kind === "cancel") return last.kind === "stop" && last.said?.by_host === true && (over || (last.taken_at === null && last.refused === null));
+  return over && (await waitsOnKey());
 }
 
 /** What run `runId`'s newest end says of a turn that nobody stopped (EndData.brokeOff, byItself). */

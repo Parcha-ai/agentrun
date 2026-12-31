@@ -46,16 +46,32 @@ async function rig(t, tag, policy) {
     try { await driver.run({ code: JSON.stringify(c.steps) }); } finally { await observer.flush(undefined, 3_000); stop(); }
     return { rows: rows.filter((row) => !row.endsWith(" pending")), lost };
   };
-  return { server, target, call };
+  return { server, target, observer, call };
 }
 
-/** Kills the network service when G3's preflight reaches the server; resolves once Chrome runs another. */
-async function killAtPreflight(server, target) {
+/** Whether the observer got, within `ms`, an answer about the service that covers the waiting POST to `path`: only then is
+ *  a restart told as that request's loss. */
+async function covered(observer, path, ms = 10_000) {
+  const seen = () => [...observer.announced.values()].some((r) => r.method === "POST" && new URL(r.url).pathname === path && r.seq <= observer.confirmedSeq);
+  for (const end = Date.now() + ms; Date.now() < end; await new Promise((r) => setTimeout(r, 10))) if (seen()) return true;
+  return false;
+}
+
+/** Kills the network service when G3's preflight reaches the server; resolves once Chrome runs another. With `observer`,
+ *  the preflight is left unanswered, so the POST stays unsent, and the kill waits until the observer has `covered` it. */
+async function killAtPreflight(server, target, observer) {
   const pid = await networkService(target);
   assert.ok(pid, "Chrome names its network service's process");
-  server.onPreflight("/api/xorigin", () => { try { process.kill(pid, "SIGKILL"); } catch {} });
+  const kill = () => { try { process.kill(pid, "SIGKILL"); } catch {} };
+  let early = false;
+  if (observer) server.hold("/api/xorigin");
+  server.onPreflight("/api/xorigin", () => {
+    if (!observer) return kill();
+    void covered(observer, "/api/xorigin").then((known) => { if (known) kill(); else early = true; });
+  });
   return async () => {
     for (const end = Date.now() + 10_000; Date.now() < end; await new Promise((r) => setTimeout(r, 100))) {
+      assert.ok(!early, "the observer got an answer about the service that covers the POST");
       const now = await networkService(target);
       if (now && now !== pid) return;
     }
@@ -108,8 +124,8 @@ async function checkedCall({ server, target, call }, c, policy, origin = server.
 }
 
 test("under allow, a POST the network service took with it is told to the call as lost and NOT sent, never journaled as sent or allowed", { skip: NO_CHROME, timeout: 120_000 }, async (t) => {
-  const { server, target, call } = await rig(t, "ns-allow", "allow");
-  const restarted = await killAtPreflight(server, target);
+  const { server, target, observer, call } = await rig(t, "ns-allow", "allow");
+  const restarted = await killAtPreflight(server, target, observer);
   const { rows, lost } = await call(G3);
   await restarted();
   const xorigin = `${new URL(server.base).protocol}//localhost:${new URL(server.base).port}`;

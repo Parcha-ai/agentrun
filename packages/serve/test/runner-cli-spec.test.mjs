@@ -606,7 +606,7 @@ for (const replaced of [undefined, { kind: "sandbox", folder: "archil" }]) test(
   const { environmentLine, folderWords } = await import("../dist/environment.js");
   assert.equal(startNote, `AgentRun server note: you work where the agent that started you works, and what it was told of that holds for you: ${folderWords("/workspace")} Your environment names /workspace by another path, ${alias}, which a command may not find: write /workspace instead, in commands too.`);
   assert.ok(environmentLine(undefined, undefined, "/workspace").endsWith(folderWords("/workspace")), "the main conversation is told the same of the folder");
-  assert.equal(resumeNote, replaced && "AgentRun server note: your computer was replaced. The earlier one is gone, with its files and processes. The run folder is kept; anything outside it is gone.");
+  assert.equal(resumeNote, replaced && "AgentRun server note: your computer was replaced. The earlier one is gone, with its files and processes. The run folder is kept; anything outside it is gone. What a program you had left running wrote last may be missing.");
 });
 
 // web_search's default, auto, on codex: the session codex is handed lists agentrun's own web_search, on the plane the
@@ -1416,7 +1416,7 @@ test("a claude-agent sub-agent sent on after the computer was replaced shows its
   assert.equal(second.state, "ended");
 
   const rows = await runTimeline(server, RUN, ctx, { settled: true });
-  const expected = "Your computer was replaced. The earlier one is gone, with its files and processes. The run folder is kept; anything outside it is gone.";
+  const expected = "Your computer was replaced. The earlier one is gone, with its files and processes. The run folder is kept; anything outside it is gone. What a program you had left running wrote last may be missing.";
   const childId = rows.find((r) => r.kind === "text_block" && r.summary === "child ready")?.parent_tool_use_id;
   assert.ok(childId, `sub-agent parent_tool_use_id present: ${JSON.stringify(rows.map((r) => [r.kind, r.summary, r.parent_tool_use_id]))}`);
 

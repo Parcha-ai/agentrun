@@ -123,7 +123,7 @@ export function NeedsYouStrip({ asking, failed, more, partial, failedAll, live, 
             <span>Failed in the last 24 h · {failures}{atLeast}</span>
             <a href="#/runs?status=failed" className="-my-1 py-1 normal-case tracking-normal hover:text-foreground">{failedAll === undefined ? "All failed runs →" : `All ${failedAll} failed ${failedAll === 1 ? "run" : "runs"} →`}</a>
           </p>
-          <ul>{groups.map((g) => <Failure key={g.message} message={g.message} runs={g.runs} agentName={agentName} at={at} onRunAgain={onRunAgain} />)}{backendFailures.map((run) => <BackendRun key={run.run_id} run={run} agentName={agentName(run.agent_id)} />)}</ul>
+          <ul>{groups.map((g) => <Failure key={g.message} message={g.message} runs={g.runs} partial={partial} agentName={agentName} at={at} onRunAgain={onRunAgain} />)}{backendFailures.map((run) => <BackendRun key={run.run_id} run={run} agentName={agentName(run.agent_id)} />)}</ul>
         </div>
       )}
       {more && <p className="text-small text-muted-foreground">{more === "older" ? "Older runs may need you too. They weren't checked." : "More runs need you than are listed here."} <a href="#/runs" className="underline underline-offset-4 hover:text-foreground">All runs →</a></p>}
@@ -266,7 +266,9 @@ function Asked({ run, agentName, at, onAnswer }: { run: Run; agentName: string; 
   );
 }
 
-function Failure({ message, runs: all, agentName, at, onRunAgain }: { message: string; runs: Run[]; agentName: (id: string) => string; at: number; onRunAgain: NeedsYouProps["onRunAgain"] }) {
+/** The failures of one error. `partial`: more runs than these may have it, so their number is said as at least that many
+ *  and the button names the listed runs, not all. */
+function Failure({ message, runs: all, partial, agentName, at, onRunAgain }: { message: string; runs: Run[]; partial?: boolean; agentName: (id: string) => string; at: number; onRunAgain: NeedsYouProps["onRunAgain"] }) {
   const [busy, setBusy] = useState(false);
   const [problem, setProblem] = useState<string | null>(null);
   // The runs started again, by id: never offered again, while a new failure with the same error is.
@@ -298,7 +300,7 @@ function Failure({ message, runs: all, agentName, at, onRunAgain }: { message: s
       <div className="min-w-0 flex-1">
         {one
           ? <p className="flex min-w-0 gap-3 text-lead"><span className="shrink-0 font-mono text-small leading-5">{agentName(first.agent_id)}</span><a href={runHref(first.run_id)} className="min-w-0 truncate hover:underline">{runTitle(first)}</a></p>
-          : <p className="text-lead">{runs.length} runs failed <span className="text-muted-foreground">· {[...new Set(runs.map((r) => agentName(r.agent_id)))].join(", ")}</span></p>}
+          : <p className="text-lead">{runs.length}{partial ? "+" : ""} runs failed <span className="text-muted-foreground">· {[...new Set(runs.map((r) => agentName(r.agent_id)))].join(", ")}</span></p>}
         <p className="mt-0.5 truncate font-mono text-small text-destructive-text">{message}</p>
         {!one && (
           <details className="mt-1 text-body">
@@ -311,7 +313,7 @@ function Failure({ message, runs: all, agentName, at, onRunAgain }: { message: s
       <span className="flex shrink-0 items-center gap-4 max-sm:basis-full max-sm:justify-between max-sm:pl-6" data-failed-actions>
         <span className="font-mono text-small text-muted-foreground">{ago(first.ended_at ?? first.created_at, at)} ago</span>
         {startedNote}
-        <Button type="button" size="sm" disabled={busy} onClick={() => void again()}>{one ? "Run again" : "Run all again"}</Button>
+        <Button type="button" size="sm" disabled={busy} onClick={() => void again()}>{one ? "Run again" : partial ? "Run these again" : "Run all again"}</Button>
       </span>
     </li>
   );

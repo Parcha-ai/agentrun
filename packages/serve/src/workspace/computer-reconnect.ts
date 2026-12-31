@@ -13,13 +13,21 @@ import { COMPUTER_ROOT } from "./paths.js";
  *  computer that was asked for a sign of life has to give one (`pingMs`), how long after a failed delete of one the
  *  claim is done with its provider is asked again (`deleteAgainMs`), and how long a call goes unanswered before the
  *  computer is asked for a sign of life, and between two asks (`quietMs`; computer-for-claim.ts SIGN_MS unless given). */
-export type ReconnectBounds = { readonly withinMs: number; readonly pausesMs: readonly number[]; readonly sayMs: number; readonly pingMs: number; readonly deleteAgainMs: number; readonly quietMs?: number };
+export type ReconnectBounds = { readonly withinMs: number; readonly pausesMs: readonly number[]; readonly sayMs: number; readonly pingMs: number; readonly deleteAgainMs: number; readonly quietMs?: number; readonly stays?: LostStays };
 export const RECONNECT: ReconnectBounds = { withinMs: 90_000, pausesMs: [500, 1_000, 2_000, 4_000, 5_000], sayMs: 5_000, pingMs: 5_000, deleteAgainMs: 180_000 };
+
+/** How long a call waits before it answers that the lost computer has not ended yet, where no new one may start beside it:
+ *  the first such call the first pause, each later one the next, and the last repeats. A call that waits so answers within
+ *  `answerMs`, with the delete's own tries before and after the pause: a stock Claude Code gives one that sends nothing
+ *  60 s, and a delete may take minutes to fail. After `longMs` the answer says how long it has been. */
+export type LostStays = { readonly pausesMs: readonly number[]; readonly answerMs: number; readonly longMs: number };
+export const LOST_STAYS: LostStays = { pausesMs: [5_000, 10_000, 20_000, 40_000], answerMs: 55_000, longMs: 300_000 };
 
 /** What one try found. back: connected to the same computer again. again: not reached now, so asked again. paused: there,
  *  and an attach runs it again. lost: its vendor no longer has it, says it failed, or stopped it; or it started again,
  *  or can't show that it did not. foreign: not this claim's, so never deleted by it; one that is, and whose folder alone
- *  does not read back, is asked again. `unsaid`: it answered, but not
+ *  does not read back, is asked again. One whose folder could not save (error.left) is asked again too, and never deleted
+ *  while it can't. `unsaid`: it answered, but not
  *  whether it started again. */
 export type Tried = { readonly is: "back" } | { readonly is: "again" | "paused" | "lost" | "foreign"; readonly error: ComputerError; readonly unsaid?: true };
 
@@ -28,6 +36,8 @@ export function triedOf(error: ComputerError): Tried {
   // Before not_connected: its connections are taken no more, so no later try reaches it.
   if (error.goneReason === "provider_deleted" || (error.unasked && error.standing === "failed")) return { is: "lost", error };
   if (error.goneReason === "not_connected") return { is: "again", error };
+  // A shared disk that is not mounted in it as it was: no later try finds it there again.
+  if (error.code === "stale") return { is: "lost", error };
   switch (error.standing) {
     case "failed":
     case "stopped":

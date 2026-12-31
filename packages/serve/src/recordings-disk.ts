@@ -19,7 +19,7 @@ import { factsName, type KeptRecording, recordingFacts } from "./run-recordings.
 import type { ArchilDisk } from "./workspace/archil-disk.js";
 import { archilWorkspace } from "./workspace/archil.js";
 import { stderrLog } from "./workspace/computer-intervals.js";
-import { recordingsKey } from "./workspace/paths.js";
+import { recordingsKey, serverKey } from "./workspace/paths.js";
 import type { ProviderTell } from "./workspace/provider-error-words.js";
 import { readOnlyWorkspace } from "./workspace/server-run-workspace.js";
 import { type Workspace, WorkspaceError } from "./workspace/workspace.js";
@@ -48,9 +48,9 @@ const factsOf = (bytes: Uint8Array): Facts | undefined => {
  *  asked for at the first call, never before: a run's own process holds a claim whose disk is its runner's and refuses
  *  to answer it, and the recorder runs where the computer is held, on the runner. `tell`: where Archil's own words go
  *  when a call fails (default: the runner's stderr, under the run). */
-export function diskRecordings(disk: () => ArchilDisk, agentId: string, runId: string, tell?: ProviderTell): RecordingsKeep {
+export function diskRecordings(disk: () => ArchilDisk, agentId: string, runId: string, tell?: ProviderTell, serverFiles = false): RecordingsKeep {
   let opened: ReturnType<typeof archilWorkspace> | undefined;
-  const workspace = () => (opened ??= archilWorkspace(disk(), recordingsKey(agentId, runId), { tell: tell ?? { runId, log: stderrLog } }));
+  const workspace = () => (opened ??= archilWorkspace(disk(), serverKey(recordingsKey(agentId, runId), serverFiles), { tell: tell ?? { runId, log: stderrLog } }));
   // The files there as this keep knows them, by name: its last listing, and each kept since. One keep serves every recording
   // of a claim, so a recording's cap counts the others' files as they leave this machine.
   const there = new Map<string, number>();

@@ -14,6 +14,8 @@ import { facts as codexFacts } from "@parcha/agentrun-harness-codex/facts";
 import { closeOpenSessions, hostTools, MODEL, offeredTools, scriptedOrigin } from "./conformance-pi-adapter.mjs";
 import { queue, STEADY_LEASE, stores, until } from "./runner-support.mjs";
 import { fakeComputer } from "./workspace-fake-computer.mjs";
+import { runUsageOverStore } from "../dist/run-usage.js";
+import { sessionSpendOf } from "@parcha/agentrun-kernel";
 import { productionCliHarness } from "./production-cli-adapter.mjs";
 
 const { startRunner } = await import("../dist/runner/runner.js");
@@ -94,7 +96,8 @@ async function codemodeRun(t, script, computerTools, gate = () => "allow", resta
     ...(options.record ? { record: options.record } : {}),
     session: { key: "root", label: "root", system: ["Follow the script."], tools: [...hostTools(tools), ...computerTools], context: "fresh" },
     input: "Follow the script.",
-    runCap: { capUsd: () => undefined, modelOf: () => undefined },
+    runCap: options.runCap ?? { capUsd: () => undefined, modelOf: () => undefined },
+    ...(options.cap ? { cap: options.cap } : {}),
     hooks: quiet,
     gate,
     ...(options.computer ? { scriptComputer: options.computer } : {}),
@@ -603,14 +606,14 @@ async function codexRun(t, calls, options = {}) {
     model: options.model ?? "gpt-6-sol",
     sessionsDir,
     fetch,
-    price: () => 0,
+    price: options.price ?? (() => 0),
     standIn: { command: process.execPath, args: [standIn], env: { FAKE_CODEX_MODEL: "responses" } },
   });
   t.after(() => harness.close());
   // A model Codex runs its own code mode for (its catalog's code-mode only), whose `exec` the stand-in runs: the host's
   // codemode beside it runs Python alone, and the computer's tools are listed for Codex's scripts.
   const adapterOf = async () => harness.adapter;
-  const { server } = await codemodeRun(t, [], options.tools ?? tools, options.gate ?? (() => "allow"), options.restartAt, { computer: run.computer, adapterOf, facts: codexFacts, record: harness.record, ...(options.settled ? { settled: options.settled } : {}), ...(options.beforeNext ? { beforeNext: options.beforeNext } : {}) });
+  const { server } = await codemodeRun(t, [], options.tools ?? tools, options.gate ?? (() => "allow"), options.restartAt, { computer: run.computer, adapterOf, facts: codexFacts, record: harness.record, ...(options.runCap ? { runCap: options.runCap, cap: options.cap } : {}), ...(options.settled ? { settled: options.settled } : {}), ...(options.beforeNext ? { beforeNext: options.beforeNext } : {}) });
   return { computer, server };
 }
 
@@ -701,6 +704,93 @@ test("on Codex, a script that failed reads failed on its exec's result row, as a
   assert.match(result.tool_result_preview ?? "", /pears is not defined/, "and its result says why");
   const nested = rows.find((row) => row.kind === "tool_result" && row.tool_name === "computer_op");
   assert.equal(nested?.tool_status, "success", "the call that ran before the error still reads ok");
+});
+
+/** A desktop run on Codex whose one script makes a computer call and then has Codex give up on its host: its computer, the
+ *  server's store, and what each request of the model's held. `givesUp` places the harness's end of Codex beside Codex's
+ *  own next request: with `written: "asked"` Codex's answer reaches its rollout only once the model has begun to answer
+ *  that request, which it never finishes, and with `asks: false` Codex makes none. `options` as codexRun takes them. */
+async function silentHostRun(t, givesUp = { written: "asked" }, options = {}) {
+  const usage = { input_tokens: 100, output_tokens: 10, input_tokens_details: { cached_tokens: 0 } };
+  const events = (items) => items.map((event) => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join("");
+  const stream = (body) => new Response(body, { status: 200, headers: { "content-type": "text/event-stream" } });
+  const sse = (item) => stream(events([item, { type: "response.completed", response: { id: "resp", object: "response", status: "completed", usage } }]));
+  const begun = () => stream(new ReadableStream({ start: (out) => out.enqueue(new TextEncoder().encode(events([{ type: "response.created", response: { id: "resp", object: "response", status: "in_progress" } }]))) }));
+  const asked = [];
+  const calls = [{ tool: "computer_op", args: { op: "apps.list", args: {} } }, { answer: "gRPC code-mode host timed out waiting for execution response", ...givesUp }];
+  const fetch = async (_url, init = {}) => {
+    const input = JSON.stringify(JSON.parse(String(init.body ?? "{}")).input ?? []);
+    asked.push(input);
+    if (!input.includes("custom_tool_call")) return sse({ type: "response.output_item.done", output_index: 0, item: { type: "custom_tool_call", id: "ctc_1", call_id: "call_exec", name: "exec", input: JSON.stringify(calls), status: "completed" } });
+    if (!input.includes("did not finish")) return begun();
+    return sse({ type: "response.output_text.delta", item_id: "m_2", output_index: 0, content_index: 0, delta: "done" });
+  };
+  return { ...(await codexRun(t, [], { fetch, ...options })), asked };
+}
+
+/** The run's requests as its journal holds them: each admission, and each booking. */
+async function requestsOf(server) {
+  const entries = await entriesOf(server);
+  const of = (kind) => entries.filter((entry) => entry.kind === kind).map((entry) => entry.data);
+  return { admitted: of("runner.request"), booked: of("runner.turn") };
+}
+
+test("on Codex, a code-mode host gone silent ends its script, not the run: the script's computer call is not made again, the model is told of it, and the run ends well", async (t) => {
+  const { computer, server, asked } = await silentHostRun(t);
+  assert.deepEqual(methodsOf(computer).filter((method) => method === "apps.list"), ["apps.list"], "the call reached the computer once");
+  assert.match(asked.at(-1), /did not finish: its runtime stopped answering and was started anew.*1\. computer_op completed/, "the model is told, with what ran");
+  const rows = await runTimeline(server, "run-1", ctx);
+  const result = rows.find((row) => row.kind === "tool_result" && row.tool_use_id === "call_exec");
+  assert.equal(result?.tool_status, "failed", `the silent script's row reads failed: ${rowsSeen(rows)}`);
+});
+
+test("on Codex, the model request out when a silent host's app-server is ended stands in the run's usage once", async (t) => {
+  const { server, asked } = await silentHostRun(t);
+  assert.equal(asked.length, 3, "setup: the script's request, the one out at the restart, and the one after it");
+  const { admitted, booked } = await requestsOf(server);
+  assert.deepEqual(admitted.map((one) => one.turn), [1, 2, 3], "each request admitted once");
+  assert.deepEqual(booked.map((one) => one.turn), [1, 2, 3], "and booked once");
+  assert.deepEqual(booked.map((one) => one.rule), ["answered", "stopped", "answered"], "the one out at the restart as stopped");
+  const [line, ...more] = (await runUsageOverStore(server, "run-1")).lines;
+  assert.deepEqual(more, []);
+  // It reported no usage: counted among the requests, with no token figure of its own.
+  assert.deepEqual([line.requests, line.unmetered_requests, line.tokens.input, line.tokens.output], [3, 1, 200, 20]);
+});
+
+test("on Codex, a silent host's app-server ended before Codex asked the model again: two requests, both answered, and none stands as stopped", async (t) => {
+  const { server, asked } = await silentHostRun(t, { asks: false });
+  assert.equal(asked.length, 2, "setup: the script's request, and the one after the restart");
+  assert.match(asked[1], /did not finish/, "the second tells of the script");
+  const { admitted, booked } = await requestsOf(server);
+  assert.deepEqual(admitted.map((one) => one.turn), [1, 2], "each request admitted once");
+  assert.deepEqual(booked.map((one) => [one.turn, one.rule]), [[1, "answered"], [2, "answered"]], "and booked once, as answered");
+  const [line, ...more] = (await runUsageOverStore(server, "run-1")).lines;
+  assert.deepEqual(more, []);
+  assert.deepEqual([line.requests, line.unmetered_requests ?? 0, line.tokens.input, line.tokens.output], [2, 0, 200, 20]);
+});
+
+test("on Codex, under a limit, the request cut off at a silent host's restart is booked at the stop's estimate, under what was set aside for it, and the limit counts that figure", async (t) => {
+  // $10 a million tokens in and $40 out, under a $0.22 limit: a request's full hold is about $0.18, so after turn 1 the
+  // limit cuts what each is held at to what is left.
+  const capUsd = 0.22;
+  const limited = {
+    price: () => 0.001,
+    runCap: { capUsd: () => capUsd, modelOf: (id) => ({ id, api: "openai-responses", price: { input: 10, output: 40, cacheRead: 1, cacheWrite: 10 }, outputCeiling: 4_096 }) },
+  };
+  const { server, asked } = await silentHostRun(t, undefined, limited);
+  assert.equal(asked.length, 3, "setup: the script's request, the one out at the restart, and the one after it");
+  const { admitted, booked } = await requestsOf(server);
+  const [first, cut, last] = booked;
+  assert.deepEqual([cut.turn, cut.rule, cut.usage], [2, "stopped", undefined], "the one out at the restart, which reported no usage");
+  assert.ok(cut.bookedUsd > 0 && cut.bookedUsd < admitted[1].heldUsd, `the stop's estimate, under the $${admitted[1].heldUsd} set aside: $${cut.bookedUsd}`);
+  const spent = first.bookedUsd + cut.bookedUsd + last.bookedUsd;
+  const near = (usd, what) => assert.ok(Math.abs(usd - spent) < 1e-9, `${what}: $${usd}, not $${spent}`);
+  near(sessionSpendOf(await entriesOf(server)).spentUsd, "what the limit counts");
+  const usage = await runUsageOverStore(server, "run-1");
+  near(usage.total.usd, "the run's total");
+  assert.equal(usage.total.upper_bound, undefined, "an estimate, not said as a bound");
+  // The next request's room: the limit less what is booked, the cut request's figure in it.
+  assert.ok(admitted[2].heldUsd <= capUsd - first.bookedUsd - cut.bookedUsd, `held $${admitted[2].heldUsd} beside $${first.bookedUsd + cut.bookedUsd} of $${capUsd}`);
 });
 
 test("on Codex, a script whose shell.run parked on a person's approval and ran once allowed: the exec ends after its call's rows, read as stopped and resumed, never failed, as a codemode script that parked reads on pi", async (t) => {

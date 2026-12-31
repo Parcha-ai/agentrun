@@ -14,9 +14,9 @@ import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { join } from "node:path";
 import { HOST_RESULT_MAX_CHARS, READ_SKILL_FILE, hostedTool, readSkillFileTool, skillProblems, toolArgumentProblems, startsOver, TURN_UNANSWERED, type HostSkill } from "@parcha/agentrun-kernel";
 import type { AdapterEvent, AdapterSession, AgentAdapter, CapCut, ChildEvent, GateCall, HostTool, PlanLimit, SessionIO, SessionSpec, TurnStatus } from "@parcha/agentrun-kernel";
-import { abortedOutcome, createSessionController, openDrive, Restart, SessionHalt, type Drive } from "@parcha/agentrun-kernel/kernel";
+import { abortedOutcome, createSessionController, type EffectRecord, openDrive, Restart, SessionHalt, type Drive } from "@parcha/agentrun-kernel/kernel";
 import { holdsSubmission, pendingSubmissions, stoppedUnread } from "@parcha/agentrun-kernel/kernel";
-import { bridgeTool, eachResultBudget, journalRecords, NativeJournal, recoveryNote, settleTurn, settleUnread, stoppedOpen, transcriptOf, TurnBudget, withdrawStopped } from "@parcha/agentrun-kernel/process";
+import { bridgeTool, eachResultBudget, JOURNAL, type JournalBatch, journalRecords, NativeJournal, openTurn, recoveryNote, settleTurn, settleUnread, stoppedOpen, transcriptOf, TurnBudget, withdrawStopped } from "@parcha/agentrun-kernel/process";
 import { codexOffered, codexToolSchemaProblems, describedDescription, needsArgumentCheck } from "./schema.js";
 import { markParked, NESTED_CALL } from "./scripts.js";
 import type { SilenceClock } from "./code-mode.js";
@@ -208,15 +208,15 @@ function adapterEvent(event: unknown, hostName: (name: string) => string): Adapt
   if (e?.type === "notice" && typeof (e as { text?: unknown }).text === "string") return { type: "notice", text: (e as { text: string }).text };
   // A steer the model has (harness.ts): the host's record of it follows.
   const ids = (e as { ids?: unknown }).ids;
-  if (e?.type === "message_taken" && Array.isArray(ids)) return { type: "message_taken", ids: ids.filter((id): id is string => typeof id === "string").map(asGiven), inOrder: true };
+  if (e?.type === "message_taken" && Array.isArray(ids)) return { type: "message_taken", ids: ids.filter((id): id is string => typeof id === "string").map(asGiven), inOrder: true, ...((e as { next?: unknown }).next === true ? { next: true as const } : {}) };
   return undefined;
 }
 
 /** A turn entry's `capCut` when it is one (two money figures), as `{ capCut }`. */
 const capCutOf = (value: unknown): { capCut: CapCut } | undefined => {
   if (typeof value !== "object" || value === null) return undefined;
-  const { capUsd, raiseToUsd } = value as { capUsd?: unknown; raiseToUsd?: unknown };
-  return typeof capUsd === "number" && Number.isFinite(capUsd) && typeof raiseToUsd === "number" && Number.isFinite(raiseToUsd) ? { capCut: { capUsd, raiseToUsd } } : undefined;
+  const { capUsd, raiseToUsd, limit } = value as Partial<CapCut>;
+  return typeof capUsd === "number" && Number.isFinite(capUsd) && typeof raiseToUsd === "number" && Number.isFinite(raiseToUsd) ? { capCut: { capUsd, raiseToUsd, ...(limit === "turn" ? { limit } : {}) } } : undefined;
 };
 const turnsIn = (drive: Drive) => transcriptOf(drive.state()).filter((r) => r.data?.type === "turn");
 
@@ -659,8 +659,11 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
             else setTimeout(() => void (stopped && session.phase === "open_turn" && driving === undefined && hub?.refuseRequests(TURN_STOPPED)), 0);
             return;
           }
-          await ready();
-          if (!busy()) startDrive(drive, true);
+          await session.inLine(async () => {
+            if (busy()) return;
+            await ready();
+            if (!busy()) startDrive(drive, true);
+          });
         })().catch((error: unknown) => options.log?.("codex: an attached session could not start its drive", { error: String((error as Error)?.message ?? error).slice(0, 200) }));
 
       // The session's host port (AdapterSession.port): the host's own requests beside Codex's (a learned workflow's node)
@@ -718,7 +721,6 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
         const rollout = await resumedRollout(new NativeJournal(drive), spec);
         return owedSubmissions(folded, [id], summarizeRollout(rollout)).length > 0;
       };
-      let admitting: Promise<void> = Promise.resolve();
       return {
         get state() { return session.state; },
         get turning() { return session.phase === 'turning' && hub?.ended !== true; },
@@ -728,7 +730,7 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
           stopped = false;
           // One at a time (two clients' turns at once): each send's turn has begun before the next waits for it to end, so
           // each turn is tracked on its own.
-          const admitted = admitting.then(async () => {
+          return session.inLine(async () => {
             await ready();
             // A session with clients keeps the host's id: a client's turn/start waits on its own, and the runner's says the text
             // is no person's (attach.ts). One placed before is new, its first id still in it: the runner's is told as its, a
@@ -740,8 +742,6 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
             await drive.submit({ id, kind: "prompt", text });
             void run();
           });
-          admitting = admitted.catch(() => {});
-          return admitted;
         },
         // A person's message mid-turn: written to the session's log as a steer, which the turn in flight places once its
         // tool calls in flight are in and sends Codex as `turn/steer` (harness.ts), so the model has it at its next step, in
@@ -773,12 +773,24 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
             if (pendingSubmissions(folded).some((s) => s.id === submissionId) || recoveryNote(folded)?.turn.placed.includes(submissionId)) void run();
           };
           if (stoppedUnread(drive.state(), submissionId)) return io.onEvent({ type: "message_taken", ids: [submissionId] });
-          if (drive.state().submissions.some((s) => s.id === submissionId)) return own();
-          const turn = session.phase === "turning" ? session.running : undefined;
-          if (!turn) await ready();
-          await drive.submit({ id: submissionId, kind: mode === "followUp" ? "followUp" : "steer", text });
-          if (!turn) return stopping ? undefined : own();
-          void turn.then(own, own);
+          const begin = () => session.inLine(async () => own());
+          if (drive.state().submissions.some((s) => s.id === submissionId)) return begin();
+          const place = () => drive.submit({ id: submissionId, kind: mode === "followUp" ? "followUp" : "steer", text });
+          const inTurn = async (turn: NonNullable<typeof session.running>) => {
+            const stops = session.haltEpoch;
+            await place();
+            // Where a stop ended that turn it begins nothing: it waits for recover(), or the next message.
+            const unlessStopped = () => session.inLine(async () => void (session.haltEpoch === stops && own()));
+            void turn.then(unlessStopped, unlessStopped);
+          };
+          if (session.phase === "turning") return inTurn(session.running!);
+          return session.inLine(async () => {
+            // What came before it may have started a turn: it goes into that one.
+            if (session.phase === "turning") return inTurn(session.running!);
+            await ready();
+            await place();
+            if (!stopping) own();
+          });
         },
         holds: (id) => holdsSubmission(drive.state(), id),
         async lost(id) {
@@ -786,57 +798,101 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
           return placedWithoutReceipt(id);
         },
         resendsOnRecovery: placedWithoutReceipt,
+        async finished(id) {
+          if (!between() || session.state !== "idle") return undefined;
+          // The turn's own end first: one that was cut or failed has no whole answer, whatever Codex wrote of it.
+          const end = turnsIn(drive).at(-1)?.data as { status?: TurnStatus; stopReason?: string } | undefined;
+          if (end?.status !== "completed" || end.stopReason !== undefined) return undefined;
+          const { idle, lastTurn, lastTurnClientIds, dangling, lastAgentMessage } = summarizeRollout(await resumedRollout(new NativeJournal(drive), spec));
+          const alone = lastTurnClientIds.size === 1 && lastTurnClientIds.has(id);
+          return idle && lastTurn === "completed" && alone && dangling.length === 0 && lastAgentMessage?.trim() ? lastAgentMessage : undefined;
+        },
         async recover() {
           if (session.state !== "open_turn") throw new Error("agentrun-harness-codex: there is no turn to recover");
           // Another stop, while the drive opens again, stops this turn too.
           const stops = session.haltEpoch;
           stopped = false;
-          await ready();
-          if (session.haltEpoch !== stops) drive.halt?.(new SessionHalt(session.phase === "closed" ? "closed" : "interrupted"));
-          void run();
+          return session.inLine(async () => {
+            // A message that came first started the turn: it carries what the stopped one left unread too. Asked before ready(),
+            // which waits for a turn that runs to its end: one that waits for an approval may not get there while this waits.
+            if (session.state !== "open_turn") return;
+            await ready();
+            if (session.state !== "open_turn") return;
+            if (session.haltEpoch !== stops) drive.halt?.(new SessionHalt(session.phase === "closed" ? "closed" : "interrupted"));
+            void run();
+          });
         },
         async settleOpenTurn(options = {}) {
           if (session.state !== "open_turn") throw new Error("agentrun-harness-codex: there is no turn to settle");
-          await ready();
-          // The turn's end in the session's own transcript, as a turn that ends writes it: the next open finds no open turn,
-          // and the next turn carries no recovery of this one. Nothing is sent. A prompt the turn placed that Codex never
-          // recorded (the stop came before its rollout held it: Codex answers turn/start first) is carried into the next
-          // message, as an unplaced one is; a follow-up's own is not. The record is the rollout as the session keeps it (its
-          // mirror, which a stopped drive adds nothing to), the rollout the next Codex is resumed from: a prompt it lacks the
-          // next turn's model never saw, so carrying it never sends it twice.
-          const folded = drive.state();
-          const rollout = await resumedRollout(new NativeJournal(drive), spec);
-          const unsent = owedSubmissions(folded, recoveryNote(folded)?.turn.placed ?? [], summarizeRollout(rollout)).map((s) => s.id);
-          // Before the turn's end: lost in between, the turn is still open, and the next settle answers what is left.
-          if (options.stopped) await answerStoppedCalls(drive, rollout);
-          await settleTurn(drive, { unsent, ...(options.opening === undefined ? {} : { host: options.opening }) });
-          session.settled();
-          // Its input is carried into the next message, under that message's id: no client's turn starts under its own. A
-          // client whose send is still queued (not yet in the log) waits on.
-          hub?.drop((id) => !drive.state().submissions.some((s) => s.id === id));
+          return session.inLine(async () => {
+            // A message that came first took the turn up, or another settled it. ready() would wait for that turn's end.
+            if (session.state !== "open_turn") return;
+            await ready();
+            if (session.state !== "open_turn") return;
+            // The turn's end in the session's own transcript, as a turn that ends writes it: the next open finds no open turn,
+            // and the next turn carries no recovery of this one. Nothing is sent. A prompt the turn placed that Codex never
+            // recorded (the stop came before its rollout held it: Codex answers turn/start first) is carried into the next
+            // message, as an unplaced one is; a follow-up's own is not. The record is the rollout as the session keeps it (its
+            // mirror, which a stopped drive adds nothing to), the rollout the next Codex is resumed from: a prompt it lacks the
+            // next turn's model never saw, so carrying it never sends it twice.
+            const folded = drive.state();
+            const rollout = await resumedRollout(new NativeJournal(drive), spec);
+            const unsent = owedSubmissions(folded, recoveryNote(folded)?.turn.placed ?? [], summarizeRollout(rollout)).map((s) => s.id);
+            // Before the turn's end: lost in between, the turn is still open, and the next settle answers what is left.
+            if (options.stopped) await answerStoppedCalls(drive, rollout);
+            await settleTurn(drive, { unsent, ...(options.stopped ? { stopped: true } : {}), ...(options.opening === undefined ? {} : { host: options.opening }), ...(options.givenBack ? { givenBack: options.givenBack } : {}) });
+            session.settled();
+            // Its input is carried into the next message, under that message's id: no client's turn starts under its own. A
+            // client whose send is still queued (not yet in the log) waits on.
+            hub?.drop((id) => !drive.state().submissions.some((s) => s.id === id));
+          });
         },
         async stopCalls() {
           if (session.state !== "open_turn") throw new Error("agentrun-harness-codex: there is no open turn");
-          await ready();
-          const rollout = await resumedRollout(new NativeJournal(drive), spec);
-          await answerStoppedCalls(drive, rollout);
-          const folded = drive.state();
-          const unsent = owedSubmissions(folded, recoveryNote(folded)?.turn.placed ?? [], summarizeRollout(rollout)).map((s) => s.id);
-          if (!(await settleUnread(drive, unsent))) return;
-          session.settled();
-          // As settleOpenTurn: no client's turn starts under the carried message's id.
-          hub?.drop((id) => !drive.state().submissions.some((s) => s.id === id));
+          return session.inLine(async () => {
+            // A message that came first took the turn up, or another settled it. ready() would wait for that turn's end.
+            if (session.state !== "open_turn") return;
+            await ready();
+            if (session.state !== "open_turn") return;
+            const rollout = await resumedRollout(new NativeJournal(drive), spec);
+            await answerStoppedCalls(drive, rollout);
+            const folded = drive.state();
+            const unsent = owedSubmissions(folded, recoveryNote(folded)?.turn.placed ?? [], summarizeRollout(rollout)).map((s) => s.id);
+            if (!(await settleUnread(drive, unsent))) return;
+            session.settled();
+            // As settleOpenTurn: no client's turn starts under the carried message's id.
+            hub?.drop((id) => !drive.state().submissions.some((s) => s.id === id));
+          });
         },
         // A prompt submitted after the stop may still be waiting for its first placement.
         get stoppedOnRecord() {
           const state = drive.state();
           return stoppedOpen(state) !== undefined && pendingSubmissions(state).length === 0;
         },
+        async stopMarked() {
+          const state = drive.state();
+          const open = openTurn(state);
+          // A batch whose writer was lost before its outcome counts too: the stop was made.
+          const marks = (step: EffectRecord) => (step.name === JOURNAL ? (step.input as Partial<JournalBatch> | undefined)?.streams?.[QUESTION_STREAM]?.entries : undefined);
+          const at = state.effectOrder.findLastIndex((step) => marks(step) !== undefined);
+          const mark = at < 0 ? undefined : (marks(state.effectOrder[at]!)?.at(-1)?.data as QuestionTurn | undefined);
+          if (!open?.placed.length || at <= open.since || mark?.byPerson !== true) return undefined;
+          if (state.effectOrder.slice(at + 1).some((step) => step.placed.length > 0 || step.name.startsWith("tool."))) return undefined;
+          const rollout = await resumedRollout(new NativeJournal(drive), spec);
+          const unread = owedSubmissions(state, open.placed, summarizeRollout(rollout)).filter(({ kind }) => kind === "steer");
+          // One that Codex has on its thread may still have been in no request: the stop's own note says so.
+          const unasked = open.placed.filter((id) => mark.unasked?.includes(asGiven(id)));
+          return { turn: open.placed, givenBack: [...new Set([...unasked, ...[...unread, ...pendingSubmissions(state)].map(({ id }) => id)])] };
+        },
         stoppedUnread: (id) => stoppedUnread(drive.state(), id),
         async stopUnread(ids) {
-          await ready();
-          const rollout = await resumedRollout(new NativeJournal(drive), spec);
-          await withdrawStopped(drive, ids, owedSubmissions(drive.state(), [...ids], summarizeRollout(rollout)).map((s) => s.id));
+          return session.inLine(async () => {
+            // A turn a message ahead of this one began has what was unread: nothing is left to withdraw, and its end may be far off.
+            if (session.phase === "turning") return;
+            await ready();
+            const rollout = await resumedRollout(new NativeJournal(drive), spec);
+            await withdrawStopped(drive, ids, owedSubmissions(drive.state(), [...ids], summarizeRollout(rollout)).map((s) => s.id));
+          });
         },
         turnEnd: session.turnEnd,
         owedTurn() {
@@ -847,9 +903,9 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
           return run(watchTurn);
         },
         // As close: a held drive's cleanup is in before the interrupt returns (the drive it halted, not one a client wakes after).
-        async interrupt() {
+        async interrupt(interruptOptions = {}) {
           const held = driving;
-          hub?.stopping();
+          hub?.stopping(interruptOptions.byPerson, interruptOptions.unasked);
           await session.interrupt();
           await held?.done.catch(() => {});
         },
