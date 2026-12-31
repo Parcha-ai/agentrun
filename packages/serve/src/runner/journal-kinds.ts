@@ -596,6 +596,9 @@ export interface EndData {
   /** A stop or a cancel of the run made this end, so the calls an abort cut since the end before were cut by it. pi's
    *  results say only that they were aborted. */
   readonly stopped?: true;
+  /** On pi's stopped end, and one written with no loop at work (runner.ts endStopped): a person sent the stop, not the
+   *  run's host or its lead. Absent: not known. */
+  readonly byPerson?: true;
   /** Show the cancellation on the timeline if this end's committed outcome is cancelled, including a later
    *  cancel of a stopped turn. Older ends keep their original timeline. */
   readonly cancelPhase?: true;
