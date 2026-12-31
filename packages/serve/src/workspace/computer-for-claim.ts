@@ -68,7 +68,7 @@ import { type RecordInput, type Recording, type RecordWatch, startRecording } fr
 import { computerOfPlace, type ComputerSetting as RevisionComputer, type PlaceView } from "../computer-setting.js";
 import { KEY_TABLE, type KeyTable, type ProviderSettings, providerOptions, settingOptions } from "../computer-keys.js";
 import { capacityEndMessage, createRefusal, NO_SCREEN_LEFT_WORDS, NO_SCREEN_WORDS, startRefusedEnd, startRefusedEndMessage, unreachedEndMessage } from "../computer-capacity.js";
-import { backLookAgainWords, CONNECTION_BACK, connectionCutWords, connectionLostWords, cutInCallWords, FILES_MAY_MISS, FOREIGN_WORDS, gaveUpWords, keptWords, LOST_ONE_STAYS_WORDS, LOST_RECREATES, lostBeforeCallWords, lostEnd, lostInCallWords, lostRecreatedWords, noneInPlaceWords, noNewOneWords, RESTARTED_WORDS, UNASKED_LOSS_WORDS, waitingWords, unansweredInCallWords } from "../computer-lost.js";
+import { backLookAgainWords, CONNECTION_BACK, connectionCutWords, connectionLostWords, cutInCallWords, FILES_MAY_MISS, FOLDER_UNREAD_WORDS, FOREIGN_MOUNTED_WORDS, FOREIGN_STAYS_WORDS, FOREIGN_WORDS, gaveUpWords, keptWords, LOST_ONE_STAYS_WORDS, LOST_RECREATES, lostBeforeCallWords, lostEnd, lostInCallWords, lostRecreatedWords, noneInPlaceWords, noNewOneWords, RESTARTED_WORDS, UNASKED_LOSS_WORDS, waitingWords, unansweredInCallWords } from "../computer-lost.js";
 import { missingNeeds, needsNoSandboxWords, needsWords } from "../computer-needs.js";
 import { answerRead, callConversation, callExecution, inToolCall, paidCallId, stopRun } from "../paid-calls.js";
 import { archilBoxRegion, archilRegionsEnabled } from "../archil-settings.js";
@@ -1667,6 +1667,8 @@ type Renewal = {
   readonly bounds: ReconnectBounds;
   /** Whether the run's folder is mounted in it, so none starts before the lost one is known to have ended. */
   readonly mounts: boolean;
+  /** Whether the claim still holds its run: a store that does not say is a no. */
+  readonly holds: () => Promise<boolean>;
   /** Whether the run's folder is copied from the computer, so a loss may miss what was written since the last copy. */
   readonly copies: boolean;
   /** Who is still to be told of a loss an earlier claim had, where this one took back the computer that came after it. */
@@ -1830,8 +1832,10 @@ function lostAware(first: ProviderComputer | undefined, renewal: Renewal): Provi
    *  owner's computer channel), its own code in those words, as every later call outside one answers the loss. */
   const cutBy = (held: ProviderComputer, why: ComputerError): ComputerError => {
     const words = lossWords.get(held) ?? ofLoss(renewal.words(why));
-    return renewal.may() ? { code: "gone", message: missing(lostInCallWords(renewal.replaces)) } : { code: why.code, message: words };
+    return renewal.may() ? { code: "gone", message: missing(lostInCallWords(renewal.replaces, stays(held))) } : { code: why.code, message: words };
   };
+  /** Whether `held` was left to whoever has it now with the run's folder mounted in it: none starts in its place. */
+  const stays = (held: ProviderComputer): boolean => renewal.mounts && foreign.has(held);
   /** `words`, with what a loss may miss of the run's folder. */
   const missing = (words: string): string => (renewal.copies ? `${words} ${FILES_MAY_MISS}` : words);
   const cutError = (): ComputerError => ({ code: "gone", message: cutInCallWords(renewal.replaces) });
@@ -1841,7 +1845,7 @@ function lostAware(first: ProviderComputer | undefined, renewal: Renewal): Provi
    *  end, at once. The provider's words go to the runner's log once, here (renewal.said); every answer is serve's. */
   const lose = async (held: ProviderComputer, why: ComputerError, end: Ended & { readonly is: "lost" | "foreign" }): Promise<void> => {
     // Read before anything waits: from here every other call sees the loss.
-    const told = end.is === "foreign" ? FOREIGN_WORDS : end.gaveUp ? gaveUpWords(renewal.bounds.withinMs) : end.error.code === "stale" ? RESTARTED_WORDS : undefined;
+    const told = end.is === "foreign" ? (renewal.mounts ? FOREIGN_MOUNTED_WORDS : FOREIGN_WORDS) : end.error.folderOnly ? FOLDER_UNREAD_WORDS : end.gaveUp ? gaveUpWords(renewal.bounds.withinMs) : end.error.code === "stale" ? RESTARTED_WORDS : undefined;
     // Lost over lines nobody asked for: no new one, and the run goes on without a computer.
     const refused = why.unasked === true || end.error.unasked === true || held.line.over();
     const own = refused ? UNASKED_LOSS_WORDS : told === undefined ? undefined : ofLoss(told);
@@ -1929,7 +1933,7 @@ function lostAware(first: ProviderComputer | undefined, renewal: Renewal): Provi
     // With no id, whether it sent something is not known.
     const none = id !== undefined && !sentBy.get(held)?.get(id);
     if (!none) over(held);
-    return { code: "gone", message: missing(none ? lostBeforeCallWords(why, renewal.replaces) : lostInCallWords(renewal.replaces)) };
+    return { code: "gone", message: missing(none ? lostBeforeCallWords(why, renewal.replaces && !stays(held)) : lostInCallWords(renewal.replaces, stays(held))) };
   };
   const cutOf = (held: ProviderComputer): Cut | undefined => (cut?.held === held ? cut : undefined);
   /** The wait for `held`, whose call answered `why`: the one going on, or a new one. */
@@ -1944,10 +1948,13 @@ function lostAware(first: ProviderComputer | undefined, renewal: Renewal): Provi
       await Promise.resolve();
       if (why.goneReason !== "provider_deleted") noted = setTimeout(() => renewal.note(connectionCutWords(bounds.withinMs)), bounds.sayMs);
       const refused = held.line.over();
-      const end: Ended = why.goneReason === "provider_deleted" || refused
+      const found: Ended = why.goneReason === "provider_deleted" || refused
         ? { is: "lost", error: why }
         : await comeBack(held.line, { bounds, signal: stop.signal, resume: (signal) => renewal.provider.attach({ id: held.ref.id }, { signal }), asked: (tried, ms) => renewal.asked(held, tried, ms), renewed: (how, ms) => renewal.renewed(held, how, ms) });
       clearTimeout(noted);
+      // One whose folder alone does not read back is ended by the claim that made or took it, and by no other: a later
+      // claim of the run may have mounted the folder in it anew.
+      const end: Ended = found.is === "lost" && found.error.folderOnly && !(await renewal.holds()) ? { is: "foreign", error: found.error } : found;
       if (end.is !== "back") unproven.add(held);
       if (kept) {
         cut = undefined;
@@ -2173,7 +2180,7 @@ function lostAware(first: ProviderComputer | undefined, renewal: Renewal): Provi
     if (!state.loss?.letGo) record({ type: "let-go", ended: (await letGoOf(gone)) ? gone : undefined });
     // One whose delete failed is tried again before another is made beside it.
     else await Promise.all([...unfreed].map(letGoOf));
-    if (renewal.mounts && !deleted.has(gone)) return { code: "gone", message: noneInPlaceWords(LOST_ONE_STAYS_WORDS) };
+    if (renewal.mounts && !deleted.has(gone)) return { code: "gone", message: noneInPlaceWords(foreign.has(gone) ? FOREIGN_STAYS_WORDS : LOST_ONE_STAYS_WORDS) };
     let fresh: ProviderComputer;
     try {
       fresh = await renewal.remake(state.made + 1, ownOf);
@@ -3126,12 +3133,13 @@ export async function computerForClaim(
     bounds: deps.reconnect ?? RECONNECT,
     copies: folder === "sync",
     mounts: folder === "archil",
+    holds: async () => (await holds?.().catch(() => false)) ?? true,
     ...(deps.signal ? { signal: deps.signal } : {}),
     note: (words) => deps.onComputerNote?.(words),
     asked: (held, tried, ms) => {
       if (tried.is === "again") saySilent(held);
       else silenceOver(held);
-      (deps.log ?? stderrLog)(logLine("computer_reconnect", { run: launch.runId, provider: entry.id, computer: held.ref.name, found: tried.is, ...(held.line.endedBy() ? { ended: held.line.endedBy() } : {}), ...(tried.is === "back" ? {} : { code: tried.error.code, ...(tried.error.standing ? { standing: tried.error.standing } : {}), ...(tried.error.goneReason ? { reason: tried.error.goneReason } : {}), ...(tried.error.refusal ? { refusal: tried.error.refusal } : {}) }), ms }));
+      (deps.log ?? stderrLog)(logLine("computer_reconnect", { run: launch.runId, provider: entry.id, computer: held.ref.name, found: tried.is, ...(held.line.endedBy() ? { ended: held.line.endedBy() } : {}), ...(tried.is === "back" ? {} : { code: tried.error.code, ...(tried.error.standing ? { standing: tried.error.standing } : {}), ...(tried.error.goneReason ? { reason: tried.error.goneReason } : {}), ...(tried.error.refusal ? { refusal: tried.error.refusal } : {}), ...(tried.unsaid ? { unsaid: "started_again" } : {}) }), ms }));
     },
     renewed: (held, how, ms) => (deps.log ?? stderrLog)(logLine("computer_line_renewed", { run: launch.runId, provider: entry.id, computer: held.ref.name, line: how, ms })),
     quiet: (held, said) => {
@@ -3139,7 +3147,10 @@ export async function computerForClaim(
       else if (said.box === "silent") saySilent(held);
       (deps.log ?? stderrLog)(logLine("then" in said ? "computer_silent_over" : "computer_silent", { run: launch.runId, provider: entry.id, computer: held.ref.name, ...said, ...("box" in said && said.box === "silent" ? { level: "warn" } : {}) }));
     },
-    timed: (held, silentFor) => void signs.set(signOf(entry.id, held.ref.id), silentFor),
+    timed: (held, silentFor) => {
+      signs.set(signOf(entry.id, held.ref.id), silentFor);
+      held.line.marking((read) => (deps.log ?? stderrLog)(logLine("computer_marked", { run: launch.runId, provider: entry.id, computer: held.ref.name, read: read ? "yes" : "no", ...(read ? {} : { level: "warn" }) })));
+    },
     letGoFound: () => letGoFound,
     silent: (held) => (held ? saySilent(held) : silenceOver()),
     untimed: async (held) => {
