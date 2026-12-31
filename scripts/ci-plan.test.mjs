@@ -267,14 +267,14 @@ test("a file the Postgres job leaves out is one of the tests, and a file it runs
   const file = join(scratch, 'opens-none.test.mjs');
   // The database's port is closed: asking for it is what counts here.
   const run = (body, asked) => {
-    write(file, `import { client } from ${JSON.stringify(pathToFileURL(join(tests, 'store-target.mjs')).href)};\n${body}\n`);
+    write(file, `import { askedPgUrl, client, sqliteAdapterTests } from ${JSON.stringify(pathToFileURL(join(tests, 'store-target.mjs')).href)};\n${body}\n`);
     const { AGENTRUN_TEST_PG_OPENS: _, NODE_TEST_CONTEXT: __, ...env } = process.env;
     return spawnSync(process.execPath, [file], { encoding: 'utf8', env: { ...env, AGENTRUN_TEST_PG_URL: 'postgres://127.0.0.1:1/none', ...(asked ? { AGENTRUN_TEST_PG_OPENS: '1' } : {}) } });
   };
   const none = run('void client;', true);
   assert.equal(none.status, 1, none.stderr);
   assert.match(none.stderr, /opens-none\.test\.mjs opened no store on Postgres/);
-  for (const [body, asked] of [['await client().catch(() => undefined);', true], ['void client;', false]]) {
+  for (const [body, asked] of [['await client().catch(() => undefined);', true], ['askedPgUrl();', true], ['sqliteAdapterTests(() => {}, "its queue");', true], ['void client;', false]]) {
     const fine = run(body, asked);
     assert.equal(fine.status, 0, fine.stderr);
   }
@@ -285,13 +285,14 @@ test("a file the Postgres job leaves out takes nothing from the helpers that ope
   const helper = /(?:from |import\()(["'])\.\/(?:store-helpers|store-support|runner-support|store-target)\.mjs\1/;
   /** The openers in the statements that import a helper. */
   const taken = (text) => text.replace(/^\s*(?:\/\/|\/?\*).*$/gm, '').split(/;[ \t]*(?=\n|$)/).filter((one) => helper.test(one))
-    .flatMap((one) => one.match(/\b(?:storeOn|stores|serverStoreOnTarget|freshSchema|client)\b/g) ?? []);
+    .flatMap((one) => one.match(/\b(?:storeOn|stores|scratchConnection|serverStoreOnTarget|freshSchema|askedPgUrl|client)\b/g) ?? []);
   for (const text of [
     'import { quiet, storeOn } from "./store-helpers.mjs";',
     '  const { until, storeOn } = await import("./store-helpers.mjs");',
     '  const [{ storeOn }, { other }] = await Promise.all([import("./store-helpers.mjs"), import("../dist/other.js")]);',
     '  const { store } = await (await import("./store-helpers.mjs")).storeOn(t);',
   ]) assert.deepEqual([...new Set(taken(`const first = 1;\n${text}\nlast();`))], ['storeOn'], text);
+  assert.deepEqual(taken('import { runRow, scratchConnection } from "./store-support.mjs";'), ['scratchConnection']);
   const named = [...NONE_OPENED].map((name) => [name, taken(readFileSync(join(root, 'packages/serve/test', name), 'utf8'))]);
   assert.deepEqual(named.filter(([, openers]) => openers.length), [], 'left out, and opens a store on Postgres');
 });
