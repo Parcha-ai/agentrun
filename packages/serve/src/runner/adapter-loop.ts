@@ -4083,10 +4083,15 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         knownOfCut = cutWordsOf(rootEntries ?? []);
         const { jobKept, pending: pendingLookBack } = lookBackAtOpen(lookingBackOpen, rootEntries);
         claimPhase.move({ type: "recovery", pending: pendingLookBack });
-        // pi's: the answer a person's stop just cut is put in its conversation then, where its next request reads it.
+        // pi's: what a person's stop just cut is put in its conversation then, where its next request reads it. A message
+        // stopped before its turn began is said with the hold of its terminal (markHeld, below). A stop of the run that no
+        // person sent tells of a cut answer alone.
         const [journalNow, commitTo] = [gate.journal, harness];
-        const tellPiStopped = async (conversation: Conversation, entries?: readonly EntryRecord[]) => {
-          const note = piStoppedAnswer(entries ?? await entriesOf(journalNow, conversation.id, context), deps.redact);
+        const tellPiStopped = async (conversation: Conversation) => {
+          const { reason } = loopStop.snapshot;
+          const byOthers = reason?.kind === "command" && (reason.cancel ?? reason.notByPerson) === true;
+          const saidWithHold = stoppedUnbegun && specNow?.attached?.held() === true;
+          const note = piStoppedAnswer(await entriesOf(journalNow, conversation.id, context), deps.redact, !byOthers && !saidWithHold);
           if (note) await commitTo.commit((tx) => tx.appendEntry(conversation.id, piComputerNote(note, now()) as never), context);
         };
         // A turn an earlier claim left open goes on from here: pi's as its session opens, a CLI's at recover(). A stop or
@@ -4120,11 +4125,8 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
               return deps.signal.aborted ? end : { state: "interrupted", uncut: true };
             }
             // The old runner may have written pi's cut answer but lost its claim before the note. The untaken
-            // stop says who stopped it. Never reach back to an earlier answer if this request left none.
-            if (!record && !cut.cancel && rootEntries) {
-              const start = rootEntries.findLastIndex(({ kind }) => kind === REQUEST_STARTED || kind === "pi.user" || kind === KINDS.input || kind === KINDS.end);
-              await tellPiStopped(stopped, rootEntries.slice(start + 1));
-            }
+            // stop says who stopped it.
+            if (!record && !cut.cancel) await tellPiStopped(stopped);
             return await writeEnd(harness, stopped, gate, stopEnd(cut.cancel), [cut.commandId], await cutRows(claim, spec, "stopped"));
           }
           // A shutdown or a lost claim goes on to the open, as with no stop to read: once pi has its models, the release's
