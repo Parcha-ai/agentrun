@@ -1349,7 +1349,8 @@ function createProjector(options: TimelineOptions) {
     return row;
   }
 
-  /** The rows of pi's calls an abort cut since the run's last end (RUN_END). */
+  /** The rows of pi's calls an abort cut since its model was last asked (REQUEST_STARTED) or the run last ended
+   *  (RUN_END): the ones the next end may mark. */
   const abortedRows: TimelineEvent[] = [];
 
   /** A call that spawned a conversation: its rows, and the child's, now name it as their parent. */
@@ -1382,6 +1383,10 @@ function createProjector(options: TimelineOptions) {
     const add = (row: TimelineEvent) => { rows.push(row); out.push(row); };
     const touch = (row: TimelineEvent) => { if (!out.includes(row)) out.push(row); };
 
+    // A run that asks its model is at work again: what was cut before is not this stretch's end to mark. Not at the row
+    // naming a claim's runner, nor at RUN_RESUMED: a runner that takes its own run back writes neither. A claim that
+    // only writes the end of a waiting stop asks nothing, so what that stop cut keeps its mark.
+    if (entry.kind === REQUEST_STARTED && !isSide(entry)) abortedRows.length = 0;
     // The wrap-up's refusal of a call, kept for the run's view: its result row is the call's own.
     if (entry.kind === CAP_REFUSED) return out;
     // A paid call the run went on without, kept for the run's view: its result row is the call's own.

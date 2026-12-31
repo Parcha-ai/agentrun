@@ -164,7 +164,9 @@ export async function openCliRecord(harness: Harness, journal: Gate["journal"], 
     if (known && Object.entries(said).every(([key, value]) => known[key as keyof ChildData] === value)) return known.conversation as unknown as ConversationId;
     const kept = await harness.commit(async (tx) => {
       const conversation = known?.conversation ?? Number((await tx.createConversation({ ownership: { kind: "ownerless" } })).id);
-      const data = { state: "running", ...known, ...said, conversation, at: now() } as ChildData;
+      // One working again is no longer the one a stop cut: that mark stays with the rest it was said of.
+      const { stopped: _cut, ...again } = known ?? {};
+      const data = { state: "running", ...(said.state === "running" ? again : known), ...said, conversation, at: now() } as ChildData;
       await tx.appendEntry(root.id, { kind: KINDS.child, data: data as unknown as JsonValue });
       return data;
     }, context);
