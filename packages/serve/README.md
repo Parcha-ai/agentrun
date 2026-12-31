@@ -10326,7 +10326,14 @@ At the figure the run waits as at its cap, never `failed`. `pending` is `{kind: 
 `cap_usd`, `spent_usd`, `needs_usd`, `least_cap_usd` and `suggested_cap_usd` are the turn's. On a turn that had a figure,
 a wait at the run's cap says `limit: "run"`.
 A raise without `max_turn_cost_usd` keeps the turn's figure and spend. It resumes a wait at the run's cap alone.
-At the turn limit, including a tie, the run waits for a message or a raise with a new figure (`PATCH /runs/{run_id}`).
+A tie is a wait at the turn limit.
+
+A wait at the figure is opened by any of these:
+
+- a message, with a figure of its own or without one (the cap alone then holds);
+- a raise of the cap (`PATCH /runs/{run_id}`), that carries a new `max_turn_cost_usd`;
+- a firing's delivery (`trigger_firing`) that carries a figure. One without a figure is `409 budget_reached`, and a wait
+  at the run's cap is opened by no delivery.
 
 The figure is kept with the message, so a restarted server and a new process hold the turn to the same figure, with the
 same spend counted. A turn the run opens by itself (a wake the run set, a background command that ended, a worker's
@@ -10336,9 +10343,8 @@ A firing delivered without a figure ends it too, including a conversation event 
 
 `422`, nothing written: on a run whose turn is at work (send the figure with the message that opens a turn), on a
 workflow run, on a pane, on a run with no cap, and on a run whose spend a budget of its own holds. The run's own tools
-can neither set a figure nor clear one. The server keeps `features.messages.turn_cost`
-false while a delivery with `trigger_firing` cannot take a figure. Such a delivery with a figure returns 422.
-While a runner of an earlier release is there, a message with the field is `503 unavailable`.
+can neither set a figure nor clear one. Send the field where `GET /capabilities` answers `features.messages.turn_cost`
+true: it is false, and such a message `503 unavailable`, while a runner of an earlier release is there.
 
 ### A workflow run under its cap
 
