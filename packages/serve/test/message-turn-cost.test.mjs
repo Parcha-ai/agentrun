@@ -553,13 +553,19 @@ for (const later of ["raise", "steer"]) {
   test(`a later ${later} keeps its figure when the first message is refused`, async (t) => {
     const at = await behindGateway(t, { watchRunnerLoop(loop) {
       const command = loop.command.bind(loop);
+      let handedRaiseId;
       loop.command = async (row) => {
+        // Dispatch can buffer the raise before the store records its take.
+        if (row.id === handedRaiseId) return { taken: true };
         if (row.body.max_turn_cost_usd !== 0.5) return command(row);
         await until(async () => (await runEntries(at.store, id)).some((e) => e.kind === KINDS.turnFigure && e.data.command === row.id), 10_000, "first figure kept");
         const body = later === "raise" ? { capUsd: 6 } : { text: "Second", message_id: "second" };
         const next = await at.store.command(id, { kind: later, body: { ...body, max_turn_cost_usd: TURN } });
         // Put the raise through before delivery records the refusal. A second message waits for that refusal.
-        if (later === "raise") await command(next);
+        if (later === "raise") {
+          await command(next);
+          handedRaiseId = next.id;
+        }
         return { refused: WITHDRAWN_BY_STOP };
       };
     } });
