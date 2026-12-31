@@ -3,20 +3,21 @@
 // a process of its own, and whether the line was up or cut when they pressed it. A driver that closes with 1001, as one with
 // no such word does, leaves its run going. A run stopped so reads `at_computer` on its `stopped`, in every read.
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { setTimeout as sleep } from "node:timers/promises";
-import { agent, client, follow, journalOf, printed, scratch } from "./support.mjs";
+import { agent, client, follow, journalOf, printed, scratch, withEnv } from "./support.mjs";
 import { ofType, receiver } from "./webhook-support.mjs";
 import { server as scripted } from "./goes-on-support.mjs";
 import { serverStoreOnTarget } from "./store-target.mjs";
 import { stop as stopRun } from "../dist/runs-over-store.js";
 import { sendCommand } from "../dist/runner/commands.js";
 import { stoppedAtComputer } from "../dist/team.js";
+import { serveWithRunner } from "../dist/runner/beside.js";
 import { mintSecret } from "../dist/standard-webhooks.js";
 import { attachDriver, pairDriver } from "./fixtures/attach-driver.mjs";
 
@@ -49,8 +50,9 @@ function cli(t, args, env) {
 }
 
 /** A server with its runner beside it, or `apart` in a process of its own; a paired computer attached to it; and a run on it
- *  given `content`: by default it types, and the typing is never answered (`types`). */
-async function runOnComputer(t, { apart, content = "Type.", types = content === "Type.", more = {}, tools = ["ask_person"], settings = {}, before, args = [] }) {
+ *  given `content`: by default it types, and the typing is never answered (`types`). `triggerClock`: the server and its
+ *  runner are in this process, on that clock. */
+async function runOnComputer(t, { apart, content = "Type.", types = content === "Type.", more = {}, tools = ["ask_person"], settings = {}, before, args = [], triggerClock }) {
   const folder = await scratch(t);
   const data = join(folder, "agents");
   const counted = join(folder, "asked");
@@ -60,7 +62,13 @@ async function runOnComputer(t, { apart, content = "Type.", types = content === 
     const server = cli(t, ["--data", data, "--port", port, "--faux", FAUX, ...(apart ? ["--no-runner"] : []), ...args], env);
     return { server, port: /^agentrun-serve on http:\/\/127\.0\.0\.1:(\d+)\/v2 /m.exec(await printed(server.child, /^Open /m))[1] };
   };
-  const { server, port } = await serve("0");
+  const local = async () => {
+    withEnv(t, env);
+    const { serve: server, close } = await serveWithRunner({ data, port: 0, faux: FAUX, token: TOKEN, triggerClock, log: () => undefined });
+    t.after(close);
+    return { server: { said: { out: "", err: "" } }, port: new URL(server.baseUrl).port };
+  };
+  const { server, port } = triggerClock ? await local() : await serve("0");
   const address = `http://127.0.0.1:${port}`;
   const api = client(`${address}/v2`, TOKEN);
   /** The server killed, and another started on its store and its port. */
@@ -83,7 +91,9 @@ async function runOnComputer(t, { apart, content = "Type.", types = content === 
   assert.equal(paired.status, 201, JSON.stringify(paired.body));
   let began;
   const typing = new Promise((resolve) => (began = resolve));
-  const driver = attachDriver({ address, token: paired.body.token, scale: 0.05, onActions: () => (began(), new Promise(() => undefined)) });
+  let finishTyping;
+  const typed = new Promise((resolve) => (finishTyping = resolve));
+  const driver = attachDriver({ address, token: paired.body.token, scale: 0.05, onActions: () => (began(), typed) });
   t.after(() => driver.stop());
   driver.start();
   const row = async () => (await listed()).body.paired.find((one) => one.id === paired.body.computer);
@@ -93,7 +103,7 @@ async function runOnComputer(t, { apart, content = "Type.", types = content === 
   const run = await api("POST", "/agents/typist/runs", { input: { content } });
   assert.equal(run.status, 202, JSON.stringify(run.body));
   if (types) await Promise.race([typing, sleep(60_000).then(() => assert.fail(`the run never typed: ${server.said.err.slice(-2_000)}`))]);
-  return { api, data, driver, run: run.body.run_id, row, server, runner, startRunner, restart, asked: () => readFileSync(counted, "utf8").split("\n").length - 1 };
+  return { api, data, driver, finishTyping, run: run.body.run_id, row, server, runner, startRunner, restart, asked: () => readFileSync(counted, "utf8").split("\n").length - 1 };
 }
 
 /** The run ended as a Stop on its page ends one, soon after `pressed`, with no model call since. */
@@ -197,7 +207,7 @@ const webhook = async (t) => {
 
 test("a run stopped at its computer reads at_computer on its stopped, on the run, the list and the event, before and after its runner writes the end; a Stop on the page too changes nothing; a message while agents are not let back is taken and runs nothing there; let back, the next one goes on without the word", { timeout: 600_000 }, async (t) => {
   const hook = await webhook(t);
-  const on = await runOnComputer(t, { apart: true, content: "Hand over.", more: hook.env });
+  const on = await runOnComputer(t, { apart: true, content: "Hand over.", more: { ...hook.env, AGENTRUN_TEST_PAIRED_BRING_MS: "3000" } });
   await until(() => status(on), (now) => now === "input_required", "the run waits for the person on its computer");
   await paused(on);
   const from = Date.now();
@@ -225,6 +235,7 @@ test("a run stopped at its computer reads at_computer on its stopped, on the run
 
   on.driver.start();
   await until(on.row, (one) => one?.online === true, "agents are let back");
+  claimNow(on);
   await until(() => status(on), (now) => now === "completed", "the message runs, its claim having waited", 180_000);
   assert.deepEqual(await reads(on), [null, null]);
   assert.ok(steps(on.driver) > calls, "it looked at the computer again");
@@ -317,27 +328,61 @@ test("a lead stopped at its computer: its worker is stopped with it as at a Stop
   assert.deepEqual([(await reads(on))[0], (await worker()).pending], [PRESSED(at), { kind: "stopped", by_team: true }]);
 });
 
-// A wake with a last time comes once more at that time: that one is put to rest with the rest.
-test("a run with a wake of its own stopped at its computer: the wake is put to rest, and neither it nor its last time starts anything once agents are let back", { timeout: 300_000 }, async (t) => {
-  const on = await runOnComputer(t, { apart: false, content: "Watch.", types: true, tools: ["wake"], more: { AGENTRUN_RUN_WAKES: "1" } });
+/** A run that has set a wake on itself, and types. `ahead` puts the triggers' clock past the wake's first time and its
+ *  last one, 90 s after it was set, without waiting for them. */
+async function watching(t) {
+  let by = 0;
+  const triggerClock = { now: () => Date.now() + by, arm: (fire, ms) => { const timer = setTimeout(fire, Math.min(ms, 100)); return { clear: () => clearTimeout(timer) }; } };
+  const on = await runOnComputer(t, { apart: false, content: "Watch.", types: true, tools: ["wake"], more: { AGENTRUN_RUN_WAKES: "1" }, triggerClock });
   const read = async () => (await on.api("GET", `/runs/${on.run}`)).body;
-  const set = Date.now();
   const wake = async () => (await on.api("GET", "/triggers")).body.triggers.find((one) => one.target.run_id === on.run);
   assert.equal((await wake())?.enabled, true, "the wake is set");
+  return { on, read, wake, ahead: () => void (by = 100_000) };
+}
+/** The messages the run's wake has sent it. */
+const woken = (on) => messages(on).filter((row) => row.trigger !== undefined);
+
+// A wake with a last time comes once more at that time: that one is put to rest with the rest.
+test("a run with a wake of its own stopped at its computer: the wake is put to rest, and neither it nor its last time starts anything once agents are let back", { timeout: 300_000 }, async (t) => {
+  const { on, read, wake, ahead } = await watching(t);
   const from = Date.now();
   on.driver.pressStop();
   const at = await pressedAt(on, from);
   assert.deepEqual([(await wake())?.enabled, (await wake())?.next_at ?? null, (await read()).wake], [false, null, undefined], "the wake is put to rest");
   // Past the wake's first time and its last one, 90 s after it was set.
-  await nothingStarts(on, set + 100_000);
+  ahead();
+  await nothingStarts(on, Date.now() + 5_000);
   assert.deepEqual(await reads(on), [PRESSED(at), PRESSED(at)]);
 });
+
+// The row above is green because nothing starts: the same run with no Stop, its clock put ahead the same way. The wake that
+// comes due while the turn is at work is told once that turn is over.
+test("a run with a wake of its own and no Stop, its triggers' clock put ahead the same way: the wake comes once the turn is over", { timeout: 300_000 }, async (t) => {
+  const { on, ahead } = await watching(t);
+  assert.deepEqual(woken(on), []);
+  ahead();
+  const asked = on.asked();
+  on.finishTyping();
+  await until(async () => woken(on), (rows) => rows.length > 0, "the wake's message reaches the run");
+  // The turn's last request, and then one for the wake's message.
+  await until(async () => on.asked(), (now) => now >= asked + 2, "the model is asked about the wake");
+});
+
+/** Ends the pause before the run's next claim, so a row need not wait it out. */
+function claimNow({ data, run }) {
+  const db = new DatabaseSync(join(data, "store.sqlite"), { timeout: 5_000 });
+  try {
+    db.prepare("UPDATE runs SET backoff_until = NULL WHERE id = ?").run(run);
+  } finally {
+    db.close();
+  }
+}
 
 /** The run's message rows, as the store keeps them. */
 function messages({ data, run }) {
   const db = new DatabaseSync(join(data, "store.sqlite"), { readOnly: true, timeout: 5_000 });
   try {
-    return db.prepare("SELECT taken_at, refused, body FROM commands WHERE run_id = ? AND kind = 'steer' ORDER BY id").all(run).map((row) => ({ id: JSON.parse(row.body).message_id, taken: row.taken_at !== null, refused: row.refused }));
+    return db.prepare("SELECT taken_at, refused, body FROM commands WHERE run_id = ? AND kind = 'steer' ORDER BY id").all(run).map((row) => ({ id: JSON.parse(row.body).message_id, trigger: JSON.parse(row.body).origin?.trigger_id, taken: row.taken_at !== null, refused: row.refused }));
   } finally {
     db.close();
   }
@@ -418,6 +463,14 @@ test("the read never carries broke_off beside at_computer", { timeout: 280_000 }
   const from = Date.now();
   await stopRun(store, { id: run, terminal: false }, { pressedAt: from });
   assert.deepEqual((await read()).pending, PRESSED(new Date(from).toISOString()));
+});
+
+test("without NODE_TEST_CONTEXT, AGENTRUN_TEST_PAIRED_BRING_MS changes nothing: the bring of a paired computer keeps its 81 s", () => {
+  const route = new URL("../dist/workspace/paired-route.js", import.meta.url).href;
+  const bring = (env) => Number(execFileSync(process.execPath, ["-e", `import(${JSON.stringify(route)}).then((m) => console.log(m.PAIRED_BRING_MS))`], { env: { ...process.env, NODE_TEST_CONTEXT: "", ...env }, encoding: "utf8" }));
+  assert.equal(bring({ AGENTRUN_TEST_PAIRED_BRING_MS: "3000" }), 81_000);
+  assert.equal(bring({ AGENTRUN_TEST_PAIRED_BRING_MS: "3000", NODE_TEST_CONTEXT: "child-v8" }), 3_000);
+  for (const value of ["0", "-1", "soon", ""]) assert.equal(bring({ AGENTRUN_TEST_PAIRED_BRING_MS: value, NODE_TEST_CONTEXT: "child-v8" }), 81_000, value);
 });
 
 const stop = (id, body, refused = null) => ({ id, kind: "stop", body, refused });
