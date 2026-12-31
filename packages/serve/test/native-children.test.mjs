@@ -387,14 +387,17 @@ test("a stop while a child waits withdraws its call on its own conversation; not
   assert.equal(records.entries.find((entry) => entry.kind === KINDS.callEnd && entry.data.callId === "call-child-b").data.output, STOPPED_WHILE_WAITING);
 });
 
-test("a stop while a child works leaves none working on the record", async (t) => {
-  const { children } = await runOf(t, { state: "stopped", working: async (server, q, signal) => {
+test("a stop while a child works leaves none working on the record, and its rows read stopped", async (t) => {
+  const { children, records } = await runOf(t, { state: "stopped", working: async (server, q, signal) => {
     if (q !== "child-b") return;
     await sendCommand(server, "run-1", { kind: "stop" });
     await new Promise((resolve) => signal.addEventListener("abort", resolve, { once: true }));
   } });
   assert.equal(children.get("child-b").state, "unknown");
   assert.ok(![...children.values()].some(({ state }) => state === "running"));
+  const rows = timelineOf(piShaped(inLogOrder(records.entries)), { settled: true });
+  const cut = [...children].flatMap(([id, { state }]) => (state === "unknown" ? [rows.find((row) => row.kind === "tool_result" && row.tool_use_id === id)] : []));
+  assert.deepEqual(cut.map((row) => [row.tool_name, row.interrupted, row.stopped, row.tool_result_preview]), cut.map(() => ["subagent", true, true, "Stopped before it finished."]));
 });
 
 test("a stop after a child's approved call finished keeps its allow", async (t) => {

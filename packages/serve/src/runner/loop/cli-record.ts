@@ -43,7 +43,7 @@ export interface CliRecord {
   /** The turn in flight is over (KINDS.turnEnd): written once its last text is on the record. `unread`: it may have ended
    *  before its model was sent an answer, so no background read of its is kept. `held`: what the run's end goes by beside
    *  the status and the error. */
-  turnEnded(status: "completed" | "failed" | "interrupted", error?: string, unread?: boolean, held?: Pick<TurnRecordData, "keySpent" | "usageStale" | "byPerson">): Promise<readonly string[]>;
+  turnEnded(status: "completed" | "failed" | "interrupted", error?: string, unread?: boolean, held?: Pick<TurnRecordData, "keySpent" | "usageStale" | "byPerson" | "givenBack">): Promise<readonly string[]>;
   /** SessionIO.answerLost. */
   answerLost(callId?: string): void;
   /** SessionIO.cutWords, as the root's entries said it when this record opened (cut-commands.ts). */
@@ -103,6 +103,8 @@ export interface CliRecord {
    *  a call that only nests calls (its start marked `nests`: Codex's `exec`) after the rows of the calls it made. None on
    *  a record whose harness says each call's end itself (`endsItsCalls`). */
   openCalls(): string[];
+  /** Whether this claim sent the call, never one an earlier process left open. */
+  startedHere(callId: string): boolean;
   /** The sub-agents still working on the record, as a run's end closes them: what each last did is not known. */
   cutChildren(): ChildData[];
   /** An end written elsewhere in a commit of the loop's own (the stop's withdrawal, in its end's commit): kept as this
@@ -137,7 +139,7 @@ export interface CliRecord {
  *  `rerunsSafe`: a CLI whose resume runs a replay-safe call a crash or a lapse cut again (its facts do not say
  *  rerunsStarted false: resumeUnstartedCalls), so that call's end is its run's, never interrupted here. `held`: the values
  *  the run holds, for one the model says over a message that joins its turn. */
-export async function openCliRecord(harness: Harness, journal: Gate["journal"], context: Context, now: () => number, cwd?: string, endsItsCalls = false, rerunsSafe = false, held: () => readonly string[] = () => []): Promise<CliRecord> {
+export async function openCliRecord(harness: Harness, journal: Gate["journal"], context: Context, now: () => number, cwd?: string, endsItsCalls = false, rerunsSafe = false, held: () => readonly string[] = () => [], stopAsked: () => boolean = () => false): Promise<CliRecord> {
   const root = await harness.root(context);
   // The sub-agents the harness started, by its id for each: their newest facts (KINDS.child) and conversation, what each
   // is saying, and the sub-agent each call is of.
@@ -162,7 +164,9 @@ export async function openCliRecord(harness: Harness, journal: Gate["journal"], 
     if (known && Object.entries(said).every(([key, value]) => known[key as keyof ChildData] === value)) return known.conversation as unknown as ConversationId;
     const kept = await harness.commit(async (tx) => {
       const conversation = known?.conversation ?? Number((await tx.createConversation({ ownership: { kind: "ownerless" } })).id);
-      const data = { state: "running", ...known, ...said, conversation, at: now() } as ChildData;
+      // One working again is no longer the one a stop cut: that mark stays with the rest it was said of.
+      const { stopped: _cut, ...again } = known ?? {};
+      const data = { state: "running", ...(said.state === "running" ? again : known), ...said, conversation, at: now() } as ChildData;
       await tx.appendEntry(root.id, { kind: KINDS.child, data: data as unknown as JsonValue });
       return data;
     }, context);
@@ -567,11 +571,12 @@ export async function openCliRecord(harness: Harness, journal: Gate["journal"], 
     unsentParked: () => [...parked].filter((callId) => !sent.has(callId) && started.get(callId) === false),
     openCalls: () => openNow().sort((a, b) => Number(nesting.has(a)) - Number(nesting.has(b))),
     noteEnd,
+    startedHere: (callId) => startedIn.has(callId),
     endOf: (callId) => ends.get(callId),
     end: (callId, status, output, read) =>
       inTurn(async () => {
         if (started.get(callId) !== false) return;
-        await append(KINDS.callEnd, { callId, status, ...(output === undefined ? {} : { output }) }, childOf(callId));
+        await append(KINDS.callEnd, { callId, status, ...(output === undefined ? {} : { output }), ...(status === "interrupted" && stopAsked() ? { stopped: true as const } : {}) }, childOf(callId));
         noteEnd(callId, status, output);
         if (status === "done" && read && startedIn.get(callId) === stretch) answered.push({ callId, ...read });
       }),

@@ -146,6 +146,9 @@ export interface ProviderPolicy {
    *  turn's are: it takes no note of the host's, which waits for the next answer request. Read once for each, where its
    *  note would be placed. Absent: none is. */
   summarises?(body: Record<string, unknown>): boolean;
+  /** The messages the client sent the model while a turn ran, as `body` holds them, in their words (ModelRequest.sentInto).
+   *  Asked of an answer request alone. Absent: not told apart. */
+  sentInto?(body: Record<string, unknown>): readonly string[];
   /** The answers in a row at the end of the conversation in `body`, as its client sent it, whose tool calls all broke off
    *  (broken-calls.ts): past BROKEN_CALLS_MOST the request is refused unsent, and a turn's ends in BROKEN_CALLS. Absent:
    *  the client does not say which of its calls broke off, and none is counted. */
@@ -909,6 +912,8 @@ export interface ModelProxyHooks {
   /** When a request's response has completed, with its usage, the ticket its `beforeRequest` returned, and how it ended
    *  (booking.ts), which the runner books it by: one rule for every path. */
   afterRequest(usage: ModelUsageReport, ticket?: unknown, ended?: Ended): Promise<void>;
+  /** As an admitted request leaves (ModelPort.leaves). */
+  leaves?(ticket?: unknown): void;
   /** When a paid request's response headers arrive, before its body: the ids they give it (`providerIdsOf`), so a
    *  request a crash cuts off after this point is known to have reached the provider, under those ids. */
   responded?(ids: Record<string, string>, ticket?: unknown): Promise<void>;
@@ -3063,6 +3068,7 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
     res.once("close", onLeft);
     if (res.destroyed) onLeft();
     const offered = offeredTools(body);
+    const sentInto = answering && host === undefined ? policy.sentInto?.(body) : undefined;
     try {
       if (!route.free) ticket = await hooks.beforeRequest({
         signal: left.signal,
@@ -3091,6 +3097,8 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
         ...(host === undefined ? {} : { host }),
         ...(conversation === undefined ? {} : { conversation }),
         ...(offered === undefined ? {} : { offered }),
+        ...(sentInto === undefined ? {} : { sentInto }),
+        ...(hooks.leaves ? { leaves: true as const } : {}),
         ...(options.route === undefined ? {} : { route: options.route }),
       });
     } catch (error) {
@@ -3400,6 +3408,7 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
       // A gateway's own fields go on the body only as it leaves: its bound, hold and limit above were fixed without them.
       const send = () => forward(`${origin}${route.upstreamPath ?? route.path}${query ? `?${query}` : ""}`, { method: route.method, headers, body: withGatewayFields(policy, sent, say), signal: controller.signal, heard: downstream.heard, inputRead, answeredError } as RequestInit);
       if (!route.free) atGateway.sent(controller);
+      if (!route.free) hooks.leaves?.(ticket);
       let upstream = await send();
       downstream.waitProvider();
       /** The host's words where it has no credential in a refused one's place (CredentialUnavailable that endsTurn). */

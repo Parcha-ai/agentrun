@@ -313,6 +313,8 @@ export interface BudgetData {
  *  that holds what it said and did, and what the harness said of it (ChildEvent). */
 export interface ChildData extends Omit<ChildEvent, "type"> {
   readonly conversation: number;
+  /** On one the run's end left `unknown`: a stop or a cancel of the run cut its work. */
+  readonly stopped?: true;
   readonly at?: number;
 }
 
@@ -358,6 +360,8 @@ export interface CallEndData {
   /** On an `interrupted` end the run's own end wrote (a CLI's call still open: adapter-loop.ts openCalls):
    *  nothing ended it, so it has no outcome. Its row reads interrupted, never failed (CALL_ENDED_WITH_RUN). */
   readonly withRun?: true;
+  /** On an `interrupted` end: a stop or a cancel of the run cut the call, never a lost process or a restart. */
+  readonly stopped?: true;
   /** When it was written (ms, the loop's clock): the Timeline dates the result's row by it. */
   readonly at?: number;
 }
@@ -399,6 +403,9 @@ export interface TurnRecordData {
   /** On an `interrupted` turn: a person's stop ended it (a client's Esc, or a stop or cancel of the run), never the
    *  harness on its own. What it had written is told the model with its next message (loop/computer-notes.ts). */
   readonly byPerson?: true;
+  /** The messages in the conversation, by the ids their session holds them under, that no request had carried as a stop
+   *  ended this turn: each is a turn of its own, for a claim that comes after the one that saw the stop too. */
+  readonly givenBack?: readonly string[];
   /** "length" when its adapter's turn_end said the model's output limit cut the turn: kept here as well as on the turn's
    *  last model message, since a turn cut before it said anything has none. Absent otherwise. */
   readonly cut?: "length";
@@ -586,6 +593,9 @@ export function withdrawnAnswers(entries: readonly { readonly kind: string; read
 }
 
 export interface EndData {
+  /** A stop or a cancel of the run made this end, so the calls an abort cut since the end before were cut by it. pi's
+   *  results say only that they were aborted. */
+  readonly stopped?: true;
   /** Show the cancellation on the timeline if this end's committed outcome is cancelled, including a later
    *  cancel of a stopped turn. Older ends keep their original timeline. */
   readonly cancelPhase?: true;
