@@ -168,7 +168,7 @@ import { usageRoute } from "./routes/usage.js";
 import { heldAccess } from "./runner/login-egress.js";
 import { earlierRuns } from "./earlier-run.js";
 import { earlierFolderKey, folderGoingKey } from "./workspace/earlier-folder-row.js";
-import { copiesNotSaid, refuseCopied, runCopies } from "./workspace/run-copies.js";
+import { refuseCopied, runCopies } from "./workspace/run-copies.js";
 import { existingComputerKnown, filesFromRunKnown, noteOwnRunner, sandboxCapabilities, harnessBehind, loginEgressUnkept, mediaRunnersReady, messageCheckKnown, messageFieldsKnown, messageFilesKnown, MESSAGE_FILES_ENV, modelLoginKnown, modelLoginProvidersKnown, offersRunnersRun, operatorSystemKnown, refuseHarnessSharingUser, refuseLoginEgressUnkept, refuseLoginMoveWhileEarlierRunner, refuseRevisionMoveWhileEarlierRunner, revisionMoveKnown, refuseModelLoginWhileEarlierRunner, refuseModelLoginWhileShared, refuseRunKeyWaitWhileEarlierRunner, refuseRunOnePasswordWhileEarlierRunner, refuseRunToolDeniesWhileEarlierRunner, runnersIsolation, runnersRefused, runOnePasswordKnown, runToolDeniesKnown } from "./runner/presence.js";
 import { openRoundsOf } from "./learning-rounds.js";
 import { archiveRun, cancel, cancelStart, type HostDriven, hostDrivenOf, prepareLaunch, raiseBudgets, raiseCap, openRunStatus, refuseOpenRun, refuseReplayedOpenRun, runExists, type StartDeps, type StartedRun, type StartOptions, startRun } from "./runs-over-store.js";
@@ -3686,14 +3686,14 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       // folderGone). The copies are read after the mark (workspace/run-copies.ts).
       const begun = copiesToo || await store.settings.get(folderGoingKey(runId)) !== undefined;
       await store.settings.put(folderGoingKey(runId), true);
+      // Copied since the delete looked, or being copied now: its folder and its copies stay.
+      if (!copiesToo) await refuseCopied(store.settings, [runId]).catch(async (error: unknown) => {
+        if (!begun) await store.settings.remove(folderGoingKey(runId));
+        throw error;
+      });
       const again = alone ? RUN_AGAIN : AGAIN;
       let copies: Awaited<ReturnType<typeof runCopies>> = [];
       await notYetWith(async () => { copies = await runCopies(store.settings, runId); }, undefined, again);
-      if (!copiesToo && copies.length) {
-        // Copied since the delete looked (refuseCopied): its folder and its copies stay.
-        if (!begun) await store.settings.remove(folderGoingKey(runId));
-        throw copiesNotSaid(runId);
-      }
       await requestEnd(store.settings, runId, "deleted");
       // Its own folder on a disk its launch named (the caller's disk, which stays): read from its launch record, which goes
       // with the run's rows after this, so a failure or a stop here leaves the record that names the disk for the next

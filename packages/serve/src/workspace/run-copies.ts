@@ -42,7 +42,7 @@ export async function openCopyPage(settings: Settings, runId: string, { diskId, 
 }
 
 /** The refusal of a delete that did not say that run `runId`'s copies go too (DELETE's `copies=delete`). */
-export const copiesNotSaid = (runId: string): ApiError =>
+const copiesNotSaid = (runId: string): ApiError =>
   new ApiError("run_has_copies", `An import copied the run ${runId}'s folder to another disk, and that copy is deleted with the run. Send the DELETE with ?copies=delete to delete both.`, { details: { runs: [runId] } });
 
 /** Refuses the delete of the runs `runIds` while one of them has a copy. */

@@ -1754,9 +1754,11 @@ test("a run with no copy is deleted with no word of copies", async (t) => {
   assert.equal(existsSync(join(src, "runs", run)), false);
 });
 
-test("a run copied after its delete looked keeps its folder and its computer", async (t) => {
+for (const written of [true, false]) test(`a run ${written ? "copied" : "whose copy began"} after its delete looked keeps its folder and its computer`, async (t) => {
   const { run, store, src, put, call } = await folders(t, undefined, { deleteAt: async (step, id) => {
-    if (step === "run_made_from_gone") await (await openCopyPage(store.settings, id, { diskId: SOURCE, region: REGION, agentId: "a" }, Date.now())).over();
+    if (step !== "run_made_from_gone") return;
+    const page = await openCopyPage(store.settings, id, { diskId: SOURCE, region: REGION, agentId: "a" }, Date.now());
+    if (written) await page.over();
   } });
   put(src, `runs/${run}/work/a`, "x");
   const until = Date.now() + 600_000;

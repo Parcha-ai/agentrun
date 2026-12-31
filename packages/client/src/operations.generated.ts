@@ -10870,8 +10870,8 @@ export function resources(call: Call) {
       connectNative: (body: ConnectNativeBody, options?: RequestOptions): Promise<ConnectNativeResponse> => call("connectNative", [], body, undefined, options),
       /** Create an agent home (POST /agents). */
       create: (body: CreateAgentBody, params?: CreateAgentParams, options?: RequestOptions): Promise<CreateAgentResponse> => call("createAgent", [], body, params, options),
-      /** Delete an agent another system owns, or purge an archived agent made here (DELETE /agents/{agent_id}). */
-      deleteAgent: (agentId: string, params?: DeleteAgentParams, options?: RequestOptions): Promise<void> => call("deleteAgent", [agentId], undefined, params, options),
+      /** Delete an agent another system owns, or purge an archived agent made here (DELETE /agents/{agent_id}). Its second argument may be the options, as it was before it took parameters. */
+      deleteAgent: (agentId: string, params?: DeleteAgentParams | RequestOptions, options?: RequestOptions): Promise<void> => call("deleteAgent", [agentId], undefined, ...paramsOrOptions(params, options, ["copies"])),
       /** Remove an agent's own Archil disk, and everything on it (DELETE /agents/{agent_id}/archil). */
       deleteAgentArchil: (agentId: string, options?: RequestOptions): Promise<DeleteAgentArchilResponse> => call("deleteAgentArchil", [agentId], undefined, undefined, options),
       /** Disconnect future native jobs while retaining source configuration and history (POST /agents/{agent_id}/native/disconnect). */
@@ -11244,8 +11244,8 @@ export function resources(call: Call) {
       createInlineRun: (body: CreateInlineRunBody, params?: CreateInlineRunParams, options?: RequestOptions): Promise<CreateInlineRunResponse> => call("createInlineRun", [], body, params, options),
       /** Mint a link to the run's live view for the backend's user (POST /runs/{run_id}/computer/viewer). */
       createRunComputerViewer: (runId: string, body?: CreateRunComputerViewerBody, options?: RequestOptions): Promise<CreateRunComputerViewerResponse> => call("createRunComputerViewer", [runId], body, undefined, options),
-      /** Purge a run's content and keep its cost (DELETE /runs/{run_id}). */
-      delete: (runId: string, params?: DeleteRunParams, options?: RequestOptions): Promise<void> => call("deleteRun", [runId], undefined, params, options),
+      /** Purge a run's content and keep its cost (DELETE /runs/{run_id}). Its second argument may be the options, as it was before it took parameters. */
+      delete: (runId: string, params?: DeleteRunParams | RequestOptions, options?: RequestOptions): Promise<void> => call("deleteRun", [runId], undefined, ...paramsOrOptions(params, options, ["copies"])),
       /** End a kept computer (POST /runs/{run_id}/kept-computer/end). */
       endKeptComputer: (runId: string, body: EndKeptComputerBody, options?: RequestOptions): Promise<EndKeptComputerResponse> => call("endKeptComputer", [runId], body, undefined, options),
       /** An ended run as a share bundle, every string cut (GET /runs/{run_id}/export). */
