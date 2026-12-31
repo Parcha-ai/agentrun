@@ -951,6 +951,25 @@ async function handedWorker(t) {
   return { ...one, run, put, hand, row, end: () => writeFileSync(go, ""), ended, read, saved };
 }
 
+test("a worker's name never holds a value its lead's run holds: refused before anything is written, and another name starts", { timeout: 240_000 }, async (t) => {
+  const one = await teamed(t);
+  const go = join(one.dir, "go");
+  const boss = await one.start("lead", `Hold second until ${go}.\n${calls([["write", { path: "first.txt", content: "x" }], ["write", { path: "second.txt", content: "x" }]])}`);
+  await until(async () => (await one.store().runs.get(boss)).state === "running", 60_000, "it works");
+  const start = (name) => one.call({ action: "start", agent_id: "w1", name, content: "Hello." }, { run: boss });
+  const before = (await one.store().triggers.all()).length;
+  await sendCommand(one.store(), boss, { kind: "steer", body: { text: "Go on." } }, { launchSealed: () => sealRunLaunch(one.sealKey, boss, { keys: { TOOL_KEY: HANDED } }) });
+  for (const name of [HANDED, `fix ${HANDED}`]) {
+    const said = await start(name);
+    assert.match(said, /not started: that name holds a value that is kept secret/);
+    assert.ok(!said.includes(HANDED), "nor is it said again");
+  }
+  assert.equal((await one.store().triggers.all()).length, before, "no start, and no wake of the team");
+  assert.deepEqual((await one.call({ action: "list" }, { run: boss })).workers, []);
+  assert.equal((await start("fix the key")).name, "fix the key");
+  writeFileSync(go, "");
+});
+
 test("a worker's file is read and saved cut of a key the worker was handed, while it works and once its end erased the key", { timeout: 240_000 }, async (t) => {
   const one = await handedWorker(t);
   await one.put("notes.txt", `# ñandú\nseen ${HANDED} here\n`);
