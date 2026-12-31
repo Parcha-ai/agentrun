@@ -422,7 +422,7 @@ export const computerKeptWords = (kind: KeptKind): string => `The ${kind} is kep
 export const computerReplacedNote = (replaced: Replaced, places?: RunPlaces): string => {
   const { kind, folder } = replaced;
   const gone = `${SERVER_NOTE_LABEL}your computer was replaced. The earlier one is gone, with its`;
-  if (kind !== "sandbox") return `${gone} screen and refs. Look at the screen again before acting.${folder ? ` ${replaced.unsaved ? KEPT_AS_SAVED : "The run folder is kept."}` : ""}`;
+  if (kind !== "sandbox") return `${gone} screen and refs. Look at the screen again before acting.${folder ? ` ${replaced.unsaved ? KEPT_AS_SAVED : `The run folder is kept.${folder === "archil" ? LAST_WRITES : ""}`}` : ""}`;
   const left = !folder
     ? "Check its files again before relying on them."
     : savedCopy(replaced)

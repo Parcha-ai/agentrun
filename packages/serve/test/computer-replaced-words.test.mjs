@@ -46,7 +46,7 @@ test("the model's note, each kind and mode, exactly", () => {
   for (const kind of ["desktop", "phone"]) {
     assert.equal(computerReplacedNote({ kind }), screen, `${kind}, Mode 1`);
     for (const folder of ["archil", "sync"]) {
-      assert.equal(computerReplacedNote({ kind, folder }), `${screen} The run folder is kept.`, `${kind}, ${folder}`);
+      assert.equal(computerReplacedNote({ kind, folder }), `${screen} The run folder is kept.${folder === "archil" ? " What a program you had left running wrote last may be missing." : ""}`, `${kind}, ${folder}`);
       assert.match(computerReadyWords({ provider: "E2B", kind, hello: HELLO, replaced: { kind, folder } }), / The run folder is kept\.$/, `${kind}'s row, ${folder}`);
     }
   }
