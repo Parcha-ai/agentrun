@@ -73,8 +73,8 @@ export function newsOf(attrs: readonly unknown[]): RunNews[] | undefined {
 
 /** The workers whose news the firings `of` hold, each once, in the order it came: what a team's wake keeps when it ends
  *  with no turn (store FiringChange `workers`). This server alone fires by RUN, so no name comes from outside. */
-export function workersIn(of: readonly { readonly by: string; readonly nominalAt: number; readonly attrs: unknown }[]): { readonly workers?: readonly string[] } {
-  const names = [...of].sort((a, b) => a.nominalAt - b.nominalAt).flatMap(({ by, attrs }) => (by === RUN && isObject(attrs) && typeof attrs.worker === "string" ? [attrs.worker] : []));
+export function workersIn(of: readonly { readonly by: string; readonly nominalAt: number; readonly at: number; readonly attrs: unknown }[]): { readonly workers?: readonly string[] } {
+  const names = [...of].sort((a, b) => a.nominalAt - b.nominalAt || a.at - b.at).flatMap(({ by, attrs }) => (by === RUN && isObject(attrs) && typeof attrs.worker === "string" ? [attrs.worker] : []));
   return names.length ? { workers: [...new Set(names)] } : {};
 }
 
