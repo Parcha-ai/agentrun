@@ -38,12 +38,16 @@ const depth = (path: string): number => path.split("/").length;
  *  run's own change, or none. A folder is brought and dropped as its own entry, never with what is in it; two folders at one
  *  path are the same folder, whoever made them, and only its mode comes in. Where one side has a folder and the other put
  *  something else in its place, the path stands twice once both have work there. */
-export function backOf(known: ReadonlyMap<string, Shared>, here: ReadonlyMap<string, Here>, disk: ReadonlyMap<string, OnDisk>): Back {
+export function backOf(known: ReadonlyMap<string, Shared>, here: ReadonlyMap<string, Here>, disk: ReadonlyMap<string, OnDisk>, removed?: ReadonlySet<string>): Back {
   const bring: string[] = [];
   const drop: string[] = [];
   const both: string[] = [];
   for (const path of new Set([...known.keys(), ...here.keys(), ...disk.keys()])) {
     const [was, mine, theirs] = [known.get(path), here.get(path), disk.get(path)];
+    if (!theirs && mine?.type === "file" && removed?.has(path)) {
+      drop.push(path);
+      continue;
+    }
     if (!changedThere(was?.disk, theirs)) continue;
     if (mine?.type === "dir" && theirs?.type === "dir" && changedHere(was?.here, mine)) continue;
     if (!changedHere(was?.here, mine)) {

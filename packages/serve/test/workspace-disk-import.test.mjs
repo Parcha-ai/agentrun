@@ -27,7 +27,7 @@ const SOURCE = "dsk-00000000000000a1";
 const WRITES = new Set(["putObject", "createObject", "appendObject", "createUpload", "uploadPart", "completeUpload", "abortUpload", "deleteObject", "deleteObjects", "exec"]);
 const md5 = (bytes) => createHash("md5").update(bytes).digest("hex");
 
-async function setup(t, { archil = true } = {}) {
+async function setup(t, { archil = true, deleteAt } = {}) {
   withEnv(t, { ARCHIL_API_KEY: KEY }, ["ARCHIL_API_KEY", "AGENTRUN_ARCHIL_REGION", "AGENTRUN_ARCHIL_S3_URL", "AGENTRUN_ARCHIL_IMAGE", "AGENTRUN_ARCHIL_PLACEMENT"]);
   const control = archilControlFetch({ region: REGION, strict: true });
   const disks = new Map();
@@ -37,7 +37,7 @@ async function setup(t, { archil = true } = {}) {
     if (!disks.has(options.disk)) disks.set(options.disk, new ImportDisk(t, disks, options.disk));
     return disks.get(options.disk);
   };
-  const server = await serve(t, { runner: false, apiOnly: true, tokens: [{ id: "v2", token: SCOPED }, { id: "ops", token: OPERATOR }], workspaceTokens: ["v2"],
+  const server = await serve(t, { runner: false, apiOnly: true, tokens: [{ id: "v2", token: SCOPED }, { id: "ops", token: OPERATOR }], workspaceTokens: ["v2"], ...(deleteAt ? { agentDeleteAt: deleteAt } : {}),
     archilControl: { baseUrl: control.baseUrl, fetch: control.fetch, makeDisk } });
   if (archil) await saveArchilSettings(server.store, { region: REGION, s3Url: "https://s3.green.us-east-1.aws.prod.archil.com" });
   const send = async (method, path, { workspace, token = SCOPED, body, headers = {} } = {}) => {
@@ -355,8 +355,8 @@ test("two workspaces importing one reference at once: one copies, the reservatio
   assert.deepEqual(env.disks.get(into[loser]).requests, []);
 });
 
-async function folders(t, agentId = randomUUID()) {
-  const env = await setup(t);
+async function folders(t, agentId = randomUUID(), options = {}) {
+  const env = await setup(t, options);
   const to = env.disks.get(await env.diskOf(W1));
   const old = await env.agentWithRunOn(SOURCE, undefined);
   const [run] = await env.runsOf(old);
@@ -1696,7 +1696,7 @@ async function copied(t) {
     assert.equal(reply.status, 200, reply.text);
     assert.equal(readFileSync(join(dest, `runs/${id}/work/a/out.txt`), "utf8"), id);
   }
-  const remove = (path) => env.call("DELETE", path, { token: OPERATOR });
+  const remove = (path, said = "?copies=delete") => env.call("DELETE", path + said, { token: OPERATOR });
   const again = (reply) => {
     assert.deepEqual([reply.status, reply.body?.error?.code, reply.body?.error?.retryable], [503, "unavailable", true], reply.text);
     assert.match(reply.body.error.message, /send the DELETE again/);
@@ -1721,6 +1721,54 @@ test("a deleted run leaves no copy, and its neighbour's stay", async (t) => {
   assert.deepEqual(later.body.run_reason, { kind: "for_good", reason: "removed" }, later.text);
   noFolder(run);
   assert.deepEqual(await copiesOf(store, run), []);
+});
+
+const refusedFor = (reply, id) => assert.deepEqual([reply.status, reply.body?.error?.code, reply.body?.error?.details], [409, "run_has_copies", { runs: [id] }], reply.text);
+
+for (const whole of [false, true]) {
+  test(`${whole ? "an agent" : "a run"} with a copy is deleted once the DELETE says that the copies go too`, async (t) => {
+    const { old, run, neighbour, store, src, dest, call, remove, noFolder } = await copied(t);
+    const path = whole ? `/v2/agents/${old}` : `/v2/runs/${run}`;
+    if (whole) assert.equal((await call("POST", `/v2/agents/${old}/archive`, { token: OPERATOR })).status, 200);
+    const reply = await remove(path, "");
+    refusedFor(reply, reply.body?.error?.details?.runs?.[0] === neighbour && whole ? neighbour : run);
+    assert.equal((await remove(path, "?copies=keep")).status, 400);
+    for (const id of [run, neighbour]) {
+      for (const root of [src, dest]) assert.equal(readFileSync(join(root, `runs/${id}/work/a/out.txt`), "utf8"), id);
+      assert.equal((await store.runs.get(id)).purgedAt, null);
+      assert.equal((await copiesOf(store, id)).length, 1);
+      assert.equal(await store.settings.get(`run_folder_going:${id}`), undefined);
+    }
+    assert.equal((await store.agents.get(old)).purgedAt, null);
+    const done = await remove(path);
+    assert.equal(done.status, 204, done.text);
+    noFolder(run);
+    assert.equal((await remove(path, "")).status, 204, "deleted before");
+  });
+}
+
+test("a run with no copy is deleted with no word of copies", async (t) => {
+  const { run, src, put, call } = await folders(t);
+  put(src, `runs/${run}/work/a`, "x");
+  assert.equal((await call("DELETE", `/v2/runs/${run}`, { token: OPERATOR })).status, 204);
+  assert.equal(existsSync(join(src, "runs", run)), false);
+});
+
+for (const written of [true, false]) test(`a run ${written ? "copied" : "whose copy began"} after its delete looked keeps its folder and its computer`, async (t) => {
+  const { run, store, src, put, call } = await folders(t, undefined, { deleteAt: async (step, id) => {
+    if (step !== "run_made_from_gone") return;
+    const page = await openCopyPage(store.settings, id, { diskId: SOURCE, region: REGION, agentId: "a" }, Date.now());
+    if (written) await page.over();
+  } });
+  put(src, `runs/${run}/work/a`, "x");
+  const until = Date.now() + 600_000;
+  const kept = { id: `keep_${"c".repeat(26)}`, run, name: "preview", because: "Test the page.", workspace: null, made_at: Date.now(), state: "living", latest: until, paid_to: until, until, computer: "second", provider: "modal" };
+  await store.settings.putIfAbsent(`offload_keep:${run}`, kept);
+  refusedFor(await call("DELETE", `/v2/runs/${run}`, { token: OPERATOR }), run);
+  assert.equal(readFileSync(join(src, `runs/${run}/work/a`), "utf8"), "x");
+  assert.deepEqual(await store.settings.get(`offload_keep:${run}`), kept);
+  assert.equal((await store.runs.get(run)).purgedAt, null);
+  assert.equal(await store.settings.get(`run_folder_going:${run}`), undefined);
 });
 
 for (const again of ["move", "another"]) {
@@ -1872,7 +1920,7 @@ test("a run copied to two disks is deleted from both", async (t) => {
   }
   for (const path of copies) assert.equal(existsSync(join(path, "work/a")), true);
   assert.equal((await copiesOf(env.store, run)).length, 2);
-  const done = await env.send("DELETE", `/v2/runs/${run}`, { token: OPERATOR });
+  const done = await env.send("DELETE", `/v2/runs/${run}?copies=delete`, { token: OPERATOR });
   assert.equal(done.status, 204, done.text);
   for (const path of copies) assert.equal(existsSync(path), false);
   assert.deepEqual(await copiesOf(env.store, run), []);
@@ -1904,7 +1952,7 @@ for (const external of [false, true]) {
     const { listPage } = to;
     to.listPage = async () => { throw new Error("no answer"); };
     for (const { id, run, copy } of agents) {
-      const refused = await send("DELETE", `/v2/agents/${id}`, { token: OPERATOR });
+      const refused = await send("DELETE", `/v2/agents/${id}?copies=delete`, { token: OPERATOR });
       assert.deepEqual([refused.status, refused.body?.error?.code], [503, "unavailable"], refused.text);
       assert.ok(await store.agents.get(id));
       assert.equal((await store.runs.get(run)).purgedAt, null);
@@ -1913,7 +1961,7 @@ for (const external of [false, true]) {
     }
     to.listPage = listPage;
     for (const { id, run, copy } of agents) {
-      const done = await send("DELETE", `/v2/agents/${id}`, { token: OPERATOR });
+      const done = await send("DELETE", `/v2/agents/${id}?copies=delete`, { token: OPERATOR });
       assert.equal(done.status, 204, done.text);
       assert.equal(existsSync(copy), false);
       assert.equal(await store.settings.get(`run_folder_going:${run}`), undefined);

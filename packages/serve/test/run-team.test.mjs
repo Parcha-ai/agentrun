@@ -129,7 +129,7 @@ async function teamed(t, { env = {}, options: more = {}, agents: own = {} } = {}
 
 /** The sha256 of the tool's summary and description under the usual numbers. */
 const USUAL_SUMMARY = "ea84ef1f8e2f450cbdc26a4500e1d7faf329dcf0ed79698516c0c0231ad8e369";
-const USUAL_DESCRIPTION = "1562dd82befd20cf1f6f782cc26bae9e1a70f7180b1147b2241adb8f7fce8254";
+const USUAL_DESCRIPTION = "68840a37806a35af2f4fe08baf05779f5d7a558d00960788c160a7296de62cac";
 const sha = (text) => createHash("sha256").update(text).digest("hex");
 const set = (open, starts) => ({ AGENTRUN_TEAM_OPEN: open, AGENTRUN_TEAM_STARTS: starts });
 const summaryOf = async (one) => (await one.api("GET", "/capabilities")).body.tools.find((tool) => tool.name === "team").summary;

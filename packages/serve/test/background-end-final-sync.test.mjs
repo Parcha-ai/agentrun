@@ -204,7 +204,10 @@ async function ran(t, { command = WRITES_AT_TERM, park = false, where = "runner"
   for (const op of ["putObject", "createObject"]) {
     const write = disk[op].bind(disk);
     disk[op] = async (key, body) => {
-      if (refused && key.endsWith(`/${refused}`)) throw new Error("made-up disk failure");
+      if (refused && key.endsWith(`/${refused}`)) {
+        box.seen.atRefusal ??= [(await box.seen.programs()).map(each => each.running), Boolean(await store.settings.get(keptKeyOf(RUN)))];
+        throw new Error("made-up disk failure");
+      }
       return write(key, body);
     };
   }
@@ -240,6 +243,7 @@ async function ran(t, { command = WRITES_AT_TERM, park = false, where = "runner"
   const { entries } = await journalRecords(server.journal({ runId: RUN, runner: "reader", epoch: row.epoch, until: 0, from: row.state }), ctx);
   const said = entries.filter((entry) => entry.kind === FOLDER_SYNC_FAILED);
   const kept = Boolean(await store.settings.get(keptKeyOf(RUN)));
+  if (refused) box.seen.pickup = [await store.settings.get("computer_keep_for:" + RUN), (await store.settings.all({ prefix: "computer_unsaved_keep:" }))[0]?.value];
   /** The run's list of its own files, as the server reads it off the disk. */
   const listed = async () => {
     const opened = await openRunWorkspace({ mode: 2, agentId: "agent-1", runId: RUN, redact: Object.assign((words) => words, { heldValues: () => [] }), archil: { disk, region: ARCHIL.region, token: async () => "fake" }, log });
@@ -279,6 +283,14 @@ describe("a run's background programs and its last save", { concurrency: 3 }, ()
     assert.equal(run.saved("bye.txt"), undefined);
     assert.equal(run.said.length, 1, warned(run));
     assert.equal(run.kept, true, warned(run));
+  });
+
+  test("a child runner ends every background program before the failed last save and keeps a quiet computer", { timeout: 150_000 }, async t => {
+    const run = await ran(t, { where: "process", refused: "bye.txt" });
+    assert.deepEqual([run.seen.signals, run.seen.atRefusal, run.endedLines], [["TERM"], [[false], false], ONE]);
+    const [reasons, note] = run.seen.pickup;
+    assert.deepEqual([reasons, note.sealed, note.until > Date.now()], [undefined, undefined, true]);
+    assert.deepEqual([run.said.length, run.kept, (await run.seen.programs()).map(each => each.running)], [1, true, [false]], warned(run));
   });
 
   test("a park leaves the program running", { timeout: 150_000 }, async (t) => {
