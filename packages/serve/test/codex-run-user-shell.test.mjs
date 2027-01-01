@@ -665,6 +665,12 @@ const said = (n) => [
   { type: "response.completed", response: { id: `resp_${n}`, object: "response", status: "completed", output: [SAY], usage: USAGE } },
 ].map((e) => `event: ${e.type}\ndata: ${JSON.stringify(e)}\n\n`).join("");
 
+function shellComputer(dir, data) {
+  const home = join(dir, "shell-home");
+  mkdirSync(home, { mode: 0o700 });
+  return async (launch) => streamingSandbox(runFolder(data, launch.agentId, launch.runId), { home });
+}
+
 test("the pinned Codex TUI: a !command runs in the run's computer, its output on screen and a held value cut, the TUI stays up, and the model's next turn has its record", { timeout: 240_000, skip: noTui }, async (t) => {
   const bodies = [];
   const gw = createServer(async (req, res) => {
@@ -680,7 +686,7 @@ test("the pinned Codex TUI: a !command runs in the run's computer, its output on
   withEnv(t, { AGENTRUN_SEAL_KEY: randomBytes(32).toString("base64"), AGENT_MODEL_BASE_URL: `http://127.0.0.1:${gw.address().port}`, AGENT_MODEL: "gpt-test", AGENT_MODEL_API_KEY: GATEWAY_KEY, AGENT_MODEL_PRICE: "1,2,0.5" }, ["AGENTRUN_EXPERIMENTAL_CODEX_TUI", "AGENTRUN_CODEX_STANDIN", "AGENTRUN_SERVE_CODEX_STANDIN"]);
   const root = await scratch(t);
   const data = join(root, "agents");
-  const { url, token, store } = await serve(t, { faux: undefined, data, envWith: { AGENTRUN_TEST_SHELL_TOKEN: SECRET }, computerForClaim: async (launch) => streamingSandbox(runFolder(data, launch.agentId, launch.runId)) });
+  const { url, token, store } = await serve(t, { faux: undefined, data, envWith: { AGENTRUN_TEST_SHELL_TOKEN: SECRET }, computerForClaim: shellComputer(root, data) });
   // Granted bash on the runner's place, its claim handed the sandbox (a start's own check asks a server box for bash).
   await store.agents.create({ id: "coder", name: "coder" }, { id: "rev-tui", kind: "agentic", body: { instructions: "Answer.", harness: "codex", tools: ["bash"] } });
   const id = `run-tui-${randomBytes(4).toString("hex")}`;
@@ -803,7 +809,7 @@ async function servedShell(t, { body = { tools: ["bash"] }, runBody = {}, comput
     if (said !== undefined) res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify(said));
   });
   const data = join(dir, "agents");
-  const server = await serve(t, { faux: undefined, data, launchHook: { url: hook.url, secret: mintSecret(), bound: () => AbortSignal.timeout(bound) }, messageCheck: true, ...(envWith ? { envWith } : {}), ...(computer ? { computerForClaim: async (launch) => streamingSandbox(runFolder(data, launch.agentId, launch.runId)) } : {}), ...more });
+  const server = await serve(t, { faux: undefined, data, launchHook: { url: hook.url, secret: mintSecret(), bound: () => AbortSignal.timeout(bound) }, messageCheck: true, ...(envWith ? { envWith } : {}), ...(computer ? { computerForClaim: shellComputer(dir, data) } : {}), ...more });
   // Its revision and run written as the store keeps them (a start's own check asks a server box for bash, which a test
   // server has none of): on the runner's place, its claim handed the test's sandbox, so bash runs in that computer.
   await server.store.agents.create({ id: "coder", name: "coder" }, { id: "rev-ushell", kind: "agentic", body: { instructions: "Answer.", harness: "codex", ...body } });
@@ -869,7 +875,9 @@ test("bash asks first on a server whose people can approve (accounts on): a !com
 });
 
 test("bash granted with no setting: a person's !command runs in the computer", { timeout: 240_000 }, async (t) => {
-  const { folder, shell } = await servedShell(t);
+  const { dir, folder, shell } = await servedShell(t);
+  const home = await shell('printf "%s" "$HOME"');
+  assert.equal(home.aggregatedOutput, join(dir, "shell-home"));
   const item = await shell("touch gate-ran && echo wrote");
   assert.deepEqual([item.status, item.aggregatedOutput], ["completed", "wrote\n"]);
   assert.equal(existsSync(join(folder, "gate-ran")), true);
