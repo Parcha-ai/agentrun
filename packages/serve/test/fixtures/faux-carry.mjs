@@ -5,7 +5,7 @@
 // or an audit of it agrees with the agent; a compile turn answers COMPILED (faux-learn.mjs). Each CLI job's
 // instructions and tools are noted as one JSON line in the file SEEN_ENV names, as the harness's session opens; pi's are
 // the gateway's requests.
-import { appendFileSync } from "node:fs";
+import { appendFileSync, existsSync } from "node:fs";
 import { askedForCompile } from "../../dist/learn/compile.js";
 import { COMPILED } from "./faux-learn.mjs";
 
@@ -47,5 +47,6 @@ export const gatewayAnswers = {
 export function script(spec) {
   const file = process.env[SEEN_ENV];
   if (file) appendFileSync(file, `${JSON.stringify({ system: spec.system.join("\n"), tools: spec.tools.map(({ name, description }) => ({ name, description: description ?? "" })) })}\n`);
-  return [{ call: paid, args, usd: 0.001 }, { say: ANSWER, usd: 0.001 }, { end: true, usd: 0.001 }, { say: compiled, usd: 0.001 }, { end: true, usd: 0.001 }];
+  const calls = file && existsSync(`${file}.look`) ? [] : [{ call: paid, args, usd: 0.001 }];
+  return [...calls, { say: ANSWER, usd: 0.001 }, { end: true, usd: 0.001 }, { say: compiled, usd: 0.001 }, { end: true, usd: 0.001 }];
 }

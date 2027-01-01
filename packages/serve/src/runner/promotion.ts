@@ -386,7 +386,7 @@ async function acts(revision: Awaited<ReturnType<typeof checkedRevision>>, launc
 
 /** Use the same exclusions to decide whether an example is required and which matches can supply it.
  *  Recovery reads this decision from the reservation, even if the run's disk has changed since. */
-async function checkedStart(revision: Awaited<ReturnType<typeof checkedRevision>>, launch: RunLaunch, store: Store, runId?: string): Promise<NonNullable<PromotionRecord["required"]>> {
+async function checkedStart(revision: Awaited<ReturnType<typeof checkedRevision>>, launch: RunLaunch, store: Store, runId?: string, callTools: readonly string[] = []): Promise<NonNullable<PromotionRecord["required"]>> {
   const effective = runRevision(revision, launch);
   const { tools = [] } = effective.body as AgenticBody;
   const { computer, acts } = actionSurface(effective.body as AgenticBody, launch);
@@ -403,7 +403,8 @@ async function checkedStart(revision: Awaited<ReturnType<typeof checkedRevision>
       excluded.add("edit");
     }
   }
-  for (const tool of tools) if (tool.startsWith("mcp:") && toolClassOf(tool, annotations) === "read") excluded.add(tool);
+  // A draft sees the individual tools granted by a wildcard. A read cannot supply a matched action.
+  for (const tool of [...tools, ...callTools]) if (tool.startsWith("mcp:") && toolClassOf(tool, annotations) === "read") excluded.add(tool);
   const action = acts || tools.some(tool => !excluded.has(tool));
   return { action, question: !action && tools.includes("ask_person"), excluded: [...excluded] };
 }
@@ -728,7 +729,7 @@ export function attemptOf(records: readonly PromotionRecord[], name: string, dig
 /** The shadow runs a recompile's check runs on beside the agent's last runs: the disagreeing audit rows the workflow's
  *  newest audit hold names (a grade's row has no answer of the agent's to check against), when that hold is the
  *  workflow's newest record of another revision (a step-down's never read: its hold asks no recompile). */
-function auditInputsOf(records: readonly PromotionRecord[], name: string, digest: string): string[] {
+function auditInputsOf(records: readonly PromotionRecord[], name: string, digest?: string): string[] {
   const before = records.findLast((one) => one.workflow === name && one.digest !== digest && !one.step_down);
   if (before?.decided !== "hold" || !before.audit || before.audit.stopped) return [];
   return before.audit.disagreements.filter((one) => !one.graded && one.agent !== null).map((one) => one.run);
@@ -787,6 +788,46 @@ async function checkRunsOf(deps: Pick<PromotionDeps, "store" | "agentId" | "runI
     if (row && row.state === "ended" && learns(row) && !own.some(one => one.row.id === id)) await read(row);
   }
   return { own, counted, unread };
+}
+
+/** A draft has no schema yet. Use the check's window before schema matching, including the writing
+ *  run and any audit disagreements. One run must cover the requirement with no missing calls.
+ *  Read every eligible recording even after a match, since an unreadable input can hold the check. */
+export async function hasDraftEvidence(store: Store, start: { revision: RevisionRow; launch: RunLaunch },
+  draft: { agentId: string; runId: string; caller: string; tools: readonly string[]; window: number; held?: string },
+  records: readonly PromotionRecord[]): Promise<boolean> {
+  const { revision, launch } = start;
+  const { agentId, runId, caller, tools, window, held } = draft;
+  const required = await checkedStart(revision, launch, store, runId, tools);
+  // A call node cannot ask a person.
+  if (required.question) return false;
+  const excluded = new Set(required.excluded);
+  if (required.action && tools.every(tool => excluded.has(tool))) return false;
+  const allowed = new Map(tools.map(tool => [wireName(tool), tool]));
+  const { own } = await checkRunsOf({ store, agentId, runId },
+    { of: [], self: runId, saved: agentDigest(revision), matching: agentDigest(revision, launch), n: window },
+    { caller }, held ? auditInputsOf(records, held) : []);
+  let matched = false;
+  for (const { row, launch } of own) {
+    if (launch.files?.length || launch.filesFromRun) continue;
+    const calls = await recordingOf(store, row.id, BACKGROUND_CONTEXT).catch(() => undefined);
+    if (!calls) return false;
+    if (matched) continue;
+    let qualifies = !required.action;
+    for (const [key, first] of calls) {
+      if (first.isError && !first.more?.some(result => !result.isError)) continue;
+      const wire = key.slice(0, key.indexOf("\n"));
+      if (wire === "llm") continue;
+      const tool = allowed.get(wire);
+      if (!tool) {
+        qualifies = false;
+        break;
+      }
+      if (!excluded.has(tool)) qualifies = true;
+    }
+    matched = qualifies;
+  }
+  return matched;
 }
 
 async function checkInputs(deps: Pick<PromotionDeps, "store" | "agentId" | "runId">, workflow: LearnedWorkflow, pick: CheckPick,
@@ -2020,14 +2061,18 @@ export async function replayView(ask: ReplayAsk, name: string, digest: string, i
   return checkView(ask, record, id, name, digest);
 }
 
+async function recordingOf(store: Store, runId: string, context: Context) {
+  const entries = await runEntries(store, runId, context);
+  return recordedCalls(isCliRecord(entries) ? piShaped(entries) : entries);
+}
+
 /** A replay run's recording (launch.replay; learn/replay-calls.ts): the agent run's recorded calls, read from its journal
  *  (a CLI's record shaped as pi's; another run's, which only a runner reads: learned-first.ts). Undefined for any other
  *  run. Null means the recording could not be read and the run can act. */
 export async function replayRecordedFor(store: Store, launch: RunLaunch, context: Context, revisionId: string): Promise<Map<string, Recorded> | null | undefined> {
   if (!launch.replay) return undefined;
   try {
-    const entries = await runEntries(store, launch.replay.of, context);
-    return recordedCalls(isCliRecord(entries) ? piShaped(entries) : entries);
+    return await recordingOf(store, launch.replay.of, context);
   } catch {
     const revision = await store.agents.revision(revisionId).catch(() => undefined);
     if (!revision || await acts(revision, launch)) return null;

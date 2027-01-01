@@ -5,12 +5,12 @@
 // learned workflow's model node on the gateway), no key and no network:
 // The agent makes the same call on each harness. A check takes only runs on its own harness.
 // The correction, compile threshold and cost ledger belong to the agent across those moves.
+import { compileTools } from "./fixtures/compile-action.mjs";
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { readFileSync, writeFileSync, unlinkSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 import { ANSWER, SEEN_ENV, gatewayAnswers, isJob, systemOfBody } from "./fixtures/faux-carry.mjs";
-import { startFakeMcp } from "./fixtures/fake-mcp-server.mjs";
 import { startFauxGateway } from "./fixtures/faux-gateway.mjs";
 import { fauxTable } from "./fixtures/faux-table.mjs";
 import { CORRECTIONS_INTRO, ended, learner, learningAt, made, runnerKnowsLearn, sleep, started } from "./learn-support.mjs";
@@ -30,12 +30,9 @@ async function world(t, harness, learning) {
   withEnv(t, { [SEEN_ENV]: file, AGENT_MODEL_BASE_URL: gateway.url, AGENT_MODEL: "gpt-test", AGENT_MODEL_API_KEY: ["not-a-secret", "gateway"].join("-"), AGENT_MODEL_PRICE: "1,2,0.5" }, ["AGENT_MODEL_STRONG", "ANTHROPIC_BASE_URL", "OPENROUTER_API_KEY"]);
   const server = await serve(t, { learning: "on", faux: undefined, harnessTable: fauxTable(CARRY) });
   await runnerKnowsLearn(server.store);
-  const fake = await startFakeMcp();
-  t.after(() => fake.close());
-  assert.equal((await server.api("PUT", "/settings/mcp-servers/fake", { url: fake.url, prices: { paid: 0.0001 } })).status, 200);
-  assert.equal((await server.api("PUT", "/settings/tools", { "mcp:fake/*": { permission: "allow" } })).status, 200);
+  const tools = await compileTools(t, server.api);
   // One model on every harness, the gateway's: only the harness changes.
-  const definition = (on) => learner(ID, { harness: on, tools: ["mcp:fake/paid"], model: "agent-model/gpt-test", learning }).definition;
+  const definition = (on) => learner(ID, { harness: on, tools, model: "agent-model/gpt-test", learning }).definition;
   await made(server.api, { definition: definition(harness) });
   let read = 0;
   let asked = 0;
@@ -84,7 +81,7 @@ async function world(t, harness, learning) {
     for (const id of check.runs) await until(async () => (await server.api("GET", `/runs/${id}`)).body.status, status => status === "completed", "the replay finishes");
     return [...inputs, next];
   };
-  return { ...server, seen, move, byHand, checks, waiting };
+  return { ...server, seen, move, byHand, checks, waiting, look: `${file}.look` };
 }
 
 /** A run of the agent followed until its learning ended: its view (with its receipt). `extra`: the start's own fields. */
@@ -263,3 +260,20 @@ test("compile_after counts across a move: two runs on claude-agent and one on co
   await move("pi");
   await served(await waiting());
 });
+
+for (const harness of ["claude-agent", "codex"]) {
+  test(`A draft is asked for only where its check can pass (${harness}).`, async t => {
+    const { api, checks, look } = await world(t, harness, { serve_after: 2 });
+    writeFileSync(look, "");
+    for (let n = 1; n <= 4; n++) {
+      const run = await ran(api, "Compare the two estimates.");
+      const compile = (await api("GET", `/runs/${run.run_id}/learning`)).body.compile;
+      assert.deepEqual([compile.outcome, compile.reason], ["not_due", n === 1 ? "runs" : "no_action"]);
+      assert.deepEqual([run.cost.compile_usd, run.cost.check_usd], [0, 0]);
+      assert.deepEqual(await checks(), []);
+    }
+    unlinkSync(look);
+    const next = await ran(api, "Compare the two estimates.");
+    assert.equal((await api("GET", `/runs/${next.run_id}/learning`)).body.compile.outcome, "kept");
+  });
+}

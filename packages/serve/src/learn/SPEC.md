@@ -130,6 +130,15 @@ the loop is as it was before it: the draft compiles at serve_after, its check st
 offered it. A definition with `draft_after` past its `serve_after`, or with both `serve_after` and `compile_after`, is
 refused (`learning-setting.ts` learningSettingIssue).
 
+Before asking for a first draft, revision or restart, the runner applies the promotion check's `checkedStart` rule
+to the run's definition and launch. It reads the check's inputs before schema matching, including the ending run.
+When an action is required, a successful recorded call must be among the draft's allowed call tools and outside the
+check's exclusions. One run in the window suffices if it meets that requirement and every successful call in it,
+including reads but excluding `llm`, is among the draft's allowed call tools.
+A call node cannot ask a person. If a required match is impossible or a recording cannot be read,
+the run reports `not_due` with `no_action`. This spends no attempt and leaves any held or serving revision in place.
+The next due run checks its own window afresh. SDK checks use future native turns and keep their own rule.
+
 With `draft_after` under `serve_after` (`learning-setting.ts` draftsEarly), the compile turn is told its draft is
 offered to the agent as a tool until its check passes (`learn/compile.ts` DRAFT_LINE), never that it runs first, and
 until its check promotes it, the draft is an unchecked draft the agent may call: from the agent's next run its
@@ -683,7 +692,7 @@ whether a compile was asked:
   answered (with the ask's failure), its facts could not read the agent's learning, or a draft that passed was not
   merged;
 - `not_due`: `runs` (`runs` of `compile_after`, the caller's own completed runs), `no_caller`, `run_failed`,
-  `has_workflow`, `stopped`, `revise_asked`; no reason when the facts gave none.
+  `has_workflow`, `stopped`, `revise_asked`, `no_action`; no reason when the facts gave none.
 
 The receipt's `compile` item carries the outcome and its codes and counts, never an error's words; its sentence is said
 only where no other item says the same (`workflow_compiled`, `dropped`, `runs_until`). A compile turn's spend stays

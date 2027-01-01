@@ -38,7 +38,7 @@ import { repickSiteOf } from "../learn/check.js";
 import { repickLabelOf, repickRewrite } from "../learn/repick.js";
 import { holdsSave, learningOf, type LearningRead, readAt, readLearning, readOf, runMergeOf } from "../learn/rows.js";
 import { completedRun, learnedRuns, type CompileAsk, compileStoppedOf, CORRECTED_SAVES, lastOwnRuns, STOP_RESTARTS, stoppedRecord, stopsOf, sinceReset, type CompileTrace, compileDue, compilePrompt, compileReference, COMPILE_TRACES, DRAFT_FAILED, draftFailedOf, type DraftChecked, type DraftRepick, type HeldAsk, heldNamesOf, newCompileAttempt } from "../learn/compile.js";
-import { heldOnGiveBacks, reviseAttemptOf, sdkInputText, servingChoiceOf } from "./promotion.js";
+import { hasDraftEvidence, heldOnGiveBacks, reviseAttemptOf, sdkInputText, servingChoiceOf } from "./promotion.js";
 import { draftAfterOf, draftsEarly, loopOf, repickOf, runLearningOf } from "../learning-setting.js";
 import { CORRECTIONS_FILE } from "../learn/corrections.js";
 import { CHECK_TEXT_MAX, type PromotionRecord, promotionOf, promotionsOf, recordPromotion, resetAtOf } from "../learn/promote.js";
@@ -54,7 +54,7 @@ import type { RunPath } from "../learning-cost.js";
 import { type CorrectionApplies, said, seedStopped } from "../learning-words.js";
 import { learningStartOf, readLaunchBody, type RunLaunch, seedFailed } from "../run-launch.js";
 import type { SignInReader } from "../run-view.js";
-import { type AlsoRow, type Command, FINAL_STATES, type LearningProposal, type McpServerRow, type Store } from "../store/store.js";
+import { type AlsoRow, type Command, FINAL_STATES, type LearningProposal, type McpServerRow, type RevisionRow, type Store } from "../store/store.js";
 import type { RateOf } from "@parcha/agentrun-kernel";
 import { rateOfLimits } from "../run-limits.js";
 import { turnRate, turnRatesOf } from "../turn-rates.js";
@@ -1274,6 +1274,11 @@ export async function compileAskOf(deps: LearningEndDeps, input: { runId: string
   if (!held && (stopped || !dueWith(read.workflows))) return sayLeftOut(), skip(hookWithheld || withheldAtClaim ? { outcome: "refused", reason: "hook_withheld" } : notDue(read.workflows));
   // Its input and its trace are in the ask: a run that holds a person's place is never compiled, nor read by another's (traceOf).
   if (await holdsPlace(deps.store, input.runId)) return sayLeftOut(), skip({ outcome: "not_due" });
+  const { tools, decisions, outputSchema, workflowAdapters, described: sdkCatalog, start } = await draftTools(deps, input.runId);
+  // SDK checks collect future native turns instead of replaying these runs.
+  if (!sdk && (!start || !await hasDraftEvidence(deps.store, start, {
+    agentId, runId: input.runId, caller, tools, window: compileAfter, ...(held ? { held: held.workflow } : {}),
+  }, records))) return sayLeftOut(), skip({ outcome: "not_due", reason: "no_action" });
   // An earlier run's trace is cut of each value it held (traceFrom); one that still holds a secret (a value in a call's
   // input spelled in JSON escapes, a shape the cut does not take) is left out whole.
   const recent = pinned ?? (await learnedRuns(deps.store, done, COMPILE_TRACES)).reverse().map(run => run.id);
@@ -1290,7 +1295,6 @@ export async function compileAskOf(deps: LearningEndDeps, input: { runId: string
     traces.push(trace);
   }
   if (pinned && traces.length !== pinned.length) return skip({ outcome: "errored", reason: "the original compile traces could not be read" });
-  const { tools, decisions, outputSchema, workflowAdapters, described: sdkCatalog } = await draftTools(deps, input.runId);
   const allowed = draftDecisionProviders(decisions);
   const judges = workflowAdapters !== undefined ? workflowAdapters.includes("runJudge") : allowed.length > 0;
   const described = sdkCatalog ?? await describedOf(tools, deps.store, input.runId);
@@ -1340,7 +1344,7 @@ async function sameCallerRuns(store: Store, caller: string, ids: readonly string
 /** The tools a workflow draft may name: the revision's own, as its run's gate reads them with the server's settings
  *  (from the store) and the agent's, or an SDK run's manifest (`manifest`, its prices with it); none for a workflow
  *  revision. */
-async function draftTools(deps: LearningEndDeps, runId: string): Promise<{ tools: string[]; gated: Record<string, string>; deniedBy: Record<string, "agent" | "server" | "default">; decisions?: DraftDecisions; outputSchema?: unknown; workflowAdapters?: readonly ("runNode" | "runJudge")[]; described?: { name: string; does: string }[]; manifest?: readonly SdkWorkflowTool[] }> {
+async function draftTools(deps: LearningEndDeps, runId: string): Promise<{ start?: { revision: RevisionRow; launch: RunLaunch }; tools: string[]; gated: Record<string, string>; deniedBy: Record<string, "agent" | "server" | "default">; decisions?: DraftDecisions; outputSchema?: unknown; workflowAdapters?: readonly ("runNode" | "runJudge")[]; described?: { name: string; does: string }[]; manifest?: readonly SdkWorkflowTool[] }> {
   const run = await deps.store.runs.get(runId);
   const launch = run ? readLaunchBody((await deps.store.runs.launch(runId)).body) : undefined;
   const revision = run ? await deps.store.agents.revision(run.revisionId) : undefined;
@@ -1365,7 +1369,8 @@ async function draftTools(deps: LearningEndDeps, runId: string): Promise<{ tools
   // A draft's decision nodes (LS-07): the host's decision providers, each held to the gate by its bare id as the run's
   // gate holds it (tool-plane.ts DECISION_PROVIDER_KEYS); deny alone refuses one.
   const providers = await deps.decisionProviders?.();
-  if (!providers) return { tools, gated, deniedBy, ...shaped };
+  const start = launch ? { start: { revision, launch } } : {};
+  if (!providers) return { tools, gated, deniedBy, ...shaped, ...start };
   const decided: Record<string, string> = {};
   const decisionDeniedBy: Record<string, "agent" | "server" | "default"> = {};
   for (const id of DECISION_PROVIDER_KEYS) {
@@ -1374,5 +1379,5 @@ async function draftTools(deps: LearningEndDeps, runId: string): Promise<{ tools
     decided[id] = permission;
     if (permission === "deny") decisionDeniedBy[id] = from as "agent" | "server" | "default";
   }
-  return { tools, gated, deniedBy, decisions: { providers: providers.providers, default: providers.default, gated: decided, deniedBy: decisionDeniedBy }, ...shaped };
+  return { ...start, tools, gated, deniedBy, decisions: { providers: providers.providers, default: providers.default, gated: decided, deniedBy: decisionDeniedBy }, ...shaped };
 }
