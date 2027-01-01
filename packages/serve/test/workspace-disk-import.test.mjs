@@ -462,6 +462,60 @@ import base64,`);
   assert.deepEqual(second.body.different, ['"home/docs"']);
 });
 
+test("folder mode: a continuation creates each missing ancestor with its source mode", async t => {
+  await serverStoreOnTarget();
+  const { src, dest, put, send, reserve } = await folders(t);
+  await reserve();
+  put(src, "home/docs/sub/a", "first");
+  put(src, "home/docs/sub/b", "next");
+  chmodSync(join(src, "home/docs"), 0o750);
+  chmodSync(join(src, "home/docs/sub"), 0o755);
+  const page = await send({ cursor: "home/docs/sub/a" });
+  assert.equal(page.status, 200, page.text);
+  assert.deepEqual(readdirSync(join(dest, "home/docs/sub")), ["b"]);
+  assert.deepEqual(["home/docs", "home/docs/sub"].map(path => modeOf(join(dest, path))), ["750", "755"]);
+  assert.deepEqual(page.body.different, []);
+  const again = await send({});
+  assert.equal(again.body.same, true, again.text);
+  assert.equal(again.body.written, 1);
+});
+
+test("folder mode: matching setgid folders compare equal on every pass", async t => {
+  await serverStoreOnTarget();
+  const { src, dest, send, reserve } = await folders(t);
+  await reserve();
+  for (const root of [src, dest]) {
+    mkdirSync(join(root, "home/docs"), { recursive: true });
+    chmodSync(join(root, "home/docs"), 0o2775);
+  }
+  for (const options of [{ dry: true }, {}, { move_id: "compare" }]) {
+    const page = await send(options);
+    assert.equal(page.status, 200, page.text);
+    assert.deepEqual(page.body.different, []);
+    assert.equal(page.body.same, true);
+    assert.deepEqual(page.body.overlap, { count: 2, same: true });
+    assert.equal(modeOf(join(dest, "home/docs")), "2775");
+  }
+});
+
+test("folder mode: a new folder inheriting setgid matches its source", async t => {
+  await serverStoreOnTarget();
+  const { src, dest, put, send, reserve } = await folders(t);
+  await reserve();
+  put(src, "home/docs/item", "copy");
+  chmodSync(join(src, "home/docs"), 0o750);
+  mkdirSync(join(dest, "home"), { recursive: true });
+  chmodSync(join(dest, "home"), 0o2755);
+  const page = await send({ cursor: "home" });
+  assert.equal(page.status, 200, page.text);
+  assert.equal(readFileSync(join(dest, "home/docs/item"), "utf8"), "copy");
+  assert.equal(modeOf(join(dest, "home/docs")), "2750");
+  assert.deepEqual(page.body.different, []);
+  const again = await send({ dry: true });
+  assert.equal(again.body.same, true, again.text);
+  assert.equal(again.body.overlap.same, true);
+});
+
 for (const mode of ["700", "555"]) {
   test(`folder mode: a new ${mode} folder receives its files and exact permissions`, async t => {
     await serverStoreOnTarget();
@@ -1739,7 +1793,7 @@ async function splitAgent(t) {
 }
 
 test("the import command keeps its exact text", () => {
-  assert.equal(createHash("sha256").update(importCommand({})).digest("hex"), "1359448cbf8d540984dbb898e83eab623bd49496a503bd4ecc176da7cde7e936");
+  assert.equal(createHash("sha256").update(importCommand({})).digest("hex"), "cfa59e7f324aa5fb95126a49d512d421981784364f16a436439ebf6737ca516b");
 });
 
 async function preview(t) {

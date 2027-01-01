@@ -117,7 +117,8 @@ def make_source_folder(path, s):
 
 # No lookup below a non-directory, including the fixed components of a run part.
 def parents(root, path, create=False):
-    for depth, name in enumerate(path.split("/")[:-1]):
+    parts = path.split("/")
+    for depth, name in enumerate(parts[:-1]):
         root += "/" + name
         s = info(root)
         if s is None:
@@ -126,16 +127,17 @@ def parents(root, path, create=False):
             if depth < part.count("/"):
                 os.mkdir(root, 0o755)
                 os.chown(root, uid, uid)
-            elif depth == part.count("/") and cursor:
-                # A continuation can start below the part before its root
-                # exists here. Create that root as its own entry would.
-                source = info(src + "/" + part)
-                if not source or kind(source) != "folder":
-                    return False
-                make_source_folder(part, source)
-            else:
-                # A child can still be copied after its parent was refused.
+                continue
+            parent = "/".join(parts[:depth + 1])
+            if parent in refused:
+                # Keep the private fallback for an entry refused on this page.
                 make_folder(root, 0o700)
+                continue
+            # A continuation skips every ancestor of its cursor.
+            source = info(src + "/" + parent)
+            if not source or kind(source) != "folder":
+                return False
+            make_source_folder(parent, source)
         elif kind(s) != "folder":
             return False
     return True
@@ -225,7 +227,8 @@ def fingerprint(full, s, source=False, body=None):
     if not s:
         return None
     k = kind(s)
-    mode = stat.S_IMODE(s.st_mode) & (0o1777 if source else 0o7777)
+    # A folder can inherit setgid from its destination parent.
+    mode = stat.S_IMODE(s.st_mode) & (0o1777 if source or k == "folder" else 0o7777)
     h = hashlib.sha256()
     if k == "link":
         h.update(os.fsencode(os.readlink(full)))
