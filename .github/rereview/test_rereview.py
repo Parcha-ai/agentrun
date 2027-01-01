@@ -629,6 +629,16 @@ class T(unittest.TestCase):
     def test_grade_not_taken_back(self): self.not_back({"body": "**P0** **Bug**"}, {"body": '<img alt="P0" src="x"> **P1** in words'}, {"body": "Bug, no grade"}, {"why": " "})
     def test_no_answer_not_taken_back(self): self.not_back({"answers": ()}, {"answers": [("no", 44, "Bot", "other[bot]")]}, {"answers": [("no", 5, "User", "stranger")], "guest": "stranger"}, {"answers": [("no", ME, "Bot", "me[bot]")]})
 
+    def test_a_reason_for_leaving_a_small_one(self):
+        """A P2 is decided on by its answer: the message asks for that, and a reason that doesn't hold is answered. Higher ones, and one without an answer, are not."""
+        ours = (("it errs on the safe side", 33, "Bot", "our-app[bot]"),); asked = "An author may leave a P2"
+        for grade, answers, there in (("P2", ours, True), ("P1", ours, False), ("P2", (), False)):
+            with self.subTest(grade, answers=answers): self.assertEqual(asked in self.back(f"**{grade}** **Bug one**", answers).runs[0]["input"]["content"], there)
+        for answers, there in ((ours, True), ((), False)):
+            with tempfile.TemporaryDirectory() as t:
+                w = World(t); w.threads = [w.thread(103, ME, "src/a.py", 10, "**P2** **Bug one**", answers=answers)]; w.answer = A(earlier=[{"id": 1, "status": "not_fixed", "why": "line 12 drops it <!-- x -->"}]); w.go()
+                b = w.posted[0]["body"]; self.assertEqual(w.closed[0]["conclusion"], "failure"); self.assertEqual("To its answer: line 12 drops it" in b, there); self.assertNotIn("<!-- x", b)
+
     def test_only_the_words_are_asked_for(self):
         """A push that changes nothing of the pull request, with a finding open: the message asks for what checked() wants."""
         real = R.pushed
