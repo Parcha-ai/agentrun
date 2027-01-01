@@ -24,15 +24,18 @@ export function responses(res, body, text, usage, stream) {
 /** A Messages answer's usage: its input and output, and the prompt cache's writes and reads. */
 const messagesCounts = (usage) => ({ input_tokens: usage.input, cache_creation_input_tokens: usage.cacheWrite, cache_read_input_tokens: usage.cacheRead, output_tokens: usage.output });
 
+/** A Messages answer of `text`, or of several texts, each in a block of its own. */
 export function messages(res, body, text, usage, stream) {
   const counts = messagesCounts(usage);
-  const message = { id: "msg_faux_1", type: "message", role: "assistant", model: body?.model, content: [{ type: "text", text }], stop_reason: "end_turn", stop_sequence: null, usage: counts };
+  const message = { id: "msg_faux_1", type: "message", role: "assistant", model: body?.model, content: [text].flat().map((text) => ({ type: "text", text })), stop_reason: "end_turn", stop_sequence: null, usage: counts };
   if (!stream) return json(res, message);
   sse(res, [
     { type: "message_start", message: { ...message, content: [], stop_reason: null, usage: { ...counts, output_tokens: 1 } } },
-    { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } },
-    { type: "content_block_delta", index: 0, delta: { type: "text_delta", text } },
-    { type: "content_block_stop", index: 0 },
+    ...[text].flat().flatMap((text, index) => [
+      { type: "content_block_start", index, content_block: { type: "text", text: "" } },
+      { type: "content_block_delta", index, delta: { type: "text_delta", text } },
+      { type: "content_block_stop", index },
+    ]),
     { type: "message_delta", delta: { stop_reason: "end_turn", stop_sequence: null }, usage: counts },
     { type: "message_stop" },
   ], { named: true });

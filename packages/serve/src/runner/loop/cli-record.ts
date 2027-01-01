@@ -394,8 +394,8 @@ export async function openCliRecord(harness: Harness, journal: Gate["journal"], 
       }
       if (event.type === "text" || event.type === "tool_start") cutError = undefined;
       if (event.type === "text") {
-        // The record has it already.
-        if (event.found && saidLast?.trim() === event.delta.trim()) return;
+        // The record has it already. Only its words count: a program may save an answer's texts with other space between them.
+        if (event.found && saidLast?.replace(/\s+/g, "") === event.delta.replace(/\s+/g, "")) return;
         if (answer === undefined) {
           if (stopped === undefined) text += event.delta;
         }
