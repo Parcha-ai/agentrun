@@ -1,5 +1,6 @@
 // What ends a worker: its lead's `stop`, and a person's stop of its lead. Both come here, and so does the gate that holds
 // a start which was on its way at that moment (runner.ts): its run ends before its first turn.
+import { stopCommands } from "./workspace/command-watch.js";
 import { runTeams } from "./env-switch.js";
 import { momentOverStore } from "./store-view.js";
 import { stop } from "./runs-over-store.js";
@@ -40,6 +41,7 @@ export async function endWorker(store: Store, lead: string, name: string, now: n
   }
   for (const run of await store.runs.list({ labels: { [STARTED_BY]: lead, [WORKER_LABEL]: name } })) {
     if (!(await workerOf(store, run.id, run.labels))) continue;
+    await stopCommands(store, run.id, "stop");
     const stopTurn = async (): Promise<boolean> => {
       const moment = await momentOverStore(store, run.id, { origin: "", serverSecrets: () => [], sealKey });
       return moment !== undefined && !moment.terminal && (await stop(store, moment, { byTeam: true })).stopped;

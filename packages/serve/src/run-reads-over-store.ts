@@ -1,3 +1,4 @@
+import { commandState, missedCopy } from "./workspace/command-watch.js";
 // The run READ routes over the one store (design 2.1): the functions the v2 read routes call to answer a run's files, its
 // browser state, its graph and its timeline, over the store instead of a live per-run process. Each answers exactly what the
 // route answers today — the same status codes, words and shapes. A run's files are read through the run's Workspace
@@ -96,6 +97,7 @@ export async function listRunFiles(store: RunReadsStore, runId: string, deps: Ru
   // The run's journal is read for it only where a copy that did not land left its mark (store/folder-unsaved-mark.ts).
   const unsaved = async () => ((await store.settings.get(folderUnsavedKey(runId))) === undefined ? undefined : (await deps.runFacts(store, runId))?.folderSyncFailed);
   const before = await unsaved();
+  const writing = await commandState(store.settings, runId);
   const { files, deep } = await unlessPurged(store, runId, deps, async () => {
     const workspace = await deps.runWorkspace(store, runId);
     // A folder the run made named recordings is not listed: the route's recordings/ is the run's recordings.
@@ -110,8 +112,9 @@ export async function listRunFiles(store: RunReadsStore, runId: string, deps: Ru
   });
   files.sort((a, b) => a.path.localeCompare(b.path));
   const { files: listed, truncated } = fileListOf(files, deep);
-  const lost = before ?? (await unsaved());
-  const state = (failed: Omit<FolderSyncFailed, "message"> & { message?: string } | undefined) => ({ complete: failed === undefined, truncated, ...(failed === undefined ? {} : { folder_sync_failed: failed }) });
+  const pending = writing || await commandState(store.settings, runId);
+  const lost = before ?? await unsaved() ?? await missedCopy(store, runId);
+  const state = (failed: Omit<FolderSyncFailed, "message"> & { message?: string } | undefined) => ({ complete: !pending && failed === undefined, truncated, ...(failed === undefined ? {} : { folder_sync_failed: failed }) });
   if (cut === null) return { run_id: runId, files: listed, ...state(lost) };
   // Once the run's end erased what its caller handed it (censusDigest), its cut no longer holds those values: its census
   // says where they sat in each file's text, never in a name, so no file is named (a grader counts them, as from a server

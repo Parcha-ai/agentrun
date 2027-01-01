@@ -5,7 +5,7 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import { givesWhatStays } from "../device-kinds/index.js";
 import { decodeRouteParam } from "../http-request.js";
 import type { RunOrigin } from "../agent-rows.js";
-import { BODY_FIELDS, MESSAGE_FIELDS, PASSED_OVER } from "../body-fields.js";
+import { commandConflict, BODY_FIELDS, MESSAGE_FIELDS, PASSED_OVER } from "../body-fields.js";
 import { ApiError, type InputIssue, invalid, unsupported } from "../errors.js";
 import { cutHanded, handedSecretValues } from "../handed-values.js";
 import { furtherCut, messageRefusal, UNCHECKED_TEXT } from "../message-check.js";
@@ -296,6 +296,8 @@ export function runCommandRoutes<Handed extends Parameters<typeof handedSecretVa
     // A run on a harness this server does not offer (harness-allow.ts) takes no message: it would start a turn.
     await refuseHarness(run.harness ?? DEFAULT_HARNESS);
     const { body: sent, zone } = takeZone(await bodyOf(req));
+    const conflict = commandConflict(sent);
+    if (conflict) throw invalid([conflict]);
     const arrived = new Date();
     const { body, handed } = handedLaunchSecrets(sent, handedBy(req));
     // The host's message for a firing the launch hook handed it (triggers.ts handedMessage): the firing is its key, so

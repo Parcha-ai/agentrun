@@ -732,6 +732,19 @@ export async function existingComputerKnown(runners: Pick<Runners, "live">, buil
   return (await runners.live(RUNNER_STALE_MS)).every((row) => knowsExistingComputer(row.version, build, row));
 }
 
+/** A runner below this floor would end the command silently. Local runners know this build. */
+export const COMMAND_SECONDS_FLOOR = "0.1.0-beta.1900";
+const knowsCommandSeconds = (version: string | null, server: string, row: RunnerRow): boolean =>
+  knowsSince(COMMAND_SECONDS_FLOOR, version, server) || ownRunners.has(runnerKeyOf(row));
+
+export async function refuseCommandWhileEarlierRunner(runners: Pick<Runners, "live">, build = RUNNER_VERSION): Promise<void> {
+  await refuseWhileEarlierRunner(runners, build, knowsCommandSeconds, "command_seconds", COMMAND_SECONDS_FLOOR, "it could end the command with the turn");
+}
+
+export async function commandSecondsKnown(runners: Pick<Runners, "live">, build = RUNNER_VERSION): Promise<boolean> {
+  return (await runners.live(RUNNER_STALE_MS)).every(row => knowsCommandSeconds(row.version, build, row));
+}
+
 /** The first release whose runner puts an earlier run's folder in a run's own (RunCreate `files_from_run`,
  *  runner/earlier-folder.ts): one before it would start the run on an empty folder. By OPENCODE_LOGIN_FLOOR's
  *  rule (v0.1.0-beta.1681 was the newest when this was written): it stays above every tag cut before this landed. */
