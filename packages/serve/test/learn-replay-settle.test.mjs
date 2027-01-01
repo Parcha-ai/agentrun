@@ -18,8 +18,10 @@ import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { commitWrites } from "@earendil-works/pi-durable/testing";
 import { landWorkflows, startAt } from "./learned-workflow-seed-support.mjs";
 
-const { openSqliteStore } = await import("../dist/store/sqlite/store.js");
-const { askReplay, promotionGate, replayView } = await import("../dist/runner/promotion.js");
+import { serverStoreOnTarget } from "./store-target.mjs";
+const { openStore } = await import("../dist/store/index.js");
+const { askReplay, promotionGate, replayView, replayRecordedFor, replayCallsOver } = await import("../dist/runner/promotion.js");
+const { callKey, recordedCalls, replayCalls, toolClassOf } = await import("../dist/learn/replay-calls.js");
 const { launchBody } = await import("../dist/run-launch.js");
 const { sealRunMcpAuth } = await import("../dist/store/seal.js");
 const { REPLAY_DEADLINE_MS, REPLAY_LAUNCH_GRACE_MS } = await import("../dist/runner/promotion.js");
@@ -44,25 +46,28 @@ const FIXED = () => "42";
 
 /** An agent that learned `answer`, `graded` runs of the agent's own, and replay runs the
  *  test sets (`replayRun`): rows and launches the read reads, never run. `now` moves with `clock.at`. */
-async function world(t, { graded = 5, denied = [] } = {}) {
+async function world(t, { graded = 5, denied = [], tools = ["read"], computer, definition = {}, start = {} } = {}) {
   const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "learn-replay-settle-"));
-  let store = await openSqliteStore({ dataDir: dir, role: "server" });
+  await serverStoreOnTarget();
+  const open = () => openStore({ dataDir: dir, role: "server" });
+  let store = await open();
   t.after(async () => {
     await store.close().catch(() => {});
     rmSync(dir, { recursive: true, force: true });
   });
-  await store.agents.create({ id: "agent-1", name: "Learns" }, { id: "rev-1", kind: "agentic", body: { instructions: "Answer.", tools: ["read"], learning: true } });
+  await store.agents.create({ id: "agent-1", name: "Learns" }, { id: "rev-1", kind: "agentic", body: { instructions: "Answer.", tools, ...definition, ...(computer ? { computer } : {}), learning: true } });
   const seed = await landWorkflows(store, "agent-1", [{ name: "answer", description: "Answers a question as a number", workflow: FLOW }]);
   const launchOf = (question) => ({ input: { content: `${question}?`, question }, title: question, place: { mode: "runner" }, model: { provider: "anthropic", modelId: "claude-sonnet-5-5" }, learning: startAt(seed) });
   const gradedRuns = Array.from({ length: graded }, (_, i) => `graded-${i}`);
   // `denied`: the graded runs (by index) whose start denied a tool (RunCreate tool_settings), as their launch keeps it.
+  const versions = new Map();
   const old = new Map(gradedRuns.map((run, i) => [run, { ...launchOf(`Question ${i}`), ...(denied.includes(i) ? { tool_settings: { browser: { permission: "deny" } } } : {}) }]));
   const fake = new Map();
   /** How many more runs a create makes before the server "stops" (`left`, undefined: no stop). */
   const creates = { left: undefined };
   /** Replay run `id` of graded run `of`: `state` (ended: its `outcome`), what it cost (`costUsd`, null: unknown), its
    *  answer step's guard p, read record-only (`p`; none: no guard row). */
-  const replayRun = (id, of, { state = "ended", outcome = "answered", costUsd = 0.01, p } = {}) => fake.set(id, { of, state, outcome, costUsd, guards: p === undefined ? [] : [{ node: "answer", signal: "self", self: p, p, threshold: 0.8, escalated: false }] });
+  const replayRun = (id, of, { state = "ended", outcome = "answered", costUsd = 0.01, p, actions, skipped } = {}) => fake.set(id, { of, state, outcome, costUsd, actions, skipped, guards: p === undefined ? [] : [{ node: "answer", signal: "self", self: p, p, threshold: 0.8, escalated: false }] });
   const runsOf = (inner) => {
     const runs = Object.create(inner.runs);
     for (const key of Object.getOwnPropertyNames(Object.getPrototypeOf(inner.runs) ?? {})) if (typeof inner.runs[key] === "function" && key !== "constructor") runs[key] = inner.runs[key].bind(inner.runs);
@@ -72,16 +77,16 @@ async function world(t, { graded = 5, denied = [] } = {}) {
         gate.reached?.();
         await gate.hold;
       }
-      if (old.has(id)) return { id, agentId: "agent-1", revisionId: "rev-1", state: "ended", outcome: null, metrics: { path: "agent" }, archivedAt: null, importedFrom: null, costUsd: 0.01, startedAt: 1, endedAt: 2 };
+      if (old.has(id)) return { id, agentId: "agent-1", revisionId: versions.get(id) ?? "rev-1", state: "ended", outcome: null, metrics: { path: "agent" }, archivedAt: null, importedFrom: null, costUsd: 0.01, startedAt: 1, endedAt: 2 };
       const one = fake.get(id);
-      return one ? { id, agentId: "agent-1", revisionId: "rev-1", state: one.state, metrics: { path: "replay", replay: { outcome: one.outcome }, guards: one.guards }, archivedAt: null, importedFrom: null, costUsd: one.costUsd, startedAt: 1, endedAt: 2 } : inner.runs.get(id);
+      return one ? { id, agentId: "agent-1", revisionId: "rev-1", state: one.state, metrics: { path: "replay", replay: { outcome: one.outcome, actions: one.actions, skipped: one.skipped }, guards: one.guards }, archivedAt: null, importedFrom: null, costUsd: one.costUsd, startedAt: 1, endedAt: 2 } : inner.runs.get(id);
     };
     runs.launch = async (id) => {
       if (old.has(id)) return { runId: id, body: old.get(id), sealed: null, createdAt: 1 };
       const one = fake.get(id);
       return one ? { runId: id, body: { ...old.get(one.of), replay: { of: one.of, workflow: "answer", digest: DIGEST } }, sealed: null, createdAt: 1 } : inner.runs.launch(id);
     };
-    runs.list = async (...args) => [...[...old.keys()].reverse().map((id) => ({ id, agentId: "agent-1", revisionId: "rev-1", state: "ended", outcome: null, metrics: { path: "agent" }, archivedAt: null, importedFrom: null, costUsd: 0.01, startedAt: 1, endedAt: 2 })), ...(await inner.runs.list(...args))];
+    runs.list = async (...args) => [...[...old.keys()].reverse().map((id) => ({ id, agentId: "agent-1", revisionId: versions.get(id) ?? "rev-1", state: "ended", outcome: null, metrics: { path: "agent" }, archivedAt: null, importedFrom: null, costUsd: 0.01, startedAt: 1, endedAt: 2 })), ...(await inner.runs.list(...args))];
     runs.create = async (...args) => {
       if (creates.left !== undefined && creates.left-- <= 0) throw new Error("the server stopped mid-launch");
       return inner.runs.create(...args);
@@ -95,18 +100,27 @@ async function world(t, { graded = 5, denied = [] } = {}) {
    *  at a real run whose one turn answered `text` (one per text). A run with none answers nothing (null). */
   const saying = new Map();
   const sayers = new Map();
-  const said = async (id, text) => {
-    if (!sayers.has(text)) {
+  const said = async (id, text, question) => {
+    const key = JSON.stringify([text, question]);
+    if (!sayers.has(key)) {
       const run = `says-${sayers.size}`;
       await store.runs.create({ id: run, agentId: "agent-1", revisionId: "rev-1" }, { body: launchOf("says") });
       const journal = store.journal(await store.claim(run, "runner-a", { leaseMs: 60_000 }));
       const entry = async (kind, model) => ({ id: await journal.mintId(), conversationId: 1, kind, model });
       const asked = await entry("pi.user", [{ role: "user", content: "Answer.", timestamp: T0 }]);
+      const entries = [asked];
+      if (question) {
+        const { ASK_TOOL, asked: waiting } = await import("../dist/tools.js");
+        entries.push(await entry("pi.assistant", [{ role: "assistant", stopReason: "toolUse", content: [{ type: "toolCall", id: "ask", name: ASK_TOOL, arguments: { question } }], timestamp: T0 }]));
+        entries.push(await entry("pi.tool-result", [{ role: "toolResult", toolCallId: "ask", toolName: ASK_TOOL, isError: false, content: [{ type: "text", text: waiting(question) }], details: { question }, timestamp: T0 }]));
+        entries.push(await entry("pi.user", [{ role: "user", content: "Yes.", timestamp: T0 }]));
+      }
       const answered = await entry("pi.assistant", [{ role: "assistant", stopReason: "stop", content: [{ type: "text", text }], timestamp: T0 }]);
-      await commitWrites(journal, [{ type: "conversation", value: { id: 1 } }, { type: "entry", value: asked }, { type: "entry", value: answered }], BACKGROUND_CONTEXT);
-      sayers.set(text, run);
+      entries.push(answered);
+      await commitWrites(journal, [{ type: "conversation", value: { id: 1 } }, ...entries.map(value => ({ type: "entry", value }))], BACKGROUND_CONTEXT);
+      sayers.set(key, run);
     }
-    saying.set(id, sayers.get(text));
+    saying.set(id, sayers.get(key));
   };
   const storeOf = (inner) => {
     const runs = runsOf(inner);
@@ -118,7 +132,7 @@ async function world(t, { graded = 5, denied = [] } = {}) {
   const ask = () => ({
     store: storeOf(store), agentId: "agent-1", context: BACKGROUND_CONTEXT, log: (line) => logs.push(line),
     shown: async () => secretsShown([]),
-    launchOf: async (input) => ({ launch: { ...launchOf("asked"), input }, revisionId: "rev-1" }),
+    launchOf: async (input) => ({ launch: { ...launchOf("asked"), ...start, input }, revisionId: "rev-1" }),
     now: () => clock.at,
   });
   /** The replaying record a reservation writes: `runs` reserved for the graded runs in order, and the launch they run with. */
@@ -128,11 +142,11 @@ async function world(t, { graded = 5, denied = [] } = {}) {
   }, (was) => was?.decided !== "replaying");
   const reopen = async () => {
     await store.close();
-    store = await openSqliteStore({ dataDir: dir, role: "server" });
+    store = await open();
   };
   const records = async () => promotionsOf(store.learning, "agent-1");
   const read = (id) => replayView(ask(), "answer", DIGEST, id);
-  return { store: () => store, seed, gradedRuns, replayRun, said, reserve, reopen, records, read, ask, clock, gate, logs, creates };
+  return { versions, old, store: () => store, seed, gradedRuns, replayRun, said, reserve, reopen, records, read, ask, clock, gate, logs, creates };
 }
 
 test("two reads settling one replay at once write it once: a newer replay of the same revision started meanwhile stays replaying", async (t) => {
@@ -290,3 +304,72 @@ test("an owner's replay skips the inputs of runs whose start denied tools; with 
   assert.equal((await askReplay(held.ask(), "answer", DIGEST, "held")).inputs, 3, "graded-1 and graded-3, named by the last check, are passed over");
   assert.deepEqual([...(await held.records()).at(-1).inputs].sort(), ["graded-0", "graded-2", "graded-4"]);
 });
+
+async function answered(w, id, of, input) {
+  w.replayRun(id, of, input);
+  await w.said(of, FIXED());
+  await w.said(id, FIXED());
+}
+
+async function decision(t, inputs, attempt = 1) {
+  const w = await world(t, { graded: inputs.length });
+  const runs = inputs.map((_, i) => `check-${i}`);
+  for (const [i, input] of inputs.entries()) await answered(w, runs[i], w.gradedRuns[i], input);
+  await w.reserve("check", runs, { check: { compile_after: inputs.length, agree_min: 0.8, alone_min: 0.7, attempt } });
+  return w.read("check");
+}
+
+async function lookup(name, isError = false) {
+  const pin = { pages: { tools: [{ name: "find", annotations: { readOnlyHint: true } }] } };
+  const recorded = recordedCalls(name ? [
+    { kind: "pi.assistant", model: [{ content: [{ type: "toolCall", name, id: "read", arguments: { q: "before" } }] }] },
+    { kind: "pi.tool-result", model: [{ toolCallId: "read", isError, details: { value: 42 } }] },
+  ] : []);
+  return replayCallsOver({ mcp: { pin: async () => ({ body: pin }) } }, "check", recorded);
+}
+
+for (const [what, name, failed] of [["no reads", undefined], ["a failed page read", "web_fetch", true], ["only llm", "llm"]]) {
+  test(`a matching answer needs no lookup when the recording has ${what}`, async t => {
+    const replay = await lookup(name, failed);
+    assert.equal((await decision(t, [{ actions: replay.actions }])).decided, "promote");
+  });
+}
+
+// Use the real owner reservation and settle through the replay read. Each of the three answers agrees.
+async function examples(t, { tools, computer, definition, start, calls = [], restart = false, omit }) {
+  const w = await world(t, { graded: 3, tools, computer, definition, start });
+  const { replay } = await askReplay(w.ask(), "answer", DIGEST, 3);
+  const booked = (await w.records()).at(-1);
+  if (restart) {
+    await w.reopen();
+    await w.store().agents.addRevision({ agentId: "agent-1", id: "rev-2", kind: "agentic", body: { instructions: "Changed.", tools: [], learning: true } });
+  }
+  for (const [i, id] of booked.runs.entries()) {
+    const of = booked.inputs[i], names = calls[i] ?? [];
+    const recorded = new Map(names.map(name => [callKey(name, {}), { details: { ok: true }, text: "{}", isError: false }]));
+    const checked = await replayCallsOver(w.store(), id, recorded);
+    for (const name of names) if (name !== omit)
+      await checked.call({ tool: name, label: name }, {}, () => assert.fail("a recorded call must not run live"));
+    await answered(w, id, of, { actions: checked.actions });
+  }
+  const view = await w.read(replay);
+  return { ...view, required: booked.required };
+}
+
+async function changed(t) {
+  const w = await world(t, { graded: 4 });
+  await w.store().agents.addRevision({ agentId: "agent-1", id: "current", kind: "agentic",
+    body: { instructions: "Answer briefly.", tools: ["read"], learning: { serve_after: 2 } } });
+  const ask = w.ask(), base = await ask.launchOf({ question: "Now?" });
+  const launch = { ...base.launch, caller: "token:default" };
+  for (const value of w.old.values()) value.caller = launch.caller;
+  const gate = harness => promotionGate({ ...ask, revisionId: "current", launch: { ...launch, harness }, runId: "now" });
+  return { ...w, claim: harness => gate(harness)({ name: "answer", workflow: JSON.stringify(FLOW) }, DIGEST),
+    current: i => w.versions.set(w.gradedRuns[i], "current"),
+    replay: inputs => askReplay({ ...ask, launchOf: async input => ({ revisionId: "current", launch: { ...launch, input } }) }, "answer", DIGEST, inputs) };
+}
+
+async function promote(w, booked, actions) {
+  for (const [i, id] of booked.runs.entries()) await answered(w, id, booked.inputs[i], { actions });
+  assert.equal((await w.read(booked.replay_id)).decided, "promote");
+}

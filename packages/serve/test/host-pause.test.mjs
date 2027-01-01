@@ -112,6 +112,17 @@ for (const [what, commands, paused, byTeam] of [
   });
 }
 
+test("a raise leaves a host pause standing until its answer, but still goes past an ordinary stop", () => {
+  const pause = { ...stop(1, { pause: "question" }), createdAt: 10 };
+  const raise = { id: 2, kind: "raise", body: { capUsd: 5 }, createdAt: 20 };
+  const answer = { ...steer(3), createdAt: 30 };
+  assert.equal(stoppedByTeam([stop(1, { by_team: true }), raise]), false);
+  assert.equal(heldUntil([pause, raise]), Infinity);
+  assert.equal(pausedFor([pause, raise]), "question");
+  assert.equal(heldUntil([pause, raise, answer]), 30);
+  assert.equal(pausedFor([pause, raise, answer]), undefined);
+});
+
 test("until when a run was held, of its commands: no time while it is paused, the answer's time after it, none for a stop", () => {
   const at = (row, createdAt) => ({ ...row, createdAt });
   const paused = [at(stop(1, { pause: "question" }), 10)];

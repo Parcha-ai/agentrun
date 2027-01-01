@@ -76,6 +76,7 @@ const filesFromRunOf = (value: unknown): FilesFromRun | undefined => {
 };
 
 export interface RunLaunch {
+  readonly packedFolder?: true;
   /** What the run's questions may want from the person's device (device-answers.ts), as the server had it at the start:
    *  empty where nothing may be asked for whatever the server offers later, absent where it did not say (offeredTo). */
   readonly deviceAnswers?: readonly Offer[];
@@ -198,6 +199,7 @@ export interface RunLaunch {
   /** The earlier run whose whole folder this one starts with (RunCreate `files_from_run`, earlier-run.ts), and that run's
    *  epoch as it had ended then. */
   readonly filesFromRun?: FilesFromRun;
+  readonly commandSeconds?: number;
   /** The effective network of this held attempt at launch. Older launches have no snapshot. */
   readonly heldNetwork?: HeldNetwork;
   /** The uploaded file ids the run was started with, in order (the create body's file_ids, already checked ready): the
@@ -414,6 +416,7 @@ export function keepInputOrigin(stored: unknown, trigger: RunTrigger | null): Me
 export function launchBody(launch: RunLaunch): Json {
   return {
     input: launch.input,
+    ...(launch.packedFolder ? { packed_folder: true } : {}),
     ...(launch.features ? { features: launch.features } : {}),
     ...(launch.deviceAnswers ? { device_answers: [...launch.deviceAnswers] } : {}),
     ...(launch.personDay !== undefined ? { person_day: launch.personDay } : {}),
@@ -462,6 +465,7 @@ export function launchBody(launch: RunLaunch): Json {
     ...(launch.boxAllowSet ? { box_allow_set: true } : {}),
     ...(launch.egress ? { egress: launch.egress } : launch.unreadEgress !== undefined ? { egress: launch.unreadEgress } : {}),
     ...(launch.existingComputer ? { existing_computer: { ...launch.existingComputer } } : {}),
+    ...(launch.commandSeconds !== undefined ? { command_seconds: launch.commandSeconds } : {}),
     ...(launch.filesFromRun ? { files_from_run: { ...launch.filesFromRun } } : {}),
     ...(launch.files?.length ? { files: launch.files } : {}),
     ...(launch.filesPlaced ? { files_placed: true } : {}),
@@ -587,6 +591,7 @@ export function readLaunchBody(stored: unknown): RunLaunch | undefined {
     ...(turnRates && { turnRates }),
     ...(hostScope ? { hostScope } : {}),
     ...(hostScope && typeof stored.turn_id === "string" ? { initialTurnId: stored.turn_id } : {}),
+    ...(stored.packed_folder === true ? { packedFolder: true as const } : {}),
     ...(features ? { features } : {}),
     ...(deviceAnswers ? { deviceAnswers } : {}),
     ...(personDay !== undefined ? { personDay } : {}),
@@ -631,6 +636,7 @@ export function readLaunchBody(stored: unknown): RunLaunch | undefined {
     ...(stored.box_allow_set === true ? { boxAllowSet: true as const } : {}),
     ...(runEgressOf(stored.egress) ? { egress: RUN_EGRESS_OPEN } : egressUnread(stored) ? { unreadEgress: stored.egress as Json | null } : {}),
     ...(existingComputer ? { existingComputer } : {}),
+    ...(modelAccess === undefined && typeof stored.command_seconds === "number" ? { commandSeconds: stored.command_seconds } : {}),
     ...(filesFromRun ? { filesFromRun } : {}),
     ...(Array.isArray(stored.files) && stored.files.every((id) => typeof id === "string") ? { files: stored.files as string[] } : {}),
     ...(stored.files_placed === true ? { filesPlaced: true as const } : {}),

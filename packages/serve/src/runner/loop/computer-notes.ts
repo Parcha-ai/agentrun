@@ -1,6 +1,6 @@
 // The server's notes to the model, as the conversation holds them: that an earlier claim's computer was
 // replaced, how far this one reaches, where the run's files are, which background command a person stopped there, and
-// what the model had written of an answer a person stopped. Each is said once and stays where it was said, so
+// what the model had written of an answer that a stop cut. Each is said once and stays where it was said, so
 // every later request holds it at the same place and a summary reads it like any other message. The server writes its row
 // (COMPUTER_NOTE) with it. On pi the row itself is the message; a CLI is handed the words beside its next message
 // (SessionIO.hostNotes) and the row is written then.
@@ -13,6 +13,7 @@ import { backgroundIn, commandLine, idOfKey, lasted, type StoppedData } from "./
 
 /** What this pass's spec says of the run's computer (adapter-loop.ts HarnessRunSpec). */
 export interface ComputerNotesOf {
+  readonly missed?: { commands: string[]; words: string }[];
   readonly computerNote?: string;
   readonly computerReachNote?: string;
   readonly computerFilesNote?: string;
@@ -21,7 +22,7 @@ export interface ComputerNotesOf {
 /** One note: its words as the model reads them, and which it is (the replaced computer's has no field; a stopped command's
  *  names its key, as one lost with its computer does; a stopped answer's, the entry that says it was stopped).
  *  `line`: said as it is, as a CLI's session says it. */
-export interface ComputerNote { readonly words: string; readonly reach?: true; readonly files?: true; readonly stopped?: string; readonly lost?: string; readonly answer?: number; readonly line?: true }
+export interface ComputerNote { readonly commands?: string[]; readonly words: string; readonly reach?: true; readonly files?: true; readonly stopped?: string; readonly lost?: string; readonly answer?: number; readonly line?: true }
 
 /** A person's stop of a background command: the person knows of it, so it asks no turn of its own. */
 export const stoppedNote = ({ key, ranMs }: StoppedData): ComputerNote =>
@@ -52,30 +53,31 @@ function shortened(text: string): string {
 /** The marks around the quote, in any spelling, as text: an answer that holds one ends neither the quote nor the note. */
 const MARKS = /<(?=\s*(?:\/\s*)?(?:stopped-answer|system-reminder))/gi;
 
-/** The note of the answer `text` that a person stopped, `answer` the entry that says so: none with nothing written, or
- *  once the conversation holds it. `redact` cuts the whole text before it is shortened, so no cut parts a held value. */
-function answerNote(entries: readonly Row[], answer: number, text: string, redact: (text: string) => string): ComputerNote | undefined {
+/** The note of the answer `text` that a stop cut, `answer` the entry that says so: none with nothing written, or once the
+ *  conversation holds it. It names a person only where one sent the stop (`byPerson`). `redact` cuts the whole text before
+ *  it is shortened, so no cut parts a held value. */
+function answerNote(entries: readonly Row[], answer: number, text: string, redact: (text: string) => string, byPerson: boolean): ComputerNote | undefined {
   if (!text.trim() || entries.some((entry) => entry.kind === COMPUTER_NOTE && (entry.data as NoteData | undefined)?.answer === answer)) return undefined;
-  return { words: `${SERVER_NOTE_LABEL}the person stopped your answer while you were writing it, and the conversation above does not hold it. What you had written until then, in your own words:\n\n${STOPPED_ANSWER}\n${shortened(redact(text)).replace(MARKS, "&lt;")}\n</stopped-answer>`, answer };
+  return { words: `${SERVER_NOTE_LABEL}${byPerson ? "the person stopped your answer" : "your answer was stopped"} while you were writing it, and the conversation above does not hold it. What you had written until then, in your own words:\n\n${STOPPED_ANSWER}\n${shortened(redact(text)).replace(MARKS, "&lt;")}\n</stopped-answer>`, answer };
 }
 
 /** A CLI's turns over the record on the root's `entries` that said or did anything, oldest first: `at`, the entry that says
- *  how it ended; `after`, the end of the turn before it (0: none); `text`, where a person's stop ended it, what its model
- *  had written since its last call or message, else none. A turn with neither (a message stopped before the model was
- *  asked) is no turn here. */
-function workedTurns(entries: readonly Row[]): { readonly at: number; readonly after: number; readonly text: string }[] {
+ *  how it ended; `after`, the end of the turn before it (0: none); `text`, where a stop ended it, what its model had written
+ *  since its last call or message, else none; `byPerson`, a person sent that stop. A turn with neither (a message stopped
+ *  before the model was asked) is no turn here. */
+function workedTurns(entries: readonly Row[]): { readonly at: number; readonly after: number; readonly text: string; readonly byPerson: boolean }[] {
   let said = "";
   let worked = false;
   let after = 0;
-  const turns: { at: number; after: number; text: string }[] = [];
+  const turns: { at: number; after: number; text: string; byPerson: boolean }[] = [];
   for (const { id, kind, data } of entries) {
-    const { role, text, byPerson } = (data ?? {}) as { role?: unknown; text?: unknown; byPerson?: unknown };
+    const { role, text, byPerson, byOthers } = (data ?? {}) as { role?: unknown; text?: unknown; byPerson?: unknown; byOthers?: unknown };
     if (kind === KINDS.message && role === "model") [said, worked] = [said + String(text ?? ""), true];
     else if (kind === KINDS.callStart || kind === KINDS.callEnd) [said, worked] = ["", true];
     else if (kind === KINDS.turnStart || kind === KINDS.message || kind === KINDS.input) said = "";
     else if (kind === KINDS.turnEnd && id !== undefined) {
       if (worked) {
-        turns.push({ at: id, after, text: byPerson === true ? said : "" });
+        turns.push({ at: id, after, text: byPerson === true ? said : "", byPerson: byOthers !== true });
         [said, worked] = ["", false];
       }
       after = id;
@@ -87,10 +89,10 @@ function workedTurns(entries: readonly Row[]): { readonly at: number; readonly a
 /** A CLI's stopped answer the model has not been told: that of the newest turn that said or did anything (workedTurns). */
 export function cliStoppedAnswer(entries: readonly Row[], redact: (text: string) => string): ComputerNote | undefined {
   const newest = workedTurns(entries).at(-1);
-  return newest && answerNote(entries, newest.at, newest.text, redact);
+  return newest && answerNote(entries, newest.at, newest.text, redact, newest.byPerson);
 }
 
-/** Every answer a person stopped while a CLI wrote it, oldest first (workedTurns). */
+/** Every answer a stop cut while a CLI wrote it, oldest first (workedTurns). */
 export const cliStoppedTurns = (entries: readonly Row[]) => workedTurns(entries).filter(({ text }) => text.trim() !== "");
 
 /** Each of `turns` with the submission it began with, by the session's own records (`sessions`: the entries of its
@@ -111,27 +113,40 @@ export function openedBy<T extends { readonly at: number; readonly after: number
 /** Said where a person stopped a turn between two of its steps. */
 const STOPPED_WORK = "(The person stopped the work above here.)";
 
+/** Whether a turn's end stands before the row at `at`, with nothing of a turn between the two. */
+const endsAt = (entries: readonly Row[], at: number): boolean =>
+  entries.slice(0, at).findLast(({ kind }) => kind === KINDS.turnEnd || kind === KINDS.input || kind === REQUEST_STARTED || kind.startsWith("pi."))?.kind === KINDS.turnEnd;
+
 /** pi's, asked as a stop ends its turn, over that turn's rows from the newest back: the answer the stop cut (pi keeps
  *  what was written and leaves it out of its next request). With none, where a person stopped it (`byPerson`): that no
  *  work began on the messages after its last step, or that the work ends here. A cut call's result says so itself. */
 export function piStoppedAnswer(entries: readonly Row[], redact: (text: string) => string, byPerson = false): ComputerNote | undefined {
-  let [messages, asked, cutCall, late] = [0, false, false, false];
+  let [messages, asked, cutCall, late, over, requested] = [0, false, false, false, false, false];
   let newest: number | undefined;
-  for (const { id, kind, data, model } of entries.toReversed()) {
+  for (const [at, { id, kind, data, model }] of [...entries.entries()].reverse()) {
     const { status, summary, requestId, answer, diagnostics } = (data ?? {}) as { status?: unknown; summary?: unknown; requestId?: unknown; answer?: unknown; diagnostics?: readonly { code?: unknown }[] };
+    // The stop's own row, written as it was pressed: ahead of the turn's end. A message between the two is the next turn's.
+    // An earlier turn's row has that turn's end before it, or a request of a later turn after it. One with its line is told.
+    if (kind === HOST_PHASE && summary === HELD_FOR_CLIENTS && over && !model && (messages === 0 || (!requested && !endsAt(entries, at)))) {
+      [late, messages] = [late || messages > 0, 0];
+      continue;
+    }
     if (kind === KINDS.end || kind === HOLD_TURN || (kind === HOST_PHASE && summary === HELD_FOR_CLIENTS) || (kind === COMPUTER_NOTE && answer !== undefined)) break;
     // A message no person typed counts too, but not the job as a learned workflow took it (an input with no request id).
     if (kind === "pi.user" || (kind === KINDS.input && requestId !== undefined)) [messages, asked, newest] = [messages + 1, false, newest ?? id];
+    // The end of the turn before, this one's read already.
+    else if (kind === KINDS.turnEnd && over && messages > 0) break;
     else if (kind === REQUEST_STARTED || (kind === KINDS.turnEnd && status === "interrupted")) {
       // A message after either one came as the turn was ending: it is the next turn's, and a line after it would be on that.
-      [late, messages] = [late || messages > 0, 0];
+      [late, messages, over] = [late || messages > 0, 0, over || kind === KINDS.turnEnd];
       asked ||= kind === REQUEST_STARTED;
+      requested ||= asked;
     } else if (kind === KINDS.turnEnd) break;
     else if (kind === "pi.tool-result") [newest, cutCall] = [newest ?? id, cutCall || diagnostics?.some(({ code }) => code === "aborted") === true];
     else if (kind === "pi.assistant") {
       const { stopReason, content = [] } = (model?.[0] ?? {}) as { stopReason?: unknown; content?: readonly { type?: unknown; text?: unknown }[] };
       const text = content.map((part) => (part.type === "text" ? String(part.text ?? "") : "")).join("");
-      if (stopReason === "aborted" && !asked && id !== undefined && text.trim()) return answerNote(entries, id, text, redact);
+      if (stopReason === "aborted" && !asked && id !== undefined && text.trim()) return answerNote(entries, id, text, redact, byPerson);
       if (messages > 0 || !UNANSWERED_STOPS.has(stopReason)) break;
     }
   }
@@ -170,15 +185,17 @@ export function dueComputerNotes(spec: ComputerNotesOf, entries: readonly Row[])
     ...(computerNote !== undefined && !stands(computerNote) ? [{ words: computerNote }] : []),
     ...(computerReachNote !== undefined && !said.some(({ data }) => data.reach === true) ? [{ words: computerReachNote, reach: true as const }] : []),
     ...(computerFilesNote !== undefined && !said.some(({ data }) => data.files === true) ? [{ words: computerFilesNote, files: true as const }] : []),
+    ...(spec.missed ?? []).filter(note => note.commands.some(key => !told.has(key))).map(note =>
+      ({ ...note, words: SERVER_NOTE_LABEL + note.words.replace(MARKS, "&lt;") })),
     ...[...stopped.values()].filter(({ key }) => !told.has(key)).map(stoppedNote),
   ];
 }
 
 /** The server's row for `note`, now in the conversation; `answered`: the model had spoken to it before the row was written.
  *  A stopped answer's row has no words, so the Timeline shows none: the person has read that answer. */
-export const computerNoteRow = ({ words, reach, files, stopped, lost, answer }: ComputerNote, answered = false) => ({
+export const computerNoteRow = ({ words, reach, files, stopped, lost, answer, commands }: ComputerNote, answered = false) => ({
   kind: COMPUTER_NOTE,
-  data: { ...(answer === undefined ? { words: rowWords(words) } : { answer }), placed: true as const, ...(answered ? { answered: true as const } : {}), ...(reach ? { reach } : {}), ...(files ? { files } : {}), ...(stopped ? { stopped } : {}), ...(lost ? { lost } : {}) },
+  data: { ...(commands ? { commands } : {}), ...(answer === undefined ? { words: rowWords(words) } : { answer }), placed: true as const, ...(answered ? { answered: true as const } : {}), ...(reach ? { reach } : {}), ...(files ? { files } : {}), ...(stopped ? { stopped } : {}), ...(lost ? { lost } : {}) },
 });
 
 /** pi's row for `note`: the row and the user message its model reads, in one entry. */

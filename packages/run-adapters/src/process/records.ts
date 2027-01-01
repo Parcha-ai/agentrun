@@ -83,14 +83,18 @@ export interface TranscriptToolCall {
  *   such as a recovery note;
  * - `turn`: a turn boundary. A turn is open from the first placement after
  *   the last `turn` entry until the next one. `stopped`: a person stopped it,
- *   and how many messages it held (`heldAtStop`);
+ *   and how many messages it held (`heldAtStop`); `inCall`: with a call that had
+ *   no result yet (`lastStop`). `waiting`: the messages the program has and this
+ *   turn did not take, by submission id: the turn open from this entry on holds
+ *   them;
  * - `stopped`: a person stopped the open turn, which stays open for their next
  *   message to go on in (`stoppedOpen`).
  */
+export type LastStop = { stopped?: number; inCall?: true };
 export type TranscriptEntry =
   | { type: 'message'; role: 'assistant'; text: string; toolCalls?: TranscriptToolCall[] }
   | { type: 'message'; role: 'user'; text: string; synthetic: string }
-  | { type: 'turn'; status: 'completed' | 'failed' | 'interrupted'; error?: string; stopped?: number }
+  | ({ type: 'turn'; status: 'completed' | 'failed' | 'interrupted'; error?: string; waiting?: string[] } & LastStop)
   | { type: 'stopped' };
 
 export interface BatchRef {
@@ -266,16 +270,19 @@ export function openTurn(state: SessionState): OpenTurn | undefined {
   const after = state.effectOrder.slice(since + 1);
   // A crash drill's own step places its chaos submission: that is not a turn.
   const placed = after.filter((e) => e.placed.length > 0 && !e.name.startsWith('tool.') && e.name !== 'chaos').flatMap((e) => e.placed);
+  // What the last end names as still open is this turn's. A message taken back is not placed.
+  const waiting = end?.data?.type === 'turn' && since === endAt ? (end.data.waiting ?? []) : [];
+  if (waiting.length) placed.unshift(...waiting.filter((id) => state.placed.has(id) && !placed.includes(id)));
   const calls = after.filter((e) => e.name.startsWith('tool.'));
   const entries = tail.filter((r) => r.at > failed).map((r) => ({ ...r }));
   if (placed.length === 0 && calls.length === 0 && entries.length === 0) return undefined;
   return { since, placed, calls, entries };
 }
 
-/** How many messages the last turn held, when a person stopped it; 0 when it ended any other way. */
-export function heldAtStop(state: SessionState): number {
+/** What the last turn's end says of a person's stop; nothing when it ended any other way. */
+export function lastStop(state: SessionState): LastStop {
   const end = transcriptIndex(state).end?.data;
-  return end?.type === 'turn' ? (end.stopped ?? 0) : 0;
+  return end?.type === 'turn' && end.stopped ? { stopped: end.stopped, ...(end.inCall ? { inCall: true } : {}) } : {};
 }
 
 /** Where a person stopped the open turn, when nothing of it ran since: no process was lost, so no recovery note is due.

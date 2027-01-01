@@ -158,7 +158,7 @@ const loopCall = async (method: string, args: unknown[]): Promise<unknown> => {
       const launch = init.read && readLaunchBody(init.read.launchBody);
       if (!launch || launch.modelAccess) carried = () => own.redact.carried(init.claim.runId);
       const journal = remoteJournal(init.claim);
-      const deps = childDeps(init, store, journal, held, channel, carried);
+      const deps = childDeps(init, store, journal, held, channel, carried, own.redact);
       // The process's start to its first line (step-marks.ts), ended when its imports were: posted to its runner's log.
       const importedAt = Math.round(performance.timeOrigin + importedMs);
       deps.log?.(stepLine(init.claim.runId, "child.import", importedAt - Math.round(performance.timeOrigin), {}, importedAt));
@@ -175,6 +175,7 @@ const loopCall = async (method: string, args: unknown[]): Promise<unknown> => {
         deliverNow: () => channel.call("runner", "deliverNow", []) as Promise<void>,
         // A channel that no longer answers is no answer: the run ends as it would have.
         closesUnder: async () => (await channel.call("runner", "closesUnder", []).catch(() => false)) === true,
+        closing: async () => (await channel.call("runner", "closing", []).catch(() => false)) === true,
         closeToMessages: () => (channel.call("runner", "closeToMessages", []) as Promise<boolean>).catch(() => true),
         // A row this process's dispatch took for now and its loop then refused: written refused by the runner, under its claim.
         refuse: (commandId, reason) => channel.call("runner", "refuse", [commandId, carried()?.(reason) ?? reason]) as Promise<void>,
@@ -182,6 +183,8 @@ const loopCall = async (method: string, args: unknown[]): Promise<unknown> => {
         // The runner's fence on the claim, asked at the run's end: a channel that no longer answers is no answer (SpecHolds
         // sweeps nothing then).
         stillHolds: async () => (await channel.call("runner", "stillHolds", [])) === true,
+        // The runner selects and books its own reports. This process supplies no figures.
+        drainModelReports: async () => { await channel.call("runner", "drainModelReports", []); },
         // The runner's ledger written before the run's end reads its late stop (its runner's flush, bounded there).
         ledgerSettled: () => channel.call("runner", "ledgerSettled", []),
         heldForClients: (held) => channel.post("runner", "clients", [held]),

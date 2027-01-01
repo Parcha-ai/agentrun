@@ -45,7 +45,7 @@ export interface RunFrontOpen {
   /** Whether the run spends on a model key its caller handed it (claim-secrets.ts everHeld), asked at each turn a client sends. */
   readonly ownKey: () => boolean;
   /** Called as a client presses its stop of the turn, before the turn is stopped (AdapterRun.escape). */
-  readonly pressed: () => Promise<void>;
+  readonly pressed: () => Promise<() => Promise<void>>;
   /** A client's stop of one background command (the door's `stopTask`); absent: it is told to ask the agent. */
   readonly stopTask?: (id: string) => Promise<void>;
   /** The names a client is offered after `@` (the door's `files`); absent: it is told the run does not offer them. */

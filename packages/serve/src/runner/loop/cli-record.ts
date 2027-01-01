@@ -1,15 +1,37 @@
 import type { Context } from "@earendil-works/chord/context";
 import type { JsonValue } from "@earendil-works/chord/json";
-import type { ConversationId, EntryId, Harness } from "@earendil-works/pi-durable";
+import { ROOT_CONVERSATION_ID, type ConversationId, type EntryId, type EntryRecord, type Harness } from "@earendil-works/pi-durable";
 import type { CapCut, PlanLimit } from "@parcha/agentrun-kernel";
+import { startsTurn as kindStartsTurn } from "../../store-view.js";
 import { HOST_PHASE, type MessageOrigin } from "../../timeline/index.js";
 import type { PiSessionIO } from "../adapters/pi.js";
-import { type CallEndData, type CallStartData, type CallStatus, type ChildData, KINDS, MESSAGE_SENT_AGAIN, type MessageData, type TurnRecordData, type TurnStop } from "../journal-kinds.js";
+import { type CallEndData, type CallStartData, type CallStatus, type ChildData, HELD_FOR_CLIENTS, KINDS, MESSAGE_SENT_AGAIN, type MessageData, type TurnRecordData, type TurnStop } from "../journal-kinds.js";
 import { cutWordsOf } from "./cut-commands.js";
 import type { EndOfRunKept } from "../loop-contract.js";
 import { entriesOf, type Gate } from "../loop.js";
 import { endsCut } from "../redact.js";
 import { replayCliAsk } from "./look-back.js";
+
+/** The row of a turn stopped on a run its clients hold (HELD_FOR_CLIENTS), with the messages it gives back. `over`: those of
+ *  the row it takes the place of. */
+export const heldRow = (givenBack: readonly string[], at: number, over: readonly string[] = []) => ({ kind: HOST_PHASE, data: { summary: HELD_FOR_CLIENTS, at, ...(givenBack.length || over.length ? { givenBack: [...givenBack] } : {}) } });
+export const isHeldRow = ({ kind, data }: { readonly kind: string; readonly data?: unknown }): boolean => kind === HOST_PHASE && (data as { summary?: unknown } | undefined)?.summary === HELD_FOR_CLIENTS;
+
+/** Whether a person stopped the run's newest turn, by its record: its end says so, or, that end not written yet, the hold
+ *  for its clients does. Nothing was sent since: a later turn, or a message on its way to one, is no stopped turn's. */
+export const turnStoppedByPerson = (entries: readonly EntryRecord[]): boolean => {
+  const root = entries.filter(({ conversationId }) => conversationId === ROOT_CONVERSATION_ID);
+  const at = root.findLastIndex(({ kind, data }) =>
+    kind === KINDS.turnEnd || kind === KINDS.messageSending || kind === KINDS.end || kindStartsTurn(kind) ||
+    (kind === HOST_PHASE && [HELD_FOR_CLIENTS, MESSAGE_SENT_AGAIN].includes(String((data as { summary?: unknown } | undefined)?.summary))));
+  const said = root[at];
+  // A turn whose answer came first is no stopped one, wherever the stop's row stands.
+  const ended = said?.kind === KINDS.turnEnd ? said : root.slice(0, Math.max(at, 0)).findLast(({ kind }) => kind === KINDS.turnEnd || kindStartsTurn(kind));
+  if (ended?.kind === KINDS.turnEnd && (ended.data as unknown as TurnRecordData).status === "completed") return false;
+  if (said?.kind !== KINDS.turnEnd) return said !== undefined && isHeldRow(said);
+  // The hold stands before the end of the turn it stopped.
+  return (said.data as unknown as TurnRecordData).byPerson === true || root.slice(root.slice(0, at).findLastIndex(({ kind }) => kind === KINDS.turnEnd || kindStartsTurn(kind)) + 1, at).some(isHeldRow);
+};
 
 /** The run's visible record, as the loop keeps it for a harness whose own records are resume log only (record: "loop"):
  *  the KINDS entries the one reader reads, on the run's root conversation, each its own commit through the run's Harness
@@ -43,7 +65,7 @@ export interface CliRecord {
   /** The turn in flight is over (KINDS.turnEnd): written once its last text is on the record. `unread`: it may have ended
    *  before its model was sent an answer, so no background read of its is kept. `held`: what the run's end goes by beside
    *  the status and the error. */
-  turnEnded(status: "completed" | "failed" | "interrupted", error?: string, unread?: boolean, held?: Pick<TurnRecordData, "keySpent" | "usageStale" | "byPerson" | "givenBack">): Promise<readonly string[]>;
+  turnEnded(status: "completed" | "failed" | "interrupted", error?: string, unread?: boolean, held?: Pick<TurnRecordData, "keySpent" | "usageStale" | "byPerson" | "byOthers" | "givenBack">): Promise<readonly string[]>;
   /** SessionIO.answerLost. */
   answerLost(callId?: string): void;
   /** SessionIO.cutWords, as the root's entries said it when this record opened (cut-commands.ts). */
@@ -54,6 +76,11 @@ export interface CliRecord {
   refusedRequest(stop: TurnStop): Promise<void>;
   /** Whether a turn the record opened has not ended: the run's end closes it in its own commit (writeEnd). */
   openTurn(): boolean;
+  /** A person's stop of the turn the record has open, as that turn's hold row (HELD_FOR_CLIENTS) with the messages it gives
+   *  back: once a turn and before its end, else nothing. One whose write failed is written by the next stop. */
+  stopped(givenBack: () => readonly string[]): Promise<void>;
+  /** The messages that row gave back, an earlier claim's too; undefined with no such row since the turn's start. */
+  stopKept(): readonly string[] | undefined;
   /** The error of a turn cut before it could end in it (a notice marked `error`), no turn started or ended and nothing
    *  said or called since: the error row of a run that ends on that cut. */
   cutError(): string | undefined;
@@ -197,6 +224,7 @@ export async function openCliRecord(harness: Harness, journal: Gate["journal"], 
       await tx.appendEntry(root.id, { kind: KINDS.turnEnd, data: { status: "completed", stop: null } satisfies TurnRecordData as unknown as JsonValue });
     }, context);
     if (answer === undefined) turnsOpen += 1;
+    stopRow = undefined;
     lastAsked = undefined;
   };
   // Each call started on the record: whether it has its end; and each end, by call id.
@@ -227,6 +255,8 @@ export async function openCliRecord(harness: Harness, journal: Gate["journal"], 
   let personWritten = false;
   // The turns the record opened (KINDS.turnStart) and has not ended (KINDS.turnEnd): what the journal says on open, then kept.
   let turnsOpen = 0;
+  // The messages given back by the stop that stands on the record since the newest turn's start, where one does.
+  let stopRow: readonly string[] | undefined;
   // How often this record has closed the turn in flight (at its end, or when every answer so far was lost), the count
   // at each call's start, and the background ends the calls since the last close have answered. Only in memory: an
   // answer on the record may never have reached the model, so a turn a lost runner left open keeps none.
@@ -274,9 +304,18 @@ export async function openCliRecord(harness: Harness, journal: Gate["journal"], 
     if (entry.kind === KINDS.callStart && typeof data.callId === "string") started.set(data.callId, started.get(data.callId) ?? false);
     else if (entry.kind === KINDS.callEnd && typeof data.callId === "string") started.set(data.callId, true);
     else if ((entry.kind === KINDS.message && data.role === "person") || entry.kind === KINDS.input) personWritten = true;
+    if (entry.kind === KINDS.turnStart) stopRow = undefined;
+    else if (isHeldRow(entry)) stopRow = (entry.data as unknown as TurnRecordData).givenBack ?? [];
     if (entry.kind === KINDS.turnStart) turnsOpen += 1;
     else if (entry.kind === KINDS.turnEnd && turnsOpen > 0) turnsOpen -= 1;
     if ((entry.kind === KINDS.message || entry.kind === KINDS.input) && typeof data.requestId === "string") followUps.add(data.requestId);
+  }
+  /** What the model said last in the turn the record left open, as it stands there; none once a call or a message followed. */
+  let saidLast: string | undefined;
+  for (const { kind, data } of own) {
+    const { role, text: words } = (data ?? {}) as { role?: unknown; text?: unknown };
+    if (kind === KINDS.message && role === "model" && typeof words === "string") saidLast = words;
+    else if ([KINDS.message, KINDS.input, KINDS.turnStart, KINDS.callStart].includes(kind as never)) saidLast = undefined;
   }
   for (const callId of openNow()) {
     if (nesting.has(callId) || (rerunsSafe && safe.has(callId))) continue;
@@ -372,6 +411,8 @@ export async function openCliRecord(harness: Harness, journal: Gate["journal"], 
       }
       if (event.type === "text" || event.type === "tool_start") cutError = undefined;
       if (event.type === "text") {
+        // The record has it already. Only its words count: a program may save an answer's texts with other space between them.
+        if (event.found && saidLast?.replace(/\s+/g, "") === event.delta.replace(/\s+/g, "")) return;
         if (answer === undefined) {
           if (stopped === undefined) text += event.delta;
         }
@@ -510,6 +551,14 @@ export async function openCliRecord(harness: Harness, journal: Gate["journal"], 
       stretch += 1;
     },
     openTurn: () => turnsOpen > 0,
+    stopped: (givenBack) =>
+      inTurn(async () => {
+        if (turnsOpen === 0 || stopRow) return;
+        const back = givenBack();
+        await harness.commit((tx) => tx.appendEntry(root.id, heldRow(back, now()) as never), context);
+        stopRow = back;
+      }),
+    stopKept: () => stopRow,
     cutError: () => cutError,
     sayCut(clean) {
       // Taken now: a run's end written while this waits its turn says nothing of it.

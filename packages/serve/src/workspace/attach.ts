@@ -92,7 +92,7 @@ export const MOUNT_AT: typeof WORKSPACE = "/workspace";
  *  as one, under the epoch. `readBackOf` may answer as a promise: a run's own process (run-child.ts) hands its check to
  *  the runner's Workspace across the run channel, where a function is a handle whose call is answered later.
  *  `behind`: a synced folder's, told of each command answered early. */
-export type MountCheck = { readonly readBackOf: (spec: MountSpec, epoch?: number) => MountReadBack | Promise<MountReadBack>; readonly epoch?: number; readonly sync?: true; readonly behind?: Behind };
+export type MountCheck = { readonly readBackOf: (spec: MountSpec, epoch?: number) => MountReadBack | Promise<MountReadBack>; readonly epoch?: number; readonly sync?: true; readonly packed?: true; readonly behind?: Behind };
 
 /** Told of each command answered before its end and the sync after it were seen: `wait` settles once both were, or once
  *  they are given up, and never fails. The run's end and park wait for it (synced-folder.ts earlyAnswers). */

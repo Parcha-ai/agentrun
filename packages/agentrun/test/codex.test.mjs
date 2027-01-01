@@ -10,16 +10,35 @@ import { createServer } from "node:http";
 import { getEventListeners, once } from "node:events";
 import { constants as osConstants } from "node:os";
 import { dirname, join, relative } from "node:path";
-import { test } from "node:test";
+import { describe, test } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
 import { stranger } from "../../serve/test/fixtures/stranger.mjs";
 import { terminalEnds } from "./pane-support.mjs";
 import { cli, longCache, onTerminal, scratch as scratchOf } from "./support.mjs";
-import { messagePost, startingSignals } from "../lib/codex.mjs";
+import { messagePost, startingSignals, waitsFor } from "../lib/codex.mjs";
 import { CLI_USER_AGENT } from "../lib/own.mjs";
 
 function postWith(request) {
   return messagePost({ cli: { clientOf: () => ({}), request }, target: {}, io: {}, runId: "run-7", againMs: 1 });
+}
+
+const askedAt = "2026-12-24T05:00:00.000Z";
+test("the wait carries the questions and the time they were asked", () => {
+  const questions = [{ question: "Which size?", options: [{ label: "Small" }, { label: "Large" }] }];
+  const pending = { kind: "question", asked_at: askedAt, question: "Which size? [Small, Large]", questions };
+  assert.deepEqual(waitsFor({ status: "input_required", pending }).takes, { at: askedAt, questions });
+});
+
+for (const message of [{ answers: [{ question: 0, picked: ["Small"] }] }, { content: "Small" }]) {
+  test(`a question answered with ${Object.keys(message)[0]} names the question in the message body`, async () => {
+    const sent = [];
+    const post = postWith(async (_, { method, path, body }) => {
+      sent.push([method, path, JSON.parse(body)]);
+      return { bytes: Buffer.from("{}") };
+    });
+    await post(message.answers ?? message.content, { at: askedAt }, "key");
+    assert.deepEqual(sent, [["POST", "/runs/run-7/messages", { ...message, question_asked_at: askedAt }]]);
+  });
 }
 
 for (const outcome of ["answered", "refused", "unsure"]) {
@@ -63,6 +82,12 @@ test("leaving Codex gives the current message three more seconds and no retry", 
   assert.equal((await sending).unsure, true);
   assert.equal(tries, 1);
 });
+
+/** The rows that spend their time on the command's own clocks (its reads of the run, the limits on its requests), each
+ *  with a server, a folder and programs of its own: run beside each other at the file's end, by their `place`. The rows
+ *  that hold a time to a second or two run one at a time. */
+const WAITING = [];
+const waiting = (place, ...row) => void WAITING.push({ place, row });
 
 /** A scratch HOME whose Codex config and cache are its own: none of this machine's (CODEX_HOME, XDG_CACHE_HOME). */
 function scratch(name, codexConfig) {
@@ -387,7 +412,7 @@ test("agentrun codex attaches within a moment of the session coming up, and read
   assert.ok(seen.reads <= 3, `the run read ${seen.reads} times in 2.3 s`);
 });
 
-test("a server still starting (503 on the run's read, its store opening) is waited for like a pane not yet up, not a failure", { timeout: 60_000 }, async (t) => {
+waiting(11, "a server still starting (503 on the run's read, its store opening) is waited for like a pane not yet up, not a failure", { timeout: 60_000 }, async (t) => {
   const { dir, env } = scratch("codex-starting");
   const { seen, base } = await standIn(t, { readyAtMs: 4_500, startingReads: 2 });
   const codex = join(dir, "codex");
@@ -597,7 +622,7 @@ test("a Codex that leaves with 130 before it opened the run took a Ctrl-C itself
   assert.doesNotMatch(out.err, /ended before it opened the run|cancellation requested/);
 });
 
-test("a cancel that does not answer within its 5 s is said unconfirmed, with how to cancel it, and never holds the refusal past it", { timeout: 60_000 }, async (t) => {
+waiting(10, "a cancel that does not answer within its 5 s is said unconfirmed, with how to cancel it, and never holds the refusal past it", { timeout: 60_000 }, async (t) => {
   const { dir, env } = scratch("codex-refused-cancel-hangs");
   const codex = join(dir, "codex");
   writeFileSync(codex, FAKE_CODEX);
@@ -702,7 +727,7 @@ test("a timeline past its 20 pages (each saying has_more) is never counted as no
   assert.match(out.err, /was left running/);
 });
 
-test("the run's read and its timeline share the one 5 s: a slow read then a slow page is said unconfirmed and cancels nothing, within the deadline", { timeout: 60_000 }, async (t) => {
+waiting(9, "the run's read and its timeline share the one 5 s: a slow read then a slow page is said unconfirmed and cancels nothing, within the deadline", { timeout: 60_000 }, async (t) => {
   const { dir, env } = scratch("codex-refused-shared-deadline");
   const codex = join(dir, "codex");
   writeFileSync(codex, FAKE_CODEX);
@@ -872,7 +897,7 @@ test("an ended task run's answer prints with no terminal control in it: no escap
   assert.equal(out.out, "okclick\tdone\nnext\n");
 });
 
-test("--run on a run that ended before its session came up: off a terminal it fails and says how to go on; with --task the run's next message is sent, and its answer printed when it ended again first", { timeout: 60_000 }, async (t) => {
+waiting(7, "--run on a run that ended before its session came up: off a terminal it fails and says how to go on; with --task the run's next message is sent, and its answer printed when it ended again first", { timeout: 60_000 }, async (t) => {
   const { dir, env } = scratch("codex-run-ended");
   const finished = { run_id: "run-7", status: "completed", console_url: "http://console.example/runs/run-7", result: { final_answer: "Done." } };
   const codex = join(dir, "codex");
@@ -1017,7 +1042,7 @@ terminalEnds("codex", "Codex", async (t, run, watch) => {
   return { ...out, base };
 });
 
-test("the run's end while the TUI is attached closes the TUI, which would only try to reconnect, and says why", { timeout: 60_000 }, async (t) => {
+waiting(2, "the run's end while the TUI is attached closes the TUI, which would only try to reconnect, and says why", { timeout: 60_000 }, async (t) => {
   const { dir, env } = scratch("codex-end");
   const { seen, base, end } = await standIn(t, { readyAfter: 0 });
   // A codex that stays attached until it is told to go.
@@ -1031,7 +1056,7 @@ test("the run's end while the TUI is attached closes the TUI, which would only t
   assert.deepEqual(seen.other, []);
 });
 
-test("a 429 on a watching read closes nothing: the run is read again no sooner than its Retry-After says, and its end is still said", { timeout: 60_000 }, async (t) => {
+waiting(3, "a 429 on a watching read closes nothing: the run is read again no sooner than its Retry-After says, and its end is still said", { timeout: 60_000 }, async (t) => {
   const { dir, env } = scratch("codex-limited");
   const { seen, base, end } = await standIn(t, { readyAfter: 0, limitedOnce: "8" });
   const codex = join(dir, "codex");
@@ -1046,7 +1071,7 @@ test("a 429 on a watching read closes nothing: the run is read again no sooner t
   assert.deepEqual(seen.other, []);
 });
 
-test("a person's stop of the run (it waits on a message, stopped) ends the attached CLI cleanly: the TUI closed, no reconnect, said as stopped", { timeout: 60_000 }, async (t) => {
+waiting(4, "a person's stop of the run (it waits on a message, stopped) ends the attached CLI cleanly: the TUI closed, no reconnect, said as stopped", { timeout: 60_000 }, async (t) => {
   const { dir, env } = scratch("codex-stopped");
   const { seen, base, stop } = await standIn(t, { readyAfter: 0 });
   const codex = join(dir, "codex");
@@ -1639,7 +1664,7 @@ test("on AgentRun cloud, two agentrun codex the same member starts at once make 
   assert.deepEqual(seen.runs.map((run) => run.agent), [A_AGENT, A_AGENT]);
 });
 
-test("a server of one's own (capabilities without hosted, none at all, a read not answered within its bound, or its connection dropped): agentrun codex with no --agent picks its agent as before", { timeout: 60_000 }, async (t) => {
+waiting(5, "a server of one's own (capabilities without hosted, none at all, a read not answered within its bound, or its connection dropped): agentrun codex with no --agent picks its agent as before", { timeout: 60_000 }, async (t) => {
   for (const capabilities of [LOCAL_CAPABILITIES, null, "hang", "reset"]) {
     const { dir, env: base0 } = scratch("codex-local-same");
     const { seen, base } = await projectServer(t, { capabilities, agents: [{ agent_id: "widget", definition: { id: "widget", harness: "codex", computer: { kind: "sandbox" }, repo: "acme/widget" } }] });
@@ -1745,7 +1770,7 @@ test("tools or instructions changed between the list and the read are not saved 
   }
 });
 
-test("a save of the tools that is refused, unanswered or without a revision is said in one line, and the run still starts", { timeout: 90_000 }, async (t) => {
+waiting(0, "a save of the tools that is refused, unanswered or without a revision is said in one line, and the run still starts", { timeout: 90_000 }, async (t) => {
   const cases = {
     refused: [{ putRefused: { status: 422, code: "input_invalid", message: "no such size" } }, /was not updated: input_invalid: no such size\n/],
     forbidden: [{ putRefused: { status: 403, code: "role_denied", message: "not your role" } }, /was not updated: role_denied: not your role\n/],
@@ -1810,7 +1835,7 @@ test("a model the server does not offer is said in one line with the model the r
   }
 });
 
-test("a model not saved for another reason is said in one line, and the run starts", { timeout: 60_000 }, async (t) => {
+waiting(6, "a model not saved for another reason is said in one line, and the run starts", { timeout: 60_000 }, async (t) => {
   const cases = {
     role: [{ putRefused: { status: 403, code: "role_denied", message: "not your role" } }, "role_denied: not your role"],
     tools: [{ putRefused: { status: 422, code: "input_invalid", message: "definition.tools[0] is no tool" } }, "input_invalid: definition.tools[0] is no tool"],
@@ -2619,7 +2644,7 @@ test("a SIGTERM while Codex runs ends the command at once, a read of the run the
   assert.equal(seen.cancels, undefined, "a run its Codex attached to is never cancelled by a signal");
 });
 
-test("a stop while it starts that waits on a cancel the server never answers: no Codex meanwhile, no folder left; a stop during a refusal's cancel waits on that one cancel", { timeout: 90_000 }, async (t) => {
+waiting(8, "a stop while it starts that waits on a cancel the server never answers: no Codex meanwhile, no folder left; a stop during a refusal's cancel waits on that one cancel", { timeout: 90_000 }, async (t) => {
   const { dir, env } = scratch("codex-starting-slow");
   const codex = join(dir, "codex");
   writeFileSync(codex, FAKE_CODEX);
@@ -2697,7 +2722,7 @@ test("a run that pauses with nothing to do closes the TUI, says so, and Enter st
 });
 
 for (const [pauseMissed, how] of [["silent", "a read of the run says it"], ["dropped", "Codex gives up on the lost connection"]])
-  test(`a run that paused while its terminal was not connected to hear it is told as paused too: ${how}`, { timeout: 60_000 }, async (t) => {
+  waiting(1, `a run that paused while its terminal was not connected to hear it is told as paused too: ${how}`, { timeout: 60_000 }, async (t) => {
     const { dir, env } = scratch(`codex-pause-${pauseMissed}`);
     const { base } = await standIn(t, { pausedAfterMs: 500, pauseMissed });
     const codex = join(dir, "codex");
@@ -2907,4 +2932,9 @@ test("the server's refusal of a cap is said with --max-cost-usd and its amount, 
 test("agentrun codex --help says the server has a least cap", async () => {
   const { env } = scratch("codex-help-cap");
   assert.match((await cli(env, ["codex", "--help"])).out, /--max-cost-usd USD\s+the run's cap; the server has a least cap/);
+});
+
+// Five at once: all but a moment of each is a wait, so two processors carry them. The longest come first.
+describe("agentrun codex: rows that only wait", { concurrency: 5 }, () => {
+  for (const { row } of WAITING.sort((a, b) => a.place - b.place)) test(...row);
 });

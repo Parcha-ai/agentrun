@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { commitWrites } from "@earendil-works/pi-durable/testing";
-import { WAKE_NOT_ITS_OWN, RUN_STOPPED, WAKE_RESTS, wakeTarget } from "../dist/run-wakes.js";
+import { WAKE_BEHIND_TURN, WAKE_NOT_ITS_OWN, RUN_STOPPED, WAKE_RESTS, wakeTarget } from "../dist/run-wakes.js";
 import { openStore } from "../dist/store/index.js";
 import { runEntries, server } from "./goes-on-support.mjs";
 import { serverStoreOnTarget } from "./store-target.mjs";
@@ -22,11 +22,11 @@ async function broken(t, harness, more, { up, ...options } = {}) {
   /** Its end after `n` messages. */
   const over = (n) => until(async () => (await store.commands(run, 0)).filter(({ kind }) => kind === "steer").length >= n && (await store.runs.get(run)).endedAt !== null, 60_000, `end ${n}`).catch((error) => { throw new Error(`${error.message}\n${lines.slice(-12).join("\n")}`); });
   let made = 0;
-  /** The firing of a wake of the run's own that is due now. */
-  const wake = async () => {
+  /** The firing of a wake of the run's own that is due now, once it is settled; with `waits`, once it is put to wait. */
+  const wake = async ({ waits = false } = {}) => {
     const id = `own-${++made}`, nextAt = Date.now() + 300;
     await store.triggers.create({ id, agentId: "keeper", name: id, enabled: true, source: { kind: "schedule", at: new Date(nextAt).toISOString() }, target: wakeTarget(run, { by: "run", reason: "Look again." }), nextAt, catchupWindowS: 3_600 });
-    const [{ status, reason }] = await until(async () => { const fired = await store.triggers.firings(id); return fired.length > 0 && fired[0].status !== "due" && fired; }, 60_000, `the firing of ${id}`);
+    const [{ status, reason }] = await until(async () => { const fired = await store.triggers.firings(id); return fired.length > 0 && (fired[0].status !== "due" || (waits && fired[0].reason !== null)) && fired; }, 60_000, `the firing of ${id}`);
     return [status, reason];
   };
   const view = async () => (await api("GET", `/runs/${run}`)).body;
@@ -40,7 +40,7 @@ for (const [harness, what, more, summary] of [
   ["codex", "broke off", "End interrupted.", "the turn was interrupted"],
 ]) {
   test(`${harness}: a turn that ${what} is opened by the run's own wake, three times in a row at most; a Stop after the third is kept and takes broke_off away, and it opens again after the person's message`, { timeout: 280_000 }, async (t) => {
-    const { api, run, over, wake, view, ends } = await broken(t, harness, more);
+    const { api, store, run, over, wake, view, ends } = await broken(t, harness, more);
     const first = await view();
     assert.deepEqual([(await ends())[0].state, typeof first.wake?.at, first.wake_held], ["stopped", "string", undefined], `it reads when its wake comes: ${JSON.stringify([await ends(), first.status, first.error])}`);
     for (let n = 1; n <= 3; n++) {
@@ -48,9 +48,10 @@ for (const [harness, what, more, summary] of [
       await over(n);
     }
     assert.deepEqual((await ends()).map(({ brokeOff, byItself, summary }) => [brokeOff, byItself, summary]), [[true, true, summary], [true, true, summary], [true, true, summary], [undefined, true, `${summary}. It woke three times and gave no answer, so it waits for you.`]]);
-    assert.deepEqual([(await view()).wake, (await view()).pending, await wake()], [undefined, { kind: "stopped", broke_off: true }, ["skipped", RUN_STOPPED]]);
+    assert.deepEqual([(await view()).wake, (await view()).pending, await wake({ waits: true })], [undefined, { kind: "stopped", broke_off: true }, ["due", WAKE_BEHIND_TURN]], "it waits for the person");
     assert.equal((await api("POST", `/runs/${run}/stop`)).body.stopped, true, "a stop is kept though no wake would open it");
     assert.deepEqual((await view()).pending, { kind: "stopped" });
+    assert.deepEqual((await store.triggers.firings("own-4")).map(({ status, reason }) => [status, reason]), [["skipped", RUN_STOPPED]], "the stop ends the wake that waited");
     assert.ok((await api("POST", `/runs/${run}/messages`, { content: "Go on." })).status < 300);
     await over(4);
     assert.deepEqual([(await ends()).at(-1).brokeOff, await wake()], [true, ["sent", null]]);

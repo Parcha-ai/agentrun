@@ -6,7 +6,8 @@
 // which its page may still write, and refuses until then. The time is in the row: any server can read it, after a
 // restart too.
 import { createHash, randomUUID } from "node:crypto";
-import type { Settings } from "../store/index.js";
+import { PACK_PREFIX, type Settings } from "../store/store.js";
+import { folderGoingKey } from "./earlier-folder-row.js";
 import { ApiError } from "../errors.js";
 
 /** Where a copy is: `region` of disk `diskId`, the folder of agent `agentId`. */
@@ -15,7 +16,7 @@ export type RunCopyPlace = { readonly diskId: string; readonly region: string; r
 type RunCopy = RunCopyPlace & { readonly until: number; readonly page: string };
 
 /** How long after a page's deadline its row still counts it as writing: what two machines' clocks may differ by. */
-const CLOCKS_MS = 10_000;
+export const CLOCKS_MS = 10_000;
 const prefixOf = (runId: string): string => `run_folder_copy:${runId}:`;
 
 /** A page's row for its run. */
@@ -50,9 +51,24 @@ export async function refuseCopied(settings: Pick<Settings, "all">, runIds: read
   for (const runId of runIds) if ((await settings.all({ prefix: prefixOf(runId) })).length) throw copiesNotSaid(runId);
 }
 
-/** The copies of run `runId`'s folder, for its delete, which marked the run first. Refused while a page may still write one. */
-export async function runCopies(settings: Pick<Settings, "all">, runId: string): Promise<{ readonly key: string; readonly place: RunCopyPlace }[]> {
-  const rows = (await settings.all({ prefix: prefixOf(runId) })).map(({ key, value }) => ({ key, place: value as RunCopy }));
-  if (rows.some(({ place }) => place.until > Date.now())) throw new ApiError("unavailable", `The run ${runId}'s folder is being copied to another disk`);
-  return rows;
+/** Mark the folder before reading its copies for deletion. Refused while a page may still write one. */
+export async function runCopies(settings: Settings, runId: string, copiesToo = true): Promise<{ readonly key: string; readonly place: RunCopyPlace }[]> {
+  // A concurrent delete may already be removing files. Never downgrade its mark.
+  const key = folderGoingKey(runId);
+  const marked = await settings.replaceManyIf([{ key, was: undefined, value: true }]);
+  try {
+    if (!copiesToo) await refuseCopied(settings, [runId]);
+    const rows = (await settings.all({ prefix: prefixOf(runId) })).map(({ key, value }) => ({ key, place: value as RunCopy }));
+    if (rows.some(({ place }) => place.until > Date.now())) throw new ApiError("unavailable", `The run ${runId}'s folder is being copied to another disk`);
+    // A delete that owned the preparation mark can withdraw it while we check copies.
+    // A gap admits new imports and writers, so a fresh DELETE must check again.
+    if (await settings.get(PACK_PREFIX + runId) !== undefined && !await settings.replaceIf(key, true, { removing: true })) {
+      const mark = await settings.get(key) as { removing?: boolean } | undefined;
+      if (mark?.removing !== true) throw new ApiError("unavailable", "The run's folder changed during deletion");
+    }
+    return rows;
+  } catch (error) {
+    if (marked) await settings.removeIf(key, true);
+    throw error;
+  }
 }

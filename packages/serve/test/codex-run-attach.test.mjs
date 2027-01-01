@@ -1694,7 +1694,7 @@ test("a TUI's steer mid-turn lands in the turn in flight, once, as a steer; a cl
   const first = await attachWhenUp(t, url, token, id);
   assert.ok((await first.ask("initialize", { clientInfo: { name: "codex-tui" } })).result);
   assert.ok((await first.ask("thread/resume", { threadId: "any" })).result?.thread?.id);
-  // A turn that works until the test lets it go, saying nothing meanwhile.
+  // A turn that says a few words, then works until the test lets it go.
   const started = await first.ask("turn/start", { threadId: "any", clientUserMessageId: "tui-1", input: [{ type: "text", text: "busy item" }] });
   const turnId = started.result?.turn?.id;
   assert.equal(typeof turnId, "string", JSON.stringify(started));
@@ -1705,13 +1705,15 @@ test("a TUI's steer mid-turn lands in the turn in flight, once, as a steer; a cl
   const again = await attachWhenUp(t, url, token, id);
   assert.ok((await again.ask("initialize", { clientInfo: { name: "codex-tui" } })).result);
   assert.ok((await again.ask("thread/resume", { threadId: "any" })).result?.thread?.id);
+  await until(() => readFileSync(frames, "utf8").includes('"turn/steer"'), "Codex has the steer", 60_000);
   writeFileSync(release, "");
   await until(() => completed(again) >= 1, "the turn in flight ends", 60_000);
-  const { rows } = await follow(api, id, ["working", "completed"], { deadlineMs: 60_000, done: (now) => JSON.stringify(now).includes("check the totals") });
+  const orderOf = (rows) => rows.filter((row) => row.kind === "user_message" || row.kind === "final_answer").map((row) => row.kind === "final_answer" ? "answer" : row.text);
+  const { rows } = await follow(api, id, ["working", "completed"], { deadlineMs: 60_000, done: (now) => orderOf(now).join().endsWith("check the totals,answer") });
   // In the turn in flight: after its prompt, before its answer, once; no turn of its own (one turn, two model requests:
-  // its words while busy and its answer).
-  const order = rows.filter((row) => row.kind === "user_message" || row.kind === "final_answer").map((row) => row.kind === "final_answer" ? "answer" : row.text);
-  assert.deepEqual(order, ["busy item", "check the totals", "answer"], JSON.stringify(rows.map((row) => [row.kind, row.summary])));
+  // its words while busy and its answer). Its words while busy stand above the steer where they came first.
+  const order = orderOf(rows);
+  assert.deepEqual(order.filter((row, at) => !(row === "answer" && at === 1)), ["busy item", "check the totals", "answer"], JSON.stringify(rows.map((row) => [row.kind, row.summary])));
   assert.equal(completed(again), 1, "no turn of its own after it");
   assert.equal(server.gw.seen.length, 2, "the steer's turn is the one in flight");
   // Codex is sent the steer under the id the TUI gave it, which is how the TUI knows its queued copy was read.

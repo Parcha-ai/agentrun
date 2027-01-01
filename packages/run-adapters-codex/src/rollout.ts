@@ -91,8 +91,9 @@ export interface RolloutSummary {
 }
 
 /** How many of the last `most` messages of the person end the thread with nothing of the model's on them: no answer and no
- *  call. Those before a host's note (hostNoteText) were spoken of where they stood, and those before a summary are in it. */
-export function unworkedAtEnd(lines: readonly string[], most: number): number {
+ *  call; or 'work', when it ends with a call's result. Those before a host's note (hostNoteText) were spoken of where they
+ *  stood, and those before a summary are in it. */
+export function unworkedAtEnd(lines: readonly string[], most: number): number | 'work' {
   let messages = 0;
   for (const raw of most ? lines.toReversed() : []) {
     const line = parseLine(raw);
@@ -100,6 +101,7 @@ export function unworkedAtEnd(lines: readonly string[], most: number): number {
     if (line?.type === 'compacted') break;
     if (line?.type === 'event_msg' && p?.type === 'item_completed' && (p.item as { type?: unknown } | undefined)?.type === 'UserMessage' && ++messages === most) break;
     if (line?.type !== 'response_item' || p?.type === 'reasoning') continue;
+    if (!messages && String(p?.type).endsWith('_output')) return 'work';
     if (p?.type !== 'message' || p.role === 'assistant' || textOf(p.content).startsWith('<system-reminder>')) break;
   }
   return messages;

@@ -2,6 +2,9 @@ import { act, createElement } from "react";
 import { createRoot } from "react-dom/client";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
+import { turnPause } from "@/fixtures/turnPause";
+import { CAPS, madeClient, madeTeam } from "@/lib/team.fixture";
+import { TeamWall } from "./TeamWall";
 import { RunDetail } from "./RunDetail";
 import { messageFeatures, runFixture } from "@/fixtures";
 import type { Run } from "@/lib/v2";
@@ -62,6 +65,21 @@ describe("RunDetail, a run paused at its spend cap", () => {
   // Words with no apostrophe: the page's markup escapes one (&#x27;), and these tests read its text as written.
   const SAID = "Not sent: this run has spent $0.04 of its $0.05 cap, and the next step needs at least $0.11. Raise the cap to at least $0.16 to continue.";
   const paused: Run = { ...f.run, pending: { kind: "budget", cap_usd: 0.05, spent_usd: 0, needs_usd: 0.1024, said: SAID, at: "2026-11-04T20:08:05.127Z" } };
+  it("shows the run cap when a turn with a figure reaches the run cap first", () => {
+    const run = { ...paused, pending: { ...paused.pending, limit: "run" } } as Run;
+    const shown = renderToStaticMarkup(createElement(RunDetail, { run, agentName: "invoice-checker", messages: messageFeatures, harnessSteers: true, rows: f.page.rows, files: [], actions: { onRaiseCap: async () => { throw new Error("unexpected raise during render"); } }, onMessage: () => {} }));
+    expect(shown).toContain("Paused at its $0.05 spend cap");
+    expect(shown).toContain('aria-label="Raise the cap"');
+    expect(shown).not.toContain("It waits for your next message");
+    expect(shown).not.toContain("<textarea");
+  });
+
+  it("keeps the run cap sentence when archived", () => {
+    const shown = page({ ...paused, archived_at: "2026-11-05T09:00:00Z" }, f.page.rows);
+    expect(shown).toContain(SAID);
+    expect(shown).toContain("Paused at its $0.05 spend cap");
+  });
+
   it("shows the cap's words in the banner and offers no composer: no answer, no follow-up", () => {
     const shown = page(paused, f.page.rows);
     expect(shown).toContain("Paused at its $0.05 spend cap");
@@ -70,6 +88,50 @@ describe("RunDetail, a run paused at its spend cap", () => {
     expect(shown).not.toContain("Ask a follow-up");
     // The banner is the cap's, not a question's (the run's header keeps its status, input required).
     expect(shown).not.toContain("Asked you the question above.");
+  });
+});
+
+// A run paused at what its turn may cost waits on the next message, not on a raise, and its figures are the turn's.
+describe("RunDetail, a run paused at what its turn may cost", () => {
+  const f = runFixture("run.input_required.waiting.1");
+  const paused: Run = { ...f.run, state: "waiting", pending: { ...turnPause, suggested_cap_usd: 0.15 } };
+  const markup = (tab: "timeline" | "report", run = paused, messages = messageFeatures) =>
+    renderToStaticMarkup(createElement(RunDetail, { run, tab, agentName: "invoice-checker", messages, harnessSteers: true, rows: f.page.rows, files: [], actions: { onRaiseCap: async () => { throw new Error("no raise here"); } }, onMessage: () => {} }));
+
+  it("says so, takes a follow-up and offers no raise from the turn's figures", () => {
+    const shown = markup("timeline");
+    expect(shown).toContain("Paused at the $0.05 this turn may cost");
+    expect(shown).toContain(turnPause.said);
+    expect(shown).toContain("It waits for your next message, which goes on.");
+    expect(shown).toContain("<textarea");
+    expect(shown).not.toContain('aria-label="Raise the cap"');
+    expect(shown).not.toContain("Paused at its");
+  });
+
+  it.each([
+    ["timeline", "archived"],
+    ["report", "archived"],
+    ["timeline", "without follow-ups"],
+    ["report", "without follow-ups"],
+  ] as const)("keeps the amounts on %s without inviting a message when %s", (tab, reason) => {
+    const archived = reason === "archived";
+    const shown = archived
+      ? markup(tab, { ...paused, archived_at: "2026-11-05T09:00:00Z" })
+      : markup(tab, paused, { ...messageFeatures, follow_up: false });
+    expect(times(shown, "It is archived and takes no message.")).toBe(archived ? 1 : 0);
+    expect(shown).toContain("Paused at the $0.05 this turn may cost");
+    if (tab === "report") expect(shown).toContain("This turn has spent $0.04 of the $0.05 it may cost.");
+    expect(shown).not.toContain("<textarea");
+    expect(shown).not.toContain("It waits for your next message");
+    expect(shown).not.toContain("Send a message");
+    expect(shown).not.toContain("Not sent: this turn");
+  });
+
+  it("the report names the turn's figure and points at the box below", () => {
+    const shown = markup("report");
+    expect(shown).toContain(turnPause.said);
+    expect(shown).toContain("This turn has spent $0.04 of the $0.05 it may cost. Send a message below to go on.");
+    expect(shown).not.toContain("Raise the cap above");
   });
 });
 
@@ -303,24 +365,71 @@ describe("RunDetail, a run that spends only its caller's model keys", () => {
   });
 
   const ARCHIVED = "It is archived and takes no message.";
-  it.each([
+  const AGENT = "Its agent is archived. Unarchive the agent to write to it.";
+  const states = [
     ["it has completed", completed],
     ["it was stopped", stopped.run],
     ["it is between turns", { ...stopped.run, status: "working", state: "idle", pending: null } as Run],
     ["a turn is going", { ...stopped.run, status: "working", state: "working", pending: null } as Run],
     ["a question is open", asking.run],
     ["its turn broke off", { ...stopped.run, pending: { kind: "stopped", broke_off: true, message: "The model stopped answering." } } as unknown as Run],
-  ])("says in place of the box that an archived run takes no message: %s", (_, run) => {
-    for (const one of [run, keyed(run)]) {
-      const shown = html({ ...one, archived_at: "2026-11-05T09:00:00Z" });
-      expect(boxed(shown)).toBe(false);
-      expect(times(words(shown), ARCHIVED)).toBe(1);
-      expect(words(shown)).not.toContain(ONLY_BY_KEY);
-      expect(words(shown)).not.toMatch(/Write to it|Send a (message|follow-up)|when you reply below/);
-      expect(words(html(one))).not.toContain(ARCHIVED);
-    }
-    // Unarchived again, its box is back.
-    expect(boxed(html({ ...run, archived_at: null }))).toBe(true);
+  ] as const;
+  describe.each([undefined, "run", "agent", "both"] as const)("archived with %s", (source) => {
+    const agent = source === "agent" || source === "both";
+    const archive = { archived_at: "2026-11-05T09:00:00Z", ...(source && { archived_with: source }) };
+    const link = (markup: string) => {
+      const host = document.createElement("div");
+      host.innerHTML = markup;
+      const links = [...host.querySelectorAll("a")].filter((a) => a.textContent === "Unarchive the agent");
+      expect(links.map((a) => a.getAttribute("href"))).toEqual(agent ? ["#/agents/new/runs"] : []);
+    };
+
+    it.each(states)("explains why the box is closed when %s", (_, run) => {
+      for (const one of [run, keyed(run)]) {
+        const shown = html({ ...one, agent_id: "new", ...archive });
+        expect(boxed(shown)).toBe(false);
+        expect(times(words(shown), agent ? AGENT : ARCHIVED)).toBe(1);
+        expect(words(shown)).not.toContain(agent ? ARCHIVED : AGENT);
+        link(shown);
+        expect(words(shown)).not.toContain(ONLY_BY_KEY);
+        expect(words(shown)).not.toMatch(/Write to it|Send a (message|follow-up)|when you reply below/);
+        expect(words(html(one))).not.toContain(ARCHIVED);
+      }
+      expect(boxed(html({ ...run, archived_at: null }))).toBe(true);
+    });
+
+    it.each([true, false])("explains the lead's question once with worker open %s", (opened) => {
+      const run = { ...asking.run, agent_id: "new", ...archive, pending: { kind: "question" as const, question: "Which year?", asked_at: asking.run.created_at } };
+      const { working } = madeTeam();
+      const workers = [working];
+      const view = <TeamWall lead={run} team={{ workers, starts: [], tasks: new Map(), failed: false, reload: () => {} }}
+        v2={madeClient(run, workers)} caps={CAPS} agentName={(id) => id} open={opened ? working.run_id : null} onOpen={() => {}} onChanged={() => {}} />;
+      const shown = html(run, { team: { workers: 1, open: true, opened, view } });
+      const answer = agent ? "Its agent is archived. Unarchive the agent to answer." : "It is archived. Unarchive it to answer.";
+      expect(times(words(shown), answer)).toBe(opened ? 1 : 0);
+      expect(times(words(shown), agent ? AGENT : ARCHIVED)).toBe(opened ? 0 : 1);
+      link(shown);
+    });
+  });
+
+  it("explains an archived lead's question while message capabilities load", () => {
+    const run = { ...asking.run, archived_at: asking.run.created_at,
+      pending: { kind: "question" as const, question: "Which year?", asked_at: asking.run.created_at } };
+    const shown = html(run, { messages: { ...messageFeatures, answer: false }, team: { workers: 1, open: true, opened: false, view: null } });
+    expect(times(words(shown), ARCHIVED)).toBe(1);
+  });
+
+  it.each([false, true])("keeps the question and highlights it only when actionable (archived %s)", (archived) => {
+    const host = document.createElement("div");
+    host.innerHTML = html({ ...asking.run, archived_at: archived ? asking.run.created_at : null,
+      pending: { kind: "question", question: "Which year?", asked_at: asking.run.created_at } });
+    const card = host.querySelector('section[aria-label="The agent asks"]')!;
+    expect(card.textContent).toContain("Needs you");
+    expect(card.textContent).toContain("Which year?");
+    expect(card.classList.contains("border")).toBe(true);
+    expect(card.classList.contains("bg-warning/5")).toBe(!archived);
+    expect(card.classList.contains("border-warning/50")).toBe(!archived);
+    expect(!!card.querySelector(".text-warning-text")).toBe(!archived);
   });
 
   it("says it on the lead's page, also beside its question, but not beside an open worker", () => {
@@ -408,6 +517,33 @@ describe("RunDetail, a run that spends only its caller's model keys", () => {
   const cancelled = { ...completed, status: "cancelled" } as Run;
   const atCap = { ...atWork, status: "input_required", state: "idle", pending: { kind: "budget", cap_usd: 1, spent_usd: 1, at: "2026-11-04T20:08:05Z" } } as Run;
 
+  it("keeps a lead's draft without repeating the archive message on the Team tab", () => {
+    writing(({ show, box, write, tab, said }) => {
+      const more = { tab: "timeline", team: { workers: 1, open: true, opened: false, view: null } };
+      show(atWork, more);
+      write(WRITTEN);
+      show({ ...atWork, status: "input_required", state: "waiting", archived_at: atWork.created_at, archived_with: "agent",
+        pending: { kind: "question", question: "Which year?", asked_at: atWork.created_at } }, more);
+      tab("Team");
+      expect(times(said(), AGENT)).toBe(1);
+      tab("Timeline");
+      expect([box()?.value, box()?.readOnly]).toEqual([WRITTEN, true]);
+    });
+  });
+
+  it.each([atWork, failed])("keeps a $status run's draft read-only while its agent is archived", (run) => {
+    writing(({ show, box, send, write, enter, said, sent }) => {
+      show(atWork);
+      write(WRITTEN);
+      show({ ...run, agent_id: "new", archived_at: run.created_at, archived_with: "agent" });
+      expect([box()?.value, box()?.readOnly, send()]).toEqual([WRITTEN, true, undefined]);
+      enter();
+      expect(sent).toEqual([]);
+      expect(times(said(), AGENT)).toBe(1);
+      expect(box()?.closest("form")?.querySelector("a")?.getAttribute("href")).toBe("#/agents/new/runs");
+    });
+  });
+
   it.each([["fails", failed], ["is cancelled", cancelled]])("keeps what was written when the run %s, to read and not to send", (_, ended) => {
     writing(({ show, box, send, write, enter, said, sent }) => {
       show(atWork);
@@ -417,6 +553,20 @@ describe("RunDetail, a run that spends only its caller's model keys", () => {
       expect(times(said(), NO_MORE)).toBe(1);
       enter();
       expect(sent).toEqual([]);
+    });
+  });
+
+  it.each(["turn", "run"] as const)("explains a read-only draft at the %s limit without follow-ups", (limit) => {
+    writing(({ show, box, write, said, tab }) => {
+      show(atWork);
+      write(WRITTEN);
+      show({ ...atCap, state: "waiting", pending: limit === "turn" ? turnPause : { ...atCap.pending, limit } } as Run, { messages: { ...messageFeatures, follow_up: false } });
+      tab("Report");
+      expect(box()?.readOnly).toBe(true);
+      expect(times(said(), limit === "turn" ? NOT_NOW : RAISE)).toBe(1);
+      expect(said()).not.toContain(limit === "turn" ? RAISE : NOT_NOW);
+      expect(said()).not.toContain("It waits for your next message");
+      expect(said()).not.toContain("Send a message below");
     });
   });
 

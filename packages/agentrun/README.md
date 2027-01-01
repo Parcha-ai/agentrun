@@ -16,6 +16,8 @@ supports them. Use `--origin URL` for another server and `agentrun connect statu
 delivery. To include the selected sessions’ conversation, tool arguments and tool results for workspace
 members, use `agentrun connect --share-session-details` with a destination that supports it.
 The first connection prepares a private Python runtime on macOS or Linux (including WSL).
+If Python 3.12 or newer is unavailable on `PATH`, `agentrun connect` downloads a verified Python archive
+through `HTTPS_PROXY` when set and reaches hosts in `NO_PROXY` directly. Lowercase names work too.
 
 To inspect connection options without pairing or starting a server:
 

@@ -7,7 +7,7 @@ import { learningOf } from "../dist/learn/rows.js";
 import { seedAt } from "../dist/learning.js";
 import { SdkRuns } from "../dist/sdk/runs.js";
 import { Unanswered } from "../dist/store/index.js";
-import { putPromotions } from "./learned-workflow-seed-support.mjs";
+import { sdkWriter, putPromotions } from "./learned-workflow-seed-support.mjs";
 import { storeOn } from "./store-helpers.mjs";
 
 const body = { runtime: "claude-agent-sdk", input: "Check release status.", instructions: "Use the backend tools." };
@@ -68,6 +68,7 @@ test("an SDK start that fails before commit never publishes an inbox or run", as
 async function workflowFixture(t) {
   const { store, start, agentId, revisionId } = await fixture(t, true);
   const writer = "workflow-writer";
+  await sdkWriter(store, writer);
   await store.runs.create({ id: writer, agentId, revisionId });
   await store.runs.update(await store.claim(writer, "runner", { leaseMs: 60_000 }), { state: "ended" });
   const tool = { name: "mcp:backend/status", description: "Read release status.", input_schema: { type: "object" }, permission: "allow", price_usd: 0 };

@@ -1,3 +1,4 @@
+import { type Commands, recoverCommands } from "./command-watch.js";
 // A desktop, a phone or a sandbox kept through its run's park. A run's own computer goes with its claim, and a park
 // releases the claim; so a run that parked for a person (a tool's approval, a cap raise, a question) would resume on a new
 // machine, with nothing the agent set up on the old one. Instead, the claim that parks keeps a desktop, a phone or a
@@ -310,7 +311,7 @@ export async function keptPastEnd(settings: Pick<KeptSettings, "get">, run: RunR
   const parked = run.state === "parked" || cap;
   const active = note?.id === kept.id && note.epoch === kept.epoch && note.for
     ? remaining(note, now, !!early || run.state === "stopped" || run.archivedAt != null || cap) : {};
-  if (active.files) active.files = ownUntil(kept) > now ? Math.min(active.files, ownUntil(kept)) : 0;
+  if (active.files && !kept.commands) active.files = ownUntil(kept) > now ? Math.min(active.files, ownUntil(kept)) : 0;
   return { until: Math.max(parked ? kept.until : 0, ...Object.values(active)), files: active.files ?? 0 };
 }
 
@@ -318,13 +319,25 @@ export async function keptPastEnd(settings: Pick<KeptSettings, "get">, run: RunR
  *  is over, and none took it back. */
 export const savedByRunner = (kept: Kept): boolean => kept.taking === kept.epoch && kept.taker?.saving === true;
 
-export const askAtOnce = (run: Pick<RunRow, "id" | "startedAt">) => ({ [atOnceKey(run.id)]: { started: run.startedAt } });
+export const askAtOnce = (run: Pick<RunRow, "id" | "startedAt" | "epoch">, asked = true) => ({ [atOnceKey(run.id)]: { started: run.startedAt, epoch: run.epoch, asked } });
+export const askedAtOnce = async (settings: Pick<KeptSettings, "get">, id: string, started: number, epoch: number,
+  attempts?: Store["runAttempts"]) => {
+  const mark = await settings.get(atOnceKey(id)) as { started: number; epoch?: number; asked?: boolean } | undefined;
+  if (mark?.started !== started || mark.asked !== true) return false;
+  if (mark.epoch === epoch) return true;
+  // A replacement claim has its own epoch but works the cancelled turn again.
+  // An immediate request made at rest has no attempt at its epoch.
+  if (!attempts || mark.epoch === undefined) return false;
+  const rows = await attempts.forRun(id);
+  const asked = rows.find(row => row.epoch === mark.epoch);
+  return !!asked && rows.some(row => row.epoch === epoch && row.turn === asked.turn);
+};
 export const endsAtOnce = async (settings: Pick<KeptSettings, "get">, runId: string, startedAt: number | undefined): Promise<boolean> =>
   ((await settings.get(atOnceKey(runId))) as { started?: unknown } | null | undefined)?.started === startedAt && startedAt !== undefined;
 export const forgetAtOnce = (settings: Pick<KeptSettings, "remove">, runId: string): Promise<unknown> => settings.remove(atOnceKey(runId));
 export async function endUnsavedNow(settings: Pick<KeptSettings, "get" | "replaceIf">, run: Pick<RunRow, "agentId" | "id" | "epoch" | "startedAt">): Promise<void> {
   const kept = await readKept(settings, run.id);
-  if (!kept || (kept.taking !== undefined && !savedByRunner(kept)) || !(await keptUnsaved(settings, { agentId: run.agentId, runId: run.id }, kept))) return;
+  if (!kept || kept.commands || (kept.taking !== undefined && !savedByRunner(kept)) || !(await keptUnsaved(settings, { agentId: run.agentId, runId: run.id }, kept))) return;
   const marked = await markEnding(settings, run.id, row => row?.id === kept.id && row.epoch === kept.epoch && (row.taking === undefined || savedByRunner(row))
     ? keptEvents.endRun(row, run.epoch, run.startedAt) : "leave");
   if (marked.kind === "unmarked") throw new Error(`the kept computer of run ${run.id} could not be marked ending: ${marked.why}`);
@@ -347,6 +360,7 @@ export type Untold = { readonly conversation?: string; readonly words: string };
  *  not have finished, or a later claim went on without it and left it to its runner to end (restoreKept, keepKept);
  *  `ended`: it is gone. Either way no claim takes it. */
 export type Kept = {
+  readonly commands?: Commands;
   readonly provider: string;
   readonly kind: "desktop" | "phone" | "sandbox";
   readonly id: string;
@@ -475,7 +489,8 @@ export function keptOf(value: unknown): Kept | undefined {
   if (started !== undefined && (typeof started !== "number" || !Number.isSafeInteger(started))) return undefined;
   if (untold !== undefined && !(Array.isArray(untold) && untold.every((one) => typeof one?.words === "string" && (one.conversation === undefined || typeof one.conversation === "string")))) return undefined;
   // In the order rowOf writes them: a row read back compares as the text written.
-  const held = { ...(typeof started === "number" ? { started } : {}), ...(folder === undefined ? {} : { folder: folder as MountKind }), ...(typeof disk === "string" ? { disk } : {}), ...(typeof region === "string" ? { region } : {}), ...(typeof daemon === "string" ? { daemon } : {}), ...(typeof methods === "string" ? { methods } : {}), ...(typeof runner === "string" && typeof incarnation === "string" ? { runner, incarnation } : {}), ...(holder ? { from: { runner: holder.runner as string, incarnation: holder.incarnation as string } } : {}), ...(untold === undefined ? {} : { untold: untoldOf(untold) }) };
+  const commands = (value as Kept).commands;
+  const held = { ...(commands ? { commands } : {}), ...(typeof started === "number" ? { started } : {}), ...(folder === undefined ? {} : { folder: folder as MountKind }), ...(typeof disk === "string" ? { disk } : {}), ...(typeof region === "string" ? { region } : {}), ...(typeof daemon === "string" ? { daemon } : {}), ...(typeof methods === "string" ? { methods } : {}), ...(typeof runner === "string" && typeof incarnation === "string" ? { runner, incarnation } : {}), ...(holder ? { from: { runner: holder.runner as string, incarnation: holder.incarnation as string } } : {}), ...(untold === undefined ? {} : { untold: untoldOf(untold) }) };
   if (ended === true) return { provider, kind, id, name, epoch, until, ...held, ended: true };
   if (ending === true) return { provider, kind, id, name, epoch, until, ...held, ending: true };
   return { provider, kind, id, name, epoch, until, ...held, ...(typeof taking === "number" ? { taking } : {}), ...(taker === undefined ? {} : { taker: takerOf(taker as KeptTaker) }) };
@@ -492,8 +507,9 @@ const untoldOf = (untold: readonly Untold[]): readonly Untold[] => untold.map(({
 
 /** The row as written: its fields in one order, so a compare-and-set reads the same text. Marked ending or ended, it
  *  is no claim's take any more. */
-const rowOf = (kept: Kept, state?: "ending" | "ended"): Kept => ({
+export const rowOf = (kept: Kept, state?: "ending" | "ended"): Kept => ({
   provider: kept.provider, kind: kept.kind, id: kept.id, name: kept.name, epoch: kept.epoch, until: kept.until,
+  ...(kept.commands ? { commands: kept.commands } : {}),
   ...(kept.started === undefined ? {} : { started: kept.started }),
   ...(kept.folder === undefined ? {} : { folder: kept.folder }),
   ...(kept.disk === undefined ? {} : { disk: kept.disk }),
@@ -869,6 +885,7 @@ export type KeptSweep = { readonly ended: readonly string[]; readonly failed: re
  * That runner's own timer, or its janitor, ends it; once it is gone the row is ended here as any other. Never throws.
  */
 export async function sweepKept(deps: {
+  readonly store?: Store;
   readonly settings: KeptSettings;
   readonly runs: Pick<Store["runs"], "get">;
   /** Now on the store's clock, the one each row's `until` is stamped on (Kept.until). */
@@ -917,9 +934,13 @@ export async function sweepKept(deps: {
       const run = await deps.runs.get(runId);
       const stay = await keptPastEnd(deps.settings, run, runId, kept, deps.now);
       const over = !run || run.purgedAt != null || ((FINAL_STATES as readonly string[]).includes(run.state) && !stay.until);
-      const until = stay.until || kept.until;
+      // A command's short watch lease decides when to recover it, even beside a longer file keep.
+      const until = kept.commands ? kept.until : stay.until || kept.until;
       const unsaved = await unsavedNoteOf(deps.settings, run, runId, kept);
-      if (unsaved && (kept.ending || kept.ended || deps.now >= kept.until || (stay.until && !stay.files))) {
+      const releaseSealed = kept.commands
+        ? !stay.files || kept.commands.stop === "cancel" || run?.outcome === "cancelled"
+        : deps.now >= kept.until;
+      if (unsaved && (kept.ending || kept.ended || releaseSealed || (stay.until && !stay.files))) {
         // Even an unreachable provider must not extend the lifetime of the sealed launch.
         const value = await deps.settings.get(unsaved) as Partial<UnsavedNote> | undefined;
         if (value?.sealed !== undefined && value.id === kept.id && value.epoch === kept.epoch) {
@@ -947,18 +968,20 @@ export async function sweepKept(deps: {
         continue;
       }
       const deleteMs = deps.deleteMs ?? KEPT_DELETE_MS;
-      const deleted = await endKept(deps.settings, runId, kept, () => endedOrRevoked(
-        () => bounded(deleteMs, (async () => {
-          if (await deleteKept(provider, kept)) await deps.deleted?.(kept.provider, kept.id);
-        })()),
-        async () => {
-          if (kept.folder !== "archil") return;
-          const cut = new AbortController();
-          await bounded(deleteMs, Promise.resolve(deps.revokeMount?.(runId, kept, cut.signal))).finally(() => cut.abort(new Error("the janitor's bound on the remove passed")));
-        },
-      ));
+      const revoke = async () => {
+        if (kept.folder !== "archil") return;
+        const cut = new AbortController();
+        await bounded(deleteMs, Promise.resolve(deps.revokeMount?.(runId, kept, cut.signal))).finally(() => cut.abort(new Error("the janitor's bound on the remove passed")));
+      };
+      const remove = (afterCheckin?: () => Promise<void>) => bounded(deleteMs, (async () => {
+        if (await deleteKept(provider, kept, afterCheckin)) await deps.deleted?.(kept.provider, kept.id);
+      })());
+      const destroy = () => kept.commands && kept.folder === "archil" ? remove(revoke) : endedOrRevoked(remove, revoke);
+      const deleted = kept.commands && deps.store
+        ? await recoverCommands(deps.store, runId, kept, deps.now, destroy, recordedDaemon(provider, kept.id, kept.daemon))
+        : await endKept(deps.settings, runId, kept, destroy);
       if (deleted) ended.push(kept.name);
-      if (deleted && unsaved !== undefined) {
+      if (deleted && !kept.commands && unsaved !== undefined) {
         deps.log?.(unsavedKeepOver(runId, kept, "gone", { since: await unsavedSince(deps.settings, unsaved, kept), now: deps.now }));
         await dropUnsaved(deps.settings, runId, unsaved, kept);
       }
@@ -974,9 +997,14 @@ export async function sweepKept(deps: {
  *  its vendor ended it) is as good as deleted. Throws the provider's words on any other failure. True when the
  *  provider's delete answered ok, the one answer that proves its end now (its interval's, computer-intervals.ts); false
  *  for one already gone, whose end is not known. */
-export async function deleteKept(provider: Pick<ComputerProvider, "release">, kept: Pick<Kept, "id" | "name">): Promise<boolean> {
-  const released = await provider.release({ id: kept.id, name: kept.name }, "delete");
+export async function deleteKept(provider: Pick<ComputerProvider, "release">, kept: Pick<Kept, "id" | "name">, afterCheckin?: () => Promise<void>): Promise<boolean> {
+  let checked = false;
+  const released = await provider.release({ id: kept.id, name: kept.name }, "delete", afterCheckin ? {
+    afterCheckin: async () => { await afterCheckin(); checked = true; },
+  } : undefined);
   if (!released.ok && released.error.code !== "not_found" && released.error.code !== "gone") throw new Error(released.error.message);
+  // A machine already gone had no mount left to check in.
+  if (afterCheckin && !checked) await afterCheckin();
   return released.ok;
 }
 

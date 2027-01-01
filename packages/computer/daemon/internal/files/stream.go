@@ -15,7 +15,9 @@ import (
 )
 
 type PullBeginParams struct {
-	Path string `json:"path"`
+	Path           string   `json:"path"`
+	Only           []string `json:"only,omitempty"`
+	SkipUnreadable bool     `json:"skipUnreadable,omitempty"`
 }
 
 type PullBeginResult struct {
@@ -98,7 +100,7 @@ func (p *Pulls) Begin(params PullBeginParams) (PullBeginResult, error) {
 	one := &pull{r: r, done: make(chan struct{})}
 	go func() {
 		defer close(one.done)
-		_ = w.CloseWithError(writeTar(w, root, filepath.Base(path), info))
+		_ = w.CloseWithError(writeTar(w, root, filepath.Base(path), info, params))
 	}()
 	p.next++
 	id := fmt.Sprintf("pull-%d", p.next)
@@ -171,26 +173,59 @@ func (one *pull) stop() {
 }
 
 // writeTar writes the tar of root, found at info, to w: a directory's entries relative to it, else one entry, name.
-func writeTar(w io.Writer, root, name string, info fs.FileInfo) error {
+func writeTar(w io.Writer, root, name string, info fs.FileInfo, params PullBeginParams) error {
+	only := params.Only
+	skip := func(err error) bool {
+		return params.SkipUnreadable && (errors.Is(err, fs.ErrNotExist) || errors.Is(err, fs.ErrPermission) || errors.Is(err, syscall.ENOTDIR))
+	}
+	// A selection is a filter on the walk, never a set of paths to open. A path
+	// replaced with a link since the listing cannot redirect a selected pull.
+	selected := make(map[string]bool)
+	for _, path := range only {
+		selected[path] = true
+		for parent := filepath.Dir(path); parent != "." && parent != "/"; parent = filepath.Dir(parent) {
+			if _, found := selected[parent]; found {
+				break
+			}
+			selected[parent] = false
+		}
+	}
 	tw := tar.NewWriter(w)
 	var err error
 	if info.IsDir() {
 		err = filepath.WalkDir(root, func(p string, d fs.DirEntry, walkErr error) error {
+			if p != root && walkErr != nil && skip(walkErr) {
+				return filepath.SkipDir
+			}
 			if walkErr != nil || p == root {
 				return walkErr
-			}
-			info, err := d.Info()
-			if err != nil {
-				return err
 			}
 			rel, err := filepath.Rel(root, p)
 			if err != nil {
 				return err
 			}
-			return addEntry(tw, p, filepath.ToSlash(rel), info)
+			if len(only) != 0 {
+				if take, below := selected[filepath.ToSlash(rel)]; !take {
+					if d.IsDir() && !below {
+						return filepath.SkipDir
+					}
+					return nil
+				}
+			}
+			info, err := d.Info()
+			if err != nil && skip(err) {
+				if d.IsDir() {
+					return filepath.SkipDir
+				}
+				return nil
+			}
+			if err != nil {
+				return err
+			}
+			return addEntry(tw, p, filepath.ToSlash(rel), info, skip)
 		})
 	} else {
-		err = addEntry(tw, root, name, info)
+		err = addEntry(tw, root, name, info, nil)
 	}
 	if err != nil {
 		return err
@@ -201,7 +236,7 @@ func writeTar(w io.Writer, root, name string, info fs.FileInfo) error {
 // addEntry writes path's entry, found by the walk at info. A file is opened first, without following a link, and its
 // header comes from what was opened; one that is no longer a regular file by then is left out, as a pipe the walk
 // found would be.
-func addEntry(tw *tar.Writer, path, name string, info fs.FileInfo) error {
+func addEntry(tw *tar.Writer, path, name string, info fs.FileInfo, skip func(error) bool) error {
 	var f *os.File
 	link := ""
 	switch {
@@ -209,7 +244,7 @@ func addEntry(tw *tar.Writer, path, name string, info fs.FileInfo) error {
 	case info.Mode().IsRegular():
 		var err error
 		f, err = openRegular(path, syscall.O_RDONLY|syscall.O_NOFOLLOW, 0)
-		if errors.Is(err, errNotRegular) || errors.Is(err, syscall.EISDIR) || errors.Is(err, syscall.ELOOP) {
+		if (skip != nil && skip(err)) || errors.Is(err, errNotRegular) || errors.Is(err, syscall.EISDIR) || errors.Is(err, syscall.ELOOP) {
 			return nil
 		}
 		if err != nil {
@@ -222,6 +257,9 @@ func addEntry(tw *tar.Writer, path, name string, info fs.FileInfo) error {
 	case info.Mode()&fs.ModeSymlink != 0:
 		var err error
 		if link, err = os.Readlink(path); err != nil {
+			if skip != nil && skip(err) {
+				return nil
+			}
 			return err
 		}
 	default:

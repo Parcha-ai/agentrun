@@ -4,6 +4,7 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { createServer } from "node:http";
 import { setTimeout as sleep } from "node:timers/promises";
+import { RUN_CHANGES_PAGE } from "../dist/store/store.js";
 import { agent } from "./support.mjs";
 
 /** The longest a server's timer sleeps (triggers.ts LOOK_MS): with nothing nearer to do, it is armed for this. */
@@ -176,5 +177,24 @@ export const looked = {
   atCommands: async (store, runId) => {
     const { id } = await store.command(runId, { kind: "pause", body: {} });
     await until(async () => (await store.commands(runId, 0)).some((row) => row.id === id && row.refused !== null), 30_000, `${runId} handed its commands`);
+  },
+  /** A look of the server's at the changed runs (jobs/run-change-feed.ts), begun after this call, has ended: what it
+   *  tells of them is written. `store` is the server's own. A look reads the feed up to a page that is not full and the
+   *  next one begins only once it has ended, so of the third such page read from here on, the look before it began after
+   *  this call and is over. A run whose news that look could not tell is left to a later one. */
+  atRunChanges: async (store) => {
+    const { runs } = store;
+    const read = runs.changedSince;
+    let looks = 0;
+    runs.changedSince = async (...args) => {
+      const page = await read.apply(runs, args);
+      if (page.changes.length < RUN_CHANGES_PAGE) looks++;
+      return page;
+    };
+    try {
+      await until(() => looks >= 3, 30_000, "a look at the changed runs");
+    } finally {
+      runs.changedSince = read;
+    }
   },
 };

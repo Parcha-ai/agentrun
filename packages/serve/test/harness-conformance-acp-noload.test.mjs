@@ -4,7 +4,7 @@
 import { after, test } from "node:test";
 import { registerHarnessConformance } from "../dist/runner/conformance/harness.js";
 import { acpNoLoadSubject, closeOpenSessions } from "./conformance-acp.mjs";
-import { PG_URL } from "./store-target.mjs";
+import { askedPgUrl } from "./store-target.mjs";
 
-registerHarnessConformance(acpNoLoadSubject, { test, storeUrl: PG_URL });
+registerHarnessConformance(acpNoLoadSubject, { test, storeUrl: askedPgUrl() });
 after(closeOpenSessions);

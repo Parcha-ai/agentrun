@@ -22,9 +22,29 @@ export const missedWakeOf = (run: Pick<Run, "status"> & { wake_missed?: MissedWa
 /** The server's reason where nobody knows whether the run heard its wake (serve's run-wakes-host.ts). */
 const MAYBE_MISSED = "Nobody can say whether the run heard this: the wake may have been missed.";
 
-/** That it wasn't woken, what a person can do about it (`next`), and then the server's reason, where it is a sentence. */
-export const missedWords = ({ at, reason }: MissedWake, next?: string) =>
-  [`It ${reason === MAYBE_MISSED ? "may not have been" : "couldn't be"} woken at ${when(at)}.`, next, isCode(reason) ? null : reason].filter(Boolean).join(" ");
+// Match the whole reasons from serve's run-wake-view.ts. If the server rewords one,
+// both pieces of advice appear again, and nothing is lost.
+const reasonsWithAdvice = new Set([
+  "A worker has finished, but this run could not be told. Open the worker to see its result, or send this run a message.",
+  "A worker has news, but this run could not be told. Open the worker, or send this run a message.",
+  "This run was due to wake up, but it could not be started. Send it a message to go on.",
+]);
+
+/** Whose news the wake held: up to three by name, of more the first two and how many besides. Empty for no worker. */
+const newsOf = (workers: string[] = []) => {
+  if (workers.length === 0) return "";
+  const named = workers.length > 3 ? [...workers.slice(0, 2), `${workers.length - 2} more`] : workers;
+  return ` with news of ${named.length === 1 ? named[0] : `${named.slice(0, -1).join(", ")} and ${named.at(-1)}`}`;
+};
+
+/** That it wasn't woken and with whose news, what a person can do about it (`next`), and then the server's reason, where
+ *  it is a sentence. */
+export const missedWords = ({ at, reason, workers }: MissedWake, next?: string) =>
+  [
+    `It ${reason === MAYBE_MISSED ? "may not have been" : "couldn't be"} woken at ${when(at)}${newsOf(workers)}.`,
+    next === "Write to it to go on." && reasonsWithAdvice.has(reason) ? null : next,
+    isCode(reason) ? null : reason,
+  ].filter(Boolean).join(" ");
 
 /** What says whether a run goes on without a person. */
 export type Sleeper = Pick<Run, "status"> & { error?: { code: string } | null; review?: unknown; pending?: Run["pending"]; wake?: Wake | null };

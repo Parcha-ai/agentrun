@@ -14,9 +14,9 @@ import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { join } from "node:path";
 import { HOST_RESULT_MAX_CHARS, READ_SKILL_FILE, hostedTool, readSkillFileTool, skillProblems, toolArgumentProblems, startsOver, TURN_UNANSWERED, type HostSkill } from "@parcha/agentrun-kernel";
 import type { AdapterEvent, AdapterSession, AgentAdapter, CapCut, ChildEvent, GateCall, HostTool, PlanLimit, SessionIO, SessionSpec, TurnStatus } from "@parcha/agentrun-kernel";
-import { abortedOutcome, createSessionController, openDrive, Restart, SessionHalt, type Drive } from "@parcha/agentrun-kernel/kernel";
+import { abortedOutcome, createSessionController, type EffectRecord, openDrive, Restart, SessionHalt, type Drive } from "@parcha/agentrun-kernel/kernel";
 import { holdsSubmission, pendingSubmissions, stoppedUnread } from "@parcha/agentrun-kernel/kernel";
-import { bridgeTool, eachResultBudget, journalRecords, NativeJournal, recoveryNote, settleTurn, settleUnread, stoppedOpen, transcriptOf, TurnBudget, withdrawStopped } from "@parcha/agentrun-kernel/process";
+import { bridgeTool, eachResultBudget, JOURNAL, type JournalBatch, journalRecords, NativeJournal, openTurn, recoveryNote, settleTurn, settleUnread, stoppedOpen, transcriptOf, TurnBudget, withdrawStopped } from "@parcha/agentrun-kernel/process";
 import { codexOffered, codexToolSchemaProblems, describedDescription, needsArgumentCheck } from "./schema.js";
 import { markParked, NESTED_CALL } from "./scripts.js";
 import type { SilenceClock } from "./code-mode.js";
@@ -30,6 +30,7 @@ import { CODEX_BINARY_SHA256, CODEX_VERSION, CodexHostJailNotInstalled } from ".
 import { APP_SERVER_RESTARTS, codexHarness, type CodexHarnessOptions, owedSubmissions } from "./harness.js";
 import type { SessionPayer } from "./payer.js";
 import { isRolloutPath, isSessionMeta, rolloutStream, summarizeRollout, THREAD_STREAM, type ThreadRecord } from "./rollout.js";
+import { danglingCalls } from "./transcript.js";
 import type { CodexEgress } from "./host/egress.js";
 import { type ConfineChild, localMachine, type MachineSeed, sessionDir } from "./host/machine.js";
 import type { HeldStateSeed } from "./state-seed.js";
@@ -202,7 +203,7 @@ function adapterEvent(event: unknown, hostName: (name: string) => string): Adapt
   const e = event as { type?: string; delta?: unknown; name?: unknown; callId?: unknown; args?: unknown; isError?: unknown; result?: unknown; truncated?: unknown };
   if (e?.type === "child") return event as ChildEvent;
   if (e?.type === "text_end") return { type: "text_end" };
-  if (e?.type === "text" && typeof e.delta === "string") return { type: "text", delta: e.delta };
+  if (e?.type === "text" && typeof e.delta === "string") return { type: "text", delta: e.delta, ...((e as { found?: unknown }).found === true ? { found: true } : {}) };
   if (e?.type === "tool_start" && typeof e.name === "string") return { type: "tool_start", callId: String(e.callId ?? ""), name: hostName(e.name), args: e.args };
   if (e?.type === "tool_end" && typeof e.name === "string") return { type: "tool_end", callId: String(e.callId ?? ""), name: hostName(e.name), isError: e.isError === true, ...(typeof e.result === "string" ? { result: e.result } : {}), ...(e.truncated === true ? { truncated: true as const } : {}) };
   if (e?.type === "notice" && typeof (e as { text?: unknown }).text === "string") return { type: "notice", text: (e as { text: string }).text };
@@ -239,6 +240,13 @@ export async function resumedRollout(journal: NativeJournal, now: Pick<SessionSp
   const thread = journal.records<ThreadRecord>(THREAD_STREAM).at(-1)?.data;
   const restored = thread ? (await journal.read<string>(rolloutStream(thread.threadId))).map((r) => r.data) : [];
   return thread && isSessionMeta(restored[0]) && isRolloutPath(thread.path, thread.threadId) && !startsOver(thread, now) ? restored : [];
+}
+
+// Codex children inherit developer instructions even without the lead's history. Scope only the
+// standalone section emitted by serve's outputContract, while system sections are still separate.
+function scopeAnswerForm(section: string): string {
+  if (!section.startsWith("End your final answer with exactly one ```json block that matches this JSON Schema:\n\n```json\n{") || !section.endsWith("}\n```")) return section;
+  return "Only the lead must use the following format for the run's final answer. If you are a sub-agent, answer your lead in plain words.\n\n" + section;
 }
 
 export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
@@ -424,7 +432,7 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
         // A host tool's result within the host's bound reaches the model whole (CODEX_TOOL_OUTPUT_TOKENS).
         config: { skills: { bundled: { enabled: false } }, include_permissions_instructions: false, tool_output_token_limit: CODEX_TOOL_OUTPUT_TOKENS },
         model: modelFor(spec),
-        ...(spec.system.length ? { instructions: spec.system.join("\n\n") } : {}),
+        ...(spec.system.length ? { instructions: (options.subagents ? spec.system.map(scopeAnswerForm) : spec.system).join("\n\n") } : {}),
         ...(spec.withdrawable ? { withdrawable: spec.withdrawable } : {}),
         ...(spec.conversation !== undefined ? { conversation: spec.conversation } : {}),
         ...(effort ? { effort } : {}),
@@ -798,14 +806,14 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
           return placedWithoutReceipt(id);
         },
         resendsOnRecovery: placedWithoutReceipt,
-        async finished(id) {
+        async finished(id, { joined = false } = {}) {
           if (!between() || session.state !== "idle") return undefined;
           // The turn's own end first: one that was cut or failed has no whole answer, whatever Codex wrote of it.
           const end = turnsIn(drive).at(-1)?.data as { status?: TurnStatus; stopReason?: string } | undefined;
           if (end?.status !== "completed" || end.stopReason !== undefined) return undefined;
           const { idle, lastTurn, lastTurnClientIds, dangling, lastAgentMessage } = summarizeRollout(await resumedRollout(new NativeJournal(drive), spec));
-          const alone = lastTurnClientIds.size === 1 && lastTurnClientIds.has(id);
-          return idle && lastTurn === "completed" && alone && dangling.length === 0 && lastAgentMessage?.trim() ? lastAgentMessage : undefined;
+          const its = lastTurnClientIds.has(id) && (joined || lastTurnClientIds.size === 1);
+          return idle && lastTurn === "completed" && its && dangling.length === 0 && lastAgentMessage?.trim() ? lastAgentMessage : undefined;
         },
         async recover() {
           if (session.state !== "open_turn") throw new Error("agentrun-harness-codex: there is no turn to recover");
@@ -840,7 +848,7 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
             const unsent = owedSubmissions(folded, recoveryNote(folded)?.turn.placed ?? [], summarizeRollout(rollout)).map((s) => s.id);
             // Before the turn's end: lost in between, the turn is still open, and the next settle answers what is left.
             if (options.stopped) await answerStoppedCalls(drive, rollout);
-            await settleTurn(drive, { unsent, ...(options.stopped ? { stopped: true } : {}), ...(options.opening === undefined ? {} : { host: options.opening }), ...(options.givenBack ? { givenBack: options.givenBack } : {}) });
+            await settleTurn(drive, { unsent, ...(options.stopped && !options.notByPerson ? { stopped: true, inCall: danglingCalls(rollout).length > 0 } : {}), ...(options.opening === undefined ? {} : { host: options.opening, ...(options.stopped && { keepSteers: false }) }), ...(options.givenBack ? { givenBack: options.givenBack } : {}) });
             session.settled();
             // Its input is carried into the next message, under that message's id: no client's turn starts under its own. A
             // client whose send is still queued (not yet in the log) waits on.
@@ -869,6 +877,21 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
           const state = drive.state();
           return stoppedOpen(state) !== undefined && pendingSubmissions(state).length === 0;
         },
+        async stopMarked() {
+          const state = drive.state();
+          const open = openTurn(state);
+          // A batch whose writer was lost before its outcome counts too: the stop was made.
+          const marks = (step: EffectRecord) => (step.name === JOURNAL ? (step.input as Partial<JournalBatch> | undefined)?.streams?.[QUESTION_STREAM]?.entries : undefined);
+          const at = state.effectOrder.findLastIndex((step) => marks(step) !== undefined);
+          const mark = at < 0 ? undefined : (marks(state.effectOrder[at]!)?.at(-1)?.data as QuestionTurn | undefined);
+          if (!open?.placed.length || at <= open.since || mark?.byPerson !== true) return undefined;
+          if (state.effectOrder.slice(at + 1).some((step) => step.placed.length > 0 || step.name.startsWith("tool."))) return undefined;
+          const rollout = await resumedRollout(new NativeJournal(drive), spec);
+          const unread = owedSubmissions(state, open.placed, summarizeRollout(rollout)).filter(({ kind }) => kind === "steer");
+          // One that Codex has on its thread may still have been in no request: the stop's own note says so.
+          const unasked = open.placed.filter((id) => mark.unasked?.includes(asGiven(id)));
+          return { turn: open.placed, givenBack: [...new Set([...unasked, ...[...unread, ...pendingSubmissions(state)].map(({ id }) => id)])] };
+        },
         stoppedUnread: (id) => stoppedUnread(drive.state(), id),
         async stopUnread(ids) {
           return session.inLine(async () => {
@@ -888,9 +911,9 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
           return run(watchTurn);
         },
         // As close: a held drive's cleanup is in before the interrupt returns (the drive it halted, not one a client wakes after).
-        async interrupt() {
+        async interrupt(interruptOptions = {}) {
           const held = driving;
-          hub?.stopping();
+          hub?.stopping(interruptOptions.byPerson, interruptOptions.unasked);
           await session.interrupt();
           await held?.done.catch(() => {});
         },

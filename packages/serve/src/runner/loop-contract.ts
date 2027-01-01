@@ -358,6 +358,9 @@ export async function recoveriesDone(closedAt: number, drainMs: number, stopBy: 
 }
 
 export interface LoopDeps {
+  /** Only the runner can persist a refused booking. A child can ask it to drain its own records without supplying data. */
+  readonly modelReports?: (key: string) => NonNullable<import("@parcha/agentrun-kernel").ModelPortOptions["modelReports"]>;
+  readonly drainModelReports?: () => Promise<void>;
   /** The run's journal (store.journal(claim)) behind the runner's own fence: after a claim-lost stop, a commit is
    *  refused (ClaimLost) before it reaches the store. */
   journal(claim: Claim): Journal;
@@ -446,6 +449,9 @@ export interface LoopDeps {
    *  failed with nobody stopping it (a pane's, a hosted run's): a machine's stop may signal that CLI and its runner at
    *  once, and the CLI's end be heard first. Absent: no. */
   closesUnder?: () => Promise<boolean>;
+  /** Whether the runner closes, or begins to within RUN_GONE_CLOSE_WAIT_MS: closesUnder's question with nothing marked,
+   *  for the words of a call its agent left. Absent: no. */
+  closing?: () => Promise<boolean>;
   /** The incarnation of the runner's word in the store (runner/presence.ts), the claim's runner being the claim's own
    *  `runner`: a park that keeps a computer only this runner can reach again pins it to both (workspace/computer-kept.ts
    *  pinnedOf), so the claim rule gives the run back to this runner while it is there. Absent: nothing is pinned. */

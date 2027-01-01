@@ -87,11 +87,14 @@ export async function forgetRunLearning(settings: Pick<Settings, "all" | "remove
   for (const { key } of await namesOf(settings, agentId)) await settings.remove(key);
 }
 
+type SaveTime = number | (() => Promise<number | undefined>);
+
 /** The settings agent `agentId`'s newest named run that is there started with (its launch's `learning.settings`), when it
  *  was named no earlier than `savedAt` (its current revision's save, ms; a revision saved later wins); undefined when
  *  none asked, a later revision wins, or its names can't be listed. */
-export async function askedLearningOf(store: Pick<Store, "settings" | "runs">, agentId: string, savedAt?: number): Promise<LearningLoop | undefined> {
+export async function askedLearningOf(store: Pick<Store, "settings" | "runs">, agentId: string, saveTime?: SaveTime): Promise<LearningLoop | undefined> {
   const named = await Promise.resolve().then(() => namesOf(store.settings, agentId)).catch((): Named[] => []);
+  const savedAt = typeof saveTime === "function" ? await saveTime() : saveTime;
   for (const one of named) {
     if (savedAt !== undefined && savedAt > one.at) return undefined;
     const settings = await settingsOfRun(store, one.run);
@@ -103,8 +106,8 @@ export async function askedLearningOf(store: Pick<Store, "settings" | "runs">, a
 /** The `learning` agent `agentId`'s agent-level readers take: its newest run that asked to learn's settings when that
  *  run was named no earlier than `revision` was saved (askedLearningOf), else `revision`'s definition's `learning`.
  *  `savedAt`: the save time to compare with, when not `revision`'s own (the hold reads the served run's revision, compared
- *  at the agent's current one's save). */
-export async function learningOfAgentNow(store: Pick<Store, "settings" | "runs">, agentId: string, revision: { readonly body: unknown; readonly createdAt: number } | null | undefined, savedAt = revision?.createdAt): Promise<unknown> {
+ *  at the current revision's save, read after the names so a late name cannot outrank a newer save). */
+export async function learningOfAgentNow(store: Pick<Store, "settings" | "runs">, agentId: string, revision: { readonly body: unknown; readonly createdAt: number } | null | undefined, savedAt: SaveTime | undefined = revision?.createdAt): Promise<unknown> {
   const settings = await askedLearningOf(store, agentId, savedAt);
   return runLearningOf(settings ? { learning: { settings } } : undefined, revision?.body);
 }

@@ -117,6 +117,37 @@ async function serving(store, id) {
   await putPromotions(store, id, [{ workflow: "answer", digest, at: new Date().toISOString(), decided: "promote", reason: "checked: promoted", check: { compile_after: 5, agree_min: 0.8, alone_min: 0.7, attempt: 1, n: 5, agreed: 5, alone: 5, of: [] }, commit: main }]);
 }
 
+test("a revision saved between the hold's reads wins over an earlier run named in between", async () => {
+  const learning = { audit_every: 2, hold_window: 6, hold_disagree: 3 };
+  const revisions = { served: { createdAt: 1, body: { learning } } };
+  let currentRevision = "served";
+  const names = new Map();
+  const store = {
+    agents: {
+      revision: async (id) => revisions[id],
+      get: async () => betweenReads({ currentRevision }),
+    },
+    settings: {
+      put: async (key, value) => names.set(key, { key, value }),
+      all: async () => betweenReads([...names.values()]),
+    },
+    runs: {
+      launch: async () => ({ body: { place: { mode: "runner" }, learning: { settings: { audit_every: 1, hold_window: 1, hold_disagree: 1 } } } }),
+    },
+  };
+  // Snapshot whichever read comes first, then save a revision with the same hold numbers and publish the late name.
+  async function betweenReads(snapshot) {
+    if (currentRevision === "served") {
+      revisions.saved = { createdAt: 4, body: { learning } };
+      currentRevision = "saved";
+      await noteRunLearning(store, "plain", "late", 3);
+    }
+    return snapshot;
+  }
+  await noteRunLearning(store, "plain", "visible", 2);
+  assert.deepEqual(await auditLoopOfAgent(store, "plain", "served"), auditLoopOf(learning));
+});
+
 test("the newer wins: a revision saved after an asking run that says learning false makes the agent read as not learning, its hold and its promotions read's audit line on that revision's numbers; a run that asks after that save wins again with its settings", { timeout: 60_000 }, async (t) => {
   const { api, store } = await keyless(t, { runner: false });
   await made(api, agent("plain"));

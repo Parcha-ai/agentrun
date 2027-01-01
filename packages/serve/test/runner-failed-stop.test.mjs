@@ -71,7 +71,7 @@ async function endsOf(server) {
 // A failed loop's stop stays resumable. Its end can show a later cancellation without another journal entry.
 async function assertStoppedEnd(server) {
   assert.deepEqual(await endsOf(server), [
-    { state: "stopped", summary: "stopped by a person", outcome: "stopped", cancelPhase: true },
+    { state: "stopped", summary: "stopped by a person", outcome: "stopped", byPerson: true, cancelPhase: true },
   ]);
 }
 

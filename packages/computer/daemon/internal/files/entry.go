@@ -34,14 +34,15 @@ import (
 
 // Entry is what files.stat answers, and each row of files.list (with the path).
 type Entry struct {
-	Path    string `json:"path,omitempty"`
-	Type    string `json:"type"`
-	Size    int64  `json:"size"`
-	Mode    uint32 `json:"mode"`
-	MtimeMs int64  `json:"mtimeMs"`
-	UID     uint32 `json:"uid"`
-	GID     uint32 `json:"gid"`
-	Target  string `json:"target,omitempty"`
+	Path    string  `json:"path,omitempty"`
+	Type    string  `json:"type"`
+	Size    int64   `json:"size"`
+	Mode    uint32  `json:"mode"`
+	MtimeMs int64   `json:"mtimeMs"`
+	CtimeMs float64 `json:"ctimeMs,omitempty"`
+	UID     uint32  `json:"uid"`
+	GID     uint32  `json:"gid"`
+	Target  string  `json:"target,omitempty"`
 }
 
 type StatParams struct {
@@ -59,6 +60,60 @@ type ListParams struct {
 type ListResult struct {
 	Entries   []Entry `json:"entries"`
 	Truncated bool    `json:"truncated"`
+	Missed    *Missed `json:"missed,omitempty"`
+}
+
+// Missed is what a listing could not read between its entries: the first by name, the rest counted. Each is on one page
+// alone, but a directory a page ended inside may be on the next one too. What was gone by the time it was read is none of it.
+type Missed struct {
+	Entries []MissedEntry `json:"entries"`
+	More    int           `json:"more,omitempty"`
+}
+
+// MissedEntry is an entry that could not be read, so it is not listed, or a directory whose names could not all be read,
+// listed or not; Path is as an Entry's.
+type MissedEntry struct {
+	Path string `json:"path"`
+	Dir  bool   `json:"dir"`
+	Why  string `json:"why"`
+}
+
+// Why an entry is missed: this user may not read it, its path is longer than the system takes, or anything else, such as
+// an input or output error, or a mount whose server is gone.
+const (
+	missedDenied  = "denied"
+	missedTooLong = "too_long"
+	missedFault   = "fault"
+)
+
+const (
+	// maxMissed is how many missed entries one files.list names.
+	maxMissed = 20
+	// maxMissedBytes keeps their names, in JSON, inside a line beside maxListBytes.
+	maxMissedBytes = 64 << 10
+)
+
+// missedWhy says why err kept an entry from being read; "" where the entry is gone.
+func missedWhy(err error) string {
+	switch {
+	case errors.Is(err, fs.ErrNotExist), errors.Is(err, syscall.ENOTDIR):
+		return ""
+	case errors.Is(err, fs.ErrPermission):
+		return missedDenied
+	case errors.Is(err, syscall.ENAMETOOLONG):
+		return missedTooLong
+	}
+	return missedFault
+}
+
+func (missed *Missed) add(entry MissedEntry, budget *int) {
+	data, _ := json.Marshal(entry)
+	if len(missed.Entries) == maxMissed || len(data)+1 > *budget {
+		missed.More++
+		return
+	}
+	*budget -= len(data) + 1
+	missed.Entries = append(missed.Entries, entry)
 }
 
 // entryOf describes info, found at path. A symlink's target is read from path.
@@ -67,6 +122,7 @@ func entryOf(path string, info fs.FileInfo) Entry {
 	if st, ok := info.Sys().(*syscall.Stat_t); ok {
 		entry.Mode = st.Mode & 0o7777
 		entry.UID = st.Uid
+		entry.CtimeMs = float64(st.Ctim.Sec)*1000 + float64(st.Ctim.Nsec)/1e6
 		entry.GID = st.Gid
 	}
 	if entry.Type == "symlink" {
@@ -111,7 +167,7 @@ var errListFull = errors.New("the listing is full")
 // directory's entries by name, a directory before what it holds. Symlinks below it are listed, never entered. It skips
 // offset entries, or every entry up to and with after (the path of the last entry read), and stops at MaxListEntries or
 // maxListBytes with Truncated set. A page by after enters no directory that comes before it, so a folder read page by page
-// costs its entries once; one by offset walks all it skips again.
+// costs its entries once; one by offset walks all it skips again. What it can't read it goes on without, and names (Missed).
 func List(params ListParams) (ListResult, error) {
 	path, err := cleanPath("path", params.Path)
 	if err != nil {
@@ -150,16 +206,42 @@ func List(params ListParams) (ListResult, error) {
 	}
 	result := ListResult{Entries: []Entry{}}
 	skipped, budget := 0, maxListBytes
+	missed, missedBudget := Missed{Entries: []MissedEntry{}}, maxMissedBytes
+	// What was missed since the last entry of this page: a page that ends there leaves it to the next, which comes to it
+	// again.
+	var since []MissedEntry
+	flush := func() {
+		for _, one := range since {
+			missed.add(one, &missedBudget)
+		}
+		since = nil
+	}
+	// last is the entry met last, and listed whether its own fault is this page's to name: it is on this page, or it holds
+	// after below it, so what it holds past after can be read on no other page.
+	last, listed := "", after == "" && offset == 0
+	miss := func(rel string, d fs.DirEntry, err error) {
+		why := missedWhy(err)
+		if why == "" {
+			return
+		}
+		one := MissedEntry{Path: filepath.Join(path, rel), Dir: d.IsDir(), Why: why}
+		if rel != last {
+			since = append(since, one)
+		} else if listed {
+			missed.add(one, &missedBudget)
+		}
+	}
 	err = filepath.WalkDir(resolved, func(p string, d fs.DirEntry, walkErr error) error {
 		if p == resolved {
 			return walkErr
 		}
-		if walkErr != nil {
-			return nil // An unreadable directory stays listed, without what it holds.
-		}
 		rel, err := filepath.Rel(resolved, p)
 		if err != nil {
 			return err
+		}
+		if walkErr != nil {
+			miss(rel, d, walkErr)
+			return nil // An unreadable directory stays listed, without what it holds.
 		}
 		read, holds := false, false
 		if after != "" {
@@ -170,12 +252,21 @@ func List(params ListParams) (ListResult, error) {
 		}
 		info, err := d.Info()
 		if err != nil {
-			return nil // Gone since its directory was read.
+			// Gone since its directory was read, or missed: nothing below it can be read either.
+			if !read || (holds && rel != after) {
+				miss(rel, d, err)
+			}
+			if d.IsDir() {
+				return filepath.SkipDir
+			}
+			return nil
 		}
 		if read {
 			// Listed on a page before this one; what it holds may still be to come.
+			last, listed = rel, holds && rel != after
 		} else if skipped < offset {
 			skipped++
+			last, listed, since = rel, false, nil
 		} else {
 			entry := entryOf(p, info)
 			entry.Path = filepath.Join(path, rel)
@@ -185,6 +276,8 @@ func List(params ListParams) (ListResult, error) {
 			}
 			budget -= len(data) + 1
 			result.Entries = append(result.Entries, entry)
+			flush()
+			last, listed = rel, true
 		}
 		if d.IsDir() && strings.Count(rel, string(filepath.Separator))+1 >= depth {
 			return filepath.SkipDir
@@ -193,10 +286,14 @@ func List(params ListParams) (ListResult, error) {
 	})
 	if errors.Is(err, errListFull) {
 		result.Truncated = true
-		err = nil
+		since, err = nil, nil
 	}
 	if err != nil {
 		return ListResult{}, fsError(err)
+	}
+	flush()
+	if len(missed.Entries) > 0 || missed.More > 0 {
+		result.Missed = &missed
 	}
 	return result, nil
 }

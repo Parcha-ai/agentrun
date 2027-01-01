@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import { serverStoreOnTarget } from './store-target.mjs';
 import { serve, client, follow } from './support.mjs';
-import { landWorkflows, promoteChecked } from './learned-workflow-seed-support.mjs';
+import { landWorkflows, promoteChecked, sdkWriter } from './learned-workflow-seed-support.mjs';
 import { promotionsOf, promotionOf, championOf, recordPromotion } from '../dist/learn/promote.js';
 import { heldNamesOf } from '../dist/learn/compile.js';
 import { workflowDigest } from '../dist/runner/workflow-first.js';
@@ -18,13 +19,15 @@ const TASK = '{"release":"r1"}';
 const RELEASES = 5;
 // compile_after 1 unless a test sets it: the check decides on one native turn, as a managed check of such an agent
 // decides on its one input. The workflow is landed, so no compile is due either way.
-async function setup(t, runtime = 'eve', runner = true, learning = { compile_after: 1 }) {
-  const server = await serve(t, { runner });
+async function setup(t, runtime = 'eve', runner = true, learning = { compile_after: 1 }, faux) {
+  await serverStoreOnTarget();
+  const server = await serve(t, { runner, ...(faux ? { faux } : {}) });
   const id = `shadow-${runtime}`;
   assert.equal((await server.api('POST', '/agents', { definition: { id, name: id, instructions: 'Report readiness.', sdk: { runtime }, learning, tools: [] } })).status, 201);
   await landWorkflows(server, id, [flow]);
-  const start = async (key, input = TASK) => {
-    const response = await server.api('POST', `/agents/${id}/sdk-runs`, { runtime, input, instructions: 'Report readiness.', workflow_tools: [tool] }, { 'Idempotency-Key': key });
+  await sdkWriter(server.store);
+  const start = async (key, input = TASK, changes = {}) => {
+    const response = await server.api('POST', `/agents/${id}/sdk-runs`, { runtime, input, instructions: 'Report readiness.', workflow_tools: [tool], ...changes }, { 'Idempotency-Key': key });
     assert.equal(response.status, 201, JSON.stringify(response.body));
     return response.body;
   };
@@ -35,8 +38,8 @@ async function setup(t, runtime = 'eve', runner = true, learning = { compile_aft
 }
 const report = (receipt, patch = {}) => ({ type: 'workflow_check', id: receipt.learning.check.id, digest: receipt.learning.check.digest, outcome: 'answered', answer: '{"ready":true}', ...patch });
 const evidence = [
-  { type: 'tool', id: 'native', name: tool.name, status: 'started', input: {} },
-  { type: 'tool', id: 'native', name: tool.name, status: 'completed', output: { ready: true } },
+  { type: 'tool', id: 'native', name: 'web_fetch', status: 'started', input: {} },
+  { type: 'tool', id: 'native', name: 'web_fetch', status: 'completed', output: { ready: true } },
 ];
 const assisted = [
   { type: 'tool', id: 'existing-workflow', name: 'learned_workflow', status: 'started', input: { name: flow.name } },
@@ -51,7 +54,9 @@ async function finish(server, receipt, event, completion = {}, extra = []) {
 const cancel = (server, receipt) => server.send(receipt)('POST', `/sdk-runs/${receipt.run_id}/complete`, { status: 'cancelled', answer: '' });
 /** Lands `next` as the agent's newest revision of the status workflow, as a recompile or an owner's edit would. */
 async function land(server, next = nextFlow) {
-  const committed = await learningCommit(learningOf(server.store, server.id), { runId: `land-${workflowDigest({ workflow: JSON.stringify(next.workflow) })}`, reason: 'A separately compiled revision.', files: [
+  const runId = `land-${workflowDigest({ workflow: JSON.stringify(next.workflow) })}`;
+  await sdkWriter(server.store, runId);
+  const committed = await learningCommit(learningOf(server.store, server.id), { runId, reason: 'A separately compiled revision.', files: [
     { path: 'workflows/status/workflow.json', text: JSON.stringify(next.workflow) },
     { path: 'workflows/status/README.md', text: `---\nname: status\ndescription: ${next.description}\n---\n` },
   ] });
@@ -554,7 +559,7 @@ test('shadow report is bound to one run, candidate, and immutable event sequence
 test('server-native learned_workflow tool also withholds drafts without promotion records', async t => {
   const server = await setup(t, 'eve', false);
   const laid = [{ ...flow, workflow: JSON.stringify(flow.workflow) }];
-  const deps = { store: server.store, agentId: server.id, log() {} };
+  const deps = { store: server.store, agentId: server.id, revisionId: (await server.store.agents.get(server.id)).currentRevision, log() {} };
   assert.deepEqual(await toolFlowsFor(deps, {}, laid, {}), []);
   await promoteChecked(server.store, server.id, [flow]);
   assert.deepEqual(await toolFlowsFor(deps, {}, laid, {}), laid);
@@ -608,3 +613,10 @@ test('a delayed report cannot replace a reservation already given back', async t
   await settleSdkCheck({ ...deps, inbox: { ...deps.inbox, batches: [{ sequence: 1, events: [...evidence, report(receipt)] }] } });
   assert.deepEqual(await server.latest(flow.name), waiting, 'a delayed check cannot replace the record kept');
 });
+
+async function countingRequests(t) {
+  const server = await setup(t, 'eve', true, { compile_after: 1 }, new URL('./fixtures/sdk-workflow-model.mjs', import.meta.url).pathname);
+  const requests = globalThis.sdkModelRequests = [];
+  t.after(() => { delete globalThis.sdkModelRequests; });
+  return { server, requests };
+}

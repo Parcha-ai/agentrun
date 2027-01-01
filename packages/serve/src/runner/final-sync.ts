@@ -88,7 +88,8 @@ const restWords = (lost: LostCopy): string => (lost.leftOut !== undefined ? "The
 export function lostNote(lost: LostCopy, provider: string, deadlineMs: number, redact: (text: string) => string, computer?: string): CopyLostNote {
   const timedOut = lost.late === true;
   const out = [
-    ...(lost.left === undefined ? [] : [leftOutWords(lost.left)]),
+    ...(lost.packedNames ? [`The folder pack left out ${lost.left} ${lost.left === 1 ? "entry" : "entries"}, including ${redact(lost.packedNames)}.`]
+      : lost.left === undefined ? [] : [leftOutWords(lost.left)]),
     ...(lost.unkept === undefined ? [] : [`Not saved in the run's folder: ${unkeptWords(lost.unkept, redact)}.`]),
   ];
   const words = out.length === 0 ? finalSyncFailedWords(timedOut ? deadlineMs : undefined) : [...out, restWords(lost)].join(" ");
@@ -322,11 +323,13 @@ export const MACHINE_OUTPUTS_MS = FINAL_SYNC_MAX_MS;
  *  so the booking holds the sync's time. At the run's end the settle comes after the project capture, still before the
  *  end's cost is read, so the capture's time is the run's too; the meter's stretches stop when the end begins
  *  (`ending`), so a refused stretch never pauses a run that is ending (adapter-loop.ts HostLifecycle.settle).
- *  `endPrograms`: ends the run's background programs, where the claim still holds the run, asked at the run's end before
- *  the final sync of a copied folder (endProgramsFirst). */
-export function registerComputerRelease(register: { beforeEnd?(wait: () => Promise<void>): void; beforeRelease(hook: (harness: Harness, room?: ReleaseRoom) => void | Promise<void>): void; beforeJobEnd(hook: (harness: Harness, room?: ReleaseRoom) => void | Promise<void>): void; releaseCut(hook: (harness: Harness) => void | Promise<void>): void; settle(hook: SettleHook): void }, computer: Pick<ClaimComputer, "endCommands" | "finalSync" | "settle" | "ending" | "savedBeside">, told: Told, endPrograms?: () => Promise<void>): void {
+ *  The returned hook saves a copied folder after shutdown of programs that could not continue past the turn. */
+export function registerComputerRelease(register: { beforeEnd?(wait: () => Promise<void>): void; beforeRelease(hook: (harness: Harness, room?: ReleaseRoom) => void | Promise<void>): void; beforeJobEnd(hook: (harness: Harness, room?: ReleaseRoom) => void | Promise<void>): void; releaseCut(hook: (harness: Harness) => void | Promise<void>): void; settle(hook: SettleHook): void }, computer: Pick<ClaimComputer, "keepCommands" | "copyAfterCommands" | "endCommands" | "finalSync" | "settle" | "ending" | "savedBeside">, told: Told, endPrograms?: () => Promise<void>): ReleaseHook | undefined {
   const { endCommands, finalSync, settle, ending } = computer;
-  if (endCommands) register.beforeRelease(async (harness) => {
+  if (endCommands) register.beforeRelease(async (harness, room) => {
+    // At a run end the keep decision follows the final sync. A park or
+    // runner shutdown still needs its ordinary command cleanup.
+    if (room?.ending && computer.keepCommands) return;
     const cut = await endCommands();
     if (cut.length > 0) told.log(`run ${told.runId}: its runner stops: ${cut.filter(({ ended }) => ended).length} of the ${cut.length} commands it had running in its computer ended before the computer is let go of`);
     await keepCutCommands(harness, cut);
@@ -340,9 +343,16 @@ export function registerComputerRelease(register: { beforeEnd?(wait: () => Promi
       return copied && !copied.ok && copied.error.unsaved ? { ok: true as const, value: undefined } : copied;
     };
     register.beforeJobEnd(copyHook(copy, finalSync, told, spare, leftOf(finalSync)));
-    const final = finalSyncHooks(finalSync, told, spare, computer.savedBeside, endPrograms);
+    const final = finalSyncHooks(finalSync, told, spare, computer.savedBeside, computer.keepCommands ? undefined : endPrograms);
     register.beforeRelease(final.release);
     register.releaseCut(final.cut);
   }
   if (settle) register.settle({ ending: () => ending?.(), settle: () => settle() });
+  const copy = computer.copyAfterCommands;
+  if (copy && finalSync) return async harness => {
+    const began = performance.now();
+    const saved = await copy().catch(() => false);
+    if (typeof saved === "object") return sayLanded(saved.recovered, finalSync, harness);
+    if (saved !== true) await tellLost(saved === "abandoned" ? LATE : { code: "failed" }, finalSync, Math.round(performance.now() - began), told, harness);
+  };
 }

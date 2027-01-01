@@ -68,15 +68,25 @@ test("listRuns filters by agent and by revision", async (t) => {
 test("a run's archive is its own, else its agent's", async (t) => {
   const { store, clock } = await storeOn(t);
   await agents(store);
+  await store.runs.create({ id: "live", agentId: "agent-1", revisionId: "rev-1" });
   await store.runs.create({ id: "own", agentId: "agent-1", revisionId: "rev-1" });
   await store.runs.create({ id: "byagent", agentId: "agent-2", revisionId: "rev-2" });
+  await store.runs.create({ id: "both", agentId: "agent-2", revisionId: "rev-2" });
   clock.now = T0 + 5_000;
   await store.runs.archive("own", true);
+  await store.runs.archive("both", true);
   clock.now = T0 + 6_000;
   await store.agents.archive("agent-2", true);
-  const rows = Object.fromEntries((await listRuns(store, {}, context)).map((r) => [r.id, r.archivedAt]));
-  assert.equal(rows.own, iso(T0 + 5_000), "its own archive time");
-  assert.equal(rows.byagent, iso(T0 + 6_000), "its agent's");
+  const listed = Object.fromEntries((await listRuns(store, {}, context)).map((r) => [r.id, r]));
+  assert.equal(listed.live.archivedAt, undefined);
+  assert.equal(listed.live.archivedWith, undefined);
+  assert.equal(listed.own.archivedAt, iso(T0 + 5_000), "its own archive time");
+  assert.equal(listed.own.archivedWith, "run");
+  assert.equal(listed.byagent.archivedAt, iso(T0 + 6_000), "its agent's");
+  assert.equal(listed.byagent.archivedWith, "agent");
+  assert.equal(listed.both.archivedAt, iso(T0 + 5_000), "its own archive time when both archived");
+  assert.equal(listed.both.archivedWith, "both");
+  assert.equal((await readRun(store, "both", context)).archivedWith, "both");
 });
 
 test("readRun reads one run with its agent's name, or undefined for an unknown run", async (t) => {

@@ -23,7 +23,7 @@ import { graphPaused } from "./run-pause-state.js";
 import { CANCEL_PHASE_ID, type FolderSyncFailed, usageWordsOf, WITHHELD_SIGN_IN } from "./run-view.js";
 import { ChangeClock, type Page, RowLog } from "./rows.js";
 import { logLine } from "./log-line.js";
-import { cutsAsText, fileEntry, FILE_LIST_CAP, fileListOf, listFiles, RUN_FILE_CUT_MAX, sendFile, type FileView } from "./run-files.js";
+import { cutsAsText, fileEntry, FILE_LIST_CAP, PACK_VIEW, fileListOf, listFiles, RUN_FILE_CUT_MAX, sendFile, type FileView } from "./run-files.js";
 import { typeOf } from "./file-types.js";
 import { readLaunchBody } from "./run-launch.js";
 import { costIsBooked } from "./runner/metrics.js";
@@ -88,7 +88,7 @@ export interface RunReadsDeps {
  *  `folder_sync_failed`), the list says so and is not `complete`: asked before the folder is read and once more after,
  *  so a save that fails or lands while it is read never makes a list with files missing read as whole. Its message may
  *  name a file, so with `cut` it is cut as the names are, and left out where they are. */
-export async function listRunFiles(store: RunReadsStore, runId: string, deps: RunReadsDeps, cut: string | null = null): Promise<{ run_id: string; files: (FileView & { name?: string })[]; complete: boolean; truncated: boolean; folder_sync_failed?: Omit<FolderSyncFailed, "message"> & { message?: string } }> {
+export async function listRunFiles(store: RunReadsStore, runId: string, deps: RunReadsDeps, cut: string | null = null): Promise<{ run_id: string; note?: string; files: (FileView & { name?: string })[]; complete: boolean; truncated: boolean; folder_sync_failed?: Omit<FolderSyncFailed, "message"> & { message?: string } }> {
   if (cut !== null && cut !== "run") throw new ApiError("bad_request", `cut must be "run", not ${JSON.stringify(cut)}`);
   // Withheld (its browser sign-in this server can't read) refuses its files too, before any is read: a page it saved signed
   // in is what it saw (store-view's `unshown`), as the graph refuses and the base's filesShown did.
@@ -96,6 +96,7 @@ export async function listRunFiles(store: RunReadsStore, runId: string, deps: Ru
   // The run's journal is read for it only where a copy that did not land left its mark (store/folder-unsaved-mark.ts).
   const unsaved = async () => ((await store.settings.get(folderUnsavedKey(runId))) === undefined ? undefined : (await deps.runFacts(store, runId))?.folderSyncFailed);
   const before = await unsaved();
+  let lastPack = false, incomplete = false;
   const { files, deep } = await unlessPurged(store, runId, deps, async () => {
     const workspace = await deps.runWorkspace(store, runId);
     // A folder the run made named recordings is not listed: the route's recordings/ is the run's recordings.
@@ -104,6 +105,8 @@ export async function listRunFiles(store: RunReadsStore, runId: string, deps: Ru
       return { files: [] as FileView[], deep: false };
     }
     const began = performance.now();
+    lastPack = workspace.lastPack === true;
+    incomplete = workspace.packIncomplete === true;
     const found = await listFiles(workspace, FILE_LIST_CAP, { owned: (name) => name === RECORDINGS });
     deps.log?.(logLine("run_files_list", { run: runId, pages: found.pages, ms: Math.round(performance.now() - began) }));
     return found;
@@ -111,7 +114,7 @@ export async function listRunFiles(store: RunReadsStore, runId: string, deps: Ru
   files.sort((a, b) => a.path.localeCompare(b.path));
   const { files: listed, truncated } = fileListOf(files, deep);
   const lost = before ?? (await unsaved());
-  const state = (failed: Omit<FolderSyncFailed, "message"> & { message?: string } | undefined) => ({ complete: failed === undefined, truncated, ...(failed === undefined ? {} : { folder_sync_failed: failed }) });
+  const state = (failed: Omit<FolderSyncFailed, "message"> & { message?: string } | undefined) => ({ ...(lastPack ? { note: PACK_VIEW } : {}), complete: !incomplete && !lastPack && failed === undefined, truncated, ...(failed === undefined ? {} : { folder_sync_failed: failed }) });
   if (cut === null) return { run_id: runId, files: listed, ...state(lost) };
   // Once the run's end erased what its caller handed it (censusDigest), its cut no longer holds those values: its census
   // says where they sat in each file's text, never in a name, so no file is named (a grader counts them, as from a server
@@ -142,6 +145,7 @@ export async function readRunFile(store: RunReadsStore, runId: string, rawPath: 
     const workspace = await (recording === undefined ? deps.runWorkspace : deps.recordings)(store, runId);
     if (res.destroyed) return;
     if (!workspace) throw new ApiError("not_found", "no such file");
+    if (workspace.lastPack) res.setHeader("AgentRun-Files", PACK_VIEW);
     if (cut === "run") return cutRunFile(store, runId, workspace, recording ?? rel, req, res, deps);
     return sendFile(req, res, url, workspace, recording ?? rel, "a tool in the run's box");
   });
@@ -186,7 +190,8 @@ async function cutRunFile(store: RunReadsStore, runId: string, workspace: Worksp
   const type = typeOf(rel);
   if (!cutsAsText(type)) throw new ApiError("unsupported_media_type", `a cut read answers text, and this file is ${type}`);
   if (entry.size > RUN_FILE_CUT_MAX) throw new ApiError("payload_too_large", `a cut read answers a file of at most ${RUN_FILE_CUT_MAX} bytes, and this one is ${entry.size}`);
-  const bytes = entry.size === 0 ? new Uint8Array(0) : await workspace.read(rel, { offset: 0, length: entry.size }).catch((error: unknown) => {
+  // A disk may list a link as an empty file, so an empty one is read too.
+  const bytes = await workspace.read(rel, { offset: 0, length: entry.size }).catch((error: unknown) => {
     if (isWorkspaceError(error, "REFUSED")) throw unreadable();
     if (isWorkspaceError(error) && (error.code === "NOT_FOUND" || error.code === "ESCAPE")) throw new ApiError("not_found", "no such file");
     throw error;

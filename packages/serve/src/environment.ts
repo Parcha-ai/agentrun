@@ -1,3 +1,4 @@
+import { packSize, PACK_MISSING } from "./workspace/packed-folder.js";
 // The line every harness's system prompt starts with: today's date in the run's time zone, and where the run works. A
 // model knows only the date its training ended, so a question about "the latest" release is answered from then unless the
 // run says what day it is. One line for every harness, made as each claim opens. pi re-makes its system prompt at each
@@ -67,8 +68,8 @@ export const folderWords = (folder?: string, machine?: MachineFolders, places?: 
  * two folders of a run on a machine's own disk (workspace/machine-disk.ts), in place of the one. `places`: the folders of a
  * run that starts in its agent's folder (workspace/run-places.ts).
  */
-export function environmentLine(now: Date = new Date(), zone: string = serverZone(), folder?: string, machine?: MachineFolders, places?: RunPlaces): string {
-  return `${dayLine(now, zone)} You are running on AgentRun; ${folderWords(folder, machine, places)}`;
+export function environmentLine(now: Date = new Date(), zone: string = serverZone(), folder?: string, machine?: MachineFolders, places?: RunPlaces, packed?: { missing: boolean }): string {
+  return `${dayLine(now, zone)} You are running on AgentRun; ${folderWords(folder, machine, places)}${packed ? ` Files are saved only at the next rest or end of the run, up to ${packSize()}. A computer with a disk saves them immediately.${packed.missing ? " " + PACK_MISSING : ""}` : ""}`;
 }
 
 /**

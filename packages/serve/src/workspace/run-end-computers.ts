@@ -328,6 +328,8 @@ export function runEndComputers(deps: RunEndComputersDeps): (claim: Pick<Claim, 
       const kept = await readKept(store.settings, runId);
       if (!kept || kept.ending || kept.ended || (kept.taking !== undefined && !savedByRunner(kept)) || kept.epoch > epoch) return undefined;
       const now = await store.sealedKeys.clock();
+      // Only the watch or its recovery can finish a command, including while a stop is saving.
+      if (kept.commands) return { id: kept.id, leftMs: 0 };
       const leftMs = (await keptPastEnd(store.settings, await store.runs.get(runId), runId, kept, now)).until - now;
       return leftMs > 0 ? { id: kept.id, leftMs } : undefined;
     } catch {
@@ -353,6 +355,7 @@ export function runEndComputers(deps: RunEndComputersDeps): (claim: Pick<Claim, 
    *  runs.purge), so the run is read until the keep's time, and each ends its computer at once. A follow-up ends the
    *  watch: the run is a claim's again. */
   const watchForCancel = (claim: Pick<Claim, "runId" | "epoch" | "startedAt">, leftMs: number): void => {
+    if (leftMs <= 0) return;
     const last = Date.now() + leftMs;
     const look = async (): Promise<void> => {
       const read = await store.runs.get(claim.runId).then((run) => ({ run }), () => undefined);

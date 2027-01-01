@@ -209,6 +209,10 @@ export const EXEC_OUTPUT_MAX = 16 * 1024 * 1024;
 
 /** A run's folder: every path is relative to its root. */
 export interface Workspace {
+  readonly lastPack?: true;
+  readonly packIncomplete?: boolean;
+  /** A contiguous byte range for downloads, on a backend that can serve it in one request. */
+  readStream?(path: string, offset: number, length: number): AsyncGenerator<Uint8Array>;
   /** The bytes of file `path`, or `length` of them from `offset` (a range past the end gives what is there). `signal`, the
    *  caller's (a tool call's): a read that waits for others (pieced.ts) is let go when it aborts. */
   read(path: string, range?: { readonly offset?: number; readonly length?: number; readonly signal?: AbortSignal }): Promise<Uint8Array>;

@@ -3,7 +3,8 @@ import { test } from "node:test";
 import { setImmediate as drain } from "node:timers/promises";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { ROOT_CONVERSATION_ID } from "@earendil-works/pi-durable";
-import { Gate } from "../dist/runner/loop.js";
+import { KINDS } from "../dist/runner/journal-kinds.js";
+import { Gate, writesEntry } from "../dist/runner/loop.js";
 import { createReleaseWindow } from "../dist/runner/loop/release.js";
 
 function fixture(t) {
@@ -66,6 +67,24 @@ function fixture(t) {
   }
   return { start, fire, on, gate, state, timers, events, warnings, entries };
 }
+
+test("a message's row let in while its runner closes takes the message, and no other row a sealed journal lets in does more than land", async () => {
+  const staged = [];
+  const gate = new Gate({ stage: (one) => staged.push(one), commit: async (batches) => ({ stored: batches.length }) });
+  const write = (id, kind) => gate.journal.commit([[{ type: "entry", value: { id, kind, data: {} } }]]);
+  const closed = new Error("its runner closes");
+  const [taken, parked] = [gate.expect(writesEntry(KINDS.message), { take: [7] }), gate.expect(writesEntry(KINDS.releaseCut), { run: { state: "parked" } })];
+  const failed = Promise.all([assert.rejects(taken, closed), assert.rejects(parked, closed)]);
+  gate.seal(closed);
+  await failed;
+  await assert.rejects(write(1, KINDS.message), closed, "a sealed journal takes no row");
+  await gate.through(async () => {
+    await write(2, KINDS.releaseCut);
+    await write(3, KINDS.message);
+    await write(4, KINDS.message);
+  });
+  assert.deepEqual(staged, [{ take: [{ command: 7, effect: 3 }] }]);
+});
 
 test("an empty release neither arms a timer nor reads the margin", async t => {
   const c = fixture(t);

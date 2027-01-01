@@ -66,6 +66,35 @@ for (const [what, patch, opens] of [
   });
 }
 
+/** What a lead's message to this run is fired by (team.ts). */
+const LED = { kind: "message_run", run_id: RUN, input: { content: "Once more." }, team: { from: "lead" } };
+const NO_COMPUTER = { ...BROKE_OFF, byItself: true, noComputer: true };
+for (const [what, patch, opens] of [
+  ["no computer could be started for", NO_COMPUTER, true],
+  ["no computer could be started for, and that is left to its wakes too", { ...NO_COMPUTER, brokeOff: true }, true],
+  ["broke off for another reason", { ...BROKE_OFF, byItself: true, brokeOff: true }, false],
+  ["says nothing of it", BROKE_OFF, false],
+  ["has a mark that is no mark", { ...NO_COMPUTER, noComputer: "yes" }, false],
+  ["was cancelled", { ...NO_COMPUTER, ...CANCELLED }, false],
+]) {
+  test(`a worker's turn that ${what}: its lead's message ${opens ? "opens it" : "leaves it"}`, async (t) => {
+    const { end, own, state } = await turnOver(t);
+    await end(patch);
+    const before = await state();
+    assert.equal(await own("led", LED), opens);
+    assert.equal(await state(), opens ? "running" : before);
+  });
+}
+
+test("a worker that rests for want of a computer is opened by a message of its own lead alone, and by none once a person stopped it", async (t) => {
+  const { store, end, own } = await turnOver(t);
+  await end(NO_COMPUTER);
+  assert.equal(await own("other", { ...LED, run_id: "run-2" }), false);
+  assert.equal(await own("own"), false, "its own wake opens no end that is not left to its wakes");
+  assert.equal(await store.runs.stopKeyWait(RUN, {}, 0), true);
+  assert.equal(await own("led", LED), false);
+});
+
 test("a marked end is opened by a wake of that run alone: by no other trigger, and by none once the run was asked to stop", async (t) => {
   const { end, own } = await turnOver(t);
   await end(MARKED);
@@ -189,6 +218,13 @@ for (const mark of [undefined, false, "yes"]) test(`a run paused idle whose paus
   const { store, sends } = await pausedIdle(t, mark);
   assert.equal(await sends(), false);
   assert.equal(await freed(store), false, "it is not asked for again until the run moves");
+});
+
+test("a run paused idle that its own wakes may open is not opened by its lead's message", async (t) => {
+  const { store } = await pausedIdle(t, true);
+  const { agentId } = await store.runs.get(RUN);
+  await store.triggers.create({ id: "led", agentId, name: "led", enabled: true, source: { kind: "schedule", at: new Date(T0 + 5_000).toISOString() }, target: LED, nextAt: T0 + 5_000, catchupWindowS: 3_600 });
+  assert.equal(await store.triggers.opensEnd("led", RUN), false);
 });
 
 for (const kind of ["stop", "cancel", "steer"]) test(`a run paused idle with a ${kind} waiting takes no wake of its own`, async (t) => {

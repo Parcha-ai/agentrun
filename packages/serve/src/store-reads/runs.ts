@@ -16,6 +16,8 @@ export type RevisionKind = "agentic" | "workflow";
 /** The run state the v2 API serves, as the old store kept it: a non-terminal run is 'running' (the live view refines its
  *  status); an escalated run finished its work and waits for a person. */
 export type RunReadState = "running" | "completed" | "failed" | "stopped" | "escalated";
+/** Whose archive holds an archived run: the run alone, its agent alone, or both. */
+export type ArchivedWith = "run" | "agent" | "both";
 
 /** A run as the list and the read answer it (the old RunRow): an unset optional field is absent, never null. */
 export interface RunRowView {
@@ -37,6 +39,7 @@ export interface RunRowView {
   readonly costBasis: CostBasis;
   readonly summary?: string;
   readonly archivedAt?: string;
+  readonly archivedWith?: ArchivedWith;
   readonly importedFrom?: ImportedFrom;
 }
 
@@ -78,6 +81,13 @@ export function costOfRun(run: Pick<RunRow, "costUsd" | "metrics">): number | nu
  *  (the booked-so-far spend for a run not ended, else costOfRun). */
 function viewOf(run: RunRow, agentArchivedAt: number | null, kind: RevisionKind, state: RunReadState, cost: number | null, basis: CostBasis | undefined): RunRowView {
   const archivedAt = run.archivedAt ?? agentArchivedAt;
+  const archivedWith: ArchivedWith | undefined = run.archivedAt !== null && agentArchivedAt !== null
+    ? "both"
+    : run.archivedAt !== null
+      ? "run"
+      : agentArchivedAt !== null
+        ? "agent"
+        : undefined;
   // A run that reads running has no end to show: a person's stop keeps its time and words in the store, for its reopen
   // to clear, and the run is not over.
   const over = state !== "running";
@@ -94,6 +104,7 @@ function viewOf(run: RunRow, agentArchivedAt: number | null, kind: RevisionKind,
     costBasis: basis ?? storedBasisOf(over ? run.metrics : undefined, cost ?? run.costAtMostUsd),
     ...(over && run.summary !== null ? { summary: run.summary } : {}),
     ...(archivedAt !== null ? { archivedAt: isoOf(archivedAt) } : {}),
+    ...(archivedWith !== undefined ? { archivedWith } : {}),
     ...(run.importedFrom !== null ? { importedFrom: { source: run.importedFrom.source, session: run.importedFrom.session } } : {}),
   };
 }
