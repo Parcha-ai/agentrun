@@ -28,7 +28,7 @@ import { onPostgres, raw, serverStoreOnTarget } from "./store-target.mjs";
 import { personText } from "./fixtures/faux-model.mjs";
 import { fauxTable } from "./fixtures/faux-table.mjs";
 import { runEntries } from "./goes-on-support.mjs";
-import { agent, follow, scratch, serve, withEnv } from "./support.mjs";
+import { agent, follow, scratch, serve, withEnv, wholeLines } from "./support.mjs";
 import { mintSecret } from "../dist/standard-webhooks.js";
 import { openStore } from "../dist/store/index.js";
 import { TOLD_AT_NEXT_OPENING } from "../dist/store/store.js";
@@ -109,7 +109,7 @@ async function teamed(t, { env = {}, options: more = {}, agents: own = {} } = {}
     stands: (name, state) => until(async () => (await one.state(name)) === state, 60_000, `${name} ${state}`),
     /** The person's messages of run `run`, as its timeline shows them. */
     messages: async (run) => (await api("GET", `/runs/${run}/timeline`)).body.rows.filter(isMessageRow).map((row) => row.text ?? row.summary),
-    log: () => readFileSync(log, "utf8").split("\n").filter(Boolean).map(JSON.parse),
+    log: () => wholeLines(readFileSync(log, "utf8")).map(JSON.parse),
     say: async (content, run = lead) => {
       const sent = await api("POST", `/runs/${run}/messages`, { content });
       assert.equal(sent.status, 202, JSON.stringify(sent.body));

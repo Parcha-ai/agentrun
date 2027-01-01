@@ -10,6 +10,7 @@
 // The pi spec (adapter-run-spec.ts) through specFor, the CLI spec (cli-run-spec.ts) through the runner on Codex's
 // stand-in; the computer is --faux's desktop through the runner's one composer (computerDepsFrom), whose screen.shot is
 // a grey screen. Loopback only: no provider, no key.
+import { wholeLines } from "./whole-lines.mjs";
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
 import { cpSync, existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
@@ -224,7 +225,7 @@ async function codexCall(t, tool, args, settings, computer = FAUX_DESKTOP, compo
   assert.equal(homes.length, 1, `one CODEX_HOME for the run: ${JSON.stringify(homes)}`);
   const rollouts = readdirSync(join(homes[0], "sessions"), { recursive: true }).map(String).filter((path) => path.endsWith(".jsonl"));
   assert.ok(rollouts.length >= 1, "Codex recorded its session");
-  const record = () => readFileSync(join(homes[0], "sessions", rollouts[0]), "utf8").split("\n").filter(Boolean).map((line) => JSON.parse(line));
+  const record = () => wholeLines(readFileSync(join(homes[0], "sessions", rollouts[0]), "utf8")).map((line) => JSON.parse(line));
   const outputs = () => record().filter((line) => line.payload?.type === "function_call_output").map((line) => String(line.payload.output));
   const by = Date.now() + 15_000;
   while (!outputs().length && Date.now() < by) await new Promise((resolve) => setTimeout(resolve, 50));

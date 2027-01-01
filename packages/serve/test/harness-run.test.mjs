@@ -7,7 +7,7 @@ import { readFile, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
-import { agent, client, FAUX, follow, journalOf, runDir, scratch, serve, startInProcessRunner, withEnv, startServe } from "./support.mjs";
+import { agent, client, FAUX, follow, journalOf, runDir, scratch, serve, startInProcessRunner, withEnv, startServe, wholeLines } from "./support.mjs";
 import { KEY as MONID_KEY } from "./fixtures/faux-monid.mjs";
 import { CANARY as PARALLEL_CANARY } from "./fixtures/faux-parallel.mjs";
 import { LONG_ANSWER } from "./fixtures/faux-harness.mjs";
@@ -300,7 +300,7 @@ for (const harness of ["claude-agent", "codex"]) {
     const results = toolResults(rows);
     assert.equal(results.length, 1, JSON.stringify(results));
     assert.match(results[0][0], /"title":"Read by Parallel".*"via":"parallel"/s, "read through Parallel's extract");
-    const sent = (await readFile(calls, "utf8")).trim().split("\n").map((line) => JSON.parse(line));
+    const sent = wholeLines(await readFile(calls, "utf8")).map((line) => JSON.parse(line));
     assert.deepEqual(sent.map((call) => [call.path, call.authorized, call.urls]), [["/v1/extract", true, ["http://public.example/"]]], "on the key the server handed the run");
     assert.deepEqual(paidOf(data, run.body.run_id), [["paid:Parallel's extract", 0.001]], "the extract's fee, booked once on the run's one ledger, as on pi");
     assert.deepEqual(rows.filter((row) => row.kind === "phase" && row.tool_name === "web_fetch").map((row) => row.summary), ["Tool cost: parallel charged $0.0010 for web_fetch"]);
@@ -319,7 +319,7 @@ for (const harness of ["claude-agent", "codex"]) {
     const results = toolResults(rows);
     assert.equal(results.length, 1, JSON.stringify(results));
     assert.match(results[0][0], /\{"provider":"parallel","objective":"widgets delaware","queries":\["widgets delaware"\],"results":\[\{"url":"https:\/\/registry\.example\/widgets"/, "Parallel's results");
-    const sent = (await readFile(calls, "utf8")).trim().split("\n").map((line) => JSON.parse(line));
+    const sent = wholeLines(await readFile(calls, "utf8")).map((line) => JSON.parse(line));
     assert.deepEqual(sent.map((call) => [call.path, call.authorized, call.queries]), [["/v1/search", true, ["widgets delaware"]]], "on the key the server handed the run");
     assert.deepEqual(paidOf(data, run.body.run_id), [["paid:Parallel's search", 0.001]], "the search's fee, booked once on the run's one ledger, as on pi");
     assert.deepEqual(rows.filter((row) => row.kind === "phase" && row.tool_name === "web_search").map((row) => row.summary), ["Tool cost: parallel charged $0.0010 for web_search"]);
@@ -336,7 +336,7 @@ for (const harness of ["claude-agent", "codex"]) {
     const run = await api("POST", `/agents/monid-${harness}/runs`, { input: { content: "hi" } });
     assert.equal(run.status, 202, JSON.stringify(run.body));
     const { rows } = await follow(api, run.body.run_id, ["completed"], { deadlineMs: 55_000 });
-    const seen = (await readFile(log, "utf8")).trim().split("\n").map((line) => JSON.parse(line));
+    const seen = wholeLines(await readFile(log, "utf8")).map((line) => JSON.parse(line));
     assert.deepEqual(seen.filter((call) => call.path === "/v1/run").map((call) => [call.method, call.path, call.authorized]), [["POST", "/v1/run", true]], "sent once, on the key");
     assert.deepEqual(storeRecords(data, run.body.run_id, "faux.call").map((record) => record.data?.name), ["monid__faux__person__enrich"], "the harness's journal names the wire name");
     assert.deepEqual(rows.filter((r) => r.kind === "tool_use").map((r) => r.tool_name), ["monid:faux/person/enrich"], "the timeline shows the catalog name");

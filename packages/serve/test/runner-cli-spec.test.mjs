@@ -48,7 +48,7 @@ const { assertCliProcessStart, canonicalCliProcessStart, cliProcessStart, record
 /** The server's Archil settings (archil-settings.ts): their presence is Mode 2. */
 const ARCHIL_SETTINGS = { diskId: "dsk-0000000000000001", region: "aws-us-east-1", s3Url: "https://s3.green.us-east-1.aws.prod.archil.com" };
 const { fakeAnthropic } = await import("@parcha/agentrun-harness-claude/testing");
-const { linkHarnesses } = await import("./support.mjs");
+const { linkHarnesses, wholeLines } = await import("./support.mjs");
 const { sandboxForClaim } = await import("./workspace-fake-processes.mjs");
 const spec = await import("../dist/runner/cli-run-spec.js").catch(() => ({}));
 
@@ -307,7 +307,7 @@ async function captureStart(t, made, { row, pidOf, secrets = [], replacements = 
 }
 
 const tracedPid = async (path) => {
-  const first = (await readFile(path, "utf8").catch(() => "")).split("\n").find(Boolean);
+  const [first] = wholeLines(await readFile(path, "utf8").catch(() => ""));
   return first ? JSON.parse(first).pid : undefined;
 };
 

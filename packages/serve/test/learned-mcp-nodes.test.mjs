@@ -11,7 +11,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 import { startFakeMcp } from "./fixtures/fake-mcp-server.mjs";
-import { agent, call, clientOwnerSession, follow, retried, runRecordOf, scratch, serve as serveOf, withEnv } from "./support.mjs";
+import { agent, call, clientOwnerSession, follow, retried, runRecordOf, scratch, serve as serveOf, withEnv, wholeLines } from "./support.mjs";
 import { NODE_REQUESTS_ENV } from "./fixtures/faux-learned-node.mjs";
 import { fauxTable } from "./fixtures/faux-table.mjs";
 import { startFauxGateway } from "./fixtures/faux-gateway.mjs";
@@ -488,7 +488,7 @@ async function nodeServe(t, options = {}) {
   const file = join(await scratch(t), "node-requests.jsonl");
   withEnv(t, { AGENTRUN_SEAL_KEY: randomBytes(32).toString("base64"), [NODE_REQUESTS_ENV]: file });
   const server = await serveOf(t, { faux: FAUX_NODE, accounts: true, openSetup: true, ...options });
-  return { server, asked: () => (existsSync(file) ? readFileSync(file, "utf8").split("\n").filter(Boolean).length : 0) };
+  return { server, asked: () => (existsSync(file) ? wholeLines(readFileSync(file, "utf8")).length : 0) };
 }
 
 /** The run's ledger rows of the learned_workflow call's model requests: each runner.request booked under its label, and

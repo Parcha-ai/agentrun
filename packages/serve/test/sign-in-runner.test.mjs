@@ -14,7 +14,7 @@ import { test } from "node:test";
 import { browserToolsFor } from "@parcha/pi-browser";
 import { calls as vendorCalls } from "./fixtures/faux-vendor-api.mjs";
 import { storeOn } from "./store-helpers.mjs";
-import { withEnv } from "./support.mjs";
+import { withEnv, wholeLines } from "./support.mjs";
 
 const signIns = await import("../dist/sign-ins-store.js");
 const { pointerHash, saveSignIn } = signIns;
@@ -55,7 +55,7 @@ async function runner(t) {
   }
   /** The sign-in lines the faux browser logged since `from` (a line count), and the count now. */
   const signInLines = (from = 0) => {
-    const lines = readFileSync(log, "utf8").split("\n").filter(Boolean).map((line) => JSON.parse(line));
+    const lines = wholeLines(readFileSync(log, "utf8")).map((line) => JSON.parse(line));
     return { lines: lines.slice(from).filter((line) => line.op === "sign-in"), count: lines.length };
   };
   /** Binds the browser tool for `run` as the runner's host does: its store, its claim, the seal key, on `vendor`. */
@@ -209,10 +209,10 @@ test("bound through a host whose lifecycle is the adapter loop's hostLifecycle()
   mkdirSync(join(root, "work"), { recursive: true });
   const env = { [FAUX_ENV]: "faux", [FAUX_BROWSER_ENV]: FAUX_BROWSER, [TOOL_PLANE_ENV]: JSON.stringify({ browser: "browserbase" }) };
   const host = { where: { root, work: join(root, "work"), ref: { id: "run-a" } }, env, redact: heldRedactor(secretRedactor(runnerSecrets(env))), install() {}, ...lifecycle.register, store: r.store, claim: r.claims["run-a"], sealKey: KEY };
-  const before = readFileSync(r.log, "utf8").split("\n").filter(Boolean).length;
+  const before = wholeLines(readFileSync(r.log, "utf8")).length;
   await TOOLS.browser.bind(host);
   assert.deepEqual([lifecycle.onConversation.length, lifecycle.beforeResume.length, lifecycle.beforeRelease.length], [1, 1, 1], "one of each, collected for the loop");
-  const read = readFileSync(r.log, "utf8").split("\n").filter(Boolean).slice(before).map((line) => JSON.parse(line)).filter((line) => line.op === "sign-in");
+  const read = wholeLines(readFileSync(r.log, "utf8")).slice(before).map((line) => JSON.parse(line)).filter((line) => line.op === "sign-in");
   assert.deepEqual(read, [{ op: "sign-in", provider: "browserbase", ref: r.refs.a, save: true, ref_in_env: false }], "the run's sign-in, read at bind, with no hook run yet");
   assert.deepEqual((await r.store.runs.get("run-a")).signInHanded, [pointerHash(r.refs.a)]);
 });

@@ -9,7 +9,7 @@ import { journalRecords } from "../dist/runner/journal-reader.js";
 import { fauxTable } from "./fixtures/faux-table.mjs";
 import { NOTE, read, serverOn, setIn } from "./run-wake-tool-support.mjs";
 import { serverStoreOnTarget } from "./store-target.mjs";
-import { agent, follow, scratch, withEnv } from "./support.mjs";
+import { agent, follow, scratch, withEnv, wholeLines } from "./support.mjs";
 import { until } from "./trigger-support.mjs";
 
 const FAUX = new URL("./fixtures/faux-wake-ask.mjs", import.meta.url).pathname;
@@ -33,7 +33,7 @@ async function start(t, harness, deny) {
   assert.equal(started.status, 202, JSON.stringify(started.body));
   const run = started.body.run_id;
   const stored = async () => (await store.triggers.list("sleeper")).filter((row) => row.target.run_id === run);
-  const records = async () => (await readFile(file, "utf8")).trim().split("\n").map((line) => JSON.parse(line));
+  const records = async () => wholeLines(await readFile(file, "utf8")).map((line) => JSON.parse(line));
   return { api, run, stored, records, store };
 }
 

@@ -13,7 +13,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { journalRecords } from "../dist/runner/journal-reader.js";
-import { agent, follow, scratch, serve, withEnv } from "./support.mjs";
+import { agent, follow, scratch, serve, withEnv, wholeLines } from "./support.mjs";
 import { fauxTable } from "./fixtures/faux-table.mjs";
 
 // What every budget note ends with (kernel BUDGET_NOT_A_REASON), spelled out.
@@ -84,7 +84,7 @@ test("pi: near its cap the model is told once, in the request it is sent, to fin
   const told = (await journalOf(store, runId)).filter((entry) => entry.kind === "agentrun.cap_wrapup").map((entry) => entry.data);
   assert.deepEqual(told.map((data) => [data.capUsd, data.nonePriced]), [[0.5, true]], JSON.stringify(told));
   assert.deepEqual([run.stopped_for, run.budget_refused_calls], [null, 0], "no wind-down at step 0");
-  const seen = readFileSync(calls, "utf8").trim().split("\n").map((line) => JSON.parse(line)).filter((call) => call.note);
+  const seen = wholeLines(readFileSync(calls, "utf8")).map((line) => JSON.parse(line)).filter((call) => call.note);
   assert.equal(seen.length, 1, "the model saw the note in one request");
   // The proxy places the note in the request's last user text, inside its reminder: the words between the tags are the
   // label, then the row's, which the row says once labelled.
@@ -113,7 +113,7 @@ test("pi on a large cap: the note tells the model what is left no later than its
   const timeline = (await api("GET", `/runs/${runId}/timeline`)).body.rows;
   const refused = timeline.filter((row) => row.kind === "tool_result" && `${row.text ?? ""} ${row.summary ?? ""}`.includes("Budget nearly spent"));
   assert.ok(refused.length <= 1, `no write refused after the note: ${JSON.stringify(refused.map((row) => row.summary))}`);
-  const seen = readFileSync(calls, "utf8").trim().split("\n").map((line) => JSON.parse(line)).filter((call) => call.note);
+  const seen = wholeLines(readFileSync(calls, "utf8")).map((line) => JSON.parse(line)).filter((call) => call.note);
   assert.equal(seen.length, 1, "the model saw the note in one request");
   // Told to finish once priced requests came in: a wind-down, its entry unmarked.
   const told = (await journalOf(store, runId)).filter((entry) => entry.kind === "agentrun.cap_wrapup").map((entry) => entry.data);
@@ -130,7 +130,7 @@ test("pi: the final-answer request that carries the note is the run's last: no f
   const runId = (await api("POST", "/agents/wrap-last/runs", { input: { content: "go" }, max_cost_usd: 0.5 })).body.run_id;
   await follow(api, runId, ["completed", "failed", "input_required"], { deadlineMs: 150_000 });
   assert.equal((await api("GET", `/runs/${runId}`)).body.status, "completed");
-  const requests = () => readFileSync(calls, "utf8").trim().split("\n").map((line) => JSON.parse(line));
+  const requests = () => wholeLines(readFileSync(calls, "utf8")).map((line) => JSON.parse(line));
   const answered = requests();
   assert.ok(answered.at(-1).note, "the run's last request carried the note: its answer ended the turn");
   // Live: whatever would follow the answer (a queued steer runs one more request after a request with no tool call,

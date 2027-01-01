@@ -11,6 +11,7 @@
 // nobody held. A reopen books the charge it made once. Beside it, what the let-go holds (browserHolds): a session the
 // run's custody still holds, by its id, and every session of a tag whose create's answer was lost, and a session whose
 // create is still in flight is left to it; another run's session and a later epoch's are never touched.
+import { wholeLines } from "./whole-lines.mjs";
 import assert from "node:assert/strict";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -104,7 +105,7 @@ async function unheldRun(t, { script, gate, launch = LAUNCH, listed = "" }) {
     createLoop: createDispatchLoop({ launchOf: (runId) => store.runs.launch(runId), resolve: (name, given) => (name === "pi" ? createAdapterLoop((claim, run) => adapterRunSpecFromLaunch(given, run, deps, claim)) : undefined) }),
   });
   /** The faux vendor's log lines. */
-  const ops = () => readFileSync(log, "utf8").split("\n").filter(Boolean).map((line) => JSON.parse(line));
+  const ops = () => wholeLines(readFileSync(log, "utf8")).map((line) => JSON.parse(line));
   /** The unheld session, once made: its id, and the session it came with (the run's own). */
   const unheld = () => until(() => ops().find((op) => op.op === "unheld-made"), "the unheld session is made");
   /** The run's journal at `epoch`, read as `state`. */

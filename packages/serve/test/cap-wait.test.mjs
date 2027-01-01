@@ -14,14 +14,13 @@
 // - a running run's listed spend is what it spent, never a hold (metrics.ts bookedListSpend).
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
-import { readFileSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
 import * as metrics from "../dist/runner/metrics.js";
 import { KEY } from "./fixtures/faux-monid.mjs";
 import { fauxTable } from "./fixtures/faux-table.mjs";
-import { NO_WEB, agent, follow, journalOf, scratch, serve, withEnv } from "./support.mjs";
+import { NO_WEB, agent, follow, journalOf, jsonLines, scratch, serve, withEnv, wholeLines } from "./support.mjs";
 
 const FAUX_HARNESS = new URL("./fixtures/faux-harness.mjs", import.meta.url).pathname;
 const SONNET = new URL("./fixtures/faux-sonnet55.mjs", import.meta.url).pathname;
@@ -78,14 +77,8 @@ async function setup(t, { faux = FAUX_CAP_WAIT, monid = false, charge = "0.02" }
     ...(monid ? { MONID_API_KEY: KEY, AGENTRUN_TEST_FAUX_MONID_CALLS: monidLog, AGENTRUN_TEST_FAUX_MONID_DELAY_MS: "300", ...(charge ? { AGENTRUN_TEST_FAUX_MONID_CHARGE: charge } : {}) } : {}),
   }, ["AGENT_MODEL_STRONG", "AGENT_MODEL_FAST", "AGENTRUN_TEST_FAUX_MONID_CHARGE"]);
   const server = await serve(t, { faux, ...(monid ? { fauxMonid: FAUX_MONID } : {}) });
-  const lines = () => {
-    try {
-      return readFileSync(log, "utf8").split("\n").filter(Boolean).map((line) => JSON.parse(line));
-    } catch {
-      return [];
-    }
-  };
-  const monidCalls = async () => (await readFile(monidLog, "utf8").catch(() => "")).trim().split("\n").filter(Boolean).map((line) => JSON.parse(line)).filter((call) => call.path === "/v1/run").length;
+  const lines = () => jsonLines(log);
+  const monidCalls = async () => wholeLines(await readFile(monidLog, "utf8").catch(() => "")).map((line) => JSON.parse(line)).filter((call) => call.path === "/v1/run").length;
   const start = async (id, extra, content, maxCostUsd) => {
     const made = await server.api("POST", "/agents", agent(id, { approvals: "never", tool_settings: NO_WEB, ...extra }));
     assert.equal(made.status, 201, JSON.stringify(made.body));
@@ -201,7 +194,7 @@ test("claude-agent: a paid call never waits on the answer that asked for it, boo
   assert.equal(results.length, 1, JSON.stringify(results));
   assert.match(results[0], /spend_cap_reached: Not sent: this run has spent \$0 and holds \$0\.\d\d for steps still running, of its \$1\.20 cap, and the next step, monid:faux\/person\/lookup, could cost up to \$1 \([^)]+\)\. Raise the cap to at least \$1\.\d\d to continue\./, JSON.stringify(results));
   assert.equal(entries.filter((e) => e.kind === "runner.request" && String(e.data?.model).startsWith("paid:")).length, 0, "the call was never admitted");
-  assert.equal((await readFile(log, "utf8").catch(() => "")).trim().split("\n").filter(Boolean).map((line) => JSON.parse(line)).filter((call) => call.path === "/v1/run").length, 0, "the call was not made");
+  assert.equal(wholeLines(await readFile(log, "utf8").catch(() => "")).map((line) => JSON.parse(line)).filter((call) => call.path === "/v1/run").length, 0, "the call was not made");
   const peaks = admissions(entries);
   assert.ok(Math.max(...peaks) <= 1.2 + 1e-9, `never past the cap: ${Math.max(...peaks)}`);
 });

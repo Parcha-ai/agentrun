@@ -10,6 +10,7 @@ import { defineDoc, defineExtension, defineTask, ROOT_CONVERSATION_ID } from "@e
 import { chrome } from "./fixtures/faux-browser-tabs.mjs";
 import { fauxTable } from "./fixtures/faux-table.mjs";
 import { storeOn } from "./store-helpers.mjs";
+import { wholeLines } from "./whole-lines.mjs";
 import { FAUX_BROWSER_ENV } from "../dist/tools.js";
 import { FAUX_ENV } from "../dist/model.js";
 import { createAdapterLoop, hostLifecycle } from "../dist/runner/adapter-loop.js";
@@ -55,7 +56,7 @@ async function rig(t, { tabs = "1", cli = "codex", idle, hold = false, grants = 
     process.env.FAUX_BROWSER_RELEASE_HOLD = release;
     unblock = () => writeFileSync(release, "");
   }
-  const ops = (op) => readFileSync(log, "utf8").trim().split("\n").map((line) => JSON.parse(line)).filter((item) => item.op === op);
+  const ops = (op) => wholeLines(readFileSync(log, "utf8")).map((line) => JSON.parse(line)).filter((item) => item.op === op);
   const sealKey = Buffer.alloc(32, 7);
   for (const [name, value] of Object.entries({ BROWSERBASE_API_KEY: "fake-test-key", BROWSERBASE_PROJECT_ID: "fake-project" })) await putSealedKey(store, sealKey, name, value);
   const instructions = `Read, then hold a request until ${done} exists (signal ${busy}), then answer.`;

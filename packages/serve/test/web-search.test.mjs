@@ -24,7 +24,7 @@ import { TOOL_PLANE_ENV } from "../dist/tool-plane.js";
 import fakeParallel, { CANARY } from "./fixtures/faux-parallel.mjs";
 import fakeExa, { EXA_LIMIT_TEXT, resetFauxExa } from "./fixtures/faux-exa.mjs";
 import { network } from "./fixtures/fake-network.mjs";
-import { FAUX, follow, journalOf, PARALLEL_KEYLESS, paidBookings, paidCallsOf, runDir, scratch, serve, startedWithout, toolLedger, withEnv } from "./support.mjs";
+import { FAUX, follow, journalOf, PARALLEL_KEYLESS, paidBookings, paidCallsOf, runDir, scratch, serve, startedWithout, toolLedger, withEnv, wholeLines } from "./support.mjs";
 import { forgetHolds } from "../dist/web-holds.js";
 
 // Each case starts as on a server just started: no keyless hold a case before it met (web-holds.ts).
@@ -288,7 +288,7 @@ test("a capped pi run's search through Parallel that its cap cannot hold is refu
 async function calls(t, key) {
   const file = join(await scratch(t), "parallel.jsonl");
   withEnv(t, { ...(key ? { PARALLEL_API_KEY: CANARY } : {}), AGENTRUN_TEST_FAUX_PARALLEL_CALLS: file }, ["PARALLEL_API_KEY", MODE]);
-  return async () => (await readFile(file, "utf8").catch(() => "")).split("\n").filter(Boolean).map((line) => JSON.parse(line));
+  return async () => wholeLines(await readFile(file, "utf8").catch(() => "")).map((line) => JSON.parse(line));
 }
 
 test("Parallel picked with no Parallel key: web_search is missing in capabilities, an agent naming it saves with a warning, and its run starts without it, saying why", async (t) => {

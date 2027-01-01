@@ -10,7 +10,7 @@ import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import { PARALLEL_MODES } from "@parcha/agentrun-decisions";
 import { decisionsOf, jevRoute } from "../dist/decisions.js";
-import { flowAgent, follow, scratch, serve, storeRun, withEnv, startServe } from "./support.mjs";
+import { flowAgent, follow, scratch, serve, storeRun, withEnv, startServe, wholeLines } from "./support.mjs";
 import { schemaProblems } from "./schema-support.mjs";
 import { CANARY } from "./fixtures/faux-jev.mjs";
 import { CANARY as PARALLEL_CANARY } from "./fixtures/faux-parallel.mjs";
@@ -58,14 +58,14 @@ const QUESTION = "State of Delaware. Certificate of Incorporation of Example Wid
 async function withCanary(t) {
   const calls = join(await scratch(t), "jev-calls.jsonl");
   withEnv(t, { TYPESAFE_API_KEY: CANARY, AGENTRUN_TEST_FAUX_JEV_CALLS: calls }, KEYS);
-  return async () => (await readFile(calls, "utf8").catch(() => "")).split("\n").filter(Boolean).map((line) => JSON.parse(line));
+  return async () => wholeLines(await readFile(calls, "utf8").catch(() => "")).map((line) => JSON.parse(line));
 }
 
 /** A hosted Jev `route` through a gateway the fake Jev answers for, its operator key the canary: the calls sent. */
 async function withHosted(t, route) {
   const calls = join(await scratch(t), "jev-calls.jsonl");
   withEnv(t, { AGENTRUN_JEV_ROUTE: route, AGENTRUN_JEV_OPERATOR_KEY: CANARY, AGENT_MODEL_BASE_URL: "https://gateway.example/v1", AGENT_MODEL_API_KEY: OTHER_GATEWAY_KEY, AGENT_MODEL: "claude-sonnet-5-5", AGENTRUN_TEST_FAUX_JEV_CALLS: calls }, KEYS);
-  return async () => (await readFile(calls, "utf8").catch(() => "")).split("\n").filter(Boolean).map((line) => JSON.parse(line));
+  return async () => wholeLines(await readFile(calls, "utf8").catch(() => "")).map((line) => JSON.parse(line));
 }
 
 /** The decision keys `which` names as canaries, and a file for each fake's calls, for test `t`: what each fake was sent. */
@@ -76,7 +76,7 @@ async function withKeys(t, which) {
     ...(which.jev ? { TYPESAFE_API_KEY: CANARY } : {}), ...(which.parallel ? { PARALLEL_API_KEY: PARALLEL_CANARY } : {}),
     AGENTRUN_TEST_FAUX_JEV_CALLS: files.jev, AGENTRUN_TEST_FAUX_PARALLEL_CALLS: files.parallel,
   }, KEYS);
-  const read = async (file) => (await readFile(file, "utf8").catch(() => "")).split("\n").filter(Boolean).map((line) => JSON.parse(line));
+  const read = async (file) => wholeLines(await readFile(file, "utf8").catch(() => "")).map((line) => JSON.parse(line));
   return async () => ({ jev: await read(files.jev), parallel: await read(files.parallel) });
 }
 
@@ -265,7 +265,7 @@ async function jevOn(t, vars) {
     const runId = await startFlow(api, [judge], { schemaId: "Coi", path: "coi" });
     const { last } = await follow(api, runId, ["completed", "failed"]);
     const run = (await api("GET", `/runs/${runId}`)).body;
-    const sent = (await readFile(calls, "utf8").catch(() => "")).split("\n").filter(Boolean).map((line) => JSON.parse(line));
+    const sent = wholeLines(await readFile(calls, "utf8").catch(() => "")).map((line) => JSON.parse(line));
     return { status: last.status, error: run.error, sent: sent.map((c) => [c.path, c.authorized]) };
   };
   return { api, adapters, offer: decisions.providers.find((p) => p.id === "jev"), judged };

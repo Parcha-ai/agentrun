@@ -21,7 +21,7 @@ import { MODEL_KEYS, hostModel } from "../dist/model.js";
 import { providerFor } from "../dist/provider.js";
 import { savedIn, withSecrets } from "../dist/secrets.js";
 import { LISTING_KEYED } from "../dist/store/schema.js";
-import { agent, FAUX, follow, secretWritePath, serve, withEnv } from "./support.mjs";
+import { agent, FAUX, follow, secretWritePath, serve, withEnv, wholeLines } from "./support.mjs";
 
 secretWritePath(["GET", "PUT", "DELETE"], /^\/settings\/claude-login$/);
 secretWritePath(["POST"], /^\/settings\/claude-login\/(login|sign-out)$/);
@@ -92,7 +92,7 @@ if [ "$1 $2" = "auth status" ]; then cat '${answer}'; fi
   );
   const status = (said) => writeFileSync(answer, JSON.stringify(said));
   status(SIGNED_OUT);
-  const calls = () => (existsSync(record) ? readFileSync(record, "utf8").trim().split("\n").filter(Boolean).map((line) => JSON.parse(line)) : []);
+  const calls = () => (existsSync(record) ? wholeLines(readFileSync(record, "utf8")).map((line) => JSON.parse(line)) : []);
   return { cli, status, calls };
 }
 
@@ -561,7 +561,7 @@ fi
       }
     }
   });
-  const calls = () => (existsSync(record) ? readFileSync(record, "utf8").trim().split("\n").filter(Boolean).map((line) => JSON.parse(line)) : []);
+  const calls = () => (existsSync(record) ? wholeLines(readFileSync(record, "utf8")).map((line) => JSON.parse(line)) : []);
   t.after(() => writeFileSync(released, ""));
   return { cli, calls, pids, ended, holding, stopping, mode: (next) => writeFileSync(modeFile, next), release: () => writeFileSync(released, "") };
 }

@@ -14,7 +14,7 @@ import { wakeAtPause } from "./goes-on-support.mjs";
 // Named so the Postgres job runs this file too (scripts/test-pg-files.mjs).
 import {} from "./store-target.mjs";
 import { AS_CODEX, lost, onRunners, pause, SUBJECTS, talking, until, wordsIn } from "./stop-after-message-support.mjs";
-import { agent, scratch } from "./support.mjs";
+import { agent, scratch, wholeLines } from "./support.mjs";
 import { quickClock } from "./trigger-support.mjs";
 
 const SETS = { action: "set", reason: "Look again.", in_s: 36_000 };
@@ -56,7 +56,7 @@ export default async function reply({ messages }, faux) {
 `);
   lets.told = async () => { for (const words of ["say 2", "say 9"]) await (lets[words] ? rm(join(dir, `holds ${words}`), { force: true }) : writeFile(join(dir, `holds ${words}`), "")); };
   await lets.told();
-  const all = () => readFileSync(asked, "utf8").split("\n").slice(0, -1).map((line) => JSON.parse(line));
+  const all = () => wholeLines(readFileSync(asked, "utf8")).map((line) => JSON.parse(line));
   return { faux, all, bodies: async () => all() };
 }
 

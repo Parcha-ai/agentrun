@@ -16,7 +16,7 @@ import { savedOnRelease } from "../dist/tools.js";
 import { openapiDocument } from "../dist/openapi.js";
 import { calls as bbCalls, contexts, KEY as BB_KEY } from "./fixtures/faux-browserbase-check.mjs";
 import { KEY as KERNEL_KEY } from "./fixtures/faux-kernel-check.mjs";
-import { agent, follow, runDir, scratch, serve, storeRun, withEnv } from "./support.mjs";
+import { agent, follow, runDir, scratch, serve, storeRun, withEnv, wholeLines } from "./support.mjs";
 import { saveSignIn, signInsOverStore, vendorOf } from "../dist/sign-ins-store.js";
 import { agentWithRevision, storeOn } from "./store-helpers.mjs";
 
@@ -91,7 +91,7 @@ test("through the API: an agent's first run holds the sign-in and saves; one sta
   for (const id of ["alpha", "beta"]) assert.equal((await api("POST", "/agents", agent(id, { instructions: "Browse.", tools: ["browser"] }))).status, 201);
   assert.deepEqual((await api("GET", "/agents/alpha")).body.sign_ins, []);
   const made = bbCalls.length;
-  const lines = async () => (await readFile(log, "utf8").catch(() => "")).trim().split("\n").filter(Boolean).map((line) => JSON.parse(line));
+  const lines = async () => wholeLines(await readFile(log, "utf8").catch(() => "")).map((line) => JSON.parse(line));
   const start = async (id, content) => {
     const started = await api("POST", `/agents/${id}/runs`, { input: { content } });
     assert.equal(started.status, 202, JSON.stringify(started.body));
@@ -198,7 +198,7 @@ test("a Kernel saving run whose session is refused in words that name its profil
   const started = await api("POST", "/agents/alpha/runs", { input: { content: "Browse the example page." } });
   assert.equal(started.status, 202, JSON.stringify(started.body));
   await follow(api, started.body.run_id, ["completed", "failed"], { deadlineMs: 60_000 });
-  const handed = (await readFile(log, "utf8")).trim().split("\n").map((line) => JSON.parse(line)).find((op) => op.op === "sign-in");
+  const handed = wholeLines(await readFile(log, "utf8")).map((line) => JSON.parse(line)).find((op) => op.op === "sign-in");
   assert.deepEqual([handed.provider, handed.save], ["kernel", true]);
   // What the model was given, as its run's own store keeps it (before anything this server serves is cut).
   const raw = await storeBytes(data);
@@ -256,7 +256,7 @@ test("a follow-up of a run that saved, opened while another run holds the lease,
   withEnv(t, { BROWSERBASE_API_KEY: BB_KEY, BROWSERBASE_PROJECT_ID: "proj-1", AGENTRUN_SEAL_KEY: randomBytes(32).toString("base64"), FAUX_BROWSER_LOG: log }, KEYS);
   const { api } = await serve(t, { fauxBrowser: FAUX_BROWSER, fauxBrowserbase: FAUX_BROWSERBASE });
   assert.equal((await api("POST", "/agents", agent("alpha", { instructions: "Browse.", tools: ["browser"] }))).status, 201);
-  const lines = async () => (await readFile(log, "utf8").catch(() => "")).trim().split("\n").filter(Boolean).map((line) => JSON.parse(line));
+  const lines = async () => wholeLines(await readFile(log, "utf8").catch(() => "")).map((line) => JSON.parse(line));
   const signIns = async () => (await api("GET", "/agents/alpha")).body.sign_ins;
   const first = (await api("POST", "/agents/alpha/runs", { input: { content: "Browse the example page." } })).body.run_id;
   const { after } = await follow(api, first, ["completed"]);
@@ -284,7 +284,7 @@ test("a run's end keeps its line in the agent store cut of its browser sign-in's
   assert.equal((await api("POST", "/agents", agent("alpha", { instructions: "Browse.", tools: ["browser"] }))).status, 201);
   const gate = join(dir, "gate");
   const runId = (await api("POST", "/agents/alpha/runs", { input: { content: `Browse the example page once ${gate} exists.` } })).body.run_id;
-  const opened = await until(async () => (await readFile(log, "utf8").catch(() => "")).trim().split("\n").filter(Boolean).map((line) => JSON.parse(line)), (ops) => ops.some((op) => op.op === "profile"));
+  const opened = await until(async () => wholeLines(await readFile(log, "utf8").catch(() => "")).map((line) => JSON.parse(line)), (ops) => ops.some((op) => op.op === "profile"));
   const { ref } = opened.find((op) => op.op === "sign-in");
   await writeFile(`${gate}.echo`, `I kept ${ref} for you.`);
   await writeFile(gate, "");
@@ -303,7 +303,7 @@ test("a follow-up handed a sign-in starts signed in and saves, though its run's 
   withEnv(t, { BROWSERBASE_API_KEY: BB_KEY, BROWSERBASE_PROJECT_ID: "proj-1", AGENTRUN_SEAL_KEY: randomBytes(32).toString("base64"), FAUX_BROWSER_LOG: log, AGENTRUN_TEST_FAUX_BROWSERBASE_CONTEXTS_DOWN: "1" }, KEYS);
   const { api } = await serve(t, { fauxBrowser: FAUX_BROWSER, fauxBrowserbase: FAUX_BROWSERBASE });
   assert.equal((await api("POST", "/agents", agent("alpha", { instructions: "Browse.", tools: ["browser"] }))).status, 201);
-  const lines = async () => (await readFile(log, "utf8").catch(() => "")).trim().split("\n").filter(Boolean).map((line) => JSON.parse(line));
+  const lines = async () => wholeLines(await readFile(log, "utf8").catch(() => "")).map((line) => JSON.parse(line));
   // Browserbase makes no context: the first launch is handed none, and browses signed out.
   const runId = (await api("POST", "/agents/alpha/runs", { input: { content: "Browse the example page." } })).body.run_id;
   const { after } = await follow(api, runId, ["completed"]);
@@ -330,7 +330,7 @@ test("a run still going whose browser sign-in the next server cannot read (its s
   assert.equal((await first.api("POST", "/agents", agent("alpha", { instructions: "Browse.", tools: ["browser"] }))).status, 201);
   const gate = join(dir, "gate");
   const runId = (await first.api("POST", "/agents/alpha/runs", { input: { content: `Browse the example page once ${gate} exists.` } })).body.run_id;
-  const opened = await until(async () => (await readFile(log, "utf8").catch(() => "")).trim().split("\n").filter(Boolean).map((line) => JSON.parse(line)), (ops) => ops.some((op) => op.op === "profile"));
+  const opened = await until(async () => wholeLines(await readFile(log, "utf8").catch(() => "")).map((line) => JSON.parse(line)), (ops) => ops.some((op) => op.op === "profile"));
   const { ref } = opened.find((op) => op.op === "sign-in");
   await first.stop();
   // The sign-in's pointer no longer opens under this server's seal key (sealed under another key: a store refuses a server
@@ -348,7 +348,7 @@ test("a run still going whose browser sign-in the next server cannot read (its s
     assert.ok(!shown.includes(ref), shown);
     assert.ok(!shown.includes("I kept"), shown);
   }
-  assert.equal((await readFile(log, "utf8")).trim().split("\n").map((line) => JSON.parse(line)).filter((op) => op.op === "vendor").length, 1, "never opened again");
+  assert.equal(wholeLines(await readFile(log, "utf8")).map((line) => JSON.parse(line)).filter((op) => op.op === "vendor").length, 1, "never opened again");
   assert.deepEqual((await api("GET", "/agents/alpha")).body.sign_ins.map((s) => s.state), ["unreadable"]);
 });
 
@@ -361,7 +361,7 @@ test("a run whose process went with its server, and whose browser sign-in the ne
   assert.equal((await first.api("POST", "/agents", agent("alpha", { instructions: "Browse.", tools: ["browser"] }))).status, 201);
   const gate1 = join(dir, "gate1");
   const runId = (await first.api("POST", "/agents/alpha/runs", { input: { content: `Browse the example page once ${gate1} exists.` } })).body.run_id;
-  const opened = await until(async () => (await readFile(log, "utf8").catch(() => "")).trim().split("\n").filter(Boolean).map((line) => JSON.parse(line)), (ops) => ops.some((op) => op.op === "profile"));
+  const opened = await until(async () => wholeLines(await readFile(log, "utf8").catch(() => "")).map((line) => JSON.parse(line)), (ops) => ops.some((op) => op.op === "profile"));
   const { ref } = opened.find((op) => op.op === "sign-in");
   // Turn 1 answers with the pointer into its store and finishes; turn 2 is running when the server stops.
   await writeFile(`${gate1}.echo`, `I kept ${ref} for you.`);
@@ -371,7 +371,7 @@ test("a run whose process went with its server, and whose browser sign-in the ne
   assert.equal((await first.api("POST", `/runs/${runId}/messages`, { content: "Go on." })).status, 202);
   await follow(first.api, runId, ["working"], { deadlineMs: 60_000 });
   // Turn 2's own browser is open before the server stops, so an open after it is the next server's.
-  const vendors = async () => (await readFile(log, "utf8")).trim().split("\n").filter(Boolean).map((line) => JSON.parse(line)).filter((op) => op.op === "vendor").length;
+  const vendors = async () => wholeLines(await readFile(log, "utf8")).map((line) => JSON.parse(line)).filter((op) => op.op === "vendor").length;
   const vendorsBefore = await until(vendors, (count) => count === 2);
   await first.stop();
   // The sign-in's pointer no longer opens under this server's seal key; keep the original sealed bytes to restore below.
@@ -414,7 +414,7 @@ test("a run whose runner is killed while its browser sign-in can't be read is no
   assert.equal((await api("POST", "/agents", agent("alpha", { instructions: "Browse.", tools: ["browser"] }))).status, 201);
   const pointer = `made-up-context-${randomBytes(8).toString("hex")}`;
   await saveSignIn(store, sealKey, { agentId: "alpha", provider: "browserbase", pointer });
-  const ops = async (name) => (await readFile(log, "utf8").catch(() => "")).trim().split("\n").filter(Boolean).map((line) => JSON.parse(line)).filter((op) => op.op === name);
+  const ops = async (name) => wholeLines(await readFile(log, "utf8").catch(() => "")).map((line) => JSON.parse(line)).filter((op) => op.op === name);
   // Turn 1 answers with the pointer, and a file of the run holds it; turn 2 is working, its browser open, at the kill.
   const gate = join(dir, "gate");
   await writeFile(`${gate}.echo`, `I kept ${pointer} for you.`);
@@ -481,7 +481,7 @@ test("after the agent's sign-in stops opening, a run that was never handed it (i
   const gate = join(dir, "gate");
   const runId = (await first.api("POST", "/agents/alpha/runs", { input: { content: `Browse the example page once ${gate} exists.` } })).body.run_id;
   // Its browser open (signed out: a session made with no profile), so its first message has landed.
-  await until(async () => (await readFile(log, "utf8")).trim().split("\n").map((line) => JSON.parse(line)), (ops) => ops.filter((op) => op.op === "vendor").length === 2 && ops.slice(ops.findLastIndex((op) => op.op === "vendor")).some((op) => op.op === "create"));
+  await until(async () => wholeLines(await readFile(log, "utf8")).map((line) => JSON.parse(line)), (ops) => ops.filter((op) => op.op === "vendor").length === 2 && ops.slice(ops.findLastIndex((op) => op.op === "vendor")).some((op) => op.op === "create"));
   await first.stop();
   await writeFile(gate, "");
   const { api } = await serve(t, { data, fauxBrowser: FAUX_BROWSER, fauxBrowserbase: FAUX_BROWSERBASE });
@@ -504,7 +504,7 @@ test("a launch that can't save that it was handed the sign-in hands none: the ru
   };
   const { api } = await serve(t, { fauxBrowser: FAUX_BROWSER, fauxBrowserbase: FAUX_BROWSERBASE, fauxVendorApi: FAUX_BROWSERBASE, failRunsUpdate });
   assert.equal((await api("POST", "/agents", agent("alpha", { instructions: "Browse.", tools: ["browser"] }))).status, 201);
-  const lines = async () => (await readFile(log, "utf8").catch(() => "")).trim().split("\n").filter(Boolean).map((line) => JSON.parse(line));
+  const lines = async () => wholeLines(await readFile(log, "utf8").catch(() => "")).map((line) => JSON.parse(line));
   // Its first launch gets no sign-in (Browserbase makes no context), so it was never handed one.
   const runId = (await api("POST", "/agents/alpha/runs", { input: { content: "Browse the example page." } })).body.run_id;
   const { after } = await follow(api, runId, ["completed"]);
@@ -528,7 +528,7 @@ async function forgottenAfterEnd(t, dir, log) {
   assert.equal((await first.api("POST", "/agents", agent("alpha", { instructions: "Browse.", tools: ["browser"] }))).status, 201);
   const gate = join(dir, "gate");
   const runId = (await first.api("POST", "/agents/alpha/runs", { input: { content: `Browse the example page once ${gate} exists.` } })).body.run_id;
-  const opened = await until(async () => (await readFile(log, "utf8").catch(() => "")).trim().split("\n").filter(Boolean).map((line) => JSON.parse(line)), (ops) => ops.some((op) => op.op === "profile"));
+  const opened = await until(async () => wholeLines(await readFile(log, "utf8").catch(() => "")).map((line) => JSON.parse(line)), (ops) => ops.some((op) => op.op === "profile"));
   const { ref } = opened.find((op) => op.op === "sign-in");
   await writeFile(`${gate}.echo`, `I kept ${ref} for you.`);
   await writeFile(gate, "");
@@ -565,9 +565,9 @@ test("a forgotten sign-in is never a sign-in: GET /agents/{id} lists none, nothi
   assert.equal((await api("GET", ["/agents/alpha", "home", "files", "sign-ins", "sign-ins.json"].join("/"))).status, 403);
   assert.equal((await api("DELETE", "/agents/alpha/sign-ins/default")).status, 404, "nothing to forget");
   // The next run is handed a new sign-in, never the forgotten one; and that one, forgotten, is kept beside it.
-  const mark = (await readFile(log, "utf8")).trim().split("\n").length;
+  const mark = wholeLines(await readFile(log, "utf8")).length;
   await follow(api, (await api("POST", "/agents/alpha/runs", { input: { content: "Browse the example page." } })).body.run_id, ["completed"], { deadlineMs: 60_000 });
-  const handed = (await readFile(log, "utf8")).trim().split("\n").slice(mark).map((line) => JSON.parse(line)).filter((op) => op.op === "sign-in").map((op) => op.ref);
+  const handed = wholeLines(await readFile(log, "utf8")).slice(mark).map((line) => JSON.parse(line)).filter((op) => op.op === "sign-in").map((op) => op.ref);
   assert.ok(handed.length === 1 && handed[0] !== ref, JSON.stringify(handed));
   assert.deepEqual((await api("GET", "/agents/alpha")).body.sign_ins.map((s) => s.key), ["default"]);
   await until(async () => (await api("GET", "/agents/alpha")).body.sign_ins, (list) => list[0]?.state === "ready");
@@ -585,7 +585,7 @@ test("a run still going handed several sign-ins whose agent's sign-ins are gone 
   assert.equal((await first.api("POST", "/agents", agent("alpha", { instructions: "Browse.", tools: ["browser"] }))).status, 201);
   const gate1 = join(dir, "gate1");
   const runId = (await first.api("POST", "/agents/alpha/runs", { input: { content: `Browse the example page once ${gate1} exists.` } })).body.run_id;
-  const opened = await until(async () => (await readFile(log, "utf8").catch(() => "")).trim().split("\n").filter(Boolean).map((line) => JSON.parse(line)), (ops) => ops.some((op) => op.op === "profile"));
+  const opened = await until(async () => wholeLines(await readFile(log, "utf8").catch(() => "")).map((line) => JSON.parse(line)), (ops) => ops.some((op) => op.op === "profile"));
   const { ref } = opened.find((op) => op.op === "sign-in");
   await writeFile(`${gate1}.echo`, `I kept ${ref} for you.`);
   await writeFile(gate1, "");

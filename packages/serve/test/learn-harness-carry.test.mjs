@@ -21,7 +21,7 @@ import { ANSWER, SEEN_ENV, gatewayAnswers, isJob, systemOfBody } from "./fixture
 import { startFauxGateway } from "./fixtures/faux-gateway.mjs";
 import { fauxTable } from "./fixtures/faux-table.mjs";
 import { CORRECTIONS_INTRO, ended, learner, learningAt, made, runnerKnowsLearn, sleep, started } from "./learn-support.mjs";
-import { scratch, serve, withEnv } from "./support.mjs";
+import { scratch, serve, withEnv, wholeLines } from "./support.mjs";
 
 const CARRY = new URL("./fixtures/faux-carry.mjs", import.meta.url).pathname;
 const ID = "carry";
@@ -45,12 +45,13 @@ async function world(t, harness, learning) {
   /** What the jobs since the last call were given: each line a CLI harness noted, and each job's request pi sent the
    *  gateway, as its instructions and tools. */
   const seen = () => {
-    let lines = [];
+    let text = "";
     try {
-      lines = readFileSync(file, "utf8").split("\n").filter(Boolean).map((line) => JSON.parse(line));
+      text = readFileSync(file, "utf8");
     } catch (error) {
       if (error.code !== "ENOENT") throw error;
     }
+    const lines = wholeLines(text).map((line) => JSON.parse(line));
     const fresh = lines.slice(read);
     read = lines.length;
     const sent = gateway.requests.slice(asked).filter(({ body }) => isJob(body)).map(({ body }) => ({ system: systemOfBody(body), tools: (body.tools ?? []).map((tool) => ({ name: tool.name ?? tool.function?.name ?? "", description: tool.description ?? tool.function?.description ?? "" })) }));

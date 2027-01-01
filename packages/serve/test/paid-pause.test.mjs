@@ -13,7 +13,7 @@ import { fileURLToPath } from "node:url";
 import { join } from "node:path";
 import { test } from "node:test";
 import { KEY } from "./fixtures/faux-monid.mjs";
-import { agent, follow, scratch, serve, withEnv } from "./support.mjs";
+import { agent, follow, scratch, serve, withEnv, wholeLines } from "./support.mjs";
 import { fauxTable } from "./fixtures/faux-table.mjs";
 import { stranger } from "./fixtures/stranger.mjs";
 
@@ -47,7 +47,7 @@ const ALLOWED = { [SEARCH]: { permission: "allow" } };
  *  requests cost $0.001 each, pi's faux model nothing) and any model request still held. */
 const WORDS = /^Not sent: this run has spent (?:\$[\d.]+|less than a cent)( and holds \$[\d.]+ for steps still running,)? of its \$0\.50 cap, and the next step, monid:faux\/person\/lookup, could cost up to \$1 \(the price monid listed for it when the agent was saved\)\. Raise the cap to at least \$1\.\d\d to continue\.$/;
 const view = async (api, runId) => (await api("GET", `/runs/${runId}`)).body;
-const monidRuns = async (log) => (await readFile(log, "utf8").catch(() => "")).trim().split("\n").filter(Boolean).map((line) => JSON.parse(line)).filter((call) => call.path === "/v1/run").length;
+const monidRuns = async (log) => wholeLines(await readFile(log, "utf8").catch(() => "")).map((line) => JSON.parse(line)).filter((call) => call.path === "/v1/run").length;
 
 for (const harness of ["pi", "claude-agent", "codex"]) {
   test(`${harness}: a paid call the cap refuses for room pauses the run, its result saying it was not sent; a raise sends it on and the model's next call is made, once`, { timeout: 120_000 }, async (t) => {

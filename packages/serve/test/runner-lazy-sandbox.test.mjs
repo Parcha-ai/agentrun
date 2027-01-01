@@ -5,6 +5,7 @@
 // run-adapters' faux harness) starts its own process before any sandbox is made. Through the runner, its store and the
 // spec builders the harnesses really use (adapter-run-spec.ts, cli-run-spec.ts); the sandbox is a loopback stand-in for
 // Docker's over the run's folder, and the model a script.
+import { wholeLines } from "./whole-lines.mjs";
 import assert from "node:assert/strict";
 import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -400,7 +401,7 @@ async function cliRun(t, launch, refuse = 0) {
   process.env.AGENTRUN_TEST_FAUX_HARNESS_OPENED = handed;
   t.after(() => (prior === undefined ? delete process.env.AGENTRUN_TEST_FAUX_HARNESS_OPENED : (process.env.AGENTRUN_TEST_FAUX_HARNESS_OPENED = prior)));
   /** The faux harness's opens filed so far: its process built with its options (faux-harness.mjs opened). */
-  const opens = () => (existsSync(handed) ? readFileSync(handed, "utf8").trim().split("\n").filter(Boolean).map((line) => JSON.parse(line)).filter((line) => line.harness).length : 0);
+  const opens = () => (existsSync(handed) ? wholeLines(readFileSync(handed, "utf8")).map((line) => JSON.parse(line)).filter((line) => line.harness).length : 0);
   run.docker.atCreate = opens;
   const env = { AGENT_MODEL_BASE_URL: `${gw.url}/v1`, AGENT_MODEL: "gpt-6.1-sol", AGENT_MODEL_API_KEY: fake("gateway"), AGENT_MODEL_PRICE: "1,2,0.5", AGENTRUN_HARNESS_TABLE: fauxTable(FAUX_HARNESS), NODE_TEST_CONTEXT: process.env.NODE_TEST_CONTEXT ?? "1", AGENTRUN_TEST_FAUX_HARNESS_OPENED: handed };
   const deps = { env, data: run.dir, journal: (claim) => run.store.journal(claim), store: run.store, sealKey: SEAL_KEY, routeOf: async () => assert.fail("a CLI run takes no pi route"), computerForClaim: claimComputer, computerDeps: run.computerDeps };

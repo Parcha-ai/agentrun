@@ -4,6 +4,7 @@
 // message's text, never the text. A test asserts how many requests each run made and prints the roles when it fails.
 // A run on an in-process runner has no process of its own: its requests are noted as the runner's process (pid-<pid>),
 // and a test tells its runs apart by when each request was noted (notedRequests, read between one run and the next).
+import { wholeLines } from "../whole-lines.mjs";
 import { appendFileSync, readFileSync } from "node:fs";
 import { basename } from "node:path";
 
@@ -31,7 +32,7 @@ export const notedRequests = (file) => {
   } catch {
     return [];
   }
-  return text.split("\n").filter(Boolean).map((line) => JSON.parse(line));
+  return wholeLines(text).map((line) => JSON.parse(line));
 };
 
 /** `requests` in a failure message: each one's roles and its last message's text length. */

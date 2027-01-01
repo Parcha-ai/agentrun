@@ -17,6 +17,7 @@ import { delimiter, dirname, join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { freePort } from "./fixtures/ports.mjs";
+import { wholeLines } from "./whole-lines.mjs";
 
 const LAUNCHER = fileURLToPath(new URL("../launcher/agentrun-serve", import.meta.url));
 const DOCKER = fileURLToPath(new URL("../docker/", import.meta.url));
@@ -179,7 +180,7 @@ async function launch(at, args, { stay = false, path = at.path, env: given = {} 
 
 /** What the attacker opened and read, one entry for each FIFO. */
 const attacks = (at) => (existsSync(join(at.dir, "attacks.log")) ? readFileSync(join(at.dir, "attacks.log"), "utf8") : "").split("\n").filter(Boolean).map((line) => JSON.parse(line));
-const stubs = (at) => (existsSync(at.stub) ? readFileSync(at.stub, "utf8") : "").split("\n").filter(Boolean).map((line) => JSON.parse(line));
+const stubs = (at) => wholeLines(existsSync(at.stub) ? readFileSync(at.stub, "utf8") : "").map((line) => JSON.parse(line));
 const programs = (at) =>
   (existsSync(at.programs) ? readFileSync(at.programs, "utf8") : "").split("\n").filter(Boolean).map((line) => {
     const [name, held, environ, args] = line.split("\t");

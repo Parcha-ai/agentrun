@@ -9,7 +9,7 @@ import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
 import { pdfPrograms, skipIfMissing } from "../../../scripts/test-program.mjs";
-import { flowAgent, follow, scratch, serve, withEnv } from "./support.mjs";
+import { flowAgent, follow, scratch, serve, withEnv, wholeLines } from "./support.mjs";
 
 const { RUNNER_LEASE_MS, RUNNER_POLL_MS } = await import("../dist/runner/runner.js");
 
@@ -60,7 +60,7 @@ async function fixture() {
   await writeFile(hold, "");
   const calls = join(dir, "calls.jsonl");
   const env = { TYPESAFE_API_KEY: STAND_IN, AGENTRUN_SMOKE_DECISION_HOLD: hold, AGENTRUN_SMOKE_DECISION_CALLS: calls, AGENTRUN_FAUX_SYSTEM_ONE_DELAY_MS: "300" };
-  const asked = async () => (await readFile(calls, "utf8").catch(() => "")).split("\n").filter(Boolean).length;
+  const asked = async () => wholeLines(await readFile(calls, "utf8").catch(() => "")).length;
   return { dir, docs, hold, env, asked, data: join(dir, "agents") };
 }
 

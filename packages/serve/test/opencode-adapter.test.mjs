@@ -1,6 +1,7 @@
 // The OpenCode adapter (src/harness-opencode) on the stand-in for `opencode serve` (fixtures/fake-opencode-serve.mjs), its model requests through the
 // session's real proxy to a scripted provider and its tool calls through the adapter's real MCP server. No network, no
 // OpenCode binary.
+import { wholeLines } from "./whole-lines.mjs";
 import assert from "node:assert/strict";
 import { channel } from "node:diagnostics_channel";
 import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
@@ -71,7 +72,7 @@ function adapter(script, extra = {}) {
     fetch: p.fetch,
     ...(extra.options ?? {}),
   });
-  const traced = () => readFileSync(trace, "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l));
+  const traced = () => wholeLines(readFileSync(trace, "utf8")).map((l) => JSON.parse(l));
   return { adapter: a, provider: p, traced, dir };
 }
 

@@ -14,7 +14,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { BACKGROUND_CONTEXT as ctx } from "@earendil-works/chord/context";
 import { atTestEnd, dropSchema, freshSchema, PG_URL } from "./store-target.mjs";
-import { builtConsole, call, cookieOf, follow, scratch, serve, withEnv } from "./support.mjs";
+import { builtConsole, call, cookieOf, follow, scratch, serve, withEnv, wholeLines } from "./support.mjs";
 
 const { journalRecords } = await import("../dist/runner/journal-reader.js");
 
@@ -61,7 +61,7 @@ async function asking(t, input, env = {}, hook = undefined, runner = {}, launch 
   const runId = started.body.run_id;
   const computer = async () => (await call(server.port, { path: `/v2/runs/${runId}/computer`, headers: { cookie } })).json;
   const records = () => journalRecords(server.store.readJournal(runId), ctx);
-  const ops = () => readFileSync(log, "utf8").split("\n").filter(Boolean).map((line) => JSON.parse(line));
+  const ops = () => wholeLines(readFileSync(log, "utf8")).map((line) => JSON.parse(line));
   return { server, runId, computer, records, ops };
 }
 

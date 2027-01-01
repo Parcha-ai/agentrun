@@ -35,6 +35,7 @@ import { keyRefusalsWriter } from "../dist/key-refusals.js";
 import { withoutFaux } from "../dist/model.js";
 import { runLine } from "../dist/print.js";
 import { bootSealKey } from "../dist/seal-key.js";
+import { wholeLines } from "./whole-lines.mjs";
 import { stranger } from "./fixtures/stranger.mjs";
 import { holdStore } from "./fixtures/sqlite-guard.mjs";
 
@@ -177,13 +178,15 @@ export function storeBytes(data) {
   return Buffer.concat(["store.sqlite", "store.sqlite-wal", "store.sqlite-shm"].map((name) => { try { return readFileSync(join(data, name)); } catch { return Buffer.alloc(0); } }));
 }
 
+export { wholeLines };
+
 /** The records of a log another process appends to (a line of JSON each, as the fake docker's): only its whole lines,
  *  each ended by its newline. A file just made and still empty, or a last line still being written, is read as the
  *  records before it, never parsed half. None when there is no file. */
 export function jsonLines(file) {
   if (!existsSync(file)) return [];
   const text = readFileSync(file, "utf8");
-  return text.slice(0, text.lastIndexOf("\n") + 1).split("\n").filter(Boolean).map((line) => JSON.parse(line));
+  return wholeLines(text).map((line) => JSON.parse(line));
 }
 
 /** Scratch directories, removed once this file's tests are done. node:test runs a test's after-hooks in the order they

@@ -18,7 +18,7 @@ import { Gate } from "../dist/runner/loop.js";
 import { runFolder } from "../dist/workspace/index.js";
 // Named so the Postgres job runs this file too (scripts/test-pg-files.mjs).
 import {} from "./store-target.mjs";
-import { scratch } from "./support.mjs";
+import { scratch, wholeLines } from "./support.mjs";
 import { AS_CODEX, claude, heldIn, HELPED, lost, lostAt, modelFor, onRunners, onWrite, pause, queuedPiTurn, settledOnce, storeOf, SUBJECTS, talking, TURN_OVER, until, wordsIn } from "./stop-after-message-support.mjs";
 
 /** The run's runner closes while the row of `words` is being written; the close ends once the row is in. Fulfilled as the row
@@ -307,7 +307,7 @@ export default function reply({ messages }, faux) {
   });
 }
 `);
-  return { faux: model, answers: () => writeFile(join(dir, "answers"), ""), bodies: async () => (await readFile(asked, "utf8")).split("\n").slice(0, -1).map((line) => JSON.parse(line)) };
+  return { faux: model, answers: () => writeFile(join(dir, "answers"), ""), bodies: async () => wholeLines(await readFile(asked, "utf8")).map((line) => JSON.parse(line)) };
 }
 
 /** pi at work on "drop 2", on runners of the test's own; its first turn set a wake. A command of it ends once it is told to

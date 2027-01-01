@@ -27,7 +27,7 @@ import { openSqliteStore } from "../dist/store/index.js";
 import { schemaProblems } from "./schema-support.mjs";
 import { KEY as MONID_KEY } from "./fixtures/faux-monid.mjs";
 import { REQUESTS_ENV, notedRequests, rolesOf } from "./fixtures/faux-requests.mjs";
-import { agent, call, cookieOf, follow, journalOf, retried, runDir, scratch, serve, startInProcessRunner, withEnv } from "./support.mjs";
+import { agent, call, cookieOf, follow, journalOf, retried, runDir, scratch, serve, startInProcessRunner, withEnv, wholeLines } from "./support.mjs";
 import { fauxTable } from "./fixtures/faux-table.mjs";
 
 const fixture = (name) => new URL(`./fixtures/${name}`, import.meta.url).pathname;
@@ -761,7 +761,7 @@ test("on pi, a monid endpoint's call at its default ask parks by its settings ke
   await pastApproval(api, runId, pending.id);
   await follow(api, runId, ["completed"], { deadlineMs: 55_000 });
   assert.match((await api("GET", `/runs/${runId}`)).body.result.final_answer, /"full_name":"Ada"/);
-  const seen = (await readFile(log, "utf8")).trim().split("\n").map((line) => JSON.parse(line));
+  const seen = wholeLines(await readFile(log, "utf8")).map((line) => JSON.parse(line));
   assert.deepEqual(seen.map((call) => call.path), ["/v1/inspect", "/v1/inspect", "/v1/run"], "the save's one read of its listing, then the approved call's price read again and the call once");
 });
 
@@ -1111,7 +1111,7 @@ test("a stop or a cancel cuts an approved paid call in flight: monid is asked on
   const server = await serve(t, { accounts: true, openSetup: true, fauxMonid: fixture("faux-monid.mjs") });
   const answer = await owner(server);
   const { api } = server;
-  const calls = async () => (await readFile(log, "utf8").catch(() => "")).trim().split("\n").filter(Boolean).map((line) => JSON.parse(line));
+  const calls = async () => wholeLines(await readFile(log, "utf8").catch(() => "")).map((line) => JSON.parse(line));
   for (const [end, said, decision] of [["stop", "stopped", "withdrawn"], ["cancel", "cancelled", "canceled"]]) {
     // A monid endpoint asks by default: the call parks; monid's /used then runs until its caller stops it, and bills what it used.
     assert.equal((await retried(api)("POST", "/agents", agent(`used-${end}`, { tools: ["monid:faux/used"] }))).status, 201);
