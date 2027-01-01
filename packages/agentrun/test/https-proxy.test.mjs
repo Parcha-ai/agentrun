@@ -186,7 +186,7 @@ test("connect downloads Python directly for a host in NO_PROXY", async t => {
   const env = { HTTPS_PROXY: `http://127.0.0.1:${portOf(proxy)}`, NO_PROXY: HOST };
   assert.equal(readFileSync(await download(env), "utf8"), "test runtime");
   await assert.rejects(download(env, HOST, "0".repeat(64)), {
-    message: `Could not download connector Python from ${HOST} directly (SHA-256 mismatch) — install Python 3.12 or newer on PATH to avoid the download.`,
+    message: `Could not download connector Python from ${HOST} directly (SHA-256 mismatch); install Python 3.12 or newer on PATH to avoid the download.`,
   });
   assert.deepEqual(seen, []);
 });
@@ -196,7 +196,7 @@ test("connect names the Python host, proxy route and PATH alternative on refusal
   const login = "sample:secret";
   const env = { https_proxy: `http://${login}@127.0.0.1:${portOf(proxy)}` };
   await assert.rejects(download(env, "refused.invalid"), {
-    message: "Could not download connector Python from refused.invalid through the proxy — install Python 3.12 or newer on PATH to avoid the download.",
+    message: "Could not download connector Python from refused.invalid through the proxy; install Python 3.12 or newer on PATH to avoid the download.",
   });
   assert.equal(seen.length, 1);
   assert.match(seen[0], /^CONNECT refused\.invalid:/);

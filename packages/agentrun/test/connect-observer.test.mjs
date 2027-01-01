@@ -162,3 +162,28 @@ test("connect passes proxy settings to the connector", () => {
   const { env } = observerCommand(["--origin", "https://example.invalid"], settings);
   for (const [name, value] of Object.entries(settings)) assert.equal(env[name], value);
 });
+
+test("connect-bootstrap passes lowercase proxy settings to pip on first use", async t => {
+  const out = await mkdtemp(join(tmpdir(), "connect-pip-"));
+  t.after(() => rm(out, { recursive: true, force: true }));
+  await stage(new URL("..", import.meta.url).pathname, out);
+  const script = `
+import json, runpy, sys
+from unittest.mock import patch
+
+sys.argv = sys.argv[1:]
+with patch("venv.EnvBuilder.create"), patch("subprocess.run", side_effect=SystemExit) as run:
+    try:
+        runpy.run_path(sys.argv[0], run_name="__main__")
+    except SystemExit:
+        pass
+    args, kwargs = run.call_args
+    assert "pip" in args[0] and "install" in args[0]
+    print(json.dumps([kwargs["env"].get(k) for k in ("https_proxy", "no_proxy")]))
+`;
+  const env = { PATH: process.env.PATH, https_proxy: "http://127.0.0.1:8080", no_proxy: "direct.invalid" };
+  const result = execFileSync("python3", ["-I", "-c", script, join(out, "lib/connect-bootstrap.py"),
+    join(out, "cache"), join(out, "connector/agentrun_connector"), join(out, "connector/requirements.txt")],
+    { env, encoding: "utf8" });
+  assert.deepEqual(JSON.parse(result), [env.https_proxy, env.no_proxy]);
+});

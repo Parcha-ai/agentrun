@@ -54,7 +54,7 @@ async function downloadPython({ env, digest, url, signal, get }) {
     // Only include our own details. A transport error can include the proxy's login.
     const detail = error instanceof DownloadError ? ` (${error.message})` : "";
     const route = proxied(url) ? "through the proxy" : "directly";
-    throw new Error(`Could not download connector Python from ${new URL(url).hostname} ${route}${detail} — install Python 3.12 or newer on PATH to avoid the download.`);
+    throw new Error(`Could not download connector Python from ${new URL(url).hostname} ${route}${detail}; install Python 3.12 or newer on PATH to avoid the download.`);
   } finally {
     restore();
   }
