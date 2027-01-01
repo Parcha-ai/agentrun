@@ -88,7 +88,7 @@ export interface RunReadsDeps {
  *  `folder_sync_failed`), the list says so and is not `complete`: asked before the folder is read and once more after,
  *  so a save that fails or lands while it is read never makes a list with files missing read as whole. Its message may
  *  name a file, so with `cut` it is cut as the names are, and left out where they are. */
-export async function listRunFiles(store: RunReadsStore, runId: string, deps: RunReadsDeps, cut: string | null = null): Promise<{ run_id: string; files: (FileView & { name?: string })[]; complete: boolean; truncated: boolean; folder_sync_failed?: Omit<FolderSyncFailed, "message"> & { message?: string } }> {
+export async function listRunFiles(store: RunReadsStore, runId: string, deps: RunReadsDeps, cut: string | null = null): Promise<{ run_id: string; note?: string; files: (FileView & { name?: string })[]; complete: boolean; truncated: boolean; folder_sync_failed?: Omit<FolderSyncFailed, "message"> & { message?: string } }> {
   if (cut !== null && cut !== "run") throw new ApiError("bad_request", `cut must be "run", not ${JSON.stringify(cut)}`);
   // Withheld (its browser sign-in this server can't read) refuses its files too, before any is read: a page it saved signed
   // in is what it saw (store-view's `unshown`), as the graph refuses and the base's filesShown did.
@@ -114,7 +114,7 @@ export async function listRunFiles(store: RunReadsStore, runId: string, deps: Ru
   files.sort((a, b) => a.path.localeCompare(b.path));
   const { files: listed, truncated } = fileListOf(files, deep);
   const lost = before ?? (await unsaved());
-  const state = (failed: Omit<FolderSyncFailed, "message"> & { message?: string } | undefined) => ({ complete: !incomplete && !lastPack && failed === undefined, truncated, ...(failed === undefined ? {} : { folder_sync_failed: failed }) });
+  const state = (failed: Omit<FolderSyncFailed, "message"> & { message?: string } | undefined) => ({ ...(lastPack ? { note: PACK_VIEW } : {}), complete: !incomplete && !lastPack && failed === undefined, truncated, ...(failed === undefined ? {} : { folder_sync_failed: failed }) });
   if (cut === null) return { run_id: runId, files: listed, ...state(lost) };
   // Once the run's end erased what its caller handed it (censusDigest), its cut no longer holds those values: its census
   // says where they sat in each file's text, never in a name, so no file is named (a grader counts them, as from a server

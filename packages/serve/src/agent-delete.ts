@@ -300,12 +300,16 @@ async function checkUsage(host: AgentDeleteHost, runs: string[]): Promise<void> 
  *  stays, AgentDeleteHost.forgetRun). */
 async function purgeOneOrRefuse(host: AgentDeleteHost, agentId: string, runId: string, purged: string, alone: boolean): Promise<void> {
   const marked = await drainPack(host.store.settings, runId);
-  await stopCommands(host.store, runId, "cancel");
-  const kept = await host.kept(runId);
-  await host.forgetRun(agentId, runId, alone).catch(async error => {
-    if (marked && error instanceof ApiError && error.code === "run_has_copies") await host.store.settings.removeIf(folderGoingKey(runId), true);
+  let kept: PurgeKept;
+  try {
+    await stopCommands(host.store, runId, "cancel");
+    kept = await host.kept(runId);
+    await host.forgetRun(agentId, runId, alone);
+  } catch (error) {
+    // The last check before removal (runCopies) changes the mark. Only undo preparation.
+    if (marked) await host.store.settings.removeIf(folderGoingKey(runId), true);
     throw error;
-  });
+  }
   await host.at?.("run_forgotten", runId);
   try {
     await host.store.runs.purge(runId, kept, host.apiOnly);

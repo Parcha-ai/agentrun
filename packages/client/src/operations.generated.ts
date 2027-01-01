@@ -1706,6 +1706,7 @@ export type RunFileList = {
   files: Array<RunFile>;
   complete: boolean;
   truncated: boolean;
+  note?: string;
   folder_sync_failed?: {
     reason: "timeout" | "computer_gone" | "failed";
     message?: string;

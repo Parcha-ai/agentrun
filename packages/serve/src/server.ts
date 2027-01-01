@@ -3694,18 +3694,9 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     },
     forgetRun: async (agentId: string, runId: string, alone: boolean, copiesToo = true) => {
       await keepPlace(store, runId);
-      // From here on its folder may be there in part: no start takes its files and no import copies them (earlier-run.ts
-      // folderGone). The copies are read after the mark (workspace/run-copies.ts).
-      const begun = copiesToo || await store.settings.get(folderGoingKey(runId)) !== undefined;
-      await store.settings.put(folderGoingKey(runId), true);
-      // Copied since the delete looked, or being copied now: its folder and its copies stay.
-      if (!copiesToo) await refuseCopied(store.settings, [runId]).catch(async (error: unknown) => {
-        if (!begun) await store.settings.remove(folderGoingKey(runId));
-        throw error;
-      });
       const again = alone ? RUN_AGAIN : AGAIN;
       let copies: Awaited<ReturnType<typeof runCopies>> = [];
-      await notYetWith(async () => { copies = await runCopies(store.settings, runId); }, undefined, again);
+      await notYetWith(async () => { copies = await runCopies(store.settings, runId, copiesToo); }, undefined, again);
       await requestEnd(store.settings, runId, "deleted");
       // Its own folder on a disk its launch named (the caller's disk, which stays): read from its launch record, which goes
       // with the run's rows after this, so a failure or a stop here leaves the record that names the disk for the next

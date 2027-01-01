@@ -56,6 +56,7 @@ import type { SignInReader } from "./run-view.js";
 import { folderGone, filesUnfinished, notAtRest } from "./earlier-run.js";
 import { holdsPlace } from "./given-place.js";
 import { previewImport } from "./workspace/import-preview.js";
+import { packRecorded } from "./workspace/packed-folder.js";
 import { importSources } from "./workspace/import-sources.js";
 import { withImportPage, copyAgentSources, copyAgentFolder, importedAgentId, importAgentKey, reserveImportAgent, type RunReason } from "./workspace/disk-import.js";
 import { ArchilClaimRefused } from "./workspace/archil-claim.js";
@@ -806,6 +807,7 @@ export function createArchilRoutes(options: ArchilRoutesOptions) {
         if (await holdsPlace(store, run)) return { kind: "for_good", reason: "holds_place" };
         const rest = await notAtRest(store, row);
         if (rest) return { kind: "for_now", reason: rest === "earlier_run_busy" ? "working" : "saving" };
+        if (await packRecorded(store.settings, run)) return unreadable;
         const launch = readLaunchBody((await store.runs.launch(run)).body);
         if (!launch) return unreadable;
         if (await filesUnfinished(store, run, launch)) return { kind: "for_now", reason: "saving" };

@@ -6977,6 +6977,11 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
     problems: { type: "array", items: PROBLEM, description: "`bad_request` from a write of a learned workflow draft only (its approval or restore): each check it fails, printable (never a secret).", "x-agentrun-serve": "learning/1" },
   },
   RunFileList: {
+    note: {
+      type: "string",
+      description: "Present while a turn is running and the list shows the last folder pack. With `note`, `complete` is false until the turn rests. Read the list again after that.",
+      "x-agentrun-serve": "folderpack/1",
+    },
     folder_sync_failed: {
       ...FOLDER_SYNC_FAILED,
       required: ["reason", "at"],
@@ -8047,9 +8052,9 @@ export function openapiDocument(capabilityOf: (operationId: string) => string | 
     query("cut", "`run`: each file also has its `name`, its path under the run's own cut (each value the cut holds and each secret shape replaced by `[redacted]` in place, as a cut read cuts a file's text), whatever its type. A run whose end erased what its caller handed it lists no `name`. A run whose cut can't be read is `403 forbidden`, as without `cut`. A server that doesn't know `cut` lists no `name`.", { type: "string", enum: ["run"] }),
   ];
   listFilesOp["x-agentrun-serve-changed"] = { ...(listFilesOp["x-agentrun-serve-changed"] as Json), parameters: "filecut/2" };
-  // A list of a run whose last save did not land is not whole, and says why (RunFileList.folder_sync_failed).
+  // A running turn can show a previous pack even when the last save succeeded.
   const fileList = ((doc.components as Json).schemas as Record<string, Json>).RunFileList as Json & { properties: Record<string, Json> };
-  fileList.properties.complete = { ...fileList.properties.complete, "x-agentrun-serve-note": "Here false where the last save of the run's folder did not land (`folder_sync_failed`): the list is what reached storage, and nothing more is on its way unless the run's next runner takes the same computer back. With `folder_sync_failed`, don't wait." };
+  fileList.properties.complete = { ...fileList.properties.complete, "x-agentrun-serve-note": "With `note`, the list shows the last folder pack and `complete` is false until the running turn rests. Read the list again after that. Also false when the last save did not land (`folder_sync_failed`). In that case the list shows what reached storage. Without `note`, don't wait for more files unless a later turn takes the same computer back." };
   // An agentic run's cancel is its end at once: the 202 reads `cancelled`, and no later end of its turn moves it.
   const cancel = (doc.paths["/runs/{run_id}/cancel"] as Json).post as Json;
   cancel.description = `${String(cancel.description).trimEnd()}\nHere an agentic run reads \`cancelled\` from the 202 on, \`final\` once it has stopped: a run's first terminal status is its last, so nothing its cut turn writes later (an answer, a cost over its cap) moves it. A workflow run reads \`cancelled\` once its workflow has stopped.\n`;
