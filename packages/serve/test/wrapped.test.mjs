@@ -70,7 +70,7 @@ test("GET /wrapped says a Cursor-only year's tokens are unknown, not zero: token
   t.after(() => rm(home, { recursive: true, force: true }));
   cursorChat(home, "/work/cursor-fixture", 1);
   const { api } = await serve(t, { sessionsHome: { home } });
-  const year = (await api("GET", "/wrapped")).body.year;
+  const year = 2026; // The fixture's chats are of 2026.
   const { status, body } = await api("GET", `/wrapped?year=${year}`);
   assert.equal(status, 200, JSON.stringify(body));
   assert.ok(body.requests > 0, JSON.stringify(body));
@@ -84,7 +84,7 @@ test("GET /wrapped says a Cursor-only year's time is unknown, not zero: time_unk
   t.after(() => rm(home, { recursive: true, force: true }));
   cursorChat(home, "/work/cursor-fixture", 1);
   const { api } = await serve(t, { sessionsHome: { home } });
-  const year = (await api("GET", "/wrapped")).body.year;
+  const year = 2026; // The fixture's chats are of 2026.
   const { status, body } = await api("GET", `/wrapped?year=${year}`);
   assert.equal(status, 200, JSON.stringify(body));
   assert.ok(body.requests > 0, JSON.stringify(body));
