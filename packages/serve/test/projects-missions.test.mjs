@@ -522,7 +522,7 @@ test("single-host --no-runner allows local projects while sharedStore and Archil
     AGENTRUN_SEAL_KEY: randomBytes(32).toString("base64"),
     AGENTRUN_ARCHIL_REGION: "aws-us-east-1",
     AGENTRUN_ARCHIL_S3_URL: "https://127.0.0.1:9",
-    ARCHIL_API_KEY: "stand-in",
+    ARCHIL_API_KEY: "fake-test-key",
   });
   await serverStoreOnTarget();
   const data = join(archilDir, "agents");
