@@ -5,6 +5,10 @@ import assert from "node:assert/strict";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
+import { readPackages } from "../dist/templates.js";
+import { grantedTools } from "../dist/tools.js";
+import { workflowIssues } from "../dist/workflow-run.js";
+import { standIn } from "./template-decision-support.mjs";
 import { scratch, serve, withEnv } from "./support.mjs";
 
 /** A gateway host (nothing listens there: no run here reaches it) whose model the catalog does not list, so it has no
@@ -71,7 +75,13 @@ function readerFlowTemplate(root, version = "0.1.0") {
   return join(root, "templates");
 }
 
-test("a workflow package that names no tools, its call node fetching a page: the plan of its update warns what the update warns, as the plan of its create warns what the create warns (no tool its tools leave out: a package naming none names them all)", { timeout: 60_000 }, async (t) => {
+async function checkListed(definition, name) {
+  const { issues, warnings } = await workflowIssues(definition.workflow, definition.tools);
+  assert.deepEqual(issues, [], name);
+  assert.deepEqual(warnings.filter((warning) => warning.includes("TOOL_NOT_LISTED")), [], name);
+}
+
+test("a workflow template lists its call tool on create and update, and a repeat apply is unchanged", { timeout: 60_000 }, async (t) => {
   const dir = await scratch(t);
   const { api } = await serve(t, { templates: readerFlowTemplate(dir), runner: false });
   const planned = await api("POST", "/templates/reader-flow/apply", { dry_run: true });
@@ -79,6 +89,12 @@ test("a workflow package that names no tools, its call node fetching a page: the
   const made = await api("POST", "/templates/reader-flow/apply", {});
   assert.equal(made.status, 201, JSON.stringify(made.body));
   assert.deepEqual(planned.body.plan.warnings, made.body.warnings, "the create");
+  const read = async () => (await api("GET", `/agents/${made.body.agent_id}`)).body.definition;
+  const definition = await read();
+  assert.deepEqual(definition.tools, ["web_fetch"]);
+  await checkListed(definition, "reader-flow");
+  const again = await api("POST", "/templates/reader-flow/apply", { agent_id: made.body.agent_id });
+  assert.equal(again.body.agent_change, "unchanged", JSON.stringify(again.body));
   readerFlowTemplate(dir, "0.2.0");
   const update = await api("POST", "/templates/reader-flow/apply", { agent_id: made.body.agent_id, dry_run: true });
   assert.equal(update.status, 200, JSON.stringify(update.body));
@@ -86,5 +102,29 @@ test("a workflow package that names no tools, its call node fetching a page: the
   const updated = await api("POST", "/templates/reader-flow/apply", { agent_id: made.body.agent_id });
   assert.equal(updated.status, 200, JSON.stringify(updated.body));
   assert.ok(!updated.body.warnings.some((one) => one.code === "TOOL_NOT_LISTED"), JSON.stringify(updated.body.warnings));
+  assert.deepEqual((await read()).tools, ["web_fetch"]);
   assert.deepEqual(update.body.plan.warnings, updated.body.warnings, "the update");
+});
+
+test("each bundled workflow agent lists the tools its calls use", async (t) => {
+  withEnv(t, { TYPESAFE_API_KEY: standIn(), OPENROUTER_API_KEY: standIn() });
+  const { api } = await serve(t, { runner: false });
+  const packages = readPackages().filter((pkg) => pkg.workflow);
+  assert.ok(packages.length);
+  for (const pkg of packages) {
+    const made = await api("POST", `/templates/${pkg.id}/apply`, {});
+    assert.equal(made.status, 201, JSON.stringify(made.body));
+    const { definition } = (await api("GET", `/agents/${made.body.agent_id}`)).body;
+    await checkListed(definition, pkg.name);
+  }
+});
+
+test("a workflow template grants its run exactly the tools its workflow grants", async (t) => {
+  const { api } = await serve(t, { templates: readerFlowTemplate(await scratch(t)), runner: false });
+  const made = await api("POST", "/templates/reader-flow/apply", {});
+  assert.equal(made.status, 201, JSON.stringify(made.body));
+  const { workflow, tools } = (await api("GET", `/agents/${made.body.agent_id}`)).body.definition;
+  const expected = await grantedTools({ kind: "workflow", workflow });
+  assert.deepEqual(expected, ["web_fetch"]);
+  assert.deepEqual(await grantedTools({ kind: "workflow", workflow, tools }), expected);
 });
