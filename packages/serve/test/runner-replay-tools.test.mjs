@@ -21,7 +21,8 @@ import { landWorkflows, startAt } from "./learned-workflow-seed-support.mjs";
 /** Who each run here was started for (run-caller.ts): one caller, so each run learns from the others. */
 const CALLER = "token:default";
 
-const { openSqliteStore, sealRunMcpAuth } = await import("../dist/store/index.js");
+import { serverStoreOnTarget } from "./store-target.mjs";
+const { openStore, sealRunMcpAuth } = await import("../dist/store/index.js");
 const { startRunner } = await import("../dist/runner/runner.js");
 const { createAdapterLoop } = await import("../dist/runner/adapter-loop.js");
 const { adapterRunSpecFromLaunch } = await import("../dist/runner/adapter-run-spec.js");
@@ -79,11 +80,12 @@ function captureLines(t) {
 
 /** An agent granted the fake server's add and delete_thing (per_run: every call needs the token a run is handed), that
  *  learned `tidy`; `prior` real runs of it before, each deleting a thing (`deletes` of the one its job names). */
-async function world(t, { prior = 5, deletes = (id) => id, tools = [ADD, DELETE] } = {}) {
+async function world(t, { prior = 5, deletes = (id) => id, tools = [ADD, DELETE], workflow = flow, learning = { serve_after: prior } } = {}) {
   const lines = captureLines(t);
   const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "runner-replay-tools-"));
-  const server = await openSqliteStore({ dataDir: dir, role: "server" });
-  const store = await openSqliteStore({ dataDir: dir, role: "runner" });
+  await serverStoreOnTarget();
+  const server = await openStore({ dataDir: dir, role: "server" });
+  const store = await openStore({ dataDir: dir, role: "runner" });
   const fake = await startFakeMcp({ token: TOKEN });
   // The agent's model: a job names its thing (`job <n>: delete <id>`); it deletes `deletes(id)` once, then says the sum.
   const gw = await startFauxGateway({
@@ -105,8 +107,8 @@ async function world(t, { prior = 5, deletes = (id) => id, tools = [ADD, DELETE]
     rmSync(dir, { recursive: true, force: true });
   });
   await server.mcp.put({ name: "fake", url: fake.url, auth: "per_run", tools, sealed: null });
-  await server.agents.create({ id: "agent-1", name: "Tidies" }, { id: "rev-1", kind: "agentic", body: { instructions: "Delete the thing, say the sum.", tools: ["mcp:fake/add", "mcp:fake/delete_thing"], toolSettings: { "mcp:fake/*": { permission: "allow" } }, learning: true } });
-  const seed = await landWorkflows(dir, "agent-1", FLOWS);
+  await server.agents.create({ id: "agent-1", name: "Tidies" }, { id: "rev-1", kind: "agentic", body: { instructions: "Delete the thing, say the sum.", tools: ["mcp:fake/add", "mcp:fake/delete_thing"], toolSettings: { "mcp:fake/*": { permission: "allow" } }, learning } });
+  const seed = await landWorkflows(server, "agent-1", [{ ...FLOWS[0], workflow }]);
   const handed = (id) => sealRunMcpAuth(SEAL_KEY, id, { fake: { headers: { authorization: `Bearer ${TOKEN}` }, origin: new URL(fake.url).origin } });
   const inputOf = (n, id) => ({ content: `job ${n}: delete ${id}, then say the sum ${n + n + 1}`, a: n, b: n + 1, id });
   const launchOf = (n, id, learning) => ({ input: inputOf(n, id), title: `job ${n}`, place: { mode: "runner" }, caller: CALLER, model: { provider: "anthropic", modelId: MODEL }, ...(learning ? { learning: startAt(learning) } : {}) });

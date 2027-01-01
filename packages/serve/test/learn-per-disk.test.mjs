@@ -184,6 +184,8 @@ test("a runner runs a named-disk launch with no seed, no # Learned section and n
   assert.deepEqual(readLaunchBody(stored).learning, learning, "a finished run's views read what its body says");
   const own = launchBody({ ...base, archilDisk: { diskId: "agent-disk", kind: "agent" } });
   assert.deepEqual((await ran(own)).learning, learning, "the agent's own disk is the default: its start as written");
+  const workspace = launchBody({ ...base, archilDisk: { diskId: "shared", kind: "workspace" } });
+  assert.deepEqual((await ran(workspace)).learning, learning, "a workspace mount keeps learning");
   assert.deepEqual((await ran(launchBody(base))).learning, learning);
 });
 

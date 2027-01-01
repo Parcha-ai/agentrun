@@ -74,3 +74,14 @@ export async function landWorkflows(target, agentId, flows) {
 
 /** The run's learning start, as a launch carries it: the seed its learning pinned, no corrections section. */
 export const startAt = (seed) => ({ seed, section: "" });
+
+/** The completed native turn behind a connected draft landed by a test. */
+export async function sdkWriter(store, run = "run-learned-1", name = "web_search", status = "completed") {
+  await store.settings.put(`sdk-run:${run}`, {
+    run_id: run, compile_sources: [run], compile_traces: 0, created_at: 1, expires_at: 2, completion: { status: "completed", answer: "Ready" },
+    batches: [{ sequence: 1, events: [
+      { type: "tool", id: "search", name, status: "started", input: {} },
+      { type: "tool", id: "search", name, status, output: "Ready" },
+    ] }],
+  });
+}
