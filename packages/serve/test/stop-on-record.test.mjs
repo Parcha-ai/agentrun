@@ -4,7 +4,7 @@
 // of stop-right-after-a-message.test.mjs (stop-after-message-support.mjs).
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
-import { readFile } from "node:fs/promises";
+import { readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
 import { Harness } from "@earendil-works/pi-durable";
@@ -17,6 +17,7 @@ import { Gate } from "../dist/runner/loop.js";
 import { runFolder } from "../dist/workspace/index.js";
 // Named so the Postgres job runs this file too (scripts/test-pg-files.mjs).
 import {} from "./store-target.mjs";
+import { scratch } from "./support.mjs";
 import { AS_CODEX, claude, heldIn, lost, lostAt, modelFor, onRunners, pause, settledOnce, storeOf, SUBJECTS, talking, until, wordsIn } from "./stop-after-message-support.mjs";
 
 /** The run's runner closes while the row of `words` is being written; the close ends once the row is in. Fulfilled as the row
@@ -61,6 +62,8 @@ const heldUntilLetGo = (t, words) => {
 
 for (const [name, more] of [["Codex", AS_CODEX], ["Claude Code", {}]]) test(`${name}: a message is taken with its row as its runner closes: the next runner asks the model with it once, and it is answered once`, { timeout: 300_000, skip: SUBJECTS["Claude Code"].skip }, async (t) => {
   const waits = heldUntilLetGo(t, "say 3");
+  // Codex's model is asked with "say 3" on the next runner alone: a stop takes along a message that its turn was asked with.
+  const asks = join(await scratch(t), "asks");
   const [subject, runner] = [SUBJECTS[name], { childRuns: undefined, runnerTiming: { drainMs: 0 } }];
   // The kept message's turn sets a wake, on the next runner. A run here pauses soon after its turn.
   const sets = (body) => (wordsIn(body).at(-1) === "say 3" && !/"(tool_result|function_call_output)"/.test(JSON.stringify((body.messages ?? body.input).at(-1))) ? body.tools?.map((tool) => tool.name).find((tool) => /(^|__)wake$/.test(tool ?? "")) : undefined);
@@ -72,18 +75,22 @@ for (const [name, more] of [["Codex", AS_CODEX], ["Claude Code", {}]]) test(`${n
       const env = await subject.env(...given);
       return { ...env, AGENTRUN_RUN_WAKES: "1", AGENTRUN_SERVE_CODEX_STANDIN: JSON.stringify({ command: process.execPath, ...JSON.parse(env.AGENTRUN_SERVE_CODEX_STANDIN ?? "{}"), attachGraceMs: 5_000, attachIdleMs: 500 }) };
     },
-  }, more, runner);
+  }, { ...more, FAKE_CODEX_ASKS: asks }, runner);
   const talk = await talking(t, on.subject, { runner: false, triggerClock: quickClock });
   await talk.begins("drop 2");
   assert.equal((await talk.api("POST", "/messages", { content: "say 3" })).status, 202);
   const posted = await talk.posted();
   void talk.stop().catch(() => {});
-  await waits;
-  await on.closes();
+  const done = { row: false, close: false };
+  void waits.then(() => { done.row = true; });
+  await until(() => done.row, "the row of say 3 being written", 60_000);
+  void on.closes().then(() => { done.close = true; });
+  await until(() => done.close, "the first runner closed", 60_000);
   t.mock.restoreAll();
   const { takenAt } = (await talk.server.store.commands(talk.id, 0)).find(({ body }) => body?.text === "say 3");
   assert.deepEqual([takenAt !== null, (await talk.texts("user_message")).filter((text) => text.includes("say 3")).length, await talk.posted()], [true, 1, posted], "on the record, taken, and the model not asked");
   delete runner.childRuns;
+  await writeFile(asks, "");
   await on.next();
   await talk.over("say 3");
   // Its turn is two requests: the wake it sets, and the answer.
