@@ -23,7 +23,7 @@ import { maintainObservations, Observations } from './observation/observer.js';
 import { observationHttp } from './observation/http.js';
 import { LIVE_ROUTES, ROUTES, takesBytes } from "./http-routes.js";
 export { ROUTES, takesBytes, type Route } from "./http-routes.js";
-import { send } from "./http-reply.js";
+import { abortOnClose, send } from "./http-reply.js";
 import { answerFileContent, type ContentOpener } from "./file-content.js";
 import { forgetSdkCopies, SDK_MAX_OPEN_MS, SdkRuns, sdkOf, sdkRunSecret } from "./sdk/runs.js";
 import { learningModelOf, servedLearningModel, serverLearningModelOf, type ServerLearningModel } from "./learning-model.js";
@@ -197,7 +197,7 @@ import { servedRunChanges } from "./run-changes.js";
 import { servedRunTrace } from "./run-trace.js";
 import { startUsageCoverage, type UsageAdapters } from "./usage-coverage.js";
 import { keptRunUsage, purgedRunUsage, servedLiveUsage, servedRunUsage } from "./run-usage.js";
-import { KeptAnswers } from "./kept-answers.js";
+import { type Asker, KeptAnswers } from "./kept-answers.js";
 import { createIdempotency, type Kept, replayed } from "./idempotency.js";
 import { learningViews } from "./run-learning-served.js";
 import { cutHeldOver, heldValuesOver } from "./message-guards.js";
@@ -5029,6 +5029,18 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         if (agent && agent.purgedAt !== null) throw purgedAgent(agent);
       }
     }
+    // What an ended run's read asks of its reader again once it has waited for its build (ended-builds.ts): as above.
+    const asker = (): Asker => ({
+      signal: abortOnClose(res).signal,
+      now: /(^|,)\s*wait=0\s*(,|$)/i.test(String(req.headers.prefer ?? "")),
+      allowed: async () => {
+        const key = keyUsed.get(req);
+        if (key !== undefined && !apiKeys.has(key)) throw new ApiError("unauthenticated", "this route needs Authorization: Bearer <the token in the data directory>", {}, { "www-authenticate": "Bearer" });
+        if (await runOutOfScope(id)) throw new ApiError("not_found", `no run ${id}`);
+        const row = await store.runs.get(id);
+        if (row && row.purgedAt !== null) throw purgedRun(row);
+      },
+    });
     switch (found.name) {
       case "enrollCliLearning":
         return await sdkOwner.enrollCliLearning(req, res);
@@ -5137,14 +5149,14 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         return send(res, extend ? 200 : 202, row, { "cache-control": "no-store" });
       }
       case "getRun":
-        return getRun(res, url, id, linkOrigin(req), ended, byHost(req), !(MCP_CALL in req) && (env[KEEP_ENV] === "1" || keptRuns?.has(id) !== false));
+        return getRun(res, url, id, linkOrigin(req), ended, byHost(req), !(MCP_CALL in req) && (env[KEEP_ENV] === "1" || keptRuns?.has(id) !== false), asker());
       case "getTimeline":
         // The router already checked workspace and purge. Check existence before query validation or SSE
         // headers, without decoding a whole journal for a moment the page immediately reads again.
         if (!ended && (!ID.test(id) || await runOutOfScope(id) || !(await store.runs.get(id)))) throw new ApiError("not_found", `no run ${id}`);
         // Awaited, not dropped: a throw from the timeline (a run gone mid-stream, a bad page) reaches the router's catch,
         // which answers; a floated rejection would hang the request with no answer.
-        return await timeline(req, res, url, id, ended);
+        return await timeline(req, res, url, id, ended, asker());
       case "sendMessage":
         return await runCommands.sendMessage(req, res, id);
       case "handPullRequestEvent":
@@ -5442,19 +5454,25 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         return await validateWorkflow(req, res);
       }
       case "getRunGraph":
-        return getRunGraph(res, id);
+        return getRunGraph(res, id, ended, asker());
       case "getRunUsage":
-        return await getRunUsage(res, id, ended);
+        return await getRunUsage(res, id, ended, asker()).catch(async (error: unknown) => {
+          // Purged while it waited: the answer the purge kept, as above.
+          const row = error instanceof ApiError && error.code === "purged" ? await store.runs.get(id) : undefined;
+          const usage = row && purgedRunUsage(row);
+          if (!usage) throw error;
+          return send(res, 200, usage);
+        });
       case "getRunExport":
-        return await getRunExport(res, id, url);
+        return await getRunExport(res, id, url, ended, asker());
       case "listRollouts":
         return await getRollouts(res, url);
       case "listRunRollouts":
         return await listRunRollouts(res, id, url);
       case "getRunTrace":
-        return await getRunTrace(res, id, ended);
+        return await getRunTrace(res, id, ended, asker());
       case "getRunChanges":
-        return await getRunChanges(res, id);
+        return await getRunChanges(res, id, ended, asker());
       case "pauseRun":
       case "resumeRun":
         return await runCommands.pauseOrResume(req, res, id, found.name);

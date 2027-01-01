@@ -143,9 +143,10 @@ export interface ComputerError {
 	 * landed but deletes, which wait. `found`: one of them was refused by this sync. `links`: the folder holds links, so
 	 * two paths may be one file. With code limit, a sync of a folder over a cap that saved what fits: `left` answers
 	 * whether a path is of what it left out or holds some of it, `leftEntries` how many are, `found` says it left out more than the sync before.
+	 * `packedNames` names omissions from a packed save. `packedPrevious` says which previous copies survived, or that the index was unreadable.
 	 * `unkept`: entries left out whatever the caps, `left` and `found` as with a cap (code refused where nothing is over one).
 	 */
-	readonly unsaved?: { readonly paths: readonly string[]; readonly left?: (path: string) => boolean; readonly leftEntries?: number; readonly packedNames?: string; readonly unkept?: Unkept; readonly found?: true; readonly links?: true };
+	readonly unsaved?: { readonly paths: readonly string[]; readonly left?: (path: string) => boolean; readonly leftEntries?: number; readonly packedNames?: string; readonly packedPrevious?: { readonly kept: string } | "unreadable"; readonly unkept?: Unkept; readonly found?: true; readonly links?: true };
 	/** With a sync some of whose changes did not land: the first of them, each its path and why. With `keepAnswer` and none named, why the sync failed. A program's own text. */
 	readonly unlanded?: readonly string[];
 	/** The folder's last sync, made once more, still passed over what a folder holds: files in it may be missing. */

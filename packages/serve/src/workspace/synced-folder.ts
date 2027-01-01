@@ -25,7 +25,7 @@
 // - Every write of a claim's goes through fencedStore: once a later claim has taken the run (the run's epoch and runner
 //   say so, held or not), it is refused, never sent.
 import { logLine } from "../print.js";
-import { ByteBudget, type ComputerClient, fail, type FolderMeta, folderPathProblem, FolderSync, ok, type Release, type Result, SYNC_MAX_BYTES, SYNC_MAX_ENTRIES, SYNC_WINDOW_BYTES, type SyncAsked, syncBudget, type SyncSink, type TarEntry, type Unkept, WORKSPACE } from "@parcha/agentrun-computer";
+import { ByteBudget, type ComputerClient, type ComputerError, fail, type FolderMeta, folderPathProblem, FolderSync, ok, type Release, type Result, SYNC_MAX_BYTES, SYNC_MAX_ENTRIES, SYNC_WINDOW_BYTES, type SyncAsked, syncBudget, type SyncSink, type TarEntry, type Unkept, WORKSPACE } from "@parcha/agentrun-computer";
 import { WRITE_TRIES_MS } from "./archil-disk.js";
 import { outsideCall } from "../paid-calls.js";
 import { fetchTallied, PING_AFTER_MS, SyncTally, syncTally } from "./sync-tally.js";
@@ -542,8 +542,9 @@ export function fencedStore(store: FolderStore, holds: () => Promise<boolean>): 
   };
 }
 
-/** How a sync is made: `last`, the folder's last before its computer is let go for good (FolderSync.sync). */
-export type SyncHow = { readonly last?: true; readonly quiet?: true };
+/** How a sync is made: `last`, the folder's last before its computer is let go for good (FolderSync.sync).
+ *  A cancellation pack leaves out the scratch swept after the save. */
+export type SyncHow = { readonly last?: true; readonly cancelled?: true; readonly quiet?: true };
 /** The longest a large file being written stays out of the saved copy once a sync left it, where no other sync comes. */
 export const MOVING_LEFT_MS = 60_000;
 type FolderSyncs = (asked?: SyncAsked, how?: SyncHow & { readonly own?: true }) => Promise<Result<void>>;
@@ -852,20 +853,23 @@ export const folderSaveFailedLine = (failed: { readonly run: string; readonly pr
 export const finalSyncFailedLine = (lost: { readonly run: string; readonly provider: string; readonly code: string; readonly deadlineMs?: number; readonly leftOut?: number; readonly changing?: true }): string =>
   logLine("final_sync_failed", { run: lost.run, provider: lost.provider, level: "error", code: lost.code, ...(lost.deadlineMs === undefined ? {} : { deadline_ms: lost.deadlineMs }), ...(lost.leftOut === undefined ? {} : { left_out: lost.leftOut }), ...(lost.changing ? { changing: 1 } : {}) });
 
+type PackNotice = Pick<NonNullable<ComputerError["unsaved"]>, "packedNames" | "packedPrevious">;
+
 /** A copy of the run's folder that did not land: the code of why, and `late` where it had not answered in time. A copy
  *  that answered with a `timeout` of its own (one call in it ran out of time) failed: it is not `late`. `left`: a folder over
  *  a cap, all of it that fits saved: how many of its entries are not. `unkept`: the entries no save can keep, by their name
  *  or their mode (ComputerError.unsaved): a program's own names, so only through unkeptWords to anyone, and never on a log
  *  line. `leftOut`: how many entries both come to, only where every other one is saved. `changing`: a folder was still changing
  *  at the last save (ComputerError.changing), for the log line alone. */
-export type LostCopy = { readonly packedNames?: string; readonly code: string; readonly late?: true; readonly left?: number; readonly unkept?: Unkept; readonly leftOut?: number; readonly changing?: true };
+export type LostCopy = PackNotice & { readonly code: string; readonly late?: true; readonly left?: number; readonly unkept?: Unkept; readonly leftOut?: number; readonly changing?: true };
 
 /** Why `failed`, a copy's answer, did not land (LostCopy). */
-export const lostOf = ({ code, unsaved, changing }: { readonly code: string; readonly changing?: true; readonly unsaved?: { readonly paths?: readonly string[]; readonly leftEntries?: number; readonly packedNames?: string; readonly unkept?: Unkept } }): LostCopy => {
+export const lostOf = ({ code, unsaved, changing }: { readonly code: string; readonly changing?: true; readonly unsaved?: PackNotice & { readonly paths?: readonly string[]; readonly leftEntries?: number; readonly unkept?: Unkept } }): LostCopy => {
   const left = code === "limit" ? unsaved?.leftEntries : undefined;
   const unkept = unsaved?.unkept;
   const rest = (left !== undefined || unkept !== undefined) && !unsaved?.paths?.length;
-  return { code: String(code), ...(unsaved?.packedNames ? { packedNames: unsaved.packedNames } : {}), ...(left === undefined ? {} : { left }), ...(unkept === undefined ? {} : { unkept }), ...(rest ? { leftOut: (left ?? 0) + (unkept?.entries ?? 0) } : {}), ...(changing ? { changing } : {}) };
+  return { code: String(code), ...(unsaved?.packedNames ? { packedNames: unsaved.packedNames } : {}),
+    ...(unsaved?.packedPrevious ? { packedPrevious: unsaved.packedPrevious } : {}), ...(left === undefined ? {} : { left }), ...(unkept === undefined ? {} : { unkept }), ...(rest ? { leftOut: (left ?? 0) + (unkept?.entries ?? 0) } : {}), ...(changing ? { changing } : {}) };
 };
 
 /** How many characters of an entry's name unkeptWords shows: a longer one is cut in its middle. */

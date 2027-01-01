@@ -45,6 +45,15 @@ export function instantParam(url: URL, name: string): number | undefined {
   return Date.parse(iso);
 }
 
+export function checkRunFilterNames(url: URL, list: "all" | "agent") {
+  if (url.searchParams.has("agent_id")) {
+    throw new ApiError("bad_request", list === "all" ? "To filter by agent, use agent instead of agent_id" : "Omit agent_id and specify the agent in the path");
+  }
+  if (url.searchParams.has("revision_id")) {
+    throw new ApiError("bad_request", list === "all" ? "To filter by revision, use revision instead of revision_id" : "Omit revision_id because this list cannot filter by revision");
+  }
+}
+
 /** `failed_since` is the needs_person scope's (factory-runs.ts): any other list refuses it. */
 export const failedSinceElsewhere = () => new ApiError("bad_request", "failed_since goes with scope=needs_person");
 

@@ -6,11 +6,12 @@
 //  - `notifications/cancelled` aborts the request it names, so a call the agent gave up on is aborted on the server too.
 //  - It ends when its stdin does.
 import { createInterface } from "node:readline";
+import { wellFormedJson } from "@parcha/agentrun-kernel/host";
 
 const url = process.env.AGENTRUN_MCP_URL ?? "";
 const key = process.env.AGENTRUN_MCP_KEY ?? "";
 const inFlight = new Map<unknown, AbortController>();
-const write = (message: unknown) => void process.stdout.write(`${JSON.stringify(message)}\n`);
+const write = (message: unknown) => void process.stdout.write(`${wellFormedJson(JSON.stringify(message))}\n`);
 
 async function forward(message: { id?: unknown; method?: unknown; params?: unknown }): Promise<void> {
   const controller = new AbortController();

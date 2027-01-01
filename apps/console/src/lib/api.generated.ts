@@ -1508,7 +1508,7 @@ export interface components {
     input?: Record<string, unknown> | null;
     file_ids?: string[];
     computer_wait?: {
-      reason: "capacity" | "unreached" | "rate_limited";
+      reason: "capacity" | "unreached" | "rate_limited" | "unsaved";
       since: string;
       next_try_at: string;
     };
@@ -6720,12 +6720,21 @@ export interface operations {
       cursor?: string;
       dry?: boolean;
       close?: boolean;
+      external?: {
+        source: string;
+        kind: string;
+        id: string;
+      };
+      to_agent_id?: string;
+    } & ({
       external: {
         source: string;
         kind: string;
         id: string;
       };
-    };
+    } | {
+      to_agent_id: string;
+    });
     answer: {
       agent_id: string | null;
       disk_id: string | null;

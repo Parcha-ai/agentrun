@@ -32,7 +32,7 @@ export function runReadOperations(doc) {
 
 /** The harness's case for each run read operation, by operationId: the paths it reads for `run` ({ id, agentId, file }). */
 const RUN_READS = {
-  listAllRuns: (run) => ["/runs", `/runs?agent_id=${encodeURIComponent(run.agentId)}`],
+  listAllRuns: (run) => ["/runs", `/runs?agent=${encodeURIComponent(run.agentId)}`],
   listRuns: (run) => [`/agents/${run.agentId}/runs`],
   getRun: (run) => [`/runs/${run.id}`],
   getTimeline: (run) => [`/runs/${run.id}/timeline`],

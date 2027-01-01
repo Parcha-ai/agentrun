@@ -27,6 +27,7 @@ import { createHash } from "node:crypto";
 import { serialize } from "node:v8";
 import { setImmediate as nextTurn } from "node:timers/promises";
 import { purgingKey } from "./agent-delete.js";
+import { EndedBuilds, type Waiter } from "./ended-builds.js";
 import { logLine } from "./log-line.js";
 import { cutBudget, servedSince } from "./store-reads/journal.js";
 import type { Store } from "./store/store.js";
@@ -236,15 +237,32 @@ export type Built = { readonly body: unknown; readonly final: boolean; readonly 
  *  `cut`: something in it may have been cut of a secret. */
 type Kept = { readonly body: Buffer; readonly asks: readonly Ask[]; readonly held: Held; readonly reads: string; readonly readAt: number; readonly cut: boolean; readonly cost: number };
 
+/** A run that ended less than this ago is built without waiting for a place (ended-builds.ts): whoever started it reads its
+ *  end and its cost then. */
+const JUST_ENDED_MS = 10 * 60_000;
+
+/** One request for an answer. `allowed`: throws when it may no longer read the run, asked again after any wait. */
+export type Asker = Waiter & { readonly allowed?: () => Promise<void> };
+
+/** A build's failure, or the refusal of its requester when that may no longer read the run: what a new request is told. */
+const refusedFirst = (allowed: Asker["allowed"]) => async (error: unknown): Promise<never> => {
+  await allowed?.();
+  throw error;
+};
+
 /** The kept answers of one server, over its store and its secrets. */
 export class KeptAnswers<S extends Sources> {
   /** By run, the runs read least lately first; each run's answers by their key, the same way. */
   readonly #runs = new Map<string, { readonly answers: Map<string, Kept>; bytes: number }>();
   #bytes = 0;
+  readonly #builds: EndedBuilds;
+  /** Names each build of `placed`, which shares none. */
+  #placed = 0;
 
   /** `record` gives `sources` with each of its values but the store and the secrets noted through the recorder. */
   constructor(private readonly sources: S, private readonly record: (sources: S, recorder: Recorder) => S, private readonly log: (line: string) => void = () => {}) {
     keptByStore.set(sources.store.origin, this as unknown as KeptAnswers<Sources>);
+    this.#builds = new EndedBuilds(log);
   }
 
   get bytes(): number {
@@ -253,14 +271,45 @@ export class KeptAnswers<S extends Sources> {
 
   /** Run `runId`'s answer `key` as its JSON's bytes: the kept one while it stands, else the one `build` makes, kept when
    *  `build` says it is final, and the ones it made ahead with it. The caller has checked that the request may read the
-   *  run, and that its row is in a final state. */
-  async read(runId: string, key: string, build: (sources: S) => Promise<Built>): Promise<Buffer> {
-    const { store } = this.sources;
-    const kept = this.#runs.get(runId)?.answers.get(key);
-    if (kept) {
-      if (await this.#stands(runId, key, kept)) return kept.body;
-      this.#say(runId, key, "changed", { reads: kept.asks.length, bytes: undefined }, kept.body.length);
+   *  run, and that its row is in a final state. A kept one is answered at once; a build may wait for its place. */
+  async read(runId: string, key: string, build: (sources: S) => Promise<Built>, { allowed, ...waiter }: Asker = {}): Promise<Buffer> {
+    const asked = this.#builds.ask();
+    for (let waited = false; ; ) {
+      const kept = this.#runs.get(runId)?.answers.get(key);
+      let body: Buffer | undefined;
+      if (kept) {
+        if (await this.#stands(runId, key, kept)) body = kept.body;
+        else this.#say(runId, key, "changed", { reads: kept.asks.length, bytes: undefined }, kept.body.length);
+      }
+      if (!body) {
+        const got = await this.#builds.join(`${runId} ${key}`, asked, await this.#placeOf(runId), () => this.#build(runId, key, kept, build), waiter).catch(refusedFirst(allowed));
+        waited ||= got.waited;
+        if ("again" in got) continue;
+        body = got.made;
+      }
+      if (waited) await allowed?.();
+      return body;
     }
+  }
+
+  /** What `build` makes of ended run `runId`, in a place of its own: never kept, and shared with no other request. */
+  async placed<T>(runId: string, build: () => Promise<T>, { allowed, ...waiter }: Asker = {}): Promise<T> {
+    const got = await this.#builds.join(`placed ${++this.#placed}`, this.#builds.ask(), await this.#placeOf(runId), build, waiter).catch(refusedFirst(allowed));
+    if (got.waited) await allowed?.();
+    return (got as { readonly made: T }).made;
+  }
+
+  /** The workspace whose place a build of run `runId` takes ("" for none), or undefined when it takes no place. */
+  async #placeOf(runId: string): Promise<string | undefined> {
+    const { runs } = this.sources.store;
+    const endedAt = (await runs.get(runId))?.endedAt;
+    if (endedAt == null || Date.now() - endedAt < JUST_ENDED_MS) return undefined;
+    return (await runs.workspace(runId)) ?? "";
+  }
+
+  /** `kept`: the answer there was, which stands no more. */
+  async #build(runId: string, key: string, kept: Kept | undefined, build: (sources: S) => Promise<Built>): Promise<Buffer> {
+    const { store } = this.sources;
     const since = servedSince(store);
     const held = this.#held();
     const agentId = (await store.runs.get(runId))?.agentId;

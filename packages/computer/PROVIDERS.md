@@ -848,6 +848,10 @@ A desktop also needs the fixture its input cases check against, built for your m
 
 ### What passing looks like
 
+The 12 Core exec cases include `exec.env` and `exec.lc-all`.
+A Linux provider may set `LANG` to a locale ending in `.UTF-8` or `.utf8` (case insensitive), or leave it unset.
+When the caller sets `LC_ALL`, the program gets that value without a default `LANG`.
+
 A real Daytona run, trimmed. It had 68 passes, 0 failures and 45 skips, and left nothing behind.
 
 ```text

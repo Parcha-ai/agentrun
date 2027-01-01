@@ -325,7 +325,7 @@ async function open(t, harness, round, { approval = false, cap = false, lose = f
         next = Date.now() + 1_000;
       }
       return done();
-    }, () => `${what}; the run, by the second:${seen.map(({ at, one }) => `\n  ${at} s ${one}`).join("")}`);
+    }, () => `${typeof what === "function" ? what() : what}; the run, by the second:${seen.map(({ at, one }) => `\n  ${at} s ${one}`).join("")}`);
   };
   const look = async (what) => {
     const row = await rest(what);
@@ -698,7 +698,11 @@ for (const harness of Object.keys(PROGRAMS)) describe(`${harness}: a question be
       await run.answerWhileRunning("m-0", { text: first });
       ask.end();
     }
-    await until(async () => run.hung.length > 0 && (await run.timeline()).some((one) => one.kind === "tool_result" && one.tool_name === "ask_person"), "the question asked, the other call running");
+    let questionSeen = false;
+    await run.untilSeen(async () => {
+      questionSeen = (await run.timeline()).some((one) => one.kind === "tool_result" && one.tool_name === "ask_person");
+      return questionSeen && run.hung.length > 0;
+    }, () => `the question asked, the other call running (question result seen: ${questionSeen}, other call begun: ${run.hung.length > 0}, model requests: ${run.llm.seen.length})`);
     await run.answerWhileRunning();
     await run.loseRunner(() => run.command("stop", {}));
     if (first) await until(() => run.llm.seen.length >= 2, "the message's request");

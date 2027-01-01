@@ -53,10 +53,12 @@ export function createRunNotices(deps: NoticeDeps) {
     const status = String(summary.status);
     // The view is read after the row. A run that went on in between is no end: it is read again on a later round, and its
     // later end has its own time. One whose row stands is said, and tried again: no end is told with a status that is none.
-    if (row.endedAt !== null && (status === "working" || status === "queued")) {
+    // A cancel between the reads replaces a stop's time with its own. Never tell the end under the stop's time.
+    const active = status === "working" || status === "queued";
+    if ((row.endedAt !== null && active) || (stopRow(row) && status !== "input_required")) {
       const now = await store.runs.get(id);
       if (now?.endedAt !== row.endedAt || now.epoch !== row.epoch) throw new ReadLater();
-      throw new Error(`its row says that it ended, its view that it is ${status}`);
+      if (active) throw new Error(`its row says that it ended, its view that it is ${status}`);
     }
     // This read also runs during webhook catch-up. Save the computer's notices before run.ended
     // so an interrupted write is retried on the next read, including after a restart.

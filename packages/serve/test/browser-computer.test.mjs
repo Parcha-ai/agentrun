@@ -220,6 +220,30 @@ test("one session at a time saves to a sign-in: a second saver is refused while 
   await provider.create({ ...other, profile: { name: "default", save: true } }, signal());
 });
 
+for (const phase of ["running", "settling"]) {
+  test(`a replacement can retry a timeout while the old saver is ${phase}, but another owner cannot`, async (t) => {
+    t.after(resetBrowserComputerHoldings);
+    const s = stand({ ...ALL, profiles: { settleMs: 500 } });
+    let now = Date.now();
+    t.mock.method(Date, "now", () => now);
+    const provider = claimBrowserProvider(planeBrowser(s.provider, RUN), {
+      signIn: { name: "default", pointer: "ctx-7" },
+      sleep: async (ms) => {
+        if (ms === 500) return new Promise(() => {});
+        now += 30_000;
+        if (phase === "settling") s.browsers.get(first.id).running = false;
+      },
+    });
+    const spec = { ...SPEC, profile: { name: "default", save: true } };
+    const first = await provider.create(spec, signal());
+    const next = { ...spec, tag: "ar-run-1-2" };
+    await assert.rejects(provider.create({ ...next, metadata: { run: "other", label: "run" } }, signal()),
+      ({ failure }) => failure.code === "refused" && failure.retryable === false && /another session is saving/.test(failure.message));
+    await assert.rejects(provider.create(next, signal()),
+      ({ failure }) => failure.code === "refused" && failure.retryable === true && /Try again in a moment/.test(failure.message));
+  });
+}
+
 test("the same owner's replacement (a relaunch) waits for the old saver's release; it does not refuse", async (t) => {
   t.after(resetBrowserComputerHoldings);
   const s = stand(ALL, { releaseRuns: false });

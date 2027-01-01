@@ -39,7 +39,7 @@ import { proxyAnswerOf } from "../timeline/legacy-cap-refusal.js";
 import { raiseFollowUpId, windDownOf } from "../run-view.js";
 import { saysCause } from "../end-evidence.js";
 import { type PassingRefusal, passingRefusal } from "../computer-capacity.js";
-import { olderStaysEndMessage, olderWaits } from "../computer-lost.js";
+import { olderUnsavedEnd, olderStaysEndMessage, olderWaits } from "../computer-lost.js";
 import { computerNotStarted, computerStartRefused, errorOfRow } from "../run-failure.js";
 import { RUN_COMPUTER_REFUSED_RESUMES } from "./run-death.js";
 import { raisedAllowancesOf, runLimitsOf, type RunLimits } from "../run-limits.js";
@@ -1238,7 +1238,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
    *  already under way when the shutdown comes (one a run began in the close's drain) takes both from then: its cut is set
    *  again by the window, and its commits, the cut's charge and record among them, are taken through the seal the
    *  shutdown makes. */
-  const releaseHost = async (on: Harness | undefined, how: { readonly end?: true } = {}): Promise<void> => {
+  const releaseHost = async (on: Harness | undefined, how: { readonly end?: true; readonly cancelled?: boolean } = {}): Promise<void> => {
     try {
       await releaseHostNow(on, how);
     } finally {
@@ -1254,7 +1254,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
   let modelsSet = false;
   /** Whether pi's next summary goes up to its last answer (PiRun.summariseAll). */
   let summariseAll = false;
-  const releaseHostNow = async (on: Harness | undefined, how: { readonly end?: true }): Promise<void> => {
+  const releaseHostNow = async (on: Harness | undefined, how: { readonly end?: true; readonly cancelled?: boolean }): Promise<void> => {
     endWait();
     if (!on) return;
     if (hostReleased) {
@@ -1263,7 +1263,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
     }
     hostReleased = true;
     if (how.end) settleOwed = true;
-    const release = releaseWindow.hooksFor(on, how.end ? "end" : "release");
+    const release = releaseWindow.hooksFor(on, how.end ? "end" : "release", how.cancelled);
     const journal = gate;
     const letThrough = modelsSet || specNow?.record === "loop";
     if (!letThrough) releaseWindow.releaseHold?.();
@@ -2709,7 +2709,8 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           const triedAgain = passing !== undefined || (claim.from === "running" && computerStartRefused(said(error)));
           // Past the time of that wait, or the tries for a refused one, a run that worked before or wakes itself rests, and
           // its next message or wake asks again.
-          const over = triedAgain ? triesUsed(claim) : !waits && noComputerIn(said(error));
+          const unsaved = said(error) === olderUnsavedEnd;
+          const over = unsaved || (triedAgain ? triesUsed(claim) : !waits && noComputerIn(said(error)));
           if (over && !stopReason && !gate.sealed && !deps.signal.aborted) {
             await Promise.all([...opening.phaseWrites]);
             const entries = (await harness.conversation(ROOT_CONVERSATION_ID, context)) ? await entriesOf(gate.journal, ROOT_CONVERSATION_ID, context) : [];
@@ -2724,6 +2725,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
               const { end, failedWith, endedAt } = await jobEndKept(gate.journal, root.id, context);
               return await writeEnd(harness, root, gate, end, [], [], failedWith, endedAt);
             }
+            if (unsaved) return await writeEnd(harness, await harness.root(context), gate, { state: "stopped", outcome: "stopped", summary: olderUnsavedEnd, byItself: true, brokeOff: true, noComputer: true }, []);
             if (restsWithout(said(error), entries)) return await writeEnd(harness, await harness.root(context), gate, noComputerEnd(said(error), entries), []);
           }
           if (!stopReason && !gate.sealed && !deps.signal.aborted && (waits || triedAgain)) {
@@ -2779,9 +2781,9 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
             await spec.recoverDirectCuts?.(steps, paid);
           }
         }
-        // A tool host's beforeResume: the Harness is open and nothing in it has resumed (pi schedules a task only once a
-        // submit, a wait or the session's open asks for progress, all below).
+        // Finish recovery before any task runs, then let this claim's tasks run.
         for (const settle of spec.lifecycle?.beforeResume ?? []) await settle(harness);
+        if (spec.record === "loop") harness.resume();
         const hooks = spec.hooks ?? quiet;
         const writer = await sessions.open(spec.session.key);
         // Every paid request of the run is asked of its one cap (theCap: one rule, one admission queue, the run's totals
@@ -6542,7 +6544,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
     // their own commits, the end's patch reading the cost they book), and its requests' bookings come first. Its
     // computers' meters stop ticking now, their settle left for after the project capture (settleHost, below).
     if (!theGate.sealed) await openEnded();
-    await releaseHost(on, { end: true });
+    await releaseHost(on, { end: true, cancelled: base.outcome === "cancelled" });
     // A request still out beside the last answer (pi's compaction) is waited for and booked; one that is not, by the
     // bound or a stop, is booked cut at its hold, before the end's patch reads the cost.
     await endSiblingsSettled(modelPass);

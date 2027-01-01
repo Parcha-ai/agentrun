@@ -15,6 +15,23 @@ function noCapabilities(t: CaseContext, status: string) {
 	t.equal(field("NoNewPrivs"), "1", "NoNewPrivs in /proc/self/status: set");
 }
 
+async function programEnv(t: CaseContext, env: Record<string, string>) {
+	const ran = await t.exec(["env"], { env });
+	return Object.fromEntries(
+		ran.out
+			.split("\n")
+			.filter(Boolean)
+			.map((line) => [line.slice(0, line.indexOf("=")), line.slice(line.indexOf("=") + 1)]),
+	);
+}
+
+function checkEnvNames(t: CaseContext, vars: Record<string, string>, extra: string[]) {
+	// USER and LOGNAME name the account, so a uid with no name has neither.
+	const named = "USER" in vars ? ["LOGNAME", "USER"] : [];
+	t.deepEqual(Object.keys(vars).sort(), ["HOME", "PATH", ...named, ...extra].sort(), "the program's environment");
+	t.equal(vars.LOGNAME, vars.USER, "LOGNAME and USER");
+}
+
 const exec = (name: string, run: Case["run"]): Case => ({ id: `exec.${name}`, level: "core", group: "exec", needs: ["exec"], run });
 
 export const execCases: Case[] = [
@@ -39,18 +56,15 @@ export const execCases: Case[] = [
 		t.equal((await t.exec(["pwd"], { cwd: "/tmp" })).out, "/tmp\n", "pwd in cwd /tmp");
 	}),
 	exec("env", async (t) => {
-		const ran = await t.exec(["env"], { env: { GREETING: "hello there" } });
-		const vars = Object.fromEntries(
-			ran.out
-				.split("\n")
-				.filter(Boolean)
-				.map((line) => [line.slice(0, line.indexOf("=")), line.slice(line.indexOf("=") + 1)]),
-		);
+		const vars = await programEnv(t, { GREETING: "hello there" });
 		t.equal(vars.GREETING, "hello there", "a variable the call adds");
-		// USER and LOGNAME name the account, so a uid with no name has neither.
-		const named = "USER" in vars ? ["LOGNAME", "USER"] : [];
-		t.deepEqual(Object.keys(vars).sort(), ["GREETING", "HOME", "PATH", ...named].sort(), "the environment: PATH, HOME, USER and LOGNAME when the user has a name, and env; nothing else");
-		t.equal(vars.LOGNAME, vars.USER, "LOGNAME and USER");
+		if ("LANG" in vars) t.assert(/\.utf-?8$/i.test(vars.LANG), "LANG names a UTF-8 locale");
+		checkEnvNames(t, vars, "LANG" in vars ? ["GREETING", "LANG"] : ["GREETING"]);
+	}),
+	exec("lc-all", async (t) => {
+		const vars = await programEnv(t, { LC_ALL: "C" });
+		t.equal(vars.LC_ALL, "C", "the requested LC_ALL");
+		checkEnvNames(t, vars, ["LC_ALL"]);
 	}),
 	exec("timeout", async (t) => {
 		const ran = await t.exec(["sh", "-c", "sleep 300 & echo $!; wait"], { timeoutMs: 1000 });
