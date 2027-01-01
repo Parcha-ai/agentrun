@@ -913,13 +913,31 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
     const unlisten: (() => void)[] = [];
     // The real timer here holds the process open while it waits; the host's silence's does not (REAL_CLOCK).
     const callsClock: SilenceClock = options.clock ?? { now: () => Date.now(), setTimeout: (fire, ms) => setTimeout(fire, ms), clearTimeout: (timer) => clearTimeout(timer as ReturnType<typeof setTimeout>) };
-    /** The app's tools still running (invocation.inflight) settled, or `until` passed: by default the drive's deadline, or
-     *  with none, UNSETTLED_CALLS_MS from now. */
-    const inflightSettled = async (until = deadline ?? callsClock.now() + UNSETTLED_CALLS_MS): Promise<void> => {
+    /** Once a wait below has seen a stop: when the calls told to stop are let go, one moment for the whole drive. */
+    let stopUntil: number | undefined;
+    /** The app's tools still running (invocation.inflight) settled, or the wait's time passed: the drive's deadline, or with
+     *  none, UNSETTLED_CALLS_MS from now. A stop, before the wait or during it, gives them HOST_CALL_STOP_MS, never past that
+     *  time. */
+    const inflightSettled = async (): Promise<void> => {
       if (!invocation.inflight.size) return;
+      const until = deadline ?? callsClock.now() + UNSETTLED_CALLS_MS;
       let timer: unknown;
-      await Promise.race([Promise.allSettled([...invocation.inflight]), new Promise<void>((r) => (timer = callsClock.setTimeout(r, Math.min(MAX_TIMER_MS, Math.max(0, until - callsClock.now())))))]);
-      callsClock.clearTimeout(timer);
+      let stop = () => {};
+      const passed = new Promise<void>((resolve) => {
+        const wait = (by: number) => {
+          if (timer !== undefined) callsClock.clearTimeout(timer);
+          const left = by - callsClock.now();
+          if (left <= 0) return resolve();
+          timer = callsClock.setTimeout(resolve, Math.min(MAX_TIMER_MS, left));
+        };
+        stop = () => wait(Math.min(until, (stopUntil ??= callsClock.now() + HOST_CALL_STOP_MS)));
+        if (ctx.signal.aborted) return stop();
+        wait(until);
+        ctx.signal.addEventListener('abort', stop, { once: true });
+      });
+      await Promise.race([Promise.allSettled([...invocation.inflight]), passed]);
+      ctx.signal.removeEventListener('abort', stop);
+      if (timer !== undefined) callsClock.clearTimeout(timer);
     };
     try {
       // From here every path out goes through the finally: a throw in the setup below (the Files manifest, the log's
@@ -2465,7 +2483,7 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
       // The app's tools still running in the Function (an email confirming) settle first, within the drive's deadline (with none, UNSETTLED_CALLS_MS): the next drive reads their real outcome, and no retry runs beside them.
       // A stopped drive's were told to stop (their signal): each gets HOST_CALL_STOP_MS to settle, as a paid call reads back
       // what its provider charged after its stop, so none is booked after the run's end. Past that, it is let go.
-      await inflightSettled(ctx.signal.aborted ? callsClock.now() + HOST_CALL_STOP_MS : undefined);
+      await inflightSettled();
       if (held.lost && !ctx.signal.aborted) await journal.flush().catch(() => {});
       // No model step outlives the drive.
       await steps.close();

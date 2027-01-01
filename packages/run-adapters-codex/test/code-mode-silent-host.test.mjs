@@ -17,10 +17,12 @@ import { chmodSync, copyFileSync, existsSync, linkSync, mkdtempSync, rmSync, wri
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { env } from 'node:process';
+import { getEventListeners } from 'node:events';
 import { fileURLToPath } from 'node:url';
 import { test } from 'node:test';
 import { openDrive } from '@parcha/agentrun-kernel/kernel';
 import { memorySessionStore } from '@parcha/agentrun-kernel/testing';
+import { HOST_CALL_STOP_MS } from '@parcha/agentrun-kernel';
 import { HOST_SILENCE_MS } from '../dist/code-mode.js';
 import { codexHarness } from '../dist/harness.js';
 import { localMachine } from '../dist/host/machine.js';
@@ -95,7 +97,7 @@ function hostDir(t, mode, { always = false } = {}) {
 }
 
 /** A session whose model answers its request `k` with `answers[k]` (or `answers(k, body)`), then "done", over a host silent as `mode` says. */
-async function session(t, mode, answers, { always, call, admit, writer, app } = {}) {
+async function session(t, mode, answers, { always, call, admit, writer, app, signal } = {}) {
   const clock = manualClock();
   const logs = [];
   /** The word of each silent host that failed its turn: why app-server was not started anew. */
@@ -108,7 +110,7 @@ async function session(t, mode, answers, { always, call, admit, writer, app } = 
   const w = world(t, CODE, async (_who, k, body) => (typeof answers === 'function' ? answers(k, JSON.stringify(body.input), clock) : answers[k]) ?? [words('done')], { subagents: false, call, admit, more: { ...(host?.options ?? {}), ...(app ?? {}), clock, log } });
   host?.swap();
   if (writer) w.writer = writer(logs);
-  const s = await w.open_();
+  const s = await w.open_(signal);
   await s.send('go');
   const ending = s.turnEnd();
   let over = false;
@@ -389,10 +391,75 @@ test('past ten minutes with no deadline: a host call still running as the turn e
   await run.s.close();
 });
 
+/** A turn that has ended with its script's host call still out, past ten minutes, its drive waiting for the call. */
+async function waitingForCall(t, call) {
+  const stop = new AbortController();
+  const open = script('text(await tools.lookup({ q: "slow" }));');
+  const run = await session(t, undefined, pastTenMinutes(t, [exec('call_open', open)]), { call, signal: stop.signal });
+  await until(() => run.over() || run.clock.delays().includes(10 * 60_000), 60_000);
+  assert.ok(!run.over(), 'setup: the drive waits for the call');
+  return { run, stop };
+}
+
+/** The wait holds at HOST_CALL_STOP_MS - 1 and is over at HOST_CALL_STOP_MS. */
+async function letGoAtStopBound(run) {
+  await until(() => run.clock.delays().includes(HOST_CALL_STOP_MS), 20_000);
+  run.clock.advance(HOST_CALL_STOP_MS - 1);
+  await new Promise((r) => setTimeout(r, 500));
+  assert.ok(!run.over(), 'still waiting a moment before the stop bound');
+  run.clock.advance(1);
+  await until(run.over, 10_000);
+  assert.deepEqual(run.clock.delays(), [], 'no timer is left');
+}
+
+test('a stop during that wait gives a host call that ignores it HOST_CALL_STOP_MS more', { skip, timeout: 120_000 }, async (t) => {
+  const running = Promise.withResolvers();
+  t.after(() => running.resolve('done late'));
+  const { run, stop } = await waitingForCall(t, () => running.promise);
+  stop.abort();
+  await letGoAtStopBound(run);
+  running.resolve('done late');
+  await run.end();
+});
+
+test("a stop before the model's answer gives a script's host call that ignores it HOST_CALL_STOP_MS", { skip, timeout: 120_000 }, async (t) => {
+  const running = Promise.withResolvers();
+  t.after(() => running.resolve('done late'));
+  const asked = Promise.withResolvers();
+  const stop = new AbortController();
+  const open = script('text(await tools.lookup({ q: "slow" }));');
+  // The script yields with its call out, and the model never answers what it is asked next.
+  const answers = (k, _input, clock) => {
+    if (k === 0) {
+      late(t, clock);
+      return [exec('call_open', open)];
+    }
+    asked.resolve();
+    return new Promise(() => {});
+  };
+  const run = await session(t, undefined, answers, { call: () => running.promise, signal: stop.signal });
+  await asked.promise;
+  assert.deepEqual(run.w.ran, ['slow'], 'setup: the call runs');
+  stop.abort();
+  await letGoAtStopBound(run);
+  running.resolve('done late');
+  await run.end();
+});
+
+test('a host call that obeys a stop during that wait ends it at once', { skip, timeout: 120_000 }, async (t) => {
+  let told;
+  const call = (_args, io) => new Promise((resolve) => { told = io.signal; io.signal.addEventListener('abort', () => resolve('stopped'), { once: true }); });
+  const { run, stop } = await waitingForCall(t, call);
+  stop.abort();
+  await until(run.over, 10_000);
+  assert.ok(told.aborted, 'it was told to stop');
+  await run.end();
+});
+
 /** One drive of the harness as a host runs it: the adapter names no deadline, so these rows open the drive themselves,
  *  the deadline named as `ctx.deadline` (`ctx`) or the World's `getRuntimeDeadline` (`world`), each ms from now. The
  *  model is `answer(k)`'s items over the stand-in app-server. */
-async function hosted(t, answer, { ctx, world: runtime, attempt, builtins, env: standInEnv = { FAKE_CODEX_MODEL: 'responses' } } = {}) {
+async function hosted(t, answer, { ctx, world: runtime, attempt, builtins, env: standInEnv = { FAKE_CODEX_MODEL: 'responses' }, tools = [], more, live } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'agentrun-codex-deadline-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const clock = manualClock();
@@ -405,6 +472,8 @@ async function hosted(t, answer, { ctx, world: runtime, attempt, builtins, env: 
     credential: async () => 'provider-secret',
     gatewayUrl: 'https://provider.invalid',
     clock,
+    tools,
+    ...more,
     ...(builtins ? { builtins: true } : {}),
     log: (message, fields) => {
       logs.push(message);
@@ -416,7 +485,7 @@ async function hosted(t, answer, { ctx, world: runtime, attempt, builtins, env: 
         dir,
         proxy: {
           hooks: { beforeRequest: async (request) => ({ turn: 0, of: request.conversation }), afterRequest: async () => {} },
-          tools: [],
+          tools: tools.map((tool) => tool.name),
           price: () => 0,
           fetch: async () => answer(asked++, clock),
         },
@@ -426,7 +495,7 @@ async function hosted(t, answer, { ctx, world: runtime, attempt, builtins, env: 
   const stop = new AbortController();
   const signal = stop.signal;
   const now = clock.now();
-  const drive = await openDrive({ writer: await memorySessionStore().open('s1'), signal, ...(attempt ? { attempt } : {}), ...(ctx === undefined ? {} : { deadline: now + ctx }) });
+  const drive = await openDrive({ writer: await memorySessionStore().open('s1'), signal, ...(live ? { live: (event) => live(event, stop) } : {}), ...(attempt ? { attempt } : {}), ...(ctx === undefined ? {} : { deadline: now + ctx }) });
   if (runtime !== undefined) Object.assign(drive.world, { getRuntimeDeadline: async () => new Date(now + runtime) });
   await drive.submit({ id: 'p1', kind: 'prompt', text: 'go' });
   let over = false;
@@ -443,7 +512,7 @@ async function hosted(t, answer, { ctx, world: runtime, attempt, builtins, env: 
     assert.ok(!over, 'setup: the script is with the host');
     return clock.delays()[0];
   };
-  return { drive, driven, clock, logs, refused, given };
+  return { drive, driven, clock, logs, refused, given, stop, over: () => over };
 }
 
 /** A Responses stream of `items`. */
@@ -523,3 +592,59 @@ function writeScript(t, turns) {
   writeFileSync(join(dir, 'script.json'), JSON.stringify(turns));
   return join(dir, 'script.json');
 }
+
+/** A drive whose turn ends with a host call that never settles, its end told to the host (`onTurnEnd`, as with a client
+ *  attached): the turn's end waits for the call, and the drive's end after it. */
+async function leftOpen(t, named = {}) {
+  const running = Promise.withResolvers();
+  t.after(() => running.resolve('done late'));
+  let out = false;
+  const lookup = { name: 'lookup', description: 'Look a thing up.', inputSchema: { type: 'object' }, replay: 'safe', execute: async () => { out = true; return running.promise; } };
+  const together = `together ${JSON.stringify([{ tool: 'lookup', open: true }])}`;
+  /** Each end of a turn the host was told. */
+  const told = [];
+  const run = await hosted(t, () => assert.fail('no model request'), { tools: [lookup], more: { onTurnEnd: () => void told.push('end') }, env: { FAKE_CODEX_SCRIPT: writeScript(t, [together]), FAKE_CODEX_THINK_MS: '500' }, ...named });
+  const waiting = async () => {
+    await until(() => run.over() || run.clock.delays().length > 0, 30_000);
+    assert.ok(out && !run.over(), 'setup: the drive waits for the call');
+  };
+  /** Neither a timer on the clock nor a listener on the drive's signal is left. */
+  const nothingLeft = () => {
+    assert.deepEqual(run.clock.delays(), []);
+    assert.equal(getEventListeners(run.drive.signal, 'abort').length, 0);
+  };
+  /** `ms` on, and no more, the drive is over: nothing after the first wait gives the call longer. */
+  const letGoAt = async (ms) => {
+    run.clock.advance(ms - 1);
+    await new Promise((r) => setTimeout(r, 500));
+    assert.ok(!run.over(), 'still waiting a moment before');
+    run.clock.advance(1);
+    await until(run.over, 10_000);
+    nothingLeft();
+  };
+  return { run, told, waiting, letGoAt, nothingLeft, settle: () => running.resolve('done') };
+}
+
+test("a stop while a turn's end waits for a host call: the end is told at HOST_CALL_STOP_MS and the drive is over then, with no second wait", { timeout: 60_000 }, async (t) => {
+  const { run, told, waiting, letGoAt } = await leftOpen(t);
+  await waiting();
+  run.stop.abort();
+  assert.deepEqual(told, []);
+  await letGoAt(HOST_CALL_STOP_MS);
+  assert.deepEqual(told, ['end']);
+});
+
+test('a stop gives a host call no longer than the wait had already', { timeout: 60_000 }, async (t) => {
+  const { run, waiting, letGoAt } = await leftOpen(t, { world: HOST_CALL_STOP_MS / 2 });
+  await waiting();
+  run.stop.abort();
+  await letGoAt(HOST_CALL_STOP_MS / 2);
+});
+
+test('a host call that settles during the wait leaves no timer and no listener behind', { timeout: 60_000 }, async (t) => {
+  const { run, waiting, nothingLeft, settle } = await leftOpen(t);
+  await waiting();
+  settle();
+  await run.driven;
+  nothingLeft();
+});
