@@ -3,7 +3,7 @@ import { test } from "node:test";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { commitWrites } from "@earendil-works/pi-durable/testing";
 import { factoryRunsPage } from "../dist/factory-runs.js";
-import { keptFactory, listingOverStore, summaryOverStore } from "../dist/store-view.js";
+import { keptFactory, listingOverStore, pageCut, summaryOverStore } from "../dist/store-view.js";
 import { connect, connectable, deliver } from "./github-support.mjs";
 import { agentWithRevision, storeOn, T0 } from "./store-helpers.mjs";
 import { pageWakes, runWakesOf } from "../dist/run-wake-view.js";
@@ -189,10 +189,10 @@ test("what a listing keeps for the factory is cut again of a secret saved since 
   await agentWithRevision(store);
   await store.runs.create({ id: "run-1", agentId: "agent-1", revisionId: "rev-1" }, { body: { input: { content: "Work." }, title: "Work", place: { mode: "runner" }, repo: "example/project" } });
   const listing = await listingOverStore(store, "run-1", { origin: "https://run.test", serverSecrets: () => [] });
-  assert.equal(keptFactory(listing, []).activity.github.repository, "example/project");
-  assert.equal(JSON.stringify(keptFactory(listing, ["example/project"])).includes("example/project"), false, "a value that became a secret after the build is not shown from the kept part");
+  assert.equal(keptFactory(listing, pageCut([])).activity.github.repository, "example/project");
+  assert.equal(JSON.stringify(keptFactory(listing, pageCut(["example/project"]))).includes("example/project"), false, "a value that became a secret after the build is not shown from the kept part");
   const { factory: _factory, ...earlier } = listing;
-  assert.equal(keptFactory(earlier, []), undefined, "a listing an earlier server built keeps no factory part");
+  assert.equal(keptFactory(earlier, pageCut([])), undefined, "a listing an earlier server built keeps no factory part");
 });
 
 /** A run's factory fields but its watermark, which a kept listing holds as of its own build. */

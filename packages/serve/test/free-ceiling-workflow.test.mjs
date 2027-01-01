@@ -16,7 +16,7 @@ const { openSqliteStore } = await import("../dist/store/index.js");
 const { startRunner } = await import("../dist/runner/runner.js");
 const { createWorkflowLoop } = await import("../dist/runner/workflow-loop.js");
 const { workflowSpecOf } = await import("../dist/runner/workflow-spec.js");
-const { builtOfNow, listingOverStore, viewOverStore } = await import("../dist/store-view.js");
+const { builtOfNow, listingOverStore, pageCut, viewOverStore } = await import("../dist/store-view.js");
 
 const TIMING = { leaseMs: 60_000, renewEveryMs: 1_000, stopMarginMs: 5_000, pollMs: 20, commandPollMs: 30 };
 /** A free model: its catalog price all zeros. */
@@ -131,8 +131,8 @@ test("a workflow run's list item saved before `limit` is built again; a failure 
   const built = await listingOverStore(server, "run-1", { origin: "http://127.0.0.1:1", serverSecrets: () => [] });
   assert.deepEqual([built.item.status, built.item.error?.code, built.item.error?.limit], ["failed", "spend_cap_reached", "requests"]);
   const { limit: _limit, ...older } = built.item.error;
-  assert.equal(builtOfNow(built, []), true);
-  assert.equal(builtOfNow({ ...built, item: { ...built.item, error: older } }, []), false, "built again, once");
+  assert.equal(builtOfNow(built, pageCut([])), true);
+  assert.equal(builtOfNow({ ...built, item: { ...built.item, error: older } }, pageCut([])), false, "built again, once");
   const failed = { code: "run_failed", message: "The run failed.", retryable: false };
-  assert.equal(builtOfNow({ ...built, item: { ...built.item, error: failed } }, []), true, "a failure no limit ended is kept");
+  assert.equal(builtOfNow({ ...built, item: { ...built.item, error: failed } }, pageCut([])), true, "a failure no limit ended is kept");
 });

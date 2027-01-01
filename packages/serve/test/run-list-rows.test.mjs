@@ -23,7 +23,7 @@ import { learningAt } from "./learn-support.mjs";
 
 const { Connection } = await import("../dist/store/sqlite/connection.js");
 const { openSqliteStore } = await import("../dist/store/index.js");
-const { listedItem, listingOverStore, summaryOfView, summaryOverStore } = await import("../dist/store-view.js");
+const { listedItem, listingOverStore, pageCut, summaryOfView, summaryOverStore } = await import("../dist/store-view.js");
 const { createLister } = await import("../dist/run-listing.js");
 const { saveSignIn, signInsOverStore } = await import("../dist/sign-ins-store.js");
 const { blobOid } = await import("../dist/learn/rows.js");
@@ -308,9 +308,9 @@ test("a journal commit alone, with the run's row as it was, puts the run's listi
   const answer = { id: await journal.mintId(), conversationId: 1, kind: "pi.assistant", model: [{ role: "assistant", stopReason: "stop", content: [{ type: "text", text: "Forty-two." }], usage: { cost: { total: 0.25 } }, timestamp: 0 }] };
   await commitWrites(journal, [{ type: "entry", value: answer }], BACKGROUND_CONTEXT);
   const now = await summaryOverStore(store, "run-1", deps);
-  assert.notDeepEqual(listedItem(built.listing, deps.origin, null, []), now, "the commit moved what the run's read shows");
+  assert.notDeepEqual(listedItem(built.listing, deps.origin, null, pageCut([])), now, "the commit moved what the run's read shows");
   assert.equal((await listed()).behind, true, "the commit put the run's listing behind, so the next list builds it again");
-  assert.deepEqual(listedItem(await listingOverStore(store, "run-1", deps), deps.origin, null, []), now, "built again, it lists as the run's read");
+  assert.deepEqual(listedItem(await listingOverStore(store, "run-1", deps), deps.origin, null, pageCut([])), now, "built again, it lists as the run's read");
 });
 
 test("a listing built before a write that settled its run is never written over the status that write gave the row: the run stays listed as completed", { timeout: 60_000 }, async (t) => {
@@ -422,12 +422,12 @@ test("a run whose sign-in could not be read while its listing was built is built
   assert.equal(withheld.behind, false, "built while the read failed");
   down = false;
   const read = await summaryOverStore(store, "run-1", deps);
-  assert.notDeepEqual(listedItem(withheld.listing, deps.origin, null, []), read, "the run's own read shows the run once its sign-in reads again");
+  assert.notDeepEqual(listedItem(withheld.listing, deps.origin, null, pageCut([])), read, "the run's own read shows the run once its sign-in reads again");
   // A pass after the lister's retry time.
   clock.now += 60_000;
   await lister.settled();
   const again = await listedRow(store, "run-1");
-  assert.deepEqual(listedItem(again.listing, deps.origin, null, []), read, "the list shows the run as its own read does");
+  assert.deepEqual(listedItem(again.listing, deps.origin, null, pageCut([])), read, "the list shows the run as its own read does");
 });
 
 test("an approval that lands between a background build's read of the agent's learning and its write is read by a later pass: the run's row says what its learning says now", { timeout: 60_000 }, async (t) => {
@@ -483,7 +483,7 @@ test("an approval that lands between a background build's read of the agent's le
   // Passes after it: none moved the run since.
   await lister.settled();
   const row = await listedRow(store, "run-1");
-  assert.deepEqual(listedItem(row.listing, deps.origin, null, []), read, "the list says what its learning says now: the workflow no longer waits");
+  assert.deepEqual(listedItem(row.listing, deps.origin, null, pageCut([])), read, "the list says what its learning says now: the workflow no longer waits");
 });
 
 test("a first list sees an approval during held-listing enrollment and the next pass keeps the current learning", { timeout: 120_000 }, async (t) => {

@@ -13,7 +13,7 @@ import { loadPostgresFixture, loadSqliteFixture } from "./store-fixtures/load-re
 import { client, dropSchema, freshSchema, PG_URL, postgresOnly, sqliteOnly } from "./store-target.mjs";
 
 const { migrationsIn, openPostgresStore, openSqliteStore, SCHEMA_VERSION } = await import("../dist/store/index.js");
-const { listedItem, listingOverStore, summaryOverStore } = await import("../dist/store-view.js");
+const { listedItem, listingOverStore, pageCut, summaryOverStore } = await import("../dist/store-view.js");
 
 const COLUMNS = ["list_mark", "listing", "list_status", "listing_mark", "listing_live", "listing_until", "listing_flags"];
 const TRIGGERS = ["runs_list_moved", "runs_list_parent", "commands_list_moved", "commands_list_settled", "learning_list_moved", "learning_list_changed"];
@@ -41,7 +41,7 @@ async function listsAsViews(store) {
   const built = await store.runs.listed({ archived: false, limit: 50 });
   for (const { row, listing, behind } of built.rows) {
     assert.equal(behind, false, `${row.id} is current once built`);
-    assert.deepEqual(listedItem(listing, DEPS.origin, null, []), await summaryOverStore(store, row.id, DEPS), `${row.id} lists as its view`);
+    assert.deepEqual(listedItem(listing, DEPS.origin, null, pageCut([])), await summaryOverStore(store, row.id, DEPS), `${row.id} lists as its view`);
   }
   assert.deepEqual(await store.runs.behind({ limit: 50 }), [], "nothing is left for the lister");
 }
