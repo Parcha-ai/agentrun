@@ -3593,6 +3593,12 @@ is used in its place.
   still state a charge. With no quoted or reported price, usage shows an unknown cost and the cap counts
   the hold. On a server using its own key, fal bills the server separately. The runner logs `fal_unpriced`
   with the model id and why: `no_price_read`, `no_table`, `unit_unknown` or `input_not_countable`.
+  Only `no_price_read` adds `read`: `no_answer` (no reply), `error`, `unreadable` (no JSON body),
+  `other_shape` (no prices list or an unusable entry), `not_listed` (no matching entry) or `zero` (a zero price).
+  The line counts jobs by model, reason and read. On MCP, `fal_unpriced_end` logs each such job once with
+  `stated=cost` (including zero), `units` (positive numeric billable units without a cost), `none` (neither)
+  or `unread` (reply lost or job still open at claim settlement). Failed, refused, replayed and unsent jobs
+  have no end line.
   Session endpoints and the two OpenRouter
   video routers remain excluded from unpriced submission. A model fal bills by its token usage (its pricing API
   states it in "units" at $1, a dollar of usage known only after the job; Nano Banana 3) is quoted before it is sent
@@ -5894,7 +5900,8 @@ is never given the whole disk. It starts without it: with its agent's folder alo
 folder of its own where it takes no agent's folder (see what the switch leaves out, above). A run that has the whole disk
 is woken by the clock and by its workers' news alone. A wake or a message trigger on anything else is refused as it is
 set; one on record is put to rest when it comes due, and a message that comes all the same opens a run of its own. An
-event for a run that a person stopped, that was cancelled or that is archived is skipped, and opens nothing.
+event for a run that waits on a person (an answer, an approval, its cap, or the question its host paused it at), that a
+person stopped, that was cancelled or that is archived is skipped, and opens nothing.
 
 #### Conversations: one run per sender thread
 
