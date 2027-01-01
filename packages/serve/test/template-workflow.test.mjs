@@ -174,7 +174,7 @@ test("applying a workflow package with an app writes its steps on the saved serv
     assert.equal(part.status, 201, JSON.stringify(part.body));
     assert.ok(part.body.warnings.some((one) => one.field === "grants" && one.message.includes("mcp:notes/save_note")), JSON.stringify(part.body.warnings));
     const { definition: partial } = (await api("GET", `/agents/${part.body.agent_id}`)).body;
-    assert.ok(!partial.tools.includes("mcp:book/save_note"));
+    assert.deepEqual(partial.tools, ["mcp:book/add"]);
     const refused = await api("POST", `/agents/${part.body.agent_id}/runs`, { input: { content: "buy milk" } });
     assert.equal(refused.status, 409, JSON.stringify(refused.body));
     assert.match(JSON.stringify(refused.body.error), /mcp:book\/save_note, which is set to deny/);
