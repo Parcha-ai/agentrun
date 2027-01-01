@@ -39,7 +39,7 @@ export const FAL_MODELS = 'https://api.fal.ai/v1/models';
 export const FAL_PRICING = 'https://api.fal.ai/v1/models/pricing';
 /** How far back a model fal dates counts as new: a week and a day, so a model stays listed for a week of daily runs and a missed run misses none. */
 export const NEW_DAYS = 8;
-/** The longest the catalog read may take, waits for the rate limit included. */
+/** The catalog has one deadline and both pricing reads share another, including retries and rate limits. */
 export const READ_DEADLINE_MS = 25 * 60_000;
 /** How many endpoints one pricing request names. */
 export const PRICING_BATCH = 50;
@@ -104,24 +104,71 @@ async function waited(response, deadline, now, wait) {
   return true;
 }
 
+const RETRY_DELAYS = [5000, 15000, 45000];
+
+function retryDelay(response, fallback, now) {
+  const value = response?.headers.get('retry-after')?.trim();
+  if (!value) return fallback;
+  if (/^\d+$/.test(value)) return Number(value) * 1000;
+  const date = Date.parse(value);
+  return Number.isFinite(date) ? Math.max(0, date - now()) : fallback;
+}
+
+/** Retry one page, including a dropped connection while reading its body. Rate limits have their own wait
+ *  and do not consume a transient retry. No request or wait gets a fresh deadline. */
+async function readPage(url, headers, { get, now, wait, deadline, deadlineMs, source }) {
+  const minutes = deadlineMs / 60_000;
+  const late = () => new Error(`${source} was not read within ${minutes} minutes`);
+  let retries = 0;
+  for (;;) {
+    const left = deadline - now();
+    if (left <= 0) throw late();
+    let response, body, failure;
+    try {
+      response = await get(url, { headers, signal: AbortSignal.timeout(Math.min(30_000, left)) });
+      if (response.ok) body = await response.json();
+    } catch (error) {
+      if (now() >= deadline) throw late();
+      if (error instanceof SyntaxError) throw error;
+      failure = error;
+    }
+    if (now() >= deadline) throw late();
+    if (!failure) {
+      if (response.status === 429) {
+        if (!(await waited(response, deadline, now, wait))) throw new Error(`${source} stayed rate limited past ${minutes} minutes`);
+        continue;
+      }
+      if (![500, 502, 503, 504].includes(response.status)) return { response, body };
+      failure = new Error(`${source} answered ${response.status}`);
+    }
+    if (retries === RETRY_DELAYS.length) throw failure;
+    const delay = retryDelay(response, RETRY_DELAYS[retries++], now);
+    if (now() + delay >= deadline) throw late();
+    await wait(delay);
+  }
+}
+
 /** fal's whole catalog, page by page (100 a page, by its cursor), with no key: entryOf each model. */
 export async function readCatalogPages({ fetch: get = fetch, now = Date.now, wait = sleep, deadlineMs = READ_DEADLINE_MS } = {}) {
-  const deadline = now() + deadlineMs;
   const models = [];
+  const options = { get, now, wait, deadline: now() + deadlineMs, deadlineMs, source: "fal's catalog" };
+  try {
+    await catalogInto(models, options);
+    return models;
+  } catch (error) {
+    throw new Error(`${error.message}, after ${models.length} models`, { cause: error });
+  }
+}
+
+async function catalogInto(models, options) {
   let cursor;
   for (let page = 0; page < 1000; page += 1) {
     const url = `${FAL_MODELS}?limit=100${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ''}`;
-    const response = await get(url, { signal: AbortSignal.timeout(30_000) });
-    if (response.status === 429) {
-      if (!(await waited(response, deadline, now, wait))) throw new Error(`fal's catalog stayed rate limited past ${deadlineMs / 60_000} minutes, after ${models.length} models`);
-      page -= 1;
-      continue;
-    }
-    if (!response.ok) throw new Error(`fal's catalog answered ${response.status}, after ${models.length} models`);
-    const body = await response.json();
+    const { response, body } = await readPage(url, undefined, options);
+    if (!response.ok) throw new Error(`fal's catalog answered ${response.status}`);
     if (!isObject(body) || !Array.isArray(body.models)) throw new Error('fal\'s catalog answered no models list');
     models.push(...body.models.map(entryOf).filter(Boolean));
-    if (body.has_more !== true) return models;
+    if (body.has_more !== true) return;
     if (typeof body.next_cursor !== 'string' || !body.next_cursor) throw new Error('fal\'s catalog said it has more and named no cursor');
     cursor = body.next_cursor;
   }
@@ -133,36 +180,18 @@ export async function readCatalogPages({ fetch: get = fetch, now = Date.now, wai
  *  in it, nor one priced at $0, which serve reads as no price. fal answers a batch that names an id it does not know with
  *  a 404, so such a batch is asked again in halves until the 404 names one id alone: that id is added to `unpriced` (when
  *  given), and every other is read; a 404 for every id alone is an error. Every request, the halves' too, is made within
- *  `deadlineMs`. A read that can't finish
- *  (more pages and no cursor, past 100 pages, or past the deadline) is an error, never a short map. */
-export async function readPrices(ids, key, priceIn, { fetch: get = fetch, now = Date.now, wait = sleep, deadlineMs = READ_DEADLINE_MS, unpriced } = {}) {
-  const deadline = now() + deadlineMs;
+ *  the supplied absolute deadline, or `deadlineMs` from the start of a standalone read. */
+export async function readPrices(ids, key, priceIn, { fetch: get = fetch, now = Date.now, wait = sleep, deadlineMs = READ_DEADLINE_MS, deadline = now() + deadlineMs, unpriced } = {}) {
   const prices = new Map();
-  const late = () => new Error(`fal's pricing API was not read within ${deadlineMs / 60_000} minutes`);
+  const options = { get, now, wait, deadline, deadlineMs, source: "fal's pricing API" };
+  let completed = 0;
   /** One batch, its pages; false where fal answers 404 (an id in it it does not know), nothing read from it. */
   const readBatch = async (batch) => {
     let cursor;
     for (let page = 0; page < 100; page += 1) {
-      const left = deadline - now();
-      if (left <= 0) throw late();
       const query = new URLSearchParams(batch.map((id) => ['endpoint_id', id]));
       if (cursor) query.set('cursor', cursor);
-      // Each request has at most what is left of the deadline (and 30 s), and a read that ends past it is late too.
-      let response;
-      let body;
-      try {
-        response = await get(`${FAL_PRICING}?${query}`, { headers: { authorization: `Key ${key}` }, signal: AbortSignal.timeout(Math.min(30_000, left)) });
-        if (response.ok) body = await response.json();
-      } catch (error) {
-        if (now() >= deadline) throw late();
-        throw error;
-      }
-      if (now() >= deadline) throw late();
-      if (response.status === 429) {
-        if (!(await waited(response, deadline, now, wait))) throw new Error(`fal's pricing API stayed rate limited past ${deadlineMs / 60_000} minutes`);
-        page -= 1;
-        continue;
-      }
+      const { response, body } = await readPage(`${FAL_PRICING}?${query}`, { authorization: `Key ${key}` }, options);
       if (response.status === 404 && page === 0) return false;
       if (!response.ok) throw new Error(`fal's pricing API answered ${response.status}`);
       for (const id of batch) {
@@ -178,17 +207,21 @@ export async function readPrices(ids, key, priceIn, { fetch: get = fetch, now = 
   };
   /** A batch, or, where fal answers 404, each half of it in turn, down to the one id it does not know. */
   const read = async (batch) => {
-    if (await readBatch(batch)) return;
-    if (batch.length === 1) { lone += 1; unpriced?.add(batch[0]); return; }
+    if (await readBatch(batch)) { completed += batch.length; return; }
+    if (batch.length === 1) { completed += 1; lone += 1; unpriced?.add(batch[0]); return; }
     const half = Math.ceil(batch.length / 2);
     await read(batch.slice(0, half));
     await read(batch.slice(half));
   };
   // The ids fal answered 404 for alone, counted whether or not the caller asks for them (`unpriced`).
   let lone = 0;
-  for (let at = 0; at < ids.length; at += PRICING_BATCH) await read(ids.slice(at, at + PRICING_BATCH));
-  // A 404 for every id alone says the request is wrong, not that fal knows none of them: an error, never all unpriced.
-  if (ids.length > 1 && lone === ids.length) throw new Error(`fal's pricing API answered 404 for each of the ${ids.length} ids alone`);
+  try {
+    for (let at = 0; at < ids.length; at += PRICING_BATCH) await read(ids.slice(at, at + PRICING_BATCH));
+    // A 404 for every id alone says the request is wrong, not that fal knows none of them.
+    if (ids.length > 1 && lone === ids.length) throw new Error(`fal's pricing API answered 404 for each of the ${ids.length} ids alone`);
+  } catch (error) {
+    throw new Error(`${error.message}, after ${completed} of ${ids.length} endpoints`, { cause: error });
+  }
   return prices;
 }
 
@@ -316,33 +349,42 @@ export function withLengths(diff, perSecond, readings) {
   return { diff: { ...diff, fresh }, lengths: { perSecond: perSecond.length, derived: count('derived'), refused: count('refused'), unread: count('unread'), freshDerived: diff.fresh.length - fresh.length } };
 }
 
+/** Read the table first. Offers and new models share the time left and their own set of unknown ids. */
 export async function pricingChecks(table, diff, falKey, { priceIn, derivesLength, falRateDecided, readFalOpenApi, falLengthRuleOf }, options = {}) {
-  let shape, priced, unpricedOffers, noPrice, lengths, uncounted;
-  if (falKey) {
-    try {
-      const ids = [...new Set([...table.endpoints.map((entry) => entry.endpoint), ...(diff?.offer ?? []).map((model) => model.id), ...(diff?.fresh ?? [])])];
-      const unpriced = new Set();
-      const prices = await readPrices(ids, falKey, priceIn, { ...options, unpriced });
-      shape = priceShape(table, prices, unpriced);
-      if (diff) {
-        priced = pricedOffers(diff.offer, prices, table.countedBefore);
-        unpricedOffers = diff.offer.filter((model) => unpriced.has(model.id)).length;
-        uncounted = uncountedOffers(diff.offer, prices, table.countedBefore);
-        noPrice = noPriceOffers(diff.offer, prices, unpriced);
-        // The models fal prices per second whose length serve reads from fal's OpenAPI (derivesLength), each read once.
-        const perSecondOf = (list) => list.filter((id) => prices.get(id)?.unit === 'seconds' && derivesLength(id, 'seconds') && falRateDecided(id));
-        const perSecond = perSecondOf(diff.offer.map((model) => model.id));
-        const readings = await lengthRules([...new Set([...perSecond, ...perSecondOf(diff.fresh)])], { read: readFalOpenApi(), ruleOf: falLengthRuleOf });
-        ({ diff, lengths } = withLengths(diff, perSecond, readings));
-      }
-    } catch (error) { shape = { failed: error.message }; }
+  if (!falKey) return { diff };
+  const deadline = (options.now ?? Date.now)() + (options.deadlineMs ?? READ_DEADLINE_MS);
+  let shape;
+  try {
+    const unpriced = new Set();
+    const prices = await readPrices(table.endpoints.map((entry) => entry.endpoint), falKey, priceIn, { ...options, deadline, unpriced });
+    shape = priceShape(table, prices, unpriced);
+  } catch (error) {
+    shape = { failed: error.message };
   }
-  return { diff, shape, priced, unpricedOffers, lengths, uncounted, noPrice };
+  if (!diff) return { diff, shape };
+
+  const ids = [...new Set([...diff.offer.map((model) => model.id), ...diff.fresh])];
+  const unpriced = new Set();
+  let prices;
+  try {
+    prices = await readPrices(ids, falKey, priceIn, { ...options, deadline, unpriced });
+  } catch (error) {
+    return { diff, shape, offersFailed: error.message };
+  }
+  const priced = pricedOffers(diff.offer, prices, table.countedBefore);
+  const unpricedOffers = diff.offer.filter((model) => unpriced.has(model.id)).length;
+  const uncounted = uncountedOffers(diff.offer, prices, table.countedBefore);
+  const noPrice = noPriceOffers(diff.offer, prices, unpriced);
+  // Read each eligible per-second model's OpenAPI once, including fresh models outside the offers.
+  const perSecondOf = (list) => list.filter((id) => prices.get(id)?.unit === 'seconds' && derivesLength(id, 'seconds') && falRateDecided(id));
+  const perSecond = perSecondOf(diff.offer.map((model) => model.id));
+  const readings = await lengthRules([...new Set([...perSecond, ...perSecondOf(diff.fresh)])], { read: readFalOpenApi(), ruleOf: falLengthRuleOf });
+  return { shape, priced, unpricedOffers, uncounted, noPrice, ...withLengths(diff, perSecond, readings) };
 }
 
 /** The report: `{ behind, failed, text, offerable }`. `catalogFailed`, why the catalog could not be read; `shape`, the
  *  price check's result (priceShape's list), `{ skipped }` or `{ failed }`; `priced`, pricedOffers where it ran. */
-export function report({ table, catalogFailed, diff, readAt, shape = { skipped: 'no FAL_KEY' }, priced, unpricedOffers, lengths, uncounted = [], noPrice = 0, tokens = [] }) {
+export function report({ table, catalogFailed, diff, readAt, offersFailed, shape = { skipped: 'no FAL_KEY' }, priced, unpricedOffers, lengths, uncounted = [], noPrice = 0, tokens = [] }) {
   const lines = [];
   let behind = false, failed = false;
   lines.push('## fal\'s catalog');
@@ -394,6 +436,10 @@ export function report({ table, catalogFailed, diff, readAt, shape = { skipped: 
   const offerable = catalogFailed ? undefined : diff.offer.length;
   if (offerable !== undefined) {
     lines.push('', '## Could offer');
+    if (offersFailed) {
+      failed = true;
+      lines.push(`The offers' prices could not be read (${offersFailed}).`);
+    }
     lines.push(`fal lists ${offerable} image, video and audio models that the table does not name, outside the families billed by their settings and not retiring.${priced === undefined ? '' : ` fal prices ${priced} of them in a unit serve counts from a job's input alone (images, megapixels, audios or characters), so a capped run can hold them.`}${unpricedOffers ? ` ${unpricedOffers} of them are unpriced: fal's pricing API does not know them (404 for each alone).` : ''}${noPrice ? ` ${noPrice} of them have no price serve can hold a job at (none in USD, no unit, or $0).` : ''}`);
     if (lengths?.perSecond) lines.push(`fal prices ${lengths.perSecond} of them per second: ${lengths.derived} have a length rule from fal's OpenAPI, so a job is priced at the duration it names; ${lengths.refused} have none and are refused under a cap${lengths.unread ? `; ${lengths.unread} could not be read` : ''}.`);
     if (uncounted.length) {

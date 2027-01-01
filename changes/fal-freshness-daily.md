@@ -2,4 +2,4 @@
 packages: repo
 kind: ci
 ---
-The fal model check (`.github/workflows/fal-freshness.yml`) runs every day instead of every Monday, so a model fal retires or reprices is in its issue within a day. A model fal adds stays listed as new for eight days, as before; the issue is rewritten in place, not reposted.
+The daily fal model check updates one issue and lists new models for eight days. It reads table prices first and reports any changes even if offer prices cannot be read. Both pricing reads share 25 minutes. The catalog and pricing requests retry transient failures and report progress on error.
