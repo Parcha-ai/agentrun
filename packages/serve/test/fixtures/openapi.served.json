@@ -41632,7 +41632,7 @@
                                     "revise_asked",
                                     "no_action"
                                   ],
-                                  "description": "`runs`, fewer of the caller's own completed runs than the threshold (`runs` of `compile_after`); `no_caller`, the run names no caller, so no earlier run is its own; `run_failed`, the run did not complete; `has_workflow`, the agent has a learned workflow and none of it is held; `stopped`, its compile stopped on a recompile's failed drafts until a correction or new runs; `revise_asked`, its held workflow was asked its one revise already. With `no_action`, the check lacks a usable recording of the action it needs. Absent when the server gave no reason."
+                                  "description": "`runs`, fewer of the caller's own completed runs than the threshold (`runs` of `compile_after`); `no_caller`, the run names no caller, so no earlier run is its own; `run_failed`, the run did not complete; `has_workflow`, the agent has a learned workflow and none of it is held; `stopped`, its compile stopped on a recompile's failed drafts until a correction or new runs; `revise_asked`, its held workflow was asked its one revise already. With `no_action`, the check lacks a usable recording of the action it needs, or no run whose calls its draft may all make. Absent when the server gave no reason."
                                 },
                                 "runs": {
                                   "type": "integer",
@@ -78011,7 +78011,7 @@
                                 "revise_asked",
                                 "no_action"
                               ],
-                              "description": "`runs`, fewer of the caller's own completed runs than the threshold (`runs` of `compile_after`); `no_caller`, the run names no caller, so no earlier run is its own; `run_failed`, the run did not complete; `has_workflow`, the agent has a learned workflow and none of it is held; `stopped`, its compile stopped on a recompile's failed drafts until a correction or new runs; `revise_asked`, its held workflow was asked its one revise already. With `no_action`, the check lacks a usable recording of the action it needs. Absent when the server gave no reason."
+                              "description": "`runs`, fewer of the caller's own completed runs than the threshold (`runs` of `compile_after`); `no_caller`, the run names no caller, so no earlier run is its own; `run_failed`, the run did not complete; `has_workflow`, the agent has a learned workflow and none of it is held; `stopped`, its compile stopped on a recompile's failed drafts until a correction or new runs; `revise_asked`, its held workflow was asked its one revise already. With `no_action`, the check lacks a usable recording of the action it needs, or no run whose calls its draft may all make. Absent when the server gave no reason."
                             },
                             "runs": {
                               "type": "integer",
