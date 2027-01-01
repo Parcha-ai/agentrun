@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { harnessSteers, type MessageFeatures, runState as view } from "./runState";
+import { when } from "./format";
+import { harnessSteers, type MessageFeatures, runState as view, stateWords } from "./runState";
 
 // The server's features.messages as the recorded capabilities report them, and with each mode off.
 const ON: MessageFeatures = { steer: true, answer: true, follow_up: true, steer_workflow_runs: false };
@@ -101,5 +102,35 @@ describe("harnessSteers", () => {
     expect(harnessSteers("claude-agent", caps)).toBe(false);
     expect(harnessSteers(undefined, caps)).toBe(true);
     expect(harnessSteers("codex", [{ id: "codex", available: true, steer: true }])).toBe(true);
+  });
+});
+
+describe("stateWords for a run that wasn't woken", () => {
+  const at = "2026-11-18T10:39:00Z";
+  const run = { status: "completed", state: "idle", kind: "agentic", pending: null } as const;
+  const due = `It couldn't be woken at ${when(at)}.`;
+  const own = "This run was due to wake up, but it could not be started. Send it a message to go on.";
+
+  it.each([
+    "A worker has finished, but this run could not be told. Open the worker to see its result, or send this run a message.",
+    "A worker has news, but this run could not be told. Open the worker, or send this run a message.",
+    own,
+  ])("gives the advice once for %s", (reason) => {
+    expect(stateWords({ ...run, wake_missed: { at, reason } })).toBe(`${due} ${reason}`);
+  });
+
+  it("keeps the need for a new model key beside the server's advice", () => {
+    expect(stateWords({ ...run, on_model_key_spent: "wait", wake_missed: { at, reason: own } }))
+      .toBe(`${due} It goes on once a message brings a new model key. ${own}`);
+  });
+
+  const maybe = "Nobody can say whether the run heard this: the wake may have been missed.";
+  it.each([
+    ["The run's plan is used up.", `${due} Write to it to go on. The run's plan is used up.`],
+    [maybe, `It may not have been woken at ${when(at)}. Write to it to go on. ${maybe}`],
+    ["wakes_off", `${due} Write to it to go on.`],
+    [`${own} More news may follow.`, `${due} Write to it to go on. ${own} More news may follow.`],
+  ])("keeps the advice for %s", (reason, expected) => {
+    expect(stateWords({ ...run, wake_missed: { at, reason } })).toBe(expected);
   });
 });
