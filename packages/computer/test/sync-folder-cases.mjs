@@ -162,6 +162,25 @@ export const CASES = [
 		},
 	},
 	{
+		name: "a folder moved so deep that its path is longer than the system takes: it is left out and named, and the rest is saved, what is above it too",
+		// Two halves of a path no program can name in one.
+		setup: "n=$(printf %0200d 0) && p=$n/$n/$n/$n/$n/$n/$n/$n/$n/$n/$n && mkdir -p a/$p b/$p && printf a > a/$p/f && printf b > b/$p/f",
+		async run(folder) {
+			const p = Array(11).fill("0".repeat(200)).join("/");
+			await folder.sh("n=$(printf %0200d 0) && mv b a/$n/$n/$n/$n/$n/$n/$n/$n/$n/$n/$n/b && printf n > new");
+			const synced = await folder.asked(10_000);
+			await folder.sh("n=$(printf %0200d 0) && mv a/$n/$n/$n/$n/$n/$n/$n/$n/$n/$n/$n/b b");
+			assert.equal(synced.error?.code, "refused", JSON.stringify(synced).slice(0, 500));
+			const [{ path, dir, reason }, ...others] = synced.error.unsaved.unkept.named;
+			assert.deepEqual([others, dir, reason, path.startsWith(`a/${p}/b/0`)], [[], true, "too_long", true]);
+			assert.deepEqual(folder.sink.calls.filter(([method]) => method === "put"), [["put", "new", "n"]]);
+			assert.deepEqual(folder.sink.calls.filter(([method]) => method === "remove"), []);
+			// Back where it was: what was saved of it there is as it was, and only the folders made for it are deleted.
+			assert.deepEqual(await folder.sync(20_000), { put: 0, mkdir: 0, removed: 10, meta: false });
+			assert.deepEqual(folder.sink.calls.filter(([method, path]) => method === "remove" && !path.startsWith(`a/${p}/b`)), []);
+		},
+	},
+	{
 		name: "the synced folder itself, its user may list it and not enter: the sync fails and deletes nothing; entered again, it is whole; emptied, its files are deleted",
 		setup: "mkdir d && printf 'a\\n' > d/a",
 		async run(folder) {
