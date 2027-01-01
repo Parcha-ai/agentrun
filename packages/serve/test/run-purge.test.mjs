@@ -20,7 +20,6 @@ import { existsSync, mkdirSync, readdirSync, writeFileSync } from "node:fs";
 import { request } from "node:http";
 import { networkInterfaces } from "node:os";
 import { dirname, join } from "node:path";
-import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { purgeRun } from "../dist/agent-delete.js";
@@ -37,39 +36,54 @@ import { archilControlFetch } from "./archil-control-fake.mjs";
 import { FakeArchilDisk } from "./fixtures/archil-fake.mjs";
 import { ended, learningAt, learningText, started } from "./learn-support.mjs";
 import { putPromotions } from "./learned-workflow-seed-support.mjs";
-import { raw } from "./store-target.mjs";
-import { agent, answerFlow, builtConsole, call, cookieOf, FAUX, follow, serve, startInProcessRunner, startRun, WINDOW, withEnv } from "./support.mjs";
+import { onPostgres, raw, serverStoreOnTarget, storeAtRest } from "./store-target.mjs";
+import { agent, answerFlow, builtConsole, call, cookieOf, FAUX, follow, serve as startServer, startInProcessRunner, startRun, WINDOW, withEnv } from "./support.mjs";
+
+// A restart on the same data reuses the first server's schema.
+async function serve(t, options) {
+  if (!options?.data) await serverStoreOnTarget();
+  return startServer(t, options);
+}
+
+const placeOf = (data) => onPostgres ? `pg:${process.env.AGENTRUN_STORE_SCHEMA}` : join(data, "store.sqlite");
+const jsonOf = (value) => typeof value === "string" ? JSON.parse(value) : value;
 
 /** An agent's folder name on a disk (archil-routes.ts: agentDirName). */
 const agentDirOf = (id) => `${id.toLowerCase()}-${createHash("sha256").update(id, "utf8").digest("hex").slice(0, 16)}`;
 
-/** Every place in the store's file that holds `id`: `table.column` of each row whose value has it, from every table the
- *  schema made. */
-function mentions(data, id) {
-  const db = new DatabaseSync(join(data, "store.sqlite"), { readOnly: true });
-  try {
-    const found = [];
-    for (const { name } of db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name").all()) {
-      for (const row of db.prepare(`SELECT * FROM "${name}"`).all()) {
-        for (const [column, value] of Object.entries(row)) {
-          const text = typeof value === "string" ? value : value instanceof Uint8Array ? Buffer.from(value).toString("utf8") : undefined;
-          if (text?.includes(id)) found.push(`${name}.${column}`);
+/** Every table and column with a live value containing `id`. SQLite's file and WAL can also hold deleted rows. */
+async function mentions(data, id) {
+  const place = placeOf(data);
+  const found = new Set();
+  if (onPostgres) {
+    for (const [where, bytes] of await storeAtRest(place)) {
+      if (bytes.includes(id)) found.add(where.replace(/\[\d+\]\./, "."));
+    }
+  } else {
+    const db = await raw(place, { readOnly: true });
+    try {
+      for (const { name } of await db.all("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name")) {
+        for (const row of await db.all(`SELECT * FROM "${name}"`)) {
+          for (const [column, value] of Object.entries(row)) {
+            const text = value instanceof Uint8Array ? Buffer.from(value).toString("utf8") : value;
+            if (typeof text === "string" && text.includes(id)) found.add(`${name}.${column}`);
+          }
         }
       }
+    } finally {
+      await db.close();
     }
-    return [...new Set(found)].sort();
-  } finally {
-    db.close();
   }
+  return [...found].sort();
 }
 
-/** The rows `sql` reads from the store's file. */
-function rowsOf(data, sql, ...params) {
-  const db = new DatabaseSync(join(data, "store.sqlite"), { readOnly: true });
+/** The rows `sql` reads from the store. */
+async function rowsOf(data, sql, ...params) {
+  const db = await raw(placeOf(data), { readOnly: true });
   try {
-    return db.prepare(sql).all(...params);
+    return await db.all(sql, ...params);
   } finally {
-    db.close();
+    await db.close();
   }
 }
 
@@ -82,9 +96,9 @@ function stringsIn(value, at = "") {
   return Object.entries(value).flatMap(([key, each]) => stringsIn(each, Array.isArray(value) ? `${at}[]` : named.has(at) ? `${at}.*` : at ? `${at}.${key}` : key));
 }
 
-/** Statements on the store's file, for rows the server has no route to write. */
+/** Statements on the store, for rows the server has no route to write. */
 async function write(data, statements) {
-  const db = await raw(join(data, "store.sqlite"), { timeout: 5_000 });
+  const db = await raw(placeOf(data), { timeout: 5_000 });
   try {
     for (const [sql, ...params] of statements) await db.run(sql, ...params);
   } finally {
@@ -159,18 +173,24 @@ test("DELETE /runs/{id} purges an ended run and keeps its money: /usage by each 
   const shadow = shadowRunId(gone);
   await storedRun(store, "calc", shadow, { state: "ended", costUsd: 0.07 });
   await storedRun(store, "calc", "learn-1", { state: "ended", costUsd: 0.05 });
+  const [{ metrics: original }] = await rowsOf(data, "SELECT metrics FROM runs WHERE id = ?", gone);
   await write(data, [
     ["UPDATE runs SET cost_usd = ? WHERE id = ?", 0.25, gone],
     ["INSERT INTO learning_proposals (run_id, round, agent_id, turn, proposal, learning_run_id, created_at) VALUES (?, 99, 'calc', ?, ?, 'learn-1', ?)", gone, JSON.stringify({ asked: "What the run read." }), JSON.stringify({ state: "merged", detail: "What it learned from the run." }), Date.now()],
     // Words its metrics may hold beside their figures: a grader's verdict, a learned loop's nodes, an audit's link.
-    ["UPDATE runs SET metrics = json_set(coalesce(metrics, '{}'), '$.compared', json(?), '$.loops', json(?), '$.audit', json(?)) WHERE id = ?", JSON.stringify({ same: false, differs_on: "What the grader said of https://example.com/read" }), JSON.stringify([{ node: "What the loop read", iterations: 2, met: true }]), JSON.stringify({ of: "another-run", workflow: "flow" }), gone],
+    ["UPDATE runs SET metrics = ? WHERE id = ?", JSON.stringify({
+      ...jsonOf(original),
+      compared: { same: false, differs_on: "What the grader said of https://example.com/read" },
+      loops: [{ node: "What the loop read", iterations: 2, met: true }],
+      audit: { of: "another-run", workflow: "flow" },
+    }), gone],
   ]);
   const runs = [gone, kept, shadow, "learn-1"];
   const before = await money(api, store, runs);
   assert.ok(before.usage.meter.total_usd >= 0.25 + 0.07 + 0.05, `the run, its shadow and its learning are in the total: ${JSON.stringify(before.usage.meter)}`);
   assert.ok(before.usage.meter.lines.some((line) => line.meter === "learning" && line.usd === 0.05), `its learning run is the learning line: ${JSON.stringify(before.usage.meter.lines)}`);
   const row = await store.runs.get(gone);
-  assert.ok(mentions(data, gone).includes("run_launch.run_id"), "the run is in the store before");
+  assert.ok((await mentions(data, gone)).includes("run_launch.run_id"), "the run is in the store before");
   assert.ok(existsSync(dirname(runFolder(data, "calc", gone))), "and has a folder");
   // Each marked as a claim that left its scratch behind marks its run (runner/cli-run-spec.ts markLeft).
   mkdirSync(scratchLeftFolder(data), { recursive: true });
@@ -195,15 +215,15 @@ test("DELETE /runs/{id} purges an ended run and keeps its money: /usage by each 
   assert.ok(!(await api("GET", "/runs")).body.runs.some((run) => run.run_id === gone), "not in GET /runs");
   assert.ok(!(await api("GET", "/runs?archived=true")).body.runs.some((run) => run.run_id === gone), "nor its archived list");
   assert.deepEqual((await api("GET", "/agents/calc/runs")).body.runs.map((run) => run.run_id), [kept], "its agent lists its other run alone");
-  assert.deepEqual(mentions(data, gone), ["learning_proposals.run_id", "runs.id"], "no table names it but its tombstone (its shadow's is named after it) and its kept learning's row");
-  assert.deepEqual(mentions(data, "What the run read"), [], "its kept learning's content is gone");
+  assert.deepEqual(await mentions(data, gone), ["learning_proposals.run_id", "runs.id"], "no table names it but its tombstone (its shadow's is named after it) and its kept learning's row");
+  assert.deepEqual(await mentions(data, "What the run read"), [], "its kept learning's content is gone");
   // Its kept learning row is a money link alone: its ids and its state, no turn or proposal text.
-  const [link] = rowsOf(data, "SELECT * FROM learning_proposals WHERE run_id = ?", gone);
-  assert.deepEqual([link.agent_id, link.learning_run_id, link.turn, JSON.parse(link.proposal)], ["calc", "learn-1", "{}", { state: "merged" }], `its kept learning row: ${JSON.stringify(link)}`);
+  const [link] = await rowsOf(data, "SELECT * FROM learning_proposals WHERE run_id = ?", gone);
+  assert.deepEqual([link.agent_id, link.learning_run_id, jsonOf(link.turn), jsonOf(link.proposal)], ["calc", "learn-1", {}, { state: "merged" }], `its kept learning row: ${JSON.stringify(link)}`);
   // Its metrics are figures and the names they are keyed by: every string in them a key, a tool's or a model's name (a
   // key too), or a code at a place that holds one; no grader's words, loop or link.
-  const [{ metrics: stored, outcome }] = rowsOf(data, "SELECT metrics, outcome FROM runs WHERE id = ?", gone);
-  const metrics = JSON.parse(stored);
+  const [{ metrics: stored, outcome }] = await rowsOf(data, "SELECT metrics, outcome FROM runs WHERE id = ?", gone);
+  const metrics = jsonOf(stored);
   assert.equal(typeof metrics.requests, "number", `its figures are kept: ${stored}`);
   const CODES = new Set(["effort", "costBasis", "purged.spend.basis", "purged.learning.state", "purged.learning.reason"]);
   // Its kept usage (GET /runs/{run_id}/usage as it read at the purge, runusage/8): codes, times, and the names and vendor
@@ -220,7 +240,7 @@ test("DELETE /runs/{id} purges an ended run and keeps its money: /usage by each 
     const shape = usageField(at) ?? (CODES.has(at) ? /^[\w-]+$/ : undefined);
     assert.ok(shape?.test(text), `a string in its metrics that is no name or code: ${at} = ${JSON.stringify(text)}`);
   }
-  for (const words of ["What the grader said", "What the loop read", "another-run", "example.com/read"]) assert.deepEqual(mentions(data, words), [], `${words}: gone from its metrics`);
+  for (const words of ["What the grader said", "What the loop read", "another-run", "example.com/read"]) assert.deepEqual(await mentions(data, words), [], `${words}: gone from its metrics`);
   assert.ok(outcome === null || ["completed", "escalated", "stopped", "cancelled"].includes(outcome), `its outcome is a code: ${outcome}`);
   assert.ok(!existsSync(dirname(runFolder(data, "calc", gone))), "its folder is gone");
   assert.ok(!existsSync(scratchFolder(data, "calc", gone)), "and its scratch folder");
@@ -336,7 +356,7 @@ test("a run that is live is 409 run_not_final, nothing purged; once cancelled, t
   assert.equal(accepted.status, 202, JSON.stringify(accepted.body));
   t.after(await startInProcessRunner(data, { faux: FAUX, mcpOwn: own }));
   await follow(api, live.run_id, ["working"]);
-  const before = mentions(data, live.run_id);
+  const before = await mentions(data, live.run_id);
 
   const refused = await api("DELETE", `/runs/${live.run_id}`);
   assert.deepEqual([refused.status, refused.body.error?.code], [409, "run_not_final"], JSON.stringify(refused.body));
@@ -345,7 +365,7 @@ test("a run that is live is 409 run_not_final, nothing purged; once cancelled, t
   assert.equal((await api("GET", `/runs/${live.run_id}`)).status, 200, "the run is kept");
   // Nothing purged: every place the run was written before is still there. The live run may be written in more places
   // meanwhile (its listing, built by the lister's pass, can land after the first read), which is no purge.
-  const after = mentions(data, live.run_id);
+  const after = await mentions(data, live.run_id);
   assert.deepEqual(before.filter((place) => !after.includes(place)), [], "nothing of it purged");
   assert.ok(existsSync(dirname(runFolder(data, "slow", live.run_id))), "nor its folder");
 
@@ -355,7 +375,7 @@ test("a run that is live is 409 run_not_final, nothing purged; once cancelled, t
   assert.equal((await api("DELETE", `/runs/${live.run_id}`)).status, 204);
   purged(await api("GET", `/runs/${live.run_id}`), "the cancelled run");
   purged(await steer(), "the purged run's old steering key");
-  assert.deepEqual(mentions(data, live.run_id), ["runs.id"]);
+  assert.deepEqual(await mentions(data, live.run_id), ["runs.id"]);
 });
 
 test("the runs made from a run are purged with it (its audit's shadow run, a replay of its input); one live is 409 run_not_final naming it, nothing purged", { timeout: 120_000 }, async (t) => {
@@ -379,7 +399,7 @@ test("the runs made from a run are purged with it (its audit's shadow run, a rep
     assert.ok((await store.runs.get(id)).purgedAt !== null, `run ${id} is a tombstone`);
     assert.equal(await store.runs.launch(id).then(() => "kept", () => "gone"), "gone", `${id}'s launch is gone`);
   }
-  assert.deepEqual(mentions(data, "replay-1"), ["runs.id"], "no table names the replay but its tombstone");
+  assert.deepEqual(await mentions(data, "replay-1"), ["runs.id"], "no table names the replay but its tombstone");
   for (const id of [other, "replay-of-other"]) assert.equal((await store.runs.get(id)).purgedAt, null, `run ${id}, made from another run, is kept`);
 });
 
@@ -411,7 +431,7 @@ for (const step of ["run_made_from_gone", "run_forgotten"]) {
     assert.equal((await api("DELETE", `/runs/${gone}`)).status, 204);
     purged(await api("GET", `/runs/${gone}`), "the run");
     assert.deepEqual(await money(api, store, [gone, shadowRunId(gone)]), before, "its money is where it was");
-    assert.deepEqual(mentions(data, gone), ["runs.id"], "no table names it but its tombstone");
+    assert.deepEqual(await mentions(data, gone), ["runs.id"], "no table names it but its tombstone");
     assert.ok(!existsSync(dirname(runFolder(data, "calc", gone))), "nor its folder");
     assert.deepEqual(readdirSync(scratchLeftFolder(data)), [], "nor its mark");
     // As a DELETE that stopped right after its purge committed leaves it.
@@ -465,7 +485,7 @@ test("a message sent while a run's DELETE runs (its folders gone, its tombstone 
   assert.equal(deleted.status, 204, `the DELETE: ${deleted.status} ${JSON.stringify(deleted.body)}`);
   purged(sent, "the message");
   purged(await api("GET", `/runs/${gone}`), "the run");
-  assert.deepEqual(mentions(data, gone), ["runs.id"], "no message or command of it is written");
+  assert.deepEqual(await mentions(data, gone), ["runs.id"], "no message or command of it is written");
 });
 
 /** A PUT of `path` whose JSON body is sent in two parts, `tail` once `finish()` is called: its answer. */
@@ -499,7 +519,7 @@ test("a grade whose body arrives while its run's DELETE runs (its run read live 
   assert.equal((await deleting).status, 204);
   purged(await grading.answer, "the grade");
   assert.deepEqual((await gradesOf(store.learning, "calc")).map((grade) => grade.run), [kept], "no grade of the purged run");
-  assert.deepEqual(mentions(data, gone), ["runs.id"], "no table names it but its tombstone");
+  assert.deepEqual(await mentions(data, gone), ["runs.id"], "no table names it but its tombstone");
 });
 
 test("a replay of a run's input made while its DELETE runs (the runs made from it purged, its tombstone not yet written) holds the DELETE: 409 naming it, the run kept; once it ends, the next DELETE purges both; a replay or an audit's shadow made after is refused, nothing written", { timeout: 120_000 }, async (t) => {
@@ -524,14 +544,14 @@ test("a replay of a run's input made while its DELETE runs (the runs made from i
   await store.runs.update(claim, { state: "ended" });
   assert.equal((await api("DELETE", `/runs/${gone}`)).status, 204);
   for (const id of [gone, "replay-late"]) assert.ok((await store.runs.get(id)).purgedAt !== null, `${id} is a tombstone`);
-  assert.deepEqual(mentions(data, "six times seven"), [], "its input is in no table");
+  assert.deepEqual(await mentions(data, "six times seven"), [], "its input is in no table");
 
   // Made after its purge: refused at the create, nothing written.
   for (const [id, link] of [["replay-after", { replay: { of: gone, workflow: "flow", digest: "d1" } }], [shadowRunId(gone), { audit: { of: gone, workflow: "flow", digest: "d1" } }]]) {
     await assert.rejects(replayOf(id, link), (error) => error?.name === "RunPurged" && error.runId === gone, `${id} is refused`);
     assert.equal(await store.runs.get(id), undefined, `${id}: nothing written`);
   }
-  assert.deepEqual(mentions(data, "six times seven"), [], "its input is in no table after");
+  assert.deepEqual(await mentions(data, "six times seven"), [], "its input is in no table after");
 });
 
 /** A test's owner password (no secret: joined so a scan for a literal one never reads it as one). */

@@ -11,7 +11,6 @@ import { createHash, randomBytes } from "node:crypto";
 import { existsSync } from "node:fs";
 import { mkdir, rm } from "node:fs/promises";
 import { join } from "node:path";
-import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import { agentDiskKey, keepRunDisk, runDiskKey, saveArchilSettings, storeAgentDisk } from "../dist/archil-settings.js";
 import { LearningInFlight } from "../dist/learn/delete.js";
@@ -20,10 +19,19 @@ import { archilControlFetch } from "./archil-control-fake.mjs";
 import { FakeArchilDisk, FakeDiskError } from "./fixtures/archil-fake.mjs";
 import { calls as bbCalls, contexts, deleteFailures, KEY as BB_KEY } from "./fixtures/faux-browserbase-check.mjs";
 import { startFakeComposio } from "./fixtures/fake-composio.mjs";
-import { raw } from "./store-target.mjs";
-import { agent, follow, secretWritePath, serve, withEnv } from "./support.mjs";
+import { onPostgres, raw, serverStoreOnTarget } from "./store-target.mjs";
+import { agent, follow, secretWritePath, serve as startServer, withEnv } from "./support.mjs";
 import { putLearning } from "./learn-support.mjs";
 import { offlineBrowserbase } from "./fixtures/offline-browserbase.mjs";
+
+// A restart on the same data reuses the first server's schema.
+async function serve(t, options) {
+  if (!options?.data) await serverStoreOnTarget();
+  return startServer(t, options);
+}
+
+const placeOf = (data) => onPostgres ? `pg:${process.env.AGENTRUN_STORE_SCHEMA}` : join(data, "store.sqlite");
+const jsonOf = (value) => typeof value === "string" ? JSON.parse(value) : value;
 
 // Browserbase, which a server holding a test key for it asks, is answered here, off the network.
 const browserbase = offlineBrowserbase();
@@ -77,28 +85,28 @@ async function recordsOf(store, agentId) {
 /** The agent's folder's name on the disk (workspace/paths.ts agentDirName). */
 const agentDir = (id) => `${id.toLowerCase()}-${createHash("sha256").update(id, "utf8").digest("hex").slice(0, 16)}`;
 
-/** How many rows each table keeps of the agent and of its runs, read from the store's file directly. */
-function rowsOf(data, agentId, runIds) {
-  const db = new DatabaseSync(join(data, "store.sqlite"), { readOnly: true });
+/** How many rows each table keeps of the agent and of its runs, read from the store directly. */
+async function rowsOf(data, agentId, runIds) {
+  const db = await raw(placeOf(data), { readOnly: true });
   try {
-    const count = (sql, ...params) => Number(db.prepare(sql).get(...params).n);
-    const byRun = (table, column = "run_id") => runIds.reduce((sum, id) => sum + count(`SELECT COUNT(*) AS n FROM ${table} WHERE ${column} = ?`, id), 0);
+    const count = async (sql, ...params) => Number((await db.get(sql, ...params)).n);
+    const byRun = (table, column = "run_id") => count(`SELECT COUNT(*) AS n FROM ${table} WHERE ${column} IN (${runIds.map(() => "?").join(", ")})`, ...runIds);
     return {
-      agents: count("SELECT COUNT(*) AS n FROM agents WHERE id = ?", agentId),
-      revisions: count("SELECT COUNT(*) AS n FROM revisions WHERE agent_id = ?", agentId),
+      agents: await count("SELECT COUNT(*) AS n FROM agents WHERE id = ?", agentId),
+      revisions: await count("SELECT COUNT(*) AS n FROM revisions WHERE agent_id = ?", agentId),
       // Every run of the agent, its built-in learning runs included, and the runs named, whatever agent they name.
-      runs: count("SELECT COUNT(*) AS n FROM runs WHERE agent_id = ?", agentId),
-      named: byRun("runs", "id"),
-      triggers: count("SELECT COUNT(*) AS n FROM triggers WHERE agent_id = ?", agentId),
-      launches: byRun("run_launch"),
-      commands: byRun("commands"),
-      origins: byRun("run_origins"),
-      changes: byRun("run_changes"),
-      journal: byRun("pi_entries") + byRun("pi_metadata") + byRun("pi_tasks"),
-      proposals: count("SELECT COUNT(*) AS n FROM learning_proposals WHERE agent_id = ?", agentId),
+      runs: await count("SELECT COUNT(*) AS n FROM runs WHERE agent_id = ?", agentId),
+      named: await byRun("runs", "id"),
+      triggers: await count("SELECT COUNT(*) AS n FROM triggers WHERE agent_id = ?", agentId),
+      launches: await byRun("run_launch"),
+      commands: await byRun("commands"),
+      origins: await byRun("run_origins"),
+      changes: await byRun("run_changes"),
+      journal: (await byRun("pi_entries")) + (await byRun("pi_metadata")) + (await byRun("pi_tasks")),
+      proposals: await count("SELECT COUNT(*) AS n FROM learning_proposals WHERE agent_id = ?", agentId),
     };
   } finally {
-    db.close();
+    await db.close();
   }
 }
 
@@ -123,7 +131,7 @@ test("DELETE /agents/{id} removes an external agent's runs, finished and running
   const { agentId, runs, trigger } = await populated(api);
   // The disk its first run resolved to, as a run in Archil mode keeps it (archil-settings.ts keepRunDisk).
   await keepRunDisk(store, runs[0], "dsk-c0570000000000c1");
-  const before = rowsOf(data, agentId, runs);
+  const before = await rowsOf(data, agentId, runs);
   assert.ok(before.agents === 1 && before.revisions === 1 && before.named === 2 && before.runs >= 2 && before.triggers === 1 && before.launches === 2 && before.journal > 0, JSON.stringify(before));
   assert.ok(existsSync(join(data, "disk", "agents", agentDir(agentId))), "the agent has a folder on the disk");
 
@@ -133,7 +141,7 @@ test("DELETE /agents/{id} removes an external agent's runs, finished and running
   assert.equal((await api("GET", `/agents/${agentId}`)).status, 404);
   for (const id of runs) assert.equal((await api("GET", `/runs/${id}`)).status, 404, `run ${id} is gone`);
   assert.equal((await api("GET", `/triggers/${trigger}`)).status, 404, "its trigger is gone");
-  assert.deepEqual(rowsOf(data, agentId, runs), NONE, "no row of the agent or its runs is left");
+  assert.deepEqual(await rowsOf(data, agentId, runs), NONE, "no row of the agent or its runs is left");
   assert.ok(!existsSync(join(data, "disk", "agents", agentDir(agentId))), "its folder on the disk is gone");
   assert.ok(!existsSync(join(data, "scratch", agentDir(agentId))), "its scratch folders are gone");
   assert.equal(await store.settings.get(runDiskKey(runs[0])), undefined, "its run's disk setting is gone");
@@ -187,7 +195,7 @@ for (const step of ["after_step_1", "after_step_2", "in_step_3_trigger", "in_ste
     // A restart between: the mark is in the store, so the server started next refuses as this one did.
     const { api, data } = step === "after_step_1" ? (await first.stop(), await serve(t, { ...options, data: first.data })) : first;
     assert.equal(learning.calls.length, step === "after_step_1" ? 0 : 1, "its learning deleted from step 2 on");
-    const left = rowsOf(data, agentId, runs);
+    const left = await rowsOf(data, agentId, runs);
     assert.equal(left.agents, 1, "the agent is still there");
     if (step === "in_step_3") {
       assert.equal(left.triggers, 0, "its trigger went first in step 3");
@@ -202,18 +210,18 @@ for (const step of ["after_step_1", "after_step_2", "in_step_3_trigger", "in_ste
 
     const finished = await api("DELETE", `/agents/${agentId}`);
     assert.equal(finished.status, 204, JSON.stringify(finished.body));
-    assert.deepEqual(rowsOf(data, agentId, runs), NONE, "no row of the agent or its runs is left");
+    assert.deepEqual(await rowsOf(data, agentId, runs), NONE, "no row of the agent or its runs is left");
     assert.ok(!existsSync(join(data, "disk", "agents", agentDir(agentId))), "nor its folder");
     assert.equal(learning.calls.length, step === "after_step_1" ? 1 : 2, "its learning delete called again: it is idempotent");
     assert.deepEqual([(await api("DELETE", `/agents/${agentId}`)).status], [404]);
   });
 }
 
-/** Run `runId`'s state written straight into the store's file: a test's stand-in for a run of the agent open again when its
+/** Run `runId`'s state written straight into the store: a test's stand-in for a run of the agent open again when its
  *  learning is deleted (the store refuses every way one could open once the agent is marked, so only a write under it does).
  *  Through raw(): the server's transaction finishes only while this thread is free, so the write waits on a worker. */
 async function stateOf(data, runId, state) {
-  const db = await raw(join(data, "store.sqlite"), { timeout: 15_000 });
+  const db = await raw(placeOf(data), { timeout: 15_000 });
   try {
     await db.run("UPDATE runs SET state = ? WHERE id = ?", state, runId);
   } finally {
@@ -239,7 +247,7 @@ test("the server's own learning delete: the agent's learning rows gone (its save
   // At step 2's end the learning module has done its part (its rows gone), the agent's folder kept.
   assert.deepEqual(at.seen, [{ records: [], agentFolder: true }], "the learning deleted by step 2, the rest after");
   assert.deepEqual(await recordsOf(store, agentId), [], "no learning record of the agent is left");
-  assert.deepEqual(rowsOf(data, agentId, [runId]), NONE);
+  assert.deepEqual(await rowsOf(data, agentId, [runId]), NONE);
   assert.deepEqual([(await api("DELETE", `/agents/${agentId}`)).status], [404]);
 });
 
@@ -263,14 +271,14 @@ test("a run of the agent open when its learning is deleted: the learning module 
   assert.equal((await api("GET", `/agents/${agentId}`)).status, 200, "the agent is kept");
   assert.equal((await api("GET", `/triggers/${trigger}`)).body.enabled, false);
   assert.deepEqual(await recordsOf(store, agentId), ["saves", "promotion", "grade", "audit"], "nothing of its learning removed");
-  const left = rowsOf(data, agentId, runs);
+  const left = await rowsOf(data, agentId, runs);
   assert.ok(left.agents === 1 && left.named === 2 && left.triggers === 1, JSON.stringify(left));
 
   await stateOf(data, runs[0], "ended");
   await refusesRuns(api, agentId, runs[0]);
   const done = await api("DELETE", `/agents/${agentId}`);
   assert.equal(done.status, 204, JSON.stringify(done.body));
-  assert.deepEqual(rowsOf(data, agentId, runs), NONE);
+  assert.deepEqual(await rowsOf(data, agentId, runs), NONE);
   assert.deepEqual(await recordsOf(store, agentId), []);
 });
 
@@ -284,7 +292,7 @@ test("a learning delete that fails for another reason than work in flight is 500
   await refusesRuns(api, agentId, runId);
   learning.fails = false;
   assert.equal((await api("DELETE", `/agents/${agentId}`)).status, 204);
-  assert.deepEqual(rowsOf(data, agentId, [runId]), NONE);
+  assert.deepEqual(await rowsOf(data, agentId, [runId]), NONE);
 });
 
 test("an agent made here, not archived, is not purged: 409 agent_not_archived that points at archive, nothing touched", { timeout: 60_000 }, async (t) => {
@@ -341,13 +349,13 @@ test("a saved sign-in whose vendor delete fails keeps the delete from finishing:
   await notYet(api, agentId, runId, /browserbase/);
   assert.equal(deletes(), 1, "the vendor was asked once");
   assert.ok(contexts.has(context), "and still holds the saved cookies");
-  assert.equal(rowsOf(data, agentId, [runId]).agents, 1);
+  assert.equal((await rowsOf(data, agentId, [runId])).agents, 1);
 
   const done = await api("DELETE", `/agents/${agentId}`);
   assert.equal(done.status, 204, JSON.stringify(done.body));
   assert.equal(deletes(), 2, "the next DELETE asked the vendor again");
   assert.equal(contexts.has(context), false, "the vendor no longer holds it");
-  assert.deepEqual(rowsOf(data, agentId, [runId]), { ...NONE }, "nothing of the agent is left");
+  assert.deepEqual(await rowsOf(data, agentId, [runId]), { ...NONE }, "nothing of the agent is left");
 });
 
 test("a trigger's registration upstream goes before its row: a Composio failure is 503 with the trigger kept; a stop between the two leaves the row for the next DELETE, which finishes", { timeout: 180_000 }, async (t) => {
@@ -424,11 +432,13 @@ test("an agent's stored Archil disk with Archil off keeps the delete from finish
 
 /** Run `runId`'s launch record naming disk `diskId` as the caller's, and the run's disk with it, as POST /runs with
  *  `archil_disk` records them (run-launch.ts: archil_disk { disk_id, kind: "launch" }; runs.disk), written into the
- *  store's file. */
+ *  store. */
 async function launchOnDisk(data, runId, diskId, kind = "launch") {
-  const db = await raw(join(data, "store.sqlite"), { timeout: 10_000 });
+  const db = await raw(placeOf(data), { timeout: 10_000 });
   try {
-    const changed = await db.run("UPDATE run_launch SET body = json_set(body, '$.archil_disk', json(?)) WHERE run_id = ?", JSON.stringify({ disk_id: diskId, kind }), runId);
+    const { body } = await db.get("SELECT body FROM run_launch WHERE run_id = ?", runId);
+    const launch = { ...jsonOf(body), archil_disk: { disk_id: diskId, kind } };
+    const changed = await db.run("UPDATE run_launch SET body = ? WHERE run_id = ?", JSON.stringify(launch), runId);
     assert.equal(changed.changes, 1, "the run's launch record names the disk");
     assert.equal((await db.run("UPDATE runs SET disk = ? WHERE id = ?", diskId, runId)).changes, 1, "and the run its disk");
   } finally {
@@ -463,7 +473,7 @@ test("a run's folder on the Archil disk its launch named (the caller's) is delet
   const release = disk.delegate(`${own}/runs/${runId}/work`);
   await notYet(api, agentId, runId, new RegExp(`${customer}[^]*${runId}|${runId}[^]*${customer}`));
   assert.ok(disk.files.has(its[0]), "the run's file is still on the disk");
-  assert.equal(rowsOf(data, agentId, [runId]).launches, 1, "and its launch record, which names the disk, is kept for the next DELETE");
+  assert.equal((await rowsOf(data, agentId, [runId])).launches, 1, "and its launch record, which names the disk, is kept for the next DELETE");
 
   release();
   const done = await api("DELETE", `/agents/${agentId}`);
@@ -474,7 +484,7 @@ test("a run's folder on the Archil disk its launch named (the caller's) is delet
   for (const key of theirs) assert.ok(disk.files.has(key), `${key} is kept: it is not the agent's`);
   assert.ok(control.disks.has(customer), "the caller's disk itself is kept");
   assert.ok(made.length > 0 && made.every((id) => id === customer), `only the run's disk was reached: ${made.join(", ")}`);
-  assert.deepEqual(rowsOf(data, agentId, [runId]), NONE);
+  assert.deepEqual(await rowsOf(data, agentId, [runId]), NONE);
 });
 
 for (const archived of [false, true]) {
@@ -512,7 +522,7 @@ for (const archived of [false, true]) {
     assert.ok(disk.files.has(its[1]) && disk.files.has(its[2]), "the files its holder works on are whole");
     assert.ok(!disk.files.has(its[3]), "its run's folder, which nobody holds, is gone already");
     assert.ok(await store.agents.get(agentId), "the agent is kept for the next DELETE");
-    assert.equal(rowsOf(data, agentId, [runId]).launches, 1, "and its run's launch record, which names the other disk");
+    assert.equal((await rowsOf(data, agentId, [runId])).launches, 1, "and its run's launch record, which names the other disk");
     assert.notEqual((await api("POST", `/agents/${agentId}/runs`, { input: { content: "Again." } })).status, 202, "and it starts no run");
 
     release();
@@ -671,7 +681,7 @@ test("a run whose launch named the agent's own Archil disk: the disk is deleted 
   assert.equal(deletes.length, 1, "the agent's disk is deleted at Archil once");
   assert.equal(control.disks.has(own), false);
   assert.equal(await store.settings.get(agentDiskKey(agentId)), undefined);
-  assert.deepEqual(rowsOf(data, agentId, [runId]), NONE);
+  assert.deepEqual(await rowsOf(data, agentId, [runId]), NONE);
 });
 
 test("a run's launch disk the caller deleted before the DELETE (Archil reads it as not there, or as deleted) has nothing left to delete: 204", { timeout: 180_000 }, async (t) => {
@@ -686,7 +696,7 @@ test("a run's launch disk the caller deleted before the DELETE (Archil reads it 
       const done = await api("DELETE", `/agents/${agentId}`);
       assert.equal(done.status, 204, JSON.stringify(done.body));
       assert.ok(control.requests.some((one) => one.method === "GET" && one.path === `/api/disks/${gone}`), "Archil was asked about the disk");
-      assert.deepEqual(rowsOf(data, agentId, [runId]), NONE);
+      assert.deepEqual(await rowsOf(data, agentId, [runId]), NONE);
     });
   }
 });
@@ -705,12 +715,12 @@ test("a run's launch disk Archil can't be asked about (500) keeps the delete fro
   const { api, data, agentId, runId } = await launchedOn(t, control, disk);
 
   await notYet(api, agentId, runId, new RegExp(gone));
-  assert.equal(rowsOf(data, agentId, [runId]).launches, 1, "its launch record, which names the disk, is kept for the next DELETE");
+  assert.equal((await rowsOf(data, agentId, [runId])).launches, 1, "its launch record, which names the disk, is kept for the next DELETE");
 
   failing.on = false;
   const done = await api("DELETE", `/agents/${agentId}`);
   assert.equal(done.status, 204, JSON.stringify(done.body));
-  assert.deepEqual(rowsOf(data, agentId, [runId]), NONE);
+  assert.deepEqual(await rowsOf(data, agentId, [runId]), NONE);
 });
 
 test("a trigger's adapter settings go before its row: a DELETE stopped between the two leaves the row, and the next DELETE removes what is left of both", { timeout: 120_000 }, async (t) => {
@@ -803,16 +813,17 @@ test("an agent being deleted takes no new trigger, off or on, none moved to it a
 });
 
 test("a trigger that reached the agent after the delete listed its triggers stops the delete: 503 with the agent kept and refusing runs; the next DELETE removes it at Composio, then 204", { timeout: 180_000 }, async (t) => {
-  // At in_step_3 (the agent's triggers removed), a trigger raced in: written into the store's file as a create that got
+  // At in_step_3 (the agent's triggers removed), a trigger raced in: written into the store as a create that got
   // past every check would have written it, already registered at Composio.
   const race = { done: false };
   const { api, data, composio } = await withComposio(t, {
     agentDeleteAt: async (at, agentId) => {
       if (at !== "in_step_3" || race.done || !race.trigger) return;
       race.done = true;
-      const db = await raw(join(race.data, "store.sqlite"), { timeout: 10_000 });
+      const db = await raw(placeOf(race.data), { timeout: 10_000 });
       try {
-        const moved = await db.run("UPDATE triggers SET agent_id = ?, target = json_set(target, '$.agent_id', ?) WHERE id = ?", agentId, agentId, race.trigger);
+        const { target } = await db.get("SELECT target FROM triggers WHERE id = ?", race.trigger);
+        const moved = await db.run("UPDATE triggers SET agent_id = ?, target = ? WHERE id = ?", agentId, JSON.stringify({ ...jsonOf(target), agent_id: agentId }), race.trigger);
         assert.equal(moved.changes, 1);
       } finally {
         await db.close();
@@ -830,7 +841,7 @@ test("a trigger that reached the agent after the delete listed its triggers stop
 
   await notYet(api, agentId, undefined, /trigger/);
   assert.ok(race.done, "the trigger raced in after the listing");
-  assert.equal(rowsOf(data, agentId, [runId]).named, 0, "its run went before the stop");
+  assert.equal((await rowsOf(data, agentId, [runId])).named, 0, "its run went before the stop");
   assert.ok(composio.instances.has(instance), "still registered at Composio");
   assert.equal((await api("GET", `/triggers/${made.body.id}`)).status, 200, "the trigger is kept, for the next DELETE to find");
 
@@ -838,7 +849,7 @@ test("a trigger that reached the agent after the delete listed its triggers stop
   assert.equal(done.status, 204, JSON.stringify(done.body));
   assert.equal(composio.instances.has(instance), false, "the next DELETE removed it at Composio");
   assert.equal((await api("GET", `/triggers/${made.body.id}`)).status, 404, "and its row");
-  assert.deepEqual(rowsOf(data, agentId, [runId]), NONE);
+  assert.deepEqual(await rowsOf(data, agentId, [runId]), NONE);
 });
 
 test("a kept answer whose removal failed to save is removed by the next DELETE: after a restart its Idempotency-Key starts a new run, never the deleted one again", { timeout: 180_000 }, async (t) => {
