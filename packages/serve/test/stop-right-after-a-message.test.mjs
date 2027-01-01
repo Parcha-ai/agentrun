@@ -912,7 +912,12 @@ for (const [name, also] of [["Codex"], ["Claude Code"], ["Claude Code", "lost"],
     assert.equal((await talk.api("POST", "/messages", { content: "say 4" })).status, 202);
     await until(async () => on.had > had || (await talk.asked()).includes("say 4"), "the run has the second one");
     if (also === "lost") await lost(talk);
-    if (also === "stop") assert.equal((await talk.api("POST", "/stop", {})).status, 200);
+    if (also === "stop") {
+      await pause(1_500);
+      assert.deepEqual(await talk.asked(), ["say 1", "drop 2"], "the second one waits behind the first");
+      assert.equal((await talk.api("POST", "/stop", {})).status, 200);
+      await until(async () => (await talk.api("GET", "")).body.refused_messages.length > 0, "the stop has reached the run");
+    }
     first.goes();
     await talk.over("say 4");
     const waiting = also === "stop" ? ["say 4"] : ["say 3", "say 4"];
