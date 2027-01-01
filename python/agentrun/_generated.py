@@ -1363,6 +1363,7 @@ __all__ = [
     "RunClaimHistoryItem",
     "RunCliLearning",
     "RunCliLearningUsage",
+    "RunCommandRunning",
     "RunComputer",
     "RunComputerGpu",
     "RunComputerHeld",
@@ -8628,6 +8629,8 @@ class Run(_RunRequired, total=False):
     on_model_key_spent: Literal["wait"]
     raises: Literal["never"]
     idle_paused: Literal[True]
+    files_writing: Literal[True]
+    command_running: RunCommandRunning
     takes_wakes: Literal[True]
     wake: RunWake
     wake_missed: RunWakeMissed
@@ -8900,6 +8903,10 @@ class RunPlanLimit(_RunPlanLimitRequired, total=False):
     limit: str
     used_percent: float
     resets_at: str
+
+
+class RunCommandRunning(TypedDict):
+    until: str
 
 
 class _RunWakeRequired(TypedDict):
@@ -11212,6 +11219,7 @@ class RunCreateInline(_RunCreateInlineRequired, total=False):
     github: Literal["operator"]
     egress: Literal["none", "open"]
     computer: RunCreateInlineComputer
+    command_seconds: int
     files_from_run: str
     model_access: RunCreateInlineModelAccess
     cap_pricing: Literal["expected"]
@@ -12064,6 +12072,7 @@ class RunCreate(_RunCreateRequired, total=False):
     github: Literal["operator"]
     egress: Literal["none", "open"]
     computer: RunCreateComputer
+    command_seconds: int
     files_from_run: str
     model_access: RunCreateModelAccess
     cap_pricing: Literal["expected"]
@@ -12943,6 +12952,7 @@ class Features(_FeaturesRequired, total=False):
     operator_system: bool
     egress_open: bool
     egress_none: bool
+    command_seconds: bool
     files_from_run: bool
     existing_computer: bool
     run_files_incomplete: bool

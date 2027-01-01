@@ -5,7 +5,7 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import { givesWhatStays } from "../device-kinds/index.js";
 import { decodeRouteParam } from "../http-request.js";
 import type { RunOrigin } from "../agent-rows.js";
-import { BODY_FIELDS, MESSAGE_FIELDS, PASSED_OVER } from "../body-fields.js";
+import { commandConflict, BODY_FIELDS, MESSAGE_FIELDS, PASSED_OVER } from "../body-fields.js";
 import { ApiError, type InputIssue, invalid, unsupported } from "../errors.js";
 import { cutHanded, handedSecretValues } from "../handed-values.js";
 import { furtherCut, messageRefusal, UNCHECKED_TEXT } from "../message-check.js";
@@ -154,6 +154,43 @@ export function runCommandRoutes<Handed extends Parameters<typeof handedSecretVa
     return send(res, answer.status, answer.body, answer.headers);
   }
 
+  /** A run's own wake, including the one that brings its workers' news. Only when its row is gone do we
+   *  recognize a trigger's message by the server's words (runner/wake-rows.ts). */
+  async function wakeMessage(body: unknown, commandsOnly = false): Promise<boolean> {
+    if (!isObject(body) || !isObject(body.origin) || body.origin.kind !== "trigger" || typeof body.origin.trigger_id !== "string") return false;
+    const trigger = await store.triggers.get(body.origin.trigger_id);
+    if (commandsOnly) return commandWake(trigger?.target);
+    return trigger ? wakeOf(trigger.target) !== undefined : typeof body.text === "string" && body.text.startsWith(WAKE_WORDS);
+  }
+
+  /** A refused message still marks the place its sender saw. Only messages that count for sendEnd
+   *  after that place must be wakes. Return the newest id from this same read, even if it predates the refusal. */
+  async function onlyWakesSince(runId: string, lastMessageId: string): Promise<string | undefined> {
+    const commands = await store.commands(runId, 0);
+    const named = lastMessageId === NO_MESSAGE ? -1 : commands.findLastIndex(({ kind, body }) =>
+      (kind === "steer" || kind === "deny") && isObject(body) && body.message_id === lastMessageId);
+    if (named < 0 && lastMessageId !== NO_MESSAGE) return undefined;
+    for (let i = commands.length - 1; i > named; i--) {
+      const command = commands[i]!;
+      if (newestMessageId([command]) !== null && !(await wakeMessage(command.body))) return undefined;
+    }
+    return newestMessageId(commands) ?? NO_MESSAGE;
+  }
+
+  /** Try once more for a sleeping run that only its own wakes have reached. The store checks for a
+   *  message that landed during the wake reads and ends the computer's keep only if the request still holds. */
+  async function endAfterWakes<Ended extends { stale?: true }>(run: RunMoment, request: EndRequest, end: (store: Store, run: RunMoment, request: EndRequest) => Promise<Ended>) {
+    const first = await end(store, run, request);
+    if (first.stale && run.terminal && request.lastMessageId !== undefined) {
+      const lastMessageId = await onlyWakesSince(run.id, request.lastMessageId);
+      if (lastMessageId !== undefined) {
+        const asked = { ...request, lastMessageId };
+        return { ...await end(store, run, asked), asked };
+      }
+    }
+    return { ...first, asked: request };
+  }
+
   /** Ends the turn a wake of `run`'s own opened just before its wakes were ended, `run` read as asleep: the stop or cancel
    *  that found nothing to end is for that turn too. Sent only while that wake's message is the newest the run holds, so
    *  what a person sent it since goes on. A request that names the last message it knew is held to that one (412). */
@@ -162,12 +199,8 @@ export function runCommandRoutes<Handed extends Parameters<typeof handedSecretVa
     const now = await needRun(run.id);
     if (now.terminal) return undefined;
     const newest = (await store.commands(run.id, 0)).findLast((command) => command.refused === null && isObject(command.body) && typeof command.body.message_id === "string");
-    const { message_id: messageId, text, origin } = (newest?.body ?? {}) as { message_id?: string; text?: unknown; origin?: { kind: string; trigger_id?: string } };
-    if (messageId === undefined || origin?.kind !== "trigger" || origin.trigger_id === undefined) return undefined;
-    // The turn it opened may have taken the wake away since (runner/wake-rows.ts): then a trigger's message in the server's own words is one.
-    const trigger = await store.triggers.get(origin.trigger_id);
-    if (!runWakes(env) && !commandWake(trigger?.target)) return undefined;
-    if (!(trigger ? wakeOf(trigger.target) : typeof text === "string" && text.startsWith(WAKE_WORDS))) return undefined;
+    const messageId = (newest?.body as { message_id?: string } | undefined)?.message_id;
+    if (messageId === undefined || !(await wakeMessage(newest?.body, !runWakes(env)))) return undefined;
     if (request.lastMessageId !== undefined) return end(now, request);
     try {
       return await end(now, { ...request, lastMessageId: messageId });
@@ -182,14 +215,15 @@ export function runCommandRoutes<Handed extends Parameters<typeof handedSecretVa
    *  comes due, and what its team sends waits (triggers.ts). */
   async function stopRun(run: RunMoment, request: EndRequest) {
     if (request.pause !== undefined) return { ...(await pauseFor(run.id, request)), wakesEnded: 0 };
-    let { stopped, replayed, stale } = await stopRunOverStore(store, run, request);
+    let { stopped, replayed, stale, asked } = await endAfterWakes(run, request, stopRunOverStore);
+    if (stale) return { stopped, replayed, wakesEnded: 0 };
     // The run may be asleep, completed until a wake of its own: a person's stop ends those too. Sent again, it ends the
     // ones a try that broke off left, and none set since.
-    if (!replayed && !stale && run.commandSeconds) await stopCommands(store, run.id, request.byHost ? "host" : "stop");
+    if (!replayed && run.commandSeconds) await stopCommands(store, run.id, request.byHost ? "host" : "stop");
     const wakesEnded = request.byHost ? 0 : await triggers.restWakes(run.agentId, run.id, RUN_STOPPED, replayed?.sentAt);
     // A lead's workers end with it (team-stop.ts).
     if (!request.byHost) await endTeam(store, run.id, Date.now(), sealKey, replayed?.sentAt);
-    if (!stopped) ({ stopped, replayed } = (await endWoken(run, request, (now, asked) => stopRunOverStore(store, now, asked))) ?? { stopped, replayed });
+    if (!stopped) ({ stopped, replayed } = (await endWoken(run, asked, (now, next) => stopRunOverStore(store, now, next))) ?? { stopped, replayed });
     return { stopped, replayed, wakesEnded };
   }
 
@@ -282,11 +316,13 @@ export function runCommandRoutes<Handed extends Parameters<typeof handedSecretVa
       return needRun(id);
     });
     return endOnce(req, res, url, run, "cancel", async (request) => {
-      let { requested, replayed, stale } = await cancel(store, run, request);
-      if (!replayed && !stale && run.commandSeconds) await stopCommands(store, run.id, "cancel");
-      await triggers.restWakes(run.agentId, run.id, WAKE_CANCELLED, replayed?.sentAt);
-      await endTeam(store, run.id, Date.now(), sealKey, replayed?.sentAt);
-      if (!requested) ({ requested, replayed } = (await endWoken(run, request, (now, asked) => cancel(store, now, asked))) ?? { requested, replayed });
+      let { requested, replayed, stale, asked } = await endAfterWakes(run, request, cancel);
+      if (!stale) {
+        if (!replayed && run.commandSeconds) await stopCommands(store, run.id, "cancel");
+        await triggers.restWakes(run.agentId, run.id, WAKE_CANCELLED, replayed?.sentAt);
+        await endTeam(store, run.id, Date.now(), sealKey, replayed?.sentAt);
+        if (!requested) ({ requested, replayed } = (await endWoken(run, asked, (now, next) => cancel(store, now, next))) ?? { requested, replayed });
+      }
       return { status: 202, body: { run_id: run.id, cancel_requested: requested, already_terminal: !requested, status: (await runStatusState(run.id)).status }, replayed };
     });
   }
@@ -297,6 +333,8 @@ export function runCommandRoutes<Handed extends Parameters<typeof handedSecretVa
     // A run on a harness this server does not offer (harness-allow.ts) takes no message: it would start a turn.
     await refuseHarness(run.harness ?? DEFAULT_HARNESS);
     const { body: sent, zone } = takeZone(await bodyOf(req));
+    const conflict = commandConflict(sent);
+    if (conflict) throw invalid([conflict]);
     const arrived = new Date();
     const { body, handed } = handedLaunchSecrets(sent, handedBy(req));
     // The host's message for a firing the launch hook handed it (triggers.ts handedMessage): the firing is its key, so

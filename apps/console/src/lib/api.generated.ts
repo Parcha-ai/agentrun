@@ -920,6 +920,7 @@ export interface components {
     operator_system?: boolean;
     egress_open?: boolean;
     egress_none?: boolean;
+    command_seconds?: boolean;
     files_from_run?: boolean;
     existing_computer?: boolean;
     run_files_incomplete?: boolean;
@@ -1434,6 +1435,10 @@ export interface components {
     on_model_key_spent?: "wait";
     raises?: "never";
     idle_paused?: true;
+    files_writing?: true;
+    command_running?: {
+      until: string;
+    };
     takes_wakes?: true;
     wake?: {
       trigger_id: string;
@@ -1862,6 +1867,7 @@ export interface components {
       existing: string;
       folder: string;
     };
+    command_seconds?: number;
     files_from_run?: string;
     model_access?: {
       kind: "host_login";
@@ -1979,6 +1985,7 @@ export interface components {
       existing: string;
       folder: string;
     };
+    command_seconds?: number;
     files_from_run?: string;
     model_access?: {
       kind: "host_login";

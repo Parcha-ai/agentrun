@@ -348,7 +348,7 @@ export async function refuseLowerCapWhileEarlierRunner(runners: Pick<Runners, "l
  *  LOWER_CAP_FLOOR's rule. */
 export const TURN_COST_FLOOR = "0.1.0-beta.1870";
 /** The first release that keeps a steer's limit and resumes a stopped run with a figure. */
-export const TURN_COST_KEPT_FLOOR = "0.1.0-beta.1950";
+export const TURN_COST_KEPT_FLOOR = "0.1.0-beta.1872";
 const knowsTurnCost = (beside: BesideRunner | undefined, floor = TURN_COST_FLOOR) => (version: string | null, server: string, row: RunnerRow): boolean =>
   knowsSince(floor, version, server) || (beside !== undefined && version === server && row.runner === beside.runner && row.incarnation === beside.incarnation);
 
@@ -734,6 +734,19 @@ export async function refuseExistingComputerWhileEarlierRunner(runners: Pick<Run
  *  features.existing_computer. */
 export async function existingComputerKnown(runners: Pick<Runners, "live">, build: string = RUNNER_VERSION): Promise<boolean> {
   return (await runners.live(RUNNER_STALE_MS)).every((row) => knowsExistingComputer(row.version, build, row));
+}
+
+/** A runner below this floor would end the command silently. Local runners know this build. */
+export const COMMAND_SECONDS_FLOOR = "0.1.0-beta.1950";
+const knowsCommandSeconds = (version: string | null, server: string, row: RunnerRow): boolean =>
+  knowsSince(COMMAND_SECONDS_FLOOR, version, server) || ownRunners.has(runnerKeyOf(row));
+
+export async function refuseCommandWhileEarlierRunner(runners: Pick<Runners, "live">, build = RUNNER_VERSION): Promise<void> {
+  await refuseWhileEarlierRunner(runners, build, knowsCommandSeconds, "command_seconds", COMMAND_SECONDS_FLOOR, "it could end the command with the turn");
+}
+
+export async function commandSecondsKnown(runners: Pick<Runners, "live">, build = RUNNER_VERSION): Promise<boolean> {
+  return (await runners.live(RUNNER_STALE_MS)).every(row => knowsCommandSeconds(row.version, build, row));
 }
 
 /** The first release whose runner puts an earlier run's folder in a run's own (RunCreate `files_from_run`,

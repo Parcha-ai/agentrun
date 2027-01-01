@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { PRICES, unsavedRun } from "./workspace-unsaved-run.mjs";
 import { heldRedactorOf } from "../dist/runner/redact.js";
+import { standing } from "../dist/team-workers.js";
 // Named so the Postgres job runs this file too (scripts/test-pg-files.mjs).
 import {} from "./store-target.mjs";
 
@@ -189,6 +190,41 @@ test("a message takes the same computer and never renews the first command's tim
   assert.equal((await one.wakes()).length, 1);
 });
 
+test("a worker stays open while a command runs", async t => {
+  const one = await world(t);
+  const run = await one.store.runs.get(id);
+  assert.equal((await standing(one.store, { run }, one.clock.now)).open, true);
+  one.end();
+  await one.look();
+  assert.equal((await one.wakes()).length, 1);
+});
+
+test("an exit reaches the same run once even when scheduled wakes are off", async t => {
+  const { serve, withEnv, follow } = await import("./support.mjs");
+  const { fakeClock, armed, made, until } = await import("./trigger-support.mjs");
+  const { isMessageRow } = await import("../dist/timeline/index.js");
+  withEnv(t, { AGENTRUN_RUN_WAKES: "0" });
+  const clock = fakeClock("2026-12-01T12:00:00Z");
+  const { api, store } = await serve(t, { triggerClock: clock });
+  await made(api, "chat");
+  const opened = await api("POST", "/agents/chat/runs", { input: { content: "Start." }, max_cost_usd: 1 });
+  const run = opened.body.run_id;
+  await follow(api, run, ["completed"]);
+  const one = await world(t);
+  one.end();
+  await one.look();
+  const [wake] = await one.wakes();
+  const nextAt = clock.now();
+  await store.triggers.create({ id: wake.id, agentId: "chat", name: wake.name, enabled: true,
+    source: { kind: "schedule", at: new Date(nextAt).toISOString() }, target: { ...wake.target, run_id: run }, nextAt, catchupWindowS: 3600 });
+  await armed(clock, nextAt + 75000);
+  clock.to(new Date(nextAt + 75000).toISOString());
+  await until(async () => (await store.commands(run, 0)).length, 8000, "a new message");
+  const { rows } = await follow(api, run, ["completed"], { done: rows => rows.filter(isMessageRow).length >= 2 });
+  assert.equal(rows.filter(isMessageRow).length, 2);
+  assert.match(JSON.stringify(rows.filter(isMessageRow)[1]), /Background process 1 ended/);
+});
+
 test("the last save covers a held value in a late file", async t => {
   const one = await world(t);
   one.account.plant.file("/workspace/report.txt", "result " + key);
@@ -369,6 +405,37 @@ test("a command keeps its original deadline during a new claim", async t => {
   await next.got.release();
 });
 
+test("a worker's lead gets its end once, after the turn that the command opens", async t => {
+  const { ensureTeamWake, teamWakeId } = await import("../dist/team-workers.js");
+  const { Triggers } = await import("../dist/triggers.js");
+  const { startRowId } = await import("../dist/team.js");
+  const { fakeClock } = await import("./trigger-support.mjs");
+  const lead = "leader", name = "report", origin = "fir_worker";
+  const one = await world(t, { worker: { labels: { started_by: lead, worker: name }, origin: { key: origin } } });
+  const { store } = one;
+  await store.runs.create({ id: lead, agentId: agent, revisionId: agent + "-rev" }, { body: {} });
+  const now = one.clock.now, clock = fakeClock(new Date(now).toISOString());
+  const start = startRowId(lead, name);
+  await store.triggers.create({ id: start, agentId: agent, name: "start report", enabled: true,
+    source: { kind: "schedule", at: new Date(now).toISOString() }, nextAt: now, catchupWindowS: 3600,
+    target: { kind: "start_run", agent_id: agent, team: { lead, name }, input: { content: "report" } } });
+  await store.triggers.record(start, [{ key: origin, by: "schedule", nominalAt: now, status: "due" }]);
+  await store.triggers.settle(start, origin, { status: "sent", runId: id });
+  await ensureTeamWake(store, { runId: lead, agentId: agent });
+  const triggers = new Triggers({ store, clock, wakes: true, say: () => {} });
+  const report = at => triggers.ranNews({ run_id: id, agent_id: agent, status: "completed" }, new Date(at).toISOString());
+  const sent = () => store.triggers.firings(teamWakeId(lead));
+  await report(now);
+  assert.equal((await sent()).length, 0);
+  one.end();
+  await one.look();
+  const wake = (await one.wakes()).find(row => row.target.wake?.commands);
+  await store.triggers.update(wake.id, { enabled: false, nextAt: null });
+  await report(one.clock.now);
+  await report(one.clock.now);
+  assert.equal((await sent()).length, 1);
+});
+
 async function owed(t) {
   const { reasonsFor, lookCommands } = await import("../dist/workspace/command-watch.js");
   const program = { id: "p", startedAt: 42, running: true, argv: ["bash", "-c", "script", "agentrun-background", "1", "report"] };
@@ -492,6 +559,87 @@ for (const source of ["command", "run"]) test("a cancel from the " + source + " 
   assert.deepEqual(one.account.calls, [["create", "c1"], ["delete", "c1"]]);
 });
 
+test("files never read complete during the watch or after an interrupted last save", async t => {
+  const { listRunFiles } = await import("../dist/run-reads-over-store.js");
+  const one = await world(t);
+  const { withheldOverStore } = await import("../dist/store-view.js");
+  const reads = [];
+  const view = { origin: "", serverSecrets: () => [], sealKey: undefined };
+  const store = { runs: one.store.runs, settings: { get: (key) => { reads.push(key); return one.store.settings.get(key); } } };
+  const read = (seconds = true) => listRunFiles(store, id, { withheld: (_store, run, seen) => withheldOverStore(one.store, run, view, seconds ? seen : undefined), runWorkspace: async () => null });
+  assert.equal((await read()).complete, false);
+  reads.length = 0;
+  assert.equal((await read(false)).complete, true);
+  assert.deepEqual(reads, ["folder_unsaved:" + id, "folder_unsaved:" + id]);
+  one.write();
+  one.disk.away = true;
+  one.end();
+  await one.look();
+  const after = await read();
+  assert.equal(after.complete, false);
+  assert.match(after.folder_sync_failed.message, /may be missing/);
+});
+async function teamWorker(t, name, shared, count) {
+  const { startRowId } = await import("../dist/team.js");
+  const { ensureTeamWake } = await import("../dist/team-workers.js");
+  const lead = "leader", run = shared ? "run-2" : id, origin = "fir_" + name;
+  const one = await world(t, { id: run, shared, count, worker: { labels: { started_by: lead, worker: name }, origin: { key: origin } } });
+  const { store, clock: { now } } = one;
+  if (!shared) {
+    await store.runs.create({ id: lead, agentId: agent, revisionId: agent + "-rev" }, { body: {} });
+    await ensureTeamWake(store, { runId: lead, agentId: agent });
+  }
+  const start = startRowId(lead, name);
+  await store.triggers.create({ id: start, agentId: agent, name: "start " + name, enabled: true,
+    source: { kind: "schedule", at: new Date(now).toISOString() }, nextAt: now, catchupWindowS: 3600,
+    target: { kind: "start_run", agent_id: agent, team: { lead, name }, input: { content: name } } });
+  await store.triggers.record(start, [{ key: origin, by: "schedule", nominalAt: now, status: "due" }]);
+  await store.triggers.settle(start, origin, { status: "sent", runId: run });
+  return one;
+}
+
+for (const by of ["person", "tool"]) for (const count of [1, 0]) {
+  test(by + (count ? " stops a worker's command before resting wakes" : " stops a resting worker without news"), async t => {
+    const { endTeam } = await import("../dist/team-stop.js");
+    const { teamCall } = await import("../dist/runner/team-rows.js");
+    const { teamWakeId } = await import("../dist/team-workers.js");
+    const { startRowId, TEAM_STOPPED } = await import("../dist/team.js");
+    const one = await teamWorker(t, "report", undefined, count);
+    const { store, sealKey, clock } = one;
+    const other = by === "tool" && count ? await teamWorker(t, "stock", one, 1) : undefined;
+    if (count) one.write();
+    else {
+      const { wakeTarget } = await import("../dist/run-wakes.js");
+      await store.triggers.create({ id: "trg_nap", agentId: agent, name: "later", enabled: true,
+        source: { kind: "schedule", at: new Date(clock.now + 60000).toISOString() }, nextAt: clock.now + 60000, catchupWindowS: 3600,
+        target: wakeTarget(id, { by: "run", reason: "later" }) });
+    }
+    if (by === "person") await endTeam(store, "leader", clock.now, sealKey);
+    else {
+      const answer = await teamCall({ store, sealKey, env: {} }, { runId: "leader", agentId: agent, money: { rate: 1 } }, { action: "stop", name: "report" }, "call", clock.now);
+      assert.equal(JSON.parse(answer.output[0].text).stopped, "report");
+    }
+    assert.equal((await store.triggers.get(startRowId("leader", "report"))).disabled.reason, TEAM_STOPPED);
+    assert.deepEqual(one.signals, count ? ["p0"] : []);
+    one.gone();
+    if (count) assert.equal(one.text("report.txt"), "last report");
+    else assert.equal((await store.triggers.get("trg_nap")).enabled, false);
+    one.end();
+    await one.look();
+    assert.equal((await one.wakes()).some(row => row.target.wake?.commands), false);
+    assert.equal((await store.runs.get(id)).state, "ended");
+    assert.deepEqual(await store.triggers.firings(teamWakeId("leader")), []);
+    if (other) {
+      await other.look();
+      assert.equal(other.list[0].running, true);
+      assert.deepEqual(other.account.calls, [["create", "c1"]]);
+      other.end();
+      await other.look();
+      other.gone();
+      assert.deepEqual((await one.wakes()).filter(row => row.target.wake?.commands).map(row => row.target.run_id), ["run-2"]);
+    }
+  });
+}
 const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
 async function message(one) {
   await one.store.runs.reopen(id, { kind: "steer", body: { text: "go on" } });
@@ -533,6 +681,109 @@ test("a stalled command copy gives up at the release copy bound", async t => {
     assert.ok(Date.now() - began < 3000);
     assert.match((await one.wakes())[0].target.wake.reason, /may be missing/);
   } finally { gate.resolve(); }
+});
+
+test("a message during a slow copy takes the same computer with the exit still untold", async t => {
+  const { armBackground, lookBackground } = await import("@parcha/agentrun-kernel/kernel");
+  const { processesOf } = await import("../dist/workspace/hands.js");
+  const one = await world(t);
+  one.write();
+  one.end();
+  const gate = Promise.withResolvers(), began = Promise.withResolvers();
+  const original = one.disk.putObject.bind(one.disk);
+  one.disk.putObject = async (...args) => {
+    one.disk.putObject = original;
+    began.resolve();
+    await gate.promise;
+    return original(...args);
+  };
+  const copy = one.look();
+  try {
+    await began.promise;
+    const row = await one.row();
+    assert.equal(row.commands.finishing, undefined);
+    await pause(10000);
+    const next = await message(one);
+    one.account.plant.file("/workspace/more.txt", "new turn");
+    gate.resolve();
+    await copy;
+    assert.deepEqual(one.account.calls, [["create", "c1"]]);
+    const hands = { processes: processesOf({ list: p => one.account.client.call("process.list", p), read: p => one.account.client.call("process.read", p) }) };
+    const told = new Set((await next.got.carriedCommands()).told);
+    armBackground(hands);
+    const ends = await lookBackground(hands, told);
+    assert.equal(ends.length, 1);
+    assert.equal(ends[0].id, "1");
+    told.add(ends[0].key);
+    assert.equal((await lookBackground(hands, told))?.length ?? 0, 0);
+    await one.finish(next);
+    assert.equal(one.text("report.txt"), "last report");
+    assert.equal(one.text("more.txt"), "new turn");
+    assert.deepEqual(await one.wakes(), []);
+    one.gone();
+  } finally { gate.resolve(); await copy; }
+});
+
+async function messageDuringDeletion(t) {
+  const one = await world(t);
+  one.write();
+  one.end();
+  const release = one.account.provider.release;
+  const gate = Promise.withResolvers(), began = Promise.withResolvers();
+  one.account.provider.release = async (...args) => {
+    began.resolve();
+    await gate.promise;
+    return release(...args);
+  };
+  const copy = one.look();
+  try {
+    await began.promise;
+    assert.ok((await one.row()).commands.finishing);
+    assert.equal(one.text("report.txt"), "last report");
+    const turn = message(one);
+    await pause(100);
+    assert.deepEqual(one.account.calls, [["create", "c1"]]);
+    gate.resolve();
+    const next = await turn;
+    await copy;
+    assert.deepEqual(one.account.calls, [["create", "c1"], ["delete", "c1"], ["create", "c2"]]);
+    assert.equal(one.text("report.txt"), "last report");
+    assert.deepEqual(await one.wakes(), []);
+    return { one, next };
+  } finally { gate.resolve(); }
+}
+
+test("a message during deletion waits and starts on the saved folder", async t => {
+  const { next } = await messageDuringDeletion(t);
+  await next.got.release();
+});
+
+test("a person's message during computer deletion gets the command result once in its own turn", async t => {
+  const { dueComputerNotes, piComputerNote } = await import("../dist/runner/loop/computer-notes.js");
+  const { commitWrites } = await import("@earendil-works/pi-durable/testing");
+  const { BACKGROUND_CONTEXT } = await import("@earendil-works/chord/context");
+  const { one, next } = await messageDuringDeletion(t);
+  const [steer] = (await one.store.commandsOf([{ runId: id, after: 0 }])).get(id);
+  assert.equal(steer.kind, "steer");
+  assert.equal(steer.body.text, "go on");
+  const notes = dueComputerNotes(next.got, await one.entries());
+  assert.equal(notes.length, 1);
+  const entry = piComputerNote(notes[0], one.clock.now);
+  const text = entry.model[0].content[0].text;
+  assert.match(text, /Background process 1 ended: exited with code 0/);
+  assert.match(text, /report .* ready/);
+  assert.ok(!text.includes(key));
+  const journal = one.store.journal(next.claim);
+  await commitWrites(journal, [
+    { type: "conversation", value: { id: 1 } },
+    { type: "entry", value: { id: await journal.mintId(), conversationId: 1, ...entry } },
+  ], BACKGROUND_CONTEXT);
+  await one.finish(next);
+  await one.look();
+  await one.sweep();
+  assert.deepEqual(dueComputerNotes(next.got, await one.entries()), []);
+  assert.equal((await one.store.runs.get(id)).state, "ended");
+  assert.deepEqual(await one.wakes(), []);
 });
 
 test("a runner lost during the copy leaves one interruption and no saved claim", async t => {
@@ -662,6 +913,38 @@ test("a mounted command reuses its writer and a new mount waits for checkin, rev
     await last.got.release();
   } finally { gate.resolve(); }
 });
+for (const failed of [false, true]) test("a message unable to reconnect waits for " + (failed ? "the copy warning" : "the saved folder"), async t => {
+  const one = await world(t, { releaseCopy: { stillMs: 1500, maxMs: 3000 } });
+  one.write();
+  one.end();
+  const gate = Promise.withResolvers(), began = Promise.withResolvers();
+  const put = one.disk.putObject.bind(one.disk);
+  one.disk.putObject = async (...args) => {
+    began.resolve();
+    await gate.promise;
+    return put(...args);
+  };
+  const copy = one.look();
+  try {
+    await began.promise;
+    const connect = one.account.provider.connect;
+    one.account.provider.connect = ref => ref.id === "c1" ? { ok: false, error: { code: "gone", message: "not reachable" } } : connect(ref);
+    const turn = message(one);
+    await pause(200);
+    assert.deepEqual(one.account.calls, [["create", "c1"]]);
+    if (!failed) gate.resolve();
+    const next = await turn;
+    await copy;
+    assert.deepEqual(one.account.calls, [["create", "c1"], ["delete", "c1"], ["create", "c2"]]);
+    assert.equal(one.text("report.txt"), failed ? undefined : "last report");
+    assert.equal(next.got.missed.length, 1);
+    assert.equal(next.got.missed[0].words.includes("Files written since the last save may be missing."), failed);
+    assert.deepEqual(await one.wakes(), []);
+    gate.resolve();
+    await next.got.release();
+  } finally { gate.resolve(); }
+});
+
 test("a message during a mounted save takes the only writer", async t => {
   const one = await mounted(t);
   const began = Promise.withResolvers(), gate = Promise.withResolvers();
@@ -707,6 +990,59 @@ test("a mounted command that cannot be attached ends and loses its credential be
   assert.ok(one.steps.indexOf("delete") > one.steps.lastIndexOf("GET"), one.steps.join());
   assert.ok(one.steps.indexOf("mount") > one.steps.indexOf("delete"), one.steps.join());
   await next.got.release();
+});
+
+for (const end of ["exit", "message", "shutdown", "lost runner"]) {
+  test("one interval records watch time through " + end, async t => {
+    const one = await world(t, { metered: true });
+    const start = one.clock.now - 3000;
+    const intervals = () => one.store.computerIntervals.forRun(id);
+    assert.ok(one.kept);
+    await one.look();
+    const [active] = await intervals();
+    assert.equal(active.endedAt, null);
+    assert.equal(active.bookedMs, 3000);
+    if (end === "message") {
+      await one.store.runs.reopen(id, { kind: "steer", body: { text: "continue" } });
+      const next = await one.turn("runner-a");
+      one.clock.now += 2000;
+      assert.ok(await one.finish(next));
+    }
+    if (end === "lost runner") {
+      one.clock.now = (await one.row()).until + 1;
+      await one.sweep();
+    } else if (end === "shutdown") await one.look(5000, Date.now() + 3000);
+    else {
+      one.end();
+      await one.look();
+    }
+    one.gone();
+    const rows = await intervals();
+    assert.equal(rows.length, 1);
+    const [row] = rows;
+    assert.equal(row.providerId, "c1");
+    assert.equal(row.startedAt, start);
+    assert.equal(row.kept, true);
+    assert.equal(row.endedAt, one.clock.now);
+    const watchMs = row.endedAt - row.startedAt - row.bookedMs;
+    assert.equal(watchMs, end === "lost runner" ? one.clock.now - start - 3000 : 10000);
+  });
+}
+
+test("the two turns book only their own time on either side of the watch", async t => {
+  const one = await world(t, { metered: true });
+  const firstEnd = one.clock.now;
+  await one.look();
+  await one.look();
+  await one.store.runs.reopen(id, { kind: "steer", body: { text: "continue" } });
+  const next = await one.turn("runner-a");
+  one.end();
+  one.clock.now += 4000;
+  await one.finish(next);
+  one.gone();
+  assert.deepEqual(one.booked(), [[firstEnd - 3000, firstEnd], [firstEnd + 10000, firstEnd + 14000]]);
+  assert.equal(one.booked().reduce((sum, [from, to]) => sum + to - from, 0), 7000);
+  assert.deepEqual(await one.store.computerIntervals.owedForRun(id), []);
 });
 
 test("a mounted command without a disk id ends with its turn", async t => {
@@ -926,6 +1262,46 @@ for (const second of [false, true]) for (const stalled of [false, true]) {
   });
 }
 
+test("a host stop leaves the run's wake and tells the resumed turn once about the stopped command", async t => {
+  const { runCommandRoutes } = await import("../dist/routes/run-commands.js");
+  const { wakeTarget } = await import("../dist/run-wakes.js");
+  const { dueComputerNotes, piComputerNote } = await import("../dist/runner/loop/computer-notes.js");
+  const { commitWrites } = await import("@earendil-works/pi-durable/testing");
+  const { BACKGROUND_CONTEXT } = await import("@earendil-works/chord/context");
+  const one = await world(t);
+  const { store, clock } = one;
+  const at = clock.now + 60000;
+  await store.triggers.create({ id: "trg_later", agentId: agent, name: "later", enabled: true,
+    source: { kind: "schedule", at: new Date(at).toISOString() }, nextAt: at, catchupWindowS: 3600,
+    target: wakeTarget(id, { by: "run", reason: "later" }) });
+  const routes = runCommandRoutes({
+    store, env: { AGENTRUN_RUN_WAKES: "1" }, hostStop: true, byHost: () => true,
+    needRun: async () => ({ id, agentId: agent, terminal: true, terminalKind: "completed", commandSeconds: 1200 }),
+    runStatusState: async () => ({ status: "completed", state: "idle" }),
+    triggers: { restWakes: () => assert.fail("the host leaves the run's wake") },
+    idempotent: (_req, _path, _body, work) => work(),
+    send: (_res, status) => assert.equal(status, 200),
+  });
+  await routes.stop({}, {}, new URL("https://run.test/stop?by_host=true&last_message_id=older"), id);
+  assert.deepEqual(one.signals, []);
+  await routes.stop({}, {}, new URL("https://run.test/stop?by_host=true"), id);
+  assert.deepEqual(one.signals, ["p0"]);
+  one.gone();
+  assert.deepEqual((await one.wakes()).map(w => [w.id, w.enabled, w.nextAt]), [["trg_later", true, at]]);
+  const next = await message(one);
+  const notes = dueComputerNotes(next.got, await one.entries());
+  assert.equal(notes.length, 1);
+  const entry = piComputerNote(notes[0], clock.now);
+  assert.match(entry.model[0].content[0].text, /Background process 1 was stopped/);
+  const journal = store.journal(next.claim);
+  await commitWrites(journal, [
+    { type: "conversation", value: { id: 1 } },
+    { type: "entry", value: { id: await journal.mintId(), conversationId: 1, ...entry } },
+  ], BACKGROUND_CONTEXT);
+  assert.deepEqual(dueComputerNotes(next.got, await one.entries()), []);
+  await next.got.release();
+});
+
 for (const via of ["local", "remote"]) for (const [first, second] of [["stop", "host"], ["host", "stop"]]) {
   test(first + " followed by " + via + " " + second + " during the last copy leaves no host notice", async t => {
     const { stopCommands } = await import("../dist/workspace/command-watch.js");
@@ -957,6 +1333,22 @@ for (const via of ["local", "remote"]) for (const [first, second] of [["stop", "
     assert.equal(during, via === "local" ? first : "stop");
   });
 }
+
+test("a host stop reports an earlier exit and only names the process it stopped", async t => {
+  const { stopCommands } = await import("../dist/workspace/command-watch.js");
+  const one = await world(t, { count: 2 });
+  Object.assign(one.list[0], { running: false, exitCode: 7 });
+  await stopCommands(one.store, id, "host");
+  assert.deepEqual(one.signals, ["p1"]);
+  one.gone();
+  const next = await message(one);
+  await next.got.release();
+  const words = next.got.missed[0].words;
+  assert.match(words, /Background process 1 ended: exited with code 7\./);
+  assert.match(words, /report .* ready/);
+  assert.ok(!words.includes(key));
+  assert.deepEqual(words.match(/Background process \d+ was stopped by the host\./g), ["Background process 2 was stopped by the host."]);
+});
 
 async function duringRelease(one, first, interrupt) {
   const { stopCommands } = await import("../dist/workspace/command-watch.js");
