@@ -238,7 +238,7 @@ for (const name of ["Claude Code", "Codex"]) {
   });
 }
 
-test("Claude Code: a message the model has is stopped, and its runner loses the run: it stays stopped, and the next message is answered once", { timeout: 200_000 }, async (t) => {
+test("Claude Code: a message the model has is stopped, and its runner loses the run: it stays stopped, and the next message is answered once", { timeout: 200_000, skip: SUBJECTS["Claude Code"].skip }, async (t) => {
   const write = Promise.withResolvers();
   const talk = await talking(t, { ...SUBJECTS["Claude Code"], model: (t) => modelFor(t, undefined, { wait: ({ body }) => (wordsIn(body).at(-1) === "say 2" ? write.promise : undefined) }) });
   const has = async (...words) => {
