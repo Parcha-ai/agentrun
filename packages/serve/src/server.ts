@@ -4645,7 +4645,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
 
   const workspaceDisks = workspaceRoutes({
     archil, store, needAgent, listAgents: agents.list, boxesAgain,
-    jsonBody, bodyOf, bytesOf, byHost,
+    jsonBody, bodyOf, takeBody: (req) => uploads.spool(req), byHost,
   });
   const sealedModelLogins = modelLoginStore({ archil, byHost, onStore: turnOn("model_login", "the sealed model login") });
 
