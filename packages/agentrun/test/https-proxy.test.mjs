@@ -2,7 +2,8 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import dns from "node:dns";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer as createHttp } from "node:http";
 import { createServer as createHttps } from "node:https";
 import { connect } from "node:net";
@@ -11,6 +12,7 @@ import { join } from "node:path";
 import { after, before, test } from "node:test";
 import { setDefaultCACertificates } from "node:tls";
 import { proxied, throughProxy } from "../lib/https-proxy.mjs";
+import { installConnectorPython } from "../lib/connect.mjs";
 import { probe } from "../lib/pane.mjs";
 
 const HOST = "agentrun.invalid"; // a name no resolver answers
@@ -19,7 +21,7 @@ const cert = join(dir, "cert.pem");
 const key = join(dir, "key.pem");
 const seen = []; // what the proxy was asked
 let silent = false;
-let server, plain, proxy;
+let server, plain, proxy, archive;
 
 const listen = (made) => new Promise((resolve) => made.listen(0, "127.0.0.1", () => resolve(made)));
 const portOf = (made) => made.address().port;
@@ -32,7 +34,13 @@ const upgrade = (req, socket) => {
 before(async () => {
   execFileSync("openssl", ["req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes", "-days", "1", "-subj", "/CN=x", "-addext", `subjectAltName=DNS:${HOST},DNS:localhost`, "-keyout", key, "-out", cert], { stdio: "ignore" });
   setDefaultCACertificates([readFileSync(cert, "utf8")]);
-  server = await listen(createHttps({ key: readFileSync(key), cert: readFileSync(cert) }, answer).on("upgrade", upgrade));
+  mkdirSync(join(dir, "python/bin"), { recursive: true });
+  writeFileSync(join(dir, "python/bin/python3"), "test runtime", { mode: 0o700 });
+  archive = execFileSync("tar", ["-czf", "-", "-C", dir, "python"]);
+  server = await listen(createHttps({ key: readFileSync(key), cert: readFileSync(cert) }, (req, res) => {
+    if (req.url === "/python.tar.gz") res.end(archive);
+    else answer(req, res);
+  }).on("upgrade", upgrade));
   plain = await listen(createHttp(answer));
   proxy = await listen(createHttp((req, res) => (seen.push(`${req.method} ${req.url}`), res.writeHead(502).end())).on("connect", (req, socket) => {
     seen.push(`CONNECT ${req.url}${req.headers["proxy-authorization"] ? ` ${req.headers["proxy-authorization"]}` : ""}`);
@@ -146,4 +154,51 @@ test("a command's requests go through it, and one that fails names the proxy, or
   const untrusted = await run(`http://127.0.0.1:${portOf(proxy)}`, "");
   assert.equal(untrusted.code, 3);
   assert.match(untrusted.out, /\(DEPTH_ZERO_SELF_SIGNED_CERT\), the address --base-url names\. Node\.js does not trust the certificate it answered with: .* set NODE_USE_SYSTEM_CA=1 to trust what this machine trusts, or /);
+});
+
+function localOnly(t, direct) {
+  seen.length = 0;
+  const lookup = dns.lookup;
+  t.mock.method(dns, "lookup", (name, ...args) => {
+    if (name !== direct) throw new Error("No direct route");
+    return lookup("127.0.0.1", ...args);
+  });
+}
+
+function download(env, host = HOST, digest = createHash("sha256").update(archive).digest("hex")) {
+  return installConnectorPython({
+    root: mkdtempSync(join(dir, "cache-")), digest, env,
+    url: `https://${host}:${portOf(server)}/python.tar.gz`, signal: AbortSignal.timeout(5000),
+  });
+}
+
+test("connect downloads and verifies Python through HTTPS_PROXY", async t => {
+  localOnly(t);
+  const env = { HTTPS_PROXY: `http://127.0.0.1:${portOf(proxy)}` };
+  assert.equal(readFileSync(await download(env), "utf8"), "test runtime");
+  assert.deepEqual(seen, [`CONNECT ${far().host}`]);
+  assert.equal(proxied(far()), false);
+  await assert.rejects(download(env, HOST, "0".repeat(64)), /SHA-256/);
+});
+
+test("connect downloads Python directly for a host in NO_PROXY", async t => {
+  localOnly(t, HOST);
+  const env = { HTTPS_PROXY: `http://127.0.0.1:${portOf(proxy)}`, NO_PROXY: HOST };
+  assert.equal(readFileSync(await download(env), "utf8"), "test runtime");
+  await assert.rejects(download(env, HOST, "0".repeat(64)), {
+    message: `Could not download connector Python from ${HOST} directly (SHA-256 mismatch) — install Python 3.12 or newer on PATH to avoid the download.`,
+  });
+  assert.deepEqual(seen, []);
+});
+
+test("connect names the Python host, proxy route and PATH alternative on refusal", async t => {
+  localOnly(t);
+  const login = "sample:secret";
+  const env = { https_proxy: `http://${login}@127.0.0.1:${portOf(proxy)}` };
+  await assert.rejects(download(env, "refused.invalid"), {
+    message: "Could not download connector Python from refused.invalid through the proxy — install Python 3.12 or newer on PATH to avoid the download.",
+  });
+  assert.equal(seen.length, 1);
+  assert.match(seen[0], /^CONNECT refused\.invalid:/);
+  assert.equal(proxied(far()), false);
 });

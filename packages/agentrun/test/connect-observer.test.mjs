@@ -156,3 +156,9 @@ test("staged observer files copied by connect-bootstrap load secret_shapes.json 
   execFileSync("python3", ["-I", "-c", script, join(out, "lib/connect-bootstrap.py"), join(out, "connector/agentrun_connector"), installed],
     { encoding: "utf8" });
 });
+
+test("connect passes proxy settings to the connector", () => {
+  const settings = { HTTPS_PROXY: "proxy.invalid", NO_PROXY: "direct.invalid", https_proxy: "other.invalid", no_proxy: "*" };
+  const { env } = observerCommand(["--origin", "https://example.invalid"], settings);
+  for (const [name, value] of Object.entries(settings)) assert.equal(env[name], value);
+});
