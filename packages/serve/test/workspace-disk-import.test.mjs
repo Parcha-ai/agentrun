@@ -2025,6 +2025,28 @@ test("a preview spanning two disks counts the second disk's omissions once", asy
   assert.equal((first.body.left_out.notes ?? 0) + (last.body.left_out.notes ?? 0), 1);
 });
 
+test("a packed run is left out of the preview and both disk imports", async (t) => {
+  await serverStoreOnTarget();
+  const { send, store, run, put, diskOf, disks } = await preview(t);
+  const part = { part: "run", run_id: run };
+  await put(`runs/${run}/work/old`, "stale");
+  await store.settings.put("run_pack:" + run, { disk: SOURCE });
+  const seen = await send(part);
+  assert.equal(seen.status, 200, seen.text);
+  assert.equal(seen.body.left_out.unexportable, 1);
+  assert.equal(seen.body.counts.file.count, 0);
+  const target = disks.get(await diskOf(W1));
+  for (const from_disk of [SOURCE, undefined]) {
+    const reply = await send({ ...part, from_disk, dry: false });
+    assert.equal(reply.status, 200, reply.text);
+    const page = from_disk ? reply.body : reply.body.sources[0].parts[0];
+    assert.deepEqual(page.run_reason, { kind: "for_now", reason: "unreadable" });
+    assert.equal(reply.body.left_out.unexportable, 1);
+    assert.equal(reply.body.written, 0);
+    assert.equal(existsSync(join(target.root, agentFolderKey(reply.body.agent_id), "runs", run)), false);
+  }
+});
+
 test("a preview refuses foreign agents, runs and disks and leaves unavailable runs unread", async (t) => {
   const { send, store, run, made, agentWithRunOn, runsOf } = await preview(t);
   const other = await agentWithRunOn(OWN, W2);
