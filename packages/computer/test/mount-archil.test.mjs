@@ -1269,3 +1269,49 @@ for (const stage of ["before", "cancel before", "after", "after abort", "after t
 		assert.equal(readSignal.aborted, true);
 	});
 }
+
+test("a refused exclusive save offers a read of the mount, and a successful save resets the evidence", async () => {
+	const root = "rootfs / rootfs rw 0 0\n";
+	const mounted = root + "disk:/work /workspace fuse.archil rw 0 0\n";
+	for (const [table, eof, error, missing] of [
+		[root, true, undefined, true],
+		[mounted, true, "lstat /workspace: transport endpoint is not connected", true],
+		[mounted, true, "device or resource busy", false],
+		[mounted, true, undefined, false],
+		[root, false, undefined, false],
+		["", true, undefined, false],
+	]) {
+		let exitCode = 1;
+		const calls = [];
+		const client = { async call(method, params) {
+			calls.push([method, params.path]);
+			if (method === "mount.sync") return ok({ exitCode });
+			if (method === "files.read") return ok({ data: Buffer.from(table).toString("base64"), eof });
+			return error ? fail("invalid", error) : ok({ type: "dir" });
+		} };
+		const answers = [];
+		const save = archilSync(client, undefined, async look => answers.push(look ? await look(AbortSignal.timeout(500)) : "reset"));
+		assert.equal((await save()).error.code, "refused");
+		exitCode = 0;
+		assert.equal((await save()).ok, true);
+		assert.deepEqual(answers, [missing, "reset"]);
+		assert.deepEqual(calls[1], ["files.read", "/proc/self/mounts"]);
+		if (table === mounted) assert.deepEqual(calls[2], ["files.stat", "/workspace"]);
+	}
+});
+
+test("a missing sync socket offers the same mount check and preserves not_found", async () => {
+	const calls = [];
+	const client = { async call(method) {
+		calls.push(method);
+		if (method === "mount.sync") return fail("not_found", "no Archil sync server answers");
+		if (method === "files.read") return ok({ data: Buffer.from("rootfs / rootfs rw 0 0\n").toString("base64"), eof: true });
+		return ok({ type: "dir" });
+	} };
+	const told = [], checks = [];
+	const save = archilSync(client, code => told.push(code), async look => checks.push(await look(AbortSignal.timeout(500))));
+	assert.equal((await save()).error.code, "not_found");
+	assert.deepEqual(told, ["not_found"]);
+	assert.deepEqual(checks, [true]);
+	assert.deepEqual(calls, ["mount.sync", "files.read", "files.stat"]);
+});

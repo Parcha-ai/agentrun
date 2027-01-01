@@ -147,6 +147,56 @@ async function atWork(t, { sent = () => {}, steered = () => {}, marked, runCap, 
   return at;
 }
 
+test("a message that comes while the one before it is being sent, and one that comes in that one's turn, are turns of their own, in the order they were sent", { timeout: 60_000 }, async (t) => {
+  const [there, goes] = [Promise.withResolvers(), Promise.withResolvers()];
+  const at = await atWork(t, { sends: async (turn) => { if (turn === 2) { there.resolve(); await goes.promise; } } });
+  const { opened: { server }, seen } = at;
+  const say = async (text) => {
+    await sendCommand(server, "run-1", { kind: "steer", body: { text, message_id: text } });
+    await until(async () => (await server.commands("run-1", 0)).some(({ body }) => body?.message_id === text), "the message's row", 10_000);
+  };
+  // Many times the runner's own look for its messages (commandPollMs).
+  const looked = () => new Promise((resolve) => setTimeout(resolve, 600));
+  const ends = () => { at.says("Done."); at.state = "idle"; at.end("completed"); };
+  await begun(at, 1);
+  ends();
+  await until(async () => (await countOf(at.opened, "agentrun.turn.held")) === 1, "the run between turns", 20_000);
+  await say("say 2");
+  await there.promise;
+  await say("say 3");
+  await looked();
+  assert.deepEqual(seen, ["turn Go."], "it waits behind the one that is being sent");
+  goes.resolve();
+  await begun(at, 2);
+  await say("say 4");
+  await looked();
+  assert.deepEqual(seen, ["turn Go.", "turn say 2"], "it waits behind the one that waits");
+  for (const turns of [3, 4]) {
+    ends();
+    await begun(at, turns);
+  }
+  assert.deepEqual(seen, ["turn Go.", "turn say 2", "turn say 3", "turn say 4"]);
+  ends();
+});
+
+test("a wake that waits for its turn holds no person's message back: that one joins the turn that runs", { timeout: 60_000 }, async (t) => {
+  const at = await atWork(t, { steered: (io, id) => io.onEvent({ type: "message_taken", ids: [id], next: true }) });
+  const { opened: { server }, seen } = at;
+  const ends = () => { at.says("Done."); at.state = "idle"; at.end("completed"); };
+  await begun(at, 1);
+  await sendCommand(server, "run-1", { kind: "steer", body: { text: "wake 2", answers: false, origin: { kind: "trigger", trigger_id: "trg_1", source: "schedule", owner: true } } });
+  // Many times the runner's own look for its messages (commandPollMs).
+  await new Promise((resolve) => setTimeout(resolve, 600));
+  assert.deepEqual(seen, ["turn Go."], "the wake waits for the turn's end");
+  await sendCommand(server, "run-1", { kind: "steer", body: { text: "say 3", message_id: NEXT } });
+  await until(() => seen.length === 2, "the person's message", 20_000);
+  assert.deepEqual(seen, ["turn Go.", "joined say 3"]);
+  ends();
+  await until(() => seen.length === 3, "the wake's turn", 20_000);
+  assert.match(seen[2], /^turn .*wake 2/s);
+  ends();
+});
+
 for (const [whose, news] of [["a person's message", {}], ["a worker's news", { answers: false, mid_turn: true, origin: { kind: "trigger", trigger_id: "trg_1", source: "run", owner: true } }]]) test(`${whose} that comes while a person's stop ends the turn joins nothing in it: it is one turn, the next`, { timeout: 60_000 }, async (t) => {
   const at = await atWork(t);
   const { seen } = at;

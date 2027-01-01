@@ -7,6 +7,7 @@ import { once } from "node:events";
 import { existsSync } from "node:fs";
 import { readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { Harness } from "@earendil-works/pi-durable";
 import { WebSocket } from "ws";
 import { findCodex } from "../../run-adapters-codex/dist/binary.js";
@@ -15,7 +16,8 @@ import { copyStandIn } from "../../run-adapters-codex/test/stand-in.mjs";
 import { startFauxGateway } from "./fixtures/faux-gateway.mjs";
 import { streamingSandbox } from "./fixtures/streaming-sandbox.mjs";
 import { onPostgres, raw, serverStoreOnTarget } from "./store-target.mjs";
-import { agent, scratch, serve, startInProcessRunner, withEnv } from "./support.mjs";
+import { agent, jsonLines, scratch, serve, startInProcessRunner, withEnv } from "./support.mjs";
+import { journalRecords } from "../dist/runner/journal-reader.js";
 import { MESSAGE_CHECK_FLOOR } from "../dist/runner/presence.js";
 import { Channel } from "../dist/runner/run-channel.js";
 import { RUNNER_STALE_MS } from "../dist/store/store.js";
@@ -102,6 +104,16 @@ export async function dial(t, { url, token, store }, id, cli, headers = {}) {
   }
 }
 
+// This checkout's version is under the floor of a client's messages: its runner's row says a release's.
+const runnerForSteers = async ({ data }) => {
+  const db = await storeOf(data);
+  const [other, set] = ["NEW.version <> '0.1.0-beta.570'", "UPDATE runners SET version = '0.1.0-beta.570'"];
+  await onWrite(db, "released_put", "INSERT ON runners", other, `${set} WHERE runner = NEW.runner`);
+  await onWrite(db, "released_beat", "UPDATE OF version ON runners", other, `${set} WHERE runner = NEW.runner`);
+  await db.exec(set);
+  await db.close();
+};
+
 /** Each session a terminal joins: its server's environment and its agent, and its terminal's two frames. `say` sends a
  *  message and answers once the run took or refused it; `stop` sends the stop and answers once it is answered. */
 export const SUBJECTS = {
@@ -140,15 +152,7 @@ export const SUBJECTS = {
       };
     },
     agent: { harness: "codex" },
-    // This checkout's version is under the floor of a client's messages: its runner's row says a release's.
-    served: async ({ data }) => {
-      const db = await storeOf(data);
-      const [other, set] = ["NEW.version <> '0.1.0-beta.570'", "UPDATE runners SET version = '0.1.0-beta.570'"];
-      await onWrite(db, "released_put", "INSERT ON runners", other, `${set} WHERE runner = NEW.runner`);
-      await onWrite(db, "released_beat", "UPDATE OF version ON runners", other, `${set} WHERE runner = NEW.runner`);
-      await db.exec(set);
-      await db.close();
-    },
+    served: runnerForSteers,
     join: async (client) => {
       let next = 0;
       const ask = async (method, params) => {
@@ -355,6 +359,7 @@ export const onRunners = (t, subject, more, runner = {}) => {
     return expose.call(this, name, name !== "runner" || typeof target !== "function" ? target : (method, args, ...rest) => {
       if (on.quiet && method === "clients" && args[0] === false) return undefined;
       const answer = target(method, args, ...rest);
+      if (on.sending && method === "flush") return on.sending(answer);
       if (!on.ending || method !== "drainModelReports") return answer;
       return Promise.resolve(answer).then(async (read) => { on.ending.reached(); await on.ending.told; return read; });
     });
@@ -376,6 +381,20 @@ export const onRunners = (t, subject, more, runner = {}) => {
       on.ending = { reached, told, tell };
     }),
     next: async () => { on.ending = undefined; await start(); },
+    /** The next waiting message of `talk` stays on its way to its session, `there` once it is, until `goes`. */
+    holdsSend: async (talk) => {
+      const sent = () => heldIn(talk, "agentrun.message.sending");
+      const before = await sent();
+      let reached, goes;
+      const there = new Promise((resolve) => (reached = resolve));
+      const told = new Promise((resolve) => (goes = resolve));
+      on.sending = async (answer) => {
+        const value = await answer;
+        if (on.sending && (await sent()) > before) { on.sending = undefined; reached(); await told; }
+        return value;
+      };
+      return { there, goes };
+    },
   });
 };
 
@@ -413,3 +432,86 @@ export const lostAt = async (talk, words, { next = false } = {}) => {
   await db.close();
   return epoch + (next ? 1 : 0);
 };
+
+/** The first turn is over. The loop waits at its first waitForIdle until the test lets it go. */
+export async function queuedPiTurn(t, { idle = false, failed = false } = {}) {
+  await serverStoreOnTarget();
+  const dir = await scratch(t);
+  const [faux, log, first, second] = ["model.mjs", "asked", "first", "second"].map((file) => join(dir, file));
+  const letGo = Promise.withResolvers();
+  const release = () => writeFile(second, "");
+  t.after(async () => {
+    letGo.resolve();
+    await writeFile(first, "");
+    await release();
+  });
+  await writeFile(faux, `import { appendFileSync } from "node:fs";
+import held from "${new URL("./fixtures/faux-held-turn.mjs", import.meta.url)}";
+export { cost, usage } from "${new URL("./fixtures/faux-subagent.mjs", import.meta.url)}";
+const wordsIn = ${wordsIn};
+export default async function reply(context, faux) {
+  const words = wordsIn(context).at(-1);
+  appendFileSync(${JSON.stringify(log)}, JSON.stringify({ words, messages: context.messages }) + "\\n");
+  const file = words === "say 1" ? ${JSON.stringify(first)} : words === "say 2" ? ${JSON.stringify(second)} : undefined;
+  if (file) {
+    const cut = new Promise((resolve) => faux.signal.addEventListener("abort", resolve, { once: true }));
+    await Promise.race([held({ messages: [{ role: "user", content: "Hold until " + file + "." }] }, faux), cut]);
+    if (faux.signal.aborted) return faux.message("", { stopReason: "aborted" });
+  }
+  if (${failed} && words === "say 1") return faux.message("", { stopReason: "error", errorMessage: "400 Invalid request" });
+  return faux.message("On " + words + ": done.");
+}
+`);
+  const asked = () => jsonLines(log).map(({ words }) => words);
+  const { open } = Harness;
+  let waits = 0;
+  t.mock.method(Harness, "open", async (...args) => {
+    const harness = await open.apply(Harness, args);
+    const { waitForIdle } = harness;
+    t.mock.method(harness, "waitForIdle", async (...given) => {
+      if (++waits === 1) await letGo.promise;
+      return waitForIdle.apply(harness, given);
+    });
+    return harness;
+  }, { times: 1 });
+  const options = { faux, runnerTiming: { drainMs: 0, commandPollMs: 30, pollMs: 30 } };
+  const server = await serve(t, options);
+  assert.equal((await server.api("POST", "/agents", agent("one", { harness: "pi" }))).status, 201);
+  const start = async (content) => {
+    const run = await server.api("POST", "/agents/one/runs", { input: { content }, max_cost_usd: 5 });
+    assert.equal(run.status, 202, JSON.stringify(run.body));
+    return run.body.run_id;
+  };
+  const id = await start("say 1");
+  const api = (path, body = {}) => server.api("POST", `/runs/${id}${path}`, body);
+  const row = (run = id) => server.store.runs.get(run);
+  const done = (run = id) => until(async () => (await row(run)).state === "ended", "the run ended");
+  const journal = (run = id) => journalRecords(server.store.readJournal(run), BACKGROUND_CONTEXT);
+  await until(() => asked().length === 1, "the first request");
+  let queued;
+  if (failed) {
+    // A steer for this turn alone cannot reopen a stopped run.
+    await runnerForSteers(server);
+    const sent = await api("/messages", { content: "say 2", expect_mode: "steer" });
+    assert.equal(sent.status, 202);
+    queued = sent.body.message_id;
+    await until(async () => (await journal()).submissions[1]?.status === "queued", "the message queued with Pi");
+  }
+  await writeFile(first, "");
+  await until(() => waits === 1, "the first turn ended");
+  if (!idle && !failed) {
+    assert.equal((await api("/messages", { content: "say 2" })).status, 202);
+    await until(() => asked().length === 2, "the second request");
+    letGo.resolve();
+  }
+  return {
+    id, server, start, api, row, done, journal, asked, release, queued,
+    last: () => jsonLines(log).at(-1).messages,
+    letGo: letGo.resolve,
+    waits: () => waits,
+    next: async () => {
+      const close = await startInProcessRunner(server.data, options);
+      t.after(close);
+    },
+  };
+}

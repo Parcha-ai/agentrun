@@ -63,6 +63,7 @@ import {
 	type AttachedComputer,
 	type AttachContext,
 	type ConnectContext,
+	type MountWatch,
 	type BulkRecoveryFilter,
 	type CallContext,
 	type ExistingComputer,
@@ -2890,8 +2891,13 @@ export class HostedProvider implements ComputerProvider {
 		// folder's sync is its runner's (the sink is serve's), which wraps the client itself.
 		if (drifted.length === 0) {
 			if (!archil) return ok(connection);
+			if (archil === true) {
+				let watch: MountWatch | undefined;
+				const sync = archilSync(connection.client, onSaveFailed, async look => watch?.(look));
+				return ok({ ...connection, client: syncingClient(connection.client, sync), watchMount: listen => { watch = listen; } });
+			}
 			const synced = syncingClient(connection.client, archilSync(connection.client, onSaveFailed));
-			return ok({ ...connection, client: archil === true ? synced : sharedCommands(synced, archil, this.#timeouts.helloMs) });
+			return ok({ ...connection, client: sharedCommands(synced, archil, this.#timeouts.helloMs) });
 		}
 		await connection.close();
 		return stood(this.#fail("refused", `the daemon in ${ref.name} does not match this provider: ${drifted.join("; ")}`), "other");
@@ -3611,8 +3617,10 @@ export class HostedProvider implements ComputerProvider {
 		return done.ok ? this.#settle(ref, signal) : done;
 	}
 
-	async #delete(ref: ComputerRef, machine: Machine, { signal, afterCheckin, withoutSave, onUnsaved, onSaved }: ReleaseContext): Promise<Result<void>> {
-		const shared = sharesDisk(machine);
+	async #delete(ref: ComputerRef, machine: Machine, { signal, afterCheckin, withoutSave, mountLost, onUnsaved, onSaved }: ReleaseContext): Promise<Result<void>> {
+		const mount = recordedFolder(machine.labels)?.mount;
+		const shared = mount?.kind === "archil" && mount.shared === true;
+		const lost = mountLost && !shared && mount?.kind === "archil" && machine.labels[OWNER_LABEL] === undefined;
 		const deadline = shared ? deadlineOf(machine) : undefined;
 		const skip = shared && withoutSave;
 		let missed: ComputerError["code"] | "stopped_at_once" | undefined;
@@ -3622,10 +3630,14 @@ export class HostedProvider implements ComputerProvider {
 			missed = code;
 			landed = !code;
 		};
-		const saved = !shared ? undefined
+		// Check in the exclusive hold even if the mount no longer answers. A failed
+		// checkin cannot make this computer a candidate for a later save.
+		const saved = lost ? await archilRelease({ root: rootOf(this.host, ref.id, ref.name), client: undefined, timeoutMs: this.#timeouts.mountMs, ...(signal ? { signal } : {}) })
+			: !shared ? undefined
 			: skip ? this.#fail("timeout", "the computer was stopped at once without a save")
 			: await this.#letGoOf(ref, machine, undefined, synced);
-		if (saved && !saved.ok) {
+		if (lost) missed = "gone";
+		else if (saved && !saved.ok) {
 			missed = withoutSave ? "stopped_at_once" : saved.error.code;
 			if (!skip) {
 				const stands = await this.#standsUnsaved(ref, machine, saved.error);
