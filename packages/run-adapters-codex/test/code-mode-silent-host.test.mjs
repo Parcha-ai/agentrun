@@ -594,7 +594,7 @@ function writeScript(t, turns) {
 }
 
 /** A drive whose turn ends with a host call that never settles, its end told to the host (`onTurnEnd`, as with a client
- *  attached): the turn's end waits for the call, and the drive's end after it. */
+ *  attached): the turn's end waits for the call, and the drive's end asks for it again. */
 async function leftOpen(t, named = {}, quietMs = 500) {
   const running = Promise.withResolvers();
   t.after(() => running.resolve('done late'));
@@ -614,7 +614,7 @@ async function leftOpen(t, named = {}, quietMs = 500) {
     assert.deepEqual(run.clock.delays(), []);
     assert.equal(getEventListeners(run.drive.signal, 'abort').length, 0);
   };
-  /** `ms` on, and no more, the drive is over: nothing after the first wait gives the call longer. */
+  /** `ms` on, and no more, the drive is over: nothing after this wait gives the call longer. */
   const letGoAt = async (ms) => {
     run.clock.advance(ms - 1);
     await new Promise((r) => setTimeout(r, 500));
@@ -650,6 +650,69 @@ test("a stop seen at the drive's end after a named deadline has passed gives a r
   await until(() => run.over() || run.clock.delays().length > 0, 20_000);
   await letGoAt(HOST_CALL_STOP_MS);
   assert.deepEqual(told, [], "setup: no turn's end waited first");
+});
+
+test("a host call that never settles is waited for ten minutes at the turn's end, and not again at the drive's end", { timeout: 60_000 }, async (t) => {
+  const { run, told, waiting, letGoAt } = await leftOpen(t);
+  await waiting();
+  assert.deepEqual(told, []);
+  await letGoAt(10 * 60_000);
+  assert.deepEqual(told, ['end']);
+});
+
+/** A drive of two turns: the first one's host call never settles and is given up at that turn's end; the second turn's own
+ *  call, a script's, runs beside it and is still out as that turn ends, its wait begun. */
+async function secondTurn(t) {
+  const hung = Promise.withResolvers();
+  const next = Promise.withResolvers();
+  t.after(() => (hung.resolve('done late'), next.resolve('done late')));
+  const asked = [];
+  const lookup = { name: 'lookup', description: 'Look a thing up.', inputSchema: { type: 'object' }, replay: 'safe', execute: async ({ q }) => { asked.push(q); return q === 'hung' ? hung.promise : next.promise; } };
+  const turns = [{ tool: 'lookup', args: { q: 'hung' }, open: true }, { tool: 'lookup', args: { q: 'next' }, open: true, nested: true }].map((call) => `together ${JSON.stringify([call])}`);
+  const told = [];
+  const run = await hosted(t, () => assert.fail('no model request'), { tools: [lookup], more: { onTurnEnd: () => void told.push('end') }, env: { FAKE_CODEX_SCRIPT: writeScript(t, turns), FAKE_CODEX_THINK_MS: '500' } });
+  const waiting = async () => {
+    await until(() => run.over() || run.clock.delays().length > 0, 30_000);
+    assert.ok(!run.over(), 'setup: the drive waits');
+    assert.deepEqual(run.clock.delays(), [10 * 60_000]);
+  };
+  await waiting();
+  await run.drive.submit({ id: 'p2', kind: 'followUp', text: 'go on' });
+  run.clock.advance(10 * 60_000);
+  await until(() => told.length === 1, 30_000);
+  await waiting();
+  assert.deepEqual(asked, ['hung', 'next'], 'setup: both calls run');
+  /** Neither a timer on the clock nor a listener on the drive's signal is left. */
+  const nothingLeft = () => {
+    assert.deepEqual(run.clock.delays(), []);
+    assert.equal(getEventListeners(run.drive.signal, 'abort').length, 0);
+  };
+  return { run, told, nothingLeft, answer: () => next.resolve('found it') };
+}
+
+test("a later turn's host call gets its own ten minutes, its answer is taken, and the call given up before adds no wait", { timeout: 60_000 }, async (t) => {
+  const { run, told, nothingLeft, answer } = await secondTurn(t);
+  run.clock.advance(10 * 60_000 - 1);
+  await new Promise((r) => setTimeout(r, 500));
+  assert.deepEqual(told, ['end'], 'still waiting a moment before its ten minutes are over');
+  answer();
+  await until(run.over, 10_000);
+  assert.deepEqual(told, ['end', 'end']);
+  nothingLeft();
+  const taken = [...run.drive.state().effects.values()].find((effect) => effect.input?.q === 'next');
+  assert.match(JSON.stringify(taken?.output), /found it/);
+});
+
+test("a stop during a later turn's wait, after a call was given up, ends it in HOST_CALL_STOP_MS", { timeout: 60_000 }, async (t) => {
+  const { run, told, nothingLeft } = await secondTurn(t);
+  run.stop.abort();
+  run.clock.advance(HOST_CALL_STOP_MS - 1);
+  await new Promise((r) => setTimeout(r, 500));
+  assert.ok(!run.over(), 'still waiting a moment before');
+  run.clock.advance(1);
+  await until(run.over, 10_000);
+  assert.deepEqual(told, ['end', 'end']);
+  nothingLeft();
 });
 
 test('a host call that settles during the wait leaves no timer and no listener behind', { timeout: 60_000 }, async (t) => {

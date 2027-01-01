@@ -332,8 +332,8 @@ export class Slots {
 const COMMAND_MARGIN_MS = 25_000;
 /** How long from its start a drive holds app-server for its clients at most, less the margins `hold` takes off. */
 const HOLD_BOUND_MS = 10 * 60_000;
-/** How long a drive with no deadline waits for host calls that still run, from when the wait begins: one that never settles
- *  does not hold it for good. */
+/** How long a drive with no deadline waits for a host call that still runs, from the first wait for it: one that never
+ *  settles does not hold the drive for good. */
 const UNSETTLED_CALLS_MS = 10 * 60_000;
 /** How long after a sub-agent's end the main thread's turn waits for Codex to wake it on it (about 20 ms when measured). */
 const WAKE_MS = 2_000;
@@ -527,8 +527,9 @@ interface Invocation {
   fg: Mutex;
   /** A code-mode script's replay-safe calls: NESTED_SLOTS at a time, beside the one app tool (`fg`), across re-attaches too. */
   nested: Slots;
-  /** The app's tool calls still running (in the Function): a re-attach waits for them. */
-  inflight: Set<Promise<unknown>>;
+  /** The app's tool calls still running (in the Function): a re-attach waits for them. Each with when a drive with no
+   *  deadline gives it up, set by the first wait for it. */
+  inflight: Map<Promise<unknown>, number | undefined>;
   /** The sandbox's notes went to the model in a turn of this invocation (they are not sent again). */
   notesShown: boolean;
   /** What the notes the model saw described (`SessionMachine.notesKey` of the attach that carried them): only that loss is acknowledged. */
@@ -617,7 +618,7 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
       }
       if (!spec) throw sandboxRequired('this harness was given no sandbox machine.');
       const deadline = await invocationDeadline(ctx);
-      const invocation: Invocation = { fg: new Mutex(), nested: new Slots(NESTED_SLOTS), inflight: new Set(), notesShown: false, notesAcknowledged: false, holdBy: Math.min(deadline ?? Infinity, Date.now() + HOLD_BOUND_MS) };
+      const invocation: Invocation = { fg: new Mutex(), nested: new Slots(NESTED_SLOTS), inflight: new Map(), notesShown: false, notesAcknowledged: false, holdBy: Math.min(deadline ?? Infinity, Date.now() + HOLD_BOUND_MS) };
       // A link to the VM lost mid-drive: the drive is rebuilt from the log on a re-attached machine, in this invocation.
       for (let relinks = 0; ; relinks++) {
         const held: { lost?: boolean } = {};
@@ -916,25 +917,46 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
     /** Once a wait below has seen a stop: when the calls told to stop are let go, one moment for the whole drive. */
     let stopUntil: number | undefined;
     /** The app's tools still running (invocation.inflight) settled, or the wait's time passed: the drive's deadline, or with
-     *  none, UNSETTLED_CALLS_MS from now. A stop, before the wait or during it, gives them HOST_CALL_STOP_MS. */
+     *  none, each call's own UNSETTLED_CALLS_MS from the first wait for it, so a later wait gives it no new time. A stop,
+     *  before the wait or during it, gives them HOST_CALL_STOP_MS. */
     const inflightSettled = async (): Promise<void> => {
-      if (!invocation.inflight.size) return;
-      const until = deadline ?? callsClock.now() + UNSETTLED_CALLS_MS;
+      /** The calls this wait is for that are still out, each with its own end. */
+      const out = new Map<Promise<unknown>, number>();
+      for (const [call, end = callsClock.now() + UNSETTLED_CALLS_MS] of invocation.inflight) {
+        invocation.inflight.set(call, end);
+        out.set(call, end);
+      }
+      if (!out.size) return;
       let timer: unknown;
       let stop = () => {};
-      const passed = new Promise<void>((resolve) => {
-        const wait = (by: number) => {
+      await new Promise<void>((resolve) => {
+        let over = false;
+        /** Sets the timer to what is left of the wait, or ends it: at the start, at a stop, and as each call settles. */
+        const look = () => {
+          if (over) return;
           if (timer !== undefined) callsClock.clearTimeout(timer);
-          const left = by - callsClock.now();
-          if (left <= 0) return resolve();
-          timer = callsClock.setTimeout(resolve, Math.min(MAX_TIMER_MS, left));
+          const left = out.size ? (stopUntil ?? deadline ?? Math.max(...out.values())) - callsClock.now() : 0;
+          if (left <= 0) {
+            over = true;
+            return resolve();
+          }
+          timer = callsClock.setTimeout(look, Math.min(MAX_TIMER_MS, left));
         };
-        stop = () => wait((stopUntil ??= callsClock.now() + HOST_CALL_STOP_MS));
+        for (const call of out.keys()) {
+          const settled = () => {
+            out.delete(call);
+            look();
+          };
+          void call.then(settled, settled);
+        }
+        stop = () => {
+          stopUntil ??= callsClock.now() + HOST_CALL_STOP_MS;
+          look();
+        };
         if (ctx.signal.aborted) return stop();
-        wait(until);
+        look();
         ctx.signal.addEventListener('abort', stop, { once: true });
       });
-      await Promise.race([Promise.allSettled([...invocation.inflight]), passed]);
       ctx.signal.removeEventListener('abort', stop);
       if (timer !== undefined) callsClock.clearTimeout(timer);
     };
@@ -1796,7 +1818,7 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
         if (!entered) return { contentItems: [{ type: 'inputText', text: LAGGING_RESULT }], success: false };
         // Tracked for the invocation: a re-attach waits for it, so the next drive reads its real outcome.
         const { run } = entered;
-        invocation.inflight.add(run);
+        invocation.inflight.set(run, undefined);
         void run.then(
           () => invocation.inflight.delete(run),
           () => invocation.inflight.delete(run)
@@ -2479,7 +2501,7 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
       kept?.close();
       // Whether the link was lost before this drive let go of it (a re-attach), and what the mirror read meanwhile, in the log.
       held.lost = machine.signal.aborted;
-      // The app's tools still running in the Function (an email confirming) settle first, within the drive's deadline (with none, UNSETTLED_CALLS_MS): the next drive reads their real outcome, and no retry runs beside them.
+      // The app's tools still running in the Function (an email confirming) settle first, within the drive's deadline (with none, each within its own UNSETTLED_CALLS_MS): the next drive reads their real outcome, and no retry runs beside them.
       // A stopped drive's were told to stop (their signal): each gets HOST_CALL_STOP_MS to settle, as a paid call reads back
       // what its provider charged after its stop, so none is booked after the run's end. Past that, it is let go.
       await inflightSettled();

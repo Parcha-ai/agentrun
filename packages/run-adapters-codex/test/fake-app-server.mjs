@@ -727,8 +727,9 @@ async function runTurn(turnId, clientId, text) {
   } else if (together) {
     // One answer's calls: each asked `after` ms after the one before it, their lines written together, in the answer's
     // order, `FAKE_CODEX_LAG_MS` after the first was asked. A call with `line: false` never gets its line, and one with
-    // `open: true` is not waited for: the turn ends with the host still at it.
-    const calls = JSON.parse(together[1]).map((one) => ({ ...one, args: one.args ?? {}, callId: `call_${randomUUID().replaceAll('-', '').slice(0, 20)}` }));
+    // `open: true` is not waited for: the turn ends with the host still at it. One with `nested: true` has the id of a
+    // code-mode script's call.
+    const calls = JSON.parse(together[1]).map((one) => ({ ...one, args: one.args ?? {}, callId: one.nested ? `exec-${randomUUID()}` : `call_${randomUUID().replaceAll('-', '').slice(0, 20)}` }));
     const lines = () => { for (const one of calls) if (one.line !== false) write('response_item', { type: 'function_call', name: one.tool, arguments: one.raw ?? JSON.stringify(one.args), call_id: one.callId }); };
     const held = process.env.FAKE_CODEX_LINES_HELD;
     if (held) void (async () => { while (!existsSync(held)) await sleep(20); lines(); })();
