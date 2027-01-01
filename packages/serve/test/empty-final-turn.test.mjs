@@ -367,7 +367,7 @@ function silentAtCap({ id, content, answer, usd, basis, cap, room, tokens }) {
       ...cost, tools_usd: 0, billable_usd: usd, learning_usd: 0, all_in_usd: usd, compile_usd: 0, followup_usd: 0, shadow_usd: 0, check_usd: 0, share_usd: 0,
       learning_spend: { room_usd: room, billable_usd: 0, absorbed_usd: 0, bill_usd: usd, lines: ["compile", "followup", "check", "shadow"].map(line) },
     },
-    paid_calls_refused: [], refused_messages: [], after_message_id: null, audit_of: null,
+    paid_calls_refused: [], refused_messages: [], lost_turns: [], after_message_id: null, audit_of: null,
     learning_work: { state: "none", runs: [], ended_at: null, deadline_at: null },
     workflow_calls: [], first_choice: null, approvals: "ask", recordings: [], poll_after_ms: 0, last_progress_at: null, learning_receipt: null,
   };
