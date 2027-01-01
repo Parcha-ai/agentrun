@@ -467,19 +467,30 @@ const ACCOUNT_FIELD = /("(?:user_id|user|account_id|org_id|organization_id|organ
 function cutAccounts(event: boolean) {
   let prefix = "";
   let open = false;
+  const escapedAt = (text: string, at: number): boolean => {
+    let start = at;
+    while (text[start - 1] === "\\") start--;
+    return (at - start) % 2 === 1;
+  };
   const fields = (piece: string): string => {
     const text = prefix + piece;
     const skip = open ? 0 : prefix.length;
     const continuing = open;
     open = false;
     const out = text.replace(ACCOUNT_FIELD, (match, key, closed, escape, number, at) => {
+      if (escapedAt(text, at)) return match;
       if (!closed && at + match.length === text.length) {
         open = true;
         prefix = key.replace(/\s/g, "") + (number ? "0" : '"' + escape);
       }
       return continuing && at === 0 ? "" : key + JSON.stringify(REDACTED);
     });
-    if (!open) prefix = /"[a-z_]{0,15}(?:"\s*(?::\s*)?)?$/.exec(out)?.[0].replace(/\s/g, "") ?? "";
+    if (!open) {
+      // Keep only the parity of the backslashes before a possible key or a quote in the next piece.
+      const key = /"[a-z_]{0,15}(?:"\s*(?::\s*)?)?$/.exec(out);
+      const slash = escapedAt(out, key?.index ?? out.length) ? "\\" : "";
+      prefix = slash + (key?.[0].replace(/\s/g, "") ?? "");
+    }
     return out.slice(skip);
   };
   if (!event) return fields;
@@ -489,7 +500,7 @@ function cutAccounts(event: boolean) {
   return (piece: string) => piece.replace(/[^\r\n]+|[\r\n]+/g, (part) => {
     if (LINE_END.test(part)) {
       head = "";
-      if (open) prefix = "";
+      if (open || prefix === "\\") prefix = "";
       open = false;
       return part;
     }

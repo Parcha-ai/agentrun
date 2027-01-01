@@ -203,3 +203,27 @@ test('a cut-off account value leaves the blank line and the following event inta
     }
   }
 });
+
+for (const mode of ['error', 'events']) {
+  const wrap = body => mode === 'events' ? 'event: error\ndata: ' + body + '\n\n' : body;
+  async function checkPieces(input, expected) {
+    const { errorCut } = await import('../dist/host/proxy.js');
+    const text = wrap(input);
+    const check = pieces => {
+      const relay = errorCut(mode, [], undefined, assert.fail);
+      assert.equal(pieces.map(piece => relay.push(piece)).join('') + relay.end(), wrap(expected));
+    };
+    check([text]);
+    for (let i = 1; i < text.length; i++) check([text.slice(0, i), text.slice(i)]);
+    check([...text]);
+  }
+
+  test(mode + ' keeps escaped quotes in field names and quoted account text in messages', async () => {
+    const body = JSON.stringify({ 'source"user_id': 'keep', 'source\\"user_id': 42, message: '"user_id":"abc"', user_id: 'cut' });
+    await checkPieces(body, body.replace('"cut"', '"[redacted]"'));
+  });
+
+  test(mode + ' cuts an account field whose opening quote follows two backslashes', async () => {
+    await checkPieces('{\\\\"user_id":"abc"}', '{\\\\"user_id":"[redacted]"}');
+  });
+}
