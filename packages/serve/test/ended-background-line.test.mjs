@@ -522,7 +522,7 @@ while True:
 sys.exit(rc)
 `;
 
-test("a setsid child of bash is gone while bash_background keeps the computer", async t => {
+test("a setsid child of bash is gone while bash_background keeps the computer", { skip: process.platform === "linux" ? false : "the guard uses Linux's prctl and /proc" }, async t => {
   const { readFileSync } = await import("node:fs");
   const run = await piRun(t, [
     { call: "bash_background", args: { command: "sleep 30" } },
