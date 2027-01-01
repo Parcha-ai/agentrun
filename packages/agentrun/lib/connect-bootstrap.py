@@ -43,7 +43,7 @@ def main():
         if not ready.exists():
             print("Preparing the AgentRun connector for first use…", file=sys.stderr, flush=True)
             venv.EnvBuilder(with_pip=True).create(directory)
-            clean = {k: os.environ[k] for k in ("HOME", "PATH", "LANG", "SSL_CERT_FILE", "HTTPS_PROXY", "NO_PROXY", "https_proxy", "no_proxy") if k in os.environ}
+            clean = {k: os.environ[k] for k in ("HOME", "PATH", "LANG", "SSL_CERT_FILE", "HTTPS_PROXY", "NO_PROXY", "https_proxy", "no_proxy") if os.environ.get(k)}
             subprocess.run([interpreter, "-I", "-m", "pip", "--isolated", "--disable-pip-version-check",
                             "install", "--quiet", "--no-input", "--require-hashes", "--only-binary=:all:",
                             "-r", requirements], env=clean, check=True)
