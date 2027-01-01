@@ -252,3 +252,13 @@ test("(h) a host's maxOutputTokens is the most Goose's requests are sent asking,
   assert.equal((await turn('SAY capped')).status, 'completed');
   assert.deepEqual([...new Set(origin.messages().map((sent) => sent.body.max_tokens))], [16_384]);
 });
+
+test('Goose completes a turn with a replacement character in the tool answer', async (t) => {
+  const origin = await originFor(t);
+  const tool = { ...echoTool().tool, call: async () => ({ text: 'cut😀'.slice(0, 4) }) };
+  const { turn, store } = await gooseSession(t, { origin, tools: [tool] });
+  assert.equal((await turn('CALL_ECHO please')).status, 'completed');
+  const result = blocksOf(origin.messages()[1]).find((b) => b.type === 'tool_result');
+  assert.match(JSON.stringify(result), /cut�/);
+  assert.match(JSON.stringify(await transcript(store)), /TOOL_RESULT_SEEN/);
+});

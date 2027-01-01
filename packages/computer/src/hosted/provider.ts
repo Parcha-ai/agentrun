@@ -3542,18 +3542,19 @@ export class HostedProvider implements ComputerProvider {
 	 * is not deleted before its deadline (#standsUnsaved). Where the host parks by pause, stop parks a run's
 	 * computer and detach keeps an agent's own.
 	 */
-	async release(ref: ComputerRef, how: ReleaseHow, { signal, claim, afterCheckin }: ReleaseContext = {}): Promise<Result<void>> {
+	async release(ref: ComputerRef, how: ReleaseHow, context: ReleaseContext = {}): Promise<Result<void>> {
+		const { signal, claim } = context;
 		const problem = this.#refProblem(ref);
 		if (problem) return this.#fail("invalid", problem);
 		if (this.#ledger && (how === "detach" || how === "stop")) {
 			const found = await this.#own(ref, signal);
 			if (!found.ok) return found;
-			if (found.value.labels[OWNER_LABEL] !== undefined) return this.#holding(found.value, "detach", undefined, () => this.#park(ref, signal));
+			if (found.value.labels[OWNER_LABEL] !== undefined) return this.#holding(found.value, "detach", undefined, () => this.#park(ref, context));
 			if (how === "detach") return this.#fail("refused", `${ref.name} is a run's computer: it can be parked with stop, never detached`);
-			return this.#pause(ref, found.value, signal);
+			return this.#pause(ref, found.value, context);
 		}
 		if (how === "detach") return this.#fail("unsupported", `the ${this.#label} provider keeps no computer for an agent (it declares no persistence), so release detach is refused: release it with delete`);
-		if (how === "stop") return this.#parks ? this.#park(ref, signal) : this.#fail("unsupported", `${a(this.#label)} computer is deleted, never stopped and kept: release it with delete`);
+		if (how === "stop") return this.#parks ? this.#park(ref, context) : this.#fail("unsupported", `${a(this.#label)} computer is deleted, never stopped and kept: release it with delete`);
 		if (how !== "delete") return this.#fail("invalid", `release is "delete", not ${String(how)}`);
 		const claimed = this.#ledger && claim !== undefined;
 		if (!claimed) {
@@ -3582,15 +3583,16 @@ export class HostedProvider implements ComputerProvider {
 			return this.#holding(machine, "delete", claim, () => {
 				this.#unkeep(ref);
 				this.#closeKept(ref.id, ref.name);
-				return this.#delete(ref, machine, signal);
+				return this.#delete(ref, machine, context);
 			});
 		}
-		const done = await this.#delete(ref, found.value, signal, afterCheckin);
+		const done = await this.#delete(ref, found.value, context);
 		if (done.ok && this.#ledger && found.value.labels[OWNER_LABEL] !== undefined) await this.#forget(ref);
 		return done;
 	}
 
-	async releaseById(id: string, labels: Record<string, string>, { signal }: CallContext = {}): Promise<Result<void>> {
+	async releaseById(id: string, labels: Record<string, string>, context: ReleaseContext = {}): Promise<Result<void>> {
+		const { signal } = context;
 		if (typeof id !== "string" || !MACHINE_ID.test(id)) return this.#fail("invalid", `${String(id)} is not ${a(this.#label)} machine id`);
 		if (!labels[RUN_LABEL]) return this.#fail("invalid", `a delete by id says whose computer it expects: the label ${RUN_LABEL}`);
 		const none = (machine: Machine | undefined) => machine === undefined || machine.state === "gone";
@@ -3605,20 +3607,39 @@ export class HostedProvider implements ComputerProvider {
 		const own = found.value!.labels;
 		if (!ours(own) || Object.entries(labels).some(([key, value]) => own[key] !== value)) return this.#fail("refused", `the ${this.#label} machine ${id} is not the computer expected, so it is left as it is`);
 		const ref = { id, name: own[NAME_LABEL]! };
-		const done = await this.release(ref, "delete", signal ? { signal } : {});
+		const done = await this.release(ref, "delete", context);
 		return done.ok ? this.#settle(ref, signal) : done;
 	}
 
-	async #delete(ref: ComputerRef, machine: Machine, signal?: AbortSignal, afterCheckin?: ReleaseContext["afterCheckin"]): Promise<Result<void>> {
-		// Never signalled, as the delete: a release after an abort still saves.
-		const saved = sharesDisk(machine) ? await this.#letGoOf(ref, machine) : undefined;
+	async #delete(ref: ComputerRef, machine: Machine, { signal, afterCheckin, withoutSave, onUnsaved, onSaved }: ReleaseContext): Promise<Result<void>> {
+		const shared = sharesDisk(machine);
+		const deadline = shared ? deadlineOf(machine) : undefined;
+		const skip = shared && withoutSave;
+		let missed: ComputerError["code"] | "stopped_at_once" | undefined;
+		let landed = false;
+		// An exclusive mount's checkin can fail after a successful sync.
+		const synced = (code?: ComputerError["code"]) => {
+			missed = code;
+			landed = !code;
+		};
+		const saved = !shared ? undefined
+			: skip ? this.#fail("timeout", "the computer was stopped at once without a save")
+			: await this.#letGoOf(ref, machine, undefined, synced);
 		if (saved && !saved.ok) {
-			const stands = await this.#standsUnsaved(ref, machine, saved.error);
-			if (stands) return stands;
+			missed = withoutSave ? "stopped_at_once" : saved.error.code;
+			if (!skip) {
+				const stands = await this.#standsUnsaved(ref, machine, saved.error);
+				if (stands) {
+					onUnsaved?.({ code: missed, left: true }, deadline);
+					return stands;
+				}
+			}
 		}
 		this.#measuring.get(ref.id)?.abort();
 		this.#end(ref.name);
-		const { letGo, gone: done } = await this.#remove(ref, machine, signal, saved, afterCheckin);
+		const { letGo, gone: done } = await this.#remove(ref, machine, signal, saved, afterCheckin, synced);
+		if (missed) onUnsaved?.({ code: missed, left: !done.ok });
+		else if (landed) onSaved?.();
 		if (letGo.ok) return done;
 		if (!done.ok) return this.#fail(done.error.code, `${done.error.message}; and ${letGo.error.message}`);
 		this.#onNote?.({ computer: ref.name, note: `${ref.name} was deleted, and ${letGo.error.message}` });
@@ -3648,16 +3669,19 @@ export class HostedProvider implements ComputerProvider {
 	 * ones). One parked already is ok; one not running is refused, and one not this provider's is not_found, each in words
 	 * and left as it is.
 	 */
-	async #park(ref: ComputerRef, signal?: AbortSignal): Promise<Result<void>> {
+	async #park(ref: ComputerRef, context: ReleaseContext = {}): Promise<Result<void>> {
+		const { signal } = context;
 		const found = await this.#get(ref.id, signal);
 		if (!found.ok) return found;
 		const machine = found.value;
 		if (machine === undefined) return this.#fail("not_found", `no ${this.#label} computer is ${ref.name} (${ref.id})`);
 		if (!ours(machine.labels, ref.name)) return this.#fail("not_found", `no ${this.#label} computer is ${ref.name} (${ref.id}): the machine is not this provider's, so it is left as it is`);
-		return this.#pause(ref, machine, signal);
+		return this.#pause(ref, machine, context);
 	}
 
-	async #pause(ref: ComputerRef, machine: Machine, signal?: AbortSignal): Promise<Result<void>> {
+	async #pause(ref: ComputerRef, machine: Machine, context: ReleaseContext): Promise<Result<void>> {
+		const { signal, withoutSave, onUnsaved, onSaved } = context;
+		if (withoutSave && machine.labels[OWNER_LABEL] === undefined && sharesDisk(machine)) return this.release(ref, "delete", context);
 		if (this.#ledger && machine.labels[OWNER_LABEL] !== undefined) this.#closeKept(ref.id, ref.name);
 		if (machine.state === "stopped" && machine.parked) return ok(undefined);
 		if (machine.state !== "running") return this.#fail("refused", `${ref.name} is ${machine.state}, so it cannot be parked`);
@@ -3665,12 +3689,13 @@ export class HostedProvider implements ComputerProvider {
 		const folder = recordedFolder(machine.labels);
 		if (folder?.mount?.kind === "archil" && folder.mount.shared) {
 			const tell = (note: string) => this.#onNote?.({ computer: ref.name, note });
-			const ended = await this.#letGoShared(ref, signal, tell);
+			const ended = await this.#letGoShared(ref, signal, tell, onSaved);
 			if (!ended.ok) {
 				const deadline = deadlineOf(machine);
+				onUnsaved?.({ code: ended.error.code, left: true }, deadline);
 				const message = deadline ? `${ended.error.message}. The computer stays awake until its deadline at ${deadline.toISOString()} unless released earlier.` : ended.error.message;
 				tell(message);
-				return this.#failAs(ended.error, message);
+				return failAs({ ...ended.error, left: true }, message);
 			}
 		} else if (folder !== undefined && folder.mount?.kind !== "sync" && this.id !== ARCHIL_VENDOR) return this.#fail("refused", `${ref.name} mounts a folder of an Archil disk, so ${this.#label} does not pause it: only Archil does`);
 		this.#measuring.get(ref.id)?.abort();
@@ -3739,8 +3764,8 @@ export class HostedProvider implements ComputerProvider {
 	 * undefined; `done`, how that went where it was done already), then the host's delete, then the wait until get answers
 	 * none for it. The callers word what failed.
 	 */
-	async #remove(ref: ComputerRef, machine: Machine | undefined, signal?: AbortSignal, done?: Result<void>, afterCheckin?: ReleaseContext["afterCheckin"]): Promise<{ letGo: Result<void>; gone: Result<void> }> {
-		const letGo = done ?? (await this.#letGoOf(ref, machine, signal));
+	async #remove(ref: ComputerRef, machine: Machine | undefined, signal?: AbortSignal, done?: Result<void>, afterCheckin?: ReleaseContext["afterCheckin"], onSync?: (code?: ComputerError["code"]) => void): Promise<{ letGo: Result<void>; gone: Result<void> }> {
+		const letGo = done ?? (await this.#letGoOf(ref, machine, signal, onSync));
 		if (afterCheckin) await afterCheckin();
 		await this.#revoke(ref.name);
 		const killed = await this.#kill(ref.id);
@@ -3752,14 +3777,14 @@ export class HostedProvider implements ComputerProvider {
 	 * mount still holds the folder. One stopped otherwise holds none, and a synced folder's final delta is its runner's,
 	 * before it releases.
 	 */
-	#letGoOf(ref: ComputerRef, machine: Machine | undefined, signal?: AbortSignal): Promise<Result<void>> {
+	#letGoOf(ref: ComputerRef, machine: Machine | undefined, signal?: AbortSignal, onSync?: (code?: ComputerError["code"]) => void): Promise<Result<void>> {
 		const folder = machine === undefined ? undefined : recordedFolder(machine.labels);
 		if (machine === undefined || folder === undefined || folder.mount?.kind === "sync") return Promise.resolve(ok(undefined));
 		if (folder.mount?.kind === "archil" && folder.mount.shared) {
-			return machine.state === "running" ? this.#letGoShared(ref, signal) : Promise.resolve(ok(undefined));
+			return machine.state === "running" ? this.#letGoShared(ref, signal, undefined, onSync) : Promise.resolve(ok(undefined));
 		}
-		if (machine.state === "running") return this.#letGo(ref, signal);
-		return machine.state === "stopped" && machine.parked && this.#parks ? this.#letGoParked(ref, machine, signal) : Promise.resolve(ok(undefined));
+		if (machine.state === "running") return this.#letGo(ref, signal, onSync);
+		return machine.state === "stopped" && machine.parked && this.#parks ? this.#letGoParked(ref, machine, signal, onSync) : Promise.resolve(ok(undefined));
 	}
 
 	/**
@@ -3769,7 +3794,7 @@ export class HostedProvider implements ComputerProvider {
 	 * every step runs as root. LET_GO_PARKED_MS bounds all of it together, whatever any step is waiting for, so the delete
 	 * after it never waits longer.
 	 */
-	async #letGoParked(ref: ComputerRef, machine: Machine, signal?: AbortSignal): Promise<Result<void>> {
+	async #letGoParked(ref: ComputerRef, machine: Machine, signal?: AbortSignal, onSync?: (code?: ComputerError["code"]) => void): Promise<Result<void>> {
 		const bound = new AbortController();
 		const until = signal ? AbortSignal.any([signal, bound.signal]) : bound.signal;
 		let timer: ReturnType<typeof setTimeout> | undefined;
@@ -3785,7 +3810,7 @@ export class HostedProvider implements ComputerProvider {
 			const bounds = { timeoutMs: this.#timeouts.mountMs, signal: until };
 			const root = rootOf(this.host, ref.id, ref.name);
 			const ended = await endPrograms(root, bounds);
-			return ended.ok ? archilRelease({ root, client: undefined, programsEnded: true, ...bounds }) : ended;
+			return ended.ok ? archilRelease({ root, client: undefined, programsEnded: true, ...(onSync ? { onSync } : {}), ...bounds }) : ended;
 		};
 		try {
 			return await Promise.race([letGo(), late]);
@@ -3794,15 +3819,15 @@ export class HostedProvider implements ComputerProvider {
 		}
 	}
 
-	#letGoShared(ref: ComputerRef, signal?: AbortSignal, onNote?: (note: string) => void): Promise<Result<void>> {
-		return archilRelease({ root: rootOf(this.host, ref.id, ref.name), shared: true, client: undefined, timeoutMs: this.#timeouts.mountMs, ...(onNote ? { onNote } : {}), ...(signal ? { signal } : {}) });
+	#letGoShared(ref: ComputerRef, signal?: AbortSignal, onNote?: (note: string) => void, onSync?: () => void): Promise<Result<void>> {
+		return archilRelease({ root: rootOf(this.host, ref.id, ref.name), shared: true, client: undefined, timeoutMs: this.#timeouts.mountMs, ...(onSync ? { onSync } : {}), ...(onNote ? { onNote } : {}), ...(signal ? { signal } : {}) });
 	}
 
 	/** A running Archil computer's folder let go: the final sync through a connection when it answers, then checkin as root. */
-	async #letGo(ref: ComputerRef, signal?: AbortSignal): Promise<Result<void>> {
+	async #letGo(ref: ComputerRef, signal?: AbortSignal, onSync?: (code?: ComputerError["code"]) => void): Promise<Result<void>> {
 		const opened = await this.#open(ref, signal);
 		try {
-			return await archilRelease({ root: rootOf(this.host, ref.id, ref.name), client: opened.ok ? opened.value.client : undefined, timeoutMs: this.#timeouts.mountMs, ...(signal ? { signal } : {}) });
+			return await archilRelease({ root: rootOf(this.host, ref.id, ref.name), client: opened.ok ? opened.value.client : undefined, ...(onSync ? { onSync } : {}), timeoutMs: this.#timeouts.mountMs, ...(signal ? { signal } : {}) });
 		} finally {
 			if (opened.ok) await opened.value.close();
 		}

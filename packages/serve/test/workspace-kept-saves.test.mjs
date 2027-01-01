@@ -34,6 +34,8 @@ async function heldRunnerOf(t, one, runner = "runner-b") {
 const saving = (one, runId) => until(async () => (await one.row(runId))?.taker?.saving, "no save began");
 const gone = (one, saves) => until(async () => { if (saves) await saves.look(); return one.account.calls.length === 2; }, () => `the computer stays: ${JSON.stringify(one.account.calls)}\n${one.log.join("\n")}`);
 async function savedBy(t, one, runner) { await runnerOf(t, one, runner); await gone(one); }
+/** An immediate cancel stays on record until a message opens the run again. */
+const AT_ONCE = "computer_unsaved_beside:run-1:now";
 const cleared = one => until(async () => (await one.notes()).length === 0, "a note is left");
 async function savedAndCleared(t, one) { await savedBy(t, one); await cleared(one); }
 const saver = async (one) => (await one.row()).taker?.by?.runner;
@@ -144,7 +146,7 @@ for (const [atOnce, what] of [["asked", "a cancel that says at once"], ["off", "
       assert.deepEqual([one.text("last.txt"), one.account.calls], [undefined, GONE]);
       assert.deepEqual(one.lines(OVER).map((line) => [line.how, line.while]), [["gone", "told_to"]]);
       await cancel(one.store, over, { atOnce });
-      assert.deepEqual([one.account.calls.length, (await one.row()).ended, await one.notes()], [2, true, []]);
+      assert.deepEqual([one.account.calls.length, (await one.row()).ended, await one.notes()], [2, true, atOnce === "asked" ? [AT_ONCE] : []]);
     });
 test("at once, said while the turn still works or its last save is under way: nothing is kept", async (t) => {
   const one = await unsavedRun(t), first = await one.turn("runner-a"), write = one.store.command.bind(one.store);
@@ -157,7 +159,7 @@ test("at once, said while the turn still works or its last save is under way: no
   await cancel(one.store, { id: "run-1", terminal: false }, { atOnce: "asked" });
   one.disk.away = true;
   assert.equal(await one.end(first, { state: "stopped", outcome: "cancelled" }), false);
-  assert.deepEqual([one.account.calls, await one.notes(), one.lines(KEPT).map((line) => line.outcome)], [GONE, [], ["told_to"]]);
+  assert.deepEqual([one.account.calls, await one.notes(), one.lines(KEPT).map((line) => line.outcome)], [GONE, [AT_ONCE], ["told_to"]]);
 });
 test("at once, said for a turn that is over, leaves the computer to a message that opened the run again", async (t) => {
   const one = await kept(t);

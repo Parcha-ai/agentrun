@@ -56,6 +56,7 @@
 // reads for the run lists the run's sessions by its label, and every one at or below the ending claim's epoch is deleted
 // (releaseOlder), whatever the claim's epoch: one try, bounded as the computers' are, a failure said in the log. A later
 // claim that took the run keeps its sessions, as it keeps its computers; --faux opens no vendor's.
+import { withFolderRelease } from "./release-folder.js";
 import { type ComputerProvider, epochOf, ok, releaseOlder, RUN_START_LABEL, RUN_SERVER_LABEL } from "@parcha/agentrun-computer";
 import { archilBoxRegion, archilRegionsEnabled, providerSettingsNow, runDiskKept } from "../archil-settings.js";
 import type { ProviderSettings } from "../computer-keys.js";
@@ -231,7 +232,7 @@ export function runEndComputers(deps: RunEndComputersDeps): (claim: Pick<Claim, 
     if (!options.ok) throw new NoProviderHere(options.error.message);
     const labels: Record<string, string> = { [RUN_SERVER_LABEL]: await serverIdOf(store), [RUN_START_LABEL]: String(run.startedAt) };
     // A throw from here on is the vendor's or the daemon's (Docker's architecture asked): asked again.
-    return { provider: apartFromOffload(endingDeletes(await make(options.options, { ledger: storeLedger(store.computerLedger, entry.id) }), entry.id, writes)), labels };
+    return { provider: apartFromOffload(endingDeletes(withFolderRelease(await make(options.options, { ledger: storeLedger(store.computerLedger, entry.id) }), entry.id, store, { runId, startedAt }, { log }), entry.id, writes)), labels };
   };
   /** Whether the end of the claim at `epoch` lets none of run `runId`'s computers go: a later claim took the run since
    *  (that end moved the run's epoch once past the claim's, run-patch.ts, and only a claim or its release moves it
