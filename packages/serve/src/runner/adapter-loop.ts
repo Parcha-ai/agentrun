@@ -71,9 +71,9 @@ import { answeredPauseOf, foldCapRaiseState } from "./cap-raise-state.js";
 const STOPPED_TURN_CUT_MS = 10_000;
 /** The root entries a claim writes before its turn, whatever the run's turns are (its session's key, a phase row, a
  *  takeover's note, its computer's hold, the learning seed it laid, the computer it made), a person's own command's
- *  row (USER_SHELL), which is no turn, and a message's send mark (messageSending): read past when a claim asks whether the
- *  run's root ends on its end (a fresh reopen). */
-const CLAIM_BOOKKEEPING: ReadonlySet<string> = new Set([KINDS.sessionKey, HOST_PHASE, RUN_RESUMED, KINDS.learningLaid, KINDS.computerMade, COMPUTER_NOTE, "computer.hold", HELD_KIND, CALL_KIND, PROCESS_WATCH, COMPUTER_CALLS, REQUEST_STARTED, REQUEST_ENDED, USER_SHELL, HOLD_TURN, KINDS.messageSending, KINDS.backgroundStopped, KINDS.commandCut]);
+ *  row (USER_SHELL), which is no turn, and a message's turn figure (turnFigure) and send mark (messageSending).
+ *  Read past them when a claim asks whether the run's root ends on its end (a fresh reopen). */
+const CLAIM_BOOKKEEPING: ReadonlySet<string> = new Set([KINDS.sessionKey, HOST_PHASE, RUN_RESUMED, KINDS.learningLaid, KINDS.computerMade, COMPUTER_NOTE, "computer.hold", HELD_KIND, CALL_KIND, PROCESS_WATCH, COMPUTER_CALLS, REQUEST_STARTED, REQUEST_ENDED, USER_SHELL, HOLD_TURN, KINDS.turnFigure, KINDS.messageSending, KINDS.backgroundStopped, KINDS.commandCut]);
 
 
 /** The root's last entry a reopen reads (`entries`, the root's, oldest first): past the bookkeeping any claim writes before
@@ -4386,10 +4386,12 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         // so does what stood in a run that was not at work when it was stopped.
         if (restarts === 0 && spec.record !== "loop" && rootFound && rootEntries) {
           const end = lastRootStep(rootEntries);
-          if (end?.kind === KINDS.end && stoppedByPerson(end.data as unknown as EndData) && (end.data as unknown as EndData).atWork
-            && (await harness.inspect(context)).submissions.some((one) => one.conversationId === rootFound.id && one.status === "placed")) {
-            const uncut = await cutOpenTurn(rootFound);
-            if (uncut) return uncut;
+          if (end?.kind === KINDS.end && stoppedByPerson(end.data as unknown as EndData) && (end.data as unknown as EndData).atWork) {
+            if ((await harness.inspect(context)).submissions.some((one) => one.conversationId === rootFound.id && one.status === "placed")) {
+              const uncut = await cutOpenTurn(rootFound);
+              if (uncut) return uncut;
+            }
+            // Cut by then or not, its model reads that it was stopped: said here unless its record has it (piStoppedAnswer).
             await tellPiStopped(rootFound, end);
           }
         }

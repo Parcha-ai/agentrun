@@ -265,6 +265,14 @@ export async function lost({ server: { store, data }, id }) {
   return epoch;
 }
 
+/** The run's entries by their kind, in order. */
+export async function recordOf({ server: { data }, id }) {
+  const db = await storeOf(data);
+  const rows = await db.all("SELECT record FROM pi_entries WHERE run_id = ? ORDER BY id", id);
+  await db.close();
+  return rows.map(({ record }) => JSON.parse(record).kind).join(" ");
+}
+
 /** How many of the run's entries hold `words`, but for the message as it was handed over. */
 export async function heldIn({ server: { data }, id }, words) {
   const db = await storeOf(data);

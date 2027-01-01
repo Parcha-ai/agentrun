@@ -21,14 +21,14 @@ import { closeOpenSessions } from "./conformance-pi-adapter.mjs";
 import { FakeArchilDisk } from "./fixtures/archil-fake.mjs";
 import { startFauxGateway } from "./fixtures/faux-gateway.mjs";
 import { sleep, until } from "./runner-support.mjs";
-import { raw } from "./store-target.mjs";
+import { atTestEnd, dropSchema, freshSchema, onPostgres, PG_URL, raw } from "./store-target.mjs";
 import { fakeComputer } from "./workspace-fake-computer.mjs";
 import { KINDS } from "./workspace-kinds-fixture.mjs";
 
 // No host model setting or model key from this process reaches the runs below: their model is the loopback gateway's.
 for (const name of Object.keys(process.env)) if (/^(AGENT_MODEL|ANTHROPIC_|OPENAI_|OPENROUTER_|AWS_)/.test(name)) delete process.env[name];
 
-const { openSqliteStore } = await import("../dist/store/index.js");
+const { openStore } = await import("../dist/store/index.js");
 const { startRunner } = await import("../dist/runner/runner.js");
 const { createDispatchLoop } = await import("../dist/runner/dispatch.js");
 const { createAdapterLoop } = await import("../dist/runner/adapter-loop.js");
@@ -173,8 +173,14 @@ const results = (body) => (body?.messages ?? []).flatMap((message) => (Array.isA
  *  `deps`: more of the claim's computer's deps. `where` runs it: the runner's own loop ("runner") or a process of its own ("process"). */
 async function started(t, { where = "runner", files, putMs, commands = 1, park = false, soon = false, landing = Infinity, heldAt = Infinity, output = "", cap = false, idle = false, deps: more = {} }) {
   const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "early-answer-"));
-  const server = await openSqliteStore({ dataDir: dir, role: "server" });
-  const store = await openSqliteStore({ dataDir: dir, role: "runner" });
+  // These tests run concurrently. Give both roles this test's schema without changing the process environment.
+  const schema = onPostgres ? await freshSchema(t) : undefined;
+  if (schema) atTestEnd(() => dropSchema(schema), t);
+  const target = { dataDir: dir, url: PG_URL ?? "", env: {} };
+  // A small pool: these rows run side by side, and the files beside this one share the same database.
+  if (onPostgres) target.env = { AGENTRUN_STORE_SCHEMA: schema, AGENTRUN_STORE_POOL_SIZE: "3" };
+  const server = await openStore({ ...target, role: "server" });
+  const store = await openStore({ ...target, role: "runner" });
   const puts = { delayMs: putMs, skipRepeatDelay: false, begun: 0, done: new Set(), last: 0 };
   /** What the store was last sent of each file of whole output: a run that rests removes that folder. */
   const outputs = new Map();
@@ -332,7 +338,7 @@ async function started(t, { where = "runner", files, putMs, commands = 1, park =
     assert.deepEqual(await store.computerIntervals.owedForRun(RUN), [], "no time left owed");
     return interval;
   };
-  return { waiting, bookedOnce, dir, asked, outputs, clock: where === "process" ? 1 : CLOCK, server, store, runner, disk, puts, answer, beforeEnd, seen: box.seen, lines, events, rested, parkedFirst, all: files * commands };
+  return { waiting, bookedOnce, file: schema ? `pg:${schema}` : join(dir, "store.sqlite"), asked, outputs, clock: where === "process" ? 1 : CLOCK, server, store, runner, disk, puts, answer, beforeEnd, seen: box.seen, lines, events, rested, parkedFirst, all: files * commands };
 }
 
 /** Of the files the commands wrote, those the store holds. */
@@ -346,7 +352,7 @@ function answeredEarly(run, putMs) {
   assert.match(run.answer.words, /has not confirmed that/);
 }
 
-describe("a run's end behind a command's early answer", { concurrency: 7 }, () => {
+describe("a run's end behind a command's early answer", { concurrency: onPostgres ? 4 : 7 }, () => {
   test("an ordinary end right after the answer, the sync behind it moving for longer than the last one may: every file is in the store", { timeout: 200_000 }, async (t) => {
     const run = await started(t, { files: 400, putMs: 400 });
     const { said } = await run.rested("ended");
@@ -586,9 +592,12 @@ describe("what comes after a command's early answer", { concurrency: 4 }, () => 
     test(`a claim lost in the wait before a park on ${why}: its runner writes nothing more, and waits for nothing`, { timeout: 300_000 }, async (t) => {
       const { run, states } = await inWait(t);
       // Through raw(): the runner's store is this process's own, and commits from this thread (fixtures/sqlite-guard.mjs).
-      const db = await raw(join(run.dir, "store.sqlite"), { timeout: 10_000 });
-      await db.run("UPDATE runs SET epoch = epoch + 1, runner = 'runner-b', claimed_until = ? WHERE id = ?", Date.now() + 600_000, RUN);
-      await db.close();
+      const db = await raw(run.file, { timeout: 10_000 });
+      try {
+        await db.run("UPDATE runs SET epoch = epoch + 1, runner = 'runner-b', claimed_until = ? WHERE id = ?", Date.now() + 600_000, RUN);
+      } finally {
+        await db.close();
+      }
       await until(() => run.events.some((event) => event.type === "claim-lost"), "the claim is lost", 10_000);
       const at = Date.now();
       await run.runner.close();
