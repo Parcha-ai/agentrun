@@ -99,7 +99,11 @@ export async function drainPack(settings: Settings, id: string) {
   }
 }
 
-async function listing(client: ComputerClient, signal: AbortSignal): Promise<Tree> {
+// RunTools.end sweeps these two roots after the cancellation pack. Match whole segments
+// before sizing the pack, so scratch never displaces a file or counts as a lost entry.
+const scratch = (name: string) => /^\.agentrun\/(?:tmp|output)(?:\/|$)/.test(name);
+
+async function listing(client: ComputerClient, signal: AbortSignal, withoutScratch = false): Promise<Tree> {
   const rows = new Tree();
   const pending = [WORKSPACE as string];
   while (pending.length) {
@@ -110,7 +114,8 @@ async function listing(client: ComputerClient, signal: AbortSignal): Promise<Tre
       if (!answer.ok) throw new Error(PACK_UNREADABLE);
       for (const missed of answer.value.missed?.entries ?? []) {
         check(missed.path.startsWith(path + "/"));
-        rows.missed.add(missed.path.slice(WORKSPACE.length + 1));
+        const name = missed.path.slice(WORKSPACE.length + 1);
+        if (!withoutScratch || !scratch(name)) rows.missed.add(name);
       }
       rows.more += answer.value.missed?.more ?? 0;
       const { entries, truncated } = answer.value;
@@ -119,7 +124,7 @@ async function listing(client: ComputerClient, signal: AbortSignal): Promise<Tre
         const name = entry.path.slice(WORKSPACE.length + 1);
         check(!name.split("/").some(part => !part || part === "." || part === ".."));
         check(!!name && !rows.has(name));
-        if (entry.type === "other") continue;
+        if (entry.type === "other" || (withoutScratch && scratch(name))) continue;
         if (rows.size < 100_000) rows.set(name, entry);
         else rows.omit(name, bytes(entry));
         if (entry.type === "dir" && entry.path.slice(path.length + 1).split("/").length === 16) pending.push(entry.path);
@@ -291,7 +296,7 @@ async function* carriedBody(disk: ArchilDisk, key: string, e: Member, signal: Ab
 
 type Previous = { disk: ArchilDisk; key: string; members: Member[] };
 async function* checkedEntries(client: ComputerClient, tree: Tree, { kept, carry }: ReturnType<typeof fit>, cuts: HeldChecks,
-  skip: Skipped, signal: AbortSignal, previous?: Previous): AsyncGenerator<TarEntry> {
+  skip: Skipped, signal: AbortSignal, withoutScratch: boolean, previous?: Previous): AsyncGenerator<TarEntry> {
   const seen = new Set<string>();
   let room = packLimit.bytes;
   const reject = (name: string): never => { skip.add(name); throw new Reselect(tree); };
@@ -339,7 +344,7 @@ async function* checkedEntries(client: ComputerClient, tree: Tree, { kept, carry
     }
     check((await source.done).ok);
   }
-  if (!tree.missed.size && !tree.more && !tree.excess && kept.size === tree.size && !carry.size) yield* take();
+  if (!withoutScratch && !tree.missed.size && !tree.more && !tree.excess && kept.size === tree.size && !carry.size) yield* take();
   else {
     // Filter a walk of the root. Pulling an individual path could follow a link
     // substituted since the listing. Bound the selection in each protocol frame.
@@ -357,7 +362,7 @@ async function* checkedEntries(client: ComputerClient, tree: Tree, { kept, carry
     if (batch.length) yield* take(batch);
   }
   if (seen.size !== kept.size) {
-    const current = await listing(client, signal);
+    const current = await listing(client, signal, withoutScratch);
     // A complete walk settles earlier misses, even when the vanished pull
     // entry that prompted it is unrelated to the copies we selected.
     const partial = current.missed.size || current.more || current.excess;
@@ -575,7 +580,7 @@ export function packedFolder({ disk, store, agent, claim, redact, note, moved, w
     for (const path of old) await disk.deleteObject(path).catch(() => {});
   }
 
-  async function commit(next: RecordOfPack) {
+  async function commit(next: RecordOfPack, signal: AbortSignal) {
     check(await allowed() && await holds());
     // A program outliving its claim saves under its command watch's reservation. Its
     // exact owner and saving state must still stand when the pointer moves.
@@ -589,7 +594,9 @@ export function packedFolder({ disk, store, agent, claim, redact, note, moved, w
     row = next;
   }
 
-  async function save(): Promise<Result<void>> {
+  async function save(withoutScratch = false, stop?: AbortSignal): Promise<Result<void>> {
+    // A cut of this sync must leave the claim able to make its final pack.
+    const signal = stop ? AbortSignal.any([cut.signal, stop]) : cut.signal;
     saving++;
     const skip = new Skipped();
     let pending: Tree | undefined;
@@ -597,12 +604,12 @@ export function packedFolder({ disk, store, agent, claim, redact, note, moved, w
       const skipped = skip.count;
       try {
         if (!await allowed()) return ok(undefined);
-        const tree = pending ?? await listing(client, signal);
+        const tree = pending ?? await listing(client, signal, withoutScratch);
         pending = undefined;
         const before = skip.unreadable.size ? undefined : stamp(tree, redact);
         const { open: _open, ...closed } = row;
         if (row.pack && before && before === baseline) {
-          await commit({ ...closed, same: before });
+          await commit({ ...closed, same: before }, signal);
           await clean();
           return answer(closed.left);
         }
@@ -610,7 +617,10 @@ export function packedFolder({ disk, store, agent, claim, redact, note, moved, w
         let previous: Previous | undefined;
         if (row.pack) {
           try {
-            previous = { disk, key: keyOf(dir, row.pack), members: await readIndex(disk, dir, row.pack, signal) };
+            const members = await readIndex(disk, dir, row.pack, signal);
+            // An unnamed miss can bring back any absent path. Use the same scratch exclusion
+            // for the previous pack as for the live listing, including on a recheck.
+            previous = { disk, key: keyOf(dir, row.pack), members: withoutScratch ? members.filter(e => !scratch(e.path)) : members };
           } catch (error) {
             if (!damaged(error)) throw error;
           }
@@ -639,7 +649,7 @@ export function packedFolder({ disk, store, agent, claim, redact, note, moved, w
           } finally { await settings.removeIf(lock, writer); }
         };
         await delay(CTIME_TICK_MS, undefined, { signal });
-        const entries = checkedEntries(client, tree, selection, cuts, skip, signal, previous);
+        const entries = checkedEntries(client, tree, selection, cuts, skip, signal, withoutScratch, previous);
         const pack = await write(disk, dir, name, entries, signal, moved, publish);
         check(values === sum(redact.heldValues?.() ?? []));
         const { count, left, saved } = selection;
@@ -648,7 +658,7 @@ export function packedFolder({ disk, store, agent, claim, redact, note, moved, w
           ...(unreadableIndex ? { packedPrevious: "unreadable" } : saved.length ? { packedPrevious: { kept: names(saved, redact) } } : {}),
         } : undefined;
         const same = unreadableIndex ? undefined : before;
-        await commit({ disk: disk.id, pack, values, ...(same ? { same } : {}), ...(omitted ? { left: omitted } : {}) });
+        await commit({ disk: disk.id, pack, values, ...(same ? { same } : {}), ...(omitted ? { left: omitted } : {}) }, signal);
         baseline = same;
         await clean();
         return answer(omitted);
@@ -659,7 +669,7 @@ export function packedFolder({ disk, store, agent, claim, redact, note, moved, w
     }
     return fail("refused", "The folder pack failed.");
   }
-  return { hold, save, observe, missing: () => missing, stop: () => cut.abort() };
+  return { hold, save, observe, allowed, missing: () => missing, stop: () => cut.abort() };
 }
 export type PackedFolder = ReturnType<typeof packedFolder>;
 
