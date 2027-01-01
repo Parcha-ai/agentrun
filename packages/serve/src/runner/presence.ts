@@ -737,7 +737,7 @@ export async function existingComputerKnown(runners: Pick<Runners, "live">, buil
 }
 
 /** A runner below this floor would end the command silently. Local runners know this build. */
-export const COMMAND_SECONDS_FLOOR = "0.1.0-beta.1950";
+export const COMMAND_SECONDS_FLOOR = "0.1.0-beta.1880";
 const knowsCommandSeconds = (version: string | null, server: string, row: RunnerRow): boolean =>
   knowsSince(COMMAND_SECONDS_FLOOR, version, server) || ownRunners.has(runnerKeyOf(row));
 
