@@ -1785,7 +1785,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
     })();
     const { race, timer } = settleRace(settling, ms);
     try {
-      await race;
+      if (!(await race) && rows) options.log?.(`run ${claimNow?.runId}: its open turn is taken up after ${ms} ms, before every message it waited for came`);
     } finally {
       clearTimeout(timer);
     }
@@ -4693,16 +4693,16 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         // A turn that ended before this claim, its runner lost before the run's end: that end is the run's, also where
         // the session still reads the turn open (its adapter halted it, or a client stopped it), so it is not recovered and
         // its model is not asked again. One that completed and still reads open holds a message no turn placed: recovered.
-        const endOnRecord = () => {
-          if (takeoverPrompt?.stopped || (session!.state === "open_turn" && session!.stoppedOnRecord)) return { status: "interrupted" as const };
+        const endOnRecord = (): (NonNullable<ReturnType<typeof recordedTurnEnd>> & Pick<TurnRecordData, "byPerson">) | undefined => {
+          if (takeoverPrompt?.stopped || (session!.state === "open_turn" && session!.stoppedOnRecord)) return { status: "interrupted", byPerson: true };
           // Its turn is over. With no message handed over to write it beside, a stop took that message back.
-          if (takeoverPrompt?.answer !== undefined) return { status: answerWritten ? "completed" as const : "interrupted" as const };
+          if (takeoverPrompt?.answer !== undefined) return { status: answerWritten ? "completed" : "interrupted" };
           if (takeoverPrompt !== undefined || (piMarks && (inFlight || spec.attached?.woken))) return undefined;
           const found = recordedTurnEnd(foundEntries, isUsagePause as never, piMarks);
           if (found && (session!.state === "idle" || (session!.state === "open_turn" && found.status !== "completed"))) return found;
           // A client's stop of a message that waited behind the turn comes after its stop of the turn, whose end was not yet
           // on the record.
-          return stoppedTurn || (session!.state === "open_turn" && session!.stoppedUnread?.()) ? { status: "interrupted" as const } : undefined;
+          return stoppedTurn || (session!.state === "open_turn" && session!.stoppedUnread?.()) ? { status: "interrupted", byPerson: true } : undefined;
         };
         // The question a run told to wrap up is asked once (below), its CLI's turn cut before any answer: over too, settled
         // and never recovered, so its request is not sent again and the run ends as one that said nothing. One the cap
@@ -5034,7 +5034,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         const askedAndCut = ownTurn && questionCut;
         // Named as the server's own prompt: never carried into the next message, and a message of anyone's is left as it is.
         if (askedAndCut) await session!.settleOpenTurn({ opening: CONTINUE_REQUEST });
-        const recorded = askedAndCut ? { status: "completed" as const } : ownTurn ? endOnRecord() : undefined;
+        const recorded: ReturnType<typeof endOnRecord> = askedAndCut ? { status: "completed" } : ownTurn ? endOnRecord() : undefined;
         if (recorded?.keySpent) spentKey = recorded.keySpent;
         if (recorded?.usageStale) staleReads = 1;
         const fromRecord = recorded ? Promise.resolve(recorded) : undefined;
@@ -5350,7 +5350,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           stoppedUnbegun = false;
           let stoppedSteer: string | undefined;
           // The turn's end on the record, after its last text: a CLI run reads working until here.
-          for (const key of (await record?.turnEnded(outcome.status, outcome.error === undefined ? undefined : deps.redact(outcome.error), atQuestion || keyRefused !== undefined, { ...(keyRefused ? { keySpent: keyRefused } : {}), ...(staleReads && outcome.status !== "completed" ? { usageStale: true as const } : {}), ...(byPerson ? { byPerson: true as const } : {}), ...(givenBack.length ? { givenBack } : {}) })) ?? []) readNow.add(key);
+          for (const key of (await record?.turnEnded(outcome.status, outcome.error === undefined ? undefined : deps.redact(outcome.error), atQuestion || keyRefused !== undefined, { ...(keyRefused ? { keySpent: keyRefused } : {}), ...(staleReads && outcome.status !== "completed" ? { usageStale: true as const } : {}), ...(byPerson || (turn === fromRecord && recorded?.byPerson) ? { byPerson: true as const } : {}), ...(givenBack.length ? { givenBack } : {}) })) ?? []) readNow.add(key);
           // Any other is settled as stopped, after the record says so: a runner lost in between leaves that to the next claim.
           // Its message goes with the next one, told as stopped; one given back leaves the turn, for a turn of its own.
           if (settles && session!.stopUnread) {

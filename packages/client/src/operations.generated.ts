@@ -1706,6 +1706,7 @@ export type RunFileList = {
   files: Array<RunFile>;
   complete: boolean;
   truncated: boolean;
+  note?: string;
   folder_sync_failed?: {
     reason: "timeout" | "computer_gone" | "failed";
     message?: string;
@@ -2371,6 +2372,7 @@ export type Features = {
     steer_workflow_runs: boolean;
     time_zone?: boolean;
     turn_cost?: boolean;
+    turn_cost_kept?: boolean;
     revision?: boolean;
     files?: boolean;
     durable_after_message?: boolean;

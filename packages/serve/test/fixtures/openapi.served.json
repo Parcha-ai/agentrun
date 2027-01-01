@@ -550,6 +550,7 @@
         "TimelineRow.tool_result_text",
         "TimelineRow.learning",
         "ErrorBody.problems",
+        "RunFileList.note",
         "RunFileList.folder_sync_failed",
         "RunFile.unreadable",
         "RunFile.name",
@@ -690,6 +691,7 @@
         "Features.runs.kinds",
         "Features.messages.time_zone",
         "Features.messages.turn_cost",
+        "Features.messages.turn_cost_kept",
         "Features.messages.revision",
         "Features.messages.files",
         "Features.messages.durable_after_message",
@@ -69069,6 +69071,11 @@
                 "description": "Whether `POST /runs/{run_id}/messages` and `PATCH /runs/{run_id}` take `max_turn_cost_usd`: what the turn they open may cost beside the run's cap. The runner holds the turn to it, not the server: true only while every runner seen in the last 30 seconds runs a release of 0.1.0-beta.1870 or later or is this server's own, or while none is there.",
                 "x-agentrun-serve": "turncost/1"
               },
+              "turn_cost_kept": {
+                "type": "boolean",
+                "description": "Whether a turn's limit is kept: a message sent as a steer leaves it as it is, and a message with a limit goes on with a stopped run.",
+                "x-agentrun-serve": "turncostkept/1"
+              },
               "revision": {
                 "type": "boolean",
                 "description": "Whether `POST /runs/{run_id}/messages` takes `revision`, from the launch hook's host, with `trigger_firing` and without it: the run goes on with another version of its agent. True only while every runner seen in the last 30 seconds takes it too, or while none is there.",
@@ -81910,7 +81917,7 @@
           "max_turn_cost_usd": {
             "type": "number",
             "exclusiveMinimum": 0,
-            "description": "What the turn this message opens may cost at most, in USD, beside the run's cap (`max_cost_usd`): each step goes out only if it fits both. It counts what the run's cost counts, from this message on: model requests, decisions, priced tool calls, computer time and sub-agents. End-of-turn learning does not pause the turn at its limit, but its cost counts against that limit if the run later opens a turn on its own. Runs this run started as workers have caps of their own and are not counted. At the figure the run waits (`pending.kind` budget, `limit` turn), and the next message goes on. With `answers` it counts from the answer. Turns the run opens by itself (a wake of its own, an ended background command, a worker's news) count to the last figure given. A message without one clears it: the run's cap alone holds. It never raises the cap: a figure above what the cap leaves changes nothing. 422, nothing written: on a run whose turn is at work, a workflow run, a run with no cap, and a run whose spend a budget of its own holds. 503 `unavailable`, retryable, while a runner of an earlier release is there (`features.messages.turn_cost` false).",
+            "description": "What the turn this message opens may cost at most, in USD, beside the run's cap (`max_cost_usd`): each step goes out only if it fits both. It counts what the run's cost counts, from this message on: model requests, decisions, priced tool calls, computer time and sub-agents. End-of-turn learning does not pause the turn at its limit, but its cost counts against that limit if the run later opens a turn on its own. Runs this run started as workers have caps of their own and are not counted. At the figure the run waits (`pending.kind` budget, `limit` turn), and the next message goes on. With `answers` it counts from the answer. Turns the run opens by itself (a wake of its own, an ended background command, a worker's news) count to the last figure given. A message without one clears it: the run's cap alone holds. With `expect_mode` `steer` and no figure, a message that would open a turn while one holds is refused (412 `mode_not_expected`). It never raises the cap: a figure above what the cap leaves changes nothing. 422, nothing written: on a run whose turn is at work, a workflow run, a run with no cap, and a run whose spend a budget of its own holds. 503 `unavailable`, retryable, while a runner of an earlier release is there (`features.messages.turn_cost` false).",
             "x-agentrun-serve": "turncost/1"
           },
           "after_message_id": {
@@ -82362,11 +82369,16 @@
           "complete": {
             "type": "boolean",
             "description": "False while the backend still syncs the run's files.",
-            "x-agentrun-serve-note": "Here false where the last save of the run's folder did not land (`folder_sync_failed`): the list is what reached storage, and nothing more is on its way unless the run's next runner takes the same computer back. With `folder_sync_failed`, don't wait."
+            "x-agentrun-serve-note": "With `note`, the list shows the last folder pack and `complete` is false until the running turn rests. Read the list again after that. Also false when the last save did not land (`folder_sync_failed`). In that case the list shows what reached storage. Without `note`, don't wait for more files unless a later turn takes the same computer back."
           },
           "truncated": {
             "type": "boolean",
             "description": "The list stopped at the server's cap."
+          },
+          "note": {
+            "type": "string",
+            "description": "Present while a turn is running and the list shows the last folder pack. With `note`, `complete` is false until the turn rests. Read the list again after that.",
+            "x-agentrun-serve": "folderpack/1"
           },
           "folder_sync_failed": {
             "type": "object",

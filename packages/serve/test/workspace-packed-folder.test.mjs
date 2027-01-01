@@ -1,14 +1,16 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { randomBytes } from "node:crypto";
-import { chmodSync, lstatSync, mkdtempSync, readFileSync, readlinkSync, rmSync, utimesSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, lstatSync, mkdtempSync, readFileSync, readlinkSync, rmSync, utimesSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { readBackOf, SYNC_WINDOW_BYTES, tarOf, untar } from "@parcha/agentrun-computer";
 import { serve } from "./support.mjs";
+import { servedOpenapi } from "./served-openapi.mjs";
+import { schemaProblems } from "./schema-support.mjs";
 import { agentWithRevision } from "./store-helpers.mjs";
 import { serverStoreOnTarget } from "./store-target.mjs";
-import { openCopyPage } from "../dist/workspace/run-copies.js";
+import { openCopyPage, runCopies } from "../dist/workspace/run-copies.js";
 import { stores, until } from "./runner-support.mjs";
 import { SERVER_FILES_FLOOR } from "../dist/runner/presence.js";
 import { FakeArchilDisk } from "./fixtures/archil-fake.mjs";
@@ -29,6 +31,7 @@ import { copiedPlaces } from "../dist/workspace/run-places.js";
 import { archilMount } from "../dist/workspace/archil-claim.js";
 import { archilWorkspace, localWorkspace, runKey } from "../dist/workspace/index.js";
 import { serverRunWorkspace } from "../dist/workspace/server-run-workspace.js";
+import { takeEarlierFolder } from "../dist/runner/earlier-folder.js";
 import { listRunFiles, readRunFile } from "../dist/run-reads-over-store.js";
 import { BACKGROUND_CONTEXT as ctx } from "@earendil-works/chord/context";
 import { startFauxGateway } from "./fixtures/faux-gateway.mjs";
@@ -42,7 +45,7 @@ import { sendCommand } from "../dist/runner/commands.js";
 import { runTimeline } from "../dist/store-reads/journal.js";
 import { purgeAgent, purgeRun } from "../dist/agent-delete.js";
 import * as settings from "../dist/store/store.js";
-import { folderGoingKey } from "../dist/workspace/earlier-folder-row.js";
+import { earlierFolderKey, folderGoingKey } from "../dist/workspace/earlier-folder-row.js";
 import * as paths from "../dist/workspace/paths.js";
 import { vendor } from "./workspace-unsaved-run.mjs";
 import { lookCommands, stopCommands } from "../dist/workspace/command-watch.js";
@@ -312,6 +315,13 @@ test("an immediate same-size edit after unpack survives every rest", async t => 
     assert.equal(text(await (await w.view()).read("one")), body);
   }
 });
+test("a same-size edit scheduled just after listing reaches the pull", async t => {
+  const w = await world(t), a = await w.start();
+  a.put("one", "old");
+  w.how.extra = () => setTimeout(() => a.put("one", "new"), 1);
+  await a.rest();
+  assert.equal(text(await (await w.view()).read("one")), "new");
+});
 test("the pre-pull listing counts a racing write at the next save, and missing change times force a save", async t => {
   const w = await world(t), a = await w.start();
   a.put("race", "old");
@@ -476,7 +486,8 @@ test("a starting file is listed and downloadable during the first turn and after
     return { view, download };
   };
   const { view, download } = await check();
-  assert.deepEqual([view.complete, view.note], [false, undefined]);
+  assert.equal(view.complete, false);
+  assert.match(view.note, /last folder pack/);
   assert.match(download.headers["AgentRun-Files"], /last folder pack/);
   let attempts = 0;
   const put = w.disk.putObject.bind(w.disk);
@@ -500,6 +511,29 @@ for (const change of ["noPackDisk", "noComputer", "turnedOff", "denied"]) test("
   assert.equal(w.how.launches, 1);
 });
 
+test("the served file list schema accepts the last pack during a running turn", async t => {
+  await serverStoreOnTarget();
+  const { document } = await servedOpenapi(t);
+  const schema = document.paths["/runs/{run_id}/files"].get.responses[200].content["application/json"].schema;
+  const w = await withPack(t, "report", "saved"), a = await w.start();
+  a.put("later", "in progress");
+  const { list } = routes(w, "report");
+  const during = await list();
+  assert.deepEqual(during.files.map(file => file.path), ["report"]);
+  assert.equal(during.complete, false);
+  assert.match(during.note, /last folder pack/);
+  assert.deepEqual(schemaProblems(document, schema, during), []);
+  assert.ok((await a.got.finalSync.sync()).ok);
+  await w.store.runs.update(a.claim, { state: "parked" });
+  await a.got.release();
+  await w.store.release(a.claim);
+  const after = await list();
+  assert.equal(after.note, undefined);
+  assert.equal(after.complete, true);
+  assert.deepEqual(after.files.map(file => file.path), ["later", "report"]);
+  assert.deepEqual(schemaProblems(document, schema, after), []);
+});
+
 test("one indexed range, a download, and public cuts use the ordinary file route", async t => {
   const w = await world(t), a = await w.start();
   const secret = "example-for-public-cut", path = "data/" + "a".repeat(120) + ".txt";
@@ -517,7 +551,9 @@ test("one indexed range, a download, and public cuts use the ordinary file route
   assert.equal((await get("?cut=run")).body, "one [redacted]");
   const b = await w.start();
   b.put(path, "different");
-  assert.deepEqual([(await list()).complete, (await list()).note], [false, undefined]);
+  const during = await list();
+  assert.equal(during.complete, false);
+  assert.match(during.note, /last folder pack/);
   assert.equal((await get("")).body, raw.body);
   deps.withheld = async () => true;
   await assert.rejects(list(), { code: "forbidden" });
@@ -976,6 +1012,7 @@ for (const change of ["arrival", "removal", "cleanup", "overflow"]) test("packin
   assert.equal(w.packs().length, 1);
   assert.deepEqual(files(w), ["report"]);
   if (change !== "overflow") assert.equal(w.how.pulls, 1);
+  if (change === "removal") assert.ok(answer.ok);
   if (change === "overflow") {
     assert.equal(w.how.selected.length, 100000);
     assert.equal(new Set(w.how.selected).size, 100000);
@@ -1042,4 +1079,329 @@ for (const filtered of [false, true]) test("unreadable names in a " + (filtered 
   assert.equal(!!calls[0].only, filtered);
   assert.ok(calls.every(c => c.skipUnreadable));
   assert.equal(listings, 2);
+});
+
+for (const [reason, path, omitted, unnamed] of [
+  ["one closed folder", "closed/report", 1, false],
+  ["two folder levels", "closed/inner/report", 2, false],
+  ["an unnamed listing failure", "closed/report", 1, true],
+  ["a recheck with more above zero", "wanted", 2, true],
+]) test("packing names an unreadable file under " + reason, async t => {
+  const w = await world(t), a = await w.start();
+  a.put(path, "private");
+  if (path === "wanted") a.put("closed/other", "also hidden");
+  a.put("good", "saved");
+  // The walk sees the directory header but cannot enumerate its children.
+  w.how.before = () => {
+    a.overrides["files.list"] = () => ({
+      entries: [
+        { path: root + "/closed", type: "dir", mode: 0o755, size: 0 },
+        { path: root + "/good", type: "file", mode: 0o644, size: 5 },
+      ],
+      truncated: false,
+      missed: unnamed ? { entries: [], more: 1 }
+        : { entries: [{ path: root + "/closed", dir: true, why: "denied" }] },
+    });
+  };
+  const result = await a.got.finalSync.sync();
+  await w.store.runs.update(a.claim, ended);
+  await a.got.release();
+  await w.store.release(a.claim);
+  assert.deepEqual(files(w), ["good"]);
+  assert.equal(result.error?.unsaved?.leftEntries, omitted);
+  assert.ok(result.error.unsaved.packedNames.includes(path));
+  assert.equal((await routes(w, "good").list()).complete, false);
+});
+
+for (const stage of ["host.kept", "stopCommands", "forgetRun"]) test("a failed " + stage + " during DELETE lets the next message pack", async t => {
+  const w = await world(t), a = await w.start(), { store } = w;
+  a.put("old", "before");
+  assert.ok((await a.got.finalSync.sync()).ok);
+  await store.runs.update(a.claim, ended);
+  await a.got.release();
+  await store.release(a.claim);
+  const failure = new Error(stage);
+  const get = store.settings.get.bind(store.settings);
+  const host = { store, madeFrom: async () => [], forgetCopies: async () => {},
+    kept: async () => { throw failure; }, forgetRun: async () => assert.fail("folder deletion started") };
+  if (stage === "forgetRun") {
+    host.kept = async () => ({ meters: null, spend: { usd: null }, learning: null });
+    host.forgetRun = async () => { throw failure; };
+  }
+  async function failDelete() {
+    if (stage === "stopCommands") {
+      host.kept = async () => assert.fail("passed stopCommands");
+      store.settings.get = async key => {
+        if (key !== settings.KEPT_PREFIX + id) return get(key);
+        store.settings.get = get;
+        throw failure;
+      };
+    }
+    await assert.rejects(purgeRun(host, id), error => error === failure);
+  }
+  await store.settings.put(folderGoingKey(id), true);
+  await failDelete();
+  assert.equal(await get(folderGoingKey(id)), true);
+  await store.settings.remove(folderGoingKey(id));
+  await failDelete();
+  await nextTurn(w);
+  assert.equal(await get(folderGoingKey(id)), undefined);
+});
+
+test("a folder gone during the pull leaves no omission", async t => {
+  const w = await world(t), a = await w.start();
+  a.put("tmp/nested/log", "transient");
+  a.put("good", "saved");
+  w.how.before = () => rmSync(a.plant.at(root + "/tmp"), { recursive: true, force: true });
+  assert.ok((await a.got.finalSync.sync()).ok);
+  await w.store.runs.update(a.claim, ended);
+  await a.got.release();
+  assert.deepEqual(files(w), ["good"]);
+  assert.equal((await routes(w, "good").list()).complete, true);
+});
+
+for (const reopen of [false, true]) test("a replacement claim honors immediate cancellation " +
+    (reopen ? "until a message opens another turn" : "through the cancelled end"), async t => {
+  const w = await world(t), a = await w.start(), { store } = w;
+  assert.ok((await cancel(store, { id, terminal: false }, { atOnce: "asked" })).requested);
+  const expired = await store.renew(a.claim, { leaseMs: 0 });
+  await until(async () => await store.sealedKeys.clock() > expired.until, "runner lost before cancellation");
+  const b = await w.start();
+  assert.ok(b.claim.lost);
+  assert.equal(b.claim.turn, a.claim.turn);
+  b.put("cancelled", "discard");
+  assert.ok((await b.got.finalSync.sync()).ok);
+  const take = (await store.commands(id, 0)).filter(row => row.kind === "cancel").map(row => row.id);
+  assert.equal(take.length, 1);
+  // A cancelled run is terminal. Exercise a reopenable end with the same pending cancel too.
+  await store.runs.update(b.claim, reopen ? ended : { state: "stopped", outcome: "cancelled" }, { take });
+  if (!reopen) await b.got.release();
+  await store.release(b.claim);
+  assert.equal(w.packs().length, 0);
+  assert.equal((await routes(w, "cancelled").list()).complete, false);
+  if (reopen) await nextTurn(w);
+});
+
+test("DELETE with copies while an import is writing lets the next message pack", async t => {
+  await serverStoreOnTarget();
+  const { store, api } = await serve(t, { runner: false });
+  await agentWithRevision(store);
+  const w = await world(t, "pi", true, { server: store }), a = await w.start();
+  a.put("old", "before");
+  assert.ok((await a.got.finalSync.sync()).ok);
+  await store.runs.update(a.claim, ended);
+  await a.got.release();
+  await store.release(a.claim);
+  const page = await openCopyPage(store.settings, id, { diskId: "dsk-1234567890abcdef", region: "aws-us-east-1", agentId }, Date.now() + 60000);
+  const reply = await api("DELETE", "/runs/" + id + "?copies=delete");
+  assert.equal(reply.status, 503, reply.text);
+  assert.match(reply.body.error.message, /being copied/);
+  await page.over();
+  await nextTurn(w);
+});
+
+test("a failure after folder removal starts keeps the deletion marker", async t => {
+  const w = await world(t), a = await w.start(), { store } = w;
+  a.put("file", "saved");
+  assert.ok((await a.got.finalSync.sync()).ok);
+  await store.runs.update(a.claim, ended);
+  await a.got.release();
+  await store.release(a.claim);
+  const host = { store, madeFrom: async () => [], forgetCopies: async () => {},
+    kept: async () => ({ meters: null, spend: { usd: null }, learning: null }),
+    forgetRun: async () => {
+      await runCopies(store.settings, id);
+      await w.disk.deleteObject(w.packs()[0]);
+      throw Error("partial removal");
+    } };
+  await assert.rejects(purgeRun(host, id), /partial removal/);
+  assert.equal(w.packs().length, 0);
+  assert.ok(await store.settings.get(folderGoingKey(id)));
+});
+
+test("whole-second change times cannot hide a same-size write", async t => {
+  const w = await withPack(t, "report", "old");
+  w.how.extra = rows => { for (const row of rows) row.ctimeMs = 1000; };
+  const b = await w.start();
+  b.put("report", "new");
+  await b.rest();
+  assert.equal(w.how.pulls, 2);
+  assert.equal(text(await (await w.view()).read("report")), "new");
+});
+
+for (const closed of [true, false]) test("the next rest retries a temporarily unreadable " + (closed ? "folder" : "file"), async t => {
+  const w = await world(t), a = await w.start(), folder = await sameComputer(w, a);
+  const path = closed ? "dir/report" : "report";
+  a.put(path, "saved");
+  w.how.extra = rows => { for (const row of rows) row.ctimeMs = 1001; };
+  if (closed) {
+    w.how.before = () => {
+      a.overrides["files.list"] = () => ({
+        entries: [{ path: root + "/dir", type: "dir", mode: 0o755, size: 0 }],
+        truncated: false, missed: { entries: [{ path: root + "/dir", dir: true, why: "denied" }] },
+      });
+    };
+  } else w.how.inject = []; // Listed normally, but the pull could not open it.
+  assert.equal((await folder.save()).error.unsaved.leftEntries, 1);
+  assert.deepEqual(files(w), []);
+  const first = await w.store.settings.get(settings.PACK_PREFIX + id);
+  delete w.how.before;
+  delete w.how.inject;
+  delete a.overrides["files.list"];
+  // Exercise the in-memory baseline and a kept computer reading the persisted one.
+  const again = closed ? folder : await sameComputer(w, a);
+  const result = await again.save();
+  await w.store.runs.update(a.claim, ended);
+  await a.got.release();
+  assert.deepEqual(files(w), [path]);
+  assert.equal(text(await (await w.view()).read(path)), "saved");
+  assert.equal(first.same, undefined);
+  assert.ok(result.ok);
+  assert.equal((await routes(w, path).list()).complete, true);
+});
+
+test("unchanged size and held-value omissions reuse the pack", async t => {
+  await small(t, 64);
+  const w = await world(t), a = await w.start(), folder = await sameComputer(w, a);
+  const held = "example-held-value";
+  w.redact.hold([held]);
+  a.put("private", Buffer.from("\x00" + held));
+  a.put("large", Buffer.alloc(65));
+  a.put("good", "saved");
+  w.how.extra = rows => { for (const row of rows) row.ctimeMs = 1001; };
+  assert.equal((await folder.save()).error.unsaved.leftEntries, 2);
+  const pulls = w.how.pulls;
+  assert.equal((await folder.save()).error.unsaved.leftEntries, 2);
+  assert.equal(w.how.pulls, pulls);
+  assert.deepEqual(files(w), ["good"]);
+});
+
+async function deletionRace(t) {
+  const target = await stores({ t }), other = target.runners[0];
+  const w = await world(t, "pi", true, target), a = await w.start();
+  a.put("report", "saved");
+  assert.ok((await a.got.finalSync.sync()).ok);
+  await w.store.runs.update(a.claim, ended);
+  await a.got.release();
+  await w.store.release(a.claim);
+  const host = { store: w.store, madeFrom: async () => [], forgetCopies: async () => {},
+    kept: async () => ({ meters: null, spend: { usd: null }, learning: null }) };
+  return { w, host, other };
+}
+
+test("a second DELETE cannot reopen a folder after removal starts", async t => {
+  const { w, host, other } = await deletionRace(t);
+  const mark = folderGoingKey(id);
+  await assert.rejects(purgeRun({ ...host, forgetRun: async () => {
+    await runCopies(w.store.settings, id);
+    assert.deepEqual(await other.settings.get(mark), { removing: true });
+    // A second server begins forgetRun but stops at the copy check.
+    const page = await openCopyPage(other.settings, id, { diskId: "dsk-1234567890abcdef", region: "aws-us-east-1", agentId }, Date.now() + 60000);
+    await assert.rejects(purgeRun({ ...host, store: other, forgetRun: () => runCopies(other.settings, id) }, id),
+      { code: "unavailable", status: 503 });
+    await page.over();
+    throw Error("partial removal");
+  } }, id), /partial removal/);
+  assert.deepEqual(await other.settings.get(mark), { removing: true });
+  await w.store.runs.reopen(id, { kind: "steer", body: { text: "continue" } });
+  const b = await w.start();
+  b.put("new", "later");
+  await b.rest();
+  assert.equal(w.how.pulls, 1);
+  assert.deepEqual(files(w), ["report"]);
+  assert.equal((await routes(w, "report").list()).complete, false);
+});
+
+test("a DELETE losing the mark at the copy check stops before removal", async t => {
+  const { w, host, other } = await deletionRace(t);
+  const ready = Promise.withResolvers(), stop = Promise.withResolvers();
+  const first = assert.rejects(purgeRun({ ...host, kept: async () => {
+    ready.resolve();
+    await stop.promise;
+    throw Error("first DELETE stopped");
+  } }, id), /first DELETE stopped/);
+  await ready.promise;
+  const replace = other.settings.replaceIf.bind(other.settings);
+  other.settings.replaceIf = async (key, ...args) => {
+    if (key === folderGoingKey(id)) {
+      stop.resolve();
+      await first; // The first server has taken back its preparation mark.
+    }
+    return replace(key, ...args);
+  };
+  let removing = false;
+  const second = { ...host, store: other, forgetRun: async () => {
+    await runCopies(other.settings, id);
+    removing = true;
+    throw Error("removal started");
+  } };
+  await assert.rejects(purgeRun(second, id), { code: "unavailable", status: 503 });
+  assert.equal(removing, false);
+  assert.deepEqual(files(w), ["report"]);
+  assert.equal(await other.settings.get(folderGoingKey(id)), undefined);
+  await assert.rejects(purgeRun(second, id), /removal started/);
+  assert.deepEqual(await w.store.settings.get(folderGoingKey(id)), { removing: true });
+});
+
+for (const kind of ["complete", "incomplete", "corrupt", "copied to another disk"]) test("files_from_run uses the pack as its source when " + kind, async t => {
+  await serverStoreOnTarget();
+  const { store, api, data } = await serve(t, { runner: false });
+  await agentWithRevision(store);
+  const w = await world(t, "pi", true, { server: store });
+  const original = archilWorkspace(w.disk, runKey(agentId, id), { serverFiles: true });
+  await original.ensureRoot();
+  for (const name of ["changed", "deleted"]) await original.write(name, Buffer.from("old"));
+  const a = await w.start();
+  a.put("changed", "new");
+  a.put("added", "report");
+  a.put("empty", "");
+  chmodSync(a.plant.at(root + "/added"), 0o751);
+  rmSync(a.plant.at(root + "/deleted"));
+  a.plant.link(root + "/latest", "added");
+  const alone = [".learning/look", "inputs/message.md", ".agentrun/tmp/output"];
+  for (const name of alone) a.put(name, "private");
+  a.plant.link(root + "/.learning/link", "added");
+  const incomplete = kind === "incomplete";
+  if (incomplete) {
+    await small(t, 100);
+    a.put("oversized", Buffer.alloc(101));
+  }
+  assert.equal((await a.got.finalSync.sync()).ok, !incomplete);
+  await store.runs.update(a.claim, ended);
+  await a.got.release();
+  await store.release(a.claim);
+  assert.equal((await routes(w, "added").list()).complete, !incomplete);
+  const made = await api("POST", "/agents/" + agentId + "/runs", { input: { content: "Continue." }, files_from_run: id });
+  assert.equal(made.status, 202, made.text);
+  assert.deepEqual((made.body.warnings ?? []).map(issue => issue.reason), incomplete ? ["files_may_be_missing"] : []);
+  const next = made.body.run_id, claim = await store.claim(next, "runner", { leaseMs: 60_000 });
+  const launch = readLaunchBody((await store.runs.launch(next)).body);
+  assert.equal(!!launch.filesFromRun.missing, incomplete);
+  const folder = paths.runFolder(data, agentId, next);
+  mkdirSync(folder, { recursive: true });
+  const target = kind === "copied to another disk" ? { disk: new FakeArchilDisk(), region: "gcp-us-central1", serverFiles: true } : undefined;
+  const take = () => takeEarlierFolder({ store, data, env: w.env, sealKey: w.sealKey, makeArchilDisk: () => w.disk },
+    claim, agentId, launch, target, { pauseMs: () => 0 });
+  if (kind === "corrupt") {
+    w.disk.files.get(w.packs()[0])[512] ^= 1;
+    await assert.rejects(take(), /Its agent was not started/);
+    assert.equal((await store.settings.get(earlierFolderKey(next)))?.done, undefined);
+    return assert.equal(existsSync(join(folder, "changed")), false);
+  }
+  await take();
+  assert.equal((await store.settings.get(earlierFolderKey(next))).done, true);
+  if (target) {
+    const copied = archilWorkspace(target.disk, runKey(agentId, next), { serverFiles: true });
+    assert.equal(text(await copied.read("changed")), "new");
+    assert.equal(await copied.stat("deleted"), undefined);
+    const meta = await copied.syncStore().readMeta();
+    assert.deepEqual(meta.links, { latest: "added" });
+    return assert.equal(meta.modes.added, 0o751);
+  }
+  assert.equal(readFileSync(join(folder, "added"), "utf8"), "report");
+  assert.equal(readFileSync(join(folder, "changed"), "utf8"), "new");
+  assert.equal(lstatSync(join(folder, "empty")).size, 0);
+  assert.equal(lstatSync(join(folder, "added")).mode & 0o777, 0o751);
+  assert.equal(readlinkSync(join(folder, "latest")), "added");
+  for (const name of [...alone, ".learning", "deleted", "oversized"]) assert.equal(existsSync(join(folder, name)), false, name);
 });

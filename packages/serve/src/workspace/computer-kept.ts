@@ -320,9 +320,17 @@ export async function keptPastEnd(settings: Pick<KeptSettings, "get">, run: RunR
 export const savedByRunner = (kept: Kept): boolean => kept.taking === kept.epoch && kept.taker?.saving === true;
 
 export const askAtOnce = (run: Pick<RunRow, "id" | "startedAt" | "epoch">, asked = true) => ({ [atOnceKey(run.id)]: { started: run.startedAt, epoch: run.epoch, asked } });
-export const askedAtOnce = async (settings: Pick<KeptSettings, "get">, id: string, started: number, epoch: number) => {
+export const askedAtOnce = async (settings: Pick<KeptSettings, "get">, id: string, started: number, epoch: number,
+  attempts?: Store["runAttempts"]) => {
   const mark = await settings.get(atOnceKey(id)) as { started: number; epoch?: number; asked?: boolean } | undefined;
-  return mark?.started === started && mark.epoch === epoch && mark.asked === true;
+  if (mark?.started !== started || mark.asked !== true) return false;
+  if (mark.epoch === epoch) return true;
+  // A replacement claim has its own epoch but works the cancelled turn again.
+  // An immediate request made at rest has no attempt at its epoch.
+  if (!attempts || mark.epoch === undefined) return false;
+  const rows = await attempts.forRun(id);
+  const asked = rows.find(row => row.epoch === mark.epoch);
+  return !!asked && rows.some(row => row.epoch === epoch && row.turn === asked.turn);
 };
 export const endsAtOnce = async (settings: Pick<KeptSettings, "get">, runId: string, startedAt: number | undefined): Promise<boolean> =>
   ((await settings.get(atOnceKey(runId))) as { started?: unknown } | null | undefined)?.started === startedAt && startedAt !== undefined;

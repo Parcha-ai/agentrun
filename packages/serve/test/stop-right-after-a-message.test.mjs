@@ -13,17 +13,16 @@ import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { WebSocket } from "ws";
 import { JournalSessionStore } from "../../run-adapters-claude-agent/dist/store.js";
 import { CodexAttachHub } from "../../run-adapters-codex/dist/attach.js";
-import { findCodex } from "../../run-adapters-codex/dist/binary.js";
-import { verifyCodexBinary } from "../../run-adapters-codex/dist/verify.js";
 import { startFauxGateway } from "./fixtures/faux-gateway.mjs";
-import { onPostgres } from "./store-target.mjs";
+// Named so the Postgres job runs this file too (scripts/test-pg-files.mjs).
+import {} from "./store-target.mjs";
 import { scratch } from "./support.mjs";
 import { hookServer } from "./trigger-support.mjs";
 import { wakeTarget } from "../dist/run-wakes.js";
 import { attachMessage, startRunFront, STOP_NOT_KEPT, STOP_NOT_SURE } from "../dist/runner/codex-run-front.js";
 import { journalRecords } from "../dist/runner/journal-reader.js";
 import { mintSecret } from "../dist/standard-webhooks.js";
-import { AS_CODEX, claude, heldIn, inJson, KEY, lost, lostAt, modelFor, onRunners, onWrite, pause, recordOf, settledOnce, stopped, storeOf, SUBJECTS, talking, takenOver, TURN_OVER, until, wordsIn } from "./stop-after-message-support.mjs";
+import { AS_CODEX, claude, heldIn, HELPED, inJson, lost, lostAt, modelFor, onRunners, onWrite, pause, recordOf, settledOnce, stopped, storeOf, SUBJECTS, talking, takenOver, TURN_OVER, until, wordsIn } from "./stop-after-message-support.mjs";
 
 const NOTE = "stopped before any work on it began";
 /** The booking of an answer. */
@@ -449,23 +448,6 @@ for (const [name, subject] of Object.entries(SUBJECTS)) {
   });
 }
 
-/** The sessions with sub-agents of their own, on their real programs: how the model starts one, given `task`. Codex's
- *  terminal stops its main thread alone while they work, as Codex's own does (docs/codex-attach.md): there the stop is the
- *  run's own, `byRun`, which ends them all. */
-const pinned = verifyCodexBinary(findCodex());
-/** A shared server runs Codex's own code mode in a jail alone, and this suite's on Postgres has none: there, a model without it. */
-const HELPED_MODEL = onPostgres ? "gpt-6-classic-test" : "gpt-6.1-sol";
-const HELPED = {
-  "Claude Code": {
-    ...SUBJECTS["Claude Code"], id: "claude-agent",
-    spawn: (task) => ({ name: "Agent", input: { description: "helper", prompt: task, subagent_type: "general-purpose" } }),
-  },
-  Codex: {
-    ...SUBJECTS.Codex, id: "codex", byRun: true, skip: pinned instanceof Error && process.env.AGENTRUN_CODEX_REQUIRE_BINARY !== "1" && pinned.message,
-    env: ({ url }) => ({ AGENT_MODEL_BASE_URL: url, AGENT_MODEL: HELPED_MODEL, AGENT_MODEL_API_KEY: KEY, AGENT_MODEL_PRICE: "1,2,0.5" }),
-    spawn: (task) => ({ namespace: "collaboration", name: "spawn_agent", input: { task_name: "helper", message: task, fork_turns: "none" } }),
-  },
-};
 for (const [name, subject] of Object.entries(HELPED)) for (const act of ["a message", "a stop", "a message, then a stop"]) {
   test(`${name}: ${act} while the main conversation rests and its sub-agent works is that turn's`, { timeout: 300_000, skip: subject.skip }, async (t) => {
     const TASK = "look after the garden";
