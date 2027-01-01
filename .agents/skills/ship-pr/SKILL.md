@@ -150,9 +150,18 @@ out=$(gh api graphql --paginate -f query='query($endCursor:String){repository(ow
 
 A failed query prints nothing and exits non-zero; that is not a count of zero: fix the credential and ask again.
 
-Every thread is fixed or declined with reasons, answered, and resolved. Ask the review bot again
-(`@greptile-apps please review again`) only after a push that fixed a P0 or P1, or when it has not
-reviewed after 15 minutes, at most twice per pull request.
+Every thread is fixed or declined with reasons, answered, and resolved. The first review comes from
+Greptile when the pull request opens. After a round of fixes is pushed, ask once for a second review
+with a comment that is only `@agentrun-reviewer`; its answer is the check `Re-review`. Ask Greptile
+instead (`@greptile-apps please review again`) at most twice per pull request when nobody has
+reviewed the pull request yet after 15 minutes, when it comes from a fork, when its base branch
+changed since the last review, or when the check says `Not reviewed`, which is never a pass. The
+reviewer closes no threads. Before you ask, answer each one with the commit that fixed it or the
+reason for declining it: the reviewer checks that answer in the code and says whether the finding is
+fixed or taken back. Closing a thread yourself does not settle its finding for the reviewer, so do
+it only once the finding is fixed or declined with a reason. A finding the reviewer still calls open
+keeps `Re-review` red until it is fixed, taken back, or its thread is resolved by a person with
+write access; it never takes back a P0.
 
 An owner can set a higher approval bar for their App author's pull requests in `local.md`: a minimum
 Greptile confidence score for the latest finished review, and findings fixed rather than declined.
