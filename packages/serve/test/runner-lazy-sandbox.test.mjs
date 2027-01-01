@@ -58,7 +58,7 @@ const until = async (done, what, ms = 60_000) => {
 function sandboxes(order) {
   const held = new Map();
   // `unmounted`: the provider reads back no mount in what it made (the run's folder not held in it).
-  const docker = { made: [], requests: [], released: [], atCreate: undefined, seenAtCreate: [], unmounted: false };
+  const docker = { made: [], requests: [], released: [], atCreate: undefined, seenAtCreate: [], unmounted: false, refuse: 0 };
   docker.provider = {
     id: "fake",
     version: "0",
@@ -70,6 +70,7 @@ function sandboxes(order) {
       order.push("create");
       docker.requests.push(context.requestId);
       if (docker.atCreate) docker.seenAtCreate.push(docker.atCreate());
+      if (docker.refuse-- > 0) return { ok: false, error: { code: "limit", message: "none free" } };
       const ref = { id: `c${docker.made.length + 1}`, name: `c${docker.made.length + 1}` };
       docker.made.push(ref.id);
       held.set(ref.id, fakeComputer(spec.mount.path));
@@ -225,7 +226,7 @@ const UNANSWERED = { ok: false, error: { code: "gone", message: "the daemon's st
  *  each create, release and command, in order, by sandbox. `onCreate`: called with the fake disk at each create. `ahead`:
  *  the provider begins attach's read at its create where it is asked to, answered by this function (each push, and each
  *  attach asked for later, is then in `events` too). */
-async function syncedRun(t, { failing, fetchOf = (origin) => origin, onCreate = () => {}, ahead }) {
+async function syncedRun(t, { failing, fetchOf = (origin) => origin, onCreate = () => {}, ahead, script = [{ call: "bash", args: { command: "echo once" } }, { say: "done" }] }) {
   const run = await opened(t, { tools: ["bash"], computer: { kind: "sandbox", provider: "daytona" } }, PI);
   await putSealedKey(run.server, SEAL_KEY, "DAYTONA_API_KEY", "fake-test-key");
   await saveArchilSettings(run.server, ARCHIL);
@@ -266,7 +267,7 @@ async function syncedRun(t, { failing, fetchOf = (origin) => origin, onCreate = 
       return { ok: true, value: undefined };
     },
   };
-  const fetch = fetchOf(scriptedOrigin([{ call: "bash", args: { command: "echo once" } }, { say: "done" }]));
+  const fetch = fetchOf(scriptedOrigin(script));
   const route = { model: "claude-sonnet-5.5", provider: { api: "anthropic-messages", origin: "https://route.invalid", credential: () => "not-a-secret" }, fetch };
   const computerDeps = { ...run.computerDeps, providers: { daytona: () => provider }, log: () => {} };
   const deps = { env: {}, data: run.dir, journal: (claim) => run.store.journal(claim), store: run.store, sealKey: SEAL_KEY, routeOf: async () => route, computerForClaim: claimComputer, computerDeps, makeArchilDisk: () => disk, mountControl: { baseUrl: control.baseUrl, fetch: control.fetch } };
@@ -360,14 +361,40 @@ test("a first bash whose run's folder its disk answers 503 for ends the run, fai
   assert.ok(ms < 30_000, `no retry backoff: ${ms} ms`);
 });
 
+test("a run that has already worked rests where its folder's disk does not answer at its next computer's start, and its next message goes on", { timeout: 120_000 }, async (t) => {
+  let down = false;
+  const say = { say: "done" }, bash = { call: "bash", args: { command: "echo more" } };
+  const run = await syncedRun(t, { failing: 0, script: [bash, say, bash, bash, say], onCreate: (disk) => {
+    disk.getRangeStream = down ? async function* () { throw new FakeDiskError(503, "ServiceUnavailable", "Service Unavailable"); } : FakeArchilDisk.prototype.getRangeStream;
+  } });
+  assert.equal(run.row.state, "ended", said(run.rows));
+  /** The run is `state`, and its computer is let go, which can come right after it. */
+  const rested = async (state, computer) => await until(async () => { const row = await run.server.runs.get(RUN); return row.state === state && row.runner === null && run.events.includes(`release ${computer}`); }, `the run is ${state}, its computer let go`);
+  down = true;
+  await run.server.runs.reopen(RUN, { kind: "steer", body: { text: "The second.", message_id: "person-2" } });
+  await rested("stopped", "c2");
+  const { status, pending } = await run.served();
+  assert.deepEqual([status, pending.broke_off, pending.computer_unavailable], ["input_required", true, { reason: "start_failed" }], JSON.stringify(pending));
+  assert.match(pending.message, /^Daytona could not start a sandbox computer: the run's folder could not be kept on its disk: /);
+  assert.deepEqual(run.events.slice(-2), ["create c2", "release c2"], "let go, with no command in it");
+  down = false;
+  await run.server.runs.reopen(RUN, { kind: "steer", body: { text: "The third.", message_id: "person-3" } });
+  await rested("ended", "c3");
+  assert.deepEqual(run.events.slice(-3), ["create c3", "command c3", "release c3"]);
+});
+
 /** Codex's launch on the faux harness's gateway (as runner-browser-computer.test.mjs runs it). */
 const fake = (name) => `not-a-secret-${name}`;
 const CODEX = { input: { content: "Work." }, title: "t", place: { mode: "runner" }, harness: "codex", model: { provider: "openai", modelId: "gpt-6.1-sol" } };
 
-test("codex: its process starts before any sandbox is made, and its first tool call that uses the sandbox starts it", { timeout: 120_000 }, async (t) => {
+/** What the faux harness's turn asks its model, said on its last row. */
+const MODEL_REQUESTS = /over 3 model requests$/;
+/** A run on `launch`'s harness (the faux one in its place), its first `refuse` sandboxes refused. */
+async function cliRun(t, launch, refuse = 0) {
   const gw = await startFauxGateway();
   t.after(() => gw.close());
-  const run = await opened(t, { harness: "codex", instructions: "Comment, then write.", tools: ["read", "write"] }, CODEX);
+  const run = await opened(t, { harness: launch.harness, instructions: "Comment, then write.", tools: ["read", "write"] }, launch);
+  run.docker.refuse = refuse;
   const handed = join(run.dir, "handed.jsonl");
   const prior = process.env.AGENTRUN_TEST_FAUX_HARNESS_OPENED;
   process.env.AGENTRUN_TEST_FAUX_HARNESS_OPENED = handed;
@@ -378,13 +405,27 @@ test("codex: its process starts before any sandbox is made, and its first tool c
   const env = { AGENT_MODEL_BASE_URL: `${gw.url}/v1`, AGENT_MODEL: "gpt-6.1-sol", AGENT_MODEL_API_KEY: fake("gateway"), AGENT_MODEL_PRICE: "1,2,0.5", AGENTRUN_HARNESS_TABLE: fauxTable(FAUX_HARNESS), NODE_TEST_CONTEXT: process.env.NODE_TEST_CONTEXT ?? "1", AGENTRUN_TEST_FAUX_HARNESS_OPENED: handed };
   const deps = { env, data: run.dir, journal: (claim) => run.store.journal(claim), store: run.store, sealKey: SEAL_KEY, routeOf: async () => assert.fail("a CLI run takes no pi route"), computerForClaim: claimComputer, computerDeps: run.computerDeps };
   run.runners.push(startRunner({
-    store: run.store, name: "runner-a", leaseMs: 30_000, stopMarginMs: 5_000, onEvent: run.onEvent,
-    createLoop: createDispatchLoop({ launchOf: (runId) => run.store.runs.launch(runId), resolve: (id, given) => (id === "codex" ? createAdapterLoop((claim, run_) => cliRunSpecFromLaunch(given, run_, deps, claim)) : undefined) }),
+    store: run.store, name: "runner-a", leaseMs: 30_000, stopMarginMs: 5_000, pollMs: 20, computerBackoffMs: 40, onEvent: run.onEvent,
+    createLoop: createDispatchLoop({ launchOf: (runId) => run.store.runs.launch(runId), resolve: (id, given) => (id === launch.harness ? createAdapterLoop((claim, run_) => cliRunSpecFromLaunch(given, run_, deps, claim)) : undefined) }),
   }));
   const row = await run.settled();
   const rows = await run.timeline();
   assert.equal(row.state, "ended", said(rows));
+  return { run, rows };
+}
+
+for (const launch of [CODEX, { ...CODEX, harness: "claude-agent", model: { provider: "anthropic", modelId: "claude-sonnet-5.5" } }]) test(`${launch.harness}: a first computer refused at a tool call is asked for again, and the turn goes on with it`, { timeout: 120_000 }, async (t) => {
+  const { run, rows } = await cliRun(t, launch, 2);
+  assert.deepEqual([run.docker.requests.length, run.docker.made], [3, ["c1"]]);
+  const told = rows.filter(({ kind }) => kind === "tool_result").map((one) => one.tool_result_preview);
+  assert.deepEqual(told, ["interrupted: no computer could be started for this call then, so nothing it was to do in the computer was done. Run it again if it is still needed."]);
+  assert.match(rows.at(-1).summary, MODEL_REQUESTS, "none for a refusal");
+});
+
+test("codex: its process starts before any sandbox is made, and its first tool call that uses the sandbox starts it", { timeout: 120_000 }, async (t) => {
+  const { run, rows } = await cliRun(t, CODEX);
   assert.deepEqual(run.docker.requests, [run.request], "one create");
+  assert.match(rows.at(-1).summary, MODEL_REQUESTS);
   assert.ok(run.docker.seenAtCreate[0] >= 1, `codex's process was started before the create: ${JSON.stringify(run.docker.seenAtCreate)}`);
   assert.equal(rows.filter((one) => STARTING.test(one.summary ?? "")).length, 1, said(rows));
   assert.deepEqual(run.docker.released, ["c1"]);

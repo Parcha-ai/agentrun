@@ -320,7 +320,7 @@ test("a path whose old entry the sink did not remove keeps it: the next sync rem
 	const sync = new FolderSync(scripted(state), sink);
 	assert.deepEqual(await sync.baseline(), { ok: true, value: undefined });
 	state.entries = [link("l", "x")];
-	assert.deepEqual(await sync.sync(), { ok: false, error: { code: "unreachable", message: "1 of the folder's changes did not land, and are sent again at the next sync: l: the store is down" } });
+	assert.deepEqual(await sync.sync(), { ok: false, error: { code: "unreachable", message: "1 of the folder's changes did not land, and are sent again at the next sync: l: the store is down", unlanded: ["l: the store is down"] } });
 	assert.deepEqual(sink.calls, []);
 	refusing.clear();
 	assert.deepEqual(await sync.sync(), { ok: true, value: { put: 0, mkdir: 0, removed: 1, meta: true } });
@@ -337,7 +337,7 @@ test("a new directory none of whose files landed is new again: emptied since, th
 	assert.deepEqual(await sync.baseline(), { ok: true, value: undefined });
 	state.entries = [dir("d"), file("d/f")];
 	state.noTar = true;
-	assert.deepEqual(await sync.sync(), { ok: false, error: { code: "unreachable", message: "1 of the folder's changes did not land, and are sent again at the next sync: d/: the computer is away" } });
+	assert.deepEqual(await sync.sync(), { ok: false, error: { code: "unreachable", message: "1 of the folder's changes did not land, and are sent again at the next sync: d/: the computer is away", unlanded: ["d/: the computer is away"] } });
 	state.entries = [dir("d")];
 	assert.deepEqual(await sync.sync(), { ok: true, value: { put: 0, mkdir: 1, removed: 0, meta: false } });
 	assert.deepEqual(sink.calls, [["mkdir", "d"]]);
@@ -360,10 +360,136 @@ test("a file listed and gone when it is read (another call's temporary file, mov
 	// A not_found for a file still there is no file gone: the sync fails, and sends it again at the next.
 	state.entries = [file("n"), file("u")];
 	state.unseen = ["u"];
-	assert.deepEqual(await sync.sync(), { ok: false, error: { code: "not_found", message: "1 of the folder's changes did not land, and are sent again at the next sync: u: /workspace/u: no such file or directory" } });
+	assert.deepEqual(await sync.sync(), { ok: false, error: { code: "not_found", message: "1 of the folder's changes did not land, and are sent again at the next sync: u: /workspace/u: no such file or directory", unlanded: ["u: /workspace/u: no such file or directory"] } });
 	state.unseen = [];
 	assert.deepEqual(await sync.sync(), { ok: true, value: { put: 1, mkdir: 0, removed: 0, meta: false } });
 	assert.deepEqual(sink.calls, [["put", "n", "A"], ["put", "u", "A"]]);
+});
+
+/**
+ * A computer whose `files` (path to bytes) are read as they are at each call, a file past a chunk as a tar. `before` is
+ * told each call first, so another program's writes and renames fall where a test puts them.
+ */
+const living = (files, before = () => {}) => {
+	const pulls = new Map();
+	const stat = (path) => ({ path, type: "file", size: files.get(path).length, mode: 0o644, mtimeMs: 1 });
+	return {
+		calls: [],
+		async call(method, params) {
+			this.calls.push([method, params.path?.slice("/workspace/".length)]);
+			const refused = before(method, params);
+			if (refused) return refused;
+			if (method === "files.list") return { ok: true, value: { entries: [...files.keys()].sort().map(stat), truncated: false } };
+			if (method === "tar.pull.read") return { ok: true, value: { data: pulls.get(params.id).toString("base64"), eof: true } };
+			if (method === "tar.pull.end") return { ok: true, value: {} };
+			const bytes = files.get(params.path);
+			if (bytes === undefined) return { ok: false, error: { code: "not_found", message: `lstat ${params.path}: no such file or directory` } };
+			if (method === "files.stat") return { ok: true, value: stat(params.path) };
+			if (method === "files.read") return { ok: true, value: { data: bytes.subarray(0, MAX_CHUNK_BYTES).toString("base64"), size: bytes.length, eof: bytes.length <= MAX_CHUNK_BYTES } };
+			if (method !== "tar.pull.begin") return { ok: false, error: { code: "unsupported", message: method } };
+			pulls.set(params.path, tarOf([{ name: params.path.split("/").at(-1), type: "file", mode: 0o644, body: bytes }]));
+			return { ok: true, value: { id: params.path } };
+		},
+		close() {},
+	};
+};
+/** A sink that holds what it was given, by path. */
+const holding = () => {
+	const done = { ok: true, value: undefined };
+	const held = new Map();
+	return { held, put: async (path, body) => (held.set(path, Buffer.from(body)), done), mkdir: async () => done, meta: async () => done, remove: async (path) => (held.delete(path), done) };
+};
+
+test("a program that writes a file and renames it away, over and over, while the folder is saved: the save lands, and the file with the lasting name is there byte for byte", async () => {
+	for (const size of [40, MAX_CHUNK_BYTES + 40]) {
+		const [next, play] = ["/workspace/.git/play-next", "/workspace/.git/play"];
+		const files = new Map();
+		let round = 0;
+		const written = [];
+		const write = () => files.set(next, (written[round] = Buffer.alloc(size + round, `${++round} `)));
+		const rename = () => files.has(next) && (files.set(play, files.get(next)), files.delete(next));
+		// Away at every read of it, and there again at the look after each.
+		const client = living(files, (method, params) => {
+			if (params.path !== next) return;
+			if (method === "files.read" || method === "tar.pull.begin") rename();
+			else if (method === "files.stat") write();
+		});
+		const sink = holding();
+		const sync = new FolderSync(client, sink);
+		assert.equal((await sync.baseline()).ok, true);
+		write();
+		rename();
+		write();
+		const synced = await sync.sync();
+		assert.equal(synced.ok, true, `${size}: ${synced.error?.message}`);
+		// Whole, as it was at one of the renames: another may have come since its read.
+		assert.deepEqual([...sink.held.keys()], [".git/play"]);
+		assert.ok(written.some((bytes) => bytes.equals(sink.held.get(".git/play"))));
+		// At the last save one more listing is made, and what it still can't read is said, never passed over.
+		assert.equal((await sync.sync({ last: true })).error?.changing, true);
+		assert.deepEqual(sink.held.has(".git/play-next"), false);
+		files.delete(next);
+		assert.equal((await sync.sync({ last: true })).ok, true);
+		assert.deepEqual([...sink.held], [[".git/play", files.get(play)]]);
+	}
+});
+
+test("a file that is there as it was listed and that no read finds, one a read is denied, and one whose look after the read fails: each fails the save by name", async () => {
+	for (const [code, look] of [["not_found"], ["denied"], ["unreachable"], ["not_found", "denied"]]) {
+		const files = new Map();
+		const client = living(files, (method, params) => {
+			if (params.path !== "/workspace/u") return;
+			if (method === "files.read") return { ok: false, error: { code, message: "no" } };
+			if (method === "files.stat" && look) return { ok: false, error: { code: look, message: "no look" } };
+		});
+		const sink = holding();
+		const sync = new FolderSync(client, sink);
+		assert.equal((await sync.baseline()).ok, true);
+		files.set("/workspace/u", Buffer.from("u")).set("/workspace/v", Buffer.from("v"));
+		assert.deepEqual(await sync.sync(), { ok: false, error: { code, message: "1 of the folder's changes did not land, and are sent again at the next sync: u: no", unlanded: ["u: no"] } });
+		assert.deepEqual([...sink.held.keys()], ["v"]);
+	}
+});
+
+test("a saved file replaced by a rename while the folder is saved, away when it is read: the copy keeps its old bytes after that save, and has the new ones after the next", async () => {
+	for (const back of [false, true]) {
+		const files = new Map([["/workspace/f", Buffer.from("old")]]);
+		const sink = holding();
+		let away = false;
+		const client = living(files, (method, params) => {
+			if (!away || params.path !== "/workspace/f") return;
+			if (method === "files.read") files.delete("/workspace/f");
+			if (method === "files.stat" && back) files.set("/workspace/f", Buffer.from("newest"));
+		});
+		const sync = new FolderSync(client, sink);
+		assert.equal((await sync.sync()).ok, true);
+		files.set("/workspace/f", Buffer.from("newer"));
+		away = true;
+		assert.equal((await sync.sync()).ok, true);
+		// The computer may be lost here.
+		assert.deepEqual([...sink.held], [["f", Buffer.from("old")]]);
+		away = false;
+		files.set("/workspace/f", Buffer.from("newest"));
+		assert.equal((await sync.sync()).ok, true);
+		assert.deepEqual([...sink.held], [["f", Buffer.from("newest")]]);
+	}
+});
+
+test("a saved file deleted between the listing and its read stays in the copy after that save, and is gone from it after the next listing without it; at the last save that listing is made at once", async () => {
+	for (const last of [false, true]) {
+		const files = new Map([["/workspace/f", Buffer.from("old")], ["/workspace/g", Buffer.from("g")]]);
+		const sink = holding();
+		const client = living(files, (method, params) => {
+			if (method === "files.read" && params.path === "/workspace/f" && sink.held.has("f")) files.delete("/workspace/f");
+		});
+		const sync = new FolderSync(client, sink);
+		assert.equal((await sync.sync()).ok, true);
+		files.set("/workspace/f", Buffer.from("newer"));
+		assert.equal((await sync.sync(last ? { last } : {})).ok, true);
+		assert.deepEqual([...sink.held.keys()].sort(), last ? ["g"] : ["f", "g"]);
+		assert.equal((await sync.sync()).ok, true);
+		assert.deepEqual([...sink.held.keys()], ["g"]);
+	}
 });
 
 test("a new directory whose tar stops where a file under it went since the listing: each listed file is read on its own, the gone one writing nothing", async () => {
@@ -386,7 +512,7 @@ test("a directory read as one tar where one of its files can't be read: that one
 	assert.deepEqual(await sync.baseline(), { ok: true, value: undefined });
 	state.entries = [dir("d"), ...names.map((name) => ({ ...file(name), mtimeMs: 2 }))];
 	state.shut = ["d", "d/c"];
-	assert.deepEqual(await sync.sync(), { ok: false, error: { code: "denied", message: "1 of the folder's changes did not land, and are sent again at the next sync: d/c: open /workspace/d/c: permission denied" } });
+	assert.deepEqual(await sync.sync(), { ok: false, error: { code: "denied", message: "1 of the folder's changes did not land, and are sent again at the next sync: d/c: open /workspace/d/c: permission denied", unlanded: ["d/c: open /workspace/d/c: permission denied"] } });
 	assert.deepEqual(sink.calls, ["d/a", "d/b", "d/d", "d/e"].map((path) => ["put", path, "A"]));
 });
 
@@ -454,7 +580,7 @@ test("a delete the sink refuses holds the meta too: a file still on the sink kee
 	const sync = new FolderSync(scripted(state), sink);
 	assert.deepEqual(await sync.baseline(), { ok: true, value: undefined });
 	state.entries = [];
-	assert.deepEqual(await sync.sync(), { ok: false, error: { code: "unreachable", message: "1 of the folder's changes did not land, and are sent again at the next sync: a: the store is down" } });
+	assert.deepEqual(await sync.sync(), { ok: false, error: { code: "unreachable", message: "1 of the folder's changes did not land, and are sent again at the next sync: a: the store is down", unlanded: ["a: the store is down"] } });
 	assert.deepEqual(sink.calls, []);
 	refusing.clear();
 	assert.deepEqual(await sync.sync(), { ok: true, value: { put: 0, mkdir: 0, removed: 1, meta: true } });
@@ -603,7 +729,7 @@ test("a sink that fails a put: the sync fails in words, deletes and meta wait, a
 	const sync = new FolderSync(client, sink);
 	assert.deepEqual(await sync.baseline(), { ok: true, value: undefined });
 	entries = [{ ...file("b"), mtimeMs: 2 }];
-	assert.deepEqual(await sync.sync(), { ok: false, error: { code: "unreachable", message: "1 of the folder's changes did not land, and are sent again at the next sync: b: the store is down" } });
+	assert.deepEqual(await sync.sync(), { ok: false, error: { code: "unreachable", message: "1 of the folder's changes did not land, and are sent again at the next sync: b: the store is down", unlanded: ["b: the store is down"] } });
 	assert.deepEqual(sink.calls, [], "a is not removed while b has not landed");
 	refuse = false;
 	assert.deepEqual(await sync.sync(), { ok: true, value: { put: 1, mkdir: 0, removed: 1, meta: false } });
@@ -662,7 +788,7 @@ test("a file grown since the listing past the bytes a sync reads fails, kind lim
 		const sync = new FolderSync(client, sink);
 		assert.deepEqual(await sync.baseline(), { ok: true, value: undefined });
 		listed = entries;
-		assert.deepEqual(await sync.sync(), { ok: false, error: { code: "limit", message: `1 of the folder's changes did not land, and are sent again at the next sync: ${words}` } });
+		assert.deepEqual(await sync.sync(), { ok: false, error: { code: "limit", message: `1 of the folder's changes did not land, and are sent again at the next sync: ${words}`, unlanded: [words] } });
 		assert.equal(reads.length, 1, "no read past the header");
 		assert.deepEqual(sink.calls.filter(([method]) => method === "put"), []);
 	}
@@ -1207,7 +1333,7 @@ test("a folder that can't be read rules out every archive above it: what is besi
 	assert.deepEqual(written(sink, "remove"), []);
 });
 
-test("a new folder that can't be read is left out and named, and rules out the archives above it, wherever it is; one anybody may read is not asked for, nor one found empty until it changes", async () => {
+test("a new folder that can't be read is left out and named, and rules out the archives above it, wherever it is; one found empty, whoever may read it, is asked for again only once it changes", async () => {
 	const { state, sink, client, sync } = overCap([]);
 	assert.equal((await sync.baseline()).ok, true);
 	const { call } = client;
@@ -1219,7 +1345,7 @@ test("a new folder that can't be read is left out and named, and rules out the a
 	};
 	state.entries = sorted([dir("n"), dir("n/empty"), dir("n/own", 0o700), dir("n/shut", 0), ...many("n/src", 6), dir("alone", 0)]);
 	assert.deepEqual((await sync.sync()).error.unsaved.unkept, unkeptOf("unreadable", ["alone/", "n/shut/"]));
-	assert.deepEqual([[...new Set(asked)].sort(), state.tars], [["alone", "n/own", "n/shut"], ["n/src"].map((path) => `/workspace/${path}`)]);
+	assert.deepEqual([[...new Set(asked)].sort(), state.tars], [["alone", "n/empty", "n/own", "n/shut"], ["n/src"].map((path) => `/workspace/${path}`)]);
 	assert.deepEqual([written(sink).length, written(sink, "mkdir")], [6, ["n/own", "n/empty"].sort()], "neither is saved as an empty folder");
 	assert.ok(!Object.hasOwn(sink.calls.findLast(([one]) => one === "meta")[1].modes, "alone"), "nor its mode");
 	asked.length = 0;
@@ -1262,6 +1388,223 @@ test("a sync that left something out does not say that the rest is saved while a
 		state.entries = sorted([file("a\\b"), file("n"), ...more]);
 		const { error } = await sync.sync({ moving: () => {} });
 		assert.deepEqual([error.message, written(sink)], [`not saved: 1 entry that can't be kept; until then files deleted since are kept in the saved copy${name === "nothing else" ? ". The rest is saved" : ""}`, ["n"]], name);
+	}
+});
+
+test("a folder of which nothing is saved and whose own listing is answered invalid is left out and named, wherever a listing meets it, and the rest is saved; with something of it saved, or its own entry not there to see, the sync fails; turned down at the second ask, it is unreadable only where its mode shuts someone out", async () => {
+	const invalid = { ok: false, error: { code: "invalid", message: "readdirent: input/output error" } };
+	const deep = Array.from({ length: 16 }, (_, i) => `d${i}`).join("/");
+	const above = Array.from({ length: 15 }, (_, i) => dir(deep.split("/").slice(0, i + 1).join("/")));
+	for (const [bad, saved, entry, out, { mode = 0o700, second = invalid, reason = "unlisted", code = "invalid" } = {}] of [
+		["n/bad", [], undefined, true],
+		[deep, [], undefined, true],
+		["n/bad", [file("n/bad/a")], undefined, false],
+		["n/bad", [link("n/bad/to", "a")], undefined, false],
+		[deep, [file(`${deep}/a`)], undefined, false],
+		["n/bad", [], invalid, false],
+		["n/bad", [], undefined, true, { second: DENIED, reason: "unreadable" }],
+		[deep, [], undefined, false, { mode: 0o755, second: DENIED, code: "denied" }],
+	]) {
+		const name = `${bad} ${saved.length} ${entry?.ok} ${mode} ${second === invalid}`;
+		const parents = bad === deep ? above : [dir("n")];
+		const { state, sink, client, sync } = overCap(sorted([...parents, dir(bad, mode), ...saved, file("old")]));
+		const { call } = client;
+		let [broken, looks] = [false, 0];
+		client.call = async (method, params) => {
+			if (broken && params.path === `/workspace/${bad}` && method === "files.list") return params.depth === 1 && ++looks === 2 ? second : invalid;
+			if (broken && params.path === `/workspace/${bad}` && method === "files.stat" && entry) return entry;
+			if (method !== "files.list") return call(method, params);
+			const entries = state.entries.filter((one) => one.path.startsWith(`${params.path}/`) && one.path.slice(params.path.length + 1).split("/").length <= 16);
+			return { ok: true, value: { entries, truncated: false } };
+		};
+		assert.equal((await sync.baseline()).ok, true, name);
+		broken = true;
+		state.entries = sorted([...parents, dir(bad, mode), file("new")]);
+		const { error } = await sync.sync();
+		if (out) {
+			assert.deepEqual([error.code, error.unsaved?.unkept], ["refused", unkeptOf(reason, [`${bad}/`])], name);
+			assert.deepEqual([written(sink), written(sink, "remove")], [["new"], []], name);
+		} else assert.deepEqual([error.code, error.unsaved, sink.calls], [code, undefined, []], name);
+	}
+});
+
+test("a folder anybody may read, whose listing fails below the top without a word: what is saved under it stays, a link too; a new one is named and never saved as an empty folder, and a saved file moved into it is not deleted", async () => {
+	const invalid = { ok: false, error: { code: "invalid", message: "readdirent: input/output error" } };
+	// computerd's list from above keeps such a folder, without what it holds; a list of it alone fails, and what is in it is there to stat.
+	for (const [name, { saved = [], adopted, code }] of Object.entries({
+		"a file under it": { saved: [dir("bad"), file("bad/a")], code: "invalid" },
+		"a file deeper": { saved: [dir("bad"), dir("bad/in"), file("bad/in/a")], code: "invalid" },
+		"a link alone": { saved: [dir("bad"), link("bad/to", "x")], code: "invalid" },
+		"a file whose folder no saved entry names": { saved: [dir("bad"), dir("bad/in"), file("bad/in/a")], adopted: ["bad/in/a"], code: "invalid" },
+		"a new folder, a saved file moved into it": {},
+	})) {
+		const { state, sink, client, sync } = overCap(sorted([...saved, file("old")]));
+		if (adopted) sync.adopt([...adopted, "old"].map((path) => [path, "file", 1]));
+		else assert.equal((await sync.baseline()).ok, true, name);
+		const there = saved.length === 0 ? [file("bad/old")] : [...saved.slice(1), file("old")];
+		const { call } = client;
+		client.call = async (method, params) => {
+			if (method === "files.list" && params.path === "/workspace/bad") return invalid;
+			const inside = method === "files.stat" ? there.find(({ path }) => path === params.path) : undefined;
+			return inside ? { ok: true, value: inside } : call(method, params);
+		};
+		state.entries = sorted([dir("bad"), ...(saved.length === 0 ? [] : [file("old")]), file("new")]);
+		const synced = await sync.sync();
+		const did = JSON.stringify([synced, sink.calls]);
+		assert.deepEqual(written(sink, "remove"), [], `${name}: nothing is deleted ${did}`);
+		assert.deepEqual(written(sink, "mkdir"), [], `${name}: no empty folder ${did}`);
+		assert.equal(synced.ok, false, `${name} ${did}`);
+		if (code) assert.deepEqual([synced.error.code, synced.error.unsaved], [code, undefined], `${name} ${did}`);
+		else assert.deepEqual([synced.error.unsaved?.unkept, written(sink)], [unkeptOf("unlisted", ["bad/"]), ["new"]], `${name} ${did}`);
+	}
+});
+
+test("what a listing says it missed is left out and named, by why, and the rest is saved; a path that is not in the folder fails the sync, which writes nothing", async () => {
+	const miss = (path, why, isDir = false) => ({ path: `/workspace/${path}`, dir: isDir, why });
+	const parents = [dir("n"), dir("n/d")];
+	for (const [name, { saved = [], now = [], missed, more, alone, left, count, entries, put = ["new"], fails }] of Object.entries({
+		"a path too long": { missed: [miss("n/long", "too_long")], left: ["too_long", ["n/long"]] },
+		"a file with a fault": { missed: [miss("n/f", "fault")], left: ["unlisted", ["n/f"]] },
+		"a file with a fault in a new folder, which is then no archive": { now: many("m", 6), missed: [miss("m/bad", "fault")], left: ["unlisted", ["m/bad"]], put: [...many("m", 6).slice(1).map(({ path }) => path.slice("/workspace/".length)), "new"] },
+		"a folder with a fault, some of it listed": { now: [file("n/d/a"), dir("n/d/e"), file("n/d/e/b")], missed: [miss("n/d", "fault", true)], left: ["unlisted", ["n/d/"]] },
+		"a new folder that anybody may read, with a fault, and nothing of it listed": { now: [dir("n/new")], missed: [miss("n/new", "fault", true)], alone: "n/new", left: ["unlisted", ["n/new/"]] },
+		"a folder with a fault, more missed in it, which is not named apart": { now: [dir("n/new"), file("n/new/a"), file("n/new/b\\c")], missed: [miss("n/new", "fault", true), miss("n/new/x", "fault"), miss("n/new/y", "denied", true)], left: ["unlisted", ["n/new/"]] },
+		"a folder only counted, found by a listing of its own, which counts once": { now: [dir("n/new")], missed: [miss("n/f", "fault")], more: 1, alone: "n/new", left: ["unlisted", ["n/f", "n/new/"]] },
+		"a new folder that anybody may read, denied": { now: [dir("n/new")], missed: [miss("n/new", "denied", true)], left: ["unreadable", ["n/new/"]] },
+		"a folder shut": { saved: [file("n/d/a")], missed: [miss("n/d", "denied", true)], left: ["unreadable", ["n/d/"]] },
+		"a folder that may be listed and not entered": { saved: [file("n/d/a")], missed: [miss("n/d/a", "denied"), miss("n/d/b", "denied", true)], left: ["unreadable", ["n/d/"]] },
+		"one entry denied beside others": { now: [file("n/d/a")], missed: [miss("n/d/b", "denied")], left: ["unlisted", ["n/d/b"]], put: ["n/d/a", "new"] },
+		"a name no sink takes": { missed: [miss("n/a\\b", "fault")], left: ["name", ["n/a\\b"]] },
+		"more than are named": { now: many("n/src", 6), missed: [miss("n/f", "fault")], more: 7, left: ["unlisted", ["n/f"]], count: 8, put: [...many("n/src", 6).slice(1).map(({ path }) => path.slice("/workspace/".length)), "new"] },
+		"a saved file with a folder in its place, while something is only counted": { saved: [file("n/f")], now: [dir("n/f"), file("n/f/a")], missed: [], more: 1, left: ["file", ["n/f/"]], count: 2, entries: 3 },
+		"a path that is not in the folder": { missed: [{ path: "/etc/x", dir: false, why: "fault" }], fails: "refused" },
+	})) {
+		const { state, sink, client, sync } = overCap(sorted([...parents, ...saved, file("old")]));
+		assert.equal((await sync.baseline()).ok, true, name);
+		const { call } = client;
+		client.call = async (method, params) => {
+			if (method === "files.list" && alone && params.path === `/workspace/${alone}`) return { ok: false, error: { code: "invalid", message: "readdirent: input/output error" } };
+			const answer = await call(method, params);
+			return method === "files.list" && params.path === "/workspace" ? { ok: true, value: { ...answer.value, missed: { entries: missed, ...(more ? { more } : {}) } } } : answer;
+		};
+		state.entries = sorted([...parents, ...now, file("new")]);
+		const { ok, error } = await sync.sync();
+		assert.equal(ok, false, name);
+		if (fails) {
+			assert.deepEqual([error.code, error.unsaved, sink.calls], [fails, undefined, []], name);
+			continue;
+		}
+		assert.deepEqual([error.code, error.unsaved?.unkept], ["refused", unkeptOf(left[0], left[1], count, entries)], name);
+		assert.deepEqual([written(sink).sort(), written(sink, "remove"), state.tars], [put, [], []], name);
+		assert.ok(!written(sink, "mkdir").some((path) => left[1].includes(`${path}/`)), `${name}: no empty folder in its place`);
+	}
+});
+
+test("a saved entry a listing says it missed stays as it is saved, the rest is saved, and the sync fails to be made again; once it can be listed, its newer bytes are put", async () => {
+	const miss = (path, why, isDir = false) => ({ path: `/workspace/${path}`, dir: isDir, why });
+	const parents = [dir("n"), dir("n/d")];
+	for (const [name, { path, now = [], missed, code = "invalid", put = ["new"] }] of Object.entries({
+		"a file with a fault": { path: "n/f", missed: miss("n/f", "fault") },
+		"a folder that is not listed": { path: "n/d/a", now: "no n/d", missed: miss("n/d", "fault", true) },
+		"a folder that is listed, with some of what it holds": { path: "n/d/a", now: [file("n/d/b")], missed: miss("n/d", "fault", true) },
+		"a file denied beside others": { path: "n/d/a", now: [file("n/d/b")], missed: miss("n/d/a", "denied"), code: "denied", put: ["n/d/b", "new"] },
+	})) {
+		const { state, sink, client, sync } = overCap(sorted([...parents, file(path), file("old")]));
+		assert.equal((await sync.baseline()).ok, true, name);
+		const { call } = client;
+		let broken = true;
+		client.call = async (method, params) => {
+			const answer = await call(method, params);
+			return broken && method === "files.list" && params.path === "/workspace" ? { ok: true, value: { ...answer.value, missed: { entries: [missed] } } } : answer;
+		};
+		state.entries = sorted([...(now === "no n/d" ? [dir("n")] : [...parents, ...now]), file("new")]);
+		for (const made of ["the sync", "the next one"]) {
+			const { ok, error } = await sync.sync();
+			assert.deepEqual([ok, error?.code, error?.unsaved], [false, code, undefined], `${name}, ${made}`);
+			assert.equal(error.message, "1 of the folder's changes did not land, and are sent again at the next sync: 1 entry of which something is saved could not be listed", name);
+			assert.deepEqual([written(sink).sort(), sink.calls.length, state.tars], [put, put.length, []], `${name}, ${made}: nothing is deleted or written in its place`);
+			assert.ok(sync.known().entries.some(([known]) => known === path), `${name}: known as saved`);
+		}
+		broken = false;
+		state.entries = sorted([...parents, ...(Array.isArray(now) ? now : []), file(path, 2), file("new"), file("old")]);
+		sink.calls.length = 0;
+		state.body = (at) => (at.endsWith(`/${path}`) ? "xy" : "x");
+		const mended = await sync.sync();
+		assert.equal(mended.ok, true, `${name} ${JSON.stringify(mended)}`);
+		assert.ok(written(sink).includes(path), `${name}: its newer bytes`);
+		assert.deepEqual(written(sink, "remove"), [], name);
+	}
+});
+
+test("what a listing only counts is asked for where something saved is not listed: still there, or not to be looked at, the sync fails to be made again; gone, or under a folder left out by name, it is left out and told", async () => {
+	const miss = (path, why, isDir = false) => ({ path: `/workspace/${path}`, dir: isDir, why });
+	const faults = Array.from({ length: 20 }, (_, i) => miss(`n/x${String(i).padStart(2, "0")}`, "fault"));
+	const FAULT = { ok: false, error: { code: "invalid", message: "input/output error" } };
+	for (const [name, { saved = "n/a", listed = false, missed = faults, stat, words, asks = ["n/a"] }] of Object.entries({
+		"a fault": { stat: FAULT, words: "1 folder that files went from could not be looked at (invalid)" },
+		"there after all": { stat: { ok: true, value: file("n/a") }, words: "something saved is still there and could not be listed" },
+		"every saved path listed": { listed: true, asks: [] },
+		"gone": { stat: NOT_THERE },
+		"under a folder left out by name": { saved: "n/d/a", missed: [miss("n/d", "denied", true)], stat: DENIED, asks: [] },
+	})) {
+		const parents = [dir("n"), dir("n/d")];
+		const { state, sink, client, sync } = overCap(sorted([...parents, file(saved)]));
+		assert.equal((await sync.baseline()).ok, true, name);
+		const { call } = client;
+		const asked = [];
+		client.call = async (method, params) => {
+			if (method === "files.stat" && !asksInside(method, params)) asked.push(params.path.slice("/workspace/".length));
+			if (method === "files.stat" && params.path === `/workspace/${saved}` && stat) return stat;
+			const answer = await call(method, params);
+			return method === "files.list" && params.path === "/workspace" ? { ok: true, value: { ...answer.value, missed: { entries: missed, more: 1 } } } : answer;
+		};
+		state.entries = sorted([...parents, ...(listed ? [file(saved)] : []), file("new")]);
+		for (const made of ["the sync", "the next one"]) {
+			asked.length = 0;
+			const { ok, error } = await sync.sync();
+			assert.equal(ok, false, `${name}, ${made}`);
+			assert.deepEqual([error.code, error.unsaved?.unkept.count], words ? ["invalid", undefined] : ["refused", missed.length + 1], `${name}, ${made}: ${error.message}`);
+			if (words) assert.ok(error.message.includes(`sent again at the next sync: ${words}`), error.message);
+			assert.deepEqual(asked, asks, `${name}, ${made}`);
+			assert.deepEqual(sink.calls.filter(([method]) => method !== "meta").map(([method, path]) => [method, path]), [["put", "new"]], `${name}, ${made}`);
+		}
+		assert.ok(sync.known().entries.some(([known]) => known === saved), `${name}: known as saved`);
+	}
+});
+
+test("a folder shut between two pages of a listing: nothing it still holds is deleted from the saved copy", async () => {
+	const { state, sink, client, sync } = overCap(sorted([...many("d", 1500), file("old")]));
+	assert.equal((await sync.baseline()).ok, true);
+	const { call } = client;
+	state.entries = sorted([...state.entries, file("new")]);
+	client.call = async (method, params) => {
+		const answer = await call(method, params);
+		if (method !== "files.list" || params.after === undefined) return answer;
+		return { ok: true, value: { ...answer.value, entries: answer.value.entries.filter(({ path }) => !path.startsWith("/workspace/d/")), missed: { entries: [{ path: "/workspace/d", dir: true, why: "denied" }] } } };
+	};
+	const { error } = await sync.sync();
+	assert.deepEqual([error?.code, error?.unsaved], ["denied", undefined]);
+	assert.deepEqual(sink.calls.map(([method, path]) => [method, path]), [["put", "new"]]);
+	assert.equal(sync.known().entries.filter(([path]) => path.startsWith("d/")).length, 1500);
+});
+
+test("a folder just pushed, an entry of which has a fault at the first listing: the start fails; with one its user can't read it stands, and that folder is left as it is saved", async () => {
+	for (const why of ["fault", "denied"]) {
+		const { state, sink, client, sync } = overCap(sorted([dir("n"), dir("n/bad", why === "fault" ? 0o755 : 0)]));
+		const { call } = client;
+		client.call = async (method, params) => {
+			const answer = await call(method, params);
+			return method === "files.list" ? { ok: true, value: { ...answer.value, missed: { entries: [{ path: "/workspace/n/bad", dir: true, why }] } } } : answer;
+		};
+		const start = await sync.baseline();
+		if (why === "fault") {
+			assert.deepEqual(start, { ok: false, error: { code: "invalid", message: "1 entry of the folder just pushed could not be listed" } });
+			continue;
+		}
+		assert.equal(start.ok, true);
+		state.entries = sorted([...state.entries, file("new")]);
+		assert.deepEqual((await sync.sync()).error.unsaved.unkept, unkeptOf("unreadable", ["n/bad/"]));
+		assert.deepEqual(sink.calls.filter(([method]) => method !== "meta").map(([method, path]) => [method, path]), [["put", "new"]]);
 	}
 });
 
@@ -1795,6 +2138,118 @@ test("a folder its user can't read is left out alone, its saved files and its mo
 	const away = await sync.sync();
 	assert.deepEqual([away.error.code, away.error.unsaved], ["unreachable", undefined], "no word on the folder's mode");
 	assert.equal(sink.calls.length, 2);
+});
+
+test("a chmod survives a later save that cannot list the folder and changes another mode", async () => {
+	const state = { entries: [dir("d"), file("d/keep"), file("d/run"), file("other")] };
+	const sink = fakeSink();
+	const sync = new FolderSync(scripted(state), sink);
+	assert.equal((await sync.baseline()).ok, true);
+	state.entries[2].mode = 0o755;
+	assert.deepEqual(await sync.sync(), { ok: true, value: { put: 0, mkdir: 0, removed: 0, meta: true } });
+	assert.deepEqual(sink.calls, [["meta", { modes: { "d/run": 0o755 }, links: {} }]]);
+
+	const other = { ...file("other"), mode: 0o600 };
+	state.entries = [dir("d", 0), other];
+	state.unreadable = ["/workspace/d"];
+	assert.deepEqual((await sync.sync()).error.unsaved.unkept, unkeptOf("unreadable", ["d/"]));
+	assert.deepEqual(sink.calls.slice(1), [["meta", { modes: { "d/run": 0o755, other: 0o600 }, links: {} }]]);
+
+	state.unreadable = [];
+	state.entries = [dir("d"), file("d/keep"), other];
+	assert.deepEqual(await sync.sync(), { ok: true, value: { put: 0, mkdir: 0, removed: 1, meta: true } });
+	assert.deepEqual(sink.calls.slice(2), [["remove", "d/run", "file"], ["meta", { modes: { other: 0o600 }, links: {} }]]);
+});
+
+test("a resumed manifest catches up when the record already has the listed modes", async () => {
+	const state = { entries: [dir("d", 0o700), { ...file("d/run"), mode: 0o755 }] };
+	const sink = fakeSink();
+	const sync = new FolderSync(scripted(state), sink);
+	assert.equal((await sync.baseline()).ok, true);
+	const saved = sync.known();
+	sync.resume({ ...saved, entries: saved.entries.map(([path, entry]) => [path, { ...entry, mode: 0o644 }]) });
+	assert.deepEqual(await sync.sync(), { ok: true, value: { put: 0, mkdir: 0, removed: 0, meta: false } });
+	assert.deepEqual(sync.known(), saved);
+	assert.deepEqual(sink.calls, []);
+});
+
+test("a chmod on a skipped file leaves its saved mode intact when its folder later cannot be listed", async () => {
+	const state = { entries: [dir("d"), { ...file("d/run"), mode: 0o700 }] };
+	const sink = slowSink(new Set(["d/run"]));
+	const sync = new FolderSync(scripted(state), sink);
+	assert.equal((await sync.baseline()).ok, true);
+	state.entries[1].mtimeMs++;
+	assert.deepEqual(await sync.sync(), notSaved(["d/run"], { found: true }));
+	state.entries[1].mode = 0o755;
+	state.entries.push(link("latest", "d/run"));
+	assert.deepEqual(await sync.sync(), notSaved(["d/run"], { links: true }));
+	assert.deepEqual(sink.checks, ["d/run"]);
+	assert.deepEqual(sink.calls, [["meta", { modes: { "d/run": 0o700 }, links: { latest: "d/run" } }]]);
+
+	state.entries = [dir("d", 0), link("latest", "d")];
+	state.unreadable = ["/workspace/d"];
+	assert.deepEqual((await sync.sync()).error.unsaved.unkept, unkeptOf("unreadable", ["d/"]));
+	assert.deepEqual(sink.calls.slice(1), [["meta", { modes: { "d/run": 0o700 }, links: { latest: "d" } }]]);
+});
+
+for (const change of ["mode alone", "bytes and mode"]) {
+	test(`a failed modes write leaves the previous mode in the manifest until the retry succeeds (${change})`, async () => {
+		const state = { entries: [file("run")] };
+		const sink = fakeSink();
+		const sync = new FolderSync(scripted(state), sink);
+		assert.equal((await sync.baseline()).ok, true);
+		const before = sync.known();
+		state.entries[0].mode = 0o755;
+		if (change === "bytes and mode") state.entries[0].mtimeMs++;
+		const write = sink.meta;
+		sink.meta = async () => ({ ok: false, error: { code: "unreachable", message: "the store is down" } });
+		assert.equal((await sync.sync()).error.code, "unreachable");
+		assert.equal(sync.known().meta, before.meta);
+		assert.equal(new Map(sync.known().entries).get("run").mode, 0o644);
+		assert.deepEqual(sink.calls, change === "bytes and mode" ? [["put", "run", "A"]] : []);
+		sink.meta = write;
+		assert.deepEqual(await sync.sync(), { ok: true, value: { put: 0, mkdir: 0, removed: 0, meta: true } });
+		assert.deepEqual(sink.calls.at(-1), ["meta", { modes: { run: 0o755 }, links: {} }]);
+		assert.equal(new Map(sync.known().entries).get("run").mode, 0o755);
+	});
+}
+
+test("after adopt without a readable record the modes wait for a complete listing", async () => {
+	const state = { entries: [dir("d", 0)], unreadable: ["/workspace/d"] };
+	const sink = fakeSink();
+	const sync = new FolderSync(scripted(state), sink);
+	sync.adopt([["d", "dir"], ["d/run", "file", 1]]);
+	assert.deepEqual((await sync.sync()).error.unsaved.unkept, unkeptOf("unreadable", ["d/"]));
+	assert.deepEqual(sink.calls, []);
+	state.unreadable = [];
+	state.entries = [dir("d"), { ...file("d/run"), mode: 0o755 }];
+	assert.equal((await sync.sync()).ok, true);
+	assert.deepEqual(sink.calls, [["put", "d/run", "A"], ["meta", { modes: { "d/run": 0o755 }, links: {} }]]);
+});
+
+test("a link replacing a saved folder waits with its program and modes intact while another folder is unreadable", async () => {
+	const state = { entries: [dir("bin", 0o700), { ...file("bin/run"), mode: 0o755 }, dir("d")] };
+	const sink = fakeSink();
+	const sync = new FolderSync(scripted(state), sink);
+	assert.equal((await sync.baseline()).ok, true);
+	const saved = sync.known();
+	state.entries = [link("bin", "d"), dir("d", 0)];
+	state.unreadable = ["/workspace/d"];
+	const { error } = await sync.sync();
+	assert.ok(error.unsaved.left("bin/run"));
+	assert.ok(error.unsaved.left("d"));
+	assert.deepEqual(sync.known(), saved);
+	assert.deepEqual(sink.calls, []);
+});
+
+test("a complete listing drops a deleted program from the modes", async () => {
+	const state = { entries: [file("keep"), { ...file("run"), mode: 0o755 }] };
+	const sink = fakeSink();
+	const sync = new FolderSync(scripted(state), sink);
+	assert.equal((await sync.baseline()).ok, true);
+	state.entries = [file("keep")];
+	assert.equal((await sync.sync()).ok, true);
+	assert.deepEqual(sink.calls, [["remove", "run", "file"], ["meta", { modes: {}, links: {} }]]);
 });
 
 test("over the byte cap: the same, by size; a saved file grown past what is left keeps its saved version", async () => {

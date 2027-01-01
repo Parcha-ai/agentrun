@@ -1,5 +1,7 @@
+import { teamBound, type TeamBounds, TEAM_TOPS } from "./env-switch.js";
 import { personDayOf } from "./person-day.js";
 import { turnRatesOf, type TurnRates } from "./turn-rates.js";
+import { isMounts, type Mounts } from "./workspace/run-places.js";
 import { offersOf } from "./device-answers.js";
 import { stays } from "./device-kinds/index.js";
 import type { Offer } from "./questions.js";
@@ -149,6 +151,14 @@ export interface RunLaunch {
   /** The server let the run's harness start sub-agents of its own when the run started (subagents-setting.ts
    *  harnessSubagents). Absent: it did not, and the run has none for its life, whatever the server is set to since. */
   readonly subagentsOffered?: true;
+  /** The run works on its agent's one folder (workspace/run-places.ts), and what a computer mounts for it, as the server had
+   *  it when the run started: for the run's life, whatever the server is set to since. */
+  readonly oneFileSystem?: Mounts;
+  /** The launch says something of it that this version doesn't know: the run keeps to its own folder here. */
+  readonly oneFileSystemUnread?: true;
+  /** How many workers this run, whose agent leads a team, may have open and start (env-switch.ts teamBoundsFrom), as the
+   *  server had it at the start: kept for the run, and read by its refusals and its tool's text. Absent: the usual numbers. */
+  readonly teamBounds?: TeamBounds;
   /** How far its host may raise the run's cap without asking anyone (RunCreate `ceiling_usd`), at or above `maxCostUsd`:
    *  the wrap-up counts what is left against it (kernel cap capReachOf). A raise's is on its command row (ceilingNowOf).
    *  On a pane this bounds raises of the cap. A raise can tighten the ceiling and omission keeps it. */
@@ -188,6 +198,7 @@ export interface RunLaunch {
   /** The earlier run whose whole folder this one starts with (RunCreate `files_from_run`, earlier-run.ts), and that run's
    *  epoch as it had ended then. */
   readonly filesFromRun?: FilesFromRun;
+  readonly commandSeconds?: number;
   /** The effective network of this held attempt at launch. Older launches have no snapshot. */
   readonly heldNetwork?: HeldNetwork;
   /** The uploaded file ids the run was started with, in order (the create body's file_ids, already checked ready): the
@@ -377,6 +388,13 @@ function readPlace(value: unknown): Place | undefined {
 const readModel = (value: unknown): { provider: string; modelId: string } | undefined =>
   isObject(value) && typeof value.provider === "string" && typeof value.modelId === "string" ? { provider: value.provider, modelId: value.modelId } : undefined;
 
+/** The team's numbers as read back, or undefined when the body holds none. */
+const teamBoundsOf = (value: unknown): TeamBounds | undefined => {
+  if (!isObject(value)) return undefined;
+  const [open, starts] = [teamBound(value.open, TEAM_TOPS.open), teamBound(value.starts, TEAM_TOPS.starts)];
+  return open !== undefined && starts !== undefined ? { open, starts } : undefined;
+};
+
 /** What a box may reach as read back: a list of strings or "none", else undefined. */
 const readBoxAllow = (value: unknown): readonly string[] | "none" | undefined =>
   value === "none" ? "none" : Array.isArray(value) && value.every((host) => typeof host === "string") ? (value as readonly string[]) : undefined;
@@ -431,6 +449,8 @@ export function launchBody(launch: RunLaunch): Json {
     ...(launch.subagents ? { subagents: launch.subagents } : {}),
     ...(launch.subagentsDefault ? { subagentsDefault: launch.subagentsDefault } : {}),
     ...(launch.subagentsOffered ? { subagents_offered: true } : {}),
+    ...(launch.oneFileSystem ? { one_file_system: launch.oneFileSystem } : {}),
+    ...(launch.teamBounds ? { team_bounds: { ...launch.teamBounds } } : {}),
     ...(launch.ceilingUsd !== undefined ? { ceiling_usd: launch.ceilingUsd } : {}),
     ...(launch.hostCap ? { host_cap: launch.hostCap } : {}),
     ...(launch.plane ? { plane: launch.plane } : {}),
@@ -443,6 +463,7 @@ export function launchBody(launch: RunLaunch): Json {
     ...(launch.boxAllowSet ? { box_allow_set: true } : {}),
     ...(launch.egress ? { egress: launch.egress } : launch.unreadEgress !== undefined ? { egress: launch.unreadEgress } : {}),
     ...(launch.existingComputer ? { existing_computer: { ...launch.existingComputer } } : {}),
+    ...(launch.commandSeconds !== undefined ? { command_seconds: launch.commandSeconds } : {}),
     ...(launch.filesFromRun ? { files_from_run: { ...launch.filesFromRun } } : {}),
     ...(launch.files?.length ? { files: launch.files } : {}),
     ...(launch.filesPlaced ? { files_placed: true } : {}),
@@ -597,6 +618,8 @@ export function readLaunchBody(stored: unknown): RunLaunch | undefined {
     ...(subagentsSettingOf(stored.subagents) ? { subagents: subagentsSettingOf(stored.subagents)! } : {}),
     ...(subagentsSettingOf(stored.subagentsDefault) ? { subagentsDefault: subagentsSettingOf(stored.subagentsDefault)! } : {}),
     ...(stored.subagents_offered === true ? { subagentsOffered: true as const } : {}),
+    ...(isMounts(stored.one_file_system) ? { oneFileSystem: stored.one_file_system } : stored.one_file_system === undefined ? {} : { oneFileSystemUnread: true as const }),
+    ...(teamBoundsOf(stored.team_bounds) ? { teamBounds: teamBoundsOf(stored.team_bounds)! } : {}),
     ...(typeof stored.ceiling_usd === "number" && Number.isFinite(stored.ceiling_usd) && stored.ceiling_usd > 0 ? { ceilingUsd: stored.ceiling_usd } : {}),
     ...(hostCapOf(stored.host_cap) ? { hostCap: hostCapOf(stored.host_cap)! } : {}),
     // Jev off for a run on its host's login, whatever plane an earlier start kept (tool-plane.ts planeFor hostLogin).
@@ -610,6 +633,7 @@ export function readLaunchBody(stored: unknown): RunLaunch | undefined {
     ...(stored.box_allow_set === true ? { boxAllowSet: true as const } : {}),
     ...(runEgressOf(stored.egress) ? { egress: RUN_EGRESS_OPEN } : egressUnread(stored) ? { unreadEgress: stored.egress as Json | null } : {}),
     ...(existingComputer ? { existingComputer } : {}),
+    ...(modelAccess === undefined && typeof stored.command_seconds === "number" ? { commandSeconds: stored.command_seconds } : {}),
     ...(filesFromRun ? { filesFromRun } : {}),
     ...(Array.isArray(stored.files) && stored.files.every((id) => typeof id === "string") ? { files: stored.files as string[] } : {}),
     ...(stored.files_placed === true ? { filesPlaced: true as const } : {}),

@@ -11,7 +11,7 @@ import type { Run } from "@/lib/v2";
 // status are read instead.
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 let root: ReturnType<typeof createRoot> | undefined;
-afterEach(() => { act(() => root?.unmount()); root = undefined; document.body.innerHTML = ""; vi.unstubAllGlobals(); vi.useRealTimers(); location.hash = ""; });
+afterEach(() => { act(() => root?.unmount()); root = undefined; document.body.innerHTML = ""; vi.unstubAllGlobals(); vi.restoreAllMocks(); vi.useRealTimers(); location.hash = ""; });
 vi.setConfig({ testTimeout: 40_000 });
 
 const HOUR = 3_600_000, DAY = 24 * HOUR;
@@ -28,6 +28,8 @@ type Server = {
   runs: Run[];
   /** An earlier build: it refuses the scope. */
   older?: boolean;
+  /** It knows `failed_since`: the scope leaves out the failed runs that ended before it. Otherwise it reads past it. */
+  knowsFailedSince?: boolean;
   version?: string;
   /** The read of the runs that ask, by status, fails. */
   questionsFail?: boolean;
@@ -53,6 +55,8 @@ const inScope = (r: Run) => {
   if (x.wake || (x.pending?.kind === "stopped" && !x.pending.broke_off && !x.pending.reason)) return false;
   return x.status === "completed" ? !!(x.wake_missed || x.review) : ["failed", "paused", "input_required"].includes(x.status);
 };
+/** A failed run that ended before `since`. */
+const endedBefore = (r: Run, since: string | null) => since !== null && r.status === "failed" && Date.parse(r.ended_at ?? r.created_at) < Date.parse(since);
 
 function serve(server: Server) {
   vi.stubGlobal("fetch", async (url: string) => {
@@ -68,7 +72,7 @@ function serve(server: Server) {
       const cursor = u.searchParams.get("cursor"), limit = Number(u.searchParams.get("limit"));
       if (scope) {
         if (server.older) return json(400, { error: { code: "bad_request", message: "scope is active or review", retryable: false } });
-        const answer = server.scope?.(cursor) ?? paged(newestFirst(server.runs.filter(inScope)), cursor, limit);
+        const answer = server.scope?.(cursor) ?? paged(newestFirst(server.runs.filter((r) => inScope(r) && !(server.knowsFailedSince && endedBefore(r, u.searchParams.get("failed_since"))))), cursor, limit);
         return answer instanceof Response ? answer : json(200, { ...answer, scope, observed_at: ago(0) });
       }
       if (server.questionsFail && status === "input_required") return json(500, { error: { code: "internal", message: "The store could not be read.", retryable: false } });
@@ -127,7 +131,45 @@ describe("Mission Control's Needs you, from the server's needs_person scope", ()
     expect(tileOf(host, "Needs input")!.querySelector("a")).toBeNull();
     // One read decides: no list by status beside it.
     for (const status of ["input_required", "failed", "paused"]) expect(statusAsks(server, status), status).toHaveLength(0);
-    expect(scopeAsks(server)[0]!.toString()).toBe("scope=needs_person&limit=100");
+    const asked = scopeAsks(server)[0]!;
+    expect(asked.toString()).toBe(`scope=needs_person&limit=100&${new URLSearchParams({ failed_since: asked.get("failed_since") ?? "" })}`);
+  });
+
+  it("sends every page of a round the same failed_since, 24 hours before the round began, and the next round a later one", async () => {
+    fakeTimers();
+    const began = Date.parse("2026-11-03T16:20:00.250Z");
+    let clock = began;
+    vi.spyOn(Date, "now").mockImplementation(() => clock);
+    // The clock moves on with each page read, and with nothing else.
+    const server: Server = { runs: [], asked: [], scope: (cursor) => { clock += 1000; return { runs: [], next_cursor: cursor === null ? "a" : cursor === "a" ? "b" : null }; } };
+    open(server);
+    for (let i = 0; i < 300 && scopeAsks(server).length < 6; i++) await tick(100);
+    const asks = scopeAsks(server).slice(0, 6);
+    expect(asks.map((q) => q.get("cursor"))).toEqual([null, "a", "b", null, "a", "b"]);
+    const first = "2026-11-02T16:20:00.250Z", next = "2026-11-02T16:20:03.250Z";
+    expect(asks.map((q) => q.get("failed_since"))).toEqual([first, first, first, next, next, next]);
+  });
+
+  it("reads one page from a server that leaves last week's failures out, and claims every count", async () => {
+    const server: Server = { runs: [...failures(600, 7 * DAY, "old"), question("q", 9 * DAY)], knowsFailedSince: true, asked: [] };
+    const host = open(server);
+    await wait(() => cards(host).includes("q"), "the question behind last week's failures");
+    expect(scopeAsks(server).map((q) => q.get("cursor"))).toEqual([null]);
+    expect(olderLine(host)).toBeUndefined();
+    expect(moreLine(host)).toBeUndefined();
+    expect(heading(host)).toBe("Needs you · 1");
+    expect(tile(host, "Needs input")).toBe("1");
+    expect(tile(host, "Failed · last 24 h")).toBe("0");
+  });
+
+  it("leaves failures past a day out itself, from a server that reads past failed_since", async () => {
+    const server: Server = { runs: [...failures(2, HOUR, "f"), ...failures(3, 2 * DAY, "old"), question("q", 3 * DAY)], asked: [] };
+    const host = open(server);
+    await wait(() => cards(host).includes("q") && !!failedHead(host), "the question and today's failures");
+    expect(failedHead(host)).toBe("Failed in the last 24 h · 2");
+    expect(heading(host)).toBe("Needs you · 3");
+    expect(strip(host)!.textContent).not.toContain("Run old");
+    expect(strip(host)!.querySelector('[role="alert"]')).toBeNull();
   });
 
   it("lists neither a run asleep with a wake to come nor one its person stopped", async () => {

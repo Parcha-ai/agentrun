@@ -17,6 +17,7 @@ import { noteOf, type Result } from "@parcha/agentrun-computer";
 import type { Processes } from "./attach.js";
 import { noteLine, type Stat, type Workspace, WorkspaceError } from "./workspace.js";
 import type { CommandEnv } from "../runner/operator-github.js";
+import { THREADS_LINE, threadsWithoutShell } from "../computer-size.js";
 
 export type { Hands } from "@parcha/agentrun-kernel/kernel";
 
@@ -62,12 +63,13 @@ const noted = (value: unknown): { note?: string } => {
  *  output goes to its log (the "log" stream is what a read reads); a listing is read to its last page. `link`: shell text
  *  each command runs after. `own`: such text too, which no other run's commands on the computer have: a listing leaves out
  *  every command without it. */
-export function processesOf(processes: Processes, commandEnv?: CommandEnv, link = "", own = ""): KernelProcesses {
+export function processesOf(processes: Processes, commandEnv?: CommandEnv, link = "", own = "", places: Readonly<Record<string, string>> = {}): KernelProcesses {
   return {
     async start(spec) {
-      // A background process starts with the computer's own environment, and what `commandEnv` adds to none (a run's
-      // GitHub token, which it keeps as it was when it started).
-      const env = commandEnv ? await commandEnv({}) : {};
+      // A background process starts with the computer's own environment, where the run's own files are (`places`, on its
+      // agent's one folder), and what `commandEnv` adds (a run's GitHub token, which it keeps as it was when it started).
+      const asked = commandEnv ? await commandEnv(places) : places;
+      const env = spec.argv[1] === "-c" && link.includes(THREADS_LINE) ? asked : threadsWithoutShell(asked);
       const started = await valueOf(processes.start({
         argv: spec.argv[1] === "-c" ? [spec.argv[0]!, "-c", `${own}${link}${spec.argv[2]}`, ...spec.argv.slice(3)] : [...spec.argv], cwd: spec.cwd, log: spec.log, waitGroup: spec.waitGroup, orphans: spec.orphans, ...(Object.keys(env).length ? { env: { ...env } } : {}),
         ...(spec.stdin ? { stdin: true } : {}), ...(spec.pty ? { pty: { cols: spec.pty.cols, rows: spec.pty.rows } } : {}),
@@ -103,10 +105,10 @@ export function processesOf(processes: Processes, commandEnv?: CommandEnv, link 
 /** The run's hands over `workspace`: its files, its shell with `env` for at most `maxExecS` a command, and the
  *  computer's processes when it has one (`processes`, the attached Workspace's); `prelude`, shell text each command runs
  *  after (the folder's links, and a bash policy's). */
-export function handsOf(workspace: Workspace, options: { readonly maxExecS: number; readonly env: Readonly<Record<string, string>>; readonly processes?: Processes; /** Shell text run before each command (run-tools.ts: the folder's links, and a bash policy's). */ readonly prelude?: string; /** The part of `prelude` a background command runs after too (folder-link.ts linkScript). */ readonly link?: string; /** The text only this run's background commands have (processesOf). */ readonly own?: string; /** Each command's network (a bash policy's on Archil's exec: run-tools.ts). */ readonly network?: "deny"; /** Each command's environment from `env`, and each background process's from none, asked as it starts (runner/operator-github.ts). */ readonly commandEnv?: CommandEnv }): Hands {
+export function handsOf(workspace: Workspace, options: { readonly maxExecS: number; readonly env: Readonly<Record<string, string>>; readonly processes?: Processes; readonly commandSeconds?: number; /** Shell text run before each command (run-tools.ts: the folder's links, and a bash policy's). */ readonly prelude?: string; /** The part of `prelude` a background command runs after too (folder-link.ts linkScript). */ readonly link?: string; /** The text only this run's background commands have (processesOf). */ readonly own?: string; /** What a background command is told of the run's places (run-places.ts). */ readonly placesEnv?: Readonly<Record<string, string>>; /** Each command's network (a bash policy's on Archil's exec: run-tools.ts). */ readonly network?: "deny"; /** Each command's environment from `env`, and each background process's from `placesEnv`, asked as it starts (runner/operator-github.ts). */ readonly commandEnv?: CommandEnv }): Hands {
   return {
     maxExecS: options.maxExecS,
-    ...(options.processes ? { processes: processesOf(options.processes, options.commandEnv, options.link, options.own) } : {}),
+    ...(options.processes ? { processes: processesOf(options.processes, options.commandSeconds ? undefined : options.commandEnv, options.link, options.own, options.placesEnv) } : {}),
     async stat(path) {
       const stat = await workspace.stat(path);
       return stat === undefined ? undefined : { kind: kindOf(stat), size: stat.size, mtimeMs: stat.mtimeMs };

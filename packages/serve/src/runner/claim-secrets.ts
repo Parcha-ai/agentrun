@@ -343,6 +343,7 @@ export async function savedModelKeys(deps: ClaimSecretsDeps): Promise<NodeJS.Pro
  *  new key replaces it, or a run that started on the server's key takes its first); `everHeld()`, whether the claim ever
  *  held one, so spend after the turn never falls to the server's key for a run that brought its own. */
 export interface ClaimModelKey extends HeldModelKey {
+  fromMessage(): boolean;
   fresh(): Promise<void>;
   everHeld(): boolean;
   /** Calls `listener` with the key now and with each new one fresh() opens: the run's redactors hold every key it held. */
@@ -430,6 +431,7 @@ export async function claimModelKey(deps: { readonly store: { readonly runs: Run
   return {
     origin,
     key: () => held?.key,
+    fromMessage: () => held?.fromMessage === true,
     everHeld: () => ever,
     // A message that hands no key keeps the run's (the server's write keeps it), so none here is a run whose launch holds
     // none (yet, or no longer). A key for another origin is never taken. Fail-closed: a launch that cannot be read is read
@@ -462,18 +464,21 @@ export async function claimModelKey(deps: { readonly store: { readonly runs: Run
 
 /** A claim's model gateway for its MCP (mcp-claim.ts McpClaimOptions.modelGateway), for a gateway server: the gateway's
  *  base as this runner names it (runGatewayBase) and a reader of the run's own model key for it (claimModelKey: never the
- *  server's key, and none for a run that holds none), read again at the claim's fresh(). None where the claim grants no MCP
- *  tool, the runner names no gateway, or holds no seal key (a run's own process: its runner makes the claim's MCP). */
-export async function claimMcpGateway(deps: { readonly store: { readonly runs: RunModelKeyReader }; readonly sealKey: Buffer | undefined; readonly env?: NodeJS.ProcessEnv }, runId: string, grants: readonly string[]): Promise<{ modelGateway?: { readonly base: string; key(): string | undefined; fresh?(): Promise<void> } }> {
+ *  server's key, and none for a run that holds none), carried by `redact` before it is sent (holdRunKey) and read again at
+ *  the claim's fresh(). None where the claim grants no MCP tool, the runner names no gateway, or holds no seal key (a run's
+ *  own process: its runner makes the claim's MCP). */
+export async function claimMcpGateway(deps: { readonly store: { readonly runs: RunModelKeyReader }; readonly sealKey: Buffer | undefined; readonly env?: NodeJS.ProcessEnv; readonly redact: HeldRedact }, runId: string, grants: readonly string[]): Promise<{ modelGateway?: { readonly base: string; key(): string | undefined; fresh?(): Promise<void> } }> {
   const base = runGatewayBase(deps.env ?? {});
   if (base === undefined || !deps.sealKey || !grants.some((grant) => grant.startsWith("mcp:"))) return {};
   const runKey = await claimModelKey(deps, runId);
+  if (runKey) holdRunKey(deps.redact, runKey, runId);
   return { modelGateway: runKey ? { base, key: () => runKey.key(), fresh: () => runKey.fresh() } : { base, key: () => undefined } };
 }
 
-/** The run's own model key held by `redact` (one of the run's redactors), the key now and each one a message hands it. */
-export function holdRunKey(redact: HeldRedact, runKey: ClaimModelKey): void {
-  runKey.watch((key) => redact.hold([key]));
+/** The run's own model key carried by `redact` (one of run `runId`'s redactors) as its tool keys are (HeldRedact.carry), the
+ *  key now and each one a message hands it. */
+export function holdRunKey(redact: HeldRedact, runKey: ClaimModelKey, runId: string): void {
+  runKey.watch((key) => redact.carry(runId, [key]));
 }
 
 /** `env`, a claim's environment, with the run's own model key for Jev on the gateway route (decisions.ts jevRoute of
@@ -505,12 +510,11 @@ export function layGatewayRunKey(env: NodeJS.ProcessEnv, runKey: HeldModelKey | 
  *  model key, and no saved key is read for it. */
 export const keyedAtClaim = (runKey: ClaimModelKey | undefined): boolean => runKey?.key() !== undefined;
 
-/** Whether the run still holds the key it held at its claim, asked at each request: a key minted with the run's launch,
- *  whose budget its limits say (run-limits.ts modelKeyUsdOf). A key a message hands it later is that turn's, budgeted
- *  by its caller apart from the launch and with none of the run's earlier spend on it, so it reads false. */
+/** Only the launch key carries the launch model budget. A message key can be the first one a new claim opens.
+ *  Keep the first-key comparison for older seals, which carry no mark when a message replaces the key. */
 export const onClaimKey = (runKey: ClaimModelKey | undefined): (() => boolean) => {
   const first = runKey?.key();
-  return () => first !== undefined && runKey?.key() === first;
+  return () => first !== undefined && runKey?.key() === first && !runKey.fromMessage?.();
 };
 
 /** Whether the server has a gateway (AGENT_MODEL_BASE_URL) and holds no key for it, in the runner's environment or saved:

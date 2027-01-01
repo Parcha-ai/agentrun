@@ -60,13 +60,17 @@ export const STOPPED_WHILE_SENDING = "the run was stopped as this message was be
  *  takes no more. */
 export const UNANSWERED_AT_CANCEL = "The run was cancelled before this message was answered: send it in a new run.";
 
-/** Why a message is refused that no turn could take, claim after claim (run-patch.ts messageWait): the run stays
- *  ended, or waiting, as it was. */
+/** Why a message is refused that no turn could take, claim after claim (run-patch.ts messageWait), or before the run's tries
+ *  for a computer were used up (refuseLeftovers): the run stays ended, or waiting, as it was. */
 export const NEVER_DELIVERED = "this message could not be delivered to the run, so it did not run: send it again";
+
+/** Why a wake of the run's own, or a team's message, waits: the run rests since no computer could be started (run-patch.ts
+ *  holdWakes). It is told at the run's next opening, with the message that opens it. */
+export const TOLD_AT_NEXT_OPENING = "no computer could be started for the run: it is told of this when it next goes on";
 
 /** Whether `refused` is a reason the write that ended the run in `state` gave a row it refused: its own (endedReason), a
  *  message no claim could deliver (NEVER_DELIVERED), or a person's message a stop withdrew (WITHDRAWN_BY_STOP). The runner says each such row on its events. */
-export const refusedByEnd = (refused: string | null, state: FinalRunState): boolean => refused === endedReason(state) || refused === NEVER_DELIVERED || (state === "stopped" && (refused === WITHDRAWN_BY_STOP || refused === STOPPED_WHILE_SENDING || refused === UNANSWERED_AT_CANCEL));
+export const refusedByEnd = (refused: string | null, state: FinalRunState): boolean => refused === endedReason(state) || refused === NEVER_DELIVERED || refused === TOLD_AT_NEXT_OPENING || (state === "stopped" && (refused === WITHDRAWN_BY_STOP || refused === STOPPED_WHILE_SENDING || refused === UNANSWERED_AT_CANCEL));
 
 /** A runner's hold on a run: the epoch every write it makes for the run carries, until `until` (ms) unless renewed. `from`:
  *  the run's state before this claim (queued; parked: woken by a command or its wake_at; running: released, or its last
@@ -382,6 +386,8 @@ export interface KeptListing {
   /** What the build kept for the Agent Factory beside the list item (RunListing.factory), or none for a listing an
    *  earlier server built. */
   readonly factory?: unknown;
+  /** The version of the build that wrote it (RunListing.version), or none. */
+  readonly version?: number;
 }
 /** Whether `run`, of a revision of `kind`, was stopped by a person and waits for them (state 'stopped', outcome 'stopped',
  *  an agentic run started here): its turn is over, the run is not. A workflow's stop, a cancel and an imported run's stop
@@ -399,6 +405,8 @@ export interface RunListing {
   /** What a scoped list (the Agent Factory's) shows of the run beside its list item, as the same build read it (JSON, the
    *  server's own: store-view.ts KeptFactory). Kept with the item and cut of the same secrets; no runs list shows it. */
   readonly factory?: unknown;
+  /** The version of the build (store-view.ts LISTING_VERSION), kept beside the item; no list shows it. */
+  readonly version?: number;
 }
 
 export function stoppedByPerson(run: Pick<RunRow, "state" | "outcome" | "importedFrom">, kind: string): boolean {
@@ -620,6 +628,12 @@ export interface CommandAfter { readonly kind: string; readonly id: number }
 /** A command's write (Store.command). `after`: written only while the run's newest command of each named kind is still the
  *  one its writer read; else CommandRaced, and nothing is written. */
 export interface CommandWrite extends LaunchSealedWrite {
+  /** A message from outside the run without a turn limit. Decide whether it clears one under the run lock. */
+  readonly plainMessage?: true;
+  /** An explicit steer cannot open a pause at a turn limit, even if the turn parked during the write. */
+  readonly expectSteer?: true;
+  /** Last command seen before a plain message opens a turn. A later opener wins the figure. */
+  readonly clearTurnAfter?: number;
   /** The run view version read before checking the pending question. */
   readonly questionMark?: number;
   /** Settings rows that stand when the command does: written in its commit, over what their keys held; one that is undefined goes. */
@@ -1110,7 +1124,8 @@ export type FiringState =
  *  `startBy`: a sent firing's deadline for the host to start a run or deliver to its recipient. The typed state keeps
  *  each window apart from a retry, including after it expires. `hooked`: what the launch hook told the host of the firing's
  *  run, written at its first hand (Triggers.hooked) and lowered by any later hand that told less: the lowest cap the
- *  host was told, which that run never passes; null for a firing never handed (or handed by a build that kept none). */
+ *  host was told, which that run never passes; with it, when the host first asked for a moment. Null for a firing never
+ *  handed (or handed by a build that kept none). */
 export interface FiringRow {
   readonly triggerId: string;
   readonly key: string;
@@ -1141,6 +1156,13 @@ export interface FiringRow {
 export interface FiringHooked {
   readonly max_cost_usd: number | null;
   readonly under_default?: true;
+  /** When (the triggers' clock) its host first asked for a moment (a 503 with a Retry-After: triggers.ts failedTry). */
+  readonly asked_later_at?: number;
+  /** A person turned its trigger off while it was due, and not on again since (triggers.ts markOff). */
+  readonly off_by_person?: boolean;
+  /** Kept for `asked_later_at` or `off_by_person` alone, on a firing no hand told a cap: its null is no told one, and the
+   *  first cap told takes its place. */
+  readonly no_cap_told?: true;
 }
 /** A trigger's conversation (trigger_conversations): a sender's thread, by the key the sender gives it, and the run its
  *  events reach. `runId`: null until a run is kept for it. `opener`: the key of the firing opening it, whose run has not
@@ -1258,11 +1280,12 @@ export type FiringChange =
     | { readonly runId?: undefined; readonly startBy: number; readonly startByWas: number; readonly holdsAt?: number }
   ))
   | { readonly status: "started"; readonly runId: string; readonly from?: "due" | "awaiting_host_start" | "skipped" }
-  | { readonly status: "skipped"; readonly reason: string; readonly receipt?: Extract<HostFiringReceipt, { kind: "awaiting_host_delivery" }>; readonly error?: undefined }
+  | { readonly status: "skipped"; readonly reason: string; /** Whose news a team's wake held that ends with no turn: all that is kept of its attrs, with when it ended (`over_at`). */ readonly workers?: readonly string[]; readonly receipt?: Extract<HostFiringReceipt, { kind: "awaiting_host_delivery" }>; readonly error?: undefined }
   | { readonly status: "skipped"; readonly reason: string; readonly receipt: Extract<HostFiringReceipt, { kind: "awaiting_host_start" }>; readonly error: { code: string; message: string } }
-  | { readonly status: "failed"; readonly error: { code: string; message: string }; readonly runId?: string; readonly reason?: string; readonly receipt?: HostFiringReceipt };
+  | { readonly status: "failed"; readonly error: { code: string; message: string }; readonly runId?: string; readonly reason?: string; /** As a skipped one's. */ readonly workers?: readonly string[]; readonly receipt?: HostFiringReceipt };
 /** What a settle does to the firing's trigger besides: `reset` its failure streak (a run started, a message sent), or
- *  count a `failure` toward it, turning it off at `pauseAt` in a row (auto-pause, the firing marked paused). */
+ *  count a `failure` toward it, turning it off at `pauseAt` in a row (auto-pause, the firing marked paused), a wake never
+ *  (run-wakes.ts wakeOf). The answer's `failures` is the row of them, this one counted. */
 export type FiringStreak = { readonly reset: true } | { readonly failure: true; readonly pauseAt: number };
 /** A firing a trigger has no room for: `due` firings are DUE_KEPT already. Nothing was written. */
 export class TriggerFull extends Error {
@@ -1421,6 +1444,9 @@ export interface Triggers {
    *  none. Proven as team-proof.ts workerOf proves one: by the start row the server wrote for that lead and name, which
    *  started that run in the lead's workspace. Never by the lead's wake: its tidying or the run itself may remove that. */
   workersOf(leads: readonly string[]): Promise<Map<string, number>>;
+  /** Those of the runs `leads` with a worker that may wait for its person: its turn was stopped, or it is listed as waiting,
+   *  or has moved since it was listed. One too many at most, never one too few: the caller reads those itself. */
+  mayWait(leads: readonly string[]): Promise<Set<string>>;
   /** Whose worker each of `runs` is and its name there, by its id, by the same proof: `starts` are the ids of the start
    *  rows their labels name. None for a run no such row started, and for one whose lead was purged. */
   leadsOf(runs: readonly string[], starts: readonly string[]): Promise<Map<string, { readonly lead: string; readonly name: string }>>;
@@ -1471,12 +1497,13 @@ export interface Triggers {
   firings(triggerId: string): Promise<FiringRow[]>;
   /** What the launch hook tells the host of firing `key`'s run, given its target's cap `now`: `now` at its first hand,
    *  else the lower of the kept cap and `now`, kept and answered, so every hand names the lowest cap told so far and a
-   *  raised target never raises it. Undefined when there is no such firing. */
+   *  raised target never raises it. With `asked_later_at` (the first one given stands) or `off_by_person` (the last one
+   *  does), that alone is kept and no cap is told. Undefined when there is no such firing. */
   hooked(triggerId: string, key: string, now: FiringHooked): Promise<FiringHooked | undefined>;
   /** The firing changed (with its trigger's last_run_id moved to a newer run it names, and `streak`), in one transaction:
    *  undefined when the firing is gone (its trigger deleted), or is no longer the change's `from`. `paused`: this failure
    *  turned the trigger off. */
-  settle(triggerId: string, key: string, change: FiringChange, streak?: FiringStreak): Promise<{ firing: FiringRow; paused: boolean } | undefined>;
+  settle(triggerId: string, key: string, change: FiringChange, streak?: FiringStreak): Promise<{ firing: FiringRow; paused: boolean; failures?: number } | undefined>;
   /** Every due firing, and every failed one whose trigger.failed is not marked queued, oldest first; with `triggerId`,
    *  that trigger's. */
   pending(triggerId?: string): Promise<FiringRow[]>;
@@ -1487,8 +1514,13 @@ export interface Triggers {
   teamAtHost(): Promise<FiringRow[]>;
   /** The lead's news was recorded or suppressed. Leave the host's receipt intact. */
   teamWindowSeen(triggerId: string, key: string, startBy: number): Promise<void>;
-  /** Whether the wake `id` may open run `runId` at an end that broke off, or as it is paused idle (own-wake.ts opensAt): the opening write asks again. */
+  /** Whether the wake `id`, or the lead's message, may open run `runId` at an end that broke off, or a wake as it is paused idle (own-wake.ts opensAt): the opening write asks again. */
   opensEnd(id: string, runId: string): Promise<boolean>;
+  /** Whether run `runId` is held (own-wake.ts heldBackAt): a wake of its own that comes due waits for a person's turn. */
+  heldBack(runId: string): Promise<boolean>;
+  /** Whether run `runId`, stopped by its host or by its spent model key and by no person, leaves to its host whether a wake
+   *  of its own goes on with it (own-wake.ts hostSays). */
+  hostSays(runId: string): Promise<boolean>;
   /** Those whose window ended before `now`, due again under their own key, in one write: their host is asked again, and may
    *  still deliver them. */
   wakesBack(now: number): Promise<void>;
@@ -1504,15 +1536,17 @@ export interface Triggers {
    *  message (RunFinal, as command()), and nothing is written; nor does one its `conversation` no longer reaches
    *  (ConversationMoved, MessageFiring). `launchSealed`: a host's delivery's launch secrets, written with the command row
    *  as command() writes a message's. */
-  message(firing: MessageFiring, runId: string, command: { kind: string; body: unknown }, bound: { max: number; reason: string }, launchSealed?: LaunchSealed): Promise<{ sent: true; commandId: number } | { skipped: string } | undefined>;
+  message(firing: MessageFiring, runId: string, command: { kind: string; body: unknown } & Pick<CommandWrite, "plainMessage" | "clearTurnAfter" | "expectSteer">, bound: { max: number; reason: string }, launchSealed?: LaunchSealed): Promise<{ sent: true; commandId: number } | { skipped: string } | undefined>;
   /** Every due firing that waits (waits_on), oldest first, each with whether it may be driven again at `now` (the
    *  triggers' clock), `free`: one that waits for a run's turn to be over (waits_on `turn:<run>`, a wake's) once that run is
    *  final or gone; any other never while an earlier event of its conversation is due (ahead); one waiting behind such an
    *  event (waits_on names a firing that holds no room) once none is; any other, waiting for its trigger's room, once
    *  fewer of what holds that room (roomTaken) than its max_active_runs, or no max_active_runs (cleared while the firing
    *  waited: the engine's own check decides). `parked`: it waits for the turn of a run that no runner works on now, one
-   *  that waits for a person. One read for all of them. */
-  waiting(now: number): Promise<(FiringRow & { readonly free: boolean; readonly parked: boolean })[]>;
+   *  that waits for a person. One whose run is held (heldBack) is not free, whatever its state says, and is parked;
+   *  `heldTarget`: its trigger's target, which says how long it is kept. One read for all of them, and one more for each
+   *  whose run is stopped. */
+  waiting(now: number): Promise<(FiringRow & { readonly free: boolean; readonly parked: boolean; readonly heldTarget?: unknown })[]>;
   /** The newest due firing of the trigger recorded before firing `key` that is an event of the same conversation (its
    *  attrs' `conversation`): an earlier event not answered yet, which `key`'s is handed after (triggers.ts drive). One
    *  read; undefined when there is none, or `key` names no conversation. */
@@ -1558,6 +1592,13 @@ export interface Triggers {
 }
 
 export interface Runs {
+  /** A server-only step on an Archil disk, fenced by its holder and the database clock. */
+  diskStep(disk: string, holder: string, step: import("./server-files.js").DiskStep, budget?: number): Promise<import("./server-files.js").DiskState>;
+  /** Check every disk of an import together. A writing page holds them until released or its deadline plus clock skew. */
+  openImportPage(disks: readonly string[], deadline?: number): Promise<() => Promise<void>>;
+  diskHeld(runId: string): Promise<boolean>;
+  /** Live and archived agents, with their own workspace and whether a launch or claim placed a run on this disk. */
+  diskAgents(disk: string): Promise<{ id: string; workspace: string | null; placed: boolean }[]>;
   /** Runs without a claim whose open resources are still accruing time. */
   timeSources(): Promise<readonly Pick<Claim, "runId" | "epoch">[]>;
   turnBudget(claim: Pick<Claim, "runId" | "epoch">): ReturnType<typeof import("./turn-limits.js").readClaimBudget>;
@@ -1704,11 +1745,13 @@ export interface Runs {
    *  escalations and failures. `needs_person` returns unarchived candidates for the page to check against fresh summaries
    *  and wakes, including completions only for escalations and runs with their own wakes. `failedSince` (ms), with
    *  `needs_person` alone: no failed run that ended before it, or, with no end on its row, started before it.
+   *  `wake_missed` returns unarchived candidates for the page to check against their wakes: ended runs that set
+   *  themselves a wake (a server's goal wakes aside), none of which is still on with its time or event ahead.
    *  `before` is an exclusive keyset boundary in descending (startedAt, id) order. `workspace`:
    *  only the runs in it (Runs.workspace: the run's own, else its agent's). `caller`: only the runs whose launch body names
    *  that caller (RunLaunch.caller, run-caller.ts), the one read learning makes of an agent's runs; not given, every
    *  caller's and none's. */
-  list(filter: { agentId?: string; revisionId?: string; state?: RunState; archived?: boolean; labels?: RunLabels; disk?: string | null; limit?: number; purged?: boolean; scope?: "active" | "review" | "needs_person"; failedSince?: number; before?: { startedAt: number; id: string }; workspace?: string; caller?: string }): Promise<RunRow[]>;
+  list(filter: { agentId?: string; revisionId?: string; state?: RunState; archived?: boolean; labels?: RunLabels; disk?: string | null; limit?: number; purged?: boolean; scope?: "active" | "review" | "needs_person" | "wake_missed"; failedSince?: number; before?: { startedAt: number; id: string }; workspace?: string; caller?: string }): Promise<RunRow[]>;
   /** A page of a runs list, in one read: newest first, `offset` rows on, at most `limit`, and whether more follow (`more`).
    *  Each with its listing as its row keeps it (RUN_LISTING_COLUMNS: null while none has been built), whether that is
    *  behind, and its agent's archive time. `archived` filters on the run's archive or its agent's (true: either; false:
@@ -1784,6 +1827,9 @@ export interface Runs {
   /** Takes that back on ended run `claim.runId`'s root, its folder saved since out of the same computer,
    *  by the same rule. `left`: what no save can take of it stays said. False: nothing is written. */
   folderSavedAfterEnd(claim: Pick<Claim, "runId" | "epoch">, note: FolderSavedNote, left?: CopyLostNote): Promise<boolean>;
+  /** End the save's exact take only if no message or new claim has opened the run since. */
+  endKeptSave(run: RunRow, was: unknown, ending: unknown, waiting: unknown, wake: boolean): Promise<"ended" | "waiting" | false>;
+  endKeepReasons(run: RunRow, why: KeepEnd): Promise<void>;
   /** Ended runs, not imported, whose stored cost is unknown (null, no bound), by id after `after`, at most `limit`: what
    *  the server's start sweep reads to heal (cost-heal.ts). Left out are those the heal's rule refuses by what the store
    *  holds alone: a person's stop of an agentic run, a native run, a run with no booked answer (sqlite/store.ts says
@@ -1835,19 +1881,20 @@ export interface Runs {
    *  `conversation` no longer reaching the run is ConversationMoved, nothing written (MessageFiring). With `relaunch`,
    *  the run's launch body is its answer to the body and the end the run had, written with the rest; one that throws
    *  writes nothing. With `revision`, the run is on version `to` from this write on: only a run that completed (any other
-   *  is RunFinal) and is still on `from` (else RevisionMovedOn), and `to` a version of its own agent. */
-  reopen(runId: string, command: { kind: string; body?: unknown }, options?: LaunchSealedWrite & { readonly relaunch?: Relaunch; readonly revision?: RevisionChange; readonly endedAt?: number; readonly epoch?: number; readonly receipt?: CommandReceipt; readonly firing?: MessageFiring; readonly feedbackEpoch?: number; readonly turn?: TurnReopen; readonly afterMessageId?: string | null }): Promise<Command & { readonly acknowledgement?: CommandReceipt["answer"] }>;
+   *  is RunFinal) and is still on `from` (else RevisionMovedOn), and `to` a version of its own agent. An answer to the
+   *  question its host paused the run at has its `questionMark` and `settings` (CommandWrite), as at an open question. */
+  reopen(runId: string, command: { kind: string; body?: unknown }, options?: LaunchSealedWrite & { readonly relaunch?: Relaunch; readonly revision?: RevisionChange; readonly endedAt?: number; readonly epoch?: number; readonly receipt?: CommandReceipt; readonly firing?: MessageFiring; readonly feedbackEpoch?: number; readonly turn?: TurnReopen; readonly afterMessageId?: string | null } & Pick<CommandWrite, "questionMark" | "settings" | "unshared" | "by">): Promise<Command & { readonly acknowledgement?: CommandReceipt["answer"] }>;
   /** A cancel of a run a person stopped that still stands (an agentic run, not imported, not purged, its row stopped with
    *  outcome 'stopped': it reads input_required and idle, and a message continues it). Its row is already final, so no
    *  cancel command can be written for it (RunFinal); instead its outcome becomes 'cancelled' (summary 'cancelled', as a
    *  cancel that wins a stop's end writes it, run-patch.ts refuseLeftovers) and its end time this write's, and it reads
    *  cancelled from then on and takes no message. Its cost and journal stay the stop's. True when this call ended it;
    *  false for any other run, nothing written. */
-  cancelStopped(runId: string): Promise<boolean>;
-  /** A person's stop of a run that waits on its spent key, or whose last turn broke off by itself. Its row is final, as a
+  cancelStopped(runId: string, lastMessageId?: string): Promise<boolean>;
+  /** A stop of a run that waits on its spent key, that its host paused, or whose last turn broke off by itself. Its row is final, as a
    *  stopped run's is, so no stop command reaches it: one is written here already refused by the stop, which the read takes
    *  as stopped (store-view.ts), so no host hands it a key on its own and no wake of its own opens it. `body`: the
-   *  command's. Whether the run is one of the two is judged here, on the run as it stands. True when such a stop is on it,
+   *  command's. Whether the run is one of them is judged here, on the run as it stands. True when such a stop is on it,
    *  this call's or an earlier one's (nothing written again); false where the run is over and is neither; undefined where
    *  it is under way again or has a message newer than `after` (its newest steer as the caller read it), nothing written. */
   stopKeyWait(runId: string, body: unknown, after: number): Promise<boolean | undefined>;
@@ -2588,6 +2635,15 @@ export const DRAIN_HAND_BACK_HELD_MS = 120_000;
  *  refusing runner would make the answer wait the whole keep for nothing, and its row is given back marked ending, so it
  *  still ends its machine. */
 export const KEPT_PREFIX = "computer_kept:";
+export const KEEP_FOR = "computer_keep_for:", KEEP_END = "computer_keep_end:", SAVE_TIME = "computer_save_time:";
+export type KeepReasons = { id: string; epoch: number; for: Record<string, number> };
+export type KeepEnd = "stop" | "cancel";
+export type SaveTime = { id: string; provider: string; since: number; resumed?: number };
+export const remaining = (note: KeepReasons, at: number, early: boolean) =>
+  Object.fromEntries(Object.entries(note.for).filter(([name, until]) => (!early || name === "files") && Number.isSafeInteger(until) && until > at));
+export const UNSAVED_PREFIX = "computer_unsaved_keep:";
+export const besideNoteOf = (runId: string): string => `computer_unsaved_beside:${runId}:`;
+export const atOnceKey = (runId: string): string => `${besideNoteOf(runId)}now`;
 
 /** Every runner's word that it is there (runner/presence.ts). */
 export interface Runners {
@@ -2968,8 +3024,9 @@ export interface Store {
    *  `forMessage`: the run parks for a message, so one that would wake it at once was left by this claim: it wakes the run
    *  after a pause, and is refused after the last (run-patch.ts waitAtPark): the ids refused so are returned.
    *  `passOn`: the run waits for a runner of another daemon than this build's (new-runner-wait.ts passOnToNewRunner).
-   *  `sharesOn`, with `state` "parked": as RunPatch's, said where the run goes on by itself (LoopEnd, a resume tried again). */
-  release(claim: Claim, options?: { state?: ReleasedState; sharesOn?: true; messagesWait?: true; forMessage?: true; wakeAt?: number | null; backoffUntil?: number | null; passOn?: true; cut?: "drain" | "retry"; died?: AttemptDeath; fault?: AttemptFault }): Promise<readonly number[]>;
+   *  `sharesOn`, with `state` "parked": as RunPatch's, said where the run goes on by itself (LoopEnd, a resume tried again).
+   *  `unlessStopped`: no `backoffUntil` where a stop or cancel no claim has taken is there, so none waits the pause out. */
+  release(claim: Claim, options?: { state?: ReleasedState; sharesOn?: true; messagesWait?: true; forMessage?: true; wakeAt?: number | null; backoffUntil?: number | null; unlessStopped?: true; passOn?: true; cut?: "drain" | "retry"; died?: AttemptDeath; fault?: AttemptFault }): Promise<readonly number[]>;
   /** The run's journal: pi-durable's Storage for this one run, every commit fenced by the claim (store/journal). Its commit
    *  holds the store's one connection while it runs, so it awaits nothing but its own statements, under a deadline. */
   journal(claim: Claim): Journal;

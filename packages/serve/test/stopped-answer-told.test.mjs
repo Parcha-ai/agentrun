@@ -14,8 +14,8 @@ import { raw } from "./store-target.mjs";
 import { agent, journalOf, scratch, serve, startInProcessRunner, withEnv } from "./support.mjs";
 import { runFolder } from "../dist/workspace/index.js";
 import { cliStoppedAnswer, computerNoteRow, piStoppedAnswer } from "../dist/runner/loop/computer-notes.js";
-import { COMPUTER_NOTE } from "../dist/timeline/index.js";
-import { KINDS } from "../dist/runner/journal-kinds.js";
+import { COMPUTER_NOTE, HOST_PHASE, REQUEST_STARTED } from "../dist/timeline/index.js";
+import { HELD_FOR_CLIENTS, HOLD_TURN, KINDS } from "../dist/runner/journal-kinds.js";
 
 const KEY = `not-a-secret-${"gateway"}`;
 const NAMES = ["AGENT_MODEL_BASE_URL", "AGENT_MODEL", "AGENT_MODEL_API_KEY", "AGENT_MODEL_PRICE", "ANTHROPIC_API_KEY", "ANTHROPIC_BASE_URL", "OPENAI_API_KEY", "OPENROUTER_API_KEY", "AGENTRUN_EXPERIMENTAL_CODEX_TUI", "AGENTRUN_CODEX_STANDIN", "AGENTRUN_SERVE_CODEX_STANDIN"];
@@ -80,6 +80,63 @@ test("pi's: the newest answer, only where a stop cut it", () => {
   assert.equal(read(said("aborted", "")), undefined);
 });
 
+test("pi's: with no answer cut, what a person stopped is read from the stopped turn alone", () => {
+  const [asked, held, over] = [[REQUEST_STARTED, {}], [HOLD_TURN, {}], [KINDS.turnEnd, { status: "interrupted" }]];
+  const stop = [HOST_PHASE, { summary: HELD_FOR_CLIENTS }];
+  const message = ["pi.user", {}, [{ role: "user", content: "go" }]];
+  const said = (stopReason, text) => ["pi.assistant", {}, [{ role: "assistant", stopReason, content: [{ type: "text", text }] }]];
+  const result = (code) => ["pi.tool-result", code ? { diagnostics: [{ code }] } : {}, [{ role: "toolResult" }]];
+  const step = [said("toolUse", "Running it."), result()];
+  const many = "(The messages above were stopped before any work on them began.)";
+  const input = (requestId) => [KINDS.input, { origin: { kind: "trigger" }, ...(requestId ? { requestId } : {}) }, [{ role: "user", content: "go" }]];
+  const cut = "What was written.";
+  for (const [what, rows, words] of [
+    ["no answer yet", [message, asked, over], UNWORKED],
+    ["two messages in one turn", [message, message, asked], many],
+    ["a message no request was made for", [said("stop", "Done."), held, message, over], UNWORKED],
+    ["an answer with no words in it yet", [message, asked, said("aborted", ""), over], UNWORKED],
+    ["between two steps", [message, asked, ...step, asked, over], STOPPED_WORK],
+    ["a message that came after a step", [message, asked, ...step, message, asked], UNWORKED],
+    ["an earlier turn's cut answer, told", [message, asked, said("aborted", "one"), over, [COMPUTER_NOTE, { answer: 3 }], held, message, asked, over], UNWORKED],
+    ["an earlier turn's cut answer, never told", [message, asked, said("aborted", "one"), held, message, asked, over], UNWORKED],
+    ["an earlier request's cut answer", [message, asked, said("aborted", "one"), asked, over], UNWORKED],
+    ["a turn that failed before", [message, asked, said("error", ""), message, asked], UNWORKED],
+    ["a message no person typed", [said("stop", "Done."), held, input("one"), asked, over], UNWORKED],
+    ["the job as a learned workflow took it", [input(), asked, over], undefined],
+    ["after a turn that ended held", [message, asked, ...step.slice(0, 1), result("aborted"), over, [HOST_PHASE, { summary: HELD_FOR_CLIENTS }], message, asked], UNWORKED],
+    ["no answer yet, the stop's row first", [message, asked, stop, over], UNWORKED],
+    ["two messages in one turn, the stop's row first", [message, message, asked, stop, over], many],
+    ["between two steps, the stop's row first", [message, asked, ...step, asked, stop, over], STOPPED_WORK],
+    ["a cut call, the stop's row first", [message, asked, said("toolUse", ""), stop, result("aborted"), over], undefined],
+    ["a stopped turn before, the stop's row first in both", [message, asked, stop, over, message, asked, stop, over], UNWORKED],
+    ["a stopped command before, the stop's row first in both", [message, asked, said("toolUse", ""), stop, result("aborted"), over, message, asked, stop, over], UNWORKED],
+    ["a stopped turn before, its row behind its end", [message, asked, ...step, over, stop, message, asked, stop, over], UNWORKED],
+    ["a finished answer, the stop's row first", [message, asked, stop, said("stop", "Done."), over], undefined],
+    ["the next message, come after the stop's row", [message, asked, stop, message, over], undefined],
+    ["the same, after a step", [message, asked, ...step, asked, stop, message, over], undefined],
+    ["the same, two of them", [message, asked, stop, message, message, over], undefined],
+    ["the same, after a cut call", [message, asked, said("toolUse", ""), stop, result("aborted"), message, over], undefined],
+    ["a message after a stopped turn, no request made", [message, asked, over, [COMPUTER_NOTE, {}], stop, message, over], UNWORKED],
+    ["the next message, come as the turn ended", [message, asked, over, message], undefined],
+    ["the same, just before that end", [message, asked, message, over], undefined],
+    ["the same, its request sent", [message, asked, over, message, asked], undefined],
+    ["the same, after a cut call", [message, asked, said("toolUse", ""), result("aborted"), message, over], undefined],
+    ["a cut call", [message, asked, said("toolUse", ""), result(), result("aborted"), over], undefined],
+    ["a finished answer", [message, asked, said("stop", "Done."), over], undefined],
+    ["said already", [message, asked, over, [COMPUTER_NOTE, { answer: 1 }]], undefined],
+    ["a turn that failed", [message, asked, [KINDS.turnEnd, { status: "failed" }]], undefined],
+    ["a run that ended", [message, asked, [KINDS.end, {}]], undefined],
+  ]) {
+    assert.equal(piStoppedAnswer(entriesOfKinds(rows), asItIs, true)?.words, words, what);
+    assert.equal(piStoppedAnswer(entriesOfKinds(rows), asItIs), undefined, `${what}, stopped by no person`);
+  }
+  // The next message, come as the turn ended, leaves the cut answer to be told.
+  const answered = [message, asked, said("aborted", cut)];
+  for (const rows of [[message, asked, stop, said("aborted", cut), over], [...answered, stop, message, over], [message, asked, stop, said("aborted", cut), message, over], [...answered, message, over], [...answered, over, message], [...answered, over, message, asked]]) {
+    assert.equal(quoted(piStoppedAnswer(entriesOfKinds(rows), asItIs, true)), cut);
+  }
+});
+
 /** What the stand-in model says to the person's newest words: an answer it never ends, nothing at all for as long as the
  *  request lasts, a command, or a short answer. */
 const answerTo = (words) =>
@@ -89,6 +146,7 @@ const answerTo = (words) =>
   : /tell a long one/.test(words) ? { open: LONG }
   : /think first/.test(words) ? { hang: true }
   : /run the command/.test(words) ? { command: "sleep 30" }
+  : /one step, then think/.test(words) ? { command: "true", thinks: true }
   : { say: "Answered." };
 
 const textOf = (item) => (typeof item?.content === "string" ? item.content : (item?.content ?? []).map((part) => part.text ?? "").join("\n"));
@@ -102,10 +160,11 @@ const newest = (body) => {
 
 /** The model, a gateway: Messages (Claude Code) and Responses (Codex, and pi). */
 async function gatewayFor(t) {
-  const commandIn = (body) => (itemsOf(body).at(-1)?.type === "function_call_output" ? undefined : answerTo(newest(body)).command);
+  const stepped = (body) => itemsOf(body).at(-1)?.type === "function_call_output";
+  const commandIn = (body) => (stepped(body) ? undefined : answerTo(newest(body)).command);
   const gateway = await startFauxGateway({
     call: ({ body }) => (commandIn(body) ? { name: "bash", input: { command: commandIn(body) } } : undefined),
-    hang: ({ body }) => answerTo(newest(body)).hang === true,
+    hang: ({ body }) => answerTo(newest(body)).hang === true || (stepped(body) && answerTo(newest(body)).thinks === true),
     begin: ({ body }) => answerTo(newest(body)).open !== undefined,
     text: ({ body }) => answerTo(newest(body)).open ?? "Answered.",
   });
@@ -214,6 +273,8 @@ const SUBJECTS = {
 };
 
 const NOTE = "stopped your answer";
+const UNWORKED = "(The message above was stopped before any work on it began.)";
+const STOPPED_WORK = "(The person stopped the work above here.)";
 const count = (text, words) => text.split(words).length - 1;
 
 /** A run of `subject` started blank with its terminal joined. */
@@ -292,6 +353,7 @@ function toldOnce(next, after, own) {
     assert.deepEqual([count(whole, FIRST), count(whole, SECOND), count(whole, NOTE)], [1, 1, 1], `${where} holds the stopped answer once: ${whole.slice(-3_000)}`);
     // The person stopped it: no process was lost, and the agent is not to carry on with what was stopped.
     assert.equal(count(whole, "[Recovery]"), 0, `${where} tells of no lost process`);
+    assert.equal(count(whole, UNWORKED), 0, `${where} has its own note alone`);
   }
   const [note] = placeOf(next, NOTE);
   assert.deepEqual(placeOf(next, FIRST), [note], "the words are in the note");
@@ -358,11 +420,112 @@ for (const [name, subject] of Object.entries(SUBJECTS)) {
   });
 }
 
+for (const [how, lost, run] of [["", false, false], [", and the next runner has the run", true, false], [", by the run's stop", true, true]]) {
+  test(`Codex: a message a person stopped is told as stopped: nothing was written${how}`, { timeout: 300_000 }, async (t) => {
+    const talk = await talking(t, SUBJECTS.Codex);
+    await talk.stopped("think first", { run });
+    if (lost) {
+      await talk.takeOver();
+      if (!run) await loseClaim(talk.server.data, talk.id);
+    }
+    const asked = await talk.requests();
+    const next = await talk.turn("and now?", { api: lost });
+    assert.equal(await talk.requests(), asked + 1, "one request, the person's own");
+    const places = placeOf(next, UNWORKED);
+    assert.deepEqual(places, [wordsAt(next, "think first") + 1], "once, right after the message");
+    assert.equal(wordsAt(next, "and now?"), places[0] + 1, "and before the next one");
+    assert.deepEqual(placeOf(await talk.turn("thank you", { api: lost }), UNWORKED), places, "never said again");
+    assert.ok(!JSON.stringify([await talk.rows(), talk.client.got]).includes(UNWORKED), "the person's page and terminal show none of it");
+  });
+}
+
+const untold = (body) => [NOTE, UNWORKED, STOPPED_WORK].map((words) => count(JSON.stringify(body), words));
+
 test("pi: a stop while a command runs brings no note", { timeout: 300_000, skip: SUBJECTS.pi.skip }, async (t) => {
   const talk = await talking(t, SUBJECTS.pi);
   await talk.stopped("run the command");
-  assert.equal(count(JSON.stringify(await talk.turn("and now?")), NOTE), 0);
+  const next = await talk.turn("and now?");
+  assert.deepEqual(untold(next), [0, 0, 0]);
+  assert.equal(count(JSON.stringify(next), "Tool bash was aborted"), 1, "the command's result says it");
 });
+
+for (const [how, lost, run] of [["", false, false], [", and the next runner has the run", true, false], [", by the run's stop", true, true]]) {
+  test(`pi: what a person stopped is told as stopped: nothing was written${how}`, { timeout: 300_000, skip: SUBJECTS.pi.skip }, async (t) => {
+    const talk = await talking(t, SUBJECTS.pi);
+    const messages = run ? ["think first"] : ["think first", "think first again"];
+    for (const words of messages) await talk.stopped(words, { run });
+    if (lost) {
+      await talk.takeOver();
+      if (!run) await loseClaim(talk.server.data, talk.id);
+    }
+    const asked = await talk.requests();
+    const next = await talk.turn("and now?", { api: lost });
+    assert.equal(await talk.requests(), asked + 1, "one request, the person's own");
+    const places = placeOf(next, UNWORKED);
+    const from = wordsAt(next, "Answered.") + 1;
+    assert.deepEqual(itemsOf(next).slice(from).map(textOf), [...messages.flatMap((words) => [words, UNWORKED]), "and now?"], "once, right after each message");
+    assert.deepEqual(placeOf(await talk.turn("thank you", { api: lost }), UNWORKED), places, "never said again");
+    assert.ok(!JSON.stringify([await talk.rows(), talk.client.got]).includes(UNWORKED), "the person's page and terminal show none of it");
+  });
+}
+
+test("pi: what a person stopped is told as stopped: between two steps, and after an answer stopped before", { timeout: 300_000, skip: SUBJECTS.pi.skip }, async (t) => {
+  const talk = await talking(t, SUBJECTS.pi);
+  await talk.stopped("tell the story");
+  await talk.stopped("think first");
+  const before = await talk.requests();
+  assert.equal(await talk.say("one step, then think"), undefined);
+  await until(async () => (await talk.requests()) === before + 2, "the model asked again after its step");
+  await talk.stop();
+  await talk.idle("the stop between two steps");
+  const next = await talk.turn("and now?");
+  assert.deepEqual(untold(next), [1, 1, 1], JSON.stringify(next).slice(-3_000));
+  assert.equal(wordsAt(next, UNWORKED), wordsAt(next, "think first") + 1);
+  assert.equal(wordsAt(next, STOPPED_WORK), itemsOf(next).findLastIndex((item) => item.type === "function_call_output") + 1);
+  assert.equal(wordsAt(next, "and now?"), wordsAt(next, STOPPED_WORK) + 1);
+  assert.deepEqual(untold(await talk.turn("thank you")), [1, 1, 1], "never said again");
+});
+
+test("pi: what a person stopped is told as stopped: a trigger's message", { timeout: 300_000, skip: SUBJECTS.pi.skip }, async (t) => {
+  const talk = await talking(t, SUBJECTS.pi);
+  const origin = { kind: "trigger", trigger_id: "trigger-1", source: "webhook", owner: true };
+  await talk.server.store.command(talk.id, { kind: "steer", body: { text: "think first", message_id: randomUUID(), answers: false, origin } });
+  await until(async () => (await talk.askedWith("think first")).length > 0, "the model asked with the trigger's message");
+  await talk.stop();
+  await talk.idle("the stop of the trigger's message");
+  const next = await talk.turn("and now?");
+  assert.deepEqual(untold(next), [0, 1, 0], JSON.stringify(next).slice(-3_000));
+  assert.equal(wordsAt(next, UNWORKED), wordsAt(next, "think first") + 1);
+});
+
+test("pi: a message sent with the stop is not told as stopped", { timeout: 300_000, skip: SUBJECTS.pi.skip }, async (t) => {
+  const talk = await talking(t, SUBJECTS.pi);
+  for (const round of [1, 2, 3, 4, 5]) {
+    assert.equal(await talk.say(`think first ${round}`), undefined);
+    await until(async () => (await talk.askedWith(`think first ${round}`)).length > 0, "the model asked");
+    const stop = talk.stop();
+    const next = talk.turn(`and now, ${round}?`);
+    await stop;
+    await next;
+  }
+  const last = (await talk.askedWith("and now, 5?"))[0];
+  const texts = itemsOf(await talk.turn("thank you")).map(textOf);
+  t.diagnostic(JSON.stringify(texts.slice(-24)));
+  assert.ok(last);
+  texts.forEach((text, at) => text === UNWORKED && assert.match(texts[at - 1], /think first/));
+});
+
+for (const [who, body] of [["its host's stop", { by_host: true }], ["its host's pause", { pause: "question" }], ["its lead's stop", { by_team: true }]]) {
+  test(`pi: ${who} is told as no person's`, { timeout: 300_000, skip: SUBJECTS.pi.skip }, async (t) => {
+    const talk = await talking(t, SUBJECTS.pi);
+    assert.equal(await talk.say("think first"), undefined);
+    await until(async () => (await talk.askedWith("think first")).length > 0, "the model asked");
+    await pause(1_000);
+    await talk.server.store.command(talk.id, { kind: "stop", body });
+    await until(() => journalOf(talk.server.data, talk.id).some(runEnd), "the run stopped");
+    assert.deepEqual(untold(await talk.turn("and now?", { api: true })), [0, 0, 0]);
+  });
+}
 
 async function streamingStory(t, more) {
   const talk = await talking(t, SUBJECTS.pi, more);
@@ -413,8 +576,8 @@ for (const [where, holds] of [
     assert.equal(ended.some(cutAnswer), holds !== cutAnswer);
     const next = await talk.turn("go on from there", { api: true });
     if (holds === cutAnswer) {
-      assert.equal(ended.some(answerNote), false);
-      assert.equal(count(JSON.stringify(next), NOTE), 0);
+      assert.deepEqual(untold(next), [0, 1, 0], "no words of the answer are left");
+      assert.equal(wordsAt(next, UNWORKED), wordsAt(next, "stream a story") + 1);
       assert.equal(count(JSON.stringify(next), FIRST), 0);
     } else {
       toldOnce(next, await talk.turn("thank you", { api: true }), "go on from there");

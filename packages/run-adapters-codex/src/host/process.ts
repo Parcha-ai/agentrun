@@ -7,7 +7,7 @@ import type { TomlValue } from "../config.js";
 import type { DriveContext } from "./kernel.js";
 
 export {
-  boundKey, boundResult, BuiltinCalls, contextNote, failureText, hostNoteEntry, hostNoteText, cutPlace, journalRecords, journalTurn, Mutex, NativeJournal, NOTE_HEAD, openTurn, placeSubmissions, recoveryNote, recoverySystemNote, recoveryUserTurn, restartEvent, resultMaxChars, resumeUnstartedCalls, STOPPED_CALL, stoppedCalls, stoppedOpen, toolKey, transcriptOf, unstartedCalls, withoutHunks,
+  boundKey, boundResult, BuiltinCalls, contextNote, failureText, heldAtStop, hostNoteEntry, hostNoteText, cutPlace, journalRecords, journalTurn, Mutex, NativeJournal, NOTE_HEAD, openTurn, placeSubmissions, recoveryNote, recoverySystemNote, recoveryUserTurn, restartEvent, resultMaxChars, resumeUnstartedCalls, STOPPED_ANSWER, STOPPED_CALL, stoppedCalls, stoppedOpen, toolKey, transcriptOf, unstartedCalls, withoutHunks,
 } from "@parcha/agentrun-kernel/process";
 export type { BuiltinStart, CutBudget, ResultBound, ResultBudget, ToolResult, TranscriptEntry, TurnBudget } from "@parcha/agentrun-kernel/process";
 
@@ -129,6 +129,9 @@ export interface SessionMachine {
   /** Told as the model proxy reads one of Codex's requests, before it goes on: the call ids of the custom tool outputs it
    *  carries, each a call Codex answered before it asked the model again. */
   onAnswered?(listener: (callIds: readonly string[]) => void): void;
+  /** The code-mode cell of the call `id` (a script's nested call, or an `exec`), as Codex's log on app-server's stderr has
+   *  named it: a nested call's before Codex asks for it, an `exec`'s once it yields or ends. Absent: never known here. */
+  cellOf?(id: string): string | undefined;
   /** Whether Codex's code-mode host is known to have exited: the Codex this machine runs has no process under it any more.
    *  False when one still runs or it cannot be told. Absent: never known here. */
   hostGone?(): Promise<boolean>;

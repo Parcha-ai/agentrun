@@ -696,3 +696,89 @@ test("delete: a workspace deletes its own disk alone, and a request with no work
   assert.deepEqual([...env.control.disks.keys()], [disk["team-b"]]);
   assert.equal((await env.store.settings.get(workspaceDiskKey("team-b"))).diskId, disk["team-b"]);
 });
+
+for (const agent of [false, true]) test("What the server keeps for an agent lies in a folder of its own.", async t => {
+  const { store, control, disks, routes } = await setup(t);
+  const { disk_id: diskId } = (await routes.ensureWorkspaceDisk("team", ["one"])).workspace_disk;
+  const disk = disks.get(diskId);
+  const folder = agentFolderKey("one");
+  const name = folder + (agent ? "/source-snapshots/blob" : "/runs/run/sync.json");
+  for (const prefix of ["", "server/"]) await disk.putObject(prefix + name, Buffer.from("data"));
+  const removing = createArchilRoutes({ store, sealKey: Buffer.alloc(32), env: { ARCHIL_API_KEY: API, AGENTRUN_WORKSPACE_DISK_DELETE_AGENT_FOLDERS: "1" },
+    control: { baseUrl: control.baseUrl, fetch: control.fetch, makeDisk: () => disk } });
+  const remove = () => agent ? removing.removeAgentFolder("one", { diskId }) : removing.removeRunFolder("one", "run", { diskId }, "workspace");
+  await store.settings.put("archil.server-files." + diskId, { owned: true });
+  const release = disk.delegate("server/" + folder);
+  await assert.rejects(remove(), { code: "upstream_failed" });
+  release();
+  await remove();
+  assert.equal(disk.files.has(name), false);
+  assert.equal(disk.files.has("server/" + name), false);
+});
+
+for (const kind of ["run", "agent", "learning"]) test("What the server keeps for an agent lies in a folder of its own.", async t => {
+  const { store, control } = await setup(t);
+  const disk = new FakeArchilDisk(), diskId = "dsk-1111111111111111";
+  const routes = createArchilRoutes({ store, sealKey: Buffer.alloc(32), env: { ARCHIL_API_KEY: API, AGENTRUN_WORKSPACE_DISK_DELETE_AGENT_FOLDERS: "1" },
+    control: { baseUrl: control.baseUrl, fetch: control.fetch, makeDisk: () => disk } });
+  const dir = agentFolderKey("one");
+  const mine = "server/" + dir + "/" + ({ run: "runs/run/recordings/file", agent: "left/file", learning: "learning.exec-out/file" })[kind];
+  await disk.putObject(mine, Buffer.from("mine"));
+  if (kind === "agent") await store.settings.put("archil.server-files." + diskId, { owner: "attempt" });
+  const before = disk.calls.length;
+  if (kind === "agent") await routes.removeAgentFolder("one", { diskId });
+  else await routes.removeRunFolder("one", "run", { diskId }, kind === "learning" ? "launch" : "agent");
+  assert.equal(text(disk, mine), "mine");
+  assert.ok(!disk.calls.slice(before).some(c => (c.key ?? c.prefix)?.startsWith("server/")));
+});
+
+for (const regional of [true, false]) test("What the server keeps for an agent lies in a folder of its own.", async t => {
+  const { store, control, disks, routes } = await setup(t);
+  const { disk_id: diskId } = (await routes.ensureWorkspaceDisk("team", ["one"])).workspace_disk;
+  const disk = disks.get(diskId), dir = agentFolderKey("one");
+  const removing = createArchilRoutes({ store, sealKey: Buffer.alloc(32),
+    env: { ARCHIL_API_KEY: API, ...(regional ? { AGENTRUN_ARCHIL_PLACEMENT: "agent=aws-us-east-1" } : {}) },
+    control: { baseUrl: control.baseUrl, fetch: control.fetch, makeDisk: () => disk } });
+  const names = ["source-snapshots/file", "source-snapshots.sync.json", "workspace.exec-out/file", "learning.exec-out/file", "learning/file"];
+  for (const name of names) await disk.putObject(dir + "/" + name, Buffer.from("mine"));
+  await disk.putObject(dir + "/runs/run/work/file", Buffer.from("work"));
+  await removing.removeRunFolder("one", "run", { diskId }, "launch", true);
+  assert.equal(disk.files.has(dir + "/runs/run/work/file"), false);
+  for (const name of names) assert.equal(text(disk, dir + "/" + name), "mine");
+});
+
+for (const agent of [false, true]) test(`A removed ${agent ? "agent" : "run"} folder leaves nothing the server keeps for it.`, async t => {
+  const { store, control } = await setup(t);
+  const disk = new FakeArchilDisk(), diskId = "dsk-1111111111111111";
+  const routes = createArchilRoutes({ store, sealKey: Buffer.alloc(32),
+    env: { ARCHIL_API_KEY: API, AGENTRUN_ARCHIL_PLACEMENT: "agent=" + REGION, AGENTRUN_WORKSPACE_DISK_DELETE_AGENT_FOLDERS: "1" },
+    control: { baseUrl: control.baseUrl, fetch: control.fetch, makeDisk: () => disk } });
+  const folder = agentFolderKey("one");
+  const name = folder + (agent ? "/home.sync.json" : "/runs/run/sync.json");
+  const learning = folder + "/learning/notes";
+  const spill = "server/" + folder + "/learning.exec-out/out";
+  await disk.putObject(name, Buffer.from("{}"));
+  if (!agent) await disk.putObject(learning, Buffer.from("keep"));
+  const drop = disk.deleteObject.bind(disk);
+  let marked = false;
+  disk.deleteObject = async key => {
+    if (key === name) {
+      await store.runs.diskStep(diskId, "move", "begin", 60_000);
+      await store.runs.diskStep(diskId, "move", "own");
+      await disk.putObject("server/" + name, disk.files.get(name));
+      if (!agent) await disk.putObject(spill, Buffer.from("output"));
+      await store.runs.diskStep(diskId, "move", "switch");
+      marked = true;
+    }
+    await drop(key);
+  };
+  if (agent) await routes.removeAgentFolder("one", { diskId, region: REGION });
+  else await routes.removeRunFolder("one", "run", { diskId, region: REGION }, "launch");
+  assert.ok(marked);
+  assert.equal(disk.files.has(name), false);
+  assert.equal(disk.files.has("server/" + name), false);
+  if (!agent) {
+    assert.equal(disk.files.has(spill), false);
+    assert.equal(text(disk, learning), "keep");
+  }
+});

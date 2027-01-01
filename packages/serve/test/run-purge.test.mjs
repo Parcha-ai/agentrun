@@ -624,21 +624,26 @@ for (const pinned of [false, true]) {
   });
 }
 
-for (const [pane, placement] of [[false, false], [false, true], [true, true]]) {
+for (const [pane, placement, workspace] of [[false, false, false], [false, false, true], [false, true, true], [true, true, true]]) {
   const label = pane ? "a pane" : "a non-pane run naming the workspace disk";
-  test(`deleting ${label} ${placement ? "with placement keeps shared files" : "without placement removes legacy learning and empty folders"}`, async (t) => {
+  test(placement ? `deleting ${label} with placement keeps shared files` : "What the server keeps for an agent lies in a folder of its own.", async (t) => {
     const region = "aws-us-east-1";
     const workspaceKey = "fake-workspace-key";
     withEnv(t, { AGENTRUN_ARCHIL_REGION: region, ARCHIL_API_KEY: workspaceKey,
       ...(pane ? { AGENTRUN_EXPERIMENTAL_CODEX_TUI: "1" } : {}),
       ...(placement ? { AGENTRUN_ARCHIL_PLACEMENT: `workspace=${region}` } : {}),
     }, ["AGENTRUN_EXPERIMENTAL_CODEX_TUI", "AGENTRUN_ARCHIL_PLACEMENT", ...Object.getOwnPropertyNames(process.env).filter(name => name.startsWith("ARCHIL_API_KEY_"))]);
-    const control = archilControlFetch({ region, strict: true });
+    // Without placement a caller's own disk still gets the legacy cleanup.
+    // The same launch naming a workspace disk must preserve the shared files.
     const disk = new FakeArchilDisk();
+    const control = archilControlFetch({ region, strict: true, disks: workspace ? [] : [{ id: disk.id }] });
     const { api, store } = await serve(t, { runner: false, archilControl: { fetch: control.fetch, makeDisk: () => disk } });
-    const setup = await api("POST", "/workspace/disk");
-    assert.equal(setup.status, 200, JSON.stringify(setup.body));
-    const diskId = setup.body.workspace_disk.disk_id;
+    let diskId = disk.id;
+    if (workspace) {
+      const setup = await api("POST", "/workspace/disk");
+      assert.equal(setup.status, 200, JSON.stringify(setup.body));
+      diskId = setup.body.workspace_disk.disk_id;
+    }
     for (const id of ["notes", "empty"]) {
       assert.equal((await api("POST", "/agents", agent(id, { computer: { kind: "sandbox", provider: "archil" } }))).status, 201);
       const dir = `agents/${agentDirOf(id)}`;
@@ -656,11 +661,11 @@ for (const [pane, placement] of [[false, false], [false, true], [true, true]]) {
       assert.equal(gone.status, 204, JSON.stringify(gone.body));
       assert.equal(disk.files.has(work), false, "the deleted run's files are gone");
       for (const path of paths) {
-        if (placement || path === "workspace/report.md") assert.equal(Buffer.from(disk.files.get(`${dir}/${path}`)).toString(), "keep", path);
+        if (workspace || path === "workspace/report.md") assert.equal(Buffer.from(disk.files.get(`${dir}/${path}`)).toString(), "keep", path);
         else assert.equal(disk.files.has(`${dir}/${path}`), false, path);
       }
-      assert.equal(disk.dirs.has(`${dir}/runs`), placement);
-      assert.equal(disk.dirs.has(dir), placement || id === "notes");
+      assert.equal(disk.dirs.has(`${dir}/runs`), workspace);
+      assert.equal(disk.dirs.has(dir), workspace || id === "notes");
       assert.deepEqual(launched, {
         disk_id: diskId, kind: pane ? "workspace" : "launch", ...(placement ? { region } : {}),
       });

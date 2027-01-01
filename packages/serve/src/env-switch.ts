@@ -62,6 +62,38 @@ export const RUN_WAKES_ENV = "AGENTRUN_RUN_WAKES";
  *  hears of its workers by its wake. */
 export const RUN_TEAMS_ENV = "AGENTRUN_RUN_TEAMS";
 
+/** How many workers one run may have open at once, and how many it may start in all (team.ts): the server's two numbers,
+ *  which a run keeps as it started with them (RunLaunch.teamBounds). */
+export const TEAM_OPEN_ENV = "AGENTRUN_TEAM_OPEN";
+export const TEAM_STARTS_ENV = "AGENTRUN_TEAM_STARTS";
+export type TeamBounds = { readonly open: number; readonly starts: number };
+/** The numbers where the server sets none, and the most it may set. */
+export const TEAM_USUAL: TeamBounds = { open: 5, starts: 20 };
+export const TEAM_TOPS: TeamBounds = { open: 30, starts: 60 };
+
+/** `value` as one of the two numbers: a whole number from 1 to `top`, else undefined. */
+export const teamBound = (value: unknown, top: number): number | undefined => (Number.isInteger(value) && (value as number) >= 1 && (value as number) <= top ? (value as number) : undefined);
+
+function teamBoundFrom(value: string | undefined, name: string, usual: number, top: number): number {
+  const given = value?.trim() ?? "";
+  if (given === "") return usual;
+  const bound = /^\d+$/.test(given) ? teamBound(Number(given), top) : undefined;
+  if (bound !== undefined) return bound;
+  // Once a value: the tool list reads the setting each time it is asked for.
+  if (!warned.has(`${name}=${given}`)) {
+    warned.add(`${name}=${given}`);
+    process.stderr.write(`at=${new Date().toISOString()} event=team_setting level=warn setting=${name} min=1 max=${top} using=${usual} reason=invalid meaning="a whole number from 1 to ${top}"\n`);
+  }
+  return usual;
+}
+
+/** The two numbers as `env` sets them: unset or empty, the usual one; any other value, the usual one and one line that
+ *  says so. */
+export const teamBoundsFrom = (env: NodeJS.ProcessEnv): TeamBounds => ({
+  open: teamBoundFrom(env[TEAM_OPEN_ENV], TEAM_OPEN_ENV, TEAM_USUAL.open, TEAM_TOPS.open),
+  starts: teamBoundFrom(env[TEAM_STARTS_ENV], TEAM_STARTS_ENV, TEAM_USUAL.starts, TEAM_TOPS.starts),
+});
+
 /** A runner that stops hands a run's computer that dials this server to the run's next runner (dial-handover.ts). On only
  *  when every runner of the store is of a build that knows it; with an earlier one the run goes on on a new computer, as
  *  it does with this off. */
@@ -74,12 +106,18 @@ export const EXISTING_COMPUTER_TOKENS_ENV = "AGENTRUN_EXISTING_COMPUTER_TOKENS";
  *  server and every runner of the store is of a build that knows it: an earlier one knows no such computer and refuses it. */
 export const OWNED_COMPUTERS_ENV = "AGENTRUN_OWNED_COMPUTERS";
 
-/** A run's sandbox stays for ten minutes past the end of a turn whose last save failed, for its next message
- *  (workspace/computer-kept.ts noteUnsaved). Off, it goes with the run's end. */
 export const KEEP_UNSAVED_ENV = "AGENTRUN_KEEP_UNSAVED_FILES";
+/** A run works on its agent's one folder (workspace/run-places.ts), read by the server at the run's start. */
+export const ONE_FILE_SYSTEM_ENV = "AGENTRUN_ONE_FILE_SYSTEM";
+
+/** Each sub-agent of a Codex or Claude Code run browses in a tab of its own (tools.ts browserTool), read on the runner. */
+export const BROWSER_CHILD_TABS_ENV = "AGENTRUN_BROWSER_CHILD_TABS";
+
+export const KEEP_ENV = "AGENTRUN_KEEP";
 
 /** What each setting means on, and off where off needs saying: the words a refused value answers. */
 const SWITCHES = {
+  [KEEP_ENV]: ["let a run keep its second computer between commands"],
   AGENTRUN_TOOL_ADMISSION_V1: ["allow tool admission when ready"],
   AGENTRUN_LIVE_USAGE_V1: ["allow live usage when ready"],
   AGENTRUN_TURN_BUDGET_V1: ["allow turn budgets when ready"],
@@ -93,7 +131,9 @@ const SWITCHES = {
   [RUN_TEAMS_ENV]: ["a run of an agent that lists agents starts and leads runs of them; needs AGENTRUN_RUN_WAKES"],
   [DIAL_HANDOVER_ENV]: ["a run's next runner takes over its computer that dials this server when its runner stops", "the run goes on on a new computer"],
   [OWNED_COMPUTERS_ENV]: ["a person pairs a computer of their own, for what they start alone; only when every server and runner of the store is new", "none is paired, dials in or runs anything; those paired stay in the store until their backend removes them"],
-  [KEEP_UNSAVED_ENV]: ["a run whose folder's last save failed keeps its sandbox ten minutes for its next message", "that sandbox goes with the run's end"],
+  [ONE_FILE_SYSTEM_ENV]: ["a new run starts in its agent's folder, with a folder of its own in it", "a new run starts in its own folder"],
+  [KEEP_UNSAVED_ENV]: ["a run whose folder's last save failed keeps its sandbox until its files are saved, ten minutes at most", "that sandbox goes with the run's end"],
+  [BROWSER_CHILD_TABS_ENV]: ["each sub-agent of a Codex or Claude Code run browses in a tab of its own", "they share the run's one tab"],
   [WORKSPACE_MCP_PUBLIC_HTTPS_ENV]: ["a workspace saves a per_run MCP server at any public https origin", "at the operator's MCP origins alone"],
 } as const satisfies Record<string, readonly [string, string?]>;
 
@@ -169,11 +209,31 @@ export function dialHandover(env: NodeJS.ProcessEnv): boolean {
   }
 }
 
+/** Whether a run started here works on its agent's one folder (AGENTRUN_ONE_FILE_SYSTEM on; workspace/run-places.ts). The
+ *  run keeps the answer for its life. The CLI refuses any other value at start; one met later reads as off. */
+export function oneFileSystemOn(env: NodeJS.ProcessEnv): boolean {
+  try {
+    return switchFrom(ONE_FILE_SYSTEM_ENV, env);
+  } catch {
+    return false;
+  }
+}
+
 /** Whether a run's sandbox is kept for files its last save left (AGENTRUN_KEEP_UNSAVED_FILES on). The CLI refuses any other
  *  value at start; one met later reads as off. */
 export function keepsUnsaved(env: NodeJS.ProcessEnv): boolean {
   try {
     return switchFrom(KEEP_UNSAVED_ENV, env);
+  } catch {
+    return false;
+  }
+}
+
+/** Whether a sub-agent of a Codex or Claude Code run browses in a tab of its own (AGENTRUN_BROWSER_CHILD_TABS on). The CLI
+ *  refuses any other value at start; one met later reads as off. */
+export function browserChildTabs(env: NodeJS.ProcessEnv): boolean {
+  try {
+    return switchFrom(BROWSER_CHILD_TABS_ENV, env);
   } catch {
     return false;
   }

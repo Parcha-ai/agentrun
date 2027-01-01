@@ -4,6 +4,7 @@
 // nothing here: a run's runner binds them from its workspace's registry (workspace/run-tools.ts), each call made on the
 // run's folder or its computer. `bash` and the background tools may be named only by an agent whose place is a box
 // (runnable.ts).
+import type { TeamBounds } from "./env-switch.js";
 import { adapterBinds, blurbOf } from "./tool-list.js";
 import { EMAIL_DESCRIPTIONS, EMAIL_DRAFT, EMAIL_FILE, EMAIL_READ, EMAIL_SEARCH, EMAIL_SEND, fileSummary, sendSummary } from "./email/names.js";
 // The email tools' timeline lines (registerLabel), registered as this module loads.
@@ -11,13 +12,13 @@ import "./email/labels.js";
 import { CALENDAR_EVENTS, CALENDAR_SUMMARY } from "./calendar/names.js";
 // calendar_events' timeline line (registerLabel), registered as this module loads.
 import "./calendar/labels.js";
-import { RUN_WAKES_ENV, runTeams, runWakes } from "./env-switch.js";
-import { ASK_WITH_WAKE, WAKE_SUMMARY, WAKE_TOOL } from "./wake-names.js";
+import { browserChildTabs, RUN_WAKES_ENV, runTeams, runWakes, teamBoundsFrom } from "./env-switch.js";
+import { askWithWake, WAKE_SUMMARY, WAKE_TOOL } from "./wake-names.js";
 import "./wake-label.js";
 import "./team-label.js";
 import "./offload-label.js";
 import { OFFLOAD_ENV, OFFLOAD_SUMMARY, OFFLOAD_TOOL, offloadOn } from "./offload-names.js";
-import { RUN_TEAMS_ENV, TEAM_SUMMARY, TEAM_TOOL } from "./team.js";
+import { RUN_TEAMS_ENV, TEAM_SUMMARY, TEAM_TOOL, teamSummary } from "./team.js";
 import { mcpNameOf } from "./tool-names.js";
 import type { TSchema } from "typebox";
 import { isUtf8 } from "node:buffer";
@@ -26,7 +27,7 @@ import { pathToFileURL } from "node:url";
 import { defineExtension, defineTask, defineTool, type Extension, GenerationTask, type Harness, hook, hookTask, ROOT_CONVERSATION_ID, ToolResultEntry, type ToolRegistration, type Tx } from "@earendil-works/pi-durable";
 import type { Revision } from "./agent-rows.js";
 import { registerTurnEnding, webCut } from "./timeline/index.js";
-import { isWorkspaceError, localWorkspace, workspaceErrorWords, type Workspace } from "./workspace/index.js";
+import { isWorkspaceError, localWorkspace, toldPath, workspaceErrorWords, type Workspace } from "./workspace/index.js";
 import type { PlaneBrowsers } from "./runner/plane-browser.js";
 import type { ClaimBrowser } from "./workspace/resolve-computer.js";
 import { HTML_READ_CHARS, PAGE_MAX_BYTES, TEXT_CAP } from "@parcha/agentrun-web/server";
@@ -39,7 +40,7 @@ import type { DownloadsWorkspace } from "@parcha/pi-browser";
 import { type Complete, LLM_INPUT_SCHEMA, LLM_OUTPUT_SCHEMA, LLM_TOOL } from "./llm.js";
 import { DOCUMENTS_ENV, PDF_PAGES_INPUT_SCHEMA, PDF_PAGES_OUTPUT_SCHEMA, PDF_PAGES_TOOL, pdfPages } from "./pdf-pages.js";
 import { FAUX_ENV, workflowNodes } from "./model.js";
-import { bookedIn, booking, type Ledger, type PaidBooking, type PaidCallRefused } from "./paid-calls.js";
+import { bookedIn, booking, callConversation, type Ledger, type PaidBooking, type PaidCallRefused } from "./paid-calls.js";
 import type { Refusal } from "@parcha/agentrun-kernel";
 import { BACKGROUND_LOG_BYTES, BACKGROUND_MAX, BACKGROUND_PAGE_BYTES, hostToolDefs, type ShellPlace } from "@parcha/agentrun-kernel/kernel";
 import { browserPrice, browserSpend } from "./browser-cost.js";
@@ -97,7 +98,7 @@ const ASK_ONCE = "Nobody was asked: this run can't follow where the person is. A
 
 const asksLive = (input: unknown, kinds: readonly Offer[]): boolean =>
   questionsOf({ questions: (input as { questions?: unknown } | null)?.questions }, undefined, [...kinds, LIVE]).some((q) => q.live);
-const askTool = (offers: readonly Offer[], once = false) => {
+const askTool = (offers: readonly Offer[], once = false, folder?: string) => {
   // The agent writes `wants` alone: what the person is told beside it is the server's to say, where it serves the question.
   const kinds = offers.filter((offer) => offer !== TOLD);
   return defineTool({
@@ -119,7 +120,7 @@ const askTool = (offers: readonly Offer[], once = false) => {
     if (wrong) return forModel(wrong, { isError: true });
     // With a wake standing the run sleeps rather than wait: the question is not asked, and as a failed call ends no turn.
     // Where that can't be read just now, it is asked.
-    if (await held()?.wakeStands().catch(() => false)) return forModel(ASK_WITH_WAKE, { isError: true });
+    if (await held()?.wakeStands().catch(() => false)) return forModel(askWithWake(folder), { isError: true });
     // Fits `questions` too, as the details keep them.
     const question = askedWords(input, questions)!;
     if (input.questions !== undefined) {
@@ -133,10 +134,11 @@ export const askPerson = askTool([]);
 /** ask_person, on a run whose questions may want `offers` from the person's device: the one tool where there are none.
  *  `follows` false: its launch may offer to follow the person, and here nobody could read where they are (a harness that
  *  can't be given that, cli-run-spec.ts; a runner not told that its server offers it). Then no question can ask for it, and
- *  one that does all the same is not asked. */
-export const askPersonWith = (offers: readonly Offer[], follows = true) => {
+ *  one that does all the same is not asked. `folder`: the run's own, where it sees its whole workspace
+ *  (ToolHost.places). */
+export const askPersonWith = (offers: readonly Offer[], follows = true, folder?: string) => {
   const kinds = follows ? offers : offers.filter((offer) => offer !== LIVE);
-  return offers.length ? askTool(kinds, kinds.length < offers.length) : askPerson;
+  return offers.length || folder !== undefined ? askTool(kinds, kinds.length < offers.length, folder) : askPerson;
 };
 // ask_person ends its turn (control.terminate), so the run waits on the person after it. Registered here, where the tool
 // is defined, so every reader of it agrees: the view reads a question row by this (run-view withAsks), and the runner's
@@ -151,9 +153,9 @@ const EndAfterQuestion = defineTask<Record<string, never>, { phase: "end" }, { t
   abort: async (_task, runtime, context) => void (await runtime.commit(() => ({ status: "terminal", outcome: { status: "aborted" } }), context)),
 });
 /** ask_person on pi: the tool, and the turn's end after a round that holds an answered one, beside whatever other calls. */
-const askExtension = (offers: readonly Offer[], follows?: boolean): Extension => defineExtension({
+const askExtension = (offers: readonly Offer[], follows?: boolean, folder?: string): Extension => defineExtension({
   name: "ask_person",
-  tools: [askPersonWith(offers, follows)],
+  tools: [askPersonWith(offers, follows, folder)],
   tasks: [EndAfterQuestion],
   hooks: [hook(GenerationTask, {
     afterTools: async (_assistant, results, api, context) => {
@@ -166,7 +168,7 @@ const askExtension = (offers: readonly Offer[], follows?: boolean): Extension =>
   })],
 });
 export const askPersonExtension = askExtension([]);
-export const askPersonExtensionWith = (offers: readonly Offer[], follows?: boolean): Extension => (offers.length ? askExtension(offers, follows) : askPersonExtension);
+export const askPersonExtensionWith = (offers: readonly Offer[], follows?: boolean, folder?: string): Extension => (offers.length || folder !== undefined ? askExtension(offers, follows, folder) : askPersonExtension);
 
 /** Where a run's tools are bound: the run, by its id, its folder and the folder its tools work in. */
 export type RunWhere = { readonly ref: { readonly id: string }; readonly root: string; readonly work: string };
@@ -176,6 +178,9 @@ export type ToolHost = {
   falDelivery?: import("./runner/fal-delivery.js").FalDelivery;
   falWorkspace?: () => Promise<string | undefined>;
   where: RunWhere;
+  /** The run starts in its agent's folder: that folder and the run's own, by their names in its computer
+   *  (workspace/run-places.ts). Absent: the run's folder is where it starts. */
+  places?: import("./workspace/run-places.js").RunPlaces;
   /** The run's environment: the server's, without the server's token. */
   env: NodeJS.ProcessEnv;
   /** Installs an extension in the run's registry, before the run opens. */
@@ -189,6 +194,13 @@ export type ToolHost = {
   /** Runs when the run's process stops waiting on beforeRelease (its bound passed), while the Harness is still open: what
    *  a binding books of the time it knows so far, for what its release has not let go yet. Absent: none is asked. */
   releaseCut?(book: (harness: Harness) => void | Promise<void>): void;
+  /** Runs when a sub-agent the run's harness started has finished its work (adapter-loop HostLifecycle.childEnded), by
+   *  the harness's id for it, the one its calls are booked under (paid-calls.ts callConversation): what a binding holds for
+   *  that sub-agent alone is let go. Absent: the run has no such sub-agents to hear of. */
+  childEnded?(ended: (harness: Harness, child: string) => void | Promise<void>): void;
+  /** Runs when such a sub-agent works (adapter-loop HostLifecycle.childBegan), first or again after it ended: what a
+   *  binding was still to let go of at its end is kept. */
+  childBegan?(began: (harness: Harness, child: string) => void): void;
   /** On the runner: asked when the run's turn ends on its question to the person (ask_person, call `callId`), before the
    *  run parks. A binding that keeps something open the person may still use while they answer holds the person's time for
    *  it and answers a hold, and the run waits in its claim instead (adapter-loop.ts HostLifecycle.personWait); `lapsed`
@@ -216,6 +228,8 @@ export type ToolHost = {
   /** The trigger that started the run, and its source's kind (run-launch.ts trigger, inputOrigin): an email's run reads
    *  its thread alone (email/tools.ts). Absent: a person's run, or one no trigger started. */
   startedBy?: { readonly trigger: { readonly id: string; readonly firing_key: string; readonly attrs?: Readonly<Record<string, string>> }; readonly source: string };
+  /** The team's numbers the run started with (RunLaunch.teamBounds), which team's text says. Absent: the usual ones. */
+  teamBounds?: TeamBounds;
   /** The agent's own tool settings (its revision's tool_settings), as its gate reads them: an email read tool's `scope`. */
   toolSettings?: unknown;
   /** The claim this run is held under: the live-viewer rows are written under it (its epoch fences them), and the run's
@@ -307,6 +321,8 @@ export type ToolEntry = {
   readonly off?: (env: NodeJS.ProcessEnv) => string | undefined;
   /** One line, for capabilities. */
   summary: string;
+  /** `summary` under the server's `env`, where its words hold a number the server sets (team's). */
+  summaryOf?(env: NodeJS.ProcessEnv): string;
   /** The same line for a caller who can't change this server's keys (capability-words.ts), where `summary` names a
    *  variable or an address: what the tool does, with no word of how the server is set up. */
   callerSummary?: string;
@@ -487,6 +503,7 @@ export const downloadsInto = (work: Workspace): DownloadsWorkspace | undefined =
     write: (path, data) => work.write(path, data),
     writeNew,
     remove: (path, options) => work.remove(path, options),
+    ...(work.at === undefined ? {} : { at: work.at }),
   };
 };
 
@@ -495,10 +512,12 @@ export const downloadsInto = (work: Workspace): DownloadsWorkspace | undefined =
  *  folder is ever read; a file must be a regular one of at most `maxBytes`. `mime` names its media type by its name.
  *  `write` is where a browser screenshot's save_as goes: the Workspace's own write, the one the agent's write tool makes
  *  (pi-env.ts writeFile), refusing a path that would leave the folder as that tool is refused, its folders made and a
- *  file already there replaced. */
+ *  file already there replaced. Where the model reaches the Workspace by an absolute path (Workspace.at), a file is
+ *  chosen by that path too, and a saved one is told by it. */
 export const uploadsFrom = (work: Workspace, maxBytes: number, mime: (name: string) => string) => ({
-  async resolve(rel: string): Promise<{ bytes: Uint8Array; name: string; mime: string } | { refused: string }> {
-    if (typeof rel !== "string" || !rel.trim()) return { refused: "path must name a file in the workspace" };
+  async resolve(given: string): Promise<{ bytes: Uint8Array; name: string; mime: string } | { refused: string }> {
+    if (typeof given !== "string" || !given.trim()) return { refused: "path must name a file in the workspace" };
+    const rel = work.at !== undefined && given.startsWith(`${work.at}/`) ? given.slice(work.at.length + 1) : given;
     const refusal = (error: unknown) => (isWorkspaceError(error, "ESCAPE") ? `${rel} resolves outside the workspace` : isWorkspaceError(error, "NOT_FOUND") ? `no file at ${rel} in the workspace` : `${rel} cannot be opened`);
     try {
       const info = await work.stat(rel);
@@ -519,7 +538,7 @@ export const uploadsFrom = (work: Workspace, maxBytes: number, mime: (name: stri
     if (typeof rel !== "string" || !rel.trim()) return { refused: "path must name a file in the workspace" };
     try {
       await work.write(rel, bytes);
-      return { path: rel };
+      return { path: toldPath(work, rel) };
     } catch (error) {
       // A refusal's own words name the path relative to the folder; an unavailable folder's may name it on this machine.
       const said = isWorkspaceError(error, "REFUSED") || isWorkspaceError(error, "EXISTS") || isWorkspaceError(error, "NOT_FOUND") ? `: ${(error as Error).message}` : "";
@@ -663,7 +682,7 @@ const browserTool: ToolEntry = {
   // grant costs nothing.
   byDefault: true,
   bind: async (host) => {
-    const [{ BACKGROUND_CONTEXT: context }, { createBrowserExtension }, { DEFAULT_BROWSER_POLICY, BrowserFailureError, browserFailure, MAX_UPLOAD_BYTES, uploadMime }, { createDrivingGates, createLiveView, liveViewProvider }, live, person, { claimBrowserProvider, closeHeldSockets, openPlaneBrowser, planeBrowser, planeComputer, raceReleasedSessions, releaseUnheldBrowsers }, { cdpDriver }] = await Promise.all([
+    const [{ BACKGROUND_CONTEXT: context, withAbortSignal }, { createBrowserExtension }, { DEFAULT_BROWSER_POLICY, BrowserFailureError, browserFailure, MAX_UPLOAD_BYTES, uploadMime }, { createDrivingGates, createLiveView, liveViewProvider }, live, person, { claimBrowserProvider, closeHeldSockets, openPlaneBrowser, planeBrowser, planeComputer, raceReleasedSessions, releaseUnheldBrowsers }, { cdpDriver }] = await Promise.all([
       import("@earendil-works/chord/context"),
       import("@parcha/pi-browser/durable"),
       import("@parcha/pi-browser"),
@@ -895,9 +914,14 @@ const browserTool: ToolEntry = {
       record: (send) => (opened ? opened.commit((tx) => recordSend(tx, send), context).then(() => undefined) : Promise.reject(new Error("the run's journal is not open"))),
       log: runLog,
     });
+    const childTabs = browserChildTabs(host.env);
     const browser = createBrowserExtension({ provider, decisions: {
       guardRead: (page, signal) => webOf(host.env).guardRead(page, signal),
-    }, driver: parts.driver as never, evidence: evidenceIn(work) as never, ...files, gates, handoff: hands.handoff, onSession: onSessions as never, signIns: kept !== undefined, beforeCreate: spend.opening, redact: { values: heldHere, page: host.redact }, prices: { sessionUsdPerHour: price.usdPerHour, sessionMinimumS: price.minimumS }, onCharge: spend.onCharge, onRaceReleased: raceReleased, sends: sends.meter });
+    }, driver: parts.driver as never, evidence: evidenceIn(work) as never, ...files, gates, handoff: hands.handoff, onSession: onSessions as never, signIns: kept !== undefined, beforeCreate: spend.opening, redact: { values: heldHere, page: host.redact }, prices: { sessionUsdPerHour: price.usdPerHour, sessionMinimumS: price.minimumS }, onCharge: spend.onCharge, onRaceReleased: raceReleased, sends: sends.meter,
+      // A Codex or Claude Code sub-agent's calls run on the root conversation, so its session: each is told apart by the
+      // sub-agent its booking names, and browses in a tab of its own. pi's own sub-agents have conversations of their own.
+      // Without `caller` they share the one tab.
+      ...(childTabs ? { caller: () => callConversation() } : {}) });
     // On the runner, every answer the browser's tools give passes the run's one redactor inside the call, so what pi stores
     // (its result record) and what the model reads hold no value the runner or the claim holds.
     const tools = (browser.tools as unknown as ToolRegistration[]).map(spend.capped).map((tool) => answersCutInside(tool, host.redact));
@@ -1041,6 +1065,23 @@ const browserTool: ToolEntry = {
         if ("browser" in made) await closeHeldSockets(made.browser);
       }
     });
+    if (childTabs) {
+      // A sub-agent that has done its work leaves no tab behind it in the run's browser. One written to again before its
+      // end was carried out (a person's hands were on the browser) keeps it.
+      const ends = new Map<string, AbortController>();
+      host.childBegan?.((_harness, child) => {
+        ends.get(child)?.abort();
+        ends.delete(child);
+      });
+      host.childEnded?.(async (harness, child) => {
+        if (refused) return;
+        // Before the first await, so new work heard of from here on calls this end off.
+        const end = new AbortController();
+        ends.set(child, end);
+        const root = await harness.conversation(ROOT_CONVERSATION_ID, context);
+        if (root) await browser.endCaller(root, child, withAbortSignal(end.signal, context)).catch((error: unknown) => runLog(`a sub-agent's browser tab could not be closed: ${error instanceof Error ? error.message : String(error)}`));
+      });
+    }
     // The release did not finish within its bound (a vendor's release that does not answer): each session still open is
     // charged through now, its watermark moved with the charge, so the release's own charge, when it lands (here, or at
     // the next claim, whose reopen books it), bills only the time after. The session's reserve stays held until then.
@@ -1085,7 +1126,7 @@ export const TOOLS: Readonly<Record<string, ToolEntry>> = Object.freeze({
     summary: "Ask the person who started the run; the turn ends until a message answers.",
     needs: [],
     nodes: false,
-    bind: async (host) => installTool(host, "person", askPerson as ToolRegistration),
+    bind: async (host) => installTool(host, "person", askPersonWith([], true, host.places?.run) as ToolRegistration),
   },
   // web_fetch and web_search, like the browser, are on for every agentic run unless its agent denies them (default-tools.ts):
   // each paid call books on the run's ledger as a named grant's does, and a run that never reads the web spends nothing.
@@ -1156,6 +1197,7 @@ export const TOOLS: Readonly<Record<string, ToolEntry>> = Object.freeze({
   // A lead's workers, and a worker's half (team-tool.ts); offered where AGENTRUN_RUN_TEAMS is on.
   [TEAM_TOOL]: {
     summary: TEAM_SUMMARY,
+    summaryOf: (env) => teamSummary(teamBoundsFrom(env)),
     needs: [],
     off: (env) => (runTeams(env) ? undefined : `Needs ${RUN_TEAMS_ENV}=1 and ${RUN_WAKES_ENV}=1 on the server`),
     nodes: false,
@@ -1340,7 +1382,7 @@ export const toolsView = (env: NodeJS.ProcessEnv, settings: ToolSettingsMap = {}
     // Unavailable says why: a sandbox-only tool no box here can run, why none can (`noBox`); on a tool a user picks a
     // provider for, the resolutions' own words (`web_search is turned off in settings`); else the variables it needs.
     const reason = available ? undefined : off ?? refusal ?? boxless ?? (plane ? [...new Set(Object.values(plane).filter(isUnavailable).map(whyUnavailable))].join("; ") : `Needs ${needsWords(entry, missing)}`);
-    return { name, summary: entry.summary, ...(blurbOf(name) ? { blurb: blurbOf(name) } : {}), nodes: entry.nodes, calls: entry.effect !== undefined, effect: builtInEffect(name), ...(entry.outputSchema ? { output_schema: entry.outputSchema } : {}), ...(entry.inputSchema ? { input_schema: entry.inputSchema } : {}), ...(entry.callOnly ? { call_only: true } : {}), ...(entry.sandboxOnly ? { sandbox_only: true } : {}), ...(entry.runnerOnly ? { runner_only: true } : {}), ...(entry.byDefault ? { by_default: true } : {}), available, ...(reason ? { reason } : {}), ...(missing.length ? { missing } : {}), harnesses: adapterBinds(name) ? [...everyHarness] : [...generalSpec], ...serverGate(name, settings), ...(plane ? { providers: [...PROVIDERS[name as Pickable]], provider: picked[name as Pickable].provider, default_provider: PROVIDERS[name as Pickable][0], resolves: plane, why: view!.why } : {}) };
+    return { name, summary: entry.summaryOf?.(env) ?? entry.summary, ...(blurbOf(name) ? { blurb: blurbOf(name) } : {}), nodes: entry.nodes, calls: entry.effect !== undefined, effect: builtInEffect(name), ...(entry.outputSchema ? { output_schema: entry.outputSchema } : {}), ...(entry.inputSchema ? { input_schema: entry.inputSchema } : {}), ...(entry.callOnly ? { call_only: true } : {}), ...(entry.sandboxOnly ? { sandbox_only: true } : {}), ...(entry.runnerOnly ? { runner_only: true } : {}), ...(entry.byDefault ? { by_default: true } : {}), available, ...(reason ? { reason } : {}), ...(missing.length ? { missing } : {}), harnesses: adapterBinds(name) ? [...everyHarness] : [...generalSpec], ...serverGate(name, settings), ...(plane ? { providers: [...PROVIDERS[name as Pickable]], provider: picked[name as Pickable].provider, default_provider: PROVIDERS[name as Pickable][0], resolves: plane, why: view!.why } : {}) };
   });
   // The host tools over a run's own tools (META_TOOLS): not in the table, never granted or named by a node (`meta`), listed
   // so the owner sees them and their setting (allow or deny; a deny is not offered at all).

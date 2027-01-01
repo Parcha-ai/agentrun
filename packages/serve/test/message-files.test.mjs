@@ -9,6 +9,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { FakeArchilDisk } from "./fixtures/archil-fake.mjs";
 import { notedRequests, REQUESTS_ENV } from "./fixtures/faux-requests.mjs";
 import { fauxTable } from "./fixtures/faux-table.mjs";
@@ -24,6 +25,7 @@ const { MAX_FILES_PER_RUN, Uploads, uploadTestHooks } = await import("../dist/up
 const { messageFileIds, placeMessageFiles, runnerMessageFiles } = await import("../dist/runner/message-files.js");
 const { workspaceAt } = await import("../dist/workspace/index.js");
 const { createAdapterLoop } = await import("../dist/runner/adapter-loop.js");
+const { journalEntries } = await import("../dist/runner/journal-reader.js");
 const { traceOf } = await import("../dist/runner/learning-end.js");
 const { sendCommand } = await import("../dist/runner/commands.js");
 const { startRunner } = await import("../dist/runner/runner.js");
@@ -476,7 +478,7 @@ async function heldTurn(t, id, more = {}) {
   const runId = (await api("POST", `/agents/${id}/runs`, { input: { content: ask } })).body.run_id;
   for (const end = Date.now() + 30_000; !notedRequests(noted).length; await new Promise((resolve) => setTimeout(resolve, 20))) assert.ok(Date.now() < end, "the turn runs");
   await follow(api, runId, ["working"]);
-  return { ...server, runId, release, requests: () => notedRequests(noted) };
+  return { ...server, runId, ask, release, requests: () => notedRequests(noted) };
 }
 
 /** A held run (heldTurn) and a message to it whose file never finishes copying. */
@@ -525,7 +527,10 @@ for (const [where, more] of [["in the runner's process", {}], ["in the run's own
     const told = rows.filter((one) => one.kind === "user_message" && (one.text ?? one.summary ?? "").includes("Read this one.")).map((one) => one.text ?? one.summary);
     assert.equal(told.length, 1, JSON.stringify(told));
     assert.equal(told[0].split(`inputs/${messageId}/a.txt`).length, 2, `named once: ${told[0]}`);
-    for (const { roles } of requests().slice(1)) assert.equal(roles.split("u").length - 1, 2, `the job and the message, once: ${roles}`);
+    // The stop came before any work on the job began, and the line behind the job says so: the message is not the stopped one.
+    const said = (await journalEntries(server.store.readJournal(runId), BACKGROUND_CONTEXT)).flatMap(({ model }) => (model ?? []).filter(({ role }) => role === "user").map(({ content }) => (typeof content === "string" ? content : content.map(({ text }) => text ?? "").join(""))));
+    assert.deepEqual(said.map((words) => words.split("\n")[0]), [server.ask, "(The message above was stopped before any work on it began.)", "Read this one."]);
+    for (const { roles } of requests().slice(1)) assert.equal(roles.split("u").length - 1, said.length, `each of them once: ${roles}`);
     assert.deepEqual((await api("GET", `/runs/${runId}`)).body.refused_messages, []);
     assert.equal(copies, 2, "copied again for the turn that read it");
     // Beside the job's own text (message.md), which its start wrote.

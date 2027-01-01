@@ -49,7 +49,7 @@ function RunReport({ run, rows, files = [], onOpen, schema, shared = false, file
   const main = run.status === "completed" ? run.result?.artifact?.main : undefined;
   const shownPath = main && main.kind !== "report" && fileUrl && !shared ? main.path : undefined;
   const answer = rootAnswer(run, rows);
-  const linked = onOpen || shared ? { paths: onOpen ? files.map((f) => f.path) : [], ...(shared ? { images: false as const } : {}), ...(fileUrl && !shared ? { url: fileUrl } : {}), ...(shownPath !== undefined ? { shown: shownPath } : {}) } : undefined;
+  const linked = onOpen || shared ? { paths: onOpen ? files.map((f) => f.path) : [], run: run.run_id, ...(shared ? { images: false as const } : {}), ...(fileUrl && !shared ? { url: fileUrl } : {}), ...(shownPath !== undefined ? { shown: shownPath } : {}) } : undefined;
   const open = openLinkedFile((path) => { const f = files.find((x) => x.path === path); if (f) onOpen?.(f); });
   const output = run.result?.output;
   const ends = answer?.trim() ? answerRecord(answer) : null;

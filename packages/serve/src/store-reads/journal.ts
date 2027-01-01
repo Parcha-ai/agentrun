@@ -7,7 +7,7 @@ import { inspect } from "node:util";
 import { visitRows } from "../rows.js";
 import type { Context } from "@earendil-works/chord/context";
 import type { EntryLike, SideSpend, TimelineEvent, TimelineOptions } from "../timeline/index.js";
-import { CALL_ENDED_WITH_RUN, CALL_INTERRUPTED, CALL_REFUSED, CALL_RESULT_CHARS, CAPS, endedOnTurnEndingTool, FEEDBACK_SUFFIX, isFeedbackRow, isMessageRow, MODEL_REQUEST_UNSENT, questionAsked, resultCut, timelineOfYielding, TOOL_COST, toolCallWords, usageWords } from "../timeline/index.js";
+import { CALL_ENDED_WITH_RUN, CALL_INTERRUPTED, CALL_REFUSED, CALL_RESULT_CHARS, CALL_STOPPED, CAPS, endedOnTurnEndingTool, FEEDBACK_SUFFIX, isFeedbackRow, isMessageRow, MODEL_REQUEST_UNSENT, questionAsked, resultCut, timelineOfYielding, TOOL_COST, toolCallWords, usageWords } from "../timeline/index.js";
 import { KERNEL_RECORDS } from "@parcha/agentrun-kernel/kernel";
 import { boundKey } from "@parcha/agentrun-kernel/process";
 import { RUNNER_RECORDS } from "@parcha/agentrun-kernel";
@@ -33,6 +33,7 @@ import { LIGHT_STRING_KEEP, lightKeepOf } from "../store/journal/light-record.js
 import { costOfRun } from "./runs.js";
 import { mcpNameOf, mcpToolName } from "../tool-names.js";
 import { withTooLongWords } from "../too-long.js";
+import { STOPPED_BEFORE_FINISHED } from "../refusal-words.js";
 import { Turns } from "../turns.js";
 import { ByteLru } from "../byte-lru.js";
 import { PANE_STATE, ROLLOUT } from "../runner/pane-rollout.js";
@@ -116,12 +117,12 @@ export function childRow(entries: readonly EntryLike[]): (row: TimelineEvent) =>
 /** A sub-agent's record as pi's own `subagent` call is kept, on the conversation of the one that started it: a call under
  *  the sub-agent's id, whose result is its last words once it rests (an error when its work failed), or that it was cut off. */
 function childShaped(entry: EntryLike, { first, last, facts, said }: Child, children: ReadonlyMap<string, Child>): EntryLike[] {
-  const { id, title, model, effort, state, failed, conversation } = facts;
+  const { id, title, model, effort, state, failed, conversation, stopped } = facts;
   const on = { ...entry, conversationId: (facts.parent && children.get(facts.parent)?.facts.conversation) || entry.conversationId! };
   const at = (entry.data as ChildData).at;
   const timestamp = at === undefined ? {} : { timestamp: at };
   const call = { ...on, kind: "pi.assistant", recordedCall: true as const, spawns: conversation, model: [{ role: "assistant", stopReason: "tool_use", content: [{ type: "toolCall", id, name: "subagent", arguments: { task: title ?? id, ...(model ? { model } : {}), ...(effort ? { effort } : {}) } }], ...timestamp }] };
-  const result = { ...on, ...(entry === first ? { id: undefined } : {}), kind: "pi.tool-result", spawns: conversation, model: [{ role: "tool", toolCallId: id, content: state === "idle" ? said || (failed ? "It ended before it answered." : "") : endedAnswer("", { status: "interrupted" }).text, details: state === "idle" ? { conversationId: conversation } : { [CALL_INTERRUPTED]: true }, ...(state !== "idle" || failed ? { isError: true } : {}), ...timestamp }] };
+  const result = { ...on, ...(entry === first ? { id: undefined } : {}), kind: "pi.tool-result", spawns: conversation, model: [{ role: "tool", toolCallId: id, content: state === "idle" ? said || (failed ? "It ended before it answered." : "") : stopped ? STOPPED_BEFORE_FINISHED : endedAnswer("", { status: "interrupted" }).text, details: state === "idle" ? { conversationId: conversation } : { [CALL_INTERRUPTED]: true, ...(stopped ? { [CALL_STOPPED]: true } : {}) }, ...(state !== "idle" || failed ? { isError: true } : {}), ...timestamp }] };
   return [...(entry === first ? [call] : []), ...(entry === last && state !== "running" ? [result] : [])];
 }
 
@@ -181,14 +182,14 @@ export function piShaped(entries: readonly EntryLike[]): EntryLike[] {
       // a crash cut, written with no output, reads in the words its model was given (endedAnswer: the kernel's interrupted
       // text), as pi's own interrupted result does, never an empty failure.
       const failed = data.status !== undefined && data.status !== "done";
-      const content = data.output === undefined && data.status === "interrupted" ? endedAnswer("", { status: "interrupted" }).text : (data.output ?? "");
+      const content = data.output === undefined && data.status === "interrupted" ? (data.stopped === true ? STOPPED_BEFORE_FINISHED : endedAnswer("", { status: "interrupted" }).text) : (data.output ?? "");
       // One refused before it ran (its gate's deny, a person's, an approval the run ended without) carries pi's refusal
       // mark, so its rows read refused, as pi's do, never as a call that ran and failed.
       const refused = data.status === "refused" ? { details: { [CALL_REFUSED]: true } } : {};
       // One the run's end closed, nothing having ended it (`withRun`), carries that mark: it reads interrupted with no
       // outcome, never as a call that failed.
       // Any other cut off before it ended (a stop while it ran, a crash) carries its own: failed, and by no fault of its own.
-      const cut = data.status === "interrupted" ? { details: { [data.withRun === true ? CALL_ENDED_WITH_RUN : CALL_INTERRUPTED]: true } } : {};
+      const cut = data.status === "interrupted" ? { details: { [data.withRun === true ? CALL_ENDED_WITH_RUN : CALL_INTERRUPTED]: true, ...(data.stopped === true ? { [CALL_STOPPED]: true } : {}) } } : {};
       const callId = String(data.callId ?? "");
       const lengths = !nested.has(callId) && !callId.includes("/") && resultCut(cuts.get(boundKey(callId)));
       return { ...entry, kind: "pi.tool-result", model: [{ role: "tool", toolCallId: callId, content, ...(lengths ? { details: { agentrunResultCut: lengths } } : {}), ...(failed ? { isError: true } : {}), ...refused, ...cut, ...timestamp }] };
@@ -272,10 +273,11 @@ export const isCliRecord = (entries: readonly EntryLike[]): boolean =>
  *  loop parks a CLI run on exactly the question the view calls waiting, as it does a pi run.
  *  A sub-agent that starts or rests after the question is no step of that turn's. */
 export const turnEndedOnAsk = (entries: readonly EntryLike[]): string | undefined => endedOnTurnEndingTool(asShown(entries));
-const asShown = (entries: readonly EntryLike[]): readonly EntryLike[] => (isCliRecord(entries) ? piShaped(entries.filter((entry) => entry.kind !== KINDS.child)) : entries);
+const asShown = (entries: readonly EntryLike[], cliBefore = false): readonly EntryLike[] => (cliBefore || isCliRecord(entries) ? piShaped(entries.filter((entry) => entry.kind !== KINDS.child)) : entries);
 
-/** The question a run's turn stands at, its other calls through or not (timeline questionAsked), read as turnEndedOnAsk. */
-export const turnStandsAtAsk = (entries: readonly EntryLike[]): ReturnType<typeof questionAsked> => questionAsked(asShown(entries));
+/** The question a run's turn stands at, its other calls through or not (timeline questionAsked), read as turnEndedOnAsk.
+ *  For a suffix, `cliBefore` carries the CLI evidence from the omitted entries. */
+export const turnStandsAtAsk = (entries: readonly EntryLike[], cliBefore = false): ReturnType<typeof questionAsked> => questionAsked(asShown(entries, cliBefore));
 
 /** The question a CLI's open turn already asked, by its call, or undefined: the one it stands at (turnStandsAtAsk), whether
  *  the calls beside it are through or not, where the record names the request it was asked in. The loop cuts the turn there
@@ -300,11 +302,16 @@ export function openRound(entries: readonly EntryLike[]): { request: number; ask
   return entries.slice(at + 1).some((entry) => entry.kind === KINDS.message) ? undefined : { request };
 }
 
-/** A path as a run's rows name it, for a harness working in `cwd`: one under `cwd` by its name there (`hello.md`), any
- *  other as given. */
-const inWorkspace = (cwd: string) => (path: string): string => {
+/** A path as run `runId`'s rows name it: one in the run's own folder by its name there (`hello.md`), as the run's files are
+ *  listed, one under `cwd`, where its harness works, by its name there, any other as given. */
+const inWorkspace = (runId: string, cwd = "") => (path: string): string => {
+  const own = `/runs/${runId}/work/`;
+  // A relative one is written from the agent's folder, which the run's own is in.
+  const from = path.startsWith("/") ? path : `/${path.replace(/^(?:\.\/)+/, "")}`;
+  const at = from.indexOf(own);
+  if ((path.startsWith("/") ? at >= 0 : at === 0) && from.length > at + own.length) return from.slice(at + own.length);
   const root = cwd.replace(/\/+$/, "");
-  return path.startsWith(`${root}/`) && path.length > root.length + 1 ? path.slice(root.length + 1) : path;
+  return root && path.startsWith(`${root}/`) && path.length > root.length + 1 ? path.slice(root.length + 1) : path;
 };
 
 /** A grade's feedback round's words (runner/feedback-round.ts, KINDS.feedback) as the reviewer's message: a host's
@@ -378,7 +385,7 @@ export async function runTimeline(store: Store, runId: string, context: Context,
   const side = booked ? undefined : sideOf(entries);
   // A sub-agent's rows say whose they are, in words no label of the server's own is (the title is its model's).
   const labels = new Map([...childrenOf(shown).values()].map(({ facts }) => [facts.conversation, `Sub-agent: ${options.redact?.(facts.title ?? facts.id) ?? facts.title ?? facts.id}`]));
-  const read = { ...options, ...(labels.size ? { agentLabel: (conv: number) => labels.get(conv) } : {}), ...(cwd ? { path: inWorkspace(cwd.cwd) } : {}), ...(!options.settled && turnCutOf(records, reflect) ? { turnCut: true } : {}), ...(side ? { side } : {}) };
+  const read = { ...options, ...(labels.size ? { agentLabel: (conv: number) => labels.get(conv) } : {}), ...(options.path ? {} : { path: inWorkspace(runId, cwd?.cwd) }), ...(!options.settled && turnCutOf(records, reflect) ? { turnCut: true } : {}), ...(side ? { side } : {}) };
   // Shaped on pi too: its own entries pass through as they are, and the calls its tools nested (on the loop's record) read
   // as a CLI's calls do. A grade's feedback round's words read as the reviewer's message (withFeedback), marked as no
   // message of the job's (feedbackMarked).

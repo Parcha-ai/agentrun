@@ -93,12 +93,27 @@ export type StreamHandlers = {
   dialog(dialog: { kind: "alert" | "confirm" | "prompt" | "beforeunload"; message: string; defaultPrompt?: string } | null): void;
   /** The browser's socket ended and was not asked to. */
   closed(): void;
+  /** Which of the browser's pages may be shown, for one the run's sub-agents have tabs of their own in (LiveViewHost.shows).
+   *  Absent, or answering nothing: any. `held`: a hand-over holds the session, so the page followed stays. */
+  shows?(pages: readonly { targetId: string; openerId?: string; url: string }[]): { of: ReadonlySet<string>; held: boolean } | undefined;
+  /** A person's hands are on the browser: where `shows` answers, the page followed stays. */
+  hands?(): boolean;
+  /** The page of the viewer's last input, while the view still stays for that: between hand-overs only. */
+  kept?(): string | undefined;
+  /** The page an earlier stream of this session followed last: taken up again while the view is to stay where it was. */
+  last?(): string | undefined;
+  following?(targetId: string): void;
 };
 export type Stream = {
+  /** When the stream last changed page by itself (Date.now), where the run's sub-agents have tabs of their own. A click or
+   *  a key that comes right after was aimed at the page before. */
+  changedAt?(): number | undefined;
   input(message: InputMessage): Promise<void>;
   /** `live` is false once the command was let go (handed back, and the agent's call went on): a nav of several steps checks it before each. */
   nav(message: NavMessage, live?: () => boolean): Promise<void>;
   dialog(answer: DialogAnswer): Promise<void>;
+  /** Chooses the page again: what `shows` answers has changed. */
+  refresh?(): void;
   close(): void;
 };
 /** Starts a stream on the browser at `cdpUrl` (its browser-level DevTools WebSocket). It follows the active page. `connect`

@@ -145,6 +145,42 @@ describe("NeedsYouStrip, the failures", () => {
     expect(again).toEqual([["f1", "f2"]]);
     expect(host.textContent).toContain("Started again: 2 runs");
   });
+  const three = ["g1", "g2", "g3"].map((id, i) => run(id, "invoice", { status: "failed", error: overloaded, ended_at: `2026-11-03T16:1${3 - i}:00Z` }));
+  const groupOf = (host: HTMLElement) => host.querySelector<HTMLElement>("[data-failed-group]")!;
+  const buttons = (host: HTMLElement) => [...groupOf(host).querySelectorAll("button")].map((b) => b.textContent);
+  it("says a group is at least that many where the counts may not be all, and runs the listed ones again", async () => {
+    const again: string[][] = [];
+    const host = mount({ failed: three, partial: true, onRunAgain: async (runs) => { again.push(runs.map((r) => r.run_id)); return { started: runs.map((r) => r.run_id), problem: null }; } });
+    expect(groupOf(host).textContent).toContain("3+ runs failed");
+    expect(buttons(host)).toEqual(["Run these again"]);
+    expect([...groupOf(host).querySelectorAll("details a")].map((a) => a.getAttribute("href"))).toEqual(["#/runs/g1", "#/runs/g2", "#/runs/g3"]);
+    await act(async () => { groupOf(host).querySelector("button")!.click(); });
+    await flush();
+    expect(again).toEqual([["g1", "g2", "g3"]]);
+  });
+  it("says a group's number and Run all again where the counts are complete", () => {
+    const host = mount({ failed: three });
+    expect(groupOf(host).textContent).toContain("3 runs failed");
+    expect(buttons(host)).toEqual(["Run all again"]);
+  });
+  it("keeps a single failure's title and Run again where the counts may not be all", () => {
+    const host = mount({ failed: [three[0]!], partial: true });
+    expect(groupOf(host).textContent).toContain("Run g1");
+    expect(groupOf(host).textContent).not.toContain("runs failed");
+    expect(buttons(host)).toEqual(["Run again"]);
+  });
+  it("counts the rest of a group as at least that many after some started again, and the last one by its title", async () => {
+    const host = mount({ failed: three, partial: true, onRunAgain: async (runs) => ({ started: [runs[0]!.run_id], problem: null }) });
+    const press = async () => { await act(async () => { groupOf(host).querySelector("button")!.click(); }); await flush(); };
+    await press();
+    expect(groupOf(host).textContent).toContain("2+ runs failed");
+    expect(groupOf(host).textContent).toContain("Started again: 1 run");
+    expect(buttons(host)).toEqual(["Run these again"]);
+    await press();
+    expect(groupOf(host).textContent).toContain("Run g3");
+    expect(groupOf(host).textContent).not.toContain("runs failed");
+    expect(buttons(host)).toEqual(["Run again"]);
+  });
 });
 
 describe("NeedsYouStrip, the live runs", () => {

@@ -35,6 +35,9 @@ const MCP_PREFIX = `mcp__${MCP_SERVER}__`;
 /** A tool's name without the MCP prefix. */
 export const bareToolName = (name: string) => (name.startsWith(MCP_PREFIX) ? name.slice(MCP_PREFIX.length) : name);
 
+/** The most messages a turn's `result` names as consumed. */
+export const RESULT_NAMES_MOST = 64;
+
 /** How a turn ended, from its `result` message. */
 export interface TurnEnd {
   status: 'completed' | 'failed';
@@ -42,8 +45,8 @@ export interface TurnEnd {
   /** More turns follow without new input (`queued_turn_count`). */
   queued: number;
   /**
-   * The `uuid`s of the user messages this turn consumed (`user_message_uuids`),
-   * or `undefined` from a CLI that does not report them.
+   * The `uuid`s of the user messages this turn consumed (`user_message_uuids`; all it took where that list is full), or
+   * `undefined` from a CLI that does not report them.
    */
   consumed?: string[];
   /** A turn the CLI started itself, for a sub-agent's end or cut, that took none of what was sent. */
@@ -126,11 +129,19 @@ export class TranscriptBuilder {
    *  text the host journals as what the model said. Anything else that arrives first says them as before. */
   private held: { id: string | undefined; text: string; error?: unknown }[] = [];
 
+  /** The messages the CLI said it took since the last turn's end (`command_lifecycle`). It says so of each one, before the
+   *  result of the turn that took it. */
+  private readonly took = new Set<string>();
+
   constructor(private readonly sink: TranscriptSink) {}
 
   /** One message from `query()`. Returns how the turn ended for a `result`. */
   observe(m: SdkMessage): TurnEnd | undefined {
     if (m.parent_tool_use_id) return undefined;
+    if (m.type === 'command_lifecycle') {
+      if (m.state === 'started' && typeof m.command_uuid === 'string') this.took.add(m.command_uuid);
+      return undefined;
+    }
     if (m.type !== 'result' && !(m.type === 'assistant' && (m.message as { model?: unknown } | undefined)?.model === SYNTHETIC_MODEL)) this.sayHeld();
     if (m.type === 'stream_event') {
       const ev = m.event as { type?: string; message?: { id?: unknown }; delta?: { type?: string; text?: string; stop_reason?: string | null } } | undefined;
@@ -201,11 +212,14 @@ export class TranscriptBuilder {
       // request booked. Only that exact echo, held until now, goes; everything else the turn said stays.
       if (isError) this.dropEcho(m.result);
       this.sayHeld();
-      const consumed = Array.isArray(m.user_message_uuids)
+      const named = Array.isArray(m.user_message_uuids)
         ? (m.user_message_uuids as unknown[]).map(String)
         : typeof m.user_message_uuid === 'string'
           ? [m.user_message_uuid]
           : undefined;
+      // A full list may leave out some that the turn took.
+      const consumed = named && named.length >= RESULT_NAMES_MOST ? [...new Set([...named, ...this.took])] : named;
+      this.took.clear();
       this.cutPending = false;
       this.saying = false;
       this.unclaimed = false;
@@ -228,15 +242,16 @@ export class TranscriptBuilder {
 
   /**
    * Write the turn's last text and its end. Called at each `result`, or with
-   * `interrupted` when the drive stops a turn it cannot finish.
+   * `interrupted` when the drive stops a turn it cannot finish. `waiting`: the
+   * submissions the CLI has and this turn did not take.
    */
-  endTurn(end: Pick<TurnEnd, 'status' | 'error' | 'stopReason' | 'outputTokens' | 'capCut'> | { status: 'interrupted'; error?: string }): void {
+  endTurn(end: Pick<TurnEnd, 'status' | 'error' | 'stopReason' | 'outputTokens' | 'capCut'> | { status: 'interrupted'; error?: string }, waiting: string[] = []): void {
     if (end.status === 'interrupted') this.cut(true);
     else this.sayHeld();
     if (this.said) this.sink.message({ type: 'message', role: 'assistant', text: this.said }, this.saidIn);
     this.said = '';
     const cut = 'stopReason' in end && end.stopReason ? { stopReason: end.stopReason, ...(end.outputTokens !== undefined ? { outputTokens: end.outputTokens } : {}), ...(end.capCut ? { capCut: end.capCut } : {}) } : {};
-    this.sink.message({ type: 'turn', status: end.status, ...(end.error ? { error: end.error } : {}), ...cut });
+    this.sink.message({ type: 'turn', status: end.status, ...(end.error ? { error: end.error } : {}), ...cut, ...(waiting.length ? { waiting } : {}) });
   }
 
   /**

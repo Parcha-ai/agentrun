@@ -37,6 +37,7 @@ import { dropLiveViewer, handoverAt, openViewerListener, putLiveViewer, viewerPu
 import { CALENDAR_EVENTS } from "../calendar/names.js";
 import { WAKE_TOOL } from "../wake-names.js";
 import { OFFLOAD_NEEDS_BASH, OFFLOAD_NOT_HERE, OFFLOAD_NOT_PAIRED, OFFLOAD_TOOL, offloadOn } from "../offload-names.js";
+import { KEEP_ENV } from "../env-switch.js";
 import { offloadCheckOf } from "../offload-check.js";
 import type { OffloadComputers } from "../workspace/offload-computer.js";
 import { guardResult } from "../result-guard.js";
@@ -86,6 +87,7 @@ import { linkBelow, refuseLinkedFolders } from "../workspace/folder-links.js";
 import { mountRefused, openedAtUse, openRunWorkspace } from "../workspace/run-workspace.js";
 import { type ArchilClaim, archilClaim, archilMount, MOUNT_TTL_MS } from "../workspace/archil-claim.js";
 import { agentDirName, COMPUTER_ROOT, recordingsFolder, runFolder, scratchFolder } from "../workspace/paths.js";
+import { mountsOf, placesBy, placesIn, type RunPlaces } from "../workspace/run-places.js";
 import { paneHarnessOf } from "../attach-clis.js";
 import { diskRecordings } from "../recordings-disk.js";
 import { scratchHold } from "../store/scratch-hold.js";
@@ -93,6 +95,7 @@ import { isFinalRunState } from "../store/run-states.js";
 import type { Workspace } from "../workspace/workspace.js";
 import { keptKeyOf } from "../workspace/computer-kept.js";
 import { keptBefore } from "./kept-folder.js";
+import type { StartingPlace } from "../live-place.js";
 import { readsLive } from "../live-place-tool.js";
 import { waitEndedKey, waitEndedWriter } from "../browser-wait-ended.js";
 import { browserHoldKey, browserHoldWriter } from "../browser-hold.js";
@@ -133,10 +136,11 @@ import { logLine } from "../print.js";
 import { IMAGE_ENV } from "../place-offers.js";
 import { needsOwnUser } from "../harness-own-user.js";
 import { stepMarks, stepNow } from "../step-marks.js";
-import { type Held, type HeldComputerAsk, type HeldEmailSend, type HeldProjectCheckpoint, MONID_PART_CHARS } from "./held.js";
+import { keepNotesFor, type Held, type HeldComputerAsk, type HeldEmailSend, type HeldProjectCheckpoint, MONID_PART_CHARS } from "./held.js";
 import { heardComputerHold } from "./computer-journal.js";
 import { stopGrace } from "./process-close.js";
 import { FINAL_SYNC_MAX_MS } from "../workspace/synced-folder.js";
+import { liveRow } from "./live-row.js";
 import { type Claim, type Command, type CommandOutcome, type HeldState, type Loop, type LoopDeps, type LoopEnd, type LoopFactory, RELEASE_MARGIN_MS, releaseBoundMs, type StopReason, ClaimRefused, closeMayHandBack, PlatformEnded, RunProcessDied, RunProcessGone, traceEndsAfter } from "./loop-contract.js";
 import { GUARD_CHARS } from "@parcha/agentrun-web/server";
 import type { ConnectorResultQuestion } from "../result-guard.js";
@@ -194,6 +198,7 @@ import { servesOthers } from "../serves-others.js";
 import { KNOWS_NOTHING } from "../claude-skill-args.js";
 import { traceFailure } from "./loop-trace.js";
 import { serveFile, servePath } from "../serve-file.js";
+import type { PassingRefusal } from "../computer-capacity.js";
 import { BROWSER_NO_PERSON_KEY } from "../browser-no-person.js";
 
 /** The image's helper that starts a run's process as its slot's uid (packages/serve/runas). */
@@ -1084,8 +1089,12 @@ interface ClaimReads {
   readonly handBack?: () => Promise<void>;
   /** LoopDeps.passOn: told when the run's computer is served another daemon than this runner's. */
   readonly passOn?: () => Promise<boolean>;
+  /** LoopDeps.waitForComputer: told when the run's computer is refused at its first call. */
+  readonly waitForComputer?: () => Promise<boolean>;
   /** ComputerForClaimDeps.onPauseWait, for the run's own computer. */
   readonly onPauseWait?: (waiting: boolean) => void;
+  /** ComputerForClaimDeps.onComputerSilent, for the run's own computer. */
+  readonly onComputerSilent?: (since: number | undefined) => void;
   /** The Claude login the claim read for this run (staysInRunner), handed down as it was read: none, and a turn-on after
    *  its claim never moves it onto a login its claim did not check; one, and the runner reads the setting again at the
    *  run's start (claudeLogin), handing it only when both reads name the same folder. */
@@ -1357,14 +1366,19 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
   let rootMade = false;
   /** The open found the run's folder on this machine (RunWorkspace.folderFound): the claim's computer is told. */
   let folderFound = false;
+  /** What the agent calls its run's own folder, where it starts in another: once a computer mounts both. */
+  let filesAt: string | undefined;
+  let runPlaces: RunPlaces | undefined;
   const runWorkspace = async (): Promise<Workspace> => {
     const made = await archilOf();
     if (!opened) {
+      const oneFolder = mountsOf(launch, made !== undefined);
+      runPlaces = placesBy(run.agentId, claim.runId, oneFolder);
       const at = opened = openedAtUse(async () => {
         const began = stepNow();
         const ws = await (made === undefined
-          ? openRunWorkspace({ mode: 1, agentId: run.agentId, runId: claim.runId, data: deps.data, log })
-          : openRunWorkspace({ mode: 2, agentId: run.agentId, runId: claim.runId, archil: made, redact: cut, log, firstWrite }));
+          ? openRunWorkspace({ mode: 1, agentId: run.agentId, runId: claim.runId, data: deps.data, log, ...oneFolder })
+          : openRunWorkspace({ mode: 2, ...oneFolder, agentId: run.agentId, runId: claim.runId, archil: made, redact: cut, log, firstWrite }));
         stepMarks(claim.runId, log)("workspace.open", began, { mode: made === undefined ? 1 : 2 });
         rootMade = ws.rootMade === true;
         folderFound = ws.folderFound === true;
@@ -1464,6 +1478,7 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
   const mailbox = async (name: string) => EMAIL_TOOLS.includes(name) && mayUse(name) && (await emailMode()) === "account";
   let accountGate: HeldCallCheck | undefined;
   let wakeLine: Promise<void> = Promise.resolve();
+  const startingPlace: StartingPlace = {};
   let claimedComputer: (ClaimComputer & { readonly offload?: OffloadComputers }) | undefined;
   let teamLine: Promise<void> = Promise.resolve();
   const accountCall = async (name: string, input: unknown, callId: unknown, execute: (args: Record<string, unknown>) => Promise<ToolExecutionResult>, signals?: readonly AbortSignal[]) => {
@@ -1620,11 +1635,12 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
       // answer files something; after the claim's release a filing opens nothing (openedAtUse). work() is read only when a
       // call's answer files something (mcp-gateway.ts textOf, fileResults). Never under .agents/, as a spec's filing is
       // (run-tools.ts agentsShut).
-      const filed = async () => agentsShut(mountedFolder ?? await runWorkspace());
+      // On its agent's one folder the agent starts elsewhere, so it's told the whole path (filesAt).
+      const filed = async () => agentsShut(mountedFolder ?? await runWorkspace(), undefined, filesAt);
       // The run's own process asks for no bound of its own: it is read here, from the facts of the revision's harness.
       const ran = launch.harness ?? (revision.body as { harness?: string }).harness;
       const resultMaxBytes = ran === undefined ? undefined : harnessOf(deps.env, ran)?.facts?.resultMaxBytes;
-      const made = await mcpForClaim({ claim, store, sealKey, grants, resultMaxBytes, harness: harness as never, toolSettings: revision.body.toolSettings, work: filed, launchInput: launch.input, hold, redact: cut, githubAppAccess: () => github(), ...(deps.githubMcpOrigin ? { githubMcpOrigin: deps.githubMcpOrigin } : {}), ...(deps.composioMcpOrigin ? { composioMcpOrigin: deps.composioMcpOrigin } : {}), ...reach, ...(await claimMcpGateway(keys, claim.runId, grants)), ...claimMetering({ ...deps, env: bindJev(copyEnv(deps.env), jev.host) }, undefined, launch) });
+      const made = await mcpForClaim({ claim, store, sealKey, grants, resultMaxBytes, harness: harness as never, toolSettings: revision.body.toolSettings, work: filed, launchInput: launch.input, hold, redact: cut, githubAppAccess: () => github(), ...(deps.githubMcpOrigin ? { githubMcpOrigin: deps.githubMcpOrigin } : {}), ...(deps.composioMcpOrigin ? { composioMcpOrigin: deps.composioMcpOrigin } : {}), ...reach, ...(await claimMcpGateway({ ...keys, redact: cut }, claim.runId, grants)), ...claimMetering({ ...deps, env: bindJev(copyEnv(deps.env), jev.host) }, undefined, launch) });
       if (!made) return undefined;
       releases.push(() => made.release());
       // Each call the run's process makes is held to the run's tool settings here too (held-mcp-gate.ts): a deny or a pin
@@ -1754,8 +1770,13 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
       const asked = new Set((providers as readonly unknown[]).filter((one): one is string => typeof one === "string"));
       return learnsWorkflows(revision.kind, learnedFlows) ? learnedDecisionKeys(keys, learnedFlows, (provider) => asked.has(provider)) : {};
     },
-    // The claim's own run's key alone (its launch, as the runner reads it), whatever run the process would name.
-    runModelKey: () => openRunModelKey(keys, claim.runId),
+    // The claim's own run's key alone (its launch, as the runner reads it), whatever run the process would name, carried by
+    // the runner's redactor before the process gets it: what the process writes to the run's record is cut of it here.
+    runModelKey: async () => {
+      const model = await openRunModelKey(keys, claim.runId);
+      if (model) cut.carry(claim.runId, [model.key]);
+      return model;
+    },
     // The claim's own run's 1Password token alone, held in the runner's redactor for the run before the process gets it.
     runOnePassword: async () => {
       const token = await (reads.onepassword ?? claimRunToken(claim, { runs: store.runs, sealKey }));
@@ -1878,18 +1899,24 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
       teamLine = call.then(() => undefined, () => undefined);
       return call;
     },
-    personLocation: async () => {
+    personLocation: async (ask, signal) => {
       if (!readsLive(launch, granted)) throw new ClaimRefused("This run reads no place.");
-      return (await import("../live-place.js")).liveWords(store, claim.runId, Date.now(), deps.serverFacts?.()?.livePlaces !== true);
+      const signals = [reads.signal, signal].filter((one) => one instanceof AbortSignal);
+      return (await import("../live-place.js")).waitLive(store, claim.runId, isObject(ask) ? ask : {}, startingPlace, {
+        off: () => deps.serverFacts?.()?.livePlaces !== true, ...(signals.length ? { signal: AbortSignal.any(signals) } : {}),
+      });
     },
     offloadOffered: async () => mayUse(OFFLOAD_TOOL) && offloadOn(deps.env),
+    keepOffered: async () => deps.env?.[KEEP_ENV] === "1" && await held.offloadOffered(),
+    ...keepNotesFor(deps.env, store, claim.runId, cut, log),
     offloadCall: async (input, callId, signal, say) => {
       if (!(await held.offloadOffered())) throw new ClaimRefused(OFFLOAD_NOT_HERE);
-      const signals = [reads.signal, signal].filter((one) => one instanceof AbortSignal);
-      return accountCall(OFFLOAD_TOOL, input, callId, async (args) => {
+      const signals = [reads.signal, ...(isObject(input) && "keep" in input ? [reads.claimGone] : []), signal].filter((one) => one instanceof AbortSignal);
+      const clean = isObject(input) && ("keep" in input || "end" in input) ? cutDeep(input, cut) : input;
+      return accountCall(OFFLOAD_TOOL, clean, callId, async (args) => {
         const { offloadAsk, offloadRun } = await import("../workspace/offload-run.js");
         const no = (words: string) => forModel(`${OFFLOAD_TOOL}: ${words}`, { isError: true });
-        const ask = offloadAsk(args);
+        const ask = offloadAsk(args, ("keep" in args || "end" in args) && await held.keepOffered());
         if (typeof ask === "string") return no(ask);
         // A command there is a command of the run's: only where its own shell runs any with no ask and no rule on them.
         if (!mayUse("bash") || bashPolicyOf(revision.body.toolSettings) !== undefined || !(await plainlyAllowed(store, claim, revision, "bash"))) return no(OFFLOAD_NEEDS_BASH);
@@ -1898,9 +1925,17 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
         const own = claimedComputer?.computer;
         if (!claimedComputer?.offload || !own || (own.kind !== "sandbox" && (own.kind !== "desktop" || own.exec === false))) return no("this run has no computer with a folder to copy from.");
         const workspace = await store.runs.workspace(claim.runId);
+        if ("end" in ask) {
+          const { keptRead, requestEnd } = await import("../workspace/keep-computer.js");
+          const row = await keptRead(store.settings, claim.runId);
+          if (!row || row.name !== ask.end) return no(row ? "This run keeps " + row.name + "." : "This run has no kept computer.");
+          if (!await requestEnd(store.settings, claim.runId, "agent", row.id)) return no("The kept computer changed.");
+          return forModel("Ending " + ask.end + ".");
+        }
+        const context = { data: deps.data, workspace: workspace ?? null, call_id: typeof callId === "string" ? callId : "", ...(launch.caller ? { caller: launch.caller } : {}) };
         const check = offloadCheckOf(store.settings, sealKey, deps.data, { run_id: claim.runId, ...(workspace ? { workspace } : {}), ...(launch.caller ? { caller: launch.caller } : {}), ...(typeof callId === "string" ? { call_id: callId } : {}) });
-        const said = await offloadRun({ check, own: own.computer.client, root: (own.kind === "sandbox" ? own.machine?.folder : undefined) ?? COMPUTER_ROOT, second: claimedComputer.offload, redact: cut, ...(typeof say === "function" ? { say: (words: string) => say(words) } : {}), log: (line) => log(cut(line)), ...(signals.length ? { signal: AbortSignal.any(signals) } : {}) }, ask);
-        return forModel(said.text, said.isError ? { isError: true } : {});
+        const said = await offloadRun({ check, context, own: own.computer.client, root: (own.kind === "sandbox" ? own.machine?.folder : undefined) ?? COMPUTER_ROOT, second: claimedComputer.offload, redact: cut, ...(typeof say === "function" ? { say: (words: string) => say(words) } : {}), log: (line) => log(cut(line)), ...(signals.length ? { signal: AbortSignal.any(signals) } : {}) }, ask);
+        return forModel(said.text, { ...(said.isError ? { isError: true } : {}), ...(said.saved ? { details: { offloadSaved: said.saved } } : {}) });
       });
     },
     // After the claim's wake calls that came before it, so a wake one of them sets stands.
@@ -1940,14 +1975,18 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
         store,
         {
           ...deps.computerDeps, mode, noExec, settings: withArchilRegion(deps.computerDeps?.settings, made ?? (agentless ? await archilSettingsOf() : undefined), claimArchilEnv(deps.env)), workspace, sealKey, redact: cut,
-          recordings: { folder: recordingsFolder(deps.data, run.agentId, claim.runId), say: (words: string) => say?.(cut(words)), ...(made ? { keep: diskRecordings(() => made.disk, run.agentId, claim.runId) } : {}) },
+          recordings: { folder: recordingsFolder(deps.data, run.agentId, claim.runId), say: (words: string) => say?.(cut(words)), ...(made ? { keep: diskRecordings(() => made.disk, run.agentId, claim.runId, undefined, made.serverFiles) } : {}) },
           hadComputer: async () => (await ask.hadComputer()) === true,
           // The claim's computers' time metered by this runner's settings: on the runner's own ledger of the claim, and
           // on the run's ledger in its process beside it (heldComputeLedgers).
           ...(computeLedgers ? { compute: { ...computeLedgers, env: deps.env ?? {} } } : {}),
           ...(typeof ask.stopRun === "function" ? { stopRun: async (words: string) => void (await ask.stopRun!(String(words))) } : {}),
           ...(reads.passOn ? { passOn: reads.passOn } : {}),
+          ...(reads.waitForComputer ? { waitForComputer: reads.waitForComputer } : {}),
+          ...(typeof ask.refusedLast === "function" ? { refusedLast: async () => (await ask.refusedLast!()) === true } : {}),
+          ...(typeof ask.onRefused === "function" ? { onRefused: async (words: string, reason: PassingRefusal, calls: readonly string[]) => void (await ask.onRefused!(words, reason, calls)) } : {}),
           ...(reads.onPauseWait ? { onPauseWait: reads.onPauseWait } : {}),
+          ...(reads.onComputerSilent ? { onComputerSilent: reads.onComputerSilent } : {}),
           ...(typeof ask.turnedOff === "string" ? { turnedOff: ask.turnedOff } : {}),
           ...(ask.signal instanceof AbortSignal ? { signal: ask.signal } : {}),
           // The runner's own read of its close: the signal above is the run's process's, its reason words by now.
@@ -1975,6 +2014,8 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
       // goes through it, attached here as the run's process attaches it. A failed attach leaves the MCP on the disk's file
       // API, which says in its answer that the file could not be saved. On a machine's own disk the run's own files are
       // there, in either mode.
+      const held = (got as { computer?: RunComputer } | undefined)?.computer;
+      filesAt = held && "check" in held && held.check ? placesIn(runPlaces, { check: held.check })?.run : undefined;
       if (mode === 2 || launch.existingComputer) mountedFolder = await attachedIn(workspace,(got as { computer?: RunComputer } | undefined)?.computer, ask.signal instanceof AbortSignal ? ask.signal : undefined).catch((error: unknown) => {
         log(`the run's folder could not be attached for the MCP's files: ${(error as Error)?.message ?? String(error)}`);
         return undefined;
@@ -2588,7 +2629,8 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
   /** Whether its claim waits for the pause of the run's kept computer to end (ComputerForClaimDeps.onPauseWait). */
   let waitsForPause = false;
   const handable = (): boolean => heldByClients || waitsForPause;
-  let latest: HeldState | undefined;
+  /** What the run's live row says, from its process's posts and the runner's word on its computer. */
+  const liveSaid = liveRow();
   let started: Promise<LoopEnd> | undefined;
   /** Resolved once the run's process has its channel (or its start failed first): a command or a stop handed over
    *  before then waits for it, as the dispatch buffers what comes before its inner loop is chosen. */
@@ -2937,7 +2979,7 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
         // run on a sandbox), the same way (fd 6): the one address its hand-over names.
         const front = runAttachCliOf(launch.harness ?? harnessOfBody(revision.body as { harness?: string }), revision.body, launch.place, launch.existingComputer !== undefined) ? await openRunViewer(deps, claim.runId, log, "attach front") : undefined;
         mark("runner.viewer", at);
-        const heldSide = isolatedHeldFor({ ...deps, env: claimEnv, resultCheck, claimedPlane: capped.plane }, { claim, run: runRow, launch, revision, claimed: gatewayKey ? withGatewayKey(claimed, gatewayKey) : claimed, signal: loopDeps.signal, ...(loopDeps.claimGone ? { claimGone: loopDeps.claimGone } : {}), stopped: AbortSignal.any([loopDeps.signal, personStop.signal]), mailStop, login, ...(onepasswordRead ? { onepassword: onepasswordRead } : {}), ...(loopDeps.incarnation ? { incarnation: loopDeps.incarnation } : {}), ...(loopDeps.handBack ? { handBack: loopDeps.handBack } : {}), ...(loopDeps.passOn ? { passOn: loopDeps.passOn } : {}), onPauseWait: (waiting) => { waitsForPause = waiting; loopDeps.heldForClients?.(handable()); }, ...(viewer ? { viewer: viewer.at } : {}), ...(front ? { front: front.at } : {}), ...(isolation.kind === "uid" && slot !== undefined ? { slotUid: slotId(slot) } : {}), archil: archilBegun, ...claimFlushBounds(loopDeps) }, cut, log, bigs);
+        const heldSide = isolatedHeldFor({ ...deps, env: claimEnv, resultCheck, claimedPlane: capped.plane }, { claim, run: runRow, launch, revision, claimed: gatewayKey ? withGatewayKey(claimed, gatewayKey) : claimed, signal: loopDeps.signal, ...(loopDeps.claimGone ? { claimGone: loopDeps.claimGone } : {}), stopped: AbortSignal.any([loopDeps.signal, personStop.signal]), mailStop, login, ...(onepasswordRead ? { onepassword: onepasswordRead } : {}), ...(loopDeps.incarnation ? { incarnation: loopDeps.incarnation } : {}), ...(loopDeps.handBack ? { handBack: loopDeps.handBack } : {}), ...(loopDeps.passOn ? { passOn: loopDeps.passOn } : {}), ...(loopDeps.waitForComputer ? { waitForComputer: loopDeps.waitForComputer } : {}), onPauseWait: (waiting) => { waitsForPause = waiting; loopDeps.heldForClients?.(handable()); }, onComputerSilent: (since) => { liveSaid.silent(since); loopDeps.live?.(liveSaid.read); }, ...(viewer ? { viewer: viewer.at } : {}), ...(front ? { front: front.at } : {}), ...(isolation.kind === "uid" && slot !== undefined ? { slotUid: slotId(slot) } : {}), archil: archilBegun, ...claimFlushBounds(loopDeps) }, cut, log, bigs);
         // A run's end asks for this claim's ledger writes before it reads its late stop (LoopDeps.ledgerSettled), and its
         // end commit asks again (journalTarget): the two waits share one release margin (endLedgerWaits), so a write that
         // outlasted the first gets no second whole margin, and the end's reads between them take none of it.
@@ -3098,6 +3140,8 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
                 return loopDeps.deliverNow?.();
               case "closesUnder":
                 return (await loopDeps.closesUnder?.()) === true;
+              case "closing":
+                return (await loopDeps.closing?.()) === true;
               case "closeToMessages":
                 return loopDeps.closeToMessages?.() ?? true;
               case "refuse":
@@ -3126,7 +3170,7 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
                 // Its first model request (LoopDeps.modelAsked), told on to the runner's claim reserve.
                 return void loopDeps.modelAsked?.();
               case "live":
-                latest = (args[0] ?? undefined) as HeldState | undefined;
+                liveSaid.posted(() => (args[0] ?? undefined) as HeldState | undefined);
                 keeps = args[1] === true;
                 return undefined;
               case "log":
@@ -3169,7 +3213,7 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
                 throw new ClaimRefused(`the runner has no ${method} for a run`);
             }
           });
-          loopDeps.live?.(() => latest);
+          loopDeps.live?.(liveSaid.read);
           at = stepNow();
           const reach = await mcpReachOf(deps);
           const init = {

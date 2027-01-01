@@ -435,6 +435,19 @@ test("a turn its run's model login stopped says why in the notice, and none of t
   assert.deepEqual(deliveries, [["hook", "stopped:1970-01-01T00:00:01.000Z", { ...firstNotice, pending }, pending]]);
 });
 
+test("a run its host paused is told as that, and a stop of it afterwards is told too, though nothing of its row moved", async () => {
+  const { waits, frame, listeners, deliveries } = watchClaim();
+  listeners.add("hook");
+  const said = () => deliveries.splice(0).map(([, marker, , pending]) => [marker, pending]);
+  const ended = { ...heldRow, state: "stopped", runner: null, endedAt: 1_000 };
+  frame.view = { ...question, state: "idle", pending: { kind: "stopped", pause: "question" } };
+  assert.equal(await waits.tell(ended), true);
+  assert.deepEqual(said(), [["paused:1970-01-01T00:00:01.000Z", { kind: "stopped", pause: "question" }]]);
+  frame.view = { ...frame.view, pending: { kind: "stopped" } };
+  assert.equal(await waits.tell(ended), true);
+  assert.deepEqual(said(), [["stopped:1970-01-01T00:00:01.000Z", { kind: "stopped" }]]);
+});
+
 test("a turn that broke off, read before the run's own end, is told once, by its name, as that end is in; a parked run's unnamed wait is told", async () => {
   const { waits, frame, listeners, deliveries } = watchClaim();
   listeners.add("hook");
@@ -445,7 +458,7 @@ test("a turn that broke off, read before the run's own end, is told once, by its
   assert.deepEqual(said(), []);
   frame.view = { ...frame.view, pending: { kind: "stopped", broke_off: true } };
   assert.equal(await waits.tell({ ...heldRow, state: "stopped", runner: null, endedAt: 1_000 }), true);
-  assert.deepEqual(said(), [["stopped:1970-01-01T00:00:01.000Z", { kind: "stopped" }]]);
+  assert.deepEqual(said(), [["stopped:1970-01-01T00:00:01.000Z", { kind: "stopped", broke_off: true }]]);
   frame.view = { ...question, state: "idle", pending: null };
   assert.equal(await waits.tell({ ...heldRow, state: "parked", runner: null, epoch: 9 }), true);
   assert.deepEqual(said(), [["ask-1", undefined]]);
@@ -684,6 +697,40 @@ test("a run that goes on between the read of its row and of its view is told as 
   for (let n = 0; n < 2; n++) assert.equal(await notices.tellEnd("moved"), true);
   assert.deepEqual([...new Set(sent)], [`computer.released moved ${new Date(2_000).toISOString()}`, `run.ended completed ${new Date(2_000).toISOString()}`, `starter completed ${new Date(2_000).toISOString()}`]);
   assert.equal(sent.filter((line) => !line.startsWith("computer.")).length, 2, "once");
+});
+
+test("a question the run was paused at reaches a person as that question, once, and its host as the pause; a phone's message queued before the pause is still sent", async () => {
+  const sent = [];
+  const ask = { question: "Which region?", asked_at: "2026-12-06T00:00:05.000Z" };
+  const rows = [{ id: "asked:waiting", kind: "waiting" }];
+  let row = { state: "parked", endedAt: null, epoch: 1 };
+  let view = { status: "input_required", state: "waiting", pending: { kind: "question", ...ask } };
+  const once = (to) => (sent.includes(to) ? undefined : void sent.push(to));
+  const quiet = { hears: () => false };
+  const notices = createRunNotices({
+    store: { runs: { get: async (id) => ({ id, agentId: "desk", runner: null, labels: {}, ...row }) }, agents: { get: async () => undefined } },
+    webhooks: { hears: () => true, emit: async (_type, notice, marker) => once(`host ${notice.pending.kind} ${marker}`) },
+    slack: { ...quiet, hears: () => true, emit: async (_type, notice, marker) => once(`slack ${notice.pending.kind} ${marker}`) },
+    push: { hears: () => true, emit: async (notice, wait, marker) => once(`phone ${notice.pending.kind} ${wait.kind} ${marker}`) },
+    log: (line) => assert.fail(line), summary: async () => undefined, view: async () => view, timeline: async () => rows,
+    computer: async () => undefined, endComputer: async () => undefined, rereadMs: 5_000,
+  });
+  const tell = () => notices.tellWait({ id: "run-1", agentId: "desk", runner: null, labels: {}, summary: null, ...row });
+  await tell();
+  const open = ["host question asked:waiting", "slack question asked:waiting", "phone question question asked:waiting"];
+  assert.deepEqual(sent, open);
+  const before = await notices.asking("run-1");
+  row = { state: "stopped", endedAt: 7_000, epoch: 1 };
+  view = { status: "input_required", state: "idle", pending: { kind: "stopped", pause: "question", ...ask } };
+  await tell();
+  assert.deepEqual(sent, [...open, `host stopped paused:${new Date(7_000).toISOString()}`], "nobody is asked twice");
+  assert.deepEqual([before, await notices.asking("run-1")], [{ marker: "asked:waiting", askedAt: ask.asked_at }, before]);
+  // Paused before anybody was told: the person hears of the question all the same.
+  sent.length = 0;
+  await notices.tellWait({ id: "run-1", agentId: "desk", runner: null, labels: {}, summary: null, ...row, epoch: 2 });
+  assert.deepEqual(sent.slice(1), open.slice(1));
+  view = { ...view, pending: { kind: "stopped" } };
+  assert.equal(await notices.asking("run-1"), undefined, "stopped for good, it asks nobody");
 });
 
 test("no end is told with a status that is none: it is said once, tried again, and told once its view says the end", async () => {

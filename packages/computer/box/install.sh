@@ -68,7 +68,20 @@ packages() {
 	rm -rf /var/lib/apt/lists/* /tmp/archil.deb /tmp/node.tar.xz
 	getent group agentrun-tool >/dev/null || groupadd --gid 2510 agentrun-tool
 	id -u agentrun-tool >/dev/null 2>&1 || useradd --uid 2510 --gid 2510 --no-create-home --home-dir /tmp --shell /bin/sh agentrun-tool
-	install -d -o root -g root -m 0755 /workspace
+	install -d -o root -g root -m 0555 /workspace
+	[ -z "$(ls -A /workspace)" ] || { echo "/workspace must be empty" >&2; exit 1; }
+	# Only amd64 has a verified second package. Extract it without running its package scripts.
+	# sync-serve clears the environment, so disable upgrades in the executable it calls too.
+	if [ "$arch" = amd64 ]; then
+		curl -fsSL -o /tmp/shared.deb "https://s3.amazonaws.com/archil-client/pkg/archil_1.2.0-1797639690_amd64.deb"
+		echo "2f30dfa69404283912973700e6a8e5ec2605c0407252347d0ab331199183f23d  /tmp/shared.deb" | sha256sum -c -
+		dpkg-deb -x /tmp/shared.deb /opt/archil-shared
+		rm -f /tmp/shared.deb
+		printf '%s\n' '#!/bin/sh' 'cd / || exit 4' 'ARCHIL_AUTO_UPGRADE=false exec /opt/archil-shared/usr/bin/archil "$@"' > /opt/archil-shared/client
+		chmod 0755 /opt/archil-shared/client
+		/opt/archil-shared/client --version | grep -F 'v1.2.0-1797639690'
+		find / -xdev -type f -perm -4000 -exec chmod u-s {} +
+	fi
 }
 
 # firefox-esr's source where the base's apt has none: Ubuntu 24.04 has no firefox-esr, and its firefox is a snap, which
@@ -258,6 +271,11 @@ EOF
 checked() {
 	if dpkg -s sudo >/dev/null 2>&1; then SUDO_FORCE_REMOVE=yes DEBIAN_FRONTEND=noninteractive apt-get purge -y -qq sudo >/dev/null; fi
 	rm -rf /etc/sudoers /etc/sudoers.d
+	# Desktop packages and template builders may have added setuid programs since packages().
+	if [ -x /opt/archil-shared/client ]; then
+		[ -x /usr/bin/flock ] && [ -x /usr/local/bin/python3 ] || { echo "missing shared mount tools" >&2; exit 1; }
+		find / -xdev -type f -perm -4000 -exec chmod u-s {} +
+	fi
 	chown root:root "$HELPER" "$DIAL"
 	chmod 0755 "$HELPER" "$DIAL"
 	for x in /usr/bin/git /usr/bin/gh /usr/bin/archil /usr/bin/awk /usr/bin/realpath /usr/bin/mount /usr/bin/chown /usr/bin/find /usr/bin/id /usr/bin/ls /usr/bin/curl /usr/bin/setsid /usr/bin/sha256sum /usr/bin/date /usr/bin/unzip /usr/bin/gpgv "$OP_SHIM"; do

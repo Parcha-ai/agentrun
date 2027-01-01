@@ -56,7 +56,7 @@ export async function workflowMcpOf(options: {
     harness: { commit }, work: async () => options.work(), hold, redact,
     // A workflow's nodes name their tools for good: a server with no credential keeps them, each call refused in words.
     toolsFixedAtStart: true,
-    ...(await claimMcpGateway({ store: deps.store, sealKey: deps.sealKey, env }, claim.runId, grants)),
+    ...(await claimMcpGateway({ store: deps.store, sealKey: deps.sealKey, env, redact }, claim.runId, grants)),
     githubAppAccess: (store, key, input) => githubAppAccess(store, key, input, {
       run: claim.runId, hold, fromGitHub: launch.inputOrigin?.kind === "trigger" && launch.inputOrigin.source === "github",
       ...(deps.githubApi ? { api: deps.githubApi } : {}), ...(launch.repo !== undefined ? { repo: launch.repo } : {}),

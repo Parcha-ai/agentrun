@@ -12,22 +12,24 @@ import { typeOf } from "../file-types.js";
 import { checkedPath, checkPathLength, checkPlainSegments, checkWriteDepth } from "../home-path.js";
 import { forModel, forModelBlocks } from "../result.js";
 import { hooked } from "../learning-judge.js";
-import { LEAD_SETTLE_MS, needsOwnKey, offReason, WAKE_RESTS, wakeOf } from "../run-wakes.js";
+import { AUTO_PAUSED, LEAD_SETTLE_MS, needsOwnKey, offReason, WAKE_RESTS, wakeOf } from "../run-wakes.js";
 import { endedByPerson } from "../run-wake-view.js";
 import { WAKE_UNDELIVERED } from "../run-wakes-host.js";
 import { momentOverStore } from "../store-view.js";
 import { KINDS } from "./journal-kinds.js";
-import { type EntryLike, originOf } from "../timeline/index.js";
+import { type EntryLike } from "../timeline/index.js";
 import { piShaped, runEntries } from "../store-reads/journal.js";
 import { readRun } from "../store-reads/runs.js";
 import { AgentArchived, AgentDeleting, type AgentRow, type Store, StoreConstraint, StoreLaunchMissing, type TriggerRow } from "../store/index.js";
 import { isFinalRunState } from "../store/run-states.js";
-import { knownWorkerLimits, LEAD, startRowId, TEAM_DIR, TEAM_MESSAGES_MAX, TEAM_OPEN_MAX, TEAM_STARTS_MAX, TEAM_STOPPED, TEAM_TOOL } from "../team.js";
+import { knownWorkerLimits, LEAD, startRowId, TEAM_DIR, TEAM_STOPPED, TEAM_TOOL, teamMessagesMax } from "../team.js";
+import { type TeamBounds, TEAM_USUAL } from "../env-switch.js";
 import { runRevision } from "../default-tools.js";
 import { teamListOf } from "../team-list.js";
 import { moreThan } from "../team-rights.js";
 import { loadToolSettings } from "../tool-plane.js";
 import { permissionOf, type PermissionSettings } from "../tool-gate.js";
+import { signInReads } from "../sign-ins-store.js";
 import { endWorker, teamRows } from "../team-stop.js";
 import { workerOf } from "../team-proof.js";
 import { isObject, type Json } from "../validate.js";
@@ -42,7 +44,7 @@ import { automatic } from "../workspace/automatic.js";
 import { foldedName } from "../workspace/folded.js";
 import { storeSecrets } from "./store-secrets.js";
 import { FILE_PART, filePartAnswer, type ListedWorker, listAnswer, readAnswer } from "../team-answer.js";
-import { ensureTeamWake, moneyNow, NO_START, onlyWaiting, standing, teamWake, teamWakeId, type Worker, workersOf, yetToFire } from "../team-workers.js";
+import { ensureTeamWake, moneyNow, NO_START, onlyWaiting, standing, stoppedSince, teamWake, teamWakeId, type Worker, workersOf, yetToFire } from "../team-workers.js";
 import { workerWaitsLine } from "../wake-run.js";
 
 const NAME = /^[A-Za-z0-9][A-Za-z0-9 ._-]{0,63}$/;
@@ -113,7 +115,7 @@ export function saidIn(record: readonly EntryLike[]): Said {
 /** Run `runId`'s cut: its own secrets and this server's, as every read of that run is cut of. */
 async function heldOf(deps: TeamDeps, runId: string): Promise<RunCut> {
   const secrets = await storeSecrets(deps.store, deps.sealKey, deps.data);
-  return runCutValues({ serverSecrets: () => secrets, sealKey: deps.sealKey }, deps.store, runId);
+  return runCutValues({ serverSecrets: () => secrets, sealKey: deps.sealKey, ...(deps.sealKey ? { signIns: signInReads(deps.store, deps.sealKey) } : {}) }, deps.store, runId);
 }
 
 /** What cuts words and names of run `runId`; a file's text is cut by fileUnderCut. */
@@ -187,15 +189,23 @@ async function openCount(store: Store, workers: ReadonlyMap<string, Worker>, now
   return open;
 }
 
+/** The numbers of the team run `lead` leads, as its launch holds them; a purged run's launch is gone. */
+async function boundsOf(store: Store, lead: string): Promise<TeamBounds> {
+  const launch = await store.runs.launch(lead).catch((error: unknown) => (error instanceof StoreLaunchMissing ? undefined : Promise.reject(error)));
+  return readLaunchBody(launch?.body)?.teamBounds ?? TEAM_USUAL;
+}
+
+const workersOpen = (n: number): string => `${n} ${n === 1 ? "worker is" : "workers are"} open, the most at once`;
+
 const capped = (money: RunMoney): money is RunMoney & { readonly most: number } => money.most !== undefined;
 
 /** Why a message may not reach `worker`, or undefined. One that isn't open is opened by it, under its whole old cap: that
  *  is held to the most open at once and to what the lead's cap leaves, as a start is. `lead`: the sender's, where it is a
  *  worker, which is told none of the lead's books. */
-async function mayNotOpen(store: Store, sender: TeamRun, lead: string | undefined, worker: Worker, workers: ReadonlyMap<string, Worker>, now: number): Promise<string | undefined> {
+async function mayNotOpen(store: Store, sender: TeamRun, lead: string | undefined, worker: Worker, workers: ReadonlyMap<string, Worker>, { open }: TeamBounds, now: number): Promise<string | undefined> {
   if (!worker.run || (await standing(store, worker, now)).open) return undefined;
   const not = `not sent: ${worker.name} has ended, and a message opens it again`;
-  if ((await openCount(store, workers, now)) >= TEAM_OPEN_MAX) return `${not}: ${TEAM_OPEN_MAX} workers are open, the most at once.`;
+  if ((await openCount(store, workers, now)) >= open) return `${not}: ${workersOpen(open)}.`;
   const leadId = lead ?? sender.runId;
   const money = lead === undefined ? sender.money : await moneyNow(store, leadId);
   if (!capped(money)) return undefined;
@@ -288,8 +298,9 @@ async function start(deps: TeamDeps, run: TeamRun, args: Record<string, unknown>
     settings,
   });
   if (more.length) return refuse(`not started: that agent has more rights than yours: ${more.slice(0, MORE_SHOWN).join("; ")}.`);
-  if ((await startsUsed(store, workers)) >= TEAM_STARTS_MAX) return refuse(`you have started ${TEAM_STARTS_MAX} workers, the most one run may.`);
-  if ((await openCount(store, workers, now)) >= TEAM_OPEN_MAX) return refuse(`${TEAM_OPEN_MAX} workers are open, the most at once: stop one, or wait until one ends.`);
+  const bounds = launch.teamBounds ?? TEAM_USUAL;
+  if ((await startsUsed(store, workers)) >= bounds.starts) return refuse(`you have started ${bounds.starts} ${bounds.starts === 1 ? "worker" : "workers"}, the most one run may.`);
+  if ((await openCount(store, workers, now)) >= bounds.open) return refuse(`${workersOpen(bounds.open)}: stop one, or wait until one ends.`);
   // The number a worker of a capped lead is held to, in the dollars the lead's cap is told in: the call's, else its agent's
   // own. That one is in this server's, but where a host makes the start: it sets its agents' caps in its own.
   const byAgent = (theirs.body as { maxCostUsd?: number }).maxCostUsd;
@@ -298,6 +309,10 @@ async function start(deps: TeamDeps, run: TeamRun, args: Record<string, unknown>
     const over = await overCap(store, run.runId, run.money, limit, workers, now);
     if (over) return refuse(over);
   }
+  // The name is shown on both runs and to the whole team.
+  const held = await heldOf(deps, run.runId);
+  if (held === "unreadable") return refuse("not started: what has to stay out of a worker's name can't be read just now.");
+  if (cutFileText(name, held.values) !== name) return refuse("not started: that name holds a value that is kept secret. Give the worker another name.");
   if (await stopping(store, run.runId, now)) return refuse("you are being stopped: nothing starts.");
   const woken = await ensureTeamWake(store, run);
   const target = { kind: "start_run", agent_id: agentId, input: { content }, ...(limit != null ? { max_cost_usd: limit } : {}), team: { lead: run.runId, name, revision_id: theirs.id, ...(launch.raises === "never" ? { raises: "never" } : {}), ...(launch.subagents?.enabled === false ? { subagents: "off" } : {}) } };
@@ -447,19 +462,6 @@ async function tellLead(store: Store, lead: string, runId: string, callId: strin
   return true;
 }
 
-/** Whether run `runId` was stopped and its person has not written to it since. */
-async function stoppedSince(store: Store, runId: string): Promise<boolean> {
-  let stopped = false;
-  for (const row of await store.commands(runId, 0)) {
-    if (row.refused !== null) continue;
-    // A message waiting before the team's stop can open the next turn (run-patch.ts refuseLeftovers).
-    if (row.kind === "stop" && isObject(row.body) && row.body.by_team === true && row.body.went_on === true) continue;
-    if (row.kind === "stop" || row.kind === "cancel") stopped = true;
-    else if (row.kind === "steer" && originOf((row.body as { origin?: unknown } | null)?.origin) === undefined) stopped = false;
-  }
-  return stopped;
-}
-
 /** `content` to run `to` of the team `lead` leads, from `from` (LEAD or a worker's name): delivered as a trigger's
  *  message, at its next step or as it wakes. The row keeps the words as written; whoever delivers them marks them as
  *  another agent's (triggers.ts inputOf, or the launch hook's host). */
@@ -469,7 +471,7 @@ async function send(deps: TeamDeps, lead: string, sender: TeamRun, to: Worker, f
   const id = `trg_${hash("team message", lead, sender.runId, to.name, callId).slice(0, 24)}`;
   // Only the lead can resume news after a failed delivery. A person's stop stands even if it lands during this send.
   const wake = await deps.store.triggers.get(teamWakeId(lead));
-  if (!wake) {
+  if (!wake || offReason(wake.disabled) === AUTO_PAUSED) {
     if (sender.runId === lead) await ensureTeamWake(deps.store, sender);
   } else if (!wake.enabled && wakeOf(wake.target)) {
     const retry = sender.runId === lead && offReason(wake.disabled) === WAKE_RESTS && !endedByPerson(wake);
@@ -487,7 +489,9 @@ async function message(deps: TeamDeps, run: TeamRun, me: { readonly lead: string
   const to = (me ? args.to : args.name) ?? args.name;
   if (typeof content !== "string" || !content.trim()) return refuse("content is what you tell it.");
   const workers = await workersOf(store, lead);
-  if ((await sentIn(store, lead)) >= TEAM_MESSAGES_MAX) return refuse(`this team has sent ${TEAM_MESSAGES_MAX} messages, the most one may.`);
+  const bounds = await boundsOf(store, lead);
+  const most = teamMessagesMax(bounds);
+  if ((await sentIn(store, lead)) >= most) return refuse(`this team has sent ${most} messages, the most one may.`);
   if (me && to === LEAD) {
     if (!(await noteLetter(store, me, run.runId, call, now))) return refuse("your lead takes no message: its agent is archived. Finish your task without it.");
     return json({ sent: LEAD, lead_is_woken: await tellLead(store, lead, run.runId, call, now) });
@@ -496,7 +500,7 @@ async function message(deps: TeamDeps, run: TeamRun, me: { readonly lead: string
   if (!worker || worker.run?.id === run.runId) return refuse(NOT_YOURS);
   if (offReason(worker.row?.disabled) === TEAM_STOPPED) return refuse("that worker was stopped: start another one for what is left.");
   if (worker.run && (await stoppedSince(store, worker.run.id))) return refuse(`${worker.name} was stopped: only its person opens it again.`);
-  const shut = await mayNotOpen(store, run, me?.lead, worker, workers, now);
+  const shut = await mayNotOpen(store, run, me?.lead, worker, workers, bounds, now);
   if (shut) return refuse(shut);
   return send(deps, lead, run, worker, me ? me.name : LEAD, content, call, now);
 }

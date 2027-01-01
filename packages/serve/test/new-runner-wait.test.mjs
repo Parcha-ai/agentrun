@@ -8,6 +8,7 @@ import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import { onPostgres } from "./store-target.mjs";
 import { storeOn, T0 } from "./store-helpers.mjs";
+import { lostStartsKeyOf } from "../dist/store/lost-starts-key.js";
 
 const [{ NEW_RUNNER_PREFIX, NEW_RUNNER_WAIT_MS, passedOnKey, wasPassedOn }, { runsDaemon, runDials }, { RUNNER_VERSION }, { DAEMON_VERSION }, { waitingForRunner }] = await Promise.all([
   import("../dist/store/new-runner-wait.js"), import("../dist/dial-runners.js"), import("../dist/runner/presence.js"), import("@parcha/agentrun-computer"), import("../dist/capacity.js"),
@@ -315,8 +316,13 @@ test("a run passed on waits for a runner of another daemon, which takes it at on
   assert.equal(await f.mark(), undefined, "the claim takes the mark with it");
   assert.equal(await wasPassedOn(f.store.settings, "run-1"), true, "said for the run's life");
   await f.store.runs.update(claim, { state: "ended", outcome: "completed" });
+  await f.store.settings.put(lostStartsKeyOf("run-1"), { failed: 2 });
+  const notes = ["command_result:run-1", "computer_reasons:run-1", "command_copy_missing:run-1"];
+  for (const key of notes) await f.store.settings.put(key, { words: "run content" });
   await f.store.runs.purge("run-1");
   assert.equal(await f.store.settings.get(passedOnKey("run-1")), undefined, "gone with its content");
+  assert.equal(await f.store.settings.get(lostStartsKeyOf("run-1")), undefined, "its count of failed starts too");
+  assert.deepEqual(await Promise.all(notes.map(key => f.store.settings.get(key))), [undefined, undefined, undefined]);
 
   const g = await fixture(t, { runners: [NEW] });
   await passedOn(g);

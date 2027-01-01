@@ -383,3 +383,24 @@ test("treeBytes: what the processes under a root hold, by each thread's children
   const own = Number(/^RssAnon:\s+(\d+)/m.exec((await import("node:fs")).readFileSync("/proc/self/status", "utf8"))?.[1]);
   if (Number.isFinite(own)) assert.ok(treeBytes(process.pid) >= own * 1024 * 0.5, "its own tree holds its own memory");
 });
+
+test("What the server keeps for an agent lies in a folder of its own.", async t => {
+  const { server, runners: [store] } = await stores();
+  const disk = "dsk-1111111111111111", events = recorder(), turns = heldTurns(), pages = [];
+  for (const id of ["a", "b", "c"]) {
+    const disk_id = id === "c" ? "dsk-2222222222222222" : disk;
+    await server.runs.create({ id, agentId: "agent-1", revisionId: "rev-1" }, { body: { archil_disk: { kind: "launch", disk_id } } });
+  }
+  await server.settings.put("archil.server-files." + disk, { holder: "copy", until: Number.MAX_SAFE_INTEGER });
+  const runner = startRunner({ ...TIMING, store: observed(store, events), createLoop: turns.createLoop, name: "runner-a", loops: 2,
+    memory: { budgetMib: 400, weigh: ids => { pages.push(ids); return weigh(ids); } } });
+  t.after(() => { for (const loop of turns.loops.values()) loop.finishTurn(); return runner.close(); });
+  await until(() => pages.length, "first memory poll");
+  assert.deepEqual(pages[0], ["c"]);
+  await until(() => turns.loops.has("c"), "the later run claimed");
+  assert.deepEqual(events.claims.map(c => c.runId), ["c"]);
+  await server.settings.remove("archil.server-files." + disk);
+  turns.loops.get("c").finishTurn();
+  await until(() => events.claims.length === 3, "the earlier runs claimed");
+  assert.deepEqual(events.claims.map(c => c.runId), ["c", "a", "b"]);
+});

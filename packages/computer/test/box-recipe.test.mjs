@@ -82,6 +82,7 @@ test("install.sh is POSIX shell that stops at the first failure, runs its steps 
   assert.deepEqual([...INSTALL.matchAll(/https?:\/\/[^\s"']+/g)].map((match) => match[0]), [
     "https://nodejs.org/dist/v${NODE_VERSION}/node-v${NODE_VERSION}-linux-${node_arch}.tar.xz",
     "https://s3.amazonaws.com/archil-client/pkg/archil_${ARCHIL_VERSION}_${arch}.deb",
+    "https://s3.amazonaws.com/archil-client/pkg/archil_1.2.0-1797639690_amd64.deb",
     "https://packages.mozilla.org/apt/repo-signing-key.gpg",
     "https://packages.mozilla.org/apt",
   ]);
@@ -187,7 +188,7 @@ test("the image has every program the helper runs, at the helper's paths, and an
   // No firewall: the tools' network is init's own namespace (computerd init --own-network), not the image's rules.
   assert.ok(!/iptables|ip6tables/.test(INSTALL), "the image installs and checks no iptables");
   assert.equal(fixed("MP"), "/workspace");
-  assert.ok(step("packages").includes("install -d -o root -g root -m 0755 /workspace"));
+  assert.ok(step("packages").includes("install -d -o root -g root -m 0555 /workspace"));
   assert.equal(fixed("COMPUTERD"), DAEMON_IN_COMPUTER, "serve runs the daemon the provider installs");
   assert.equal(fixed("SOCK"), ARCHIL_SYNC_SOCKET);
   assert.ok(!INSTALL.includes(ARCHIL_SYNC_SOCKET.slice(0, ARCHIL_SYNC_SOCKET.lastIndexOf("/"))), "the image makes no sync folder: serve makes it, root's");
@@ -483,10 +484,19 @@ test("the desktop step installs and checks every app the linux-desktop suite ope
   }
 });
 
-test("the default box recipe's hash is 5679979380c2: a recipe change is a box bump, a new image and snapshot of that name", async () => {
+test("the default box recipe's hash is 040b6a35236d: a recipe change is a box bump, a new image and snapshot of that name", async () => {
   // Another image (media/, documents/) is a recipe of its own; nothing it adds moves this one. A change here names a new
   // ghcr.io/parcha-ai/agentrun-box:<hash> (the release's box job publishes it), a new Daytona snapshot
   // agentrun-box-<hash> (box/build-daytona.py) for AGENTRUN_DAYTONA_SNAPSHOT, and relays/cloudflare/wrangler.json's image.
   const { recipeHash } = await import("../box/recipe.mjs");
-  assert.equal(recipeHash(), "5679979380c2");
+  assert.equal(recipeHash(), "040b6a35236d");
+});
+
+test("the shared amd64 client is pinned and extracted separately, with upgrades off even under sync-serve", () => {
+  const build = step("packages");
+  assert.match(build, /archil_1\.2\.0-1797639690_amd64\.deb/);
+  assert.match(build, /2f30dfa69404283912973700e6a8e5ec2605c0407252347d0ab331199183f23d .*sha256sum -c -/);
+  assert.match(build, /dpkg-deb -x .* \/opt\/archil-shared/);
+  assert.match(build, /ARCHIL_AUTO_UPGRADE=false.*\/opt\/archil-shared\/usr\/bin\/archil/);
+  assert.match(build, /chmod u-s/);
 });

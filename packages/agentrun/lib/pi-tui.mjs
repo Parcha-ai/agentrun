@@ -19,6 +19,7 @@
 import { setTimeout as sleep } from "node:timers/promises";
 import * as P from "@earendil-works/pi-coding-agent";
 import * as T from "@earendil-works/pi-tui";
+import { questionOf } from "./follow.mjs";
 import { personMessage, RUN_PAUSED, waitWords, wokenOf, WATCH_MS } from "./pane.mjs";
 import { inert, inertPlain } from "./run-line.mjs";
 
@@ -86,7 +87,7 @@ export function parkOf(answer) {
     const parked = answer.idle_paused === true ? { park: "paused" } : { park: "completed", notice: COMPLETED_NOTICE };
     return text ? { ...parked, answer: text } : parked;
   }
-  if (answer?.pending?.kind === "question") {
+  if (questionOf(answer)) {
     const question = inert(String(answer.pending.question ?? "")).trim();
     const list = visibleQuestions(inert(answer.pending.questions));
     const questions = list.length ? list : visibleQuestions([], question);
@@ -1342,12 +1343,12 @@ export class PiScreen {
  *
  * Resolves how it ended: `{ left }` (the person left with Ctrl+D or /quit, "quit", or the process got SIGTERM or SIGHUP,
  * "signal" with `signal`; the run goes on), `{ ended }` (`ended`'s value), `{ closed: { code, reason } }` (a close it does not redial
- * at: the run's end, a refusal), or `{ failed }` (`attach` threw it). A stop not sent yet says `unsentStop`, one sent
+ * at: the run's end, a refusal; at one `asks` answers true for, it does), or `{ failed }` (`attach` threw it). A stop not sent yet says `unsentStop`, one sent
  * and not answered `unsureStop`. A `left` of a paused run says `paused`, one with a
  * message still waiting for the run `unsent`, one whose message the server has not answered `unsure`, and one of a run that
  * ended or asks a question `parked` ("completed", "question"). The screen is stopped before it resolves.
  */
-export async function runPiTui({ runId, back, attach, post, terminal = new T.ProcessTerminal(), ended, redialMs = 250, pausing, talk, talkMs = WATCH_MS, copyToClipboard }) {
+export async function runPiTui({ runId, back, attach, post, terminal = new T.ProcessTerminal(), ended, asks, redialMs = 250, pausing, talk, talkMs = WATCH_MS, copyToClipboard }) {
   let socket;
   let finished;
   const done = new Promise((resolve) => (finished = resolve));
@@ -1534,7 +1535,8 @@ export async function runPiTui({ runId, back, attach, post, terminal = new T.Pro
       clearTimeout(unread);
       const drew = screen.synced || read;
       const paused = !leaving && code === RUN_PAUSED.code && reason === RUN_PAUSED.reason;
-      const again = !leaving && REDIAL.has(code);
+      // Closed for its end, a run its host paused at its question (`asks`) is dialed again, which parks on that question.
+      const again = !leaving && (REDIAL.has(code) || Boolean(await asks?.({ code, reason })));
       // Detached first, so what the waiting messages are told is said again under the next history.
       if (paused && !parked) pause();
       else if (again && !unread) screen.detached("reconnecting");

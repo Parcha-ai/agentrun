@@ -65,6 +65,7 @@ import { KINDS, paneBudgetNowOf, PANE_LAYERS, PANE_LAYERS_UNREAD, PANE_TURN, too
 import { foldCapRaiseState } from "./cap-raise-state.js";
 import { failureOf } from "./failure-of.js";
 import { GENERATION_WAIT_MS, openRouterGenerationCost } from "./openrouter-generation.js";
+import { sharedLive } from "./live-row.js";
 import { endedBy, PaneUnprepared, PaneUnstarted, stopEnd, type Claim, type Command, type CommandOutcome, type LoopFactory } from "./loop-contract.js";
 import { stopSignalled } from "./run-death.js";
 import { LoopStop } from "./loop/loop-stop.js";
@@ -557,7 +558,7 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
             const toolEnv = await claimSecrets({ webResult: host.webResult, store: host.store, sealKey: host.sealKey, env: host.env, redact: deps.redact, handBack: deps.handBack, signal: deps.signal }, webRevision as never, launch, claim.runId);
             const runKey = await claimModelKey({ store: host.store, sealKey: host.sealKey, env: host.env }, claim.runId);
             if (keyedAtClaim(runKey)) withoutModelKeys(toolEnv);
-            if (runKey) holdRunKey(deps.redact, runKey);
+            if (runKey) holdRunKey(deps.redact, runKey, claim.runId);
             holdClaimed(deps.redact, toolEnv);
             const modelEnv = claimModelEnv(host.env, [toolEnv], runKey, claim);
             // The run's resolved tool plane (its web tools' providers, kept in its launch), as a headless claim hands it
@@ -627,6 +628,7 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
             // Started now (startNow): a sandbox left for later is made at the run's first tool call of it, and a pane's
             // commands come from its Codex session, never from a tool call of the run's.
             let made = 0;
+            const paneLive = deps.live && sharedLive(deps.live);
             const claimBox = async (lost?: (words: string) => void) => {
               const again = made++;
               // Its release tries the files not saved once more, but for a claim that is cut: a runner that closes, or that
@@ -634,7 +636,7 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
               const computer = await host.computerForClaim(
                 { runId: claim.runId, epoch: claim.epoch, claim, agentId: run.agentId, revisionId: run.revisionId, ...(launch.toolSettings ? { toolSettings: launch.toolSettings } : {}), place: launch.place, ...(again ? { again } : {}), ...(deps.incarnation ? { holder: { runner: claim.runner, incarnation: deps.incarnation } } : {}) },
                 host.store,
-                { ...host.computerDeps, mode, noExec, settings: withArchilRegion(host.computerDeps?.settings, archil, claimArchilEnv(host.env)), workspace: ws.workspace, sealKey: host.sealKey, redact, hadComputer: async () => false, startNow: true, ...(deps.passOn ? { passOn: deps.passOn } : {}), signal: held.signal, compute: { ledger: boxPaid.ledger, env: host.env }, ...(archil ? archilMount(archil) : {}), ...(archilTakeOver ? { archilTakeOver } : {}), ...(lost ? { onLost: lost } : {}), releaseCopy: { ...host.computerDeps?.releaseCopy, held: (ms: number) => deps.releaseHeld?.(ms), last: () => !interrupted() }, onCopyLost: sayCopyLost } as never,
+                { ...host.computerDeps, mode, noExec, settings: withArchilRegion(host.computerDeps?.settings, archil, claimArchilEnv(host.env)), workspace: ws.workspace, sealKey: host.sealKey, redact, hadComputer: async () => false, startNow: true, waitsForOlder: false, ...(deps.passOn ? { passOn: deps.passOn } : {}), ...(paneLive ? { onComputerSilent: paneLive.silent } : {}), signal: held.signal, compute: { ledger: boxPaid.ledger, env: host.env }, ...(archil ? archilMount(archil) : {}), ...(archilTakeOver ? { archilTakeOver } : {}), ...(lost ? { onLost: lost } : {}), releaseCopy: { ...host.computerDeps?.releaseCopy, held: (ms: number) => deps.releaseHeld?.(ms), last: () => !interrupted() }, onCopyLost: sayCopyLost } as never,
               );
               boxClaims.push(computer);
               const box = computer.computer;
@@ -759,7 +761,7 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
                   githubAppAccess: (store, key, input) => githubAppAccess(store, key, input, { run: claim.runId, ...(host.githubApi ? { api: host.githubApi } : {}), hold: (values) => deps.redact.hold(values), ...(launch.repo !== undefined ? { repo: launch.repo } : {}) }),
                   ...mcpOriginsOf(host),
                   ...(await mcpReachOf(host)),
-                  ...(await claimMcpGateway({ store: host.store, sealKey: host.sealKey, env: host.env }, claim.runId, grants)),
+                  ...(await claimMcpGateway({ store: host.store, sealKey: host.sealKey, env: host.env, redact: deps.redact }, claim.runId, grants)),
                   say: (words) => host.log?.(`pane ${claim.runId}: ${words}`),
                   ...claimMetering(host, undefined, launch),
                 })

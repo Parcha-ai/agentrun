@@ -3,7 +3,7 @@
 import { test } from "node:test";
 import { registerHarnessConformance } from "../dist/runner/conformance/harness.js";
 import { referenceSubject } from "./conformance-reference.mjs";
-import { PG_URL } from "./store-target.mjs";
+import { askedPgUrl } from "./store-target.mjs";
 
 // On the test Postgres when AGENTRUN_TEST_PG_URL names one, handed to the suite by hand; else SQLite.
-registerHarnessConformance(referenceSubject, { test, storeUrl: PG_URL });
+registerHarnessConformance(referenceSubject, { test, storeUrl: askedPgUrl() });

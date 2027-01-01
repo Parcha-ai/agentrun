@@ -6,25 +6,38 @@
 // and the machine has not started again since it last answered (startedSince): one that has may hold an empty folder,
 // which must never pass for the run's.
 import { broughtUnasked, type ComputerClient, type ComputerConnection, type ComputerError, type ComputerProvider, type ComputerRef, type DaemonMethod, type DaemonMethods, type Result, UnaskedRecord } from "@parcha/agentrun-computer";
+import { COMPUTER_ROOT } from "./paths.js";
 
 /** How long a claim waits for a computer whose connection died, from when it found so (`withinMs`), the pauses between its
  *  tries (the last one repeats), how long the call it cut waits to say more than that it was cut (`sayMs`), how long a
  *  computer that was asked for a sign of life has to give one (`pingMs`), how long after a failed delete of one the
  *  claim is done with its provider is asked again (`deleteAgainMs`), and how long a call goes unanswered before the
  *  computer is asked for a sign of life, and between two asks (`quietMs`; computer-for-claim.ts SIGN_MS unless given). */
-export type ReconnectBounds = { readonly withinMs: number; readonly pausesMs: readonly number[]; readonly sayMs: number; readonly pingMs: number; readonly deleteAgainMs: number; readonly quietMs?: number };
+export type ReconnectBounds = { readonly withinMs: number; readonly pausesMs: readonly number[]; readonly sayMs: number; readonly pingMs: number; readonly deleteAgainMs: number; readonly quietMs?: number; readonly stays?: LostStays };
 export const RECONNECT: ReconnectBounds = { withinMs: 90_000, pausesMs: [500, 1_000, 2_000, 4_000, 5_000], sayMs: 5_000, pingMs: 5_000, deleteAgainMs: 180_000 };
+
+/** How long a call waits before it answers that the lost computer has not ended yet, where no new one may start beside it:
+ *  the first such call the first pause, each later one the next, and the last repeats. A call that waits so answers within
+ *  `answerMs`, with the delete's own tries before and after the pause: a stock Claude Code gives one that sends nothing
+ *  60 s, and a delete may take minutes to fail. After `longMs` the answer says how long it has been. */
+export type LostStays = { readonly pausesMs: readonly number[]; readonly answerMs: number; readonly longMs: number };
+export const LOST_STAYS: LostStays = { pausesMs: [5_000, 10_000, 20_000, 40_000], answerMs: 55_000, longMs: 300_000 };
 
 /** What one try found. back: connected to the same computer again. again: not reached now, so asked again. paused: there,
  *  and an attach runs it again. lost: its vendor no longer has it, says it failed, or stopped it; or it started again,
- *  or can't show that it did not. foreign: not this claim's, so never deleted by it. */
-export type Tried = { readonly is: "back" } | { readonly is: "again" | "paused" | "lost" | "foreign"; readonly error: ComputerError };
+ *  or can't show that it did not. foreign: not this claim's, so never deleted by it; one that is, and whose folder alone
+ *  does not read back, is asked again. One whose folder could not save (error.left) is asked again too, and never deleted
+ *  while it can't. `unsaid`: it answered, but not
+ *  whether it started again. */
+export type Tried = { readonly is: "back" } | { readonly is: "again" | "paused" | "lost" | "foreign"; readonly error: ComputerError; readonly unsaid?: true };
 
 /** What `error`, a failed connect's or attach's, says of the computer. */
 export function triedOf(error: ComputerError): Tried {
   // Before not_connected: its connections are taken no more, so no later try reaches it.
   if (error.goneReason === "provider_deleted" || (error.unasked && error.standing === "failed")) return { is: "lost", error };
   if (error.goneReason === "not_connected") return { is: "again", error };
+  // A shared disk that is not mounted in it as it was: no later try finds it there again.
+  if (error.code === "stale") return { is: "lost", error };
   switch (error.standing) {
     case "failed":
     case "stopped":
@@ -32,7 +45,8 @@ export function triedOf(error: ComputerError): Tried {
     case "paused":
       return { is: "paused", error };
     case "other":
-      return { is: "foreign", error };
+      // This computer, whose folder does not read back now: asked again to the end of the wait, then lost.
+      return { is: error.folderOnly ? "again" : "foreign", error };
     case "starting":
       return { is: "again", error };
   }
@@ -50,6 +64,29 @@ async function startedSince(client: ComputerClient, shell: string, sinceMs: numb
   const said = /^(\d+) (\d+)\s*$/.exec(Buffer.from(ran.value.stdout, "base64").toString("utf8"));
   if (ran.value.exitCode !== 0 || !said) return { ok: true, value: undefined };
   return { ok: true, value: (Number(said[2]) - Number(said[1])) * 10 < sinceMs };
+}
+
+/** How long the two reads of mountedSince may take together. */
+const MOUNTED_MS = 5_000;
+
+/** What no later start of a computer whose folder is mounted has again, each read from the kernel's files by the
+ *  computer's one long-lived program (init): the kernel's own start, that program's number and start, and the mount
+ *  table's entry for the folder (its number, device, type and source). A container started again shares its host's
+ *  kernel, and may be given the same mount number; its init began later. undefined when one can't be read, or no Archil
+ *  mount is there. */
+async function mountedSince(client: ComputerClient, signal?: AbortSignal): Promise<string | undefined> {
+  const bound = AbortSignal.timeout(MOUNTED_MS);
+  const read = async (path: string): Promise<string | undefined> => {
+    const got = await client.call("files.read", { path }, { signal: signal ? AbortSignal.any([signal, bound]) : bound }).catch(() => undefined);
+    return got?.ok ? Buffer.from(got.value.data, "base64").toString("utf8") : undefined;
+  };
+  const [boot, init, table] = await Promise.all([read("/proc/sys/kernel/random/boot_id"), read("/proc/self/stat"), read("/proc/self/mountinfo")]);
+  // Its number first and, 20th after its name, its start in the kernel's clock ticks.
+  const [pid, began] = [init?.split(" ", 1)[0], init?.slice(init.lastIndexOf(")") + 2).split(" ")[19]];
+  const entry = table?.split("\n").map((line) => line.split(" ")).filter((fields) => fields[4] === COMPUTER_ROOT).at(-1);
+  const [type, source] = entry?.slice(entry.indexOf("-") + 1) ?? [];
+  if (!boot?.trim() || !pid || !/^\d+$/.test(began ?? "") || !entry || type !== "fuse.archil" || !source) return undefined;
+  return JSON.stringify([boot.trim(), pid, began, ...entry.slice(0, 5), type, source]);
 }
 
 /** The one line a claim holds its computer on: a client that stays the same while the connection under it is replaced. */
@@ -70,6 +107,9 @@ export type Line = {
   over(): boolean;
   /** Told what the folder read back as, so a computer that comes back is held to the same. */
   readAs(mount: unknown): void;
+  /** Tells `told` whether what a second connection to a computer with an Archil mount is held to could be read
+   *  (mountedSince), once for each read; never for a computer with no such mount. */
+  marking(told: (read: boolean) => void): void;
   /** Has the provider open a new way to the computer (ComputerProvider.renewLine), where it can. */
   renew?(signal: AbortSignal): Promise<Result<void>>;
   /** One try to connect again. Nothing is replaced once `signal` has aborted: a connection that comes late is closed. */
@@ -105,6 +145,14 @@ export function lineOf(provider: ComputerProvider, ref: ComputerRef, first: Comp
   let turns = 0;
   let closed = false;
   let mount: string | undefined;
+  /** What mountedSince read as this claim took the computer. */
+  let since: Promise<string | undefined> | undefined;
+  let marks: boolean | undefined;
+  let marked: ((read: boolean) => void) | undefined;
+  const sameMount = async (on: ComputerClient, signal: AbortSignal): Promise<boolean> => {
+    const [then, now] = await Promise.all([since, mountedSince(on, signal)]);
+    return then !== undefined && then === now;
+  };
   let last: "connection" | "program" | undefined;
   const unasked = new UnaskedRecord();
   /** What a try that failed says, the one connection it made (`on`) counted. */
@@ -140,6 +188,20 @@ export function lineOf(provider: ComputerProvider, ref: ComputerRef, first: Comp
     over: () => unasked.over,
     readAs(read) {
       mount = JSON.stringify(read);
+      if ((read as { kind?: unknown } | undefined)?.kind !== "archil") return;
+      // One that failed is made again as the folder is next read back.
+      const on = current.client;
+      since = Promise.resolve(since).then(async (before) => {
+        if (before !== undefined) return before;
+        const said = await mountedSince(on);
+        marks = said !== undefined;
+        marked?.(marks);
+        return said;
+      });
+    },
+    marking(told) {
+      marked = told;
+      if (marks !== undefined) told(marks);
     },
     ...(provider.renewLine ? { renew: (signal: AbortSignal) => provider.renewLine!(ref, { signal }) } : {}),
     async reconnect(signal) {
@@ -167,8 +229,11 @@ export function lineOf(provider: ComputerProvider, ref: ComputerRef, first: Comp
       if (!attached.ok) return leave(triedOf(attached.error));
       if (mount !== undefined && JSON.stringify(attached.value.spec.mount) !== mount) return leave({ is: "lost", error: { code: "stale", message: "the computer no longer holds the run's folder as it did" } });
       if (!restarted.ok) return leave(broughtUnasked(restarted.error) ? read(restarted.error, fresh) : { is: "again", error: restarted.error });
+      // A computer with an Archil mount hides its first program from the run's user: there what mountedSince read as this
+      // claim took it, all of it the same, says that it did not.
+      const mounted = restarted.value === undefined && since !== undefined && (await sameMount(fresh.client, signal));
       // One that does not say is asked again, to the end of the wait: a check that could not run is no sign of a restart.
-      if (restarted.value === undefined) return leave({ is: "again", error: { code: "timeout", message: "the computer does not say whether it started again" } });
+      if (restarted.value === undefined && !mounted) return leave({ is: "again", error: { code: "timeout", message: "the computer does not say whether it started again" }, unsaid: true });
       if (restarted.value) return leave({ is: "lost", error: { code: "stale", message: "the computer started again since it last answered" } });
       if (closed || signal.aborted) return leave(late);
       const old = current;

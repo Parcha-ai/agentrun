@@ -61,7 +61,7 @@ import { forModel } from "./result.js";
 import { extensionFor, MEDIA_DIR, SAVED_EXTENSIONS, SAVED_OUTPUTS, type SaveSlots, webSave, WORDS_MAX_CHARS } from "./web-save.js";
 import { isObject } from "./validate.js";
 import { falVoicesFor } from "./workspace/fal-voices.js";
-import type { Workspace } from "./workspace/index.js";
+import { toldPath, type Workspace } from "./workspace/index.js";
 
 export { FAL_TOOL } from "./fal-gateway-models.js";
 
@@ -84,6 +84,10 @@ export const FAL_COST_HEADER = "x-litellm-response-cost";
  *  (never fal's own queue), beside a stated cost of 0; any other value says nothing, and the job counts whole. */
 export const FAL_COUNT_LIMIT_HEADER = "x-fal-count-limit";
 export const FAL_COUNT_AT_HOLD = "hold";
+/** The header, and its one value, by which the model gateway marks its refusal of a submit as one for the run's limit,
+ *  whose words say what the job costs and what limit it needs. */
+export const FAL_REFUSED_HEADER = "x-fal-refused";
+export const FAL_REFUSED_CAP = "cap";
 /** What FAL_COUNT_LIMIT_HEADER says: FAL_COUNT_AT_HOLD, or an amount written in plain digits; none for anything else. */
 const countLimitOf = (said: string | null): typeof FAL_COUNT_AT_HOLD | number | undefined =>
   said === FAL_COUNT_AT_HOLD ? FAL_COUNT_AT_HOLD : said !== null && /^\d{1,9}(\.\d{1,12})?$/.test(said) ? Number(said) : undefined;
@@ -580,7 +584,7 @@ const overWords = `larger than ${FAL_ANSWER_MAX_BYTES / (1024 * 1024)} MiB, more
  *  it): its status and text, read only to FAL_ANSWER_MAX_BYTES (`over` past that). A redirect is an error, never followed
  *  with the key. `body` is JSON text already written (falJob writes a submit's before its hold), sent as it is.
  *  `readsAgain`: a job's result read on the gateway, which says what this server would read again (FAL_READS_AGAIN_HEADER). */
-async function ask(deps: FalJobDeps, key: string, method: "GET" | "POST", url: string, body?: string, ms = FAL_REQUEST_MS, readsAgain = false): Promise<{ status: number; text: string; over?: true; callId?: string; cost?: number; billableUnits: number | null; unitsSaid?: true; wholeUnits?: number; retryAfterS?: number; countUpTo?: typeof FAL_COUNT_AT_HOLD | number; costsNow?: number }> {
+async function ask(deps: FalJobDeps, key: string, method: "GET" | "POST", url: string, body?: string, ms = FAL_REQUEST_MS, readsAgain = false): Promise<{ status: number; text: string; over?: true; callId?: string; cost?: number; billableUnits: number | null; unitsSaid?: true; wholeUnits?: number; retryAfterS?: number; countUpTo?: typeof FAL_COUNT_AT_HOLD | number; costsNow?: number; capRefused?: true }> {
   const signal = AbortSignal.any([AbortSignal.timeout(ms), ...(deps.signal ? [deps.signal] : [])]);
   const response = await (deps.fetch ?? fetch)(url, {
     method,
@@ -593,6 +597,7 @@ async function ask(deps: FalJobDeps, key: string, method: "GET" | "POST", url: s
   const costsNow = readsAgain ? costsNowOf(response.headers.get(FAL_COSTS_NOW_HEADER)) : undefined;
   const cost = costOf(response);
   const countUpTo = deps.route !== "direct" && cost === 0 ? countLimitOf(response.headers.get(FAL_COUNT_LIMIT_HEADER)) : undefined;
+  const capRefused = deps.route !== "direct" && response.headers.get(FAL_REFUSED_HEADER) === FAL_REFUSED_CAP;
   const billableUnits = billableUnitsOf(response);
   const wholeUnits = wholeUnitsOf(response);
   const fractionUnits = falFractionSaid(response.headers.get(FAL_BILLABLE_UNITS_HEADER));
@@ -605,7 +610,7 @@ async function ask(deps: FalJobDeps, key: string, method: "GET" | "POST", url: s
     // kept, so a submit the gateway took and charged is booked at that charge, never at a guess, and a 429 is kept.
     throw new AnswerCut(error, response.status, cost, billableUnits, retryAfterS, countUpTo);
   }
-  return { status: response.status, ...read, ...(callId ? { callId } : {}), ...(cost === undefined ? {} : { cost }), ...(countUpTo === undefined ? {} : { countUpTo }), ...(costsNow === undefined ? {} : { costsNow }), billableUnits, ...(response.headers.has(FAL_BILLABLE_UNITS_HEADER) ? { unitsSaid: true as const } : {}), ...(wholeUnits === undefined ? {} : { wholeUnits }), ...(fractionUnits === undefined ? {} : { fractionUnits }), ...(retryAfterS === undefined ? {} : { retryAfterS }) };
+  return { status: response.status, ...read, ...(callId ? { callId } : {}), ...(cost === undefined ? {} : { cost }), ...(countUpTo === undefined ? {} : { countUpTo }), ...(capRefused ? { capRefused: true as const } : {}), ...(costsNow === undefined ? {} : { costsNow }), billableUnits, ...(response.headers.has(FAL_BILLABLE_UNITS_HEADER) ? { unitsSaid: true as const } : {}), ...(wholeUnits === undefined ? {} : { wholeUnits }), ...(fractionUnits === undefined ? {} : { fractionUnits }), ...(retryAfterS === undefined ? {} : { retryAfterS }) };
 }
 
 /** `read`'s answer, or none once `signal` stops: the read itself is not stopped. */
@@ -978,7 +983,7 @@ export async function falJob(args: unknown, deps: FalJobDeps): Promise<FalAnswer
   };
   /** What the job was held at once admitted: its price, or what the cap had left for it. */
   let heldAtUsd: number | undefined;
-  let submitted: { status: number; text: string; over?: true; callId?: string; cost?: number; countUpTo?: typeof FAL_COUNT_AT_HOLD | number; routes: GatewayRoutes; gate?: FalGateRefusal };
+  let submitted: { status: number; text: string; over?: true; callId?: string; cost?: number; countUpTo?: typeof FAL_COUNT_AT_HOLD | number; routes: GatewayRoutes; gate?: FalGateRefusal; capRefused?: true };
   try {
     const stepped = await paidStep(
       trackOverage(ledger.paid),
@@ -1059,7 +1064,11 @@ export async function falJob(args: unknown, deps: FalJobDeps): Promise<FalAnswer
     return { ok: false, model, refused: scrub(notTaken(deps, key, model, submitted), key),
       gate: submitted.gate, retryable: submitted.gate === "moderation_unavailable" };
   }
-  if (deps.route !== "direct" && budgetSpent(submitted.status, submitted.text)) return { ok: false, model, refused: `refused: the model gateway refused this run's model key, whose budget is spent: no job was made and nothing was charged. No other key is tried.` };
+  if (deps.route !== "direct" && budgetSpent(submitted.status, submitted.text)) {
+    // A refusal for the run's limit is passed on in the gateway's words. Any other names the key's own inner budget.
+    const forCap = submitted.capRefused && submitted.cost === 0 && errorTypeOf(submitted.text) === "budget_exceeded";
+    return { ok: false, model, refused: forCap ? `refused: ${scrub(detailOf(submitted.text), key)}` : `refused: the model gateway refused this run's model key, whose budget is spent: no job was made and nothing was charged. No other key is tried.` };
+  }
   if (step !== undefined && ((submitted.status >= 400 && submitted.status < 500 && submitted.status !== 408) ||
       (submitted.status >= 500 && refusedUnsent(submitted.text)))) {
     // The gateway's status and its error's type, never its words, so its log line says which refusal it was.
@@ -1342,7 +1351,7 @@ async function collect(deps: FalJobDeps, key: string, model: string, id: string,
       const kept = await keptOutput(deps.work, named, extension);
       if (kept) {
         const { path, before } = kept;
-        files.push({ path, bytes: before.size, content_type: clip(typeOf(path) ?? file.content_type ?? "application/octet-stream", TYPE_SHOWN_MAX), url: clip(file.url, URL_SHOWN_MAX), kept: true });
+        files.push({ path: toldPath(deps.work, path), bytes: before.size, content_type: clip(typeOf(path) ?? file.content_type ?? "application/octet-stream", TYPE_SHOWN_MAX), url: clip(file.url, URL_SHOWN_MAX), kept: true });
         continue;
       }
       await deps.checkDelivery?.();

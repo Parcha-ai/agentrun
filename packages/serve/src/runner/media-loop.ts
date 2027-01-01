@@ -101,7 +101,7 @@ async function mediaHost(host: AdapterSpecDeps, deps: LoopDeps, claim: Claim, la
   const env = { ...(host.env ?? process.env) };
   const modelKey = await claimModelKey({ store: host.store, env, sealKey: host.sealKey }, runId);
   if (!modelKey?.key()) throw new Error("Media needs a run key.");
-  holdRunKey(mustHold(deps.redact, "Media"), modelKey);
+  holdRunKey(mustHold(deps.redact, "Media"), modelKey, runId);
   const route = falRouteOf(layGatewayRunKey(env, modelKey));
   if (route?.route !== "gateway" || !route.base || !route.key?.()) throw new Error("Media needs a model gateway.");
   const settings = body.toolSettings?.fal as { models?: unknown; only_listed?: boolean } | undefined;

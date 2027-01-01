@@ -4,12 +4,14 @@
 // loopback that holds a request open until the Stop cuts it. Claude Code and Codex are the pinned programs; OpenCode is
 // its stand-in.
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, rmSync, symlinkSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, describe, test } from "node:test";
 import { fileURLToPath } from "node:url";
+import { FileTail, NativeJournal } from "@parcha/agentrun-kernel/process";
+import { AppServer } from "../../run-adapters-codex/dist/app-server.js";
 import { closeOpenSessions } from "./conformance-pi-adapter.mjs";
 import { stranger } from "./fixtures/stranger.mjs";
 import { release, runsOfLoops, stores } from "./runner-support.mjs";
@@ -32,6 +34,17 @@ const { journalRecords } = await import("../dist/runner/journal-reader.js");
 const { refusedMessagesOf } = await import("../dist/store-view.js");
 const { BACKGROUND_CONTEXT: ctx } = await import("@earendil-works/chord/context");
 after(closeOpenSessions);
+
+/** The pinned programs' installs, one for every row. A program's check (its sha256, then its `--version`) is kept for the
+ *  process by the real path of its binary: the first row that runs it checks it, as a server's first run does. */
+const INSTALLS = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "message-at-stop-installs-"));
+after(() => rmSync(INSTALLS, { recursive: true, force: true }));
+await linkHarnesses(INSTALLS);
+/** Puts those installs in a row's own data directory, each by a link. */
+const installPrograms = (data) => {
+  mkdirSync(join(data, "harnesses"), { mode: 0o755 });
+  for (const id of readdirSync(join(INSTALLS, "harnesses"))) symlinkSync(join(INSTALLS, "harnesses", id), join(data, "harnesses", id));
+};
 
 const RUN = "run-1";
 const WORDS = "Waiting-words-42";
@@ -142,12 +155,13 @@ async function row(t, harness, options) {
 
 /** What became of the waiting message. `handed`: the model had it in a request before the Stop. `alone`: sent for the turn
  *  in flight alone (`expect_mode` steer), so it never opens the run again. `second`: another message waits behind it.
- *  `atTaken`: the Stop comes the moment the row says taken, before the request that holds the message. `lost`: no Stop,
- *  the runner is lost instead and the next one goes on. `failed`: no Stop, the model refuses the turn's request while the
- *  message waits behind it. `capped`: the message is too long for what the run's cap leaves.
+ *  `atTaken`: the Stop comes the moment the row says taken, before the request that holds the message.
+ *  `recovery`: lose the runner, hand over cleanly or kill Codex in the same runner.
+ *  `failed`: no Stop, the model refuses the turn's request while the message waits behind it.
+ *  `capped`: the message is too long for what the run's cap leaves.
  *  `event`: a trigger's, not a person's: one that goes on with the run's conversation, or one that answers nothing.
  *  `samePass`: the Stop is written right behind it, for the runner to read both at once. */
-async function play(t, harness, { handed, alone, kind = "stop", second = false, atTaken = false, lost = false, failed = false, capped = false, event, samePass = false }) {
+async function play(t, harness, { handed, alone, kind = "stop", second = false, atTaken = false, recovery, failed = false, capped = false, event, samePass = false, beforeLoss }) {
   const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "message-at-stop-"));
   const opened = await stores({ runners: 2, t });
   const { server } = opened;
@@ -165,7 +179,7 @@ async function play(t, harness, { handed, alone, kind = "stop", second = false, 
     }
   });
   const program = PROGRAMS[harness];
-  if (harness !== "pi") await linkHarnesses(dir);
+  if (harness !== "pi") installPrograms(dir);
   await server.agents.create({ id: "agent-2", name: "Agent" }, { id: "rev-2", kind: "agentic", body: { instructions: "Answer briefly.", harness, tools: ["read"] } });
   await server.runs.create({ id: RUN, agentId: "agent-2", revisionId: "rev-2" }, { body: { input: { content: "Say hello." }, title: "t", place: { mode: "runner" }, harness, model: program.model, ...(capped ? { max_cost_usd: 0.15 } : harness === "pi" ? { max_cost_usd: 5 } : {}) } });
   await server.flush?.();
@@ -194,7 +208,8 @@ async function play(t, harness, { handed, alone, kind = "stop", second = false, 
       },
     };
   };
-  const lease = lost ? LOST_LEASE : { leaseMs: 30_000, renewEveryMs: 5_000, stopMarginMs: 5_000 };
+  const starts = recovery === "codex" ? t.mock.method(AppServer.prototype, "initialize").mock : undefined;
+  const lease = recovery === "runner" ? LOST_LEASE : { leaseMs: 30_000, renewEveryMs: 5_000, stopMarginMs: 5_000 };
   const startOne = (name, store) => runners.push(startRunner({ store, name, ...POLL, ...lease, createLoop: runs.of(createDispatchLoop({ launchOf: (id) => store.runs.launch(id), resolve: (name, given) => (name === harness ? watchLoop(createAdapterLoop((claim, run) => specOf(given, run, store, claim)), { delivered, onLive: (read) => (readLive = read) }) : undefined) })) }));
   startOne("runner-a", opened.runners[0]);
   const state = async () => JSON.stringify([await server.runs.get(RUN), llm.seen.length]);
@@ -230,10 +245,18 @@ async function play(t, harness, { handed, alone, kind = "stop", second = false, 
     // A cancel before the answer's first word names the message (message-at-cancel.test.mjs): here the words are read first.
     if (kind === "cancel") await until(() => streamed.includes("Half") || Boolean(readLive?.()?.partial?.text?.includes("Half")), "the answer's first word reached the runner");
   }
-  if (lost) {
-    runners[0].kill();
-    opened.clock.skewMs += LOST_LEASE.leaseMs + 1;
-    startOne("runner-b", opened.runners[1]);
+  if (recovery) {
+    await beforeLoss?.();
+    if (starts) {
+      starts.calls.at(-1).this.proc.kill("SIGKILL");
+    } else {
+      if (recovery === "handover") await runners[0].close();
+      else {
+        runners[0].kill();
+        opened.clock.skewMs += LOST_LEASE.leaseMs + 1;
+      }
+      startOne("runner-b", opened.runners[1]);
+    }
     const end = await settled();
     const last = llm.seen.at(-1);
     return { end: end.state, booked: await booked(), sent: llm.seen.length, inLastRequest: last.split(WORDS).length - 1, taken: await isTaken(), refused: refusedMessagesOf((await server.commands(RUN, 0)).filter((one) => one.refused !== null), (text) => text).map((one) => one.reason) };
@@ -340,7 +363,7 @@ async function cutPlay(t, { ends, cut, message, behind = false, gap = false, mor
       rmSync(dir, { recursive: true, force: true });
     }
   });
-  if (harness !== "pi") await linkHarnesses(dir);
+  if (harness !== "pi") installPrograms(dir);
   let released = 0;
   let made = 0;
   await server.agents.create({ id: "agent-2", name: "Agent" }, { id: "rev-2", kind: "agentic", body: { instructions: "Answer briefly.", harness, tools: ["read"] } });
@@ -423,18 +446,20 @@ async function cutPlay(t, { ends, cut, message, behind = false, gap = false, mor
   return { ...rest, later };
 }
 
-for (const harness of Object.keys(PROGRAMS)) for (const handed of [false, true]) for (const alone of [false, true]) {
-  // OpenCode takes no message mid-turn: there is no request of the turn in flight that could hold it.
-  if (harness === "opencode" && handed) continue;
-  test(`${harness}: a message ${handed ? "the model had read" : "the model had not read yet"} at a Stop${alone ? ", sent for that turn alone," : ""} reaches the next request once or is named as refused`, { timeout: 180_000 }, async (t) => {
-    const seen = await row(t, harness, { handed, alone });
-    assert.equal(seen.end, "ended");
-    assert.equal(seen.last, true, "the next message reached the model");
-    assert.equal(seen.hadIt, handed, "the row is the one it says it is");
-    if (handed) assert.deepEqual(seen.refused, [], "a message the model had is not named as refused");
-    assert.equal(seen.inNextRequest + seen.refused.length, 1, `once in the next request, or named as refused: ${JSON.stringify(seen)}`);
-  });
-}
+describe("a message at a Stop", { concurrency: AT_ONCE }, () => {
+  for (const harness of Object.keys(PROGRAMS)) for (const handed of [false, true]) for (const alone of [false, true]) {
+    // OpenCode takes no message mid-turn: there is no request of the turn in flight that could hold it.
+    if (harness === "opencode" && handed) continue;
+    test(`${harness}: a message ${handed ? "the model had read" : "the model had not read yet"} at a Stop${alone ? ", sent for that turn alone," : ""} reaches the next request once or is named as refused`, { timeout: 180_000 }, async (t) => {
+      const seen = await row(t, harness, { handed, alone });
+      assert.equal(seen.end, "ended");
+      assert.equal(seen.last, true, "the next message reached the model");
+      assert.equal(seen.hadIt, handed, "the row is the one it says it is");
+      if (handed) assert.deepEqual(seen.refused, [], "a message the model had is not named as refused");
+      assert.equal(seen.inNextRequest + seen.refused.length, 1, `once in the next request, or named as refused: ${JSON.stringify(seen)}`);
+    });
+  }
+});
 
 // Whoever wrote it, and whether the runner read it before the Stop or with it.
 for (const harness of Object.keys(PROGRAMS)) describe(`${harness}: what waits at a Stop`, { concurrency: AT_ONCE }, () => {
@@ -451,57 +476,99 @@ for (const harness of Object.keys(PROGRAMS)) describe(`${harness}: what waits at
   });
 });
 
-// A cancel ends the run for good, so there is no next request: a message the model never had is named.
-for (const harness of Object.keys(PROGRAMS)) {
-  test(`${harness}: a message the model had not read yet at a cancel is named as refused`, { timeout: 180_000 }, async (t) => {
-    const seen = await row(t, harness, { handed: false, alone: true, kind: "cancel" });
-    assert.equal(seen.hadIt, false, "the row is the one it says it is");
-    assert.equal(seen.inTranscript, 0, "a run that carries this one's conversation on is not told the person said it");
-    assert.equal(seen.refused.length, 1, `named as refused: ${JSON.stringify(seen)}`);
-  });
-}
+describe("a message at a cancel, a lost runner or a failed turn", { concurrency: AT_ONCE }, () => {
+  // A cancel ends the run for good, so there is no next request: a message the model never had is named.
+  for (const harness of Object.keys(PROGRAMS)) {
+    test(`${harness}: a message the model had not read yet at a cancel is named as refused`, { timeout: 180_000 }, async (t) => {
+      const seen = await row(t, harness, { handed: false, alone: true, kind: "cancel" });
+      assert.equal(seen.hadIt, false, "the row is the one it says it is");
+      assert.equal(seen.inTranscript, 0, "a run that carries this one's conversation on is not told the person said it");
+      assert.equal(seen.refused.length, 1, `named as refused: ${JSON.stringify(seen)}`);
+    });
+  }
 
-for (const harness of ["pi", "claude-agent", "codex"]) {
-  test(`${harness}: a message the model had read at a cancel is not named as refused`, { timeout: 180_000 }, async (t) => {
-    const seen = await row(t, harness, { handed: true, alone: true, kind: "cancel" });
-    assert.deepEqual([seen.hadIt, seen.inTranscript, seen.refused.length], [true, 1, 0]);
-  });
-}
+  for (const harness of ["pi", "claude-agent", "codex"]) {
+    test(`${harness}: a message the model had read at a cancel is not named as refused`, { timeout: 180_000 }, async (t) => {
+      const seen = await row(t, harness, { handed: true, alone: true, kind: "cancel" });
+      assert.deepEqual([seen.hadIt, seen.inTranscript, seen.refused.length], [true, 1, 0]);
+    });
+  }
 
-// The programs that take a message mid-turn from a queue of their own.
-for (const harness of ["pi", "codex"]) {
-  test(`${harness}: two messages waiting at a Stop reach the next request once each, in the order they were sent`, { timeout: 180_000 }, async (t) => {
-    const seen = await row(t, harness, { handed: false, alone: false, second: true });
-    assert.deepEqual([seen.end, seen.inNextRequest, seen.second, seen.inOrder, seen.refused.length], ["ended", 1, 1, true, 0]);
+  // The programs that take a message mid-turn from a queue of their own.
+  for (const harness of ["pi", "codex"]) {
+    test(`${harness}: two messages waiting at a Stop reach the next request once each, in the order they were sent`, { timeout: 180_000 }, async (t) => {
+      const seen = await row(t, harness, { handed: false, alone: false, second: true });
+      assert.deepEqual([seen.end, seen.inNextRequest, seen.second, seen.inOrder, seen.refused.length], ["ended", 1, 1, true, 0]);
+    });
+
+    for (const handed of [false, true]) test(`${harness}: a runner lost ${handed ? "after the model had" : "while"} a message ${handed ? "" : "waits "}leaves it to the next runner once`, { timeout: 180_000 }, async (t) => {
+      const seen = await row(t, harness, { handed, alone: false, recovery: "runner" });
+      assert.deepEqual([seen.end, seen.inLastRequest, seen.taken, seen.refused.length], ["ended", 1, true, 0]);
+    });
+  }
+
+  // The Stop falls between the program's word that it placed the message and its request: taken, so never named as refused.
+  for (const harness of ["pi", "claude-agent", "codex"]) test(`${harness}: a message placed the moment a Stop comes is in the next request once, never named as refused`, { timeout: 180_000 }, async (t) => {
+    const seen = await row(t, harness, { handed: true, alone: true, atTaken: true });
+    assert.deepEqual([seen.end, seen.last, seen.takenAtStop, seen.inNextRequest, seen.refused.length], ["ended", true, true, 1, 0]);
   });
 
-  for (const handed of [false, true]) test(`${harness}: a runner lost ${handed ? "after the model had" : "while"} a message ${handed ? "" : "waits "}leaves it to the next runner once`, { timeout: 180_000 }, async (t) => {
-    const seen = await row(t, harness, { handed, alone: false, lost: true });
-    assert.deepEqual([seen.end, seen.inLastRequest, seen.taken, seen.refused.length], ["ended", 1, true, 0]);
-  });
-}
+  // The turn fails by itself with a message waiting in it, no Stop. A program that holds the message asks once more with it
+  // inside the same open run, before any end of it is read; it is never asked after an end, one sent for that turn alone too.
+  for (const harness of ["pi", "claude-agent", "codex"]) for (const alone of [false, true]) {
+    test(`${harness}: a message${alone ? " sent for that turn alone" : ""} waiting in a turn that fails by itself is asked once before the run's end, or named as refused`, { timeout: 180_000 }, async (t) => {
+      const seen = await row(t, harness, { handed: false, alone, failed: true });
+      assert.equal(seen.withIt + seen.refused.length, 1, `in one request, or named as refused: ${JSON.stringify(seen)}`);
+      if (alone) assert.deepEqual([seen.states.length, seen.claims], [2, 1], `one claim and one end, after every request: ${JSON.stringify(seen)}`);
+    });
+  }
 
-// The Stop falls between the program's word that it placed the message and its request: taken, so never named as refused.
-for (const harness of ["pi", "claude-agent", "codex"]) test(`${harness}: a message placed the moment a Stop comes is in the next request once, never named as refused`, { timeout: 180_000 }, async (t) => {
-  const seen = await row(t, harness, { handed: true, alone: true, atTaken: true });
-  assert.deepEqual([seen.end, seen.last, seen.takenAtStop, seen.inNextRequest, seen.refused.length], ["ended", true, true, 1, 0]);
+  // The same turn, with no room under the run's cap for a request that holds the message: nothing is sent past the cap.
+  test("codex: a message waiting in a turn that fails by itself is not sent past the run's cap", { timeout: 180_000 }, async (t) => {
+    const seen = await row(t, "codex", { handed: false, alone: true, failed: true, capped: true });
+    assert.deepEqual([seen.end, seen.sent, seen.withIt, seen.states.length, seen.claims], ["parked", 1, 0, 2, 1], JSON.stringify(seen));
+    assert.match(seen.summary, /this run's cap is \$0\.15/, "refused at the cap, for no other reason");
+  });
 });
 
-// The turn fails by itself with a message waiting in it, no Stop. A program that holds the message asks once more with it
-// inside the same open run, before any end of it is read; it is never asked after an end, one sent for that turn alone too.
-for (const harness of ["pi", "claude-agent", "codex"]) for (const alone of [false, true]) {
-  test(`${harness}: a message${alone ? " sent for that turn alone" : ""} waiting in a turn that fails by itself is asked once before the run's end, or named as refused`, { timeout: 180_000 }, async (t) => {
-    const seen = await row(t, harness, { handed: false, alone, failed: true });
-    assert.equal(seen.withIt + seen.refused.length, 1, `in one request, or named as refused: ${JSON.stringify(seen)}`);
-    if (alone) assert.deepEqual([seen.states.length, seen.claims], [2, 1], `one claim and one end, after every request: ${JSON.stringify(seen)}`);
+// Each of these replaces methods on prototypes that every Codex row of this process uses, so none runs beside another row.
+for (const [recovery, what] of [
+  ["runner", "a runner lost"],
+  ["codex", "Codex killed"],
+  ["handover", "a clean handover"],
+]) test(`codex: ${what} between reading a message and its receipt leaves it in the next request once`, { timeout: 180_000 }, async (t) => {
+  const appends = t.mock.method(NativeJournal.prototype, "append").mock;
+  const read = FileTail.prototype.read;
+  let first;
+  let pending = [];
+  let receipt;
+  t.mock.method(FileTail.prototype, "read", function () {
+    // Only the first drive stops here. Its replacement reads its own restored rollout.
+    if (this === first) {
+      receipt ??= pending[0] ?? read.call(this)[0];
+      return [];
+    }
+    const lines = read.call(this);
+    if (first) return lines;
+    const at = lines.findIndex((line) => line.includes(WORDS) && JSON.parse(line).payload?.role === "user");
+    if (at < 0) return lines;
+    first = this;
+    pending = lines.slice(at + 1);
+    return lines.slice(0, at + 1);
   });
-}
-
-// The same turn, with no room under the run's cap for a request that holds the message: nothing is sent past the cap.
-test("codex: a message waiting in a turn that fails by itself is not sent past the run's cap", { timeout: 180_000 }, async (t) => {
-  const seen = await row(t, "codex", { handed: false, alone: true, failed: true, capped: true });
-  assert.deepEqual([seen.end, seen.sent, seen.withIt, seen.states.length, seen.claims], ["parked", 1, 0, 2, 1], JSON.stringify(seen));
-  assert.match(seen.summary, /this run's cap is \$0\.15/, "refused at the cap, for no other reason");
+  const seen = await row(t, "codex", {
+    handed: true, alone: false, recovery,
+    beforeLoss: async () => {
+      await until(() => receipt, "the receipt waits for the next read");
+      assert.equal(JSON.parse(receipt).payload.item.client_id, "m-waiting");
+      // Let everything the first read queued reach the log before the cut.
+      const rollout = appends.calls.find((call) => call.arguments[0].startsWith("rollout:"));
+      await rollout.this.flush();
+    },
+  });
+  assert.equal(seen.end, "ended");
+  assert.equal(seen.sent, 3, "one new request followed the interrupted one");
+  assert.equal(seen.inLastRequest, 1);
 });
 
 /** pi's request finds no fresh usage and the run pauses for it; a person's message wakes it. `lost`: the runner that woke
@@ -581,15 +648,17 @@ async function wokenPlay(t, { lost, fails }) {
   return seen;
 }
 
-// The other programs' turn fails with a message waiting in it, and the runner is lost as it writes the run's end.
-for (const harness of Object.keys(PROGRAMS).filter((one) => one !== "pi")) for (const message of ["alone", "free"]) {
-  test(`${harness}: the turn failed, the message ${message}, its runner lost at the end: the message is asked once, or named`, { timeout: 180_000 }, async (t) => {
-    const seen = await cutPlay(t, { harness, ends: "failed", cut: ["end"], message });
-    assert.deepEqual(seen.bodies.slice(0, FAILS[harness] ?? 1), Array(FAILS[harness] ?? 1).fill(0), "no request of the failed turn held it");
-    assert.equal(seen.booked, seen.bodies.length, "each request booked once");
-    assert.equal(seen.bodies.filter((one) => one > 0).length + seen.named.length, 1, `in one request, or named as refused: ${JSON.stringify(seen)}`);
-  });
-}
+describe("another program's runner lost at the end of a failed turn", { concurrency: AT_ONCE }, () => {
+  // The other programs' turn fails with a message waiting in it, and the runner is lost as it writes the run's end.
+  for (const harness of Object.keys(PROGRAMS).filter((one) => one !== "pi")) for (const message of ["alone", "free"]) {
+    test(`${harness}: the turn failed, the message ${message}, its runner lost at the end: the message is asked once, or named`, { timeout: 180_000 }, async (t) => {
+      const seen = await cutPlay(t, { harness, ends: "failed", cut: ["end"], message });
+      assert.deepEqual(seen.bodies.slice(0, FAILS[harness] ?? 1), Array(FAILS[harness] ?? 1).fill(0), "no request of the failed turn held it");
+      assert.equal(seen.booked, seen.bodies.length, "each request booked once");
+      assert.equal(seen.bodies.filter((one) => one > 0).length + seen.named.length, 1, `in one request, or named as refused: ${JSON.stringify(seen)}`);
+    });
+  }
+});
 
 // A turn of pi's is over, and its runner is lost before the run's end is written: the next one writes that end. The
 // message that waited is the row's to say, never pi's to ask, and the run rests as it does with no message.

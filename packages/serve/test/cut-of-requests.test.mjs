@@ -39,3 +39,16 @@ test("the newest of the answer's own sent requests is read: an earlier one the c
   const records = [requested(1), booked(1, { capCut: OTHER }), requested(2), booked(2)];
   assert.deepEqual(cutOf(answer, records), { by: "limit", outputTokens: 10 });
 });
+
+for (const turn of [false, true]) {
+  test(`a new runner reads a journaled ${turn ? "turn" : "legacy run"} cut from Pi's session and a CLI's turn end`, async () => {
+    const { cutBlank } = await import("../dist/runner/loop.js");
+    const { KINDS } = await import("../dist/runner/journal-kinds.js");
+    const capCut = turn ? { ...CUT, limit: "turn" } : CUT;
+    const read = (value) => JSON.parse(JSON.stringify(value));
+    const expected = { by: "cap", capCut, outputTokens: 10 };
+    assert.deepEqual(cutOf(answer, read([requested(1), booked(1, { capCut })])), expected);
+    assert.deepEqual(cutBlank(read([{ kind: KINDS.turnEnd, data: { cut: "length", outputTokens: 10, capCut } }]), true), expected);
+    assert.deepEqual(cutOf(read([{ kind: KINDS.message, data: { role: "model", stopReason: "length", outputTokens: 10, capCut } }])), expected);
+  });
+}

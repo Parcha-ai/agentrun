@@ -1,7 +1,7 @@
 import { CONTENT_FILTER_WORDS, contentFiltered, MODERATED } from "./content-filter.js";
 import { CAPACITY_REASON, capacityEndMessage, rateLimitedDetails, rateLimitedEndMessage, startRefusedDetails, startRefusedEndMessage, startRefusedRetryable, UNREACHED_REASON, unreachedEndMessage } from "./computer-capacity.js";
 import { unofferedEndMessage } from "./computer-unoffered.js";
-import { COMPUTER_UNAVAILABLE_CODE, lostEndMessage } from "./computer-lost.js";
+import { COMPUTER_UNAVAILABLE_CODE, lostEndMessage, olderStaysEndMessage } from "./computer-lost.js";
 import { machineEndMessage } from "./existing-computer-words.js";
 import type { CapLimit } from "./cap.js";
 import { refusedEndMessage, RUNNER_REFUSED_CODE } from "./runner/presence.js";
@@ -24,6 +24,23 @@ export const computerStartRefused = (summary: string | null): boolean =>
   unreachedEndMessage(summary) !== undefined ||
   rateLimitedEndMessage(summary) !== undefined ||
   (unofferedEndMessage(summary) === undefined && lostEndMessage(summary) === undefined && startRefusedEndMessage(summary) !== undefined);
+
+/** Serve's own words for a start that failed with no code: on the run's folder, before its provider was asked or after
+ *  (workspace/resolve-computer.ts). */
+const START_FAILED = /^[^:]{1,80} (?:could not start a (?:sandbox|desktop|phone) computer|can't hold this run's folder)\b/;
+
+/** Whether `summary` says that a run's computer could not be started, its folder's side included. */
+export const computerNotStarted = (summary: string | null): boolean => computerStartRefused(summary) || (summary !== null && START_FAILED.test(summary));
+
+/** Why a run's computer could not be started: a failed run's `error.details`. */
+export type ComputerUnavailable = { readonly reason: string; readonly provider?: string; readonly status?: number; readonly spec?: true };
+
+/** Beside `pending` kind stopped's `broke_off`, where a run rests since its computer could not be started (EndData.noComputer):
+ *  the `details` a failed run's error would have, and its words (`shown`: as a reader may see them, undefined on a withheld run). */
+export function noComputerStop(summary: string | null, shown: ((words: string) => string) | undefined): { computer_unavailable: ComputerUnavailable; message?: string } {
+  const { message, details } = errorOfRow(summary);
+  return { computer_unavailable: (details as ComputerUnavailable | undefined) ?? { reason: "start_failed" }, ...(shown === undefined || summary === null ? {} : { message: shown(message) }) };
+}
 
 /** A failed run's error from its row (its own words are the summary; the store keeps no code or detail apart). A run
  *  its cap ended once its cost passed it (the kernel's overCapEnd) is code spend_cap_reached, its message the words after
@@ -55,6 +72,9 @@ export const errorOfRow = (summary: string | null, stop?: EndData["stop"], kept?
   if (unoffered !== undefined) return { code: COMPUTER_UNAVAILABLE_CODE, message: unoffered, retryable: false };
   const lost = lostEndMessage(summary);
   if (lost !== undefined) return { code: COMPUTER_UNAVAILABLE_CODE, message: lost, retryable: false };
+  // The computer of an earlier claim that did not end in its time (computer-lost.ts olderStaysEnd): retryable, as one not reached.
+  const stays = olderStaysEndMessage(summary);
+  if (stays !== undefined) return { code: COMPUTER_UNAVAILABLE_CODE, message: stays, retryable: true, details: { reason: UNREACHED_REASON } };
   // A machine somebody else made that the run could not work on: retryable, since its owner can change why, and the run
   // goes on from there (existing-computer-words.ts).
   const machine = machineEndMessage(summary);

@@ -1,6 +1,5 @@
 // A run's cap in its host's own dollars (host_cap, hostcap/1): who may send it, what it must be, that no read answers it,
 // that the run's own cap and cost are the same with and without it, and the cap and rate that stand after raises.
-import {} from "./store-helpers.mjs";
 import assert from "node:assert/strict";
 import { readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -9,6 +8,7 @@ import { centsDown, centsUp, hostCapOf, moneyOf, raisedWords, refusalMoney } fro
 import { launchBody, readLaunchBody } from "../dist/run-launch.js";
 import { runnerLedger } from "../dist/runner/runner-ledger.js";
 import { turnPolicy } from "../dist/runner/turn-limits.js";
+import { serverStoreOnTarget } from "./store-target.mjs";
 import { agent, follow, scratch, serve } from "./support.mjs";
 
 const raise = (capUsd, host_cap, refused = null) => ({ kind: "raise", body: { capUsd, ...(host_cap ? { host_cap } : {}) }, refused });
@@ -74,6 +74,7 @@ test("the launch keeps it and reads it back; a raised run's follow-up names no s
 });
 
 test("a start and a raise take it from the host alone, checked; no read answers it, and the run's own cap and cost are as without it", { timeout: 180_000 }, async (t) => {
+  await serverStoreOnTarget();
   const server = await serve(t);
   const { api } = server;
   assert.equal((await api("POST", "/agents", agent("asks", { tools: ["ask_person"] }))).status, 201);
@@ -124,6 +125,7 @@ test("neither figure is in a run's environment or its files", { timeout: 180_000
 });
 
 test("a raise takes it beside a cap or budgets, and a raise sent twice counts once", { timeout: 60_000 }, async (t) => {
+  await serverStoreOnTarget();
   const server = await serve(t, { runner: false });
   const { api } = server;
   assert.equal((await api("POST", "/agents", agent("raised"))).status, 201);
@@ -159,10 +161,10 @@ const noSum = "Not sent: the next step doesn't fit what this run may still spend
 const hosted = { maxCostUsd: 0.5, hostCap: { usd: 1, rate: 2 } };
 const step = (id, holdUsd) => ({ id, name: "search", holdUsd, basis: "quote" });
 
-async function refusal(launch, commands = [], { cap = 0.5, paid = false, alone = false, held = 0, spent = 0.45, needs = 0.101 } = {}) {
+async function refusal(launch, commands = [], { cap = 0.5, paid = false, alone = false, held = 0, spent = 0.45, needs = 0.101, turnFigure } = {}) {
   const sessions = memorySessionStore();
   const run = runCap({
-    sessions, capUsd: () => cap, spentUsd: () => spent, heldUsd: () => held,
+    sessions, capUsd: () => cap, spentUsd: () => spent, heldUsd: () => held, turnFigure: () => turnFigure,
     modelOf: () => ({ id: "m", api: "openai", price: { input: 1, output: 0 }, outputCeiling: 1024 }),
     refusalMoney: async () => moneyOf(launch, commands),
   });
@@ -172,6 +174,42 @@ async function refusal(launch, commands = [], { cap = 0.5, paid = false, alone =
   const answer = await run.before({ key: "chat", turn: 1, model: "m", inputTokensMax: Math.round(needs * 1e6), outputTokensAsked: 1024 });
   return { message: answer.refuse, figures: answer.figures, forGood: answer.forGood };
 }
+
+// Of the $0.45 spent, $0.20 preceded this turn. At $0.30 the turn and run have the same room left.
+for (const [kind, usd, hostUsd, shown] of [
+  ["before the run cap", 0.28, 1, "$0.56"],
+  ["tied with the run cap", 0.30, 1, "$0.60"],
+  ["without a named host cap", 0.28, "none", "$0.56"],
+]) test("a turn pause " + kind + " names only the turn in host dollars", async () => {
+  const options = { turnFigure: { usd, fromUsd: 0.2 } };
+  const plain = await refusal(undefined, [], options);
+  const converted = await refusal({ maxCostUsd: 0.5, hostCap: { usd: hostUsd, rate: 2 } }, [], options);
+  const pause = parkOf(converted, 0.5);
+  assert.equal(pause.outcome, "parked");
+  assert.equal(pause.pending.limit, "turn");
+  assert.deepEqual(converted.figures, plain.figures);
+  assert.deepEqual(pause.pending, parkOf(plain, 0.5).pending);
+  assert.equal(pause.words, `Not sent: this turn has spent $0.50 of the ${shown} it may cost, and the next step needs at least $0.21. Send a message to go on; a figure for its turn of at least $0.22 sends this step.`);
+});
+
+test("a turn pause quotes paid steps and outstanding holds in host dollars", async () => {
+  const turnFigure = { usd: 0.28, fromUsd: 0.2 };
+  const paid = await refusal(hosted, [], { turnFigure, paid: true });
+  assert.equal(paid.message, paidCode + "Not sent: this turn has spent $0.50 of the $0.56 it may cost, and the next step, search, could cost up to $0.21 (quote). Send a message to go on; a figure for its turn of at least $0.22 sends this step.");
+  assert.match(unraisedOf(paid), /search could cost up to \$0\.21 .*more than this turn has left/);
+  const alone = await refusal(hosted, [], { turnFigure, alone: true });
+  assert.equal(alone.message, modelCode + "Not sent: this turn has spent $0.50 of the $0.56 it may cost and is holding $0.03 for steps still running, and the next step needs at least $0.21, more than it leaves even once the steps still running settle. Send a message to go on; a figure for its turn of at least $0.22 sends this step.");
+});
+
+test("a turn pause quotes no amounts when the host rate cannot be read", async () => {
+  const cap = runCap({
+    sessions: memorySessionStore(), modelOf, capUsd: () => 0.5, turnFigure: () => ({ usd: 0.05, fromUsd: 0 }),
+    refusalMoney: refusalMoney(hosted, { commands: async () => { throw new Error("command history unavailable"); } }, "run"),
+  });
+  const answer = await cap.before(ask);
+  assert.equal(answer.figures.limit, "turn");
+  assert.equal(answer.refuse, modelCode + noSum);
+});
 
 for (const [kind, options, plain, host] of [
   ["room", { held: 0.011 },
@@ -218,6 +256,7 @@ for (const [kind, launch, commands, expected] of [
 
 test("a run in its own process pauses in host dollars and resumes at the named raise", { timeout: 180_000 }, async t => {
   const faux = new URL("./fixtures/faux-output-priced.mjs", import.meta.url).pathname;
+  await serverStoreOnTarget();
   const { api } = await serve(t, { faux, childRuns: {} });
   assert.equal((await api("POST", "/agents", agent("words"))).status, 201);
   const { run_id } = (await api("POST", "/agents/words/runs", { input: { content: "Write one.md" }, max_cost_usd: 0.05, host_cap: { usd: 0.1, rate: 2 } })).body;

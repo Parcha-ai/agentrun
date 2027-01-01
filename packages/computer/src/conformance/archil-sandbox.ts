@@ -7,17 +7,18 @@
 // For the mount cases, mountFor("archil") makes a fresh run folder on the Archil disk COMPUTER_ARCHIL_DISK names (in
 // COMPUTER_ARCHIL_REGION, mounted by the image's root helper with the disk token COMPUTER_ARCHIL_TOKEN), and reaches it
 // from outside with the host's disk SDK (COMPUTER_ARCHIL_API_KEY and COMPUTER_ARCHIL_S3_URL, ./archil.ts); with no disk
-// named the cases are skipped.
+// named the cases are skipped. The shared case mounts that disk with its own agent directory.
 //
-// Its own cases (cases): a pause and resume that keep a process, and the leftover sweep, which lists every sandbox and
-// keeps those of the run by name prefix and labels.
+// Its provider cases pause and resume with a process running, and sweep leftovers by name prefix and labels.
 import { randomBytes } from "node:crypto";
 import { type ArchilOptions, type ArchilProvider, create } from "../archil.js";
 import { boxImageRef } from "../box-image.js";
 import { COMPUTER_LABEL } from "../drift.js";
 import type { HostCall, Machine, MachineHost } from "../host.js";
 import { unpackLabels } from "../hosted/values.js";
+import { WORKSPACE } from "../mount.js";
 import { ARCHIL_ENV, type ArchilMountOptions, archilMountFor } from "./archil.js";
+import { mounted } from "./cases/mount.js";
 import { type Env, type HostedModuleOptions, hostedModule, keyPrint, lifetimeFromEnv, requiredSecret, setOptions } from "./module-kit.js";
 import type { Case, CaseContext, RunFolder } from "./types.js";
 
@@ -61,6 +62,7 @@ const archilSandbox = hostedModule<ArchilSandboxModuleOptions, ArchilSandboxSett
 	host: ["Archil"],
 	run: ["timeouts", "onNote"],
 	runDefined: ["daemonPath"],
+	runFromEnv: (env) => ({ sharedMount: Boolean(env[ARCHIL_ENV.archilDisk]) }),
 	scope: ({ apiKey, region }) => `the Archil account of the key ${keyPrint(apiKey as string)} in ${region}`,
 });
 
@@ -168,6 +170,29 @@ export const cases: Case[] = [
 			const swept = await sweepLeftovers(host, labels, ctxOf(t));
 			t.deepEqual(swept, [ref.id], "the sweep deleted the case's computer");
 			await t.until(async () => (await leftovers(host, labels, ctxOf(t))).length === 0, "nothing of its labels is left after the sweep");
+		},
+	},
+	{
+		id: "mount.archil-shared",
+		level: "full",
+		group: "mount",
+		needs: ["mount:archil", "exec"],
+		computer: "none",
+		run: async (t) => {
+			const folder = await t.runFolder("archil");
+			const source = folder.mount;
+			if (source.kind !== "archil" || source.shared) throw new Error("expected an Archil run folder");
+			// Let the helper create its own tool-owned directory, separate from the object API's run folder.
+			const cwd = "agents/conformance-shared";
+			const { disk, region, token } = source;
+			const { ref } = await mounted(t, { ...folder, mount: { kind: "archil", shared: true, disk, region, token, cwd } }, 1, "mount-archil-shared");
+			const { client } = await t.connect(ref);
+			const ran = await t.exec(
+				["sh", "-c", 'test "$(pwd)" = "$1" && test -w . && test -d "$2"', "sh", `${WORKSPACE}/${cwd}`, `${WORKSPACE}/${source.folder}`],
+				{},
+				client,
+			);
+			t.equal(ran.exitCode, 0, "a command starts in the writable agent directory and sees the run folder on the same disk");
 		},
 	},
 ];

@@ -213,6 +213,24 @@ test("what the launch hook told a firing's host is the lowest cap any hand told:
   assert.equal(await store.triggers.hooked("trg-1", "fir-none", { max_cost_usd: 0.5 }), undefined, "no such firing");
 });
 
+test("when a firing's host first asked for a moment is kept beside what it was told: the first time stands, and a time kept before any cap was told is never read as a told null", async (t) => {
+  const { store } = await withTrigger(t);
+  await store.triggers.record("trg-1", [due("fir-1"), due("fir-2")]);
+  const asked = (key, at) => store.triggers.hooked("trg-1", key, { max_cost_usd: null, asked_later_at: at });
+  assert.deepEqual(await asked("fir-1", T0), { max_cost_usd: null, no_cap_told: true, asked_later_at: T0 });
+  assert.deepEqual(await asked("fir-1", T0 + 1_000), { max_cost_usd: null, no_cap_told: true, asked_later_at: T0 }, "the first time stands");
+  assert.deepEqual(await store.triggers.hooked("trg-1", "fir-1", { max_cost_usd: 2 }), { max_cost_usd: 2, asked_later_at: T0 }, "the first cap told, under no default");
+  await store.triggers.hooked("trg-1", "fir-2", { max_cost_usd: null });
+  assert.deepEqual(await asked("fir-2", T0), { max_cost_usd: null, asked_later_at: T0 });
+  assert.deepEqual(await store.triggers.hooked("trg-1", "fir-2", { max_cost_usd: 5 }), { max_cost_usd: 5, under_default: true, asked_later_at: T0 }, "a cap told after a null keeps the time");
+  const off = (key, by) => store.triggers.hooked("trg-1", key, { max_cost_usd: null, off_by_person: by });
+  await store.triggers.record("trg-1", [due("fir-3")]);
+  assert.deepEqual(await off("fir-3", true), { max_cost_usd: null, no_cap_told: true, off_by_person: true }, "a person's off, before any hand told a cap");
+  assert.deepEqual(await asked("fir-3", T0), { max_cost_usd: null, no_cap_told: true, off_by_person: true, asked_later_at: T0 });
+  assert.deepEqual(await off("fir-3", false), { max_cost_usd: null, no_cap_told: true, off_by_person: false, asked_later_at: T0 }, "and on again");
+  assert.deepEqual(await off("fir-2", true), { max_cost_usd: 5, under_default: true, asked_later_at: T0, off_by_person: true }, "beside what was told");
+});
+
 test("a due firing waits on its run's turn end with no try counted; pending lists the due and the failures not yet told", async (t) => {
   const { store } = await withTrigger(t);
   await store.triggers.record("trg-1", [due("fir-1"), due("fir-2")]);

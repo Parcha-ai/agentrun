@@ -12,6 +12,7 @@ import { memorySessionStore } from '@parcha/agentrun-kernel/testing';
 import { AGY_MODELS, agyAdapter, grokAdapter, museAdapter, recipeProblems } from '@parcha/agentrun-harness-acp';
 import { startAgent } from '../dist/host/agent.js';
 import { fakeAnthropic } from './fake-anthropic.mjs';
+import { CLIENT_GONE } from '@parcha/agentrun-kernel/kernel';
 import { recoveryNote } from '@parcha/agentrun-kernel/process';
 import { fakeResponses } from './fake-responses.mjs';
 import { fakeEvents, fakeRecipe, openSession, scratch, stateOf, tool, transcript, until } from './helpers.mjs';
@@ -155,6 +156,24 @@ for (const [what, closes, left] of [['closes: the turn is left open, no end writ
     const done = await ended(second.session);
     assert.equal(done.status, 'completed', done.error);
     assert.deepEqual(await ends(store), [...left[1], 'completed']);
+  });
+}
+
+for (const http of [true, false]) {
+  test(`our call cut by the agent's own end, MCP over ${http ? 'HTTP' : 'stdio'}: its signal says the client went, whichever is heard first`, {}, async (t) => {
+    let signal;
+    const slow = tool('slow', (_args, context) => ((signal = context.signal), new Promise((resolve) => context.signal.addEventListener('abort', () => resolve('cut'), { once: true }))));
+    const recipe = fakeRecipe(scratch(), { script: [{ call: 'slow', args: {} }, { say: 'done' }], style: 'cursor', http });
+    const { session } = await openSession(t, recipe, { tools: [slow] });
+    await session.send('go');
+    await until(() => signal !== undefined, 'our tool to run');
+    const running = below();
+    const bridges = running.filter((pid) => field(pid, 'cmdline').includes('mcp-stdio'));
+    for (const pid of bridges) process.kill(pid, 'SIGKILL');
+    if (bridges.length) await delay(200);
+    for (const pid of running) if (/fake-acp-agent/.test(field(pid, 'cmdline'))) process.kill(pid, 'SIGKILL');
+    await ended(session);
+    assert.equal(signal.reason.message, CLIENT_GONE);
   });
 }
 

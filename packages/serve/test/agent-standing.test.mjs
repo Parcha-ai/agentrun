@@ -43,6 +43,8 @@ test("each run counts once, for what it waits on, and the run that asked last is
   await run(store, "busy", "asked-last", 1, { status: "input_required", pending: question(9) });
   await run(store, "busy", "asked-first", 5, { status: "input_required", pending: question(2) });
   await run(store, "busy", "approval", 6, { status: "input_required", pending: { kind: "approval", requested_at: asked(30) } });
+  // Its host paused it at its question: it asks still.
+  await run(store, "busy", "asked-paused", 4, { state: "stopped", status: "input_required", pending: { ...question(1), kind: "stopped", pause: "question" } });
   await run(store, "busy", "at-work", 7, { state: "running", status: "working" });
   await run(store, "busy", "in-line", 8, { state: "queued", status: "queued" });
   await run(store, "waits", "cap", 1, { status: "input_required", pending: { kind: "budget", at: asked(8) } });
@@ -60,7 +62,7 @@ test("each run counts once, for what it waits on, and the run that asked last is
 
   const standing = await store.runs.standing(["busy", "waits", "works", "rests", "none", "shelved"]);
   assert.deepEqual(Object.fromEntries(standing), {
-    busy: { asks: 2, waiting: 1, working: 1, queued: 1, lastAt: 8, top: "asked-last" },
+    busy: { asks: 3, waiting: 1, working: 1, queued: 1, lastAt: 8, top: "asked-last" },
     waits: { asks: 0, waiting: 2, working: 0, queued: 0, lastAt: 2, top: "cap" },
     works: { asks: 0, waiting: 0, working: 2, queued: 1, lastAt: 3, top: "newer" },
     rests: { asks: 0, waiting: 0, working: 0, queued: 0, lastAt: 3 },

@@ -6,6 +6,30 @@ client pinned by version and sha256, the root helper `agentrun-archil`, the tool
 image serves a sandbox and a desktop. The Dockerfile's comment says what each part is for.
 The image includes no GitHub account or credentials.
 
+### Experimental shared disks
+
+Archil, Daytona and Groundbox accept the provider option `sharedMount: true` on amd64 with exec. It is off by default.
+It does not enable exclusive folder mounts. Modal, E2B and dial connections do not offer it.
+The image keeps the folder client at `/usr/bin/archil`. The separate 1.2.0 client runs with upgrades disabled.
+Only the amd64 package has a pinned checksum, so arm64 keeps the folder client alone.
+
+Give the computer its usual run and epoch labels and a mount of the form
+`{ kind: "archil", shared: true, disk, region, token, cwd: "agents/a1", readOnly: ["desk"], hidden: [".private"] }`.
+Commands default to that agent directory under `/workspace`. Other agents' directories are on the same disk.
+The helper always binds `repos` read-only. The optional lists name additional read-only directories and directories
+to cover with empty root-only mounts. Use distinct names other than `agents` and `repos`.
+A missing mount stops a command with code `stale`. A mount lost during the command means its last writes may be missing.
+A failed file call checks for the same condition. A successful one needs no extra mount read.
+Shared checkin syncs and unmounts only this computer's disk. Ordinary share and checkin refuse a busy computer.
+For sleep or deletion, the provider uses `checkin end`. For a lost shared mount the caller can pass
+`remount: true` and `onNote` to `archilMount` to use `share` with `restart` and receive the notice when
+background programs were ended. The provider sends the same notice through its `onNote` before sleep.
+A failed sleep leaves the computer awake with its deadline unchanged. If the helper was killed while
+computerd was stopped, the next helper to acquire the lock takes over that stop and resumes computerd
+on exit. Both transitions require a process list visible to root and Linux pidfds.
+The caller owns the key and ends the old computer before
+starting its replacement. Revocation ends reads and writes within a minute.
+
 Every step of the build is `install.sh`, POSIX shell run as root on the Dockerfile's base (`python:3.12-slim`), with
 `agentrun-archil` beside it. The Dockerfile only copies the two and runs it. A vendor that builds images in its own
 account from a running machine (a snapshot, a blueprint, a template) boots that base, copies both files into one folder,
