@@ -916,8 +916,7 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
     /** Once a wait below has seen a stop: when the calls told to stop are let go, one moment for the whole drive. */
     let stopUntil: number | undefined;
     /** The app's tools still running (invocation.inflight) settled, or the wait's time passed: the drive's deadline, or with
-     *  none, UNSETTLED_CALLS_MS from now. A stop, before the wait or during it, gives them HOST_CALL_STOP_MS, never past that
-     *  time. */
+     *  none, UNSETTLED_CALLS_MS from now. A stop, before the wait or during it, gives them HOST_CALL_STOP_MS. */
     const inflightSettled = async (): Promise<void> => {
       if (!invocation.inflight.size) return;
       const until = deadline ?? callsClock.now() + UNSETTLED_CALLS_MS;
@@ -930,7 +929,7 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
           if (left <= 0) return resolve();
           timer = callsClock.setTimeout(resolve, Math.min(MAX_TIMER_MS, left));
         };
-        stop = () => wait(Math.min(until, (stopUntil ??= callsClock.now() + HOST_CALL_STOP_MS)));
+        stop = () => wait((stopUntil ??= callsClock.now() + HOST_CALL_STOP_MS));
         if (ctx.signal.aborted) return stop();
         wait(until);
         ctx.signal.addEventListener('abort', stop, { once: true });
