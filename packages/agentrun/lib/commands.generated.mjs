@@ -4286,7 +4286,7 @@ export const COMMANDS = [
         "name": "command_seconds",
         "type": "integer",
         "required": false,
-        "description": "Seconds a bash_background command may run after its turn completes. This cannot be used with computer.existing or a model sign-in supplied by the host. Its end wakes the run under the same rules as a wake. A command that may outlive its turn starts without the run's own sign-ins. Only a server token can set this. An earlier runner makes the start unavailable."
+        "description": "Seconds a bash_background command may run after its turn completes. This cannot be used with computer.existing or a model sign-in supplied by the host. A start with both command_seconds and pane returns 400 before creating or joining a pane. Its end wakes the run under the same rules as a wake. A command that may outlive its turn starts without the run's own sign-ins. Only a server token can set this. An earlier runner makes the start unavailable."
       },
       {
         "name": "files_from_run",
@@ -5330,7 +5330,7 @@ export const COMMANDS = [
         "name": "command_seconds",
         "type": "integer",
         "required": false,
-        "description": "Seconds a bash_background command may run after its turn completes. This cannot be used with computer.existing or a model sign-in supplied by the host. Its end wakes the run under the same rules as a wake. A command that may outlive its turn starts without the run's own sign-ins. Only a server token can set this. An earlier runner makes the start unavailable."
+        "description": "Seconds a bash_background command may run after its turn completes. This cannot be used with computer.existing or a model sign-in supplied by the host. A start with both command_seconds and pane returns 400 before creating or joining a pane. Its end wakes the run under the same rules as a wake. A command that may outlive its turn starts without the run's own sign-ins. Only a server token can set this. An earlier runner makes the start unavailable."
       },
       {
         "name": "files_from_run",

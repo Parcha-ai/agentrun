@@ -16,10 +16,10 @@ export const PASSED_OVER = ["goal"] as const;
 
 export function commandConflict(body: Record<string, unknown>) {
   if (body.command_seconds === undefined) return;
-  const message = (body.computer as { existing?: unknown } | null)?.existing !== undefined
-    ? "command_seconds can't be used with computer.existing."
-    : body.model_access !== undefined ? "command_seconds can't be used on a run whose model sign-in comes from its host." : undefined;
-  return message && { field: "command_seconds", reason: "not_allowed", message };
+  const conflict = (message: string) => ({ field: "command_seconds", reason: "not_allowed", message });
+  if (body.pane !== undefined) return conflict("command_seconds can't be used with pane.");
+  if ((body.computer as { existing?: unknown } | null)?.existing !== undefined) return conflict("command_seconds can't be used with computer.existing.");
+  if (body.model_access !== undefined) return conflict("command_seconds can't be used on a run whose model sign-in comes from its host.");
 }
 
 /** An agent's definition body (validate.ts definitionBodyIssues): POST /agents, and an inline run's agent. */

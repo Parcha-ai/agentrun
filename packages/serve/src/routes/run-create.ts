@@ -183,6 +183,7 @@ export function runCreateRoutes<Handed extends Parameters<typeof handedSecretVal
       if (!byServerToken(req)) throw new ApiError("forbidden", "Only a server token can set command_seconds.", { details: { reason: "server_token_only", field: "command_seconds" } });
       if (body.computer !== undefined && !mayNameComputer(req)) throw notListed();
       const issue = commandConflict(body);
+      if (issue && body.pane !== undefined) throw new ApiError("bad_request", issue.message, { fields: [issue] });
       if (issue) throw invalid([issue]);
     }
     // A runner of an earlier build would read the launch without it and run the run on a key: refused while one is there.
