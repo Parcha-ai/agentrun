@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import { test } from "node:test";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { commitWrites } from "@earendil-works/pi-durable/testing";
+import { endedBuilds } from "../dist/ended-builds.js";
 import { createIdempotency } from "../dist/idempotency.js";
 import { agentWithRevision, queued, storeOn } from "./store-helpers.mjs";
 import { message } from "../dist/runs-over-store.js";
@@ -357,6 +358,24 @@ test("an unknown fal cost leaves a live read on its usual retry path", async t =
   const answer = await api("GET", "/runs/" + id);
   assert.equal(answer.status, 503);
   assert.equal(answer.body.turn_budget_unavailable, undefined);
+});
+
+test("the host's read of a run that ended a while ago takes a place to be built in, and waits for none when asked not to", async t => {
+  const { api, store } = await serve(t, { runner: false });
+  await finish(store);
+  await evidence(store, id, 5);
+  const { places } = endedBuilds;
+  t.after(() => { endedBuilds.places = places; t.mock.timers.reset(); });
+  endedBuilds.places = 0;
+  const read = () => api("GET", "/runs/" + id, undefined, { prefer: "wait=0" });
+  assert.equal((await read()).status, 200, "it ended just now");
+  t.mock.timers.enable({ apis: ["Date"], now: Date.now() + 11 * 60_000 });
+  const refused = await read();
+  assert.deepEqual([refused.status, refused.body.error?.details], [503, { reason: "reads_full" }]);
+  endedBuilds.places = places;
+  const answer = await read();
+  assert.equal(answer.status, 200, JSON.stringify(answer.body));
+  assert.ok(answer.body.turn_budget);
 });
 
 for (const fields of [{ on_model_key: undefined }, { charged_by: "other", provider: "other" }, { meter: "tokens" }]) {

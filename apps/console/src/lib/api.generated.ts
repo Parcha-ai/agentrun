@@ -6717,12 +6717,21 @@ export interface operations {
       cursor?: string;
       dry?: boolean;
       close?: boolean;
+      external?: {
+        source: string;
+        kind: string;
+        id: string;
+      };
+      to_agent_id?: string;
+    } & ({
       external: {
         source: string;
         kind: string;
         id: string;
       };
-    };
+    } | {
+      to_agent_id: string;
+    });
     answer: {
       agent_id: string | null;
       disk_id: string | null;

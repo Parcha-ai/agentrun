@@ -9,6 +9,7 @@ import { importAgentKey } from "../dist/workspace/disk-import.js";
 import { agentFolderKey } from "../dist/workspace/workspace-disk.js";
 import { archilControlFetch } from "./archil-control-fake.mjs";
 import { ImportDisk } from "./fixtures/import-disk.mjs";
+import { serverStoreOnTarget } from "./store-target.mjs";
 import { serve, withEnv } from "./support.mjs";
 
 const KEY = "fake-archil-account-key-0007";
@@ -201,4 +202,43 @@ test("a disk only this workspace's runs named can't be taken by another workspac
   assert.equal(await env.store.settings.get(launchDiskKey(SOURCE)), undefined, "no row yet");
   assert.equal(await launchDiskHolder(env.store, SOURCE, W2), "theirs");
   assert.equal(await launchDiskHolder(env.store, SOURCE, null), "theirs");
+});
+
+test("an import destination needs exactly one reference or valid agent id", async t => {
+  await serverStoreOnTarget();
+  const env = await setup(t);
+  const disk = env.source(await env.diskOf(W1));
+  const { id, runs } = await env.agentWith(W1, [{ disk: SOURCE, workspace: W1 }]);
+  await put(env.source(), agentFolderKey(id) + "/home/file", "source");
+  const before = snapshot(disk);
+  for (const target of [{}, { external: ext("both"), to_agent_id: id }, ...[null, "", 1, "../other", "x".repeat(129)].map(to_agent_id => ({ to_agent_id }))]) {
+    const res = await env.importInto(W1, { from_agent_id: id, runs, ...target });
+    assert.equal(res.status, 400, res.text);
+    assert.equal(res.body.error.code, "bad_request");
+    assert.ok(res.body.error.fields.some(issue => issue.field === "to_agent_id"));
+  }
+  assert.deepEqual(snapshot(disk), before);
+  assert.equal(disk.requests.length, 0);
+  assert.deepEqual(await env.store.settings.all({ prefix: "archil.import-agent." }), []);
+});
+
+test("an import destination outside the workspace, archived, purged or missing has one answer", async t => {
+  await serverStoreOnTarget();
+  const env = await setup(t);
+  const disk = env.source(await env.diskOf(W1));
+  const { id, runs } = await env.agentWith(W1, [{ disk: SOURCE, workspace: W1 }]);
+  await put(env.source(), agentFolderKey(id) + "/home/file", "source");
+  const archived = await env.agentWith(W1, []);
+  const deleted = await env.agentWith(W1, []);
+  for (const agent of [archived, deleted]) await env.store.agents.archive(agent.id, true);
+  await env.store.agents.purge(deleted.id);
+  const before = snapshot(disk);
+  for (const to_agent_id of [(await env.agentWith(W2, [])).id, (await env.agentWith(undefined, [])).id, archived.id, deleted.id, randomUUID()]) {
+    for (const dry of [true, false]) {
+      const res = await env.importInto(W1, { from_agent_id: id, runs, to_agent_id, dry });
+      assert.deepEqual([res.status, res.body.error?.code, res.body.error?.message], [404, "not_found", "no agent for this external reference"], res.text);
+    }
+  }
+  assert.deepEqual(snapshot(disk), before);
+  assert.equal(disk.requests.length, 0);
 });

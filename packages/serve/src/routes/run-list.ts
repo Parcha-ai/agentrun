@@ -9,7 +9,7 @@ import { factoryRunsPage } from "../factory-runs.js";
 import type { Lister } from "../run-listing.js";
 import type { KeptListing, ListedFilter, RunRow, Store } from "../store/store.js";
 import { builtOfNow, keptFactory, listedItem, liveOf, type ViewDeps } from "../store-view.js";
-import { archivedParam, failedSinceElsewhere, instantParam, nextCursor, pageOf } from "../http-list-params.js";
+import { archivedParam, checkRunFilterNames, failedSinceElsewhere, instantParam, nextCursor, pageOf } from "../http-list-params.js";
 import { labelFilter } from "../run-labels.js";
 import { isRunStatus, STATUSES } from "../run-status.js";
 import { ID } from "../validate.js";
@@ -282,12 +282,14 @@ export function runListRoutes({
   }
 
   async function listRuns(req: IncomingMessage, res: ServerResponse, url: URL, id: string) {
+    checkRunFilterNames(url, "agent");
     await needAgent(id);
     return send(res, 200, await withWakes(await building((begin) => runsPage(begin, res, url, { agent: id }, linkOrigin(req)))));
   }
 
   async function listAllRuns(req: IncomingMessage, res: ServerResponse, url: URL) {
     if (url.searchParams.has("view")) return send(res, 200, await lightRunsPage(url));
+    checkRunFilterNames(url, "all");
     const agent = url.searchParams.get("agent") ?? undefined;
     const revision = url.searchParams.get("revision") ?? undefined;
     return send(res, 200, await withWakes(await building((begin) => runsPage(begin, res, url, { ...(agent ? { agent } : {}), ...(revision ? { revision } : {}) }, linkOrigin(req), runsOnly(url)))));

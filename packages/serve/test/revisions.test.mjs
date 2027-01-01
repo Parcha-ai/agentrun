@@ -276,3 +276,29 @@ test("an edit that leaves the switch out, checked while another edit turns learn
   assert.deepEqual([landed.revision.parent, landed.version, landed.revision.body.instructions], [a.revision.id, 3, "Answer briefly."], "B landed on A, no If-Match");
   assert.equal(landed.revision.body.learning, true, "B keeps the switch of the revision it landed on, not the one it first read");
 });
+
+test("run lists explain the agent and revision filters", async (t) => {
+  const { api } = await serve(t, { runner: false });
+  const first = await startRun(api, "one", "First");
+  await startRun(api, "two", "Second");
+  const { revision } = (await api("GET", "/agents/one")).body;
+  assert.ok(revision);
+
+  await t.test("agent selects only that agent's run", async () => {
+    const { status, body } = await api("GET", "/runs?agent=one");
+    assert.equal(status, 200);
+    assert.deepEqual(body.runs.map((run) => run.run_id), [first.run_id]);
+  });
+
+  for (const [filter, value] of [["agent", "one"], ["revision", revision]]) {
+    for (const path of ["/runs?", "/runs?scope=active&", "/agents/one/runs?"]) {
+      await t.test(`${path}${filter}_id returns 400 with filter guidance`, async () => {
+        const { status, body } = await api("GET", `${path}${filter}_id=${encodeURIComponent(value)}`);
+        assert.equal(status, 400, `received ${status} with ${body.runs?.length} runs`);
+        assert.equal(body.error.code, "bad_request");
+        const guidance = path.startsWith("/agents/") ? (filter === "agent" ? /agent in the path/ : /cannot filter by revision/) : new RegExp(`use ${filter}\\b`);
+        assert.match(body.error.message, guidance);
+      });
+    }
+  }
+});

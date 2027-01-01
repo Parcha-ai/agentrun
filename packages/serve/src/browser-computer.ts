@@ -103,12 +103,12 @@ async function claimSaver(key: string, tag: string, owner: string, signal: Abort
     const running = held.running ? await held.running().catch(() => true) : true;
     if (running) {
       if (held.owner !== owner) throw new BrowserFailureError(browserFailure("refused", `browser profile: ${ONE_SAVER}`));
-      if (Date.now() > end) throw new BrowserFailureError(browserFailure("refused", `browser profile: ${STILL_ENDING}`));
+      if (Date.now() > end) throw new BrowserFailureError(browserFailure("refused", `browser profile: ${STILL_ENDING}`, { retryable: true }));
       signal?.throwIfAborted();
       await sleep(100);
       continue;
     }
-    if (held.settle && !(await within(held.settle(), end - Date.now()))) throw new BrowserFailureError(browserFailure("refused", `browser profile: ${STILL_ENDING}`));
+    if (held.settle && !(await within(held.settle(), end - Date.now()))) throw new BrowserFailureError(browserFailure("refused", `browser profile: ${STILL_ENDING}`, { retryable: true }));
     if (savers.get(key) === held) savers.delete(key);
     signal?.throwIfAborted();
     await sleep(0);
