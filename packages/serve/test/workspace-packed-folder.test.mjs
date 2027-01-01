@@ -476,7 +476,7 @@ test("a starting file is listed and downloadable during the first turn and after
     return { view, download };
   };
   const { view, download } = await check();
-  assert.match(view.note, /last folder pack/);
+  assert.deepEqual([view.complete, view.note], [false, undefined]);
   assert.match(download.headers["AgentRun-Files"], /last folder pack/);
   let attempts = 0;
   const put = w.disk.putObject.bind(w.disk);
@@ -517,7 +517,7 @@ test("one indexed range, a download, and public cuts use the ordinary file route
   assert.equal((await get("?cut=run")).body, "one [redacted]");
   const b = await w.start();
   b.put(path, "different");
-  assert.match((await list()).note, /last folder pack/);
+  assert.deepEqual([(await list()).complete, (await list()).note], [false, undefined]);
   assert.equal((await get("")).body, raw.body);
   deps.withheld = async () => true;
   await assert.rejects(list(), { code: "forbidden" });
