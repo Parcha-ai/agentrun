@@ -1,5 +1,0 @@
----
-packages: @parcha/agentrun-web, @parcha/agentrun-serve
-kind: fix
----
-`web_search` results now get the page check that `web_fetch` pages get, under the same `AGENTRUN_PAGE_GUARD` switch and threshold. Each result's web URL, title and snippet, and any prose the provider wrote, is asked about. In `gate`, a result with instructions addressed to an AI reader, or one the check could not score, shows only the withheld line, with no URL or title, and a URL that is not a web URL, or is over 4,096 characters, is left out. In `shadow` (the default) delivery is unchanged and does not wait, and the server logs `page_guard` with `tool=web_search`. Each checked search logs one `page_guard` line counting its checks, clean ones too. Each result is one more Jev request, from the same run allowance as search ranking, in `shadow` too. A result's published date is now written as `YYYY-MM-DD`, and left out where the provider's words name no day. A page check answer that is empty, or a score that is missing or outside 0 to 1, now counts as unjudged, for fetched pages too.
