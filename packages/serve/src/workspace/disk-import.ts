@@ -1,6 +1,7 @@
 // EXPERIMENTAL. The server keeps the move journal outside both agent folders.
 // Only an open page keeps names. Completed writes keep hashes of the path and the kind-qualified identity.
 import { createHash, randomUUID } from "node:crypto";
+import { setTimeout as sleep } from "node:timers/promises";
 import { dirname } from "node:path";
 import { ApiError } from "../errors.js";
 import { serverFilesOn } from "../store/server-files.js";
@@ -9,7 +10,7 @@ import { SYNC_META_MAX, syncMetaOf } from "./archil.js";
 import type { ArchilDisk } from "./archil-disk.js";
 import type { ImportSources } from "./import-sources.js";
 import { importCommand } from "./import-command.js";
-import { openCopyPage } from "./run-copies.js";
+import { CLOCKS_MS, openCopyPage } from "./run-copies.js";
 import { serverKey } from "./paths.js";
 import { agentFolderKey } from "./workspace-disk.js";
 
@@ -46,17 +47,42 @@ type ImportPage = {
   openSource(id: string): Promise<ArchilDisk>;
 };
 
+// Imports share a turn by destination, independent of the turn for messages
+// and deletes. A lost write answer keeps the folder held until its deadline.
+export const importTargetKey = (id: string) => "archil.import-target." + id;
+type TargetHold = { page: string; until: number };
+
+export async function refuseImportTarget(settings: Pick<Settings, "get">, id: string) {
+  const hold = await settings.get(importTargetKey(id)) as TargetHold | undefined;
+  if (hold && hold.until > Date.now()) throw new ApiError("unavailable", "The agent's folder is being imported. Try deleting it again after the page finishes.", { retry_after_ms: 2000 });
+}
+
+async function holdTarget(settings: Settings, id: string, deadline: number) {
+  const key = importTargetKey(id);
+  const value = { page: randomUUID(), until: deadline + CLOCKS_MS };
+  while (Date.now() < deadline - 1000) {
+    const was = await settings.get(key) as TargetHold | undefined;
+    if ((!was || was.until <= Date.now()) && await settings.replaceManyIf([{ key, was, value }])) {
+      return () => settings.removeIf(key, value);
+    }
+    await sleep(100);
+  }
+  throw busy();
+}
+
 // Discovery and all parts of an automatic request share the same hold and budget.
 export async function withImportPage<T>(store: Pick<Store, "runs" | "settings">, disks: string[], dry: boolean,
-    openSource: ImportPage["openSource"], run: (page: ImportPage) => Promise<T>): Promise<T> {
+    openSource: ImportPage["openSource"], run: (page: ImportPage) => Promise<T>, targetId?: string): Promise<T> {
   const page = { deadline: Date.now() + 115_000, outstanding: false, openSource, switched: new Set<string>() };
   const release = await store.runs.openImportPage(disks, dry ? undefined : page.deadline);
+  let releaseTarget;
   try {
+    if (!dry && targetId) releaseTarget = await holdTarget(store.settings, targetId, page.deadline);
     for (const id of new Set(disks)) if (await serverFilesOn(store, id)) page.switched.add(id);
     return await run(page);
   } finally {
     // With no answer from a writing command, let its deadline release the disks.
-    if (!page.outstanding) await release();
+    if (!page.outstanding) await Promise.all([release(), releaseTarget?.()]);
   }
 }
 
@@ -76,6 +102,7 @@ type Import = {
   cursor: string;
   dry: boolean;
   close: boolean;
+  checkTarget?(): Promise<void>;
   reserve(): Promise<void>;
   runReason(): Promise<RunReason | undefined>;
 };
@@ -268,6 +295,7 @@ export async function copyAgentFolder(job: Import, options: PageOptions = {}) {
   const key = "archil.import-move." + hash(JSON.stringify([workspace, disk.id, agentId, fromDisk, fromAgent, move]));
   const previous = await settings.get(key) as Journal | undefined;
   if (job.close) {
+    if (previous) await job.checkTarget?.();
     if (previous) await removeStaged(job, deadline, previous);
     if (previous && !(await settings.removeIf(key, previous))) throw busy();
     return { ...empty(), closed: true };
@@ -346,6 +374,7 @@ export async function copyAgentFolder(job: Import, options: PageOptions = {}) {
         details: { reason: "import_move_full" },
       });
     }
+    await job.checkTarget?.();
     await job.reserve();
     if (run !== undefined) {
       copying = await openCopyPage(settings, run, { diskId: disk.id, region: job.region, agentId }, deadline);

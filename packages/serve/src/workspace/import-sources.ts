@@ -27,8 +27,18 @@ async function belongs(store: Records, disk: string, workspace: string, agent: s
   return true;
 }
 
+/** A pane may have taken the workspace disk at claim time. For a same-agent
+ *  copy the disk it actually used must be excluded even in that case. */
+export async function importRunDisk(store: Records, id: string, sameAgent: boolean) {
+  const launch = await store.runs.launch(id).then(row => readLaunchBody(row.body), error => {
+    if (!(error instanceof StoreLaunchMissing)) throw error;
+    return undefined;
+  });
+  return sameAgent ? runDiskKept(store, id, launch) : launch?.archilDisk ?? runDiskKept(store, id);
+}
+
 export async function importSources(store: Records, workspace: string, agent: string, listed: Set<string>,
-    defaultRegion: string, targetRegion: string | undefined, placement: boolean): Promise<ImportSources> {
+    defaultRegion: string, targetRegion: string | undefined, placement: boolean, skipDisk?: string): Promise<ImportSources> {
   const omitted: Record<string, number> = {};
   const blocked = (name: string, count: number) => ({ groups: [], omitted: { [name]: count } });
   const owner = await store.agents.workspace(agent);
@@ -55,6 +65,12 @@ export async function importSources(store: Records, workspace: string, agent: st
   const candidates = new Map<string, ImportSource>();
   let conflictingRegion = false;
   function include(diskId: string, region: string, run?: string, inferred = false) {
+    // For the same agent, its workspace folder is already the destination.
+    // Check every run's scope above, but never probe that disk for shared roots.
+    if (diskId === skipDisk) {
+      if (run && listed.has(run)) noted.workspace_disk = (noted.workspace_disk ?? 0) + 1;
+      return;
+    }
     const group = candidates.get(diskId) ?? { diskId, region, runs: [], inferred: new Set<string>() };
     if (run && listed.has(run)) {
       group.runs.push(run);
@@ -66,16 +82,13 @@ export async function importSources(store: Records, workspace: string, agent: st
   // Visit the named runs in request order. Other runs and the current agent
   // disk participate only in the search for home and workspace.
   for (const id of new Set([...listed, ...ids])) {
-    const launch = await store.runs.launch(id).then(row => readLaunchBody(row.body), error => {
-      if (!(error instanceof StoreLaunchMissing)) throw error;
-      return undefined;
-    });
-    const pin = launch?.archilDisk ?? await runDiskKept(store, id);
+    const pin = await importRunDisk(store, id, skipDisk !== undefined);
     if (pin) include(pin.diskId, pin.region ?? defaultRegion, id);
     else if (stored) include(stored.diskId, stored.region, id, true);
     else if (listed.has(id)) omitted.no_disk = (omitted.no_disk ?? 0) + 1;
   }
   if (stored && !candidates.has(stored.diskId)) include(stored.diskId, stored.region);
+  if (skipDisk && !candidates.size) throw new ApiError("bad_request", "The source and destination are the same agent folder.");
   for (const disk of candidates.keys()) {
     if ((disk === stored?.diskId && (stored.removing || stored.pending)) || !await belongs(store, disk, workspace, agent)) {
       omitted.foreign_disk = (omitted.foreign_disk ?? 0) + 1;
