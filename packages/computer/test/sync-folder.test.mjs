@@ -1459,6 +1459,119 @@ test("a folder anybody may read, whose listing fails below the top without a wor
 	}
 });
 
+test("what a listing says it missed is left out and named, by why, and the rest is saved; a path that is not in the folder fails the sync, which writes nothing", async () => {
+	const miss = (path, why, isDir = false) => ({ path: `/workspace/${path}`, dir: isDir, why });
+	const parents = [dir("n"), dir("n/d")];
+	for (const [name, { saved = [], now = [], missed, more, alone, left, count, entries, put = ["new"], fails }] of Object.entries({
+		"a path too long": { missed: [miss("n/long", "too_long")], left: ["too_long", ["n/long"]] },
+		"a file with a fault": { missed: [miss("n/f", "fault")], left: ["unlisted", ["n/f"]] },
+		"a file with a fault in a new folder, which is then no archive": { now: many("m", 6), missed: [miss("m/bad", "fault")], left: ["unlisted", ["m/bad"]], put: [...many("m", 6).slice(1).map(({ path }) => path.slice("/workspace/".length)), "new"] },
+		"a folder with a fault, some of it listed": { now: [file("n/d/a"), dir("n/d/e"), file("n/d/e/b")], missed: [miss("n/d", "fault", true)], left: ["unlisted", ["n/d/"]] },
+		"a new folder that anybody may read, with a fault, and nothing of it listed": { now: [dir("n/new")], missed: [miss("n/new", "fault", true)], alone: "n/new", left: ["unlisted", ["n/new/"]] },
+		"a folder with a fault, more missed in it, which is not named apart": { now: [dir("n/new"), file("n/new/a"), file("n/new/b\\c")], missed: [miss("n/new", "fault", true), miss("n/new/x", "fault"), miss("n/new/y", "denied", true)], left: ["unlisted", ["n/new/"]] },
+		"a folder only counted, found by a listing of its own, which counts once": { now: [dir("n/new")], missed: [miss("n/f", "fault")], more: 1, alone: "n/new", left: ["unlisted", ["n/f", "n/new/"]] },
+		"a new folder that anybody may read, denied": { now: [dir("n/new")], missed: [miss("n/new", "denied", true)], left: ["unreadable", ["n/new/"]] },
+		"a folder shut": { saved: [file("n/d/a")], missed: [miss("n/d", "denied", true)], left: ["unreadable", ["n/d/"]] },
+		"a folder that may be listed and not entered": { saved: [file("n/d/a")], missed: [miss("n/d/a", "denied"), miss("n/d/b", "denied", true)], left: ["unreadable", ["n/d/"]] },
+		"one entry denied beside others": { now: [file("n/d/a")], missed: [miss("n/d/b", "denied")], left: ["unlisted", ["n/d/b"]], put: ["n/d/a", "new"] },
+		"a name no sink takes": { missed: [miss("n/a\\b", "fault")], left: ["name", ["n/a\\b"]] },
+		"more than are named": { now: many("n/src", 6), missed: [miss("n/f", "fault")], more: 7, left: ["unlisted", ["n/f"]], count: 8, put: [...many("n/src", 6).slice(1).map(({ path }) => path.slice("/workspace/".length)), "new"] },
+		"a saved file with a folder in its place, while something is only counted": { saved: [file("n/f")], now: [dir("n/f"), file("n/f/a")], missed: [], more: 1, left: ["file", ["n/f/"]], count: 2, entries: 3 },
+		"a path that is not in the folder": { missed: [{ path: "/etc/x", dir: false, why: "fault" }], fails: "refused" },
+	})) {
+		const { state, sink, client, sync } = overCap(sorted([...parents, ...saved, file("old")]));
+		assert.equal((await sync.baseline()).ok, true, name);
+		const { call } = client;
+		client.call = async (method, params) => {
+			if (method === "files.list" && alone && params.path === `/workspace/${alone}`) return { ok: false, error: { code: "invalid", message: "readdirent: input/output error" } };
+			const answer = await call(method, params);
+			return method === "files.list" && params.path === "/workspace" ? { ok: true, value: { ...answer.value, missed: { entries: missed, ...(more ? { more } : {}) } } } : answer;
+		};
+		state.entries = sorted([...parents, ...now, file("new")]);
+		const { ok, error } = await sync.sync();
+		assert.equal(ok, false, name);
+		if (fails) {
+			assert.deepEqual([error.code, error.unsaved, sink.calls], [fails, undefined, []], name);
+			continue;
+		}
+		assert.deepEqual([error.code, error.unsaved?.unkept], ["refused", unkeptOf(left[0], left[1], count, entries)], name);
+		assert.deepEqual([written(sink).sort(), written(sink, "remove"), state.tars], [put, [], []], name);
+		assert.ok(!written(sink, "mkdir").some((path) => left[1].includes(`${path}/`)), `${name}: no empty folder in its place`);
+	}
+});
+
+test("a saved entry a listing says it missed stays as it is saved, the rest is saved, and the sync fails to be made again; once it can be listed, its newer bytes are put", async () => {
+	const miss = (path, why, isDir = false) => ({ path: `/workspace/${path}`, dir: isDir, why });
+	const parents = [dir("n"), dir("n/d")];
+	for (const [name, { path, now = [], missed, code = "invalid", put = ["new"] }] of Object.entries({
+		"a file with a fault": { path: "n/f", missed: miss("n/f", "fault") },
+		"a folder that is not listed": { path: "n/d/a", now: "no n/d", missed: miss("n/d", "fault", true) },
+		"a folder that is listed, with some of what it holds": { path: "n/d/a", now: [file("n/d/b")], missed: miss("n/d", "fault", true) },
+		"a file denied beside others": { path: "n/d/a", now: [file("n/d/b")], missed: miss("n/d/a", "denied"), code: "denied", put: ["n/d/b", "new"] },
+	})) {
+		const { state, sink, client, sync } = overCap(sorted([...parents, file(path), file("old")]));
+		assert.equal((await sync.baseline()).ok, true, name);
+		const { call } = client;
+		let broken = true;
+		client.call = async (method, params) => {
+			const answer = await call(method, params);
+			return broken && method === "files.list" && params.path === "/workspace" ? { ok: true, value: { ...answer.value, missed: { entries: [missed] } } } : answer;
+		};
+		state.entries = sorted([...(now === "no n/d" ? [dir("n")] : [...parents, ...now]), file("new")]);
+		for (const made of ["the sync", "the next one"]) {
+			const { ok, error } = await sync.sync();
+			assert.deepEqual([ok, error?.code, error?.unsaved], [false, code, undefined], `${name}, ${made}`);
+			assert.equal(error.message, "1 of the folder's changes did not land, and are sent again at the next sync: 1 entry of which something is saved could not be listed", name);
+			assert.deepEqual([written(sink).sort(), sink.calls.length, state.tars], [put, put.length, []], `${name}, ${made}: nothing is deleted or written in its place`);
+			assert.ok(sync.known().entries.some(([known]) => known === path), `${name}: known as saved`);
+		}
+		broken = false;
+		state.entries = sorted([...parents, ...(Array.isArray(now) ? now : []), file(path, 2), file("new"), file("old")]);
+		sink.calls.length = 0;
+		state.body = (at) => (at.endsWith(`/${path}`) ? "xy" : "x");
+		const mended = await sync.sync();
+		assert.equal(mended.ok, true, `${name} ${JSON.stringify(mended)}`);
+		assert.ok(written(sink).includes(path), `${name}: its newer bytes`);
+		assert.deepEqual(written(sink, "remove"), [], name);
+	}
+});
+
+test("a folder shut between two pages of a listing: nothing it still holds is deleted from the saved copy", async () => {
+	const { state, sink, client, sync } = overCap(sorted([...many("d", 1500), file("old")]));
+	assert.equal((await sync.baseline()).ok, true);
+	const { call } = client;
+	state.entries = sorted([...state.entries, file("new")]);
+	client.call = async (method, params) => {
+		const answer = await call(method, params);
+		if (method !== "files.list" || params.after === undefined) return answer;
+		return { ok: true, value: { ...answer.value, entries: answer.value.entries.filter(({ path }) => !path.startsWith("/workspace/d/")), missed: { entries: [{ path: "/workspace/d", dir: true, why: "denied" }] } } };
+	};
+	const { error } = await sync.sync();
+	assert.deepEqual([error?.code, error?.unsaved], ["denied", undefined]);
+	assert.deepEqual(sink.calls.map(([method, path]) => [method, path]), [["put", "new"]]);
+	assert.equal(sync.known().entries.filter(([path]) => path.startsWith("d/")).length, 1500);
+});
+
+test("a folder just pushed, an entry of which has a fault at the first listing: the start fails; with one its user can't read it stands, and that folder is left as it is saved", async () => {
+	for (const why of ["fault", "denied"]) {
+		const { state, sink, client, sync } = overCap(sorted([dir("n"), dir("n/bad", why === "fault" ? 0o755 : 0)]));
+		const { call } = client;
+		client.call = async (method, params) => {
+			const answer = await call(method, params);
+			return method === "files.list" ? { ok: true, value: { ...answer.value, missed: { entries: [{ path: "/workspace/n/bad", dir: true, why }] } } } : answer;
+		};
+		const start = await sync.baseline();
+		if (why === "fault") {
+			assert.deepEqual(start, { ok: false, error: { code: "invalid", message: "1 entry of the folder just pushed could not be listed" } });
+			continue;
+		}
+		assert.equal(start.ok, true);
+		state.entries = sorted([...state.entries, file("new")]);
+		assert.deepEqual((await sync.sync()).error.unsaved.unkept, unkeptOf("unreadable", ["n/bad/"]));
+		assert.deepEqual(sink.calls.filter(([method]) => method !== "meta").map(([method, path]) => [method, path]), [["put", "new"]]);
+	}
+});
+
 test("a folder that held nothing saved and whose own listing fails another way fails the sync with that code, before anything is read, written or removed", async () => {
 	for (const code of ["timeout", "unreachable"]) {
 		const { state, sink, client, sync } = overCap(sorted([dir("was"), file("was/a"), file("old")]));
