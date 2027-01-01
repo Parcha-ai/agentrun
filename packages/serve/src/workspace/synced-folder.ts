@@ -407,11 +407,16 @@ export async function emptyMeta(on: FolderStore): Promise<void> {
  * A write of sync.json that failed is a failure whatever its code: kind limit there is the disk's account out of quota
  * (archil.ts syncStore), never the folder's cap, which the listing finds before anything is written.
  */
-export async function recordMeta(store: FolderStore, client: ComputerClient): Promise<Result<void>> {
+export async function recordMeta(store: FolderStore, client: ComputerClient, cut?: AbortSignal): Promise<Result<void>> {
   try {
     let wroteFailed = false;
     const writing = notingStore(store.shared?.own ?? store, () => { wroteFailed = true; });
-    const recorded = await new FolderSync(client, writing).recordMeta({ signal: AbortSignal.timeout(RECORD_MS) });
+    // A shutdown supplies its own shorter bound. A listing that answers after cancellation must never publish metadata.
+    const sink = cut ? { ...writing, meta: async (meta: FolderMeta) => {
+      cut.throwIfAborted();
+      return writing.meta(meta);
+    } } : writing;
+    const recorded = await new FolderSync(client, sink).recordMeta({ signal: cut ?? AbortSignal.timeout(RECORD_MS) });
     return recorded.ok || recorded.error.code !== "limit" || wroteFailed ? recorded : ok(undefined);
   } catch (error) {
     return fail("refused", message(error));
@@ -904,17 +909,19 @@ export type CopyLost = (lost: LostCopy, provider: string, deadlineMs: number) =>
 /** A copy that had not answered in time. */
 export const LATE: LostCopy = { code: "timeout", late: true };
 
-/** `sync`, waited for `ms` at most: undefined when it landed, else why not (one that throws answers `failed`). A sync
- *  still running then is left; its caller goes on without it (a park's keep keeps nothing, and the release lets the
- *  computer go). */
-export async function lostWithin(sync: () => Promise<Result<void>>, ms: number): Promise<LostCopy | undefined> {
-  let timer: NodeJS.Timeout | undefined;
-  const late = new Promise<LostCopy>((resolve) => {
-    timer = setTimeout(() => resolve(LATE), ms);
-    timer.unref?.();
-  });
+/** Wait at most `ms` and only until the close's cut. A mount uses this same bound to cancel the listing.
+ *  A synced folder has its own claim-wide cancellation at handoff. */
+export async function lostWithin(sync: (signal: AbortSignal) => Promise<Result<void>>, ms: number, cut?: AbortSignal): Promise<LostCopy | undefined> {
+  if (cut?.aborted) return LATE;
+  const bound = new AbortController();
+  const signal = cut ? AbortSignal.any([cut, bound.signal]) : bound.signal;
+  const timer = setTimeout(() => bound.abort(), ms);
+  timer.unref?.();
   try {
-    return await Promise.race([sync().then((synced) => (synced.ok ? undefined : lostOf(synced.error)), () => ({ code: "failed" })), late]);
+    const synced = await within(sync(signal), [signal]);
+    return !synced ? LATE : synced.ok ? undefined : lostOf(synced.error);
+  } catch {
+    return signal.aborted ? LATE : { code: "failed" };
   } finally {
     clearTimeout(timer);
   }

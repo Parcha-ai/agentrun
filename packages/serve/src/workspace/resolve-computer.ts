@@ -419,7 +419,7 @@ export type StartedComputer = {
   release(): Promise<void>;
   /** What the run's disk keeps of the folder beyond what the computer wrote, now (a park lands it before the computer is
    *  kept): a synced folder's delta, or an Archil mount's modes and links in sync.json (recordMeta). */
-  readonly sync?: () => Promise<Result<void>>;
+  readonly sync?: (signal?: AbortSignal) => Promise<Result<void>>;
   /** The folder's final sync, made before the run's end or park is written (runner/final-sync.ts, the spec's
    *  beforeRelease, under the live claim). A synced folder's delta: made once, its answer the same to every caller, and the
    *  release makes none after it and says nothing of it (its caller said what it answered). An Archil mount's own save, at
@@ -974,7 +974,7 @@ export async function resolveComputer(given: ComputerSetting | undefined, mode: 
         // Where the disk runs commands, the release lets the computer go first and records them on the disk
         // (recordMetaOnDisk): a listing through the computer pays a round trip to Archil per entry. A park that keeps
         // the computer still lists through it, since the computer holds the folder.
-        const record = async (): Promise<Result<void>> => ((await unmade()) ? { ok: true, value: undefined } : recordMeta(disk, launched.own ?? own));
+        const record = async (cut?: AbortSignal): Promise<Result<void>> => ((await unmade()) ? { ok: true, value: undefined } : recordMeta(disk, launched.own ?? own, cut));
         // Its last save at the run's end, made before the end is written, so one that failed is said on the run as a
         // synced folder's is; once more where it failed, unless nobody waits for it any more (copyLeft): the release's
         // own save comes next then. A park makes none: the computer it keeps holds the folder, and one let go is saved
@@ -1041,7 +1041,7 @@ export async function resolveComputer(given: ComputerSetting | undefined, mode: 
       return {
         computer,
         ...endCommands,
-        sync: guarded.sync,
+        sync: () => guarded.sync(),
         final: guarded.final,
         copy: guarded.copy,
         copyLeft: guarded.left,

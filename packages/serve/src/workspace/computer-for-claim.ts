@@ -536,8 +536,8 @@ export interface ClaimComputer {
    *  `beforeLetGo` is done, and false. A synced folder's delta lands first: one that does not keeps nothing, and the park
    *  throws as `release` does. A shutdown's (`shutdown`) keeps it for another runner's claim, so one only this runner
    *  reaches (pinnedOf) is released as `release` does, and one whose last sync failed or has not answered is kept: that
-   *  claim pulls its folder whole. Idempotent with `release`. */
-  park?(cause: ParkCause, beforeLetGo?: BeforeLetGo): Promise<boolean>;
+   *  claim pulls its folder whole. `cut` ends the shutdown park's wait for the folder. Idempotent with `release`. */
+  park?(cause: ParkCause, beforeLetGo?: BeforeLetGo, cut?: AbortSignal): Promise<boolean>;
   /** The claim's release at the run's end where `finalSync.keepUnsaved` kept its computer: true, and nothing goes but the
    *  claim's hold on it. False where it kept none: nothing is done, and `release` is still to come. */
   parkUnsaved?(): Promise<boolean>;
@@ -2546,6 +2546,8 @@ const LONG_PAUSE_SECONDS = 60;
 
 /** How long a closing runner waits for the row that keeps its computer before it goes on to end the run's commands. */
 const KEEP_FIRST_MS = 2_000;
+/** A shutdown leaves the mounted folder on the computer. Spend at most this long recording its modes and links. */
+const SHUTDOWN_RECORD_MS = 3_000;
 
 /** How long a create whose run was passed on waits for the claim's signal: a run's own process is told it a hop later. */
 const PASSED_ON_CUT_MS = 10_000;
@@ -4255,7 +4257,7 @@ export async function computerForClaim(
   /** Whether the folder a park for `cause` would keep is on its disk, its last copy made here where none was before, once.
    *  Always true at a runner's shutdown, which keeps the computer whatever that copy answered. */
   let landing: Promise<boolean> | undefined;
-  const landed = (cause?: ParkCause | "unsaved"): Promise<boolean> =>
+  const landed = (cause?: ParkCause | "unsaved", closeCut?: AbortSignal): Promise<boolean> =>
     (landing ??= (async () => {
       // A final sync made before this park (finalSync, the spec's beforeRelease) that failed, or that has not answered
       // (its hook gave up at its deadline): the folder it would keep did not land, and a sync now would queue behind the
@@ -4269,28 +4271,23 @@ export async function computerForClaim(
       if (beside && folderHeld.folder === undefined) return true;
       const cut = cause === "shutdown" && finalTaken !== undefined && finalTaken.answered !== "ok";
       if (finalTaken && finalTaken.answered !== "ok" && !cut) return leftToSave(finalTaken.over === true);
-      // A synced folder's own sync at the keep (what was written since its final sync landed) has the final sync's bound
-      // (FINAL_SYNC_MS): one that has not landed by then keeps nothing (a shutdown keeps its computer, as above), and the
-      // computer goes as at the run's end, never holding the park. An Archil mount's (its modes and links recorded,
-      // recordMeta) has its own bound (synced-folder.ts RECORD_MS) and is waited for as before; a shutdown keeps its
-      // computer whatever that answered, since the folder is on it, and the next claim's end records them.
+      // Only a shutdown bounds the mount's listing more tightly. Both passes then yield to the close's cut.
+      // The computer still holds the folder, and a later claim can record the mount or pull the synced folder whole.
       // One that did not land is logged here, whoever asked for the keep (a shutdown's park comes after its journal's
       // seal, where the run can be told nothing), and answered to the loop's park, which says it on the run
       // (finalSync.lostAtKeep).
       if (cut) {
         // Nothing to wait for: the final sync had its time.
       } else if (resolved.folder !== "archil" && started.final && started.sync) {
-        lostAtKeep = await lostWithin(started.sync, FINAL_SYNC_MS);
+        lostAtKeep = await lostWithin(started.sync, FINAL_SYNC_MS, closeCut);
         if (lostAtKeep) {
           (deps.log ?? stderrLog)(finalSyncFailedLine({ run: launch.runId, provider: resolved.provider ?? "none", code: lostAtKeep.code, deadlineMs: FINAL_SYNC_MS, ...(lostAtKeep.leftOut === undefined ? {} : { leftOut: lostAtKeep.leftOut }), ...(lostAtKeep.changing ? { changing: true } : {}) }));
           if (cause !== "shutdown") return leftToSave(lostAtKeep.leftOut !== undefined);
         }
       } else if (started.sync) {
-        const recorded = await started.sync();
-        if (!recorded.ok) {
-          if (cause !== "shutdown") return false;
-          (deps.log ?? stderrLog)(logLine("mount_kept_unrecorded", { run: launch.runId, provider: resolved.provider ?? "none", level: "warn", code: recorded.error.code }));
-        }
+        if (cause !== "shutdown") return (await started.sync()).ok;
+        const lost = await lostWithin(started.sync, SHUTDOWN_RECORD_MS, closeCut);
+        if (lost) (deps.log ?? stderrLog)(logLine("mount_kept_unrecorded", { run: launch.runId, provider: resolved.provider ?? "none", level: "warn", code: lost.code }));
       }
       return true;
     })());
@@ -4354,9 +4351,9 @@ export async function computerForClaim(
   /** `kept`, a row written before the folder's last copy, once that copy was made or given up: its time counted again
    *  from now, or no later than `deadline`. The computer is kept whatever the copy answered, for the runner closes. Any
    *  other row comes after its copy, and stands as it is. */
-  const landedAfter = async (kept: Reservation | undefined, cause: ParkCause, deadline?: number): Promise<Reservation | undefined> => {
+  const landedAfter = async (kept: Reservation | undefined, cause: ParkCause, deadline?: number, cut?: AbortSignal): Promise<Reservation | undefined> => {
     if (!kept || !settings || !(ahead || cause === "shutdown")) return kept;
-    await landed(ahead ? "shutdown" : cause);
+    await landed(ahead ? "shutdown" : cause, cause === "shutdown" ? cut : undefined);
     if (!ahead || (stampedAfter && deadline === undefined)) return kept;
     stampedAfter = true;
     try {
@@ -4645,7 +4642,7 @@ export async function computerForClaim(
       leaveComputer({ runId: launch.runId, server: launch.server, startedAt: launch.startedAt, holder, epoch: keeps.epoch, provider: keeps.entry, kind: keeps.kind, id: ref.id, name: ref.name, ...(resolved.folder ? { folder: resolved.folder } : {}), ...(disk ? { disk } : {}), ...(region ? { region } : {}), ...(daemons.has(ref.id) ? { daemon: daemons.get(ref.id)! } : {}), ...stillUntold(keeps.computer), drop }, undefined, deps.log ?? stderrLog);
       return true;
     },
-    async park(cause: ParkCause, beforeLetGo?: BeforeLetGo): Promise<boolean> {
+    async park(cause: ParkCause, beforeLetGo?: BeforeLetGo, cut?: AbortSignal): Promise<boolean> {
       // A shutdown hands the run to another runner: a computer only this one reaches is no use to that claim.
       // One that dials is handed over instead, where this runner does so (dial-handover.ts).
       const handover = cause === "shutdown" ? handoverOf(closing.available(keepsNow())) : undefined;
@@ -4659,7 +4656,7 @@ export async function computerForClaim(
       // The row keepRow wrote before the run's timeline said the keep, or written here now. None (nothing to keep, a
       // delta that did not land, no clock read, a row this park may not write over): nothing to find it by, so it goes as
       // at the run's end.
-      const kept = await landedAfter(await keepRow(undefined, handover, cause), cause);
+      const kept = await landedAfter(await keepRow(undefined, handover, cause), cause, undefined, cut);
       const keeps = closing.available(keepsNow());
       // A row an earlier keep of this claim wrote pins it to this runner, which is no use to the next one.
       if (!kept || !keeps || !settings || (handover && !kept.row.from)) {

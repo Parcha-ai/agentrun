@@ -63,7 +63,10 @@ function trackedRealProcesses(computer, root, seeded = []) {
   const started = [];
   const fake = seeded.map((p) => ({ ...p }));
   computer.overrides["process.start"] = async (params) => {
-    const res = await origStart(params);
+    // The Linux daemon guards a foreground process as a subreaper. The normal
+    // stand-in kills only the group, which cannot model a setsid child.
+    const res = await origStart(computer.guard && params.orphans !== "keep"
+      ? { ...params, argv: ["python3", "-c", guard, ...params.argv] } : params);
     started.push({ id: res.id, argv: params.argv, startedAt: Date.now() });
     return res;
   };
@@ -88,7 +91,7 @@ function trackedRealProcesses(computer, root, seeded = []) {
 }
 
 /** Stand-in Docker provider whose sandboxes run real tracked processes (and optional seeded background processes). */
-function sandboxes({ seeded = [] } = {}) {
+function sandboxes({ seeded = [], guarded } = {}) {
   const held = new Map();
   let made = 0;
   const provider = {
@@ -100,7 +103,9 @@ function sandboxes({ seeded = [] } = {}) {
     list: async () => ({ ok: true, value: [] }),
     async create(spec) {
       const id = `c${++made}`;
-      held.set(id, trackedRealProcesses(fakeComputer(spec.mount.path), spec.mount.path, seeded));
+      const box = trackedRealProcesses(fakeComputer(spec.mount.path), spec.mount.path, seeded);
+      box.guard = guarded;
+      held.set(id, box);
       return { ok: true, value: { id, name: id } };
     },
     async connect(ref) {
@@ -121,7 +126,7 @@ function sandboxes({ seeded = [] } = {}) {
   return { provider, held };
 }
 
-async function opened(t, body, launch, { seeded = [] } = {}) {
+async function opened(t, body, launch, { seeded = [], guarded } = {}) {
   const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "ended-bg-line-"));
   const server = await openSqliteStore({ dataDir: dir, role: "server" });
   const store = await openSqliteStore({ dataDir: dir, role: "runner" });
@@ -135,7 +140,7 @@ async function opened(t, body, launch, { seeded = [] } = {}) {
   await server.agents.create({ id: "agent-1", name: "Box" }, { id: "rev-1", kind: "agentic", body: { instructions: "Work.", computer: { kind: "sandbox", provider: "docker" }, ...body } });
   await server.runs.create({ id: RUN, agentId: "agent-1", revisionId: "rev-1" }, { body: launch });
   await server.flush?.();
-  const docker = sandboxes({ seeded });
+  const docker = sandboxes({ seeded, guarded });
   const computerDeps = { kinds: KINDS, providers: { docker: () => docker.provider }, spec: () => ({ image: "agentrun/computer:test", lifetimeMs: 60_000, network: "none" }), check: { readBackOf } };
   const ends = [];
   const onEvent = (event) => event.type === "released" && ends.push(event.end);
@@ -152,14 +157,14 @@ const PI = { input: { content: "Work." }, title: "t", place: { mode: "runner" },
 const CODEX = { input: { content: "Work." }, title: "t", place: { mode: "runner" }, harness: "codex", model: { provider: "openai", modelId: "gpt-6.1-sol" } };
 const endedRows = (rows) => rows.filter((row) => row.kind === "phase" && ENDED_RE.test(row.summary ?? ""));
 
-async function piRun(t, script, { fetchWrap } = {}) {
-  const run = await opened(t, { tools: ["bash", "bash_background"] }, PI);
+async function piRun(t, script, { fetchWrap, commandSeconds, guarded } = {}) {
+  const run = await opened(t, { tools: ["bash", "bash_background"] }, { ...PI, command_seconds: commandSeconds }, { guarded });
   const requests = [];
   const origin = scriptedOrigin(script, requests);
   const fetch = fetchWrap ? fetchWrap(origin, run) : origin;
   const route = { model: "claude-sonnet-5.5", provider: { api: "anthropic-messages", origin: "https://route.invalid", credential: () => "not-a-secret" }, fetch };
   const deps = { env: {}, data: run.dir, journal: (claim) => run.store.journal(claim), store: run.store, sealKey: SEAL_KEY, routeOf: async () => route, computerForClaim: claimComputer, computerDeps: run.computerDeps };
-  run.runners.push(startRunner({ store: run.store, name: "runner-a", ...TIMING, onEvent: run.onEvent, createLoop: createAdapterLoop((claim, run_) => adapterRunSpecFromLaunch(PI, run_, deps, claim)) }));
+  run.runners.push(startRunner({ store: run.store, name: "runner-a", ...TIMING, onEvent: run.onEvent, createLoop: createAdapterLoop((claim, run_) => adapterRunSpecFromLaunch({ ...PI, commandSeconds }, run_, deps, claim)) }));
   const row = await run.settled();
   const rows = await run.timeline();
   return { ...run, row, rows, view: await run.served() };
@@ -480,6 +485,60 @@ test("child host (pi): capture failing after background commands were ended stil
   assert.equal(receipts[0].checkpoint.status, "uncertain");
   assert.equal(receipts[0].checkpoint.stage, "sync");
   assert.deepEqual(Object.keys(receipts[0].checkpoint).sort(), UNCERTAIN_KEYS, "stored checkpoint holds no new field");
+});
+
+test("a completed turn leaves its background command running until its exit", async t => {
+  const run = await piRun(t, [
+    { call: "bash_background", args: { command: "sleep 2 && echo done" } },
+    { say: "working" },
+  ], { commandSeconds: 60 });
+  assert.equal(run.row.state, "ended");
+  assert.equal(answerOf(run.rows), "working");
+  assert.deepEqual(endedRows(run.rows), []);
+  assert.equal(run.docker.held.size, 1);
+  assert.ok(run.view.command_running?.until);
+  assert.equal(run.view.files_writing, true);
+  const { lookCommands } = await import("../dist/workspace/command-watch.js");
+  await until(async () => {
+    await lookCommands(run.store.settings, RUN);
+    return (await run.server.triggers.list("agent-1")).length;
+  }, "the run's wake", 8000);
+  const [wake] = await run.server.triggers.list("agent-1");
+  assert.match(wake.target.wake.reason, /exited with code 0/);
+  assert.equal(run.docker.held.size, 0);
+  assert.equal((await run.served()).command_running, undefined);
+});
+const guard = `
+import ctypes, os, signal, subprocess, sys
+assert ctypes.CDLL(None).prctl(36, 1, 0, 0, 0) == 0
+rc = subprocess.call(sys.argv[1:])
+while True:
+    kids = open(f"/proc/self/task/{os.getpid()}/children").read().split()
+    if not kids: break
+    for kid in kids:
+        try: os.kill(int(kid), signal.SIGKILL)
+        except ProcessLookupError: pass
+        os.waitpid(int(kid), 0)
+sys.exit(rc)
+`;
+
+test("a setsid child of bash is gone while bash_background keeps the computer", { skip: process.platform === "linux" ? false : "the guard uses Linux's prctl and /proc" }, async t => {
+  const { readFileSync } = await import("node:fs");
+  const run = await piRun(t, [
+    { call: "bash_background", args: { command: "sleep 30" } },
+    { call: "bash", args: { command: "setsid sh -c 'echo $$ > detached.pid; exec sleep 30' </dev/null >/dev/null 2>&1 & until test -s detached.pid; do sleep 0.01; done" } },
+    { say: "ready" },
+  ], { commandSeconds: 60, guarded: true });
+  assert.equal(run.row.state, "ended");
+  const [box] = run.docker.held.values();
+  const pid = Number(readFileSync(box.plant.at("/workspace/detached.pid"), "utf8"));
+  assert.ok(Number.isInteger(pid) && pid > 1);
+  assert.throws(() => process.kill(pid, 0), { code: "ESRCH" });
+  const processes = (await box.overrides["process.list"]()).processes;
+  assert.deepEqual(processes.filter(p => p.running).map(p => p.argv[3]), ["agentrun-background"]);
+  const { stopCommands } = await import("../dist/workspace/command-watch.js");
+  await stopCommands(run.store, RUN, "stop");
+  assert.equal(run.docker.held.size, 0);
 });
 
 for (const [result, refuse, fail, idle, retry] of [

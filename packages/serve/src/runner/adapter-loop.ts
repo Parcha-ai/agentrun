@@ -5307,9 +5307,11 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           // call's refusal) is not waiting on it.
           const keyRefused = spentKey;
           spentKey = undefined;
-          // A person's stop cut this turn: a client's Esc, or a stop of the run that reached the turn's end first. pi's cut
-          // answer is told at once, before anything can send its next message.
-          const byPerson = outcome.status === "interrupted" && !outcome.error?.trim() && (escapedNow() || stopFound || loopStop.snapshot.reason?.kind === "command");
+          // A stop cut this turn: a client's Esc, or a stop of the run that reached the turn's end first, which no person may
+          // have sent (`byOthers`). pi's cut answer is told at once, before anything can send its next message.
+          const { reason: stopNow } = loopStop.snapshot;
+          const byPerson = outcome.status === "interrupted" && !outcome.error?.trim() && (escapedNow() || stopFound || stopNow?.kind === "command");
+          const byOthers = byPerson && !escapedNow() && !stopFound && stopNow?.kind === "command" && stopNow.notByPerson === true;
           stopFound = false;
           if (byPerson && !record) await tellPiStopped(root);
           // A client's stop: the turn is over in its session too, before anything more is sent.
@@ -5350,7 +5352,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           stoppedUnbegun = false;
           let stoppedSteer: string | undefined;
           // The turn's end on the record, after its last text: a CLI run reads working until here.
-          for (const key of (await record?.turnEnded(outcome.status, outcome.error === undefined ? undefined : deps.redact(outcome.error), atQuestion || keyRefused !== undefined, { ...(keyRefused ? { keySpent: keyRefused } : {}), ...(staleReads && outcome.status !== "completed" ? { usageStale: true as const } : {}), ...(byPerson || (turn === fromRecord && recorded?.byPerson) ? { byPerson: true as const } : {}), ...(givenBack.length ? { givenBack } : {}) })) ?? []) readNow.add(key);
+          for (const key of (await record?.turnEnded(outcome.status, outcome.error === undefined ? undefined : deps.redact(outcome.error), atQuestion || keyRefused !== undefined, { ...(keyRefused ? { keySpent: keyRefused } : {}), ...(staleReads && outcome.status !== "completed" ? { usageStale: true as const } : {}), ...(byPerson || (turn === fromRecord && recorded?.byPerson) ? { byPerson: true as const } : {}), ...(byOthers ? { byOthers: true as const } : {}), ...(givenBack.length ? { givenBack } : {}) })) ?? []) readNow.add(key);
           // Any other is settled as stopped, after the record says so: a runner lost in between leaves that to the next claim.
           // Its message goes with the next one, told as stopped; one given back leaves the turn, for a turn of its own.
           if (settles && session!.stopUnread) {
@@ -6711,7 +6713,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         // A turn the run ends while it is open (a stop or cancel cut it, or the run failed in it) ends with the run.
         // `byPerson` only where this claim had its record open: what an earlier claim left of a turn may be its whole answer.
         const givenBack = data.state === "stopped" ? stopLeaves() : [];
-        if (ends.openTurn()) await tx.appendEntry(conversation.id, { kind: KINDS.turnEnd, data: { status: data.state === "failed" ? "failed" : data.state === "stopped" ? "interrupted" : "completed", stop: null, ...(cliRecord && data.state === "stopped" && loopStop.snapshot.reason?.kind === "command" ? { byPerson: true } : {}), ...(givenBack.length ? { givenBack } : {}) } as unknown as JsonValue });
+        if (ends.openTurn()) await tx.appendEntry(conversation.id, { kind: KINDS.turnEnd, data: { status: data.state === "failed" ? "failed" : data.state === "stopped" ? "interrupted" : "completed", stop: null, ...(cliRecord && data.state === "stopped" && loopStop.snapshot.reason?.kind === "command" ? { byPerson: true, ...(loopStop.snapshot.reason.notByPerson ? { byOthers: true } : {}) } : {}), ...(givenBack.length ? { givenBack } : {}) } as unknown as JsonValue });
         // A turn the run's end cut before it could end in its error says it here, once.
         const cutError = cliRecord?.cutError();
         const why = failedWith ?? (cutError === undefined ? undefined : cutWhole(deps.redact(cutError), TURN_ERROR_MAX));

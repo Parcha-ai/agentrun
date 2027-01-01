@@ -1,3 +1,4 @@
+import { commandConflict } from "../body-fields.js";
 import type { IncomingMessage } from "node:http";
 import { isDeepStrictEqual } from "node:util";
 import type { RunOrigin } from "../agent-rows.js";
@@ -14,7 +15,7 @@ import { RUN_LEARNING_NEEDS_CAP, RUN_LEARNING_OFF, triggerLearningIssue } from "
 import { type LearningMode, RUN_LEARNING_USE } from "../learning.js";
 import { capOfBody } from "../run-limits.js";
 import { MODEL_ACCESS_CODES, modelAccessOf } from "../model-access.js";
-import { refuseExistingComputerWhileEarlierRunner, refuseFilesFromRunWhileEarlierRunner, refuseLoginEgressUnkept, refuseModelLoginWhileEarlierRunner, refuseModelLoginWhileShared, refuseOperatorSystemWhileEarlierRunner } from "../runner/presence.js";
+import { refuseCommandWhileEarlierRunner, refuseExistingComputerWhileEarlierRunner, refuseFilesFromRunWhileEarlierRunner, refuseLoginEgressUnkept, refuseModelLoginWhileEarlierRunner, refuseModelLoginWhileShared, refuseOperatorSystemWhileEarlierRunner } from "../runner/presence.js";
 import { EGRESS_SERVER_ONLY, RUN_EGRESS_OPEN, runEgressIssues, runEgressOf } from "../run-egress.js";
 import { noRunToken, notListed } from "../existing-computer-start.js";
 import { heldEgressOf, idempotencyMismatch as mismatch, inlineAgentOf, type StartDeps, type StartedRun, startInline, type StartOptions } from "../runs-over-store.js";
@@ -178,6 +179,13 @@ export function runCreateRoutes<Handed extends Parameters<typeof handedSecretVal
     if (isObject(body) && body.model_access !== undefined && !byServerToken(req)) {
       throw new ApiError("forbidden", "Only a server token can set model_access: the run's host supplies its model login.", { details: { reason: MODEL_ACCESS_CODES.serverToken, field: "model_access" } });
     }
+    if (isObject(body) && body.command_seconds !== undefined) {
+      if (!byServerToken(req)) throw new ApiError("forbidden", "Only a server token can set command_seconds.", { details: { reason: "server_token_only", field: "command_seconds" } });
+      if (body.computer !== undefined && !mayNameComputer(req)) throw notListed();
+      const issue = commandConflict(body);
+      if (issue && body.pane !== undefined) throw new ApiError("bad_request", issue.message, { fields: [issue] });
+      if (issue) throw invalid([issue]);
+    }
     // A runner of an earlier build would read the launch without it and run the run on a key: refused while one is there.
     if (isObject(body) && body.model_access !== undefined) {
       await refuseModelLoginWhileEarlierRunner(store.runners, modelAccessOf(body.model_access)?.provider);
@@ -207,6 +215,7 @@ export function runCreateRoutes<Handed extends Parameters<typeof handedSecretVal
 
   /** What a new start of `body` waits for, asked only once no run exists under its key: a repeat is answered its run. */
   const refuseNewStart = async (body: Json): Promise<void> => {
+    if (body.command_seconds !== undefined) await refuseCommandWhileEarlierRunner(store.runners);
     if (body.files_from_run !== undefined) await refuseFilesFromRunWhileEarlierRunner(store.runners);
   };
 
@@ -247,6 +256,7 @@ export function runCreateRoutes<Handed extends Parameters<typeof handedSecretVal
       const { trigger_firing: given, ...rest } = body;
       // The firing's room is checked and held as drive's is while its run is written; the firing is started with the run.
       const run = await triggers.handedStart(given, agentId, async (firing) => {
+        await refuseNewStart(rest);
         const secrets = await handed(runIn);
         const seal = startSeal(secrets);
         // What the server writes of the start (its input, which the run's title is read from) is cut of what it hands.
