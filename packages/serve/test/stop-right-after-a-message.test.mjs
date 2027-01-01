@@ -17,7 +17,7 @@ import { CodexAttachHub } from "../../run-adapters-codex/dist/attach.js";
 import { findCodex } from "../../run-adapters-codex/dist/binary.js";
 import { verifyCodexBinary } from "../../run-adapters-codex/dist/verify.js";
 import { startFauxGateway } from "./fixtures/faux-gateway.mjs";
-import { onPostgres, raw } from "./store-target.mjs";
+import { onPostgres } from "./store-target.mjs";
 import { scratch } from "./support.mjs";
 import { hookServer } from "./trigger-support.mjs";
 import { wakeTarget } from "../dist/run-wakes.js";
@@ -698,10 +698,10 @@ for (const by of ["its terminal", "the run's page"]) for (const waiting of [["sa
     for (const content of waiting) assert.equal((await talk.api("POST", "/messages", { content })).status, 202);
     const posted = await talk.posted();
     const { epoch } = await store.runs.get(talk.id);
-    const [table, stop] = by === "its terminal" ? ["pi_entries", "json_extract(NEW.record, '$.kind') = 'agentrun.phase' AND NEW.record LIKE '%the turn was stopped%'"] : ["commands", "NEW.kind = 'stop'"];
-    const db = await raw(join(data, "store.sqlite"));
-    await db.exec(`CREATE TRIGGER lose_claim AFTER INSERT ON ${table} WHEN NEW.run_id = '${talk.id}' AND ${stop}
-      BEGIN UPDATE runs SET runner = NULL, claimed_until = 0, epoch = epoch + 1 WHERE id = NEW.run_id AND epoch = ${epoch}; END`);
+    const db = await storeOf(data);
+    const [table, stop] = by === "its terminal" ? ["pi_entries", `${inJson(db, "NEW.record", "kind")} = 'agentrun.phase' AND NEW.record LIKE '%the turn was stopped%'`] : ["commands", "NEW.kind = 'stop'"];
+    await onWrite(db, "lose_claim", `INSERT ON ${table}`, `NEW.run_id = '${talk.id}' AND ${stop}`,
+      `UPDATE runs SET runner = NULL, claimed_until = 0, epoch = epoch + 1 WHERE id = NEW.run_id AND epoch = ${epoch}`);
     await db.close();
     if (by === "its terminal") void talk.stop().catch(() => {});
     else await talk.api("POST", "/stop", {});
@@ -729,10 +729,10 @@ test("pi: a message to a run paused with nothing to do, stopped before the model
   const { store, data } = talk.server;
   await until(async () => (await store.runs.get(talk.id)).state === "parked", "the run paused", 60_000);
   const posted = await talk.posted();
-  const db = await raw(join(data, "store.sqlite"));
-  await db.exec(`CREATE TRIGGER lose_claim AFTER INSERT ON pi_entries WHEN NEW.run_id = '${talk.id}' AND json_extract(NEW.record, '$.kind') = 'runner.request' AND json_extract(NEW.record, '$.data.turn') = 2
-    BEGIN INSERT INTO commands (run_id, kind, body, created_at) VALUES (NEW.run_id, 'stop', '{}', ${Date.now()});
-    UPDATE runs SET runner = NULL, claimed_until = 0, epoch = epoch + 1 WHERE id = NEW.run_id; END`);
+  const db = await storeOf(data);
+  await onWrite(db, "lose_claim", "INSERT ON pi_entries", `NEW.run_id = '${talk.id}' AND ${inJson(db, "NEW.record", "kind")} = 'runner.request' AND ${inJson(db, "NEW.record", "data", "turn")} = ${db.kind === "postgres" ? "'2'" : 2}`,
+    `INSERT INTO commands (run_id, kind, body, created_at) VALUES (NEW.run_id, 'stop', '{}', ${Date.now()});
+    UPDATE runs SET runner = NULL, claimed_until = 0, epoch = epoch + 1 WHERE id = NEW.run_id`);
   await db.close();
   assert.equal((await talk.api("POST", "/messages", { content: "drop 2" })).status, 202);
   await until(async () => (await store.runs.get(talk.id)).state === "stopped", "the run stopped", 60_000);
