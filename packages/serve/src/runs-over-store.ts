@@ -477,7 +477,7 @@ export async function message(
   const plain = turnCost === undefined && !own;
   const figure = turnCost ?? (plain && !moment.working && (await heldToFigure(store, moment.id)) ? null : undefined);
   const expectSteer = steerOnly && !anyMode && !moment.awaitingAnswer;
-  if (expectSteer && origin === undefined && figure === null) throw modeNotExpected("follow_up");
+  if (expectSteer && figure === null) throw modeNotExpected("follow_up");
   const costs = figure === undefined ? {} : { [TURN_FIGURE_FIELD]: figure };
   // A successful reopen opens its own turn atomically. On every other path the store checks the pause
   // at the write, even for a message that saw the run at work and brought no clear.

@@ -18,7 +18,7 @@ import { runEntries } from "./goes-on-support.mjs";
 import { Triggers } from "../dist/triggers.js";
 import { mintSecret } from "../dist/standard-webhooks.js";
 import { hostedOn, keep, TAKEN } from "./run-wake-host-support.mjs";
-import { armed, fakeClock, LOOK_MS, until } from "./trigger-support.mjs";
+import { armed, fakeClock, hookServer, LOOK_MS, until } from "./trigger-support.mjs";
 import { momentOverStore } from "../dist/store-view.js";
 import { windDownOf } from "../dist/end-evidence.js";
 import { message, raiseCap, WAITS_ON_A_PERSON } from "../dist/runs-over-store.js";
@@ -328,11 +328,11 @@ test("a late message joins an untaken opener at a turn pause without clearing it
 });
 
 // A terminal holds the runner between turns until its idle timeout parks the run.
-async function terminalRun(t, park, { beforeSubmit, priced } = {}) {
+async function terminalRun(t, park, { beforeSubmit, priced, launchHook } = {}) {
   await serverStoreOnTarget();
   let data;
   const server = await serve(t, {
-    beforeSubmit, fauxDocker: true,
+    beforeSubmit, launchHook, fauxDocker: true,
     ...(priced ? { faux: new URL("./fixtures/faux-output-priced.mjs", import.meta.url).pathname } : {}),
     computerForClaim: async (launch) => streamingSandbox(runFolder(data, launch.agentId, launch.runId)),
     envWith: { AGENTRUN_SERVE_CODEX_STANDIN: JSON.stringify({ attachIdleMs: park ? 1_500 : 60_000, attachGraceMs: 1_000 }) },
@@ -1799,6 +1799,70 @@ test("an explicit steer held between turns without a limit opens a turn", { time
   await until(() => answers(content), 60_000, "the steer answered");
   assert.deepEqual(await turnFigures(at, runId), []);
 });
+
+for (const when of ["held between turns", "paused idle", "paused idle at the write"]) {
+  const race = when === "paused idle at the write";
+  const park = when !== "held between turns";
+  for (const limited of race ? [true] : [true, false]) {
+    test(`a trigger steer ${when} ${limited ? "leaves the firing for one retry with a limit" : "delivers once without a limit"}`, { timeout: 300_000, skip: noSetpriv }, async (t) => {
+      const hook = await hookServer(t);
+      const content = "Count the plates.";
+      let pauseAtWrite = race;
+      const { at, runId, turn, paused, stopTurn } = await terminalRun(t, park, {
+        launchHook: { url: hook.url, secret: mintSecret() },
+        beforeSubmit: async (_, text) => {
+          if (pauseAtWrite && text === content) {
+            pauseAtWrite = false;
+            stopTurn();
+            await paused();
+          }
+        },
+      });
+      const made = await at.api("POST", "/triggers", {
+        name: "plates", enabled: false, source: { kind: "schedule", cron: "0 9 * * 1", timezone: "UTC" },
+        target: { kind: "message_run", run_id: runId, input: { content } },
+      });
+      assert.equal(made.status, 201, JSON.stringify(made.body));
+      const id = made.body.id;
+      const fired = await at.api("POST", `/triggers/${id}/fire`, undefined, { "Idempotency-Key": "plates" });
+      assert.equal(fired.status, 202, JSON.stringify(fired.body));
+      const key = fired.body.key;
+      const state = async () => (await at.store.triggers.firing(id, key)).state;
+      const pending = await state();
+      assert.equal(pending.kind, "awaiting_host_delivery", JSON.stringify(pending));
+      const send = (limit) => at.send(runId, { content, trigger_firing: { trigger_id: id, firing_id: key }, expect_mode: "steer", max_turn_cost_usd: limit });
+      if (race) await slowTurn(at, runId);
+      else {
+        if (limited) await turn("First turn");
+        if (park) await paused();
+        else await until(async () => (await momentOverStore(at.store, runId)).heldIdle, 60_000, "between turns");
+        await allowSteers(at);
+      }
+      if (limited) {
+        const before = await turnFigures(at, runId);
+        assert.equal(before.at(-1).data.usd, TURN);
+        const rows = await at.rows(runId);
+        refusedSteer(await send());
+        assert.equal(pauseAtWrite, false);
+        assert.deepEqual(await state(), pending);
+        assert.deepEqual(await at.rows(runId), rows);
+        assert.deepEqual(await turnFigures(at, runId), before);
+      }
+      const limit = limited ? 1 : undefined;
+      const sent = await send(limit);
+      assert.deepEqual([sent.status, sent.body.message_id], [202, key], JSON.stringify(sent.body));
+      assert.deepEqual(await state(), { kind: "delivered", runId });
+      const again = await send(limit);
+      assert.deepEqual([again.status, again.body.message_id, again.headers.get("idempotent-replayed")], [202, key, "true"]);
+      await until(async () => (await at.read(runId)).result?.final_answer?.includes(content), 30_000, "the firing answered");
+      assert.deepEqual((await turnFigures(at, runId)).map((entry) => entry.data.usd), limited ? [TURN, limit] : []);
+      const delivered = (await at.rows(runId)).filter((row) => row.origin?.trigger_id === id);
+      assert.equal(delivered.length, 1);
+      assert.deepEqual([delivered[0].message_id, delivered[0].max_turn_cost_usd], [key, limit]);
+      assert.equal(hook.got.length, 1);
+    });
+  }
+}
 
 async function slowTurn(at, runId, limit = TURN) {
   assert.equal((await at.send(runId, { content: "Slowly, please.", max_turn_cost_usd: limit })).status, 202);
