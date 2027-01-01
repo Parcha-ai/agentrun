@@ -5,13 +5,14 @@ import assert from "node:assert/strict";
 import { randomBytes, randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
-import { test } from "node:test";
+import { test as onEither } from "node:test";
 import { ROOT_CONVERSATION_ID } from "@earendil-works/pi-durable";
 import { WebSocket } from "ws";
 import { copyStandIn } from "../../run-adapters-codex/test/stand-in.mjs";
 import { startFauxGateway } from "./fixtures/faux-gateway.mjs";
 import { streamingSandbox } from "./fixtures/streaming-sandbox.mjs";
-import { raw } from "./store-target.mjs";
+import { SUBJECTS as HELD, storeOf } from "./stop-after-message-support.mjs";
+import { serverStoreOnTarget, sqliteAdapterTests } from "./store-target.mjs";
 import { agent, journalOf, scratch, serve, startInProcessRunner, withEnv } from "./support.mjs";
 import { runFolder } from "../dist/workspace/index.js";
 import { turnStoppedByPerson } from "../dist/runner/loop/cli-record.js";
@@ -19,6 +20,8 @@ import { cliStoppedAnswer, computerNoteRow, piStoppedAnswer } from "../dist/runn
 import { COMPUTER_NOTE, HOST_PHASE, REQUEST_STARTED } from "../dist/timeline/index.js";
 import { HELD_FOR_CLIENTS, HOLD_TURN, KINDS } from "../dist/runner/journal-kinds.js";
 
+/** The rows that read the run's journal from the store's file. Those on a host's stop run on either store. */
+const test = sqliteAdapterTests(onEither, "the run's journal read from the store's file");
 const KEY = `not-a-secret-${"gateway"}`;
 const NAMES = ["AGENT_MODEL_BASE_URL", "AGENT_MODEL", "AGENT_MODEL_API_KEY", "AGENT_MODEL_PRICE", "ANTHROPIC_API_KEY", "ANTHROPIC_BASE_URL", "OPENAI_API_KEY", "OPENROUTER_API_KEY", "AGENTRUN_EXPERIMENTAL_CODEX_TUI", "AGENTRUN_CODEX_STANDIN", "AGENTRUN_SERVE_CODEX_STANDIN"];
 const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -53,7 +56,7 @@ test("only the last stopped answer counts, and a turn that ended any other way a
   assert.equal(row.data.words, undefined, "the row holds no words for the Timeline");
 });
 
-test("a turn's end that a stop wrote is left alone, and the note names a person only where one sent it", () => {
+onEither("a turn's end that a stop wrote is left alone, and the note names a person only where one sent it", () => {
   for (const [marks, words] of [[{ byPerson: true }, NOTE], [{ byPerson: true, byOthers: true }, NOBODYS_NOTE]]) {
     const entries = entriesOfKinds(turn("one", { status: "interrupted", ...marks })).map((entry) => ({ ...entry, conversationId: ROOT_CONVERSATION_ID }));
     assert.equal(turnStoppedByPerson(entries), true, words);
@@ -185,7 +188,7 @@ async function gatewayFor(t) {
 }
 
 async function loseClaim(data, id) {
-  const db = await raw(join(data, "store.sqlite"));
+  const db = await storeOf(data);
   await db.exec(`UPDATE runs SET runner = NULL, claimed_until = 0, epoch = epoch + 1 WHERE id = '${id}'`);
   await db.close();
 }
@@ -241,12 +244,7 @@ const SUBJECTS = {
     },
     agent: { harness: "codex" },
     // This checkout's version is under the floor of a client's messages: its runner's row says a release's.
-    served: async ({ data }) => {
-      const db = await raw(join(data, "store.sqlite"));
-      const set = "BEGIN UPDATE runners SET version = '0.1.0-beta.570' WHERE runner = NEW.runner; END";
-      await db.exec(`CREATE TRIGGER released_put AFTER INSERT ON runners ${set}; CREATE TRIGGER released_beat AFTER UPDATE OF version ON runners ${set}; UPDATE runners SET version = '0.1.0-beta.570';`);
-      await db.close();
-    },
+    served: HELD.Codex.served,
     join: async (client) => {
       let next = 0;
       const ask = async (method, params) => {
@@ -292,6 +290,7 @@ const count = (text, words) => text.split(words).length - 1;
 
 /** A run of `subject` started blank with its terminal joined. */
 async function talking(t, subject, more = {}) {
+  await serverStoreOnTarget();
   const model = await gatewayFor(t);
   withEnv(t, { AGENTRUN_SEAL_KEY: randomBytes(32).toString("base64"), ...(await subject.env(model, t)) }, NAMES);
   const own = subject.server?.();
@@ -604,18 +603,24 @@ for (const [where, holds] of [
 
 for (const [name, subject] of Object.entries(SUBJECTS)) {
   const HOSTS = { by_host: true };
+  const journal = async (talk) => {
+    const db = await storeOf(talk.server.data);
+    const entries = await db.all("SELECT record FROM pi_entries WHERE run_id = ? ORDER BY id", talk.id);
+    await db.close();
+    return entries.map(({ record }) => (typeof record === "string" ? JSON.parse(record) : record));
+  };
   /** How the run's record says its cut turn ended: pi's own record says it, with no such row. */
-  const cutTurns = (talk) => journalOf(talk.server.data, talk.id).filter(({ kind, data }) => kind === KINDS.turnEnd && data.status === "interrupted").map(({ data }) => [data.byPerson, data.byOthers]);
+  const cutTurns = async (talk) => (await journal(talk)).filter(({ kind, data }) => kind === KINDS.turnEnd && data.status === "interrupted").map(({ data }) => [data.byPerson, data.byOthers]);
 
-  test(`${name}: an answer its host's stop cut is told once, naming no person`, { timeout: 300_000, skip: subject.skip }, async (t) => {
+  onEither(`${name}: an answer its host's stop cut is told once, naming no person`, { timeout: 300_000, skip: subject.skip }, async (t) => {
     const talk = await talking(t, subject);
     await talk.stopped("tell the story", { run: HOSTS });
-    if (name !== "pi") assert.deepEqual(cutTurns(talk), [[true, true]]);
+    if (name !== "pi") assert.deepEqual(await cutTurns(talk), [[true, true]]);
     const next = await talk.turn("go on from there", { api: true });
     toldOnce(next, await talk.turn("thank you", { api: true }), "go on from there", NOBODYS_NOTE);
   });
 
-  test(`${name}: a turn its host stopped is not asked again under another runner, and its answer is told the same`, { timeout: 300_000, skip: subject.skip }, async (t) => {
+  onEither(`${name}: a turn its host stopped is not asked again under another runner, and its answer is told the same`, { timeout: 300_000, skip: subject.skip }, async (t) => {
     let [talk, takeover, stopping] = [];
     talk = await talking(t, subject, {
       failJournalCommit: (_n, batches) => {
@@ -632,11 +637,11 @@ for (const [name, subject] of Object.entries(SUBJECTS)) {
     stopping = true;
     await store.command(talk.id, { kind: "stop", body: HOSTS });
     await until(() => takeover !== undefined, "the first runner lost");
-    assert.equal(journalOf(data, talk.id).some(runEnd), false);
+    assert.equal((await journal(talk)).some(runEnd), false);
     await takeover;
     await loseClaim(data, talk.id);
-    await until(() => journalOf(data, talk.id).some(runEnd), "the next runner ended the stopped run", 120_000);
-    if (name !== "pi") assert.deepEqual(cutTurns(talk), [[true, true]]);
+    await until(async () => (await journal(talk)).some(runEnd), "the next runner ended the stopped run", 120_000);
+    if (name !== "pi") assert.deepEqual(await cutTurns(talk), [[true, true]]);
     const next = await talk.turn("go on from there", { api: true });
     assert.equal((await talk.askedWith("tell the story")).length, 1, "the stopped turn is not asked again");
     toldOnce(next, await talk.turn("thank you", { api: true }), "go on from there", NOBODYS_NOTE);
