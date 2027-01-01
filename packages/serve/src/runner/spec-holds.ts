@@ -35,7 +35,7 @@ type Held = {
    *  running for the runner's next claim (ClaimComputer.leave). Each runs `beforeLetGo` before it lets a computer go
    *  because it keeps nothing. `release`: given `beforeLetGo`, one that reads it asks it what was found. `computer`: the
    *  computer the claim has, absent where it has none. */
-  readonly computer?: { readonly computer?: unknown; release(why?: "released", beforeLetGo?: () => Promise<LetGoFound>): Promise<void>; park?(cause: ParkCause, beforeLetGo?: () => Promise<LetGoFound>): Promise<boolean>; parkUnsaved?(): Promise<boolean>; leave?(beforeLetGo?: () => Promise<LetGoFound>): Promise<boolean>; readonly keeps?: string };
+  readonly computer?: { readonly computer?: unknown; release(why?: "released", beforeLetGo?: () => Promise<LetGoFound>): Promise<void>; park?(cause: ParkCause, beforeLetGo?: () => Promise<LetGoFound>, cut?: AbortSignal): Promise<boolean>; parkUnsaved?(): Promise<boolean>; leave?(beforeLetGo?: () => Promise<LetGoFound>): Promise<boolean>; readonly keeps?: string };
   /** The runner's word that it lost the claim while it goes on claiming (LoopDeps.claimLost), read at the release. */
   readonly lost?: () => boolean;
   /** Whether this claim's gate turned the run's computer off for the rest of the run (RunGate.computerOff): a park lets
@@ -277,7 +277,7 @@ export class SpecHolds {
     // that doesn't answer (the release takes that keep's row and note off).
     const silent = this.#held.tools?.unanswered?.() === "silent";
     const parkedHere = parked !== undefined && keepable && computer?.park
-      ? await computer.park(parked, beforeLetGo).catch((error: unknown) => {
+      ? await computer.park(parked, beforeLetGo, parked === "shutdown" ? this.#held.letGoCut?.() : undefined).catch((error: unknown) => {
           log(`the run's computer could not be kept: ${words(error)}`);
           return false;
         })

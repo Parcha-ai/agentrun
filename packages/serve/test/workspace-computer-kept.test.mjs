@@ -8,7 +8,7 @@
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import { spawn } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
@@ -1251,6 +1251,100 @@ test("a runner's shutdown keeps a computer that mounts the folder also where its
     assert.deepEqual([creates(one.account), next.replaced], answers ? [["c1"], undefined] : [["c1", "c2"], { kind: "sandbox", folder: "archil" }]);
     await next.release();
   }
+});
+
+/** Hold the listing even after cancellation, so a late successful answer can test the write too. */
+function holdListing(one) {
+  const { client } = one.account.computer;
+  const call = client.call.bind(client);
+  const listing = Promise.withResolvers();
+  const signals = [];
+  client.call = (method, params, options) => {
+    if (method !== "files.list") return call(method, params, options);
+    signals.push(options?.signal);
+    return listing.promise;
+  };
+  return { signals, answer: () => listing.resolve({ ok: true, value: { entries: [], truncated: false } }) };
+}
+
+for (const sooner of [false, true]) {
+  test(`a shutdown cuts a mounted folder's listing at ${sooner ? "the earlier close cut" : "three seconds"} and keeps the computer`, async t => {
+    const lines = [];
+    const { one, computer, disk, store } = await regionalBox(t, line => lines.push(line));
+    const { signals, answer } = holdListing(one);
+    const writes = () => disk.calls.filter(call => call.op === "putObject" && call.key.endsWith("sync.json")).length;
+    const before = writes();
+    const cut = new AbortController();
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    let kept;
+    const parking = computer.park("shutdown", undefined, cut.signal).then(value => { kept = value; });
+    await turned(() => signals.length, "the listing started");
+    assert.equal((await readKept(store.settings, "run-1"))?.id, "c1", "row first");
+    t.mock.timers.tick(sooner ? 10 : 2_999);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(kept, undefined);
+    assert.equal(signals[0]?.aborted, false);
+    if (sooner) cut.abort();
+    else t.mock.timers.tick(1);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(kept, true, "the park answered at the bound");
+    await parking;
+    assert.ok(signals.every(signal => signal.aborted));
+    assert.equal((await readKept(store.settings, "run-1"))?.id, "c1");
+    assert.deepEqual(deletes(one.account), []);
+    assert.equal(lines.filter(line => /event=mount_kept_unrecorded .*code=timeout$/.test(line)).length, 1);
+    answer();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(writes(), before, "no record even after a late answer");
+  });
+}
+
+test("a question still waits for the mounted folder's listing past three seconds", async t => {
+  const { one, computer } = await regionalBox(t);
+  const { signals, answer } = holdListing(one);
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  let kept;
+  const parking = computer.park("answer").then(value => { kept = value; });
+  await turned(() => signals.length, "the listing started");
+  t.mock.timers.tick(3_001);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(kept, undefined);
+  assert.equal(signals[0].aborted, false);
+  answer();
+  await parking;
+  assert.equal(kept, true);
+});
+
+test("a shutdown records a small mounted folder's modes and links", async t => {
+  const { one, computer, disk } = await regionalBox(t);
+  const { plant } = one.account.computer;
+  plant.file("/workspace/run.sh", "x");
+  chmodSync(plant.at("/workspace/run.sh"), 0o755);
+  plant.link("/workspace/go", "run.sh");
+  assert.equal(await computer.park("shutdown"), true);
+  const record = [...disk.files].find(([key]) => key.endsWith("sync.json"));
+  assert.deepEqual(JSON.parse(Buffer.from(record[1]).toString()), { modes: { "run.sh": 0o755 }, links: { go: "run.sh" } });
+});
+
+test("a shutdown stops waiting for a synced folder's delta at the earlier close cut", async t => {
+  const one = await syncedServer();
+  const computer = await one.claim(3);
+  one.account.computer.plant.file("/workspace/new.txt", "new");
+  let writing = false;
+  one.disk.putObject = () => { writing = true; return new Promise(() => {}); };
+  const cut = new AbortController();
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  let kept;
+  const parking = computer.park("shutdown", undefined, cut.signal).then(value => { kept = value; });
+  await turned(() => writing, "the delta reached the disk");
+  t.mock.timers.tick(10);
+  assert.equal(kept, undefined);
+  cut.abort();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(kept, true, "the park answered at the cut");
+  await parking;
+  assert.equal((await readKept(one.store.settings, "run-1"))?.id, "c1");
+  assert.deepEqual(await computer.finalSync.lostAtKeep(), { code: "timeout", late: true });
 });
 
 /** `account` as a vendor whose box runs real processes, whose pause freezes them, to the resume (attach), and whose

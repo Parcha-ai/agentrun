@@ -3,6 +3,7 @@
 // is a stand-in whose processes live by themselves, as computerd's do: a
 // closed connection ends none of them. Through the runner, its store and the spec builder pi really uses.
 import assert from "node:assert/strict";
+import { channel } from "node:diagnostics_channel";
 import { appendFileSync, existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -21,7 +22,8 @@ import { KINDS } from "./workspace-kinds-fixture.mjs";
 for (const name of Object.keys(process.env)) if (/^(AGENT_MODEL|ANTHROPIC_|OPENAI_|OPENROUTER_|AWS_)/.test(name)) delete process.env[name];
 
 const { openSqliteStore } = await import("../dist/store/index.js");
-const { startRunner } = await import("../dist/runner/runner.js");
+const { readKept } = await import("../dist/workspace/computer-kept.js");
+const { startRunner, runnerStopBy } = await import("../dist/runner/runner.js");
 const { createDispatchLoop } = await import("../dist/runner/dispatch.js");
 const { createAdapterLoop } = await import("../dist/runner/adapter-loop.js");
 const { adapterRunSpecFromLaunch } = await import("../dist/runner/adapter-run-spec.js");
@@ -88,7 +90,7 @@ function processes(root, log) {
   });
 }
 
-/** A sandbox any runner reaches (Daytona's stand-in), the run's folder copied into it, kept at a runner's stop. */
+/** A sandbox any runner reaches, with a synced or mounted folder, kept at a runner's stop. */
 function sandboxes(log) {
   const held = new Map();
   const box = { held, made: [], roots: new Map() };
@@ -108,7 +110,7 @@ function sandboxes(log) {
       box.made.push(ref.id);
       const root = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "stopped-command-box-"));
       box.roots.set(ref.id, root);
-      const computer = fakeComputer(root, { readBack: { kind: "sync", epoch: Number(spec.labels["agentrun.epoch"]) } });
+      const computer = fakeComputer(root, { readBack: readBackOf(spec.mount, Number(spec.labels["agentrun.epoch"])) });
       const running = processes(root, log);
       Object.assign(computer.overrides, running.methods);
       held.set(ref.id, { ref, labels: spec.labels, computer, processes: running.all, machine: running });
@@ -132,6 +134,7 @@ function sandboxes(log) {
       return { ok: true, value: { client: { call, close }, hello: { version: "0", os: "linux", kind: "linux", arch: "amd64", groups: ["exec", "files", "processes"] }, close } };
     },
     async attach(ref) {
+      log.push(`${ref.id} attached`);
       const read = await held.get(ref.id).computer.readBack();
       return { ok: true, value: { ...ref, spec: { image: "i", user: "1000:1000", network: "none", ...(read.ok ? { mount: read.value } : {}) } } };
     },
@@ -185,10 +188,10 @@ const answersIn = (body) => [
   ...(Array.isArray(body?.input) ? body.input : []).filter((item) => /_call_output$/.test(item?.type ?? "")).map(({ output }) => (typeof output === "string" ? output : JSON.stringify(output))),
 ];
 
-/** run-1 in a sandbox any runner reaches, its folder copied into it. The model asks for each of `commands` in turn, the
+/** run-1 in a sandbox any runner reaches, its folder copied into it or mounted. The model asks for each of `commands` in turn, the
  *  next once it was sent the last one's answer, then says "done". `where` runs it: the runner's own loop ("runner"), or a
  *  process of its own ("process"), as any harness of HARNESSES. */
-async function opened(t, { where, commands, harness = "pi" }) {
+async function opened(t, { where, commands, harness = "pi", mounted = false }) {
   const log = [], times = [];
   log.push = (line) => { times.push(Date.now()); return Array.prototype.push.call(log, line); };
   const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "stopped-command-"));
@@ -214,9 +217,10 @@ async function opened(t, { where, commands, harness = "pi" }) {
     for (const { processes: left } of docker.held.values()) for (const one of left.values()) clearTimeout(one.timer);
     for (const root of docker.roots.values()) rmSync(root, { recursive: true, force: true });
   });
-  await server.agents.create({ id: "agent-1", name: "Box" }, { id: "rev-1", kind: "agentic", body: { instructions: "Work.", tools: ["bash"], computer: { kind: "sandbox", provider: "daytona" } } });
+  const vendor = mounted ? "e2b" : "daytona";
+  await server.agents.create({ id: "agent-1", name: "Box" }, { id: "rev-1", kind: "agentic", body: { instructions: "Work.", tools: ["bash"], computer: { kind: "sandbox", provider: vendor } } });
   await putSealedKey(server, SEAL_KEY, "ANTHROPIC_API_KEY", `not-a-secret-${"stopped-command"}`);
-  await putSealedKey(server, SEAL_KEY, "DAYTONA_API_KEY", "fake-test-key");
+  await putSealedKey(server, SEAL_KEY, mounted ? "E2B_API_KEY" : "DAYTONA_API_KEY", "fake-test-key");
   await saveArchilSettings(server, ARCHIL);
   await storeAgentDisk(server, "agent-1", { diskId: ARCHIL.diskId });
   await server.sealedKeys.put(ARCHIL_API_KEY_ROW, sealColumn(SEAL_KEY, sealedAt.sealedKey(ARCHIL_API_KEY_ROW), "fake-test-key"));
@@ -226,7 +230,7 @@ async function opened(t, { where, commands, harness = "pi" }) {
   const control = archilControlFetch();
   const say = (line) => void lines.push(String(line));
   const env = { PATH: process.env.PATH, TMPDIR: dir, ...modelEnv(gw.url), NODE_TEST_CONTEXT: process.env.NODE_TEST_CONTEXT ?? "1" };
-  const depsOf = (provider) => ({ kinds: KINDS, providers: { daytona: () => provider }, spec: () => ({ image: "agentrun/computer:test", lifetimeMs: 600_000, network: "none" }), check: { readBackOf }, log: say });
+  const depsOf = (provider) => ({ kinds: KINDS, providers: { [vendor]: () => provider }, spec: () => ({ image: "agentrun/computer:test", lifetimeMs: 600_000, network: "none" }), check: { readBackOf }, log: say });
   /** Starts runner `name`. With `life`, it dies as `life.over` is set: its store and the computers' vendor hear no more of it. */
   const start = async (name, { life, timing = TIMING } = {}) => {
     const opened = await openSqliteStore({ dataDir: dir, role: "runner" });
@@ -271,6 +275,50 @@ for (const [where, harness] of [["runner", "pi"], ["process", "pi"], ["process",
     assert.doesNotMatch(asked, /may or may not have taken effect|outcome is unknown|it may have taken effect/);
   });
 }
+
+test("a stalled mount listing lets the run's process exit inside the close window and the next runner take the same computer", { timeout: 120_000 }, async t => {
+  const run = await opened(t, { where: "process", commands: ["slow 60000 once.txt"], mounted: true });
+  const timing = { ...TIMING, drainMs: 0, leaseMs: 1_350, renewEveryMs: 200, stopMarginMs: 400, cleanupMs: 150, releaseMarginMs: 400 };
+  const window = runnerStopBy(0, 0, timing.leaseMs, timing.stopMarginMs, timing.cleanupMs, timing.releaseMarginMs);
+  // Observe the actual child. A forced kill can also leave a running row with no runner.
+  const children = [];
+  const observe = ({ process }) => children.push(process);
+  const spawned = channel("child_process");
+  spawned.subscribe(observe);
+  t.after(() => spawned.unsubscribe(observe));
+  const first = await run.start("runner-a", { timing });
+  await until(() => run.log.includes("p1 starts once.txt"), "the command runs", 45_000);
+  const child = children.find(one => one.spawnargs.some(arg => arg.includes("run-child.js")));
+  assert.ok(child);
+  const { computer } = run.docker.held.get("c1");
+  // The first page of a large folder arrives, the next never does.
+  const entries = Array.from({ length: 4_096 }, (_, i) => ({
+    path: `/workspace/file-${String(i).padStart(4, "0")}`, type: "file", size: 1, mode: 0o755, mtimeMs: 1, uid: 1, gid: 1,
+  }));
+  let stalled = false;
+  computer.overrides["files.list"] = ({ after }) => {
+    if (!after) return { entries, truncated: true };
+    stalled = true;
+    return new Promise(() => {});
+  };
+  const began = performance.now();
+  await first.close();
+  const elapsed = performance.now() - began;
+  assert.ok(stalled, "the second page was requested");
+  assert.ok(run.log.includes("p1 ended by KILL"));
+  assert.deepEqual([child.exitCode, child.signalCode], [0, null], "the process exited by itself");
+  assert.ok(elapsed < window, `closed in ${elapsed} ms of ${window} ms`);
+  const row = await run.server.runs.get(RUN);
+  assert.deepEqual([row.state, row.runner], ["running", null]);
+  const kept = await readKept(run.server.settings, RUN);
+  assert.deepEqual([kept?.id, kept?.folder], ["c1", "archil"]);
+  const handoff = run.log.length;
+  delete computer.overrides["files.list"];
+  await run.start("runner-b");
+  assert.equal((await run.ended()).state, "ended");
+  assert.deepEqual(run.docker.made, ["c1"]);
+  assert.ok(run.log.slice(handoff).includes("c1 attached"));
+});
 
 test("a command that writes until it is ended: the runner's stop ends it before the folder's last save, which holds all it wrote", { timeout: 120_000 }, async (t) => {
   const run = await opened(t, { where: "process", commands: ["every 5 lines.txt"] });
