@@ -26,7 +26,7 @@ import { ChangeClock, type Page, RowLog } from "./rows.js";
 import { logLine } from "./log-line.js";
 import { cutsAsText, fileEntry, FILE_LIST_CAP, PACK_VIEW, fileListOf, listFiles, RUN_FILE_CUT_MAX, sendFile, type FileView } from "./run-files.js";
 import { typeOf } from "./file-types.js";
-import { readLaunchBody } from "./run-launch.js";
+import { readLaunchBody, type RunLaunch } from "./run-launch.js";
 import { costIsBooked } from "./runner/metrics.js";
 import { runEntries, runTimeline } from "./store-reads/journal.js";
 import type { RunStated } from "./store-view.js";
@@ -60,8 +60,9 @@ export interface RunReadsDeps {
    *  graph, with no word of the run served, so a graph read redacts nothing outside its own cached parts. */
   runFacts(store: RunReadsStore, runId: string): Promise<RunStated | undefined>;
   /** Whether the run's served output is withheld: its browser sign-in can't be read, so nothing it said is shown
-   *  (store-view's `unshown`). The graph refuses when it is, as the route did. */
-  withheld(store: RunReadsStore, runId: string): Promise<boolean>;
+   *  (store-view's `unshown`). The graph refuses when it is, as the route did. `seen` is told the launch it was read
+   *  from, so a read that needs a fact of the launch reads it once. */
+  withheld(store: RunReadsStore, runId: string, seen?: (launch: Pick<RunLaunch, "commandSeconds"> | undefined) => void): Promise<boolean>;
   /** The run's one cut (run-cut.ts runCutValues): the values everything served of it is cut of, its graph's parts among
    *  them, or `unreadable` when it is withheld. */
   cutValues(store: RunReadsStore, runId: string): Promise<RunCut>;
@@ -93,11 +94,13 @@ export async function listRunFiles(store: RunReadsStore, runId: string, deps: Ru
   if (cut !== null && cut !== "run") throw new ApiError("bad_request", `cut must be "run", not ${JSON.stringify(cut)}`);
   // Withheld (its browser sign-in this server can't read) refuses its files too, before any is read: a page it saved signed
   // in is what it saw (store-view's `unshown`), as the graph refuses and the base's filesShown did.
-  if (await deps.withheld(store, runId)) throw new ApiError("forbidden", WITHHELD_SIGN_IN);
+  // Only a run whose commands may go on past its turn is asked about them.
+  let commands = false;
+  if (await deps.withheld(store, runId, (launch) => { commands = launch?.commandSeconds !== undefined; })) throw new ApiError("forbidden", WITHHELD_SIGN_IN);
   // The run's journal is read for it only where a copy that did not land left its mark (store/folder-unsaved-mark.ts).
   const unsaved = async () => ((await store.settings.get(folderUnsavedKey(runId))) === undefined ? undefined : (await deps.runFacts(store, runId))?.folderSyncFailed);
   const before = await unsaved();
-  const writing = await commandState(store.settings, runId);
+  const writing = commands && await commandState(store.settings, runId);
   let lastPack = false, incomplete = false;
   const { files, deep } = await unlessPurged(store, runId, deps, async () => {
     const workspace = await deps.runWorkspace(store, runId);
@@ -115,8 +118,8 @@ export async function listRunFiles(store: RunReadsStore, runId: string, deps: Ru
   });
   files.sort((a, b) => a.path.localeCompare(b.path));
   const { files: listed, truncated } = fileListOf(files, deep);
-  const pending = writing || await commandState(store.settings, runId);
-  const lost = before ?? await unsaved() ?? await missedCopy(store, runId);
+  const pending = writing || (commands && await commandState(store.settings, runId));
+  const lost = before ?? await unsaved() ?? (commands ? await missedCopy(store, runId) : undefined);
   const state = (failed: Omit<FolderSyncFailed, "message"> & { message?: string } | undefined) => ({ complete: !pending && !incomplete && !lastPack && failed === undefined, truncated, ...(failed === undefined ? {} : { folder_sync_failed: failed }) });
   if (cut === null) return { run_id: runId, files: listed, ...state(lost) };
   // Once the run's end erased what its caller handed it (censusDigest), its cut no longer holds those values: its census

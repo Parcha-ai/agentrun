@@ -562,8 +562,15 @@ for (const source of ["command", "run"]) test("a cancel from the " + source + " 
 test("files never read complete during the watch or after an interrupted last save", async t => {
   const { listRunFiles } = await import("../dist/run-reads-over-store.js");
   const one = await world(t);
-  const read = () => listRunFiles(one.store, id, { withheld: async () => false, runWorkspace: async () => null });
+  const { withheldOverStore } = await import("../dist/store-view.js");
+  const reads = [];
+  const view = { origin: "", serverSecrets: () => [], sealKey: undefined };
+  const store = { runs: one.store.runs, settings: { get: (key) => { reads.push(key); return one.store.settings.get(key); } } };
+  const read = (seconds = true) => listRunFiles(store, id, { withheld: (_store, run, seen) => withheldOverStore(one.store, run, view, seconds ? seen : undefined), runWorkspace: async () => null });
   assert.equal((await read()).complete, false);
+  reads.length = 0;
+  assert.equal((await read(false)).complete, true);
+  assert.deepEqual(reads, ["folder_unsaved:" + id, "folder_unsaved:" + id]);
   one.write();
   one.disk.away = true;
   one.end();

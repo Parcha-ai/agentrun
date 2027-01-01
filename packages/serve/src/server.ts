@@ -3039,7 +3039,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     },
     env,
     runFacts: (_store, runId) => factsOverStore(store, runId, viewDepsFor(ownOriginOf())),
-    withheld: (_store, runId) => withheldOverStore(store, runId, viewDepsFor(ownOriginOf())),
+    withheld: (_store, runId, seen) => withheldOverStore(store, runId, viewDepsFor(ownOriginOf()), seen),
     cutValues: (_store, runId) => runCutValues({ serverSecrets, signIns, sealKey }, store, runId),
     context: ctx,
     sealKey,
