@@ -47,13 +47,14 @@ export function refuseLocalUploads(): never {
 }
 
 /** Refuses named local projects when the server shares its store with other servers (`AGENTRUN_SHARED_STORE=1`) or
- *  runs without a runner beside it (`--no-runner`), since `<data>/projects/<slug>` lives on one host's local disk and
- *  separate-disk servers or runners would not share its files. */
-export function refuseLocalProjects(reason: "shared_store" | "runner_apart"): never {
+ *  keeps run folders on Archil disks (Mode 2), since `<data>/projects/<slug>` lives on one host's local disk and
+ *  separate-disk servers or runners would not share its files. Single-host `--no-runner` (`server-and-runner`) in
+ *  Mode 1 shares `--data` across both processes and stays served. */
+export function refuseLocalProjects(reason: "shared_store" | "archil_mode"): never {
   throw unsupported(
     "projects",
     reason === "shared_store"
       ? `This server shares its store with others (${SHARED_STORE_ENV}=1), so local project folders under the data directory are not shared across servers or separate-disk runners.`
-      : "This server runs without a runner beside it (--no-runner), so local project folders under the data directory are not shared with separate-disk runners.",
+      : "This server keeps run folders on Archil disks (Mode 2), where local project folders under the data directory are not shared with separate-disk runners.",
   );
 }

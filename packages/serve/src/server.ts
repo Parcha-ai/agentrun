@@ -2838,9 +2838,9 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     dropsFor: (revision) => harnessDrops(env, harnessOfBody(revision.body as { harness?: string })),
   });
   const pinnedOf = runRevisionSelector(agents.revision);
-  const assertLocalProjects = (): void => {
+  const assertLocalProjects = async (): Promise<void> => {
     if (options.sharedStore) refuseLocalProjects("shared_store");
-    if (options.runnerApart) refuseLocalProjects("runner_apart");
+    if ((await modeNow()) === 2) refuseLocalProjects("archil_mode");
   };
   const startDeps: StartDeps = {
     earlierRuns: earlierRuns({ store, sealKey, signIns, outOfScope: runOutOfScope }),
@@ -2876,7 +2876,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     runBodyIssues,
     boundRepos: async (agentId, own) => bindingOf(await store.triggers.list(agentId), agentId, own),
     projectOf: async (projectId) => {
-      assertLocalProjects();
+      await assertLocalProjects();
       const found = await getNamedProject(store.settings, projectId, workspaceNow() ?? null);
       return found ? { id: found.id, name: found.name, description: found.description } : undefined;
     },

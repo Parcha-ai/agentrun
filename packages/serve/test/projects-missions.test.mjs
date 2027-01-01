@@ -472,26 +472,60 @@ test("projects and missions are served on API-only servers and strictly isolated
   assert.equal((await reqIn(W2, "POST", `/v2/missions/${m2.body.id}/stop`, {})).status, 202);
 });
 
-test("separate-disk topologies (runnerApart / sharedStore) refuse local project routes and project_id while keeping projectless missions", { timeout: 120_000 }, async (t) => {
+test("single-host --no-runner allows local projects while sharedStore and Archil Mode 2 return 501", { timeout: 120_000 }, async (t) => {
   assert.throws(
     () => refuseLocalProjects("shared_store"),
     (err) => err?.code === "unsupported_here" && err?.status === 501 && err?.extra?.capability === "projects",
   );
   assert.throws(
-    () => refuseLocalProjects("runner_apart"),
+    () => refuseLocalProjects("archil_mode"),
     (err) => err?.code === "unsupported_here" && err?.status === 501 && err?.extra?.capability === "projects",
   );
 
-  const dir = await scratch(t);
-  const SCOPED = randomBytes(24).toString("hex");
-  const W1 = "org:acme.apart";
+  // 1. Default single-host server-and-runner (--no-runner / runnerApart: true on Mode 1 shared --data) MUST allow Projects.
+  const localDir = await scratch(t);
   withEnv(t, {
     AGENTRUN_RUN_WAKES: "1",
     AGENTRUN_RUN_TEAMS: "1",
     AGENTRUN_SEAL_KEY: randomBytes(32).toString("base64"),
   });
   await serverStoreOnTarget();
-  const data = join(dir, "agents");
+  const localServer = await serve(t, {
+    data: join(localDir, "agents"),
+    runner: false,
+    runnerApart: true,
+  });
+  const localProj = await localServer.api("POST", "/projects", { name: "Single Host", slug: "single-host" });
+  assert.equal(localProj.status, 201, JSON.stringify(localProj.body));
+  assert.equal((await localServer.api("GET", "/projects/single-host")).status, 200);
+  const localAgent = await localServer.api("POST", "/agents", agent("single-host-writer", { tools: [] }));
+  assert.equal(localAgent.status, 201, JSON.stringify(localAgent.body));
+  const localRun = await localServer.api("POST", "/agents/single-host-writer/runs", {
+    input: { content: "Hi" },
+    project_id: "single-host",
+  });
+  assert.equal(localRun.status, 202, JSON.stringify(localRun.body));
+  const localMission = await localServer.api("POST", "/missions", {
+    goal: "Work on single-host project",
+    project_id: "single-host",
+  });
+  assert.equal(localMission.status, 202, JSON.stringify(localMission.body));
+
+  // 2. Separate-disk Archil Mode 2 (API-only + runnerApart) refuses local project routes and project_id with 501,
+  //    while keeping projectless missions available.
+  const archilDir = await scratch(t);
+  const SCOPED = randomBytes(24).toString("hex");
+  const W1 = "org:acme.apart";
+  withEnv(t, {
+    AGENTRUN_RUN_WAKES: "1",
+    AGENTRUN_RUN_TEAMS: "1",
+    AGENTRUN_SEAL_KEY: randomBytes(32).toString("base64"),
+    AGENTRUN_ARCHIL_REGION: "aws-us-east-1",
+    AGENTRUN_ARCHIL_S3_URL: "https://127.0.0.1:9",
+    ARCHIL_API_KEY: "stand-in",
+  });
+  await serverStoreOnTarget();
+  const data = join(archilDir, "agents");
   const server = await serve(t, {
     data,
     runner: false,
@@ -514,7 +548,6 @@ test("separate-disk topologies (runnerApart / sharedStore) refuse local project 
     return { status: res.status, body: await res.json() };
   };
 
-  // All local project routes and project_id references return 501 unsupported_here.
   for (const [method, path, body] of [
     ["GET", "/v2/projects", undefined],
     ["POST", "/v2/projects", { name: "Atlas", slug: "atlas" }],
@@ -530,14 +563,12 @@ test("separate-disk topologies (runnerApart / sharedStore) refuse local project 
     assert.equal(res.body.error?.capability, "projects");
   }
 
-  // Starting a single agent run with project_id also returns 501 unsupported_here.
   const ag = await req("POST", "/v2/agents", { definition: { id: "apart-writer", name: "Apart Writer", instructions: "Write.", skills: [], tools: [] } });
   assert.equal(ag.status, 201, JSON.stringify(ag.body));
   const runWithProj = await req("POST", "/v2/agents/apart-writer/runs", { input: { content: "Hi" }, project_id: "atlas" });
   assert.equal(runWithProj.status, 501, JSON.stringify(runWithProj.body));
   assert.equal(runWithProj.body.error?.code, "unsupported_here");
 
-  // Missions without project_id still work cleanly on runnerApart servers.
   const mission = await req("POST", "/v2/missions", { goal: "Run without a local project" });
   assert.equal(mission.status, 202, JSON.stringify(mission.body));
   const listed = await req("GET", "/v2/missions");

@@ -59,7 +59,7 @@ interface MissionRouteDeps {
   runOfOrigin(key: string): ReturnType<typeof runOfOrigin>;
   idempotent(req: IncomingMessage, path: string, body: Json, work: (origin?: RunOrigin) => Promise<Answer>): Promise<Answer>;
   stopRun(run: RunMoment, request: EndRequest): Promise<{ stopped: boolean; replayed?: { readonly sentAt: number }; wakesEnded: number }>;
-  assertLocalProjects(): void;
+  assertLocalProjects(): Promise<void>;
 }
 
 const TEAM_REQUIRED_MESSAGE = "Missions require teams and wakes to be enabled on this server (AGENTRUN_RUN_WAKES=1 and AGENTRUN_RUN_TEAMS=1).";
@@ -212,7 +212,7 @@ export function missionRoutes({
       }
 
       const projectId = typeof body.project_id === "string" ? body.project_id : null;
-      if (projectId) assertLocalProjects();
+      if (projectId) await assertLocalProjects();
       const project = projectId ? await getProject(store.settings, projectId, workspace) : undefined;
       if (projectId && !project) throw new ApiError("not_found", `no project ${projectId}`);
 
@@ -291,7 +291,7 @@ export function missionRoutes({
   async function list(req: IncomingMessage, res: ServerResponse, url: URL) {
     const projectFilter = url.searchParams.get("project_id") ?? undefined;
     if (projectFilter !== undefined) {
-      assertLocalProjects();
+      await assertLocalProjects();
       const issues = projectIdIssues(projectFilter, "project_id");
       if (issues.length) throw invalid(issues);
     }
