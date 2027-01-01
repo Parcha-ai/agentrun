@@ -27,7 +27,7 @@ const frameOf = (opcode, payload) => {
   return Buffer.concat([head, payload]);
 };
 /** A server for one viewer: the page and its two files under the live view's policy, and a WebSocket at {page}/ws that records what the viewer sends. */
-async function viewerServer(token) {
+async function viewerServer(token, framed = false) {
   const id = randomBytes(8).toString("hex");
   const requests = [];
   const received = [];
@@ -36,10 +36,14 @@ async function viewerServer(token) {
   let reached = true;
   let turnedAway = 0;
   let stalled = false;
-  const policy = { "content-security-policy": "default-src 'self'; img-src 'self' data: blob:; frame-ancestors 'none'", "referrer-policy": "no-referrer" };
+  const policy = { "content-security-policy": "default-src 'self'; img-src 'self' data: blob:; frame-ancestors " + (framed ? "'self'" : "'none'"), "referrer-policy": "no-referrer" };
   const server = http.createServer((req, res) => {
     const url = new URL(req.url, "http://x");
     if (req.headers["sec-fetch-mode"]) requests.push(url.pathname + url.search); // only a browser's requests: a stranger's probe (the box's moshi-hook connects to new loopback listeners) is not the viewer's
+    if (framed && url.pathname === "/host") {
+      res.writeHead(200, { "content-type": "text/html", ...policy });
+      return res.end(`<!doctype html><input id="field"><iframe width="640" height="400" src="/v/${id}#t=${token}"></iframe>`);
+    }
     if (url.pathname === `/v/${id}` && pageStatus !== 200) { res.writeHead(pageStatus, policy); return res.end(); }
     if (url.pathname === `/v/${id}`) { res.writeHead(200, { "content-type": "text/html; charset=utf-8", ...policy }); return res.end(viewerAssets.html); }
     if (url.pathname === "/viewer.js") { res.writeHead(200, { "content-type": "text/javascript", ...policy }); return res.end(viewerAssets.js); }
@@ -114,6 +118,94 @@ async function openTab(browserUrl, url = "about:blank") {
 test("the viewer's script is valid JavaScript (it is a template literal in viewer.ts: an unescaped backslash there ends the page's script, and Chrome shows nothing)", () => {
   assert.doesNotThrow(() => new Function(viewerAssets.js));
   assert.ok(!/\r/.test(viewerAssets.js), "a carriage return inside the script is a literal that was meant to be the two characters backslash and r");
+});
+
+async function focusViewer(t, framed = true) {
+  const token = randomBytes(32).toString("base64url");
+  const web = await viewerServer(token, framed);
+  const root = await mkdtemp(path.join(tmpdir(), "lv-focus-"));
+  const provider = cdpProvider({ chrome: { executablePath: CHROME, profileRoot: root } });
+  let ref, tab;
+  t.after(async () => {
+    tab?.close();
+    if (ref) await within(20_000, provider.release(ref));
+    await within(5_000, web.close());
+    await within(5_000, rm(root, { recursive: true, force: true }));
+  }, { timeout: 40_000 });
+  ref = await provider.create({ tag: "lv-focus", maxLifetimeS: 600, idleTimeoutS: 60, proxies: false, verified: false, captcha: false, viewport: { width: 1000, height: 700 }, metadata: {} }, new AbortController().signal);
+  const attached = await provider.attach(ref);
+  tab = await openTab(attached.sdkCdpUrl, framed ? `${web.base}/host` : `${web.base}/v/${web.id}#t=${token}`);
+  assert.ok(await until(() => web.received[0]?.type === "hello"));
+  const doc = framed ? "frames[0].document" : "document";
+  const waitFor = async (condition) => assert.ok(await until(() => tab.evaluate(`${doc}.${condition}`)), condition);
+  const ready = async (takeOver = false) => {
+    web.send({ type: "ready", drive: "idle", takeOver });
+    await waitFor('getElementById("notice").hidden');
+  };
+  return { web, tab, ready, waitFor };
+}
+
+async function typeInField(tab, expected) {
+  assert.equal(await tab.evaluate("document.activeElement.id"), "field");
+  const key = { key: "a", code: "KeyA", windowsVirtualKeyCode: 65 };
+  await tab.send("Input.dispatchKeyEvent", { ...key, type: "keyDown", text: "a" });
+  await tab.send("Input.dispatchKeyEvent", { ...key, type: "keyUp" });
+  assert.equal(await tab.evaluate('document.getElementById("field").value'), expected);
+}
+
+test("the surrounding field keeps the keyboard when the viewer connects and a hold starts", { skip: NO_CHROME, timeout: 100_000 }, async (t) => {
+  const { web, tab, ready, waitFor } = await focusViewer(t);
+  await tab.evaluate('document.getElementById("field").focus()');
+  await ready(true);
+  await typeInField(tab, "a");
+  web.send({ type: "hold", held: true });
+  await waitFor('getElementById("hands").classList.contains("holding")');
+  await typeInField(tab, "aa");
+});
+
+test("the surrounding field keeps the keyboard when a browser dialog opens and closes", { skip: NO_CHROME, timeout: 100_000 }, async (t) => {
+  const { web, tab, ready, waitFor } = await focusViewer(t);
+  await ready();
+  await tab.evaluate('document.getElementById("field").focus()');
+  web.send({ type: "dialog", kind: "prompt", message: "Answer?" });
+  await waitFor('getElementById("dialog").hidden === false');
+  await typeInField(tab, "a");
+  web.send({ type: "dialog_closed" });
+  await waitFor('getElementById("dialog").hidden');
+  await typeInField(tab, "aa");
+});
+
+test("pressing the picture focuses the embedded viewer and it keeps focus when a hold starts", { skip: NO_CHROME, timeout: 100_000 }, async (t) => {
+  const { web, tab, ready, waitFor } = await focusViewer(t);
+  await ready(true);
+  await tab.evaluate('document.getElementById("field").focus()');
+  const jpeg = await tab.evaluate(`(() => {
+    const c = document.createElement("canvas");
+    c.width = 40; c.height = 30;
+    return c.toDataURL("image/jpeg").split(",")[1];
+  })()`);
+  web.sendFrame(Buffer.from(jpeg, "base64"), 40, 30);
+  await waitFor('getElementById("screen").width === 40');
+  const point = await tab.evaluate(`(() => {
+    const frame = document.querySelector("iframe");
+    const box = frame.getBoundingClientRect();
+    const screen = frame.contentDocument.getElementById("screen").getBoundingClientRect();
+    return { x: box.left + frame.clientLeft + screen.left + screen.width / 2, y: box.top + frame.clientTop + screen.top + screen.height / 2 };
+  })()`);
+  for (const type of ["mousePressed", "mouseReleased"]) {
+    await tab.send("Input.dispatchMouseEvent", { type, ...point, button: "left", clickCount: 1 });
+  }
+  const focused = () => tab.evaluate('frames[0].document.hasFocus() && frames[0].document.activeElement.id === "sink"');
+  assert.ok(await focused());
+  web.send({ type: "hold", held: true });
+  await waitFor('getElementById("hands").classList.contains("holding")');
+  assert.ok(await focused());
+});
+
+test("a standalone viewer focuses its keyboard input on connection", { skip: NO_CHROME, timeout: 100_000 }, async (t) => {
+  const { tab, ready } = await focusViewer(t, false);
+  await ready();
+  assert.ok(await tab.evaluate('document.hasFocus() && document.activeElement.id === "sink"'));
 });
 
 test("the viewer page in a real Chrome: token from the fragment as the first message, frames drawn, input mapped to the protocol, the notices and dialogs shown, a refusal ends it, and nothing but its own three files is asked for", { skip: NO_CHROME, timeout: 100_000 }, async (t) => {

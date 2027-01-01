@@ -102,6 +102,8 @@ const js = `"use strict";
   // The page is shown on a canvas, which cannot take text: the keyboard's focus sits on a hidden textarea beside it, so a virtual keyboard and an IME have something to type into.
   function focusScreen() { try { sink.focus({ preventScroll: true }); } catch (e) { canvas.focus(); } }
   var ctx = canvas.getContext("2d");
+  // A server message may move focus within the viewer while the surrounding page keeps its own keyboard input.
+  function canFocusOnMessage() { return window.parent === window || document.hasFocus(); }
   var stage = $("stage");
   // The canvas drawn as large as the stage allows at the page's own shape. point() reads this box, so input stays exact.
   function fit() {
@@ -229,9 +231,9 @@ const js = `"use strict";
     promptEl.hidden = d.kind !== "prompt";
     promptEl.value = d.defaultPrompt || "";
     dialogEl.hidden = false;
-    (d.kind === "prompt" ? promptEl : $("dialog-accept")).focus();
+    if (canFocusOnMessage()) (d.kind === "prompt" ? promptEl : $("dialog-accept")).focus();
   }
-  function hideDialog() { dialogEl.hidden = true; focusScreen(); }
+  function hideDialog() { dialogEl.hidden = true; if (canFocusOnMessage()) focusScreen(); }
   function answer(accept) {
     var message = { type: "dialog", accept: accept };
     if (!promptEl.hidden && accept) message.promptText = promptEl.value;
@@ -254,7 +256,7 @@ const js = `"use strict";
     }
     var m;
     try { m = JSON.parse(event.data); } catch (e) { return; }
-    if (m.type === "ready") { ready = true; readyAt = Date.now(); readOnly = m.readOnly === true; takeOver = !readOnly && m.takeOver === true; holding = takeOver && m.held === true; heldThisTake = holding; if (readOnly) viewOnly(); showHands(); setDrive(m.drive); say(""); focusScreen(); expectPicture(); }
+    if (m.type === "ready") { ready = true; readyAt = Date.now(); readOnly = m.readOnly === true; takeOver = !readOnly && m.takeOver === true; holding = takeOver && m.held === true; heldThisTake = holding; if (readOnly) viewOnly(); showHands(); setDrive(m.drive); say(""); if (canFocusOnMessage()) focusScreen(); expectPicture(); }
     else if (m.type === "hold") {
       var started = heldThisTake;
       holding = m.held === true;
@@ -262,7 +264,7 @@ const js = `"use strict";
       showHands(); setDrive(holding ? "person" : "idle");
       var extra = typeof m.message === "string" && m.message ? " " + m.message : "";
       say(holding ? "" : started ? (HOLD_ENDED[m.reason] || "The browser went back to the agent.") + extra : "Your take-over did not start: " + (NOT_STARTED[m.reason] || "the browser was not handed to you") + "." + extra);
-      if (holding) focusScreen();
+      if (holding && canFocusOnMessage()) focusScreen();
     }
     else if (m.type === "take_refused") say(typeof m.message === "string" && m.message ? m.message : "The browser could not be handed to you.");
     // The old page's picture goes with it, and so does the frame waiting; a decode in flight finishes without drawing.
