@@ -21,19 +21,22 @@ const askedToStop = async (tx: Pick<Tx, "all">, runId: string, byPerson = false)
   });
 
 /** Whether trigger `id`, a wake that run `runId` set itself and that stands, may open the run: it opens a turn that its own
- *  claim saw break off (EndData.brokeOff), unless the run was asked to stop. So does it a run paused idle after a turn that completed (pauseOpens), with nothing waiting for it. */
+ *  claim saw break off (EndData.brokeOff), unless the run was asked to stop. So does it a run paused idle after a turn that completed (pauseOpens), with nothing waiting for it.
+ *  A lead's message opens its worker at one such end: no computer could be started for it (EndData.noComputer). */
 export async function opensAt(tx: Tx & { readonly dialect: Dialect }, id: string, runId: string): Promise<boolean> {
   const row = await tx.get<{ target: string }>("SELECT target FROM triggers WHERE id = ? AND disabled IS NULL", id);
-  const target = row && (JSON.parse(row.target) as { run_id?: unknown });
+  const target = row && (JSON.parse(row.target) as { run_id?: unknown; team?: { from?: unknown } });
   const wake = target?.run_id === runId ? wakeOf(target) : undefined;
-  const end = wake && (await endOf(tx, runId));
-  if (!wake || wake.goal || !end) return false;
+  const led = target?.run_id === runId && target.team?.from === "lead";
+  const end = wake || led ? await endOf(tx, runId) : undefined;
+  if (wake?.goal || !end || (led && idlePaused(end))) return false;
   if (idlePaused(end)) {
     const waits = await tx.get(`SELECT 1 AS waits FROM commands WHERE run_id = ? AND taken_at IS NULL AND refused IS NULL LIMIT 1`, runId);
     return !waits && !(await askedToStop(tx, runId)) && (await tx.get(`SELECT 1 AS opens FROM runs WHERE id = ? AND ${pauseOpens(tx.dialect, "runs.id")}`, runId)) !== undefined;
   }
   if (end.state !== "stopped" || end.outcome !== "stopped" || (await askedToStop(tx, runId))) return false;
-  return (await endMarks(tx, runId)).brokeOff === true;
+  const { brokeOff, noComputer } = await endMarks(tx, runId);
+  return (led ? noComputer : brokeOff) === true;
 }
 
 /** Whether run `runId` is held: its last turn broke off by itself and no wake of its own may open it (no `brokeOff` on that
@@ -61,7 +64,7 @@ export async function hostSays(tx: Tx, runId: string, waitsOnKey: () => Promise<
 }
 
 /** What run `runId`'s newest end says of a turn that nobody stopped (EndData.brokeOff, byItself). */
-export async function endMarks(tx: Pick<Tx, "get"> & { readonly dialect: Dialect }, runId: string): Promise<{ readonly brokeOff?: unknown; readonly byItself?: unknown }> {
+export async function endMarks(tx: Pick<Tx, "get"> & { readonly dialect: Dialect }, runId: string): Promise<{ readonly brokeOff?: unknown; readonly byItself?: unknown; readonly noComputer?: unknown }> {
   const kind = tx.dialect.jsonText(readableJson(tx.dialect, "record"), ["kind"]);
   const last = await tx.get<{ record: string }>(`SELECT record FROM pi_entries WHERE run_id = ? AND conversation_id = 1 AND ${kind} = ? ORDER BY id DESC LIMIT 1`, runId, KINDS.end);
   return (last && JSON.parse(last.record).data) ?? {};

@@ -379,6 +379,9 @@ test("a broken-off run that its wake may open, stopped by its host, keeps its wa
   assert.deepEqual([view.pending, view.wake?.trigger_id, view.wake_held, await at.needsPerson()], [{ kind: "stopped" }, set, undefined, false]);
 });
 
+/** The wake is off and its firing is settled: the server writes the one after the other. */
+const atRest = async (at) => (await at.row("after")).disabled !== null && (await at.fired("after")).some(([status]) => status === "skipped");
+
 // As before: these two pass without the change as well.
 for (const [what, end, words] of [
   ["a person stopped", "stop", RUN_STOPPED],
@@ -388,7 +391,7 @@ for (const [what, end, words] of [
     const at = await held(t);
     assert.ok((await at.api("POST", `/runs/${at.run}/${end}`)).status < 300);
     await at.wake("after");
-    await at.lookFor(async () => (await at.row("after")).disabled !== null, "at rest");
+    await at.lookFor(() => atRest(at), "at rest");
     assert.deepEqual([await at.fired("after"), (await at.row("after")).enabled, (await at.row("after")).disabled.detail], [[["skipped", words]], false, words]);
   });
 }
@@ -397,7 +400,7 @@ test("a wake that comes due on a run that failed is put to rest as before", { ti
   const at = await woken(t, "Fail with The model is away.");
   assert.equal((await at.store().runs.get(at.run)).state, "failed");
   await at.wake("after");
-  await at.lookFor(async () => (await at.row("after")).disabled !== null, "at rest");
+  await at.lookFor(() => atRest(at), "at rest");
   const words = "The run failed: no wake goes on with it.";
   assert.deepEqual([await at.fired("after"), (await at.row("after")).disabled.detail], [[["skipped", words]], words]);
 });

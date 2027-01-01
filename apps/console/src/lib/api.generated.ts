@@ -112,6 +112,12 @@ export interface components {
           question_count?: number;
           asked_at?: string;
           broke_off?: true;
+          computer_unavailable?: {
+            reason: string;
+            provider?: string;
+            status?: number;
+            spec?: true;
+          };
         } | {
           kind: "model_key_spent";
           said: string;
@@ -915,6 +921,7 @@ export interface components {
     files_from_run?: boolean;
     existing_computer?: boolean;
     run_files_incomplete?: boolean;
+    computer_rest?: boolean;
     computer_wait?: boolean;
     run_mcp_grants?: boolean;
     media_program?: boolean;
@@ -1644,6 +1651,12 @@ export interface components {
       }[];
       asked_at?: string;
       broke_off?: true;
+      computer_unavailable?: {
+        reason: string;
+        provider?: string;
+        status?: number;
+        spec?: true;
+      };
     } | {
       kind: "model_key_spent";
       said: string;
@@ -2419,6 +2432,12 @@ export interface components {
       question_count?: number;
       asked_at?: string;
       broke_off?: true;
+      computer_unavailable?: {
+        reason: string;
+        provider?: string;
+        status?: number;
+        spec?: true;
+      };
     } | {
       kind: "model_key_spent";
       said: string;
