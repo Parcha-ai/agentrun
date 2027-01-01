@@ -516,15 +516,17 @@ test("pi: a message sent with the stop is not told as stopped", { timeout: 300_0
   texts.forEach((text, at) => text === UNWORKED && assert.match(texts[at - 1], /think first/));
 });
 
-for (const [who, body] of [["its host's stop", { by_host: true }], ["its host's pause", { pause: "question" }], ["its lead's stop", { by_team: true }]]) {
-  test(`pi: ${who} is told as no person's`, { timeout: 300_000, skip: SUBJECTS.pi.skip }, async (t) => {
-    const talk = await talking(t, SUBJECTS.pi);
+for (const name of ["pi", "Codex"]) for (const [who, body] of [["its host's stop", { by_host: true }], ["its host's pause", { pause: "question" }], ["its lead's stop", { by_team: true }]]) {
+  test(`${name}: ${who} is told as no person's, and the message under way is still to be answered`, { timeout: 300_000, skip: SUBJECTS[name].skip }, async (t) => {
+    const talk = await talking(t, SUBJECTS[name]);
     assert.equal(await talk.say("think first"), undefined);
     await until(async () => (await talk.askedWith("think first")).length > 0, "the model asked");
     await pause(1_000);
     await talk.server.store.command(talk.id, { kind: "stop", body });
     await until(() => journalOf(talk.server.data, talk.id).some(runEnd), "the run stopped");
-    assert.deepEqual(untold(await talk.turn("and now?", { api: true })), [0, 0, 0]);
+    const request = await talk.turn("and now?", { api: true });
+    assert.deepEqual(untold(request), [0, 0, 0]);
+    assert.deepEqual(itemsOf(request).map(textOf).filter(Boolean).slice(-2), ["think first", "and now?"]);
   });
 }
 

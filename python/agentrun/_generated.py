@@ -13016,6 +13016,7 @@ class _FeaturesMessagesRequired(TypedDict):
 class FeaturesMessages(_FeaturesMessagesRequired, total=False):
     time_zone: bool
     turn_cost: bool
+    turn_cost_kept: bool
     revision: bool
     files: bool
     durable_after_message: bool

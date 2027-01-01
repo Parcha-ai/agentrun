@@ -347,17 +347,21 @@ export async function refuseLowerCapWhileEarlierRunner(runners: Pick<Runners, "l
  *  the turn under the run's cap alone. Set past the newest release as the change was written (v0.1.0-beta.1830), by
  *  LOWER_CAP_FLOOR's rule. */
 export const TURN_COST_FLOOR = "0.1.0-beta.1870";
-const knowsTurnCost = (beside: BesideRunner | undefined) => (version: string | null, server: string, row: RunnerRow): boolean =>
-  knowsSince(TURN_COST_FLOOR, version, server) || (beside !== undefined && version === server && row.runner === beside.runner && row.incarnation === beside.incarnation);
+/** The first release that keeps a steer's limit and resumes a stopped run with a figure. */
+export const TURN_COST_KEPT_FLOOR = "0.1.0-beta.1950";
+const knowsTurnCost = (beside: BesideRunner | undefined, floor = TURN_COST_FLOOR) => (version: string | null, server: string, row: RunnerRow): boolean =>
+  knowsSince(floor, version, server) || (beside !== undefined && version === server && row.runner === beside.runner && row.incarnation === beside.incarnation);
 
 /** Refuses a message or a raise sent with `max_turn_cost_usd` while a runner that does not know it is there. 503
  *  `unavailable`, retryable: nothing is written. */
 export async function refuseTurnCostWhileEarlierRunner(runners: Pick<Runners, "live">, beside?: BesideRunner, build: string = RUNNER_VERSION): Promise<void> {
   await refuseWhileEarlierRunner(runners, build, knowsTurnCost(beside), "max_turn_cost_usd", TURN_COST_FLOOR, "it would run the turn under the run's cap alone");
 }
-/** features.messages.turn_cost (GET /capabilities): true while such a message is not refused for a runner there. */
-export async function turnCostKnown(runners: Pick<Runners, "live">, beside?: BesideRunner, build: string = RUNNER_VERSION): Promise<boolean> {
-  return (await runners.live(RUNNER_STALE_MS)).every((row) => knowsTurnCost(beside)(row.version, build, row));
+/** Both message capabilities read the same live runners. Only TURN_COST_FLOOR gates admission. */
+export async function turnCostKnown(runners: Pick<Runners, "live">, beside?: BesideRunner, build: string = RUNNER_VERSION) {
+  const live = await runners.live(RUNNER_STALE_MS);
+  const known = (floor: string) => live.every((row) => knowsTurnCost(beside, floor)(row.version, build, row));
+  return { turn_cost: known(TURN_COST_FLOOR), turn_cost_kept: known(TURN_COST_KEPT_FLOOR) };
 }
 
 /** The first release whose runner goes on with a run on another version of its agent (revisionmove/1): one before it takes

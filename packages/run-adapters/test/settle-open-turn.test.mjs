@@ -133,13 +133,13 @@ test("a turn's end says how many messages it held when a person stopped it, and 
     for (const text of texts) await drive.submit({ id: text, kind: 'followUp', text });
     if (place) await processKit.placeSubmissions(drive, drive.pending());
     await processKit.settleTurn(drive, settle);
-    return processKit.heldAtStop(drive.state());
+    return processKit.lastStop(drive.state());
   };
-  assert.equal(await settled(['a', 'b'], { stopped: true }), 2);
-  assert.equal(await settled(['c'], { stopped: true }, false), 2, 'never placed');
-  assert.equal(await settled(['d'], { stopped: true, unsent: ['d'] }), 2, 'never sent');
-  assert.equal(await settled(['e'], { stopped: true }), 1);
-  assert.equal(await settled(['f'], {}), 0, 'no person stopped it');
+  assert.deepEqual(await settled(['a', 'b'], { stopped: true, inCall: true }), { stopped: 2, inCall: true });
+  assert.deepEqual(await settled(['c'], { stopped: true }, false), { stopped: 2, inCall: true }, 'never placed');
+  assert.deepEqual(await settled(['d'], { stopped: true, unsent: ['d'] }), { stopped: 2, inCall: true }, 'never sent');
+  assert.deepEqual(await settled(['e'], { stopped: true }), { stopped: 1 });
+  assert.deepEqual(await settled(['f'], {}), {}, 'no person stopped it');
 });
 
 test("a prompt placed but never sent, stopped: settleTurn's `unsent` carries it into the next one, and it stays placed, so nothing sends it on its own", async () => {

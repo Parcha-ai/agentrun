@@ -408,6 +408,8 @@ async function messageAtWrite(tx: Tx, runId: string, body: unknown, { plainMessa
       WHERE run_id = ? AND kind IN ('steer', 'deny', 'raise') AND refused IS NULL AND ${field} IS NOT NULL
       ORDER BY id DESC LIMIT 1`, runId);
     if (!latest || typeof JSON.parse(latest.usd) !== "number") return words;
+    // An explicit steer cannot clear the figure, including one delivered for a trigger firing.
+    if (expectSteer) throw new RunFinal(runId);
   }
   // A delivery that cannot answer never opens a turn pause. At a question or approval keep the answer's own decision.
   if (turn && words.answers === false) return words;

@@ -23,7 +23,7 @@ import { Triggers } from "../dist/triggers.js";
 import { startRowId } from "../dist/team.js";
 import { ensureTeamWake, teamWakeId } from "../dist/team-workers.js";
 import { closeOpenSessions as closeClaude, claudeAgentSpec } from "./conformance-claude-agent.mjs";
-import { closeOpenSessions as closeCodex, codexSpec } from "./conformance-codex.mjs";
+import { closeOpenSessions as closeCodex, codexSpec, scriptedResponses } from "./conformance-codex.mjs";
 import { SONNET } from "./adapter-pi-cap-support.mjs";
 import { closeOpenSessions, piAdapterSpec, scriptedOrigin } from "./conformance-pi-adapter.mjs";
 
@@ -613,6 +613,44 @@ for (const [harness, step] of cases) test(`${harness} answers only the next mess
       assert.equal(prompt, "agentrun:command:" + (await server.commands(run, 0)).at(-1).id + ":again:again");
     }
     assert.equal((await ends(server)).at(-1).costUsd, (booked + (twice ? 2 : 1)) * price());
+  } finally { await next.close(); }
+});
+
+test("Codex: a later turn that lost its runners with its call done is not told as stopped by a person", async () => {
+  const all = await stores({ runners: 3 });
+  const { server, runners } = all;
+  await queue(server, run);
+  const requests = [];
+  const script = [{ say: "First." }, { call: "write" }, { say: "Next." }];
+  const answer = scriptedResponses(script, requests);
+  let asked = false;
+  // The model's answer to the call's result never comes.
+  const fetch = async (...args) => {
+    if (requests.length < 2 || asked) return answer(...args);
+    asked = true;
+    return new Promise(() => {});
+  };
+  const tools = { write: { name: "write", replaySafe: false, run: async () => "Written." } };
+  const hooks = { beforeIntent: async () => {}, beforeResult: async () => {} };
+  const createLoop = createAdapterLoop(async (by, session) => codexSpec({ script, tools, hooks }, { fetch })(by, session));
+  const gone = recorder();
+  const first = startRunner({ store: observed(runners[1], gone), name: "first", createLoop, ...timing });
+  try {
+    await until(async () => (await server.runs.get(run)).state === "ended", "first answer", 20000);
+    await server.runs.reopen(run, message("old"));
+    await until(() => asked, "the model asked with the call's result", 20000);
+  } finally {
+    first.kill();
+    gone.dead = true;
+  }
+  assert.equal((await guard(all)).state, "stopped");
+  await server.runs.reopen(run, message("new"));
+  const next = startRunner({ store: runners[2], name: "next", createLoop, ...timing });
+  try {
+    await until(async () => (await server.runs.get(run)).state === "ended", "next answer", 20000);
+    const last = JSON.stringify(requests.at(-1).input);
+    assert.match(last, /Written\..*\bnew\b/);
+    assert.doesNotMatch(last, /stopped/i);
   } finally { await next.close(); }
 });
 
