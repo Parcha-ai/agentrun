@@ -1750,13 +1750,30 @@ export function startRunner(options: RunnerOptions): Runner {
   // An explicit null clears both that price and any upper bound for all readers of the row.
   const costUnread: EndCost = { costUsd: null, costUpperBound: false };
 
+  // A late report can improve the end's cost. Losing access to it must not
+  // change how the loop ends or prevent the usual journal cost read.
+  const drainModelReports = async (claim: Claim, gone?: AbortSignal) => {
+    const reports = store.modelReports;
+    if (!reports || shutdown.killed || gone?.aborted) return;
+    const context = gone ? withAbortSignal(gone, BACKGROUND_CONTEXT) : BACKGROUND_CONTEXT;
+    try {
+      await bookCutRequests(() => store.journal(claim), context, () => store.flush(claim),
+        { reports, claim, reportsOnly: true });
+    } catch {
+      if (!shutdown.killed && !gone?.aborted)
+        emit({ type: "error", runId: claim.runId, step: "model reports", message: "model_report_drain_failed" });
+    }
+  };
+
   /** What the run under `claim` booked in its journal, as an end stores its cost (metrics.ts endCostOf, the rule every end
    *  stores by, over its booking as learning-end.ts reads it): a figure, or a bound when a cut request's hold is counted
    *  in it. A request an earlier claim left out is booked first, cut at its hold, as a loop's booking books it before it
    *  sends anything (book-cut.ts). An unreadable journal gives costUnread. */
   const bookedOf = async (claim: Claim, cutModels = true, requireRead = false): Promise<EndCost> => {
     try {
-      if (cutModels) await bookCutRequests(store.journal(claim), BACKGROUND_CONTEXT, () => store.flush());
+      if (cutModels) await bookCutRequests(store.journal(claim), BACKGROUND_CONTEXT, () => store.flush(),
+        { reports: store.modelReports, claim });
+      else await drainModelReports(claim);
       await bookOwedComputers(store.journal(claim), BACKGROUND_CONTEXT, () => store.flush(), { intervals: store.computerIntervals, runId: claim.runId });
       const read = () => journalEntries(store.journal(claim), BACKGROUND_CONTEXT);
       // Retry only the queued claim's read, once inside the same deadline. Never repeat a cut.
@@ -2323,7 +2340,12 @@ export function startRunner(options: RunnerOptions): Runner {
     const faults: FaultSeen = {};
     // This runner's process as its word in the store names it (presence.ts), for the claim's computer: a park that keeps one
     // only this runner can reach again pins it to this runner and this incarnation (computer-kept.ts pinnedOf).
+    const reports = store.modelReports;
     const loop = loopsOf({
+      ...(reports && {
+        modelReports: (key: string) => reports.session(claim, key),
+        drainModelReports: () => drainModelReports(claim, gone.signal),
+      }),
       ...(incarnation ? { incarnation } : {}),
       modelAsked: () => void (asked = true),
       journal: (forClaim) => fenced(store.journal(forClaim), fence, forClaim, () => ending(), () => heldNow && loseClaim(heldNow, "fenced"), faults),

@@ -82,6 +82,31 @@ export class PendingCharges {
   }
 }
 
+/** The figures of a priced answer whose original booking could not be written. */
+export type ModelReport = {
+  turn: number;
+  usd: number;
+  bookedUsd?: number;
+  rule?: string;
+  usage?: { input: number; output: number; cacheRead: number; cacheWrite: number };
+  providerIds?: Record<string, string>;
+  servedHost?: string;
+  estimated?: true;
+  tableUsd?: number | null;
+  at?: string;
+};
+
+/** Only a lost model request's cut can be replaced. An unbounded cut has no first price. */
+export function modelCorrection(original: unknown, report: ModelReport): "accept" | "above" | "ignore" {
+  const cut = original as { turn?: number; cut?: boolean; usd?: number | null; bookedUsd?: number; rule?: string; atMost?: boolean; billing?: string };
+  if (!cut?.cut || cut.turn !== report.turn || cut.usd !== null || cut.billing ||
+      !Number.isFinite(report.usd) || report.usd < 0 ||
+      (report.bookedUsd !== undefined && (!Number.isFinite(report.bookedUsd) || report.bookedUsd < 0))) return "ignore";
+  if (cut.rule === undefined && cut.bookedUsd === undefined) return "accept";
+  if (cut.rule !== "cut" || !cut.atMost || !Number.isFinite(cut.bookedUsd)) return "ignore";
+  return (report.bookedUsd ?? report.usd) <= cut.bookedUsd! && report.usd <= cut.bookedUsd! ? "accept" : "above";
+}
+
 // A reader can fold before handing the records to booking. Only the actual fold
 // can vouch for a numeric turn on replay, never a bare amount on a receipt.
 const amended = new WeakSet<object>();
@@ -100,7 +125,7 @@ type RecordLike = { readonly kind: string; readonly data?: unknown };
 export function reportedTurns<T extends RecordLike>(records: T[]): T[];
 export function reportedTurns<T extends RecordLike>(records: readonly T[]): readonly T[];
 export function reportedTurns<T extends RecordLike>(records: readonly T[]): readonly T[] {
-  if (!records.some((r) => r.kind === "runner.charge")) return records;
+  if (!records.some((r) => r.kind === "runner.charge" || r.kind === "runner.modelReport")) return records;
   const out = records.slice();
   const turns = new Map<number, number>();
   const folded = new Set<number>();
@@ -108,6 +133,17 @@ export function reportedTurns<T extends RecordLike>(records: readonly T[]): read
     const data = row.data as { turn?: number; key?: string; usd?: number; overHoldUsd?: number } | null;
     if (typeof data?.turn !== "number") continue;
     if (row.kind === "runner.turn" && !turns.has(data.turn)) turns.set(data.turn, index);
+    if (row.kind === "runner.modelReport") {
+      const at = turns.get(data.turn);
+      if (at === undefined || folded.has(data.turn)) continue;
+      const original = out[at]!;
+      const { report } = data as { report?: ModelReport };
+      if (!report || modelCorrection(original.data, report) !== "accept") continue;
+      // Preserve the booking's position, hence its attempt and learning round.
+      out[at] = { ...original, data: report };
+      folded.add(data.turn);
+      continue;
+    }
     if (row.kind !== "runner.charge" || !data.key || typeof data.usd !== "number" || !Number.isFinite(data.usd) || data.usd < 0) continue;
     const at = turns.get(data.turn);
     if (at === undefined) continue;

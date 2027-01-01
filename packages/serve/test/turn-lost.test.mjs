@@ -4,6 +4,7 @@ import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { commitWrites } from "@earendil-works/pi-durable/testing";
 import { startRunner, lostInARow, lostTooOftenWords } from "../dist/runner/runner.js";
 import { journalRecords } from "../dist/runner/journal-reader.js";
+import { bookCutRequests } from "../dist/runner/book-cut.js";
 import { createAdapterLoop } from "../dist/runner/adapter-loop.js";
 import { activePauseOf } from "../dist/run-view.js";
 import { runViewOverStore } from "../dist/store-view.js";
@@ -379,6 +380,42 @@ function brokenJournal(fail) {
 }
 
 const unreadable = brokenJournal("scanEntries");
+
+for (const ending of ["loss", "stop", "cancel"]) test(`a late model answer counts once when a later turn ends by ${ending}`, async () => {
+  const all = await ready();
+  const { server } = all;
+  const first = await begin(all, "second");
+  const journal = server.journal(first);
+  const conversation = await journal.mintId();
+  await commitWrites(journal, [
+    { type: "conversation", value: { id: conversation } },
+    { type: "entry", value: { id: await journal.mintId(), conversationId: 1, kind: "agentrun.session.key", data: { key: "model", conversation } } },
+    { type: "entry", value: { id: await journal.mintId(), conversationId: conversation, kind: "runner.request", data: { model: "m", turn: 1, heldUsd: 0.5 } } },
+  ], BACKGROUND_CONTEXT);
+  lapse(all);
+  const next = await claim(server);
+  // Exercise both an open request and one the intervening claim already cut.
+  if (ending !== "loss") {
+    await bookCutRequests(server.journal(next), BACKGROUND_CONTEXT, () => server.flush());
+    assert.equal(runCostOf((await record(server)).entries).usd, 0.5);
+  }
+  await server.modelReports.refusedTurn(first, conversation, { turn: 1, usd: 0.125, bookedUsd: 0.125, rule: "answered" });
+  assert.equal((await server.modelReports.forRun(run)).length, 1);
+  const race = ending === "loss" ? undefined : beforeEndCommit(async () => {
+    const current = await server.runs.get(run);
+    if (ending === "stop") assert.equal((await stop(server, current)).stopped, true);
+    else assert.equal((await cancel(server, current)).requested, true);
+  });
+  const row = await guard(all, race, 2);
+  assert.equal(row.outcome, ending === "cancel" ? "cancelled" : "stopped");
+  assert.equal(row.costUsd, 0.125);
+  assert.equal((await ends(server)).at(-1).costUsd, 0.125);
+  const { entries } = await record(server);
+  assert.deepEqual(entries.filter(e => e.kind === "runner.turn").map(e => e.data.usd), [0.125]);
+  assert.equal(entries.filter(e => e.kind === "agentrun.turn.end").length, 1);
+  assert.deepEqual((await lost(server)).map(e => e.turn_message_id), ending === "loss" ? ["second"] : []);
+  assert.deepEqual(await server.modelReports.forRun(run), []);
+});
 
 test("one unreadable claim lapses and the next ends the lost turn with its whole cost", async () => {
   const all = await ready();
