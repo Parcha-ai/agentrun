@@ -220,7 +220,7 @@ async function opened(t, { where, commands, harness = "pi", mounted = false }) {
   const vendor = mounted ? "e2b" : "daytona";
   await server.agents.create({ id: "agent-1", name: "Box" }, { id: "rev-1", kind: "agentic", body: { instructions: "Work.", tools: ["bash"], computer: { kind: "sandbox", provider: vendor } } });
   await putSealedKey(server, SEAL_KEY, "ANTHROPIC_API_KEY", `not-a-secret-${"stopped-command"}`);
-  await putSealedKey(server, SEAL_KEY, mounted ? "E2B_API_KEY" : "DAYTONA_API_KEY", "fake-test-key");
+  await putSealedKey(server, SEAL_KEY, `${vendor.toUpperCase()}_API_KEY`, "fake-test-key");
   await saveArchilSettings(server, ARCHIL);
   await storeAgentDisk(server, "agent-1", { diskId: ARCHIL.diskId });
   await server.sealedKeys.put(ARCHIL_API_KEY_ROW, sealColumn(SEAL_KEY, sealedAt.sealedKey(ARCHIL_API_KEY_ROW), "fake-test-key"));
