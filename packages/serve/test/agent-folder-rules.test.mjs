@@ -45,7 +45,8 @@ const teamWake = ({ id = teamWakeId("lead"), enabled = true } = {}) => ({ id, en
  *  own options. */
 async function given({ triggers = [], start = {}, body = {}, tools = ["read"], gives = "workspace" } = {}) {
   const { deps, entry } = agentOf({ tools });
-  const oneFileSystem = { gives, takes: async () => true, triggers: async () => triggers };
+  // `triggers` an Error: they can't be read.
+  const oneFileSystem = { gives, takes: async () => true, triggers: async () => { if (triggers instanceof Error) throw triggers; return triggers; } };
   return (await prepareLaunch({ ...deps, oneFileSystem }, entry, { input: { content: "Start." }, ...body }, start)).launch;
 }
 
@@ -90,6 +91,29 @@ for (const [what, asked, mounts] of [
 test("a server that gives the agent's folder gives it whoever can reach the run", async () => {
   assert.equal((await given({ gives: "agent" })).oneFileSystem, "agent");
   assert.equal((await given({ gives: "agent", triggers: [row("webhook")], start: fired })).oneFileSystem, "agent");
+});
+
+// A start that asks for the whole disk by name (`one_file_system`): the same rule, and no computer here can mount it.
+// The server itself gives nothing here, so what is given is the asking's.
+const ASKED = { gives: null, body: { one_file_system: "workspace" } };
+
+for (const [what, asked] of [
+  ["whose agent's triggers can't be read", { triggers: new Error("unreadable") }],
+  ["whose agent's wake is of a kind not known here", { triggers: [row("a_later_kind", { target: "message_run" })] }],
+  ["of a trigger that is gone", { start: fired }],
+]) {
+  test(`a start that asks for the whole disk, ${what}, is given its agent's folder alone`, async () => {
+    assert.equal((await given({ ...ASKED, ...asked })).oneFileSystem, "agent");
+  });
+}
+
+test("a start that asks for the whole disk and would be given it is refused, naming the computer", async () => {
+  for (const asked of [{}, { triggers: [row("schedule")], start: fired }]) {
+    await assert.rejects(given({ ...ASKED, ...asked }), (error) => {
+      assert.deepEqual(error.extra.fields.map(({ field, message }) => [field, message]), [["one_file_system", "This run can't have the whole workspace's disk: the runner, where this agent's runs work with no computer of their own, can't mount it."]]);
+      return true;
+    });
+  }
 });
 
 /** Run `runId`'s hands on a computer that mounts what `launch` says, with the claim's `skills`. */

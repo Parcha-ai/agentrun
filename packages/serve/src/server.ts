@@ -1190,6 +1190,9 @@ function capabilitiesWith(env: NodeJS.ProcessEnv, maxRuns: number, harnesses: Ha
        *  runIdIssues), so a host that queues runs can name the id before the launch. */
       caller_run_id: true,
       lost_turns: true,
+      /** Whether a start with `one_file_system: "workspace"` can be given the workspace's whole disk here: no computer
+       *  mounts the disk itself yet. */
+      whole_disk: false,
       /** A run started in a workspace (the workspace header, taken on an API-only server alone) whose `archil_disk` is that workspace's own disk learns as a
        *  run on its agent's disk does (launchDiskOf), so a host names that disk only on a server that says so. */
       workspace_disk_learns: switched.apiOnly === true,
@@ -4421,6 +4424,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     if (!isObject(body.input)) issues.push({ field: "input", reason: body.input === undefined ? "missing" : "wrong_type", message: "input is an object" });
     if (body.revision !== undefined && (typeof body.revision !== "string" || !ID.test(body.revision))) issues.push({ field: "revision", reason: "wrong_type", message: "revision is a revision id of this agent" });
     if (body.effort !== undefined && !(EFFORTS as readonly unknown[]).includes(body.effort)) issues.push({ field: "effort", reason: "not_an_option", message: `effort is one of ${EFFORTS.join(", ")}` });
+    if (body.one_file_system !== undefined && body.one_file_system !== "workspace") issues.push({ field: "one_file_system", reason: "not_an_option", message: `one_file_system is "workspace" or absent: absent, the run is never given the whole disk.` });
     if (body.max_cost_usd !== undefined && !(typeof body.max_cost_usd === "number" && body.max_cost_usd > 0 && Number.isFinite(body.max_cost_usd))) issues.push({ field: "max_cost_usd", reason: "wrong_type", message: "max_cost_usd is a number above 0" });
     issues.push(...limitsIssues(body, knownProviders));
     // How far its host may raise the run's cap (ceiling/1): beside a cap, at or above it.

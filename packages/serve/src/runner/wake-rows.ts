@@ -19,6 +19,7 @@ import { branchCode, pullSource, samePull, type WatchedPull, watchedPull } from 
 import { CONNECTION_DAYS_MAX, connectionOf, connectionSource, instant, sameConnection, watchedConnection } from "../wake-connection.js";
 import { GITHUB_FIELDS, GITHUB_SCOPE } from "../github.js";
 import { anyOpen, teamWakeId, type Workers } from "../team-workers.js";
+import { hasWholeDisk, openToOutsiders } from "../workspace/outsiders.js";
 import { RUN } from "../wake-run.js";
 
 /** The last instant a date-time of this server names. */
@@ -165,6 +166,8 @@ export async function wakeCall(store: Rows, run: WakeRun, args: Record<string, u
     if ("refused" in when) return refuse(when.refused);
     ({ source, next } = when);
   }
+  // Refused as it is set, never when it comes due, by the rule a start is held to (openToOutsiders).
+  if (openToOutsiders({}, [{ id, source, target: wakeTarget(run.runId, { by: "run", reason }) }]) && await hasWholeDisk(store, run.runId)) return refuse("this run has the whole workspace's disk, so nothing from outside may wake it. Set a time instead (in_s, at, every_s or cron), and look then.");
   if (live.length >= WAKES_MAX) return refuse(`you have ${WAKES_MAX} wakes set, the most there can be: remove one first.`);
   // What a person took away stays away until that person writes to the run again.
   const taken = Math.max(-1, ...all.filter((row) => (offReason(row.disabled) === REMOVED_BY_PERSON || offReason(row.disabled) === OFF_BY_PERSON) && (row.source as Source).kind === source.kind).map((row) => Date.parse((row.disabled as { at: string }).at)));

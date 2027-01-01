@@ -5887,6 +5887,15 @@ as they do for any run. The agent is told both paths, and its commands have the 
   started with; a team's worker does as its lead. A run started with it that goes on under an earlier version starts in
   its own folder there: its agent's files stay, and that run doesn't see them.
 
+**The whole workspace's disk.** A start may ask for it with `one_file_system: "workspace"`, from a server token alone.
+The switch above has nothing to do with it. No computer mounts the disk itself yet, so `capabilities.features.whole_disk`
+is false, and such a start is refused, naming the computer. A run that somebody outside the workspace can start or wake
+is never given the whole disk. It starts without it: with its agent's folder alone, and its read says `agent`, or in a
+folder of its own where it takes no agent's folder (see what the switch leaves out, above). A run that has the whole disk
+is woken by the clock and by its workers' news alone. A wake or a message trigger on anything else is refused as it is
+set; one on record is put to rest when it comes due, and a message that comes all the same opens a run of its own. An
+event for a run that a person stopped, that was cancelled or that is archived is skipped, and opens nothing.
+
 #### Conversations: one run per sender thread
 
 `conversation: true` makes each request an event in a sender's thread (a chat thread, a ticket, an email chain), and

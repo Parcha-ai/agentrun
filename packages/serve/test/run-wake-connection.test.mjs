@@ -55,7 +55,7 @@ test("no kind of wake has the source of a trigger a person may show: every kind 
   const made = [];
   const store = {
     triggers: { list: async () => [], pending: async () => [], wakesAtHost: async () => [], create: async (row) => (made.push(row), row) },
-    runs: { workspace: async () => "org:one" }, commands: async () => [],
+    runs: { workspace: async () => "org:one", launch: async () => undefined }, commands: async () => [],
   };
   const all = Object.values(kinds).flat();
   for (const [n, args] of all.entries()) {

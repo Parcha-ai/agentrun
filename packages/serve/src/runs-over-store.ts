@@ -1895,6 +1895,10 @@ const leadsOtherThanUsual = (revision: Revision, { open, starts }: TeamBounds): 
   return (open !== TEAM_USUAL.open || starts !== TEAM_USUAL.starts) && body.tools?.includes(TEAM_TOOL) === true && teamListOf(body.toolSettings).length > 0;
 };
 
+/** Why a start that would be given the workspace's whole disk is refused, naming the computer that can't mount it. */
+const wholeDiskRefusal = (computer: { readonly kind: string; readonly provider?: string }, existing: boolean): string =>
+  `This run can't have the whole workspace's disk: ${existing ? "its computer, which was there before the run," : computer.kind === "none" ? "the runner, where this agent's runs work with no computer of their own," : `its computer (a ${computer.provider} ${computer.kind})`} can't mount it.`;
+
 /** A run's launch from its create body, with every check the old start made before a run started, in the same order and
  *  words: the body's fields, the revision it pins, the input against its schema, the cap rules, the plane this host
  *  resolves, whether the revision can run here; then its title, plane, model and learning start. Nothing is written: the
@@ -2176,10 +2180,19 @@ export async function prepareLaunch(deps: StartDeps, entry: AgentEntry, body: Js
   // On its agent's one folder: an agent's run on a computer this server makes. A host's caller may be a stranger to the
   // agent's workspace, which this server can't tell, so such a run keeps to its own folder. A synced project's run has
   // copies of its project beside its folder, which no computer is to be given.
-  const folderGiven = oneFileSystem ?? deps.oneFileSystem?.gives;
+  // `askedWhole`: the start's own body asks for the workspace's whole disk (RunCreate `one_file_system`).
+  const askedWhole = body.one_file_system === "workspace";
+  const folderGiven = askedWhole ? "workspace" : oneFileSystem ?? deps.oneFileSystem?.gives;
   const asked = folderGiven && revision.kind === "agentic" && !native && !internal && !agentless && !mediaProgram && !existing && pane === undefined && !hostScope && !sourceSyncOf(revision.body) && (await deps.oneFileSystem?.takes(entry.agent.id)) ? folderGiven : undefined;
-  // The whole disk holds every agent's folder: a run somebody outside can reach has its agent's alone.
-  const oneFolder = asked === "workspace" && openToOutsiders({ ...(trigger ? { trigger } : {}), ...(hostScope ? { hostScope } : {}) }, await deps.oneFileSystem!.triggers(entry.agent.id)) ? "agent" : asked;
+  // The whole disk holds every agent's folder: a run somebody outside can reach has its agent's alone. Triggers that
+  // can't be read just now may be such a way in.
+  const reached = (askedWhole || asked === "workspace") && await (async () => {
+    const triggers = await deps.oneFileSystem?.triggers(entry.agent.id).catch(() => undefined);
+    return triggers === undefined || openToOutsiders({ ...(trigger ? { trigger } : {}), ...(hostScope ? { hostScope } : {}) }, triggers);
+  })();
+  // No computer here mounts the workspace's disk itself yet, so a start that would be given the whole of it is refused.
+  if (askedWhole && !reached) throw invalid([{ field: "one_file_system", reason: "not_allowed", message: wholeDiskRefusal(setting, existing !== undefined), fix: "Remove one_file_system: the run then starts without the whole disk." }]);
+  const oneFolder = asked === "workspace" && reached ? "agent" : asked;
   // Where a person is, a contact, when they are free: where what the run writes may outlast it, for others to read, the
   // question says so first. On a computer that is a person's own, or that was there before the run, none is asked for, nor on its agent's one
   // folder, where the agent's other runs read what it is given. A run with no computer works in a folder of its own.
