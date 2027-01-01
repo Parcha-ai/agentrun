@@ -706,6 +706,23 @@ class T(unittest.TestCase):
                 self.assertEqual(set(names), {"src/a.py", "other.py"}); self.assertIn("70", names["src/a.py"]["lines"]); self.assertIn("pull.diff", names["other.py"]["change"]); self.assertTrue(all("may now undo" in i["note"] for i in names.values()))
                 self.assertIn("-base mends", w.sent["code/pull.diff"].decode()); self.assertIsNone(w.error)
 
+    def test_what_base_and_branch_both_changed(self):
+        """The base's line lost beside a change of one's own, and a right merge: each time a word that sends the reader to pull.diff, and no more lines than the push has."""
+        for name, ours in (("lost", LINES((5, "mine"), (10, "mended"), (40, "new bug"))), ("right", LINES((5, "mine"), (10, "mended"), (40, "new bug"), (70, "base mends")))):
+            with self.subTest(name), tempfile.TemporaryDirectory() as t:
+                w = World(t); w.last = w.head; R.git(w.up, "checkout", "-q", "main"); w.base = put(w.up, {"src/a.py": LINES((70, "base mends"))}, "main moves"); R.git(w.up, "checkout", "-q", "pr")
+                R.git(w.up, "merge", "-q", "-s", "ours", "--no-edit", "main", env=ENV); w.head = put(w.up, {"src/a.py": ours}, "merged by hand"); R.git(w.d, "fetch", "-q", "origin", "+refs/heads/*:refs/remotes/origin/*")
+                names, _ = R.pushed(w.d, w.base, w.last, w.head); i = {x["path"]: x for x in names}["src/a.py"]
+                self.assertIn("the base branch changed this file too", i["note"]); self.assertTrue(i["lines"].startswith("5 to 5")); self.assertEqual("70" in i["lines"], name == "right")
+                self.assertEqual("-base mends" in R.texts(w.d, w.base, w.last, w.head, [], names)["code/pull.diff"].decode(), name == "lost")
+
+    def test_a_mode_counts_no_lines(self):
+        """A push that only makes a long file of the pull request executable is not too large."""
+        w = self.world(); w.last = w.head; R.git(w.up, "update-index", "--chmod=+x", "src/a.py"); R.git(w.up, "commit", "-q", "-m", "mode", env=ENV); w.head = R.git(w.up, "rev-parse", "HEAD").strip(); R.git(w.d, "fetch", "-q", "origin")
+        w.threads = []; w.reviews = [{"user": {"id": ME}, "body": own_review(w.last), "submitted_at": "2026-03-01T00:00:00Z"}]; w.answer = A()
+        with mock.patch.object(R, "CODE_LINES", 1): w.go()
+        self.assertIsNone(w.error); self.assertEqual(len(w.runs), 1); self.assertIn("mode only", w.runs[0]["input"]["content"])
+
     def test_base_changed(self):
         at = time.strftime("%Y-%m-%dT%H:%M:%SZ")
         for e, ok in (([{"event": "base_ref_changed", "created_at": "2026-01-03T00:00:00Z"}], 0), ([{"event": "base_ref_changed", "created_at": "2025-01-03T00:00:00Z"}], 1), ([{"event": "labeled", "created_at": "2026-01-03T00:00:00Z"}], 1)):

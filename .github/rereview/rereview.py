@@ -304,9 +304,9 @@ def hunks(d, a, b, gone=False):
 def pushed(d, base, last, head):
     """What the push changed, one item a file: [{path, change, lines}], and the pictures and the like among them. Only a
     file the pull request changes neither at last nor at head is left out: that is the base branch's own, merged in. A file
-    that stayed as it was while the base branch changed it is among them: the pull request undoes that change now."""
+    that stayed as it was while the base branch changed it is among them: the pull request undoes that change now. One that both changed carries a word about it."""
     old = git(d, "merge-base", last, base).strip(); push = entries(d, last, head); was, now = entries(d, old, last), entries(d, base, head); H = hunks(d, last, head); out, media = [], []
-    kept = {f: now[f] for f in entries(d, old, base) if f in now and f not in push}
+    moved = {f for f in entries(d, old, base) if f in now}; kept = {f: now[f] for f in moved if f not in push}
     if kept: H = {**H, **{f: P for f, P in hunks(d, base, head).items() if f in kept}}
     for f, (what, a, b) in {**push, **kept}.items():
         if f not in was and f not in now: continue
@@ -317,6 +317,7 @@ def pushed(d, base, last, head):
         i = {"path": f, "change": f"deleted, its text is in {'pull' if f in kept else 'push'}.diff" if what == "D" else "added" if what == "A" else "mode only" if not H.get(f) else "changed"}
         if a != b and what not in "AD": i["mode"] = f"{a} to {b}"
         if f in kept: i["note"] = "not in push.diff: it stayed as it was while the base branch changed it, so the pull request may now undo that change; `change` and `lines` are against the base, read it in pull.diff"
+        elif f in moved: i["note"] = "the base branch changed this file too: see in pull.diff that its change is still there, for push.diff doesn't show what was dropped of it"
         if f not in now: i["note"] = "now as in the base branch: the pull request's own change of it is gone"
         r = []
         for x, y in sorted(H.get(f) or []):
@@ -747,7 +748,7 @@ def main_run():
         open_, by_person = earlier(T, readers, me, settled, people)
         if len(open_) > 30: raise Stop("more than 30 earlier findings")  # the form's own limit: none is left out silently
         free = 30 - len(open_); more += max(len(theirs) - free, 0); theirs = [{**o, "id": len(open_) + i} for i, o in enumerate(theirs[:free], 1)]  # one list with the findings, which go first, and one limit
-        names, media = pushed(d, base, last, head); push = {**hunks(d, base, head), **hunks(d, last, head)}; mine = {i["path"] for i in names}; drop = conf("LEAVE_OUT", "").split(); joined = "rewrote" if not _in(d, last, head) else git(d, "merge-base", last, base).strip() != base and "merged"
+        names, media = pushed(d, base, last, head); differs = entries(d, last, head); push = {**{f: P for f, P in hunks(d, base, head).items() if f not in differs}, **hunks(d, last, head)}; mine = {i["path"] for i in names}; drop = conf("LEAVE_OUT", "").split(); joined = "rewrote" if not _in(d, last, head) else git(d, "merge-base", last, base).strip() != base and "merged"
         if sum(y - x + 1 for f, P in push.items() if f in mine and not SKIP.search(f) for x, y in P) > CODE_LINES: raise Stop("the push is too large for one reviewer")
         if names or open_ or theirs:
             network = conf("EGRESS", "none")  # the run's computer reaches nothing, unless the settings say in so many words that the server's own list will do
