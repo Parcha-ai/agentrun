@@ -16,6 +16,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+import { ownedDirectory } from "./fixtures/owned-directory.mjs";
 import { startTypesafeGateway, SYSTEMONE_PATH } from "./fixtures/faux-typesafe-gateway.mjs";
 import { asked } from "./fixtures/loopback-only-fetch.mjs";
 import { CANARY as PARALLEL_KEY } from "./fixtures/faux-parallel.mjs";
@@ -101,7 +102,10 @@ async function workflowRuns(t, { gw, env, runs, sealed = {}, model, isolated, tr
   for (const [name, value] of Object.entries(sealed)) await putSealedKey(server, SEAL_KEY, name, value);
   await server.agents.create({ id: "agent-1", name: "Judge" }, { id: "rev-1", kind: "workflow", body: { workflow } });
   const local = placement === "documents" ? { documents: dir } : placement === "login" ? { harness: "claude-agent" } : {};
-  if (placement === "login") await server.settings.put("claude_login", (await import("../dist/claude-login.js")).settingFor("agentrun", dir));
+  if (placement === "login") {
+    env = { ...env, HOME: ownedDirectory() };
+    await server.settings.put("claude_login", (await import("../dist/claude-login.js")).settingFor("agentrun", dir));
+  }
   for (const run of runs) {
     const launch = { body: { ...local, ...(run.limits && { limits: run.limits }), ...(run.cap && { max_cost_usd: run.cap }), input: { doc: run.doc }, title: "t", place: { mode: "runner" } }, ...(run.key ? { sealed: sealRunLaunch(SEAL_KEY, run.id, { model: { key: run.key, origin: gw.url } }) } : {}) };
     await server.runs.create({ id: run.id, agentId: "agent-1", revisionId: "rev-1" }, launch);
