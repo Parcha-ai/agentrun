@@ -826,6 +826,25 @@ export function unstorable(changes: readonly Change[], refuseValues: readonly st
   return problems;
 }
 
+/** A run replaces each workflow folder in full. Check the pair by folder both when checking a draft and just
+ *  before saving it. A folder with a more specific problem already reported needs no second diagnostic. */
+export function missingDraftFiles(files: readonly { path: string; status?: Change["status"] }[], values: readonly string[] = [], reported: readonly Problem[] = []): Problem[] {
+  const given = new Map<string, Set<LearnedPlace["kind"]>>();
+  for (const file of files) {
+    if (file.status === "deleted") continue;
+    const place = learnedPlace(file.path);
+    if (place) given.set(place.name, (given.get(place.name) ?? new Set()).add(place.kind));
+  }
+  const problems: Problem[] = [];
+  for (const [name, kinds] of given) {
+    const dir = `${WORKFLOWS_DIR}/${name}/`;
+    if (kinds.size === 2 || reported.some((problem) => problem.path?.startsWith(dir))) continue;
+    const missing = kinds.has("workflow") ? "README.md" : "workflow.json";
+    problems.push(printable({ rule: "workflow", path: `${dir}${missing}`, detail: `${OUTSIDE}: its ${missing} is missing` }, values));
+  }
+  return problems;
+}
+
 /** Checks one workflow draft (its workflow.json and README.md, given together by draftFiles) against SPEC.md: each file
  *  under workflows/<name>/ (learnedChecked), nothing else, and the two together (a workflow whose files are otherwise in
  *  shape with one of them missing names it: restore reads the README). Never throws: a draft it could not read (no
@@ -835,8 +854,6 @@ export function checkDraft(input: DraftCheckInput): Problem[] {
   const problems: Problem[] = [];
   const add: Add = (rule, detail, path) => void problems.push(printable(path === undefined ? { rule, detail } : { rule, path, detail }, values));
   const refused = valueMatcher(values);
-  /** Each workflow's files given, by its name. */
-  const given = new Map<string, Set<LearnedPlace["kind"]>>();
   for (const change of input.changes) {
     const place = learnedPlace(change.path);
     if (!place) {
@@ -844,18 +861,11 @@ export function checkDraft(input: DraftCheckInput): Problem[] {
       add("outside", OUTSIDE, change.path);
       continue;
     }
-    if (change.status !== "deleted") given.set(place.name, (given.get(place.name) ?? new Set()).add(place.kind));
     try {
       learnedChecked(change, place, refused, input, add);
     } catch (error) {
       add("workflow", `it could not be checked: ${String((error as Error)?.message ?? error).slice(0, 200)}`, change.path);
     }
   }
-  for (const [name, kinds] of given) {
-    const dir = `${WORKFLOWS_DIR}/${name}/`;
-    if (kinds.size === 2 || problems.some((problem) => problem.path?.startsWith(dir))) continue;
-    const missing = kinds.has("workflow") ? "README.md" : "workflow.json";
-    add("workflow", `${OUTSIDE}: its ${missing} is missing`, `${dir}${missing}`);
-  }
-  return problems;
+  return problems.concat(missingDraftFiles(input.changes, values, problems));
 }
