@@ -34,6 +34,25 @@ A re-review settles what was open, then looks at what the push changed.
 
 A new comment or answer in one of these threads lets the same commit be asked for again.
 
+## Folders read only where they changed
+
+`ONLY_IF_CHANGED` names folders, one a line. It is empty by default, and then everything is sent. It is set under `env` in
+`rereview.yml`, like the other settings there:
+
+```yaml
+  ONLY_IF_CHANGED: |
+    vendor
+    assets/data
+```
+
+A file under one of them that the pull request does not change is not in `all.*.txt`: `index.txt` names it and says it was
+left out, and the reviewer is not given it. A file the pull request changes goes along whole, as everywhere, and such a pull
+request is reviewed like any other. When files were left out, the reviewer is told under which folders, and the review says
+that they were not looked at.
+
+A folder is a path from the repository's root and matches by whole names: `a/test` takes nothing of `a/tests`. One that is
+not there changes nothing. With one that is absolute or has `..`, nothing starts.
+
 ## How it runs
 
 `rereview.yml` runs `rereview.py` as it is on the default branch. It packs the pull request's code as plain text files, starts
