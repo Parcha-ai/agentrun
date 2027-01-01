@@ -263,7 +263,6 @@ export function runReadRoutes({
   }
 
   async function getRunExport(res: ServerResponse, id: string, url: URL, ended: boolean, asker: Asker) {
-    const restore = restoreIdsOf(url);
     const origin = exportView();
     let bundle: { body: string };
     let found = false;
@@ -271,6 +270,7 @@ export function runReadRoutes({
     try {
       bundle = await inPlace(id, ended, asker, async () => {
         await needRun(id);
+        const restore = restoreIdsOf(url);
         found = true;
         return exportBundle(id, origin, restore);
       });
