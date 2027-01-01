@@ -31,6 +31,7 @@ import { StoreConstraint, Unanswered } from "../dist/store/index.js";
 import { gradesOf, putGrade } from "../dist/learn/promote.js";
 import { metersOverStore, spendOverStore, spentOverStore } from "../dist/store-reads/cap.js";
 import { forgetServed, viewOverStore } from "../dist/store-view.js";
+import { IDEMPOTENCY_TTL_S } from "../dist/validate.js";
 import { runFolder, scratchFolder, scratchLeftFolder } from "../dist/workspace/paths.js";
 import { archilControlFetch } from "./archil-control-fake.mjs";
 import { FakeArchilDisk } from "./fixtures/archil-fake.mjs";
@@ -52,13 +53,25 @@ const jsonOf = (value) => typeof value === "string" ? JSON.parse(value) : value;
 const agentDirOf = (id) => `${id.toLowerCase()}-${createHash("sha256").update(id, "utf8").digest("hex").slice(0, 16)}`;
 
 /** Every table and column with a live value containing `id`. SQLite's file and WAL can also hold deleted rows. */
-async function mentions(data, id) {
+async function mentions(data, id, forgotten = []) {
   const place = placeOf(data);
   const found = new Set();
   if (onPostgres) {
-    for (const [where, bytes] of await storeAtRest(place)) {
-      if (bytes.includes(id)) found.add(where.replace(/\[\d+\]\./, "."));
+    // Each deleted run has one empty note to prevent late answers. A shadow's id contains its parent's id.
+    const pending = new Set(forgotten.map((run) => `run:${run}`));
+    const cells = new Map(await storeAtRest(place));
+    for (const [where, bytes] of cells) {
+      if (!bytes.includes(id)) continue;
+      const key = /^(idempotency\[\d+\])\.key$/.exec(where);
+      if (key && pending.delete(bytes.toString())) {
+        const row = key[1];
+        assert.equal(cells.get(`${row}.scope`).toString(), "replay.forgotten");
+        assert.deepEqual(JSON.parse(cells.get(`${row}.response`).toString()), {});
+        continue;
+      }
+      found.add(where.replace(/\[\d+\]\./, "."));
     }
+    assert.deepEqual([...pending], [], "every deleted run has its own replay note");
   } else {
     const db = await raw(place, { readOnly: true });
     try {
@@ -76,6 +89,8 @@ async function mentions(data, id) {
   }
   return [...found].sort();
 }
+
+const purgedMentions = (data, id, ...also) => mentions(data, id, [id, ...also]);
 
 /** The rows `sql` reads from the store. */
 async function rowsOf(data, sql, ...params) {
@@ -215,7 +230,7 @@ test("DELETE /runs/{id} purges an ended run and keeps its money: /usage by each 
   assert.ok(!(await api("GET", "/runs")).body.runs.some((run) => run.run_id === gone), "not in GET /runs");
   assert.ok(!(await api("GET", "/runs?archived=true")).body.runs.some((run) => run.run_id === gone), "nor its archived list");
   assert.deepEqual((await api("GET", "/agents/calc/runs")).body.runs.map((run) => run.run_id), [kept], "its agent lists its other run alone");
-  assert.deepEqual(await mentions(data, gone), ["learning_proposals.run_id", "runs.id"], "no table names it but its tombstone (its shadow's is named after it) and its kept learning's row");
+  assert.deepEqual(await purgedMentions(data, gone, shadow), ["learning_proposals.run_id", "runs.id"], "no table names it but its tombstone (its shadow's is named after it) and its kept learning's row");
   assert.deepEqual(await mentions(data, "What the run read"), [], "its kept learning's content is gone");
   // Its kept learning row is a money link alone: its ids and its state, no turn or proposal text.
   const [link] = await rowsOf(data, "SELECT * FROM learning_proposals WHERE run_id = ?", gone);
@@ -259,6 +274,27 @@ test("DELETE /runs/{id} purges an ended run and keeps its money: /usage by each 
   assert.deepEqual(readdirSync(scratchLeftFolder(data)), [kept], "nor its sibling's mark");
   const unknown = await api("DELETE", "/runs/no-such-run");
   assert.deepEqual([unknown.status, unknown.body.error?.code], [404, "not_found"]);
+});
+
+test("a deleted run has no replay note on SQLite and its Postgres note expires after 24 hours", { timeout: 120_000 }, async (t) => {
+  const { api, data, store } = await serve(t);
+  const { run_id: run } = await startRun(api, "calc", "What is six times seven?");
+  await follow(api, run, ["completed"]);
+  assert.equal((await api("DELETE", `/runs/${run}`)).status, 204);
+
+  const key = `run:${run}`;
+  const notes = () => rowsOf(data, "SELECT scope, key, response FROM idempotency WHERE key = ?", key);
+  if (onPostgres) {
+    const window = { ttlMs: IDEMPOTENCY_TTL_S * 1000, leaseMs: 30_000 };
+    assert.equal(window.ttlMs, 24 * 60 * 60 * 1000);
+    await store.replays.sweep(window);
+    const fresh = await notes();
+    assert.deepEqual(fresh.map((row) => [row.scope, row.key, jsonOf(row.response)]), [["replay.forgotten", key, {}]]);
+    // The sweep reads the database clock. Age only this note, relative to the time the store stamped on it.
+    await write(data, [["UPDATE idempotency SET at = at - ? WHERE scope = 'replay.forgotten' AND key = ?", window.ttlMs + 1, key]]);
+    assert.equal(await store.replays.sweep(window), 1);
+  }
+  assert.deepEqual(await notes(), []);
 });
 
 test("a run that is idle (completed, a follow-up away) or that a person stopped is not live: each is purged", { timeout: 120_000 }, async (t) => {
@@ -375,7 +411,7 @@ test("a run that is live is 409 run_not_final, nothing purged; once cancelled, t
   assert.equal((await api("DELETE", `/runs/${live.run_id}`)).status, 204);
   purged(await api("GET", `/runs/${live.run_id}`), "the cancelled run");
   purged(await steer(), "the purged run's old steering key");
-  assert.deepEqual(await mentions(data, live.run_id), ["runs.id"]);
+  assert.deepEqual(await purgedMentions(data, live.run_id), ["runs.id"]);
 });
 
 test("the runs made from a run are purged with it (its audit's shadow run, a replay of its input); one live is 409 run_not_final naming it, nothing purged", { timeout: 120_000 }, async (t) => {
@@ -399,7 +435,7 @@ test("the runs made from a run are purged with it (its audit's shadow run, a rep
     assert.ok((await store.runs.get(id)).purgedAt !== null, `run ${id} is a tombstone`);
     assert.equal(await store.runs.launch(id).then(() => "kept", () => "gone"), "gone", `${id}'s launch is gone`);
   }
-  assert.deepEqual(await mentions(data, "replay-1"), ["runs.id"], "no table names the replay but its tombstone");
+  assert.deepEqual(await purgedMentions(data, "replay-1"), ["runs.id"], "no table names the replay but its tombstone");
   for (const id of [other, "replay-of-other"]) assert.equal((await store.runs.get(id)).purgedAt, null, `run ${id}, made from another run, is kept`);
 });
 
@@ -431,7 +467,7 @@ for (const step of ["run_made_from_gone", "run_forgotten"]) {
     assert.equal((await api("DELETE", `/runs/${gone}`)).status, 204);
     purged(await api("GET", `/runs/${gone}`), "the run");
     assert.deepEqual(await money(api, store, [gone, shadowRunId(gone)]), before, "its money is where it was");
-    assert.deepEqual(await mentions(data, gone), ["runs.id"], "no table names it but its tombstone");
+    assert.deepEqual(await purgedMentions(data, gone, shadowRunId(gone)), ["runs.id"], "no table names it but its tombstone");
     assert.ok(!existsSync(dirname(runFolder(data, "calc", gone))), "nor its folder");
     assert.deepEqual(readdirSync(scratchLeftFolder(data)), [], "nor its mark");
     // As a DELETE that stopped right after its purge committed leaves it.
@@ -485,7 +521,7 @@ test("a message sent while a run's DELETE runs (its folders gone, its tombstone 
   assert.equal(deleted.status, 204, `the DELETE: ${deleted.status} ${JSON.stringify(deleted.body)}`);
   purged(sent, "the message");
   purged(await api("GET", `/runs/${gone}`), "the run");
-  assert.deepEqual(await mentions(data, gone), ["runs.id"], "no message or command of it is written");
+  assert.deepEqual(await purgedMentions(data, gone), ["runs.id"], "no message or command of it is written");
 });
 
 /** A PUT of `path` whose JSON body is sent in two parts, `tail` once `finish()` is called: its answer. */
@@ -519,7 +555,7 @@ test("a grade whose body arrives while its run's DELETE runs (its run read live 
   assert.equal((await deleting).status, 204);
   purged(await grading.answer, "the grade");
   assert.deepEqual((await gradesOf(store.learning, "calc")).map((grade) => grade.run), [kept], "no grade of the purged run");
-  assert.deepEqual(await mentions(data, gone), ["runs.id"], "no table names it but its tombstone");
+  assert.deepEqual(await purgedMentions(data, gone), ["runs.id"], "no table names it but its tombstone");
 });
 
 test("a replay of a run's input made while its DELETE runs (the runs made from it purged, its tombstone not yet written) holds the DELETE: 409 naming it, the run kept; once it ends, the next DELETE purges both; a replay or an audit's shadow made after is refused, nothing written", { timeout: 120_000 }, async (t) => {
