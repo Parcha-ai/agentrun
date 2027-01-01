@@ -180,7 +180,7 @@ export function recordHere(record: (id: string, watch: RecordWatch) => unknown, 
  *  runner's hold, mirrored: mirroredHold), and a browser's record made one its caller can stop (recordHere: each failure
  *  said on `log`). */
 export async function computerHere(got: ClaimComputer, log: (line: string) => void = () => {}): Promise<ClaimComputer> {
-  const made = got as ClaimComputer & { computer?: { check?: { epoch?: number; sync?: true } } };
+  const made = got as ClaimComputer & { computer?: { check?: { epoch?: number; sync?: true; packed?: true } } };
   const given = made.computer;
   const recorded =
     given && "computer" in given
@@ -189,7 +189,7 @@ export async function computerHere(got: ClaimComputer, log: (line: string) => vo
         ? { ...given, browser: { ...given.browser, record: recordHere(given.browser.record, log) } }
         : given;
   const check = made.computer?.check;
-  const computer = recorded && check ? { ...recorded, check: { readBackOf, ...(check.epoch !== undefined ? { epoch: check.epoch } : {}), ...(check.sync ? { sync: true as const } : {}) } } : recorded;
+  const computer = recorded && check ? { ...recorded, check: { readBackOf, ...(check.epoch !== undefined ? { epoch: check.epoch } : {}), ...(check.packed ? { packed: true as const } : {}), ...(check.sync ? { sync: true as const } : {}) } } : recorded;
   const hold = got.held ? await mirroredHold(got.held.hold) : undefined;
   return {
     ...got,

@@ -853,14 +853,14 @@ export const finalSyncFailedLine = (lost: { readonly run: string; readonly provi
  *  or their mode (ComputerError.unsaved): a program's own names, so only through unkeptWords to anyone, and never on a log
  *  line. `leftOut`: how many entries both come to, only where every other one is saved. `changing`: a folder was still changing
  *  at the last save (ComputerError.changing), for the log line alone. */
-export type LostCopy = { readonly code: string; readonly late?: true; readonly left?: number; readonly unkept?: Unkept; readonly leftOut?: number; readonly changing?: true };
+export type LostCopy = { readonly packedNames?: string; readonly code: string; readonly late?: true; readonly left?: number; readonly unkept?: Unkept; readonly leftOut?: number; readonly changing?: true };
 
 /** Why `failed`, a copy's answer, did not land (LostCopy). */
-export const lostOf = ({ code, unsaved, changing }: { readonly code: string; readonly changing?: true; readonly unsaved?: { readonly paths?: readonly string[]; readonly leftEntries?: number; readonly unkept?: Unkept } }): LostCopy => {
+export const lostOf = ({ code, unsaved, changing }: { readonly code: string; readonly changing?: true; readonly unsaved?: { readonly paths?: readonly string[]; readonly leftEntries?: number; readonly packedNames?: string; readonly unkept?: Unkept } }): LostCopy => {
   const left = code === "limit" ? unsaved?.leftEntries : undefined;
   const unkept = unsaved?.unkept;
   const rest = (left !== undefined || unkept !== undefined) && !unsaved?.paths?.length;
-  return { code: String(code), ...(left === undefined ? {} : { left }), ...(unkept === undefined ? {} : { unkept }), ...(rest ? { leftOut: (left ?? 0) + (unkept?.entries ?? 0) } : {}), ...(changing ? { changing } : {}) };
+  return { code: String(code), ...(unsaved?.packedNames ? { packedNames: unsaved.packedNames } : {}), ...(left === undefined ? {} : { left }), ...(unkept === undefined ? {} : { unkept }), ...(rest ? { leftOut: (left ?? 0) + (unkept?.entries ?? 0) } : {}), ...(changing ? { changing } : {}) };
 };
 
 /** How many characters of an entry's name unkeptWords shows: a longer one is cut in its middle. */

@@ -76,6 +76,7 @@ const filesFromRunOf = (value: unknown): FilesFromRun | undefined => {
 };
 
 export interface RunLaunch {
+  readonly packedFolder?: true;
   /** What the run's questions may want from the person's device (device-answers.ts), as the server had it at the start:
    *  empty where nothing may be asked for whatever the server offers later, absent where it did not say (offeredTo). */
   readonly deviceAnswers?: readonly Offer[];
@@ -415,6 +416,7 @@ export function keepInputOrigin(stored: unknown, trigger: RunTrigger | null): Me
 export function launchBody(launch: RunLaunch): Json {
   return {
     input: launch.input,
+    ...(launch.packedFolder ? { packed_folder: true } : {}),
     ...(launch.features ? { features: launch.features } : {}),
     ...(launch.deviceAnswers ? { device_answers: [...launch.deviceAnswers] } : {}),
     ...(launch.personDay !== undefined ? { person_day: launch.personDay } : {}),
@@ -589,6 +591,7 @@ export function readLaunchBody(stored: unknown): RunLaunch | undefined {
     ...(turnRates && { turnRates }),
     ...(hostScope ? { hostScope } : {}),
     ...(hostScope && typeof stored.turn_id === "string" ? { initialTurnId: stored.turn_id } : {}),
+    ...(stored.packed_folder === true ? { packedFolder: true as const } : {}),
     ...(features ? { features } : {}),
     ...(deviceAnswers ? { deviceAnswers } : {}),
     ...(personDay !== undefined ? { personDay } : {}),

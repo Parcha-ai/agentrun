@@ -7,6 +7,8 @@ import { ApiError } from "./errors.js";
 import { attachment, DOWNLOAD_TYPE, INLINE_TYPES, typeOf } from "./file-types.js";
 import { type Entry, isWorkspaceError, type Workspace } from "./workspace/index.js";
 
+export const PACK_VIEW = "This turn is running. Files show the last folder pack.";
+
 /** The most files returned in a run, home or workspace disk listing. */
 export const FILE_LIST_CAP = 2_000;
 /** How many folders deep the list goes: a folder below it is not entered, and the list says it is not whole. */
@@ -535,12 +537,18 @@ export async function sendFile(req: IncomingMessage, res: ServerResponse, url: U
   const length = last - start + 1;
   // A GET reads its first chunk before the head: a file gone, or swapped for a link, since the listing is a 404, not a
   // broken 200. A HEAD reads none.
-  const first = req.method === "HEAD" ? new Uint8Array(0) : await workspace.read(rel, { offset: start, length: Math.min(SEND_CHUNK, length) }).catch((error: unknown) => {
+  const stream = req.method !== "HEAD" && length > SEND_CHUNK ? workspace.readStream?.(rel, start, length) : undefined;
+  const next = async (sent: number): Promise<Uint8Array> => {
+    if (!stream) return workspace.read(rel, { offset: start + sent, length: Math.min(SEND_CHUNK, length - sent) });
+    const part = await stream.next();
+    return part.done ? new Uint8Array() : part.value;
+  };
+  const first = req.method === "HEAD" ? new Uint8Array(0) : await next(0).catch((error: unknown) => {
     if (isWorkspaceError(error, "REFUSED")) throw unreadable();
     if (skipped(error)) throw new ApiError("not_found", "no such file");
     throw error;
   });
-  if (res.destroyed) return;
+  if (res.destroyed) { await stream?.return(undefined); return; }
   const type = typeOf(rel) ?? "application/octet-stream";
   const download = url.searchParams.get("download") === "1" || !INLINE_TYPES.has(type);
   res.writeHead(range ? 206 : 200, {
@@ -557,7 +565,7 @@ export async function sendFile(req: IncomingMessage, res: ServerResponse, url: U
   // The length said is the listing's: a file that changes while it is sent is cut there, or the answer ends short.
   try {
     let sent = 0;
-    for (let chunk = first; ; chunk = await workspace.read(rel, { offset: start + sent, length: Math.min(SEND_CHUNK, length - sent) })) {
+    for (let chunk = first; ; chunk = await next(sent)) {
       if (res.destroyed) return;
       if (chunk.length === 0) break;
       if (!res.write(chunk)) await drained(res);
@@ -568,6 +576,8 @@ export async function sendFile(req: IncomingMessage, res: ServerResponse, url: U
   } catch {
     // Mid-answer there is no status left to give: the answer ends, short of its length, which the client sees.
     return void res.destroy();
+  } finally {
+    await stream?.return(undefined);
   }
   res.end();
 }
