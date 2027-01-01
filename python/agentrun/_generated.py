@@ -11238,6 +11238,7 @@ class RunCreateInline(_RunCreateInlineRequired, total=False):
     hold: bool
     hold_minutes: int
     run_id: str
+    one_file_system: Literal["workspace"]
     tool_quotas: list[RunCreateInlineToolQuotasItem]
     tool_settings: dict[str, RunCreateInlineToolSettingsValue]
     pane: Literal["codex"]
@@ -12091,6 +12092,7 @@ class RunCreate(_RunCreateRequired, total=False):
     hold: bool
     hold_minutes: int
     run_id: str
+    one_file_system: Literal["workspace"]
     tool_quotas: list[RunCreateToolQuotasItem]
     tool_settings: dict[str, RunCreateToolSettingsValue]
     pane: Literal["codex"]
@@ -12964,6 +12966,7 @@ class Features(_FeaturesRequired, total=False):
     subagents: FeaturesSubagents
     caller_run_id: bool
     lost_turns: bool
+    whole_disk: bool
     workspace_disk_learns: bool
     run_learning: bool
     browser_live: FeaturesBrowserLive

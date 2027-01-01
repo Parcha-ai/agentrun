@@ -1,7 +1,8 @@
 // Which runs somebody outside the workspace reaches. Such a run is never given the whole disk (run-places.ts Mounts),
-// which holds every agent's folder: runs-over-store.ts asks this where a start would give it.
-import type { RunLaunch } from "../run-launch.js";
-import type { TriggerRow } from "../store/store.js";
+// which holds every agent's folder: runs-over-store.ts asks this where a start would give it, and triggers.ts and
+// runner/wake-rows.ts where a wake or a message would reach a run that has it.
+import { readLaunchBody, type RunLaunch } from "../run-launch.js";
+import { type Store, StoreLaunchMissing, type TriggerRow } from "../store/store.js";
 import { teamWakeId } from "../team-workers.js";
 
 /** The one trigger source only the workspace fires: its clock. Any other counts as one somebody outside the workspace may
@@ -24,4 +25,11 @@ export function openToOutsiders(launch: Pick<RunLaunch, "trigger" | "hostScope">
   if (launch.trigger && !triggers.some((row) => row.id === launch.trigger!.id)) return true;
   // One outside source opens every run of the agent: they all write the folder this run reads.
   return triggers.some((row) => !INSIDE_SOURCES.has((row.source as { readonly kind?: unknown } | null)?.kind) && !isTeamWake(row));
+}
+
+/** Whether run `runId` has the workspace's whole disk: its launch says so. A launch the store can't give just now is
+ *  thrown, never read as a no. */
+export async function hasWholeDisk(store: Pick<Store, "runs">, runId: string): Promise<boolean> {
+  const row = await store.runs.launch(runId).catch((error: unknown) => (error instanceof StoreLaunchMissing ? undefined : Promise.reject(error)));
+  return row !== undefined && readLaunchBody(row.body)?.oneFileSystem === "workspace";
 }

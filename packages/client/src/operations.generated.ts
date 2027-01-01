@@ -1679,6 +1679,7 @@ export type RunCreateInline = {
   hold?: boolean;
   hold_minutes?: number;
   run_id?: string;
+  one_file_system?: "workspace";
   tool_quotas?: Array<{
     tools: Array<string>;
     writes?: boolean;
@@ -1910,6 +1911,7 @@ export type RunCreate = {
   hold?: boolean;
   hold_minutes?: number;
   run_id?: string;
+  one_file_system?: "workspace";
   tool_quotas?: Array<{
     tools: Array<string>;
     writes?: boolean;
@@ -2468,6 +2470,7 @@ export type Features = {
   };
   caller_run_id?: boolean;
   lost_turns?: boolean;
+  whole_disk?: boolean;
   workspace_disk_learns?: boolean;
   run_learning?: boolean;
   browser_live?: {

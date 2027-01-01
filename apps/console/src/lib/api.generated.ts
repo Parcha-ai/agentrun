@@ -942,6 +942,7 @@ export interface components {
     };
     caller_run_id?: boolean;
     lost_turns?: boolean;
+    whole_disk?: boolean;
     workspace_disk_learns?: boolean;
     run_learning?: boolean;
     browser_live?: {
@@ -1912,6 +1913,7 @@ export interface components {
     hold?: boolean;
     hold_minutes?: number;
     run_id?: string;
+    one_file_system?: "workspace";
     tool_quotas?: {
       tools: string[];
       writes?: boolean;
@@ -2012,6 +2014,7 @@ export interface components {
     hold?: boolean;
     hold_minutes?: number;
     run_id?: string;
+    one_file_system?: "workspace";
     tool_quotas?: {
       tools: string[];
       writes?: boolean;

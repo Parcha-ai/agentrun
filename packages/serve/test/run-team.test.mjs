@@ -913,6 +913,21 @@ test("a worker works on its agent's one folder as its lead does, whatever the se
   }
 });
 
+test("a worker of a lead whose launch can't say what it mounts has its agent's folder alone, and its read says so", { timeout: 300_000 }, async (t) => {
+  const one = await teamed(t, { env: { AGENTRUN_ONE_FILE_SYSTEM: "0" } });
+  const db = await raw(onPostgres ? `pg:${process.env.AGENTRUN_STORE_SCHEMA}` : join(one.dir, "agents", "store.sqlite"));
+  try {
+    const { body } = await db.get("SELECT body FROM run_launch WHERE run_id = ?", one.lead);
+    const launch = { ...(typeof body === "string" ? JSON.parse(body) : body), one_file_system: "from-a-later-version" };
+    assert.equal((await db.run("UPDATE run_launch SET body = ? WHERE run_id = ?", JSON.stringify(launch), one.lead)).changes, 1);
+  } finally {
+    await db.close();
+  }
+  const worker = await one.worker("a");
+  assert.equal(readLaunchBody((await one.store().runs.launch(worker)).body).oneFileSystem, "agent");
+  assert.equal((await one.api("GET", `/runs/${worker}`)).body.one_file_system, "agent");
+});
+
 test("a person's stop of the lead ends its open workers and its waiting start, a restart too", { timeout: 300_000 }, async (t) => {
   const one = await teamed(t);
   const hold = join(one.dir, "never");

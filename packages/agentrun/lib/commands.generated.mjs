@@ -4380,6 +4380,15 @@ export const COMMANDS = [
         "description": "The id the run is made under, the caller's own: a UUIDv7 in lowercase hex, so a host that queues runs names the id before the launch and reads the run by it after. Its time may be any time in the past and at most 5 minutes after this server's clock; anything else is 422 `input_invalid` at `run_id`, nothing made. An id a run already has is 409 `run_exists`, nothing made, unless the same `Idempotency-Key` and body ask again, which replays the first create; the same key with another `run_id` is 409 `idempotency_mismatch`. The id is reserved before anything is prepared under it: a create asking for it while another is still making its run is 409 `idempotency_in_progress` (retryable) under that create's key and body, else as above. Run ids are the server's, not a workspace's: `run_exists` tells a tenant that some workspace has the id. Never on a run for a trigger firing (`trigger_firing`). Absent: the server mints one. `capabilities.features.caller_run_id` says a server takes it."
       },
       {
+        "name": "one_file_system",
+        "type": "string",
+        "enum": [
+          "workspace"
+        ],
+        "required": false,
+        "description": "`workspace`: the run asks for the workspace's whole disk, every agent's folder on it. Taken from a server token alone, also one sent for a person (`AgentRun-Caller`): any other credential is 403 `forbidden` with `details.reason` `server_token_only`. Absent: the run is never given the whole disk, its agent's folder at most. A run that somebody outside the workspace can start or wake (a `host_scope` run, or an agent with a trigger that is not a clock's), or whose agent's triggers can't be read, is never given it either: it starts all the same, and its read says `one_file_system` `agent`, or nothing where it works in a folder of its own. Any other start with it is 422 `input_invalid` at `one_file_system`, naming the computer that can't mount the disk, while `capabilities.features.whole_disk` is false."
+      },
+      {
         "name": "pane",
         "type": "string",
         "enum": [
@@ -5422,6 +5431,15 @@ export const COMMANDS = [
         "type": "string",
         "required": false,
         "description": "The id the run is made under, the caller's own: a UUIDv7 in lowercase hex, so a host that queues runs names the id before the launch and reads the run by it after. Its time may be any time in the past and at most 5 minutes after this server's clock; anything else is 422 `input_invalid` at `run_id`, nothing made. An id a run already has is 409 `run_exists`, nothing made, unless the same `Idempotency-Key` and body ask again, which replays the first create; the same key with another `run_id` is 409 `idempotency_mismatch`. The id is reserved before anything is prepared under it: a create asking for it while another is still making its run is 409 `idempotency_in_progress` (retryable) under that create's key and body, else as above. Run ids are the server's, not a workspace's: `run_exists` tells a tenant that some workspace has the id. Never on a run for a trigger firing (`trigger_firing`). Absent: the server mints one. `capabilities.features.caller_run_id` says a server takes it."
+      },
+      {
+        "name": "one_file_system",
+        "type": "string",
+        "enum": [
+          "workspace"
+        ],
+        "required": false,
+        "description": "`workspace`: the run asks for the workspace's whole disk, every agent's folder on it. Taken from a server token alone, also one sent for a person (`AgentRun-Caller`): any other credential is 403 `forbidden` with `details.reason` `server_token_only`. Absent: the run is never given the whole disk, its agent's folder at most. A run that somebody outside the workspace can start or wake (a `host_scope` run, or an agent with a trigger that is not a clock's), or whose agent's triggers can't be read, is never given it either: it starts all the same, and its read says `one_file_system` `agent`, or nothing where it works in a folder of its own. Any other start with it is 422 `input_invalid` at `one_file_system`, naming the computer that can't mount the disk, while `capabilities.features.whole_disk` is false."
       },
       {
         "name": "pane",

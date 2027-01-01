@@ -198,6 +198,11 @@ export function runCreateRoutes<Handed extends Parameters<typeof handedSecretVal
     if (isObject(body) && body.egress !== undefined && !byServerToken(req)) {
       throw new ApiError("forbidden", `Only a server token can set egress: "${RUN_EGRESS_OPEN}" opens the run's computer to the public internet.`, { details: { reason: EGRESS_SERVER_ONLY, field: "egress" } });
     }
+    // The workspace's whole disk holds every agent's folder (RunCreate `one_file_system`): the server's own token alone
+    // asks for it, also for a person it names.
+    if (isObject(body) && body.one_file_system !== undefined && !byServerToken(req)) {
+      throw new ApiError("forbidden", `Only a server token can set one_file_system: "workspace" gives a run the whole workspace's disk, every agent's files on it. Send the start without one_file_system.`, { details: { reason: "server_token_only", field: "one_file_system" } });
+    }
     // A computer that exists already (RunCreate `computer`, existing-computer-start.ts): this server reaches it with its
     // own key at its provider, so only a token its operator lists names one.
     if (isObject(body) && body.computer !== undefined) {
