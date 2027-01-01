@@ -328,6 +328,8 @@ export const TURN_OVER = Symbol("a turn is over in pi's record");
 /** The run lost to its runner as an entry like `words` is written to its journal; with none, as pi's own record says that a
  *  task of its turn is to end. The claim it had. `next`: lost by the claim after the one it has now. */
 export const lostAt = async (talk, words, { next = false } = {}) => {
+  // At rest it reads parked a moment before its runner lets go of it, which is a step of its epoch too.
+  if (next) await until(async () => !(await talk.server.store.runs.get(talk.id)).runner, "the run with no runner");
   const { epoch } = await talk.server.store.runs.get(talk.id);
   const db = await storeOf(talk.server.data);
   const [event, when] = words === undefined ? ["UPDATE ON pi_tasks", "NEW.abort_requested = 1"]
