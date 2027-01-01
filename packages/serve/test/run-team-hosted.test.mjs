@@ -1608,6 +1608,30 @@ async function bring(at, { trigger_id, firing_id, input }) {
   await follow(at.api, at.lead, ["completed"], { deadlineMs: 60_000 });
 }
 
+test("deleting a webhook after it messages the lead leaves a lost worker end for the next wake", { timeout: 300_000 }, async (t) => {
+  const at = await leading(t, ["a", "b"], { workspace: false, leadCap: 10 });
+  const made = await at.api("POST", "/triggers", { name: "ping", source: { kind: "webhook" }, target: { kind: "message_run", run_id: at.lead, input: { content: "A ping came." } } });
+  assert.equal(made.status, 201);
+  const { id } = made.body;
+  at.host.news = DOWN;
+  await at.end("a");
+  await lost(at, 1);
+  // A webhook can steer a working lead. Keep it at work without reading its workers.
+  const turn = gate(t, at, "turn");
+  await write(at, at.lead, `Calls ${JSON.stringify([["wake", { action: "list" }]])}\nHold until ${turn.file}.`);
+  await follow(at.api, at.lead, ["working"], { deadlineMs: 60_000 });
+  assert.ok((await at.api("POST", `/triggers/${id}/fire`, undefined, { "idempotency-key": "ping" })).status < 300);
+  await Promise.all(at.host.asks);
+  assert.ok(at.host.taken.some(([kind, status]) => kind === "message" && status === 202));
+  await turn.open();
+  await follow(at.api, at.lead, ["completed"], { deadlineMs: 60_000 });
+  assert.ok((await at.api("DELETE", `/triggers/${id}`)).status < 300);
+  assert.equal(await at.store.triggers.get(id), undefined);
+  at.host.news = undefined;
+  await at.end("b");
+  assertEnds(await brought(at, at.runs.b), Object.values(at.runs));
+});
+
 test("removing the lead's repeating wake leaves the five lost ends it told out of the next worker's news", { timeout: 400_000 }, async (t) => {
   const at = await leading(t, ["k"]);
   await loseFive(at);

@@ -7,7 +7,7 @@ import { originOf } from "./timeline/index.js";
 import type { Json } from "./validate.js";
 import type { RunCut } from "./run-cut.js";
 import { redacted } from "./key-refusal.js";
-import { AGENT_ARCHIVED, lastOf, OFF_BY_PERSON, offReason, REMOVED_BY_PERSON, RUN_STOPPED, WAKE_AGENT_ARCHIVED, WAKE_ARCHIVED, WAKE_CANCELLED, WAKE_KEPT_TOO_LONG, WAKE_MOVED, WAKE_REMOVED, WAKE_TURNED_OFF, WAKE_UNHEARD, wakeEndedAt, wakeOf, WAKES_SPENT_KEPT, wakeToldWith, WAKE_WAITS_OVER } from "./run-wakes.js";
+import { AGENT_ARCHIVED, lastOf, OFF_BY_PERSON, offReason, REMOVED_BY_PERSON, RUN_STOPPED, WAKE_AGENT_ARCHIVED, WAKE_ARCHIVED, WAKE_CANCELLED, WAKE_KEPT_TOO_LONG, WAKE_MOVED, WAKE_REMOVED, WAKE_TURNED_OFF, WAKE_UNHEARD, WAKE_WORDS, wakeEndedAt, wakeOf, WAKES_SPENT_KEPT, wakeToldWith, WAKE_WAITS_OVER } from "./run-wakes.js";
 import { hostKeptUntil, WAKE_UNDELIVERED, wakeEnds } from "./run-wakes-host.js";
 import type { Store } from "./store/index.js";
 import { type FiringRow, TOLD_AT_NEXT_OPENING, type TriggerRow } from "./store/store.js";
@@ -210,20 +210,20 @@ export const overAt = ({ attrs, at }: FiringRow): number => { const over = (attr
 /** When the last message was written to run `runId`, a person's or a wake's; 0 for none. */
 const lastSaid = (commands: Awaited<ReturnType<Store["commands"]>>): number =>
   commands.reduce((last, one) => (typeof (one.body as { message_id?: unknown } | null)?.message_id === "string" && one.refused === null ? Math.max(last, one.createdAt) : last), 0);
-/** The last message from a wake of this run. A run can remove a wake after it told the ends, so only a
- *  trigger that still stands and isn't one of its wakes rules out a trigger message. */
+/** The last message from a wake of this run. When the run has removed the wake, its message still
+ *  opens with the server's own words (routes/run-commands.ts endWoken). */
 export async function lastWakeAt(store: Pick<Store, "commands" | "triggers">, runId: string, wakes: ReadonlyMap<string, unknown>): Promise<number> {
-  const others = new Set<string>();
   let last = 0;
   for (const command of (await store.commands(runId, 0)).reverse()) {
     if (command.refused !== null || command.createdAt <= last) continue;
-    const body = command.body as { message_id?: unknown; origin?: unknown } | null;
+    const body = command.body as { message_id?: unknown; origin?: unknown; text?: unknown } | null;
     if (typeof body?.message_id !== "string") continue;
     const origin = originOf(body.origin);
-    if (origin?.kind !== "trigger" || others.has(origin.trigger_id)) continue;
-    if (!wakes.has(origin.trigger_id) && await store.triggers.get(origin.trigger_id)) {
-      others.add(origin.trigger_id);
-      continue;
+    if (origin?.kind !== "trigger") continue;
+    if (!wakes.has(origin.trigger_id)) {
+      if (origin.owner || !["schedule", "github", "connection", "run"].includes(origin.source)) continue;
+      if (typeof body.text !== "string" || !body.text.startsWith(WAKE_WORDS)) continue;
+      if (await store.triggers.get(origin.trigger_id)) continue;
     }
     last = command.createdAt;
   }
