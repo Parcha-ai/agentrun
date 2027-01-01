@@ -380,7 +380,7 @@ export function workflowSpecOf(deps: WorkflowSpecDeps): (claim: WorkflowClaim, r
     // its start handed, for the run's life.
     const runKey = await claimModelKey({ store: deps.store, sealKey: deps.sealKey, env: deps.env ?? process.env }, claim.runId);
     if (keyedAtClaim(runKey)) withoutModelKeys(claimedEnv);
-    if (runKey) holdRunKey(redact, runKey);
+    if (runKey) holdRunKey(redact, runKey, claim.runId);
     // Jev on the gateway route runs on this key alone (claim-secrets.ts layJevRunKey), never the server's.
     layJevRunKey(claimedEnv, runKey);
     const providerOf = deps.providerOf ?? routeProviderOf(claimModelEnv(deps.env ?? process.env, [claimedEnv], runKey, claim));

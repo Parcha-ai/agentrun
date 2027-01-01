@@ -464,18 +464,21 @@ export async function claimModelKey(deps: { readonly store: { readonly runs: Run
 
 /** A claim's model gateway for its MCP (mcp-claim.ts McpClaimOptions.modelGateway), for a gateway server: the gateway's
  *  base as this runner names it (runGatewayBase) and a reader of the run's own model key for it (claimModelKey: never the
- *  server's key, and none for a run that holds none), read again at the claim's fresh(). None where the claim grants no MCP
- *  tool, the runner names no gateway, or holds no seal key (a run's own process: its runner makes the claim's MCP). */
-export async function claimMcpGateway(deps: { readonly store: { readonly runs: RunModelKeyReader }; readonly sealKey: Buffer | undefined; readonly env?: NodeJS.ProcessEnv }, runId: string, grants: readonly string[]): Promise<{ modelGateway?: { readonly base: string; key(): string | undefined; fresh?(): Promise<void> } }> {
+ *  server's key, and none for a run that holds none), carried by `redact` before it is sent (holdRunKey) and read again at
+ *  the claim's fresh(). None where the claim grants no MCP tool, the runner names no gateway, or holds no seal key (a run's
+ *  own process: its runner makes the claim's MCP). */
+export async function claimMcpGateway(deps: { readonly store: { readonly runs: RunModelKeyReader }; readonly sealKey: Buffer | undefined; readonly env?: NodeJS.ProcessEnv; readonly redact: HeldRedact }, runId: string, grants: readonly string[]): Promise<{ modelGateway?: { readonly base: string; key(): string | undefined; fresh?(): Promise<void> } }> {
   const base = runGatewayBase(deps.env ?? {});
   if (base === undefined || !deps.sealKey || !grants.some((grant) => grant.startsWith("mcp:"))) return {};
   const runKey = await claimModelKey(deps, runId);
+  if (runKey) holdRunKey(deps.redact, runKey, runId);
   return { modelGateway: runKey ? { base, key: () => runKey.key(), fresh: () => runKey.fresh() } : { base, key: () => undefined } };
 }
 
-/** The run's own model key held by `redact` (one of the run's redactors), the key now and each one a message hands it. */
-export function holdRunKey(redact: HeldRedact, runKey: ClaimModelKey): void {
-  runKey.watch((key) => redact.hold([key]));
+/** The run's own model key carried by `redact` (one of run `runId`'s redactors) as its tool keys are (HeldRedact.carry), the
+ *  key now and each one a message hands it. */
+export function holdRunKey(redact: HeldRedact, runKey: ClaimModelKey, runId: string): void {
+  runKey.watch((key) => redact.carry(runId, [key]));
 }
 
 /** `env`, a claim's environment, with the run's own model key for Jev on the gateway route (decisions.ts jevRoute of

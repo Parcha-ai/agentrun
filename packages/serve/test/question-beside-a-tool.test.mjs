@@ -186,8 +186,8 @@ test("a failed removal reports the late file after later cleanups run", async (t
  *  lost as the first call's end is kept. `beside`: how long a call beside the question may keep its turn waiting.
  *  `stopped`: the first write (with `approval` the first read) goes on until its turn is stopped, and ends well a moment later; the run's terminal is attached
  *  while `here.now`. `unread`: a kind of entry the first runner's reads leave out. `oldEnd`: the first
- *  runner writes the run's end as an earlier version does. `first`: a message sent before the first answer comes. */
-async function open(t, harness, round, { approval = false, cap = false, lose = false, hang = false, paid = false, then, origin, held: waitsFor, older = false, stopped = false, beside, settleMs, parkSiblingsMs, copied, unread, oldEnd = false, first } = {}) {
+ *  runner writes the run's end as an earlier version does. */
+async function open(t, harness, round, { approval = false, cap = false, lose = false, hang = false, paid = false, then, origin, held: waitsFor, older = false, stopped = false, beside, settleMs, parkSiblingsMs, copied, unread, oldEnd = false } = {}) {
   const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "question-beside-"));
   const opened = await stores({ runners: 2, t });
   const { server } = opened;
@@ -347,7 +347,6 @@ async function open(t, harness, round, { approval = false, cap = false, lose = f
     return row;
   };
   await until(() => llm.seen.length >= 1, "the first request");
-  if (first) await command("steer", { text: first, message_id: "m-0" });
   llm.go();
   return {
     ran, here,
@@ -688,9 +687,17 @@ for (const harness of Object.keys(PROGRAMS)) describe(`${harness}: a question be
     assert.ok(took < 6_000, `stopped ${took} ms after it was asked for`);
   });
 
-  // The stop comes before the next runner has read any row, so no turn has the answer. `first`: a message sent before the question.
-  for (const first of [undefined, SECOND]) test(`answered, then stopped before the answer reached the turn${first ? ", a message sent before the question" : ""}: the answer is not used, ${first ? "the message is the next turn" : "the run stays stopped"}`, { timeout: 120_000 }, async (t) => {
-    const run = await open(t, harness, ["ask-1", "write-1"], { lose: true, hang: true, first });
+  // The stop comes before the next runner has read any row, so no turn has the answer.
+  for (const first of [undefined, SECOND]) test(`answered, then stopped before the answer reached the turn${first ? ", a message sent while the question is held" : ""}: the answer is not used, ${first ? "the message is the next turn" : "the run stays stopped"}`, { timeout: 120_000 }, async (t) => {
+    const name = first ? `ask-stop-${harness}` : "ask-1";
+    const ask = first && late(name);
+    if (ask) t.after(ask.end);
+    const run = await open(t, harness, [name, "write-1"], { lose: true, hang: true });
+    if (ask) {
+      await until(ask.begun, "the question begun");
+      await run.answerWhileRunning("m-0", { text: first });
+      ask.end();
+    }
     await until(async () => run.hung.length > 0 && (await run.timeline()).some((one) => one.kind === "tool_result" && one.tool_name === "ask_person"), "the question asked, the other call running");
     await run.answerWhileRunning();
     await run.loseRunner(() => run.command("stop", {}));
