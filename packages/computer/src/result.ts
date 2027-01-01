@@ -145,7 +145,7 @@ export interface ComputerError {
 	 * whether a path is of what it left out or holds some of it, `leftEntries` how many are, `found` says it left out more than the sync before.
 	 * `unkept`: entries left out whatever the caps, `left` and `found` as with a cap (code refused where nothing is over one).
 	 */
-	readonly unsaved?: { readonly paths: readonly string[]; readonly left?: (path: string) => boolean; readonly leftEntries?: number; readonly unkept?: Unkept; readonly found?: true; readonly links?: true };
+	readonly unsaved?: { readonly paths: readonly string[]; readonly left?: (path: string) => boolean; readonly leftEntries?: number; readonly packedNames?: string; readonly unkept?: Unkept; readonly found?: true; readonly links?: true };
 	/** With a sync some of whose changes did not land: the first of them, each its path and why. With `keepAnswer` and none named, why the sync failed. A program's own text. */
 	readonly unlanded?: readonly string[];
 	/** The folder's last sync, made once more, still passed over what a folder holds: files in it may be missing. */

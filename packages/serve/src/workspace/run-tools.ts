@@ -857,7 +857,7 @@ export async function runTools(workspace: Workspace, computer: RunComputer | und
   const seconds = options.commandSeconds;
   const run = await runHands(workspace, computer, options);
   // grep searches the run's folder on its disk, so a run that works in another folder has none: bash searches there.
-  const grep = run.machine === undefined && run.places === undefined && grepOn(options.mode, options.noExec, options.agentless);
+  const grep = !mountedIn(computer)?.check.packed && run.machine === undefined && run.places === undefined && grepOn(options.mode, options.noExec, options.agentless);
   const registryOptions = {
     maxExecS: run.maxExecS, shell: run.shell, grep, kinds: run.kinds, groups: run.groups, executors: run.executors,
     ...(run.machine && { folders: { work: run.machine.folder, files: run.machine.files } }),

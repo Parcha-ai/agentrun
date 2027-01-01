@@ -413,8 +413,8 @@ export function downloadingConnection(
 	const pullCall = async <M extends DaemonMethod>(method: M, params: DaemonMethods[M]["params"], options?: { signal?: AbortSignal }): Promise<Result<DaemonMethods[M]["result"]>> => {
 		if (method === "tar.pull.begin") {
 			const begun = await client.call(method, params, options);
-			const { path } = params as TarPullBeginParams;
-			if (begun.ok && !closed && path.startsWith("/") && !cleaned(path).startsWith("/proc/")) {
+			const { path, only, skipUnreadable } = params as TarPullBeginParams;
+			if (!only && !skipUnreadable && begun.ok && !closed && path.startsWith("/") && !cleaned(path).startsWith("/proc/")) {
 				trees.set((begun.value as TarPullBeginResult).id, { path: cleaned(path), stop: new AbortController(), turn: Promise.resolve(), begun: 0, k: 0, left: new Uint8Array(), last: false });
 			}
 			return begun;

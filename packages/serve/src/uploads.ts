@@ -80,6 +80,10 @@ export type FileUploadAnswer = { file: UploadedFile; upload: { method: "PUT"; ur
  *  matched on (its path, type, length and hash), `commit` makes it, ready, and `discard` drops the bytes of one not made. */
 export type Received = { fingerprint: Json; commit(making?: Making): Promise<FileUploadAnswer>; discard(): Promise<void> };
 
+/** A body taken to a private temp file (Uploads.spool): where it is, its length and hash, and `discard`, which removes it
+ *  when it is not moved into a file. */
+export type Spooled = { temp: string; size: number; sha256: string; discard(): Promise<void> };
+
 /** The contract's File: `pending` until its bytes arrive, then `ready`, its `sha256` the bytes' own. */
 export type UploadedFile = {
   file_id: string;
@@ -261,13 +265,10 @@ export class Uploads {
     return answerOf(file);
   }
 
-  /** POST /v2/files?path=...: the body is the file's bytes, whatever its type but a multipart form (415, with the call
-   *  that works). The query takes `path`, and `content_type` and `sha256` when given; the length is the body's and the hash
-   *  its own. The type is `content_type`, else the request's when it names one (not octet-stream, not curl's form type),
-   *  else the path's extension's, else octet-stream. The bytes stream to a dot-named file of their own under the root,
-   *  never held whole; over MAX_UPLOAD_BYTES is 413, a `sha256` they do not have 422. Nothing is made until `commit`. */
-  async take(query: URLSearchParams, requestType: string | undefined, body: AsyncIterable<Buffer>): Promise<Received> {
-    const { path, sha, contentType } = sentInOneCall(query, requestType, (path) => this.problemOf(path));
+  /** `body` taken to a dot-named temp file of its own under the root (0600), never held whole, its bytes counted and hashed
+   *  as they come; over MAX_UPLOAD_BYTES is 413. Removed in every way out but the answer, whose caller discards it; one a
+   *  stopped server left, the start's sweep removes. `durable`: on the disk of this machine before it answers. */
+  async spool(body: AsyncIterable<Buffer>, { durable = false }: { durable?: boolean } = {}): Promise<Spooled> {
     await mkdir(this.root, { recursive: true, mode: 0o700 });
     const temp = tempOf(join(this.root, ".incoming"));
     const handle = await open(temp, "wx", 0o600);
@@ -281,42 +282,55 @@ export class Uploads {
         if (size <= MAX_UPLOAD_BYTES) await writeAll(handle, chunk);
       }
       if (size > MAX_UPLOAD_BYTES) throw new ApiError("payload_too_large", `the body is over ${MAX_UPLOAD_BYTES} bytes, this server's largest upload`, { details: { limit: "max_upload_bytes" } });
-      const sha256 = hash.digest("hex");
-      if (sha !== null && sha !== sha256) throw invalid([{ field: "sha256", reason: "invalid", message: `The body's SHA-256 is ${sha256}; the query names ${sha}.` }]);
-      await handle.sync();
+      if (durable) await handle.sync();
       await handle.close();
-      const fingerprint: Json = { sent_in_one_call: true, path, content_type: contentType, size_bytes: size, sha256 };
-      let made = false;
-      return {
-        fingerprint,
-        commit: async (making) => {
-          const there = making?.again ? await this.get(making.id) : null;
-          if (there) return this.answer(there);
-          const now = Date.now();
-          const file: UploadedFile = { file_id: making?.id ?? uuidv7(now), path, size_bytes: size, content_type: contentType, sha256, status: "ready", created_at: new Date(now).toISOString(), expires_at: null };
-          const dir = join(this.root, file.file_id);
-          await mkdir(dir, { recursive: true, mode: 0o700 });
-          try {
-            await rename(temp, join(dir, BYTES));
-            made = true;
-            await uploadTestHooks.beforeRecord?.(dir);
-            await writeDurable(join(dir, RECORD), recordText(file, workspaceNow()));
-          } catch (error) {
-            // No record, no file: its folder and bytes go too, so nothing is left that the API cannot list or delete.
-            await rm(dir, { recursive: true, force: true }).catch(() => undefined);
-            throw error;
-          }
-          return this.answer(file);
-        },
-        discard: async () => {
-          if (!made) await unlink(temp).catch(() => undefined);
-        },
-      };
+      return { temp, size, sha256: hash.digest("hex"), discard: () => unlink(temp).catch(() => undefined) };
     } catch (error) {
       await handle.close().catch(() => undefined);
       await unlink(temp).catch(() => undefined);
       throw error;
     }
+  }
+
+  /** POST /v2/files?path=...: the body is the file's bytes, whatever its type but a multipart form (415, with the call
+   *  that works). The query takes `path`, and `content_type` and `sha256` when given; the length is the body's and the hash
+   *  its own. The type is `content_type`, else the request's when it names one (not octet-stream, not curl's form type),
+   *  else the path's extension's, else octet-stream. The bytes are spooled; over MAX_UPLOAD_BYTES is 413, a `sha256` they
+   *  do not have 422. Nothing is made until `commit`. */
+  async take(query: URLSearchParams, requestType: string | undefined, body: AsyncIterable<Buffer>): Promise<Received> {
+    const { path, sha, contentType } = sentInOneCall(query, requestType, (path) => this.problemOf(path));
+    const { temp, size, sha256, discard } = await this.spool(body, { durable: true });
+    if (sha !== null && sha !== sha256) {
+      await discard();
+      throw invalid([{ field: "sha256", reason: "invalid", message: `The body's SHA-256 is ${sha256}; the query names ${sha}.` }]);
+    }
+    const fingerprint: Json = { sent_in_one_call: true, path, content_type: contentType, size_bytes: size, sha256 };
+    let made = false;
+    return {
+      fingerprint,
+      commit: async (making) => {
+        const there = making?.again ? await this.get(making.id) : null;
+        if (there) return this.answer(there);
+        const now = Date.now();
+        const file: UploadedFile = { file_id: making?.id ?? uuidv7(now), path, size_bytes: size, content_type: contentType, sha256, status: "ready", created_at: new Date(now).toISOString(), expires_at: null };
+        const dir = join(this.root, file.file_id);
+        await mkdir(dir, { recursive: true, mode: 0o700 });
+        try {
+          await rename(temp, join(dir, BYTES));
+          made = true;
+          await uploadTestHooks.beforeRecord?.(dir);
+          await writeDurable(join(dir, RECORD), recordText(file, workspaceNow()));
+        } catch (error) {
+          // No record, no file: its folder and bytes go too, so nothing is left that the API cannot list or delete.
+          await rm(dir, { recursive: true, force: true }).catch(() => undefined);
+          throw error;
+        }
+        return this.answer(file);
+      },
+      discard: async () => {
+        if (!made) await discard();
+      },
+    };
   }
 
   /** POST /v2/files: the body checked as the contract's FileCreate, then a pending file; with where to send its bytes. */

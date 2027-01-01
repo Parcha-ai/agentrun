@@ -86,6 +86,7 @@ public struct FileStat: Sendable, Codable, Equatable {
 	public var size: Int
 	public var mode: Int
 	public var mtimeMs: Int
+	public var ctimeMs: Double? // the Linux daemon's; not sent here
 	public var uid: Int
 	public var gid: Int
 	public var target: String?
@@ -102,6 +103,7 @@ public struct FileEntry: Sendable, Codable, Equatable {
 	public var size: Int
 	public var mode: Int
 	public var mtimeMs: Int
+	public var ctimeMs: Double? // the Linux daemon's; not sent here
 	public var uid: Int
 	public var gid: Int
 	public var target: String?
@@ -112,6 +114,7 @@ public struct FileEntry: Sendable, Codable, Equatable {
 		size = stat.size
 		mode = stat.mode
 		mtimeMs = stat.mtimeMs
+		ctimeMs = stat.ctimeMs
 		uid = stat.uid
 		gid = stat.gid
 		target = stat.target
@@ -150,6 +153,7 @@ public struct FilesRemoveParams: Sendable, Codable, Equatable {
 
 public struct TarPathParams: Sendable, Codable, Equatable {
 	public var path: String
+	public var only: [String]?, skipUnreadable: Bool? // the Linux daemon's pull; refused here
 }
 
 public struct TarIDResult: Sendable, Codable, Equatable {

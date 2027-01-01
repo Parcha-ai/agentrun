@@ -60,7 +60,7 @@ import { newestRootEntryOf } from "./runner/journal-reader.js";
 import { type EndData, KINDS, TURN_FIGURE_FIELD } from "./runner/journal-kinds.js";
 import { sleeps, wakeStands } from "./runner/wake-rows.js";
 import { type RunNotice, stopMarkerOf } from "./webhooks.js";
-import { fromAgent, LEAD, LEAD_PAUSED, startRowId, type Team, TEAM_STOPPED, teamOf, WorkerLimitsRefused, WORKER_STOPPED } from "./team.js";
+import { teamMessageContent, LEAD, LEAD_PAUSED, startRowId, type Team, TEAM_STOPPED, teamOf, WorkerLimitsRefused, WORKER_STOPPED } from "./team.js";
 import { workerOf } from "./team-proof.js";
 import { anyOpen, endsShown, lostEnds, onlyWaiting, teamWake, teamWakeGoesOn, teamWakeId, waitingWorkers, type Waiting, waitOf } from "./team-workers.js";
 import { WAITS_ON_A_PERSON } from "./runs-over-store.js";
@@ -3399,7 +3399,7 @@ export class Triggers {
     // A lead's task as it is, no line of a schedule's; a message marked as another agent's.
     const team = teamOf(trigger.target);
     if (team && trigger.target.kind === "start_run") return trigger.target.input;
-    if (team) return { content: `${fromAgent(team.from ?? LEAD)}\n\n${(trigger.target.input as { content: string }).content}` };
+    if (team) return { content: teamMessageContent(team.from ?? LEAD, (trigger.target.input as { content: string }).content) };
     return firedInput(this.adapters, trigger, firing, reply);
   }
 }

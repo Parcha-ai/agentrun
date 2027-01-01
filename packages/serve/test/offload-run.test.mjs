@@ -657,6 +657,42 @@ function keptWorld(t) {
   return one;
 }
 
+const printSize = "printenv AGENTRUN_CPUS AGENTRUN_MEMORY_MB OMP_NUM_THREADS";
+
+test("a command reads the requested processors, memory and thread count", async t => {
+  const sizes = [];
+  for (const size of [4, 8, 16]) {
+    const result = await world(t).run({ size, command: printSize });
+    sizes.push(result.text.split("\n").slice(-3));
+  }
+  assert.deepEqual(sizes, [["4", "16384", "4"], ["8", "32768", "8"], ["16", "65536", "16"]]);
+});
+
+test("a program reads the thread count its command sets", async t => {
+  const result = await world(t).run({ command: "OMP_NUM_THREADS=2 printenv OMP_NUM_THREADS" });
+  assert.match(result.text, /\n2$/);
+});
+
+test("a command on a kept computer reads its processors, memory and thread count", async t => {
+  const result = await keptWorld(t).run({ keep, command: printSize });
+  assert.match(result.text, /\n2\n4096\n2$/);
+});
+
+test("helper calls get no size variables and no call sets NODE_OPTIONS", async t => {
+  const one = world(t);
+  const command = "echo done > out";
+  const result = await one.run({ command, files: ["out"] });
+  assert.match(result.text, /Exit code 0/);
+  for (const [method, { argv, env = {} }] of one.second.calls) {
+    assert.equal(env.NODE_OPTIONS, undefined, method);
+    if (method !== "process.start" || argv.at(-1) !== command) {
+      for (const name of ["AGENTRUN_CPUS", "AGENTRUN_MEMORY_MB", "OMP_NUM_THREADS"]) {
+        assert.equal(env[name], undefined, method);
+      }
+    }
+  }
+});
+
 test("a later command refreshes tracked files and leaves generated folders", async t => {
   const one = keptWorld(t);
   assert.match((await one.run({ keep, command: "mkdir node_modules; touch node_modules/kept" })).text, /Exit code 0/);
@@ -741,7 +777,12 @@ for (const kind of ["docker", "modal"]) {
     let opens = 0;
     provider.port = async () => { opens++; throw Error(); };
     provider.create = async (...args) => {
-      const result = await create(...args);
+      let result = await create(...args);
+      // A changed recipe has no published image until its release: a published one stands in.
+      if (!result.ok) t.diagnostic(result.error.message);
+      if (!result.ok && /manifest unknown|manifest for .* not found|not found: manifest|failed to resolve reference .*: not found/i.test(result.error.message)) {
+        result = await create({ ...args[0], image: "ghcr.io/parcha-ai/agentrun-box-dev:v0.1.0-beta.1850" }, args[1]);
+      }
       if (result.ok) made.push(result.value);
       return result;
     };

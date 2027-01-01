@@ -373,7 +373,7 @@ class ByteSource {
  * them then is passed over. Throws in words on an archive it cannot read, where TarReader would; `take` as TarReader's,
  * asked for each entry's size at its header, before any of its bytes are read. Leaving the loop lets the source go.
  */
-export async function* untarPieces(chunks: AsyncIterable<Uint8Array> | Iterable<Uint8Array>, options: { take?: (bytes: number) => boolean } = {}): AsyncGenerator<TarEntry> {
+export async function* untarPieces(chunks: AsyncIterable<Uint8Array> | Iterable<Uint8Array>, options: { take?: (bytes: number) => boolean; maxMetadata?: number } = {}): AsyncGenerator<TarEntry> {
 	const { take } = options;
 	const source = new ByteSource(chunks);
 	let next: { path?: string; linkpath?: string; size?: number } = {};
@@ -397,6 +397,7 @@ export async function* untarPieces(chunks: AsyncIterable<Uint8Array> | Iterable<
 			const padding = (BLOCK - (size % BLOCK)) % BLOCK;
 			const ends = () => new Error(`the archive ends inside ${next.path ?? text(head, 0, 100)}`);
 			if (meta) {
+				if (options.maxMetadata !== undefined && size > options.maxMetadata) throw new Error("Tar metadata is too large");
 				if (!(await source.fill(size + padding))) throw ends();
 				const body = source.take(size + padding).subarray(0, size);
 				if (flag === "x") {

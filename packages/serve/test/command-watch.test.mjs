@@ -1305,9 +1305,14 @@ for (const via of ["local", "remote"]) for (const [first, second] of [["stop", "
     let during, later;
     one.disk.putObject = async (...args) => {
       one.disk.putObject = put;
-      // A local request waits on this copy itself.
-      if (via === "local") later = stopCommands(one.store, id, second);
-      else await remote.stopCommands(one.store, id, second);
+      if (via === "local") {
+        // The local stop waits for this copy. Let its read finish and its continuation record the stop first.
+        const get = t.mock.method(one.store.settings, "get");
+        later = stopCommands(one.store, id, second);
+        get.mock.restore();
+        await get.mock.calls[0].result;
+        await new Promise(setImmediate);
+      } else await remote.stopCommands(one.store, id, second);
       during = (await one.row()).commands.stop;
       return put(...args);
     };
@@ -1336,4 +1341,82 @@ test("a host stop reports an earlier exit and only names the process it stopped"
   assert.match(words, /report .* ready/);
   assert.ok(!words.includes(key));
   assert.deepEqual(words.match(/Background process \d+ was stopped by the host\./g), ["Background process 2 was stopped by the host."]);
+});
+
+async function duringRelease(one, first, interrupt) {
+  const { stopCommands } = await import("../dist/workspace/command-watch.js");
+  const remote = await import("../dist/workspace/command-watch.js?server");
+  const { settings } = one.store;
+  const replace = settings.replaceIf.bind(settings);
+  let collided = false;
+  settings.replaceIf = async (key, was, next, ...args) => {
+    if (!collided && was.commands?.finishing && !next.commands) {
+      collided = true;
+      await interrupt(stop => remote.stopCommands(one.store, id, stop), key, was);
+    }
+    return replace(key, was, next, ...args);
+  };
+  try {
+    await stopCommands(one.store, id, first);
+  } finally { settings.replaceIf = replace; }
+  assert.ok(collided);
+}
+
+for (const [first, second] of [["host", "stop"], ["host", "cancel"], ["stop", "cancel"]]) {
+  test(first + " followed by " + second + " at the final write releases the row", async t => {
+    const one = await world(t);
+    await duringRelease(one, first, stop => stop(second));
+    one.gone();
+    assert.equal(await one.row(), undefined);
+    assert.deepEqual(await one.wakes(), []);
+    if (second === "stop") {
+      const next = await message(one);
+      await next.got.release();
+      assert.deepEqual(next.got.missed ?? [], []);
+    }
+  });
+}
+
+test("a stop at the final write leaves only the files reason", async t => {
+  const { reasonsFor } = await import("../dist/workspace/command-watch.js");
+  const { one } = await owed(t);
+  one.disk.away = true;
+  const until = one.clock.now + 600000;
+  await duringRelease(one, "host", stop => stop("stop"));
+  const row = await one.row();
+  assert.equal(row.commands, undefined);
+  assert.equal(row.until, until);
+  assert.deepEqual(await reasonsFor(one.store.settings, id, row), { files: until });
+  assert.deepEqual(one.account.calls, [["create", "c1"]]);
+});
+
+test("a cancel at the final write drops the remaining files reason", async t => {
+  const { one } = await owed(t);
+  one.disk.away = true;
+  await duringRelease(one, "stop", stop => stop("cancel"));
+  assert.equal(await one.row(), undefined);
+  assert.deepEqual(one.account.calls, [["create", "c1"], ["delete", "c1"]]);
+});
+
+test("another finish taking over at the final write keeps its row", async t => {
+  const one = await world(t);
+  let taken;
+  await duringRelease(one, "stop", async (_, key, was) => {
+    taken = { ...was, commands: { ...was.commands, finishing: "another" } };
+    await one.store.settings.put(key, taken);
+  });
+  assert.deepEqual(await one.row(), taken);
+  one.gone();
+});
+
+test("a stop at the final write preserves a replacement result", async t => {
+  const { commandResultKey } = await import("../dist/store/command-keys.js");
+  const one = await world(t);
+  const result = { started: one.clock.now, commands: [], words: "another result" };
+  await duringRelease(one, "host", async stop => {
+    await stop("stop");
+    await one.store.settings.put(commandResultKey(id), result);
+  });
+  assert.equal(await one.row(), undefined);
+  assert.deepEqual(await one.store.settings.get(commandResultKey(id)), result);
 });

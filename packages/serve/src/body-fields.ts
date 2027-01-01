@@ -130,7 +130,7 @@ export const BODY_FIELDS = {
   // sdk/runs.ts events, both feeds.
   sdkRunEvents: SDK_EVENTS_FIELDS,
   cliLearningEvents: SDK_EVENTS_FIELDS,
-  applyTemplate: ["parameters", "grants", "servers", "overrides", "agent_id", "revision", "sha", "dry_run"],
+  applyTemplate: ["parameters", "grants", "servers", "overrides", "agent_id", "revision", "sha", "default_sandbox", "dry_run"],
   // A fal job's price (fal-quote.ts falQuoteBody).
   quoteFalJob: ["endpoint", "input", "price"],
   // A backend's script and a call's answer (remote-script.ts).
