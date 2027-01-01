@@ -1344,7 +1344,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
     // Said again where it was said before the messages came on the record: a person's later message clears it.
     escape: async () => {
       pressedIn = undefined;
-      await escape();
+      await escape("message");
     },
   });
   /** Set once the claim's last turn has ended and nothing more is sent: a message after it waits for the run's end, as one
@@ -2308,13 +2308,15 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
   const pressedNow = (): boolean => pressedIn !== undefined && pressedIn === turnNow;
   /** A client's own stop of the turn under way: kept in mind for that turn's end, however late it comes (EndData.brokeOff),
    *  one that arrives once the turn is over too: a client sends none while it shows no turn. */
-  const escape = async (): Promise<() => Promise<void>> => {
+  const escape = async (from: "terminal" | "message" = "terminal"): Promise<() => Promise<void>> => {
     if (turnNow === undefined) escapedFirst = true;
     else escapedIn = pressedIn = turnNow;
     // At once, not at the turn's end, which a call that lets go late holds up. A claim that takes the turn up from then on
     // finds it stopped. pi's own is written ahead of the cut, whose mark in pi's record names nobody.
     if (cliRecord || specNow?.record === "loop") return async () => cliRecord?.stopped(() => stopLeaves(true));
-    if (!harness || !root || turnNow === undefined || session?.state !== "open_turn" || piStop?.turn === turnNow || specNow?.attached?.held() !== true) return async () => {};
+    if (!harness || !root || turnNow === undefined || session?.state !== "open_turn" || piStop?.turn === turnNow) return async () => {};
+    // A press in the terminal is a person's stop. A message's stop may come from the API, so held() is asked.
+    if (from === "message" && specNow?.attached?.held() !== true) return async () => {};
     const [on, conversation, givenBack] = [harness, root.id, stopLeaves(true)];
     piStop = { turn: turnNow, givenBack };
     const written = on.commit((tx) => tx.appendEntry(conversation, heldRow(givenBack, now()) as never), context);
@@ -2335,7 +2337,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
     // Its failure is the caller's, who waits for it below.
     stopped.catch(() => undefined);
     return async () => {
-      await escape();
+      await escape("message");
       await stopped;
     };
   };

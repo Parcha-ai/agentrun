@@ -282,20 +282,24 @@ test("Claude Code: a message the model has is stopped, and its runner loses the 
 });
 
 /** A model for pi, in the process: "say 1" sets a wake, and "drop 2" runs a command (\`command\`) or is never answered. */
-async function piModel(t, command) {
+async function piModel(t, command, finish) {
   const dir = await scratch(t);
   const [model, asked] = [join(dir, "model.mjs"), join(dir, "asked.jsonl")];
   await writeFile(asked, "");
   await writeFile(model, `import { appendFileSync, existsSync } from "node:fs";
 const wordsIn = ${wordsIn};
+${finish === "cap" ? `export const cost = { input: 0, output: 10, cacheRead: 0, cacheWrite: 0 };
+export const usage = () => ({ input: 0, output: existsSync(${JSON.stringify(join(dir, "answers"))}) ? 59_996 : 2, cacheRead: 0, cacheWrite: 0 });` : ""}
 export default function reply({ messages }, faux) {
   appendFileSync(${JSON.stringify(asked)}, JSON.stringify({ messages }) + "\\n");
   const words = wordsIn({ messages }).at(-1);
   const call = (name, input) => faux.message(faux.toolCall(name, input), { stopReason: "toolUse" });
   const ran = messages.at(-1)?.role === "toolResult";
   if (words === "say 1" && !ran) return call("wake", { action: "set", reason: "Look again.", in_s: 36_000 });
-  if (words === "say 5") return (async () => {
+  if (words === "say 5" || (words === "drop 2" && !ran && ${Boolean(finish)})) return (async () => {
     while (!existsSync(${JSON.stringify(join(dir, "answers"))})) await new Promise((resolve) => setTimeout(resolve, 20));
+    if (${finish === "cap"}) return call("bash", { command: "echo done" });
+    if (words === "drop 2") return faux.message("", { stopReason: "aborted" });
     return faux.message("On say 5: done.");
   })();
   if (words !== "drop 2" || ran) return faux.message("On " + words + ": done.");
@@ -311,7 +315,7 @@ export default function reply({ messages }, faux) {
 
 /** pi at work on "drop 2", on runners of the test's own; its first turn set a wake. A command of it ends once it is told to
  *  and `obeys` was called, no sooner. `runner`: more of its runners' own options. */
-async function piAtWork(t, command, runner = {}) {
+async function piAtWork(t, command, { joins = true, before = false, finish, ...runner } = {}) {
   let data, faux, folder, answers;
   const obeys = Promise.withResolvers();
   t.after(() => obeys.resolve());
@@ -325,15 +329,22 @@ async function piAtWork(t, command, runner = {}) {
   };
   const on = onRunners(t, {
     ...SUBJECTS.pi,
-    model: async (t) => { const model = await piModel(t, command); ({ faux, answers } = model); return model; },
+    model: async (t) => { const model = await piModel(t, command, finish); ({ faux, answers } = model); return model; },
     options: ({ faux }) => ({ faux, fauxDocker: true, at: (server) => void (data = server.data) }),
     agent: { ...SUBJECTS.pi.agent, tools: ["bash", "wake"] },
     env: (...given) => ({ ...SUBJECTS.pi.env(...given), AGENTRUN_RUN_WAKES: "1", AGENTRUN_SERVE_CODEX_STANDIN: JSON.stringify({ attachIdleMs: 1_500 }) }),
   }, undefined, { get faux() { return faux; }, fauxDocker: true, computerForClaim: box, runnerTiming: { drainMs: 0 }, ...runner });
-  const talk = await talking(t, on.subject, { runner: false });
-  await talk.begins("drop 2");
+  // At $10 per million output tokens, the first two requests use two each and the third uses the remaining 59,996.
+  const run = finish === "cap" ? { max_cost_usd: 0.6, raises: "never" } : {};
+  const talk = await talking(t, on.subject, { runner: false, joins, run });
+  if (joins) await talk.begins("drop 2");
+  else if (!before) {
+    assert.equal((await talk.api("POST", "/messages", { content: "drop 2" })).status, 202);
+    await until(async () => (await talk.asked()).at(-1) === "drop 2", "the model asked");
+  }
   if (command) await pause(1_000);
-  return { ...on, talk, answers, ends: () => writeFile(join(folder, "end.txt"), ""), obeys: () => obeys.resolve(), posted: await talk.posted(), stops: () => heldIn(talk, HELD_FOR_CLIENTS) };
+  const work = () => readFile(join(folder, "work.txt"), "utf8");
+  return { ...on, talk, answers, work, ends: () => writeFile(join(folder, "end.txt"), ""), obeys: () => obeys.resolve(), posted: await talk.posted(), stops: () => heldIn(talk, HELD_FOR_CLIENTS) };
 }
 
 const BEFORE_WORK = "stopped before any work on it began";
@@ -454,9 +465,10 @@ for (const [at, command] of [["the model is asked", false], ["a command runs", t
       if (!command) assert.equal((await talk.last()).split("stopped before any work on it began").length - 1, 1, "the model is told once that it was stopped");
     });
   }
-  test(`pi: its runner closes while ${at}, and nobody stopped it: the turn goes on, and no stop is on the record`, { timeout: 300_000, skip: SUBJECTS.pi.skip }, async (t) => {
+  for (const idle of [false, true]) test(`pi: its runner closes ${idle ? "after a pause " : ""}while ${at}, and nobody stopped it: the turn goes on, and no stop is on the record`, { timeout: 300_000, skip: SUBJECTS.pi.skip }, async (t) => {
     const { talk, obeys, stops, closes, next } = await piAtWork(t, command);
     const { epoch } = await talk.server.store.runs.get(talk.id);
+    if (idle) await pause(2_500);
     obeys();
     await closes();
     await next();
@@ -485,6 +497,79 @@ const eachOnce = async (t, talk, words) => {
   for (const one of words) assert.deepEqual([asked, said, answers].map((all) => all.filter((text) => text.includes(one)).length), [1, 1, 1], one);
   assert.equal(asked.filter((one) => one === "drop 2").length, 1, "the stopped turn is not taken up");
 };
+
+const piTest = { timeout: 300_000, skip: SUBJECTS.pi.skip };
+const atRest = async (talk) => {
+  const state = async () => (await talk.server.store.runs.get(talk.id)).state;
+  await until(async () => ["parked", "stopped", "failed", "ended"].includes(await state()), "the run at rest", 60_000);
+  return state();
+};
+
+for (const [at, command] of [["the model is asked", false], ["a command runs", true]]) {
+  for (const loses of [true, false]) test(`pi: a terminal stop after a pause while ${at}, ${loses ? "the run taken up by another runner" : "on the same runner"}: parked with one stop, the next message answered once in the same run`, piTest, async (t) => {
+    const { talk, obeys, stops } = await piAtWork(t, command);
+    await pause(2_500);
+    // Counted in the write that ends the turn.
+    if (loses) {
+      const db = await storeOf(talk.server.data);
+      await db.exec("CREATE TABLE stops_at_end (n INTEGER)");
+      await onWrite(db, "count_stops", "UPDATE ON pi_submissions", `NEW.run_id = '${talk.id}' AND NEW.status IN ('done', 'unanswered')`,
+        `INSERT INTO stops_at_end SELECT count(*) FROM pi_entries WHERE run_id = NEW.run_id AND record LIKE '%${HELD_FOR_CLIENTS}%'`);
+      await db.close();
+    }
+    const epoch = loses && await lostAt(talk, TURN_OVER);
+    const stopped = talk.stop();
+    setTimeout(obeys, 500);
+    if (loses) {
+      void stopped.catch(() => {});
+      await lostTo(talk, epoch);
+      const check = await storeOf(talk.server.data);
+      const { n } = await check.get("SELECT min(n) AS n FROM stops_at_end");
+      await check.close();
+      assert.equal(Number(n), 1, "the stop was on record when pi finished");
+    } else assert.equal(await stopped, undefined);
+    assert.deepEqual([await atRest(talk), await stops()], ["parked", 1]);
+    assert.equal((await talk.api("POST", "/messages", { content: "say 3" })).status, 202);
+    await eachOnce(t, talk, ["say 3"]);
+  });
+}
+
+test("pi: a terminal stop after a pause is on record while the command still runs, before the turn ends", piTest, async (t) => {
+  const { talk, work, obeys, stops } = await piAtWork(t, true);
+  await pause(2_500);
+  const ends = () => heldIn(talk, `"${KINDS.turnEnd}"`);
+  const before = await ends();
+  const stopped = talk.stop();
+  try {
+    await until(async () => (await stops()) === 1, "the stop on record", 5_000);
+    const written = await work();
+    await pause(400);
+    assert.ok((await work()).length > written.length);
+    assert.equal(await ends(), before);
+  } finally {
+    obeys();
+    await stopped;
+  }
+});
+
+for (const before of [false, true]) test(`pi: API stop ${before ? "before the message begins" : "while the model is asked"} with no terminal ever joined: stopped without a hold`, piTest, async (t) => {
+  const { talk, stops } = await piAtWork(t, false, { joins: false, before });
+  if (before) assert.equal((await talk.api("POST", "/messages", { content: "drop 2" })).status, 202);
+  assert.equal((await talk.api("POST", "/stop", {})).status, 200);
+  assert.deepEqual([await atRest(talk), await stops()], ["stopped", 0]);
+  assert.equal((await talk.asked()).includes("drop 2"), !before);
+});
+
+for (const finish of ["abort", "cap"]) test(`pi: after a pause ${finish === "abort" ? "the model breaks off" : "the run reaches its cap"} without a terminal stop: no hold`, piTest, async (t) => {
+  const { talk, answers, stops } = await piAtWork(t, false, { finish });
+  await pause(2_500);
+  await answers();
+  const state = await atRest(talk);
+  const { pending, error } = (await talk.api("GET", "")).body;
+  if (finish === "cap") assert.deepEqual([state, pending?.kind], ["parked", "budget"]);
+  else assert.deepEqual([state, error?.details?.reason, error?.message], ["failed", "model_error", "aborted"]);
+  assert.equal(await stops(), 0);
+});
 
 for (const [at, command] of [["the model is asked", false], ["a command runs", true]]) {
   for (const waiting of [["say 3"], ["say 3", "say 4"]]) test(`pi: ${waiting.length === 1 ? "a message waits" : "two messages wait"} while ${at}, and a person's stop, its runner lost: each is answered once in the same run`, { timeout: 300_000, skip: SUBJECTS.pi.skip }, async (t) => {
