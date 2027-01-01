@@ -27,7 +27,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { browserClient, browserHello, browserSpecRefusals, carries, labelsProblem } from "./browser.js";
-import { CreateRequests, endedWords, labelsDiffer, otherSpecWords } from "./create-requests.js";
+import { CreateRequests, endedWords, labelsDiffer, MadeBrowsers, otherSpecWords } from "./create-requests.js";
 import { alive, answeringPath, CHROME_FLAGS, checkChrome, findChrome, killTree, NO_CHROME, AS_ROOT, runsWith, singletonDir } from "./chrome.js";
 import { LOCAL } from "./descriptors/local-chrome.js";
 import { chromeEnv } from "./child-env.js";
@@ -141,11 +141,7 @@ export class LocalBrowserProvider implements ComputerProvider {
 	readonly #uid: number | undefined;
 	/** Idempotent create's in-process half: one browser per request id (provider.md). */
 	readonly #requests = new CreateRequests();
-	/**
-	 * The ids of the browsers this provider's creates answered, kept past their end: a request whose browser ended on its
-	 * own (its deadline, its supervisor) is refused exists, as one released here is, never made again.
-	 */
-	readonly #made = new Set<string>();
+	readonly #made = new MadeBrowsers();
 	readonly root: string;
 
 	constructor({ executablePath, env = {}, headed = false, root, uid = process.getuid?.() }: LocalBrowserOptions = {}) {
@@ -245,7 +241,7 @@ export class LocalBrowserProvider implements ComputerProvider {
 			...(refusals.length > 0 ? { refused: refusals.map(({ field, message }) => `${field}: ${message}`).join("; ") } : {}),
 			make: async (id) => {
 				const made = await this.#createNamed(spec, id, context.signal);
-				if (made.ok) this.#made.add(id);
+				if (made.ok) this.#made.set(id, id);
 				return made;
 			},
 		});

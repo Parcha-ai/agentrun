@@ -42,7 +42,7 @@ import {
 	releaseConfirmed,
 } from "./browser.js";
 import { browserImageRef } from "./browser-image.js";
-import { CreateRequests, endedWords, labelsDiffer, otherSpecWords } from "./create-requests.js";
+import { CreateRequests, endedWords, labelsDiffer, MadeBrowsers, otherSpecWords } from "./create-requests.js";
 import { ARCHIL_BROWSER } from "./descriptors/archil-browser.js";
 import { BROWSER_IMAGE } from "./descriptors/shared.js";
 import { checkAddress } from "./docker/egress-table.js";
@@ -175,8 +175,7 @@ export class ArchilBrowserProvider implements ComputerProvider {
 	readonly #sleep: (ms: number) => Promise<void>;
 	readonly #cleanupMs: number;
 	readonly #requests = new CreateRequests();
-	/** The browser each request's create answered, kept past its end: that request is refused exists then, never made again. */
-	readonly #madeFor = new Map<string, string>();
+	readonly #madeFor = new MadeBrowsers();
 	/** The way in to each browser's relay, by its id, once a token was made for it: a secret, in memory alone. */
 	readonly #ports = new Map<string, PortOpen>();
 
