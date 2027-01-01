@@ -310,26 +310,59 @@ async function finish(store: Store, id: string, row: Kept, destroy: () => Promis
     await store.runs.folderSavedAfterEnd({ runId: id, epoch: commands.turn },
       { words: "The run's folder is saved.", computer: row.id, at: now });
   }
-  const until = await removeReason(settings, id, row, now, stop === "host" ? "stop" : stop, saved);
+  let early = stop === "host" ? "stop" as const : stop;
+  let until = await removeReason(settings, id, row, now, early, saved);
   if (run && (saved || !until)) await dropUnsaved(settings, id, unsavedKeepKeyOf(run.agentId, id), row);
   if (await store.sealedKeys.clock() >= current.until || !await stillKept(settings, id, current)) return;
   if (!until) await destroy();
-  const after = await readKept(settings, id);
-  if (!after?.commands || after.commands.finishing !== commands.finishing || after.taking !== undefined ||
-      await store.sealedKeys.clock() >= after.until) return;
+  const owned = async () => {
+    const fresh = await readKept(settings, id);
+    if (fresh?.commands && fresh.commands.finishing === commands.finishing && fresh.taking === undefined &&
+        !fresh.ended && await store.sealedKeys.clock() < fresh.until) return fresh;
+  };
+  let after = await owned();
+  if (!after) return;
   await sendPending(store, id, after, now);
   const latest = await store.runs.get(id);
-  if (after.commands.stop === "host" && latest && latest.startedAt === row.started) {
-    await settings.put(commandResultKey(id), { started: latest.startedAt, commands: commands.items.map(programKey), words: reason });
-  } else if (!stop && !after.commands.stop && latest && latest.startedAt === row.started && !await earlyEnd(store, latest)) {
-    const keys = commands.items.map(programKey);
-    if (latest.state === "ended" && latest.runner === null) await notify(store, latest, keys, reason, now);
-    else await settings.put(commandResultKey(id), { started: latest.startedAt, commands: keys, words: reason });
+  let result;
+  if (latest && latest.startedAt === row.started) {
+    const host = after.commands!.stop === "host";
+    if (host || (!stop && !after.commands!.stop && !await earlyEnd(store, latest))) {
+      const keys = commands.items.map(programKey);
+      if (!host && latest.state === "ended" && latest.runner === null) await notify(store, latest, keys, reason, now);
+      else {
+        result = { started: latest.startedAt, commands: keys, words: reason };
+        await settings.put(commandResultKey(id), result);
+      }
+    }
   }
-  if (until) await settings.replaceIf(key, after, rowOf({ ...after, until, commands: undefined }));
-  else {
-    const ended = rowOf({ ...after, commands: undefined }, "ended");
-    if (await settings.replaceIf(key, after, ended)) await settings.removeIf(key, ended);
+
+  // A remote stop can still strengthen the request after the watch is gone.
+  // Retry just the release, keeping the exact result we can retract.
+  for (let attempt = 0; attempt < 4 && after; attempt++) {
+    const request = after.commands!.stop;
+    if (request === "stop" || request === "cancel") {
+      if (result) {
+        await settings.removeIf(commandResultKey(id), result);
+        result = undefined;
+      }
+      if (until && request !== early) {
+        early = request;
+        until = await removeReason(settings, id, row, now, early, saved);
+        if (!until) {
+          if (run && !saved) await dropUnsaved(settings, id, unsavedKeepKeyOf(run.agentId, id), row);
+          if (await store.sealedKeys.clock() >= after.until || !await stillKept(settings, id, after)) return;
+          await destroy();
+        }
+      }
+    }
+    if (await store.sealedKeys.clock() >= after.until) return;
+    const next = until ? rowOf({ ...after, until, commands: undefined }) : rowOf({ ...after, commands: undefined }, "ended");
+    if (await settings.replaceIf(key, after, next)) {
+      if (!until) await settings.removeIf(key, next);
+      return;
+    }
+    after = await owned();
   }
 }
 // An abandoned mount can flush to its own disk without opening the run's

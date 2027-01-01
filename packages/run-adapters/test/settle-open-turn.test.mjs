@@ -215,6 +215,15 @@ test("a host's follow-up prompt named to the settle (`host`) is withdrawn and ne
   assert.deepEqual(placed.pending().map((s) => s.text), ['and now?'], "a host prompt placed and never sent is not carried either");
 });
 
+test("a host taking back unread steers drops its prompt and the session's copy of each steer", async () => {
+  const drive = await openOn(memorySessionStore());
+  await drive.submit({ id: 'opening', kind: 'prompt', text: 'Begin.' });
+  await drive.submit({ id: 'waiting', kind: 'steer', text: 'Check again.' });
+  await processKit.settleTurn(drive, { host: 'opening', keepSteers: false });
+  await drive.submit({ id: 'new', kind: 'prompt', text: 'Check again.' });
+  assert.deepEqual(drive.pending().map(s => [s.id, s.text]), [['new', 'Check again.']]);
+});
+
 // Why the settle and the next drive read the same log after a stop: a stopped drive writes nothing more. Its effects
 // are refused before they write (drive.ts, `effect` on an aborted signal), so no journal batch, mirror line or mark
 // of it lands; and a batch whose intent landed without its outcome counts for nothing (records.ts journalBatches), so

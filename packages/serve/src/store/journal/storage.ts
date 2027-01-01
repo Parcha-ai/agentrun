@@ -54,8 +54,8 @@ import type { StoreConnection, Tx } from "../sqlite/connection.js";
 import { claimFence, storeNow } from "../fence.js";
 import { markFolderUnsaved } from "../folder-unsaved-mark.js";
 import { readableJson } from "../sqlite/run-launch.js";
-import { applyRunPatch, nameUnanswered, refuseLeftovers } from "../sqlite/run-patch.js";
-import { type Claim, CommandTaken, Fenced, type Journal, type Staged } from "../store.js";
+import { applyRunPatch, nameUnanswered, refuseLeftovers, refuseTurnOnly } from "../sqlite/run-patch.js";
+import { type Claim, CommandTaken, EndCommandChanged, Fenced, type Journal, type Staged } from "../store.js";
 
 /** A run's claim, as the journal is opened under it: the run and the epoch its claim holds. */
 export type JournalClaim = Pick<Claim, "runId" | "epoch">;
@@ -507,7 +507,7 @@ export class RunStorage implements Journal {
     }
     for (const take of staged.take ?? []) this.#takes.set(take.command, { effect: Number(take.effect), answer: take.answer === undefined ? null : JSON.stringify(take.answer) });
     // A stage that names a run patch or rows replaces the ones staged before; one that only takes leaves them.
-    if (staged.run !== undefined || staged.also !== undefined) this.#staged = { ...(staged.run !== undefined ? { run: staged.run } : {}), ...(staged.also !== undefined ? { also: staged.also } : {}), effect: Number(staged.effect) };
+    if (staged.run !== undefined || staged.also !== undefined) this.#staged = { ...(staged.lostTurn && { lostTurn: staged.lostTurn }), ...(staged.run !== undefined ? { run: staged.run } : {}), ...(staged.also !== undefined ? { also: staged.also } : {}), effect: Number(staged.effect) };
   }
 
   /**
@@ -652,6 +652,22 @@ export class RunStorage implements Journal {
         // them), then the takes.
         const now = this.#now();
         if (patching && (staged?.run !== undefined || (staged?.also ?? []).length > 0)) {
+          if (staged?.lostTurn) {
+            // A stop admitted during the journal read wins. Roll back this batch
+            // and let the same claim prepare the stop's withdrawals and end.
+            const stop = await tx.get<{ id: number }>(
+              "SELECT id FROM commands WHERE run_id = ? AND taken_at IS NULL AND kind IN ('cancel', 'stop') ORDER BY kind, id LIMIT 1", this.#runId);
+            if ((stop && Number(stop.id)) !== staged.lostTurn.stop) throw new EndCommandChanged();
+            for (const id of staged.lostTurn.unread) {
+              const row = await tx.get<{ body: string }>("SELECT body FROM commands WHERE run_id = ? AND id = ? AND kind = 'steer' AND refused IS NULL", this.#runId, id);
+              if (!row) continue;
+              // Keep the public id. Each return needs a fresh session request,
+              // including when the previous return was itself withdrawn unread.
+              const prior = JSON.parse(row.body);
+              const body = prior.reopens === false ? prior : { ...prior, after_loss: Number(prior.after_loss ?? 0) + 1 };
+              await tx.run("UPDATE commands SET taken_at = NULL, body = ? WHERE run_id = ? AND id = ?", JSON.stringify(body), this.#runId, id);
+            }
+          }
           await applyRunPatch(tx, { runId: this.#runId, epoch: this.#epoch }, staged?.run ?? {}, staged?.also ?? [], now, this.#dialect);
         }
         for (const commandId of taking) {
@@ -665,6 +681,10 @@ export class RunStorage implements Journal {
         if (patching && staged?.run) {
           const ending = staged.effect === undefined ? undefined : patching.find((write) => writeId(write) === staged.effect);
           const endEntry = ending?.type === "entry" && ending.value.kind === "agentrun.end" ? Number(ending.value.id) : undefined;
+          // The turn these messages could join was lost. Refuse them before
+          // another waiting message can reopen the run, including rows that
+          // arrived after the runner read the journal.
+          if (staged.lostTurn && staged.lostTurn.stop === undefined) await refuseTurnOnly(tx, this.#runId, now, this.#dialect);
           const won = await refuseLeftovers(tx, this.#runId, staged.run.state, now, this.#dialect, staged.run.keepsEnd === true, staged.run.census, endEntry, taking);
           // Only here is the outcome settled: a cancel can win a normal end. A stopped turn can also be cancelled
           // in place later. Mark only the fresh AgentRun end that landed this patch, before the transaction commits.

@@ -161,3 +161,21 @@ test("a draft whose check waits for more runs (draft_after 2 under serve_after 3
   assert.deepEqual(await w.decisions(), [], "no check reserved");
   assert.deepEqual(await w.replays(), []);
 });
+
+test("A draft is asked for only where its check can pass (pi).", async t => {
+  const { runAllInOverStore } = await import("../dist/store-reads/learning.js");
+  const w = await world(t, { learning: { serve_after: 1 } });
+  await w.start("first", "What is six times seven");
+  const digest = await writtenDigest(w.server);
+  await until(async () => (await w.decisions()).some(([, decision]) => decision === "promote"), "promoted");
+  const first = await runAllInOverStore(w.server, "first");
+  const check = (await promotionsOf(w.server.learning, "agent-1")).at(-1).check.cost_usd;
+  assert.ok(first.compile_usd > 0 && check > 0);
+  for (const id of ["second", "third"]) {
+    const run = await w.start(id, "What is six times seven");
+    assert.equal(run.metrics.workflow_digest, digest);
+    const figures = await runAllInOverStore(w.server, id);
+    assert.deepEqual([figures.compile_usd, figures.check_usd], [0, 0]);
+    assert.equal(figures.share_usd, id === "second" ? Math.round((first.compile_usd + check) * 1e6) / 1e6 : 0);
+  }
+});

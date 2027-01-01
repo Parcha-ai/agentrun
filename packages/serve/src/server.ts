@@ -326,6 +326,7 @@ import { emailHookTools } from "./email-hook.js";
 import { PAYLOAD_KEPT_BYTES } from "./trigger-adapter.js";
 import { checkWorkflowPackage, choiceUnrunnable, type Package, packageModel, packageTiers, readPackages, type ShellHere, TEMPLATES_DIR, TemplateRegistry, type TemplatesDeps } from "./templates.js";
 import { templatePreparation } from "./template-prepare.js";
+import { namedShell } from "./default-sandbox.js";
 import { applyImported, deleteTemplate, dropRemovedUploads, importTemplate, loadImported, type TemplateImportDeps } from "./template-import.js";
 import { Marketplace, marketplaceUrlOf } from "./marketplace.js";
 import { GITHUB_HOSTS, IMPORT_LIMITS } from "./template-source.js";
@@ -1188,6 +1189,7 @@ function capabilitiesWith(env: NodeJS.ProcessEnv, maxRuns: number, harnesses: Ha
       /** POST /agents/{agent_id}/runs and POST /runs take `run_id`: the run is made under the caller's UUIDv7 (validate.ts
        *  runIdIssues), so a host that queues runs can name the id before the launch. */
       caller_run_id: true,
+      lost_turns: true,
       /** A run started in a workspace (the workspace header, taken on an API-only server alone) whose `archil_disk` is that workspace's own disk learns as a
        *  run on its agent's disk does (launchDiskOf), so a host names that disk only on a server that says so. */
       workspace_disk_learns: switched.apiOnly === true,
@@ -1207,6 +1209,8 @@ function capabilitiesWith(env: NodeJS.ProcessEnv, maxRuns: number, harnesses: Ha
       files_from_run: false as boolean,
       /** The run read says `not_exportable` `files_incomplete` where the run does not have the files it was started with. */
       run_files_incomplete: true,
+      /** POST /templates/{template}/apply, its dry run too, takes `default_sandbox` from a server token (default-sandbox.ts). */
+      default_sandbox: true,
       /** The run read says while the run's turn waits for a computer its provider refused (`computer_wait`). */
       computer_wait: true,
       /** A run that has already worked rests where its computer could not be started (`pending` `computer_unavailable`). */
@@ -2851,6 +2855,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     subagentsOffered: (harness) => harnessSubagents(env, harness, factsOf(env, harness)),
     oneFileSystem: {
       ...(oneFileSystemOn(env) ? { gives: "agent" as const } : {}),
+      triggers: (agentId) => store.triggers.list(agentId),
       // Not where each run has a uid of its own and its folder is on this machine: the agent's folder is no slot's to
       // write. Nor where the folder may still hold the copies of a project it was synced with: only one that is not there does not.
       takes: async (agentId) => !(isolation === "uid" && !(await loadArchilSettings(store, env))) && (await lstat(sourceSnapshotsFolder(data, agentId)).then(() => false, (error: NodeJS.ErrnoException) => error.code === "ENOENT")),
@@ -4255,7 +4260,8 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     needAgent, triggersOf: (id) => store.triggers.list(id), agentWorkspace: (id) => store.agents.workspace(id),
     loginNow, refuseHarness, packageHarness, hasKey: (name) => Boolean(secret(name, storedKeys)),
     savedSources: (workspace) => [...metaSeen(workspace)].map(([name, meta]) => ({ name, ...meta.source })),
-    shellHere,
+    shellHere, runnerShellNow, revisionsOf: (id) => store.agents.revisions(id),
+    shellNamed: (provider, where) => namedShell(provider, { providers: claimRegistry().PROVIDERS, ready: (computer) => computerReady(computer, { reading: true, ...where }), givesShell: async (computer) => (await shellOf(computer)) === "computer", tools: [...shellTools("computer")] }),
     checkChoice: (choice) => choiceUnrunnable(env, choice, offers.find((offer) => offer.id === choice.harness)),
     pickModel: (model, harness) => packageModel(env, model, harness),
     pickTiers: (model, harness, own) => packageTiers(env, model, harness, own),
@@ -4645,12 +4651,12 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
 
   const workspaceDisks = workspaceRoutes({
     archil, store, needAgent, listAgents: agents.list, boxesAgain,
-    jsonBody, bodyOf, bytesOf, byHost,
+    jsonBody, bodyOf, takeBody: (req) => uploads.spool(req), byHost,
   });
   const sealedModelLogins = modelLoginStore({ archil, byHost, onStore: turnOn("model_login", "the sealed model login") });
 
   const { applyRoute, listTemplates, listMarketplaceTemplates, getTemplate, getTemplateSample, importRoute, deleteRoute } = templateCatalogRoutes({
-    bodyOf, keyedMake, agentNamed: (id) => getAgent(store, id), applyTemplate, resumeApply, mayHoldSecrets,
+    bodyOf, byServerToken, keyedMake, agentNamed: (id) => getAgent(store, id), applyTemplate, resumeApply, mayHoldSecrets,
     uploadBody: (req) => bodyOf(req, TEMPLATE_UPLOAD_BODY),
     importPackage: (body, signal) => importTemplate(importDeps, body, signal),
     deletePackage: (id, sha) => deleteTemplate(importDeps, id, sha),

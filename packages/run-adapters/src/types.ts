@@ -764,7 +764,8 @@ export interface AdapterSession {
   /** Record the open turn as ended, interrupted, and send nothing: the turn is not to be resumed (a person stopped it, and
    *  an interrupt writes no end in the session). Only when `state` is `open_turn`; the session is `idle` after, here and
    *  when a later process opens it, and the next `send` is a turn of its own. A host that closes a cut turn of its own
-   *  prompt names it (`opening`): that one is withdrawn and never carried, and the rest is left as it is. `stopped`: a
+   *  prompt names it (`opening`): that one is withdrawn and never carried. With both `opening` and `stopped`, the host
+   *  takes back queued steers, so the session drops its copies. With `opening` alone it leaves them pending. `stopped`: a
    *  person stopped the run, so each call the turn left with no answer is answered as stopped before the turn's end is
    *  written, its sub-agents' too, and the next turn runs none of them. An adapter whose next turn never runs a call an
    *  ended turn left has nothing to do for it. `notByPerson`: that stop was the host's or not known to be a person's, so

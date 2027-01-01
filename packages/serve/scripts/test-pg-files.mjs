@@ -40,14 +40,14 @@ export const NONE_OPENED = new Set([
   "workflow-read-restart",
   // Through sibling helpers.
   "api-keys", "api-only", "caller", "cancel-stopped-turn", "cluster-internal-ranges", "held-waits",
-  "host-chatgpt-login", "host-opencode-login", "known-lines-past-cut", "learn-answer-step-down", "learn-audit-api",
+  "host-chatgpt-login", "host-opencode-login", "known-lines-past-cut", "learn-audit-api",
   "learn-audit-ledger", "learn-check-at-compile", "learn-check-reads", "learn-cli-reflecting",
   "learn-compile-raised-cap", "learn-corrections-cap", "learn-corrections", "learn-cost", "learn-diff-store",
   "learn-direct-commit", "learn-follow-up", "learn-front-matter", "learn-grade-archil", "learn-grade-route",
   "learn-grader-compare", "learn-harness-carry", "learn-impact", "learn-inline-follow-up", "learn-inline-race",
   "learn-ledger", "learn-loop", "learn-message-runner-build", "learn-message-said", "learn-node-cost",
   "learn-own-caller", "learn-pending-count", "learn-pending", "learn-promote-once", "learn-reads-contract",
-  "learn-reflect", "learn-refuse-store", "learn-refused-serving-hold", "learn-replay-settle",
+  "learn-reflect", "learn-refuse-store", "learn-refused-serving-hold",
   "learn-restore-keeps-hold", "learn-restore", "learn-routes", "learn-run-learning-agent", "learn-run-learning",
   "learn-run-receipt", "learn-saved-keys", "learn-seed", "learn-serving-workflow", "learn-unread-retired",
   "learn-use", "learn-view-status", "learn-words", "learn-workflow-revisions", "learn-workflow-run",
@@ -60,9 +60,9 @@ export const NONE_OPENED = new Set([
   "runner-cli-booking", "runner-cli-tier-models", "runner-feedback-rounds", "runner-gateway-model-id",
   "runner-learned-decision-keys", "runner-learned-decisions", "runner-learned-workflow-gate",
   "runner-learned-workflows-seed", "runner-learning-end", "runner-learning-refuse-all", "runner-live-batch",
-  "runner-look-back-keeps-end", "runner-pi-booking", "runner-pi-native-search", "runner-replay-tools",
+  "runner-look-back-keeps-end", "runner-pi-booking", "runner-pi-native-search",
   "runner-run-learning", "runner-tier-saved-keys", "runner-workflow-first", "sdk-compile-base-recovery",
-  "sdk-compile-cost-resume", "sdk-native-shadow", "sdk-shadow-check", "sdk-workflow-path",
+  "sdk-compile-cost-resume", "sdk-native-shadow", "sdk-workflow-path",
   "sdk-workflow-withheld-name", "sdk-workflows", "server-reads-without-state-acp-no-load",
   "server-reads-without-state-acp", "server-reads-without-state-claude-agent", "server-reads-without-state-codex",
   "server-reads-without-state-opencode", "server-reads-without-state-pi", "share-host", "skills-on-demand",
@@ -105,8 +105,8 @@ const named = (seconds) => Object.fromEntries(Object.entries(seconds).map(([name
 
 /** A stopgap: each of these has many stores open at once (most of them over 30 connections, by the line "most connections at once"),
  *  and a share's four files at a time then take the database over its limit of 100. scripts/test-pg.mjs runs them one at a time.
- *  Their seconds on Postgres, each measured by itself in the merge queue. */
-export const ALONE = named({ "answer-at-question": 66, "message-at-stop": 110, "message-at-approval": 191, "question-beside-a-tool": 205, "run-child-pinned-key": 8 });
+ *  Their seconds on Postgres, measured in the merge queue. */
+export const ALONE = named({ "answer-at-question": 66, "message-at-stop": 110, "message-at-approval": 191, "question-beside-a-tool": 205, "otel-genai": 16, "run-child-pinned-key": 8 });
 
 /** The other slow files, those of 60 s and more: the seconds their tests took together on Postgres in the merge queue, four
  *  files at a time (the tests' own times in the job's log, by name). */

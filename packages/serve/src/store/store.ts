@@ -908,6 +908,9 @@ export interface StagedTake {
  *  beside it, landing with the record `effect` names (required with either: a park's ask, an end's entry), and the
  *  commands it takes (each with its own effect). Each is written only by the commit that stores its effect. */
 export interface Staged {
+  /** A later turn ended by the loss guard. Recheck its stop under the run lock
+   *  and return just the steers this turn took without delivering. */
+  readonly lostTurn?: { readonly stop?: number; readonly unread: readonly number[] };
   readonly run?: RunPatch;
   readonly also?: readonly AlsoRow[];
   readonly effect?: number;
@@ -1882,7 +1885,8 @@ export interface Runs {
    *  the run's launch body is its answer to the body and the end the run had, written with the rest; one that throws
    *  writes nothing. With `revision`, the run is on version `to` from this write on: only a run that completed (any other
    *  is RunFinal) and is still on `from` (else RevisionMovedOn), and `to` a version of its own agent. An answer to the
-   *  question its host paused the run at has its `questionMark` and `settings` (CommandWrite), as at an open question. */
+   *  question its host paused the run at has its `questionMark` and `settings` (CommandWrite), as at an open question. So
+   *  has a message that says what its turn may cost, to a run a person stopped. */
   reopen(runId: string, command: { kind: string; body?: unknown }, options?: LaunchSealedWrite & { readonly relaunch?: Relaunch; readonly revision?: RevisionChange; readonly endedAt?: number; readonly epoch?: number; readonly receipt?: CommandReceipt; readonly firing?: MessageFiring; readonly feedbackEpoch?: number; readonly turn?: TurnReopen; readonly afterMessageId?: string | null } & Pick<CommandWrite, "questionMark" | "settings" | "unshared" | "by">): Promise<Command & { readonly acknowledgement?: CommandReceipt["answer"] }>;
   /** A cancel of a run a person stopped that still stands (an agentic run, not imported, not purged, its row stopped with
    *  outcome 'stopped': it reads input_required and idle, and a message continues it). Its row is already final, so no
@@ -3126,6 +3130,9 @@ export class Fenced extends Error {
     this.epoch = epoch;
   }
 }
+
+/** A stop or cancel arrived while the runner prepared the lost turn's end. */
+export class EndCommandChanged extends Error {}
 
 /**
  * A journal commit that takes a command which is not the run's untaken command (already taken, or another run's): the

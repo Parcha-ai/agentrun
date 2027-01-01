@@ -7,7 +7,7 @@
 // request is refused, so a message goes back into its box.
 //
 // A run that waits for its person has no session either: one that asks a question, or that is finished. The TUI is told
-// which, and the next message typed is handed to the run (`post`), which has a session again for it.
+// which, and a pick or the next message typed is handed to the run (`post`), which has a session again for it.
 //
 // A message the session refuses because the run has ended (REFUSED_OVER) is not told to the TUI as refused: Codex would
 // keep it as unconfirmed, never send it, and hold back what is queued behind it. Its request stays open, and the words go
@@ -16,6 +16,7 @@
 // run still reads as at work once it has.
 import { randomUUID } from "node:crypto";
 import { setTimeout as sleep } from "node:timers/promises";
+import { printable } from "./follow.mjs";
 
 export const SAY_AWAY = "Reconnecting to the run. Your draft stays; this terminal comes back by itself.";
 export const SAY_BACK = "Reconnected to the run.";
@@ -208,10 +209,43 @@ function shownQuestion({ method, params, result }) {
   }
 }
 
+const OTHER = "None of the above";
+const USER_NOTE = "user_note: ";
+
+/** Codex adds its own last row and returns the label as drawn. Every question must fit the same picker. */
+function pickerQuestions(questions) {
+  if (!Array.isArray(questions) || !questions.length) return;
+  const rows = [];
+  for (const q of questions) {
+    if (q?.multiSelect || !Array.isArray(q?.options) || q.options.length < 2) return;
+    const options = q.options.map((option) => ({ label: printable(option?.label ?? ""), description: printable(option?.description ?? "") }));
+    const labels = new Set(options.map((option) => option.label));
+    if (labels.has(OTHER) || labels.has("") || labels.size !== options.length) return;
+    rows.push({ id: String(rows.length), header: printable(q.header ?? ""), question: printable(q.question), isOther: true, isSecret: false, options });
+  }
+  return rows;
+}
+
+/** Match each displayed choice back to the exact label the run accepts. Omitted places keep their numbers. */
+function pickerAnswers(questions, answers) {
+  const result = [];
+  for (const [question, q] of questions.entries()) {
+    const entries = answers?.[question]?.answers;
+    if (!Array.isArray(entries)) continue;
+    const labels = new Map(q.options.map(({ label }) => [printable(label), label]));
+    const choice = entries.findIndex((entry) => entry === OTHER || labels.has(entry));
+    const label = labels.get(entries[choice]);
+    const note = entries.find((entry, i) => i !== choice && typeof entry === "string" && entry.startsWith(USER_NOTE))?.slice(USER_NOTE.length);
+    if (label) result.push({ question, picked: [label], ...(note?.trim() ? { note } : {}) });
+    else if (note?.trim()) result.push({ question, text: note });
+  }
+  return result;
+}
+
 /** The gaps of one TUI. `dialSession(signal)`: one dial of the run's session, `"up"`, `"away"` (dial again), `"over"`
  *  (the run ended or the attach is refused; the caller closes the TUI), or what the run waits for (dial again):
- *  `{ words, takes }`, its words for the TUI and, when the next message typed is what it waits for, `takes`, handed to
- *  `post(text, takes, key, signal)` (`signal`: the TUI is gone), which resolves to undefined, or to why the run did not take it: `{ words, unsure }`, `unsure`
+ *  `{ words, takes }`, its words for the TUI and, when it waits for a message, `takes`, handed to
+ *  `post(textOrAnswers, takes, key, signal)` (`signal`: the TUI is gone), which resolves to undefined, or to why the run did not take it: `{ words, unsure }`, `unsure`
  *  when it may have. `over(code, reason)`: whether a close
  *  the server sent is one the TUI is to be given (a refusal, a pause). `atEnd(code, reason)`: at a close for the run's end,
  *  a promise of whether the run goes on from a next message (false: the caller closes the TUI); undefined at any other.
@@ -277,12 +311,32 @@ export function codexGaps({ dialSession, post, over, atEnd = () => undefined, ke
     let lost = false;
     /** Whether the run's end may still wait: a message then waits in it, in rounds. */
     const mayEnd = () => !held || lost;
+    // Only this connection can answer a request it opened. Esc and a refusal leave the same wait open for typing.
+    const offered = new Set();
+    let picker;
+    const resolvePicker = () => {
+      if (!picker) return;
+      tell({ method: "serverRequest/resolved", params: { threadId, requestId: picker.id } });
+      picker = undefined;
+    };
+    const ask = (takes, words) => {
+      if (picker) return;
+      const questions = threadId && takes?.at && !offered.has(takes.at) && pickerQuestions(takes.questions);
+      if (!questions) return note("Started", words);
+      offered.add(takes.at);
+      const id = randomUUID();
+      picker = { id, takes, words };
+      tell({ id, method: "item/tool/requestUserInput", params: { threadId, turnId: "agentrun", itemId: id, isBlocking: true, questions } });
+    };
     const redial = async (end) => {
       if (end && !(await end)) return;
       for (; ; n++) {
         await sleep(redialMs(n, random), undefined, { signal: stop.signal });
         const found = await dialSession(stop.signal);
-        if (stop.signal.aborted || found === "over") return;
+        if (stop.signal.aborted) return;
+        // A read that failed says nothing of the question: the picker stays, with what is typed in it.
+        if (picker && found !== "away" && found.takes?.at !== picker.takes.at) resolvePicker();
+        if (found === "over") return;
         lost = found === "away";
         // Its wait may have run out before this read.
         if (lost && kept.length && !flushing) keptTimer ??= setTimeout(goKept, 0).unref();
@@ -307,7 +361,7 @@ export function codexGaps({ dialSession, post, over, atEnd = () => undefined, ke
           const same = shown && question && (shown.id && question.id
             ? shown.id === question.id
             : shown.text === question.text && Date.parse(found.takes.at) <= shown.when);
-          note("Started", same ? found.short : found.words);
+          ask(found.takes, same ? found.short : found.words);
           shown = undefined;
           away = true;
         }
@@ -316,22 +370,27 @@ export function codexGaps({ dialSession, post, over, atEnd = () => undefined, ke
     };
     // One at a time: a second message typed meanwhile goes back into its box.
     let posting;
-    /** Hands `text`, the request's, to the run: the TUI is answered as the run answers. Resolves to `took`, `moved`
+    /** Hands text or picker answers to the run. Only typed text has a TUI request to acknowledge. Resolves to `took`, `moved`
      *  (the run asks something by now), `ending` (it stays kept, the TUI told nothing), and, with the TUI gone, `why` the run
      *  may not have it. */
-    const hand = async (request, text, takes, key, open) => {
-      sent = { text, at: takes.at, key };
-      const settled = post(text, takes, key, stop.signal).then(async (why) => {
+    const hand = async (request, message, takes, key, open) => {
+      if (request) sent = { text: message, at: takes.at, key };
+      const settled = post(message, takes, key, stop.signal).then(async (why) => {
         while (!stop.signal.aborted && (fragment || fromServer.partial())) await sleep(20);
         posting = undefined;
         if (!why?.unsure) sent = undefined;
         if (why?.ending && takes.next && open) return { ending: true };
-        if (why) return stop.signal.aborted ? { why: why.words } : (refuse(request.id, -32600, why.words), { moved: why.moved });
+        if (why) {
+          if (stop.signal.aborted) return { why: why.words };
+          if (request) refuse(request.id, -32600, why.words);
+          else note("Started", why.words);
+          return { moved: why.moved };
+        }
         waits = undefined;
         // Its turn is past any question shown before it.
         shown = undefined;
         n = 0;
-        for (const message of taken(request, open && mayEnd())) tell(message);
+        if (request) for (const event of taken(request, open && mayEnd())) tell(event);
         return { took: true };
       });
       posting = settled;
@@ -400,6 +459,7 @@ export function codexGaps({ dialSession, post, over, atEnd = () => undefined, ke
       if ((kept.length || flushing) && text?.trim()) return keep({ id, method, params }, text);
       if (!waits?.takes || posting) return refuse(id, -32600, waits && !posting ? `Not sent: ${waits.words}` : NOT_SENT);
       if (text === undefined || !text.trim()) return refuse(id, -32600, WORDS_ONLY);
+      resolvePicker();
       const { takes } = waits;
       const handed = hand({ id, method, params }, text, takes, sent?.text === text && sent.at === takes.at ? sent.key : randomUUID());
       typed = handed.then(({ why }) => why);
@@ -485,9 +545,23 @@ export function codexGaps({ dialSession, post, over, atEnd = () => undefined, ke
     });
     const clientText = messages((text) => {
       const message = parsed(text);
-      if (!message || message.method === undefined) return;
-      // An answer (no method) to a question of the server's, or a notification: nothing to say while away.
-      if (message.id === undefined) return;
+      if (message?.id === undefined) return;
+      if (message.method === undefined) {
+        if (!picker || message.id !== picker.id) return;
+        const { takes, words } = picker;
+        picker = undefined;
+        const answers = pickerAnswers(takes.questions, message.result?.answers);
+        if (!answers.length) return note("Started", words);
+        typed = hand(undefined, answers, takes, randomUUID()).then(({ why }) => why);
+        return;
+      }
+      // Esc closes the picker in Codex without sending a response to its request.
+      if (picker && message.method === "turn/interrupt" && message.params?.turnId === "") {
+        const { words } = picker;
+        picker = undefined;
+        tell({ id: message.id, result: {} });
+        return note("Started", words);
+      }
       if (held) return SENDS.has(message.method) ? void give(message) : refuse(message.id, -32600, NOT_DONE);
       // A message's words are kept beside it (`text`), for a refusal at the run's end.
       // Only in the conversation on screen: a turn of a thread of Codex's own (a title's) is no message of a person's.
