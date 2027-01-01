@@ -2,7 +2,6 @@
 // time, only the folder's newest, on the inputs of the agent's last compile_after completed runs; reserved before its
 // runs start.
 import assert from "node:assert/strict";
-import { storeOn } from "./store-helpers.mjs";
 import { test } from "node:test";
 import { BACKGROUND_CONTEXT as ctx } from "@earendil-works/chord/context";
 
@@ -515,24 +514,3 @@ test("a correction hold another claim writes between this claim's champion read 
   assert.equal(got, undefined, `claim B is not served once A's hold landed after B read the promotion: ${logs.join("\n")}`);
   assert.deepEqual((await promotionsOf(learning, "a")).map(({ decided }) => decided), ["promote", "hold"], "B writes no second record");
 });
-
-async function recheckOf(t, saves) {
-  const flow = { name: "answer", workflow: flowOf() }, digest = workflowDigest(flow);
-  const w = await replayStoreOf({ graded: 0, records: [{ workflow: flow.name, digest, at: new Date(0).toISOString(), decided: "promote", reason: "Checked." }] });
-  const { store } = await storeOn(t);
-  for (const id of ["first", "second", "third"]) {
-    const revision = { id, kind: "agentic", body: { instructions: `Use the ${id} format.`, learning: { draft_after: 1, serve_after: 2 } } };
-    if (id === "first") await store.agents.create({ id: "a", name: "Agent" }, revision);
-    else await store.agents.addRevision({ ...revision, agentId: "a" });
-  }
-  w.store.agents = store.agents;
-  const add = (revisionId) => {
-    const id = `input-${w.rows.size}`;
-    w.rows.set(id, { id, revisionId, state: "ended", metrics: { path: "agent" }, archivedAt: null });
-    w.launches.set(id, { input: { question: "Ready?" }, title: "Ready", place: { mode: "runner" }, caller: CALLER, learning: LEARNING });
-    return id;
-  };
-  for (const id of saves) add(id);
-  const claim = (id = "first") => w.gateOf(Date.now, id)(flow, digest);
-  return { ...w, claim, add, digest, latest: async () => (await promotionsOf(w.learning, "a")).at(-1) };
-}
