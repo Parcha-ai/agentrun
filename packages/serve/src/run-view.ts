@@ -492,7 +492,8 @@ export type RunViewMeta = {
   stopped_by_team?: true;
   /** A Stop pressed at its paired computer stopped it, told then (ms: team.ts stoppedAtComputer). */
   stopped_at_computer?: number;
-  /** Its turn broke off by itself (EndData.byItself), and nobody has stopped the run since. */
+  /** Its turn broke off by itself (EndData.byItself), and nobody has stopped the run since. Its host's stop leaves it on
+   *  a run no wake of its own may open. */
   broke_off?: true;
   /** Its host paused it, for this (host-pause.ts), and nobody has stopped it since. */
   paused_for?: PausedFor;
