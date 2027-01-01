@@ -894,6 +894,35 @@ for (const name of ["Codex", "Claude Code"]) for (const twice of [false, true]) 
   await settledOnce(talk);
 });
 
+for (const [name, also] of [["Codex"], ["Claude Code"], ["Claude Code", "lost"], ["Codex", "stop"]]) {
+  test(`${name}: two messages after a turn that a person stopped, the run taken up by another runner${also === "lost" ? ", which is lost too" : ""}: ${also === "stop" ? "a stop before the first has begun says that it was not done, and the second is answered once" : "each is answered once, in the order they were sent"}`, { timeout: 300_000, skip: SUBJECTS[name].skip }, async (t) => {
+    const on = onRunners(t, SUBJECTS[name], name === "Codex" ? AS_CODEX : {});
+    const talk = await talking(t, on.subject, { runner: false });
+    await talk.begins("drop 2");
+    const epoch = await lostAt(talk, "%agentrun.turn.end%");
+    void talk.stop().catch(() => {});
+    await until(async () => (await talk.server.store.runs.get(talk.id)).epoch > epoch, "the runner has lost the run");
+    await on.closes();
+    const first = await on.holdsSend(talk);
+    const sent = await talk.api("POST", "/messages", { content: "say 3" });
+    assert.equal(sent.status, 202);
+    await on.next();
+    await first.there;
+    const { had } = on;
+    assert.equal((await talk.api("POST", "/messages", { content: "say 4" })).status, 202);
+    await until(async () => on.had > had || (await talk.asked()).includes("say 4"), "the run has the second one");
+    if (also === "lost") await lost(talk);
+    if (also === "stop") assert.equal((await talk.api("POST", "/stop", {})).status, 200);
+    first.goes();
+    await talk.over("say 4");
+    const waiting = also === "stop" ? ["say 4"] : ["say 3", "say 4"];
+    assert.deepEqual(await talk.asked(), ["say 1", "drop 2", ...waiting], "the model is asked with each once, in their order");
+    for (const words of waiting) await once2(talk, words);
+    assert.deepEqual((await talk.api("GET", "")).body.refused_messages.map(({ message_id }) => message_id), also === "stop" ? [sent.body.message_id] : [], "no message goes without a word");
+    await settledOnce(talk);
+  });
+}
+
 for (const [from, waiting, when] of [["the page", ["say 3"], "right after"], ["the page", ["say 3", "say 4"], "right after"], ["a terminal", ["say 3"], "right after"], ["a terminal", ["say 3", "say 4"], "right after"], ["the page", ["say 3", "say 4"], "once that turn has ended"]]) {
   test(`Codex: ${waiting.length === 1 ? "a message" : "two messages"} in a turn from ${from}, a stop before the model is asked with them, its runner lost ${when}: each has a turn of its own`, { timeout: 300_000, skip: SUBJECTS["Claude Code"].skip }, async (t) => {
     const { on, talk } = await notAskedWith(t, from, waiting);
