@@ -667,10 +667,10 @@ export interface EndData {
    *  Served as the run's error's details.reason, said on the runner's run_ended line as `cause`. Absent on an end of a run that did
    *  not fail, and on one written before it was kept. */
   readonly cause?: FailureCause;
-  /** On the failed end of a turn that lost its runner too many times in a row, with no stop of a person's waiting
-   *  (runner.ts lostEnded), and on no other end:
-   *  served as the run's error's details.runner_lost, which tells it from the other `platform` ends. */
+  /** The runner loss guard ended this turn. On a failed run this also supplies error.details.runner_lost. */
   readonly runnerLost?: true;
+  /** Session request that opened the lost turn. Settle it without carrying it into the next prompt. */
+  readonly lostInput?: string;
   /** `output_limit` (loop-contract's OUTPUT_LIMIT): the answer the run ended on was cut at the model's output limit
    *  (loop.ts cutOf), an ended end's (a failed one's, written before such a run ended on its answer). `cap_cut`
    *  (CAP_CUT): the answer the run would end on was cut at the output its cap left it (cutOf `cap`), a failed end's, in

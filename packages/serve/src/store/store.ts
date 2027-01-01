@@ -908,6 +908,9 @@ export interface StagedTake {
  *  beside it, landing with the record `effect` names (required with either: a park's ask, an end's entry), and the
  *  commands it takes (each with its own effect). Each is written only by the commit that stores its effect. */
 export interface Staged {
+  /** A later turn ended by the loss guard. Recheck its stop under the run lock
+   *  and return just the steers this turn took without delivering. */
+  readonly lostTurn?: { readonly stop?: number; readonly unread: readonly number[] };
   readonly run?: RunPatch;
   readonly also?: readonly AlsoRow[];
   readonly effect?: number;
@@ -3127,6 +3130,9 @@ export class Fenced extends Error {
     this.epoch = epoch;
   }
 }
+
+/** A stop or cancel arrived while the runner prepared the lost turn's end. */
+export class EndCommandChanged extends Error {}
 
 /**
  * A journal commit that takes a command which is not the run's untaken command (already taken, or another run's): the

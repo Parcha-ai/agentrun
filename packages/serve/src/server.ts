@@ -1189,6 +1189,7 @@ function capabilitiesWith(env: NodeJS.ProcessEnv, maxRuns: number, harnesses: Ha
       /** POST /agents/{agent_id}/runs and POST /runs take `run_id`: the run is made under the caller's UUIDv7 (validate.ts
        *  runIdIssues), so a host that queues runs can name the id before the launch. */
       caller_run_id: true,
+      lost_turns: true,
       /** A run started in a workspace (the workspace header, taken on an API-only server alone) whose `archil_disk` is that workspace's own disk learns as a
        *  run on its agent's disk does (launchDiskOf), so a host names that disk only on a server that says so. */
       workspace_disk_learns: switched.apiOnly === true,
