@@ -81,13 +81,15 @@ test("a server with runners of their own (--no-runner): said and learn are true 
   await store.runners.put({ ...NEW, version: REVISION_MOVE_FLOOR });
   assert.deepEqual(await messages(api), want(true, true, true, true, true), "that release knows all five");
   // The first release whose runner holds a turn to what its message says it may cost.
-  const { TURN_COST_FLOOR, TURN_COST_KEPT_FLOOR } = await import("../dist/runner/presence.js");
+  const { TURN_COST_FLOOR } = await import("../dist/runner/presence.js");
   await store.runners.put({ ...NEW, version: TURN_COST_FLOOR });
   assert.deepEqual(await messages(api), want(true, true, true, true, true, true), "that release knows all six");
-  await store.runners.put({ ...NEW, version: "0.1.0-beta.1900" });
+  await store.runners.put({ ...NEW, version: "0.1.0-beta.1871" });
   assert.deepEqual(await messages(api), want(true, true, true, true, true, true, false));
-  await store.runners.put({ ...NEW, version: TURN_COST_KEPT_FLOOR });
+  await store.runners.put({ ...NEW, version: "0.1.0-beta.1872" });
   assert.deepEqual(await messages(api), want(true, true, true, true, true, true, true));
+  await store.runners.put({ ...OLD, version: "0.1.0-beta.1871" });
+  assert.deepEqual(await messages(api), want(true, true, true, true, true, true, false), "one runner at beta.1871 keeps turn_cost_kept false");
 });
 
 test("a failed runner read leaves turn_cost and turn_cost_kept false", async (t) => {
