@@ -301,7 +301,7 @@ for (const [at, command] of [["the model is asked", false], ["a command runs", t
       const { runs } = talk.server.store;
       await hasWoken(talk.server, talk.id);
       const { epoch } = await runs.get(talk.id);
-      if (from === "its terminal" && how === "is lost") await lostAt(talk);
+      const lostFrom = from === "its terminal" && how === "is lost" ? await lostAt(talk) : undefined;
       const stopped = (from === "its terminal" ? talk.stop() : talk.api("POST", "/stop", {})).catch(() => {});
       if (how === "closes") {
         await pause(100);
@@ -316,6 +316,8 @@ for (const [at, command] of [["the model is asked", false], ["a command runs", t
       await stopped;
       const over = async () => ["parked", "stopped", "failed", "ended"].includes((await runs.get(talk.id)).state);
       await until(over, "the run at rest", 60_000);
+      // A run that only rests has its claim's epoch and one.
+      if (lostFrom !== undefined) assert.ok((await runs.get(talk.id)).epoch > lostFrom + 1, "its runner was lost, and the next one had the run");
       assert.equal((await runs.get(talk.id)).state, from === "its terminal" ? "parked" : "stopped", "the run rests");
       const became = await dueWake(talk.server, "one", talk.id);
       await pause(1_500);
@@ -412,12 +414,13 @@ test("pi: a person's stop as a turn's answer ends, a message in that turn, its r
   await pause(500);
   await ends();
   await until(async () => (await talk.asked()).at(-1) === "say 5", "the model asked with the message");
-  await lostAt(talk, "%On say 5: done%");
+  const epoch = await lostAt(talk, "%On say 5: done%");
   void talk.stop().catch(() => {});
   await until(async () => (await stops()) === 1, "the stop on the record");
   await answers();
   await talk.answered("say 5");
   answered.resolve();
+  await lostTo(talk, epoch);
   assert.equal((await talk.api("POST", "/messages", { content: "say 3" })).status, 202);
   await eachOnce(t, talk, ["say 5", "say 3"]);
 });
