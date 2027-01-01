@@ -39,7 +39,7 @@ import { dispatchMcp, type McpApproval, type McpTools } from "./mcp-admission.js
 import { flushToolOutcomes } from "./tool-admission.js";
 import { type FalProjection, sendFalBatch } from "./fal-batch.js";
 import type { FalBatchItem } from "./fal-price.js";
-import { estimatedEntryCost, type EstimatedLimits, pricedEntryCost, refusedOnInput, reportedJobCost, falAdmission, falReceiptEndpoints, FAL_FRACTION_ENDPOINT, falFractionSaid, type FalFractionKept, type FalMeterName, type FalUnpriced, logEstimateKept, logFalFractionKept, logUnpricedFal, logUnpricedFalEnd, type MediaReader, type MediaUploader, meterFor, meterNamed, receiptRates } from "./fal-price.js";
+import { estimatedEntryCost, type EstimatedLimits, pricedEntryCost, refusedOnInput, reportedJobCost, falAdmission, falReplyBody, falReceiptEndpoints, FAL_FRACTION_ENDPOINT, falFractionSaid, type FalFractionKept, type FalMeterName, type FalUnpriced, logEstimateKept, logFalFractionKept, logUnpricedFal, logUnpricedFalEnd, type MediaReader, type MediaUploader, meterFor, meterNamed, receiptRates } from "./fal-price.js";
 import type { FalLengthRules } from "./fal-length-rule.js";
 import { filedAnswer } from "./filed-answer.js";
 import { type ErrorFacts, type FileSetting, filedSummary, retryAfterHeader, UNREADABLE, unfiledSummary } from "./filed-tool.js";
@@ -365,6 +365,18 @@ const unanswered = (result: McpCallResult): McpCallResult => {
   unansweredResults.add(result);
   return result;
 };
+
+/** A protocol refusal and a lost reply both lack a raw tool result. Only the latter may have started a job.
+ *  fal can also report a timeout as a tool error after it sent the job upstream. */
+function shouldLogFalEnd(raw: Record<string, unknown> | undefined, result: McpCallResult): boolean {
+  if (!raw) return unansweredResults.has(result);
+  if (raw.isError !== true) return true;
+  const body = falReplyBody(raw);
+  if (!body || typeof body !== "object" || !("error" in body)) return false;
+  const error = body.error;
+  return error !== null && typeof error === "object" && "type" in error && error.type === "upstream_timeout";
+}
+
 /** A text of an answer for a workflow's step: cut by the run's redactor (`text`), as the server sent it (`sent`), and
  *  whether the redactor withheld a part of what the server sent. */
 type WholeText = { text: string; sent: string; withheld: () => boolean };
@@ -1205,6 +1217,7 @@ export function mcpGateway(options: McpGatewayOptions): McpGateway {
     const listed = pinnedTools.find((t) => t.name === tool)!;
     // Whether the call left for the server: only then is it booked, at its price or as not metered.
     let went = false;
+    let logFalEnd = false;
     let raw: Record<string, unknown> | undefined;
     let confirmed: Map<string, Submission> | undefined;
     // Fixed prices skip the quote. Both paths prepare the same input, then scope keys as the call leaves.
@@ -1269,6 +1282,7 @@ export function mcpGateway(options: McpGatewayOptions): McpGateway {
         release?.();
       }
       raw = outcome.raw;
+      if (went && unquoted.length) logFalEnd = shouldLogFalEnd(raw, result);
       confirmed = outcome.jobs;
       return result;
     };
@@ -1340,7 +1354,7 @@ export function mcpGateway(options: McpGatewayOptions): McpGateway {
             ? receiptOf(server, request, item)
             : undefined;
           const job = item.result(reply);
-          if (item.unpriced && "charge" in job && raw?.isError !== true) logUnpricedFalEnd(options.run, item.unpriced, reply);
+          if (item.unpriced && "charge" in job && logFalEnd) logUnpricedFalEnd(options.run, item.unpriced, reply);
           await keepOpen(server, id, metered, [job], awaiting, confirmed);
         },
       });
@@ -1356,7 +1370,7 @@ export function mcpGateway(options: McpGatewayOptions): McpGateway {
       const request = quote.requestOf?.(raw);
       if (request) receipt = receiptOf(server, request, quote);
       jobs = quote.openOf?.(raw);
-      if (!jobs && quote.unquoted?.[0] && raw?.isError !== true) {
+      if (!jobs && quote.unquoted?.[0] && logFalEnd) {
         logUnpricedFalEnd(options.run, quote.unquoted[0], raw && quote.unpricedEntry?.(raw));
       }
       return jobs ? LEFT_OPEN : quote.chargeOf(raw);

@@ -890,6 +890,42 @@ for (const [name, entry, stated, booked] of [
   assert.deepEqual(lines, [unlistedLine + " read=other_shape", ...(stated ? [endLine + stated] : [])]);
 });
 
+for (const refusal of ["JSON-RPC", "HTTP 403"]) test(`MCP unpriced run_model has no end line after refusal via ${refusal}`, async (t) => {
+  const lines = safetyLog(t);
+  const run = await setup(t, { capUsd: 10, gate: (_url, message) => {
+    if (message?.params?.name !== "run_model") return;
+    return refusal === "JSON-RPC"
+      ? { status: 200, body: { jsonrpc: "2.0", id: message.id, error: { code: -32602, message: "invalid arguments" } } }
+      : { status: 403, body: {} };
+  } });
+  const result = await run.call("run_model", unlistedJob);
+  assert.equal(result.isError, true);
+  assert.match(textOf(result), refusal === "JSON-RPC" ? /invalid arguments/ : /refused its credential/);
+  assert.equal(run.admits[0].holdUsd, 3);
+  assert.deepEqual(await run.turns(), [null]);
+  assert.deepEqual(lines, [unlistedLine + " read=other_shape"]);
+});
+
+for (const later of [false, true]) test(`MCP unpriced run_model logs upstream_timeout once (later answer=${later})`, async (t) => {
+  const lines = safetyLog(t);
+  const submission_key = "unlisted-job";
+  const run = await setup(t, { capUsd: 10,
+    run: () => ({ ...asText({ status: "error", error: { type: "upstream_timeout" } }), isError: true }),
+    ends: () => asText({ submission_key, request_id: "job", status: "completed", result: { usage: { cost: 0.25 } } }),
+  });
+  const result = await run.call("run_model", { ...unlistedJob, submission_key });
+  assert.equal(result.isError, true);
+  assert.match(textOf(result), /upstream_timeout/);
+  assert.equal(run.admits[0].holdUsd, 3);
+  assert.deepEqual(await run.turns(), [null]);
+  if (later) {
+    const answer = await run.call("get_submission", { submission_key });
+    assert.match(textOf(answer), /completed/);
+    await run.settleOpen();
+  }
+  assert.deepEqual(lines, [unlistedLine + " read=other_shape", endLine + "unread"]);
+});
+
 test("MCP counts two unpriced submissions together and logs each ending once", async (t) => {
   const lines = safetyLog(t);
   const run = await setup(t, { capUsd: 10, run: () => batchReply(["one", unlistedJob.endpoint_id], ["two", unlistedJob.endpoint_id]),
