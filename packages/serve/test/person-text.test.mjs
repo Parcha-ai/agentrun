@@ -14,7 +14,7 @@ import { forgetPersonText, importedTexts, PERSON_CUT, personClean, personHeldBud
 import { forgetServedAnswers, servedSince } from "../dist/store-reads/journal.js";
 import { runCutValues } from "../dist/run-cut.js";
 import { SCRUB_RULES, ScrubOverBudget } from "../dist/secret-cut.js";
-import { builtOfNow, listingOverStore } from "../dist/store-view.js";
+import { builtOfNow, listingOverStore, pageCut } from "../dist/store-view.js";
 import { storeOn } from "./store-helpers.mjs";
 
 const stripe = () => `sk_live_${randomBytes(12).toString("hex")}`;
@@ -227,16 +227,16 @@ test("a run list built before a person's words were held is built again; under t
   const deps = { origin: "http://127.0.0.1:7340", serverSecrets: () => [] };
   const listing = await listingOverStore(store, "run-1", deps);
   assert.equal(listing.item.title, "pay with [redacted] now");
-  assert.equal(builtOfNow(listing, []), true);
+  assert.equal(builtOfNow(listing, pageCut([])), true);
   // The digest a listing kept before this cut: the server's secrets' alone.
   const before = createHash("sha256").update(JSON.stringify([])).digest("hex");
-  assert.equal(builtOfNow({ ...listing, cut: before }, []), false, "built before this cut: built again");
+  assert.equal(builtOfNow({ ...listing, cut: before }, pageCut([])), false, "built before this cut: built again");
   assert.match(PERSON_CUT, /^[0-9a-f]{64}$/);
   // A listing kept under the person cut before scrub failures failed closed (version 2): its title may hold what that
   // cut's fallback missed, so it is built again.
   const personCut2 = createHash("sha256").update(`2\n${SCRUB_RULES.map((rule) => rule.id).join("\n")}`).digest("hex");
   const underCut2 = createHash("sha256").update(JSON.stringify([])).update(`\0${personCut2}`).digest("hex");
-  assert.equal(builtOfNow({ ...listing, cut: underCut2 }, []), false, "built under the person cut before: built again");
+  assert.equal(builtOfNow({ ...listing, cut: underCut2 }, pageCut([])), false, "built under the person cut before: built again");
   const words = "word ".repeat(12);
   const message = `${words}${key} and more after it`;
   await store.runs.create({ id: "run-2", agentId: "agent-1", revisionId: "rev-1" }, { body: { input: { message }, title: clip(message, 80), place: { mode: "runner" } } });

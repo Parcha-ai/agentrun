@@ -79,15 +79,15 @@ test("windDownOf: the budget a low cap is told before anything is priced (nonePr
 });
 
 test("a run listing kept by an earlier server, without the fields, is built again before a list shows it", { timeout: 240_000 }, async (t) => {
-  const { builtOfNow, listingOverStore } = await import("../dist/store-view.js");
+  const { builtOfNow, listingOverStore, pageCut } = await import("../dist/store-view.js");
   const { api, store } = await serve(t, { faux: REFUSED });
   const run = await runTo(api, "kept", "pages:1", { max_cost_usd: 5 });
   assert.equal((await listed(api, run.run_id)).stopped_for, null);
   const deps = { origin: "http://127.0.0.1:7340", serverSecrets: () => [] };
   const built = await listingOverStore(store, run.run_id, deps);
   const { stopped_for: _s, budget_refused_calls: _b, ...earlier } = built.item;
-  assert.equal(builtOfNow(built, []), true);
-  assert.equal(builtOfNow({ ...built, item: earlier }, []), false, "an item without them is built again");
+  assert.equal(builtOfNow(built, pageCut([])), true);
+  assert.equal(builtOfNow({ ...built, item: earlier }, pageCut([])), false, "an item without them is built again");
   const { listMark } = (await store.runs.listed({ archived: false, limit: 50 })).rows.find((row) => row.row.id === run.run_id);
   assert.equal(await store.runs.putListing(run.run_id, listMark, { ...built, item: earlier }), true);
   const item = await listed(api, run.run_id);

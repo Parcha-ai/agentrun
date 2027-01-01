@@ -103,7 +103,7 @@ test("a run error's details.reason names an answer cut at the model's output lim
 // builds it again before it shows it, once, so the list says what the run's own read says.
 test("a run's list item saved before `limit`, its error spend_cap_reached without it, is built again before a list shows it", { timeout: 120_000 }, async (t) => {
   withEnv(t, { [ENV]: "3" });
-  const { builtOfNow, listingOverStore } = await import("../dist/store-view.js");
+  const { builtOfNow, listingOverStore, pageCut } = await import("../dist/store-view.js");
   const { api, store } = await serve(t, { faux: FREE_LOOP });
   assert.equal((await api("POST", "/agents", { definition: { id: "kept", version: 1, name: "kept", instructions: "Look it up.", skills: [], tools: [] } })).status, 201);
   const started = await api("POST", "/agents/kept/runs", { input: { content: "Loop 5" } });
@@ -114,8 +114,8 @@ test("a run's list item saved before `limit`, its error spend_cap_reached withou
   assert.equal(built.item.error.limit, "requests");
   const { limit: _limit, ...older } = built.item.error;
   const earlier = { ...built, item: { ...built.item, error: older } };
-  assert.equal(builtOfNow(built, []), true);
-  assert.equal(builtOfNow(earlier, []), false, "an item whose cap's end names no limit is built again");
+  assert.equal(builtOfNow(built, pageCut([])), true);
+  assert.equal(builtOfNow(earlier, pageCut([])), false, "an item whose cap's end names no limit is built again");
   const { listMark } = (await store.runs.listed({ archived: false, limit: 50 })).rows.find((row) => row.row.id === runId);
   assert.equal(await store.runs.putListing(runId, listMark, earlier), true);
   const item = (await api("GET", "/runs")).body.runs.find((run) => run.run_id === runId);

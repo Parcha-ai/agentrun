@@ -1814,11 +1814,11 @@ export type KeptFactory = { readonly activity: Omit<FactoryActivity, "observatio
 
 /** What `listing` keeps for the Agent Factory, cut again of the server's secrets as `listedItem` cuts its item when they
  *  moved since its build; undefined for a listing built before one was kept, which a scoped list builds again, once. */
-export function keptFactory(listing: KeptListing, serverSecrets: readonly string[], passing: readonly string[] = []): KeptFactory | undefined {
+export function keptFactory(listing: KeptListing, page: PageCut): KeptFactory | undefined {
   const kept = listing.factory;
   if (!isObject(kept) || !isObject(kept.activity) || !isObject(kept.observed)) return undefined;
   const { activity, observed, existingComputer } = kept as unknown as KeptFactory;
-  return { activity: cutAtServe(listing, activity, serverSecrets, passing) as KeptFactory["activity"], observed, existingComputer: existingComputer === true };
+  return { activity: cutAtServe(listing, activity, page) as KeptFactory["activity"], observed, existingComputer: existingComputer === true };
 }
 
 /** What a listing was cut of: the server's secrets but for the `passing` ones among them (ViewDeps.passingSecrets). A
@@ -1829,11 +1829,35 @@ const listingDigest = (serverSecrets: readonly string[], passing: readonly strin
   return secretsDigest(serverSecrets.filter((value) => !short.has(value)));
 };
 
+/** One of a page's value lists: its own copy of the values, and `cover`, redactedAnswer over them, asked once per text. */
+type Covering = { readonly values: readonly string[]; readonly cover: (text: string) => string };
+
+const coveringOf = (values: readonly string[]): Covering => {
+  // Its own copy, which never changes: never the caller's list.
+  const own = [...values];
+  const covered = new Map<string, string>();
+  return {
+    values: own,
+    cover: (text) => {
+      let shown = covered.get(text);
+      if (shown === undefined) covered.set(text, (shown = redactedAnswer(text, own)));
+      return shown;
+    },
+  };
+};
+
+/** What one page of a list covers its rows by: the server's secrets and the passing ones among them as the page read them,
+ *  and the digest of the lasting ones (listingDigest). It lives for that one request and is kept nowhere. */
+export type PageCut = { readonly digest: string; readonly all: Covering; readonly passing: Covering };
+
+export const pageCut = (serverSecrets: readonly string[], passing: readonly string[] = []): PageCut =>
+  ({ digest: listingDigest(serverSecrets, passing), all: coveringOf(serverSecrets), passing: coveringOf(passing) });
+
 /** `value` of `listing` as a list serves it: cut of every secret when the lasting ones moved since its build, else of the
  *  passing ones alone, for a token made and written while the listing was being built. */
-function cutAtServe(listing: KeptListing, value: unknown, serverSecrets: readonly string[], passing: readonly string[]): unknown {
-  const cut = listing.cut === listingDigest(serverSecrets, passing) ? passing : serverSecrets;
-  return cut.length > 0 ? redactedOutput(value, [...cut]) : value;
+function cutAtServe(listing: KeptListing, value: unknown, page: PageCut): unknown {
+  const { values, cover } = listing.cut === page.digest ? page.passing : page.all;
+  return values.length > 0 ? redactedOutput(value, values, cover) : value;
 }
 
 /** What listingOverStore stamps its listings with. It tells apart listings whose items alone read alike. 1: a held run that
@@ -1849,8 +1873,8 @@ const unversionedStop = ({ item, version }: KeptListing): boolean =>
  *  by a server that knew every field its item carries now, and is no plain stop without a version. A list builds any
  *  other again before it shows it (routes/run-list.ts runsPage): the run's view cuts a value whole where it holds a secret (a note's name reads
  *  [redacted]), which cutting the built item again could not do. */
-export function builtOfNow(listing: KeptListing, serverSecrets: readonly string[], passing: readonly string[] = []): boolean {
-  return listing.cut === listingDigest(serverSecrets, passing) && LISTING_SINCE.every((field) => field in listing.item) && !capEndUnnamed(listing.item) && !unversionedStop(listing);
+export function builtOfNow(listing: KeptListing, page: PageCut): boolean {
+  return listing.cut === page.digest && LISTING_SINCE.every((field) => field in listing.item) && !capEndUnnamed(listing.item) && !unversionedStop(listing);
 }
 
 /** Whether a list item is a run a limit ended, listed by an earlier server without the limit that ended it
@@ -1865,11 +1889,11 @@ const LISTING_SINCE = ["stopped_for", "budget_refused_calls"] as const;
 /** A listing's list item as a list serves it (listingOverStore): its console link at `origin`, its archive time now
  *  (`archivedAt`, ms, the run's or its agent's), and, when the server's secrets moved between its build and this (within
  *  one list), every string in it cut again of them (cutAtServe), so a secret saved since never shows. */
-export function listedItem(listing: KeptListing, origin: string, archivedAt: number | null, serverSecrets: readonly string[], passing: readonly string[] = [], agentName = ""): Record<string, unknown> {
+export function listedItem(listing: KeptListing, origin: string, archivedAt: number | null, page: PageCut, agentName = ""): Record<string, unknown> {
   const item = { ...listing.item, console_url: runLink(origin, String(listing.item.run_id)), archived_at: archivedAt === null ? null : iso(archivedAt) };
-  const served = cutAtServe(listing, item, serverSecrets, passing) as Record<string, unknown>;
+  const served = cutAtServe(listing, item, page) as Record<string, unknown>;
   // The name is read now and is in no listing, so it is cut here of everything, whatever the listing was built of.
-  return agentName ? { ...served, agent_name: redactedAnswer(agentName, serverSecrets) } : served;
+  return agentName ? { ...served, agent_name: page.all.cover(agentName) } : served;
 }
 
 /** A set of secrets' digest, the same for the same set in any order: what a listing was cut of. Of the sorted values'

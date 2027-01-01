@@ -45,7 +45,7 @@ import { KINDS } from "./runner/journal-kinds.js";
 import { LIGHT_JOURNAL } from "./store-reads/journal.js";
 import type { RunListing, RunRow, Store } from "./store/store.js";
 import { LISTING_HELD, LISTING_KEYED } from "./store/schema.js";
-import { builtOfNow, LISTING_RETRY_MS, listingOverStore, liveOf, type ViewDeps } from "./store-view.js";
+import { builtOfNow, LISTING_RETRY_MS, listingOverStore, liveOf, pageCut, type ViewDeps } from "./store-view.js";
 import { loopDoing } from "./loop-doing.js";
 
 /** What run `run`'s listing may be shown under after its build (createLister `keepOf`): a digest of every value the run is cut
@@ -305,7 +305,7 @@ export function createLister(
     const last = built.get(row.id);
     if (last?.keep === undefined || last.listing.status !== "working" || last.listing.item.kind !== "agentic") return undefined;
     if (now() - last.at >= Math.min(restOf(last.ms), LISTING_KEPT_MS)) return undefined;
-    if (!builtOfNow(last.listing, deps.serverSecrets(), deps.passingSecrets?.() ?? [])) return undefined;
+    if (!builtOfNow(last.listing, pageCut(deps.serverSecrets(), deps.passingSecrets?.()))) return undefined;
     // A person's stop or cancel shows from its request on, before the runner takes it.
     const commands = await store.commands(row.id, 0);
     if (commands.some((command) => command.refused === null && (command.kind === "cancel" || (command.kind === "stop" && command.takenAt === null)))) return undefined;
@@ -467,7 +467,7 @@ export function createLister(
       const { rows, more } = await store.runs.listed({ archived: walk.archived, limit: RENEW_ROWS, ...(walk.after ? { after: walk.after } : {}) });
       reads++;
       for (const { row, listing, listMark, behind } of rows) {
-        if (!behind && listing && !builtOfNow(listing, deps.serverSecrets(), deps.passingSecrets?.() ?? [])) {
+        if (!behind && listing && !builtOfNow(listing, pageCut(deps.serverSecrets(), deps.passingSecrets?.()))) {
           if (builds === most || (tried && spent >= passMs)) return reads;
           if (tried || afterBuilds) await turnOfLoop();
           if (closing || lists > 0) return reads;
