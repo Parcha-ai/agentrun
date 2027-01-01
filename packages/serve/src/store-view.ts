@@ -1824,8 +1824,8 @@ const unversionedStop = ({ item, version }: KeptListing): boolean =>
   version === undefined && isObject(item.pending) && item.pending.kind === "stopped" && Object.keys(item.pending).length === 1;
 
 /** Whether `listing` is cut of the server's secrets as they are now, but for the passing ones (listingDigest), and built
- *  by a server that knew every field its item carries now, and is no plain stop without a version. A list builds any other again before it shows it
- *  (routes/run-list.ts runsPage): the run's view cuts a value whole where it holds a secret (a note's name reads
+ *  by a server that knew every field its item carries now, and is no plain stop without a version. A list builds any
+ *  other again before it shows it (routes/run-list.ts runsPage): the run's view cuts a value whole where it holds a secret (a note's name reads
  *  [redacted]), which cutting the built item again could not do. */
 export function builtOfNow(listing: KeptListing, serverSecrets: readonly string[], passing: readonly string[] = []): boolean {
   return listing.cut === listingDigest(serverSecrets, passing) && LISTING_SINCE.every((field) => field in listing.item) && !capEndUnnamed(listing.item) && !unversionedStop(listing);
