@@ -92,7 +92,9 @@ export function lostNote(lost: LostCopy, provider: string, deadlineMs: number, r
       : lost.left === undefined ? [] : [leftOutWords(lost.left)]),
     ...(lost.unkept === undefined ? [] : [`Not saved in the run's folder: ${unkeptWords(lost.unkept, redact)}.`]),
   ];
-  const words = out.length === 0 ? finalSyncFailedWords(timedOut ? deadlineMs : undefined) : [...out, restWords(lost)].join(" ");
+  const words = lost.code === "stopped_at_once"
+    ? "This run was stopped at once, so files written since its last save may be missing from the run's folder."
+    : out.length === 0 ? finalSyncFailedWords(timedOut ? deadlineMs : undefined) : [...out, restWords(lost)].join(" ");
   return { words, code: lost.code, timed_out: timedOut, deadline_ms: deadlineMs, provider, at: Date.now(), ...(lost.leftOut === undefined ? {} : { left_out: lost.leftOut }), ...(computer === undefined ? {} : { computer }) };
 }
 

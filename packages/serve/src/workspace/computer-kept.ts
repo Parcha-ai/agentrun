@@ -1,3 +1,4 @@
+import { withFolderRelease, releaseMode } from "./release-folder.js";
 import { type Commands, recoverCommands } from "./command-watch.js";
 // A desktop, a phone or a sandbox kept through its run's park. A run's own computer goes with its claim, and a park
 // releases the claim; so a run that parked for a person (a tool's approval, a cap raise, a question) would resume on a new
@@ -240,7 +241,7 @@ export async function dropUnsaved(settings: Pick<KeptSettings, "all" | "get" | "
   const beside = await settings.all({ prefix: besideNoteOf(runId) });
   if (old && !await settings.removeIf(note, old)) return;
   if (old && typeof place === "string" && place.startsWith(PLACE_PREFIX)) await settings.removeIf(place, capKeepOf(old));
-  for (const { key, value } of beside) await settings.removeIf(key, value);
+  for (const { key, value } of beside) if (key !== atOnceKey(runId) || expected?.folder === "sync") await settings.removeIf(key, value);
 }
 const EDIT_MS = 60_000;
 export async function leftPaths(settings: Pick<KeptSettings, "all">, runId: string, mode?: "pickup" | { now: number; until: number }, removed?: Set<string>): Promise<ReadonlySet<string>> {
@@ -301,6 +302,7 @@ async function unsavedNoteOf(settings: Pick<KeptSettings, "get" | "all">, run: P
 export async function keptPastEnd(settings: Pick<KeptSettings, "get">, run: RunRow | undefined, runId: string, kept: Kept, now: number) {
   const none = { until: 0, files: 0 };
   if (!run || run.purgedAt != null || run.startedAt !== kept.started || kept.ending || kept.ended) return none;
+  if (await releaseMode({ settings }, run)) return none;
   const note = await settings.get(KEEP_FOR + runId) as KeepReasons | undefined;
   if (!note && ownUntil(kept) > now) {
     const old = await settings.get(unsavedKeepKeyOf(run.agentId, runId)) as Partial<UnsavedNote> | undefined;
@@ -326,7 +328,6 @@ export const askedAtOnce = async (settings: Pick<KeptSettings, "get">, id: strin
 };
 export const endsAtOnce = async (settings: Pick<KeptSettings, "get">, runId: string, startedAt: number | undefined): Promise<boolean> =>
   ((await settings.get(atOnceKey(runId))) as { started?: unknown } | null | undefined)?.started === startedAt && startedAt !== undefined;
-export const forgetAtOnce = (settings: Pick<KeptSettings, "remove">, runId: string): Promise<unknown> => settings.remove(atOnceKey(runId));
 export async function endUnsavedNow(settings: Pick<KeptSettings, "get" | "replaceIf">, run: Pick<RunRow, "agentId" | "id" | "epoch" | "startedAt">): Promise<void> {
   const kept = await readKept(settings, run.id);
   if (!kept || kept.commands || (kept.taking !== undefined && !savedByRunner(kept)) || !(await keptUnsaved(settings, { agentId: run.agentId, runId: run.id }, kept))) return;
@@ -366,6 +367,8 @@ export type Kept = {
    *  the credential there, whatever became of the run's row or its agent's disk since. Absent: none is removed, and the
    *  credential ends at its ttl. */
   readonly disk?: string;
+  /** The shared mount keeps its release policy across a pause. */
+  readonly sharedMount?: true;
   /** The Archil box or mount's region. Older rows use the server's default account. */
   readonly region?: string;
   /** A sandbox's: the daemon version the runner that made it put in it, and the daemon methods that server called
@@ -464,7 +467,7 @@ export type KeptSettings = Pick<Settings, "get" | "put" | "putIfAbsent" | "repla
 /** A row's value as a Kept, or undefined for anything else. */
 export function keptOf(value: unknown): Kept | undefined {
   if (!value || typeof value !== "object") return undefined;
-  const { provider, kind, id, name, epoch, until, folder, disk, region, daemon, methods, runner, incarnation, from, started, untold, taking, taker, ending, ended } = value as Record<string, unknown>;
+  const { provider, kind, id, name, epoch, until, folder, sharedMount, disk, region, daemon, methods, runner, incarnation, from, started, untold, taking, taker, ending, ended } = value as Record<string, unknown>;
   if (typeof provider !== "string" || (kind !== "desktop" && kind !== "phone" && kind !== "sandbox") || typeof id !== "string" || typeof name !== "string") return undefined;
   if (typeof epoch !== "number" || !Number.isSafeInteger(epoch) || typeof until !== "number" || !Number.isFinite(until)) return undefined;
   if (folder !== undefined && folder !== "bind" && folder !== "archil" && folder !== "sync") return undefined;
@@ -482,7 +485,7 @@ export function keptOf(value: unknown): Kept | undefined {
   if (untold !== undefined && !(Array.isArray(untold) && untold.every((one) => typeof one?.words === "string" && (one.conversation === undefined || typeof one.conversation === "string")))) return undefined;
   // In the order rowOf writes them: a row read back compares as the text written.
   const commands = (value as Kept).commands;
-  const held = { ...(commands ? { commands } : {}), ...(typeof started === "number" ? { started } : {}), ...(folder === undefined ? {} : { folder: folder as MountKind }), ...(typeof disk === "string" ? { disk } : {}), ...(typeof region === "string" ? { region } : {}), ...(typeof daemon === "string" ? { daemon } : {}), ...(typeof methods === "string" ? { methods } : {}), ...(typeof runner === "string" && typeof incarnation === "string" ? { runner, incarnation } : {}), ...(holder ? { from: { runner: holder.runner as string, incarnation: holder.incarnation as string } } : {}), ...(untold === undefined ? {} : { untold: untoldOf(untold) }) };
+  const held = { ...(commands ? { commands } : {}), ...(typeof started === "number" ? { started } : {}), ...(folder === undefined ? {} : { folder: folder as MountKind }), ...(sharedMount === true ? { sharedMount: true as const } : {}), ...(typeof disk === "string" ? { disk } : {}), ...(typeof region === "string" ? { region } : {}), ...(typeof daemon === "string" ? { daemon } : {}), ...(typeof methods === "string" ? { methods } : {}), ...(typeof runner === "string" && typeof incarnation === "string" ? { runner, incarnation } : {}), ...(holder ? { from: { runner: holder.runner as string, incarnation: holder.incarnation as string } } : {}), ...(untold === undefined ? {} : { untold: untoldOf(untold) }) };
   if (ended === true) return { provider, kind, id, name, epoch, until, ...held, ended: true };
   if (ending === true) return { provider, kind, id, name, epoch, until, ...held, ending: true };
   return { provider, kind, id, name, epoch, until, ...held, ...(typeof taking === "number" ? { taking } : {}), ...(taker === undefined ? {} : { taker: takerOf(taker as KeptTaker) }) };
@@ -504,6 +507,7 @@ export const rowOf = (kept: Kept, state?: "ending" | "ended"): Kept => ({
   ...(kept.commands ? { commands: kept.commands } : {}),
   ...(kept.started === undefined ? {} : { started: kept.started }),
   ...(kept.folder === undefined ? {} : { folder: kept.folder }),
+  ...(kept.sharedMount ? { sharedMount: true } : {}),
   ...(kept.disk === undefined ? {} : { disk: kept.disk }),
   ...(kept.region === undefined ? {} : { region: kept.region }),
   ...(kept.daemon === undefined ? {} : { daemon: kept.daemon }),
@@ -954,7 +958,8 @@ export async function sweepKept(deps: {
         next = Math.min(next ?? until, until);
         continue;
       }
-      const provider = await deps.providerOf(kept.provider, kept.region);
+      const made = await deps.providerOf(kept.provider, kept.region);
+      const provider = made && withFolderRelease(made, kept.provider, deps.store ?? deps, { runId, startedAt: kept.started ?? run?.startedAt ?? 0 }, { deleting: !run || run.purgedAt != null, log: deps.log, now: () => deps.now });
       if (!provider) {
         failed.push(`${kept.name} of run ${runId}: this server can't reach ${kept.provider} to end it`);
         continue;

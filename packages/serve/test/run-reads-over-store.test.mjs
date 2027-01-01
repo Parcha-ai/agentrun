@@ -552,3 +552,14 @@ test("a working run that starts to hold its turn's answer after the last row is 
   assert.ok(Date.now() - started < 2_000, `woke at the change, not at the bound: ${Date.now() - started} ms`);
   assert.equal((await tl.page({}, "run-1", woke.next_after, 0, 100)).unchanged, true);
 });
+
+test("the stopped_at_once mark also makes the file list incomplete", async () => {
+  const store = await freshStore();
+  await store.runs.create({ id: "run-1", agentId: "a1", revisionId: "r1" });
+  await store.settings.put(folderUnsavedKey("run-1"), "stopped_at_once");
+  const work = tempDir("agentrun-stopped-at-once-");
+  writeFileSync(join(work, "saved.txt"), "Before.");
+  const failed = { reason: "failed", message: "Stopped at once.", at: null };
+  const list = await listRunFiles(store, "run-1", deps({ runWorkspace: async () => localWorkspace(work), runFacts: async () => ({ folderSyncFailed: failed }) }));
+  assert.deepEqual([list.complete, list.folder_sync_failed, list.files.map(f => f.path)], [false, failed, ["saved.txt"]]);
+});

@@ -287,6 +287,9 @@ export async function cancel(store: RunsStore & Pick<Store, "settings">, moment:
     throw newerMessage("cancel", newestMessageId(await store.commands(moment.id, 0)) ?? NO_MESSAGE);
   }) : sent !== "ended";
   const run = was && await store.runs.get(moment.id);
+  if (sent === "final" && request.atOnce === "asked" && run && run.startedAt === was?.startedAt) {
+    await store.runs.endKeepReasons(run, "cancel", true);
+  }
   if (was && run && run.startedAt === was.startedAt) {
     const stands = FINAL_STATES.includes(run.state) && (FINAL_STATES.includes(was.state) ? run.epoch === was.epoch : !moment.terminal && run.epoch === was.epoch + 1);
     if (stands || (sent === "written" && run.epoch === was.epoch)) await endUnsavedNow(store.settings, run);

@@ -48,6 +48,7 @@ import { isFinalRunState } from "../store/run-states.js";
 import { markStoreFault, storeFault, type StoreFaultKind } from "../store/fault.js";
 import { HOST_PHASE, FOLDER_SYNC_FAILED } from "../timeline/index.js";
 import { olderWaits } from "../computer-lost.js";
+import { olderComputerKeyOf } from "../store/older-computer-key.js";
 import { olderPause } from "../workspace/older-computer.js";
 import { closedForGood, COMPUTER_REFUSED_BACKOFF_MS, RUN_COMPUTER_REFUSED_RESUMES, RUN_SELF_CLOSE_RESUMES, RUN_STORE_FAULT_RESUMES, RunDeaths, storeFailedForGood, storeRefused, turnCount } from "./run-death.js";
 import { clearWaitEnded, waitForBrowserWait } from "../browser-wait-ended.js";
@@ -2817,7 +2818,11 @@ export function startRunner(options: RunnerOptions): Runner {
             continue;
           }
         }
-        const endsOnly = stop !== undefined && (overdue || claim.from === "queued" || stop.tries > 0 || (claim.from === "running" && (await neverStarted(claim))) || (claim.from === "parked" && ((await pausedIdle(claim.runId)) || (await keptElsewhere(claim)) || (stop.kind === "stop" && (await keptAtCap(claim))))));
+        // A waiting message precedes the stop in the mailbox. No loop can take
+        // that message until the save lands, so end under this claim directly.
+        const waitingOnSave = stop && claim.from === "running" &&
+          (await store.settings?.get(olderComputerKeyOf(claim.runId)).catch(() => undefined) as { unsaved?: boolean } | undefined)?.unsaved;
+        const endsOnly = stop !== undefined && (waitingOnSave || overdue || claim.from === "queued" || stop.tries > 0 || (claim.from === "running" && (await neverStarted(claim))) || (claim.from === "parked" && ((await pausedIdle(claim.runId)) || (await keptElsewhere(claim)) || (stop.kind === "stop" && (await keptAtCap(claim))))));
         const goesOn = await goesOnHere(claim);
         // Check intake after the last read, before choosing an end, a give-back or a loop.
         const { killed } = shutdown;

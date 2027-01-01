@@ -8986,7 +8986,7 @@ class RunRecordingsItem(TypedDict):
 
 
 class RunComputerWait(TypedDict):
-    reason: Literal["capacity", "unreached", "rate_limited"]
+    reason: Literal["capacity", "unreached", "rate_limited", "unsaved"]
     since: str
     next_try_at: str
 

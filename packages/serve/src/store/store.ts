@@ -1827,6 +1827,8 @@ export interface Runs {
    *  only while the run stands at that claim's own end; it changes no figure of the run (journal/storage.ts
    *  writeCopyLostAfterEnd). False: the run was reopened, claimed again or purged since, and nothing is written. */
   copyLostAfterEnd(claim: Pick<Claim, "runId" | "epoch">, note: CopyLostNote): Promise<boolean>;
+  /** A release under a claim, or after its end or park, serialized with the final sync. */
+  releaseNote(claim: Pick<Claim, "runId" | "epoch">, note: CopyLostNote | FolderSavedNote, held: boolean): Promise<boolean>;
   /** Takes that back on ended run `claim.runId`'s root, its folder saved since out of the same computer,
    *  by the same rule. `left`: what no save can take of it stays said. False: nothing is written. */
   folderSavedAfterEnd(claim: Pick<Claim, "runId" | "epoch">, note: FolderSavedNote, left?: CopyLostNote): Promise<boolean>;

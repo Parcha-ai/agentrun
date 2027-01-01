@@ -6666,11 +6666,11 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
     computer_wait: {
       type: "object", additionalProperties: false, required: ["reason", "since", "next_try_at"],
       properties: {
-        reason: { type: "string", enum: [CAPACITY_REASON, UNREACHED_REASON, RATE_LIMITED_REASON], description: "`capacity`: the provider has none free. `unreached`: it did not answer. `rate_limited`: it takes no more requests just now." },
-        since: { type: "string", format: "date-time", description: "When the turn was first refused one." },
+        reason: { type: "string", enum: [CAPACITY_REASON, UNREACHED_REASON, RATE_LIMITED_REASON, "unsaved"], description: "`unsaved` means the earlier computer still holds unsaved files. `capacity`: the provider has none free. `unreached`: it did not answer. `rate_limited`: it takes no more requests just now." },
+        since: { type: "string", format: "date-time", description: "When the turn began waiting." },
         next_try_at: { type: "string", format: "date-time", description: "When it is asked for again, at the earliest." },
       },
-      description: "On the run read alone, never a list's: the run's turn waits for a computer its provider would not start just now. The run reads `working` and nobody has anything to do: it goes on where it was once it has one. It is asked for three times more, after about 30, 60 and 120 seconds. Then the run fails, or, where it has worked in its folder before or has set a wake on itself, rests until a message or that wake. Absent at any other time.",
+      description: "On the run read alone. With `unsaved`, the run retries the earlier computer’s save and deletion for up to ten minutes, then rests for a message or wake. Otherwise the turn waits for a computer its provider would not start just now. The run reads `working` and nobody has anything to do: it goes on where it was once it has one. It is asked for three times more, after about 30, 60 and 120 seconds. Then the run fails, or, where it has worked in its folder before or has set a wake on itself, rests until a message or that wake. Absent at any other time.",
       "x-agentrun-serve": "computerwait/1",
     },
     one_file_system: { type: "string", examples: ["agent", "workspace"], description: "On the run read, never a list's: the run works on its agent's one folder, for its life (experimental, `AGENTRUN_ONE_FILE_SYSTEM`). `agent`: its computer mounts that folder; `workspace`: the disk with every agent's; `unknown`: another version of this server started it with a word this one doesn't know. A client reads a word it doesn't know as `unknown`. Absent: the run works in a folder of its own.", "x-agentrun-serve": "onefilesystem/1" },
