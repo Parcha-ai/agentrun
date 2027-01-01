@@ -1536,6 +1536,42 @@ test("a saved entry a listing says it missed stays as it is saved, the rest is s
 	}
 });
 
+test("what a listing only counts is asked for where something saved is not listed: still there, or not to be looked at, the sync fails to be made again; gone, or under a folder left out by name, it is left out and told", async () => {
+	const miss = (path, why, isDir = false) => ({ path: `/workspace/${path}`, dir: isDir, why });
+	const faults = Array.from({ length: 20 }, (_, i) => miss(`n/x${String(i).padStart(2, "0")}`, "fault"));
+	const FAULT = { ok: false, error: { code: "invalid", message: "input/output error" } };
+	for (const [name, { saved = "n/a", listed = false, missed = faults, stat, words, asks = ["n/a"] }] of Object.entries({
+		"a fault": { stat: FAULT, words: "1 folder that files went from could not be looked at (invalid)" },
+		"there after all": { stat: { ok: true, value: file("n/a") }, words: "something saved is still there and could not be listed" },
+		"every saved path listed": { listed: true, asks: [] },
+		"gone": { stat: NOT_THERE },
+		"under a folder left out by name": { saved: "n/d/a", missed: [miss("n/d", "denied", true)], stat: DENIED, asks: [] },
+	})) {
+		const parents = [dir("n"), dir("n/d")];
+		const { state, sink, client, sync } = overCap(sorted([...parents, file(saved)]));
+		assert.equal((await sync.baseline()).ok, true, name);
+		const { call } = client;
+		const asked = [];
+		client.call = async (method, params) => {
+			if (method === "files.stat" && !asksInside(method, params)) asked.push(params.path.slice("/workspace/".length));
+			if (method === "files.stat" && params.path === `/workspace/${saved}` && stat) return stat;
+			const answer = await call(method, params);
+			return method === "files.list" && params.path === "/workspace" ? { ok: true, value: { ...answer.value, missed: { entries: missed, more: 1 } } } : answer;
+		};
+		state.entries = sorted([...parents, ...(listed ? [file(saved)] : []), file("new")]);
+		for (const made of ["the sync", "the next one"]) {
+			asked.length = 0;
+			const { ok, error } = await sync.sync();
+			assert.equal(ok, false, `${name}, ${made}`);
+			assert.deepEqual([error.code, error.unsaved?.unkept.count], words ? ["invalid", undefined] : ["refused", missed.length + 1], `${name}, ${made}: ${error.message}`);
+			if (words) assert.ok(error.message.includes(`sent again at the next sync: ${words}`), error.message);
+			assert.deepEqual(asked, asks, `${name}, ${made}`);
+			assert.deepEqual(sink.calls.filter(([method]) => method !== "meta").map(([method, path]) => [method, path]), [["put", "new"]], `${name}, ${made}`);
+		}
+		assert.ok(sync.known().entries.some(([known]) => known === saved), `${name}: known as saved`);
+	}
+});
+
 test("a folder shut between two pages of a listing: nothing it still holds is deleted from the saved copy", async () => {
 	const { state, sink, client, sync } = overCap(sorted([...many("d", 1500), file("old")]));
 	assert.equal((await sync.baseline()).ok, true);

@@ -1205,6 +1205,15 @@ export class FolderSync {
 			}
 		}
 
+		// What the listing only counted may be something saved: asked for where a saved path is not listed and is none, or
+		// under none, that is left out by name. Gone, it is as any other; else it is sent again.
+		if (more > 0) {
+			const named = new Set(lost.map(({ path }) => path));
+			const gone = await this.#goneFrom(removed.filter((path) => !listed.has(path) && !atOrUnder(path, named)), listed, signal);
+			if (!gone.ok) failed(gone.error.code, gone.error.message);
+			else if (!gone.value) failed("invalid", "something saved is still there and could not be listed");
+		}
+
 		if (went.length > 0) this.#behind = true;
 		// Deletes, once every put landed, no listed file went before its read, no folder listed empty holds something by now,
 		// and no file is skipped: a moved file is never missing from both places.
