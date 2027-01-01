@@ -328,6 +328,20 @@ test("a held run that its host has stopped says that it broke off and needs its 
   assert.equal(await at.needsPerson(), false);
 });
 
+test("a held run whose kept listing says only that it was stopped, with no version, is built again after a start and listed for its person", { timeout: 240_000 }, async (t) => {
+  const at = await held(t);
+  await hosted(t, at);
+  await hostStops(at);
+  assert.equal(await at.needsPerson(), true);
+  // The row as a server that stamps no version keeps it: current, its item a plain stop.
+  await at.api("GET", "/runs");
+  const [{ listing, listMark }] = await at.store().runs.listings([at.run]);
+  const { item, cut, factory } = listing;
+  assert.ok(await at.store().runs.putListing(at.run, listMark, { item: { ...item, pending: { kind: "stopped" } }, cut, factory, status: item.status, live: false, until: null, flags: 0 }));
+  await at.again();
+  await until(() => at.needsPerson(), 60_000, "the run is listed for its person");
+});
+
 for (const [what, first, then] of [
   ["a person's stop before its host's", stops, hostStops],
   ["a person's stop after its host's", hostStops, stops],

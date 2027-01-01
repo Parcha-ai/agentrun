@@ -1778,6 +1778,7 @@ export async function listingOverStore(store: Store, runId: string, deps: ViewDe
     live: run.live,
     until: expiries.length ? Math.min(...expiries) : null,
     flags,
+    version: LISTING_VERSION,
     factory: { activity, observed: factoryObserved(run.launch), existingComputer: run.launch?.existingComputer !== undefined } satisfies Record<keyof KeptFactory, unknown>,
   };
 }
@@ -1813,12 +1814,21 @@ function cutAtServe(listing: KeptListing, value: unknown, serverSecrets: readonl
   return cut.length > 0 ? redactedOutput(value, [...cut]) : value;
 }
 
+/** What listingOverStore stamps its listings with. It tells apart listings whose items alone read alike. 1: a held run that
+ *  its host stopped says `broke_off`. */
+const LISTING_VERSION = 1;
+
+/** Whether `listing` says only that its run was stopped, with no version: a held run that its host stopped may read so,
+ *  and the list of runs that need a person leaves such a row out. */
+const unversionedStop = ({ item, version }: KeptListing): boolean =>
+  version === undefined && isObject(item.pending) && item.pending.kind === "stopped" && Object.keys(item.pending).length === 1;
+
 /** Whether `listing` is cut of the server's secrets as they are now, but for the passing ones (listingDigest), and built
- *  by a server that knew every field its item carries now. A list builds any other again before it shows it
+ *  by a server that knew every field its item carries now, and is no plain stop without a version. A list builds any other again before it shows it
  *  (routes/run-list.ts runsPage): the run's view cuts a value whole where it holds a secret (a note's name reads
  *  [redacted]), which cutting the built item again could not do. */
 export function builtOfNow(listing: KeptListing, serverSecrets: readonly string[], passing: readonly string[] = []): boolean {
-  return listing.cut === listingDigest(serverSecrets, passing) && LISTING_SINCE.every((field) => field in listing.item) && !capEndUnnamed(listing.item);
+  return listing.cut === listingDigest(serverSecrets, passing) && LISTING_SINCE.every((field) => field in listing.item) && !capEndUnnamed(listing.item) && !unversionedStop(listing);
 }
 
 /** Whether a list item is a run a limit ended, listed by an earlier server without the limit that ended it
