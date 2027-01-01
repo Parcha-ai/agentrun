@@ -22,7 +22,8 @@ import { piShaped, runEntries } from "../store-reads/journal.js";
 import { readRun } from "../store-reads/runs.js";
 import { AgentArchived, AgentDeleting, type AgentRow, type Store, StoreConstraint, StoreLaunchMissing, type TriggerRow } from "../store/index.js";
 import { isFinalRunState } from "../store/run-states.js";
-import { knownWorkerLimits, LEAD, startRowId, TEAM_DIR, TEAM_STOPPED, TEAM_TOOL, teamMessagesMax } from "../team.js";
+import { MAX_MESSAGE, messageTooLong } from "../message-limit.js";
+import { knownWorkerLimits, teamMessageContent, LEAD, startRowId, TEAM_DIR, TEAM_STOPPED, TEAM_TOOL, teamMessagesMax } from "../team.js";
 import { type TeamBounds, TEAM_USUAL } from "../env-switch.js";
 import { runRevision } from "../default-tools.js";
 import { teamListOf } from "../team-list.js";
@@ -528,6 +529,13 @@ export async function teamCall(deps: TeamDeps, run: TeamRun, args: Record<string
   const me = await workerOf(store, run.runId, run.labels);
   const lead = me?.lead;
   if (me && action !== "list" && action !== "message") return refuse("another run started you: you may only list and message.");
+  // Only messages to workers go through message delivery. Check before taking the store turn.
+  if (action === "message" && !(me && (args.to ?? args.name) === LEAD) && typeof args.content === "string") {
+    const delivered = teamMessageContent(me?.name ?? LEAD, args.content);
+    if (messageTooLong(delivered)) {
+      return refuse(`This would send ${delivered.length} characters (${args.content.length} in content plus the sender lines). The limit is ${MAX_MESSAGE}. Send a shorter text or split it into two messages.`);
+    }
+  }
   if (action === "list") return list(deps, run, lead, args, now);
   if (action === "start") return inTurn(store, run.runId, () => start(deps, run, args, now));
   if (action === "message") return inTurn(store, lead ?? run.runId, () => message(deps, run, me, args, callId ?? String(now), now));
