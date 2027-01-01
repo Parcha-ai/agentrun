@@ -348,17 +348,34 @@ export const AS_CODEX = { FAKE_CODEX_MODEL: "responses", FAKE_CODEX_STEER: "next
  *  runner's own options. */
 export const onRunners = (t, subject, more, runner = {}) => {
   let server, close;
-  const on = { quiet: false };
-  const { expose } = Channel.prototype;
-  t.after(() => { Channel.prototype.expose = expose; });
+  const on = { quiet: false, had: 0 };
+  const { expose, call } = Channel.prototype;
+  t.after(() => Object.assign(Channel.prototype, { expose, call }));
   Channel.prototype.expose = function (name, target) {
-    return expose.call(this, name, name !== "runner" || typeof target !== "function" ? target : (method, args, ...rest) => (on.quiet && method === "clients" && args[0] === false ? undefined : target(method, args, ...rest)));
+    return expose.call(this, name, name !== "runner" || typeof target !== "function" ? target : (method, args, ...rest) => {
+      if (on.quiet && method === "clients" && args[0] === false) return undefined;
+      const answer = target(method, args, ...rest);
+      if (!on.ending || method !== "drainModelReports") return answer;
+      return Promise.resolve(answer).then(async (read) => { on.ending.reached(); await on.ending.told; return read; });
+    });
+  };
+  Channel.prototype.call = function (to, method, args) {
+    const answer = call.call(this, to, method, args);
+    if (to === "loop" && method === "command") answer.then(() => void (on.had += 1), () => {});
+    if (to === "loop" && method === "stop") on.ending?.tell();
+    return answer;
   };
   const start = async () => void (close = await startInProcessRunner(server.data, { faux: undefined, childRuns: { log: () => {} }, runnerTiming: { drainMs: 3_000 }, ...runner }));
   return Object.assign(on, {
     subject: { ...subject, env: (model, t) => subject.env(model, t, more), served: async (one) => { server = one; await start(); t.after(() => close()); await subject.served?.(one); } },
     closes: () => close(),
-    next: start,
+    /** The next turn's end waits at its first read of the store until `closes`: once it waits there. */
+    endsAsItCloses: () => new Promise((reached) => {
+      let tell;
+      const told = new Promise((resolve) => (tell = resolve));
+      on.ending = { reached, told, tell };
+    }),
+    next: async () => { on.ending = undefined; await start(); },
   });
 };
 

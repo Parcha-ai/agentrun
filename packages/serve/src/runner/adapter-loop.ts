@@ -5323,7 +5323,10 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
             holding ||= heldMarked;
             if (placing.size > 0) await settlePlacing();
           }
-          const givenBack = takenAt(outcome.status === "interrupted" ? "stopped" : "over", settles && session!.stopUnread !== undefined);
+          // What a person's stop gives back stays given back where the next runner settles the turn. A stop of the run stops
+          // what waits too.
+          const nextSettles = record !== undefined && byPerson && stopNow?.kind === "shutdown";
+          const givenBack = takenAt(outcome.status === "interrupted" ? "stopped" : "over", (settles || nextSettles) && session!.stopUnread !== undefined);
           if (outcome.status === "interrupted") await answersRecorded();
           // A turn that ended interrupted on a run its clients hold (an attached TUI's Esc): said before its end, so the run
           // reads between turns from that end on (store-view heldForClients), never waiting on a person. Not for a live

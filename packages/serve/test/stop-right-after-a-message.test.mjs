@@ -827,6 +827,43 @@ for (const behind of [false, true]) test(`Codex: a person's stop, and its runner
   await settledOnce(talk);
 });
 
+/** What each line of a person's stop on the run's record gives back. */
+const givesBack = async (talk) => {
+  const db = await storeOf(talk.server.data);
+  const rows = await db.all("SELECT record FROM pi_entries WHERE run_id = ? AND CAST(record AS TEXT) LIKE '%the turn was stopped%' ORDER BY id", talk.id);
+  await db.close();
+  return rows.map(({ record }) => (typeof record === "string" ? JSON.parse(record) : record).data.givenBack?.length ?? 0);
+};
+
+for (const [name, more] of [["Codex", AS_CODEX], ["Claude Code", {}]]) for (const twice of [false, true]) test(`${name}: a message waits behind a turn that a person stops, and ${twice ? "two more runners take the run up, a second message behind it: each" : "another runner takes the run up: the message"} is answered once`, { timeout: 300_000, skip: SUBJECTS[name].skip }, async (t) => {
+  const on = onRunners(t, SUBJECTS[name], more);
+  const talk = await talking(t, on.subject, { runner: false });
+  on.quiet = true;
+  await talk.begins("drop 2");
+  const { had } = on;
+  assert.equal((await talk.api("POST", "/messages", { content: "say 3" })).status, 202);
+  await until(() => on.had > had, "the session has the message");
+  const posted = await talk.posted();
+  const ends = on.endsAsItCloses();
+  void talk.stop().catch(() => {});
+  await ends;
+  assert.deepEqual(await givesBack(talk), [1], "the stop is on the record");
+  await on.closes();
+  assert.deepEqual(await givesBack(talk), [1], "it gives the message back still");
+  on.quiet = false;
+  const waiting = twice ? ["say 3", "say 4"] : ["say 3"];
+  if (twice) {
+    assert.equal((await talk.api("POST", "/messages", { content: "say 4" })).status, 202);
+    await lostAt(talk, "%the turn was stopped%", { next: true });
+  }
+  await on.next();
+  await talk.over(waiting.at(-1));
+  assert.deepEqual([await talk.asked(), await talk.posted()], [["say 1", "drop 2", ...waiting], posted + waiting.length], "one request more for each message, in order");
+  const [answers, messages] = [await talk.texts("final_answer"), await talk.texts("user_message")];
+  for (const words of waiting) assert.deepEqual([answers.filter((text) => text === `On ${words}: done.`).length, messages.filter((text) => text.includes(words)).length], [1, 1], `${words} is answered once, and on the record once`);
+  await settledOnce(talk);
+});
+
 /** The words of each message in the turn that Codex has on its thread, as the run's journal keeps it. */
 const onThread = async (talk) => {
   const db = await storeOf(talk.server.data);
