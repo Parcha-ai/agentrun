@@ -10,6 +10,7 @@ import { agent, answerFlow, flowAgent, follow, scratch, serve, withEnv } from ".
 import { until } from "./trigger-support.mjs";
 import { createProject, projectFolder } from "../dist/projects.js";
 import { prepareRunProject } from "../dist/runner/project-folder.js";
+import { refuseLocalProjects } from "../dist/shared-store.js";
 import { openRunWorkspace } from "../dist/workspace/run-workspace.js";
 
 const FAUX_TEAM = new URL("./fixtures/faux-team.mjs", import.meta.url).pathname;
@@ -469,4 +470,77 @@ test("projects and missions are served on API-only servers and strictly isolated
   assert.deepEqual((await reqIn(W1, "GET", "/v2/missions")).body.missions.map((m) => m.id), [m1.body.id]);
   assert.equal((await reqIn(W1, "POST", `/v2/missions/${m1.body.id}/stop`, {})).status, 202);
   assert.equal((await reqIn(W2, "POST", `/v2/missions/${m2.body.id}/stop`, {})).status, 202);
+});
+
+test("separate-disk topologies (runnerApart / sharedStore) refuse local project routes and project_id while keeping projectless missions", { timeout: 120_000 }, async (t) => {
+  assert.throws(
+    () => refuseLocalProjects("shared_store"),
+    (err) => err?.code === "unsupported_here" && err?.status === 501 && err?.extra?.capability === "projects",
+  );
+  assert.throws(
+    () => refuseLocalProjects("runner_apart"),
+    (err) => err?.code === "unsupported_here" && err?.status === 501 && err?.extra?.capability === "projects",
+  );
+
+  const dir = await scratch(t);
+  const SCOPED = randomBytes(24).toString("hex");
+  const W1 = "org:acme.apart";
+  withEnv(t, {
+    AGENTRUN_RUN_WAKES: "1",
+    AGENTRUN_RUN_TEAMS: "1",
+    AGENTRUN_SEAL_KEY: randomBytes(32).toString("base64"),
+  });
+  await serverStoreOnTarget();
+  const data = join(dir, "agents");
+  const server = await serve(t, {
+    data,
+    runner: false,
+    runnerApart: true,
+    apiOnly: true,
+    tokens: [{ id: "v2", token: SCOPED }],
+    workspaceTokens: ["v2"],
+  });
+
+  const req = async (method, path, body) => {
+    const res = await fetch(`${server.url}${path}`, {
+      method,
+      headers: {
+        authorization: `Bearer ${SCOPED}`,
+        "agentrun-workspace": W1,
+        ...(body !== undefined ? { "content-type": "application/json" } : {}),
+      },
+      ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+    });
+    return { status: res.status, body: await res.json() };
+  };
+
+  // All local project routes and project_id references return 501 unsupported_here.
+  for (const [method, path, body] of [
+    ["GET", "/v2/projects", undefined],
+    ["POST", "/v2/projects", { name: "Atlas", slug: "atlas" }],
+    ["GET", "/v2/projects/atlas", undefined],
+    ["GET", "/v2/projects/atlas/files", undefined],
+    ["GET", "/v2/projects/atlas/files/notes.md", undefined],
+    ["GET", "/v2/missions?project_id=atlas", undefined],
+    ["POST", "/v2/missions", { goal: "Ship docs", project_id: "atlas" }],
+  ]) {
+    const res = await req(method, path, body);
+    assert.equal(res.status, 501, `${method} ${path}: ${JSON.stringify(res.body)}`);
+    assert.equal(res.body.error?.code, "unsupported_here");
+    assert.equal(res.body.error?.capability, "projects");
+  }
+
+  // Starting a single agent run with project_id also returns 501 unsupported_here.
+  const ag = await req("POST", "/v2/agents", { definition: { id: "apart-writer", name: "Apart Writer", instructions: "Write.", skills: [], tools: [] } });
+  assert.equal(ag.status, 201, JSON.stringify(ag.body));
+  const runWithProj = await req("POST", "/v2/agents/apart-writer/runs", { input: { content: "Hi" }, project_id: "atlas" });
+  assert.equal(runWithProj.status, 501, JSON.stringify(runWithProj.body));
+  assert.equal(runWithProj.body.error?.code, "unsupported_here");
+
+  // Missions without project_id still work cleanly on runnerApart servers.
+  const mission = await req("POST", "/v2/missions", { goal: "Run without a local project" });
+  assert.equal(mission.status, 202, JSON.stringify(mission.body));
+  const listed = await req("GET", "/v2/missions");
+  assert.equal(listed.status, 200);
+  assert.deepEqual(listed.body.missions.map((m) => m.id), [mission.body.id]);
 });

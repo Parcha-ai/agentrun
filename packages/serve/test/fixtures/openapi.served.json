@@ -6716,6 +6716,9 @@
           "500": {
             "$ref": "#/components/responses/Internal"
           },
+          "501": {
+            "$ref": "#/components/responses/Unsupported"
+          },
           "503": {
             "$ref": "#/components/responses/Unavailable"
           }
@@ -6776,6 +6779,9 @@
           },
           "500": {
             "$ref": "#/components/responses/Internal"
+          },
+          "501": {
+            "$ref": "#/components/responses/Unsupported"
           }
         },
         "x-agentrun-audience": "customer"
@@ -6825,6 +6831,9 @@
           },
           "500": {
             "$ref": "#/components/responses/Internal"
+          },
+          "501": {
+            "$ref": "#/components/responses/Unsupported"
           },
           "503": {
             "$ref": "#/components/responses/Unavailable"
@@ -6880,6 +6889,9 @@
           },
           "500": {
             "$ref": "#/components/responses/Internal"
+          },
+          "501": {
+            "$ref": "#/components/responses/Unsupported"
           },
           "503": {
             "$ref": "#/components/responses/Unavailable"
@@ -6996,6 +7008,9 @@
           "500": {
             "$ref": "#/components/responses/Internal"
           },
+          "501": {
+            "$ref": "#/components/responses/Unsupported"
+          },
           "503": {
             "$ref": "#/components/responses/Unavailable"
           }
@@ -7050,6 +7065,9 @@
           },
           "500": {
             "$ref": "#/components/responses/Internal"
+          },
+          "501": {
+            "$ref": "#/components/responses/Unsupported"
           },
           "503": {
             "$ref": "#/components/responses/Unavailable"

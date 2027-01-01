@@ -27,7 +27,9 @@ export const HELD_COMPUTER_ROUTES = [
  *  them an API-only server serves, to its token and in a workspace (API_ONLY_ROUTES, WORKSPACE_ROUTES). */
 export const SCRIPT_ROUTES = ["startScript", "answerScript", "stopScript"] as const;
 
-/** Named Projects and Missions over native teams + wakes: workspace-scoped and served on API-only servers. */
+/** Named Projects and Missions over native teams + wakes: workspace-scoped and served on single-host API-only servers.
+ *  When `AGENTRUN_SHARED_STORE=1` or `--no-runner` is set (separate-disk servers or runners), local project routes and
+ *  `project_id` return `501 unsupported_here` (`refuseLocalProjects`), while missions without `project_id` stay served. */
 export const PROJECT_MISSION_ROUTES = [
   "listProjects", "createProject", "getProject", "listProjectFiles", "readProjectFile",
   "listMissions", "createMission", "getMission", "stopMission",

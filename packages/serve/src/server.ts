@@ -102,7 +102,7 @@ import { LoadShed, type ShedSettings, shedRefusalLog, shedSettingsOf } from "./l
 import { shedRead } from "./http-read-admission.js";
 import { DEFAULT_HOST, elsewhereOf, listenOn, minFreeMibOf, standBy, takeOver, urlOf } from "./listen-first.js";
 import { diskCheck, freeBytesAt } from "./disk-health.js";
-import { refuseLocalUploads, SHARED_NEEDS_ARCHIL, sharedStoreProblem } from "./shared-store.js";
+import { refuseLocalProjects, refuseLocalUploads, SHARED_NEEDS_ARCHIL, sharedStoreProblem } from "./shared-store.js";
 import { HANDOFF_ENV, type HandoffSettings, HttpDrain } from "./handoff.js";
 import { IMPORT_HEAP_MB } from "./import.js";
 import type { ImportTask } from "./import-worker.js";
@@ -2838,6 +2838,10 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     dropsFor: (revision) => harnessDrops(env, harnessOfBody(revision.body as { harness?: string })),
   });
   const pinnedOf = runRevisionSelector(agents.revision);
+  const assertLocalProjects = (): void => {
+    if (options.sharedStore) refuseLocalProjects("shared_store");
+    if (options.runnerApart) refuseLocalProjects("runner_apart");
+  };
   const startDeps: StartDeps = {
     earlierRuns: earlierRuns({ store, sealKey, signIns, outOfScope: runOutOfScope }),
     heldNetwork: (kind, provider, rule) => {
@@ -2872,6 +2876,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     runBodyIssues,
     boundRepos: async (agentId, own) => bindingOf(await store.triggers.list(agentId), agentId, own),
     projectOf: async (projectId) => {
+      assertLocalProjects();
       const found = await getNamedProject(store.settings, projectId, workspaceNow() ?? null);
       return found ? { id: found.id, name: found.name, description: found.description } : undefined;
     },
@@ -4509,7 +4514,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     store, ctx, lister, viewDepsFor, serverSecrets, scopeOf, needAgent, linkOrigin, wakes: runWakes(env), hooked: options.launchHook !== undefined, teams: runTeams(env),
     runCut: (runId) => runCutValues({ serverSecrets, signIns, sealKey }, store, runId),
   });
-  const projectsApi = projectRoutes({ data, store, bodyOf, serverSecrets, idempotent });
+  const projectsApi = projectRoutes({ data, store, bodyOf, serverSecrets, idempotent, assertLocalProjects });
   const computerHttp = computerHttpRoutes({
     attach, bodyOf, clientOf, authFailed, computersOf, boxesAgain, linkOrigin,
     // It lists by each run's computer: a run whose rows' cut is refused is listed withheld, never the whole list refused.
@@ -4625,6 +4630,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     runOfOrigin: (key) => agents.request(() => agents.store.runOfOrigin(key)),
     idempotent,
     stopRun: (run, request) => runCommands.stopRun(run, request),
+    assertLocalProjects,
   });
 
   const connections = () => new CliLearningConnections(store, sdkSecret);

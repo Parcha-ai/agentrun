@@ -23,15 +23,18 @@ interface ProjectRouteDeps {
   bodyOf(req: IncomingMessage): Promise<Json>;
   serverSecrets(): readonly string[];
   idempotent(req: IncomingMessage, path: string, body: Json, work: (origin?: RunOrigin) => Promise<Answer>): Promise<Answer>;
+  assertLocalProjects(): void;
 }
 
-export function projectRoutes({ data, store, bodyOf, serverSecrets, idempotent }: ProjectRouteDeps) {
+export function projectRoutes({ data, store, bodyOf, serverSecrets, idempotent, assertLocalProjects }: ProjectRouteDeps) {
   async function list(res: ServerResponse) {
+    assertLocalProjects();
     const projects = await listProjects(store.settings, workspaceNow() ?? null);
     return send(res, 200, { projects }, { "cache-control": "no-store" });
   }
 
   async function create(req: IncomingMessage, res: ServerResponse) {
+    assertLocalProjects();
     const body = await bodyOf(req);
     const extra = unknownFields(body, BODY_FIELDS.createProject);
     if (extra.length) throw invalid(extra);
@@ -47,12 +50,14 @@ export function projectRoutes({ data, store, bodyOf, serverSecrets, idempotent }
   }
 
   async function get(res: ServerResponse, id: string) {
+    assertLocalProjects();
     const project = await getProject(store.settings, id, workspaceNow() ?? null);
     if (!project) throw new ApiError("not_found", `no project ${id}`);
     return send(res, 200, project, { "cache-control": "no-store" });
   }
 
   async function files(res: ServerResponse, id: string) {
+    assertLocalProjects();
     const workspace = workspaceNow() ?? null;
     const project = await getProject(store.settings, id, workspace);
     if (!project) throw new ApiError("not_found", `no project ${id}`);
@@ -62,6 +67,7 @@ export function projectRoutes({ data, store, bodyOf, serverSecrets, idempotent }
   }
 
   async function readFile(req: IncomingMessage, res: ServerResponse, url: URL, id: string, rawPath: string) {
+    assertLocalProjects();
     const workspace = workspaceNow() ?? null;
     const project = await getProject(store.settings, id, workspace);
     if (!project) throw new ApiError("not_found", `no project ${id}`);

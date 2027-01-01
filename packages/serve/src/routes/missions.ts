@@ -59,13 +59,14 @@ interface MissionRouteDeps {
   runOfOrigin(key: string): ReturnType<typeof runOfOrigin>;
   idempotent(req: IncomingMessage, path: string, body: Json, work: (origin?: RunOrigin) => Promise<Answer>): Promise<Answer>;
   stopRun(run: RunMoment, request: EndRequest): Promise<{ stopped: boolean; replayed?: { readonly sentAt: number }; wakesEnded: number }>;
+  assertLocalProjects(): void;
 }
 
 const TEAM_REQUIRED_MESSAGE = "Missions require teams and wakes to be enabled on this server (AGENTRUN_RUN_WAKES=1 and AGENTRUN_RUN_TEAMS=1).";
 
 export function missionRoutes({
   store, env, hooked, bodyOf, linkOrigin, hasShellForAgents, getAgent, needRunnableAgent, createAgentOf,
-  startRunOf, needRun, runOutOfScope, runRead, runStatusState, runCut, runOfOrigin: findRunOfOrigin, idempotent, stopRun,
+  startRunOf, needRun, runOutOfScope, runRead, runStatusState, runCut, runOfOrigin: findRunOfOrigin, idempotent, stopRun, assertLocalProjects,
 }: MissionRouteDeps) {
   /** Ensures a built-in mission agent exists in the current workspace, handling concurrent creation idempotently. */
   async function ensureBuiltInAgent(id: string, buildDefinition: () => Json): Promise<AgentEntry> {
@@ -211,6 +212,7 @@ export function missionRoutes({
       }
 
       const projectId = typeof body.project_id === "string" ? body.project_id : null;
+      if (projectId) assertLocalProjects();
       const project = projectId ? await getProject(store.settings, projectId, workspace) : undefined;
       if (projectId && !project) throw new ApiError("not_found", `no project ${projectId}`);
 
@@ -289,6 +291,7 @@ export function missionRoutes({
   async function list(req: IncomingMessage, res: ServerResponse, url: URL) {
     const projectFilter = url.searchParams.get("project_id") ?? undefined;
     if (projectFilter !== undefined) {
+      assertLocalProjects();
       const issues = projectIdIssues(projectFilter, "project_id");
       if (issues.length) throw invalid(issues);
     }

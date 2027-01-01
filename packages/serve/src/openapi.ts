@@ -3739,7 +3739,7 @@ const EXTENSIONS: Record<string, Record<string, Json>> = {
     get: {
       operationId: "listProjects", tags: ["projects"], summary: "List named local projects",
       description: "Lists all persistent local projects in this workspace, newest first.",
-      responses: { "200": json(ref("schemas/ProjectList"), "The projects."), ...errors(401, 429, 500, 503) },
+      responses: { "200": json(ref("schemas/ProjectList"), "The projects."), ...errors(401, 429, 500, 501, 503) },
       "x-agentrun-serve": "projects/1",
     },
     post: {
@@ -3747,7 +3747,7 @@ const EXTENSIONS: Record<string, Record<string, Json>> = {
       description: "Creates a persistent local project under `<data>/projects/<slug>/` and stores its metadata.",
       parameters: [ref("parameters/IdempotencyKey")],
       requestBody: { required: true, content: { "application/json": { schema: ref("schemas/ProjectCreate") } } },
-      responses: { "201": json(ref("schemas/Project"), "The created project."), ...errors(400, 401, 409, 415, 422, 429, 500) },
+      responses: { "201": json(ref("schemas/Project"), "The created project."), ...errors(400, 401, 409, 415, 422, 429, 500, 501) },
       "x-agentrun-serve": "projects/1",
     },
   },
@@ -3756,7 +3756,7 @@ const EXTENSIONS: Record<string, Record<string, Json>> = {
       operationId: "getProject", tags: ["projects"], summary: "Read one named project",
       description: "Returns metadata for one named project by its slug.",
       parameters: [PROJECT_ID_PARAM],
-      responses: { "200": json(ref("schemas/Project"), "The project."), ...errors(401, 404, 429, 500, 503) },
+      responses: { "200": json(ref("schemas/Project"), "The project."), ...errors(401, 404, 429, 500, 501, 503) },
       "x-agentrun-serve": "projects/1",
     },
   },
@@ -3765,7 +3765,7 @@ const EXTENSIONS: Record<string, Record<string, Json>> = {
       operationId: "listProjectFiles", tags: ["projects"], summary: "List files in a project folder",
       description: "Lists regular files under the project's folder without following symbolic links or exposing hidden dotfiles.",
       parameters: [PROJECT_ID_PARAM],
-      responses: { "200": json(ref("schemas/ProjectFileList"), "The project files."), ...errors(401, 403, 404, 429, 500, 503) },
+      responses: { "200": json(ref("schemas/ProjectFileList"), "The project files."), ...errors(401, 403, 404, 429, 500, 501, 503) },
       "x-agentrun-serve": "projects/1",
     },
   },
@@ -3781,7 +3781,7 @@ const EXTENSIONS: Record<string, Record<string, Json>> = {
       ],
       responses: {
         "200": { description: "The file contents.", headers: { "Content-Disposition": ref("headers/ContentDisposition"), "X-Content-Type-Options": ref("headers/NoSniff") }, content: RAW },
-        ...errors(400, 401, 403, 404, 413, 415, 429, 500, 503),
+        ...errors(400, 401, 403, 404, 413, 415, 429, 500, 501, 503),
       },
       "x-agentrun-serve": "projects/1",
     },
@@ -3791,7 +3791,7 @@ const EXTENSIONS: Record<string, Record<string, Json>> = {
       operationId: "listMissions", tags: ["missions"], summary: "List missions",
       description: "Lists missions started in this workspace, newest first, optionally filtered by `project_id`.",
       parameters: [{ name: "project_id", in: "query", required: false, description: "Filter missions to one project slug.", schema: PROJECT_SLUG_SCHEMA }],
-      responses: { "200": json(ref("schemas/MissionList"), "The missions."), ...errors(400, 401, 422, 429, 500, 503) },
+      responses: { "200": json(ref("schemas/MissionList"), "The missions."), ...errors(400, 401, 422, 429, 500, 501, 503) },
       "x-agentrun-serve": "missions/1",
     },
     post: {
