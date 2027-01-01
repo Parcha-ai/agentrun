@@ -485,6 +485,7 @@ export function packedFolder({ disk, store, agent, claim, redact, note, moved, w
             }
           } finally { await settings.removeIf(lock, writer); }
         };
+        await delay(CTIME_TICK_MS, undefined, { signal });
         const pack = await write(disk, dir, name, checkedEntries(client, tree, kept, cuts, skip, signal), signal, moved, publish);
         check(values === sum(redact.heldValues?.() ?? []));
         const omitted = count ? { count, names: names(left, redact) || "entries the computer could not list" } : undefined;

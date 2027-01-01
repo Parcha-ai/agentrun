@@ -174,7 +174,6 @@ async function withPack(t, name, body) {
   await a.rest();
   return w;
 }
-
 for (const harness of ["claude-agent", "codex", "pi"]) test(harness + " claims pack only at rest and restore files, modes and links on another computer", async t => {
   const w = await world(t, harness);
   const a = await w.start();
