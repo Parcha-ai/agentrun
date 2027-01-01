@@ -1,17 +1,19 @@
 // One timeline reader per server serves both JSON pages and the event stream.
 import type { IncomingMessage, ServerResponse } from "node:http";
+import { setTimeout as sleep } from "node:timers/promises";
 import { acceptsEventStream } from "../http-request.js";
 import { abortOnClose, send, sendJson } from "../http-reply.js";
 import { ApiError } from "../errors.js";
 import { driverPin } from "../graph-view.js";
 import { decidingNow, decisionPlaces, modelsInFlight, placesShown } from "../in-flight.js";
-import type { KeptAnswers } from "../kept-answers.js";
+import { placesFull, RETRY_MS } from "../ended-builds.js";
+import type { Asker, KeptAnswers } from "../kept-answers.js";
 import { timelineWake } from "../live/timeline-wake.js";
 import { runCutValues } from "../run-cut.js";
 import { runTimelines, type TimelineDeps, type TimelinePage } from "../run-reads-over-store.js";
 import type { ServedTimelineDeps } from "../run-timeline-served.js";
 import { runEntries, servedSince } from "../store-reads/journal.js";
-import type { Store } from "../store/store.js";
+import { FINAL_STATES, type Store } from "../store/store.js";
 import { CALLS_PAGE_ROWS } from "../timeline/index.js";
 import type { ReadSources } from "./run-read.js";
 
@@ -61,7 +63,7 @@ export function runTimelineRoute({
   });
 
   /** `ended`: the run's row is in a final state, so its page may be a kept one (kept-answers.ts). */
-  async function timeline(req: IncomingMessage, res: ServerResponse, url: URL, runId: string, ended: boolean): Promise<void> {
+  async function timeline(req: IncomingMessage, res: ServerResponse, url: URL, runId: string, ended: boolean, asker: Asker): Promise<void> {
     const after = integerParam(url.searchParams.get("after"), "after", Number.MAX_SAFE_INTEGER);
     const waitMs = integerParam(url.searchParams.get("wait_ms"), "wait_ms", MAX_WAIT_MS);
     // `calls=whole`: each call's arguments and its output too, whole to CALL_RESULT_CHARS (tool_input, tool_result_text), for a grader.
@@ -77,20 +79,36 @@ export function runTimelineRoute({
     // The run's page from the store (runTimelines): run_id/status/state/reset/rows/drop/next_after/unchanged/has_more/final/
     // cost, byte-identical to the old live page. TODO(learning-row freshness): a learning row approved or retired since the
     // journal wrote it reads its journal state here (store-view owns the fresh learning view); folded in with learning-1.
+    const bodyOf = (page: TimelinePage) => ({ ...page, poll_after_ms: page.final || page.has_more ? 0 : 1000 });
+    const keyOf = (from: number) => `timeline ${from} ${limit} ${calls}`;
+    /** The ended run's page after `after`: a kept one, or one built in its place (ended-builds.ts). It waits for no change. */
+    const endedPage = (after: number, by: Asker = asker) => keptAnswers.read(runId, keyOf(after), async ({ store: from }) => {
+      const ahead: { readonly key: string; readonly body: unknown }[] = [];
+      const page = await timelines.page(from, runId, after, 0, limit, calls, {
+        most: PAGES_AHEAD,
+        take: (pages) => void ahead.push(...pages.map((one) => ({ key: keyOf(one.after), body: bodyOf(one.page) }))),
+      });
+      return { body: bodyOf(page), final: page.final, ahead };
+    }, by);
     if (!acceptsEventStream(req)) {
-      const bodyOf = (page: TimelinePage) => ({ ...page, poll_after_ms: page.final || page.has_more ? 0 : 1000 });
-      const keyOf = (from: number) => `timeline ${from} ${limit} ${calls}`;
-      const pageOf = async (from: Store) => {
-        const ahead: { readonly key: string; readonly body: unknown }[] = [];
-        const page = await timelines.page(from, runId, after, waitMs, limit, calls, ended ? {
-          most: PAGES_AHEAD,
-          take: (pages) => void ahead.push(...pages.map((one) => ({ key: keyOf(one.after), body: bodyOf(one.page) }))),
-        } : undefined);
-        return { body: bodyOf(page), final: page.final, ahead };
+      const deadline = Date.now() + waitMs;
+      if (!ended) return send(res, 200, bodyOf(await timelines.page(store, runId, after, waitMs, limit, calls)));
+      let page = await endedPage(after);
+      // A final page answers at once, whatever the wait asked, so the wait is no part of which page it is. One of a run
+      // that ended and is not settled yet is looked at again until the wait is over: each look has a place for itself
+      // alone, or none is free and the page stands as it is.
+      const waits = (one: Buffer) => {
+        const { unchanged, final } = JSON.parse(one.toString()) as TimelinePage;
+        return unchanged && !final;
       };
-      if (!ended) return send(res, 200, (await pageOf(store)).body);
-      // A final page answers at once, whatever the wait asked, so the wait is no part of which page it is.
-      return sendJson(res, 200, await keptAnswers.read(runId, keyOf(after), (from) => pageOf(from.store)));
+      while (Date.now() < deadline && !asker.signal?.aborted && waits(page)) {
+        await sleep(Math.min(pollMs ?? 1_000, deadline - Date.now()));
+        page = await endedPage(after, { ...asker, now: true, quiet: true }).catch((error: unknown) => {
+          if (placesFull(error)) return page;
+          throw error;
+        });
+      }
+      return sendJson(res, 200, page);
     }
     const last = req.headers["last-event-id"];
     if (last !== undefined && !/^[0-9]+$/.test(String(last))) throw new ApiError("bad_request", "Last-Event-ID is a change number");
@@ -103,8 +121,8 @@ export function runTimelineRoute({
       beat = setInterval(() => res.write(": keepalive\n\n"), 15_000);
     };
     // The stream opens with its first page made, so a run that can't be read now is answered its refusal (503) and not an
-    // empty stream; or, that page slow, before it (streamOpens). A page refused after that ends the stream, and the client
-    // reads on from its last event.
+    // empty stream; or, that page slow, before it (streamOpens). A page that gets no place after that ends the stream with
+    // `reconnect` and when to ask again, and the client reads on from its last event.
     const slow = setTimeout(() => {
       open();
       if (beat) res.write(": keepalive\n\n");
@@ -113,8 +131,11 @@ export function runTimelineRoute({
     const wake = timelineWake(store, runId, signal);
     try {
       let seen = await wake.mark();
+      let over = ended;
       for (let first = true; !signal.aborted; first = false) {
-        const page = await timelines.page(store, runId, cursor, 0, limit, calls);
+        const { poll_after_ms: _, ...page } = over
+          ? JSON.parse((await endedPage(cursor)).toString()) as ReturnType<typeof bodyOf>
+          : bodyOf(await timelines.page(store, runId, cursor, 0, limit, calls));
         if (signal.aborted) break;
         open();
         if (first || !page.unchanged || page.final) res.write(`event: rows\nid: ${page.next_after}\ndata: ${JSON.stringify(page)}\n\n`);
@@ -124,8 +145,16 @@ export function runTimelineRoute({
           break;
         }
         // A terminal run can still have rows left to send. The page tells us when its last one has been sent.
-        if (!page.final) seen = await wake.wait(seen);
+        if (!page.final) {
+          seen = await wake.wait(seen);
+          // It may have gone on since.
+          const row = over ? await store.runs.get(runId) : undefined;
+          over = row !== undefined && FINAL_STATES.includes(row.state);
+        }
       }
+    } catch (error) {
+      if (!beat || !placesFull(error)) throw error;
+      res.write(`retry: ${RETRY_MS}\nevent: end\ndata: ${JSON.stringify({ reason: "reconnect" })}\n\n`);
     } finally {
       const gone = signal.aborted;
       clearTimeout(slow);
