@@ -7,6 +7,7 @@ import { constants as os, homedir, userInfo } from "node:os";
 import { isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
+import { proxied, throughProxy } from "./https-proxy.mjs";
 import { cacheOf, onPath } from "./pin.mjs";
 import { privateFile, readJson } from "./cli.mjs";
 import { configFileOf } from "./login.mjs";
@@ -30,7 +31,36 @@ async function executable(path) {
   catch (error) { if (error.code === "ENOENT") return false; throw error; }
 }
 
-export async function installConnectorPython({ root, digest, url, signal, get = fetch }) {
+class DownloadError extends Error {}
+
+async function downloadPython({ env, digest, url, signal, get }) {
+  const restore = throughProxy(env);
+  try {
+    const downloadSignal = AbortSignal.any([signal, AbortSignal.timeout(300_000)]);
+    const response = await get(url, { signal: downloadSignal });
+    if (!response.ok || !response.body) throw new DownloadError(`HTTP ${response.status}`);
+    const hash = createHash("sha256");
+    const chunks = [];
+    let bytes = 0;
+    for await (const chunk of response.body) {
+      bytes += chunk.length;
+      if (bytes > 48 * 1024 * 1024) throw new DownloadError("archive exceeds 48 MiB");
+      hash.update(chunk);
+      chunks.push(chunk);
+    }
+    if (hash.digest("hex") !== digest) throw new DownloadError("SHA-256 mismatch");
+    return Buffer.concat(chunks);
+  } catch (error) {
+    // Only include our own details. A transport error can include the proxy's login.
+    const detail = error instanceof DownloadError ? ` (${error.message})` : "";
+    const route = proxied(url) ? "through the proxy" : "directly";
+    throw new Error(`Could not download connector Python from ${new URL(url).hostname} ${route}${detail} — install Python 3.12 or newer on PATH to avoid the download.`);
+  } finally {
+    restore();
+  }
+}
+
+export async function installConnectorPython({ env = process.env, root, digest, url, signal, get = fetch }) {
   if (!isAbsolute(root)) throw new Error("The connector runtime cache needs an absolute path.");
   await mkdir(root, { recursive: true, mode: 0o700 });
   const info = await lstat(root);
@@ -43,21 +73,9 @@ export async function installConnectorPython({ root, digest, url, signal, get = 
 
   const work = await mkdtemp(join(root, ".install-"));
   try {
-    const downloadSignal = AbortSignal.any([signal, AbortSignal.timeout(300_000)]);
-    const response = await get(url, { signal: downloadSignal });
-    if (!response.ok || !response.body) throw new Error(`Connector Python download failed (HTTP ${response.status}).`);
-    const hash = createHash("sha256");
-    const chunks = [];
-    let bytes = 0;
-    for await (const chunk of response.body) {
-      bytes += chunk.length;
-      if (bytes > 48 * 1024 * 1024) throw new Error("The connector Python archive exceeds its download limit.");
-      hash.update(chunk);
-      chunks.push(chunk);
-    }
-    if (hash.digest("hex") !== digest) throw new Error("Connector Python download failed its SHA-256 check.");
+    const contents = await downloadPython({ env, digest, url, signal, get });
     const archive = join(work, "runtime.tar.gz");
-    await writeFile(archive, Buffer.concat(chunks), { mode: 0o600 });
+    await writeFile(archive, contents, { mode: 0o600 });
     const tar = onPath("tar", { PATH: "/usr/bin:/bin" });
     if (!tar) throw new Error("The connector needs the system tar utility to unpack Python.");
     await exec(tar, ["-xzf", archive, "-C", work], { signal, env: { PATH: "/usr/bin:/bin" } });
@@ -100,7 +118,7 @@ async function connectorPython(env, signal) {
   if (!existsSync(join(root, digest, "bin/python3"))) {
     process.stderr.write(`agentrun connect: downloading Python ${pythonVersion} for the connector (once).\n`);
   }
-  return installConnectorPython({ root, digest, url, signal });
+  return installConnectorPython({ env, root, digest, url, signal });
 }
 
 const actions = new Set(["discover", "status", "daemon", "startup", "disconnect"]);
