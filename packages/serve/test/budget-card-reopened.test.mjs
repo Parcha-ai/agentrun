@@ -2,10 +2,12 @@
 // before a runner claims it or after, and nothing is sent past the cap. A run that waits at its cap still shows the card.
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { activePauseOf } from "../dist/run-view.js";
 import { foldCapRaiseState } from "../dist/runner/cap-raise-state.js";
 import { sendCommand } from "../dist/runner/commands.js";
 import { KINDS } from "../dist/runner/journal-kinds.js";
+import { journalRecords } from "../dist/runner/journal-reader.js";
 import { wakeCall } from "../dist/runner/wake-rows.js";
 import { startFauxGateway } from "./fixtures/faux-gateway.mjs";
 import { atTestEnd, dropSchema, freshSchema, onPostgres, PG_URL } from "./store-target.mjs";
@@ -338,6 +340,15 @@ test("a message already waiting at a pause and one sent after the stop each reac
   assert.equal(at.posts().length, 2);
   const said = at.asked().filter((text) => !RAISED.test(text));
   assert.deepEqual(said, ["Remember heron.", "first ask", "kept message", "after stop"]);
+});
+
+test("the end of a run stopped at its cap does not say that it was at work", { timeout: 200_000 }, async (t) => {
+  const at = await setup(t);
+  await at.paused();
+  await at.stop();
+  const ends = (await journalRecords(at.store.readJournal(at.runId), BACKGROUND_CONTEXT)).entries.filter(({ kind }) => kind === KINDS.end);
+  const { outcome, byPerson, atWork } = ends.at(-1).data;
+  assert.deepEqual([outcome, byPerson, atWork], ["stopped", true, undefined]);
 });
 
 test("a run waiting at its cap keeps its card with a message queued, and when its runner is replaced", { timeout: 200_000 }, async (t) => {

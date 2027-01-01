@@ -1,9 +1,11 @@
 import type { Context } from "@earendil-works/chord/context";
-import type { Conversation, Harness, SubmissionRecord } from "@earendil-works/pi-durable";
+import type { Conversation, EntryRecord, Harness, SubmissionRecord } from "@earendil-works/pi-durable";
 import type { AdapterSession, ModelRequest } from "@parcha/agentrun-kernel";
-import type { MessageOrigin } from "../../timeline/index.js";
+import { IDLE_PAUSED_WORDS } from "../../idle-pause.js";
+import { HOST_PHASE, type MessageOrigin, REQUEST_STARTED } from "../../timeline/index.js";
 import { durableWait } from "../../workflow/pi-versions.js";
-import { type AnswerData, type AskData, KINDS } from "../journal-kinds.js";
+import { type AnswerData, type AskData, KINDS, type RaiseData } from "../journal-kinds.js";
+import { journalConversations, journalEntries, journalTasks, type RecordReads } from "../journal-reader.js";
 import { commandRequest, type entriesOf, findData, type Gate, settleRace, writesEntry, writesSubmission } from "../loop.js";
 import type { Command, CommandOutcome } from "../loop-contract.js";
 
@@ -22,6 +24,63 @@ export const openAsk = (entries: Awaited<ReturnType<typeof entriesOf>>, ended: (
     const { callId } = entry.data as unknown as AskData;
     return !ended(callId) && findData<AnswerData>(entries, KINDS.answer, (data) => data.callId === callId) === undefined;
   });
+
+/** The summary of a run paused because its usage could not be read afresh, on its row and its root (HOST_PHASE). */
+export const STALE_USAGE = "Usage is stale. Send a message after usage refreshes to continue.";
+export const isUsagePause = (entry: { readonly kind: string; readonly data?: unknown }): boolean =>
+  entry.kind === HOST_PHASE && (entry.data as { summary?: unknown } | undefined)?.summary === STALE_USAGE;
+/** The questions to the person (their calls) that stand open: not answered, and no message placed behind them. A message is
+ *  the answer, and the next turn. */
+const openQuestions = (entries: readonly EntryRecord[]): Set<string> => {
+  const open = new Map<string, unknown>();
+  for (const { kind, data, conversationId } of entries.toSorted((a, b) => Number(a.id) - Number(b.id))) {
+    if (kind === KINDS.personAsked) {
+      const { callId, answered } = data as unknown as { callId: string; answered?: true };
+      if (answered) open.delete(callId);
+      else open.set(callId, conversationId);
+    } else if (kind === "pi.user") for (const [callId, asker] of open) if (asker === conversationId) open.delete(callId);
+  }
+  return new Set(open.keys());
+};
+/** Whether `entries` (every conversation's) end on a pause of the run (an approval, a question, its cap, stale usage) with
+ *  nothing of a turn after it: no request left, no call began, and nobody answered (`questions`: those open) or raised its cap. An end is no pause,
+ *  nor is a run paused with nothing to do: what comes after is the next turn's. */
+const endsOnPause = (entries: readonly EntryRecord[], questions: ReadonlySet<string>): EntryRecord | undefined => {
+  for (const entry of entries.toSorted((a, b) => Number(b.id) - Number(a.id))) {
+    const { kind } = entry;
+    if (kind === KINDS.ask || kind === KINDS.budget || isUsagePause(entry)) return entry;
+    if (kind === KINDS.personAsked) return questions.has((entry.data as unknown as { callId: string }).callId) ? entry : undefined;
+    if (kind === KINDS.raise && (entry.data as unknown as RaiseData).lowers === undefined) return undefined;
+    if (kind === HOST_PHASE && (entry.data as { summary?: unknown } | undefined)?.summary === IDLE_PAUSED_WORDS) return undefined;
+    if (kind === REQUEST_STARTED || kind === KINDS.callStart || kind === KINDS.answer || kind === KINDS.end) return undefined;
+  }
+  return undefined;
+};
+
+/** Whether the run rests, by its record: it ends on a pause, and no call of pi's has begun and not ended. A call that waits
+ *  for its answer is not at work, nor is any call it is nested in, nor the call of the sub-agent that made it. At its cap,
+ *  a sub-agent waits as its run does, and so does the call it is of. */
+export async function restsAtPause(journal: RecordReads, context: Context): Promise<boolean> {
+  const entries = await journalEntries(journal, context);
+  const questions = openQuestions(entries);
+  const pause = endsOnPause(entries, questions);
+  if (!pause) return false;
+  const calls = (await journalTasks(journal, context)).filter(({ kind }) => kind === "pi.tool");
+  const waits = new Set<number>();
+  const asked = new Set([...questions, ...entries.flatMap(({ kind, data }) => (kind === KINDS.ask ? [(data as unknown as AskData).callId] : []))]);
+  for (const { kind, data } of entries) if (kind === KINDS.answer) asked.delete((data as unknown as AnswerData).callId);
+  type Input = { readonly kind?: string; readonly callId?: string; readonly parent?: unknown; readonly call?: { readonly id?: string } };
+  const inputOf = ({ input }: (typeof calls)[number]) => (input ?? {}) as Input;
+  const byId = new Map(calls.map((call) => [Number(call.id), call]));
+  const madeBy = new Map((await journalConversations(journal, context)).flatMap(({ id, owner }) => (owner ? [[Number(id), Number(owner.taskId)] as const] : [])));
+  for (const call of calls) {
+    const input = inputOf(call);
+    if (!asked.has((input.kind === "nested" ? input.call?.id : input.callId) ?? "")) continue;
+    for (let at: typeof call | undefined = call; at; at = byId.get(Number(inputOf(at).parent ?? madeBy.get(Number(at.conversationId))))) waits.add(Number(at.id));
+  }
+  if (pause.kind === KINDS.budget || isUsagePause(pause)) for (const task of madeBy.values()) waits.add(task);
+  return !calls.some(({ id, state }) => state.status !== "terminal" && state.status !== "completing" && (state as { checkpoint?: { phase?: unknown } }).checkpoint?.phase === "execute" && !waits.has(Number(id)));
+}
 
 /** How long a turn's end waits for the runner to hand on the rows it has not yet (LoopDeps.deliverNow). */
 const DELIVER_NOW_MS = 5_000;
@@ -383,7 +442,7 @@ export function createTurnMessages(live: {
     const leftUnread = () => !live.stopped && !takenIds.has(steerId) && theSession.state === "open_turn" && steer.origin?.kind !== "server";
     const stopping = takenIds.has(steerId) ? undefined : live.stopIfStopped(steerId);
     if (stopping) {
-      await theSession.interrupt();
+      await theSession.interrupt({ byPerson: true, unasked: () => stopLeaves(true).filter((id) => id !== steerId) });
       if (leftUnread()) return stoppedUnread(theSession, [steerId]);
       await stopping();
     }

@@ -149,6 +149,12 @@ it.each([["the run page", header], ["the runs list", list]])("%s says how a run 
   expect(shown(run({ wake: WAKE, wake_missed: { at: MISSED, reason: "wakes_off" } }))).not.toContain("Write to it");
 });
 
+it("the header of a completed lead names once whose news its missed wake held", () => {
+  const text = header(run({ wake_missed: { at: MISSED, reason: "wakes_off", workers: ["ada"] } }));
+  expect(text).toContain(`It couldn't be woken at ${when(MISSED)} with news of ada. Write to it to go on.`);
+  expect(text.split("ada")).toHaveLength(2);
+});
+
 it("a run whose agent was archived says that its wake is off, and offers no message: it takes none", () => {
   const text = header(run({ archived_at: MISSED, wake_missed: { at: AT, reason: "Its agent was archived, so this wake was turned off." } }));
   expect(text).toContain(`It couldn't be woken at ${when(AT)}. Its agent was archived, so this wake was turned off.`);

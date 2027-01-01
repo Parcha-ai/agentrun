@@ -2417,11 +2417,11 @@ owner's.
 
 **A Daytona computer's snapshot.** `AGENTRUN_DAYTONA_SNAPSHOT` names the snapshot (its id or name) every Daytona
 computer is made from, as `AGENTRUN_DOCKER_IMAGE` names Docker's image; unset, it is Daytona's default snapshot. One of
-the computer package's `box/Dockerfile` is built in the organization of `DAYTONA_API_KEY` with Daytona's Python SDK
-(`pip install daytona`), which prints its name, a hash of the recipe:
+the computer package's `box/Dockerfile` is built in the organization of `DAYTONA_API_KEY` with Daytona's Python SDK 0.x
+(`pip install 'daytona<1'`; the script does not run on SDK 2.x), which prints its name, a hash of the recipe:
 
 ```sh
-DAYTONA_API_KEY=... python3 packages/computer/box/build-daytona.py   # prints snapshot=agentrun-archil-<12 hex>
+DAYTONA_API_KEY=... python3 packages/computer/box/build-daytona.py   # prints snapshot=agentrun-box-<12 hex>
 ```
 
 A Daytona computer mounts the run's folder only where `DAYTONA_ARCHIL_EGRESS` names a self-hosted target's Archil
@@ -5370,7 +5370,8 @@ gets a `trigger.failed` message for it (`data: {trigger_id, name, agent_id, agen
 auto_paused}`, its `webhook-id` made from the firing's key, so a restart never sends it twice). `agent_id` is the agent
 the trigger runs as, which every trigger has: a `start_run` target's agent, or the agent of the run a `message_run`
 target names; `agent_name` is that agent's name as the message is built, or its id when it has none. Five failed firings in a row turn the
-trigger off (`disabled: {reason: "auto_paused"}`); a firing tried again (a busy server) counts once, when it fails,
+trigger off (`disabled: {reason: "auto_paused"}`), but never a wake a run set for itself or a lead's wake for its workers'
+news, which stay on; a firing tried again (a busy server) counts once, when it fails,
 however many tries it took. A firing its host was too busy to take is not counted. A firing that starts its run resets the count, and so does turning
 it on again. Run now (below) works on an auto-paused trigger too, and counts toward the streak like any firing. A trigger whose cron line or zone no longer reads here (after an
 upgrade of the cron library or of the time zone data), or whose `every_s` a hand edit of its row put out of range, is
@@ -5561,8 +5562,9 @@ can wake itself too.
 A wake that came due and opened no turn stands on the run as `wake_missed: {at, reason}`, until the run goes on or a
 newer wake comes due. `reason` is a sentence, or the code the launch hook's host refused it with. One a person removed
 or turned off is not missed. A wake on a pull request whose `until` passes with no news of it is missed too, with that
-time as `at`. A lead's, which brings its workers' news, names those workers as `workers`. When a run's agent is archived
-while it sleeps, the run says so at once: its wakes are turned off, and stay off when the agent is unarchived.
+time as `at`. On a lead, `workers` names every worker whose news no turn of it heard since the last message to it,
+whichever wake was missed. When a run's agent is archived while it sleeps, the run says so at once: its wakes are turned
+off, and stay off when the agent is unarchived.
 
 **Other wakes.** `at` for a date-time, `every_s` or `cron` for again and again, `pull_request` for a review, a failed
 check, the merge or the close of a pull request, `connection` for an event at a connection, up to a last day. A wake is 60 s away or more. One that repeats goes on until `until`, when
@@ -5574,6 +5576,13 @@ where the person reads (the thread or mail it writes to them in, else the last w
 person's message is the answer. The run doesn't read `input_required` meanwhile, and no `run.needs_input` is sent. With
 no wake set the run waits on its question, and so it does when the model asks and sets its first wake in one answer.
 Approvals, budgets and hand-overs hold a run with or without a wake.
+
+**A held run.** When a turn breaks off by itself and the run's wakes may not open it any more (after three openings with
+no answer, say), only a person goes on with it, and it says `wake_held`. A wake that comes due meanwhile waits, its time
+kept as `due`: after the person's turn the run is woken once, with every time that came, and a repeating wake goes on. It
+is kept as long as any waiting wake, then dropped, and the run says it missed it (`wake_missed`). A run that a person
+stopped or cancelled, or that failed, is not held. A host's stop (`by_host`) leaves a held run held: its host is asked
+about the wake only after the person's turn.
 
 **What ends a wake.** Stopping, cancelling, archiving or deleting the run. After a person removes one, the run sets none
 like it until a person writes to it again.
@@ -7252,7 +7261,8 @@ came due, or a day after its own last time when that is sooner. An answer withou
 trigger's message, and they mean nothing in the answer to any other trigger's firing. A new `firing_id` names the newest
 three before it in `earlier_firing_ids`, oldest first. A wake never lands in a turn under way: its delivery is refused
 with 409 `not_continuable`, `details.reason` `run_working`, no failure is counted, and it is fired again under a new
-`firing_id` once that turn is over. On a server without `AGENTRUN_RUN_WAKES` it is refused with `wakes_off` and stays
+`firing_id` once that turn is over. So is one delivered to a run that is held by then: the new one waits for a person's
+turn, and the host is not asked before it. On a server without `AGENTRUN_RUN_WAKES` it is refused with `wakes_off` and stays
 as it was: the same firing goes in once the setting is on, while its time lasts.
 
 A run that its host has paused keeps the wakes it set. The host pauses one with
@@ -10262,8 +10272,9 @@ ending `:note`, so it is no message) marked `paused` (never an `error` row; it s
 run's history), then a waiting row: "Waiting for you to raise the
 cap", and no more: the words are `pending.said`'s, which a client shows once. The
 webhook's `run.needs_input` says `pending.kind: "budget"`. The run is parked while it waits: no runner holds it,
-so a paused run holds no place, and a server started again reads it paused from its store. A message to a
-paused run is `409 budget_reached`; a stop does nothing more, and a cancel ends it `cancelled`. Only a refusal for room
+so a paused run holds no place, and a server started again reads it paused from its store. An ordinary message to a
+run paused at its cap is `409 budget_reached`. A run waiting at [what one turn may cost](#what-one-turn-may-cost)
+takes it. A stop does nothing more, and a cancel ends it `cancelled`. Only a refusal for room
 pauses a run: one no cap fixes (above) ends it `failed`, as does a cost found past the cap after a response.
 
 A paid tool call (monid's run, a search or a fetch through Parallel, browser time) that the cap refuses for room pauses
@@ -10302,6 +10313,41 @@ A run's `cost.usd` is $0 before its first model request (a run cancelled before 
 response reported no price or a request was cut before its end (a stop, a cancel, a crash): no request costs nothing,
 but a request of unknown price is unknown, never $0. A stopped request shows `null` whether or not its cap counted it at
 its held worst case.
+
+### What one turn may cost
+
+A run's cap covers all its turns. A message that opens a turn may also say what that turn may cost at most:
+`max_turn_cost_usd` on `POST /runs/{run_id}/messages`, above 0. A step then goes out only if it fits the run's cap and
+the turn's figure: the smaller room decides whether a request is sent, how much output it asks for and when the model is
+told to finish. The figure counts everything the run's cost counts from the message that carries it (model requests,
+decisions, priced tool calls, computer time, sub-agents), so an answer to a question counts from the answer.
+End-of-turn learning does not pause the turn at its limit, but its cost counts against that limit if the
+run later opens a turn on its own. A run that this run started as a worker has a cap of its own and is not counted.
+A figure above what the cap leaves changes nothing, and no figure raises the cap.
+
+At the figure the run waits as at its cap, never `failed`. `pending` is `{kind: "budget", limit: "turn", ...}`, and its
+`cap_usd`, `spent_usd`, `needs_usd`, `least_cap_usd` and `suggested_cap_usd` are the turn's. On a turn that had a figure,
+a wait at the run's cap says `limit: "run"`.
+A raise without `max_turn_cost_usd` keeps the turn's figure and spend. It resumes a wait at the run's cap alone.
+A tie is a wait at the turn limit.
+
+A wait at the figure is opened by any of these:
+
+- a message, with a figure of its own or without one (the cap alone then holds);
+- a raise of the cap (`PATCH /runs/{run_id}`), that carries a new `max_turn_cost_usd`;
+- a firing's delivery (`trigger_firing`) that carries a figure. A delivery without a figure returns `409 not_continuable`.
+  At the run's cap, a delivery with or without a figure returns `409 not_continuable`.
+
+The figure is kept with the message, so a restarted server and a new process hold the turn to the same figure, with the
+same spend counted. A turn the run opens by itself (a wake the run set, a background command that ended, a worker's
+news) counts to the last figure given, with everything spent since. A message that opens a turn
+without a figure ends it, including a plain answer from a person or host while the browser stays open.
+A firing that opens a turn without a figure clears the previous figure too, including a conversation event that answers a question.
+
+`422`, nothing written: on a run whose turn is at work (send the figure with the message that opens a turn), on a
+workflow run, on a pane, on a run with no cap, and on a run whose spend a budget of its own holds. The run's own tools
+can neither set a figure nor clear one. Send the field where `GET /capabilities` answers `features.messages.turn_cost`
+true: it is false, and such a message `503 unavailable`, while a runner of an earlier release is there.
 
 ### A workflow run under its cap
 

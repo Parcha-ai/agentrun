@@ -73,6 +73,16 @@ async function hosted(t) {
       await until(async () => (clock.to(iso(ms)), check(await at.firing(id))), 10_000).catch(() => undefined);
       return at.once(id, check, what);
     },
+    /** Until no server has `id`'s firing `key` in hand: one that closes sooner leaves its mark on it, which the next server
+     *  waits out by the clock. Asked as a holder of its own, which lets go at once. */
+    letGo: async (id, key) => {
+      const mine = { key, holder: "the test", kind: "drive" }, now = clock.now();
+      await until(async () => {
+        const others = await server.store.triggers.hold(id, mine, { now, until: now });
+        await server.store.triggers.letGo(id, mine);
+        return !others.some((one) => one.key === key);
+      }, 10_000, `the server's mark on ${key} gone`);
+    },
     again: async () => {
       await server.close();
       server = await serve(t, options);
@@ -117,6 +127,7 @@ test("the server restarts during the wait: the firing is asked again at its time
   at.host.say = () => LATER;
   await at.hand(FIRST, 1);
   const before = await at.waits(id, FIRST + 30 * SECOND);
+  await at.letGo(id, before.key);
   await at.again();
   assert.equal((await at.firing(id)).retryAt, before.retryAt, "kept over the restart");
   await at.hand(FIRST + 30 * SECOND, 2);
@@ -209,11 +220,12 @@ test("a host that first told no cap, then asked for a moment: a cap the target g
 });
 
 /** `id`'s waiting firing at its turn at `ms`, once a person has turned the trigger off: skipped, and its host, which has
- *  had `hands`, not asked again. Nothing is started. */
-async function skippedAt(at, ms, id, hands) {
+ *  had `hands`, not asked again. `beside`: another firing of the same turn, handed to its host by then. Nothing is started. */
+async function skippedAt(at, ms, id, hands, beside) {
   at.host.say = () => TAKEN;
   const skipped = await at.settles(ms, id, (f) => f.status !== "due", "its turn");
   assert.deepEqual([skipped.status, skipped.reason, skipped.retryAt, skipped.runId], ["skipped", START_TURNED_OFF, null, null]);
+  if (beside) await at.once(beside, (f) => f.status === "sent", "taken");
   assert.equal(at.hook.got.length, hands, "the host isn't asked again");
   assert.equal((await at.row(id)).failuresInARow, 0, "no failure");
   return skipped;
@@ -254,8 +266,7 @@ test("a one-time schedule, off by the server as it fired: its waiting firing goe
   for (const id of [left, stopped]) await at.waits(id, FIRST + 30 * SECOND);
   assert.deepEqual([(await at.row(left)).enabled, (await at.row(left)).disabled], [false, null], "off, and by nobody");
   await at.turn(stopped, false);
-  await skippedAt(at, FIRST + 30 * SECOND, stopped, 3);
-  await at.once(left, (f) => f.status === "sent", "taken");
+  await skippedAt(at, FIRST + 30 * SECOND, stopped, 3, left);
 });
 
 for (const [what, first] of [["", []], [", one a person had turned off and on again during the wait", [false, true]]]) {

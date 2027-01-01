@@ -269,6 +269,12 @@ test("a file that is not there, or that is refused, is asked for once, at the st
   }
 });
 
+test("a link (501) is asked for once", async (t) => {
+  const { disk, seen } = await gateway(t, (n, { response }) => { response.writeHead(501); response.end(); });
+  await assert.rejects(disk.getRange(`${ROOT}/${PATH}`, "bytes=0-0"), (error) => error.status === 501);
+  assert.equal(seen.length, 1);
+});
+
 test("a stopped run ends the read at once, in a pause between tries and while it waits for a reply, through every store a claim wraps", { timeout: 20_000 }, async (t) => {
   const stop = new Error("the run was stopped");
   for (const [name, answer, requests] of [

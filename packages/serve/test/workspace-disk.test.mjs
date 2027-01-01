@@ -746,3 +746,39 @@ for (const regional of [true, false]) test("What the server keeps for an agent l
   assert.equal(disk.files.has(dir + "/runs/run/work/file"), false);
   for (const name of names) assert.equal(text(disk, dir + "/" + name), "mine");
 });
+
+for (const agent of [false, true]) test(`A removed ${agent ? "agent" : "run"} folder leaves nothing the server keeps for it.`, async t => {
+  const { store, control } = await setup(t);
+  const disk = new FakeArchilDisk(), diskId = "dsk-1111111111111111";
+  const routes = createArchilRoutes({ store, sealKey: Buffer.alloc(32),
+    env: { ARCHIL_API_KEY: API, AGENTRUN_ARCHIL_PLACEMENT: "agent=" + REGION, AGENTRUN_WORKSPACE_DISK_DELETE_AGENT_FOLDERS: "1" },
+    control: { baseUrl: control.baseUrl, fetch: control.fetch, makeDisk: () => disk } });
+  const folder = agentFolderKey("one");
+  const name = folder + (agent ? "/home.sync.json" : "/runs/run/sync.json");
+  const learning = folder + "/learning/notes";
+  const spill = "server/" + folder + "/learning.exec-out/out";
+  await disk.putObject(name, Buffer.from("{}"));
+  if (!agent) await disk.putObject(learning, Buffer.from("keep"));
+  const drop = disk.deleteObject.bind(disk);
+  let marked = false;
+  disk.deleteObject = async key => {
+    if (key === name) {
+      await store.runs.diskStep(diskId, "move", "begin", 60_000);
+      await store.runs.diskStep(diskId, "move", "own");
+      await disk.putObject("server/" + name, disk.files.get(name));
+      if (!agent) await disk.putObject(spill, Buffer.from("output"));
+      await store.runs.diskStep(diskId, "move", "switch");
+      marked = true;
+    }
+    await drop(key);
+  };
+  if (agent) await routes.removeAgentFolder("one", { diskId, region: REGION });
+  else await routes.removeRunFolder("one", "run", { diskId, region: REGION }, "launch");
+  assert.ok(marked);
+  assert.equal(disk.files.has(name), false);
+  assert.equal(disk.files.has("server/" + name), false);
+  if (!agent) {
+    assert.equal(disk.files.has(spill), false);
+    assert.equal(text(disk, learning), "keep");
+  }
+});

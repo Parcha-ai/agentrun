@@ -1,6 +1,7 @@
 import { act, createElement } from "react";
 import { createRoot } from "react-dom/client";
 import { afterEach, describe, expect, it } from "vitest";
+import { turnPause } from "@/fixtures/turnPause";
 import { RunDetail } from "@/components/RunDetail";
 import { Timeline } from "@/components/Timeline";
 import { messageFeatures, runFixture } from "@/fixtures";
@@ -61,21 +62,29 @@ describe("the waiting row's chip, by what the run waits on", () => {
   });
 });
 
-describe("the run page passes the run's pending.kind to its timeline", () => {
+describe("the run page tells the timeline what the run waits for", () => {
   // RunDetail and the fixtures load with the file, never inside the test: a dynamic import here ran the whole run page's
   // module graph against the test's own timeout, which a loaded suite run could exceed.
-  it("a run paused at its cap: its waiting row reads Paused at cap", () => {
-    const f = runFixture("run.completed.idle.1");
-    const run = { ...f.run, kind: "agentic", status: "input_required", state: "waiting", result: null, pending: { kind: "budget", cap_usd: 0.05, said: WORDS, at: "2026-11-05T17:09:00Z" } };
-    const rows = [pausedRow(), waitingRow()];
+  it.each([
+    ["turn", "Paused at what this turn may cost", "Waiting for your message", "Input required"],
+    ["run", PAUSED_SAYS, WAITING, "Paused at cap"],
+  ] as const)("labels the waiting row at the %s limit", (limit, pause, waiting, chip) => {
+    const f = runFixture("run.input_required.waiting.1");
+    const pending = limit === "turn" ? turnPause : { kind: "budget" as const, limit, cap_usd: 0.05, said: WORDS, at: turnPause.at };
+    const run = { ...f.run, pending };
+    const base = { timestamp: pending.at, created_at: pending.at, conversation_id: 1, seq: 2 };
+    const rows = [
+      row({ ...base, id: "1:2:note", kind: "phase", origin: "server", paused: true, summary: pause, text: null }),
+      row({ ...base, id: "1:2:waiting", kind: "waiting", summary: waiting, text: waiting }),
+    ];
     const host = document.body.appendChild(document.createElement("div"));
     root = createRoot(host);
-    act(() => root!.render(createElement(RunDetail, { run, agentName: "capped", messages: messageFeatures, harnessSteers: true, rows, files: [], actions: {}, tab: "timeline" } as never)));
-    const waitingLi = [...host.querySelectorAll("ol > li")].find((li) => (li.textContent ?? "").includes(WAITING))!;
-    expect(waitingLi.textContent).toContain("Paused at cap");
-    // The waiting row's words are the server's, as served.
-    expect(waitingLi.textContent).toContain(WAITING);
-    expect(waitingLi.textContent).not.toContain("Input required");
+    act(() => root!.render(createElement(RunDetail, { run, agentName: "capped", messages: messageFeatures, harnessSteers: true, rows, files: [], actions: {}, tab: "timeline" })));
+    const items = [...host.querySelectorAll("ol > li")];
+    expect(items[0].textContent).toContain(pause);
+    expect(items[1].textContent).toContain(waiting);
+    expect(items[1].textContent).toContain(chip);
+    expect(items[1].textContent).not.toContain(chip === "Input required" ? "Paused at cap" : "Input required");
   });
 });
 

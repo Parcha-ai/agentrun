@@ -109,10 +109,11 @@ export async function storedFolder(store: FolderStore, listing?: (counts: { read
   listing?.({ pages, entries: listed.length });
   if (bytes > SYNC_MAX_BYTES) throw ownWords(`the run's folder holds ${bytes} bytes, more than ${SYNC_MAX_BYTES}, the most a synced folder holds`);
   const recorded = (await store.readMeta(signal)) ?? { modes: {}, links: {} };
+  const shown = await store.shared?.linksOf(listed, recorded.links, signal);
   const dirs = new Set(listed.filter((entry) => entry.type === "dir").map((entry) => entry.path));
-  const links = Object.entries(recorded.links).filter(([path]) => !dirs.has(path) && folderPathProblem(path) === undefined);
+  const links = Object.entries(shown?.links ?? recorded.links).filter(([path]) => !dirs.has(path) && folderPathProblem(path) === undefined);
   const linked = new Set(links.map(([path]) => path));
-  const entries = listed.filter((entry) => !linked.has(entry.path));
+  const entries = listed.filter((entry) => !linked.has(entry.path) && !shown?.nameless.has(entry.path));
   if (entries.length + links.length > SYNC_MAX_ENTRIES) throw ownWords(tooMany);
   const linkObjects = listed.filter((entry) => linked.has(entry.path)).map((entry) => entry.path);
   return { entries, meta: { modes: recorded.modes, links: Object.fromEntries(links) }, linkObjects };
@@ -887,6 +888,7 @@ export function unkeptWords({ named, count }: Unkept, redact: (text: string) => 
   const why = ({ path, reason }: Unkept["named"][number]) => {
     if (reason === "name") return `its name ${folderPathProblem(path)}: rename or remove it`;
     if (reason === "unreadable") return "the computer's user can't read it, so what was saved of it is kept as it is: chmod u+rx it";
+    if (reason === "unlisted") return "it could not be listed, so what is in it is not in this save: move it out of the folder";
     return `the saved copy holds a ${reason} of that name, which is kept until the others are mended`;
   };
   const shown = named.map((one) => `${quotedName(one.path, one.dir ? "/" : "", redact)} (${why(one)})`);

@@ -4,10 +4,44 @@ import { join } from "node:path";
 
 const HELPERS = /from (["'])\.\/(?:store-helpers|store-support|runner-support|store-target)\.mjs\1/;
 
-/** Every test file under `root`'s test/ that opens the store through the tests' helpers, as `test/<name>`, sorted by name. */
+/** Files that take something else from those helpers and open no store on Postgres: the job leaves them out. One that comes
+ *  to open it leaves this list. A file that opens none and isn't here fails the job (test/store-target.mjs). */
+export const NONE_OPENED = new Set([
+  "access-settings-contract", "adapter-loop-phase", "adapter-pi-attached-stop", "adapter-pi-cap-cache-miss",
+  "adapter-pi-end-of-run", "adapter-pi-hand-back", "agent-delete", "approval-note-cut", "archil-throttled-read",
+  "background-end-final-sync", "cap-note-counted", "cap-unknown", "cap-words-harness", "cap-wrap-up",
+  "checks-apart-run", "claude-run-attach", "client-hang-up", "codex-run-attach", "codex-run-wakes",
+  "codex-seed-same-user", "composio-config-seal", "computer-held", "computer-janitor", "computer-live-http",
+  "computer-takeover-store", "final-sync-early-answer", "graph-redact", "host-model-login", "journal-big-writes",
+  "learn-follow-up-cli", "learn-replay-api", "learn-reset-learning", "listener-takeover-contract", "mcp-allow-reads",
+  "mcp-listing-fan-out", "mcp-meta", "mcp-pin-at-save", "mcp-shared-schema-harness", "native-end-controls",
+  "operator-github", "otel-agent-name", "otel-endpoint-refused", "otel-request-spans", "output-limit-answer",
+  "owned-computers", "pane-loop-layers", "parse-apart", "person-day", "pi-summary-copy-note", "planted-run-reads",
+  "question-record", "remote-script", "replaced-process-cap", "run-allowances-used", "run-child-end-ledger-stop",
+  "run-egress", "run-end-repair", "run-end-teardown", "run-files-during-purge", "run-process-stop-signals",
+  "run-purge", "run-purge-bytes", "run-purge-usage", "run-recordings-read", "run-tools-cost",
+  "runner-browser-computer", "runner-call-nodes", "runner-claim-affinity", "runner-close-hung-computer",
+  "runner-failed-resume-computers", "runner-floor-hint", "runner-github-app-cli", "runner-keyed-learning",
+  "runner-learning-claim-lost", "runner-learning-end-custody", "runner-live-redact", "runner-loop-flush",
+  "runner-loop-listeners", "runner-mcp-cli", "runner-mcp-real-gate", "runner-passes-run-on", "runner-process",
+  "runner-promote-replay", "runner-revoke-every-outcome", "runner-steer-before-ask", "runner-stop-supersede-paid",
+  "runner-support-within", "script-jail", "sdk-inbox-terminal", "sdk-usage", "sentry-dsn", "server-close-background",
+  "server-reads-contract", "sign-ins-reads", "spend-cap", "sqlite-guard", "stats", "stop-ends-while-copying",
+  "stop-signal-run", "stop-store-closed", "stopped-answer-told", "stopped-command-ends", "stopped-copy-run",
+  "store-busy", "store-connection", "store-earlier-version", "store-flush", "store-gpu-deadlines",
+  "store-holder-named", "store-learning-upgrade", "store-open-place", "store-pool-size", "store-release-api",
+  "store-release-upgrade", "store-roles", "store-schema-warning", "store-target-raw", "store-upgrade-snapshot",
+  "store-worker", "template-catalog-contract",
+  "timeline-interrupted-answer", "trigger-message-rules", "trigger-webhooks", "triggers", "turn-guard-limits",
+  "webhooks-computers", "webhooks-outbox", "webhooks-signing", "workflow-cap", "workflow-money",
+  "workflow-read-restart",
+].map((name) => `${name}.test.mjs`));
+
+/** Every test file under `root`'s test/ that opens the store on Postgres through the tests' helpers, as `test/<name>`,
+ *  sorted by name. */
 export function pgTestFiles(root) {
   return readdirSync(join(root, "test"))
-    .filter((name) => name.endsWith(".test.mjs"))
+    .filter((name) => name.endsWith(".test.mjs") && !NONE_OPENED.has(name))
     .filter((name) => HELPERS.test(readFileSync(join(root, "test", name), "utf8")))
     .sort()
     .map((name) => join("test", name));
@@ -30,16 +64,16 @@ export const ALONE = named({ "answer-at-question": 66, "message-at-stop": 110, "
 /** The other slow files, those of 60 s and more: the seconds their tests took together on Postgres in the merge queue, four
  *  files at a time (the tests' own times in the job's log, by name). */
 const SLOW = named({
-  "final-sync-early-answer": 595, "message-at-cancel": 485, "stop-past-message": 464, "own-key-wakes": 416, "codex-run-attach": 407,
-  "run-team": 319, "claude-run-attach": 311, "usage-pause-wake": 292, "fal-meter": 265, "model-key-spent": 201,
-  "run-end-inflight": 183, "view-build-outside-snapshot": 176, "run-team-who": 169, "run-wake-hosted": 165,
-  "workspace-computer-reconnect": 161, "phone-calls-pg": 159, "host-model-login": 150, "pi-run-attach": 146, "runner-hand-back-pg": 144,
-  "stopped-answer-told": 135, "stop-ends-while-copying": 129, "run-wake-restart": 121, "sign-ins": 113, "server-postgres": 108,
+  "message-at-cancel": 485, "stop-past-message": 464, "own-key-wakes": 416, "run-team": 319, "usage-pause-wake": 292,
+  "fal-meter": 265, "model-key-spent": 201, "run-end-inflight": 183, "view-build-outside-snapshot": 176,
+  "run-team-who": 169, "run-wake-hosted": 165, "workspace-computer-reconnect": 161, "phone-calls-pg": 159,
+  "pi-run-attach": 146, "runner-hand-back-pg": 144, "run-wake-restart": 121, "sign-ins": 113, "server-postgres": 108,
   "decisions-operator-child": 104, "background-end-tells-agent": 101, "runner-close-releases": 100,
-  "taken-over-cli-run": 100, "run-wake-connection-gather": 97, "message-lower-cap": 96, "workflow-cap": 92, "store-postgres": 86,
-  "stop-right-after-a-message": 81, "server-shared-pg": 76, "webhooks-outbox": 76, "run-news": 74, "pi-message-row-late": 73,
-  "stop-before-recovery": 73, "workflow-read-restart": 67, "runner-ask-browser-wait": 65, "media-chain": 63, "run-stop-wake-store": 63,
-  "direct-tools": 62, "runner-computer-note-kept": 62, "chatgpt-plan": 61, "trigger-servers": 61, "harness-recipe-runs": 60,
+  "taken-over-cli-run": 100, "run-wake-connection-gather": 97, "message-lower-cap": 96, "store-postgres": 86,
+  "stop-right-after-a-message": 670, "stop-on-record": 230, "server-shared-pg": 76, "run-news": 74, "pi-message-row-late": 73,
+  "stop-before-recovery": 73, "runner-ask-browser-wait": 65, "media-chain": 63, "run-stop-wake-store": 63,
+  "direct-tools": 62, "runner-computer-note-kept": 62, "chatgpt-plan": 61, "trigger-servers": 61,
+  "harness-recipe-runs": 60,
 });
 
 /** Every file the seconds are listed for, by `test/<name>`. */

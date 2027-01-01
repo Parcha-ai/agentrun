@@ -25,9 +25,10 @@ const { createAdapterLoop } = await import("../dist/runner/adapter-loop.js");
 const { adapterRunSpecFromLaunch } = await import("../dist/runner/adapter-run-spec.js");
 const { RUN_COMPUTER_REFUSED_RESUMES } = await import("../dist/runner/run-death.js");
 const { claimComputer } = await import("../dist/workspace/index.js");
-const { refusedMessagesOf, viewOverStore } = await import("../dist/store-view.js");
-const { cancel, stop } = await import("../dist/runs-over-store.js");
+const { momentOverStore, refusedMessagesOf, viewOverStore } = await import("../dist/store-view.js");
+const { cancel, message, stop } = await import("../dist/runs-over-store.js");
 const { setHeld } = await import("../dist/runner/held.js");
+const { launchBody } = await import("../dist/run-launch.js");
 const { wakeTarget } = await import("../dist/run-wakes.js");
 const { sendCommand } = await import("../dist/runner/commands.js");
 const { journalEntries } = await import("../dist/runner/journal-reader.js");
@@ -107,7 +108,7 @@ function sandboxes() {
 
 /** A sandbox run that no runner has claimed yet, its computer's settings `computer`, its runners' times TIMING with `timing`. `stuck`: whether a
  *  delete of its computers gets no answer now. */
-async function sandboxRun(t, computer = {}, timing = {}, tools = ["bash"], { provider = "docker", stuck } = {}) {
+async function sandboxRun(t, computer = {}, timing = {}, tools = ["bash"], { provider = "docker", stuck, maxCostUsd } = {}) {
   const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "runner-computer-refused-resume-"));
   await serverStoreOnTarget();
   const server = await openStore({ dataDir: dir, role: "server" });
@@ -119,8 +120,8 @@ async function sandboxRun(t, computer = {}, timing = {}, tools = ["bash"], { pro
     rmSync(dir, { recursive: true, force: true });
   });
   await server.agents.create({ id: "agent-1", name: "Box" }, { id: "rev-1", kind: "agentic", body: { instructions: "Work.", computer: { kind: "sandbox", provider, ...computer }, tools } });
-  const launch = { input: { content: "Work." }, title: "t", place: { mode: "runner" }, harness: "pi", model: { provider: "anthropic", modelId: "claude-sonnet-5.5" } };
-  await server.runs.create({ id: RUN, agentId: "agent-1", revisionId: "rev-1" }, { body: launch });
+  const launch = { maxCostUsd, input: { content: "Work." }, title: "t", place: { mode: "runner" }, harness: "pi", model: { provider: "anthropic", modelId: "claude-sonnet-5.5" } };
+  await server.runs.create({ id: RUN, agentId: "agent-1", revisionId: "rev-1" }, { body: maxCostUsd === undefined ? launch : launchBody(launch) });
   await server.flush?.();
   const docker = sandboxes();
   if (stuck) docker.stuck = stuck;
@@ -136,6 +137,10 @@ async function sandboxRun(t, computer = {}, timing = {}, tools = ["bash"], { pro
     const release = store.release.bind(store);
     store.release = async (...args) => { await hooks.beforeRelease?.(); return await release(...args); };
     const route = { model: "claude-sonnet-5.5", provider: { api: "anthropic-messages", origin: "https://route.invalid", credential: () => "not-a-secret" }, fetch };
+    if (maxCostUsd !== undefined) {
+      route.outputCeiling = 4096;
+      route.cost = { input: 1, output: 1, cacheRead: 1, cacheWrite: 1 };
+    }
     const deps = { env: { ...(tools.includes("wake") ? { AGENTRUN_RUN_WAKES: "1" } : {}) }, data: dir, journal: (claim) => store.journal(claim), store, sealKey: SEAL_KEY, routeOf: async () => route, computerForClaim: (of, over, given) => claimComputer(of, over, { ...given, ...claimed }), computerDeps };
     const onEvent = (event) => events.push({ ...event, runner: name });
     const runner = startRunner({ store, name, ...TIMING, ...timing, ...times, onEvent, createLoop: createAdapterLoop(async (claim, run) => ({ ...(await adapterRunSpecFromLaunch(launch, run, deps, claim)), ...(hooks.endOfRun ? { agentId: "agent-1", endOfRun: hooks.endOfRun } : {}) })) });
@@ -379,11 +384,11 @@ const firingOf = async (run, n, id = `own-${n}`) => {
 };
 
 /** Wake `n` of the run's own opens it: a one-time wake, or one more time of the wake `id`. */
-const wake = async (run, n, id = `own-${n}`) => {
+const wake = async (run, n, id = `own-${n}`, max_turn_cost_usd) => {
   const key = `own-${n}`, at = Date.now();
   if (!(await run.server.triggers.get(id))) await run.server.triggers.create({ id, agentId: "agent-1", name: id, enabled: true, source: { kind: "schedule", at: new Date(at).toISOString() }, target: wakeTarget(RUN, { by: "run", reason: "Look again." }), nextAt: at, catchupWindowS: 3_600 });
   await run.server.triggers.record(id, [{ key, by: "schedule", nominalAt: at, status: "due", attrs: {} }], { patch: { enabled: false, nextAt: null } });
-  await run.server.runs.reopen(RUN, { kind: "steer", body: { text: `Wake ${n}.`, message_id: key, origin: { kind: "trigger", trigger_id: id, source: "schedule", owner: false } } }, { firing: { triggerId: id, key, completedOnly: true } });
+  await run.server.runs.reopen(RUN, { kind: "steer", body: { text: `Wake ${n}.`, max_turn_cost_usd, message_id: key, origin: { kind: "trigger", trigger_id: id, source: "schedule", owner: false } } }, { firing: { triggerId: id, key, completedOnly: true } });
 };
 
 test("a wake whose turn is refused its computer twice is told once and answered once", { timeout: 120_000 }, async (t) => {
@@ -562,11 +567,11 @@ test("a run whose earlier turn had no computer fails where its first one is refu
 });
 
 /** A run that set a wake on itself and rests, its computer refused past the turn's tries. Its model says `script` from there. */
-async function restingRun(t, script) {
+async function restingRun(t, script, maxCostUsd) {
   // The wake tool asks the runner that holds the run, which is no process of its own here: this one answers its call.
   withEnv(t, { AGENTRUN_RUN_WAKES: "1" });
   t.after(() => setHeld(undefined));
-  const run = await sandboxRun(t, {}, { computerBackoffMs: 5 }, ["bash", "wake"]);
+  const run = await sandboxRun(t, {}, { computerBackoffMs: 5 }, ["bash", "wake"], { maxCostUsd });
   run.docker.refuse = 1_000;
   const requests = [];
   const WAKE = { call: "wake", args: { action: "set", reason: "Look again.", in_s: 3_600 } };
@@ -609,6 +614,32 @@ test("a run that wakes itself rests once its computer stays refused; its wakes i
   assert.doesNotMatch(told, /And now/, "a message that was refused is not told later");
   assert.deepEqual(await firingOf(run, 1), ["sent", null]);
 });
+
+for (const turnCost of [undefined, 2]) {
+  test(`a kept wake loses its figure when a person opens the run ${turnCost === undefined ? "without a figure" : "with a new figure"}`, { timeout: 120_000 }, async (t) => {
+    const { run, requests } = await restingRun(t, [{ say: "Looked." }, { say: "Done." }], 10);
+    const store = run.server;
+    await wake(run, 1, "own-1", 1);
+    await run.settled("stopped");
+    assert.deepEqual(await firingOf(run, 1), ["skipped", TOLD_AT_NEXT_OPENING]);
+    const steers = async () => (await store.commands(RUN, 0)).filter((row) => row.kind === "steer");
+    assert.equal((await steers())[0].body.max_turn_cost_usd, 1);
+    run.docker.refuse = 0;
+    const [beside] = await store.runners.live(60_000);
+    await message(store, await momentOverStore(store, RUN), "And now?", { turnCost, beside });
+    await run.settled("ended");
+    const [kept, opener] = await steers();
+    assert.equal("max_turn_cost_usd" in kept.body, false);
+    assert.equal(opener.body.max_turn_cost_usd, turnCost);
+    assert.deepEqual(await firingOf(run, 1), ["sent", null]);
+    const told = JSON.stringify(requests.at(-1).messages);
+    assert.equal(told.split("Wake 1.").length - 1, 1);
+    assert.match(told, /And now\?/);
+    const entries = await journalEntries(store.readJournal(RUN), BACKGROUND_CONTEXT);
+    const figures = entries.filter((entry) => entry.kind === "agentrun.turn.figure");
+    assert.deepEqual(figures.map(({ data }) => [data.command, data.usd]), turnCost === undefined ? [] : [[opener.id, turnCost]]);
+  });
+}
 
 test("of a wake by the clock only the newest waits for the run's next opening, and one put to rest meanwhile is told no more", { timeout: 120_000 }, async (t) => {
   const { run, requests } = await restingRun(t, [{ say: "looked" }, { say: "looked again" }]);

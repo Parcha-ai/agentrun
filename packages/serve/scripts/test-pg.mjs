@@ -43,6 +43,8 @@ if (shardArgs.length) {
   if (!files.length) { console.error(`test-pg: share ${shard.k} of ${shard.n} has no test file`); process.exit(1); }
 }
 const env = { ...process.env, AGENTRUN_TEST_PG_URL: process.env.AGENTRUN_TEST_PG_URL || ["postgres", `://agentrun:agentrun@127.0.0.1:${process.env.AGENTRUN_TEST_PG_PORT || "55433"}/agentrun`].join("") };
+// Each file has to open a store there (test/store-target.mjs). Not asked where other arguments may leave some of its tests out.
+if (args.length === shardArgs.length) env.AGENTRUN_TEST_PG_OPENS = "1";
 const alone = files.filter((file) => file in ALONE);
 // A share of those alone runs them as its files.
 const apart = alone.length > 0 && alone.length < files.length;

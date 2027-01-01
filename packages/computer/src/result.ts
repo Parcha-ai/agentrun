@@ -45,7 +45,7 @@ export type UnaskedSent = { readonly lines: number; readonly bytes: number };
 export interface Unkept {
 	readonly count: number;
 	readonly entries: number;
-	readonly named: readonly { readonly path: string; readonly dir: boolean; readonly reason: "name" | "unreadable" | "file" | "folder" }[];
+	readonly named: readonly { readonly path: string; readonly dir: boolean; readonly reason: "name" | "unreadable" | "unlisted" | "file" | "folder" }[];
 }
 
 export interface ComputerError {

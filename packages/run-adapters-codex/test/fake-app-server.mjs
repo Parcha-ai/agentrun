@@ -21,7 +21,8 @@
  *   end on an error, as Codex does with one taken as its request fails;
  *   `FAKE_CODEX_STEER=lost` takes one and never records it;
  *   `FAKE_CODEX_STEER=next` drops the model request that is out for one,
- *   records it and asks again at once, as Codex does);
+ *   records it and asks again at once, as Codex does, or, with
+ *   `FAKE_CODEX_ASKS`, once the file it names is there);
  * - `thread/inject_items` appends `response_item` lines;
  * - closing stdin mid-turn writes `turn_aborted`, kills the running command
  *   and exits (its VM, or Codex's own shutdown, would take it).
@@ -299,7 +300,13 @@ async function modelTurn(turnId) {
   for (let first = true; ; first = false) {
     if (asksNoMore) await new Promise(() => {});
     // A turn's first request holds its own message alone.
-    if (!first) for (const [id, text] of active?.next.splice(0) ?? []) userMessage(turnId, id, text);
+    const record = () => { for (const [id, text] of active?.next.splice(0) ?? []) userMessage(turnId, id, text); };
+    if (!first) record();
+    while (!first && process.env.FAKE_CODEX_ASKS && !existsSync(process.env.FAKE_CODEX_ASKS)) {
+      if (active?.interrupted) return INTERRUPTED;
+      await sleep(20);
+      record();
+    }
     // This request holds every steer recorded so far.
     active?.steers.splice(0);
     const input = thread.lines.filter((l) => l.type === 'response_item').map((l) => l.payload);

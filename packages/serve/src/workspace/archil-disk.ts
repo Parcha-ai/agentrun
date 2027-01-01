@@ -153,6 +153,8 @@ export type ImportExec = {
   readonly disks: {
     /** Omitted only to remove staging files from the target. */
     readonly source?: { disk: string; subdirectory: string; readOnly: true };
+    readonly record_source?: { disk: string; subdirectory: string; readOnly: true };
+    readonly record_target?: { disk: string; subdirectory: string; readOnly: false; queueMs: number };
     /** Omitted only to read the source when the target folder does not exist. */
     readonly target?: { disk: string; subdirectory: string; readOnly: false; queueMs: number };
   };
@@ -369,7 +371,8 @@ export const WRITE_TRIES_MS = PUT_TRIES * WRITE_TIMEOUT_MS;
  *  0644 either way). */
 const OWNER = { uid: ARCHIL_TOOL_UID, gid: ARCHIL_TOOL_UID } as const;
 const OWNER_HEADERS = { "x-archil-uid": String(ARCHIL_TOOL_UID), "x-archil-gid": String(ARCHIL_TOOL_UID) } as const;
-const transient = (status: number): boolean => status === 429 || status >= 500;
+/** Whether an answer may be another at the next try. A read of a link is a 501, however often it is asked. */
+const transient = (status: number): boolean => status === 429 || (status >= 500 && status !== 501);
 const pause = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
 /** A fetch failure's words when it was a redirect, which is never followed (the key would go with it). */
 const redirectOf = (error: unknown): string | undefined => {

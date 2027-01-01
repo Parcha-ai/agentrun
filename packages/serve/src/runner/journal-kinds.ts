@@ -10,6 +10,7 @@ import type { FinalRunState } from "../store/run-states.js";
 import type { MessageOrigin } from "../timeline/index.js";
 import type { CapCut, PlanLimit } from "@parcha/agentrun-kernel";
 import { INTERRUPTED_TEXT } from "@parcha/agentrun-kernel/kernel";
+import { CAP_TOLERANCE } from "@parcha/agentrun-kernel/kernel/cap";
 import type { ChildEvent } from "@parcha/agentrun-kernel";
 import type { FailureCause } from "./failure-cause.js";
 
@@ -90,6 +91,10 @@ export const KINDS = {
    *  takeRaises, all a claim found at once). A budget entry with a raise entry after it is answered. Neither a call nor a
    *  message, so the reader passes over it. */
   raise: "agentrun.raise",
+  /** What the run's turn may cost beside its cap, as a message, a raise or a delivery said it (TurnFigureData): written
+   *  on the root from that command row before anything runs under it, and in force until the next one. Neither a call nor
+   *  a message, so the reader passes over it. */
+  turnFigure: "agentrun.turn.figure",
   /** A workflow run paused by its person (a `pause` row): its commit takes the pause rows and carries the run parked in
    *  the pause's words; a step a pause held was never sent. A pause entry with no resume entry after it is in force.
    *  Neither a call nor a message, so the reader passes over it. */
@@ -240,6 +245,48 @@ export function loweringOf(commands: readonly { readonly id: number; readonly ki
   return { id: message.id, capUsd: (message.body as { max_cost_usd: number }).max_cost_usd };
 }
 
+/** The field of a message's, a raise's or a delivery's command row that says what a turn may cost: a number, or null where
+ *  it opens a turn without one, the run held to its cap alone. Absent: the figure stays as it is. */
+export const TURN_FIGURE_FIELD = "max_turn_cost_usd";
+
+export interface TurnFigureData {
+  /** The command row that said it. */
+  readonly command: number;
+  /** What the turn may cost, and what the run had spent when the row was taken. Absent: the run's cap alone. */
+  readonly usd?: number;
+  readonly fromUsd?: number;
+  /** The pause at an earlier figure that its message went past: that budget entry's id. */
+  readonly opens?: string;
+}
+
+/** A figure is journaled before placement. A refusal voids that entry, including the pause it opened.
+ *  Keep the other entries in order so a later raise wins and earlier spend is never rebased. */
+export function figuresFor(rows: readonly { readonly id: number; readonly refused?: unknown }[], refused: Set<number> = new Set()) {
+  for (const row of rows) if (row.refused) refused.add(row.id);
+  return <T extends { readonly kind: string; readonly data?: unknown }>(entries: readonly T[]) =>
+    refused.size ? entries.filter((entry) => entry.kind !== KINDS.turnFigure || !refused.has((entry.data as TurnFigureData).command)) : entries;
+}
+
+const turnFigureData = (entries: readonly { readonly kind?: string; readonly data?: unknown }[]): TurnFigureData | undefined => entries.findLast((entry) => entry.kind === KINDS.turnFigure)?.data as TurnFigureData | undefined;
+
+/** The figure a run's turn is held to now, from its journal. */
+export function turnFigureOf(entries: readonly { readonly kind?: string; readonly data?: unknown }[]): { readonly usd: number; readonly fromUsd: number; readonly command: number } | undefined {
+  const said = turnFigureData(entries);
+  return said?.usd === undefined ? undefined : { usd: said.usd, fromUsd: said.fromUsd ?? 0, command: said.command };
+}
+
+/** The newest command row that says what a turn may cost and that no entry holds yet. */
+export function turnFigureDue(commands: readonly { readonly id: number; readonly kind: string; readonly body?: unknown; readonly refused?: unknown }[], entries: readonly { readonly kind?: string; readonly data?: unknown }[]): { readonly id: number; readonly kind: string; readonly usd: number | null } | undefined {
+  const row = commands.findLast((command) => (command.kind === "steer" || command.kind === "deny" || command.kind === "raise") && !command.refused && typeof command.body === "object" && command.body !== null && TURN_FIGURE_FIELD in command.body);
+  if (!row || row.id <= (turnFigureData(entries)?.command ?? 0)) return undefined;
+  const usd = (row.body as Record<string, unknown>)[TURN_FIGURE_FIELD];
+  return { id: row.id, kind: row.kind, usd: typeof usd === "number" ? usd : null };
+}
+
+/** A tie is a turn pause, as in the kernel's beforeRequestOf, so only a raise with a figure resumes it. */
+export const turnBinds = (capUsd: number | undefined, turn: { readonly usd: number; readonly fromUsd: number }): boolean =>
+  capUsd !== undefined && turn.fromUsd + turn.usd <= capUsd + CAP_TOLERANCE;
+
 /** A KINDS.raise entry that raised the cap (above 0). */
 const raisedEntry = (entry: { readonly kind: string; readonly data?: unknown }): boolean => entry.kind === KINDS.raise && typeof (entry.data as { capUsd?: unknown } | undefined)?.capUsd === "number" && (entry.data as RaiseData).capUsd > 0;
 const figure = (value: unknown): value is number => typeof value === "number" && Number.isFinite(value) && value > 0;
@@ -301,7 +348,7 @@ export function capNowOf(launchCapUsd: number | undefined, entries: readonly { r
  *  still running, the least the refused request needs, the least cap that sends it and the raise offered, in the run's
  *  money units (dollars). */
 export interface BudgetData {
-  readonly pending: { readonly kind: "budget"; readonly cap_usd: number; readonly spent_usd: number; readonly held_usd: number; readonly needs_usd: number; readonly fresh_needs_usd?: number; readonly work_needs_usd?: number; readonly least_cap_usd: number; readonly suggested_cap_usd: number; readonly allowance?: { readonly provider: string | null; readonly allowance_left_usd: number | null; readonly pool_left_usd: number }; readonly whole_ask?: true };
+  readonly pending: { readonly kind: "budget"; readonly limit?: "turn" | "run" | "user" | "guard"; readonly cap_usd: number; readonly spent_usd: number; readonly held_usd: number; readonly needs_usd: number; readonly fresh_needs_usd?: number; readonly work_needs_usd?: number; readonly least_cap_usd: number; readonly suggested_cap_usd: number; readonly allowance?: { readonly provider: string | null; readonly allowance_left_usd: number | null; readonly pool_left_usd: number }; readonly whole_ask?: true };
   /** The cap's words, as the run row's summary says them. */
   readonly words: string;
   /** A workflow run's: the label of the node whose step waits at the cap, null when it is not known. Absent on an agentic
@@ -596,6 +643,12 @@ export interface EndData {
   /** A stop or a cancel of the run made this end, so the calls an abort cut since the end before were cut by it. pi's
    *  results say only that they were aborted. */
   readonly stopped?: true;
+  /** On pi's stopped end, and one written with no loop at work (runner.ts endStopped): a person sent the stop, not the
+   *  run's host or its lead. Absent: not known. */
+  readonly byPerson?: true;
+  /** On the same ends, a cancel's never: the run was at work when it was stopped, so its open turn is over. Absent: it rested, by its
+   *  record (turn-messages.ts restsAtPause), or it is not known; what stood in its conversation then stays as it was. */
+  readonly atWork?: true;
   /** Show the cancellation on the timeline if this end's committed outcome is cancelled, including a later
    *  cancel of a stopped turn. Older ends keep their original timeline. */
   readonly cancelPhase?: true;
@@ -679,6 +732,6 @@ export interface SessionKeyData {
 /** The session a workflow's model requests are booked under, in its run's journal. */
 export const WORKFLOW_SESSION = "workflow";
 
-/** The phase row (HOST_PHASE) a run's loop writes, just before the end of a turn that ended interrupted, when its attached
- *  clients hold it (an Esc): until the next turn starts the run reads between turns (store-view heldForClients). */
+/** The phase row (HOST_PHASE) a run's loop writes as a client stops a CLI's turn (an Esc), else just before the end of a turn
+ *  that ended interrupted, when its attached clients hold it: until the next turn starts the run reads between turns (store-view heldForClients). */
 export const HELD_FOR_CLIENTS = "Held for its terminal: the turn was stopped";

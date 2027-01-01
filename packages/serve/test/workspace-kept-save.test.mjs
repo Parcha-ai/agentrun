@@ -70,8 +70,26 @@ test("a save ends within the time it is given, and never outlasts the keep", asy
   assert.equal((await one.row()).taking, undefined);
 });
 test("two servers asked at once make one save, and both say what came of it", async (t) => {
-  const one = await keptRun(t), puts = t.mock.method(one.disk, "putObject").mock;
-  assert.deepEqual(await Promise.all([one.save(), one.save(), one.save()]), ["saved", "saved", "saved"]);
+  const one = await keptRun(t), land = holding(t, one), puts = t.mock.method(one.disk, "putObject").mock;
+  // The write is held until the two saves that do not have it have looked again: they wait for the one that has.
+  const looks = [0, 0, 0], waiting = Promise.withResolvers();
+  const saves = looks.map((_, at) => {
+    const settings = new Proxy(one.deps.store.settings, { get(target, name) {
+      const value = Reflect.get(target, name, target);
+      if (name !== "get") return typeof value === "function" ? value.bind(target) : value;
+      return (key) => {
+        if (key === keptKeyOf("run-1") && puts.callCount() > 0) looks[at]++;
+        if (looks.filter((count) => count > 1).length === 2) waiting.resolve();
+        return target.get(key);
+      };
+    } });
+    return saveKeptNow({ ...one.deps, store: { ...one.deps.store, settings } }, "run-1");
+  });
+  const late = setTimeout(() => waiting.reject(new Error("not within 10000 ms: two saves look again while a third writes")), 10_000);
+  await waiting.promise.finally(() => clearTimeout(late));
+  assert.equal(looks.filter((count) => count === 0).length, 1, "the one at its write looks at nothing");
+  land();
+  assert.deepEqual(await Promise.all(saves), ["saved", "saved", "saved"]);
   assert.equal(puts.calls.filter(({ arguments: [key] }) => key === `${ROOT}/last.txt`).length, 1);
   assert.deepEqual(one.account.calls.filter(([what]) => what === "delete"), [["delete", "c1"]]);
 });
@@ -586,6 +604,23 @@ for (const switched of [false, true]) for (const [owner, path, how] of [
     assert.equal(one.files()[3], "other");
     assert.deepEqual([...disk.files.keys()].filter(key => /runs\/run-1\/(sync|copy)\.json$/.test(key)), []);
   }
+});
+for (const shared of [false, true]) test(`a late write that lies beside a folder is undone too, ${shared ? "in a shared copy" : "in the run's own folder"}`, async t => {
+  const path = shared ? "runs/run-1/work/plan.txt" : "last.txt", key = (shared ? AGENT : ROOT + "/") + path;
+  const one = shared ? await sharedKeep(t, { [path]: "before" }) : await keptRun(t), { disk, store } = one;
+  const beside = key.replace(".txt", " (this run's).txt");
+  one.account.plant.file("/workspace/" + path, "landed");
+  let landed;
+  for (const [write, put] of ["putObject", "createObject"].map(name => [name, disk[name].bind(disk)])) t.mock.method(disk, write, async (at, bytes) => {
+    if (at === key) { disk.dirs.add(key); disk.files.delete(key); disk.files.set(key + "/theirs.txt", Buffer.from("theirs")); }
+    if (at === beside) await store.runs.remove("run-1");
+    const answer = await put(at, bytes);
+    if (at === beside) landed = Buffer.from(disk.files.get(at)).toString();
+    return answer;
+  });
+  await one.save();
+  assert.equal(landed, "landed", "the write landed beside the folder after the delete");
+  assert.deepEqual([disk.files.has(beside), Buffer.from(disk.files.get(key + "/theirs.txt")).toString()], [false, "theirs"]);
 });
 test("a refused list cleanup cannot block undoing a late run file", async t => {
   const path = "runs/run-1/work/plan.txt", one = await sharedKeep(t, { [path]: "before" }), { disk, store } = one, put = disk.putObject.bind(disk), remove = disk.deleteObject.bind(disk);

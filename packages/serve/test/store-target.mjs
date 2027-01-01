@@ -7,7 +7,7 @@ import { createHash } from "node:crypto";
 import { connect, createServer } from "node:net";
 import { basename, join } from "node:path";
 import { beforeEach } from "node:test";
-import { Worker } from "node:worker_threads";
+import { isMainThread, Worker } from "node:worker_threads";
 
 export const PG_URL = process.env.AGENTRUN_TEST_PG_URL || undefined;
 /** Whether this run's stores are on Postgres. */
@@ -16,9 +16,10 @@ export const onPostgres = PG_URL !== undefined;
 /** A test's options that skip it on Postgres, saying which SQLite-only thing it tests. */
 export const sqliteOnly = (what) => ({ skip: onPostgres ? `SQLite only: ${what}` : false });
 /** node:test's `test` for a file of the SQLite adapter's own tests (its worker, its file, its locks): each of them skipped
- *  on Postgres, saying `what`. */
+ *  on Postgres, saying `what`: the Postgres job doesn't ask such a file for a store there. */
 export function sqliteAdapterTests(test, what) {
   if (!onPostgres) return test;
+  asked = true;
   const skip = `SQLite only: ${what}`;
   const skipped = (name, options, fn) => (typeof options === "function" ? test(name, { skip }, options) : test(name, { ...options, skip }, fn));
   // node:test's forms too (a file's test.skip, test.todo, test.only), each skipped the same way: a file that calls one
@@ -42,8 +43,23 @@ let swept;
 /** int8 as a number, as the store reads it. */
 const types = onPostgres ? { getTypeParser: (oid, format) => (oid === 20 ? Number : pg.types.getTypeParser(oid, format)) } : undefined;
 
+/** Whether this process has asked for the test database, or handed its tests to sqliteAdapterTests. */
+let asked = false;
+/** The test database's address, for a suite that opens the store there by it: counted as asked for. None on SQLite. */
+export function askedPgUrl() {
+  asked = true;
+  return PG_URL;
+}
+// A file of the Postgres job whose stores are all somewhere else would say nothing about Postgres: it fails, by name.
+if (process.env.AGENTRUN_TEST_PG_OPENS === "1" && isMainThread && /\.test\.mjs$/.test(process.argv[1] ?? "")) process.once("exit", () => {
+  if (asked) return;
+  console.error(`test-pg: ${basename(process.argv[1])} opened no store on Postgres. Open it with serverStoreOnTarget(), storeOn() or stores(), or name the file in NONE_OPENED (scripts/test-pg-files.mjs)`);
+  process.exitCode = 1;
+});
+
 /** A client of its own on the test database, in `schema` when one is named. */
 export async function client(schema) {
+  asked = true;
   // Named after its schema, so the schema's drop ends it first (a test that failed with its transaction open).
   const c = new pg.Client({ connectionString: PG_URL, types, application_name: schema ? `agentrun-test:${schema}` : "agentrun-test", ...(schema ? { options: `-c search_path=${schema}` } : {}) });
   c.on("error", () => undefined);

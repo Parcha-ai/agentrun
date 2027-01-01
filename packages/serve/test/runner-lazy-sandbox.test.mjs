@@ -368,17 +368,18 @@ test("a run that has already worked rests where its folder's disk does not answe
     disk.getRangeStream = down ? async function* () { throw new FakeDiskError(503, "ServiceUnavailable", "Service Unavailable"); } : FakeArchilDisk.prototype.getRangeStream;
   } });
   assert.equal(run.row.state, "ended", said(run.rows));
-  const rested = async (state) => await until(async () => { const row = await run.server.runs.get(RUN); return row.state === state && row.runner === null && row; }, `the run is ${state}`);
+  /** The run is `state`, and its computer is let go, which can come right after it. */
+  const rested = async (state, computer) => await until(async () => { const row = await run.server.runs.get(RUN); return row.state === state && row.runner === null && run.events.includes(`release ${computer}`); }, `the run is ${state}, its computer let go`);
   down = true;
   await run.server.runs.reopen(RUN, { kind: "steer", body: { text: "The second.", message_id: "person-2" } });
-  await rested("stopped");
+  await rested("stopped", "c2");
   const { status, pending } = await run.served();
   assert.deepEqual([status, pending.broke_off, pending.computer_unavailable], ["input_required", true, { reason: "start_failed" }], JSON.stringify(pending));
   assert.match(pending.message, /^Daytona could not start a sandbox computer: the run's folder could not be kept on its disk: /);
   assert.deepEqual(run.events.slice(-2), ["create c2", "release c2"], "let go, with no command in it");
   down = false;
   await run.server.runs.reopen(RUN, { kind: "steer", body: { text: "The third.", message_id: "person-3" } });
-  await rested("ended");
+  await rested("ended", "c3");
   assert.deepEqual(run.events.slice(-3), ["create c3", "command c3", "release c3"]);
 });
 

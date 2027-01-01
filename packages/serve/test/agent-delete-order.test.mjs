@@ -20,7 +20,11 @@ function fakeHost({ runs = { r1: "ended", r2: "working" }, cannot = [], busy = f
     get origin() {
       return this;
     },
-    settings: { all: async ({ prefix }) => {
+    settings: { get: async key => {
+      assert.equal(calls[0], "refuse:a", "block starts before cancelling kept commands");
+      assert.ok([...states.keys()].some(id => key === "computer_kept:" + id));
+      return undefined;
+    }, all: async ({ prefix }) => {
       assert.match(prefix, /^source-sync\.io\.[a-f0-9]{64}\.$/);
       calls.push('source-io');
       return sourceWriting ? [{ key: prefix + 'fixture', value: { kind: 'snapshot' } }] : [];
