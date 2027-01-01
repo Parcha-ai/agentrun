@@ -3,36 +3,66 @@
 import assert from "node:assert/strict";
 import { join } from "node:path";
 import { writeFile } from "node:fs/promises";
+import { existsSync } from "node:fs";
 import { setTimeout as sleep } from "node:timers/promises";
+import { pathToFileURL } from "node:url";
 import { test } from "node:test";
 import { WAKE_WAITS_OVER, wakeInput } from "../dist/run-wakes.js";
 import { waitsForOf } from "../dist/store-view.js";
 import { teamCall } from "../dist/runner/team-rows.js";
-import { ensureTeamWake } from "../dist/team-workers.js";
+import { endsShown, ensureTeamWake } from "../dist/team-workers.js";
 import { wakeCall } from "../dist/runner/wake-rows.js";
 import { startRowId } from "../dist/team.js";
 import { openStore } from "../dist/store/index.js";
+import { isFinalRunState } from "../dist/store/run-states.js";
 import { isWaitsLine, newsAsTold, newsAttrs, newsOf, NOT_STARTED, runNewsLine, waitOverLine, wakesLead, workerWaitsLine, workerWaitsNews } from "../dist/wake-run.js";
 import { isMessageRow } from "../dist/timeline/index.js";
 import { serverStoreOnTarget } from "./store-target.mjs";
 import { agent, asOwner, follow, scratch, serve, withEnv } from "./support.mjs";
 import { mintSecret } from "../dist/standard-webhooks.js";
-import { armed, fakeClock, hookServer, onlyLooks, until } from "./trigger-support.mjs";
+import { fauxTable } from "./fixtures/faux-table.mjs";
+import { armed, fakeClock, hookServer, looked, onlyLooks, until } from "./trigger-support.mjs";
 
 const FAUX_WAKE = new URL("./fixtures/faux-wake.mjs", import.meta.url).pathname;
 const FAUX_PRICED = new URL("./fixtures/faux-wake-priced.mjs", import.meta.url).pathname;
 const SECRET = "the worker's own words";
 
+/** FAUX_WAKE, but a later message of the person's "Then calls <json>" makes those calls in that turn; then
+ *  "Then hold until <file>." waits for the file, and "Then fail." ends the turn as a model error. */
+async function fauxLater(t) {
+  const file = join(await scratch(t), "faux-later.mjs");
+  const from = (path) => JSON.stringify(pathToFileURL(path).href);
+  await writeFile(file, `
+import { existsSync, writeFileSync } from "node:fs";
+import wake from ${from(FAUX_WAKE)};
+import { personOf, personText } from ${from(new URL("./fixtures/faux-model.mjs", import.meta.url).pathname)};
+export default async function reply(context, faux) {
+  const words = personText(personOf(context).at(-1));
+  const calls = /^Then calls (\\[.*\\])$/m.exec(words)?.[1];
+  if (!calls) return wake(context, faux);
+  const list = JSON.parse(calls);
+  const done = context.messages.slice(context.messages.findLastIndex((m) => m.role === "user")).filter((m) => m.role === "toolResult").length;
+  if (done < list.length) return faux.message(faux.toolCall(...list[done]), { stopReason: "toolUse" });
+  const hold = /^Then hold until (\\S+)\\.$/m.exec(words)?.[1];
+  if (hold) writeFileSync(hold + ".held", "");
+  while (hold && !existsSync(hold)) await new Promise((resolve) => setTimeout(resolve, 20));
+  if (/^Then fail\\.$/m.test(words)) return faux.message("", { stopReason: "error", errorMessage: "400 the model refused" });
+  return faux.message("Read.");
+}
+`);
+  return file;
+}
+
 /** A server with wakes on, a lead asleep on `wake`, and `worker` to start a run it started. `settings`: the workers' tool
  *  settings, on a server with an owner who can answer an ask. */
-async function leading(t, { wake = null, faux = FAUX_WAKE, cap = 1, leadCap = 1, settings, awake } = {}) {
+async function leading(t, { wake = null, faux = FAUX_WAKE, harness, cap = 1, leadCap = 1, settings, awake } = {}) {
   // The lead is the first agent made: the workers are started by its team tool's own call, as no caller may label them.
   const listed = Array.from({ length: 19 }, (_, n) => `agent-${n + 2}`);
   withEnv(t, { AGENTRUN_RUN_WAKES: "1", AGENTRUN_RUN_TEAMS: "1" });
   await serverStoreOnTarget();
   const clock = fakeClock(new Date().toISOString());
   let held;
-  const options = { data: join(await scratch(t), "agents"), triggerClock: clock, faux, childRuns: {}, openStore: async (given) => (held = await openStore(given)), ...(settings ? { accounts: true, openSetup: true } : {}) };
+  const options = { data: join(await scratch(t), "agents"), triggerClock: clock, faux, childRuns: {}, ...(harness ? { harnessTable: fauxTable(faux) } : {}), openStore: async (given) => (held = await openStore(given)), ...(settings ? { accounts: true, openSetup: true } : {}) };
   let server = await serve(t, options);
   const api = (...args) => server.api(...args);
   let made = 0;
@@ -42,7 +72,7 @@ async function leading(t, { wake = null, faux = FAUX_WAKE, cap = 1, leadCap = 1,
     const id = `agent-${++made}`;
     const words = `Calls ${JSON.stringify(calls)}${hold ? `\nHold until ${hold}.` : ""}${awake ? `\nHold awake until ${awake}.` : ""}\n${SECRET}`;
     const lead = made === 1;
-    const { definition } = agent(id, { instructions: words, tools: lead ? ["team", ...tools] : tools, ...(lead ? { tool_settings: { team: { agents: listed } } } : settings ? { tool_settings: settings } : {}) });
+    const { definition } = agent(id, { instructions: words, ...(harness ? { harness } : {}), tools: lead ? ["team", ...tools] : tools, ...(lead ? { tool_settings: { team: { agents: listed } } } : settings ? { tool_settings: settings } : {}) });
     const saved = lead ? await api("POST", "/agents", { definition }) : await api("PUT", `/agents/${id}/definition`, { definition: { ...definition, version: 2 } });
     assert.ok(saved.status < 300, JSON.stringify(saved.body));
     return { id, words };
@@ -198,7 +228,7 @@ test("a run that sleeps on a wake of its own has not ended, until that wake is t
   const gone = await one.worker();
   await one.done(gone);
   await one.heard(1);
-  await sleep(1_500);
+  await looked.atRunChanges(one.held());
   assert.equal((await one.firings()).length, 1, "the sleeper's end is not told");
   await one.settle();
   const [, told] = await one.messages(2);
@@ -250,7 +280,7 @@ test("the last open worker at its spend cap wakes its lead once, by its name and
   assert.ok(told.includes("agent-2 waits for its person: its spend cap is reached.") && !told.includes(SECRET), told);
   assert.ok((await one.triggers()).every((row) => row.enabled), "its wake stands");
   await one.restart();
-  await sleep(1_500);
+  await looked.atRunChanges(one.held());
   assert.equal((await one.firings()).length, 1, "not told again after a restart");
   assert.equal((await one.api("POST", `/runs/${capped}/cancel`)).status, 202);
   await one.heard(2);
@@ -264,6 +294,13 @@ const asking = { settings: { wake: { permission: "ask" } } };
 const pendingOf = (one, run, not) => until(async () => { const { pending: card } = await one.read(run); return card?.kind === "approval" && card.id !== not ? card.id : undefined; }, 60_000, "an approval");
 const allow = async (one, run, id) => assert.equal((await one.owner("POST", `/runs/${run}/approvals/${encodeURIComponent(id)}`, { decision: "allow" })).status, 204);
 const list = ["wake", { action: "list" }];
+const letGo = (row) => row.state === "parked" || (row.state === "running" && row.runner === null);
+const over = (row) => isFinalRunState(row.state);
+/** Until the store holds run `run` as `is` says, and the server has handled that change. */
+const handled = async (one, run, is) => {
+  await until(async () => is(await one.store().runs.get(run)), 60_000, `the run change of ${run}`);
+  await looked.atRunChanges(one.held());
+};
 
 test("a worker's wait takes no turn of the lead while another is at work; the news of that one names it, and each later wait is told once", { timeout: 300_000 }, async (t) => {
   const one = await leading(t, asking);
@@ -271,7 +308,7 @@ test("a worker's wait takes no turn of the lead while another is at work; the ne
   const busy = await one.worker([], { tools: ["ask_person"], hold: gate });
   const asks = await one.worker([list, list], { tools: ["wake"] });
   const first = await pendingOf(one, asks);
-  await sleep(1_500);
+  await handled(one, asks, letGo);
   assert.deepEqual(await one.firings(), [], "nobody is woken while one works");
   await writeFile(gate, "");
   await one.done(busy);
@@ -280,7 +317,7 @@ test("a worker's wait takes no turn of the lead while another is at work; the ne
   const [, told] = await one.messages(2);
   assert.ok(told.includes(`Run ${busy} ended: completed.`) && told.split("agent-3 waits for its person: a tool call waits for approval.").length === 2, told);
   await one.restart();
-  await sleep(1_500);
+  await looked.atRunChanges(one.held());
   assert.equal((await one.firings()).length, 2, "what was told beside other news is not told again");
   await allow(one, asks, first);
   await allow(one, asks, await pendingOf(one, asks, first).then(async (second) => {
@@ -358,7 +395,7 @@ test("a worker that ends and the last other one, come to its wait within the sam
   assert.equal(more.length, 0);
   assert.ok(told.includes(`Run ${ends} ended: completed.`) && told.split("agent-3 waits for its person: a tool call waits for approval.").length === 2, told);
   await one.restart();
-  await sleep(1_500);
+  await looked.atRunChanges(one.held());
   assert.ok((await one.firings()).every((firing) => firing.status !== "due"), "nothing is left to tell");
   assert.equal((await one.messages(2)).length, 2, "no second turn");
 });
@@ -376,7 +413,7 @@ test("a lead that stops its last worker at work reads in the answer which others
   const before = (await one.firings()).length;
   await allow(one, asks, first);
   await pendingOf(one, asks, first);
-  await sleep(1_500);
+  await handled(one, asks, letGo);
   assert.equal((await one.firings()).length, before);
 });
 
@@ -386,8 +423,10 @@ test("two workers at their spend caps one after the other wake their lead once, 
   const works = await one.worker([], { hold: gate, cap: 5 });
   const capped = await one.worker();
   await follow(one.api, capped, ["input_required"], { deadlineMs: 60_000 });
-  await follow(one.api, await one.worker(), ["input_required"], { deadlineMs: 60_000 });
-  await sleep(1_500);
+  const second = await one.worker();
+  await follow(one.api, second, ["input_required"], { deadlineMs: 60_000 });
+  await handled(one, capped, letGo);
+  await handled(one, second, letGo);
   assert.deepEqual(await one.firings(), [], "one still works");
   await writeFile(gate, "");
   await one.done(works);
@@ -405,7 +444,7 @@ test("two workers at their spend caps one after the other wake their lead once, 
   await one.settle();
   const [, , last] = await one.messages(3);
   assert.ok(last.includes(`Run ${capped} ended: completed.`) && last.includes("agent-4 waits for its person"), last);
-  await sleep(1_500);
+  await looked.atRunChanges(one.held());
   assert.equal((await one.firings()).length, 4, "the raise told nothing, and each wait and the end were told once");
 });
 
@@ -421,12 +460,12 @@ test("a worker that goes on and waits again is told each time, never twice witho
     assert.equal(words.length, n + 1);
     assert.ok(words[n].includes("agent-2 waits for its person: a tool call waits for approval."), words[n]);
     if (n === 2) await one.restart();
-    await sleep(1_500);
+    await handled(one, asks, letGo);
     assert.equal((await one.firings()).length, n, "one turn for one wait");
     if (n < 3) await allow(one, asks, card);
   }
   assert.ok((await one.api("POST", `/runs/${one.lead}/cancel`)).status < 300);
-  await sleep(1_500);
+  await handled(one, asks, over);
   assert.equal((await one.firings()).length, 3, "no news after the person's stop");
   assert.ok((await one.triggers()).every((row) => !row.enabled), "its wake is at rest");
 });
@@ -555,7 +594,7 @@ test("a worker stopped as it stands at its spend cap is told as that wait, once,
   await follow(one.api, capped, ["input_required"], { deadlineMs: 60_000 });
   assert.ok((await one.owner("POST", `/runs/${capped}/stop`)).status < 300);
   await until(async () => (await one.store().runs.get(capped))?.state === "stopped", 60_000, "its paused turn is over");
-  await sleep(1_500);
+  await handled(one, capped, over);
   assert.deepEqual(await one.firings(), [], "one still works");
   assert.equal((await one.tool({ action: "list" })).workers.find((worker) => worker.run_id === capped).state, "waits");
   await writeFile(gate, "");
@@ -566,7 +605,7 @@ test("a worker stopped as it stands at its spend cap is told as that wait, once,
   assert.ok(more.length === 0 && told.includes(`Run ${works} ended: completed.`) && !told.includes("stopped"), told);
   assert.equal(told.split("agent-3 waits for its person: its spend cap is reached.").length, 2, told);
   await one.restart();
-  await sleep(3_000);
+  await looked.atRunChanges(one.held());
   assert.equal((await one.firings()).length, 2, "each once, over a restart too");
 });
 
@@ -587,7 +626,7 @@ test("while one worker can't be read, another's wait is not told; once it can, i
   await allow(one, asks, card);
   await pendingOf(one, asks, card);
   await until(async () => failed > 0, 60_000, "its wait is looked at");
-  await sleep(3_000);
+  await handled(one, asks, letGo);
   assert.equal((await one.firings()).length, 2, "the unread one may be at work");
   runs.get = read;
   await one.heard(3);
@@ -595,7 +634,7 @@ test("while one worker can't be read, another's wait is not told; once it can, i
   const [, , told, ...more] = await one.messages(3);
   assert.equal(more.length, 0);
   for (const name of ["agent-2", "agent-3"]) assert.equal(told.split(`${name} waits for its person: a tool call waits for approval.`).length, 2, told);
-  await sleep(1_500);
+  await looked.atRunChanges(one.held());
   assert.equal((await one.firings()).length, 3, "once");
 });
 
@@ -621,12 +660,202 @@ test("a wait its person settles before the lead is woken takes no turn of the le
   assert.ok(more.length === 0 && told.includes(`Run ${asks} ended: completed.`) && !told.includes("for its person"), told);
 });
 
+const LISTS = ["team", { action: "list" }];
+/** The `read` of the first worker a test starts. */
+const READS = ["team", { action: "read", name: "agent-2" }];
+/** A lead whose later turns make the calls its person asks for (fauxLater), with what those tests wait for. */
+async function reading(t, more = {}) {
+  const one = await leading(t, { faux: more.faux ?? await fauxLater(t), ...more });
+  const row = () => one.store().runs.get(one.lead);
+  /** The person writes to the lead, which makes `calls` in that turn. `over`: until that turn is over. */
+  const say = async (calls, { hold, fail } = {}) => {
+    const before = (await row()).endedAt;
+    const content = [`Then calls ${JSON.stringify(calls)}`, ...(hold ? [`Then hold until ${hold}.`] : []), ...(fail ? ["Then fail."] : [])].join("\n");
+    const sent = await one.api("POST", `/runs/${one.lead}/messages`, { content });
+    assert.ok(sent.status < 300, JSON.stringify(sent.body));
+    return { over: (state = "ended") => until(async () => { const run = await row(); return run.state === state && run.endedAt > before; }, 60_000, "the lead's turn is over") };
+  };
+  const reads = (hold) => until(async () => existsSync(`${hold}.held`), 60_000, "the lead has read and holds its turn");
+  /** Until the clock has brought or dropped every firing: the lead's messages then. */
+  const brought = async (n) => {
+    await one.settle();
+    await until(async () => (await one.firings()).every((firing) => firing.status !== "due"), 60_000, "every firing is settled");
+    return one.messages(n);
+  };
+  const left = async () => (await one.firings()).filter(({ reason }) => reason === WAKE_WAITS_OVER).length;
+  return { ...one, say, reads, brought, left };
+}
+const endOf = (run) => `Run ${run} ended: completed.`;
+
+test("a lead that read its worker's end is not woken for it, and hears its next news once without it", { timeout: 240_000 }, async (t) => {
+  const one = await reading(t);
+  const read = await one.worker();
+  await one.heard(1);
+  await (await one.say([READS])).over();
+  assert.equal((await one.brought(2)).length, 2, "no second turn");
+  assert.equal(await one.left(), 1);
+  assert.equal((await one.read()).wake_missed, undefined);
+  assert.deepEqual((await one.call({ action: "list" })).wakes, [], "no worker is open: no wake stands");
+  const next = await one.worker();
+  await one.heard(2);
+  const [, , told, ...more] = await one.brought(3);
+  assert.ok(more.length === 0 && told.includes(endOf(next)) && !told.includes(read), told);
+});
+
+test("the only worker's end, which a list alone showed the lead, wakes it once and is told", { timeout: 240_000 }, async (t) => {
+  const one = await reading(t);
+  const worker = await one.worker();
+  await one.heard(1);
+  await (await one.say([LISTS])).over();
+  const [, , told, ...more] = await one.brought(3);
+  assert.ok(more.length === 0 && told.includes(endOf(worker)), told);
+  await sleep(1_500);
+  assert.deepEqual([(await one.messages(3)).length, (await one.firings()).length, await one.left()], [3, 1, 0], "once");
+});
+
+test("the only worker's wait is over and its end was shown by a list alone, neither told yet: the lead is woken once, with the end", { timeout: 240_000 }, async (t) => {
+  const one = await reading(t, asking);
+  const worker = await one.worker([list], { tools: ["wake"] });
+  const card = await pendingOf(one, worker);
+  await one.heard(1);
+  await allow(one, worker, card);
+  await one.done(worker);
+  await one.heard(2);
+  await (await one.say([LISTS])).over();
+  const [, , told, ...more] = await one.brought(3);
+  assert.ok(more.length === 0 && told.includes(endOf(worker)) && !told.includes("for its person"), told);
+  await sleep(1_500);
+  assert.equal((await one.messages(3)).length, 3, "once");
+});
+
+for (const action of ["list", "read"]) test(`of two workers, one read as ended by ${action}: one turn of the lead, which names only the one that ends later`, { timeout: 240_000 }, async (t) => {
+  const one = await reading(t);
+  const hold = join(await scratch(t), "go");
+  t.after(() => writeFile(hold, ""));
+  const later = await one.worker([], { hold });
+  const read = await one.worker();
+  await one.heard(1);
+  await (await one.say([action === "list" ? LISTS : ["team", { action: "read", name: "agent-3" }]])).over();
+  await writeFile(hold, "");
+  await one.heard(2);
+  const [, , told, ...more] = await one.brought(3);
+  assert.ok(more.length === 0 && told.includes(endOf(later)) && !told.includes(read), told);
+});
+
+// Every harness but pi has its record written by the server: one of them stands for all.
+test("a lead on a harness with the server's record is not woken for an end it read", { timeout: 240_000 }, async (t) => {
+  const file = join(await scratch(t), "faux-reads.mjs");
+  await writeFile(file, `export { default } from ${JSON.stringify(pathToFileURL(FAUX_WAKE).href)};
+// Its steps run on from turn to turn: the first turn answers, the second reads.
+export const script = () => [{ say: "Asleep." }, { end: true }, { call: "team", args: { action: "read", name: "agent-2" } }, { say: "Read." }];
+`);
+  const one = await reading(t, { faux: file, harness: "claude-agent" });
+  const worker = await one.worker();
+  await one.heard(1);
+  await (await one.say([])).over();
+  assert.equal((await one.brought(2)).length, 2, "no second turn");
+  assert.equal(await one.left(), 1);
+  const { endedAt } = await one.store().runs.get(worker);
+  assert.deepEqual([...(await endsShown(one.store(), one.lead, new Map([[worker, endedAt]])))], [worker]);
+});
+
+test("an end read by a lead whose journal can't be read at the time of telling is told", { timeout: 240_000 }, async (t) => {
+  const one = await reading(t);
+  const worker = await one.worker();
+  await one.heard(1);
+  await (await one.say([READS])).over();
+  const held = one.held();
+  const read = held.readJournal;
+  let failed = 0;
+  t.after(() => (held.readJournal = read));
+  held.readJournal = function (...query) {
+    if (!new Error().stack.includes("endsShown")) return read.apply(this, query);
+    failed++;
+    throw new Error("the store is slow");
+  };
+  const [, , told] = await one.brought(3);
+  assert.ok(failed > 0 && told.includes(endOf(worker)), told);
+});
+
+test("a read of a worker before it ended leaves its end to be told", { timeout: 240_000 }, async (t) => {
+  const one = await reading(t);
+  const dir = await scratch(t);
+  const [end, turn] = [join(dir, "end"), join(dir, "turn")];
+  t.after(() => Promise.all([end, turn].map((file) => writeFile(file, ""))));
+  const worker = await one.worker([], { hold: end });
+  const said = await one.say([READS], { hold: turn });
+  await one.reads(turn);
+  await writeFile(end, "");
+  await one.heard(1);
+  await writeFile(turn, "");
+  await said.over();
+  const [, , told] = await one.brought(3);
+  assert.ok(told.includes(endOf(worker)), told);
+});
+
+for (const how of ["is whole", "fails", "is stopped"]) test(`an end read in a turn that ${how} after the read counts as ${how === "is whole" ? "shown" : "not shown"}`, { timeout: 240_000 }, async (t) => {
+  const one = await reading(t);
+  const turn = join(await scratch(t), "turn");
+  t.after(() => writeFile(turn, ""));
+  const worker = await one.worker();
+  await one.heard(1);
+  const said = await one.say([LISTS], how === "is stopped" ? { hold: turn } : { fail: how === "fails" });
+  if (how === "is stopped") {
+    await one.reads(turn);
+    assert.ok((await one.owner("POST", `/runs/${one.lead}/stop`)).status < 300);
+  }
+  await said.over({ "is whole": "ended", fails: "failed", "is stopped": "stopped" }[how]);
+  const { endedAt } = await one.store().runs.get(worker);
+  assert.deepEqual([...(await endsShown(one.store(), one.lead, new Map([[worker, endedAt]])))], how === "is whole" ? [worker] : []);
+  // The same end a moment later than the read was asked is another one.
+  assert.deepEqual([...(await endsShown(one.store(), one.lead, new Map([[worker, Date.now()]])))], []);
+});
+
+test("a worker written to after the lead read its end ends again, and that end is told", { timeout: 240_000 }, async (t) => {
+  const one = await reading(t);
+  const worker = await one.worker();
+  await one.heard(1);
+  await (await one.say([READS])).over();
+  const turns = (await one.brought(2)).length;
+  const before = (await one.store().runs.get(worker)).endedAt;
+  assert.ok((await one.api("POST", `/runs/${worker}/messages`, { content: "Once more." })).status < 300);
+  await until(async () => { const run = await one.store().runs.get(worker); return run.state === "ended" && run.endedAt > before; }, 60_000, "it ended again");
+  await one.heard(2);
+  const told = (await one.brought(turns + 1)).at(-1);
+  assert.ok(told.includes(endOf(worker)), told);
+});
+
+test("an end read in a turn the server started anew in is told", { timeout: 240_000 }, async (t) => {
+  const one = await reading(t);
+  const turn = join(await scratch(t), "turn");
+  t.after(() => writeFile(turn, ""));
+  const worker = await one.worker();
+  await one.heard(1);
+  const said = await one.say([READS], { hold: turn });
+  await one.reads(turn);
+  await one.restart();
+  await writeFile(turn, "");
+  await said.over();
+  const [, , told] = await one.brought(3);
+  assert.ok(told.includes(endOf(worker)), told);
+});
+
+test("a question the lead read in its list is still told", { timeout: 240_000 }, async (t) => {
+  const one = await reading(t);
+  const asks = await one.worker([["ask_person", { question: "Which colour?" }]]);
+  await one.heard(1);
+  await (await one.say([LISTS])).over();
+  const [, , told] = await one.brought(3);
+  assert.ok(told.includes(`Run ${asks} asks a question.`), told);
+});
+
 test("a label a caller wrote wakes nobody, in this workspace and in another", { timeout: 180_000 }, async (t) => {
   withEnv(t, { AGENTRUN_RUN_WAKES: "1", AGENTRUN_RUN_TEAMS: "" });
   await serverStoreOnTarget();
   const hook = await hookServer(t);
   const token = "server-token-of-the-host-0123456789";
-  const server = await serve(t, { faux: FAUX_WAKE, childRuns: {}, apiOnly: true, launchHook: { url: hook.url, secret: mintSecret() }, tokens: [{ id: "host", token }], workspaceTokens: ["host"] });
+  let theirs;
+  const server = await serve(t, { openStore: async (given) => (theirs = await openStore(given)), faux: FAUX_WAKE, childRuns: {}, apiOnly: true, launchHook: { url: hook.url, secret: mintSecret() }, tokens: [{ id: "host", token }], workspaceTokens: ["host"] });
   const as = (workspace) => ({ authorization: `Bearer ${token}`, "agentrun-workspace": workspace });
   const run = async (workspace, id, words, more = {}) => {
     assert.equal((await server.api("POST", "/agents", agent(id, { instructions: words, tools: ["wake"] }), as(workspace))).status, 201);
@@ -639,7 +868,7 @@ test("a label a caller wrote wakes nobody, in this workspace and in another", { 
   await ensureTeamWake(server.store, { runId: lead, agentId: "asleep" });
   const wake = async () => (await server.store.triggers.all()).filter((row) => row.target.kind === "message_run" && row.target.run_id === lead);
   const [near, far] = [await run("org:one", "near", "Calls []", { labels: { started_by: lead, worker: "a" } }), await run("org:two", "far", "Calls []", { labels: { started_by: lead, worker: "b" } })];
-  await sleep(1_500);
+  await looked.atRunChanges(theirs);
   const firings = await Promise.all((await wake()).map((row) => server.store.triggers.firings(row.id)));
   assert.deepEqual(firings.flat(), [], "nobody is woken");
 });
@@ -669,7 +898,7 @@ test("the lead's wake comes with its first start, stands while a worker is open 
 test("a start no run came of is told in fixed words, the list says why, and a stopped lead hears nothing", { timeout: 240_000 }, async (t) => {
   const one = await leading(t);
   const hold = join(await scratch(t), "never");
-  await one.worker([], { hold });
+  const silent = await one.worker([], { hold });
   const started = await one.tool({ action: "start", agent_id: "agent-19", name: "gone", content: "c", max_cost_usd: 1 });
   assert.equal(started.name, "gone", JSON.stringify(started));
   // Its start fails: the row names an agent that is not there.
@@ -683,7 +912,7 @@ test("a start no run came of is told in fixed words, the list says why, and a st
   assert.match((await one.tool({ action: "list" })).workers.find((worker) => worker.name === "gone").state, /^ended: did not start: ./);
   assert.equal((await one.api("POST", `/runs/${one.lead}/cancel`)).status, 202);
   await writeFile(hold, "");
-  await sleep(2_000);
+  await handled(one, silent, over);
   await one.settle();
   assert.equal((await one.firings()).length, 1, "no news after the person's stop");
 });
@@ -717,7 +946,7 @@ test("a restart loses neither an end told and not yet brought, nor one no server
   await one.restart({ AGENTRUN_RUN_WAKES: "" });
   const second = await one.worker();
   await one.done(second);
-  await sleep(1_000);
+  await looked.atRunChanges(one.held());
   assert.equal((await one.firings()).length, 1);
   await one.restart({ AGENTRUN_RUN_WAKES: "1" });
   await one.heard(2);

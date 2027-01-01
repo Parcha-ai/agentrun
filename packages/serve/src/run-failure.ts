@@ -25,6 +25,23 @@ export const computerStartRefused = (summary: string | null): boolean =>
   rateLimitedEndMessage(summary) !== undefined ||
   (unofferedEndMessage(summary) === undefined && lostEndMessage(summary) === undefined && startRefusedEndMessage(summary) !== undefined);
 
+/** Serve's own words for a start that failed with no code: on the run's folder, before its provider was asked or after
+ *  (workspace/resolve-computer.ts). */
+const START_FAILED = /^[^:]{1,80} (?:could not start a (?:sandbox|desktop|phone) computer|can't hold this run's folder)\b/;
+
+/** Whether `summary` says that a run's computer could not be started, its folder's side included. */
+export const computerNotStarted = (summary: string | null): boolean => computerStartRefused(summary) || (summary !== null && START_FAILED.test(summary));
+
+/** Why a run's computer could not be started: a failed run's `error.details`. */
+export type ComputerUnavailable = { readonly reason: string; readonly provider?: string; readonly status?: number; readonly spec?: true };
+
+/** Beside `pending` kind stopped's `broke_off`, where a run rests since its computer could not be started (EndData.noComputer):
+ *  the `details` a failed run's error would have, and its words (`shown`: as a reader may see them, undefined on a withheld run). */
+export function noComputerStop(summary: string | null, shown: ((words: string) => string) | undefined): { computer_unavailable: ComputerUnavailable; message?: string } {
+  const { message, details } = errorOfRow(summary);
+  return { computer_unavailable: (details as ComputerUnavailable | undefined) ?? { reason: "start_failed" }, ...(shown === undefined || summary === null ? {} : { message: shown(message) }) };
+}
+
 /** A failed run's error from its row (its own words are the summary; the store keeps no code or detail apart). A run
  *  its cap ended once its cost passed it (the kernel's overCapEnd) is code spend_cap_reached, its message the words after
  *  the code, as main served it, `limit` `usd`; one that reached its limit of requests on free models (freeCeilingEnd) is

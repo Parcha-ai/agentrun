@@ -157,7 +157,17 @@ export const COMMANDS = [
       "agent_id"
     ],
     "multiSegment": [],
-    "query": [],
+    "query": [
+      {
+        "name": "copies",
+        "type": "string",
+        "enum": [
+          "delete"
+        ],
+        "required": false,
+        "description": "`delete`: the copies an import made of the deleted runs' folders on other disks are deleted too. Left out, a run with such a copy is `409 run_has_copies`, the run in `details.runs`."
+      }
+    ],
     "headers": [],
     "bodyFlags": [],
     "hasBody": false,
@@ -4020,6 +4030,12 @@ export const COMMANDS = [
         "type": "string",
         "required": false,
         "description": "The id of the newest message you know the run holds, or `none` when it has taken no message since its start. When the run holds a newer one, nothing is sent to it: `412 precondition_failed` with `details.reason` `newer_message` and `details.last_message_id`. So a request that arrives late never ends a turn you have not seen."
+      },
+      {
+        "name": "at_once",
+        "type": "boolean",
+        "required": false,
+        "description": "Set `true` to release the sandbox immediately, including after the run ends. With `features.cancel_at_once` enabled, a plain cancel lets a runner finish saving files for up to ten minutes. Only the server's own token sent without a caller can request immediate release. Other callers receive `403 forbidden`."
       }
     ],
     "headers": [
@@ -4437,7 +4453,17 @@ export const COMMANDS = [
       "run_id"
     ],
     "multiSegment": [],
-    "query": [],
+    "query": [
+      {
+        "name": "copies",
+        "type": "string",
+        "enum": [
+          "delete"
+        ],
+        "required": false,
+        "description": "`delete`: the copies an import made of the deleted runs' folders on other disks are deleted too. Left out, a run with such a copy is `409 run_has_copies`, the run in `details.runs`."
+      }
+    ],
     "headers": [],
     "bodyFlags": [],
     "hasBody": false,
@@ -4892,6 +4918,12 @@ export const COMMANDS = [
         "description": "The cap of the turn the message opens, for the whole run, written with the message and in force before that turn's first request. Today only a lower one is accepted. Only on a message to a run that is input_required, idle, with `pending.kind` stopped or model_key_spent (409 `not_continuable` otherwise, or when the run moved on meanwhile). 422, nothing written, the message included: not below the run's cap (raise it with PATCH), below what it spent, a spend that is not final yet (a bound, an unknown or unpriced cost, a call still held), a run started with `limits` or with no cap. From then on every PATCH of the run's cap sends `after_message_id`."
       },
       {
+        "name": "max_turn_cost_usd",
+        "type": "number",
+        "required": false,
+        "description": "What the turn this message opens may cost at most, in USD, beside the run's cap (`max_cost_usd`): each step goes out only if it fits both. It counts what the run's cost counts, from this message on: model requests, decisions, priced tool calls, computer time and sub-agents. End-of-turn learning does not pause the turn at its limit, but its cost counts against that limit if the run later opens a turn on its own. Runs this run started as workers have caps of their own and are not counted. At the figure the run waits (`pending.kind` budget, `limit` turn), and the next message goes on. With `answers` it counts from the answer. Turns the run opens by itself (a wake of its own, an ended background command, a worker's news) count to the last figure given. A message without one clears it: the run's cap alone holds. It never raises the cap: a figure above what the cap leaves changes nothing. 422, nothing written: on a run whose turn is at work, a workflow run, a run with no cap, and a run whose spend a budget of its own holds. 503 `unavailable`, retryable, while a runner of an earlier release is there (`features.messages.turn_cost` false)."
+      },
+      {
         "name": "after_message_id",
         "type": "string",
         "required": false,
@@ -5015,6 +5047,12 @@ export const COMMANDS = [
         "type": "string",
         "required": false,
         "description": "What the caller last read as the run's `after_message_id`. A run that has taken a message since: 409 `raise_superseded`, nothing written. Once a message lowered the run's cap (MessageCreate `max_cost_usd`), a raise must send it."
+      },
+      {
+        "name": "max_turn_cost_usd",
+        "type": "number",
+        "required": false,
+        "description": "Only on a run that waits at its cap or at a turn's figure (422 otherwise): the turn the raise opens may cost this at most, as MessageCreate's `max_turn_cost_usd`. End-of-turn learning does not pause the turn at its limit, but its cost counts against that limit if the run later opens a turn on its own. A raise without a new figure keeps the turn limit and its spend. At that limit, including a tie with the cap, the run waits for a message or a raise with a new figure. Beside a raise of the cap, never in its place."
       },
       {
         "name": "ceiling_usd",
@@ -5445,6 +5483,12 @@ export const COMMANDS = [
         "type": "string",
         "required": false,
         "description": "The id of the newest message you know the run holds, or `none` when it has taken no message since its start. When the run holds a newer one, nothing is sent to it: `412 precondition_failed` with `details.reason` `newer_message` and `details.last_message_id`. So a request that arrives late never ends a turn you have not seen."
+      },
+      {
+        "name": "by_host",
+        "type": "boolean",
+        "required": false,
+        "description": "The launch hook's host pauses the run, and no person stopped it: the wakes the run set stay, and the host is asked of each as it comes due. Read only from a server token with no `AgentRun-Caller`, on a server whose `features.host_stop` is true; without effect otherwise. A stop without it ends them."
       },
       {
         "name": "pause",

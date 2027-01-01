@@ -1,12 +1,15 @@
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { ROOT_CONVERSATION_ID } from "@earendil-works/pi-durable";
+import { JOURNAL, type JournalBatch } from "@parcha/agentrun-kernel/process";
 import { leftToWakes, startsTurn } from "../going-on.js";
 import { inLogOrder } from "../store-reads/journal.js";
 import { REQUEST_STARTED } from "../timeline/index.js";
 import type { Command, Journal } from "./loop-contract.js";
 import { commandRequest } from "./loop.js";
 import { journalEntries, journalSubmissions, requestsOf } from "./journal-reader.js";
-import { KINDS } from "./journal-kinds.js";
+import { turnStoppedByPerson } from "./loop/cli-record.js";
+import { foldCapRaiseState } from "./cap-raise-state.js";
+import { figuresFor, KINDS } from "./journal-kinds.js";
 
 const messageId = (command: Command) => {
   const id = (command.body as { message_id?: unknown } | null)?.message_id;
@@ -19,7 +22,11 @@ const messageId = (command: Command) => {
 export async function lostTurn(journal: Journal, commands: readonly Command[], count: number) {
   const entries = await journalEntries(journal, BACKGROUND_CONTEXT);
   const root = entries.filter(entry => entry.conversationId === ROOT_CONVERSATION_ID);
-  const last = root.findLastIndex(entry => entry.kind === KINDS.end);
+  // A message can start its own turn before the run ends. A turn end
+  // alone still belongs to the turn whose run end the guard must write.
+  const openingAt = root.findLastIndex(entry => entry.kind === KINDS.turnStart || entry.kind === KINDS.messageSending || startsTurn(entry));
+  const last = root.findLastIndex((entry, at) => entry.kind === KINDS.end ||
+    (at < openingAt && (entry.kind === KINDS.turnEnd || entry.kind === KINDS.budget)));
   const turn = root.slice(last + 1);
   const submissions = await journalSubmissions(journal, BACKGROUND_CONTEXT);
   const requests = requestsOf({ entries: turn, submissions });
@@ -46,6 +53,17 @@ export async function lostTurn(journal: Journal, commands: readonly Command[], c
   const log = inLogOrder(entries.filter(entry => Number(entry.id) > since));
   const prompt = log.find(entry => entry.kind === "kernel.submission" && (entry.data as { kind?: string })?.kind === "prompt");
   const lostInput = (prompt?.data as { id?: string } | undefined)?.id ?? request ?? (opener && commandRequest(opener.id));
+  // Codex can record the person's stop before the hold reaches the root.
+  // Only the current prompt's own journal can speak for this turn.
+  let marked = false;
+  for (const entry of log) {
+    if (entry.kind !== "kernel.start" || entry.conversationId !== prompt?.conversationId) continue;
+    const step = entry.data as { name?: string; placed?: string[]; input?: Partial<JournalBatch> };
+    if (step.name === JOURNAL) {
+      const mark = step.input?.streams?.["codex.question"]?.entries.at(-1);
+      if (mark) marked = (mark.data as { byPerson?: boolean } | undefined)?.byPerson === true;
+    } else if (step.placed?.length || step.name?.startsWith("tool.")) marked = false;
+  }
   const sent = log.findLast(entry => (entry.conversationId === ROOT_CONVERSATION_ID && entry.kind === REQUEST_STARTED) ||
     entry.kind === "runner.request" && entry.conversationId === prompt?.conversationId &&
     (entry.data as { conversation?: unknown })?.conversation === undefined);
@@ -80,10 +98,12 @@ export async function lostTurn(journal: Journal, commands: readonly Command[], c
     summary,
     ...(lostInput ? { lostInput } : {}),
   }, history);
+  const open = turn.findLastIndex(e => e.kind === KINDS.turnStart) > turn.findLastIndex(e => e.kind === KINDS.turnEnd);
+  const stopped = turnStoppedByPerson(turn) || (open && marked) || (opener?.body as { stopped?: boolean } | undefined)?.stopped === true;
   return {
     end: { ...end, state: "stopped" as const, outcome: "stopped" as const, summary: end.summary ?? summary },
     id, unread: [...unread], take: opener?.takenAt === null ? [opener.id] : [],
-    open: turn.findLastIndex(e => e.kind === KINDS.turnStart) > turn.findLastIndex(e => e.kind === KINDS.turnEnd),
+    open, stopped, budget: foldCapRaiseState(figuresFor(commands)(root)).budget,
   };
 }
 

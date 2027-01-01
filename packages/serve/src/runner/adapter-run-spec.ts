@@ -125,7 +125,7 @@ import { agentDiskIdOf, claimArchilEnv, loadArchilSettings, noExecRegionOf, with
 import { settingOfDefinition } from "../computer-setting.js";
 import { type claimComputer, type ComputerDeps, computerFilesNote, computerKeptWords, computerReachNote, computerReadyTells, computerReadyWords, computerReplacedNote, computerStartingWords, imageWaitWords } from "../workspace/computer-deps.js";
 import type { RunComputer } from "../workspace/run-tools.js";
-import { computerTurnedOff, hadComputer, recordComputerOff, type RunComputerHold } from "./computer-journal.js";
+import { computerTurnedOff, hadComputer, recordComputerOff, refusedLast, type RunComputerHold } from "./computer-journal.js";
 import { keptBefore, lettingKeptGo, mayRefuseWrites } from "./kept-folder.js";
 import type { KeptKind, Replaced } from "../workspace/computer-for-claim.js";
 import { runnerCloseOf } from "../workspace/open-commands.js";
@@ -133,7 +133,7 @@ import type { ShellPlace } from "../workspace/resolve-computer.js";
 import type { Workspace } from "../workspace/workspace.js";
 import { type HeldRedact, holdClaimed, mustHold, type Redact, runnerSecrets } from "./redact.js";
 import { planBeforeRun, PLAN_PROVIDER } from "../chatgpt-plan.js";
-import { heldSpecOf, startWithinCap } from "./held-run.js";
+import { heldSpecOf, startFor, startWithinCap } from "./held-run.js";
 import { loopComputerOf, type OpenPort } from "./computer-channel.js";
 import { copyIn, OUTPUT_BOUNDS, outputsOf } from "./machine-files.js";
 import type { MachineFolders } from "../workspace/machine-disk.js";
@@ -240,6 +240,8 @@ export async function runAndRevision(deps: Pick<AdapterSpecDeps, "store" | "clai
  *  agent and run reads, and the live-viewer seam the browser tool writes through), the data directory a Mode 1 run folder
  *  sits in, the model route, and the key the live-viewer tokens are sealed under. One per runner, not per claim. */
 export interface AdapterSpecDeps extends DirectDeps {
+  /** In a run process, record only values received from its runner. */
+  readonly knownToRunner?: (values: string[]) => void;
   readonly childIsolation?: "uid" | "process";
   /** In a run's own process: the folder its runner laid for the claim's harness (ChildInit.harnessFolder). */
   readonly harnessFolder?: string;
@@ -1049,7 +1051,7 @@ async function adapterSpec(launch: RunLaunch, run: AdapterRun, given: AdapterSpe
       allow: async (name: string, args: Record<string, unknown>) =>
         Array.isArray(literal) && literal.includes(name) && gate.allowsFalRead(name, args),
     } }),
-    claim, store: deps.store, sealKey: deps.sealKey, grants: granted, ...(await claimMcpGateway({ store: deps.store, sealKey: deps.sealKey, env: deps.env }, claim.runId, granted)), harness: run.harness, toolSettings: body.toolSettings, work: () => filedIn ?? Promise.reject(new Error("the run's MCP filed before its tools were made")), launchInput: launch.input, hold, redact: cut, githubAppAccess: (store, key, input) => githubAppAccess(store, key, input, { run: claim.runId, ...(deps.githubApi ? { api: deps.githubApi } : {}), fromGitHub: launch.inputOrigin?.kind === "trigger" && launch.inputOrigin.source === "github", hold, ...(launch.repo !== undefined ? { repo: launch.repo } : {}) }), ...mcpOriginsOf(deps), ...reach, say: (words) => run.phase?.(words), ...claimMetering(deps, fakes?.web, launch) });
+    claim, store: deps.store, sealKey: deps.sealKey, grants: granted, ...(await claimMcpGateway({ store: deps.store, sealKey: deps.sealKey, env: deps.env, redact: cut }, claim.runId, granted)), harness: run.harness, toolSettings: body.toolSettings, work: () => filedIn ?? Promise.reject(new Error("the run's MCP filed before its tools were made")), launchInput: launch.input, hold, redact: cut, githubAppAccess: (store, key, input) => githubAppAccess(store, key, input, { run: claim.runId, ...(deps.githubApi ? { api: deps.githubApi } : {}), fromGitHub: launch.inputOrigin?.kind === "trigger" && launch.inputOrigin.source === "github", hold, ...(launch.repo !== undefined ? { repo: launch.repo } : {}) }), ...mcpOriginsOf(deps), ...reach, say: (words) => run.phase?.(words), ...claimMetering(deps, fakes?.web, launch) });
   // The claim's MCP goes to the loop, which lets it go; a build that throws lets it go itself.
   holds.hold({ passed: mcp });
   mark("child.mcp", at);
@@ -1065,7 +1067,7 @@ async function adapterSpec(launch: RunLaunch, run: AdapterRun, given: AdapterSpe
   // A computer held with no agent under a lifetime cap (launch.hold.cap) is made only before it, and one still coming up
   // at it is cut there (held-run.ts startWithinCap): nothing bills past the cap.
   let lost = () => {};
-  const computer = await startWithinCap(launch.hold?.cap, claimSignal, (startSignal) => deps.computerForClaim(
+  const computer = await startFor(launch.hold !== undefined, () => startWithinCap(launch.hold?.cap, claimSignal, (startSignal) => deps.computerForClaim(
     // The runner holding the claim (its name, its presence incarnation): a computer a park keeps that only it can reach
     // again is pinned to it.
     { runId: claim.runId, epoch: claim.epoch, claim, agentId: runRow.agentId, revisionId: runRow.revisionId, ...(launch.toolSettings ? { toolSettings: launch.toolSettings } : {}), place: launch.place, ...(run.incarnation ? { holder: { runner: claim.runner, incarnation: run.incarnation } } : {}) },
@@ -1082,8 +1084,8 @@ async function adapterSpec(launch: RunLaunch, run: AdapterRun, given: AdapterSpe
     // the run's recordings folder, beside its folder, said on its timeline. A sandbox starts at the run's first call of it,
     // unless the run's hold or its checkout (where Archil has no serverless exec) needs it at the claim (startNow); its
     // making is recorded in the run's journal (onMade).
-    { ...deps.computerDeps, mode, noExec, settings: withArchilRegion(deps.computerDeps?.settings, archil ?? archilSettings, claimArchilEnv(deps.env)), workspace: ws.workspace, sealKey: deps.sealKey, redact: cut, ...(offAlready ? { turnedOff: offAlready } : {}), ...(launch.hold || (body.checkout && noExec !== undefined) ? { startNow: true as const } : {}), ...(agentless ? { noFolder: true as const } : {}), ...(ws.folderFound ? { folderFound: true as const } : {}), onMade: (kind) => run.computerMade?.(kind), onSandboxLost: () => lost(), recordings: { folder: recordingsFolder(deps.data, runRow.agentId, claim.runId), say: (words) => run.phase?.(words), ...(archil ? { keep: diskRecordings(() => archil.disk, runRow.agentId, claim.runId) } : {}) }, hadComputer: () => hadComputer(deps.journal(claim), context), stopRun: stopRunWith((refusal) => run.ledger.pause(refusal)), ...(run.passOn ? { passOn: run.passOn } : {}), ...(run.computerSilent ? { onComputerSilent: run.computerSilent } : {}), ...(run.ledger ? { compute: { ledger: { paid: run.ledger.paid, pause: (refusal: Refusal) => run.ledger.pause(refusal), judges: () => run.ledger.judges?.() ?? true, judged: () => run.ledger.judged?.() ?? Promise.resolve() }, env: deps.env } } : {}), ...(startSignal ? { signal: startSignal } : {}), close: runnerCloseOf(run.signal, run.claimGone), ...(archil ? { revokeMount: () => archil.revoke(), inheritMount: () => archil.inherit(), ...archilMount(archil) } : {}), ...(run.sandbox ? { onSandbox: run.sandbox } : {}), ...(run.phase ? { onImageWait: (making, image) => run.phase?.(imageWaitWords(making, image)), onStarting: (said) => run.phase?.(computerStartingWords(said), undefined, "computer_starting"), onConnected: (said) => run.phase?.(computerReadyWords(said), undefined, computerReadyTells(said)), onComputerNote: (words) => run.phase?.(words) } : {}) },
-  ));
+    { ...deps.computerDeps, mode, noExec, settings: withArchilRegion(deps.computerDeps?.settings, archil ?? archilSettings, claimArchilEnv(deps.env)), workspace: ws.workspace, sealKey: deps.sealKey, redact: cut, ...(offAlready ? { turnedOff: offAlready } : {}), ...(launch.hold || (body.checkout && noExec !== undefined) ? { startNow: true as const } : {}), ...(agentless ? { noFolder: true as const } : {}), ...(ws.folderFound ? { folderFound: true as const } : {}), onMade: (kind) => run.computerMade?.(kind), onSandboxLost: () => lost(), recordings: { folder: recordingsFolder(deps.data, runRow.agentId, claim.runId), say: (words) => run.phase?.(words), ...(archil ? { keep: diskRecordings(() => archil.disk, runRow.agentId, claim.runId, undefined, archil.serverFiles) } : {}) }, hadComputer: () => hadComputer(deps.journal(claim), context), refusedLast: () => refusedLast(deps.journal(claim), context), ...(run.computerRefused ? { onRefused: run.computerRefused } : {}), stopRun: stopRunWith((refusal) => run.ledger.pause(refusal)), ...(run.passOn ? { passOn: run.passOn } : {}), ...(run.waitForComputer ? { waitForComputer: run.waitForComputer } : {}), ...(run.computerSilent ? { onComputerSilent: run.computerSilent } : {}), ...(run.ledger ? { compute: { ledger: { paid: run.ledger.paid, pause: (refusal: Refusal) => run.ledger.pause(refusal), judges: () => run.ledger.judges?.() ?? true, judged: () => run.ledger.judged?.() ?? Promise.resolve() }, env: deps.env } } : {}), ...(startSignal ? { signal: startSignal } : {}), close: runnerCloseOf(run.signal, run.claimGone), ...(archil ? { revokeMount: () => archil.revoke(), inheritMount: () => archil.inherit(), ...archilMount(archil) } : {}), ...(run.sandbox ? { onSandbox: run.sandbox } : {}), ...(run.phase ? { onImageWait: (making, image) => run.phase?.(imageWaitWords(making, image)), onStarting: (said) => run.phase?.(computerStartingWords(said), undefined, "computer_starting"), onConnected: (said) => run.phase?.(computerReadyWords(said), undefined, computerReadyTells(said)), onComputerNote: (words) => run.phase?.(words) } : {}) },
+  )));
 
   // The run's shell is its computer's (600 s) where one mounts its folder; with none, Archil's serverless exec in Mode 2
   // (295 s), and in Mode 1 none at all: no bash family, its folder being one of this server's own (run-tools.ts).
@@ -1105,7 +1107,7 @@ async function adapterSpec(launch: RunLaunch, run: AdapterRun, given: AdapterSpe
   const onepassword = await onepasswordAtClaim;
   // None on a machine somebody else made, whose owner reads every command's environment.
   const commandEnv = commandGrants && !existing ? withRunToken(github?.commandEnv, onepassword) : undefined;
-  const tools = await runTools(ws.workspace, computer.computer, { mode, noExec, context, ...(ws.places ? { places: ws.places } : {}), skills: skillTexts, mark, ...(commandEnv ? { commandEnv } : {}), ...(computer.size ? { size: computer.size } : {}), ...(agentless ? { agentless: true } : {}), ...(run.signal ? { signal: run.signal } : {}), ...(claimSignal ? { stopped: claimSignal } : {}), ...(run.endCut ? { endCut: run.endCut } : {}), ...(computer.hold ? { hold: computer.hold } : {}), ...(bashPolicy === undefined ? {} : { bashPolicy }), ...(computer.replaced ? { replaced: true } : {}) });
+  const tools = await runTools(ws.workspace, computer.computer, { ...(launch.commandSeconds ? { commandSeconds: launch.commandSeconds } : {}), mode, noExec, context, ...(ws.places ? { places: ws.places } : {}), skills: skillTexts, mark, ...(commandEnv ? { commandEnv } : {}), ...(computer.size ? { size: computer.size } : {}), ...(agentless ? { agentless: true } : {}), ...(run.signal ? { signal: run.signal } : {}), ...(claimSignal ? { stopped: claimSignal } : {}), ...(run.endCut ? { endCut: run.endCut } : {}), ...(computer.hold ? { hold: computer.hold } : {}), ...(bashPolicy === undefined ? {} : { bashPolicy }), ...(computer.replaced ? { replaced: true } : {}) });
   lost = () => backgroundLost(tools.hands);
   // A bash at the disk gets no 1Password token (workspace/run-tools.ts): a run with nothing else to hand hands nothing.
   const tokenHanded = tools.shell !== "local" || computerRuns(tools.computer);
@@ -1156,9 +1158,10 @@ async function adapterSpec(launch: RunLaunch, run: AdapterRun, given: AdapterSpe
   // after a crash among them, and held by the run's one redactor. Its model routes read it alone; its tools never do.
   // A run that starts on the server's key holds the claim's key holder too: a message's first key reaches its next request.
   const runKey = await claimModelKey({ store: deps.store, sealKey: deps.sealKey, env: deps.env }, claim.runId);
+  if (launch.commandSeconds) runKey?.watch(value => deps.knownToRunner?.([value]));
   const keyed = keyedAtClaim(runKey);
   if (keyed) withoutModelKeys(toolEnv);
-  if (runKey) holdRunKey(cut, runKey);
+  if (runKey) holdRunKey(cut, runKey, claim.runId);
   // Jev on the gateway route runs on this key alone (claim-secrets.ts layJevRunKey), never the server's.
   layJevRunKey(toolEnv, runKey);
   // A host tool that sends to the model gateway itself (fal) runs on this key alone too (claim-secrets.ts layGatewayRunKey).
@@ -1286,7 +1289,7 @@ async function adapterSpec(launch: RunLaunch, run: AdapterRun, given: AdapterSpe
       try {
         // A client's stop is the session's interrupt of its turn, and the run ends with it. The run's one redactor (`cut`,
         // run.redact) cuts a client's words before they are written, and every frame a client is sent.
-        opened = await openRunFront(session, () => session.interrupt(), {
+        opened = await openRunFront(session, () => session.interrupt({ byPerson: true, unasked: run.unasked }), {
           pressed: run.escape,
           cli: attachCli,
           claim,
@@ -1394,6 +1397,7 @@ async function adapterSpec(launch: RunLaunch, run: AdapterRun, given: AdapterSpe
         checkRaise,
         followUpOf: raisedWords(launch, () => deps.store.commands(claim.runId, 0)),
         lowering: async (entries: Parameters<typeof loweringOf>[1]) => loweringOf(await deps.store.commands(claim.runId, 0), entries),
+        figureRows: () => deps.store.commands(claim.runId, 0),
         // No raise will come (RunLaunch.raises): a tool's paid step refused for room answers the call.
         ...(launch.raises === "never" ? { raises: "never" as const } : {}),
       };
@@ -1471,7 +1475,9 @@ async function adapterSpec(launch: RunLaunch, run: AdapterRun, given: AdapterSpe
   // written (final-sync.ts, compute-cost.ts): under the live claim, so a failed sync is said on the run, and the end's cost
   // holds the time; at the end, the booking comes after the project capture, so the capture's time is the run's too. The
   // release that deletes them comes after the end.
-  registerComputerRelease(life.register, computer, { runId: claim.runId, log, redact: cut });
+  const afterCommands = registerComputerRelease(life.register, computer, { runId: claim.runId, log, redact: cut }, async () => {
+    if (await holds.stillHolds()) await tools.endPrograms();
+  });
   if (tools.machine && computer.computer?.kind === "sandbox") {
     registerMachineOutputs(life.register, outputsOf({ client: computer.computer.computer.client, files: tools.machine.files }, ws.workspace, { ...OUTPUT_BOUNDS, ms: MACHINE_OUTPUTS_MS }), { provider: existing!.provider, redact: cut, log, mark, ...(run.signal ? { signal: run.signal } : {}) });
   }
@@ -1695,6 +1701,9 @@ async function adapterSpec(launch: RunLaunch, run: AdapterRun, given: AdapterSpe
     keepNotes: runnerSeam() ?? keepNotesFor(deps.env, deps.store, claim.runId, cut, log),
     ...(computer.replaced ? { computerNote: computerReplacedNote(computer.replaced, tools.places) } : {}),
     ...(computer.savedWhole === undefined ? {} : { savedWhole: computer.savedWhole }),
+    ...(computer.carriedCommands ? { carriedCommands: computer.carriedCommands } : {}),
+    ...(computer.missed ? { missed: computer.missed } : {}),
+    ...(computer.keepCommands ? { keepCommands: computer.keepCommands } : {}),
     ...(computer.lookAtLeft ? { lookAtLeft: computer.lookAtLeft } : {}),
     // A computer that reaches less than the internet: the model is told once in the run, on its first request, where it
     // reaches (nowhere, or the hosts of its list).
@@ -1755,6 +1764,7 @@ async function adapterSpec(launch: RunLaunch, run: AdapterRun, given: AdapterSpe
     },
     ...(projectCheckpoint ? { projectCheckpoint } : {}),
     endCheckout: () => holds.endCheckout(),
+    ...(afterCommands ? { afterCommands } : {}),
     backgroundEnded: () => (tools?.backgroundEnded() ?? 0) + (projectCheckpoint?.backgroundEnded() ?? 0),
   };
 }
@@ -2033,6 +2043,8 @@ export function buildToolHost(opts: {
     beforeResume: life.register.beforeResume,
     beforeRelease: life.register.beforeRelease,
     releaseCut: life.register.releaseCut,
+    childEnded: life.register.childEnded,
+    childBegan: life.register.childBegan,
     personWait: life.register.personWait,
     // The run row's summary staged on a commit of the run's (a hand-over's wait, its claim held: run.needs_input).
     ...(run.rowSummaryOn ? { rowSummaryOn: run.rowSummaryOn } : {}),

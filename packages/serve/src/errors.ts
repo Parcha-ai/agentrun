@@ -92,6 +92,9 @@ export const ERROR_STATUS = {
   runs_in_flight: 409,
   learning_busy: 409,
   agent_not_archived: 409,
+  // The same DELETE, or a run's, without `copies=delete`, where an import copied a run's folder to another disk
+  // (workspace/run-copies.ts): that copy would go with the run. Nothing is deleted.
+  run_has_copies: 409,
   // DELETE /runs/{id} and /agents/{id} (agent-delete.ts purgeRun): a run, or a run made from it, that is live (not final,
   // or held by a runner). Nothing is purged.
   kept_computer_changed: 409,

@@ -232,11 +232,13 @@ test("harness-check refuses a recipe that breaks each of the five rules, by the 
 });
 
 test("a CLI child that stalls is killed at its bound and fails with its stderr, not the test's timeout", { timeout: 30_000 }, async () => {
-  const hang = "process.stderr.write('loading\\n'); Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0);";
+  const hang = "import fs from 'node:fs'; fs.writeSync(1, 'answered\\n'); process.stderr.write('loading\\n'); Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0);";
   const run = await cli(["--help"], cliEnv({ NODE_OPTIONS: `--import=data:text/javascript,${encodeURIComponent(hang)}` }), 2_000);
   assert.equal(run.stalled, true);
   assert.notEqual(run.status, 0);
   assert.match(run.stderr, /stalled past 2000 ms: --help\nloading/);
+  assert.match(run.stderr, /stdout: answered\n/);
+  if (process.platform === "linux") assert.match(run.stderr, /\nthread \d+ comm=\S+ state=[A-Z]/);
 });
 
 test("rule 4: a check of a recipe its owner has not installed downloads nothing and says the install command", async (t) => {

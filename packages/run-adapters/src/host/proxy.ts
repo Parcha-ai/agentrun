@@ -22,7 +22,7 @@ import { type Ended, type InputRead, type InputSize, inputReadOf, isConnectCode,
 import { CAP_FINAL, SPEND_CAP_REACHED } from "../kernel/cap/words.js";
 import { BROKEN_CALLS, BROKEN_CALLS_CODE, BROKEN_CALLS_MOST, brokenCallCount } from "./broken-calls.js";
 import { offeredTools } from "./offered.js";
-import { type BilledRequest, CACHE_WARM_MS, type InputMark, type PromptChangedBound, type RecordedRequest, sealedMemory, type SealedTally, type SealedAnswer } from "./overhead.js";
+import { type BilledRequest, CACHE_WARM_MS, type InputMark, type PromptChangedBound, type RecordedRequest, type RecordedSealed, sealedMemory, type SealedTally, type SealedAnswer } from "./overhead.js";
 import { textInputSize } from "./input-size.js";
 import type { FitReport } from "./fit.js";
 import { onOpenRouter, openRouterAttribution } from "./openrouter-attribution.js";
@@ -146,6 +146,9 @@ export interface ProviderPolicy {
    *  turn's are: it takes no note of the host's, which waits for the next answer request. Read once for each, where its
    *  note would be placed. Absent: none is. */
   summarises?(body: Record<string, unknown>): boolean;
+  /** The messages the client sent the model while a turn ran, as `body` holds them, in their words (ModelRequest.sentInto).
+   *  Asked of an answer request alone. Absent: not told apart. */
+  sentInto?(body: Record<string, unknown>): readonly string[];
   /** The answers in a row at the end of the conversation in `body`, as its client sent it, whose tool calls all broke off
    *  (broken-calls.ts): past BROKEN_CALLS_MOST the request is refused unsent, and a turn's ends in BROKEN_CALLS. Absent:
    *  the client does not say which of its calls broke off, and none is counted. */
@@ -356,8 +359,9 @@ export interface ProviderPolicy {
 }
 
 /** A cut answer's figures as its policy ended it in the cut's words (ProviderPolicy.capCutAnswer): the output it
- *  reported at the cut, when it did, the run's cap, and the cap the words name. */
+ *  reported at the cut, when it did, and the limit and amounts named. */
 export interface CapCutSaid {
+  readonly limit?: "turn";
   readonly outputTokens?: number;
   readonly capUsd: number;
   readonly raiseToUsd: number;
@@ -393,6 +397,8 @@ export interface ModelUsageReport extends ProxyUsage {
   providerIds?: Record<string, string>;
   /** The host of the deployment its gateway says served it (`servedHostOf`), when the response named one. */
   servedHost?: string;
+  /** The hashes of the sealed reasoning items the answer made (`sealedMemory`), when it ended and said its usage. */
+  sealed?: readonly string[];
   /** A response its client left before its end (a stop), with what of it the client was sent: the content of its events
    *  (text, reasoning, tool arguments, UTF-8 bytes) where the policy reads it (`contentBytesOf`), else the bytes as sent.
    *  Not set for one the provider ended early (an error part way), nor for one the client read whole. */
@@ -909,6 +915,8 @@ export interface ModelProxyHooks {
   /** When a request's response has completed, with its usage, the ticket its `beforeRequest` returned, and how it ended
    *  (booking.ts), which the runner books it by: one rule for every path. */
   afterRequest(usage: ModelUsageReport, ticket?: unknown, ended?: Ended): Promise<void>;
+  /** As an admitted request leaves (ModelPort.leaves). */
+  leaves?(ticket?: unknown): void;
   /** When a paid request's response headers arrive, before its body: the ids they give it (`providerIdsOf`), so a
    *  request a crash cuts off after this point is known to have reached the provider, under those ids. */
   responded?(ids: Record<string, string>, ticket?: unknown): Promise<void>;
@@ -925,6 +933,8 @@ export interface ModelProxyHooks {
   outputMost?(model: string, of: { conversation?: string; thread?: string }): number | undefined;
   /** The session's last answered request on this model as its records say it (ModelPort.lastAnswered). */
   lastAnswered?(model: string, of: { conversation?: string; thread?: string }): RecordedRequest | undefined;
+  /** The sealed reasoning of the session's recorded answers (ModelPort.sealedAnswers), read once, before the first request they count for. */
+  sealedAnswers?(): Iterable<RecordedSealed>;
   /** The note `note` gave back (ModelPort.noteReturned): the request that took it left before `beforeRequest`. */
   noteReturned?(note: string): void;
   /** Whether the host judges this session's requests against a spend cap, asked once per paid request. False: the proxy
@@ -2664,6 +2674,17 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
   const say = (message: string, detail?: Record<string, unknown>) => {
     try { options.log?.(message, sessionNamed === undefined ? detail : { ...detail, session: sessionNamed }); } catch { /* the host's log failed; the request goes on */ }
   };
+  /** Takes the recorded answers' sealed reasoning over, once, before the first request is counted by it. */
+  let sealedRead = false;
+  const readSealed = () => {
+    if (sealedRead) return;
+    sealedRead = true;
+    try {
+      for (const { hashes, outputTokens } of hooks.sealedAnswers?.() ?? []) sealed.keep(hashes, outputTokens);
+    } catch (error) {
+      say(`model proxy (${policy.id}): the recorded sealed reasoning could not be read; it counts at its bytes`, { error: String((error as Error)?.message ?? error).slice(0, 200) });
+    }
+  };
   /** `code`: the refusal's own code, when it has one (the run's spend cap: `spend_cap_reached`), in the body beside the
    *  message, so a reader tells the proxy's refusal by its fields, never by its words. */
   const refuse = (res: ServerResponse, status: number, message: string, req?: IncomingMessage, code?: string, unlisted?: readonly string[]) => {
@@ -2882,6 +2903,8 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
     let tally: SealedTally = {};
     /** The input bound with none of the session's earlier answers known. */
     let inputTokensMaxAlone = inputTokensMax;
+    /** The hashes of the sealed reasoning its answer made, kept for the requests that carry it back. */
+    let sealedMade: readonly string[] | undefined;
     // The check's verdict, before anything of the credential's (above).
     if (admitted !== undefined && !(await admitted)) return refuse(res, 403, NOT_THE_SESSION, req);
     // The provider's credential and its headers come before the runner is asked: a request that could not be sent is
@@ -2991,13 +3014,12 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
     // A request its provider did not count (no counter, a gateway, a side or host request, a count that failed): its input
     // bound is the policy's local count (countInputLocally, its margin included) when that is below its bytes.
     if (counted === undefined && !route.free && inputTokensMax !== undefined && policy.countInputLocally) {
+      if (policy.sealedIn) readSealed();
       const local = await localInputOf(policy, body, say, policy.sealedIn ? sealed.of : undefined, tally);
       if (res.destroyed) return;
       localCount = local;
-      const { matchedLess = 0, ...said } = tally;
-      tally = said;
       if (local !== undefined && inputTokensMax !== undefined && local < inputTokensMax) {
-        inputTokensMaxAlone = Math.min(inputTokensMax, local + matchedLess);
+        inputTokensMaxAlone = local;
         inputTokensMax = local;
         boundBy = "local";
       }
@@ -3063,6 +3085,7 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
     res.once("close", onLeft);
     if (res.destroyed) onLeft();
     const offered = offeredTools(body);
+    const sentInto = answering && host === undefined ? policy.sentInto?.(body) : undefined;
     try {
       if (!route.free) ticket = await hooks.beforeRequest({
         signal: left.signal,
@@ -3091,6 +3114,8 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
         ...(host === undefined ? {} : { host }),
         ...(conversation === undefined ? {} : { conversation }),
         ...(offered === undefined ? {} : { offered }),
+        ...(sentInto === undefined ? {} : { sentInto }),
+        ...(hooks.leaves ? { leaves: true as const } : {}),
         ...(options.route === undefined ? {} : { route: options.route }),
       });
     } catch (error) {
@@ -3303,7 +3328,7 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
       // Sent with less output than it asked, limited to what the run's cap left: the cut is the cap's.
       const capCut = limit !== undefined && typeof ticket === "object" && ticket !== null ? capCutOf((ticket as { capCut?: unknown }).capCut) : undefined;
       if (capCut) stop = { ...stop, capCut };
-      say(`model proxy (${policy.id}): the provider cut the answer at its output limit${capCut ? " the run's cap limited it to" : ""}`);
+      say(`model proxy (${policy.id}): the provider cut the answer at its output limit${capCut?.limit === "turn" ? " the turn limited it to" : capCut ? " the run's cap limited it to" : ""}`);
       // The harness ends the turn: until it opens its next, the session's answer requests are refused.
       stopTold = "cut at the model's output limit";
       try {
@@ -3400,6 +3425,7 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
       // A gateway's own fields go on the body only as it leaves: its bound, hold and limit above were fixed without them.
       const send = () => forward(`${origin}${route.upstreamPath ?? route.path}${query ? `?${query}` : ""}`, { method: route.method, headers, body: withGatewayFields(policy, sent, say), signal: controller.signal, heard: downstream.heard, inputRead, answeredError } as RequestInit);
       if (!route.free) atGateway.sent(controller);
+      if (!route.free) hooks.leaves?.(ticket);
       let upstream = await send();
       downstream.waitProvider();
       /** The host's words where it has no credential in a refused one's place (CredentialUnavailable that endsTurn). */
@@ -3507,7 +3533,7 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
           // the cap and the cap the words name.
           const cutSaid = (said: CapCutSaid) => {
             const figure = (value: unknown): value is number => typeof value === "number" && Number.isFinite(value);
-            say(`model proxy (${policy.id}): cut`, { request: ownIndex, limit, ...(figure(said?.outputTokens) ? { outputTokens: said.outputTokens } : {}), ...(figure(said?.capUsd) ? { capUsd: said.capUsd } : {}), ...(figure(said?.raiseToUsd) ? { raiseToUsd: said.raiseToUsd } : {}) });
+            say(`model proxy (${policy.id}): cut`, { request: ownIndex, limit, ...(said?.limit === "turn" ? { cutLimit: said.limit } : {}), ...(figure(said?.outputTokens) ? { outputTokens: said.outputTokens } : {}), ...(figure(said?.capUsd) ? { capUsd: said.capUsd } : {}), ...(figure(said?.raiseToUsd) ? { raiseToUsd: said.raiseToUsd } : {}) });
           };
           upstream = policy.capCutAnswer(upstream, capCut, { path: route.path, body: plainPair?.body ?? body, cutSaid });
         } catch (error) {
@@ -3892,10 +3918,13 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
       }
       // The sealed reasoning of an answer that ended and said its usage, a side or host request's too: whoever carries it
       // back is billed for the same reasoning.
-      if (finished && !unread && failed === undefined && translated === undefined && refusedIn === undefined) sealed.keep(made, usage.output);
+      if (finished && !unread && failed === undefined && translated === undefined && refusedIn === undefined) {
+        sealed.keep(made, usage.output);
+        if (made.length > 0) sealedMade = made;
+      }
       if (measuring && finished && !unread && failed === undefined && translated === undefined && refusedIn === undefined && host === undefined && Number.isSafeInteger(billedInput) && billedInput > 0) {
         billed.delete(billedKey);
-        billed.set(billedKey, { body, inputTokens: billedInput, cacheRead: usage.cacheRead, ...(usage.cacheWrite === undefined ? {} : { cacheWrite: usage.cacheWrite }), at: clock(), ...(plainPair?.body ? { clientBody: plainPair.body } : {}) });
+        billed.set(billedKey, { body, inputTokens: billedInput, cacheRead: usage.cacheRead, ...(usage.cacheWrite === undefined ? {} : { cacheWrite: usage.cacheWrite }), at: clock(), ...(plainPair?.body ? { clientBody: plainPair.body, ...(inputTokensMax === undefined ? {} : { atMost: inputTokensMax }) } : {}) });
         if (billed.size > BILLED_KEPT) billed.delete(billed.keys().next().value as string);
       }
       // The reasoning an answer of the session's model reported: the most one answer reasoned is what a later request's
@@ -3977,7 +4006,7 @@ export async function startModelProxy(options: ModelProxyOptions, key: string): 
       const stopped = generation ? { ...bound, stoppedGeneration: generation } : bound;
       // The reasoning it reported is the proxy's own reading (reasoningMost), never a booked figure: its output has it.
       const { reasoning: _reasoning, ...tokens } = usage;
-      await hooks.afterRequest({ ...tokens, usd, ...(own ? {} : { estimated: true }), ...(tableUsd === undefined ? {} : { tableUsd }), ...(ids ? { providerIds: ids } : {}), ...(served ? { servedHost: served } : {}), ...stopped }, ticket, ended);
+      await hooks.afterRequest({ ...tokens, usd, ...(own ? {} : { estimated: true }), ...(tableUsd === undefined ? {} : { tableUsd }), ...(ids ? { providerIds: ids } : {}), ...(served ? { servedHost: served } : {}), ...(sealedMade ? { sealed: sealedMade } : {}), ...stopped }, ticket, ended);
     } catch (error) {
       say(`model proxy (${policy.id}): afterRequest threw; the request was answered and not booked`, { error: String((error as Error)?.message ?? error).slice(0, 200) });
     }

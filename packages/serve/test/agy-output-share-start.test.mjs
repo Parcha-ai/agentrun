@@ -176,7 +176,7 @@ test("under limits, the time budget is no model budget, but a model allowance is
 });
 
 test("the key's budget holds only while the run holds the key of its launch: a key a message hands it later is judged on the cap alone", async () => {
-  const [{ launchAllowancesOf }, { onClaimKey }] = await Promise.all([import("../dist/run-limits.js"), import("../dist/runner/claim-secrets.js")]);
+  const [{ launchAllowancesOf }, { onClaimKey, claimModelKey }] = await Promise.all([import("../dist/run-limits.js"), import("../dist/runner/claim-secrets.js")]);
   const launch = { limits: { timeUsd: 2, otherUsd: 0.5, allowances: [{ provider: "google", usd: 1 }, { provider: "daytona", usd: 3 }] } };
   const keyOf = (first) => { let key = first; return { runKey: { key: () => key }, hand: (next) => { key = next; } }; };
   const launched = keyOf("k-launch");
@@ -186,6 +186,23 @@ test("the key's budget holds only while the run holds the key of its launch: a k
   assert.equal(modelKeyUsd(), undefined, "on the server's keys: the cap alone");
   later.hand("k-message");
   assert.equal(modelKeyUsd(), undefined, "a key handed later carries none of the earlier spend: the cap alone");
+  const { randomBytes } = await import("node:crypto");
+  const { sealRunLaunch } = await import("../dist/store/seal.js");
+  const sealKey = randomBytes(32);
+  const origin = "https://gateway.invalid";
+  const model = { key: randomBytes(24).toString("hex"), origin };
+  let sealed = sealRunLaunch(sealKey, "run", { model });
+  const store = { runs: { launch: async () => ({ sealed }) } };
+  const claim = () => claimModelKey({ store, sealKey, env: { AGENT_MODEL_BASE_URL: origin } }, "run");
+  const original = await claim();
+  const budget = (held) => launchAllowancesOf(launch, new Set(["daytona"]), onClaimKey(held)).modelKeyUsd;
+  const current = budget(original);
+  assert.equal(current(), 1.5, "a seal without a mark keeps the launch budget");
+  // Even a message handing the same credential is a message, including on the next claim.
+  sealed = sealRunLaunch(sealKey, "run", { model: { ...model, fromMessage: true } });
+  assert.equal(budget(await claim())(), undefined, "a new claim opens the message's key first");
+  await original.fresh();
+  assert.equal(current(), undefined, "a refresh reads the mark too");
   assert.equal(launchAllowancesOf({}, new Set(), () => true).modelKeyUsd, undefined, "no limits: no key budget");
 });
 

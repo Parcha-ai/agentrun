@@ -31,9 +31,12 @@ export const routeKeyOf = (id: string): string => `${ROUTE_PREFIX}${id}`;
 
 /** How often the server compares each route with where the box's socket is (server.ts, computer-attach.ts tick). */
 export const PAIRED_ROUTE_MS = 1_000;
+// AGENTRUN_TEST_PAIRED_BRING_MS shortens it for a test that waits it out: honoured under a test runner alone (node --test's
+// NODE_TEST_CONTEXT) and only as a number over 0, as serve's own test seams are.
+const testBringMs = process.env.NODE_TEST_CONTEXT ? Number(process.env.AGENTRUN_TEST_PAIRED_BRING_MS) : 0;
 /** How long a run's claim waits for its box to reach its runner: one tick of the server's, the driver's longest wait
  *  between dials (it backs off after quick reconnects), the relay's connect and the hub's hello. */
-export const PAIRED_BRING_MS = PAIRED_ROUTE_MS + ATTACH_REDIAL_MAX_MS + RELAY_CONNECT_MS + ATTACH_HELLO_MS;
+export const PAIRED_BRING_MS = testBringMs > 0 ? testBringMs : PAIRED_ROUTE_MS + ATTACH_REDIAL_MAX_MS + RELAY_CONNECT_MS + ATTACH_HELLO_MS;
 /** How often the claim reads the route while it waits. */
 export const PAIRED_BRING_POLL_MS = 500;
 /** How long a dropped route's note names its run: that run's next claim takes the box again well within it. A Stop pressed

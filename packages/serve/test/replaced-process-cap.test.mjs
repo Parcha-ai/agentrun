@@ -12,6 +12,7 @@ import { test } from "node:test";
 import { claudeAgentAdapter, verifyClaudeAgent } from "@parcha/agentrun-harness-claude";
 import { codexAdapter, verifyCodexBinary } from "@parcha/agentrun-harness-codex";
 import { fakeAnthropic } from "@parcha/agentrun-harness-claude/testing";
+import { o200kTokens } from "../../run-adapters/dist/host/index.js";
 import { findCodex } from "../../run-adapters-codex/dist/binary.js";
 import { cap, quiet, sleep, STEADY } from "./adapter-pi-cap-support.mjs";
 import { closeOpenSessions, hostTools } from "./conformance-pi-adapter.mjs";
@@ -42,6 +43,31 @@ const FILE = "word ".repeat(8_000);
 /** A model Codex's policy has no tokenizer for, so no local count bounds its requests below the record. */
 const OTHER = "glm-5.4";
 const OTHER_CAP = Object.freeze({ id: OTHER, api: "openai-responses", price: RATE, outputCeiling: 2_048 });
+/** One it counts, whose answers each seal their reasoning. */
+const COUNTED = "gpt-6-classic-test";
+
+/** Codex on `model`, each answer of it beginning with `sealed(n)` where given. */
+const codexOn = (model, sealed) => ({
+  model: { ...OTHER_CAP, id: model },
+  async provider(next, bill) {
+    let n = 0;
+    const fetch = async (_url, init) => {
+      const body = JSON.parse(init.body);
+      const tool = await next(body.input.filter((item) => item.type === "function_call").length);
+      const text = JSON.stringify([body.instructions, body.tools, body.input.filter((item) => item.type !== "reasoning")]);
+      // A counted model is billed by its tokenizer, and each answer's reasoning at that answer's output.
+      const tokens = sealed ? (await o200kTokens(text)) + 200 * body.input.filter((item) => item.type === "reasoning").length : undefined;
+      const { whole, read } = bill(text, JSON.stringify(body.input.filter((item) => item.role === "developer")), undefined, tokens);
+      const id = `r${++n}`;
+      const item = tool ? { type: "function_call", id: `c_${id}`, call_id: `call_${id}`, name: "read", arguments: "{}" } : { type: "message", role: "assistant", id: `m_${id}`, content: [{ type: "output_text", text: "all read" }] };
+      const usage = { input_tokens: whole, input_tokens_details: { cached_tokens: read }, output_tokens: 200, output_tokens_details: { reasoning_tokens: 0 }, total_tokens: whole + 200 };
+      const items = [...(sealed ? [sealed(n)] : []), item];
+      const events = [{ type: "response.created", response: { id } }, ...items.map((item, output_index) => ({ type: "response.output_item.done", output_index, item })), { type: "response.completed", response: { id, usage } }];
+      return new Response(events.map((event) => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join(""), { status: 200, headers: { "content-type": "text/event-stream" } });
+    };
+    return { close: async () => {}, adapter: (sessionsDir, log) => codexAdapter({ model, provider: { origin: "https://provider.invalid", credential: () => "provider-secret" }, sessionsDir, price, fetch, log }) };
+  },
+});
 
 /** Each program: how its provider fake answers and bills, and its adapter. `next(reads)`: a tool call or the last words. */
 const PROGRAMS = {
@@ -58,24 +84,8 @@ const PROGRAMS = {
       return { close: () => fake.close(), adapter: (sessionsDir, log) => claudeAgentAdapter({ model: OPUS, provider: { origin: fake.url, credential: () => "provider-secret" }, sessionsDir, price, log }) };
     },
   },
-  codex: {
-    model: OTHER_CAP,
-    async provider(next, bill) {
-      let n = 0;
-      const fetch = async (_url, init) => {
-        const body = JSON.parse(init.body);
-        const tool = await next(body.input.filter((item) => item.type === "function_call").length);
-        const text = JSON.stringify([body.instructions, body.tools, body.input]);
-        const { whole, read } = bill(text, JSON.stringify(body.input.filter((item) => item.role === "developer")));
-        const id = `r${++n}`;
-        const item = tool ? { type: "function_call", id: `c_${id}`, call_id: `call_${id}`, name: "read", arguments: "{}" } : { type: "message", role: "assistant", id: `m_${id}`, content: [{ type: "output_text", text: "all read" }] };
-        const usage = { input_tokens: whole, input_tokens_details: { cached_tokens: read }, output_tokens: 200, output_tokens_details: { reasoning_tokens: 0 }, total_tokens: whole + 200 };
-        const events = [{ type: "response.created", response: { id } }, { type: "response.output_item.done", output_index: 0, item }, { type: "response.completed", response: { id, usage } }];
-        return new Response(events.map((event) => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join(""), { status: 200, headers: { "content-type": "text/event-stream" } });
-      };
-      return { close: async () => {}, adapter: (sessionsDir, log) => codexAdapter({ model: OTHER, provider: { origin: "https://provider.invalid", credential: () => "provider-secret" }, sessionsDir, price, fetch, log }) };
-    },
-  },
+  codex: codexOn(OTHER),
+  sealed: codexOn(COUNTED, (n) => ({ type: "reasoning", id: `rs_${n}`, summary: [], encrypted_content: String(n).repeat(20_000) })),
 };
 
 /** A run of file reads and an answer, its runner killed once three requests are billed, in the middle of the turn: while
@@ -127,8 +137,8 @@ async function replaced(t, program, { during = "tool", capUsd, again = false, lo
       }
       return false;
     },
-    (text, prompt, body) => {
-      const whole = Math.ceil(text.length / 4);
+    (text, prompt, body, tokens) => {
+      const whole = tokens ?? Math.ceil(text.length / 4);
       // A replaced process's first request: all of it newly written to the cache.
       const read = bills.at(-1)?.generation === generation ? Math.min(cached, whole) : 0;
       cached = whole;
@@ -249,6 +259,15 @@ for (const [during, words, capUsd] of [["tool", "while a tool runs", 0.6], ["req
     boundedByTheRecord(t, await replaced(t, "codex", { during, capUsd }), "recorded");
   });
 }
+
+test("Codex: a replaced process counts the reasoning that the run's answers sealed as the one before it did", { skip: codexSkip, timeout: 90_000 }, async (t) => {
+  const ran = await replaced(t, "sealed", { capUsd: 0.6 });
+  assert.equal(ran.row.state, "ended", JSON.stringify(ran.row));
+  const [{ bound, bill, sealed, matched, local }] = firstBounds(ran);
+  t.diagnostic(`bound ${bound}, by itself ${local}, billed ${bill.whole}`);
+  assert.deepEqual([sealed, matched], [3, 3], "each at its answer's output");
+  assert.ok(bound >= bill.whole && local >= bill.whole, "never below the bill");
+});
 
 test("Claude: a process replaced a second time in the same turn is bounded by the last bill again", { skip, timeout: 90_000 }, async (t) => {
   boundedByTheRecord(t, await replaced(t, "claude", { capUsd: 1.2, again: true }), "recorded", 2);

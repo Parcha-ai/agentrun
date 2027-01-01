@@ -5,7 +5,7 @@ import { writeUnclaimedEnd } from "./journal/storage.js";
 import type { EndData } from "../runner/journal-kinds.js";
 import type { SqliteValue, Statement, Tx } from "./sqlite/connection.js";
 import { followableTurn } from "./run-life-sql.js";
-import { recordLedger, refuseLeftovers, REOPEN_SET, reopenableWhere, RUN_COLUMNS, runOf, type RunRecord } from "./sqlite/run-patch.js";
+import { recordLedger, refuseLeftovers, REOPEN_SET, reopenableWhere, RUN_COLUMNS, runOf, type RunRecord, tellHeld } from "./sqlite/run-patch.js";
 import type { Claim, ReleasedState, RunState } from "./store.js";
 
 type ClaimPicked = {
@@ -64,7 +64,9 @@ export async function transitionRunIn(tx: Tx, change: ClaimPicked | Release | Re
     // spent); the end's own fields go. Only a run reopenableWhere takes; named by its turn, only at a followableTurn.
     const at = endedAt === undefined ? { sql: "", params: [] } : { sql: " AND ended_at = ?", params: [endedAt] };
     const turn = epoch === undefined ? "" : ` AND epoch = ? AND ${followableTurn}`;
-    return tx.runCounted(`UPDATE runs SET ${REOPEN_SET} WHERE id = ? AND ${reopenableWhere(tx.dialect, true)}${at.sql}${turn}`, runId, ...at.params, ...(epoch === undefined ? [] : [epoch]));
+    const opened = await tx.runCounted(`UPDATE runs SET ${REOPEN_SET} WHERE id = ? AND ${reopenableWhere(tx.dialect, true)}${at.sql}${turn}`, runId, ...at.params, ...(epoch === undefined ? [] : [epoch]));
+    if (opened > 0) await tellHeld(tx, runId);
+    return opened;
   }
   if (change.kind === "failUnclaimed") {
     const { id, summary, at } = change;

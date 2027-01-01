@@ -4,6 +4,7 @@ import { IDLE_PAUSED_WORDS } from "./idle-pause.js";
 import { type EndData, KINDS, toolCalls } from "./runner/journal-kinds.js";
 import { HOST_PHASE, isUserEntry, originMatcher } from "./timeline/index.js";
 import type { EntryLike } from "./timeline/timeline.js";
+import { TEAM_TOOL } from "./team.js";
 import { WAKE_TOOL } from "./wake-names.js";
 import { isObject } from "./validate.js";
 
@@ -33,6 +34,16 @@ export const startsTurn = (entry: Row): boolean =>
 /** Whether the run ever set a wake on itself. */
 export const everWoke = (entries: readonly Row[]): boolean => [...toolCalls(entries, WAKE_TOOL).args.values()].some((args) => isObject(args) && args.action === "set");
 
+/** Whether the run ever started a worker: until the last one is told, their news opens it as a wake of its own does
+ *  (team-workers.ts teamWake). */
+export const everLed = (entries: readonly Row[]): boolean => [...toolCalls(entries, TEAM_TOOL).args.values()].some((args) => isObject(args) && args.action === "start");
+
+/** Whether an earlier turn of the run ended after it had a computer, so that its folder holds what that turn left. */
+export function workedBefore(entries: readonly Row[]): boolean {
+  const made = entries.findIndex(({ kind }) => kind === KINDS.computerMade);
+  return made >= 0 && entries.slice(made + 1).some(({ kind }) => kind === KINDS.end);
+}
+
 /** A provider's words that a budget, a credit or a quota is used up, whatever status they come with. */
 const USED_UP = /\b(?:budget|credits?|quota|billing|insufficient[_ ](?:funds|balance|quota)|spend(?:ing)? limit|usage limit)\b/i;
 /** Never "connection refused": the network's words. */
@@ -58,7 +69,7 @@ function sinceAnswer(entries: readonly Row[]): readonly Row[] {
 function wakeLimit(entries: readonly Row[], lost: boolean) {
   const ends = sinceAnswer(entries).filter(entry => entry.kind === KINDS.end).map(entry => entry.data as EndData);
   if (lost && ends.at(-1)?.runnerLost) return "lost";
-  if (ends.filter(end => end.brokeOff).length >= OPENED_IN_VAIN_MAX) return "unanswered";
+  if (ends.filter(end => end.brokeOff === true && end.noComputer !== true).length >= OPENED_IN_VAIN_MAX) return "unanswered";
   return undefined;
 }
 
@@ -68,7 +79,7 @@ export function mayOpenAgain(entries: readonly Row[], lost = false): boolean {
 
 /** Whether the run's own wakes may open this end, and why they may not. */
 export function leftToWakes(end: EndData, entries: readonly Row[]): EndData {
-  if (!everWoke(entries)) return end;
+  if (!everWoke(entries) && !everLed(entries)) return end;
   switch (wakeLimit(entries, end.runnerLost === true)) {
     case "lost": return { ...end, summary: `${end.summary} Two turns in a row lost their runners, so the run will wait for your message before it wakes again.` };
     case "unanswered": return { ...end, summary: wokenInVain(end.summary ?? "") };

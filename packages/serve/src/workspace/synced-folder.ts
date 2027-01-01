@@ -44,6 +44,7 @@ export type StoredEntry = { readonly path: string; readonly type: "file" | "dir"
 
 /** Where the runner keeps a synced folder: what the delta writes (SyncSink), and what a push and a full pull read. */
 export interface FolderStore extends SyncSink {
+  removeMeta?(): Promise<void>;
   /** Every file and directory of the folder, each once, by path relative to it (one that is no relative path throws).
    *  `onPage`: told each page of the store's listing read, where it lists in pages (storedFolder's mark). */
   entries(onPage?: () => void): AsyncIterable<StoredEntry>;
@@ -108,10 +109,11 @@ export async function storedFolder(store: FolderStore, listing?: (counts: { read
   listing?.({ pages, entries: listed.length });
   if (bytes > SYNC_MAX_BYTES) throw ownWords(`the run's folder holds ${bytes} bytes, more than ${SYNC_MAX_BYTES}, the most a synced folder holds`);
   const recorded = (await store.readMeta(signal)) ?? { modes: {}, links: {} };
+  const shown = await store.shared?.linksOf(listed, recorded.links, signal);
   const dirs = new Set(listed.filter((entry) => entry.type === "dir").map((entry) => entry.path));
-  const links = Object.entries(recorded.links).filter(([path]) => !dirs.has(path) && folderPathProblem(path) === undefined);
+  const links = Object.entries(shown?.links ?? recorded.links).filter(([path]) => !dirs.has(path) && folderPathProblem(path) === undefined);
   const linked = new Set(links.map(([path]) => path));
-  const entries = listed.filter((entry) => !linked.has(entry.path));
+  const entries = listed.filter((entry) => !linked.has(entry.path) && !shown?.nameless.has(entry.path));
   if (entries.length + links.length > SYNC_MAX_ENTRIES) throw ownWords(tooMany);
   const linkObjects = listed.filter((entry) => linked.has(entry.path)).map((entry) => entry.path);
   return { entries, meta: { modes: recorded.modes, links: Object.fromEntries(links) }, linkObjects };
@@ -535,30 +537,6 @@ export function fencedStore(store: FolderStore, holds: () => Promise<boolean>): 
   };
 }
 
-/** `store`, on which what a person did stays: the first write or remove at each path of `left` is not sent and answers as if
- *  it had landed, the path then off `left`, since a later one is of a later change; nor is one at a path over or under one
- *  of them. */
-export function leavingStore(store: FolderStore, left: Set<string>): FolderStore {
-  const stays = (path: string): boolean => left.delete(path) || [...left].some((one) => one.startsWith(`${path}/`) || path.startsWith(`${one}/`));
-  const { putStream } = store;
-  return {
-    entries: (onPage) => store.entries(onPage),
-    read: (path, size, signal) => store.read(path, size, signal),
-    readMeta: (signal) => store.readMeta(signal),
-    ...(store.shared ? { shared: store.shared } : {}),
-    put: async (path, body) => (stays(path) ? ok(undefined) : store.put(path, body)),
-    ...(putStream === undefined ? {} : { putStream: async (path: string, size: number, chunks: AsyncIterable<Uint8Array>) => {
-      if (!stays(path)) return putStream.call(store, path, size, chunks);
-      for await (const _ of chunks);
-      return ok(undefined);
-    } }),
-    mkdir: async (path) => (stays(path) ? ok(undefined) : store.mkdir(path)),
-    // A folder's own record goes though a person's file is under it: that file is an entry of its own.
-    remove: async (path, type) => ((type === "file" ? stays(path) : left.delete(path)) ? ok(undefined) : store.remove(path, type)),
-    meta: (meta) => store.meta(meta),
-  };
-}
-
 /** How a sync is made: `last`, the folder's last before its computer is let go for good (FolderSync.sync). */
 export type SyncHow = { readonly last?: true; readonly quiet?: true };
 /** The longest a large file being written stays out of the saved copy once a sync left it, where no other sync comes. */
@@ -812,6 +790,8 @@ export function earlyAnswers(sync: (asked?: SyncAsked) => Promise<Result<void>>,
  *  an MCP job's hold, a browser's release) keep their room. A sync still running then is left; the release lets the
  *  computer go. A park's keep bounds its own sync by it too (computer-for-claim.ts keepRow). */
 export const FINAL_SYNC_MS = 15_000;
+/** How long a closing runner has to end its claim's commands and see them ended, all of them together, once a claim. */
+export const COMMANDS_END_MS = 5_000;
 /** The most a last copy waits while it keeps moving, so an end is never held without a limit. What it takes past FINAL_SYNC_MS
  *  comes from one allowance a claim, which its copy before a look-back and its final one share. It is more than a folder
  *  of 1,500 small files took, and a stopped run still ends within a minute of its agent's last work. The release's bound,
@@ -888,7 +868,7 @@ const NAME_SHOWN = 80;
 /** `path` as a person reads it, `end` after it (a folder's "/"). The whole of it passes `redact` first, as the computer has
  *  it. Then it is quoted, a line break and every other character not seen as it stands written as its escape, and cut short
  *  last, never inside an escape. */
-function quotedName(path: string, end: string, redact: (text: string) => string): string {
+export function quotedName(path: string, end: string, redact: (text: string) => string): string {
   const escaped = (char: string) => JSON.stringify(char).slice(1, -1).replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, (one) => Array.from({ length: one.length }, (_, i) => `\\u${one.charCodeAt(i).toString(16).padStart(4, "0")}`).join(""));
   const all = Array.from(`${redact(path)}${end}`, escaped);
   /** As many of `chars`, from the first on, as `room` characters hold. */
@@ -908,6 +888,8 @@ export function unkeptWords({ named, count }: Unkept, redact: (text: string) => 
   const why = ({ path, reason }: Unkept["named"][number]) => {
     if (reason === "name") return `its name ${folderPathProblem(path)}: rename or remove it`;
     if (reason === "unreadable") return "the computer's user can't read it, so what was saved of it is kept as it is: chmod u+rx it";
+    if (reason === "too_long") return "its path is longer than the computer can read: move it nearer the top of the folder";
+    if (reason === "unlisted") return "it could not be listed, so what is in it is not in this save: move it out of the folder";
     return `the saved copy holds a ${reason} of that name, which is kept until the others are mended`;
   };
   const shown = named.map((one) => `${quotedName(one.path, one.dir ? "/" : "", redact)} (${why(one)})`);

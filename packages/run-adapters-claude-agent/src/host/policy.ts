@@ -520,6 +520,21 @@ function anthropicSummarises(body: Record<string, unknown>, mark: SummaryMark): 
   return (mark.asked = typeof text === "string" && text.includes(mark.words));
 }
 
+/** What the pinned CLI (2.1.358) puts around a message sent into a running turn: in a system item, or in a tool's result,
+ *  as the model takes them. Those of one step may stand in one text. */
+const SENT_INTO = /(?:^|\n)The user sent a new message while you were working:\n([^]*?)\n\nThis is how Claude Code surfaces messages/g;
+
+/** The messages sent into a turn that `body` holds, in their words. */
+export function anthropicSentInto(body: Record<string, unknown>): string[] {
+  const found: string[] = [];
+  const read = (content: unknown): void => {
+    if (typeof content === "string") for (const [, words] of content.matchAll(SENT_INTO)) found.push(words!);
+    if (Array.isArray(content)) for (const block of content) if (isPlain(block)) read(block.type === "tool_result" ? block.content : block.text);
+  };
+  if (Array.isArray(body.messages)) for (const item of body.messages) if (isPlain(item) && item.role !== "assistant") read(item.content);
+  return found;
+}
+
 /** The Claude Agent CLI's provider policy for one session. */
 /** The input tokens the provider bills for `body` beyond its bytes (`providerInputOverhead`, with its sources): the
  *  tool-use system prompt when it has tools, and each image at the most it can be billed as by its size, in place of the
@@ -680,6 +695,7 @@ export function anthropicPolicy(options: AnthropicPolicyOptions): ProviderPolicy
     ...(isClaudeModel(options.model) ? {} : { countStoppedInput: messagesStoppedCounter }),
     filtered: anthropicFiltered,
     answers: (body) => anthropicAnswers(body, options),
+    sentInto: anthropicSentInto,
     ...(options.summary ? { summarises: (body: Record<string, unknown>) => anthropicSummarises(body, options.summary!) } : {}),
     // The CLI sends a call whose input did not parse back under a field of its own, with the text it had.
     brokenCalls: (body) => messagesBrokenRow(body, (call) => isPlain(call.input) && isPlain(call.input.__unparsedToolInput)),

@@ -32,6 +32,7 @@ __all__ = [
     "AgentRunsTopPending4",
     "AgentRunsTopPending5",
     "AgentRunsTopPending6",
+    "AgentRunsTopPending6ComputerUnavailable",
     "AgentRunsTopPending6PlanLimit",
     "AgentRunsTopPending6QuestionsItem",
     "AgentRunsTopPending6QuestionsItemOptionsItem",
@@ -499,6 +500,7 @@ __all__ = [
     "GetAgentResponseRunsTopPending4",
     "GetAgentResponseRunsTopPending5",
     "GetAgentResponseRunsTopPending6",
+    "GetAgentResponseRunsTopPending6ComputerUnavailable",
     "GetAgentResponseRunsTopPending6PlanLimit",
     "GetAgentResponseRunsTopPending6QuestionsItem",
     "GetAgentResponseRunsTopPending6QuestionsItemOptionsItem",
@@ -1366,6 +1368,7 @@ __all__ = [
     "RunComputerHeld",
     "RunComputerImage",
     "RunComputerSilent",
+    "RunComputerWait",
     "RunCreate",
     "RunCreateArchilDisk",
     "RunCreateComputer",
@@ -1462,6 +1465,7 @@ __all__ = [
     "RunPending4",
     "RunPending5",
     "RunPending6",
+    "RunPending6ComputerUnavailable",
     "RunPending6PlanLimit",
     "RunPending6QuestionsItem",
     "RunPending6QuestionsItemOptionsItem",
@@ -1478,6 +1482,7 @@ __all__ = [
     "RunResultCut",
     "RunReview",
     "RunRevisionMovesItem",
+    "RunSaving",
     "RunSdk",
     "RunSdk2",
     "RunSdk2Usage",
@@ -1513,6 +1518,7 @@ __all__ = [
     "RunSummaryPending4",
     "RunSummaryPending5",
     "RunSummaryPending6",
+    "RunSummaryPending6ComputerUnavailable",
     "RunSummaryPending6PlanLimit",
     "RunSummaryPending6QuestionsItem",
     "RunSummaryPending6QuestionsItemOptionsItem",
@@ -2464,7 +2470,7 @@ class _AgentRunsTopPending3Required(TypedDict):
 
 
 class AgentRunsTopPending3(_AgentRunsTopPending3Required, total=False):
-    limit: Literal["user", "guard"]
+    limit: Literal["turn", "run", "user", "guard"]
     spent_usd: float
     held_usd: float
     needs_usd: float
@@ -2508,6 +2514,8 @@ class AgentRunsTopPending6(_AgentRunsTopPending6Required, total=False):
     message: str
     plan_limit: AgentRunsTopPending6PlanLimit
     by_team: Literal[True]
+    at_computer: Literal[True]
+    at: str
     pause: str
     question: str
     questions: list[AgentRunsTopPending6QuestionsItem]
@@ -2515,6 +2523,7 @@ class AgentRunsTopPending6(_AgentRunsTopPending6Required, total=False):
     question_count: int
     asked_at: str
     broke_off: Literal[True]
+    computer_unavailable: AgentRunsTopPending6ComputerUnavailable
 
 
 class _AgentRunsTopPending6PlanLimitRequired(TypedDict):
@@ -2545,6 +2554,16 @@ class AgentRunsTopPending6QuestionsItemOptionsItem(_AgentRunsTopPending6Question
     description: str
     preview: str
     left_out: list[Literal["description", "preview"]]
+
+
+class _AgentRunsTopPending6ComputerUnavailableRequired(TypedDict):
+    reason: str
+
+
+class AgentRunsTopPending6ComputerUnavailable(_AgentRunsTopPending6ComputerUnavailableRequired, total=False):
+    provider: str
+    status: int
+    spec: Literal[True]
 
 
 class AgentRunsTopPending7(TypedDict):
@@ -3323,7 +3342,7 @@ class _GetAgentResponseRunsTopPending3Required(TypedDict):
 
 
 class GetAgentResponseRunsTopPending3(_GetAgentResponseRunsTopPending3Required, total=False):
-    limit: Literal["user", "guard"]
+    limit: Literal["turn", "run", "user", "guard"]
     spent_usd: float
     held_usd: float
     needs_usd: float
@@ -3367,6 +3386,8 @@ class GetAgentResponseRunsTopPending6(_GetAgentResponseRunsTopPending6Required, 
     message: str
     plan_limit: GetAgentResponseRunsTopPending6PlanLimit
     by_team: Literal[True]
+    at_computer: Literal[True]
+    at: str
     pause: str
     question: str
     questions: list[GetAgentResponseRunsTopPending6QuestionsItem]
@@ -3374,6 +3395,7 @@ class GetAgentResponseRunsTopPending6(_GetAgentResponseRunsTopPending6Required, 
     question_count: int
     asked_at: str
     broke_off: Literal[True]
+    computer_unavailable: GetAgentResponseRunsTopPending6ComputerUnavailable
 
 
 class _GetAgentResponseRunsTopPending6PlanLimitRequired(TypedDict):
@@ -3404,6 +3426,16 @@ class GetAgentResponseRunsTopPending6QuestionsItemOptionsItem(_GetAgentResponseR
     description: str
     preview: str
     left_out: list[Literal["description", "preview"]]
+
+
+class _GetAgentResponseRunsTopPending6ComputerUnavailableRequired(TypedDict):
+    reason: str
+
+
+class GetAgentResponseRunsTopPending6ComputerUnavailable(_GetAgentResponseRunsTopPending6ComputerUnavailableRequired, total=False):
+    provider: str
+    status: int
+    spec: Literal[True]
 
 
 class GetAgentResponseRunsTopPending7(TypedDict):
@@ -4921,7 +4953,7 @@ class _RunSummaryPending3Required(TypedDict):
 
 
 class RunSummaryPending3(_RunSummaryPending3Required, total=False):
-    limit: Literal["user", "guard"]
+    limit: Literal["turn", "run", "user", "guard"]
     spent_usd: float
     held_usd: float
     needs_usd: float
@@ -4965,6 +4997,8 @@ class RunSummaryPending6(_RunSummaryPending6Required, total=False):
     message: str
     plan_limit: RunSummaryPending6PlanLimit
     by_team: Literal[True]
+    at_computer: Literal[True]
+    at: str
     pause: str
     question: str
     questions: list[RunSummaryPending6QuestionsItem]
@@ -4972,6 +5006,7 @@ class RunSummaryPending6(_RunSummaryPending6Required, total=False):
     question_count: int
     asked_at: str
     broke_off: Literal[True]
+    computer_unavailable: RunSummaryPending6ComputerUnavailable
 
 
 class _RunSummaryPending6PlanLimitRequired(TypedDict):
@@ -5002,6 +5037,16 @@ class RunSummaryPending6QuestionsItemOptionsItem(_RunSummaryPending6QuestionsIte
     description: str
     preview: str
     left_out: list[Literal["description", "preview"]]
+
+
+class _RunSummaryPending6ComputerUnavailableRequired(TypedDict):
+    reason: str
+
+
+class RunSummaryPending6ComputerUnavailable(_RunSummaryPending6ComputerUnavailableRequired, total=False):
+    provider: str
+    status: int
+    spec: Literal[True]
 
 
 class RunSummaryPending7(TypedDict):
@@ -8570,6 +8615,7 @@ class Run(_RunRequired, total=False):
     labels: dict[str, str]
     stopped_for: Literal["budget"] | None
     budget_refused_calls: int
+    archived_with: Literal["run", "agent", "both"]
     tool_quotas: list[RunToolQuotasItem]
     tool_settings: dict[str, RunToolSettingsValue]
     web_ranking: RunWebRanking
@@ -8590,6 +8636,7 @@ class Run(_RunRequired, total=False):
     waiting: RunWaiting
     paid_calls_refused: list[RunPaidCallsRefusedItem]
     after_message_id: str | None
+    saving: RunSaving
     folder_sync_failed: RunFolderSyncFailed
     lost_turns: list[RunLostTurnsItem]
     refused_messages: list[RunRefusedMessagesItem]
@@ -8599,6 +8646,7 @@ class Run(_RunRequired, total=False):
     recordings: list[RunRecordingsItem]
     input: dict[str, Any] | None
     file_ids: list[str]
+    computer_wait: RunComputerWait
     one_file_system: str
     not_exportable: str
     warnings: list[InputIssue]
@@ -8894,6 +8942,11 @@ class RunPaidCallsRefusedItem(TypedDict):
     calls: int
 
 
+class RunSaving(TypedDict):
+    state: Literal["saving"]
+    since: str
+
+
 class _RunFolderSyncFailedRequired(TypedDict):
     reason: Literal["timeout", "computer_gone", "failed"]
     message: str
@@ -8910,10 +8963,14 @@ class RunLostTurnsItem(TypedDict):
     at: str
 
 
-class RunRefusedMessagesItem(TypedDict):
+class _RunRefusedMessagesItemRequired(TypedDict):
     message_id: str
     reason: str
     refused_at: str
+
+
+class RunRefusedMessagesItem(_RunRefusedMessagesItemRequired, total=False):
+    content: str
 
 
 class RunComputerSilent(TypedDict):
@@ -8926,6 +8983,12 @@ class RunRecordingsItem(TypedDict):
     seconds: float
     bytes: int
     finished: bool
+
+
+class RunComputerWait(TypedDict):
+    reason: Literal["capacity", "unreached", "rate_limited"]
+    since: str
+    next_try_at: str
 
 
 class RunClaim(TypedDict):
@@ -9072,7 +9135,7 @@ class _RunPending3Required(TypedDict):
 
 
 class RunPending3(_RunPending3Required, total=False):
-    limit: Literal["user", "guard"]
+    limit: Literal["turn", "run", "user", "guard"]
     spent_usd: float
     held_usd: float
     needs_usd: float
@@ -9116,11 +9179,14 @@ class RunPending6(_RunPending6Required, total=False):
     message: str
     plan_limit: RunPending6PlanLimit
     by_team: Literal[True]
+    at_computer: Literal[True]
+    at: str
     pause: str
     question: str
     questions: list[RunPending6QuestionsItem]
     asked_at: str
     broke_off: Literal[True]
+    computer_unavailable: RunPending6ComputerUnavailable
 
 
 class _RunPending6PlanLimitRequired(TypedDict):
@@ -9151,6 +9217,16 @@ class RunPending6QuestionsItemOptionsItem(_RunPending6QuestionsItemOptionsItemRe
     description: str
     preview: str
     left_out: list[Literal["description", "preview"]]
+
+
+class _RunPending6ComputerUnavailableRequired(TypedDict):
+    reason: str
+
+
+class RunPending6ComputerUnavailable(_RunPending6ComputerUnavailableRequired, total=False):
+    provider: str
+    status: int
+    spec: Literal[True]
 
 
 class RunPending7(TypedDict):
@@ -11755,6 +11831,7 @@ class MessageCreate(_MessageCreateRequired, total=False):
     time_zone: str
     file_ids: list[Id]
     max_cost_usd: float
+    max_turn_cost_usd: float
     after_message_id: str | None
     question_asked_at: str
     follow_up_after: str
@@ -11801,6 +11878,7 @@ class QuestionAnswerCreate(_QuestionAnswerCreateRequired, total=False):
     time_zone: str
     file_ids: list[Id]
     max_cost_usd: float
+    max_turn_cost_usd: float
     after_message_id: str | None
     follow_up_after: str
     resolve_only: Literal[True]
@@ -11871,6 +11949,7 @@ class PauseRunResponse(TypedDict):
 
 class RaiseRunCapBody(TypedDict, total=False):
     after_message_id: str | None
+    max_turn_cost_usd: float
     ceiling_usd: float
     host_cap: RaiseRunCapBodyHostCap
     max_cost_usd: float
@@ -12215,6 +12294,7 @@ class TimelineRow(_TimelineRowRequired, total=False):
     paused: Literal[True]
     refused: Literal[True]
     interrupted: Literal[True]
+    stopped: Literal[True]
     reason: Literal["model_error", "harness_error", "harness_install", "harness_signin", "child_exit", "refused", "setup", "protocol", "platform", "limit", "no_answer", "model_not_answering", "workflow_failed", "internal"]
     turn_error: Literal[True]
     phase: Literal["runner_claimed", "turn_lost", "model_note", "computer_starting", "computer_ready", "computer_kept", "computer_replaced", "computer_replaced_folder_kept", "computer_held", "computer_replaced_note", "cap_near", "free_limit_near", "browsers_released", "browsers_unreleased", "folder_sync_failed", "folder_sync_landed", "cap_raised", "approval", "handed_back", "output_retry", "continue", "output_continue", "background_ended", "approval_declined"]
@@ -12847,9 +12927,12 @@ class Features(_FeaturesRequired, total=False):
     tool_quotas: bool
     run_tool_denies: bool
     tool_quota_check: bool
+    cancel_at_once: bool
     message_check: bool
     run_onepassword: bool
     empty_run_secrets: bool
+    host_stop: bool
+    host_stop_team: bool
     github_operator: bool
     model_login: bool
     model_login_move: bool
@@ -12861,6 +12944,8 @@ class Features(_FeaturesRequired, total=False):
     files_from_run: bool
     existing_computer: bool
     run_files_incomplete: bool
+    computer_rest: bool
+    computer_wait: bool
     run_mcp_grants: bool
     media_program: bool
     inline_media_program: bool
@@ -12919,6 +13004,7 @@ class _FeaturesMessagesRequired(TypedDict):
 
 class FeaturesMessages(_FeaturesMessagesRequired, total=False):
     time_zone: bool
+    turn_cost: bool
     revision: bool
     files: bool
     durable_after_message: bool
@@ -17074,7 +17160,7 @@ OPERATIONS: dict[str, Operation] = {
     "bindSourceTool": Operation(method="POST", path="/agents/{agent_id}/source/tools", path_params=("agent_id",), multi_segment=(), query=(), headers=(), body=OperationBody(required=True, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
     "connectNative": Operation(method="POST", path="/native/connect", path_params=(), multi_segment=(), query=(), headers=(), body=OperationBody(required=True, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
     "createAgent": Operation(method="POST", path="/agents", path_params=(), multi_segment=(), query=(), headers=("Idempotency-Key",), body=OperationBody(required=True, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
-    "deleteAgent": Operation(method="DELETE", path="/agents/{agent_id}", path_params=("agent_id",), multi_segment=(), query=(), headers=(), body=None, answer="none", secret=False, public_fields=(), tagged=False),
+    "deleteAgent": Operation(method="DELETE", path="/agents/{agent_id}", path_params=("agent_id",), multi_segment=(), query=("copies",), headers=(), body=None, answer="none", secret=False, public_fields=(), tagged=False),
     "deleteAgentArchil": Operation(method="DELETE", path="/agents/{agent_id}/archil", path_params=("agent_id",), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "disconnectNative": Operation(method="POST", path="/agents/{agent_id}/native/disconnect", path_params=("agent_id",), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "discoverNative": Operation(method="POST", path="/native/discover", path_params=(), multi_segment=(), query=(), headers=(), body=OperationBody(required=True, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
@@ -17249,13 +17335,13 @@ OPERATIONS: dict[str, Operation] = {
     "listRollouts": Operation(method="GET", path="/rollouts", path_params=(), multi_segment=(), query=("after", "limit", "agent", "since"), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "answerApproval": Operation(method="POST", path="/runs/{run_id}/approvals/{approval_id}", path_params=("run_id", "approval_id"), multi_segment=(), query=(), headers=(), body=OperationBody(required=True, types=("application/json",)), answer="none", secret=False, public_fields=(), tagged=False),
     "archiveRun": Operation(method="POST", path="/runs/{run_id}/archive", path_params=("run_id",), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
-    "cancelRun": Operation(method="POST", path="/runs/{run_id}/cancel", path_params=("run_id",), multi_segment=(), query=("last_message_id",), headers=("Idempotency-Key",), body=None, answer="json", secret=False, public_fields=(), tagged=False),
+    "cancelRun": Operation(method="POST", path="/runs/{run_id}/cancel", path_params=("run_id",), multi_segment=(), query=("last_message_id", "at_once"), headers=("Idempotency-Key",), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "getRunChanges": Operation(method="GET", path="/runs/{run_id}/changes", path_params=("run_id",), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "callRunComputer": Operation(method="POST", path="/runs/{run_id}/computer/call", path_params=("run_id",), multi_segment=(), query=(), headers=(), body=OperationBody(required=True, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
     "releaseRunComputer": Operation(method="POST", path="/runs/{run_id}/computer/release", path_params=("run_id",), multi_segment=(), query=(), headers=(), body=OperationBody(required=False, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
     "createInlineRun": Operation(method="POST", path="/runs", path_params=(), multi_segment=(), query=(), headers=("Idempotency-Key", "AgentRun-Replay-Only", "AgentRun-Fetch-Group", "AgentRun-Browser-Sends", "AgentRun-Browser-Sends-Note"), body=OperationBody(required=True, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
     "createRunComputerViewer": Operation(method="POST", path="/runs/{run_id}/computer/viewer", path_params=("run_id",), multi_segment=(), query=(), headers=(), body=OperationBody(required=False, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
-    "deleteRun": Operation(method="DELETE", path="/runs/{run_id}", path_params=("run_id",), multi_segment=(), query=(), headers=(), body=None, answer="none", secret=False, public_fields=(), tagged=False),
+    "deleteRun": Operation(method="DELETE", path="/runs/{run_id}", path_params=("run_id",), multi_segment=(), query=("copies",), headers=(), body=None, answer="none", secret=False, public_fields=(), tagged=False),
     "endKeptComputer": Operation(method="POST", path="/runs/{run_id}/kept-computer/end", path_params=("run_id",), multi_segment=(), query=(), headers=(), body=OperationBody(required=True, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
     "getRunExport": Operation(method="GET", path="/runs/{run_id}/export", path_params=("run_id",), multi_segment=(), query=("restore",), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "listRunFiles": Operation(method="GET", path="/runs/{run_id}/files", path_params=("run_id",), multi_segment=(), query=("cut",), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
@@ -17278,7 +17364,7 @@ OPERATIONS: dict[str, Operation] = {
     "listRunRollouts": Operation(method="GET", path="/runs/{run_id}/rollouts", path_params=("run_id",), multi_segment=(), query=("after", "limit"), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "createRun": Operation(method="POST", path="/agents/{agent_id}/runs", path_params=("agent_id",), multi_segment=(), query=(), headers=("Idempotency-Key", "AgentRun-Replay-Only", "AgentRun-Fetch-Group", "AgentRun-Browser-Sends", "AgentRun-Browser-Sends-Note"), body=OperationBody(required=True, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
     "startRun": Operation(method="POST", path="/runs/{run_id}/start", path_params=("run_id",), multi_segment=(), query=(), headers=(), body=OperationBody(required=False, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
-    "stopRun": Operation(method="POST", path="/runs/{run_id}/stop", path_params=("run_id",), multi_segment=(), query=("last_message_id", "pause"), headers=("Idempotency-Key",), body=None, answer="json", secret=False, public_fields=(), tagged=False),
+    "stopRun": Operation(method="POST", path="/runs/{run_id}/stop", path_params=("run_id",), multi_segment=(), query=("last_message_id", "by_host", "pause"), headers=("Idempotency-Key",), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "takeOverRunComputer": Operation(method="POST", path="/runs/{run_id}/computer/take-over", path_params=("run_id",), multi_segment=(), query=(), headers=(), body=OperationBody(required=False, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
     "getTimeline": Operation(method="GET", path="/runs/{run_id}/timeline", path_params=("run_id",), multi_segment=(), query=("after", "wait_ms", "limit", "calls"), headers=("Last-Event-ID",), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "getRunTrace": Operation(method="GET", path="/runs/{run_id}/trace", path_params=("run_id",), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
@@ -17351,9 +17437,9 @@ class AgentsResource(Group):
         """Create an agent home (POST /agents)."""
         return self._call("createAgent", (), body, {"Idempotency-Key": idempotency_key}, timeout=timeout)
 
-    def delete_agent(self, agent_id: str, *, timeout: float | None = None) -> None:
+    def delete_agent(self, agent_id: str, *, copies: Literal["delete"] | None = None, timeout: float | None = None) -> None:
         """Delete an agent another system owns, or purge an archived agent made here (DELETE /agents/{agent_id})."""
-        return self._call("deleteAgent", (agent_id,), None, None, timeout=timeout)
+        return self._call("deleteAgent", (agent_id,), None, {"copies": copies}, timeout=timeout)
 
     def delete_agent_archil(self, agent_id: str, *, timeout: float | None = None) -> DeleteAgentArchilResponse:
         """Remove an agent's own Archil disk, and everything on it (DELETE /agents/{agent_id}/archil)."""
@@ -18087,9 +18173,9 @@ class RunsResource(Group):
         """Archive the run: hidden from the lists, kept with its history (POST /runs/{run_id}/archive)."""
         return self._call("archiveRun", (run_id,), None, None, timeout=timeout)
 
-    def cancel(self, run_id: str, *, idempotency_key: str | None = None, last_message_id: str | None = None, timeout: float | None = None) -> CancelRunResponse:
+    def cancel(self, run_id: str, *, idempotency_key: str | None = None, last_message_id: str | None = None, at_once: bool | None = None, timeout: float | None = None) -> CancelRunResponse:
         """End the run (POST /runs/{run_id}/cancel)."""
-        return self._call("cancelRun", (run_id,), None, {"Idempotency-Key": idempotency_key, "last_message_id": last_message_id}, timeout=timeout)
+        return self._call("cancelRun", (run_id,), None, {"Idempotency-Key": idempotency_key, "last_message_id": last_message_id, "at_once": at_once}, timeout=timeout)
 
     def changes(self, run_id: str, *, timeout: float | None = None) -> GetRunChangesResponse:
         """What a run changed in files, step by step (GET /runs/{run_id}/changes)."""
@@ -18111,9 +18197,9 @@ class RunsResource(Group):
         """Mint a link to the run's live view for the backend's user (POST /runs/{run_id}/computer/viewer)."""
         return self._call("createRunComputerViewer", (run_id,), body, None, timeout=timeout)
 
-    def delete(self, run_id: str, *, timeout: float | None = None) -> None:
+    def delete(self, run_id: str, *, copies: Literal["delete"] | None = None, timeout: float | None = None) -> None:
         """Purge a run's content and keep its cost (DELETE /runs/{run_id})."""
-        return self._call("deleteRun", (run_id,), None, None, timeout=timeout)
+        return self._call("deleteRun", (run_id,), None, {"copies": copies}, timeout=timeout)
 
     def end_kept_computer(self, run_id: str, body: EndKeptComputerBody, *, timeout: float | None = None) -> EndKeptComputerResponse:
         """End a kept computer (POST /runs/{run_id}/kept-computer/end)."""
@@ -18195,9 +18281,9 @@ class RunsResource(Group):
         """Start a held run's agent (POST /runs/{run_id}/start)."""
         return self._call("startRun", (run_id,), body, None, timeout=timeout)
 
-    def stop(self, run_id: str, *, idempotency_key: str | None = None, last_message_id: str | None = None, pause: Literal["question"] | None = None, timeout: float | None = None) -> StopRunResponse:
+    def stop(self, run_id: str, *, idempotency_key: str | None = None, last_message_id: str | None = None, by_host: bool | None = None, pause: Literal["question"] | None = None, timeout: float | None = None) -> StopRunResponse:
         """End the current turn (POST /runs/{run_id}/stop)."""
-        return self._call("stopRun", (run_id,), None, {"Idempotency-Key": idempotency_key, "last_message_id": last_message_id, "pause": pause}, timeout=timeout)
+        return self._call("stopRun", (run_id,), None, {"Idempotency-Key": idempotency_key, "last_message_id": last_message_id, "by_host": by_host, "pause": pause}, timeout=timeout)
 
     def take_over_run_computer(self, run_id: str, body: TakeOverRunComputerBody | None = None, *, timeout: float | None = None) -> TakeOverRunComputerResponse:
         """Take over the run's desktop or phone (POST /runs/{run_id}/computer/take-over)."""

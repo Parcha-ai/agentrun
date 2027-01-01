@@ -3066,6 +3066,21 @@ test("Archil: release lets the folder go (the final sync, then checkin as root),
 	assert.match(notes[0].note, /was deleted, and/);
 });
 
+test("a mounted delete waits for its owner after checkin even when checkin failed", async () => {
+	const { provider, fake } = setup({}, { box: { reached: [], accepted: [] }, archil: { checkin: { exitCode: 1, output: "checkin refused" } } });
+	const ref = made(await create(provider, ARCHIL_SPEC));
+	let checked = 0;
+	const afterCheckin = async () => {
+		assert.ok(fake.syncs.length);
+		assert.equal(fake.rootRuns.at(-1).verb, "checkin");
+		assert.deepEqual(fake.live().map(m => m.id), [ref.id]);
+		checked++;
+	};
+	made(await provider.release(ref, "delete", { afterCheckin }));
+	assert.equal(checked, 1);
+	await nothingLeft(fake, "a mounted release");
+});
+
 test("Archil: archilEgress (a documentation address here, RFC 5737) goes to the helper's mount as its last word; unset, the mount names no gateway; a malformed one is refused at construction", async () => {
 	const { provider, fake } = setup({ archilEgress: "192.0.2.40:18100:42050" }, { box: { reached: [] } });
 	made(await create(provider, ARCHIL_SPEC));
@@ -3732,7 +3747,7 @@ for (const programs of [1, 0]) test(`on a host that can sleep, sleep of a shared
 	made(await provider.release(ref, "delete"));
 });
 
-test("on a host that can sleep, a shared computer too busy to sleep keeps its own deadline and tells the caller when it ends", async () => {
+test("on a host that can sleep, a shared computer too busy to sleep keeps its own deadline and tells the caller when it ends", async (t) => {
 	const { folder, ...base } = MOUNT;
 	const notes = [];
 	const { provider, fake } = setup({ descriptor: { ...FAKE_DESCRIPTOR, sharedMount: true }, sharedMount: true, onNote: n => notes.push(n) }, {
@@ -3748,10 +3763,73 @@ test("on a host that can sleep, a shared computer too busy to sleep keeps its ow
 	assert.equal(only(fake).init.deadline, deadline);
 	assert.deepEqual(made(await sweep(provider, { now: new Date(Date.parse(deadline) - 1) })), { deleted: [], kept: 1 });
 	assert.equal(fake.live()[0].state, "running");
+	t.mock.timers.enable({ apis: ["Date"], now: Date.parse(deadline) });
 	assert.deepEqual(made(await sweep(provider, { now: new Date(deadline) })), { deleted: [ref.name], kept: 0 });
+	t.mock.timers.reset();
 	await nothingLeft(fake, "deadline");
 	assert.ok(result.error.message.includes(`stays awake until its deadline at ${deadline}`), result.error.message);
 	assert.deepEqual(notes[0], { computer: ref.name, note: result.error.message });
+});
+
+/** A computer on a shared disk, whose last save answers `save()`. */
+async function onShared(save, more = {}) {
+	const { folder, ...base } = MOUNT;
+	const notes = [];
+	const { provider, fake } = setup({ descriptor: { ...FAKE_DESCRIPTOR, sharedMount: true }, sharedMount: true, onNote: n => notes.push(n) }, { box: { reached: [] }, archil: { checkin: () => save() }, ...more });
+	const again = () => provider.create({ ...ARCHIL_SPEC, mount: { ...base, shared: true, cwd: "agents/a1" } }, { requestId: "shared-delete" });
+	const ref = made(await again());
+	notes.length = 0;
+	return { provider, fake, notes, again, ref };
+}
+const SAVED = { exitCode: 0, output: "" };
+const NOT_SAVED = { exitCode: 5, output: "sync failed" };
+
+test("a computer on a shared disk whose last save fails is not deleted: it stands with its request until its deadline, said in words, and the next delete saves first", async () => {
+	let save = NOT_SAVED;
+	const { provider, fake, notes, again, ref } = await onShared(() => save);
+	const deadline = only(fake).labels[DEADLINE];
+	for (let n = 0; n < 2; n++) {
+		const { error } = await provider.release(ref, "delete");
+		assert.equal(error.code, "refused");
+		assert.equal(error.left, true);
+		assert.match(error.message, /was not deleted: files in it are not saved yet .*sync failed/);
+		assert.ok(error.message.includes(`until its deadline at ${deadline}`), error.message);
+		assert.deepEqual(notes.at(-1), { computer: ref.name, note: error.message });
+		assert.deepEqual(fake.live().map(m => m.id), [ref.id]);
+	}
+	assert.equal(made(await again()).id, ref.id, "its request still answers it");
+	assert.equal(made(await provider.attach({ id: ref.id })).id, ref.id);
+	save = SAVED;
+	made(await provider.release(ref, "delete"));
+	await nothingLeft(fake, "saved");
+	assert.equal(fake.rootRuns.filter(r => r.verb === "checkin").length, 3, "one save to a delete");
+});
+
+test("a computer on a shared disk whose last save fails is deleted once its deadline has passed", async (t) => {
+	const { provider, fake, notes, ref } = await onShared(() => NOT_SAVED);
+	t.mock.timers.enable({ apis: ["Date"], now: Date.parse(only(fake).labels[DEADLINE]) });
+	made(await provider.release(ref, "delete"));
+	t.mock.timers.reset();
+	await nothingLeft(fake, "deadline");
+	assert.match(notes.at(-1).note, /was deleted, and .*sync failed/);
+});
+
+test("a computer on a shared disk that stopped running under its last save is deleted", async () => {
+	let fake;
+	const shared = await onShared(() => {
+		only(fake).state = "stopped";
+		return NOT_SAVED;
+	});
+	({ fake } = shared);
+	made(await shared.provider.release(shared.ref, "delete"));
+	await nothingLeft(fake, "stopped");
+});
+
+test("a delete of a computer on a shared disk under a signal that has aborted still saves first", async () => {
+	const { provider, fake, ref } = await onShared(() => SAVED);
+	await provider.release(ref, "delete", { signal: AbortSignal.abort() });
+	assert.equal(fake.rootRuns.filter(r => r.verb === "checkin").length, 1);
+	assert.deepEqual(fake.live(), []);
 });
 
 for (const operation of ["attach", "second create"]) {

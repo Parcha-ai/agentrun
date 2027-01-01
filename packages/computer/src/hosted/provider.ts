@@ -3538,10 +3538,11 @@ export class HostedProvider implements ComputerProvider {
 	 * Archil computer lets go of the run's folder first (archilRelease: the final sync through computerd, then checkin as
 	 * root), and a parked one runs again for it (#letGoParked); the delete runs whatever that answers. A folder not let go
 	 * cleanly loses nothing (every call that changed it synced, and the next claim revokes the hold), so it is said through
-	 * onNote, and the release succeeds once the machine is gone. Where the host parks by pause, stop parks a run's
+	 * onNote, and the release succeeds once the machine is gone. A running computer on a shared disk whose last save fails
+	 * is not deleted before its deadline (#standsUnsaved). Where the host parks by pause, stop parks a run's
 	 * computer and detach keeps an agent's own.
 	 */
-	async release(ref: ComputerRef, how: ReleaseHow, { signal, claim }: ReleaseContext = {}): Promise<Result<void>> {
+	async release(ref: ComputerRef, how: ReleaseHow, { signal, claim, afterCheckin }: ReleaseContext = {}): Promise<Result<void>> {
 		const problem = this.#refProblem(ref);
 		if (problem) return this.#fail("invalid", problem);
 		if (this.#ledger && (how === "detach" || how === "stop")) {
@@ -3584,7 +3585,7 @@ export class HostedProvider implements ComputerProvider {
 				return this.#delete(ref, machine, signal);
 			});
 		}
-		const done = await this.#delete(ref, found.value, signal);
+		const done = await this.#delete(ref, found.value, signal, afterCheckin);
 		if (done.ok && this.#ledger && found.value.labels[OWNER_LABEL] !== undefined) await this.#forget(ref);
 		return done;
 	}
@@ -3608,14 +3609,37 @@ export class HostedProvider implements ComputerProvider {
 		return done.ok ? this.#settle(ref, signal) : done;
 	}
 
-	async #delete(ref: ComputerRef, machine: Machine, signal?: AbortSignal): Promise<Result<void>> {
+	async #delete(ref: ComputerRef, machine: Machine, signal?: AbortSignal, afterCheckin?: ReleaseContext["afterCheckin"]): Promise<Result<void>> {
+		// Never signalled, as the delete: a release after an abort still saves.
+		const saved = sharesDisk(machine) ? await this.#letGoOf(ref, machine) : undefined;
+		if (saved && !saved.ok) {
+			const stands = await this.#standsUnsaved(ref, machine, saved.error);
+			if (stands) return stands;
+		}
 		this.#measuring.get(ref.id)?.abort();
 		this.#end(ref.name);
-		const { letGo, gone: done } = await this.#remove(ref, machine, signal);
+		const { letGo, gone: done } = await this.#remove(ref, machine, signal, saved, afterCheckin);
 		if (letGo.ok) return done;
 		if (!done.ok) return this.#fail(done.error.code, `${done.error.message}; and ${letGo.error.message}`);
 		this.#onNote?.({ computer: ref.name, note: `${ref.name} was deleted, and ${letGo.error.message}` });
 		return done;
+	}
+
+	/**
+	 * Why ref, a running computer on a shared disk whose last save failed (`why`), is not deleted: the disk may lack what
+	 * was written in it, so it stands until its own deadline, its token and its request with it, and a later delete saves
+	 * again. The answer says so in words, and as ComputerError.left. undefined where a delete loses nothing more, or may
+	 * wait no longer: it no longer runs, its deadline has passed, or none can be read.
+	 */
+	async #standsUnsaved(ref: ComputerRef, machine: Machine, why: ComputerError): Promise<Result<never> | undefined> {
+		const deadline = deadlineOf(machine);
+		if (deadline === undefined || deadline.getTime() <= Date.now()) return undefined;
+		const read = await this.#get(ref.id);
+		if (read.ok && read.value?.state !== "running") return undefined;
+		const message = `${ref.name} was not deleted: files in it are not saved yet (${why.message}). It stays up until its deadline at ${deadline.toISOString()}, and a later delete saves them first.`;
+		this.#onNote?.({ computer: ref.name, note: message });
+		// Never the save's own code: a caller reads not_found or gone from a delete as done.
+		return failAs({ ...why, left: true }, message, "refused");
 	}
 
 	/**
@@ -3712,10 +3736,12 @@ export class HostedProvider implements ComputerProvider {
 
 	/**
 	 * The one delete: machine's folder let go first (where it is a running or parked Archil computer, as read; none for
-	 * undefined), then the host's delete, then the wait until get answers none for it. The callers word what failed.
+	 * undefined; `done`, how that went where it was done already), then the host's delete, then the wait until get answers
+	 * none for it. The callers word what failed.
 	 */
-	async #remove(ref: ComputerRef, machine: Machine | undefined, signal?: AbortSignal): Promise<{ letGo: Result<void>; gone: Result<void> }> {
-		const letGo = await this.#letGoOf(ref, machine, signal);
+	async #remove(ref: ComputerRef, machine: Machine | undefined, signal?: AbortSignal, done?: Result<void>, afterCheckin?: ReleaseContext["afterCheckin"]): Promise<{ letGo: Result<void>; gone: Result<void> }> {
+		const letGo = done ?? (await this.#letGoOf(ref, machine, signal));
+		if (afterCheckin) await afterCheckin();
 		await this.#revoke(ref.name);
 		const killed = await this.#kill(ref.id);
 		return { letGo, gone: killed.ok ? await this.#settle(ref, signal) : killed };
@@ -3787,6 +3813,12 @@ export class HostedProvider implements ComputerProvider {
 		return settle(this.host, ref, { ...this.#timeouts, ...(signal ? { signal } : {}) });
 	}
 }
+
+/** Whether machine, as its labels record, mounts a disk other computers hold too. */
+const sharesDisk = (machine: Machine): boolean => {
+	const mount = recordedFolder(machine.labels)?.mount;
+	return mount?.kind === "archil" && mount.shared === true;
+};
 
 /** The labels a listing by one computer's name asks for. */
 const byName = (name: string): Record<string, string> => ({ [COMPUTER_LABEL]: "1", [NAME_LABEL]: name });

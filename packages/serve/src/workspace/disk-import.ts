@@ -1,12 +1,16 @@
 // EXPERIMENTAL. The server keeps the move journal outside both agent folders.
 // Only an open page keeps names. Completed writes keep hashes of the path and the kind-qualified identity.
 import { createHash, randomUUID } from "node:crypto";
+import { dirname } from "node:path";
 import { ApiError } from "../errors.js";
-import type { Settings } from "../store/index.js";
+import { serverFilesOn } from "../store/server-files.js";
+import type { Settings, Store } from "../store/index.js";
 import { SYNC_META_MAX, syncMetaOf } from "./archil.js";
 import type { ArchilDisk } from "./archil-disk.js";
 import type { ImportSources } from "./import-sources.js";
 import { importCommand } from "./import-command.js";
+import { openCopyPage } from "./run-copies.js";
+import { serverKey } from "./paths.js";
 import { agentFolderKey } from "./workspace-disk.js";
 
 /** The settings key of the agent id reserved for external reference `ref` ("<source>:<kind>:<id>") by an import. */
@@ -35,8 +39,32 @@ export type RunReason =
   | { kind: "for_now"; reason: "working" | "saving" | "unreadable" }
   | { kind: "for_good"; reason: "removed" | "holds_place" };
 
+type ImportPage = {
+  deadline: number;
+  outstanding: boolean;
+  switched: Set<string>;
+  openSource(id: string): Promise<ArchilDisk>;
+};
+
+// Discovery and all parts of an automatic request share the same hold and budget.
+export async function withImportPage<T>(store: Pick<Store, "runs" | "settings">, disks: string[], dry: boolean,
+    openSource: ImportPage["openSource"], run: (page: ImportPage) => Promise<T>): Promise<T> {
+  const page = { deadline: Date.now() + 115_000, outstanding: false, openSource, switched: new Set<string>() };
+  const release = await store.runs.openImportPage(disks, dry ? undefined : page.deadline);
+  try {
+    for (const id of new Set(disks)) if (await serverFilesOn(store, id)) page.switched.add(id);
+    return await run(page);
+  } finally {
+    // With no answer from a writing command, let its deadline release the disks.
+    if (!page.outstanding) await release();
+  }
+}
+
 type Import = {
+  page: ImportPage;
   disk: ArchilDisk;
+  /** The region of `disk`. */
+  region: string;
   fromDisk: string;
   fromAgent: string;
   agentId: string;
@@ -54,7 +82,8 @@ type Import = {
 
 type Plan = [path: string, wanted: string, existing: string | null][];
 type Permit = [wanted: string, existing: string | null, temporary: string];
-type Journal = { held: Record<string, string | [string, string]>; pending?: Record<string, Permit>; cleanup?: string[] };
+type Held = Record<string, string | [string, string]>;
+type Journal = { held: Held; afterSwitch?: Held; pending?: Record<string, Permit>; cleanup?: string[] };
 type Report = {
   counts: Record<string, { count: number; bytes: number }>;
   programs: number;
@@ -107,26 +136,67 @@ async function withinDeadline<T>(deadline: number, operation: () => Promise<T>):
 }
 
 async function execute(job: Import, deadline: number, step: object, only?: "source" | "target") {
+  const source = { disk: job.fromDisk, subdirectory: agentFolderKey(job.fromAgent), readOnly: true } as const;
+  const target = { disk: job.disk.id, subdirectory: agentFolderKey(job.agentId), readOnly: false, queueMs: 10000 } as const;
+  const fromServer = only !== "target" && job.page?.switched.has(source.disk);
+  // A source-only retry omits the missing destination tree. Its separate
+  // record can still be there. Discovery alone never consults the target.
+  const toServer = !("probe" in step) && job.page?.switched.has(target.disk);
+  const writing = !job.dry && "allow" in step;
+  // A record directory can be absent independently of the tree. Never mount a
+  // missing directory or fall back to a record in the tree on a switched disk.
+  async function records(disk: ArchilDisk, folder: string, create: boolean) {
+    const subdirectory = serverKey(folder, true);
+    const prefix = subdirectory + "/";
+    const list = await withinDeadline(deadline, () => disk.listPage(prefix, { recursive: false })).catch(diskFailure);
+    if (!list.objects.length && !list.commonPrefixes.length && !list.next) {
+      if (!create) return;
+      await makeFolder(disk, subdirectory).catch(diskFailure);
+    }
+    return subdirectory;
+  }
+  // The disk answers 404 for a folder whose own parent is missing.
+  async function makeFolder(disk: ArchilDisk, folder: string): Promise<void> {
+    const make = () => withinDeadline(deadline, () => disk.createObject(folder + "/", new Uint8Array(0)));
+    try {
+      await make();
+    } catch (error) {
+      const above = dirname(folder);
+      if ((error as { status?: number })?.status !== 404 || above === ".") throw error;
+      await makeFolder(disk, above);
+      await make();
+    }
+  }
+  const from = fromServer && await records(await withinDeadline(deadline, () => job.page.openSource(source.disk)), source.subdirectory, false);
+  const to = toServer && await records(job.disk, target.subdirectory, writing);
   const marker = randomUUID();
   const budget = deadline - Date.now();
   const command = importCommand({
     sync: syncMetaOf(job.part), syncMax: SYNC_META_MAX,
     marker, part: job.part, cursor: job.cursor, dry: job.dry, sourceOnly: only === "source", budget, until: deadline - 3000, ...step,
-  });
+  }, { source: fromServer ? !!from : undefined, target: toServer ? !!to : undefined });
   if (!job.disk.importExec) throw unsupported();
   if (Buffer.byteLength(command) >= 80_000) throw unknown();
-  const target = { disk: job.disk.id, subdirectory: agentFolderKey(job.agentId), readOnly: false, queueMs: 10000 } as const;
   let result;
   try {
-    result = await withinDeadline(deadline, () => job.disk.importExec!({
-      command,
-      disks: {
-        ...(only === "target" ? {} : { source: { disk: job.fromDisk, subdirectory: agentFolderKey(job.fromAgent), readOnly: true } }),
-        ...(only === "source" ? {} : { target }),
-      },
-    }));
+    result = await withinDeadline(deadline, async () => {
+      if (job.page) job.page.outstanding = writing || "clean" in step;
+      const answer = await job.disk.importExec!({
+        command,
+        disks: {
+          ...(only === "target" ? {} : { source }),
+          ...(only === "source" ? {} : { target }),
+          ...(from ? { record_source: { ...source, subdirectory: from } } : {}),
+          ...(to ? { record_target: { ...target, subdirectory: to } } : {}),
+        },
+      });
+      if (job.page) job.page.outstanding = false;
+      return answer;
+    });
   } catch (error) {
-    if (!("allow" in step) && /configured subdirectory does not exist/i.test(diskMessage(error))) {
+    const missing = /configured subdirectory does not exist/i.test(diskMessage(error));
+    if (job.page && (missing || /queued for the root delegation/i.test(diskMessage(error)))) job.page.outstanding = false;
+    if (!("allow" in step) && missing) {
       throw new MissingMount();
     }
     diskFailure(error);
@@ -189,10 +259,11 @@ async function removeStaged(job: Import, deadline: number, previous: Journal) {
   }
 }
 
-type PageOptions = { deadline?: number; inferred?: boolean; skipSummary?: boolean };
+type PageOptions = { inferred?: boolean; skipSummary?: boolean };
 
 export async function copyAgentFolder(job: Import, options: PageOptions = {}) {
-  const { deadline = Date.now() + 115_000, inferred, skipSummary } = options;
+  const { inferred, skipSummary } = options;
+  const deadline = job.page?.deadline ?? Date.now() + 115_000;
   const { settings, disk, fromDisk, fromAgent, agentId, workspace, move } = job;
   const key = "archil.import-move." + hash(JSON.stringify([workspace, disk.id, agentId, fromDisk, fromAgent, move]));
   const previous = await settings.get(key) as Journal | undefined;
@@ -206,13 +277,25 @@ export async function copyAgentFolder(job: Import, options: PageOptions = {}) {
 
   // A restart can visit earlier pages before it reaches the interrupted writes.
   // The destination can still hold either side of each pending rename.
+  // The switch preserves a record's bytes but creates its file with mode 0600.
+  // Keep that identity only for records this move can already replace, under
+  // the same path hash. Tree files keep their exact mode across the switch.
+  const switched = job.page?.switched.has(disk.id);
   const held = { ...previous?.held };
+  const afterSwitch = { ...previous?.afterSwitch };
+  const switchedIdentity = (wanted: string) => wanted.replace(/^file:[0-7]+:/, "file:600:");
+  const isRecord = (path: string) => !path.includes("/") || /^runs\/[^/]+\/sync\.json$/.test(path);
   const cleanup = new Set(previous?.cleanup);
   for (const [path, [wanted, , temp]] of Object.entries(previous?.pending ?? {})) {
     const pathHash = shortHash(path);
     held[pathHash] = eitherSide(held[pathHash], wanted);
+    if (isRecord(path) && previous?.afterSwitch) {
+      afterSwitch[pathHash] = eitherSide(afterSwitch[pathHash], switchedIdentity(wanted));
+    }
     cleanup.add(stagedAt(path, temp));
   }
+
+  if (switched) Object.assign(held, afterSwitch);
 
   // Try both mounts first. A source-only plan confirms that the missing folder is the target.
   const read = { inferred, skipSummary, cleanup: [...cleanup], runs: job.cursor ? [] : job.runs.map((id) => hash(id).slice(0, 24)) };
@@ -243,14 +326,19 @@ export async function copyAgentFolder(job: Import, options: PageOptions = {}) {
       const observed = shortHash(old);
       if (Array.isArray(known) ? !known.includes(observed) : known !== observed) continue;
       held[pathHash] = observed;
+      if (!switched && path === sync) afterSwitch[pathHash] = shortHash(switchedIdentity(old));
     }
     if (wanted === old) continue;
     allow[path] = [wanted, old, prior?.[2] ?? ".import-" + randomUUID()];
   }
 
+  // A run's part is on record before its first file, and the run is asked about after (run-copies.ts).
+  const run = /^runs\/([^/]+)\/work$/.exec(job.part)?.[1];
   const changed = await job.runReason();
   if (changed) return empty(changed);
-  const pending = { held, pending: allow, cleanup: [...cleanup] };
+  const trackSwitch = !switched && (allow[sync] !== undefined || Object.keys(afterSwitch).length > 0);
+  const pending = { held, pending: allow, cleanup: [...cleanup], ...(trackSwitch ? { afterSwitch } : {}) };
+  let copying;
   if (!job.dry) {
     // An interrupted page still needs its staging names for cleanup.
     if (previous?.pending === undefined && Buffer.byteLength(JSON.stringify(pending)) > JOURNAL_MAX) {
@@ -259,6 +347,15 @@ export async function copyAgentFolder(job: Import, options: PageOptions = {}) {
       });
     }
     await job.reserve();
+    if (run !== undefined) {
+      copying = await openCopyPage(settings, run, { diskId: disk.id, region: job.region, agentId }, deadline);
+      if (!copying) throw busy();
+      const late = await job.runReason();
+      if (late) {
+        await copying.undo();
+        return empty(late);
+      }
+    }
     if (missing) {
       await withinDeadline(deadline, () => disk.createObject(agentFolderKey(agentId) + "/", new Uint8Array(0))).catch(diskFailure);
     }
@@ -268,12 +365,20 @@ export async function copyAgentFolder(job: Import, options: PageOptions = {}) {
   // Recheck both identities under the write hold and verify each installed file.
   const step = { allow, cleanup: pending.cleanup, last, more, failed };
   const report = await execute(job, deadline, step, missing && job.dry ? "source" : undefined) as Report;
+  await copying?.over();
   if (!Array.isArray(report.written) || !Array.isArray(report.unverified) || typeof report.done !== "boolean") throw unknown();
   if (!job.dry) {
     const saved = { ...held };
     for (const path of report.written) saved[shortHash(path)] = shortHash(allow[path]![0]);
     for (const path of report.unverified) saved[shortHash(path)] = eitherSide(saved[shortHash(path)], allow[path]![0]);
-    if (!await settings.replaceIf(key, pending, { held: saved })) throw busy();
+    const confirmed = { ...afterSwitch };
+    if (trackSwitch && allow[sync]) {
+      const next = switchedIdentity(allow[sync][0]);
+      const id = shortHash(sync);
+      if (report.written.includes(sync)) confirmed[id] = shortHash(next);
+      if (report.unverified.includes(sync)) confirmed[id] = eitherSide(confirmed[id], next);
+    }
+    if (!await settings.replaceIf(key, pending, { held: saved, ...(trackSwitch ? { afterSwitch: confirmed } : {}) })) throw busy();
   }
   const { counts, programs, same, different, extra, overlap, refused, written, done, next } = report;
   const left_out = { ...omitted };
@@ -305,11 +410,14 @@ function combine(total: ReturnType<typeof empty>, page: Page) {
   total.next = page.next;
 }
 
+// The listing path shares the page format, aggregation and request deadline.
+export { empty as emptyImportPage, combine as combineImportPage, withinDeadline as withinImportDeadline, unknown as importUnknown };
+
 type Common = Omit<Import, "fromDisk" | "part" | "runs" | "runReason">;
 
 export async function copyAgentSources(job: Common, { groups, omitted, noted }: ImportSources, part: string | undefined,
     run: string | undefined, reason: (id?: string) => Promise<RunReason | undefined>) {
-  const deadline = Date.now() + 115_000;
+  const { deadline } = job.page;
   const sources: SourceReport[] = [];
   const total = { ...empty(), sources, left_out: { ...omitted, ...(job.close ? {} : noted) } };
   if (Object.keys(omitted).length) total.same = false;
@@ -320,7 +428,7 @@ export async function copyAgentSources(job: Common, { groups, omitted, noted }: 
   }));
   if (job.close) {
     for (const source of jobs) {
-      await copyAgentFolder(source, { deadline });
+      await copyAgentFolder(source);
       sources.push({ disk_id: source.fromDisk, parts: [], closed: true });
     }
     return { ...total, closed: true };
@@ -391,7 +499,7 @@ export async function copyAgentSources(job: Common, { groups, omitted, noted }: 
     }
     const source = jobs[index];
     const page = await copyAgentFolder({ ...source, cursor, part: path, runReason: () => reason(id) },
-      { deadline, inferred: !!id && groups[index].inferred.has(id), skipSummary: summarized.has(index) });
+      { inferred: !!id && groups[index].inferred.has(id), skipSummary: summarized.has(index) });
     sources[index].parts.push({ part: id ? "run" : path, ...(id ? { run_id: id } : {}), ...page });
     combine(total, page);
     if (!page.done) break;

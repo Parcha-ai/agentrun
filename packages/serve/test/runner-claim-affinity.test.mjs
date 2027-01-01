@@ -801,6 +801,7 @@ for (const [when, how] of [["in it", async (t) => {
     assert.equal(one.drain.closed, false, "gone on while A was still draining");
     assert.deepEqual([creates(one.hosts.a), creates(one.hosts.b)], [["a-d1"], []], "the same desktop, none made elsewhere");
     assert.equal((await one.server.runs.get(RUN)).epoch, from + 2, "claimed once and released once");
+    assert.equal(one.requests.length, 2, "the model is asked with the message");
     one.release();
     await one.drain.closing;
   });

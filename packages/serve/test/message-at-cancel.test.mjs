@@ -3,13 +3,16 @@
 // request held is never named. The same rows for every program, through the API against a stand-in gateway on loopback
 // that refuses the run's key as LiteLLM does.
 import assert from "node:assert/strict";
+import { join } from "node:path";
 import { test } from "node:test";
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { boundary } from "./fixtures/codex-send-table.mjs";
 import { RunStorage } from "../dist/store/journal/storage.js";
+import { runEntries } from "../dist/store-reads/journal.js";
 import { entriesOf } from "./learn-support.mjs";
 import { startFauxGateway } from "./fixtures/faux-gateway.mjs";
-import { serverStoreOnTarget } from "./store-target.mjs";
-import { agent, serve, withEnv } from "./support.mjs";
+import { onPostgres, raw, serverStoreOnTarget } from "./store-target.mjs";
+import { agent, serve, startInProcessRunner, withEnv } from "./support.mjs";
 import { until } from "./trigger-support.mjs";
 
 const MODEL_ENV = ["AGENT_MODEL_BASE_URL", "AGENT_MODEL", "AGENT_MODEL_API_KEY", "AGENT_MODEL_PRICE", "AGENT_MODEL_FAST", "AGENT_MODEL_STRONG", "AGENT_MODEL_GATEWAY_IDS", "ANTHROPIC_API_KEY", "ANTHROPIC_BASE_URL", "OPENAI_API_KEY", "OPENROUTER_API_KEY"];
@@ -19,10 +22,14 @@ const NAMED = "The run was cancelled before this message was answered: send it i
 // The runner polls for claims and for a run's new messages every 100 ms, not its own 1 s and 500 ms: no row is about
 // those intervals.
 const TIMING = { leaseMs: 6_000, stopMarginMs: 2_000, renewEveryMs: 1_000, cleanupMs: 1_000, releaseMarginMs: 500, pollMs: 100, commandPollMs: 100 };
-// A row that loses its runner waits for the lost claim's lease to lapse, so it takes a shorter one: no row is about its length.
+// A row that loses its runner takes a shorter lease: no row is about its length. One that calls `lapse` does not wait it
+// out; one that loses it at a session write (loseAtMessage) does.
 const LOST_TIMING = { ...TIMING, leaseMs: 3_000, stopMarginMs: 1_000, renewEveryMs: 500 };
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const PROGRAMS = ["pi", "claude-agent", "codex", "opencode"];
+// What a row's server has installed (linkHarnesses): its own program alone. A server checks each install at its start (its
+// sha256, then `--version`), and each row's is a new one. pi and OpenCode need none.
+const INSTALLED = { "claude-agent": { codex: false }, codex: { cli: "/nowhere" } };
 const all = (name, body, programs = PROGRAMS) => { for (const harness of programs) test(`${harness}: ${name}`, { timeout: 300_000 }, (t) => body(t, harness)); };
 
 /** A run on KEY_ONE. Its first `rounds` requests each get a tool call once `letGo(n)` is called; every later one is refused
@@ -31,23 +38,24 @@ const all = (name, body, programs = PROGRAMS) => { for (const harness of program
  *  before it wrote them; with `output`, each answer reports that many tokens, at $50 a million. With `opened`, no key is
  *  refused: request 1 is answered, and the next turn's request gets nothing ("silent"), the first words of an answer
  *  ("words"), or a tool call whose own request then gets nothing ("call"). `first`: request 1 waits for `letGo(1)`, and
- *  is then "refused" for the key, as every later one is, or "answered", as every later one is at once. */
-async function running(t, harness, { lost = false, second = "answer", rounds = 1, unlisted = false, output, opened, first, harnessTable, stopBeforeInput } = {}) {
+ *  is then "refused" for the key, as every later one is, or "answered", as every later one is at once; request `reads`
+ *  is then given the read tool's call instead. */
+async function running(t, harness, { lost = false, second = "answer", rounds = 1, unlisted = false, output, opened, first, harnessTable, stopBeforeInput, reads, text = "Answered.", cap = 5, drainMs, childRuns } = {}) {
   await serverStoreOnTarget();
   withEnv(t, { AGENTRUN_SERVE_HARNESSES: PROGRAMS.join() });
   const gates = Array.from({ length: rounds }, () => Promise.withResolvers());
   const asked = [];
   const keyOf = ({ headers }) => headers["x-api-key"] ?? headers.authorization?.replace(/^Bearer /, "");
   const gw = await startFauxGateway({
-    text: "Answered.",
+    text,
     ...(output ? { usage: { output } } : {}),
     wait: (request) => gates[asked.push(request) - 1]?.promise,
     hang: (request) => (opened ? asked.length === (opened === "call" ? 2 : 1) && opened !== "words" : second === "hold" && keyOf(request) === KEY_TWO),
     begin: () => opened === "words" && asked.length === 2,
     refuse: (request) => (!opened && first !== "answered" && asked.indexOf(request) >= (first ? 0 : rounds) && keyOf(request) === KEY_ONE ? SPENT : undefined),
     call: (request) => {
-      if (first) return undefined;
-      if (opened ? opened !== "call" || asked.indexOf(request) !== 1 : asked.indexOf(request) >= rounds) return undefined;
+      if (first && asked.indexOf(request) + 1 !== reads) return undefined;
+      if (first) { /* request `reads`, a read. */ } else if (opened ? opened !== "call" || asked.indexOf(request) !== 1 : asked.indexOf(request) >= rounds) return undefined;
       const name = (request.body.tools ?? []).flatMap((tool) => [tool, ...(tool.tools ?? [])]).map((tool) => tool.name).find((one) => /read$/i.test(one ?? ""));
       assert.ok(name, "the request offers the read tool");
       return { name, input: { path: "notes.md" } };
@@ -56,7 +64,7 @@ async function running(t, harness, { lost = false, second = "answer", rounds = 1
   t.after(() => gw.close());
   // Codex runs the bigger models in code mode, where the read tool is not one of the request's own tools.
   withEnv(t, { AGENT_MODEL_BASE_URL: gw.url, AGENT_MODEL: harness === "claude-agent" ? "claude-sonnet-5-5" : harness === "codex" ? "gpt-5.4-mini" : "gpt-6.1-terra", AGENT_MODEL_PRICE: output ? "1,50" : "1,2", ...(opened ? { AGENT_MODEL_API_KEY: KEY_ONE } : {}) }, MODEL_ENV);
-  const at = await serve(t, { faux: undefined, harnessTable, runnerTiming: lost || first ? LOST_TIMING : TIMING });
+  const at = await serve(t, { faux: undefined, harnesses: INSTALLED[harness] ?? false, harnessTable, childRuns, runnerTiming: { ...(lost || first ? LOST_TIMING : TIMING), ...(drainMs === undefined ? {} : { drainMs }) } });
   // The row each run's commands were last read from past. The runner moves past a message only once the run's loop has
   // answered for it: a program that takes one into its working turn holds it by then, another has left it to the next.
   const past = new Map();
@@ -66,6 +74,16 @@ async function running(t, harness, { lost = false, second = "answer", rounds = 1
     for (const { runId, after } of wanted) past.set(runId, Math.max(past.get(runId) ?? 0, after));
     return commandsOf.call(this, wanted);
   });
+  // The claim of the runner beside the server, once that one is lost, runs out on the store's clock at once: its claim
+  // alone, never the next runner's. A row calls it when the run holds all that the next runner is to find.
+  const lapse = async () => {
+    const db = await raw(onPostgres ? `pg:${process.env.AGENTRUN_STORE_SCHEMA}` : join(at.data, "store.sqlite"));
+    try {
+      await db.run("UPDATE runs SET claimed_until = 0 WHERE id = ? AND runner = ?", id, at.beside.runner);
+    } finally {
+      await db.close();
+    }
+  };
   let armed = lost;
   let died = false;
   if (lost) {
@@ -94,7 +112,7 @@ async function running(t, harness, { lost = false, second = "answer", rounds = 1
       return claim.apply(this, args);
     }, { times: 1 });
   }
-  const made = await at.api("POST", "/agents", agent("worker", { harness, max_cost_usd: 5, tools: ["read"] }));
+  const made = await at.api("POST", "/agents", agent("worker", { harness, max_cost_usd: cap, tools: ["read"] }));
   assert.equal(made.status, 201, JSON.stringify(made.body));
   const started = await at.api("POST", "/agents/worker/runs", { input: { content: "Remember the word heron." }, ...(opened ? {} : { model_key: KEY_ONE, on_model_key_spent: "wait" }) });
   assert.equal(started.status, 202, JSON.stringify(started.body));
@@ -157,7 +175,8 @@ async function running(t, harness, { lost = false, second = "answer", rounds = 1
   };
   return {
     ...at, id, read, say, taken, recorded, saved, posts, held, settled, bookings,
-    died: () => died,
+    lapse,
+    died: () => until(() => died, 60_000, "the loss"),
     letGo: (n = 1) => gates[n - 1].resolve(),
     request: (n) => until(() => posts().length >= n, 60_000, `request ${n}`),
     waiting: () => until(async () => { const run = await read(); return run.pending?.kind === "model_key_spent" && (await at.store.runs.get(id)).runner === null; }, 90_000, "the wait for a key"),
@@ -173,6 +192,123 @@ async function running(t, harness, { lost = false, second = "answer", rounds = 1
   };
 }
 
+/** What the model answers a request with: the last word it was asked to say. */
+const named = ({ body }) => `Answer to ${(JSON.stringify(body.messages ?? body.input).match(/the word \w+/g) ?? ["none"]).at(-1).replace("the word ", "")}.`;
+const BY = { origin: { kind: "trigger", source: "run", owner: true, trigger_id: "trg_1" }, answers: false };
+const [NEWS, WAKE] = [{ ...BY, mid_turn: true }, BY];
+
+/** Claude Code at work on "crane", a run's second message, whose answer the test lets out (`second`), and what `behind`
+ *  sends it meanwhile. */
+async function answering(t, options) {
+  const at = await running(t, "claude-agent", { first: "answered", output: 1_000, rounds: 5, text: named, drainMs: 500, ...options });
+  const all = async () => runEntries(at.store, at.id, BACKGROUND_CONTEXT, {});
+  const texts = async () => (await at.api("GET", `/runs/${at.id}/timeline`)).body.rows.filter((row) => /the word|Answer to/.test(row.text ?? "")).map((row) => row.text);
+  const rested = (status) => until(async () => (await at.read()).status === status && (await at.store.runs.get(at.id)).runner === null, 60_000, `the run at rest, ${status}`);
+  await at.request(1);
+  at.letGo(1);
+  await rested("completed");
+  await at.say("Say the word crane.", KEY_ONE);
+  await at.request(2);
+  return {
+    ...at,
+    rested,
+    /** What the run's page has, past the first answer. */
+    page: async () => (await texts()).slice(2),
+    /** A message that asks for `word`; `more`: its row's own fields, where no person sent it. One a turn takes is with the
+     *  program, in its saved queue, when this returns; a wake waits for the turn's end. */
+    async behind(word, more) {
+      if (more) await at.store.command(at.id, { kind: "steer", body: { text: `Say the word ${word}.`, message_id: `message:${word}`, ...more } });
+      else await at.say(`Say the word ${word}.`, KEY_ONE);
+      if (more !== WAKE) await at.saved(`the word ${word}`);
+    },
+    /** The answer to "crane" is out and saved, and the model has the `count` messages behind it, which the run's record says. */
+    async second(count = 1) {
+      at.letGo(2);
+      await at.request(3);
+      const saved = (entries) => entries.filter((one) => one.kind === "kernel.start" && one.data.name === "journal" && entries.some((end) => end.kind === "kernel.end" && end.data.stepId === one.data.stepId)).flatMap((one) => JSON.stringify(one.data.input).match(/"type":"turn"/g) ?? []).length;
+      const told = (one) => (one.kind === "agentrun.message" && one.data.role === "steer") || (one.kind === "agentrun.input" && one.data.origin?.kind === "trigger");
+      await until(async () => { const entries = await all(); return saved(entries) >= 2 && entries.filter(told).length >= count; }, 60_000, "the second answer's end saved, and what is behind it on the record");
+    },
+    /** The runner goes, and another one has the run until it rests, `status`. */
+    async goes(how, status = "completed") {
+      if (how === "is lost") {
+        await at.crashRunner();
+        await at.lapse();
+      } else {
+        await at.closeRunner();
+        const next = await startInProcessRunner(at.data, { runnerTiming: LOST_TIMING });
+        t.after(() => next().catch(() => {}));
+      }
+      for (const n of [1, 2, 3, 4, 5]) at.letGo(n);
+      await rested(status);
+    },
+    /** The word each request asked for last. */
+    asked: () => at.posts().map((post) => named(post).slice("Answer to ".length, -1)),
+  };
+}
+
+const CRANE = ["Say the word crane.", "Answer to crane."];
+for (const how of ["closes", "is lost"]) {
+  for (const [what, more] of [["a message", undefined], ["a worker's news", NEWS], ["a wake", WAKE]]) test(`claude-agent: its runner ${how} with ${what} not answered: the next runner asks for that answer once, and for no other`, { timeout: 120_000 }, async (t) => {
+    const at = await answering(t);
+    await at.behind("stork", more);
+    await at.second();
+    await at.goes(how);
+    assert.deepEqual(at.asked(), ["heron", "crane", "stork", "stork"], "the cut request alone is made again");
+    assert.deepEqual(await at.page(), [...CRANE, "Say the word stork.", "Answer to stork."]);
+    await at.settled(4);
+  });
+
+  test(`claude-agent: its runner ${how} with two messages not answered: the model has each once more, and answers them`, { timeout: 120_000 }, async (t) => {
+    const at = await answering(t);
+    await at.behind("stork");
+    await at.behind("finch");
+    await at.second(2);
+    await at.goes(how);
+    assert.deepEqual(at.asked(), ["heron", "crane", "finch", "finch"]);
+    const last = JSON.stringify(at.posts().at(-1).body.messages);
+    for (const word of ["stork", "finch"]) assert.equal(last.split(`Say the word ${word}.`).length - 1, 1, `the model has "${word}" once`);
+    assert.deepEqual(await at.page(), [...CRANE, "Say the word stork.", "Say the word finch.", "Answer to finch."]);
+    await at.settled(4);
+  });
+
+  test(`claude-agent: its runner ${how} with each message answered: the next runner asks for nothing`, { timeout: 120_000 }, async (t) => {
+    const at = await answering(t);
+    await at.behind("stork");
+    const commit = RunStorage.prototype.commit;
+    const gone = Promise.withResolvers();
+    let ends = false;
+    t.mock.method(RunStorage.prototype, "commit", async function (batches, ...rest) {
+      if (ends || !JSON.stringify(batches).includes('"agentrun.end"')) return commit.call(this, batches, ...rest);
+      ends = true;
+      return gone.promise;
+    });
+    for (const n of [2, 3]) at.letGo(n);
+    await until(() => ends, 60_000, "the run's end on its way");
+    await at.goes(how);
+    gone.reject(new Error("the runner is gone"));
+    assert.deepEqual(at.asked(), ["heron", "crane", "stork"]);
+    assert.deepEqual(await at.page(), [...CRANE, "Say the word stork.", "Answer to stork."]);
+    await at.settled(3);
+  });
+
+  test(`claude-agent: its runner ${how} with a message not answered and nothing left under the cap: the run rests at its cap, and the message is answered once it is raised`, { timeout: 120_000 }, async (t) => {
+    const at = await answering(t, { cap: 0.19 });
+    await at.behind("stork");
+    await at.second();
+    await at.goes(how, "input_required");
+    assert.equal((await at.read()).pending?.kind, "budget");
+    assert.deepEqual(at.asked(), ["heron", "crane", "stork"], "nothing is asked over the cap");
+    await at.settled(3);
+    const raised = await at.api("PATCH", `/runs/${at.id}`, { max_cost_usd: 5 });
+    assert.equal(raised.status, 200, JSON.stringify(raised.body));
+    await at.rested("completed");
+    assert.deepEqual(at.asked(), ["heron", "crane", "stork", "stork"]);
+    assert.deepEqual(await at.page(), [...CRANE, "Say the word stork.", "Answer to stork."]);
+    await at.settled(4);
+  });
+}
+
 /** A first answer that calls a tool, a message sent meanwhile, and the key refused at every request after it. */
 async function waitingAfterACall(t, harness, options) {
   const at = await running(t, harness, options);
@@ -181,6 +317,10 @@ async function waitingAfterACall(t, harness, options) {
   // The program holds it before its first answer comes.
   await at.taken(crane);
   at.letGo();
+  if (options?.lost) {
+    await at.died();
+    await at.lapse();
+  }
   await at.waiting();
   assert.deepEqual((await at.read()).refused_messages ?? [], [], "nothing is named while the run waits");
   return { ...at, crane };
@@ -287,13 +427,14 @@ for (const verb of ["stop", "cancel"]) for (const first of ["answered", "refused
     await at.taken(crane);
     if (first === "refused") {
       at.letGo();
-      await until(at.died, 60_000, "the loss");
+      await at.died();
     } else {
       await at.saved("word crane");
       await at.crashRunner();
     }
     const count = at.posts().length;
     assert.equal((await at.api("POST", `/runs/${at.id}/${verb}`, {})).status, verb === "stop" ? 200 : 202);
+    await at.lapse();
     if (verb === "cancel") return at.cancelled(count, [crane]);
     await at.request(count + 1);
     await until(async () => (await at.store.runs.get(at.id)).runner === null && ["completed", "input_required"].includes((await at.read()).status), 90_000, "the message's turn");
@@ -441,43 +582,316 @@ for (const [from, what] of [
   }
 }
 
-for (const wake of [false, true]) {
-  test(`codex: a ${wake ? "wake" : "follow-up"} appears once with an answer when another runner takes over after Codex answers`, { timeout: 120_000 }, async (t) => {
-    const harnessTable = new URL("./fixtures/codex-send-table.mjs", import.meta.url).pathname;
-    const at = await running(t, "codex", { first: "answered", harnessTable });
-    const completed = () => until(async () => (await at.read()).status === "completed" && (await at.store.runs.get(at.id)).runner === null, 60_000, "the answer");
-    await at.request(1);
-    if (!wake) {
-      at.letGo();
-      await completed();
-    }
-    // The session has finished but the sender has yet to record the message or its answer.
-    const saved = Promise.withResolvers();
-    t.mock.method(boundary, "sent", async (session) => {
-      const end = await session.turnEnd();
-      await at.crashRunner();
-      saved.resolve(end);
-      throw new Error("the runner died");
-    }, { times: 1 });
-    const words = "Also say the word crane.";
-    if (wake) {
-      const origin = { kind: "trigger", source: "schedule", owner: false, trigger_id: "trg_1" };
-      await at.store.command(at.id, { kind: "steer", body: { text: words, message_id: "firing:1", origin, answers: false } });
-      await at.taken("firing:1");
-      at.letGo();
-    } else await at.say(words, KEY_ONE);
-    assert.equal((await saved.promise).status, "completed");
-    assert.equal(at.posts().length, 2);
-    assert.equal(times(at.posts()[1], words), 1);
+/** A run whose second message (a follow-up, or with `wake` the run's own wake) Codex answered, its runner lost before the
+ *  message or its answer was on the run's record. `requests`: how many there were by then. */
+async function answeredThenLost(t, { wake = false, requests = 2, before, ...options } = {}) {
+  const harnessTable = new URL("./fixtures/codex-send-table.mjs", import.meta.url).pathname;
+  const at = await running(t, "codex", { first: "answered", harnessTable, ...options });
+  const completed = () => until(async () => (await at.read()).status === "completed" && (await at.store.runs.get(at.id)).runner === null, 60_000, "the answer");
+  await at.request(1);
+  if (!wake) {
+    at.letGo();
     await completed();
-    const rows = (await at.api("GET", `/runs/${at.id}/timeline`)).body.rows;
-    assert.deepEqual(rows.filter((row) => row.text === words).map((row) => row.origin ?? row.kind), [wake ? "trigger" : "user_message"]);
-    const after = rows.slice(rows.findIndex((row) => row.text === words) + 1);
-    assert.ok(after.some((row) => row.kind === "final_answer" && row.text === "Answered."), "the message has an answer");
-    // The answer stands in the saved session alone, which is not read back: the message is asked once more.
-    assert.equal(at.posts().length, 3, "asked once more");
+  }
+  const saved = Promise.withResolvers();
+  const words = "Also say the word crane.";
+  let message;
+  t.mock.method(boundary, "sent", async (session) => {
+    const end = await session.turnEnd();
+    await before?.(at, message);
+    await at.crashRunner();
+    saved.resolve(end);
+    throw new Error("the runner died");
+  }, { times: 1 });
+  if (wake) {
+    const origin = { kind: "trigger", source: "schedule", owner: false, trigger_id: "trg_1" };
+    await at.store.command(at.id, { kind: "steer", body: { text: words, message_id: "firing:1", origin, answers: false } });
+    await at.taken("firing:1");
+    at.letGo();
+  } else message = await at.say(words, KEY_ONE);
+  assert.equal((await saved.promise).status, "completed");
+  assert.equal(at.posts().length, requests);
+  assert.equal(times(at.posts()[1], words), 1);
+  await at.lapse();
+  /** The rows from the message on, by kind and words. */
+  const rows = async () => {
+    const all = (await at.api("GET", `/runs/${at.id}/timeline`)).body.rows;
+    assert.equal(all.filter((row) => row.text === words).length, 1, "the message once");
+    return all.slice(all.findIndex((row) => row.text === words));
+  };
+  const answers = async () => (await rows()).filter((row) => row.kind === "final_answer").map((row) => row.text);
+  return { at, words, completed, rows, answers };
+}
+
+for (const wake of [false, true]) {
+  test(`codex: a ${wake ? "wake" : "follow-up"} Codex answered before its runner was lost keeps that answer, and nothing is asked again`, { timeout: 120_000 }, async (t) => {
+    const { at, words, completed, rows, answers } = await answeredThenLost(t, { wake, output: 1_000 });
+    await completed();
+    assert.deepEqual((await rows()).filter((row) => row.text === words).map((row) => row.origin ?? row.kind), [wake ? "trigger" : "user_message"]);
+    assert.deepEqual(await answers(), ["Answered."]);
+    assert.equal(at.posts().length, 2, "nothing asked again");
+    // Two answers of 1,000 tokens at $50 a million, and next to nothing for what went in.
+    assert.equal((await at.store.runs.get(at.id)).costUsd.toFixed(3), "0.100", "each answer paid for once");
   });
 }
+
+test("codex: a follow-up whose turn ran a tool keeps its answer when its runner is lost, and the tool ran once", { timeout: 120_000 }, async (t) => {
+  const { at, completed, answers } = await answeredThenLost(t, { requests: 3, reads: 2 });
+  await completed();
+  assert.equal(at.posts().length, 3, "nothing asked again");
+  assert.deepEqual(await answers(), ["Answered."]);
+  const rows = (await at.api("GET", `/runs/${at.id}/timeline`)).body.rows;
+  assert.equal(rows.filter((row) => row.kind === "tool_use").length, 1, "the tool ran once");
+});
+
+test("codex: a follow-up whose saved session has no receipt for it is asked again", { timeout: 120_000 }, async (t) => {
+  const commit = RunStorage.prototype.commit;
+  let without = 0;
+  t.mock.method(RunStorage.prototype, "commit", function (batches, ...rest) {
+    for (const { value } of batches.flat()) {
+      if (value?.kind !== "kernel.start" || value.data.name !== "journal") continue;
+      for (const [stream, { entries }] of Object.entries(value.data.input.streams)) {
+        if (!stream.startsWith("rollout:")) continue;
+        for (const entry of entries) {
+          const line = typeof entry.data === "string" ? JSON.parse(entry.data) : undefined;
+          if (line?.payload?.item?.type !== "UserMessage" || !JSON.stringify(line).includes("crane")) continue;
+          delete line.payload.item.client_id;
+          entry.data = JSON.stringify(line);
+          without += 1;
+        }
+      }
+    }
+    return commit.call(this, batches, ...rest);
+  });
+  const { at, completed, answers } = await answeredThenLost(t);
+  await completed();
+  assert.ok(without > 0, "a receipt was left out");
+  assert.equal(at.posts().length, 3, "asked again");
+  assert.equal((await answers()).at(-1), "Answered.");
+});
+
+for (const when of ["before", "after"]) test(`codex: a second runner lost ${when} it saved the answer leaves one answer, and nothing is asked again`, { timeout: 120_000 }, async (t) => {
+  const commit = RunStorage.prototype.commit;
+  let armed;
+  t.mock.method(RunStorage.prototype, "commit", async function (batches, ...rest) {
+    const mine = armed && batches.flat().some(({ value }) => value?.kind === "agentrun.message" && value.data.text === "Answered.");
+    if (!mine) return commit.call(this, batches, ...rest);
+    const { crashRunner } = armed;
+    armed = undefined;
+    if (when === "after") await commit.call(this, batches, ...rest);
+    await crashRunner();
+    throw new Error("the second runner died");
+  });
+  const { at, completed, answers } = await answeredThenLost(t, { before: (at) => { armed = at; } });
+  await until(() => armed === undefined, 60_000, "the second runner lost");
+  await completed();
+  assert.equal(at.posts().length, 2, "nothing asked again");
+  assert.deepEqual(await answers(), ["Answered."]);
+});
+
+/** A list of strings that make `key`. */
+const spelled = (n, key = KEY_ONE) => key.match(new RegExp(`.{1,${n}}`, "g"));
+const COVERED = "Answered. [redacted] done.";
+/** Answers on a run's own model key: what is said (gateway-answers.mjs textsOf), and what the run's record has of it. */
+const SAYS_KEY = {
+  "its run's model key, told one way": [[["Answered. ", ...spelled(4), " done."]], COVERED],
+  "its run's model key, told a second way": [`Answered. ${KEY_ONE} done.`, COVERED],
+  "its run's model key, told a third way": [[`Answered. ${KEY_ONE.slice(0, 12)}`, `${KEY_ONE.slice(12)} done.`], COVERED],
+  "its run's model key, told a fourth way": [[`Answered. ${KEY_ONE.slice(0, 9)}`, KEY_ONE.slice(9, 20), `${KEY_ONE.slice(20)} done.`], COVERED],
+  "no key": [["Answered. ", "All done."], "Answered. All done."],
+  "no whole key": [[["Answered. ", KEY_ONE.slice(0, 7)]], `Answered. ${KEY_ONE.slice(0, 7)}`],
+};
+/** Nothing of `keys` is in the run's record, and its answers there, on its timeline and in its result are `wanted`. */
+async function cutOfKeys(at, keys, wanted) {
+  const words = (said) => said?.replace(/\[redacted\](\s*\[redacted\])+/g, "[redacted]");
+  const entries = JSON.stringify(await runEntries(at.store, at.id, BACKGROUND_CONTEXT, {}));
+  for (const key of keys) for (const part of spelled(12, key)) assert.ok(!entries.includes(part), "nothing of the key in the record");
+  const { rows } = (await at.api("GET", `/runs/${at.id}/timeline`)).body;
+  assert.deepEqual(rows.filter((row) => row.text?.startsWith("Answered.")).map((row) => words(row.text)), wanted);
+  assert.equal(words((await at.read()).result?.final_answer), wanted.at(-1));
+}
+const restsCompleted = (at, requests = 1) => until(async () => at.posts().length >= requests && (await at.read()).status === "completed" && (await at.store.runs.get(at.id)).runner === null, 60_000, "the answer");
+
+for (const harness of ["claude-agent", "codex", "pi"]) {
+  // Pi writes each text of an answer on a line of its own.
+  for (const [what, [text, wanted]] of Object.entries(SAYS_KEY)) if (harness !== "pi" || [text].flat().length === 1) test(`${harness}: an answer with ${what}, in the record, on the timeline and in the result`, { timeout: 120_000 }, async (t) => {
+    const at = await running(t, harness, { first: "answered", text });
+    await at.request(1);
+    at.letGo();
+    await restsCompleted(at);
+    await cutOfKeys(at, wanted === COVERED ? [KEY_ONE] : [], [wanted]);
+  });
+
+  test(`${harness}: a run's model key and the one a message hands it are both cut from its record`, { timeout: 120_000 }, async (t) => {
+    const at = await running(t, harness, { first: "answered", text: [["Answered. ", ...spelled(4), " and ", ...spelled(4, KEY_TWO), " done."]] });
+    await at.request(1);
+    await at.taken(await at.say("Also say the word crane.", KEY_TWO));
+    at.letGo();
+    await until(async () => (await at.read()).status === "completed" && (await at.store.runs.get(at.id)).runner === null, 60_000, "the answer");
+    const count = (await at.api("GET", `/runs/${at.id}/timeline`)).body.rows.filter((row) => row.text?.startsWith("Answered.")).length;
+    assert.ok(count > 0, "answered");
+    await cutOfKeys(at, [KEY_ONE, KEY_TWO], Array(count).fill("Answered. [redacted] and [redacted] done."));
+  });
+
+  for (const childRuns of [undefined, {}]) test(`${harness}: the next runner goes on after an answer with its run's model key${childRuns ? ", each run in a process of its own" : ""}`, { timeout: 120_000 }, async (t) => {
+    const at = await running(t, harness, { first: "answered", text: [["Answered. ", ...spelled(4), " done."]], childRuns });
+    await at.request(1);
+    at.letGo();
+    await restsCompleted(at);
+    await at.crashRunner();
+    // This build has no release number: the next runner reads as an earlier one, and no message is taken, until its row goes.
+    await until(async () => {
+      for (const row of await at.store.runners.list()) await at.store.runners.remove(row.runner, row.incarnation);
+      return (await at.api("POST", `/runs/${at.id}/messages`, { content: "Also say the word crane.", model_key: KEY_ONE })).status === 202;
+    }, 60_000, "the message taken");
+    await restsCompleted(at, 2);
+    const asked = JSON.stringify(at.posts()[1].body);
+    for (const words of ["Remember the word heron.", "Answered. [redacted] done.", "Also say the word crane."]) assert.ok(asked.includes(words), `the next request has "${words}"`);
+    await cutOfKeys(at, [KEY_ONE], [COVERED, COVERED]);
+  });
+}
+
+/** The programs whose saved session has a finished turn's answer, by what marks that turn's end in it. */
+const TURN_OVER = { codex: "task_complete", "claude-agent": '"type":"turn"' };
+/** Whether a write ends the save of the program's session that has its turn's end. */
+const savesTurnOver = (harness) => {
+  let step;
+  return ({ value }) => {
+    if (value?.kind === "kernel.start" && value.data.name === "journal" && JSON.stringify(value.data.input.streams).includes(TURN_OVER[harness])) step = value.data.stepId;
+    return value?.kind === "kernel.end" && value.data.stepId === step;
+  };
+};
+
+/** Where the runner is lost: with the turn's end saved, before or after the answer is on the run's record, and `twice`, the second one too. */
+const LOST_AT = { log: "first", before: "second", after: "third", twice: "first and third" };
+
+for (const harness of Object.keys(TURN_OVER)) for (const [turn, points, text, of = ""] of [
+  ["first", ["log", "before", "after", "twice"]],
+  ["next", ["log", "before", "after", "twice"]],
+  ["joined", ["log", "before", "after"]],
+  // Claude Code answers a message that came while it answered in a turn of its own, right behind that one.
+  ...(harness === "claude-agent" ? [["second message's", ["log", "before", "after", "twice"]]] : []),
+  ["wake", ["log"]],
+  ["first", ["log", "before", "after"], [["Answered. ", ...spelled(4)]], ", a held value in its answer,"],
+  ["first", ["after"], [["Answered. ", KEY_ONE.slice(0, 10)]], ", the beginning of a held value in its answer,"],
+  ...(harness === "claude-agent" ? [["first", ["after"], ["Answered. ", "All done."], ", its answer in two texts,"]] : []),
+]) for (const last of points) test(`${harness}: a finished ${turn} turn${of} that a second runner takes over at the ${LOST_AT[last]} point has its answer once`, { timeout: 120_000 }, async (t) => {
+  const commit = RunStorage.prototype.commit;
+  const at = await running(t, harness, { first: "answered", output: 1_000, text: text ?? named, ...(turn === "joined" ? { reads: 1, rounds: 2 } : turn === "second message's" ? { rounds: 2 } : {}) });
+  const completed = () => until(async () => (await at.read()).status === "completed" && (await at.store.runs.get(at.id)).runner === null, 60_000, "the answer");
+  const requests = turn === "first" ? 1 : 2;
+  await at.request(1);
+  if (turn === "next") {
+    at.letGo();
+    await completed();
+  }
+  if (turn === "wake") {
+    const origin = { kind: "trigger", source: "schedule", owner: false, trigger_id: "trg_1" };
+    await at.store.command(at.id, { kind: "steer", body: { text: "Also say the word crane.", message_id: "firing:1", origin, answers: false } });
+    await at.taken("firing:1");
+  }
+  if (turn === "second message's") {
+    await at.say("Also say the word crane.", KEY_ONE);
+    await until(async () => (await entriesOf(at, at.id, ["kernel.submission"])).some((one) => one.kind === "steer"), 60_000, "the second message handed over");
+    at.letGo(1);
+    await at.request(2);
+    // The first answer's end is saved: the next one is this turn's.
+    await until(async () => {
+      const entries = await runEntries(at.store, at.id, BACKGROUND_CONTEXT, {});
+      return entries.some((one) => one.kind === "kernel.start" && one.data.name === "journal" && JSON.stringify(one.data.input).includes('"type":"turn"') && entries.some((end) => end.kind === "kernel.end" && end.data.stepId === one.data.stepId));
+    }, 60_000, "the first answer's end saved");
+  }
+  if (turn === "joined") {
+    await at.taken(await at.say("Also say the word crane."));
+    at.letGo(1);
+    await at.request(2);
+  }
+  const said = ({ value }) => value?.kind === "agentrun.message" && value.data.role === "model";
+  const losses = { log: [savesTurnOver(harness)], before: [said], after: [said], twice: [savesTurnOver(harness), said] }[last];
+  t.mock.method(RunStorage.prototype, "commit", async function (batches, ...rest) {
+    // In the turn of the last request alone.
+    if (!losses.length || at.posts().length < requests || !batches.flat().filter(losses[0]).length) return commit.call(this, batches, ...rest);
+    losses.shift();
+    if (last !== "before") await commit.call(this, batches, ...rest);
+    await at.crashRunner();
+    throw new Error("the runner died");
+  });
+  if (turn === "next") await at.say("Also say the word crane.", KEY_ONE);
+  else at.letGo(turn === "wake" ? 1 : requests);
+  for (let left = losses.length - 1; left >= 0; left--) {
+    await until(() => losses.length <= left, 60_000, "the runner lost");
+    await at.lapse();
+  }
+  await completed();
+  const { rows } = (await at.api("GET", `/runs/${at.id}/timeline`)).body;
+  const answers = rows.filter((row) => /^Answer(ed| to)/.test(row.text ?? ""));
+  // Each answer names its message.
+  const wanted = text ? [[text].flat(2).join("").replace(KEY_ONE, "[redacted]").replace(KEY_ONE.slice(0, 10), "[redacted]")] : { first: ["Answer to heron."], joined: ["Answer to crane."] }[turn] ?? ["Answer to heron.", "Answer to crane."];
+  assert.deepEqual(answers.map((row) => [row.kind, row.text]), wanted.map((answer) => ["final_answer", answer]));
+  if (turn === "wake") assert.equal(rows.filter((row) => row.text === "Also say the word crane.").length, 1, "the wake told once");
+  assert.equal((await at.read()).result?.final_answer, wanted.at(-1), "the run's own read has it");
+  assert.equal(at.posts().length, requests, "nothing asked again");
+  assert.equal((await at.store.runs.get(at.id)).costUsd.toFixed(3), (requests * 0.05).toFixed(3), "each answer paid for once");
+  await at.settled(requests);
+});
+
+for (const harness of Object.keys(TURN_OVER)) for (const turn of ["first", "next"]) test(`${harness}: a person's stop as a ${turn} turn finishes, its runner lost: the turn is stopped with no answer, paid for once, and the next message is asked once`, { timeout: 120_000 }, async (t) => {
+  const commit = RunStorage.prototype.commit;
+  const at = await running(t, harness, { first: "answered", output: 1_000 });
+  const rests = (state) => until(async () => { const run = await at.store.runs.get(at.id); return run.state === state && run.runner === null; }, 60_000, `the run at rest as ${state}`);
+  const requests = turn === "first" ? 1 : 2;
+  await at.request(1);
+  if (turn === "next") {
+    at.letGo();
+    await until(async () => (await at.read()).status === "completed" && (await at.store.runs.get(at.id)).runner === null, 60_000, "the answer");
+  }
+  let lost = false;
+  const isLast = savesTurnOver(harness);
+  t.mock.method(RunStorage.prototype, "commit", async function (batches, ...rest) {
+    if (lost || at.posts().length < requests || !batches.flat().filter(isLast).length) return commit.call(this, batches, ...rest);
+    lost = true;
+    await commit.call(this, batches, ...rest);
+    await at.crashRunner();
+    throw new Error("the runner died");
+  });
+  if (turn === "next") await at.say("Also say the word crane.", KEY_ONE);
+  else at.letGo(requests);
+  await until(() => lost, 60_000, "the runner lost");
+  assert.equal((await at.api("POST", `/runs/${at.id}/stop`, {})).status, 200);
+  await at.lapse();
+  await rests("stopped");
+  const answers = async () => (await at.api("GET", `/runs/${at.id}/timeline`)).body.rows.filter((row) => row.text?.startsWith("Answered.")).length;
+  assert.equal(await answers(), requests - 1, "the stopped turn has no answer");
+  assert.equal(at.posts().length, requests, "nothing asked again");
+  assert.equal((await at.store.runs.get(at.id)).costUsd.toFixed(3), (requests * 0.05).toFixed(3), "each request paid for once");
+  at.letGo();
+  // This build has no release number, so a runner the server did not start itself reads as an earlier one until its row goes.
+  for (const row of await at.store.runners.list()) await at.store.runners.remove(row.runner, row.incarnation);
+  await at.say("Say the word stork.", KEY_ONE);
+  await until(async () => await answers() === requests && (await at.store.runs.get(at.id)).runner === null, 60_000, "the next message's answer");
+  assert.equal(at.posts().length, requests + 1, "one request, the next message's");
+  await at.settled(requests + 1);
+});
+
+test("codex: a message that waited behind an answered follow-up is the next turn when another runner takes over", { timeout: 120_000 }, async (t) => {
+  const next = "Say the word stork.";
+  const { at, words, completed, answers } = await answeredThenLost(t, { before: (at) => at.say(next) });
+  await at.request(3);
+  await completed();
+  assert.equal(at.posts().length, 3, "one request more, the waiting message's");
+  assert.deepEqual([times(at.posts()[2], words), times(at.posts()[2], next)], [1, 1]);
+  assert.equal((await answers()).length, 2);
+});
+
+test("codex: a stop of an answered follow-up before another runner takes over is a stop, and nothing is asked", { timeout: 120_000 }, async (t) => {
+  const { at, rows } = await answeredThenLost(t, { before: async (at, message) => {
+    const { runner, epoch } = await at.store.runs.get(at.id);
+    assert.equal(await at.store.stopWaiting({ runId: at.id, runner, epoch }, message), true);
+  } });
+  await until(async () => { const run = await at.store.runs.get(at.id); return run.state === "stopped" && run.runner === null; }, 60_000, "the run at rest as stopped");
+  assert.equal(at.posts().length, 2, "nothing asked after the stop");
+  await rows();
+});
 
 test("codex: the first input and the follow-up each appear once when another runner takes over after an early stop", { timeout: 120_000 }, async (t) => {
   const loss = loseAtMessage(t, "submitted");
@@ -533,6 +947,7 @@ for (const [when, late] of [["before the runner was lost", false], ["once the ne
   await at.crashRunner();
   lost.reject(new Error("the runner died"));
   at.letGo(2);
+  await at.lapse();
   await at.request(3);
   at.letGo(3);
   await completed("the answer to the message that waited");
@@ -570,6 +985,7 @@ test("codex: a follow-up whose stop came to its row alone, with nothing behind i
   await at.crashRunner();
   lost.reject(new Error("the runner died"));
   at.letGo(2);
+  await at.lapse();
   await rested("stopped", "the run at rest as stopped");
   assert.equal(at.posts().length, 2, "nothing asked after the stop");
   const next = "Say the word stork.";
@@ -622,6 +1038,7 @@ async function stoppedFollowUp(t, next) {
   await at.crashRunner();
   lost.reject(new Error("the runner died"));
   at.letGo(2);
+  await at.lapse();
 
   const run = await until(async () => {
     const row = await at.store.runs.get(at.id);

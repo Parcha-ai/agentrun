@@ -243,27 +243,38 @@ async function slowJail(t, seconds) {
 test("computers_code: a script's time counts from the call, its engine's start in it, so a cold start still answers before the endpoint's cut, naming what it left held; a start that takes all of it says so", { skip: JAILED ? false : "needs the script jail (AGENTRUN_SCRIPT_JAIL=required): a cold start is the jailed child's" }, async (t) => {
   const timing = { answerMs: 3_000, startMs: 6_000, stepMs: 500 };
   withEnv(t, { AGENTRUN_SCRIPT_JAIL_PATH: JAILED });
+  // A pause delays both timers. What matters is which answers first when the process resumes.
+  async function beforeCut(language, code, context) {
+    const endpoint = Promise.withResolvers();
+    const timer = setTimeout(endpoint.resolve, timing.answerMs);
+    try {
+      const answer = await Promise.race([tool("computers_code").run({ code, language }, context), endpoint.promise]);
+      assert.notEqual(answer, undefined, `${language}: the script must answer before the endpoint's cut`);
+      return answer;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
   for (const language of ["js", "python"]) {
-    // The child is ready 1.5 s late; the script then starts a computer whose start never answers in time.
-    process.env.AGENTRUN_SCRIPT_JAIL_PATH = await slowJail(t, 1.5);
+    // Longer than the 300 ms margin, but leaves the script about 2.1 s to start the held call.
+    process.env.AGENTRUN_SCRIPT_JAIL_PATH = await slowJail(t, 0.6);
     const route = gated();
     const hung = recording((request) => (request.path === "/computers/held" && request.method === "POST" ? route.until(answered({ id: "run-3", state: "starting" }, 202)) : answered({})), timing);
     const code = language === "js" ? "await computers.start({ kind: 'sandbox', idempotency_key: 'cold-1' });" : "await computers.start(kind='sandbox', idempotency_key='cold-1')";
-    const began = Date.now();
-    const cut = await tool("computers_code").run({ code, language }, hung.context);
-    const took = Date.now() - began;
-    route.go();
-    await settle();
-    assert.ok(took < timing.answerMs, `${language}: answered at ${took} ms, before the endpoint's ${timing.answerMs} ms`);
+    let cut;
+    try {
+      cut = await beforeCut(language, code, hung.context);
+    } finally {
+      route.go();
+      await settle();
+    }
     assert.equal(cut.isError, true, textOf(cut));
     assert.match(textOf(cut), /ran past 2700 ms/, `${language}: ${textOf(cut)}`);
     assert.match(textOf(cut), /Still held, and billed until released: a start under idempotency_key "cold-1"/, `${language}: ${textOf(cut)}`);
 
     // Ready only after the whole of the script's time: nothing ran, in words that say why.
     process.env.AGENTRUN_SCRIPT_JAIL_PATH = await slowJail(t, 3.5);
-    const coldBegan = Date.now();
-    const cold = await tool("computers_code").run({ code: "return 1;", language }, recording(undefined, timing).context);
-    assert.ok(Date.now() - coldBegan < timing.answerMs, `${language}: the cold start answered in time`);
+    const cold = await beforeCut(language, "return 1;", recording(undefined, timing).context);
     assert.equal(cold.isError, true, textOf(cold));
     assert.match(textOf(cold), /did not start: its engine was not ready within the 2700 ms the script had \(a cold start\); nothing ran: call again/, `${language}: ${textOf(cold)}`);
   }

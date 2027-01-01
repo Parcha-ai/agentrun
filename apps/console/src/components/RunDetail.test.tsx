@@ -2,6 +2,7 @@ import { act, createElement } from "react";
 import { createRoot } from "react-dom/client";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
+import { turnPause } from "@/fixtures/turnPause";
 import { RunDetail } from "./RunDetail";
 import { messageFeatures, runFixture } from "@/fixtures";
 import type { Run } from "@/lib/v2";
@@ -62,6 +63,21 @@ describe("RunDetail, a run paused at its spend cap", () => {
   // Words with no apostrophe: the page's markup escapes one (&#x27;), and these tests read its text as written.
   const SAID = "Not sent: this run has spent $0.04 of its $0.05 cap, and the next step needs at least $0.11. Raise the cap to at least $0.16 to continue.";
   const paused: Run = { ...f.run, pending: { kind: "budget", cap_usd: 0.05, spent_usd: 0, needs_usd: 0.1024, said: SAID, at: "2026-11-04T20:08:05.127Z" } };
+  it("shows the run cap when a turn with a figure reaches the run cap first", () => {
+    const run = { ...paused, pending: { ...paused.pending, limit: "run" } } as Run;
+    const shown = renderToStaticMarkup(createElement(RunDetail, { run, agentName: "invoice-checker", messages: messageFeatures, harnessSteers: true, rows: f.page.rows, files: [], actions: { onRaiseCap: async () => { throw new Error("unexpected raise during render"); } }, onMessage: () => {} }));
+    expect(shown).toContain("Paused at its $0.05 spend cap");
+    expect(shown).toContain('aria-label="Raise the cap"');
+    expect(shown).not.toContain("It waits for your next message");
+    expect(shown).not.toContain("<textarea");
+  });
+
+  it("keeps the run cap sentence when archived", () => {
+    const shown = page({ ...paused, archived_at: "2026-11-05T09:00:00Z" }, f.page.rows);
+    expect(shown).toContain(SAID);
+    expect(shown).toContain("Paused at its $0.05 spend cap");
+  });
+
   it("shows the cap's words in the banner and offers no composer: no answer, no follow-up", () => {
     const shown = page(paused, f.page.rows);
     expect(shown).toContain("Paused at its $0.05 spend cap");
@@ -70,6 +86,50 @@ describe("RunDetail, a run paused at its spend cap", () => {
     expect(shown).not.toContain("Ask a follow-up");
     // The banner is the cap's, not a question's (the run's header keeps its status, input required).
     expect(shown).not.toContain("Asked you the question above.");
+  });
+});
+
+// A run paused at what its turn may cost waits on the next message, not on a raise, and its figures are the turn's.
+describe("RunDetail, a run paused at what its turn may cost", () => {
+  const f = runFixture("run.input_required.waiting.1");
+  const paused: Run = { ...f.run, state: "waiting", pending: { ...turnPause, suggested_cap_usd: 0.15 } };
+  const markup = (tab: "timeline" | "report", run = paused, messages = messageFeatures) =>
+    renderToStaticMarkup(createElement(RunDetail, { run, tab, agentName: "invoice-checker", messages, harnessSteers: true, rows: f.page.rows, files: [], actions: { onRaiseCap: async () => { throw new Error("no raise here"); } }, onMessage: () => {} }));
+
+  it("says so, takes a follow-up and offers no raise from the turn's figures", () => {
+    const shown = markup("timeline");
+    expect(shown).toContain("Paused at the $0.05 this turn may cost");
+    expect(shown).toContain(turnPause.said);
+    expect(shown).toContain("It waits for your next message, which goes on.");
+    expect(shown).toContain("<textarea");
+    expect(shown).not.toContain('aria-label="Raise the cap"');
+    expect(shown).not.toContain("Paused at its");
+  });
+
+  it.each([
+    ["timeline", "archived"],
+    ["report", "archived"],
+    ["timeline", "without follow-ups"],
+    ["report", "without follow-ups"],
+  ] as const)("keeps the amounts on %s without inviting a message when %s", (tab, reason) => {
+    const archived = reason === "archived";
+    const shown = archived
+      ? markup(tab, { ...paused, archived_at: "2026-11-05T09:00:00Z" })
+      : markup(tab, paused, { ...messageFeatures, follow_up: false });
+    expect(times(shown, "It is archived and takes no message.")).toBe(archived ? 1 : 0);
+    expect(shown).toContain("Paused at the $0.05 this turn may cost");
+    if (tab === "report") expect(shown).toContain("This turn has spent $0.04 of the $0.05 it may cost.");
+    expect(shown).not.toContain("<textarea");
+    expect(shown).not.toContain("It waits for your next message");
+    expect(shown).not.toContain("Send a message");
+    expect(shown).not.toContain("Not sent: this turn");
+  });
+
+  it("the report names the turn's figure and points at the box below", () => {
+    const shown = markup("report");
+    expect(shown).toContain(turnPause.said);
+    expect(shown).toContain("This turn has spent $0.04 of the $0.05 it may cost. Send a message below to go on.");
+    expect(shown).not.toContain("Raise the cap above");
   });
 });
 
@@ -372,6 +432,178 @@ describe("RunDetail, a run that spends only its caller's model keys", () => {
       expect(box()).toBeNull();
       expect(times(host.textContent ?? "", ONLY_BY_KEY)).toBe(1);
     } finally { act(() => root.unmount()); host.remove(); }
+  });
+
+  // A page somebody writes on, shown again and again as its run is read anew.
+  const writing = (body: (page: {
+    show: (run: Run, more?: object) => void; box: () => HTMLTextAreaElement | null; send: () => HTMLButtonElement | undefined;
+    write: (text: string) => void; enter: () => void; tab: (name: string) => void; said: () => string; sent: string[];
+  }) => void) => {
+    (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+    const host = document.body.appendChild(document.createElement("div")), root = createRoot(host);
+    const sent: string[] = [];
+    const box = () => host.querySelector<HTMLTextAreaElement>("#composer");
+    const button = (name: string) => [...host.querySelectorAll("button")].find((b) => b.textContent?.trim() === name);
+    try {
+      body({
+        sent, box,
+        show: (run, more = {}) => act(() => root.render(createElement(RunDetail, { run, agentName: "invoice-checker", messages: messageFeatures, harnessSteers: true, rows: [], files: [], actions: {}, onMessage: (text: string) => { sent.push(text); }, ...more }))),
+        send: () => button("Send"),
+        write: (text) => act(() => {
+          Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(box(), text);
+          box()!.dispatchEvent(new Event("input", { bubbles: true }));
+        }),
+        enter: () => act(() => { box()!.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true })); }),
+        tab: (name) => act(() => { [...host.querySelectorAll<HTMLElement>('[role="tab"]')].find((t) => t.textContent?.startsWith(name))!.click(); }),
+        said: () => host.textContent ?? "",
+      });
+    } finally { act(() => root.unmount()); host.remove(); }
+  };
+  const atWork = { ...completed, status: "working", state: "working", ended_at: null } as Run;
+  const NO_MORE = "This run takes no more messages.";
+  const RAISE = "It takes a message again once its cap is raised.";
+  const NOT_NOW = "It takes no message now.";
+  const WRITTEN = "Also check the March invoice.";
+  const failed = { ...completed, status: "failed", error: runFixture("run.failed.idle.3").run.error } as Run;
+  const cancelled = { ...completed, status: "cancelled" } as Run;
+  const atCap = { ...atWork, status: "input_required", state: "idle", pending: { kind: "budget", cap_usd: 1, spent_usd: 1, at: "2026-11-04T20:08:05Z" } } as Run;
+
+  it.each([["fails", failed], ["is cancelled", cancelled]])("keeps what was written when the run %s, to read and not to send", (_, ended) => {
+    writing(({ show, box, send, write, enter, said, sent }) => {
+      show(atWork);
+      write(WRITTEN);
+      show(ended);
+      expect([box()?.value, box()?.readOnly, send()]).toEqual([WRITTEN, true, undefined]);
+      expect(times(said(), NO_MORE)).toBe(1);
+      enter();
+      expect(sent).toEqual([]);
+    });
+  });
+
+  it.each(["turn", "run"] as const)("explains a read-only draft at the %s limit without follow-ups", (limit) => {
+    writing(({ show, box, write, said, tab }) => {
+      show(atWork);
+      write(WRITTEN);
+      show({ ...atCap, state: "waiting", pending: limit === "turn" ? turnPause : { ...atCap.pending, limit } } as Run, { messages: { ...messageFeatures, follow_up: false } });
+      tab("Report");
+      expect(box()?.readOnly).toBe(true);
+      expect(times(said(), limit === "turn" ? NOT_NOW : RAISE)).toBe(1);
+      expect(said()).not.toContain(limit === "turn" ? RAISE : NOT_NOW);
+      expect(said()).not.toContain("It waits for your next message");
+      expect(said()).not.toContain("Send a message below");
+    });
+  });
+
+  it("keeps what was written when the run pauses at its cap, and sends it with one press once the cap is raised", () => {
+    writing(({ show, box, send, write, enter, said, sent }) => {
+      show(atWork);
+      write(WRITTEN);
+      show(atCap);
+      expect([box()?.value, box()?.readOnly, send()]).toEqual([WRITTEN, true, undefined]);
+      expect(times(said(), RAISE)).toBe(1);
+      expect(said()).not.toContain(NO_MORE);
+      enter();
+      expect(sent).toEqual([]);
+      show(atWork);
+      expect(said()).not.toContain(RAISE);
+      act(() => send()!.click());
+      expect(sent).toEqual([WRITTEN]);
+    });
+  });
+
+  it("keeps what was written when the run fails with a wake to come, and sends it once it is at work again", () => {
+    writing(({ show, box, send, write, said, sent }) => {
+      const wakes = { ...failed, wake: WAKE };
+      show(atWork);
+      write(WRITTEN);
+      show(wakes);
+      expect([box()?.value, box()?.readOnly, send()]).toEqual([WRITTEN, true, undefined]);
+      expect(times(said(), NOT_NOW)).toBe(1);
+      expect(said()).not.toContain(NO_MORE);
+      // Archived, it is served without its wake.
+      show({ ...failed, archived_at: "2026-11-05T09:00:00Z" });
+      expect(times(said(), ARCHIVED)).toBe(1);
+      expect(said()).not.toContain(NOT_NOW);
+      expect(said()).not.toContain(NO_MORE);
+      show(atWork);
+      act(() => send()!.click());
+      expect(sent).toEqual([WRITTEN]);
+    });
+  });
+
+  it("says an archived run paused at its cap is archived, under what was written", () => {
+    writing(({ show, box, write, said }) => {
+      show(atWork);
+      write(WRITTEN);
+      show({ ...atCap, archived_at: "2026-11-05T09:00:00Z" });
+      expect(box()?.value).toBe(WRITTEN);
+      expect(times(said(), ARCHIVED)).toBe(1);
+      expect(said()).not.toContain(RAISE);
+    });
+  });
+
+  it.each([
+    ["is paused", { status: "paused" }, NOT_NOW],
+    ["completes", { status: "completed", state: "idle" }, NO_MORE],
+  ])("keeps what was written when a workflow run %s", (_, over, sentence) => {
+    const workflow = { ...atWork, kind: "workflow" } as Run, more = { messages: { ...messageFeatures, steer_workflow_runs: true } };
+    writing(({ show, box, send, write, said }) => {
+      show(workflow, more);
+      write(WRITTEN);
+      show({ ...workflow, ...over } as Run, more);
+      expect([box()?.value, box()?.readOnly, send()]).toEqual([WRITTEN, true, undefined]);
+      expect(times(said(), sentence)).toBe(1);
+    });
+  });
+
+  it("asks nobody to send again under a box that takes nothing", () => {
+    writing(({ show, box, send, write, said }) => {
+      show(atWork);
+      write(WRITTEN);
+      show({ ...atWork, status: "input_required", state: "waiting", pending: { kind: "question", question: "Which year?", asked_at: "2026-11-04T20:08:05Z" } } as Run);
+      act(() => send()!.click());
+      expect(said()).toContain("Send again if your words still fit.");
+      show(failed);
+      expect(box()?.value).toBe(WRITTEN);
+      expect(said()).not.toContain("Send again");
+    });
+  });
+
+  it.each([["a worker is open beside it", { opened: true }, {}], ["it asks a question", { opened: false }, { status: "input_required", state: "waiting", pending: { kind: "question", question: "Which year?", asked_at: "2026-11-04T20:08:05Z" } }]])(
+    "keeps a lead's text over the Team tab, where nothing of it shows, while %s", (_, team, over) => {
+      writing(({ show, box, write, tab, said }) => {
+        const lead = { ...atWork, ...over } as Run, more = { tab: "timeline", team: { workers: 1, open: true, view: null, ...team } };
+        show(lead, more);
+        write(WRITTEN);
+        tab("Team");
+        expect(box() === null || box()!.closest("[hidden]") !== null).toBe(true);
+        expect(said()).not.toContain(NO_MORE);
+        tab("Timeline");
+        expect([box()?.value, box()?.readOnly, box()?.closest("[hidden]")]).toEqual([WRITTEN, false, null]);
+      });
+    });
+
+  it.each([["fails", failed], ["is cancelled", cancelled], ["pauses at its cap", atCap]])("shows no box and no sentence where nothing was written and the run %s", (_, ended) => {
+    writing(({ show, box, write, said }) => {
+      show(atWork);
+      write("  ");
+      write("");
+      show(ended);
+      expect(box()).toBeNull();
+      for (const sentence of [NO_MORE, RAISE, NOT_NOW]) expect(said()).not.toContain(sentence);
+    });
+  });
+
+  it("begins another run's page with an empty box", () => {
+    writing(({ show, box, write }) => {
+      show(atWork);
+      write(WRITTEN);
+      show({ ...atWork, run_id: "another-run" });
+      expect(box()?.value).toBe("");
+      write(WRITTEN);
+      show({ ...failed, run_id: "a-third-run" });
+      expect(box()).toBeNull();
+    });
   });
 
   it("says it beside the wake a resting run sleeps for", () => {

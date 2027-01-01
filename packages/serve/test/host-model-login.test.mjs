@@ -25,7 +25,7 @@ import { writeHeapSnapshot } from "node:v8";
 import { raw } from "./store-target.mjs";
 import { endsWith } from "./fixtures/endings.mjs";
 import { absent, filesText, keepingHelper, relayed, spellings, standInHelper, storeText, withEnv } from "./host-login-support.mjs";
-import { agent, client, follow, linkHarnesses, startInProcessRunner, whenFree } from "./support.mjs";
+import { agent, client, FAST_BEATS, follow, linkHarnesses, startInProcessRunner, whenFree } from "./support.mjs";
 import { ofType, receiver } from "./webhook-support.mjs";
 
 const envelope = await import("../dist/model-login-envelope.js");
@@ -40,6 +40,15 @@ const marker = (what) => `not-a-secret-model-login-${what}-${randomBytes(6).toSt
 const accessOf = (connection) => modelAccessOf({ kind: "host_login", provider: "claude", connection_id: connection, generation: 5 });
 const snakeBinding = (b) => ({ eventId: b.event_id, runId: b.run_id, epoch: b.epoch, turn: b.turn, provider: b.provider, connectionId: b.connection_id, generation: b.generation, workerPublicKey: b.worker_public_key, expiresAt: b.expires_at });
 const later = () => new Date(Date.now() + 3_600_000).toISOString();
+
+/** `follow` for a case that reads how the run ended, not its pages on the way: the run is read every 100 ms until its
+ *  status is one of `ends`, so its end is seen without the rest of the second a waiting page may take to serve it. A run
+ *  that reaches none of them by the deadline fails in follow's words. */
+async function followEnd(api, runId, ends, { deadlineMs }) {
+  const end = Date.now() + deadlineMs;
+  while (Date.now() < end && !ends.includes((await api("GET", `/runs/${runId}`)).body?.status)) await new Promise((resolve) => setTimeout(resolve, 100));
+  return follow(api, runId, ends, { deadlineMs: Math.max(0, end - Date.now()) });
+}
 
 /** A claimed run whose launch names `connection`, in the relay's store: the server asks the host for no other. `before`:
  *  how many claims held it and let it go first. Its claim, on `turn`. */
@@ -348,7 +357,7 @@ test("a host login reaches the local Messages fake through the pinned CLI and re
     testModelLoginBaseUrl: fake.url,
   } });
   endsWith(t, () => close());
-  await follow(api, runId, ["completed", "failed"], { deadlineMs: 180_000 });
+  await followEnd(api, runId, ["completed", "failed"], { deadlineMs: 180_000 });
   const view = (await api("GET", `/runs/${runId}`)).body;
   assert.equal(view.status, "completed", JSON.stringify(view.error));
   assert.ok(host.asks.some(ask => ask.verified && ask.answered === "sealed A"));
@@ -396,7 +405,7 @@ test("a server with no runner of its own takes a start with model_access while i
   const close = await startInProcessRunner(data, { ownData: runnerData, childRuns: { isolation: { kind: "uid", helper: standInHelper(dir), first: 0, slots: 1 }, testModelLoginBaseUrl: fake.url } });
   endsWith(t, () => close());
   const runId = await start();
-  await follow(api, runId, ["completed", "failed"], { deadlineMs: 180_000 });
+  await followEnd(api, runId, ["completed", "failed"], { deadlineMs: 180_000 });
   const view = (await api("GET", `/runs/${runId}`)).body;
   assert.equal(view.status, "completed", JSON.stringify(view.error));
   assert.equal(host.asks[0].answered, "sealed A");
@@ -411,7 +420,7 @@ test("a runner that runs its runs as one user, there only after the start was ta
   for (const folder of [data, runnerData]) await linkHarnesses(folder, { codex: false });
   const close = await startInProcessRunner(data, { ownData: runnerData, childRuns: { isolation: { kind: "process", why: "a test's runner" } } });
   endsWith(t, () => close());
-  await follow(api, runId, ["completed", "failed"], { deadlineMs: 60_000 });
+  await followEnd(api, runId, ["completed", "failed"], { deadlineMs: 60_000 });
   const view = (await api("GET", `/runs/${runId}`)).body;
   assert.equal(view.status, "failed", JSON.stringify(view));
   assert.match(JSON.stringify(view.error), /a user of its own/);
@@ -442,7 +451,8 @@ async function refusedRun(t, connection, refuses, { status = 401, type = "authen
   endsWith(t, () => { gate.closeAllConnections(); gate.close(); });
   for (const folder of [run.data, run.runnerData]) await linkHarnesses(folder, { codex: false });
   const startRunner = async () => {
-    const close = await startInProcessRunner(run.data, { ownData: run.runnerData, childRuns: {
+    // FAST_BEATS: a message sent to the run is claimed within a tenth of a second, not at the next whole one.
+    const close = await startInProcessRunner(run.data, { ownData: run.runnerData, runnerTiming: FAST_BEATS, childRuns: {
       isolation: { kind: "uid", helper, first: 0, slots: 1 },
       testModelLoginBaseUrl: `http://127.0.0.1:${gate.address().port}`,
     } });
@@ -451,7 +461,7 @@ async function refusedRun(t, connection, refuses, { status = 401, type = "authen
   };
   const stopRunner = await startRunner();
   const settled = async () => {
-    await follow(run.api, run.runId, ["completed", "failed", "input_required"], { deadlineMs: 100_000 });
+    await followEnd(run.api, run.runId, ["completed", "failed", "input_required"], { deadlineMs: 100_000 });
     return (await run.api("GET", `/runs/${run.runId}`)).body;
   };
   /** The run as its next turn ends, once `content` was sent it. */
@@ -539,7 +549,7 @@ for (const [where, set, kept] of [["under AGENTRUN_LOGIN_EGRESS=required", { AGE
   assert.equal(heard, 0, "its own way to a loopback address is refused");
   assert.equal(host.asks[0].answered, "sealed A", "it holds the token its host gave");
   assert.ok((await api("POST", `/runs/${runId}/cancel`)).status < 300);
-  await follow(api, runId, ["completed", "failed", "canceled", "cancelled", "stopped"], { deadlineMs: 60_000 });
+  await followEnd(api, runId, ["completed", "failed", "canceled", "cancelled", "stopped"], { deadlineMs: 60_000 });
 });
 
 for (const [what, status, type, code] of [
@@ -826,7 +836,7 @@ for (const [what, stop, code, generation] of [
   assert.deepEqual(run.reached, reached, "its own way to a loopback address is refused");
   assert.deepEqual([...new Set(run.host.asks.slice(asked).map(({ ask }) => ask.generation))], [generation ?? 5]);
   assert.ok((await run.api("POST", `/runs/${run.runId}/cancel`)).status < 300);
-  await follow(run.api, run.runId, ["completed", "failed", "canceled", "cancelled", "stopped"], { deadlineMs: 60_000 });
+  await followEnd(run.api, run.runId, ["completed", "failed", "canceled", "cancelled", "stopped"], { deadlineMs: 60_000 });
 });
 
 test("a run's cap holds the key it moved to: the turn its login ran took none of it, and one the key can't pay for waits for a raise", { timeout: 300_000, skip: noPinnedCli }, async (t) => {
@@ -1175,7 +1185,7 @@ async function scriptedRun(t) {
   for (const folder of [data, runnerData]) await linkHarnesses(folder, { codex: false });
   const close = await startInProcessRunner(data, { ownData: runnerData, childRuns: { isolation: { kind: "uid", helper: standInHelper(dir), first: 0, slots: 1 }, testModelLoginBaseUrl: fake.url } });
   endsWith(t, () => close());
-  await follow(api, runId, ["completed", "failed"], { deadlineMs: 180_000 });
+  await followEnd(api, runId, ["completed", "failed"], { deadlineMs: 180_000 });
   const view = (await api("GET", `/runs/${runId}`)).body;
   assert.equal(view.status, "completed", JSON.stringify(view.error));
   assert.ok(host.asks.some((ask) => ask.answered === "sealed A"), "positive control: the run held its host's token");

@@ -51,6 +51,8 @@ Delete an agent another system owns, or purge an archived agent made here.
 
 Route: `DELETE /agents/{agent_id}`.
 
+- `--copies delete` (string, one of these): `delete`: the copies an import made of the deleted runs' folders on other disks are deleted too. Left out, a run with such a copy is `409 run_has_copies`, the run in `details.runs`.
+
 ### `agentrun agents delete-agent-archil AGENT_ID`
 
 Remove an agent's own Archil disk, and everything on it.
@@ -1377,6 +1379,7 @@ End the run.
 Route: `POST /runs/{run_id}/cancel`.
 
 - `--last-message-id STRING` (string): The id of the newest message you know the run holds, or `none` when it has taken no message since its start. When the run holds a newer one, nothing is sent to it: `412 precondition_failed` with `details.reason` `newer_message` and `details.last_message_id`. So a request that arrives late never ends a turn you have not seen.
+- `--at-once` (boolean): Set `true` to release the sandbox immediately, including after the run ends. With `features.cancel_at_once` enabled, a plain cancel lets a runner finish saving files for up to ten minutes. Only the server's own token sent without a caller can request immediate release. Other callers receive `403 forbidden`.
 - `--idempotency-key STRING` (string): Makes a create safe to retry. The same key and body within `limits.idempotency_ttl_s` replays the first answer with `Idempotent-Replayed: true`; another body is `409 idempotency_mismatch`; a retry while the first is in flight is `409 idempotency_in_progress`. Keys are scoped to the credential's account and the route.
 
 ### `agentrun runs changes RUN_ID`
@@ -1456,6 +1459,8 @@ Route: `POST /runs/{run_id}/computer/viewer`.
 Purge a run's content and keep its cost.
 
 Route: `DELETE /runs/{run_id}`.
+
+- `--copies delete` (string, one of these): `delete`: the copies an import made of the deleted runs' folders on other disks are deleted too. Left out, a run with such a copy is `409 run_has_copies`, the run in `details.runs`.
 
 ### `agentrun runs end-kept-computer RUN_ID`
 
@@ -1564,6 +1569,7 @@ Route: `POST /runs/{run_id}/messages`.
 - `--content STRING` (string): At most `limits.max_message_chars`. Not only whitespace.
 - `--time-zone STRING` (string): The IANA time zone of the person who writes (`America/New_York`). Where the agent would take another day for theirs as it gets the words, it reads them with one sentence after them that names the day they were written on; so it does where that day is another than the one of the words before. Only the day is kept with the run, never the zone, and the sentence is in no timeline row. The day is reckoned as the request arrives, however long the words then wait. A zone this server does not know is passed over, and so is one on a trigger's firing and on a run whose first message no agent reads (a workflow, a pane, a media program). Not part of what an Idempotency-Key compares: a repeat that names another zone is the same request. Send it only where `features.messages.time_zone` is true.
 - `--max-cost-usd NUMBER` (number): The cap of the turn the message opens, for the whole run, written with the message and in force before that turn's first request. Today only a lower one is accepted. Only on a message to a run that is input_required, idle, with `pending.kind` stopped or model_key_spent (409 `not_continuable` otherwise, or when the run moved on meanwhile). 422, nothing written, the message included: not below the run's cap (raise it with PATCH), below what it spent, a spend that is not final yet (a bound, an unknown or unpriced cost, a call still held), a run started with `limits` or with no cap. From then on every PATCH of the run's cap sends `after_message_id`.
+- `--max-turn-cost-usd NUMBER` (number): What the turn this message opens may cost at most, in USD, beside the run's cap (`max_cost_usd`): each step goes out only if it fits both. It counts what the run's cost counts, from this message on: model requests, decisions, priced tool calls, computer time and sub-agents. End-of-turn learning does not pause the turn at its limit, but its cost counts against that limit if the run later opens a turn on its own. Runs this run started as workers have caps of their own and are not counted. At the figure the run waits (`pending.kind` budget, `limit` turn), and the next message goes on. With `answers` it counts from the answer. Turns the run opens by itself (a wake of its own, an ended background command, a worker's news) count to the last figure given. A message without one clears it: the run's cap alone holds. It never raises the cap: a figure above what the cap leaves changes nothing. 422, nothing written: on a run whose turn is at work, a workflow run, a run with no cap, and a run whose spend a budget of its own holds. 503 `unavailable`, retryable, while a runner of an earlier release is there (`features.messages.turn_cost` false).
 - `--after-message-id STRING` (string): What the sender last read as the run's `after_message_id`: a run that has taken a message since is 409 `raise_superseded`, nothing written, so a message written for one stop never applies to a later one. Null: no message yet. Absent: not checked. A repeat of an accepted message (the same Idempotency-Key and body) is answered as the first time.
 - `--question-asked-at STRING` (string): The `asked_at` of the question this message answers, as the run's `pending` (kind `question`, or `stopped` with `pause`) read it: the message is sent only as that answer. While the run waits on another question, or on none (answered meanwhile, by this route or on its page, or it went on), it is 412 `precondition_failed` with `details.reason` `question_not_pending` and `details.question_asked_at` the question it waits on now (null for none), and nothing is written. Checked in the same turn as the message's write on this server, so two answers to one question sent to it at once write one. A client that answers a form for the question sends it, so its answer never lands as a steer or a follow-up. 422 `input_invalid` at `question_asked_at` for a value that is not a non-empty string, or beside `trigger_firing`.
 - `--follow-up-after STRING` (string): With an Idempotency-Key and expect_mode follow_up, reopen only this completed_turn. Never deliver to a later turn.
@@ -1596,6 +1602,7 @@ Raise a run's spend cap.
 Route: `PATCH /runs/{run_id}`.
 
 - `--after-message-id STRING` (string): What the caller last read as the run's `after_message_id`. A run that has taken a message since: 409 `raise_superseded`, nothing written. Once a message lowered the run's cap (MessageCreate `max_cost_usd`), a raise must send it.
+- `--max-turn-cost-usd NUMBER` (number): Only on a run that waits at its cap or at a turn's figure (422 otherwise): the turn the raise opens may cost this at most, as MessageCreate's `max_turn_cost_usd`. End-of-turn learning does not pause the turn at its limit, but its cost counts against that limit if the run later opens a turn on its own. A raise without a new figure keeps the turn limit and its spend. At that limit, including a tie with the cap, the run waits for a message or a raise with a new figure. Beside a raise of the cap, never in its place.
 - `--ceiling-usd NUMBER` (number): Send with a cap raise only (422 without one). The ceiling must cover the new cap (422 `invalid` otherwise). A pane started with a ceiling keeps it if omitted. The host can lower it on a raise, but neither `max_cost_usd` nor `ceiling_usd` may exceed the existing ceiling (422). If another raise wins a concurrent write, read the pane and retry (412). Other runs use the new ceiling for wrap-up, or just the raised cap if omitted.
 - `--max-cost-usd NUMBER` (number): The new cap, above the run's current cap. Required without `limits`; beside them, their new sum (422 `invalid` otherwise). A run started with budgets takes no cap alone (422 `not_allowed`: send `limits`).
 - `--body JSON|@FILE|-` (application/json, required): The whole body: inline, from a file or from stdin. The flags above win over a JSON body's fields.
@@ -1692,6 +1699,7 @@ End the current turn; a TUI pane's run ends for good.
 Route: `POST /runs/{run_id}/stop`.
 
 - `--last-message-id STRING` (string): The id of the newest message you know the run holds, or `none` when it has taken no message since its start. When the run holds a newer one, nothing is sent to it: `412 precondition_failed` with `details.reason` `newer_message` and `details.last_message_id`. So a request that arrives late never ends a turn you have not seen.
+- `--by-host` (boolean): The launch hook's host pauses the run, and no person stopped it: the wakes the run set stay, and the host is asked of each as it comes due. Read only from a server token with no `AgentRun-Caller`, on a server whose `features.host_stop` is true; without effect otherwise. A stop without it ends them.
 - `--pause question` (string, one of these): For the server's host alone (a server token that names no caller, `403` otherwise): the turn ends and the run waits for this, one of the capabilities' `runs.host_pause`, any other `422` with nothing stopped. Its wakes stand and its workers work on. `pending` kind `stopped` names it with the question, until the answer starts the run's next turn or somebody stops the run. A run that waits at no question, or whose turns have budgets of their own, is left as it is: `stopped` false.
 - `--idempotency-key STRING` (string): Makes a create safe to retry. The same key and body within `limits.idempotency_ttl_s` replays the first answer with `Idempotent-Replayed: true`; another body is `409 idempotency_mismatch`; a retry while the first is in flight is `409 idempotency_in_progress`. Keys are scoped to the credential's account and the route.
 

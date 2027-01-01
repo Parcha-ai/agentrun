@@ -33,7 +33,7 @@ const read = async (disk, signal) => {
 };
 
 /** A gateway over HTTP/1. `answer(n, { first, response, seen })` answers the n-th read of the file, from 1. */
-async function gateway(t, answer) {
+async function gateway(t, answer, singleStreamAttempt = false) {
   const seen = [];
   const server = createServer((request, response) => {
     if (request.url === `/api/disks/${DISK}`) {
@@ -55,8 +55,15 @@ async function gateway(t, answer) {
     await new Promise((resolve) => server.close(resolve));
   });
   const base = `http://127.0.0.1:${server.address().port}`;
-  return { seen, disk: archilDisk({ disk: DISK, region: "aws-us-east-1", key: () => "loopback-dummy", baseUrl: base, s3BaseUrl: `${base}/` }) };
+  return { seen, disk: archilDisk({ singleStreamAttempt, disk: DISK, region: "aws-us-east-1", key: () => "loopback-dummy", baseUrl: base, s3BaseUrl: `${base}/` }) };
 }
+
+test("a preview asks for the first byte of a link once", async (t) => {
+  const { disk, seen } = await gateway(t, (_, { response }) => response.writeHead(501).end(), true);
+  const folder = archilWorkspace(disk, ROOT).syncStore();
+  await assert.rejects(folder.read(PATH, 1)[Symbol.asyncIterator]().next(), error => error.cause?.status === 501);
+  assert.equal(seen.length, 1);
+});
 
 /** The file from `first`, as a 206 with `etag` (null: none); with `cut`, `cut` bytes of it and then the socket closed. */
 function part(response, first, { etag = V1, cut, body = BODY, total = SIZE, modified } = {}) {
@@ -260,6 +267,12 @@ test("a file that is not there, or that is refused, is asked for once, at the st
     await assert.rejects(read(later.disk), { status });
     assert.equal(later.seen.length, 2);
   }
+});
+
+test("a link (501) is asked for once", async (t) => {
+  const { disk, seen } = await gateway(t, (n, { response }) => { response.writeHead(501); response.end(); });
+  await assert.rejects(disk.getRange(`${ROOT}/${PATH}`, "bytes=0-0"), (error) => error.status === 501);
+  assert.equal(seen.length, 1);
 });
 
 test("a stopped run ends the read at once, in a pause between tries and while it waits for a reply, through every store a claim wraps", { timeout: 20_000 }, async (t) => {

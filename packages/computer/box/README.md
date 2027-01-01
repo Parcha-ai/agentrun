@@ -8,7 +8,7 @@ The image includes no GitHub account or credentials.
 
 ### Experimental shared disks
 
-Daytona and Groundbox accept the provider option `sharedMount: true` on amd64 with exec. It is off by default.
+Archil, Daytona and Groundbox accept the provider option `sharedMount: true` on amd64 with exec. It is off by default.
 It does not enable exclusive folder mounts. Modal, E2B and dial connections do not offer it.
 The image keeps the folder client at `/usr/bin/archil`. The separate 1.2.0 client runs with upgrades disabled.
 Only the amd64 package has a pinned checksum, so arm64 keeps the folder client alone.

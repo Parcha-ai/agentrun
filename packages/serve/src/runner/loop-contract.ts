@@ -2,6 +2,7 @@
 // claims, renews, delivers command rows and releases; the loop runs the harness on the run's journal. B2's loop.ts
 // implements `Loop` for pi and the CLI adapters; the runner knows nothing about harnesses.
 
+import type { CapCut } from "@parcha/agentrun-kernel";
 import { RECOVER_MS, recoveriesInFlight } from "@parcha/agentrun-computer";
 import { money } from "@parcha/agentrun-kernel/kernel/cap";
 import { refusedText } from "../refusal-words.js";
@@ -33,7 +34,7 @@ export const cutNote = (tokens?: number): string =>
 
 /** Why a run ends failed when the answer it would end on was cut at the output its cap limited it to (a CLI's turn_end
  *  capCut): the cap stopped it, not the model, so the words name the cap and the least cap that lets it finish. */
-export const cutByCap = (cut: { capUsd: number; raiseToUsd: number }, tokens?: number): string =>
+export const cutByCap = (cut: CapCut, tokens?: number): string =>
   `the run's ${money(cut.capUsd)} cap stopped the model${tokens !== undefined && Number.isSafeInteger(tokens) && tokens > 0 ? ` at ${tokens} tokens` : ""} before it finished its answer: raise the cap to at least $${cut.raiseToUsd.toFixed(2)} to let it finish`;
 
 /** That the answer a run would end on was cut at the output its cap limited it to (loop.ts cutOf `cap`), read from the
@@ -159,8 +160,8 @@ export type LoopEnd =
 
 export type StopReason =
   /** A stop or cancel row: the loop stages that row's take in the commit that ends the run as stopped (`cancel`: a cancel
-   *  row, whose end says so, in main's words). */
-  | { readonly kind: "command"; readonly commandId: number; readonly cancel?: true }
+   *  row, whose end says so, in main's words; `notByPerson`: a stop the run's host or its lead sent). */
+  | { readonly kind: "command"; readonly commandId: number; readonly cancel?: true; readonly notByPerson?: true }
   /** The runner could not renew before the claim ran out (or was fenced): the loop must write nothing more. */
   | { readonly kind: "claim-lost" }
   /** The runner is closing: the loop stops where it can resume, and the run is released to another runner. */
@@ -435,12 +436,19 @@ export interface LoopDeps {
    *  another daemon than this runner's (ComputerForClaimDeps.passOn). A stop or cancel already sent ends the run first.
    *  False, with nothing done, for a run a runner of this build passed on before: its computer's refusal then stands. */
   passOn?: () => Promise<boolean>;
+  /** Hands the run back to ask for its computer again after a wait, its turn going on then: told at the run's first call of
+   *  a computer its provider refused for the moment, with nothing sent to it (ComputerForClaimDeps.waitForComputer). A stop
+   *  or cancel already sent ends the run first. False, with nothing done, once the turn's tries are used up. */
+  waitForComputer?: () => Promise<boolean>;
   /** Whether the run is handed back for its runner's close (runner.ts closesUnder): the runner closes, or begins to within
    *  RUN_GONE_CLOSE_WAIT_MS, and the claim is neither lost nor stopped by any stop but the shutdown's, before that wait or
    *  in it; if so it is marked stopped for the shutdown, so its release cuts it drain. Asked by a loop whose CLI ended or
    *  failed with nobody stopping it (a pane's, a hosted run's): a machine's stop may signal that CLI and its runner at
    *  once, and the CLI's end be heard first. Absent: no. */
   closesUnder?: () => Promise<boolean>;
+  /** Whether the runner closes, or begins to within RUN_GONE_CLOSE_WAIT_MS: closesUnder's question with nothing marked,
+   *  for the words of a call its agent left. Absent: no. */
+  closing?: () => Promise<boolean>;
   /** The incarnation of the runner's word in the store (runner/presence.ts), the claim's runner being the claim's own
    *  `runner`: a park that keeps a computer only this runner can reach again pins it to both (workspace/computer-kept.ts
    *  pinnedOf), so the claim rule gives the run back to this runner while it is there. Absent: nothing is pinned. */

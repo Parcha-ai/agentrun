@@ -236,9 +236,12 @@ export function createClient({ fetch: f = globalThis.fetch.bind(globalThis), bas
       if (cursor) q.set("cursor", cursor);
       return call<import("./v2").FactoryRunPage>("GET", `/runs?${q}`, { signal }).then(allAsAsking);
     },
-    /** The runs that need a person, newest start first, failures of any age among them (lib/needs `readNeeded`). */
-    listRunsNeedingPerson: (cursor?: string | null) => {
+    /** The runs that need a person, newest start first, without the failed runs that ended before `failedSince`: the same
+     *  instant with each page, since the cursor belongs to it. Without it, or from a server that doesn't know the parameter,
+     *  failures of any age are among them (lib/needs `readNeeded`). */
+    listRunsNeedingPerson: (cursor?: string | null, failedSince?: string) => {
       const q = new URLSearchParams({ scope: "needs_person", limit: "100" });
+      if (failedSince) q.set("failed_since", failedSince);
       if (cursor) q.set("cursor", cursor);
       return call<import("./needs").NeedsPage>("GET", `/runs?${q}`).then(allAsAsking);
     },

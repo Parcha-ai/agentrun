@@ -44,6 +44,7 @@ import { sandboxSpawn } from './spawn.js';
 import { MCP_OUTPUT_TOKENS, toolServer } from './host/tool-server.js';
 import { AGENT_TOOLS, AGENT_TOOLS_WERE, Children, type HarnessSubagents } from './children.js';
 import { answerCutAgents, answeredCalls, releasedSearches, resumeDanglingCalls, danglingSearches, resumeDanglingSearches, searchKey, WEB_SEARCH } from './resume.js';
+import type { SentInto } from './sent-into.js';
 import { BARRIER_MS, JournalSessionStore, toolUseIds, type BarrierTimers } from './store.js';
 import { MCP_SERVER, SYNTHETIC_MODEL, TranscriptBuilder, type TurnEnd } from './transcript.js';
 import { EDIT_HUNKS_META, NOTE, RUNNER_ID, type AttachTap } from './attach.js';
@@ -160,6 +161,9 @@ export type ClaudeBuiltins = boolean | readonly string[] | { readonly type: 'pre
 export interface ClaudeCodeHarnessOptions {
   /** What the host has to say to the model with the session's next message (SessionIO.hostNotes). */
   hostNotes?: HostNotes;
+  /** The messages sent into a running turn, which its requests wait for (adapter.ts). Absent: the host sees no request's
+   *  body (a login's). */
+  sentInto?: SentInto;
   /**
    * The session's attachment. It must return a machine branded by the session
    * factory. A missing attachment or unbranded machine fails the drive with
@@ -630,6 +634,7 @@ export function claudeCodeHarness(options: ClaudeCodeHarnessOptions = {}): Harne
         ...(options.log ? { log: (message: string, fields?: Record<string, unknown>) => log(`claude-agent gateway: ${message}`, fields) } : {}),
       });
 
+      options.sentInto?.clear();
       const abort = new AbortController();
       const stop = () => abort.abort(ctx.signal.reason);
       ctx.signal.addEventListener('abort', stop, { once: true });
@@ -673,8 +678,10 @@ export function claudeCodeHarness(options: ClaudeCodeHarnessOptions = {}): Harne
          */
         const calls = new Set<Promise<unknown>>();
         const input = new MessageQueue<CliUserMessage>();
-        /** User messages sent and not yet consumed by a turn (by `uuid`). */
-        const outstanding = new Set<string>();
+        /** User messages sent and not yet consumed by a turn (by `uuid`), each with the submissions it carries. */
+        const outstanding = new Map<string, string[]>();
+        /** The submissions on their way to the CLI. */
+        const leaving = new Set<string>();
         /** A turn the CLI started itself, with what was sent still unanswered: the session's turn goes on past its end. */
         const goesOnUnasked = (end: TurnEnd) => end.unasked === true && outstanding.size > 0;
         // A turn can end with handlers still waiting for lines the CLI will never send.
@@ -1134,6 +1141,7 @@ export function claudeCodeHarness(options: ClaudeCodeHarnessOptions = {}): Harne
           const cut = how.priority ? undefined : owed;
           if (cut) owed = undefined;
           // Place before send: a withdraw that wins never reaches the CLI.
+          for (const { id } of placed) leaving.add(id);
           await placeSubmissions(ctx, placed);
           // The message's id is derived from the first submission it carries
           // (the key of its placement), so a recovery can find it in the
@@ -1160,11 +1168,21 @@ export function claudeCodeHarness(options: ClaudeCodeHarnessOptions = {}): Harne
           // written there, after the tool call it was sent during, never when it was only queued.
           const carried = [...placed.map((p) => p.id), ...(how.covers ?? [])];
           // The log holds it by then: a stop drops a line that is only held, and the next turn resumes without it.
-          if (carried.length) void store.whenUser(uuid).then(() => store.flush()).then(() => ctx.live({ type: 'message_taken', ids: carried }), () => undefined);
+          if (carried.length) {
+            const told = store.whenUser(uuid).then(() => {
+              const written = store.flush().then(() => ctx.live({ type: 'message_taken', ids: carried, ...(options.sentInto && store.tookIntoTurn(uuid) ? { next: true } : {}) }));
+              options.sentInto?.writes(written);
+              return written;
+            });
+            // One that could not be written ends the drive there.
+            told.catch((error: unknown) => ctx.halt?.(error instanceof Error ? error : new Error(String(error))));
+            options.sentInto?.sent(how.priority ? cliText : undefined, told);
+          }
           if (words.length) void store.whenUser(uuid).then(() => store.flush()).then(() => options.hostNotes!.told(words)).catch(() => undefined);
           // On a login, the request this message makes is admitted before the CLI has it (loginBooking).
           await booking?.sending();
-          outstanding.add(uuid);
+          outstanding.set(uuid, carried);
+          for (const { id } of placed) leaving.delete(id);
           machine.message?.();
           input.push(cliUserMessage(cliText, uuid, how.priority, cut ? [cut, ...words] : words));
           // Its clients see the turn's user message as written (without the day line), whoever sent it (the CLI does not echo it).
@@ -1412,19 +1430,20 @@ export function claudeCodeHarness(options: ClaudeCodeHarnessOptions = {}): Harne
               const working = (await children?.goesOn()) === true;
               const goesOn = (working && end.status !== 'failed') || goesOnUnasked(end);
               if (options.attach) options.attach.mayGoOn = false;
+              if (end.consumed) for (const u of end.consumed) outstanding.delete(u);
+              else if (!end.unasked) outstanding.clear();
               if (goesOn) {
                 transcript.goOn(undefined);
                 ctx.live({ type: 'text_end' });
                 options.attach?.turnGoesOn();
               } else {
-                transcript.endTurn(end);
+                // What the CLI has and this turn did not take stays open: its end names it.
+                transcript.endTurn(end, [...new Set([...[...outstanding.values()].flat(), ...leaving])]);
                 // A failed turn (a refused or failed model call) says so on the live stream too, not only in the log.
                 if (end.status === 'failed') ctx.live({ type: 'error', message: end.error ?? 'the turn failed' });
                 // A turn the CLI started itself (`unasked`) answered no message.
                 if (end.status === 'failed' && !end.unasked) unanswered = messageNotAnswered(end.error ?? 'the turn failed');
               }
-              if (end.consumed) for (const u of end.consumed) outstanding.delete(u);
-              else if (!end.unasked) outstanding.clear();
               if (goesOn || end.queued > 0 || outstanding.size > 0) {
                 sayUnanswered();
                 continue;

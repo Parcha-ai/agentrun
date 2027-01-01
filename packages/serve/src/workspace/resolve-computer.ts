@@ -238,7 +238,7 @@ export type ClaimSide = {
    *  save it, the computer left to the run's next claim, or to the run's end where there is none. `beside`: that copy
    *  is made while the turn goes on in the computer (synced-folder.ts savedBeside). All absent where the
    *  folder is not copied out of it. Never throws. Absent: always a launch. */
-  reattach?(entry: ProviderEntry, spec: { readonly kind: ComputerSettingKind; readonly keys: Readonly<Record<string, string>>; readonly configuration: KindCapabilities; readonly image?: CallerImage; readonly folder?: MountKind; readonly gpu?: GpuSpec; readonly volumes?: Readonly<Record<string, string>>; readonly size?: ComputerSize; readonly persistent?: true; readonly signal?: AbortSignal }): Promise<(LaunchedComputer & { readonly epoch: number; beside?: true; saving?(): void; saved?(): Promise<boolean>; putBack?(): Promise<void> }) | undefined>;
+  reattach?(entry: ProviderEntry, spec: { readonly kind: ComputerSettingKind; readonly keys: Readonly<Record<string, string>>; readonly configuration: KindCapabilities; readonly image?: CallerImage; readonly folder?: MountKind; readonly gpu?: GpuSpec; readonly volumes?: Readonly<Record<string, string>>; readonly size?: ComputerSize; readonly persistent?: true; readonly signal?: AbortSignal }): Promise<(LaunchedComputer & { readonly epoch: number; beside?: true; readonly left?: ReadonlySet<string>; readonly removed?: ReadonlySet<string>; saving?(): void; saved?(): Promise<boolean>; putBack?(): Promise<void> }) | undefined>;
 };
 
 /** A narrow port of the kernel's hands a computer fills: files, exec and processes where the folder is mounted; a
@@ -442,6 +442,7 @@ export type StartedComputer = {
   readonly lookAtLeft?: OpenCommands["look"];
   /** Ends every program in it and says whether each has ended (open-commands.ts OpenCommands.quiet). Absent as `endCommands`. */
   readonly quiet?: OpenCommands["quiet"];
+  readonly untouched?: OpenCommands["untouched"];
 };
 
 /** A setting resolved: its kind and provider, the run's folder in it where it mounts one, the ports, and how to start it. */
@@ -857,7 +858,8 @@ export async function resolveComputer(given: ComputerSetting | undefined, mode: 
               held.moves = (held.moves ?? 0) + 1;
               held.moved?.();
               again.saving?.();
-            });
+            }, again.removed);
+            if (again.left?.size && !pulled.whole && !pulled.leftOut) throw unavailable("The run's folder could not be saved before starting.");
             // One saved beside the turn may have been lost, and another computer hold the folder by now.
             if (!again.beside || held.folder === undefined) Object.assign(held, pulled);
           }
@@ -953,7 +955,7 @@ export async function resolveComputer(given: ComputerSetting | undefined, mode: 
       const checked = mounts ? { ...check, ...(again ? { epoch: again.epoch } : {}), ...(folder === "sync" ? { sync: true as const } : {}) } : undefined;
       // The commands the run's calls start in it, noted under the folder's sync: ending them waits for no copy.
       const commands = launched.client && close ? openCommands(launched.client, () => launched.id, close) : undefined;
-      const endCommands = commands ? { endCommands: commands.end, lookAtLeft: commands.look, quiet: commands.quiet } : {};
+      const endCommands = commands ? { endCommands: commands.end, lookAtLeft: commands.look, quiet: commands.quiet, untouched: commands.untouched } : {};
       const computer = runComputerOf(kind, launched, checked, { ...(setting.surface ? { surface: setting.surface } : {}), ...(noPrograms(setting) ? { exec: false as const } : {}) }, sync, signal, early, commands?.client);
       if (typeof computer === "string") {
         await launched.release();

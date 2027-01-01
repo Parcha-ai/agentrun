@@ -5,6 +5,7 @@ import { commitWrites } from "@earendil-works/pi-durable/testing";
 import { startRunner, lostInARow, lostTooOftenWords } from "../dist/runner/runner.js";
 import { journalRecords } from "../dist/runner/journal-reader.js";
 import { createAdapterLoop } from "../dist/runner/adapter-loop.js";
+import { activePauseOf } from "../dist/run-view.js";
 import { runViewOverStore } from "../dist/store-view.js";
 import { timelineOf } from "../dist/timeline/index.js";
 import { wakesOfRun } from "../dist/run-wake-view.js";
@@ -124,6 +125,96 @@ test("a later loss rests until a message, which starts its own count", async () 
   lapse(all);
   const again = await claim(server);
   assert.equal(lostInARow(await server.runAttempts.forRun(run), again), 1);
+});
+
+test("a later turn stopped by a person on the record before the losses stays stopped", async () => {
+  const all = await ready(true);
+  await begin(all, "second", { rows: [["agentrun.turn.end", { status: "interrupted", byPerson: true, stop: null }]] });
+  const row = await guard(all);
+  assert.deepEqual([row.state, row.outcome], ["stopped", "stopped"]);
+  assert.deepEqual(await lost(all.server), []);
+  const history = await ends(all.server);
+  assert.equal(history.length, 2);
+  assert.equal(history[1].byPerson, true);
+  assert.equal(history[1].byItself, undefined);
+  assert.equal((await record(all.server)).entries.filter(e => e.kind === "agentrun.turn.end").length, 1);
+  assert.equal(await claim(all.server), null);
+});
+
+test("a loss just after the next message was taken belongs to its turn alone", async () => {
+  const all = await ready();
+  const { server } = all;
+  const by = await begin(all, "previous", { rows: [["agentrun.turn.end", { status: "completed", stop: null }]] });
+  const next = await server.command(run, message("next"));
+  await write(server, by, [
+    ["agentrun.message", { role: "person", text: "next", requestId: "agentrun:command:" + next.id }],
+    ["agentrun.turn.start", {}],
+  ], { take: [next] });
+  assert.equal((await guard(all)).state, "stopped");
+  assert.deepEqual((await lost(server)).map(e => e.turn_message_id), ["next"]);
+  assert.equal((await ends(server)).at(-1).lostInput, "agentrun:command:" + next.id);
+  assert.deepEqual((await record(server)).entries.filter(e => e.kind === "agentrun.turn.end").map(e => e.data.status), ["completed", "interrupted"]);
+  assert.equal(await claim(server), null);
+});
+
+async function lostBudgetWake() {
+  const start = Date.now();
+  const all = await ready(false, { time: () => start });
+  const { server } = all;
+  const pending = { kind: "budget", limit: "turn", cap_usd: 1, spent_usd: 1, held_usd: 0, needs_usd: 1, least_cap_usd: 2, suggested_cap_usd: 2 };
+  const by = await begin(all, "limited", { rows: [["agentrun.turn.end", { status: "interrupted", stop: null }]] });
+  await write(server, by, [["agentrun.budget", { pending, words: "At the turn limit." }]], { end: { state: "parked", summary: "At the turn limit." } });
+  await server.release(by);
+  assert.equal((await view(server)).pending.limit, "turn");
+  const pause = activePauseOf((await record(server)).entries);
+  assert.ok(pause);
+  // Its next claim was woken but lost before the new figure answered the pause.
+  const next = message("new");
+  next.body.max_turn_cost_usd = 2;
+  const queued = await server.command(run, next);
+  assert.equal((await claim(server)).from, "parked");
+  return { all, server, pause, queued };
+}
+
+test("a lost budget wake waits before retrying its message", async () => {
+  const { all, server, queued } = await lostBudgetWake();
+  const row = await guard(all, undefined, 3, { now: all.now, resumeBackoffMs: 100 });
+  assert.equal(row.backoffUntil, all.now() + 100);
+  assert.equal((await server.commands(run, 0)).find(c => c.id === queued.id).tries, 1);
+  assert.equal(await claim(server), null);
+  all.clock.skewMs += 100;
+  assert.equal((await claim(server)).from, "parked");
+  const again = await guard(all, undefined, 3, { now: all.now, resumeBackoffMs: 100 });
+  assert.equal(again.backoffUntil, all.now() + 200);
+});
+
+test("repeatedly losing a budget wake refuses its message and leaves the pause alone", async () => {
+  const { all, server, pause, queued } = await lostBudgetWake();
+  const options = { now: all.now, resumeBackoffMs: 100, resumeTries: 2 };
+  await guard(all, undefined, 3, options);
+  all.clock.skewMs += 100;
+  assert.equal((await claim(server)).from, "parked");
+  const row = await guard(all, undefined, 3, options);
+  const wake = (await server.commands(run, 0)).find(c => c.id === queued.id);
+  assert.equal(wake.tries, 2);
+  assert.notEqual(wake.takenAt, null);
+  assert.match(wake.refused, /after 2 tries.*lost its runner/);
+  assert.equal(row.state, "parked");
+  assert.equal(activePauseOf((await record(server)).entries), pause);
+  assert.deepEqual(await lost(server), []);
+  lapse(all);
+  assert.equal(await claim(server), null);
+});
+
+test("a later turn lost at its turn limit keeps its budget pause", async () => {
+  const { all, server, pause, queued } = await lostBudgetWake();
+  const row = await guard(all);
+  assert.equal(row.state, "parked");
+  assert.equal(activePauseOf((await record(server)).entries), pause);
+  assert.equal((await view(server)).status, "working");
+  assert.deepEqual(await lost(server), []);
+  assert.equal((await ends(server)).length, 1);
+  assert.deepEqual((await server.commands(run, 0)).filter(c => c.takenAt === null).map(c => c.id), [queued.id]);
 });
 
 test("a one-loss limit uses the singular", async () => {
@@ -277,16 +368,72 @@ test("only the last 50 losses are kept on the run read", async () => {
   assert.deepEqual(list.map(e => e.turn_message_id), Array.from({ length: 50 }, (_, i) => "turn-" + (i + 2)));
 });
 
-for (const fail of ["scanEntries", "commit"]) test(`a failed ${fail} gives nothing back and the next runner writes the end once`, async () => {
-  const all = await ready();
-  await begin(all, "question");
+function brokenJournal(fail) {
   const wrap = object => new Proxy(object, { get(target, key) {
     if (key === "journal") return by => wrap(target.journal(by));
     if (key === fail) return async () => { throw new Error("store unavailable"); };
     const value = target[key];
     return typeof value === "function" ? value.bind(target) : value;
   } });
-  const row = await guard(all, wrap);
+  return wrap;
+}
+
+const unreadable = brokenJournal("scanEntries");
+
+test("one unreadable claim lapses and the next ends the lost turn with its whole cost", async () => {
+  const all = await ready();
+  await begin(all, "question", { rows: [
+    ["runner.request", { turn: 1, model: "m" }],
+    ["runner.turn", { turn: 1, usd: 0.125, bookedUsd: 0.125, rule: "answered" }],
+  ] });
+  const first = await guard(all, unreadable);
+  assert.deepEqual([first.state, first.runner], ["running", "guard"]);
+  const next = await guard(all, undefined, 1);
+  assert.deepEqual([next.state, next.costUsd], ["stopped", 0.125]);
+  assert.equal((await ends(all.server)).at(-1).costUsd, 0.125);
+  assert.deepEqual((await lost(all.server)).map(one => one.turn_message_id), ["question"]);
+});
+
+test("an unreadable journal past the loss limit ends the run on its row with unknown cost", async () => {
+  const all = await ready();
+  await begin(all, "question");
+  assert.equal((await guard(all, unreadable)).state, "running");
+  const row = await guard(all, unreadable, 1);
+  assert.deepEqual([row.state, row.summary], ["failed", lostTooOftenWords(4)]);
+  assert.deepEqual([row.costUsd, row.costAtMostUsd], [null, null]);
+  assert.equal((await view(all.server)).error.details.reason, "platform");
+  assert.equal((await ends(all.server)).length, 1);
+  assert.equal(await claim(all.server), null);
+});
+
+test("an unreadable journal counts the stop and ends stopped on the row", async () => {
+  const all = await ready();
+  const { server } = all;
+  await begin(all, "question");
+  await server.command(run, { kind: "stop", body: {} });
+  const options = { now: all.now, endRetryBackoffMs: 100, endRetryCapMs: 100, endRetryAtCap: 1 };
+  const first = await guard(all, unreadable, 3, options);
+  const stopRow = async () => (await server.commands(run, 0)).find(c => c.kind === "stop");
+  assert.equal((await stopRow()).tries, 1);
+  assert.equal(first.state, "running");
+  assert.equal(await claim(server), null);
+  lapse(all);
+  const runner = startRunner({ store: unreadable(all.runners[0]), name: "retry", ...timing, ...options, live: false,
+    createLoop() { assert.fail("a stopped turn started"); } });
+  try {
+    await until(async () => (await server.runs.get(run)).state === "stopped", "stop on the row");
+  } finally { await runner.close(); }
+  const row = await server.runs.get(run);
+  assert.deepEqual([row.state, row.costUsd, row.costAtMostUsd], ["stopped", null, null]);
+  assert.notEqual((await stopRow()).takenAt, null);
+  assert.deepEqual(await lost(server), []);
+  assert.equal(await claim(server), null);
+});
+
+for (const fail of ["scanEntries", "commit"]) test(`a failed ${fail} gives nothing back and the next runner writes the end once`, async () => {
+  const all = await ready();
+  await begin(all, "question");
+  const row = await guard(all, brokenJournal(fail));
   assert.deepEqual([row.state, row.runner], ["running", "guard"]);
   assert.deepEqual(await lost(all.server), []);
   assert.equal((await guard(all, undefined, 1)).state, "stopped");

@@ -8,15 +8,22 @@ const sse = (res, events, { named = false, done = false } = {}) => {
 };
 const json = (res, value) => res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify(value));
 
+/** `text` as a list of texts, each a list of strings. */
+const textsOf = (text) => [text].flat().map((one) => [one].flat());
+
+/** A Responses answer of `text` (textsOf), each text in a message of its own. */
 export function responses(res, body, text, usage, stream) {
-  const item = { type: "message", id: "msg_faux_1", role: "assistant", status: "completed", content: [{ type: "output_text", text, annotations: [] }] };
-  const response = { id: "resp_faux_1", object: "response", status: "completed", model: body?.model, output: [item], usage: { input_tokens: usage.input, output_tokens: usage.output, total_tokens: usage.input + usage.output, input_tokens_details: { cached_tokens: 0 }, output_tokens_details: { reasoning_tokens: 0 } } };
+  const texts = textsOf(text);
+  const items = texts.map((strings, at) => ({ type: "message", id: `msg_faux_${at + 1}`, role: "assistant", status: "completed", content: [{ type: "output_text", text: strings.join(""), annotations: [] }] }));
+  const response = { id: "resp_faux_1", object: "response", status: "completed", model: body?.model, output: items, usage: { input_tokens: usage.input, output_tokens: usage.output, total_tokens: usage.input + usage.output, input_tokens_details: { cached_tokens: 0 }, output_tokens_details: { reasoning_tokens: 0 } } };
   if (!stream) return json(res, response);
   sse(res, [
     { type: "response.created", response: { ...response, status: "in_progress", output: [], usage: null } },
-    { type: "response.output_item.added", output_index: 0, item: { ...item, status: "in_progress", content: [] } },
-    { type: "response.output_text.delta", item_id: item.id, output_index: 0, content_index: 0, delta: text },
-    { type: "response.output_item.done", output_index: 0, item },
+    ...items.flatMap((item, at) => [
+      { type: "response.output_item.added", output_index: at, item: { ...item, status: "in_progress", content: [] } },
+      ...texts[at].map((delta) => ({ type: "response.output_text.delta", item_id: item.id, output_index: at, content_index: 0, delta })),
+      { type: "response.output_item.done", output_index: at, item },
+    ]),
     { type: "response.completed", response },
   ], { done: true });
 }
@@ -24,15 +31,18 @@ export function responses(res, body, text, usage, stream) {
 /** A Messages answer's usage: its input and output, and the prompt cache's writes and reads. */
 const messagesCounts = (usage) => ({ input_tokens: usage.input, cache_creation_input_tokens: usage.cacheWrite, cache_read_input_tokens: usage.cacheRead, output_tokens: usage.output });
 
+/** A Messages answer of `text` (textsOf), each text in a block of its own. */
 export function messages(res, body, text, usage, stream) {
   const counts = messagesCounts(usage);
-  const message = { id: "msg_faux_1", type: "message", role: "assistant", model: body?.model, content: [{ type: "text", text }], stop_reason: "end_turn", stop_sequence: null, usage: counts };
+  const message = { id: "msg_faux_1", type: "message", role: "assistant", model: body?.model, content: textsOf(text).map((strings) => ({ type: "text", text: strings.join("") })), stop_reason: "end_turn", stop_sequence: null, usage: counts };
   if (!stream) return json(res, message);
   sse(res, [
     { type: "message_start", message: { ...message, content: [], stop_reason: null, usage: { ...counts, output_tokens: 1 } } },
-    { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } },
-    { type: "content_block_delta", index: 0, delta: { type: "text_delta", text } },
-    { type: "content_block_stop", index: 0 },
+    ...textsOf(text).flatMap((strings, index) => [
+      { type: "content_block_start", index, content_block: { type: "text", text: "" } },
+      ...strings.map((text) => ({ type: "content_block_delta", index, delta: { type: "text_delta", text } })),
+      { type: "content_block_stop", index },
+    ]),
     { type: "message_delta", delta: { stop_reason: "end_turn", stop_sequence: null }, usage: counts },
     { type: "message_stop" },
   ], { named: true });

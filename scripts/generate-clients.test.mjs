@@ -17,7 +17,7 @@ const command = schema => commandsOf(operationsOf({ paths: { '/things': { post: 
 test('a message requires content or a dated answer and keeps every scalar flag', async () => {
   const ops = operationsOf(await servedDocument()).filter(op => op.operationId === 'sendMessage');
   const flags = commandsOf(ops, map)[0].bodyFlags;
-  assert.deepEqual(flags.map(f => f.name), ['content', 'time_zone', 'max_cost_usd', 'after_message_id', 'question_asked_at',
+  assert.deepEqual(flags.map(f => f.name), ['content', 'time_zone', 'max_cost_usd', 'max_turn_cost_usd', 'after_message_id', 'question_asked_at',
     'follow_up_after', 'expect_mode', 'said', 'learn', 'model_key', 'revision', 'effort', 'onepassword_token']);
   assert.ok(flags.every(f => !f.required));
   const [plain, answer] = ops[0].body.type.oneOf;

@@ -1,3 +1,4 @@
+import { closeCommands } from "../workspace/command-watch.js";
 // A runner: one long-lived process that carries many loops (design: "Runners carry many loops and hold the whole
 // kernel"). It polls the store for claimable runs (and claims a run queued in this process at once, on the store's wake)
 // and claims up to `loops` of them, renews its claims on one timer,
@@ -20,10 +21,11 @@ import { openedCall } from "../computer-channel.js";
 import { COMPUTER_HAND_BACK, COMPUTER_TAKE_OVER } from "../computer-commands.js";
 import { HELD_COMMANDS } from "../computer-held.js";
 import { HAND_BACK } from "./hand-back.js";
-import { type EndData, KINDS, withdrawnAnswers } from "./journal-kinds.js";
+import { type EndData, KINDS, TURN_FIGURE_FIELD, withdrawnAnswers } from "./journal-kinds.js";
 import { unansweredMessages } from "./loop/unanswered.js";
 import { TOOL_SESSION } from "@parcha/agentrun-kernel/kernel/cap";
 import { journalEntries, newestRootEntryOf } from "./journal-reader.js";
+import { restsAtPause } from "./loop/turn-messages.js";
 import { keptValuesSettled } from "./kept-values.js";
 import { cliModelWorked, type EndCost, endCostOf, runCostOf } from "./metrics.js";
 import { inLogOrder, isCliRecord } from "../store-reads/journal.js";
@@ -31,7 +33,7 @@ import { bookCutRequests, bookOwedComputers, bookToolReceipts } from "./book-cut
 import { drainReportsFor, readToolReports } from "./end-reports.js";
 import { readLaunchBody } from "../run-launch.js";
 import { type BoundTimer, END_PATCH_MS, REAL_TIMER } from "./loop.js";
-import { type Claim, ClaimRefused, closeMayHandBack, endTraceAfter, PlatformEnded, RunProcessDied, RunProcessGone, type Command, type Journal, type Loop, type LoopEnd, type LoopFactory, RELEASE_MARGIN_MS, recoveriesDone, releaseBoundMs, stopEnd, type StopReason } from "./loop-contract.js";
+import { type Claim, ClaimRefused, closeMayHandBack, endTraceAfter, PlatformEnded, RunProcessDied, RunProcessGone, type Command, type Journal, type Loop, type LoopEnd, type LoopFactory, RELEASE_MARGIN_MS, recoveriesDone, releaseBoundMs, stopEnd, stoppedByPerson, type StopReason } from "./loop-contract.js";
 import { monotonicAt, ProcessClose, runnerReserveMs, runnerStopBy } from "./process-close.js";
 import { type ClaimEvent, type ClaimState, initialClaim, move, renewalDue } from "./claim-state.js";
 import { ReadsBusy } from "./big-reads.js";
@@ -53,6 +55,7 @@ import { clearBrowserHeld } from "../browser-hold.js";
 import { wasPassedOn } from "../store/new-runner-wait.js";
 import { stoppedOnItsWay } from "../team-stop.js";
 import { BY_TEAM } from "../team.js";
+import { isObject } from "../validate.js";
 import type { Store } from "../store/index.js";
 import { RunnerClosing } from "../workspace/archil-claim.js";
 import { keptBy, keptOf, parkedAtCap, readKept } from "../workspace/computer-kept.js";
@@ -187,7 +190,10 @@ const FOR_GOOD: ReadonlySet<string> = new Set([CLAIM_REFUSED, TOO_LARGE, TURN_TO
 /** The untaken row a run ends on when no loop can: a cancel before a stop (it ends the run for good, in its words). */
 const endingRow = (untaken: readonly Command[]): Command | undefined => untaken.find((row) => row.kind === "cancel") ?? untaken.find((row) => row.kind === "stop");
 /** What `row`, a run's stop or cancel, tells its loop. */
-const stopOf = (row: Command): StopReason => ({ kind: "command", commandId: row.id, ...(row.kind === "cancel" ? { cancel: true as const } : {}) });
+const stopOf = ({ id, kind, body }: Command): StopReason => {
+  const { by_host: host, by_team: team, pause } = isObject(body) ? body : {};
+  return { kind: "command", commandId: id, ...(kind === "cancel" ? { cancel: true as const } : host || team || pause ? { notByPerson: true as const } : {}) };
+};
 /** LoopDeps.stopFirst's bounds: how often the read is tried, how long each try may take, and the wait after the first that
  *  failed (longer after each). Past them the claim is handed back. */
 const STOP_FIRST_TRIES = 3;
@@ -593,6 +599,8 @@ interface Held {
   answers: Set<number>;
   /** A hand-back under way (LoopDeps.handBack): its read of the run's untaken stop rows, then its stop. */
   handingBack?: Promise<void>;
+  /** Its hand-back is for a computer its provider refused at the run's first call of it (LoopDeps.waitForComputer). */
+  computerRefused?: string;
   /** Its hand-back is for a runner of another daemon (LoopDeps.passOn): its release says so. */
   passedOn?: true;
   /** Its computer was refused for its daemon after a runner of this build passed the run on already: its end is that
@@ -1559,7 +1567,7 @@ export function startRunner(options: RunnerOptions): Runner {
    * in its journal, a reopen would find no turn to follow (its next claim would read the run as never started), so it
    * reads as a stop that is over (cancelled), as it read before a stop and a cancel were told apart.
    */
-  const endRun = async (claim: Claim, given: { state: "stopped" | "failed"; summary: string; outcome?: "stopped" | "cancelled"; cause?: FailureCause; runnerLost?: true; lostInput?: string; byItself?: true; brokeOff?: true }, take: readonly number[], withdrawnAs: "withdrawn" | "canceled" = "withdrawn", landed: () => void = () => {}, cost?: EndCost, later?: { turn: LostTurn; stop?: number }) => {
+  const endRun = async (claim: Claim, given: { state: "stopped" | "failed"; summary: string; outcome?: "stopped" | "cancelled"; byPerson?: true; cause?: FailureCause; runnerLost?: true; lostInput?: string; byItself?: true; brokeOff?: true }, take: readonly number[], withdrawnAs: "withdrawn" | "canceled" = "withdrawn", landed: () => void = () => {}, cost?: EndCost, later?: { turn: LostTurn; stop?: number }) => {
     // Why the run ended, as its end and its row say it: cut of every secret the runner holds (an error's text may echo one).
     // A failed end always keeps a class: the one given, else internal, the class its run_ended line says for it
     // (announceEnd), so its served error names one (details.reason) as that line does.
@@ -1581,9 +1589,11 @@ export function startRunner(options: RunnerOptions): Runner {
       // A stopped end withdraws every call still waiting for its answer (an ask with no answer), in this commit: the
       // approval card of a run whose loop could not start reads answered, never waiting for good.
       let unanswered: EndData["unanswered"];
+      let atWork = false;
       if (data.state === "stopped" && root) {
         const entries = await journalEntries(journal, BACKGROUND_CONTEXT);
         unanswered = await unansweredMessages(journal, conversationId, entries, BACKGROUND_CONTEXT);
+        atWork = stoppedByPerson(data) && !(await restsAtPause(journal, BACKGROUND_CONTEXT));
         const withdrawn = withdrawnAnswers(entries, new Date(now()).toISOString(), withdrawnAs);
         mayWithdraw = withdrawn.length > 0;
         for (const answer of withdrawn) {
@@ -1593,7 +1603,7 @@ export function startRunner(options: RunnerOptions): Runner {
       }
       if (later?.turn.open) {
         const id = (await journal.mintId()) as unknown as EntryId;
-        writes.push({ type: "entry", value: { id, conversationId, kind: KINDS.turnEnd, data: { status: "interrupted", stop: null, ...(later.stop ? { byPerson: true } : {}) } } });
+        writes.push({ type: "entry", value: { id, conversationId, kind: KINDS.turnEnd, data: { status: "interrupted", stop: null, ...(data.byPerson ? { byPerson: true } : {}) } } });
       }
       if (data.runnerLost) {
         const id = (await journal.mintId()) as unknown as EntryId;
@@ -1602,10 +1612,10 @@ export function startRunner(options: RunnerOptions): Runner {
         } } });
       }
       const id = (await journal.mintId()) as unknown as EntryId;
-      writes.push({ type: "entry", value: { id, conversationId, kind: KINDS.end, data: { ...data, ...(later || data.runnerLost ? cost : {}), ...(unanswered?.length ? { unanswered } : {}) } as unknown as JsonValue } } as StorageWrite);
+      writes.push({ type: "entry", value: { id, conversationId, kind: KINDS.end, data: { ...data, ...(later || data.runnerLost ? cost : {}), ...(unanswered?.length ? { unanswered } : {}), ...(atWork ? { atWork: true } : {}) } as unknown as JsonValue } } as StorageWrite);
       const effect = Number(id);
       journal.stage({
-        ...(later ? { lostTurn: { stop: later.stop, unread: later.stop ? [] : later.turn.unread } } : {}),
+        ...(later ? { lostTurn: { stop: later.stop, unread: data.runnerLost ? later.turn.unread : [] } } : {}),
         run: { state: data.state, summary: data.summary, ...(data.outcome ? { outcome: data.outcome } : {}), ...(cost ?? (neverSent ? { costUsd: 0 } : {})), ...counted },
         effect, take: take.map(command => ({ command, effect })),
       });
@@ -1628,7 +1638,8 @@ export function startRunner(options: RunnerOptions): Runner {
    *  call and the journal would not take it or could not be read: the refusal is then the run's (endRefused). */
   const endStopped = async (claim: Claim, stop: Command, landed: () => void, cost: EndCost): Promise<boolean> => {
     try {
-      await endRun(claim, stopEnd(stop.kind === "cancel"), [stop.id], stop.kind === "cancel" ? "canceled" : "withdrawn", landed, cost);
+      const { cancel, notByPerson } = stopOf(stop) as Extract<StopReason, { kind: "command" }>;
+      await endRun(claim, { ...stopEnd(cancel), ...(cancel || notByPerson ? {} : { byPerson: true }) }, [stop.id], stop.kind === "cancel" ? "canceled" : "withdrawn", landed, cost);
       return true;
     } catch (error) {
       if (!(error instanceof EndNotWithdrawn)) throw error;
@@ -1869,8 +1880,7 @@ export function startRunner(options: RunnerOptions): Runner {
     }
   };
 
-  /** Only the end runs under this claim. A failed write must leave the lease
-   *  to lapse so the next runner retries the end with the same turn count. */
+  /** Only the end runs under this claim. A lapse keeps the turn's loss count for the retry. */
   const endLost = (claim: Claim, lost: number, stopWaits: boolean) => {
     emit({ type: "lost-too-often", runId: claim.runId, epoch: claim.epoch, lost });
     const key = `${claim.runId}:${claim.epoch}`;
@@ -1881,6 +1891,31 @@ export function startRunner(options: RunnerOptions): Runner {
       endings.delete(ending);
       endingClaims.delete(key);
     });
+  };
+
+  /** Write the later end, or return the reason to retry a wake that never answered its budget pause. */
+  const endLater = async (claim: Claim, commands: readonly Command[], lost: number, landed: () => void) => {
+    const turn = await lostTurn(store.journal(claim), commands, lost);
+    let stop = endingRow(commands.filter(row => row.takenAt === null));
+    if (turn.budget && !stop && !turn.stopped) return turn.end.summary;
+    await applyToolReports(claim, "retry");
+    const cost = await bookedOf(claim, true, true);
+    for (;;) {
+      const reason = stop && stopOf(stop);
+      const end = reason?.kind === "command"
+        ? { ...stopEnd(reason.cancel), ...(reason.cancel || reason.notByPerson ? {} : { byPerson: true as const }) }
+        : turn.stopped ? { ...stopEnd(false), byPerson: true as const } : turn.end;
+      try {
+        await endRun(claim, end,
+          stop ? [stop.id] : turn.take, stop?.kind === "cancel" ? "canceled" : "withdrawn", landed, cost, { turn, stop: stop?.id });
+        return;
+      } catch (error) {
+        if (!(error instanceof EndCommandChanged)) throw error;
+        const next = endingRow((await store.commands(claim.runId, 0)).filter(row => row.takenAt === null));
+        if (!next || next.id === stop?.id) throw error;
+        stop = next;
+      }
+    }
   };
 
   const lostEnded = async (claim: Claim, lost: number, stopWaits: boolean) => {
@@ -1894,22 +1929,31 @@ export function startRunner(options: RunnerOptions): Runner {
         await endRun(claim, { state: "failed", summary: lostTooOftenWords(lost), cause: "platform", ...(stopWaits ? {} : { runnerLost: true as const }) }, [], "withdrawn", landed, cost);
       } else {
         const commands = await store.commands(claim.runId, 0);
-        const turn = await lostTurn(store.journal(claim), commands, lost);
-        await applyToolReports(claim, "retry");
-        const cost = await bookedOf(claim, true, true);
-        let stop = endingRow(commands.filter(row => row.takenAt === null));
-        for (;;) {
-          const end = stop ? { ...stopEnd(stop.kind === "cancel"), lostInput: turn.end.lostInput } : turn.end;
-          try {
-            await endRun(claim, end,
-              stop ? [stop.id] : turn.take, stop?.kind === "cancel" ? "canceled" : "withdrawn", landed, cost, { turn, stop: stop?.id });
-            break;
-          } catch (error) {
-            if (!(error instanceof EndCommandChanged)) throw error;
-            const next = endingRow((await store.commands(claim.runId, 0)).filter(row => row.takenAt === null));
-            if (!next || next.id === stop?.id) throw error;
-            stop = next;
+        let pause: string | undefined;
+        try {
+          pause = await endLater(claim, commands, lost, landed);
+        } catch (error) {
+          if (only.landed || isFenced(error)) throw error;
+          // A stop may have arrived during the read or commit. Its own retry limit takes precedence.
+          const stop = endingRow((await store.commands(claim.runId, 0)).filter(row => row.takenAt === null));
+          if (stop) {
+            await endRefused(claim, stop, new EndNotWithdrawn(claim.runId, error), landed, costUnread);
+            return;
           }
+          // Let the first failure lapse. The next claim tries the journal again before falling back
+          // to the row alone, with no claim that the work cost nothing.
+          if (lost <= maxLostRunners) throw error;
+          await store.runs.update(claim, { state: "failed", summary: lostTooOftenWords(lost), ...costUnread, ...(await censusFor(claim)) });
+          landed();
+        }
+        if (pause !== undefined) {
+          // Match wakesPark: a message waiting behind the pause must not spend the waking row's tries.
+          const woke = commands.find(row => {
+            const body = row.body as Record<string, unknown> | null;
+            return row.takenAt === null && body?.wakes !== false && (body?.answers !== false || typeof body?.[TURN_FIGURE_FIELD] === "number");
+          });
+          await retryParked(claim, woke, pause);
+          return;
         }
       }
       await store.flush();
@@ -1966,12 +2010,12 @@ export function startRunner(options: RunnerOptions): Runner {
    *  (Held.passedOnBefore). A stop asked of the loop, a lost claim or a killed runner keeps its own end. */
   const computerRefusedBack = (held: Held, end: LoopEnd, threw: boolean): { end: LoopEnd; threw: boolean } => {
     const { claim } = held;
-    if (threw || end.state !== "interrupted" || end.computerRefused === undefined) {
+    const words = end.state === "interrupted" ? end.computerRefused ?? held.computerRefused : undefined;
+    if (threw || end.state !== "interrupted" || words === undefined) {
       if (end.state !== "interrupted") computerRefusals.lived(claim.runId);
       return { end, threw };
     }
-    const words = end.computerRefused;
-    if (shutdown.killed || held.fence.state.lost || held.fence.state.stopping) return { end: { state: "interrupted" }, threw };
+    if (shutdown.killed || held.fence.state.lost || (held.fence.state.stopping && held.computerRefused === undefined)) return { end: { state: "interrupted" }, threw };
     // The computer of an earlier claim has not ended (workspace/older-computer.ts): a wait, never a refused start, so it is
     // cut drain and counts for nothing. Its own time ends it.
     if (held.olderPauseMs !== undefined) {
@@ -1982,7 +2026,8 @@ export function startRunner(options: RunnerOptions): Runner {
     }
     const count = turnCount(claim.selfCloses, computerRefusals.died(claim.runId));
     if (count <= RUN_COMPUTER_REFUSED_RESUMES && !held.passedOnBefore) {
-      const waitMs = computerBackoffMs * 2 ** (count - 1);
+      // Spread by chance, so that runs refused in one second don't all ask again in one.
+      const waitMs = Math.round(computerBackoffMs * 2 ** (count - 1) * (1 + Math.random() / 4));
       emit({ type: "error", runId: claim.runId, step: "computer refused", message: `handed back to start its computer again in ${Math.round(waitMs / 1000)} s (try ${count} of ${RUN_COMPUTER_REFUSED_RESUMES} this turn): ${words}` });
       held.computerBackoffMs = waitMs;
       return { end, threw };
@@ -2114,7 +2159,7 @@ export function startRunner(options: RunnerOptions): Runner {
       // with neither a death nor a store fault is a Session that closed itself alone, which the turn's next claim counts
       // (selfClosed).
       const died = end.state === "interrupted" ? end.died : undefined;
-      const cut = end.state !== "interrupted" ? undefined : died !== undefined ? "retry" as const : closedItself ? (held.givenBack ? "drain" as const : "retry" as const) : held.fence.state.stoppedFor === "shutdown" ? "drain" as const : undefined;
+      const cut = end.state !== "interrupted" ? undefined : died !== undefined || (held.computerBackoffMs !== undefined && held.olderPauseMs === undefined) ? "retry" as const : closedItself ? (held.givenBack ? "drain" as const : "retry" as const) : held.fence.state.stoppedFor === "shutdown" ? "drain" as const : undefined;
       if (end.state === "parked") {
         // Renewal replaces held.claim. The binding registered its queue with the object passed to loop.start.
         const wait = waitForBrowserWait(loopClaim, releaseBoundMs(cleanupMs, releaseMarginMs));
@@ -2129,7 +2174,7 @@ export function startRunner(options: RunnerOptions): Runner {
         ...(end.state === "parked" && end.forMessage ? { forMessage: true as const } : {}),
         ...(wakeAt !== undefined ? { wakeAt }
         : held.passedOn && end.state === "interrupted" ? { passOn: true as const }
-        : held.computerBackoffMs !== undefined && end.state === "interrupted" ? { backoffUntil: now() + held.computerBackoffMs }
+        : held.computerBackoffMs !== undefined && end.state === "interrupted" ? { backoffUntil: now() + held.computerBackoffMs, unlessStopped: true as const }
         : inARow > 0 ? { backoffUntil: now() + interruptBackoffMs * 2 ** Math.min(inARow - 1, 6) }
         : {}),
         ...(cut ? { cut } : {}),
@@ -2206,6 +2251,11 @@ export function startRunner(options: RunnerOptions): Runner {
       emit({ type: "handed-back", runId: claim.runId, epoch: claim.epoch, cause: "interrupted" });
       return;
     }
+    await retryParked(claim, woke, why, wakeAt);
+  };
+
+  /** A wake that never reached its take keeps its tries on the command across releases. */
+  const retryParked = async (claim: Claim, woke: Command | undefined, why: string, wakeAt: { wakeAt?: number } = {}) => {
     if (woke) {
       const tries = await store.retry(claim, woke.id);
       if (tries >= resumeTries) {
@@ -2328,9 +2378,17 @@ export function startRunner(options: RunnerOptions): Runner {
         await handBackNow(now);
         return true;
       },
+      waitForComputer: async () => {
+        const now = heldNow;
+        if (!now || shutdown.closed || now.passedOnBefore || (now.claim.selfCloses ?? 0) >= RUN_COMPUTER_REFUSED_RESUMES) return false;
+        now.computerRefused = "refused at the run's first call of it";
+        await handBackNow(now);
+        return true;
+      },
       // A loop whose CLI ended with nobody stopping it (a pane's) asks whether this runner's close is why, as a run whose
       // process is gone does (closesUnder): handed back cut drain if so, else it ends failed as before.
       closesUnder: async () => (heldNow ? closesUnder(heldNow) : false),
+      closing: () => closingWithin(RUN_GONE_CLOSE_WAIT_MS),
       // At rest with a client attached (Loop.heldForClients): a runner that drains hands the run on now (Runner.close).
       heldForClients: (on) => {
         if (on && heldNow) cameToRest(heldNow);
@@ -3270,7 +3328,7 @@ export function startRunner(options: RunnerOptions): Runner {
       // Claims are renewed while the loops stop; a loop that never stops is given up at the end of the window the read
       // above began (runnerStopBy). A claim still in flight is waited for up to claimBy, inside that window.
       // One the drain began has the stop's own window: its time began later than the close's.
-      await stopWithin(Promise.all([marking, ...live.map((held) => held.done), ...endings, drainClaimsUntil > closedAt ? claiming : until(claimBy, claiming)]));
+      await stopWithin(Promise.all([closeCommands(store.settings, stopBy), marking, ...live.map((held) => held.done), ...endings, drainClaimsUntil > closedAt ? claiming : until(claimBy, claiming)]));
       // Nothing of a run outlives its runner: every run's processes still alive at the window's end are killed now, at once.
       // So are those of an earlier hold of a run claimed again, kept beside its new hold until it settles (`replaced`: a
       // lost claim's loop still cleaning up), which leaves that set once it has.
