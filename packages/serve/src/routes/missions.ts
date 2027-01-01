@@ -1,6 +1,7 @@
 // Missions API: POST /v2/missions, GET /v2/missions, GET /v2/missions/{mission_id}, POST /v2/missions/{mission_id}/stop.
 // Thin product layer over native team + wake lead runs.
 import type { IncomingMessage, ServerResponse } from "node:http";
+import type { RunOrigin } from "../agent-rows.js";
 import type { AgentEntry } from "../agents-store.js";
 import { BODY_FIELDS } from "../body-fields.js";
 import { runTeams, runWakes } from "../env-switch.js";
@@ -8,6 +9,7 @@ import { ApiError, invalid, unsupported } from "../errors.js";
 import { launchOf } from "../handed-values.js";
 import { send } from "../http-reply.js";
 import {
+  builtInMissionAgentId,
   createMissionIssues,
   deriveMissionTitle,
   getMissionRecord,
@@ -21,19 +23,22 @@ import {
   teamLeadDefinition,
 } from "../missions.js";
 import { getProject, projectIdIssues, type ProjectView } from "../projects.js";
+import type { RunCut } from "../run-cut.js";
 import type { MissionLaunch } from "../run-launch.js";
-import type { RunMoment, State, Status } from "../run-view.js";
 import { teamsOf } from "../run-team-view.js";
+import { type RunMoment, type State, type Status, WITHHELD_TITLE } from "../run-view.js";
 import { runWakesOf } from "../run-wake-view.js";
-import type { EndRequest, StartedRun, StartOptions } from "../runs-over-store.js";
+import { type EndRequest, idempotencyMismatch, type StartedRun, type StartOptions } from "../runs-over-store.js";
 import type { Store } from "../store/index.js";
+import type { runOfOrigin } from "../store-reads/runs.js";
 import { summaryOfView } from "../store-view.js";
 import { TEAM_TOOL } from "../team.js";
 import { teamListOf } from "../team-list.js";
 import { workersOf } from "../team-workers.js";
-import type { RunCut } from "../run-cut.js";
 import { ID, type Json, unknownFields } from "../validate.js";
 import { workspaceNow } from "../workspace-scope.js";
+
+type Answer = { status: number; body: unknown; headers?: Record<string, string> };
 
 interface MissionRouteDeps {
   readonly store: Store;
@@ -51,14 +56,16 @@ interface MissionRouteDeps {
   runRead(runId: string, origin: string, from?: undefined, readAgain?: boolean): Promise<Record<string, unknown> | undefined>;
   runStatusState(id: string): Promise<{ status: Status; state: State }>;
   runCut(runId: string): Promise<RunCut>;
-  stopRun(run: RunMoment, request: EndRequest): Promise<{ stopped: boolean; wakesEnded: number }>;
+  runOfOrigin(key: string): ReturnType<typeof runOfOrigin>;
+  idempotent(req: IncomingMessage, path: string, body: Json, work: (origin?: RunOrigin) => Promise<Answer>): Promise<Answer>;
+  stopRun(run: RunMoment, request: EndRequest): Promise<{ stopped: boolean; replayed?: { readonly sentAt: number }; wakesEnded: number }>;
 }
 
 const TEAM_REQUIRED_MESSAGE = "Missions require teams and wakes to be enabled on this server (AGENTRUN_RUN_WAKES=1 and AGENTRUN_RUN_TEAMS=1).";
 
 export function missionRoutes({
   store, env, hooked, bodyOf, linkOrigin, hasShellForAgents, getAgent, needRunnableAgent, createAgentOf,
-  startRunOf, needRun, runOutOfScope, runRead, runStatusState, runCut, stopRun,
+  startRunOf, needRun, runOutOfScope, runRead, runStatusState, runCut, runOfOrigin: findRunOfOrigin, idempotent, stopRun,
 }: MissionRouteDeps) {
   /** Ensures a built-in mission agent exists in the current workspace, handling concurrent creation idempotently. */
   async function ensureBuiltInAgent(id: string, buildDefinition: () => Json): Promise<AgentEntry> {
@@ -89,9 +96,17 @@ export function missionRoutes({
     return { ...run, ...(wake ?? {}), ...(team ?? {}) };
   }
 
-  /** Builds the mission summary shape returned by GET /v2/missions and POST /v2/missions. */
+  /** Builds the mission summary shape returned by GET /v2/missions and POST /v2/missions.
+   *  Title and goal are taken exclusively from the redacted run view so withheld or secret-bearing text is never exposed. */
   function missionSummary(record: MissionRecord, run: Record<string, unknown>, project?: ProjectView) {
     const team = (run.team ?? { workers: 0 }) as { workers?: number; waiting?: number };
+    const shownMission = run.mission && typeof run.mission === "object"
+      ? (run.mission as { title?: unknown; goal?: unknown })
+      : undefined;
+    const title = typeof shownMission?.title === "string"
+      ? shownMission.title
+      : (typeof run.title === "string" ? run.title : WITHHELD_TITLE);
+    const goal = typeof shownMission?.goal === "string" ? shownMission.goal : WITHHELD_TITLE;
     const runSummary = {
       ...summaryOfView(run),
       ...(run.team !== undefined ? { team: run.team } : {}),
@@ -100,8 +115,8 @@ export function missionRoutes({
     return {
       id: record.id,
       run_id: record.run_id,
-      title: record.title,
-      goal: record.goal,
+      title,
+      goal,
       project_id: record.project_id,
       project_name: project?.name ?? null,
       lead_agent_id: record.lead_agent_id,
@@ -134,6 +149,30 @@ export function missionRoutes({
     return missionRecordFromLaunch(id, launch.mission);
   }
 
+  async function buildMissionDetail(record: MissionRecord, reqOrigin: string, workspace: string | null, includeWorkers: boolean) {
+    const view = await runRead(record.run_id, reqOrigin, undefined, false);
+    if (!view) throw new ApiError("not_found", `no mission ${record.id}`);
+    const decorated = await decorateRun(view);
+    const project = record.project_id ? await getProject(store.settings, record.project_id, workspace) : undefined;
+    const workers: Record<string, unknown>[] = [];
+    if (includeWorkers && runTeams(env)) {
+      const rawWorkers = await workersOf(store, record.run_id);
+      for (const worker of rawWorkers.values()) {
+        if (!worker.run) continue;
+        const wView = await runRead(worker.run.id, reqOrigin, undefined, false);
+        if (!wView) continue;
+        const wDec = await decorateRun(wView);
+        workers.push({
+          ...summaryOfView(wDec),
+          ...(wDec.team !== undefined ? { team: wDec.team } : {}),
+          ...(wDec.wake !== undefined ? { wake: wDec.wake } : {}),
+        });
+      }
+    }
+    const summary = missionSummary(record, decorated, project);
+    return { ...summary, run: decorated, workers, project: project ?? null };
+  }
+
   async function create(req: IncomingMessage, res: ServerResponse) {
     if (!runTeams(env)) throw unsupported("missions", TEAM_REQUIRED_MESSAGE);
     const body = await bodyOf(req);
@@ -143,75 +182,108 @@ export function missionRoutes({
     if (issues.length) throw invalid(issues);
 
     const workspace = workspaceNow() ?? null;
-    const projectId = typeof body.project_id === "string" ? body.project_id : null;
-    const project = projectId ? await getProject(store.settings, projectId, workspace) : undefined;
-    if (projectId && !project) throw new ApiError("not_found", `no project ${projectId}`);
-
-    const hasShell = await hasShellForAgents();
-    await ensureBuiltInAgent(MISSION_SPECIALIST_AGENT_ID, () => specialistDefinition(hasShell));
-
-    const leadAgentId = typeof body.agent_id === "string" ? body.agent_id : MISSION_LEAD_AGENT_ID;
-    let leadEntry: AgentEntry;
-    if (leadAgentId === MISSION_LEAD_AGENT_ID) {
-      await ensureBuiltInAgent(MISSION_LEAD_AGENT_ID, () => teamLeadDefinition(hasShell));
-      leadEntry = await needRunnableAgent(MISSION_LEAD_AGENT_ID);
-    } else {
-      leadEntry = await needRunnableAgent(leadAgentId);
-      const revBody = (leadEntry.revision?.body ?? {}) as { tools?: readonly string[]; toolSettings?: unknown };
-      if (!revBody.tools?.includes(TEAM_TOOL) || teamListOf(revBody.toolSettings).length === 0) {
-        throw invalid([{
-          field: "agent_id",
-          reason: "not_allowed",
-          message: `Agent "${leadAgentId}" must grant the team tool with tool_settings.team.agents configured to lead a mission.`,
-        }]);
+    const reqOrigin = linkOrigin(req);
+    const answer = await idempotent(req, "/missions", body, async (origin): Promise<Answer> => {
+      // Recover an earlier mission start committed under this Idempotency-Key before its HTTP response was saved.
+      const first = origin && (await findRunOfOrigin(origin.key));
+      if (first) {
+        if (first.existing?.fingerprint !== origin.fingerprint) throw idempotencyMismatch();
+        let recovered = await resolveMission(first.runId, workspace);
+        if (!recovered) {
+          const launch = await launchOf(store, first.runId);
+          if (launch?.mission) {
+            recovered = missionRecordFromLaunch(first.runId, launch.mission);
+            await saveMissionRecord(store.settings, recovered, workspace);
+          }
+        }
+        if (recovered) {
+          const detail = await buildMissionDetail(recovered, reqOrigin, workspace, true);
+          return {
+            status: 202,
+            body: detail,
+            headers: {
+              location: `/v2/missions/${encodeURIComponent(recovered.id)}`,
+              "cache-control": "no-store",
+              "idempotent-replayed": "true",
+            },
+          };
+        }
       }
-    }
 
-    const goal = (body.goal as string).trim();
-    const title = deriveMissionTitle(goal, typeof body.title === "string" ? body.title : undefined);
-    const createdAt = new Date().toISOString();
-    const mission: MissionLaunch = {
-      title,
-      goal,
-      project_id: project?.id ?? null,
-      lead_agent_id: leadEntry.agent.id,
-      created_at: createdAt,
-    };
+      const projectId = typeof body.project_id === "string" ? body.project_id : null;
+      const project = projectId ? await getProject(store.settings, projectId, workspace) : undefined;
+      if (projectId && !project) throw new ApiError("not_found", `no project ${projectId}`);
 
-    const runBody: Json = {
-      input: { content: goal },
-      ...(body.effort !== undefined ? { effort: body.effort } : {}),
-      ...(body.max_cost_usd !== undefined ? { max_cost_usd: body.max_cost_usd } : {}),
-      ...(body.file_ids !== undefined ? { file_ids: body.file_ids } : {}),
-      ...(body.labels !== undefined ? { labels: body.labels } : {}),
-    };
+      const hasShell = await hasShellForAgents();
+      const builtInSpecialistId = builtInMissionAgentId(MISSION_SPECIALIST_AGENT_ID, workspace);
+      const builtInLeadId = builtInMissionAgentId(MISSION_LEAD_AGENT_ID, workspace);
+      await ensureBuiltInAgent(builtInSpecialistId, () => specialistDefinition(hasShell, builtInSpecialistId));
 
-    const started = await startRunOf(leadEntry, runBody, {
-      title,
-      mission,
-      ...(project ? { project: { id: project.id, name: project.name, description: project.description } } : {}),
+      const requestedAgentId = typeof body.agent_id === "string" ? body.agent_id : undefined;
+      let leadEntry: AgentEntry;
+      if (requestedAgentId === undefined || requestedAgentId === builtInLeadId) {
+        await ensureBuiltInAgent(builtInLeadId, () => teamLeadDefinition(hasShell, builtInLeadId, builtInSpecialistId));
+        leadEntry = await needRunnableAgent(builtInLeadId);
+      } else {
+        leadEntry = await needRunnableAgent(requestedAgentId);
+        const revBody = (leadEntry.revision?.body ?? {}) as { tools?: readonly string[]; toolSettings?: unknown };
+        if (!revBody.tools?.includes(TEAM_TOOL) || teamListOf(revBody.toolSettings).length === 0) {
+          throw invalid([{
+            field: "agent_id",
+            reason: "not_allowed",
+            message: `Agent "${requestedAgentId}" must grant the team tool with tool_settings.team.agents configured to lead a mission.`,
+          }]);
+        }
+      }
+
+      const goal = (body.goal as string).trim();
+      const title = deriveMissionTitle(goal, typeof body.title === "string" ? body.title : undefined);
+      const createdAt = new Date().toISOString();
+      const mission: MissionLaunch = {
+        title,
+        goal,
+        project_id: project?.id ?? null,
+        lead_agent_id: leadEntry.agent.id,
+        created_at: createdAt,
+      };
+
+      const runBody: Json = {
+        input: { content: goal },
+        ...(body.effort !== undefined ? { effort: body.effort } : {}),
+        ...(body.max_cost_usd !== undefined ? { max_cost_usd: body.max_cost_usd } : {}),
+        ...(body.file_ids !== undefined ? { file_ids: body.file_ids } : {}),
+        ...(body.labels !== undefined ? { labels: body.labels } : {}),
+      };
+
+      const started = await startRunOf(leadEntry, runBody, {
+        title,
+        mission,
+        ...(origin ? { origin } : {}),
+        ...(project ? { project: { id: project.id, name: project.name, description: project.description } } : {}),
+      });
+
+      const record: MissionRecord = {
+        id: started.id,
+        run_id: started.id,
+        title,
+        goal,
+        project_id: project?.id ?? null,
+        lead_agent_id: leadEntry.agent.id,
+        created_at: new Date(started.startedAt).toISOString(),
+      };
+      await saveMissionRecord(store.settings, record, workspace);
+
+      const detail = await buildMissionDetail(record, reqOrigin, workspace, false);
+      return {
+        status: 202,
+        body: detail,
+        headers: {
+          location: `/v2/missions/${encodeURIComponent(record.id)}`,
+          "cache-control": "no-store",
+        },
+      };
     });
-
-    const record: MissionRecord = {
-      id: started.id,
-      run_id: started.id,
-      title,
-      goal,
-      project_id: project?.id ?? null,
-      lead_agent_id: leadEntry.agent.id,
-      created_at: new Date(started.startedAt).toISOString(),
-    };
-    await saveMissionRecord(store.settings, record, workspace);
-
-    const origin = linkOrigin(req);
-    const view = await runRead(started.id, origin, undefined, false);
-    if (!view) throw new ApiError("not_found", `no run ${started.id}`);
-    const decorated = await decorateRun(view);
-    const summary = missionSummary(record, decorated, project);
-    return send(res, 202, { ...summary, run: decorated, workers: [], project: project ?? null }, {
-      location: `/v2/missions/${encodeURIComponent(record.id)}`,
-      "cache-control": "no-store",
-    });
+    return send(res, answer.status, answer.body, answer.headers);
   }
 
   async function list(req: IncomingMessage, res: ServerResponse, url: URL) {
@@ -248,43 +320,43 @@ export function missionRoutes({
     const workspace = workspaceNow() ?? null;
     const record = await resolveMission(id, workspace);
     if (!record) throw new ApiError("not_found", `no mission ${id}`);
-    const origin = linkOrigin(req);
-    const view = await runRead(record.run_id, origin, undefined, false);
-    if (!view) throw new ApiError("not_found", `no mission ${id}`);
-    const decorated = await decorateRun(view);
-    const project = record.project_id ? await getProject(store.settings, record.project_id, workspace) : undefined;
-    const rawWorkers = runTeams(env) ? await workersOf(store, record.run_id) : new Map();
-    const workers: Record<string, unknown>[] = [];
-    for (const worker of rawWorkers.values()) {
-      if (!worker.run) continue;
-      const wView = await runRead(worker.run.id, origin, undefined, false);
-      if (!wView) continue;
-      const wDec = await decorateRun(wView);
-      workers.push({
-        ...summaryOfView(wDec),
-        ...(wDec.team !== undefined ? { team: wDec.team } : {}),
-        ...(wDec.wake !== undefined ? { wake: wDec.wake } : {}),
-      });
-    }
-    const summary = missionSummary(record, decorated, project);
-    return send(res, 200, { ...summary, run: decorated, workers, project: project ?? null }, { "cache-control": "no-store" });
+    const detail = await buildMissionDetail(record, linkOrigin(req), workspace, true);
+    return send(res, 200, detail, { "cache-control": "no-store" });
   }
 
-  async function stop(_req: IncomingMessage, res: ServerResponse, id: string) {
+  async function stop(req: IncomingMessage, res: ServerResponse, url: URL, id: string) {
     const workspace = workspaceNow() ?? null;
     const record = await resolveMission(id, workspace);
     if (!record) throw new ApiError("not_found", `no mission ${id}`);
-    const run = await needRun(record.run_id);
-    const { stopped, wakesEnded } = await stopRun(run, {});
-    const { status, state } = await runStatusState(run.id);
-    return send(res, 202, {
-      id: record.id,
-      run_id: record.run_id,
-      stopped,
-      status,
-      state,
-      ...(wakesEnded > 0 ? { wakes_ended: wakesEnded } : {}),
-    }, { "cache-control": "no-store" });
+    const lastMessageId = url.searchParams.get("last_message_id") ?? undefined;
+    if (lastMessageId === "") {
+      throw invalid([{ field: "last_message_id", reason: "empty", message: "last_message_id is a message's id, or none for a run that has taken no message since its start" }]);
+    }
+    const target = lastMessageId === undefined ? {} : { last_message_id: lastMessageId };
+    const answer = await idempotent(req, `/missions/${record.id}/stop`, target, async (origin): Promise<Answer> => {
+      const run = await needRun(record.run_id);
+      const { stopped, replayed, wakesEnded } = await stopRun(run, {
+        ...(origin ? { key: origin.key } : {}),
+        ...(lastMessageId !== undefined ? { lastMessageId } : {}),
+      });
+      const { status, state } = await runStatusState(run.id);
+      return {
+        status: 202,
+        body: {
+          id: record.id,
+          run_id: record.run_id,
+          stopped,
+          status,
+          state,
+          ...(wakesEnded > 0 ? { wakes_ended: wakesEnded } : {}),
+        },
+        headers: {
+          "cache-control": "no-store",
+          ...(replayed ? { "idempotent-replayed": "true" } : {}),
+        },
+      };
+    });
+    return send(res, answer.status, answer.body, answer.headers);
   }
 
   return { create, list, get, stop };

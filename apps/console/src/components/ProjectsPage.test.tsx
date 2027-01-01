@@ -145,7 +145,7 @@ describe("ProjectsPage", () => {
     const submit = [...dialog.querySelectorAll("button")].find((b) => b.textContent?.trim() === "Create project")!;
     await act(async () => submit.click());
 
-    expect(createProject).toHaveBeenCalledWith({ name: "Apollo", slug: "apollo" });
+    expect(createProject).toHaveBeenCalledWith({ name: "Apollo", slug: "apollo" }, expect.any(String));
     expect(go).toHaveBeenCalledWith("#/projects/apollo");
   });
 

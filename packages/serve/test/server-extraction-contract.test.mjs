@@ -81,7 +81,7 @@ test("dispatch keeps the order and match conditions of every route", () => {
   const routes = ROUTES.map(({ method, pattern, name, capability, raw }) => [
     method, pattern.source, pattern.flags, name, capability, raw,
   ]);
-  assert.equal(routes.length, 298);
+  assert.equal(routes.length, 307);
   assert.deepEqual(routes.filter(([, , , name]) => name.includes("KeptComputer")), [
     ["GET", /^\/kept-computers$/.source, "", "listKeptComputers", undefined, undefined],
     ["POST", /^\/runs\/([^/]+)\/kept-computer\/end$/.source, "", "endKeptComputer", undefined, undefined],
@@ -93,7 +93,12 @@ test("dispatch keeps the order and match conditions of every route", () => {
   assert.deepEqual(handed, [["POST", /^\/runs\/([^/]+)\/pull-request-events$/.source, "", "handPullRequestEvent", undefined, undefined]]);
   const heard = routes.filter(([, , , name]) => name === "handWakeEvent");
   assert.deepEqual(heard, [["POST", /^\/runs\/([^/]+)\/wake-events$/.source, "", "handWakeEvent", undefined, undefined]]);
-  assert.equal(digest(JSON.stringify(routes)), "8264f566e50758203a55e26c8aad1638939530f7a315f8c8534f35803e2da539");
+  const projectsAndMissions = routes.filter(([, , , name]) => [
+    "listProjects", "createProject", "getProject", "listProjectFiles", "readProjectFile",
+    "listMissions", "createMission", "getMission", "stopMission",
+  ].includes(name));
+  assert.equal(projectsAndMissions.length, 9);
+  assert.equal(digest(JSON.stringify(routes)), "608fb9e8dc1aa5c830139035c0b3e20077f4be8827451fd6662a4bba351a7f5e");
 });
 
 test("the handlers ahead of dispatch keep their precedence and paths", () => {

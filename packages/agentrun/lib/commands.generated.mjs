@@ -3834,7 +3834,14 @@ export const COMMANDS = [
     "pathParams": [],
     "multiSegment": [],
     "query": [],
-    "headers": [],
+    "headers": [
+      {
+        "name": "Idempotency-Key",
+        "type": "string",
+        "required": false,
+        "description": "Makes a create safe to retry. The same key and body within `limits.idempotency_ttl_s` replays the first answer with `Idempotent-Replayed: true`; another body is `409 idempotency_mismatch`; a retry while the first is in flight is `409 idempotency_in_progress`. Keys are scoped to the credential's account and the route."
+      }
+    ],
     "bodyFlags": [
       {
         "name": "goal",
@@ -3950,8 +3957,22 @@ export const COMMANDS = [
       "mission_id"
     ],
     "multiSegment": [],
-    "query": [],
-    "headers": [],
+    "query": [
+      {
+        "name": "last_message_id",
+        "type": "string",
+        "required": false,
+        "description": "The id of the newest message you know the mission lead holds, or `none` when it has taken no message since its start. Returns `412 precondition_failed` if a newer message arrived."
+      }
+    ],
+    "headers": [
+      {
+        "name": "Idempotency-Key",
+        "type": "string",
+        "required": false,
+        "description": "Makes a create safe to retry. The same key and body within `limits.idempotency_ttl_s` replays the first answer with `Idempotent-Replayed: true`; another body is `409 idempotency_mismatch`; a retry while the first is in flight is `409 idempotency_in_progress`. Keys are scoped to the credential's account and the route."
+      }
+    ],
     "bodyFlags": [],
     "hasBody": false,
     "bodyRequired": false,
@@ -4004,7 +4025,14 @@ export const COMMANDS = [
     "pathParams": [],
     "multiSegment": [],
     "query": [],
-    "headers": [],
+    "headers": [
+      {
+        "name": "Idempotency-Key",
+        "type": "string",
+        "required": false,
+        "description": "Makes a create safe to retry. The same key and body within `limits.idempotency_ttl_s` replays the first answer with `Idempotent-Replayed: true`; another body is `409 idempotency_mismatch`; a retry while the first is in flight is `409 idempotency_in_progress`. Keys are scoped to the credential's account and the route."
+      }
+    ],
     "bodyFlags": [
       {
         "name": "name",

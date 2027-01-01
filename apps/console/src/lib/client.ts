@@ -650,7 +650,8 @@ export function createClient({ fetch: f = globalThis.fetch.bind(globalThis), bas
       call<unknown>("POST", `${run(id)}/approvals/${encodeURIComponent(approvalId)}`, { body: { decision, ...(note ? { note } : {}), ...(confirmed ? { confirm_destructive: true } : {}) } }),
     /** Named projects under `<data>/projects/<slug>/` (projects/1). */
     listProjects: () => call<ProjectList>("GET", "/projects"),
-    createProject: (body: ProjectCreate) => call<Project>("POST", "/projects", { body }),
+    createProject: (body: ProjectCreate, idempotencyKey?: string) =>
+      call<Project>("POST", "/projects", { body, ...(idempotencyKey ? { headers: { "idempotency-key": idempotencyKey } } : {}) }),
     getProject: (id: string) => call<Project>("GET", project(id)),
     listProjectFiles: (id: string) => call<ProjectFileList>("GET", `${project(id)}/files`),
     readProjectFile: async (id: string, path: string) => call<string>("GET", `${projectFile(id, path)}?cut=run`, { text: true }),
@@ -664,7 +665,13 @@ export function createClient({ fetch: f = globalThis.fetch.bind(globalThis), bas
     createMission: (body: MissionCreate, idempotencyKey?: string) =>
       call<MissionDetail>("POST", "/missions", { body, ...(idempotencyKey ? { headers: { "idempotency-key": idempotencyKey } } : {}) }),
     getMission: (id: string) => call<MissionDetail>("GET", mission(id)),
-    stopMission: (id: string) => call<MissionStopResult>("POST", `${mission(id)}/stop`),
+    stopMission: (id: string, { idempotencyKey, lastMessageId }: { idempotencyKey?: string; lastMessageId?: string } = {}) => {
+      const query = lastMessageId !== undefined ? `?last_message_id=${encodeURIComponent(lastMessageId)}` : "";
+      return call<MissionStopResult>("POST", `${mission(id)}/stop${query}`, {
+        body: {},
+        ...(idempotencyKey ? { headers: { "idempotency-key": idempotencyKey } } : {}),
+      });
+    },
     cancel: (id: string) => call<unknown>("POST", `${run(id)}/cancel`, { body: {} }),
   };
 }

@@ -7,9 +7,20 @@ import { typeOf } from "../file-types.js";
 import { checkWriteDepth } from "../home-path.js";
 import { getProject, openProjectWorkspace, PROJECT_RUN_DIR, type ProjectView } from "../projects.js";
 import type { Store } from "../store/index.js";
+import { isObject } from "../validate.js";
 import type { Workspace } from "../workspace/workspace.js";
 
 const sha256 = (bytes: Uint8Array): string => createHash("sha256").update(bytes).digest("hex");
+const BASELINE_PREFIX = "project.baseline.v1.";
+
+function readBaseline(value: unknown): Map<string, string> {
+  const out = new Map<string, string>();
+  if (!isObject(value)) return out;
+  for (const [rel, digest] of Object.entries(value)) {
+    if (typeof digest === "string" && /^[0-9a-f]{64}$/.test(digest)) out.set(rel, digest);
+  }
+  return out;
+}
 
 /** System prompt section telling the team lead and workers about their shared project folder. */
 export function projectPromptSection(project: Pick<ProjectView, "id" | "name" | "description">): string {
@@ -30,7 +41,9 @@ export function combinePromptNotes(...notes: readonly (string | undefined)[]): s
   return present.length ? present.join("\n\n") : undefined;
 }
 
-/** Seeds `project/` in `runWorkspace` from `<data>/projects/<slug>/` and returns a `syncBack` hook for claim end. */
+/** Seeds `project/` in `runWorkspace` from `<data>/projects/<slug>/` and returns a `syncBack` hook for claim end.
+ *  Tracks per-run baseline digests so later claims (for example, a lead waking after a specialist updated a file)
+ *  refresh unmodified copies from the project folder while preserving any uncommitted local edits in the run. */
 export async function prepareRunProject(
   store: Pick<Store, "settings" | "runs">,
   data: string,
@@ -46,27 +59,63 @@ export async function prepareRunProject(
   const projectWs = await openProjectWorkspace(data, project.slug, workspace, true);
   if (!projectWs) return undefined;
 
-  const seeded = new Map<string, string>();
+  const baselineKey = `${BASELINE_PREFIX}${runId}`;
+  const priorBaseline = readBaseline(await store.settings.get(baselineKey).catch(() => undefined));
+  const seeded = new Map<string, string>(priorBaseline);
+  let baselineDirty = false;
+
+  const persistBaseline = async () => {
+    if (!baselineDirty) return;
+    await store.settings.put(baselineKey, Object.fromEntries(seeded)).catch((error: unknown) => {
+      log?.(`run ${runId}: could not save project baseline: ${(error as Error)?.message ?? error}`);
+    });
+    baselineDirty = false;
+  };
+
   const { files } = await listFiles(projectWs, FILE_LIST_CAP);
   for (const file of files) {
     if (file.unreadable) continue;
     try {
       const rel = safeProjectPath(file.path);
       const bytes = file.size_bytes === 0 ? new Uint8Array(0) : await projectWs.read(rel, { offset: 0, length: file.size_bytes });
+      const projectDigest = sha256(bytes);
       const target = `${PROJECT_RUN_DIR}/${rel}`;
       const existing = await runWorkspace.stat(target).catch(() => undefined);
       if (!existing) {
         await runWorkspace.write(target, bytes);
-        seeded.set(rel, sha256(bytes));
+        if (seeded.get(rel) !== projectDigest) {
+          seeded.set(rel, projectDigest);
+          baselineDirty = true;
+        }
       } else if (existing.kind === "file") {
-        // Keep a file the run already holds from an earlier turn, unless it matches the previous project copy.
         const current = existing.size === 0 ? new Uint8Array(0) : await runWorkspace.read(target, { offset: 0, length: existing.size });
-        seeded.set(rel, sha256(current));
+        const currentDigest = sha256(current);
+        const lastSeeded = priorBaseline.get(rel);
+        if (currentDigest === projectDigest) {
+          if (seeded.get(rel) !== projectDigest) {
+            seeded.set(rel, projectDigest);
+            baselineDirty = true;
+          }
+        } else if (lastSeeded !== undefined && currentDigest === lastSeeded) {
+          // The run's copy still matches the previous baseline while the shared project folder changed: refresh it.
+          await runWorkspace.write(target, bytes);
+          seeded.set(rel, projectDigest);
+          baselineDirty = true;
+        } else {
+          // The run modified its local copy relative to the last baseline: keep it and anchor baseline to project/prior
+          // so syncBack publishes the local modification.
+          const anchor = lastSeeded ?? projectDigest;
+          if (seeded.get(rel) !== anchor) {
+            seeded.set(rel, anchor);
+            baselineDirty = true;
+          }
+        }
       }
     } catch (error) {
       log?.(`run ${runId}: skipped project file ${file.path}: ${(error as Error)?.message ?? error}`);
     }
   }
+  await persistBaseline();
 
   return {
     project,
@@ -97,10 +146,12 @@ export async function prepareRunProject(
           }
           await projectWs.write(rel, outBytes);
           seeded.set(rel, sha256(outBytes));
+          baselineDirty = true;
         } catch (error) {
           log?.(`run ${runId}: could not sync project file ${rel}: ${(error as Error)?.message ?? error}`);
         }
       }
+      await persistBaseline();
     },
   };
 }

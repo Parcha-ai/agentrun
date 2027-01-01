@@ -3745,6 +3745,7 @@ const EXTENSIONS: Record<string, Record<string, Json>> = {
     post: {
       operationId: "createProject", tags: ["projects"], summary: "Create a named local project",
       description: "Creates a persistent local project under `<data>/projects/<slug>/` and stores its metadata.",
+      parameters: [ref("parameters/IdempotencyKey")],
       requestBody: { required: true, content: { "application/json": { schema: ref("schemas/ProjectCreate") } } },
       responses: { "201": json(ref("schemas/Project"), "The created project."), ...errors(400, 401, 409, 415, 422, 429, 500) },
       "x-agentrun-serve": "projects/1",
@@ -3796,6 +3797,7 @@ const EXTENSIONS: Record<string, Record<string, Json>> = {
     post: {
       operationId: "createMission", tags: ["missions"], summary: "Start a mission",
       description: "Ensures the built-in `specialist` and `team-lead` agents exist and starts a native team-lead run for the mission goal.",
+      parameters: [ref("parameters/IdempotencyKey")],
       requestBody: { required: true, content: { "application/json": { schema: ref("schemas/MissionCreate") } } },
       responses: { "202": json(ref("schemas/MissionDetail"), "The started mission."), ...errors(400, 401, 404, 409, 415, 422, 429, 500, 501, 503) },
       "x-agentrun-serve": "missions/1",
@@ -3814,8 +3816,12 @@ const EXTENSIONS: Record<string, Record<string, Json>> = {
     post: {
       operationId: "stopMission", tags: ["missions"], summary: "Stop a mission",
       description: "Stops the mission's lead run, puts its wakes to rest, and stops all open specialist workers.",
-      parameters: [MISSION_ID_PARAM],
-      responses: { "202": json(ref("schemas/MissionStopResult"), "Stop requested for the mission and its team."), ...errors(401, 404, 409, 429, 500) },
+      parameters: [
+        MISSION_ID_PARAM,
+        ref("parameters/IdempotencyKey"),
+        { name: "last_message_id", in: "query", required: false, description: "The id of the newest message you know the mission lead holds, or `none` when it has taken no message since its start. Returns `412 precondition_failed` if a newer message arrived.", schema: { type: "string", minLength: 1 } },
+      ],
+      responses: { "202": json(ref("schemas/MissionStopResult"), "Stop requested for the mission and its team."), ...errors(400, 401, 404, 409, 412, 422, 429, 500) },
       "x-agentrun-serve": "missions/1",
     },
   },

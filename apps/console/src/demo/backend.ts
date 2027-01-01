@@ -11,7 +11,7 @@
 import { DAY } from "./tale";
 import { dataUrlBytes } from "./dwf/pages";
 import { DEMO_REFUSAL, demoPicked } from "./mode";
-import type { GradeBody, MarketplaceList, TemplateApply, TemplateView, TriggerCreate, TriggerInput } from "@/lib/v2";
+import type { GradeBody, MarketplaceList, MissionDetail, MissionSummary, Project, Run, TemplateApply, TemplateView, TriggerCreate, TriggerInput } from "@/lib/v2";
 import { createSuggestions } from "./suggestions";
 import { createWorld, hex, type World } from "./world";
 
@@ -57,10 +57,122 @@ export function demoCapabilities(real: Record<string, unknown>): Record<string, 
   };
 }
 
+type DemoProjectEntry = { record: Project; files: Record<string, string> };
+type DemoMissionEntry = {
+  id: string;
+  run_id: string;
+  title: string;
+  goal: string;
+  project_id: string | null;
+  lead_agent_id: string;
+  created_at: string;
+  workers: number;
+};
+
+const DEMO_PROJECT_SLUG = /^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$/;
+const slugifyDemoProject = (name: string): string =>
+  name.normalize("NFKD").replace(/[\u0300-\u036f]/g, "").toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 64).replace(/-+$/g, "") || "project";
+
+function seedDemoProjects(opened: number): Map<string, DemoProjectEntry> {
+  const createdAt = new Date(opened - 2 * DAY).toISOString();
+  const updatedAt = new Date(opened - 3_600_000).toISOString();
+  return new Map([[
+    "q3-launch",
+    {
+      record: {
+        id: "q3-launch",
+        slug: "q3-launch",
+        name: "Q3 launch plan",
+        description: "Shared briefs, notes, and launch deliverables for the Q3 release.",
+        folder: "projects/q3-launch",
+        created_at: createdAt,
+        updated_at: updatedAt,
+      },
+      files: {
+        "brief.md": "# Q3 launch brief\n\nCoordinate documentation, pricing review, and support readiness before release.\n",
+        "checklist.md": "- [x] Confirm launch scope\n- [ ] Publish release notes\n- [ ] Verify onboarding walkthrough\n",
+      },
+    },
+  ]]);
+}
+
+function seedDemoMissions(world: World): Map<string, DemoMissionEntry> {
+  const map = new Map<string, DemoMissionEntry>();
+  const sampleRun = world.runs()[0];
+  if (sampleRun) {
+    map.set(sampleRun.run_id, {
+      id: sampleRun.run_id,
+      run_id: sampleRun.run_id,
+      title: "Prepare Q3 launch deliverables",
+      goal: "Review the Q3 launch brief in project/brief.md and coordinate specialist agents to finish the checklist.",
+      project_id: "q3-launch",
+      lead_agent_id: sampleRun.agent_id,
+      created_at: sampleRun.created_at,
+      workers: 2,
+    });
+  }
+  return map;
+}
+
 /** The demo's `fetch`. `real`: the server's, for the three reads the demo leaves to it; `world`: the story's state. */
-export function createDemoFetch({ real, world = createWorld() }: { real: typeof fetch; world?: World }): typeof fetch {
+export function createDemoFetch({
+  real,
+  world = createWorld(),
+  projects = seedDemoProjects(world.opened),
+}: {
+  real: typeof fetch;
+  world?: World;
+  projects?: Map<string, DemoProjectEntry>;
+}): typeof fetch {
   let templates: TemplateView[] | null = null;
+  const missions = seedDemoMissions(world);
+  const runProjects = new Map<string, string>();
+  for (const m of missions.values()) {
+    if (m.project_id) runProjects.set(m.run_id, m.project_id);
+  }
   const suggestions = createSuggestions({ opened: world.opened, clock: world.clock, makeAgent: (definition) => world.createAgent(definition), holdScan: world.holdScan, readRun: (id) => world.run(id) });
+  const missionSummaryOf = (entry: DemoMissionEntry, run: Run): MissionSummary => {
+    const project = entry.project_id ? projects.get(entry.project_id)?.record : undefined;
+    const ended = run.ended_at !== null;
+    const team = { workers: ended ? 0 : entry.workers };
+    return {
+      id: entry.id,
+      run_id: entry.run_id,
+      title: entry.title,
+      goal: entry.goal,
+      project_id: entry.project_id,
+      project_name: project?.name ?? null,
+      lead_agent_id: entry.lead_agent_id,
+      status: run.status,
+      state: run.state,
+      created_at: entry.created_at,
+      updated_at: run.updated_at,
+      ended_at: run.ended_at,
+      team,
+      cost: run.cost,
+      run: {
+        run_id: run.run_id,
+        agent_id: run.agent_id,
+        agent_version: run.agent_version,
+        revision: run.revision,
+        kind: run.kind,
+        sha: run.sha,
+        status: run.status,
+        state: run.state,
+        title: entry.title,
+        created_at: run.created_at,
+        ended_at: run.ended_at,
+        archived_at: run.archived_at,
+        cost: run.cost,
+        team,
+      },
+    };
+  };
+  const missionDetailOf = (entry: DemoMissionEntry, run: Run): MissionDetail => {
+    const summary = missionSummaryOf(entry, run);
+    const project = entry.project_id ? projects.get(entry.project_id)?.record ?? null : null;
+    return { ...summary, run, workers: [], project };
+  };
   const handle = async (method: string, path: string, q: URLSearchParams, body: Record<string, unknown>, init: RequestInit | undefined, input: RequestInfo | URL): Promise<Response> => {
     if (path.startsWith("/auth/")) return real(input, init);
     if (method === "GET" && path === "/capabilities") {
@@ -146,6 +258,7 @@ export function createDemoFetch({ real, world = createWorld() }: { real: typeof 
         const missing = ids.find((_, i) => !files[i]);
         if (missing) return refusal(422, "input_invalid", `No file ${missing}: pick it again.`, { field: "file_ids" });
         const run = world.start(id, (body.input && typeof body.input === "object" ? body.input : {}) as Record<string, unknown>, "person", undefined, files.filter((f) => f !== null));
+        if (run && typeof body.project_id === "string" && projects.has(body.project_id)) runProjects.set(run.run_id, body.project_id);
         return run ? json(run, 202, { location: `/v2/runs/${run.run_id}` }) : notFound(`agent ${id}`);
       }
       if (sub === "source" && get) return json({ enabled: false, moved: false, state: "needs_connection", blockers: [] });
@@ -181,7 +294,13 @@ export function createDemoFetch({ real, world = createWorld() }: { real: typeof 
     if (root === "runs") {
       if (!id) {
         if (!get) return refused();
-        const p = page(world.runs({ status: q.get("status") ?? undefined, archived: q.get("archived") === "true" }), q);
+        const label = q.get("label");
+        let items = world.runs({ status: q.get("status") ?? undefined, archived: q.get("archived") === "true" });
+        if (label?.startsWith("project_id:")) {
+          const wantProject = label.slice("project_id:".length);
+          items = items.filter((r) => runProjects.get(r.run_id) === wantProject);
+        }
+        const p = page(items, q);
         return json({ runs: p.items, next_cursor: p.next_cursor });
       }
       const run = world.run(id);
@@ -232,6 +351,116 @@ export function createDemoFetch({ real, world = createWorld() }: { real: typeof 
         }
         if (sub === "stop" || sub === "cancel") return world.stop(id, sub === "cancel") ? json({ run_id: id, status: sub === "cancel" ? "cancelled" : "completed" }, 202) : refusal(409, "conflict", "The run has already ended.");
         if (sub === "archive" || sub === "unarchive") return json(world.archive(id, sub === "archive"));
+      }
+      return get ? notFound(`route ${path}`) : refused();
+    }
+
+    if (root === "projects") {
+      if (!id) {
+        if (get) {
+          const list = [...projects.values()].map((p) => p.record).sort((a, b) => b.created_at.localeCompare(a.created_at) || a.id.localeCompare(b.id));
+          return json({ projects: list });
+        }
+        if (method === "POST") {
+          const name = typeof body.name === "string" ? body.name.trim() : "";
+          if (!name) return refusal(422, "input_invalid", "name is a non-empty string.");
+          const explicitSlug = typeof body.slug === "string" ? body.slug.trim() : "";
+          if (explicitSlug && !DEMO_PROJECT_SLUG.test(explicitSlug)) {
+            return refusal(422, "input_invalid", "slug must be 1 to 64 lowercase letters, digits, or hyphens.");
+          }
+          let slug = explicitSlug || slugifyDemoProject(name);
+          if (explicitSlug && projects.has(slug)) return refusal(409, "name_taken", `A project named "${slug}" already exists.`);
+          if (!explicitSlug && projects.has(slug)) {
+            for (let n = 2; n <= 100; n++) {
+              const candidate = `${slug.slice(0, 64 - String(n).length - 1)}-${n}`;
+              if (!projects.has(candidate)) { slug = candidate; break; }
+            }
+          }
+          const nowIso = new Date(world.clock()).toISOString();
+          const record: Project = {
+            id: slug,
+            slug,
+            name,
+            description: typeof body.description === "string" && body.description.trim() ? body.description.trim() : null,
+            folder: `projects/${slug}`,
+            created_at: nowIso,
+            updated_at: nowIso,
+          };
+          projects.set(slug, { record, files: {} });
+          return json(record, 201, { location: `/v2/projects/${encodeURIComponent(slug)}` });
+        }
+        return refused();
+      }
+      const entry = projects.get(id);
+      if (!entry) return notFound(`project ${id}`);
+      if (!sub) return get ? json(entry.record) : refused();
+      if (sub === "files" && get) {
+        if (!rest.length) {
+          const files = Object.entries(entry.files).map(([p, text]) => ({
+            path: p,
+            size_bytes: new TextEncoder().encode(text).length,
+            modified_at: entry.record.updated_at,
+            content_type: p.endsWith(".md") ? "text/markdown; charset=utf-8" : "text/plain; charset=utf-8",
+          }));
+          return json({ project_id: entry.record.id, files, complete: true, truncated: false });
+        }
+        const rel = rest.join("/");
+        const text = entry.files[rel];
+        return text === undefined ? notFound(`file ${rel}`) : new Response(text, { status: 200, headers: { "content-type": "text/plain; charset=utf-8" } });
+      }
+      return get ? notFound(`route ${path}`) : refused();
+    }
+
+    if (root === "missions") {
+      if (!id) {
+        if (get) {
+          const projectFilter = q.get("project_id") ?? undefined;
+          const items: MissionSummary[] = [];
+          for (const entry of missions.values()) {
+            if (projectFilter && entry.project_id !== projectFilter) continue;
+            const run = world.run(entry.run_id);
+            if (run) items.push(missionSummaryOf(entry, run));
+          }
+          items.sort((a, b) => b.created_at.localeCompare(a.created_at) || b.id.localeCompare(a.id));
+          return json({ missions: items, teams_enabled: true });
+        }
+        if (method === "POST") {
+          const goal = typeof body.goal === "string" ? body.goal.trim() : "";
+          if (!goal) return refusal(422, "input_invalid", "goal is a non-empty string.");
+          const projectId = typeof body.project_id === "string" ? body.project_id : null;
+          if (projectId && !projects.has(projectId)) return notFound(`project ${projectId}`);
+          const leadAgentId = typeof body.agent_id === "string" && world.agent(body.agent_id)
+            ? body.agent_id
+            : (world.agents()[0]?.agent_id ?? "refund-desk");
+          const run = world.start(leadAgentId, { content: goal }, "person");
+          if (!run) return notFound(`agent ${leadAgentId}`);
+          const rawTitle = typeof body.title === "string" && body.title.trim() ? body.title.trim() : goal;
+          const title = rawTitle.length <= 120 ? rawTitle : `${rawTitle.slice(0, 119).trimEnd()}…`;
+          const entry: DemoMissionEntry = {
+            id: run.run_id,
+            run_id: run.run_id,
+            title,
+            goal,
+            project_id: projectId,
+            lead_agent_id: leadAgentId,
+            created_at: run.created_at,
+            workers: 1,
+          };
+          missions.set(entry.id, entry);
+          if (projectId) runProjects.set(run.run_id, projectId);
+          return json(missionDetailOf(entry, run), 202, { location: `/v2/missions/${encodeURIComponent(entry.id)}` });
+        }
+        return refused();
+      }
+      const entry = missions.get(id);
+      if (!entry) return notFound(`mission ${id}`);
+      const run = world.run(entry.run_id);
+      if (!run) return notFound(`mission ${id}`);
+      if (!sub) return get ? json(missionDetailOf(entry, run)) : refused();
+      if (sub === "stop" && method === "POST") {
+        const stopped = world.stop(entry.run_id, false);
+        const now = world.run(entry.run_id) ?? run;
+        return json({ id: entry.id, run_id: entry.run_id, stopped, status: now.status, state: now.state }, 202);
       }
       return get ? notFound(`route ${path}`) : refused();
     }
@@ -300,16 +529,25 @@ export function createDemoFetch({ real, world = createWorld() }: { real: typeof 
   };
 }
 
-/** The demo for a console: its `fetch`, and where a run's file is read from by an address (an image's `src`, a
+/** The demo for a console: its `fetch`, and where a run's or project's file is read from by an address (an image's `src`, a
  *  download's link), since no server holds the demo's files: the file itself, as a data URL. */
-export function createDemo({ real }: { real: typeof fetch }): { fetch: typeof fetch; fileUrl: (runId: string, path: string) => string } {
+export function createDemo({ real }: { real: typeof fetch }): {
+  fetch: typeof fetch;
+  fileUrl: (runId: string, path: string) => string;
+  projectFileUrl: (projectId: string, path: string) => string;
+} {
   const world = createWorld();
+  const projects = seedDemoProjects(world.opened);
   return {
-    fetch: createDemoFetch({ real, world }),
+    fetch: createDemoFetch({ real, world, projects }),
     fileUrl: (runId, path) => {
       const image = world.page(path);
       if (image) return image;
       const text = world.files(runId)?.[path];
+      return `data:text/plain;charset=utf-8,${encodeURIComponent(text ?? "")}`;
+    },
+    projectFileUrl: (projectId, path) => {
+      const text = projects.get(projectId)?.files[path];
       return `data:text/plain;charset=utf-8,${encodeURIComponent(text ?? "")}`;
     },
   };

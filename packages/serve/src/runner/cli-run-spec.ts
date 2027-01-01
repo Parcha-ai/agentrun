@@ -863,7 +863,7 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
     ? await prepareRunProject(deps.store, deps.data, claim.runId, launch.project.id, ws.workspace, log)
     : undefined;
   if (projectSession) {
-    holds.hold({ ws: { end: async () => { await projectSession.syncBack(cut); await ws.end(); } } });
+    holds.hold({ project: { end: () => projectSession.syncBack(cut) } });
   }
   // A later claim's folder may still be mounted by a computer the last one kept: a lay (an eval case's file too) that
   // has to write lets that computer go first (kept-folder.ts), its mount credential with it, as a claim whose computer

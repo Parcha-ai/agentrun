@@ -259,6 +259,10 @@ const TABLE = {
   ...Object.fromEntries(
     ["listSuggestions", "scanForSuggestions", "getSuggestion", "discardSuggestion", "restoreSuggestion", "createSuggestedAgent", "getGitHubConnection", "listGitHubRepositories"].map((name) => [name, { apart: "suggestions-workspace.test.mjs" }]),
   ),
+  // Named projects and missions: workspace-scoped in projects-missions.test.mjs (missions require AGENTRUN_RUN_TEAMS=1).
+  ...Object.fromEntries(
+    ["listProjects", "createProject", "getProject", "listProjectFiles", "readProjectFile", "listMissions", "createMission", "getMission", "stopMission"].map((name) => [name, { apart: "projects-missions.test.mjs" }]),
+  ),
 };
 
 test("every operation of WORKSPACE_ROUTES is a route of the server, and the table below covers each", () => {

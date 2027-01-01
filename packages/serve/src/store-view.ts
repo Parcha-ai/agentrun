@@ -1549,6 +1549,12 @@ async function viewOfRun(store: Store, runId: string, deps: ViewDeps, run: Store
   const waits = served && runRow.state === "running" && runRow.runner === null && runRow.backoffUntil !== null && runRow.backoffUntil > (deps.now ?? Date.now)()
     ? await computerWaitOf(store.readJournal(runId, SERVED_JOURNAL), runRow.backoffUntil, BACKGROUND_CONTEXT) : undefined;
   const holds = await showsPlace(store, runId, runRow.labels, STAYING.some((kind) => launch?.deviceAnswers?.includes(kind) || launch?.toldAnswers?.includes(kind))) ?? ((await filesUnfinished(store, runId, launch)) ? FILES_INCOMPLETE : undefined);
+  // A withheld run's mission metadata never exposes raw title or goal; otherwise both go through the run's redactor.
+  const shownMission = launch?.mission ? {
+    ...launch.mission,
+    title: unshown ? WITHHELD_TITLE : shownWords(titleHeadHeld(launch.mission.title, titleClipped(launch.mission.title), values)),
+    goal: unshown ? WITHHELD_TITLE : withoutLoopback(redactedAnswer(launch.mission.goal, values)),
+  } : undefined;
   return {
     ...(run.cli_learning && !unshown ? {cli_learning:redactedOutput(run.cli_learning,values)}:{}),
     ...(run.factory ? { factory: { ...run.factory, controls: {
@@ -1633,7 +1639,7 @@ async function viewOfRun(store: Store, runId: string, deps: ViewDeps, run: Store
     // The caller's labels, as given at the start ({} when none): its own strings, never cut.
     labels: runRow.labels,
     ...(launch?.project ? { project_id: launch.project.id } : {}),
-    ...(launch?.mission ? { mission: launch.mission } : {}),
+    ...(shownMission ? { mission: shownMission } : {}),
     // Its tool quotas, as its start gave them, each with how many covered calls have run (toolQuotasRead); absent for none.
     ...(launch?.toolQuotas?.length ? { tool_quotas: await toolQuotasRead(store, runId, launch, runRow.revisionId) } : {}),
     // Its own denies, as its start gave them (RunCreate tool_settings); absent for none.

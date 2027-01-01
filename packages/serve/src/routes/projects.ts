@@ -1,6 +1,7 @@
 // Named project routes: GET /v2/projects, POST /v2/projects, GET /v2/projects/{project_id},
 // GET /v2/projects/{project_id}/files, and GET /v2/projects/{project_id}/files/{path}.
 import type { IncomingMessage, ServerResponse } from "node:http";
+import type { RunOrigin } from "../agent-rows.js";
 import { BODY_FIELDS } from "../body-fields.js";
 import { ApiError, invalid } from "../errors.js";
 import { projectFileUnderCut, safeProjectPath } from "../file-under-cut.js";
@@ -14,14 +15,17 @@ import type { Store } from "../store/index.js";
 import { type Json, unknownFields } from "../validate.js";
 import { workspaceNow } from "../workspace-scope.js";
 
+type Answer = { status: number; body: unknown; headers?: Record<string, string> };
+
 interface ProjectRouteDeps {
   readonly data: string;
   readonly store: Pick<Store, "settings">;
   bodyOf(req: IncomingMessage): Promise<Json>;
   serverSecrets(): readonly string[];
+  idempotent(req: IncomingMessage, path: string, body: Json, work: (origin?: RunOrigin) => Promise<Answer>): Promise<Answer>;
 }
 
-export function projectRoutes({ data, store, bodyOf, serverSecrets }: ProjectRouteDeps) {
+export function projectRoutes({ data, store, bodyOf, serverSecrets, idempotent }: ProjectRouteDeps) {
   async function list(res: ServerResponse) {
     const projects = await listProjects(store.settings, workspaceNow() ?? null);
     return send(res, 200, { projects }, { "cache-control": "no-store" });
@@ -31,8 +35,15 @@ export function projectRoutes({ data, store, bodyOf, serverSecrets }: ProjectRou
     const body = await bodyOf(req);
     const extra = unknownFields(body, BODY_FIELDS.createProject);
     if (extra.length) throw invalid(extra);
-    const project = await createProject(store, data, body, workspaceNow() ?? null);
-    return send(res, 201, project, { location: `/v2/projects/${encodeURIComponent(project.id)}`, "cache-control": "no-store" });
+    const answer = await idempotent(req, "/projects", body, async () => {
+      const project = await createProject(store, data, body, workspaceNow() ?? null);
+      return {
+        status: 201,
+        body: project,
+        headers: { location: `/v2/projects/${encodeURIComponent(project.id)}`, "cache-control": "no-store" },
+      };
+    });
+    return send(res, answer.status, answer.body, answer.headers);
   }
 
   async function get(res: ServerResponse, id: string) {

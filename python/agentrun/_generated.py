@@ -17516,12 +17516,12 @@ OPERATIONS: dict[str, Operation] = {
     "getMcpPrivateHosts": Operation(method="GET", path="/settings/mcp-servers/oauth/private-hosts", path_params=(), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "refreshMcpServer": Operation(method="POST", path="/settings/mcp-servers/{name}/refresh", path_params=("name",), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "saveMcpServer": Operation(method="PUT", path="/settings/mcp-servers/{name}", path_params=("name",), multi_segment=(), query=(), headers=(), body=OperationBody(required=True, types=("application/json",)), answer="json", secret=True, public_fields=("url", "auth.type"), tagged=False),
-    "createMission": Operation(method="POST", path="/missions", path_params=(), multi_segment=(), query=(), headers=(), body=OperationBody(required=True, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
+    "createMission": Operation(method="POST", path="/missions", path_params=(), multi_segment=(), query=(), headers=("Idempotency-Key",), body=OperationBody(required=True, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
     "getMission": Operation(method="GET", path="/missions/{mission_id}", path_params=("mission_id",), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "listMissions": Operation(method="GET", path="/missions", path_params=(), multi_segment=(), query=("project_id",), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
-    "stopMission": Operation(method="POST", path="/missions/{mission_id}/stop", path_params=("mission_id",), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
+    "stopMission": Operation(method="POST", path="/missions/{mission_id}/stop", path_params=("mission_id",), multi_segment=(), query=("last_message_id",), headers=("Idempotency-Key",), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "getObservations": Operation(method="GET", path="/observations", path_params=(), multi_segment=(), query=("days", "session_id"), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
-    "createProject": Operation(method="POST", path="/projects", path_params=(), multi_segment=(), query=(), headers=(), body=OperationBody(required=True, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
+    "createProject": Operation(method="POST", path="/projects", path_params=(), multi_segment=(), query=(), headers=("Idempotency-Key",), body=OperationBody(required=True, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
     "listProjectFiles": Operation(method="GET", path="/projects/{project_id}/files", path_params=("project_id",), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "getProject": Operation(method="GET", path="/projects/{project_id}", path_params=("project_id",), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "listProjects": Operation(method="GET", path="/projects", path_params=(), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
@@ -18334,9 +18334,9 @@ class McpServersResource(Group):
 class MissionsResource(Group):
     """client.missions: one method per operation."""
 
-    def create(self, body: CreateMissionBody, *, timeout: float | None = None) -> CreateMissionResponse:
+    def create(self, body: CreateMissionBody, *, idempotency_key: str | None = None, timeout: float | None = None) -> CreateMissionResponse:
         """Start a mission (POST /missions)."""
-        return self._call("createMission", (), body, None, timeout=timeout)
+        return self._call("createMission", (), body, {"Idempotency-Key": idempotency_key}, timeout=timeout)
 
     def get(self, mission_id: str, *, timeout: float | None = None) -> GetMissionResponse:
         """Get one mission (GET /missions/{mission_id})."""
@@ -18346,9 +18346,9 @@ class MissionsResource(Group):
         """List missions (GET /missions)."""
         return self._call("listMissions", (), None, {"project_id": project_id}, timeout=timeout)
 
-    def stop(self, mission_id: str, *, timeout: float | None = None) -> StopMissionResponse:
+    def stop(self, mission_id: str, *, idempotency_key: str | None = None, last_message_id: str | None = None, timeout: float | None = None) -> StopMissionResponse:
         """Stop a mission (POST /missions/{mission_id}/stop)."""
-        return self._call("stopMission", (mission_id,), None, None, timeout=timeout)
+        return self._call("stopMission", (mission_id,), None, {"Idempotency-Key": idempotency_key, "last_message_id": last_message_id}, timeout=timeout)
 
 
 class ObservationsResource(Group):
@@ -18362,9 +18362,9 @@ class ObservationsResource(Group):
 class ProjectsResource(Group):
     """client.projects: one method per operation."""
 
-    def create(self, body: CreateProjectBody, *, timeout: float | None = None) -> CreateProjectResponse:
+    def create(self, body: CreateProjectBody, *, idempotency_key: str | None = None, timeout: float | None = None) -> CreateProjectResponse:
         """Create a named local project (POST /projects)."""
-        return self._call("createProject", (), body, None, timeout=timeout)
+        return self._call("createProject", (), body, {"Idempotency-Key": idempotency_key}, timeout=timeout)
 
     def files(self, project_id: str, *, timeout: float | None = None) -> ListProjectFilesResponse:
         """List files in a project folder (GET /projects/{project_id}/files)."""

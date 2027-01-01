@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import { editBody } from "@/lib/agentForm";
 import { ClientError, createClient, follow } from "@/lib/client";
-import { createDemoFetch, DEMO_REFUSAL, demoCapabilities } from "./backend";
+import { createDemo, createDemoFetch, DEMO_REFUSAL, demoCapabilities } from "./backend";
 import { AGENTS, heroes, history } from "./tale";
 import { demoUpload } from "./mode";
 import { CORRECTION_MS, createWorld } from "./world";
@@ -575,5 +575,35 @@ describe("demo mode's writes", () => {
     expect((await v2.getAgent(chose.agent_id)).agent.definition).toMatchObject({ model: "openai/gpt-6.1-sol", harness: "codex", approvals: "never" });
     const own = await v2.applyTemplate("kyb", { overrides: { model: "openai/gpt-6-luna" } }, "k12");
     expect((await v2.getAgent(own.agent_id)).agent.definition).toMatchObject({ model: "openai/gpt-6-luna" });
+  });
+
+  it("serves sample projects, project files, and missions in demo mode without touching the server", async () => {
+    const { v2, asked } = demo();
+    const { projects } = await v2.listProjects();
+    expect(projects.map((p) => p.slug)).toContain("q3-launch");
+    const files = await v2.listProjectFiles("q3-launch");
+    expect(files.files.map((f) => f.path)).toEqual(["brief.md", "checklist.md"]);
+    expect(await v2.readProjectFile("q3-launch", "brief.md")).toContain("Q3 launch brief");
+
+    const madeProject = await v2.createProject({ name: "Demo Docs", description: "Shared files" }, "proj-demo-1");
+    expect(madeProject).toMatchObject({ id: "demo-docs", slug: "demo-docs", name: "Demo Docs" });
+    expect((await v2.getProject("demo-docs")).name).toBe("Demo Docs");
+
+    const initialMissions = await v2.listMissions();
+    expect(initialMissions.teams_enabled).toBe(true);
+    expect(initialMissions.missions.length).toBeGreaterThanOrEqual(1);
+
+    const createdMission = await v2.createMission({ goal: "Audit launch checklist", project_id: "demo-docs" }, "mis-demo-1");
+    expect(createdMission).toMatchObject({ goal: "Audit launch checklist", project_id: "demo-docs" });
+    expect((await v2.getMission(createdMission.id)).id).toBe(createdMission.id);
+    expect((await v2.listMissions("demo-docs")).missions.map((m) => m.id)).toEqual([createdMission.id]);
+
+    const stopped = await v2.stopMission(createdMission.id, { idempotencyKey: "stop-demo-1" });
+    expect(stopped).toMatchObject({ id: createdMission.id, stopped: true });
+
+    // createDemo exposes data URLs for seeded project files so ArtifactViewer downloads work offline.
+    const fullDemo = createDemo({ real: (async () => Response.json({})) as unknown as typeof fetch });
+    expect(decodeURIComponent(fullDemo.projectFileUrl("q3-launch", "brief.md"))).toContain("Q3 launch brief");
+    expect(asked).toEqual([]);
   });
 });

@@ -47,6 +47,7 @@ import { decisionProvidersIn } from "../decisions.js";
 import { loadArchilSettings } from "../archil-settings.js";
 import { DOCUMENTS_ENV, imageLoader } from "../pdf-pages.js";
 import { filesToCopy, placeRunInputs } from "../uploads.js";
+import { prepareRunProject } from "./project-folder.js";
 import { COMPUTER_ROOT, runFolder, runTempFolder } from "../workspace/paths.js";
 import { runZone } from "../environment.js";
 import { held as runnerSeam } from "./held.js";
@@ -474,6 +475,12 @@ export function workflowSpecOf(deps: WorkflowSpecDeps): (claim: WorkflowClaim, r
     // The run's work folder, opened (and its inputs placed) only now, for a claim that goes on: what refuses the claim
     // above (a node tool not bound, its keys, its models) opens nothing, and on Archil takes no Archil step.
     const claimed: Claimed = { ...read, ...(await claimFolderOf(deps, claim, read, nodeNames, holds, redact, run?.signal, (line) => console.warn(`[runner] ${claim.runId}: ${redact(line)}`))) };
+    const projectSession = deps.data && read.launch?.project && !(deps.sealKey === undefined && runnerSeam())
+      ? await prepareRunProject(deps.store, deps.data, claim.runId, read.launch.project.id, claimed.work, (line) => console.warn(`[runner] ${claim.runId}: ${redact(line)}`))
+      : undefined;
+    if (projectSession) {
+      holds.hold({ project: { end: () => projectSession.syncBack(redact) } });
+    }
 
     // The run's decision providers, when its workflow has a decision node: the scripted resolver a test gives, else built
     // on the run's own keys (decisionProvidersIn). The decisions book on the run's ONE cap (runCap), created with the model
@@ -555,7 +562,10 @@ export function workflowSpecOf(deps: WorkflowSpecDeps): (claim: WorkflowClaim, r
         checkRaise: policy.checkRaise,
         park: refusal => policy.park(refusal, effectiveCapUsd ?? policy.capUsd),
       } } : claimed.capUsd !== undefined ? { cap: capRuleOf(() => effectiveCapUsd ?? claimed.capUsd!) } : {}),
-      endPatch: async () => endPatchOf(booking, run?.journal),
+      endPatch: async () => {
+        if (projectSession) await projectSession.syncBack(redact);
+        return endPatchOf(booking, run?.journal);
+      },
       trace: specTrace,
       build: (loopHooks: WorkflowHostHooks) => {
         hooks.setPark(loopHooks);

@@ -2,6 +2,7 @@
 // Missions are a thin product layer over native team + wake lead runs: a mission starts an ordinary run of the
 // built-in `team-lead` agent (or a caller-specified lead agent) tagged with mission metadata, and exposes its native
 // team state from launch onward.
+import { createHash } from "node:crypto";
 import { type InputIssue } from "./errors.js";
 import { EFFORTS } from "./model.js";
 import { projectIdIssues, PROJECT_SLUG } from "./projects.js";
@@ -104,12 +105,19 @@ export function createMissionIssues(body: Record<string, unknown>): InputIssue[]
   return issues;
 }
 
+/** Returns the built-in mission agent id for `workspace` (bare id unscoped; deterministic per-workspace id when scoped). */
+export function builtInMissionAgentId(base: string, workspace?: string | null): string {
+  if (!workspace) return base;
+  const hash = createHash("sha256").update(workspace, "utf8").digest("hex").slice(0, 12);
+  return `${base}-${hash}`;
+}
+
 /** Built-in specialist worker agent definition ensured automatically for Missions. */
-export function specialistDefinition(hasShell: boolean): Json {
+export function specialistDefinition(hasShell: boolean, id = MISSION_SPECIALIST_AGENT_ID): Json {
   const tools = hasShell ? ["ask_person", "read", "write", "edit", "bash"] : ["ask_person", "read", "write", "edit"];
   return {
     definition: {
-      id: MISSION_SPECIALIST_AGENT_ID,
+      id,
       name: "Specialist",
       description: "Focused specialist agent that executes bounded tasks assigned by a team lead.",
       approvals: "never",
@@ -129,13 +137,17 @@ export function specialistDefinition(hasShell: boolean): Json {
 }
 
 /** Built-in team lead agent definition ensured automatically for Missions. */
-export function teamLeadDefinition(hasShell: boolean): Json {
+export function teamLeadDefinition(
+  hasShell: boolean,
+  id = MISSION_LEAD_AGENT_ID,
+  specialistId = MISSION_SPECIALIST_AGENT_ID,
+): Json {
   const tools = hasShell
     ? ["team", "wake", "ask_person", "read", "write", "edit", "bash"]
     : ["team", "wake", "ask_person", "read", "write", "edit"];
   return {
     definition: {
-      id: MISSION_LEAD_AGENT_ID,
+      id,
       name: "Team lead",
       description: "Coordinates a team of specialist agents to complete a mission goal from start to finish.",
       approvals: "never",
@@ -150,7 +162,7 @@ export function teamLeadDefinition(hasShell: boolean): Json {
         "",
         "## Operating loop",
         "1. Understand the goal and inspect any existing files (including `project/` when working in a project). Write a short plan before dispatching work.",
-        "2. Call `team` with `action: \"list\"` to see the specialist agents available in this workspace (including the built-in `specialist` agent and any custom workspace agents you are allowed to start).",
+        `2. Call \`team\` with \`action: "list"\` to see the specialist agents available in this workspace (including the built-in \`${specialistId}\` agent and any custom workspace agents you are allowed to start).`,
         "3. Break the goal into bounded, parallelizable tasks with clear outputs. Start specialist agents using `team` (`action: \"start\"`) with concise, specific briefs and explicit file targets (for example under `project/` when working in a project). Keep active workers focused and within team limits.",
         "4. Once workers are running, end your turn with a brief status update. You will wake automatically when a worker finishes, fails, or needs a person — do not poll in a loop.",
         "5. When woken with worker results, inspect outputs, message workers for revisions if needed, start follow-up specialists for the next phase, or stop workers that are no longer needed.",

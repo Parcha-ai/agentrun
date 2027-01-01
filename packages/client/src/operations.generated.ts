@@ -7289,6 +7289,9 @@ export type SaveMcpServerResponse = {
 
 /** Start a mission (POST /missions). */
 export type CreateMissionBody = MissionCreate;
+export interface CreateMissionParams {
+  "Idempotency-Key"?: string;
+}
 export type CreateMissionResponse = MissionDetail;
 
 /** Get one mission (GET /missions/{mission_id}). */
@@ -7301,6 +7304,10 @@ export interface ListMissionsParams {
 export type ListMissionsResponse = MissionList;
 
 /** Stop a mission (POST /missions/{mission_id}/stop). */
+export interface StopMissionParams {
+  last_message_id?: string;
+  "Idempotency-Key"?: string;
+}
 export type StopMissionResponse = MissionStopResult;
 
 /** Read activity and token usage reported by externally running agents (GET /observations). */
@@ -7395,6 +7402,9 @@ export type GetObservationsResponse = {
 
 /** Create a named local project (POST /projects). */
 export type CreateProjectBody = ProjectCreate;
+export interface CreateProjectParams {
+  "Idempotency-Key"?: string;
+}
 export type CreateProjectResponse = Project;
 
 /** List files in a project folder (GET /projects/{project_id}/files). */
@@ -10961,12 +10971,12 @@ export const OPERATIONS: Readonly<Record<string, Operation>> = {
   getMcpPrivateHosts: {"method":"GET","path":"/settings/mcp-servers/oauth/private-hosts","pathParams":[],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   refreshMcpServer: {"method":"POST","path":"/settings/mcp-servers/{name}/refresh","pathParams":["name"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   saveMcpServer: {"method":"PUT","path":"/settings/mcp-servers/{name}","pathParams":["name"],"multiSegment":[],"query":[],"headers":[],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":true,"publicFields":["url","auth.type"],"tagged":false},
-  createMission: {"method":"POST","path":"/missions","pathParams":[],"multiSegment":[],"query":[],"headers":[],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
+  createMission: {"method":"POST","path":"/missions","pathParams":[],"multiSegment":[],"query":[],"headers":["Idempotency-Key"],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
   getMission: {"method":"GET","path":"/missions/{mission_id}","pathParams":["mission_id"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   listMissions: {"method":"GET","path":"/missions","pathParams":[],"multiSegment":[],"query":["project_id"],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
-  stopMission: {"method":"POST","path":"/missions/{mission_id}/stop","pathParams":["mission_id"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
+  stopMission: {"method":"POST","path":"/missions/{mission_id}/stop","pathParams":["mission_id"],"multiSegment":[],"query":["last_message_id"],"headers":["Idempotency-Key"],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   getObservations: {"method":"GET","path":"/observations","pathParams":[],"multiSegment":[],"query":["days","session_id"],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
-  createProject: {"method":"POST","path":"/projects","pathParams":[],"multiSegment":[],"query":[],"headers":[],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
+  createProject: {"method":"POST","path":"/projects","pathParams":[],"multiSegment":[],"query":[],"headers":["Idempotency-Key"],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
   listProjectFiles: {"method":"GET","path":"/projects/{project_id}/files","pathParams":["project_id"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   getProject: {"method":"GET","path":"/projects/{project_id}","pathParams":["project_id"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   listProjects: {"method":"GET","path":"/projects","pathParams":[],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
@@ -11423,13 +11433,13 @@ export function resources(call: Call) {
     },
     missions: {
       /** Start a mission (POST /missions). */
-      create: (body: CreateMissionBody, options?: RequestOptions): Promise<CreateMissionResponse> => call("createMission", [], body, undefined, options),
+      create: (body: CreateMissionBody, params?: CreateMissionParams, options?: RequestOptions): Promise<CreateMissionResponse> => call("createMission", [], body, params, options),
       /** Get one mission (GET /missions/{mission_id}). */
       get: (missionId: string, options?: RequestOptions): Promise<GetMissionResponse> => call("getMission", [missionId], undefined, undefined, options),
       /** List missions (GET /missions). */
       list: (params?: ListMissionsParams, options?: RequestOptions): Promise<ListMissionsResponse> => call("listMissions", [], undefined, params, options),
       /** Stop a mission (POST /missions/{mission_id}/stop). */
-      stop: (missionId: string, options?: RequestOptions): Promise<StopMissionResponse> => call("stopMission", [missionId], undefined, undefined, options),
+      stop: (missionId: string, params?: StopMissionParams, options?: RequestOptions): Promise<StopMissionResponse> => call("stopMission", [missionId], undefined, params, options),
     },
     Observations: {
       /** Read activity and token usage reported by externally running agents (GET /observations). */
@@ -11437,7 +11447,7 @@ export function resources(call: Call) {
     },
     projects: {
       /** Create a named local project (POST /projects). */
-      create: (body: CreateProjectBody, options?: RequestOptions): Promise<CreateProjectResponse> => call("createProject", [], body, undefined, options),
+      create: (body: CreateProjectBody, params?: CreateProjectParams, options?: RequestOptions): Promise<CreateProjectResponse> => call("createProject", [], body, params, options),
       /** List files in a project folder (GET /projects/{project_id}/files). */
       files: (projectId: string, options?: RequestOptions): Promise<ListProjectFilesResponse> => call("listProjectFiles", [projectId], undefined, undefined, options),
       /** Read one named project (GET /projects/{project_id}). */

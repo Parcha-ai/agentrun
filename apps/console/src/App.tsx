@@ -345,7 +345,7 @@ export function App() {
     import("@/demo/backend").then(({ createDemo }) => {
       if (!live) return;
       const made = createDemo({ real: connection.fetch });
-      setDemoClient({ ...createClient({ fetch: made.fetch, onSignedOut: () => void recheck.current() }), fileUrl: made.fileUrl });
+      setDemoClient({ ...createClient({ fetch: made.fetch, onSignedOut: () => void recheck.current() }), fileUrl: made.fileUrl, projectFileUrl: made.projectFileUrl });
     }, () => { if (live) setDemo(false); });
     return () => { live = false; };
   }, [demo, connection]);

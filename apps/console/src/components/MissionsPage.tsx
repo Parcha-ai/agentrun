@@ -1,11 +1,15 @@
 import { FolderKanban, Play, Plus, RefreshCw, Square } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { FieldInput } from "@/components/FieldInput";
 import { MissionsIcon } from "@/components/MissionsIcon";
 import { StatusBadge } from "@/components/StatusBadge";
 import { Banner, Button, Chip, ConfirmDialog, Field, Input, Picker, Segmented, Textarea, pageTitleClass, pageToolbarClass, type PickerOption } from "@/components/ui";
 import { allPages, type Client, problemOf } from "@/lib/client";
 import { cost, runEnded, when } from "@/lib/format";
 import { uuid } from "@/lib/idempotency";
+import { agentInputOf, fieldLabel, fieldValues, runStartText } from "@/lib/inputForm";
+import { exampleHint, exampleInput, startBody } from "@/lib/runStart";
+import type { ParameterText } from "@/lib/templatePackages";
 import { cn } from "@/lib/utils";
 import type { Agent, MissionSummary, Project } from "@/lib/v2";
 
@@ -59,6 +63,8 @@ export function MissionsPage({ v2, initialProject, go }: { v2: Client; initialPr
   const [projectId, setProjectId] = useState(initialProject ?? ALL_PROJECTS);
   const [agentId, setAgentId] = useState("");
   const [prompt, setPrompt] = useState("");
+  const [fieldText, setFieldText] = useState<ParameterText>({});
+  const [jsonText, setJsonText] = useState("");
   const [capInput, setCapInput] = useState("");
   const [submitError, setSubmitError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
@@ -69,6 +75,7 @@ export function MissionsPage({ v2, initialProject, go }: { v2: Client; initialPr
 
   const goalRef = useRef<HTMLTextAreaElement>(null);
   const submitKey = useRef<string | null>(null);
+  const stopKey = useRef<{ id: string; key: string } | null>(null);
   const asked = useRef(0);
 
   useEffect(() => {
@@ -120,6 +127,28 @@ export function MissionsPage({ v2, initialProject, go }: { v2: Client; initialPr
     [agents],
   );
 
+  const selectedAgent = useMemo(() => agents.find((a) => a.agent_id === agentId), [agents, agentId]);
+  const selectedKind: "agentic" | "workflow" = selectedAgent?.kind === "workflow" ? "workflow" : "agentic";
+  const schemaKey = selectedKind === "agentic" ? JSON.stringify(selectedAgent?.definition.input_schema ?? null) : "null";
+  const inputShape = useMemo(
+    () => (selectedKind === "agentic" ? agentInputOf(JSON.parse(schemaKey)) : null),
+    [selectedKind, schemaKey],
+  );
+  const typedForm = inputShape?.kind === "fields" ? inputShape.form : null;
+  const jsonInputMode = selectedKind === "workflow" || inputShape?.kind === "json";
+  const jsonExample = useMemo(
+    () => (selectedKind === "workflow" ? exampleInput(selectedAgent?.definition.workflow) : inputShape?.kind === "json" ? inputShape.example : null),
+    [selectedKind, selectedAgent, inputShape],
+  );
+
+  useEffect(() => {
+    setFieldText(typedForm ? runStartText(typedForm) : {});
+  }, [agentId, schemaKey]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  useEffect(() => {
+    setJsonText(jsonExample?.text ?? "{}");
+  }, [agentId, jsonExample?.text]);
+
   const changeFilter = (next: string) => {
     setFilterProject(next);
     go(next ? `#/missions?project=${encodeURIComponent(next)}` : "#/missions");
@@ -132,18 +161,18 @@ export function MissionsPage({ v2, initialProject, go }: { v2: Client; initialPr
   const onSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setSubmitError(null);
-    const parsedCap = parseCap(capInput);
-    if (parsedCap.error) {
-      setSubmitError(parsedCap.error);
-      return;
-    }
     const key = submitKey.current ?? uuid();
     submitKey.current = key;
-    setSubmitting(true);
-    try {
-      if (mode === "mission") {
-        const trimmedGoal = goal.trim();
-        if (!trimmedGoal) return;
+    if (mode === "mission") {
+      const parsedCap = parseCap(capInput);
+      if (parsedCap.error) {
+        setSubmitError(parsedCap.error);
+        return;
+      }
+      const trimmedGoal = goal.trim();
+      if (!trimmedGoal) return;
+      setSubmitting(true);
+      try {
         const created = await v2.createMission(
           {
             goal: trimmedGoal,
@@ -155,21 +184,37 @@ export function MissionsPage({ v2, initialProject, go }: { v2: Client; initialPr
         );
         submitKey.current = null;
         go(`#/missions/${encodeURIComponent(created.id)}`);
-      } else {
-        const trimmedPrompt = prompt.trim();
-        if (!agentId || !trimmedPrompt) return;
-        const started = await v2.startRun(
-          agentId,
-          {
-            input: { content: trimmedPrompt },
-            ...(projectId ? { project_id: projectId } : {}),
-            ...(parsedCap.value !== undefined ? { max_cost_usd: parsedCap.value } : {}),
-          },
-          key,
-        );
-        submitKey.current = null;
-        go(`#/runs/${encodeURIComponent(started.run.run_id)}`);
+      } catch (err) {
+        setSubmitError(problemOf(err));
+      } finally {
+        setSubmitting(false);
       }
+      return;
+    }
+
+    if (!agentId) return;
+    const built = startBody(selectedKind, {
+      text: jsonInputMode ? jsonText : prompt,
+      maxCostUsd: selectedKind === "workflow" ? "" : capInput,
+      ...(typedForm ? { typed: { fields: fieldValues(typedForm, fieldText), contentRequired: typedForm.contentRequired } } : {}),
+      ...(inputShape?.kind === "json" ? { json: true } : {}),
+    });
+    if (!built.ok) {
+      setSubmitError(built.message);
+      return;
+    }
+    setSubmitting(true);
+    try {
+      const started = await v2.startRun(
+        agentId,
+        {
+          ...built.body,
+          ...(projectId ? { project_id: projectId } : {}),
+        },
+        key,
+      );
+      submitKey.current = null;
+      go(`#/runs/${encodeURIComponent(started.run.run_id)}`);
     } catch (err) {
       setSubmitError(problemOf(err));
     } finally {
@@ -179,10 +224,13 @@ export function MissionsPage({ v2, initialProject, go }: { v2: Client; initialPr
 
   const confirmStop = async () => {
     if (!stopping) return;
+    const key = stopKey.current?.id === stopping.id ? stopKey.current.key : uuid();
+    stopKey.current = { id: stopping.id, key };
     setStopBusy(true);
     setStopError(null);
     try {
-      await v2.stopMission(stopping.id);
+      await v2.stopMission(stopping.id, { idempotencyKey: key });
+      stopKey.current = null;
       setStopping(null);
       await load(filterProject);
     } catch (err) {
@@ -330,32 +378,82 @@ export function MissionsPage({ v2, initialProject, go }: { v2: Client; initialPr
                         />
                       </Field>
                     </div>
-                    <Field label="Prompt" required>
-                      <Textarea
-                        rows={3}
-                        value={prompt}
-                        onChange={(e) => {
-                          setPrompt(e.target.value);
-                          resetKey();
-                        }}
-                        placeholder="What should this agent work on?"
-                      />
-                    </Field>
+                    {jsonInputMode ? (
+                      <Field
+                        label="Input (JSON)"
+                        required
+                        note={jsonExample ? exampleHint(jsonExample, "start", selectedKind === "workflow" ? "workflow" : "agent") : "JSON input for this run."}
+                      >
+                        <Textarea
+                          className="font-mono"
+                          rows={5}
+                          value={jsonText}
+                          onChange={(e) => {
+                            setJsonText(e.target.value);
+                            resetKey();
+                          }}
+                          placeholder="{}"
+                        />
+                      </Field>
+                    ) : typedForm ? (
+                      <>
+                        <Field label="Prompt" required={typedForm.contentRequired} optional={!typedForm.contentRequired}>
+                          <Textarea
+                            rows={3}
+                            value={prompt}
+                            onChange={(e) => {
+                              setPrompt(e.target.value);
+                              resetKey();
+                            }}
+                            placeholder={typedForm.contentRequired ? "What should this agent work on?" : "Optional message alongside the fields below"}
+                          />
+                        </Field>
+                        <div className="grid gap-4 sm:grid-cols-2">
+                          {typedForm.fields.map(([key, spec]) => (
+                            <FieldInput
+                              key={key}
+                              field={spec}
+                              label={fieldLabel(key, spec)}
+                              help={spec.description}
+                              value={fieldText[key] ?? ""}
+                              onChange={(val) => {
+                                setFieldText((was) => ({ ...was, [key]: val }));
+                                resetKey();
+                              }}
+                            />
+                          ))}
+                        </div>
+                      </>
+                    ) : (
+                      <Field label="Prompt" required>
+                        <Textarea
+                          rows={3}
+                          value={prompt}
+                          onChange={(e) => {
+                            setPrompt(e.target.value);
+                            resetKey();
+                          }}
+                          placeholder="What should this agent work on?"
+                        />
+                      </Field>
+                    )}
                   </>
                 )}
 
                 <div className="flex flex-wrap items-end justify-between gap-4">
-                  <Field label="Spend cap (USD)" optional className="w-48">
-                    <Input
-                      inputMode="decimal"
-                      value={capInput}
-                      onChange={(e) => {
-                        setCapInput(e.target.value);
-                        resetKey();
-                      }}
-                      placeholder="No cap"
-                    />
-                  </Field>
+                  {!(mode === "single" && selectedKind === "workflow") ? (
+                    <Field label="Spend cap (USD)" optional className="w-48">
+                      <Input
+                        inputMode="decimal"
+                        value={capInput}
+                        onChange={(e) => {
+                          setCapInput(e.target.value);
+                          resetKey();
+                        }}
+                        placeholder="No cap"
+                      />
+                    </Field>
+                  ) : <span />}
 
                   <div className="flex items-center gap-2">
                     <Button type="button" size="sm" variant="ghost" onClick={() => setComposerOpen(false)}>Hide</Button>
@@ -365,7 +463,9 @@ export function MissionsPage({ v2, initialProject, go }: { v2: Client; initialPr
                       size="md"
                       disabled={
                         submitting
-                        || (mode === "mission" ? teamsEnabled === false || !goal.trim() : !agentId || !prompt.trim())
+                        || (mode === "mission"
+                          ? teamsEnabled === false || !goal.trim()
+                          : !agentId || (jsonInputMode ? !jsonText.trim() : typedForm ? typedForm.contentRequired && !prompt.trim() : !prompt.trim()))
                       }
                     >
                       {mode === "mission" ? <MissionsIcon size={14} /> : <Play aria-hidden />}

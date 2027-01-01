@@ -7,6 +7,13 @@ import type { Client } from "@/lib/client";
 import type { Agent, MissionDetail, MissionSummary, Project, Run } from "@/lib/v2";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+if (typeof globalThis.ResizeObserver === "undefined") {
+  globalThis.ResizeObserver = class {
+    observe() {}
+    unobserve() {}
+    disconnect() {}
+  } as unknown as typeof ResizeObserver;
+}
 
 let root: Root | undefined;
 afterEach(async () => {
@@ -142,7 +149,7 @@ describe("Missions routing and page", () => {
     const dialog = await until(() => document.querySelector('[role="dialog"]'));
     const confirmBtn = [...dialog.querySelectorAll("button")].find((b) => b.textContent?.trim() === "Stop mission")!;
     await act(async () => confirmBtn.click());
-    expect(stopMission).toHaveBeenCalledWith("run-mission-1");
+    expect(stopMission).toHaveBeenCalledWith("run-mission-1", { idempotencyKey: expect.any(String) });
   });
 
   it("shows a warning when native teams are off and allows launching a single run", async () => {
@@ -175,5 +182,98 @@ describe("Missions routing and page", () => {
       expect.any(String),
     );
     expect(go).toHaveBeenCalledWith("#/runs/run-single-9");
+  });
+
+  it("supports structured input_schema agents and workflow agents in Single run mode", async () => {
+    const structuredAgent = {
+      agent_id: "invoice-check",
+      kind: "agentic",
+      revision: "rev-1",
+      archived_at: null,
+      definition: {
+        name: "Invoice checker",
+        instructions: "Check an invoice.",
+        input_schema: {
+          type: "object",
+          required: ["invoice_id"],
+          properties: {
+            invoice_id: { type: "string", title: "Invoice ID", description: "Identifier to verify" },
+          },
+        },
+      },
+    } as unknown as Agent;
+
+    const workflowAgent = {
+      agent_id: "kyb-flow",
+      kind: "workflow",
+      revision: "rev-1",
+      archived_at: null,
+      definition: {
+        name: "KYB Flow",
+        workflow: {
+          v: 2,
+          name: "kyb",
+          input: { schemaId: "in" },
+          schemas: {
+            in: {
+              type: "object",
+              required: ["merchant"],
+              properties: { merchant: { type: "string", examples: ["Acme Corp"] } },
+            },
+          },
+        },
+      },
+    } as unknown as Agent;
+
+    const startRun = vi.fn(async () => ({ run: { run_id: "run-typed-1" } as Run, status: 202 }));
+    const go = vi.fn();
+    const v2 = makeClient({
+      listMissions: vi.fn(async () => ({ missions: [], teams_enabled: true })),
+      listAgents: vi.fn(async () => ({ agents: [structuredAgent, workflowAgent], next_cursor: null })),
+      startRun,
+    });
+
+    const host = document.body.appendChild(document.createElement("div"));
+    root = createRoot(host);
+    await act(async () => root!.render(<MissionsPage v2={v2} initialProject="atlas" go={go} />));
+    await until(() => document.body.textContent?.includes("Start a mission"));
+
+    const singleRadio = [...document.querySelectorAll<HTMLInputElement>('input[type="radio"]')].find((r) => r.value === "single")!;
+    await act(async () => singleRadio.click());
+
+    // Structured-input agent renders its typed Invoice ID input and submits without needing Prompt.
+    const invoiceInput = await until(() =>
+      [...document.querySelectorAll<HTMLInputElement>("label input")].find((el) => el.closest("label")?.textContent?.includes("Invoice ID")),
+    );
+    await setValue(invoiceInput, "INV-42");
+    const submitBtn = [...document.querySelectorAll("button")].find((b) => b.textContent?.includes("Start run")) as HTMLButtonElement;
+    expect(submitBtn.disabled).toBe(false);
+    await act(async () => submitBtn.click());
+
+    expect(startRun).toHaveBeenCalledWith(
+      "invoice-check",
+      { input: { invoice_id: "INV-42" }, project_id: "atlas" },
+      expect.any(String),
+    );
+    expect(go).toHaveBeenCalledWith("#/runs/run-typed-1");
+
+    // Switch to the workflow agent: JSON textarea prefilled from schema, Spend cap hidden, JSON object submitted.
+    const agentPicker = document.querySelector<HTMLButtonElement>('button[aria-label="Agent"]')!;
+    await act(async () => agentPicker.click());
+    const wfOption = await until(() => [...document.querySelectorAll('[role="option"]')].find((o) => o.textContent?.includes("KYB Flow")) as HTMLElement | undefined);
+    await act(async () => wfOption.click());
+
+    const jsonBox = await until(() => document.querySelector<HTMLTextAreaElement>("textarea.font-mono"));
+    expect(JSON.parse(jsonBox.value)).toEqual({ merchant: "Acme Corp" });
+    expect(document.body.textContent).not.toContain("Spend cap (USD)");
+    await setValue(jsonBox, '{"merchant":"Northwind"}');
+    const wfSubmit = [...document.querySelectorAll("button")].find((b) => b.textContent?.includes("Start run")) as HTMLButtonElement;
+    await act(async () => wfSubmit.click());
+
+    expect(startRun).toHaveBeenLastCalledWith(
+      "kyb-flow",
+      { input: { merchant: "Northwind" }, project_id: "atlas" },
+      expect.any(String),
+    );
   });
 });

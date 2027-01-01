@@ -44,6 +44,8 @@ type Held = {
   /** The claim's Archil step: its revoke at an end that keeps nothing, and where that fails, its remove left for the
    *  janitor (ArchilClaim.leave). */
   readonly archil?: { revoke(): Promise<void>; leave?(): Promise<void> } | undefined;
+  /** Project folder sync-back on claim release, running while the workspace still answers. */
+  readonly project?: { end(): Promise<void> } | undefined;
   readonly ws?: { end(): Promise<void> };
   /** The claim's Archil keys, dropped from memory last, once nothing more reads the disk (pi's spec: only those a
    *  runner's close left for the park). */
@@ -257,7 +259,7 @@ export class SpecHolds {
   }
 
   async #releaseAll(parked: ParkCause | undefined): Promise<ClaimReleaseOutcome> {
-    const { computer, archil, ws, scratch, keys, github, hostLogin } = this.#held;
+    const { computer, archil, project, ws, scratch, keys, github, hostLogin } = this.#held;
     // Its host's login dropped first: nothing more is handed from it, whatever the rest of the release does.
     hostLogin?.release();
     const log = this.#log;
@@ -323,6 +325,7 @@ export class SpecHolds {
         await archil.leave?.().catch((left: unknown) => log(`the run's Archil mount credential's remove could not be left for the janitor, so it lapses at its ttl: ${words(left)}`));
       });
     }
+    await project?.end().catch((error: unknown) => log(`the run's project folder sync failed: ${words(error)}`));
     await ws?.end().catch((error: unknown) => log(`the run's workspace end failed: ${words(error)}`));
     await scratch?.sweep().catch((error: unknown) => log(`the run's scratch folder could not be swept: ${words(error)}`));
     keys?.release();

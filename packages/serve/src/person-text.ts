@@ -49,9 +49,15 @@ const wholeOf = (input: unknown): string[] => (input !== null && typeof input ==
  *  title, and the words of each message sent to it after (a command's `text`, `said` and `note`: a message, its
  *  person's own words, a declined call's reason). */
 export function personTexts(launch: unknown, commands: readonly Pick<Command, "body">[]): string[] {
-  const body = launch !== null && typeof launch === "object" ? (launch as { input?: unknown; title?: unknown }) : {};
+  const body = launch !== null && typeof launch === "object"
+    ? (launch as { input?: unknown; title?: unknown; mission?: { title?: unknown; goal?: unknown } })
+    : {};
   const texts = [...stringsOf(body.input), ...wholeOf(body.input)];
   if (typeof body.title === "string") texts.push(body.title);
+  if (body.mission && typeof body.mission === "object") {
+    if (typeof body.mission.title === "string") texts.push(body.mission.title);
+    if (typeof body.mission.goal === "string") texts.push(body.mission.goal);
+  }
   for (const command of commands) {
     const said = command.body !== null && typeof command.body === "object" ? (command.body as Record<string, unknown>) : {};
     for (const field of ["text", "said", "note"]) if (typeof said[field] === "string") texts.push(said[field] as string);

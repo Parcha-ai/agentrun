@@ -1236,6 +1236,7 @@ Start a mission.
 
 Route: `POST /missions`.
 
+- `--idempotency-key STRING` (string): Makes a create safe to retry. The same key and body within `limits.idempotency_ttl_s` replays the first answer with `Idempotent-Replayed: true`; another body is `409 idempotency_mismatch`; a retry while the first is in flight is `409 idempotency_in_progress`. Keys are scoped to the credential's account and the route.
 - `--goal STRING` (string, required): The mission goal for the team lead and specialist agents.
 - `--title STRING` (string): Optional short title; derived from goal when omitted.
 - `--project-id STRING` (string): Optional project slug whose shared folder is mounted into the mission lead and its workers.
@@ -1264,6 +1265,9 @@ Route: `GET /missions`.
 Stop a mission.
 
 Route: `POST /missions/{mission_id}/stop`.
+
+- `--last-message-id STRING` (string): The id of the newest message you know the mission lead holds, or `none` when it has taken no message since its start. Returns `412 precondition_failed` if a newer message arrived.
+- `--idempotency-key STRING` (string): Makes a create safe to retry. The same key and body within `limits.idempotency_ttl_s` replays the first answer with `Idempotent-Replayed: true`; another body is `409 idempotency_mismatch`; a retry while the first is in flight is `409 idempotency_in_progress`. Keys are scoped to the credential's account and the route.
 
 ## muse
 
@@ -1341,6 +1345,7 @@ Create a named local project.
 
 Route: `POST /projects`.
 
+- `--idempotency-key STRING` (string): Makes a create safe to retry. The same key and body within `limits.idempotency_ttl_s` replays the first answer with `Idempotent-Replayed: true`; another body is `409 idempotency_mismatch`; a retry while the first is in flight is `409 idempotency_in_progress`. Keys are scoped to the credential's account and the route.
 - `--name STRING` (string, required): Human-readable project name.
 - `--slug STRING` (string): Optional explicit slug; generated from name when omitted.
 - `--description STRING` (string): Optional project summary shown to runs and missions.

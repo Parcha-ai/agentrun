@@ -4509,7 +4509,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     store, ctx, lister, viewDepsFor, serverSecrets, scopeOf, needAgent, linkOrigin, wakes: runWakes(env), hooked: options.launchHook !== undefined, teams: runTeams(env),
     runCut: (runId) => runCutValues({ serverSecrets, signIns, sealKey }, store, runId),
   });
-  const projectsApi = projectRoutes({ data, store, bodyOf, serverSecrets });
+  const projectsApi = projectRoutes({ data, store, bodyOf, serverSecrets, idempotent });
   const computerHttp = computerHttpRoutes({
     attach, bodyOf, clientOf, authFailed, computersOf, boxesAgain, linkOrigin,
     // It lists by each run's computer: a run whose rows' cut is refused is listed withheld, never the whole list refused.
@@ -4613,7 +4613,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     store, env, hooked: options.launchHook !== undefined,
     bodyOf, linkOrigin,
     hasShellForAgents: async () => noBoxRefusal(["bash"], boxOffers, toolOf, await runnerShellNow(), "definition") === undefined,
-    getAgent: async (agentId) => (await agents.get(agentId)) ?? undefined,
+    getAgent: async (agentId) => (await agentOutOfScope(agentId)) ? undefined : ((await agents.get(agentId)) ?? undefined),
     needRunnableAgent,
     createAgentOf: (body) => createAgentOf(body),
     startRunOf,
@@ -4622,6 +4622,8 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     runRead,
     runStatusState,
     runCut: (runId) => runCutValues({ serverSecrets, signIns, sealKey }, store, runId),
+    runOfOrigin: (key) => agents.request(() => agents.store.runOfOrigin(key)),
+    idempotent,
     stopRun: (run, request) => runCommands.stopRun(run, request),
   });
 
@@ -5251,7 +5253,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       case "getMission":
         return await missionsApi.get(req, res, id);
       case "stopMission":
-        return await missionsApi.stop(req, res, id);
+        return await missionsApi.stop(req, res, url, id);
       case "cancelRun":
         return await runCommands.cancelRun(req, res, url, id);
       case "answerApproval":

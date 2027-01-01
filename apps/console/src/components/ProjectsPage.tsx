@@ -7,6 +7,7 @@ import { Banner, Button, buttonVariants, Chip, Dialog, Field, Input, tabPanelPro
 import { embedKind } from "@/lib/artifact";
 import { type Client, problemOf } from "@/lib/client";
 import { runEnded, runTitle, when } from "@/lib/format";
+import { uuid } from "@/lib/idempotency";
 import { cn } from "@/lib/utils";
 import type { MissionSummary, Project, Run, RunFile } from "@/lib/v2";
 import { isMedia, viewKind } from "@/lib/viewing";
@@ -31,6 +32,7 @@ function ProjectsList({ v2, go }: { v2: Client; go: (hash: string) => void }) {
   const [saving, setSaving] = useState(false);
   const [createError, setCreateError] = useState<string | null>(null);
 
+  const createKey = useRef<string | null>(null);
   const asked = useRef(0);
   const load = useCallback(async () => {
     const n = ++asked.current;
@@ -52,6 +54,7 @@ function ProjectsList({ v2, go }: { v2: Client; go: (hash: string) => void }) {
 
   const closeCreate = () => {
     if (saving) return;
+    createKey.current = null;
     setCreating(false);
     setCreateError(null);
   };
@@ -59,14 +62,20 @@ function ProjectsList({ v2, go }: { v2: Client; go: (hash: string) => void }) {
   const submitCreate = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!name.trim()) return;
+    const key = createKey.current ?? uuid();
+    createKey.current = key;
     setSaving(true);
     setCreateError(null);
     try {
-      const created = await v2.createProject({
-        name: name.trim(),
-        ...(slug.trim() ? { slug: slug.trim() } : {}),
-        ...(description.trim() ? { description: description.trim() } : {}),
-      });
+      const created = await v2.createProject(
+        {
+          name: name.trim(),
+          ...(slug.trim() ? { slug: slug.trim() } : {}),
+          ...(description.trim() ? { description: description.trim() } : {}),
+        },
+        key,
+      );
+      createKey.current = null;
       setCreating(false);
       setName("");
       setSlug("");
@@ -151,14 +160,14 @@ function ProjectsList({ v2, go }: { v2: Client; go: (hash: string) => void }) {
             <Input
               autoFocus
               value={name}
-              onChange={(e) => setName(e.target.value)}
+              onChange={(e) => { setName(e.target.value); createKey.current = null; }}
               placeholder="Q3 launch plan"
             />
           </Field>
           <Field label="Slug" optional note="Lowercase letters, numbers, and hyphens. Generated from the name if blank.">
             <Input
               value={slug}
-              onChange={(e) => setSlug(e.target.value)}
+              onChange={(e) => { setSlug(e.target.value); createKey.current = null; }}
               placeholder="q3-launch-plan"
             />
           </Field>
@@ -166,7 +175,7 @@ function ProjectsList({ v2, go }: { v2: Client; go: (hash: string) => void }) {
             <Textarea
               rows={3}
               value={description}
-              onChange={(e) => setDescription(e.target.value)}
+              onChange={(e) => { setDescription(e.target.value); createKey.current = null; }}
               placeholder="Shared deliverables, research notes, and assets for this project."
             />
           </Field>
