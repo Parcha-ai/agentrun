@@ -16,7 +16,7 @@ const SECRET = ["Zq8V", "bN3x", "LmT6", "pR2w", "Yk9H", "sD4f"].join("");
 const TOKEN = ["gh", "p_", "Wt5NhQ2cJr8MvX3e", "Pd6KgB7sZq8VbN3xLmT6"].join("");
 
 /** Lists over one store. `page(query)` reads one page: its items, its next cursor and the runs it built. */
-async function lists(t) {
+async function lists(t, { pageClock, onRecent } = {}) {
   const { store, clock } = await storeOn(t);
   await agentWithRevision(store);
   const secrets = [];
@@ -26,8 +26,8 @@ async function lists(t) {
   const built = [];
   const during = { ms: 0, then: async () => {} };
   const routes = runListRoutes({
-    store, ctx: undefined, viewDepsFor: () => deps, serverSecrets: deps.serverSecrets, clock: () => clock.now,
-    lister: { recent: lister.recent, build: async (id, ...rest) => { built.push(id); return lister.build(id, ...rest); } },
+    store, ctx: undefined, viewDepsFor: () => deps, serverSecrets: deps.serverSecrets, clock: pageClock ?? (() => clock.now),
+    lister: { recent: onRecent ? (row, vd) => onRecent(lister, row, vd) : lister.recent, build: async (id, ...rest) => { built.push(id); return lister.build(id, ...rest); } },
     scopeOf: () => ({}), needAgent: async () => {}, linkOrigin: () => ORIGIN, runCut: async () => ({ values: [] }),
   });
   // A build's time, and what lands while it builds: at its write, which that makes miss.
@@ -201,3 +201,38 @@ test("status=working in pages of one: each run once, in order, while all of them
   }
   assert.deepEqual(seen, ["run-3", "run-2", "run-1", "run-0"]);
 });
+
+for (const wait of [true, false]) {
+  test(`a page counts ${wait ? "waiting for in-flight builds" : "recent listing reads"} and resumes at the next run`, async (t) => {
+    let ms = 0;
+    const reads = [];
+    const { store, page } = await lists(t, {
+      pageClock: () => ms,
+      async onRecent(lister, row, vd) {
+        reads.push(row.id);
+        const building = wait && lister.build(row.id, await store.runs.listMark(row.id), vd);
+        const recent = await lister.recent(row, vd);
+        if (building) await building;
+        if (recent) ms += 2_500;
+        return recent;
+      },
+    });
+    const runs = [];
+    for (let i = 0; i < 5; i++) runs.push(await working(store, `run-${i}`, { startedAt: T0 + i }));
+    if (!wait) {
+      await page();
+      for (const run of runs) await say(run);
+      reads.length = 0;
+    }
+    const ids = runs.map((run) => run.id).reverse();
+    let cursor;
+    for (let i = 0; i < ids.length; i += 2) {
+      const read = await page(cursor ? `cursor=${cursor}` : "");
+      assert.deepEqual(read.ids, ids.slice(i, i + 2));
+      assert.deepEqual(read.built, []);
+      assert.deepEqual(reads.splice(0), read.ids);
+      cursor = read.next;
+      assert.equal(cursor, i + 2 < ids.length ? Buffer.from(String(i + 2)).toString("base64url") : null);
+    }
+  });
+}
