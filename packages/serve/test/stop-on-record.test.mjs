@@ -233,6 +233,10 @@ for (const name of ["Claude Code", "Codex"]) {
       }
       await talk.over("say 3");
       assert.deepEqual([await talk.posted(), (await talk.asked()).at(-1), await command.writes(), await command.begun(), await stops()], [posted + 1, "say 3", false, 1, 1]);
+      const { messages, input } = JSON.parse(await talk.last());
+      const told = (messages ?? input).map((item) => JSON.stringify(item.content ?? item.output ?? ""));
+      const from = told.findIndex((text) => text.includes("say 3"));
+      assert.deepEqual([told.slice(0, from).some((text) => /stopped/.test(text)), told.slice(from + 1).some((text) => /stopped/.test(text)), /stopped[^"]*say 3|say 3[^"]*stopped/.test(told[from])], [true, false, false], "the command is told as stopped, the message sent after the stop is not");
       await settledOnce(talk);
     });
   }
