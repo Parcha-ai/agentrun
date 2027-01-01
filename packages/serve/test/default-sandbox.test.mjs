@@ -8,6 +8,7 @@ import { randomBytes } from "node:crypto";
 import { chmod, mkdir, writeFile } from "node:fs/promises";
 import { delimiter, join } from "node:path";
 import { test } from "node:test";
+import { startFakeMcp } from "./fixtures/fake-mcp-server.mjs";
 import { serverStoreOnTarget } from "./store-target.mjs";
 import { client, clientOwnerSession, scratch, serve, withEnv } from "./support.mjs";
 
@@ -157,6 +158,34 @@ test("an agent applied before moves to the named provider only when it is applie
   assert.equal((await apply("bare", { agent_id: bare, default_sandbox: NAMED })).body.agent_change, "updated");
   assert.deepEqual((await agentOf(bare)).definition.computer, sandbox(NAMED));
 });
+
+for (const grants of [["mcp:fake/add"], []]) {
+  test(`a Mode 2 update omitting computer and tools ${grants.length ? "keeps exactly the granted MCP tools" : "inherits the shell when no MCP tools are granted"}`, async (t) => {
+    const first = await world(t);
+    const id = await first.made("shell");
+    await first.stop();
+
+    await writeFile(join(first.templates, "shell", "agent.md"), "---\nname: shell\nversion: 2.0.0\ndescription: Uses tools.\nmcp:\n  - source: url\n    toolkit: fake\n    tools: [add, delete_thing]\n    required: false\n---\nUse the requested tool.\n");
+    const { api } = await serve(t, { data: first.data, templates: first.templates, faux: undefined, runner: false });
+    const fake = await startFakeMcp();
+    t.after(() => fake.close());
+    assert.equal((await api("PUT", "/settings/mcp-servers/fake", { url: fake.url, auth: { type: "none" }, toolkit: "fake" })).status, 200);
+
+    const body = { agent_id: id, default_sandbox: NAMED, grants };
+    const plan = planOf(await api("POST", "/templates/shell/apply", { ...body, dry_run: true }));
+    const applied = await api("POST", "/templates/shell/apply", body);
+    assert.equal(applied.status, 200, JSON.stringify(applied.body));
+    const { definition } = (await api("GET", `/agents/${id}`)).body;
+    if (grants.length) {
+      assert.deepEqual(definition.tools, grants);
+      assert.equal(plan.computer, null);
+    } else {
+      assert.deepEqual(plan.computer, sandbox(NAMED));
+      assert.deepEqual(definition.computer, sandbox(NAMED));
+      assert.ok(definition.tools.includes("bash"));
+    }
+  });
+}
 
 for (const provider of [NAMED, UNREADY]) {
   test(`a Mode 2 update omitting computer and tools ${provider === NAMED ? "moves the inherited shell to the named sandbox" : "refuses an unavailable sandbox without writing"}`, async (t) => {
