@@ -162,7 +162,9 @@ async function ran(t, { command = WRITES_AT_TERM, park = false, where = "runner"
   // These tests run concurrently. Give both roles this test's schema without changing the process environment.
   const schema = onPostgres ? await freshSchema(t) : undefined;
   if (schema) atTestEnd(() => dropSchema(schema), t);
-  const target = { dataDir: dir, url: PG_URL ?? "", env: { AGENTRUN_STORE_SCHEMA: schema } };
+  const target = { dataDir: dir, url: PG_URL ?? "", env: {} };
+  // A small pool: these rows run side by side, and the files beside this one share the same database.
+  if (onPostgres) target.env = { AGENTRUN_STORE_SCHEMA: schema, AGENTRUN_STORE_POOL_SIZE: "3" };
   const server = await openStore({ ...target, role: "server" });
   const store = await openStore({ ...target, role: "runner" });
   let answered = false;

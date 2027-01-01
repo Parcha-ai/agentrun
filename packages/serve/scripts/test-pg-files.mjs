@@ -111,6 +111,7 @@ export const ALONE = named({ "answer-at-question": 66, "message-at-stop": 110, "
 /** The other slow files, those of 60 s and more: the seconds their tests took together on Postgres in the merge queue, four
  *  files at a time (the tests' own times in the job's log, by name). */
 const SLOW = named({
+  "final-sync-early-answer": 626,
   "message-at-cancel": 485, "stop-past-message": 464, "own-key-wakes": 416, "run-team": 319, "usage-pause-wake": 292,
   "fal-meter": 265, "model-key-spent": 201, "run-end-inflight": 183, "view-build-outside-snapshot": 176,
   "run-team-who": 169, "run-wake-hosted": 165, "workspace-computer-reconnect": 161, "phone-calls-pg": 159,
@@ -118,7 +119,7 @@ const SLOW = named({
   "decisions-operator-child": 104, "background-end-tells-agent": 101, "runner-close-releases": 100,
   "taken-over-cli-run": 100, "run-wake-connection-gather": 97, "message-lower-cap": 96, "store-postgres": 86,
   "stop-right-after-a-message": 670, "stop-on-record": 230, "server-shared-pg": 76, "run-news": 74, "pi-message-row-late": 73,
-  "stop-before-recovery": 73, "runner-ask-browser-wait": 65, "media-chain": 63, "run-stop-wake-store": 63,
+  "stop-before-recovery": 73, "background-end-final-sync": 68, "runner-ask-browser-wait": 65, "media-chain": 63, "run-stop-wake-store": 63,
   "direct-tools": 62, "runner-computer-note-kept": 62, "chatgpt-plan": 61, "trigger-servers": 61,
   "harness-recipe-runs": 60,
 });
