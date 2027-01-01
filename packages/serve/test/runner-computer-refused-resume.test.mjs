@@ -1034,26 +1034,42 @@ for (const approval of [true, false]) test(`a person's ${approval ? "approval" :
   assert.deepEqual([docker.made, docker.starts, requests.length], [["c1"], [], 2]);
   docker.unsaved = false;
   docker.saves = true;
+  const before = run.released("runner-b").length;
   await message(server, await momentOverStore(server, RUN), "Continue now.");
-  await until(async () => ["parked", "ended", "failed"].includes((await server.runs.get(RUN)).state), "the next opening", 10_000);
+  await run.settled("ended");
   const entries = await journalEntries(server.readJournal(RUN), BACKGROUND_CONTEXT);
-  assert.equal((await server.runs.get(RUN)).state, "ended");
+  const parked = run.released("runner-b").slice(before).includes("parked");
+  if (approval) assert.equal(parked, false);
+  if (parked && docker.made.length === 3) assert.deepEqual(docker.made, ["c1", "c2", "c3"]);
+  else assert.deepEqual(docker.made, ["c1", "c2"]);
+  assert.equal(docker.held.size, 0);
+  const commands = await server.commands(RUN, 0);
+  const messages = commands.filter(c => c.kind === "steer");
+  assert.deepEqual(messages.map(c => [c.body.text, c.takenAt !== null, c.refused]),
+    (approval ? ["Continue now."] : ["Violet.", "Continue now."]).map(text => [text, true, null]));
+  for (let i = 1; i < requests.length; i++) assert.notDeepEqual(requests[i].messages, requests[i - 1].messages);
   const told = JSON.stringify(requests.at(-1).messages);
   assert.equal(told.split("Continue now.").length - 1, 1);
   const blocks = requests.at(-1).messages.flatMap(m => m.content);
   const calls = blocks.filter(b => b.type === "tool_use" && b.name === ask.call);
   assert.equal(calls.length, 1);
   if (approval) {
+    // The withdrawn call may be reported in a request of its own before the message.
+    assert.ok(requests.length === 3 || requests.length === 4);
+    for (const request of requests.slice(0, -1)) assert.ok(!JSON.stringify(request.messages).includes("Continue now."));
     const id = calls[0].id;
     assert.deepEqual(entries.filter(e => e.kind === "agentrun.ask").map(e => e.data.callId), [id]);
     assert.deepEqual(entries.filter(e => e.kind === "agentrun.answer").map(e => [e.data.callId, e.data.decision]), [[id, "withdrawn"]]);
     assert.deepEqual(blocks.filter(b => b.type === "tool_result" && b.tool_use_id === id).map(b => [b.is_error, b.content]),
       [[true, "Not run: the run was stopped while it waited"]]);
     assert.deepEqual(docker.starts, []);
-    const approvals = (await server.commands(RUN, 0)).filter(c => c.kind === "approve");
+    const approvals = commands.filter(c => c.kind === "approve");
     assert.equal(approvals.length, 1);
     assert.ok(approvals[0].refused && approvals[0].takenAt);
-  } else assert.equal(told.split("Violet.").length - 1, 1);
+  } else {
+    assert.equal(requests.length, 4);
+    assert.equal(told.split("Violet.").length - 1, 1);
+  }
 });
 
 test("a stop at the unsaved rest withdraws the message held for the next opening", { timeout: 120_000 }, async t => {
