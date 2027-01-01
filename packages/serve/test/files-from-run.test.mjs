@@ -208,11 +208,11 @@ test("another workspace's run is not found, whoever asks", async (t) => {
 });
 
 for (const when of ["start", "claim", "unpacked"]) test(when === "unpacked"
-  ? "files_from_run copies an ordinary folder" : "files_from_run refuses a published pack at " + when, async t => {
+  ? "files_from_run copies an ordinary folder" : "files_from_run refuses a packed run at " + when, async t => {
   await (await import("./store-target.mjs")).serverStoreOnTarget();
   const { api, start, ended, store, claimed, textOf, data } = await world(t, { runner: false });
   const first = await ended({ report: "ordinary" });
-  const publish = () => store.settings.put("run_pack:" + first, { pack: { name: "saved.tar" } });
+  const publish = () => store.settings.put("run_pack:" + first, when === "start" ? { open: 1 } : { pack: { name: "saved.tar" } });
   if (when === "start") await publish();
   const made = await start({ files_from_run: first });
   if (when === "start") {

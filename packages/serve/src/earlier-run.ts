@@ -22,7 +22,7 @@ import type { SignInReader } from "./run-view.js";
 import { openRunLaunch, sealRunLaunch } from "./store/seal.js";
 import { FINAL_STATES, type RunRow, CENSUS_UNSCANNED, type Store, StoreLaunchMissing } from "./store/store.js";
 import { FOLDER_SYNC_FAILED, FOLDER_SYNC_LANDED, unlandedOf } from "./timeline/timeline.js";
-import { hasPack } from "./workspace/packed-folder.js";
+import { packRecorded } from "./workspace/packed-folder.js";
 import { readKept } from "./workspace/computer-kept.js";
 import { earlierFolderKey, folderFinished, folderGoingKey } from "./workspace/earlier-folder-row.js";
 
@@ -96,7 +96,7 @@ export function earlierRuns({ store, sealKey, signIns, outOfScope }: { readonly 
         throw refused("earlier_run_no_folder", `Run ${id} never had all the files it was started with, so its folder is not taken.`, false);
       }
       if (await holdsPlace(store, id)) throw refused("earlier_run_not_exportable", `Run ${id} can't be exported, so no run can be started from it.`, false);
-      if (await hasPack(store.settings, id)) throw refused("earlier_run_no_folder", `Run ${id}'s folder is packed, so a new run can't take its files.`, false);
+      if (await packRecorded(store.settings, id)) throw refused("earlier_run_no_folder", `Run ${id}'s folder is packed, so a new run can't take its files.`, false);
       return { run: id, epoch: run.epoch, ...(launch.filesFromRun?.missing || (await filesMayBeMissing(store, id)) ? { missing: true as const } : {}) };
     },
     carried: async (runId, from, sealed) => {
