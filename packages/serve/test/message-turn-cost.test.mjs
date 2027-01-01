@@ -328,11 +328,12 @@ test("a late message joins an untaken opener at a turn pause without clearing it
 });
 
 // A terminal holds the runner between turns until its idle timeout parks the run.
-async function terminalRun(t, park) {
+async function terminalRun(t, park, { beforeSubmit, priced } = {}) {
   await serverStoreOnTarget();
   let data;
   const server = await serve(t, {
-    fauxDocker: true,
+    beforeSubmit, fauxDocker: true,
+    ...(priced ? { faux: new URL("./fixtures/faux-output-priced.mjs", import.meta.url).pathname } : {}),
     computerForClaim: async (launch) => streamingSandbox(runFolder(data, launch.agentId, launch.runId)),
     envWith: { AGENTRUN_SERVE_CODEX_STANDIN: JSON.stringify({ attachIdleMs: park ? 1_500 : 60_000, attachGraceMs: 1_000 }) },
     runnerTiming: { ...FAST_BEATS, commandPollMs: 50 },
@@ -351,6 +352,12 @@ async function terminalRun(t, park) {
     ws.once("error", reject);
     ws.on("message", (data) => { if (Array.isArray(JSON.parse(String(data)).history)) resolve(); });
   });
+  const slow = Promise.withResolvers();
+  ws.on("message", (data) => {
+    const { message } = JSON.parse(String(data));
+    if (message?.type === "message_end" && JSON.stringify(message.message).includes("Slowly, please.")) slow.resolve();
+  });
+  at.slow = slow.promise;
   const answers = async (words) => (await runEntries(at.store, runId)).filter((entry) => JSON.stringify(entry).includes(`On ${words}: done.`)).length;
   const turn = async (content) => {
     const sent = await at.send(runId, { content, max_turn_cost_usd: TURN });
@@ -363,7 +370,7 @@ async function terminalRun(t, park) {
     const run = await at.read(runId);
     return run.idle_paused && run.claim === null;
   }, 60_000, "paused idle");
-  return { at, runId, answers, turn, paused };
+  return { at, runId, answers, turn, paused, stopTurn: () => ws.send(JSON.stringify({ event: { type: "abort" }, ack: "stop" })) };
 }
 
 test("a plain message at an idle pause without any figure writes no field or figure entry", { timeout: 300_000, skip: noSetpriv }, async (t) => {
@@ -1743,21 +1750,106 @@ for (const limited of [true, false]) {
   });
 }
 
+const turnFigures = async (at, id) => (await runEntries(at.store, id)).filter((entry) => entry.kind === KINDS.turnFigure);
+
+function refusedSteer({ status, body }) {
+  assert.deepEqual([status, body.error?.code, body.error?.details],
+    [412, "precondition_failed", { reason: "mode_not_expected", mode: "follow_up" }], JSON.stringify(body));
+}
+
+async function allowSteers(at) {
+  for (const row of await at.store.runners.live(60_000)) await at.store.runners.put({ ...row, version: "1.0.0" });
+}
+
 for (const park of [false, true]) for (const figure of [TURN, undefined]) {
-  test(`an explicit steer ${park ? "paused idle" : "held between turns"} ${figure ? "sets" : "clears"} the turn limit`, { timeout: 300_000, skip: noSetpriv }, async (t) => {
+  test(`an explicit steer ${park ? "paused idle" : "held between turns"} ${figure ? "sets the turn limit" : "cannot clear the turn limit"}`, { timeout: 300_000, skip: noSetpriv }, async (t) => {
     const { at, runId, turn, paused, answers } = await terminalRun(t, park);
     await turn("First turn");
     if (park) await paused();
     else await until(async () => (await momentOverStore(at.store, runId)).heldIdle, 60_000, "between turns");
-    for (const row of await at.store.runners.live(60_000)) await at.store.runners.put({ ...row, version: "1.0.0" });
-    const content = "Count the plates.";
-    const sent = await at.send(runId, { content, expect_mode: "steer", max_turn_cost_usd: figure });
+    await allowSteers(at);
+    const words = { content: "Count the plates.", expect_mode: "steer" };
+    const before = await turnFigures(at, runId);
+    assert.equal(before.at(-1).data.usd, TURN);
+    if (!figure) {
+      const commands = await at.store.commands(runId, 0);
+      const key = { "Idempotency-Key": "plates" };
+      refusedSteer(await at.send(runId, words));
+      refusedSteer(await at.send(runId, words, key));
+      const changed = await at.send(runId, { ...words, max_turn_cost_usd: 1 }, key);
+      assert.deepEqual([changed.status, changed.body.error?.code], [409, "idempotency_mismatch"]);
+      assert.deepEqual(await at.store.commands(runId, 0), commands);
+      assert.deepEqual(await turnFigures(at, runId), before);
+    }
+    const limit = figure ?? 1;
+    const sent = await at.send(runId, { ...words, max_turn_cost_usd: limit });
     assert.deepEqual([sent.status, sent.body.mode], [202, "follow_up"], JSON.stringify(sent.body));
-    assert.equal((await at.rows(runId)).at(-1).max_turn_cost_usd, figure ?? null);
-    await until(() => answers(content), 60_000, "the steer answered");
-    assert.equal((await runEntries(at.store, runId)).findLast((entry) => entry.kind === KINDS.turnFigure).data.usd, figure);
+    assert.equal((await at.rows(runId)).at(-1).max_turn_cost_usd, limit);
+    await until(() => answers(words.content), 60_000, "the steer answered");
+    assert.equal(await answers(words.content), 1);
+    assert.deepEqual((await turnFigures(at, runId)).map((entry) => entry.data.usd), [TURN, limit]);
   });
 }
+
+test("an explicit steer held between turns without a limit opens a turn", { timeout: 300_000, skip: noSetpriv }, async (t) => {
+  const { at, runId, answers } = await terminalRun(t, false);
+  await allowSteers(at);
+  const content = "Count the plates.";
+  assert.equal((await at.send(runId, { content, expect_mode: "steer" })).status, 202);
+  await until(() => answers(content), 60_000, "the steer answered");
+  assert.deepEqual(await turnFigures(at, runId), []);
+});
+
+async function slowTurn(at, runId, limit = TURN) {
+  assert.equal((await at.send(runId, { content: "Slowly, please.", max_turn_cost_usd: limit })).status, 202);
+  await at.slow;
+  assert.ok((await momentOverStore(at.store, runId)).working);
+  await allowSteers(at);
+}
+
+for (const park of [false, true]) {
+  test(`a steer written after the turn ${park ? "pauses idle is refused" : "ends under a terminal keeps its limit"}`, { timeout: 300_000, skip: noSetpriv }, async (t) => {
+    const content = "Count the plates.";
+    const { at, runId, answers, paused, stopTurn } = await terminalRun(t, park, { beforeSubmit: async (_, text) => {
+      if (text !== content) return;
+      stopTurn();
+      if (park) await paused();
+      else await until(async () => (await momentOverStore(at.store, runId)).heldIdle, 60_000, "between turns");
+    } });
+    await slowTurn(at, runId);
+    const before = await turnFigures(at, runId);
+    const rows = await at.rows(runId);
+    const sent = await at.send(runId, { content, expect_mode: "steer" }, { "Idempotency-Key": "late" });
+    if (park) {
+      refusedSteer(sent);
+      assert.deepEqual(await at.rows(runId), rows);
+    } else {
+      assert.equal(sent.status, 202, JSON.stringify(sent.body));
+      await until(() => answers(content), 60_000, "the steer answered");
+      assert.ok(!("max_turn_cost_usd" in (await at.rows(runId)).at(-1)));
+    }
+    assert.deepEqual(await turnFigures(at, runId), before);
+  });
+}
+
+test("a steer into a working turn keeps its limit and spend after a terminal stop", { timeout: 300_000, skip: noSetpriv }, async (t) => {
+  const { at, runId, stopTurn } = await terminalRun(t, false, { priced: true });
+  // The stopped request books 1,024 output tokens at $100 per million. The next answer
+  // echoes the remaining turn budget, rounded to cents by the runner.
+  const limit = 0.25;
+  await slowTurn(at, runId, limit);
+  const before = await turnFigures(at, runId);
+  const content = "Count the plates.";
+  const sent = await at.send(runId, { content, expect_mode: "steer" });
+  assert.equal(sent.status, 202, JSON.stringify(sent.body));
+  assert.ok(!("max_turn_cost_usd" in (await at.rows(runId)).at(-1)));
+  stopTurn();
+  await until(async () => (await at.read(runId)).result?.final_answer?.includes(content), 60_000, "the steer answered");
+  const run = await at.read(runId);
+  assert.ok(run.result.final_answer.includes("$0.15 left of this turn's budget"), run.result.final_answer);
+  assert.ok(run.cost.usd - before.at(-1).data.fromUsd >= 0.1024 - 1e-8);
+  assert.deepEqual(await turnFigures(at, runId), before);
+});
 
 test("only the same turn figure repeats a pending raise and returns its follow-up id", { timeout: 300_000 }, async (t) => {
   const at = await behindGateway(t);
