@@ -6,10 +6,11 @@ import { setTimeout as delay } from "node:timers/promises";
 import { fail, folderPathProblem, ok, pullTarStream, pushTar, SYNC_WINDOW_BYTES,
   syncBudget, tarStream, untarPieces, WORKSPACE, type ComputerClient, type FileEntry, type Result, type TarEntry } from "@parcha/agentrun-computer";
 import type { Redact } from "../runner/redact.js";
-import { PACK_PREFIX, type Claim, type Settings, type Store } from "../store/store.js";
+import { PACK_PREFIX, type Claim, type RunRow, type Settings, type Store } from "../store/store.js";
 import { archilWorkspace, Parts } from "./archil.js";
 import type { ArchilDisk, UploadedPart } from "./archil-disk.js";
 import { askedAtOnce, keptKeyOf, readKept } from "./computer-kept.js";
+import type { FolderSource } from "./copy-folder.js";
 import { folderGoingKey } from "./earlier-folder-row.js";
 import { heldChecks, type HeldChecks } from "./held-files.js";
 import { packsKey, relativePath } from "./paths.js";
@@ -32,7 +33,13 @@ function answer(left?: Left): Result<void> {
     paths: [], leftEntries: left.count, packedNames: left.names } } } : ok(undefined);
 }
 type RecordOfPack = { disk: string; left?: Left; open?: number; pack?: Pack; values?: string; same?: string };
-export const hasPack = async (settings: Settings, id: string) => (await settings.get(PACK_PREFIX + id) as RecordOfPack | undefined)?.pack !== undefined;
+export async function packState(settings: Settings, run: Pick<RunRow, "id" | "startedAt" | "epoch">) {
+  const row = await settings.get(PACK_PREFIX + run.id) as RecordOfPack | undefined;
+  if (!row) return;
+  const incomplete = row.open !== undefined || !!row.left || !!await settings.get(folderGoingKey(run.id))
+    || await askedAtOnce(settings, run.id, run.startedAt, run.epoch);
+  return { disk: row.disk, pack: row.pack, incomplete };
+}
 export const packRecorded = async (settings: Settings, id: string) => await settings.get(PACK_PREFIX + id) !== undefined;
 
 class Tree extends Map<string, FileEntry> {
@@ -64,13 +71,18 @@ type Writer = { name: string; until: number };
 const writerKey = (id: string) => "pack_writing:" + id;
 export async function drainPack(settings: Settings, id: string) {
   if (await settings.get(PACK_PREFIX + id) === undefined) return;
-  const marked = await settings.get(folderGoingKey(id)) === undefined;
-  if (marked) await settings.put(folderGoingKey(id), true);
-  for (;;) {
-    const busy = await settings.get(writerKey(id)) as Writer | undefined;
-    if (!busy) return marked;
-    if (busy.until <= Date.now() && await settings.removeIf(writerKey(id), busy)) return marked;
-    await delay(50);
+  const key = folderGoingKey(id);
+  const marked = await settings.replaceManyIf([{ key, was: undefined, value: true }]);
+  try {
+    for (;;) {
+      const busy = await settings.get(writerKey(id)) as Writer | undefined;
+      if (!busy) return marked;
+      if (busy.until <= Date.now() && await settings.removeIf(writerKey(id), busy)) return marked;
+      await delay(50);
+    }
+  } catch (error) {
+    if (marked) await settings.removeIf(key, true);
+    throw error;
   }
 }
 
@@ -112,7 +124,13 @@ async function listing(client: ComputerClient, signal: AbortSignal): Promise<Tre
 // timestamps describe neither. An unknown clock or unknown redaction set proves nothing.
 function stamp(tree: Tree, redact: Redact): string | undefined {
   const values = redact.heldValues?.();
-  if (!values || tree.missed.size || tree.more || [...tree.values()].some(e => !Number.isFinite(e.ctimeMs))) return;
+  if (!values || tree.missed.size || tree.more) return;
+  let subsecond = false;
+  for (const { ctimeMs } of tree.values()) {
+    if (ctimeMs === undefined || !Number.isFinite(ctimeMs)) return;
+    if (ctimeMs % 1000 !== 0) subsecond = true;
+  }
+  if (tree.size && !subsecond) return;
   return sum([values, [...tree].map(([path, e]) => [path, e.type, e.size, e.mode, e.ctimeMs, e.target])]);
 }
 
@@ -145,7 +163,10 @@ function fit(tree: Tree, previous: Member[], skip: Set<string>, cuts: HeldChecks
     for (const p of children.get(dir) ?? []) {
       const row = tree.get(p)!;
       const alone = !dir || sizes.get(p)! > sizes.get(dir)! / 2;
-      if (bad.has(p) || git(p)) {
+      if (skip.has(p) && row.type === "dir" && !git(p)) {
+        // A closed directory can hide several known files. Name its missing children too.
+        for (const path of below(p)) add(path, [path], false, true);
+      } else if (bad.has(p) || git(p)) {
         const paths = below(p);
         add(p, paths, paths.some(k => old.has(k)), bad.has(p));
       } else if (row.type !== "dir") {
@@ -192,8 +213,11 @@ async function* safeBody(chunks: AsyncIterable<Uint8Array>, cuts: HeldChecks, re
   }
 }
 
+// A read can recover without any change in the listing. Carry that fact across reselections.
+class Skipped extends Set<string> { unreadable = false; }
+
 async function* checkedEntries(client: ComputerClient, tree: Tree, kept: Set<string>, cuts: HeldChecks,
-  skip: Set<string>, signal: AbortSignal): AsyncGenerator<TarEntry> {
+  skip: Skipped, signal: AbortSignal): AsyncGenerator<TarEntry> {
   const seen = new Set<string>();
   let room = packLimit.bytes;
   async function* take(only?: string[]): AsyncGenerator<TarEntry> {
@@ -255,12 +279,24 @@ async function* checkedEntries(client: ComputerClient, tree: Tree, kept: Set<str
     }
     if (batch.length) yield* take(batch);
   }
-  // Recheck all missing names together. Reuse that listing for selection before the next pull.
+  // A partial recheck can hide names we need to count. Keep the original selection
+  // tree in that case, so each missing entry is excluded at its known name and size.
   const current = seen.size !== kept.size ? await listing(client, signal) : undefined;
+  let next = current;
   if (current) {
-    for (const path of kept) if (!seen.has(path) && (current.has(path) || current.missed.has(path))) skip.add(path);
+    for (const path of kept) {
+      if (seen.has(path)) continue;
+      if (!current.has(path)) {
+        let at = path;
+        while (at && !current.missed.has(at)) at = parent(at);
+        if (!at && !current.more) continue; // Confirmed gone.
+        next = tree;
+      }
+      skip.unreadable = true;
+      skip.add(path);
+    }
   }
-  for (const path of skip) if (kept.has(path)) throw new Reselect(current);
+  for (const path of skip) if (kept.has(path)) throw new Reselect(next);
 }
 
 // Index the normalized bytes going to the disk. Counting the header blocks actually emitted
@@ -340,7 +376,7 @@ async function write(disk: ArchilDisk, dir: string, name: string, entries: Async
 }
 
 type Context = {
-  disk: ArchilDisk; store: Pick<Store, "settings" | "runs" | "sealedKeys">; agent: string; claim: Claim;
+  disk: ArchilDisk; store: Pick<Store, "settings" | "runs" | "sealedKeys" | "runAttempts">; agent: string; claim: Claim;
   redact: Redact; note?: ((words: string) => void) | undefined; moved(): void;
   watching(): string | undefined; holds(): Promise<boolean>;
 };
@@ -353,9 +389,10 @@ export function packedFolder({ disk, store, agent, claim, redact, note, moved, w
   const allowed = async () => {
     signal.throwIfAborted();
     const run = await store.runs.get(id);
+    const kept = watching();
     if (!run || run.purgedAt != null || await settings.get(folderGoingKey(id)) ||
-        await askedAtOnce(settings, id, run.startedAt, watching() ? run.epoch : claim.epoch)) return false;
-    if (!watching()) check(run.epoch === claim.epoch && run.runner === claim.runner && (run.claimedUntil ?? 0) > await store.sealedKeys.clock());
+        await askedAtOnce(settings, id, run.startedAt, kept ? run.epoch : claim.epoch, kept ? undefined : store.runAttempts)) return false;
+    if (!kept) check(run.epoch === claim.epoch && run.runner === claim.runner && (run.claimedUntil ?? 0) > await store.sealedKeys.clock());
     return true;
   };
 
@@ -448,7 +485,7 @@ export function packedFolder({ disk, store, agent, claim, redact, note, moved, w
 
   async function save(): Promise<Result<void>> {
     saving++;
-    const skip = new Set<string>();
+    const skip = new Skipped();
     let pending: Tree | undefined;
     for (let failures = 0; failures < 2 && !signal.aborted;) {
       const skipped = skip.size;
@@ -456,7 +493,7 @@ export function packedFolder({ disk, store, agent, claim, redact, note, moved, w
         if (!await allowed()) return ok(undefined);
         const tree = pending ?? await listing(client, signal);
         pending = undefined;
-        const before = stamp(tree, redact);
+        const before = skip.unreadable ? undefined : stamp(tree, redact);
         const { open: _open, ...closed } = row;
         if (row.pack && before && before === baseline) {
           await commit({ ...closed, same: before });
@@ -506,13 +543,14 @@ export function packedFolder({ disk, store, agent, claim, redact, note, moved, w
 export type PackedFolder = ReturnType<typeof packedFolder>;
 
 type ReadView = Pick<Workspace, "read" | "stat" | "list" | "grep" | "readStream">;
-export async function packedRead(settings: Settings, disk: ArchilDisk, agent: string, id: string):
+export async function packedRead(settings: Settings, disk: ArchilDisk, run: RunRow):
   Promise<{ view?: ReadView; incomplete: boolean } | undefined> {
-  const row = await settings.get(PACK_PREFIX + id) as RecordOfPack | undefined;
+  const { agentId: agent, id } = run;
+  const row = await packState(settings, run);
   if (!row) return;
   try {
     check(row.disk === disk.id);
-    const incomplete = row.open !== undefined || !!row.left || !!await settings.get(folderGoingKey(id));
+    const { incomplete } = row;
     if (!row.pack) return { incomplete };
     const members = await readIndex(disk, packsKey(agent, id), row.pack);
     return { incomplete, view: indexedView(disk, agent, id, row.pack, members) };
@@ -550,15 +588,48 @@ function indexedView(disk: ArchilDisk, agent: string, id: string, pack: Pack, me
     async *readStream(path, offset, length) {
       const e = entries.get(relativePath(path));
       if (!e || e.type !== "file") throw new WorkspaceError("NOT_FOUND", "No such file");
-      check(Number.isSafeInteger(offset) && offset >= 0 && Number.isSafeInteger(length) && length > 0 && offset + length <= e.size);
-      const start = e.offset + offset;
-      let left = length;
-      for await (const bytes of disk.getRangeStream(keyOf(packsKey(agent, id), pack), `bytes=${start}-${start + length - 1}`)) {
-        check((left -= bytes.length) >= 0);
-        if (bytes.length) yield bytes;
-      }
-      check(left === 0);
+      yield* rangeOf(disk, keyOf(packsKey(agent, id), pack), e, offset, length);
     },
     async grep() { throw new WorkspaceError("REFUSED", "Search is unavailable in a packed folder."); },
+  };
+}
+
+async function* rangeOf(disk: ArchilDisk, key: string, entry: Member, offset: number, length: number, signal?: AbortSignal) {
+  check(Number.isSafeInteger(offset) && offset >= 0 && Number.isSafeInteger(length) && length > 0 && offset + length <= entry.size);
+  const start = entry.offset + offset;
+  let left = length;
+  for await (const bytes of disk.getRangeStream(key, `bytes=${start}-${start + length - 1}`, signal)) {
+    check((left -= bytes.length) >= 0);
+    if (bytes.length) yield bytes;
+  }
+  check(left === 0);
+}
+
+/** A copy uses one immutable generation. Check it before the first write, then stream each file by its indexed range. */
+export async function packedSource(disk: ArchilDisk, run: RunRow, pack: Pack, signal?: AbortSignal): Promise<FolderSource> {
+  const dir = packsKey(run.agentId, run.id);
+  const members = await readIndex(disk, dir, pack, signal);
+  for await (const _ of verified(disk, dir, pack, signal)) { /* verify */ }
+  const files = new Map<string, Member>();
+  const links: [string, string][] = [], modes: [string, number][] = [];
+  for (const e of members) {
+    if (e.type === "symlink") links.push([e.path, e.link!]);
+    else {
+      if (e.type === "file") files.set(e.path, e);
+      const mode = e.mode & 0o777;
+      if (mode !== (e.type === "dir" ? 0o755 : 0o644)) modes.push([e.path, mode]);
+    }
+  }
+  const meta = { links: Object.fromEntries(links), modes: Object.fromEntries(modes) };
+  return {
+    async *entries() {
+      for (const { path, type, size } of members) if (type === "file" || type === "dir") yield { path, type, size };
+    },
+    async readMeta() { return meta; },
+    async *read(path, size, stop) {
+      const e = files.get(path);
+      if (!e || e.size !== size) throw new Error(PACK_UNREADABLE);
+      if (size) yield* rangeOf(disk, keyOf(dir, pack), e, 0, size, stop);
+    },
   };
 }
