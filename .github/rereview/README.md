@@ -39,6 +39,7 @@ agent that is word for word the one in `agent.json`, nothing starts. At most two
 There is no limit for a day; `DAY_RUNS` and `DAY_USD` in the workflow set one, and at it the review says so on the pull request.
 An App gets at most three reviews of one commit, those that failed among them, a person as many as they ask for. After a rebase the review goes on from what
 the reviewer read last, or the other reviewer when GitHub's record says that commit was the branch's head or under it.
+A file that the base branch changed and the branch kept as it was is read again, after a merge or a rebase: the pull request may undo that change.
 
 `rereview-cleanup.yml` deletes the runs after a day while `REREVIEW_CLEANUP` is `on`. It is for a workspace of the reviewer's
 own: at the first run that is not the reviewer's it stops and deletes nothing. Runs that failed, and those named

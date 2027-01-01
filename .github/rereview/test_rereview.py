@@ -693,6 +693,19 @@ class T(unittest.TestCase):
         def undo(up): merge(up); return put(up, {"other.py": "mine\n"}, "over the base's file")
         self.assertIn("other.py", world(undo).runs[0]["input"]["content"])
 
+    def test_what_the_base_changed_and_the_branch_kept(self):
+        """The branch keeps its old files over the base's newer ones, by a merge or a rebase: nothing differs from what was read, yet the pull request undoes the base's work."""
+        def ahead(up): R.git(up, "checkout", "-q", "main"); return put(up, {"src/a.py": LINES((70, "base mends")), "other.py": "z\n"}, "main moves")
+        def merge(up, last): ahead(up); R.git(up, "checkout", "-q", "pr"); R.git(up, "merge", "-q", "-s", "ours", "--no-edit", "main", env=ENV); return R.git(up, "rev-parse", "HEAD").strip()
+        def rebase(up, last): new = ahead(up); return R.git(up, "commit-tree", f"{last}^{{tree}}", "-p", new, "-m", "on top", env=ENV).strip()
+        for how in (merge, rebase):
+            with self.subTest(how.__name__), tempfile.TemporaryDirectory() as t:
+                w = World(t); w.last = w.head; w.head = how(w.up, w.last); R.git(w.up, "checkout", "-q", "-B", "pr", w.head); w.base = R.git(w.up, "rev-parse", "main").strip(); R.git(w.d, "fetch", "-q", "origin", "+refs/heads/*:refs/remotes/origin/*")
+                self.assertEqual(R.git(w.up, "diff", w.last, w.head), ""); w.threads = []; w.reviews = [{"user": {"id": ME}, "body": own_review(w.last), "submitted_at": "2026-03-01T00:00:00Z"}]; w.answer = A(); w.go()
+                self.assertEqual(len(w.runs), 1); names = {i["path"]: i for i in json.loads(w.runs[0]["input"]["content"].split("Your part now is", 1)[1].split("```json\n")[1].split("```")[0])}
+                self.assertEqual(set(names), {"src/a.py", "other.py"}); self.assertIn("70", names["src/a.py"]["lines"]); self.assertIn("pull.diff", names["other.py"]["change"]); self.assertTrue(all("may now undo" in i["note"] for i in names.values()))
+                self.assertIn("-base mends", w.sent["code/pull.diff"].decode()); self.assertIsNone(w.error)
+
     def test_base_changed(self):
         at = time.strftime("%Y-%m-%dT%H:%M:%SZ")
         for e, ok in (([{"event": "base_ref_changed", "created_at": "2026-01-03T00:00:00Z"}], 0), ([{"event": "base_ref_changed", "created_at": "2025-01-03T00:00:00Z"}], 1), ([{"event": "labeled", "created_at": "2026-01-03T00:00:00Z"}], 1)):
