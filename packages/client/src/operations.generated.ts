@@ -1118,6 +1118,7 @@ export type Run = {
   labels?: Record<string, string>;
   stopped_for?: "budget" | null;
   budget_refused_calls?: number;
+  archived_with?: "run" | "agent" | "both";
   tool_quotas?: Array<{
     tools: Array<string>;
     writes?: boolean;
@@ -1214,6 +1215,7 @@ export type Run = {
   refused_messages?: Array<{
     message_id: string;
     reason: string;
+    content?: string;
     refused_at: string;
   }>;
   computer_silent?: {

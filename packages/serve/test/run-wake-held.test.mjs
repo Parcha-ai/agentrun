@@ -292,6 +292,93 @@ test("a wake its host delivers to a run that is held by now waits too, under a n
   await at.lookFor(async () => hook.got.length === 1, "asked after the person's turn");
 });
 
+/** `at` under a launch hook, so that its host can stop it. */
+async function hosted(t, at) {
+  const hook = await hookServer(t, (res) => res.writeHead(202, { "content-type": "application/json" }).end("{}"));
+  await at.again({ launchHook: { url: hook.url, secret: mintSecret() } });
+  return hook;
+}
+
+const stops = async (at, query = "") => {
+  const stopped = await at.api("POST", `/runs/${at.run}/stop${query}`);
+  assert.equal(stopped.body.stopped, true, JSON.stringify(stopped.body));
+};
+const hostStops = (at) => stops(at, "?by_host=true");
+/** The run's team stops it, its turn over: the stop its lead's runner keeps on it. */
+const teamStops = async (at) => assert.equal(await at.store().runs.stopKeyWait(at.run, { by_team: true }, (await at.store().commands(at.run, 0)).findLast(({ kind }) => kind === "steer").id), true);
+
+/** What the run says it waits for, whether a wake of its own is held, and whether it needs its person. */
+const waitsFor = async (at) => {
+  const view = await at.view();
+  return [view.pending, view.wake_held, await at.needsPerson()];
+};
+const NEEDS_PERSON = [{ kind: "stopped", broke_off: true }, true, true];
+const STOPPED = [{ kind: "stopped" }, undefined, false];
+
+test("a held run that its host has stopped says that it broke off and needs its person, until the person writes", { timeout: 240_000 }, async (t) => {
+  const at = await held(t);
+  const hook = await hosted(t, at);
+  await dueTwice(at);
+  assert.deepEqual(await waitsFor(at), NEEDS_PERSON);
+  await hostStops(at);
+  assert.deepEqual(await waitsFor(at), NEEDS_PERSON);
+  await at.say("Go on.");
+  await at.over(5);
+  await at.lookFor(async () => hook.got.length === 1, "the host is asked about the wakes");
+  assert.equal(await at.needsPerson(), false);
+});
+
+test("a held run whose kept listing says only that it was stopped, with no version, is built again after a start and listed for its person", { timeout: 240_000 }, async (t) => {
+  const at = await held(t);
+  await hosted(t, at);
+  await hostStops(at);
+  assert.equal(await at.needsPerson(), true);
+  // The row as a server that stamps no version keeps it: current, its item a plain stop.
+  await at.api("GET", "/runs");
+  const [{ listing, listMark }] = await at.store().runs.listings([at.run]);
+  const { item, cut, factory } = listing;
+  assert.ok(await at.store().runs.putListing(at.run, listMark, { item: { ...item, pending: { kind: "stopped" } }, cut, factory, status: item.status, live: false, until: null, flags: 0 }));
+  await at.again();
+  await until(() => at.needsPerson(), 60_000, "the run is listed for its person");
+});
+
+for (const [what, first, then] of [
+  ["a person's stop before its host's", stops, hostStops],
+  ["a person's stop after its host's", hostStops, stops],
+  ["its team's stop before its host's", teamStops, hostStops],
+  ["its team's stop after its host's", hostStops, teamStops],
+]) {
+  test(`a held run with ${what} says nothing of a broken turn and is not listed for its person`, { timeout: 240_000 }, async (t) => {
+    const at = await held(t);
+    await hosted(t, at);
+    await first(at);
+    await then(at);
+    const [pending, , listed] = await waitsFor(at);
+    assert.deepEqual([pending.kind, pending.broke_off, listed], ["stopped", undefined, false], JSON.stringify(pending));
+  });
+}
+
+test("a person's stop after its host's ends a held run's wake", { timeout: 240_000 }, async (t) => {
+  const at = await held(t);
+  await hosted(t, at);
+  await dueTwice(at);
+  await hostStops(at);
+  await stops(at);
+  assert.deepEqual(await waitsFor(at), STOPPED);
+  assert.equal((await at.row("once")).disabled.detail, RUN_STOPPED);
+});
+
+// A wake of its own may open this one, so its host's stop reads as any stop does.
+test("a broken-off run that its wake may open, stopped by its host, keeps its wake and is not listed for its person", { timeout: 240_000 }, async (t) => {
+  const at = await woken(t, "End interrupted.");
+  await hosted(t, at);
+  const set = (await at.view()).wake?.trigger_id;
+  assert.ok(set);
+  await hostStops(at);
+  const view = await at.view();
+  assert.deepEqual([view.pending, view.wake?.trigger_id, view.wake_held, await at.needsPerson()], [{ kind: "stopped" }, set, undefined, false]);
+});
+
 // As before: these two pass without the change as well.
 for (const [what, end, words] of [
   ["a person stopped", "stop", RUN_STOPPED],

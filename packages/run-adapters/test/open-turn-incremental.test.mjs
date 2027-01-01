@@ -106,6 +106,18 @@ for (const [name, make] of Object.entries(cases)) test(`the open turn equals the
   }
 });
 
+test('a message that waits behind a turn\'s end is the open turn\'s until the next end; one that was never placed is not', () => {
+  const placed = (id) => committed(`place:${id}`, 'place', {}, [id]);
+  const waits = { data: { type: 'turn', status: 'completed', waiting: ['b', 'taken back'] } };
+  const records = [...placed('a'), ...placed('b'), ...committed('journal:0', 'journal', batch(0, [say('to a'), waits]))];
+  const open = () => openTurn(foldSession('run-1', records));
+  assert.deepEqual(open(), { since: 2, placed: ['b'], calls: [], entries: [] });
+  records.push(...placed('c'));
+  assert.deepEqual(open()?.placed, ['b', 'c']);
+  records.push(...committed('journal:1', 'journal', batch(1, [say('to b and c'), turn()])));
+  assert.equal(open(), undefined);
+});
+
 test('the open turn equals the whole transcript\'s in random sessions, grown in place and refolded', async () => {
   let seed = 7;
   const rand = (n) => { seed = (seed * 1103515245 + 12345) % 2 ** 31; return seed % n; };

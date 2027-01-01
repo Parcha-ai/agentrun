@@ -75,7 +75,9 @@ test("a start and a message each seal for the gateway in force after their await
     const { sealed, body } = await store.runs.launch(run);
     clean(body);
     const decoded = openRunLaunch(sealKey, run, sealed);
-    assert.equal(decoded?.model?.origin, expected.model.origin);
+    assert.ok(decoded?.model?.key === expected.model.key, "model.key");
+    assert.ok(decoded.model.origin === expected.model.origin, "model.origin");
+    assert.ok(decoded.model.fromMessage === expected.model.fromMessage, "model.fromMessage");
     assert.ok(openRunLaunch(sealKey, "another-run", sealed) === undefined);
     const bytes = unsealColumn(sealKey, { table: "run_launch", row: run, column: "sealed" }, sealed);
     assert.ok(bytes.equals(Buffer.from(JSON.stringify(expected))), "launch fields and order");
@@ -118,7 +120,7 @@ test("a start and a message each seal for the gateway in force after their await
     return revision(...args);
   }, { times: 1 });
   await post(messages, { content: "Change", model_key: second, keys }, 202, null, "msg");
-  const model = { key: second, origin: origin(41233) };
+  const model = { key: second, origin: origin(41233), fromMessage: true };
   const updated = { mcp, model, keys, retired: [first] };
   const after = await checkSeal(updated);
   await post(messages, { content: "Change", model_key: bad }, 202, null, "msg", true);

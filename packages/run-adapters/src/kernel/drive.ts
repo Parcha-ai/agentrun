@@ -26,6 +26,9 @@ export const KERNEL_RECORDS = {
 /** What an interrupted `never` effect's error says. */
 export const INTERRUPTED_TEXT = "interrupted: the process running it stopped before it reported an outcome; it may or may not have taken effect";
 
+/** Why a host tool's call is aborted when the agent's MCP client goes before its answer: for the log, never a row's words. */
+export const CLIENT_GONE = "the MCP client went away before the answer";
+
 type StartData = { key: string; stepId: string; name: string; replay: EffectRecord["replay"]; input: unknown; placed: string[]; attempt: number; startedAt: string };
 type EndData = { stepId: string; status: "completed" | "failed"; output?: unknown; error?: EffectRecord["error"] };
 type SubmissionData = Omit<Submission, "receivedAt"> & { receivedAt: string };

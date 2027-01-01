@@ -888,6 +888,8 @@ export function unkeptWords({ named, count }: Unkept, redact: (text: string) => 
   const why = ({ path, reason }: Unkept["named"][number]) => {
     if (reason === "name") return `its name ${folderPathProblem(path)}: rename or remove it`;
     if (reason === "unreadable") return "the computer's user can't read it, so what was saved of it is kept as it is: chmod u+rx it";
+    if (reason === "too_long") return "its path is longer than the computer can read: move it nearer the top of the folder";
+    if (reason === "unlisted") return "it could not be listed, so what is in it is not in this save: move it out of the folder";
     return `the saved copy holds a ${reason} of that name, which is kept until the others are mended`;
   };
   const shown = named.map((one) => `${quotedName(one.path, one.dir ? "/" : "", redact)} (${why(one)})`);

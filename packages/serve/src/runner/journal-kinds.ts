@@ -643,6 +643,12 @@ export interface EndData {
   /** A stop or a cancel of the run made this end, so the calls an abort cut since the end before were cut by it. pi's
    *  results say only that they were aborted. */
   readonly stopped?: true;
+  /** On pi's stopped end, and one written with no loop at work (runner.ts endStopped): a person sent the stop, not the
+   *  run's host or its lead. Absent: not known. */
+  readonly byPerson?: true;
+  /** On the same ends, a cancel's never: the run was at work when it was stopped, so its open turn is over. Absent: it rested, by its
+   *  record (turn-messages.ts restsAtPause), or it is not known; what stood in its conversation then stays as it was. */
+  readonly atWork?: true;
   /** Show the cancellation on the timeline if this end's committed outcome is cancelled, including a later
    *  cancel of a stopped turn. Older ends keep their original timeline. */
   readonly cancelPhase?: true;
@@ -726,6 +732,6 @@ export interface SessionKeyData {
 /** The session a workflow's model requests are booked under, in its run's journal. */
 export const WORKFLOW_SESSION = "workflow";
 
-/** The phase row (HOST_PHASE) a run's loop writes, just before the end of a turn that ended interrupted, when its attached
- *  clients hold it (an Esc): until the next turn starts the run reads between turns (store-view heldForClients). */
+/** The phase row (HOST_PHASE) a run's loop writes as a client stops a CLI's turn (an Esc), else just before the end of a turn
+ *  that ended interrupted, when its attached clients hold it: until the next turn starts the run reads between turns (store-view heldForClients). */
 export const HELD_FOR_CLIENTS = "Held for its terminal: the turn was stopped";

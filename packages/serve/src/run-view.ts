@@ -492,7 +492,8 @@ export type RunViewMeta = {
   stopped_by_team?: true;
   /** A Stop pressed at its paired computer stopped it, told then (ms: team.ts stoppedAtComputer). */
   stopped_at_computer?: number;
-  /** Its turn broke off by itself (EndData.byItself), and nobody has stopped the run since. */
+  /** Its turn broke off by itself (EndData.byItself), and nobody has stopped the run since. Its host's stop leaves it on
+   *  a run no wake of its own may open. */
   broke_off?: true;
   /** Its host paused it, for this (host-pause.ts), and nobody has stopped it since. */
   paused_for?: PausedFor;
@@ -794,6 +795,8 @@ export interface RunMoment {
   readonly modelLogin?: HostLoginProvider;
   /** It works on a computer that exists already (run.existingComputer): waits for the same. */
   readonly existingComputer?: true;
+  /** This run can open a turn on command exit even with scheduled wakes off. */
+  readonly commandSeconds?: number;
   /** Where an imported run came from (run.imported?.source); absent for a run started here. An imported run takes no act. */
   readonly importedSource?: string;
   /** A cancel is in flight (run.cancel), whether or not its end is written yet. */

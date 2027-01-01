@@ -2098,7 +2098,7 @@ const RUN_WAKE_MISSED: Json = {
     at: { type: "string", format: "date-time", description: "When the wake was due; for one turned off with its agent's archive that had no one time, when that was." },
     reason: { type: "string", description: "Why it did not wake the run: a sentence, or the `code` the launch hook's host refused it with. Cut of every secret." },
   }, {
-    workers: { type: "array", items: { type: "string" }, minItems: 1, description: "Of the wake that brings a lead its workers' news: the names of the workers whose news it held." },
+    workers: { type: "array", items: { type: "string" }, minItems: 1, description: "Of a lead: the names of the workers whose news no turn of it heard since the last message to it, whichever wake was missed." },
   }),
   description: "On a completed run, or one its launch hook's host paused or whose model key is spent, whose newest wake came due and opened no turn, and on one whose turn broke off by itself where that wake waited longer than it is kept. Also on one whose newest wake waited for a pull request until its `until` and heard nothing of it: `at` is that time. And, from the archive on, on one whose agent was archived while it slept. Gone once the run goes on, with a person's message or another wake. It may stand beside `wake`, when another one is still to come. Absent when none was missed: one a person removed, turned off, or ended with the run is not. Absent too on a server without AGENTRUN_RUN_WAKES=1.",
   "x-agentrun-serve": "runwake/1",
@@ -6033,7 +6033,7 @@ const pendingSchema = (listed: boolean): Json => ({
         at: { type: "string", format: "date-time", description: "When the request was refused." },
         node: { type: ["string", "null"], description: "A workflow run's: the label of the node whose step waits at the cap (a model node's request, a call node's call, a decision); null when it is not known. Absent on an agentic run.", "x-agentrun-serve": "workflowcap/1" },
       },
-      description: "A run paused at its spend cap (status input_required, state waiting): what is left of the cap cannot buy its next request's least, which was not sent. A message is 409 budget_reached until the cap is raised. With `limit` turn it is the turn's figure that was met: a message goes on (with a figure of its own, or under the cap alone without one), as does a raise with a new figure. A cap-only raise leaves the turn paused. Only a refusal for room pauses a run, a paid tool call's as a model request's (its hold is needs_usd); one no cap fixes (an unknown spend, a model with no price or no output ceiling, an input not measured) still ends it failed, spend_cap_reached. A workflow run pauses the same way, each paid step held before it is sent (a model node's request, a call node's paid tool call or `llm` call, a decision at its provider's price): the step waits where it stands, unsent, and the run goes on from it once raised.",
+      description: "A run paused at its spend cap (status input_required, state waiting): what is left of the cap cannot buy its next request's least, which was not sent. A message is 409 budget_reached until the cap is raised. With `limit` turn it is the turn's figure that was met: a message goes on (with a figure of its own, or under the cap alone without one), as does a raise or a firing delivered with a new figure. A cap-only raise leaves the turn paused. Only a refusal for room pauses a run, a paid tool call's as a model request's (its hold is needs_usd); one no cap fixes (an unknown spend, a model with no price or no output ceiling, an input not measured) still ends it failed, spend_cap_reached. A workflow run pauses the same way, each paid step held before it is sent (a model node's request, a call node's paid tool call or `llm` call, a decision at its provider's price): the step waits where it stands, unsent, and the run goes on from it once raised.",
       "x-agentrun-serve": "cappause/1",
     },
     {
@@ -6487,6 +6487,12 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
     cli_learning: CLI_LEARNING_RUN,
     native: NATIVE_RUN,
     ...RUN_FIELDS,
+    archived_with: {
+      type: "string",
+      enum: ["run", "agent", "both"],
+      description: "On the run read alone, never a list's: whose archive holds the run while `archived_at` is set (`run`, the run alone; `agent`, its agent alone; `both`, the run and its agent). Unarchive the run when `run`, the agent when `agent`, and both when `both`. Absent when neither is archived.",
+      "x-agentrun-serve": "archivedwith/1",
+    },
     tool_quotas: {
       type: "array",
       items: {
@@ -6594,12 +6600,18 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
     },
     refused_messages: {
       type: "array",
-      description: "On the run read alone, never a list's or any other answer's: the messages the run refused after the 202 that said each was written, in the order they were written, so a host that read one delivered tells its person it was not taken and to send it again. A steer the run had not taken when it ended, which that end refuses rather than open the run again for it (a message sent with `expect_mode` `steer` or `answer`); a steer its runner could not place while the run went on; and a message that declined an approval the run waited on, or a steer, that a cancel which won the run refused; and a message a stop came for before its turn began, which did not run, or may have started when it was being sent as the stop came. A message that opened its run again was taken, and is never listed. Empty when none was refused; a message written before this server kept each message's id is not listed.",
-      items: closed({
-        message_id: { type: "string", description: "The `message_id` the message's 202 answered." },
-        reason: { type: "string", description: "Why it was refused, in words, cut of every secret as the run's other words are. A run whose words are withheld (a sign-in it was handed can't be read back) says fixed words instead." },
-        refused_at: { type: "string", format: "date-time", description: "When it was refused." },
-      }),
+      description: "On the run read alone, never a list's or any other answer's: the messages the run refused after the 202 that said each was written, in the order they were written, so a host that read one delivered tells its person it was not taken and to send it again. A steer the run had not taken when it ended, which that end refuses rather than open the run again for it (a message sent with `expect_mode` `steer` or `answer`); a steer its runner could not place while the run went on; and a message that declined an approval the run waited on, or a steer, that a cancel which won the run refused; and a message a stop came for before its turn began, or an answer to the question the stopped turn stood at, which did not run, or may have started when it was being sent as the stop came. A message that opened its run again was taken, and is never listed. Empty when none was refused; a message written before this server kept each message's id is not listed.",
+      items: {
+        type: "object",
+        additionalProperties: false,
+        required: ["message_id", "reason", "refused_at"],
+        properties: {
+          message_id: { type: "string", description: "The `message_id` the message's 202 answered." },
+          reason: { type: "string", description: "Why it was refused, in words, cut of every secret as the run's other words are. A run whose words are withheld (a sign-in it was handed can't be read back) says fixed words instead." },
+          content: { type: "string", description: "The person's own words, on a message their stop withdrew before the run used it, an answer to the run's question among them, so they can be sent again. Cut of every secret as the run's other words are. Absent on any other refused message, and on a run whose words are withheld. Absent also where the message gave something from the person's device." },
+          refused_at: { type: "string", format: "date-time", description: "When it was refused." },
+        },
+      },
       "x-agentrun-serve": "refusedmessages/1",
     },
     computer_silent: {

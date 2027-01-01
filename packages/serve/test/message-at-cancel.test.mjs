@@ -5,12 +5,14 @@
 import assert from "node:assert/strict";
 import { join } from "node:path";
 import { test } from "node:test";
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { boundary } from "./fixtures/codex-send-table.mjs";
 import { RunStorage } from "../dist/store/journal/storage.js";
+import { runEntries } from "../dist/store-reads/journal.js";
 import { entriesOf } from "./learn-support.mjs";
 import { startFauxGateway } from "./fixtures/faux-gateway.mjs";
 import { onPostgres, raw, serverStoreOnTarget } from "./store-target.mjs";
-import { agent, serve, withEnv } from "./support.mjs";
+import { agent, serve, startInProcessRunner, withEnv } from "./support.mjs";
 import { until } from "./trigger-support.mjs";
 
 const MODEL_ENV = ["AGENT_MODEL_BASE_URL", "AGENT_MODEL", "AGENT_MODEL_API_KEY", "AGENT_MODEL_PRICE", "AGENT_MODEL_FAST", "AGENT_MODEL_STRONG", "AGENT_MODEL_GATEWAY_IDS", "ANTHROPIC_API_KEY", "ANTHROPIC_BASE_URL", "OPENAI_API_KEY", "OPENROUTER_API_KEY"];
@@ -38,7 +40,7 @@ const all = (name, body, programs = PROGRAMS) => { for (const harness of program
  *  ("words"), or a tool call whose own request then gets nothing ("call"). `first`: request 1 waits for `letGo(1)`, and
  *  is then "refused" for the key, as every later one is, or "answered", as every later one is at once; request `reads`
  *  is then given the read tool's call instead. */
-async function running(t, harness, { lost = false, second = "answer", rounds = 1, unlisted = false, output, opened, first, harnessTable, stopBeforeInput, reads, text = "Answered." } = {}) {
+async function running(t, harness, { lost = false, second = "answer", rounds = 1, unlisted = false, output, opened, first, harnessTable, stopBeforeInput, reads, text = "Answered.", cap = 5, drainMs, childRuns } = {}) {
   await serverStoreOnTarget();
   withEnv(t, { AGENTRUN_SERVE_HARNESSES: PROGRAMS.join() });
   const gates = Array.from({ length: rounds }, () => Promise.withResolvers());
@@ -62,7 +64,7 @@ async function running(t, harness, { lost = false, second = "answer", rounds = 1
   t.after(() => gw.close());
   // Codex runs the bigger models in code mode, where the read tool is not one of the request's own tools.
   withEnv(t, { AGENT_MODEL_BASE_URL: gw.url, AGENT_MODEL: harness === "claude-agent" ? "claude-sonnet-5-5" : harness === "codex" ? "gpt-5.4-mini" : "gpt-6.1-terra", AGENT_MODEL_PRICE: output ? "1,50" : "1,2", ...(opened ? { AGENT_MODEL_API_KEY: KEY_ONE } : {}) }, MODEL_ENV);
-  const at = await serve(t, { faux: undefined, harnesses: INSTALLED[harness] ?? false, harnessTable, runnerTiming: lost || first ? LOST_TIMING : TIMING });
+  const at = await serve(t, { faux: undefined, harnesses: INSTALLED[harness] ?? false, harnessTable, childRuns, runnerTiming: { ...(lost || first ? LOST_TIMING : TIMING), ...(drainMs === undefined ? {} : { drainMs }) } });
   // The row each run's commands were last read from past. The runner moves past a message only once the run's loop has
   // answered for it: a program that takes one into its working turn holds it by then, another has left it to the next.
   const past = new Map();
@@ -110,7 +112,7 @@ async function running(t, harness, { lost = false, second = "answer", rounds = 1
       return claim.apply(this, args);
     }, { times: 1 });
   }
-  const made = await at.api("POST", "/agents", agent("worker", { harness, max_cost_usd: 5, tools: ["read"] }));
+  const made = await at.api("POST", "/agents", agent("worker", { harness, max_cost_usd: cap, tools: ["read"] }));
   assert.equal(made.status, 201, JSON.stringify(made.body));
   const started = await at.api("POST", "/agents/worker/runs", { input: { content: "Remember the word heron." }, ...(opened ? {} : { model_key: KEY_ONE, on_model_key_spent: "wait" }) });
   assert.equal(started.status, 202, JSON.stringify(started.body));
@@ -188,6 +190,123 @@ async function running(t, harness, { lost = false, second = "answer", rounds = 1
       await settled(count, before);
     },
   };
+}
+
+/** What the model answers a request with: the last word it was asked to say. */
+const named = ({ body }) => `Answer to ${(JSON.stringify(body.messages ?? body.input).match(/the word \w+/g) ?? ["none"]).at(-1).replace("the word ", "")}.`;
+const BY = { origin: { kind: "trigger", source: "run", owner: true, trigger_id: "trg_1" }, answers: false };
+const [NEWS, WAKE] = [{ ...BY, mid_turn: true }, BY];
+
+/** Claude Code at work on "crane", a run's second message, whose answer the test lets out (`second`), and what `behind`
+ *  sends it meanwhile. */
+async function answering(t, options) {
+  const at = await running(t, "claude-agent", { first: "answered", output: 1_000, rounds: 5, text: named, drainMs: 500, ...options });
+  const all = async () => runEntries(at.store, at.id, BACKGROUND_CONTEXT, {});
+  const texts = async () => (await at.api("GET", `/runs/${at.id}/timeline`)).body.rows.filter((row) => /the word|Answer to/.test(row.text ?? "")).map((row) => row.text);
+  const rested = (status) => until(async () => (await at.read()).status === status && (await at.store.runs.get(at.id)).runner === null, 60_000, `the run at rest, ${status}`);
+  await at.request(1);
+  at.letGo(1);
+  await rested("completed");
+  await at.say("Say the word crane.", KEY_ONE);
+  await at.request(2);
+  return {
+    ...at,
+    rested,
+    /** What the run's page has, past the first answer. */
+    page: async () => (await texts()).slice(2),
+    /** A message that asks for `word`; `more`: its row's own fields, where no person sent it. One a turn takes is with the
+     *  program, in its saved queue, when this returns; a wake waits for the turn's end. */
+    async behind(word, more) {
+      if (more) await at.store.command(at.id, { kind: "steer", body: { text: `Say the word ${word}.`, message_id: `message:${word}`, ...more } });
+      else await at.say(`Say the word ${word}.`, KEY_ONE);
+      if (more !== WAKE) await at.saved(`the word ${word}`);
+    },
+    /** The answer to "crane" is out and saved, and the model has the `count` messages behind it, which the run's record says. */
+    async second(count = 1) {
+      at.letGo(2);
+      await at.request(3);
+      const saved = (entries) => entries.filter((one) => one.kind === "kernel.start" && one.data.name === "journal" && entries.some((end) => end.kind === "kernel.end" && end.data.stepId === one.data.stepId)).flatMap((one) => JSON.stringify(one.data.input).match(/"type":"turn"/g) ?? []).length;
+      const told = (one) => (one.kind === "agentrun.message" && one.data.role === "steer") || (one.kind === "agentrun.input" && one.data.origin?.kind === "trigger");
+      await until(async () => { const entries = await all(); return saved(entries) >= 2 && entries.filter(told).length >= count; }, 60_000, "the second answer's end saved, and what is behind it on the record");
+    },
+    /** The runner goes, and another one has the run until it rests, `status`. */
+    async goes(how, status = "completed") {
+      if (how === "is lost") {
+        await at.crashRunner();
+        await at.lapse();
+      } else {
+        await at.closeRunner();
+        const next = await startInProcessRunner(at.data, { runnerTiming: LOST_TIMING });
+        t.after(() => next().catch(() => {}));
+      }
+      for (const n of [1, 2, 3, 4, 5]) at.letGo(n);
+      await rested(status);
+    },
+    /** The word each request asked for last. */
+    asked: () => at.posts().map((post) => named(post).slice("Answer to ".length, -1)),
+  };
+}
+
+const CRANE = ["Say the word crane.", "Answer to crane."];
+for (const how of ["closes", "is lost"]) {
+  for (const [what, more] of [["a message", undefined], ["a worker's news", NEWS], ["a wake", WAKE]]) test(`claude-agent: its runner ${how} with ${what} not answered: the next runner asks for that answer once, and for no other`, { timeout: 120_000 }, async (t) => {
+    const at = await answering(t);
+    await at.behind("stork", more);
+    await at.second();
+    await at.goes(how);
+    assert.deepEqual(at.asked(), ["heron", "crane", "stork", "stork"], "the cut request alone is made again");
+    assert.deepEqual(await at.page(), [...CRANE, "Say the word stork.", "Answer to stork."]);
+    await at.settled(4);
+  });
+
+  test(`claude-agent: its runner ${how} with two messages not answered: the model has each once more, and answers them`, { timeout: 120_000 }, async (t) => {
+    const at = await answering(t);
+    await at.behind("stork");
+    await at.behind("finch");
+    await at.second(2);
+    await at.goes(how);
+    assert.deepEqual(at.asked(), ["heron", "crane", "finch", "finch"]);
+    const last = JSON.stringify(at.posts().at(-1).body.messages);
+    for (const word of ["stork", "finch"]) assert.equal(last.split(`Say the word ${word}.`).length - 1, 1, `the model has "${word}" once`);
+    assert.deepEqual(await at.page(), [...CRANE, "Say the word stork.", "Say the word finch.", "Answer to finch."]);
+    await at.settled(4);
+  });
+
+  test(`claude-agent: its runner ${how} with each message answered: the next runner asks for nothing`, { timeout: 120_000 }, async (t) => {
+    const at = await answering(t);
+    await at.behind("stork");
+    const commit = RunStorage.prototype.commit;
+    const gone = Promise.withResolvers();
+    let ends = false;
+    t.mock.method(RunStorage.prototype, "commit", async function (batches, ...rest) {
+      if (ends || !JSON.stringify(batches).includes('"agentrun.end"')) return commit.call(this, batches, ...rest);
+      ends = true;
+      return gone.promise;
+    });
+    for (const n of [2, 3]) at.letGo(n);
+    await until(() => ends, 60_000, "the run's end on its way");
+    await at.goes(how);
+    gone.reject(new Error("the runner is gone"));
+    assert.deepEqual(at.asked(), ["heron", "crane", "stork"]);
+    assert.deepEqual(await at.page(), [...CRANE, "Say the word stork.", "Answer to stork."]);
+    await at.settled(3);
+  });
+
+  test(`claude-agent: its runner ${how} with a message not answered and nothing left under the cap: the run rests at its cap, and the message is answered once it is raised`, { timeout: 120_000 }, async (t) => {
+    const at = await answering(t, { cap: 0.19 });
+    await at.behind("stork");
+    await at.second();
+    await at.goes(how, "input_required");
+    assert.equal((await at.read()).pending?.kind, "budget");
+    assert.deepEqual(at.asked(), ["heron", "crane", "stork"], "nothing is asked over the cap");
+    await at.settled(3);
+    const raised = await at.api("PATCH", `/runs/${at.id}`, { max_cost_usd: 5 });
+    assert.equal(raised.status, 200, JSON.stringify(raised.body));
+    await at.rested("completed");
+    assert.deepEqual(at.asked(), ["heron", "crane", "stork", "stork"]);
+    assert.deepEqual(await at.page(), [...CRANE, "Say the word stork.", "Answer to stork."]);
+    await at.settled(4);
+  });
 }
 
 /** A first answer that calls a tool, a message sent meanwhile, and the key refused at every request after it. */
@@ -570,9 +689,95 @@ for (const when of ["before", "after"]) test(`codex: a second runner lost ${when
   assert.deepEqual(await answers(), ["Answered."]);
 });
 
-for (const [turn, text] of [["first"], ["next"], ["joined"], ["first", `Answered. ${KEY_ONE}`]]) for (const [point, last] of [["first", "log"], ["second", "before"], ["third", "after"]]) test(`codex: a finished ${turn} turn${text ? ", a held value in its answer," : ""} that a second runner takes over at the ${point} point has its answer once`, { timeout: 120_000 }, async (t) => {
+/** A list of strings that make `key`. */
+const spelled = (n, key = KEY_ONE) => key.match(new RegExp(`.{1,${n}}`, "g"));
+const COVERED = "Answered. [redacted] done.";
+/** Answers on a run's own model key: what is said (gateway-answers.mjs textsOf), and what the run's record has of it. */
+const SAYS_KEY = {
+  "its run's model key, told one way": [[["Answered. ", ...spelled(4), " done."]], COVERED],
+  "its run's model key, told a second way": [`Answered. ${KEY_ONE} done.`, COVERED],
+  "its run's model key, told a third way": [[`Answered. ${KEY_ONE.slice(0, 12)}`, `${KEY_ONE.slice(12)} done.`], COVERED],
+  "its run's model key, told a fourth way": [[`Answered. ${KEY_ONE.slice(0, 9)}`, KEY_ONE.slice(9, 20), `${KEY_ONE.slice(20)} done.`], COVERED],
+  "no key": [["Answered. ", "All done."], "Answered. All done."],
+  "no whole key": [[["Answered. ", KEY_ONE.slice(0, 7)]], `Answered. ${KEY_ONE.slice(0, 7)}`],
+};
+/** Nothing of `keys` is in the run's record, and its answers there, on its timeline and in its result are `wanted`. */
+async function cutOfKeys(at, keys, wanted) {
+  const words = (said) => said?.replace(/\[redacted\](\s*\[redacted\])+/g, "[redacted]");
+  const entries = JSON.stringify(await runEntries(at.store, at.id, BACKGROUND_CONTEXT, {}));
+  for (const key of keys) for (const part of spelled(12, key)) assert.ok(!entries.includes(part), "nothing of the key in the record");
+  const { rows } = (await at.api("GET", `/runs/${at.id}/timeline`)).body;
+  assert.deepEqual(rows.filter((row) => row.text?.startsWith("Answered.")).map((row) => words(row.text)), wanted);
+  assert.equal(words((await at.read()).result?.final_answer), wanted.at(-1));
+}
+const restsCompleted = (at, requests = 1) => until(async () => at.posts().length >= requests && (await at.read()).status === "completed" && (await at.store.runs.get(at.id)).runner === null, 60_000, "the answer");
+
+for (const harness of ["claude-agent", "codex", "pi"]) {
+  // Pi writes each text of an answer on a line of its own.
+  for (const [what, [text, wanted]] of Object.entries(SAYS_KEY)) if (harness !== "pi" || [text].flat().length === 1) test(`${harness}: an answer with ${what}, in the record, on the timeline and in the result`, { timeout: 120_000 }, async (t) => {
+    const at = await running(t, harness, { first: "answered", text });
+    await at.request(1);
+    at.letGo();
+    await restsCompleted(at);
+    await cutOfKeys(at, wanted === COVERED ? [KEY_ONE] : [], [wanted]);
+  });
+
+  test(`${harness}: a run's model key and the one a message hands it are both cut from its record`, { timeout: 120_000 }, async (t) => {
+    const at = await running(t, harness, { first: "answered", text: [["Answered. ", ...spelled(4), " and ", ...spelled(4, KEY_TWO), " done."]] });
+    await at.request(1);
+    await at.taken(await at.say("Also say the word crane.", KEY_TWO));
+    at.letGo();
+    await until(async () => (await at.read()).status === "completed" && (await at.store.runs.get(at.id)).runner === null, 60_000, "the answer");
+    const count = (await at.api("GET", `/runs/${at.id}/timeline`)).body.rows.filter((row) => row.text?.startsWith("Answered.")).length;
+    assert.ok(count > 0, "answered");
+    await cutOfKeys(at, [KEY_ONE, KEY_TWO], Array(count).fill("Answered. [redacted] and [redacted] done."));
+  });
+
+  for (const childRuns of [undefined, {}]) test(`${harness}: the next runner goes on after an answer with its run's model key${childRuns ? ", each run in a process of its own" : ""}`, { timeout: 120_000 }, async (t) => {
+    const at = await running(t, harness, { first: "answered", text: [["Answered. ", ...spelled(4), " done."]], childRuns });
+    await at.request(1);
+    at.letGo();
+    await restsCompleted(at);
+    await at.crashRunner();
+    // This build has no release number: the next runner reads as an earlier one, and no message is taken, until its row goes.
+    await until(async () => {
+      for (const row of await at.store.runners.list()) await at.store.runners.remove(row.runner, row.incarnation);
+      return (await at.api("POST", `/runs/${at.id}/messages`, { content: "Also say the word crane.", model_key: KEY_ONE })).status === 202;
+    }, 60_000, "the message taken");
+    await restsCompleted(at, 2);
+    const asked = JSON.stringify(at.posts()[1].body);
+    for (const words of ["Remember the word heron.", "Answered. [redacted] done.", "Also say the word crane."]) assert.ok(asked.includes(words), `the next request has "${words}"`);
+    await cutOfKeys(at, [KEY_ONE], [COVERED, COVERED]);
+  });
+}
+
+/** The programs whose saved session has a finished turn's answer, by what marks that turn's end in it. */
+const TURN_OVER = { codex: "task_complete", "claude-agent": '"type":"turn"' };
+/** Whether a write ends the save of the program's session that has its turn's end. */
+const savesTurnOver = (harness) => {
+  let step;
+  return ({ value }) => {
+    if (value?.kind === "kernel.start" && value.data.name === "journal" && JSON.stringify(value.data.input.streams).includes(TURN_OVER[harness])) step = value.data.stepId;
+    return value?.kind === "kernel.end" && value.data.stepId === step;
+  };
+};
+
+/** Where the runner is lost: with the turn's end saved, before or after the answer is on the run's record, and `twice`, the second one too. */
+const LOST_AT = { log: "first", before: "second", after: "third", twice: "first and third" };
+
+for (const harness of Object.keys(TURN_OVER)) for (const [turn, points, text, of = ""] of [
+  ["first", ["log", "before", "after", "twice"]],
+  ["next", ["log", "before", "after", "twice"]],
+  ["joined", ["log", "before", "after"]],
+  // Claude Code answers a message that came while it answered in a turn of its own, right behind that one.
+  ...(harness === "claude-agent" ? [["second message's", ["log", "before", "after", "twice"]]] : []),
+  ["wake", ["log"]],
+  ["first", ["log", "before", "after"], [["Answered. ", ...spelled(4)]], ", a held value in its answer,"],
+  ["first", ["after"], [["Answered. ", KEY_ONE.slice(0, 10)]], ", the beginning of a held value in its answer,"],
+  ...(harness === "claude-agent" ? [["first", ["after"], ["Answered. ", "All done."], ", its answer in two texts,"]] : []),
+]) for (const last of points) test(`${harness}: a finished ${turn} turn${of} that a second runner takes over at the ${LOST_AT[last]} point has its answer once`, { timeout: 120_000 }, async (t) => {
   const commit = RunStorage.prototype.commit;
-  const at = await running(t, "codex", { first: "answered", output: 1_000, ...(text ? { text } : {}), ...(turn === "joined" ? { reads: 1, rounds: 2 } : {}) });
+  const at = await running(t, harness, { first: "answered", output: 1_000, text: text ?? named, ...(turn === "joined" ? { reads: 1, rounds: 2 } : turn === "second message's" ? { rounds: 2 } : {}) });
   const completed = () => until(async () => (await at.read()).status === "completed" && (await at.store.runs.get(at.id)).runner === null, 60_000, "the answer");
   const requests = turn === "first" ? 1 : 2;
   await at.request(1);
@@ -580,42 +785,59 @@ for (const [turn, text] of [["first"], ["next"], ["joined"], ["first", `Answered
     at.letGo();
     await completed();
   }
+  if (turn === "wake") {
+    const origin = { kind: "trigger", source: "schedule", owner: false, trigger_id: "trg_1" };
+    await at.store.command(at.id, { kind: "steer", body: { text: "Also say the word crane.", message_id: "firing:1", origin, answers: false } });
+    await at.taken("firing:1");
+  }
+  if (turn === "second message's") {
+    await at.say("Also say the word crane.", KEY_ONE);
+    await until(async () => (await entriesOf(at, at.id, ["kernel.submission"])).some((one) => one.kind === "steer"), 60_000, "the second message handed over");
+    at.letGo(1);
+    await at.request(2);
+    // The first answer's end is saved: the next one is this turn's.
+    await until(async () => {
+      const entries = await runEntries(at.store, at.id, BACKGROUND_CONTEXT, {});
+      return entries.some((one) => one.kind === "kernel.start" && one.data.name === "journal" && JSON.stringify(one.data.input).includes('"type":"turn"') && entries.some((end) => end.kind === "kernel.end" && end.data.stepId === one.data.stepId));
+    }, 60_000, "the first answer's end saved");
+  }
   if (turn === "joined") {
     await at.taken(await at.say("Also say the word crane."));
     at.letGo(1);
     await at.request(2);
   }
-  let lost = false;
-  let step;
-  const isLast = ({ value }) => {
-    if (last !== "log") return value?.kind === "agentrun.message" && value.data.role === "model";
-    if (value?.kind === "kernel.start" && value.data.name === "journal" && JSON.stringify(value.data.input.streams).includes("task_complete")) step = value.data.stepId;
-    return value?.kind === "kernel.end" && value.data.stepId === step;
-  };
+  const said = ({ value }) => value?.kind === "agentrun.message" && value.data.role === "model";
+  const losses = { log: [savesTurnOver(harness)], before: [said], after: [said], twice: [savesTurnOver(harness), said] }[last];
   t.mock.method(RunStorage.prototype, "commit", async function (batches, ...rest) {
-    if (lost || !batches.flat().some(isLast)) return commit.call(this, batches, ...rest);
-    lost = true;
+    // In the turn of the last request alone.
+    if (!losses.length || at.posts().length < requests || !batches.flat().filter(losses[0]).length) return commit.call(this, batches, ...rest);
+    losses.shift();
     if (last !== "before") await commit.call(this, batches, ...rest);
     await at.crashRunner();
     throw new Error("the runner died");
   });
   if (turn === "next") await at.say("Also say the word crane.", KEY_ONE);
-  else at.letGo(requests);
-  await until(() => lost, 60_000, "the runner lost");
-  await at.lapse();
+  else at.letGo(turn === "wake" ? 1 : requests);
+  for (let left = losses.length - 1; left >= 0; left--) {
+    await until(() => losses.length <= left, 60_000, "the runner lost");
+    await at.lapse();
+  }
   await completed();
   const { rows } = (await at.api("GET", `/runs/${at.id}/timeline`)).body;
-  const answers = rows.filter((row) => row.text?.startsWith("Answered."));
-  const answer = text ? "Answered. [redacted]" : "Answered.";
-  assert.deepEqual(answers.map((row) => [row.kind, row.text]), Array(turn === "next" ? 2 : 1).fill(["final_answer", answer]));
-  assert.equal((await at.read()).result?.final_answer, answer, "the run's own read has it");
+  const answers = rows.filter((row) => /^Answer(ed| to)/.test(row.text ?? ""));
+  // Each answer names its message.
+  const wanted = text ? [[text].flat(2).join("").replace(KEY_ONE, "[redacted]").replace(KEY_ONE.slice(0, 10), "[redacted]")] : { first: ["Answer to heron."], joined: ["Answer to crane."] }[turn] ?? ["Answer to heron.", "Answer to crane."];
+  assert.deepEqual(answers.map((row) => [row.kind, row.text]), wanted.map((answer) => ["final_answer", answer]));
+  if (turn === "wake") assert.equal(rows.filter((row) => row.text === "Also say the word crane.").length, 1, "the wake told once");
+  assert.equal((await at.read()).result?.final_answer, wanted.at(-1), "the run's own read has it");
   assert.equal(at.posts().length, requests, "nothing asked again");
   assert.equal((await at.store.runs.get(at.id)).costUsd.toFixed(3), (requests * 0.05).toFixed(3), "each answer paid for once");
+  await at.settled(requests);
 });
 
-for (const turn of ["first", "next"]) test(`codex: a person's stop as a ${turn} turn finishes, its runner lost: the turn is stopped with no answer, paid for once, and the next message is asked once`, { timeout: 120_000 }, async (t) => {
+for (const harness of Object.keys(TURN_OVER)) for (const turn of ["first", "next"]) test(`${harness}: a person's stop as a ${turn} turn finishes, its runner lost: the turn is stopped with no answer, paid for once, and the next message is asked once`, { timeout: 120_000 }, async (t) => {
   const commit = RunStorage.prototype.commit;
-  const at = await running(t, "codex", { first: "answered", output: 1_000 });
+  const at = await running(t, harness, { first: "answered", output: 1_000 });
   const rests = (state) => until(async () => { const run = await at.store.runs.get(at.id); return run.state === state && run.runner === null; }, 60_000, `the run at rest as ${state}`);
   const requests = turn === "first" ? 1 : 2;
   await at.request(1);
@@ -624,13 +846,9 @@ for (const turn of ["first", "next"]) test(`codex: a person's stop as a ${turn} 
     await until(async () => (await at.read()).status === "completed" && (await at.store.runs.get(at.id)).runner === null, 60_000, "the answer");
   }
   let lost = false;
-  let step;
-  const isLast = ({ value }) => {
-    if (value?.kind === "kernel.start" && value.data.name === "journal" && JSON.stringify(value.data.input.streams).includes("task_complete")) step = value.data.stepId;
-    return value?.kind === "kernel.end" && value.data.stepId === step;
-  };
+  const isLast = savesTurnOver(harness);
   t.mock.method(RunStorage.prototype, "commit", async function (batches, ...rest) {
-    if (lost || !batches.flat().some(isLast)) return commit.call(this, batches, ...rest);
+    if (lost || at.posts().length < requests || !batches.flat().filter(isLast).length) return commit.call(this, batches, ...rest);
     lost = true;
     await commit.call(this, batches, ...rest);
     await at.crashRunner();

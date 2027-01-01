@@ -30,7 +30,7 @@ import { AGENT_CREATES, claimCreate, commitReceipt, messageScope, turnScope, typ
 import { CLOSING, isClosing, messageWaits, neverReopens, stopWaits } from "../closing.js";
 import { claimFence, storeNow, type StoreNow } from "../fence.js";
 import { endMarks, heldBackAt, hostSays, opensAt, pauseOpens, wakeNeedsKey } from "../own-wake.js";
-import { pausedFor } from "../../host-pause.js";
+import { byHostAlone, pausedFor, stopsStanding } from "../../host-pause.js";
 import { JOURNAL_FIRST_ID, type JournalLanding, newLanding, RunStorage, writeCopyLostAfterEnd, writeFolderSavedAfterEnd } from "../journal/storage.js";
 import { RUNNER_RECORDS } from "@parcha/agentrun-kernel";
 import { recordCustody, requireTimeSample, dropTimeEvidence } from "../time-evidence.js";
@@ -81,6 +81,7 @@ import { agentImporter, keeperImporter } from "../lease-import.js";
 import { computerLeaseWriter, type LeaseStore } from "../computer-leases.js";
 import { createRunIn } from "../run-create.js";
 import { folderUnsavedKey } from "../folder-unsaved-mark.js";
+import { commandResultKey, computerReasonsKey, missedCopyKey } from "../command-keys.js";
 import { blockedRuns, DiskBusy, diskStep, openImportPage } from "../server-files.js";
 import { lostStartsKeyOf } from "../lost-starts-key.js";
 import { OLDER_COMPUTER_PREFIX, olderComputerKeyOf } from "../older-computer-key.js";
@@ -89,6 +90,7 @@ import { activeRun, costAgentic, costPersonStop, followableTurn, idleStoppedTurn
 import { personSteer, restoreWorkerStart, teamStarts } from "./team-start.js";
 import { applyRunPatch, BY_HAND_BEFORE, EXACT_COST_USD, ledgerPasses, nameUnanswered, opensAfterStop, recordLedger, refuseLeftovers, refuseMovedOn, RUN_COLUMNS, runOf, SIGN_IN_HANDED_LOCK, type RunRecord, waitAtPark } from "./run-patch.js";
 import { readOpenedAgain } from "./opened-again.js";
+import { withJournalPlace } from "./answer-at-stop.js";
 import { readableJson, readLaunch, readLaunchWithCensus, readLaunchWithCensusDigest, readLearningStarts, readSeededBefore, readUsageMetadata, rewriteLaunch, writeLaunch, writeKeptSealed, writeLaunchLearning, writeRecensus, writeLaunchSealed } from "./run-launch.js";
 import { canonical } from "../agent-body.js";
 import { fenced, transitionRunIn } from "../run-transition.js";
@@ -1321,6 +1323,16 @@ async function stopHeld(tx: Pick<StoreConnection, "all">, runId: string): Promis
   return stopHolds(await tx.all<{ kind: string; refused: string | null }>("SELECT kind, refused FROM commands WHERE run_id = ? AND kind IN ('stop', 'steer') ORDER BY id", runId));
 }
 
+/** Whether a stop with `body`, sent while one already holds, is kept beside it: it is a person's or the team's, every
+ *  standing stop is the host's alone, and the run is held (own-wake.ts heldBackAt), whose read and wakes those tell apart. */
+async function stopsOverHost(tx: Pick<StoreConnection, "get" | "all"> & { readonly dialect: Dialect }, runId: string, body: unknown): Promise<boolean> {
+  if (byHostAlone(body)) return false;
+  const stops = stopsStanding((await tx.all<CommandRecord>("SELECT * FROM commands WHERE run_id = ? AND kind IN ('stop', 'steer', 'raise') ORDER BY id", runId)).map(commandOf));
+  if (!stops.every((stop) => byHostAlone(stop.body))) return false;
+  const { byItself, brokeOff } = await endMarks(tx, runId);
+  return byItself === true && brokeOff !== true;
+}
+
 /** pausedFor over run `runId`'s commands as `tx` reads them. */
 const pausedNow = async (tx: Pick<StoreConnection, "all">, runId: string): Promise<boolean> =>
   pausedFor((await tx.all<CommandRecord>("SELECT * FROM commands WHERE run_id = ? AND kind IN ('stop', 'steer', 'raise') ORDER BY id", runId)).map(commandOf)) !== undefined;
@@ -1391,7 +1403,7 @@ async function dropRunContent(tx: Tx, runId: string, at: number, purge = false):
   await tx.run("DELETE FROM run_launch WHERE run_id = ?", runId);
   await tx.run("DELETE FROM run_live WHERE run_id = ?", runId);
   await tx.run("DELETE FROM computer_viewers WHERE run_id = ?", runId);
-  await tx.run("DELETE FROM settings WHERE key IN (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", folderUnsavedKey(runId), lostStartsKeyOf(runId), olderComputerKeyOf(runId), NEW_RUNNER_PREFIX + runId, passedOnKey(runId), browserHoldKey(runId), waitEndedKey(runId), jevAllowanceKey(runId), modelLoginKeyOf(runId), liveKey(runId), liveByKey(runId), liveOverKey(runId));
+  await tx.run("DELETE FROM settings WHERE key IN (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", folderUnsavedKey(runId), lostStartsKeyOf(runId), commandResultKey(runId), computerReasonsKey(runId), missedCopyKey(runId), olderComputerKeyOf(runId), NEW_RUNNER_PREFIX + runId, passedOnKey(runId), browserHoldKey(runId), waitEndedKey(runId), jevAllowanceKey(runId), modelLoginKeyOf(runId), liveKey(runId), liveByKey(runId), liveOverKey(runId));
   await tx.run(`DELETE FROM settings WHERE ${liveFromRows(runId).clause}`, ...liveFromRows(runId).params);
   await tx.run("DELETE FROM agent_attaches WHERE run_id = ?", runId);
   await tx.run("DELETE FROM agent_panes WHERE run_id = ?", runId);
@@ -2860,10 +2872,10 @@ class SqliteStore implements Store, LeaseStore {
         );
         return rows.map((row) => ({ id: row.id, mark: Number(row.mark), held: Boolean(Number(row.held)) }));
       },
-      putListing: async (runId, mark, { item, cut, status, live, until, flags, factory }) => {
+      putListing: async (runId, mark, { item, cut, status, live, until, flags, factory, version }) => {
         const [result] = await db.write([{
           sql: "UPDATE runs SET listing = ?, list_status = ?, listing_mark = ?, listing_live = ?, listing_until = ?, listing_flags = ? WHERE id = ? AND list_mark = ? RETURNING id",
-          params: [json({ item, cut, ...(factory !== undefined ? { factory } : {}) }), status, mark, live ? 1 : 0, until, flags, runId, mark],
+          params: [json({ item, cut, ...(factory !== undefined ? { factory } : {}), ...(version !== undefined ? { version } : {}) }), status, mark, live ? 1 : 0, until, flags, runId, mark],
         }]);
         return (result?.rows.length ?? 0) > 0;
       },
@@ -3206,7 +3218,7 @@ class SqliteStore implements Store, LeaseStore {
           const { brokeOff, byItself } = await endMarks(tx, runId);
           if (brokeOff !== true && byItself !== true && !(await waitsOnKey(tx, d, runId)) && !(await pausedNow(tx, runId))) return false;
           if (await tx.get("SELECT 1 FROM commands WHERE run_id = ? AND kind = 'steer' AND id > ?", runId, after)) return undefined;
-          if (await stopHeld(tx, runId)) return true;
+          if (await stopHeld(tx, runId) && !(await stopsOverHost(tx, runId, body))) return true;
           const written = now();
           await tx.run("INSERT INTO commands (run_id, kind, body, created_at, taken_at, refused) VALUES (?, 'stop', ?, ?, ?, ?)", runId, json(body), written, written, endedReason("stopped"));
           // As cancelStopped's: the row's state does not move, so the change the followers read it again by is written here.
@@ -5151,6 +5163,7 @@ class SqliteStore implements Store, LeaseStore {
       // which any message wakes. One sent as whatever the run takes (wakesParked) answers a parked run.
       body = await messageAtWrite(tx, runId, body, { plainMessage, clearTurnAfter, expectSteer });
       const unparked = receipt && !wakesParked && kind !== "raise" && questionMark === undefined;
+      body = await withJournalPlace(tx, runId, kind, body);
       const inserted = await tx.step({
         // The run row read under the share lock: a command never lands while the run's end is in flight, to be left untaken
         // by an end that refused the run's leftover rows before it (the end waits for it, or it waits for the end).

@@ -386,6 +386,8 @@ export interface KeptListing {
   /** What the build kept for the Agent Factory beside the list item (RunListing.factory), or none for a listing an
    *  earlier server built. */
   readonly factory?: unknown;
+  /** The version of the build that wrote it (RunListing.version), or none. */
+  readonly version?: number;
 }
 /** Whether `run`, of a revision of `kind`, was stopped by a person and waits for them (state 'stopped', outcome 'stopped',
  *  an agentic run started here): its turn is over, the run is not. A workflow's stop, a cancel and an imported run's stop
@@ -403,6 +405,8 @@ export interface RunListing {
   /** What a scoped list (the Agent Factory's) shows of the run beside its list item, as the same build read it (JSON, the
    *  server's own: store-view.ts KeptFactory). Kept with the item and cut of the same secrets; no runs list shows it. */
   readonly factory?: unknown;
+  /** The version of the build (store-view.ts LISTING_VERSION), kept beside the item; no list shows it. */
+  readonly version?: number;
 }
 
 export function stoppedByPerson(run: Pick<RunRow, "state" | "outcome" | "importedFrom">, kind: string): boolean {

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { KINDS } from "../dist/runner/journal-kinds.js";
+import { HELD_FOR_CLIENTS, KINDS } from "../dist/runner/journal-kinds.js";
 import { openCliRecord } from "../dist/runner/loop/cli-record.js";
 
 function fixture() {
@@ -180,4 +180,28 @@ test("the error of a cut turn is the run's only until another turn ends or start
   const started = await cut();
   await started.message("again");
   assert.equal(started.cutError(), undefined);
+});
+
+test("a person's stop is on the open turn's record once, before its end, with the messages it gives back; one whose write failed is written by the next", async () => {
+  const { open, entries, failNext, hold } = fixture();
+  const stops = () => entries.filter(({ data }) => data?.summary === HELD_FOR_CLIENTS).map(({ data }) => data.givenBack ?? []);
+  const record = await open();
+  await record.stopped(() => ["none"]);
+  assert.deepEqual([stops(), record.stopKept()], [[], undefined], "no turn is open");
+  await record.followUp("one", "m1");
+  failNext();
+  await assert.rejects(record.stopped(() => ["m2"]), /append failed/);
+  assert.equal(record.stopKept(), undefined);
+  await record.stopped(() => ["m2"]);
+  await record.stopped(() => ["m3"]);
+  assert.deepEqual([stops(), record.stopKept(), (await open()).stopKept()], [[["m2"]], ["m2"], ["m2"]], "once, and the next runner has it");
+  await record.turnEnded("interrupted");
+  await record.followUp("two", "m3");
+  assert.deepEqual([record.stopKept(), (await open()).stopKept()], [undefined, undefined], "that turn's alone");
+  const ending = Promise.withResolvers();
+  hold(ending.promise);
+  const both = [record.turnEnded("completed"), record.stopped(() => ["m4"])];
+  ending.resolve();
+  await Promise.all(both);
+  assert.deepEqual([stops(), entries.at(-1).kind], [[["m2"]], KINDS.turnEnd], "nothing after its turn's end");
 });

@@ -1,3 +1,4 @@
+import { commandState, missedCopy } from "./workspace/command-watch.js";
 import { ROOT_CONVERSATION_ID } from "@earendil-works/pi-durable";
 import {cliPolicyOf} from "./sdk/runs.js";
 // A run's served view, built from the one store (design 2.1): the same object GET /runs/{id} answered from the per-run
@@ -120,13 +121,15 @@ import { createHash } from "node:crypto";
 import { type RecordingView, shownRecordings } from "./run-recordings.js";
 import { workflowReport, type WorkflowBody } from "./workflow-run.js";
 import { stoppedAtComputer, stoppedByTeam } from "./team.js";
-import { pausedFor as pausedForOf, stopsStanding } from "./host-pause.js";
+import { byHostAlone, pausedFor as pausedForOf, stopsStanding } from "./host-pause.js";
 import { runArtifactOf, withArtifactFile } from "./run-artifact.js";
 import { learningWorkOf, type OwnLearning } from "./learning-work.js";
 import { readAudits } from "./learn/audit.js";
 import { COMPILE_TIMEOUT_MS } from "./learn/compile.js";
 import { factoryChildren, factoryGithub, factoryLastActivity, factoryObservation, factoryObserved, factorySource, type FactoryActivity, type FactoryObserved } from "./factory-activity.js";
 import { ByteLru } from "./byte-lru.js";
+import { type Answer, withoutServerLines } from "./questions.js";
+import { WITHDRAWN_BY_STOP } from "./store/store.js";
 import { endRepairKey, endRepairMarkOf, endRepairStateOf } from "./runner/end-repair.js";
 import { appliedPause, pauseState, type PauseState } from "./run-pause-state.js";
 import { savesSince } from "./workspace/computer-kept.js";
@@ -934,9 +937,10 @@ async function storeRunIn(store: Store, runId: string, deps: ViewDeps, cut: Awai
   const end = row.kind === "workflow" || launch?.mediaProgram ? records.entries.findLast((entry) => entry.kind === KINDS.end) : undefined;
   const output = (end?.data as EndData | undefined)?.output ?? null;
   // Why a failed run failed, as the end it is served by kept it: a look-back's kept end (its job's), else its newest end.
-  const servedEnd: Pick<EndData, "state" | "stop" | "outputTokens" | "cause" | "runnerLost" | "modelKeySpent" | "review" | "byItself"> | undefined = lookingBack ?? (records.entries.findLast((entry) => entry.kind === KINDS.end)?.data as EndData | undefined);
-  // Its newest turn broke off by itself, and nobody has asked the run to stop since.
-  if (servedEnd?.byItself === true && stopsStanding(commands).length === 0) meta.broke_off = true;
+  const servedEnd: Pick<EndData, "state" | "stop" | "outputTokens" | "cause" | "runnerLost" | "modelKeySpent" | "review" | "byItself" | "brokeOff"> | undefined = lookingBack ?? (records.entries.findLast((entry) => entry.kind === KINDS.end)?.data as EndData | undefined);
+  // Its newest turn broke off by itself, and nobody has asked the run to stop since. A run no wake of its own may open
+  // (no `brokeOff`) is held for its person, and its host's stop leaves it so (store/own-wake.ts heldBackAt).
+  if (servedEnd?.byItself === true && stopsStanding(commands).every(({ body }) => servedEnd.brokeOff !== true && byHostAlone(body))) meta.broke_off = true;
   // An escalated run's review, as that end kept it (a workflow's escalate node, or an agentic run's x-landed).
   const review = servedEnd?.review;
   const stop = stopEvidenceOf(records.entries, servedEnd, lookingBack !== undefined);
@@ -1451,6 +1455,8 @@ export async function runViewOverStore(store: Store, runId: string, deps: ViewDe
 async function viewOfRun(store: Store, runId: string, deps: ViewDeps, run: StoreRun & { readonly since: number }, read?: { withheld: boolean }, part: "view" | "summary" = "view"): Promise<Record<string, unknown>> {
   const { row, runRow, launch, view, unshown, values, output, review: kept, structured, outputSchema, outputSelects } = run;
   const { status, state } = statusOf(view, factsOf(run));
+  const commands = part === "view" && launch?.commandSeconds && status === "completed";
+  const folderFailure = run.folderSyncFailed ?? (commands ? await missedCopy(store, runId) : undefined);
   const terminal = isTerminalStatus(status);
   // A cancel reads cancelled from its 202 (status terminal) while the runner is still cutting the turn: the run is settled
   // only once the store holds its end (its row no longer running), so its end time, poll hint, timeline `final` and learning
@@ -1600,10 +1606,11 @@ async function viewOfRun(store: Store, runId: string, deps: ViewDeps, run: Store
     paid_calls_refused: run.paidCallsRefused,
     ...(savesFrom === undefined ? {} : { saving: { state: "saving", since: iso(savesFrom) } }),
     // The newest final copy of its folder that did not land (foldersync/1): its status and result stay the run's own.
-    ...(run.folderSyncFailed ? { folder_sync_failed: run.folderSyncFailed } : {}),
+    ...(commands ? await commandState(store.settings, runId, () => store.sealedKeys.clock()) : {}),
+    ...(folderFailure ? { folder_sync_failed: folderFailure } : {}),
     // The messages it refused after their 202 said they were written (refusedMessagesOf), on the run read alone: each reason
     // cut as the run's other words are, and fixed words for a withheld run (refusedmessages/1).
-    ...(run.refusedMessages ? { refused_messages: refusedMessagesOf(run.refusedMessages, withheld ? () => REFUSED_WITHHELD : shownWords) } : {}),
+    ...(run.refusedMessages ? { refused_messages: refusedMessagesOf(run.refusedMessages, withheld ? () => REFUSED_WITHHELD : shownWords, withheld) } : {}),
     // Its computer gives no sign of life and is tried again (computersilent/1): on the run read alone, while it works.
     ...(status === "working" && run.computerSilentSince !== undefined ? { computer_silent: { since: iso(run.computerSilentSince) } } : {}),
     after_message_id: run.afterMessageId,
@@ -1619,6 +1626,7 @@ async function viewOfRun(store: Store, runId: string, deps: ViewDeps, run: Store
     // Whether it ran unattended (its revision's approvals, as it started): never, an ask allowed at its gate; ask, the default.
     approvals: run.approvalsMode,
     archived_at: row.archivedAt ?? null,
+    ...(row.archivedWith !== undefined ? { archived_with: row.archivedWith } : {}),
     // Only what an imported run shows: never the server's internal file stamp (importedFrom.file).
     imported_from: runRow.importedFrom ? { source: runRow.importedFrom.source, session: runRow.importedFrom.session } : null,
     trigger: launch?.trigger ? { id: launch.trigger.id, firing_key: launch.trigger.firing_key } : null,
@@ -1770,6 +1778,7 @@ export async function listingOverStore(store: Store, runId: string, deps: ViewDe
     live: run.live,
     until: expiries.length ? Math.min(...expiries) : null,
     flags,
+    version: LISTING_VERSION,
     factory: { activity, observed: factoryObserved(run.launch), existingComputer: run.launch?.existingComputer !== undefined } satisfies Record<keyof KeptFactory, unknown>,
   };
 }
@@ -1805,12 +1814,21 @@ function cutAtServe(listing: KeptListing, value: unknown, serverSecrets: readonl
   return cut.length > 0 ? redactedOutput(value, [...cut]) : value;
 }
 
+/** What listingOverStore stamps its listings with. It tells apart listings whose items alone read alike. 1: a held run that
+ *  its host stopped says `broke_off`. */
+const LISTING_VERSION = 1;
+
+/** Whether `listing` says only that its run was stopped, with no version: a held run that its host stopped may read so,
+ *  and the list of runs that need a person leaves such a row out. */
+const unversionedStop = ({ item, version }: KeptListing): boolean =>
+  version === undefined && isObject(item.pending) && item.pending.kind === "stopped" && Object.keys(item.pending).length === 1;
+
 /** Whether `listing` is cut of the server's secrets as they are now, but for the passing ones (listingDigest), and built
- *  by a server that knew every field its item carries now. A list builds any other again before it shows it
- *  (routes/run-list.ts runsPage): the run's view cuts a value whole where it holds a secret (a note's name reads
+ *  by a server that knew every field its item carries now, and is no plain stop without a version. A list builds any
+ *  other again before it shows it (routes/run-list.ts runsPage): the run's view cuts a value whole where it holds a secret (a note's name reads
  *  [redacted]), which cutting the built item again could not do. */
 export function builtOfNow(listing: KeptListing, serverSecrets: readonly string[], passing: readonly string[] = []): boolean {
-  return listing.cut === listingDigest(serverSecrets, passing) && LISTING_SINCE.every((field) => field in listing.item) && !capEndUnnamed(listing.item);
+  return listing.cut === listingDigest(serverSecrets, passing) && LISTING_SINCE.every((field) => field in listing.item) && !capEndUnnamed(listing.item) && !unversionedStop(listing);
 }
 
 /** Whether a list item is a run a limit ended, listed by an earlier server without the limit that ended it
@@ -1852,10 +1870,12 @@ export async function factsOverStore(store: Store, runId: string, deps: ViewDeps
 /** A run's facts as its view states them (factsOverStore): no word of it, so nothing in it is redacted. */
 export type RunStated = { readonly kind: string; readonly revision: string; readonly agentId: string; readonly status: string; readonly pause: PauseState; readonly createdAt: string; readonly endedAt: string | null; readonly unshown: boolean; readonly folderSyncFailed?: ReturnType<typeof folderSyncFailedOf> };
 
-/** A message the run refused after its 202 (refused_messages): the id that 202 answered, why it was refused, and when. */
+/** A message the run refused after its 202 (refused_messages): the id that 202 answered, why it was refused, and when.
+ *  `content` holds the person's words on a withdrawn message unless it gave something from their device or the run's words are withheld. */
 export interface RefusedMessage {
   readonly message_id: string;
   readonly reason: string;
+  readonly content?: string;
   readonly refused_at: string;
 }
 
@@ -1868,17 +1888,30 @@ export const REFUSED_WITHHELD = "The run refused this message before taking it."
  *  could not place, and a person's message that declined a parked approval (a deny `by` message) or a steer, refused by a
  *  cancel that won the run. Each by the `message_id` its 202 answered, in the order they were written, its reason through
  *  `words` (the view's cut); a row written before messages kept their id is not listed. A message that opened the run
- *  again was taken, never refused. */
-export function refusedMessagesOf(commands: readonly Command[], words: (text: string) => string): RefusedMessage[] {
+ *  again was taken, never refused. On a withdrawn message, omit the whole text if any answer gave something from the
+ *  person's device. Otherwise show their own words through `words` unless the run's words are withheld. */
+export function refusedMessagesOf(commands: readonly Command[], words: (text: string) => string, withheld = false): RefusedMessage[] {
   const refused: RefusedMessage[] = [];
   for (const command of commands) {
     if (!isObject(command.body) || command.refused === null || command.refused === TOLD_AT_NEXT_OPENING) continue;
     if (command.kind !== "steer" && !(command.kind === "deny" && command.body.by === "message")) continue;
     const id = command.body.message_id;
     if (typeof id !== "string" || !id) continue;
-    refused.push({ message_id: id, reason: words(command.refused), refused_at: iso(command.takenAt ?? command.createdAt) });
+    const { answers } = command.body;
+    const gave = Array.isArray(answers) && answers.some((answer) => isObject(answer) && "given" in answer);
+    const content = !withheld && !gave && command.refused === WITHDRAWN_BY_STOP ? words(ownWords(command.body)) : "";
+    refused.push({ message_id: id, reason: words(command.refused), ...(content ? { content } : {}), refused_at: iso(command.takenAt ?? command.createdAt) });
   }
   return refused;
+}
+
+/** What the person wrote, of a message's row, as a row of the timeline shows it: none of what a host wrote around it (`said`),
+ *  or the server after it (`added`) or between its answers. Of answers to questions, what they picked and wrote alone. */
+function ownWords({ text, said, added, answers }: { readonly text?: unknown; readonly said?: unknown; readonly added?: unknown; readonly answers?: unknown }): string {
+  if (typeof said === "string") return said;
+  if (Array.isArray(answers)) return [...(answers as Answer[])].sort((a, b) => a.question - b.question).flatMap((one) => [...(one.picked ?? []), one.text?.trim(), one.note?.trim()]).filter(Boolean).join("\n");
+  if (typeof text !== "string") return "";
+  return typeof added === "string" && added && text.endsWith(added) ? text.slice(0, -added.length) : withoutServerLines(text);
 }
 
 /** RunMoment.waitsFor: the card `pending` shows (runViewOverStore), by its kind and what stands for this one wait alone. A
@@ -1916,7 +1949,7 @@ export async function momentOverStore(store: Store, runId: string, deps: ViewDep
   const loginStopped = stopped && loginStopOf(run, run.runRow.summary, undefined).reason !== undefined;
   const pausedFor = stopped ? run.view.meta.paused_for : undefined;
   const waitsFor = waitsForOf(run, moment, loginStopped);
-  return { ...moment, ...(!moment.working ? { lastCommandId: run.lastCommandId } : {}), ...(waitsFor ? { waitsFor } : {}), ...(loginStopped ? { loginStopped } : {}), ...(pausedFor ? { pausedFor } : {}), ...(run.keySpent ? { keySpent: true as const } : {}), ...(run.paneCeilingUsd !== undefined ? { paneCeilingUsd: run.paneCeilingUsd } : {}), ...(archived ? { archived } : {}) };
+  return { ...moment, ...(!moment.working ? { lastCommandId: run.lastCommandId } : {}), ...(run.launch?.commandSeconds ? { commandSeconds: run.launch.commandSeconds } : {}), ...(waitsFor ? { waitsFor } : {}), ...(loginStopped ? { loginStopped } : {}), ...(pausedFor ? { pausedFor } : {}), ...(run.keySpent ? { keySpent: true as const } : {}), ...(run.paneCeilingUsd !== undefined ? { paneCeilingUsd: run.paneCeilingUsd } : {}), ...(archived ? { archived } : {}) };
 }
 
 /** A run's timeline rows as the VIEW renders them (storeRunOf's view.rows: withAsks, so a run waiting on a question carries

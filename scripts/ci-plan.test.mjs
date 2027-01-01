@@ -2,11 +2,12 @@
 // the same plan every time), then this repository's own: every test file in one shard, and ci.yml's matrices in step
 // with scripts/ci-shards.json.
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { after, test } from 'node:test';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { isAlias, parse, parseDocument } from 'yaml';
 import { PG_SHARDS, pgShares, checkCover, commandsOf, modelSeconds, plan, pools, readConfig, readSuites, testMatrix, testShards, timingDrift, unitsOf } from './ci-plan.mjs';
 
@@ -257,6 +258,70 @@ test("the Postgres job's files are those that import a store helper, in double o
   write(join(dir, 'test/other.test.mjs'), "import { other } from './other-helpers.mjs';\n");
   write(join(dir, 'test/store-helpers.mjs'), "export { openStore } from './store-support.mjs';\n");
   assert.deepEqual(pgTestFiles(dir), ['test/double.test.mjs', 'test/single.test.mjs']);
+});
+
+test("the Postgres job picks store openers imported inside a test and leaves out a listed raw import", async () => {
+  const { pgTestFiles, shareOf } = await import('../packages/serve/scripts/test-pg-files.mjs');
+  const dir = join(scratch, 'pg-inner');
+  write(join(dir, 'test/inner.test.mjs'), 'test("open", async (t) => { const { storeOn } = await import("./store-helpers.mjs"); await storeOn(t); });');
+  write(join(dir, 'test/parallel.test.mjs'), "const [{ stores }] = await Promise.all([import('./runner-support.mjs')]);");
+  write(join(dir, 'test/host-scope.test.mjs'), 'const { raw } = await import("./store-target.mjs");');
+  const files = pgTestFiles(dir);
+  assert.deepEqual(files, ['test/inner.test.mjs', 'test/parallel.test.mjs']);
+  assert.deepEqual([1, 2].flatMap((k) => shareOf(files, { k, n: 2 })).sort(), files);
+});
+
+test("the Postgres job follows one or more sibling helpers to the store", async () => {
+  const { pgTestFiles } = await import('../packages/serve/scripts/test-pg-files.mjs');
+  const dir = join(scratch, 'pg-siblings');
+  const file = (name, body) => write(join(dir, 'test', name), body);
+  file('setup.mjs', 'import { storeOn } from "./store-helpers.mjs"; export const open = (t) => storeOn(t);');
+  file('nested.mjs', "export const start = async (t) => (await import('./setup.mjs')).open(t);");
+  file('one.test.mjs', 'import { open } from "./setup.mjs"; test("one", (t) => open(t));');
+  file('two.test.mjs', 'const { start } = await import("./nested.mjs"); test("two", (t) => start(t));');
+  file('plain.mjs', 'import { other } from "./other.mjs"; export const value = () => other;');
+  file('other.mjs', 'export { value as other } from "./plain.mjs";');
+  file('fixture.mjs', 'import { storeOn } from "./store-helpers.mjs"; export const call = {}; export const open = storeOn;');
+  file('known-lines-past-cut.test.mjs', 'import { call } from "./fixture.mjs";');
+  file('none.test.mjs', 'import { value } from "./plain.mjs";');
+  assert.deepEqual(pgTestFiles(dir), ['test/one.test.mjs', 'test/two.test.mjs']);
+});
+
+test("a file the Postgres job leaves out is one of the tests, and a file it runs that opens no store there fails by its name", async () => {
+  const { NONE_OPENED } = await import('../packages/serve/scripts/test-pg-files.mjs');
+  const tests = join(root, 'packages/serve/test');
+  assert.deepEqual([...NONE_OPENED].filter((name) => !existsSync(join(tests, name))), [], 'a name left out is no test file');
+  const file = join(scratch, 'opens-none.test.mjs');
+  // The database's port is closed: asking for it is what counts here.
+  const run = (body, asked) => {
+    write(file, `import { askedPgUrl, client, sqliteAdapterTests } from ${JSON.stringify(pathToFileURL(join(tests, 'store-target.mjs')).href)};\n${body}\n`);
+    const { AGENTRUN_TEST_PG_OPENS: _, NODE_TEST_CONTEXT: __, ...env } = process.env;
+    return spawnSync(process.execPath, [file], { encoding: 'utf8', env: { ...env, AGENTRUN_TEST_PG_URL: 'postgres://127.0.0.1:1/none', ...(asked ? { AGENTRUN_TEST_PG_OPENS: '1' } : {}) } });
+  };
+  const none = run('void client;', true);
+  assert.equal(none.status, 1, none.stderr);
+  assert.match(none.stderr, /opens-none\.test\.mjs opened no store on Postgres/);
+  for (const [body, asked] of [['await client().catch(() => undefined);', true], ['askedPgUrl();', true], ['sqliteAdapterTests(() => {}, "its queue");', true], ['void client;', false]]) {
+    const fine = run(body, asked);
+    assert.equal(fine.status, 0, fine.stderr);
+  }
+});
+
+test("a file the Postgres job leaves out takes nothing from the helpers that opens a store there, at its top or inside a test", async () => {
+  const { NONE_OPENED } = await import('../packages/serve/scripts/test-pg-files.mjs');
+  const helper = /(?:from |import\()(["'])\.\/(?:store-helpers|store-support|runner-support|store-target)\.mjs\1/;
+  /** The openers in the statements that import a helper. */
+  const taken = (text) => text.replace(/^\s*(?:\/\/|\/?\*).*$/gm, '').split(/;[ \t]*(?=\n|$)/).filter((one) => helper.test(one))
+    .flatMap((one) => one.match(/\b(?:storeOn|stores|scratchConnection|serverStoreOnTarget|freshSchema|askedPgUrl|client)\b/g) ?? []);
+  for (const text of [
+    'import { quiet, storeOn } from "./store-helpers.mjs";',
+    '  const { until, storeOn } = await import("./store-helpers.mjs");',
+    '  const [{ storeOn }, { other }] = await Promise.all([import("./store-helpers.mjs"), import("../dist/other.js")]);',
+    '  const { store } = await (await import("./store-helpers.mjs")).storeOn(t);',
+  ]) assert.deepEqual([...new Set(taken(`const first = 1;\n${text}\nlast();`))], ['storeOn'], text);
+  assert.deepEqual(taken('import { runRow, scratchConnection } from "./store-support.mjs";'), ['scratchConnection']);
+  const named = [...NONE_OPENED].map((name) => [name, taken(readFileSync(join(root, 'packages/serve/test', name), 'utf8'))]);
+  assert.deepEqual(named.filter(([, openers]) => openers.length), [], 'left out, and opens a store on Postgres');
 });
 
 test("the Postgres job's shares hold every test file that opens the store once, none empty, and ci.yml runs each of them", async () => {

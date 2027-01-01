@@ -1,6 +1,7 @@
 import { act, createElement } from "react";
 import { createRoot } from "react-dom/client";
 import { afterEach, describe, expect, it } from "vitest";
+import { turnPause } from "@/fixtures/turnPause";
 import { RunHeader } from "./RunHeader";
 import type { RaiseAnswer, Run } from "@/lib/v2";
 
@@ -28,6 +29,18 @@ function mount(r: Run, onRaiseCap?: (usd: number) => Promise<RaiseAnswer>) {
 const settle = async () => { for (let i = 0; i < 6; i++) await act(async () => { await new Promise((r) => setTimeout(r, 0)); }); };
 
 describe("RunHeader's Raise the cap", () => {
+  it.each([
+    ["turn", "Raise the cap"],
+    ["run", "Raise the cap and continue"],
+    [undefined, "Raise the cap and continue"],
+  ] as const)("labels the open form for a budget pause with limit %s", (limit, label) => {
+    const paused = run({ status: "input_required", state: "waiting",
+      pending: limit === "turn" ? turnPause : { kind: "budget", ...(limit && { limit }), cap_usd: 10, said: "Not sent.", at: "2026-11-05T00:00:05Z" } });
+    const t = mount(paused, async () => { throw new Error("unexpected raise"); });
+    act(() => t.button("Raise the cap")!.click());
+    expect(t.host.querySelector('form button[type="submit"]')?.textContent).toBe(label);
+  });
+
   it("a working run with a cap is raised from the header: the form opens empty, above its cap, and the answer's note is said", async () => {
     const asked: number[] = [];
     const t = mount(run(), async (usd) => { asked.push(usd); return { run_id: "r1", max_cost_usd: usd, resumed: false, status: "working", state: "working", note: NOTE }; });

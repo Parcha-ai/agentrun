@@ -979,6 +979,29 @@ export function claudeAgentAdapter(options: ClaudeAgentAdapterOptions): AgentAda
             await withdrawStopped(drive, ids, lostPrompts(drive.state(), [...ids], transcript));
           });
         },
+        async finished(id, { joined = false } = {}) {
+          if (turning() || session.state !== "idle") return undefined;
+          const state = drive.state();
+          const written = transcriptOf(state);
+          const ends = written.flatMap(({ data, at }) => (data?.type === "turn" ? [{ ...(data as { status?: TurnStatus; stopReason?: string; waiting?: string[] }), at }] : []));
+          const end = ends.at(-1);
+          // A turn's last words are written right before its end. A message that made a call names it, and is no answer.
+          const said = written[written.findLastIndex(({ data }) => data?.type === "turn") - 1]?.data;
+          if (end?.status !== "completed" || end.stopReason !== undefined || said?.type !== "message" || said.role !== "assistant" || said.toolCalls?.length || !said.text.trim()) return undefined;
+          const steps = (n: number) => state.effectOrder.slice((ends[n - 1]?.at ?? -1) + 1, ends[n]!.at);
+          const taken = (n: number) => [...(ends[n - 1]?.waiting ?? []), ...steps(n).filter(({ name }) => !name.startsWith("tool.")).flatMap(({ placed }) => placed)].filter((one) => !ends[n]!.waiting?.includes(one));
+          const last = ends.length - 1;
+          if (steps(last).some(({ name, status }) => name.startsWith("tool.") && status !== "completed" && status !== "failed")) return undefined;
+          // None of a turn that Claude Code began itself.
+          const its = taken(last);
+          if (!joined || its.length === 0) return its.length === 1 && its[0] === id ? said.text : undefined;
+          // A message that came while it answered has a turn of its own behind that one: the run's turn began with the first of them.
+          for (let n = last; n >= 0; n--) {
+            if (taken(n).includes(id)) return said.text;
+            if (!ends[n - 1]?.waiting?.length) return undefined;
+          }
+          return undefined;
+        },
         async turnEnd() {
           if (session.running) return session.running;
           // No turn ran in this session: the last turn the session's records hold, ended before it opened (a lost runner's
