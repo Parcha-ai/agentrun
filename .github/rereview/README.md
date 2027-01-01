@@ -9,8 +9,25 @@
   which doesn't let the bot close it with the few rights it has: a person may close it.
 - A thread resolved by an App settles nothing. An agent must not resolve one under a person's account.
 
-Ask for a re-review with a comment that begins with `@agentrun-reviewer`. The check is green only when nothing is open. "Not
+Ask for a re-review with a comment that begins with `@agentrun-reviewer`. The check is green only when no finding is open. "Not
 reviewed" is red and means that nobody has looked at this commit; ask again. The check is never an approval.
+
+## What it reads first
+
+A re-review settles what was open, then looks at what the push changed.
+
+- The findings still open, its own and the other reviewer's.
+- Open threads that others began: a person who can write here, as GitHub says when asked about that person, or an App whose
+  account number is in `SPEAKING_APPS` in `rereview.py`. That list is empty.
+  Answers in such a thread are held to the same rule. A comment that somebody other than its author has edited, or of which
+  GitHub does not say, is not read. The review says how many comments were not read. It takes the newest 20 threads, fewer when
+  more than 10 findings are open (30 together, the findings first), and says how many more there are. It lists each as addressed or not, with the place. They change no score, cannot be taken back, and
+  the reviewer never resolves them: a person does, and a resolved one is not read again. The check can be green with one not
+  addressed.
+- The other reviewer's summary, the last version that reviewer wrote itself, at most 6,000 characters, without links,
+  pictures and prompts. A fault that stands only there becomes a finding if the code still has it.
+
+A new comment or answer in one of these threads lets the same commit be asked for again.
 
 ## How it runs
 
@@ -20,6 +37,9 @@ sent are deleted when the review ends; the run keeps its own copy, which goes wh
 clean-up deletes the run and stays where the clean-up is off. The agent has a shell that only reads. If the workspace holds no
 agent that is word for word the one in `agent.json`, nothing starts. At most two reviews run at once and the rest wait.
 There is no limit for a day; `DAY_RUNS` and `DAY_USD` in the workflow set one, and at it the review says so on the pull request.
+An App gets at most three reviews of one commit, those that failed among them, a person as many as they ask for. After a rebase the review goes on from what
+the reviewer read last, or the other reviewer when GitHub's record says that commit was the branch's head or under it.
+A file that the base branch changed and the branch kept as it was is read again, after a merge or a rebase: the pull request may undo that change.
 
 `rereview-cleanup.yml` deletes the runs after a day while `REREVIEW_CLEANUP` is `on`. It is for a workspace of the reviewer's
 own: at the first run that is not the reviewer's it stops and deletes nothing. Runs that failed, and those named

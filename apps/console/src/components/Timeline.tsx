@@ -10,7 +10,7 @@ import { embedKind } from "@/lib/artifact";
 import { chargeWords, clock, markdown, openLinkedFile } from "@/lib/format";
 import { wakeStepParts } from "@/lib/wake";
 import { mcpToolLabel } from "@/lib/mcp";
-import { rowDetail, rowFailed, rowInterrupted, rowPaused, rowRefused, type Step, steps } from "@/lib/timeline";
+import { rowDetail, rowFailed, rowInterrupted, rowPaused, rowRefused, rowStopped, type Step, steps } from "@/lib/timeline";
 import { kindWithModel, ranOnWords } from "@/workflow-ui/lib/nodeModel";
 import { REDACTION_SOURCE, Redactions } from "@/lib/redaction";
 import { cn } from "@/lib/utils";
@@ -130,6 +130,15 @@ export function RowTitle({ row }: { row: TimelineRow }): ReactNode {
  *  then is an earlier question, answered. */
 const WAITING_CHIP: Record<string, string> = { budget: "Paused at cap" };
 
+/** A cut row's chip. A call says "Stopped" only where the server says a stop or a cancel of the run cut it, and else
+ *  "Interrupted", naming no cause. A cut answer (`final_answer`) has no such mark and reads "Stopped". */
+function cutChip(row: TimelineRow): { word: string; title: string } {
+  if (row.kind === "final_answer") return { word: "Stopped", title: "Cut off before it ended: the run was stopped, or the process running it ended" };
+  return rowStopped(row)
+    ? { word: "Stopped", title: "Cut off before it ended: the run was stopped or cancelled" }
+    : { word: "Interrupted", title: "Cut off before it ended" };
+}
+
 /** One step: a failed one reads as failed. A server row marked `paused` (the run paused at its cap) shows a pause icon,
  *  muted like any server row. */
 function Row({ step, last, ended, waitingChip, files, onOpen, fileUrl, runId, shared }: { step: Step; last: boolean; ended: boolean; waitingChip?: string; files?: RunFile[]; onOpen?: (file: RunFile) => void; fileUrl?: (path: string) => string | undefined; runId?: string; shared?: boolean }) {
@@ -147,6 +156,7 @@ function Row({ step, last, ended, waitingChip, files, onOpen, fileUrl, runId, sh
   const more = step.above || questions ? null : step.detail ?? rowDetail(row);
   const detail = more && more.trim() !== shown.trim() ? more : null;
   const failed = rowFailed(row);
+  const cutOff = rowInterrupted(row) ? cutChip(row) : undefined;
   // The file the step saved, drawn under it when it is one of the run's files and the page hands its route.
   const preview = step.saved ? savedPreview(step.saved, files, fileUrl, onOpen) : undefined;
   return (
@@ -173,9 +183,8 @@ function Row({ step, last, ended, waitingChip, files, onOpen, fileUrl, runId, sh
                   script reads the same whether the run refused it before it started or it stopped at a refused call, which only
                   its nested rows tell apart (the calls before that one ran). */}
               {rowRefused(row) && <Chip tone="muted" title={row.tool_name === "codemode" ? "Refused before it started, or stopped at a refused call: the calls under it say which ran" : "Not run: refused before it ran"}>Refused</Chip>}
-              {/* A call cut off never failed by itself: the neutral chip a cancelled run has. The server's mark does not say
-                  whether a stop or a lost process cut it, so the title names both. */}
-              {rowInterrupted(row) && <Chip tone="muted" title="Cut off before it ended: the run was stopped, or the process running it ended">Stopped</Chip>}
+              {/* A cut row never failed by itself: the neutral chip a cancelled run has. */}
+              {cutOff && <Chip tone="muted" title={cutOff.title}>{cutOff.word}</Chip>}
               {row.agent_label && <Chip label title={row.agent_label}>{row.agent_label}</Chip>}
               {step.ms !== undefined && <span className="font-mono text-label">{took(step.ms)}</span>}
               {step.times && <span className="font-mono text-label">{step.times} times{step.until ? ` over ${took(Math.max(0, Date.parse(step.until) - Date.parse(row.timestamp)))}` : ""}</span>}

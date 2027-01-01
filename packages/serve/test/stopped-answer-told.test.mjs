@@ -124,6 +124,7 @@ test("pi's: with no answer cut, what a person stopped is read from the stopped t
     ["a cut call", [message, asked, said("toolUse", ""), result(), result("aborted"), over], undefined],
     ["a finished answer", [message, asked, said("stop", "Done."), over], undefined],
     ["said already", [message, asked, over, [COMPUTER_NOTE, { answer: 1 }]], undefined],
+    ["said with the stop's row, an end behind it", [message, over, [...stop, [{ role: "user", content: [{ type: "text", text: UNWORKED }] }]], over], undefined],
     ["a turn that failed", [message, asked, [KINDS.turnEnd, { status: "failed" }]], undefined],
     ["a run that ended", [message, asked, [KINDS.end, {}]], undefined],
   ]) {

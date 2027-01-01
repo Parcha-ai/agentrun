@@ -650,6 +650,7 @@
         "Features.files_from_run",
         "Features.existing_computer",
         "Features.run_files_incomplete",
+        "Features.computer_rest",
         "Features.computer_wait",
         "Features.run_mcp_grants",
         "Features.media_program",
@@ -42511,7 +42512,7 @@
           "local"
         ],
         "summary": "Set the webhook's URL",
-        "description": "Messages follow the Standard Webhooks spec (standardwebhooks.com), so a receiver verifies them with any of its libraries. Each is POSTed to `url` as JSON `{type, timestamp, data}`: `run.needs_input` when a run comes to need its person (status input_required; `data.pending.kind` `question` for an ask_person question, `approval` for a tool call that waits for a person's approval, `stopped` for a turn a person stopped (with `data.pending.at_computer` and `data.pending.at` where they pressed Stop at the run's paired computer) or, with `data.pending.reason`, the run's model login did, `model_key_spent` for a run waiting on its own model key, `budget` for a run paused at its spend cap, `browser` or `computer` for an agent's ask for the person in its browser or on its desktop or phone: always the run read's own `pending.kind`; no `pending` when the run waits on nothing named, as when its harness ended its turn on its own) and `run.ended` when its turn is over (completed, failed or cancelled; the run may go on afterwards, with a message or a wake of its own, and its next end sends another), with `data: {run_id, agent_id, agent_name, status, title, url}`, `url` the run on the page; and `trigger.failed` when a trigger's firing could not start its run (/triggers), with `data: {trigger_id, name, agent_id, agent_name, firing_key, nominal_at, error: {code, message}, auto_paused}`, `agent_id` the agent the trigger runs as (a start_run target's agent, or the agent of the run a message_run target names, so always present), `auto_paused` true when it was the 5th in a row and turned the trigger off, its `webhook-id` the same for the same firing, after a restart too. A firing its host was too busy to take is not counted. `agent_name` in each is the agent's name as the message is built, or its `agent_id` when it has none. For a computer started by `POST /computers/held`, `computer.process_exited` reports a background command's `{id, process_id, exit_code, signal, ended_by}` and `computer.released` reports `{id, provider, ended_by}` plus `gpu_seconds` and `compute_seconds` when known. Both use the computer's `id`. Never a tool's arguments, an output or an input, which the API reads. Headers: `webhook-id` (the same on every try, the receiver's idempotency key), `webhook-timestamp` (Unix seconds) and `webhook-signature: v1,<base64 HMAC-SHA256 of \"{id}.{timestamp}.{body}\">` under the secret's 32 bytes; a receiver refuses a timestamp more than 5 minutes from its clock. A try not answered 2xx in 15 s (no redirect followed) is tried again after about 5 s, 5 min, 30 min, 2 h, 5 h and 10 h, with jitter, then logged as failed; pending messages go on after a restart. A 410 turns the webhook off until it is set again. The first PUT makes the secret and answers 201 with it, once; a later PUT of the same URL keeps it, turns the webhook on again and answers 200, and one of a new URL makes a new secret. POST /settings/webhook/secret makes a new secret for the same URL. 422 for a URL that is not http or https, holds a user or password, or is over 2048 characters. On a server started with AGENTRUN_WEBHOOK_URL and AGENTRUN_WEBHOOK_SECRET (features.webhooks.env), that URL and secret are the webhook, every message signed with that secret, and this PUT is 409 key_set_by_server, to the token and the owner's session alike, with `details.fields` naming the two variables: the webhook is changed where the server starts. A webhook saved before is kept, unread, and is the webhook again once the server starts without them.",
+        "description": "Messages follow the Standard Webhooks spec (standardwebhooks.com), so a receiver verifies them with any of its libraries. Each is POSTed to `url` as JSON `{type, timestamp, data}`: `run.needs_input` when a run comes to need its person (status input_required; `data.pending.kind` `question` for an ask_person question, `approval` for a tool call that waits for a person's approval, `stopped` for a turn a person stopped (with `data.pending.at_computer` and `data.pending.at` where they pressed Stop at the run's paired computer) or, with `data.pending.reason`, the run's model login did, or, with `data.pending.broke_off`, one that broke off by itself (with `data.pending.computer_unavailable` where its computer could not be started: the run read's own), `model_key_spent` for a run waiting on its own model key, `budget` for a run paused at its spend cap, `browser` or `computer` for an agent's ask for the person in its browser or on its desktop or phone: always the run read's own `pending.kind`; no `pending` when the run waits on nothing named, as when its harness ended its turn on its own) and `run.ended` when its turn is over (completed, failed or cancelled; the run may go on afterwards, with a message or a wake of its own, and its next end sends another), with `data: {run_id, agent_id, agent_name, status, title, url}`, `url` the run on the page; and `trigger.failed` when a trigger's firing could not start its run (/triggers), with `data: {trigger_id, name, agent_id, agent_name, firing_key, nominal_at, error: {code, message}, auto_paused}`, `agent_id` the agent the trigger runs as (a start_run target's agent, or the agent of the run a message_run target names, so always present), `auto_paused` true when it was the 5th in a row and turned the trigger off, its `webhook-id` the same for the same firing, after a restart too. A firing its host was too busy to take is not counted. `agent_name` in each is the agent's name as the message is built, or its `agent_id` when it has none. For a computer started by `POST /computers/held`, `computer.process_exited` reports a background command's `{id, process_id, exit_code, signal, ended_by}` and `computer.released` reports `{id, provider, ended_by}` plus `gpu_seconds` and `compute_seconds` when known. Both use the computer's `id`. Never a tool's arguments, an output or an input, which the API reads. Headers: `webhook-id` (the same on every try, the receiver's idempotency key), `webhook-timestamp` (Unix seconds) and `webhook-signature: v1,<base64 HMAC-SHA256 of \"{id}.{timestamp}.{body}\">` under the secret's 32 bytes; a receiver refuses a timestamp more than 5 minutes from its clock. A try not answered 2xx in 15 s (no redirect followed) is tried again after about 5 s, 5 min, 30 min, 2 h, 5 h and 10 h, with jitter, then logged as failed; pending messages go on after a restart. A 410 turns the webhook off until it is set again. The first PUT makes the secret and answers 201 with it, once; a later PUT of the same URL keeps it, turns the webhook on again and answers 200, and one of a new URL makes a new secret. POST /settings/webhook/secret makes a new secret for the same URL. 422 for a URL that is not http or https, holds a user or password, or is over 2048 characters. On a server started with AGENTRUN_WEBHOOK_URL and AGENTRUN_WEBHOOK_SECRET (features.webhooks.env), that URL and secret are the webhook, every message signed with that secret, and this PUT is 409 key_set_by_server, to the token and the owner's session alike, with `details.fields` naming the two variables: the webhook is changed where the server starts. A webhook saved before is kept, unread, and is the webhook again once the server starts without them.",
         "requestBody": {
           "required": true,
           "content": {
@@ -69417,6 +69418,11 @@
             "description": "Whether a run read's `not_exportable` says `files_incomplete` (Run `not_exportable`). Absent on an earlier server, whose run read says nothing of it.",
             "x-agentrun-serve": "filesfromrun/1"
           },
+          "computer_rest": {
+            "type": "boolean",
+            "description": "Whether a run that has already worked rests where its computer could not be started: it reads `pending` kind `stopped` with `computer_unavailable`, and its next message goes on in the same folder. Absent on an earlier server, where such a run fails.",
+            "x-agentrun-serve": "computerrest/1"
+          },
           "computer_wait": {
             "type": "boolean",
             "description": "Whether a run read says while its turn waits for a computer that was refused (Run `computer_wait`). Absent on an earlier server, whose run fails then.",
@@ -72276,7 +72282,7 @@
                               },
                               "message": {
                                 "type": "string",
-                                "description": "With `reason`: what happened, in words that start with it. Absent on a run whose words are withheld."
+                                "description": "With `reason`: what happened, in words that start with it. With `computer_unavailable`: what happened. Absent on a run whose words are withheld."
                               },
                               "plan_limit": {
                                 "type": "object",
@@ -72418,6 +72424,32 @@
                               "broke_off": {
                                 "const": true,
                                 "description": "The run's turn broke off by itself, and nobody stopped it. Absent when a person or the run's team stopped it, with `reason`, and where the server doesn't know: a turn that another runner took up."
+                              },
+                              "computer_unavailable": {
+                                "type": "object",
+                                "required": [
+                                  "reason"
+                                ],
+                                "properties": {
+                                  "reason": {
+                                    "type": "string",
+                                    "description": "`capacity`, `unreached`, `rate_limited`, `start_refused` or `start_failed`. An open set."
+                                  },
+                                  "provider": {
+                                    "type": "string",
+                                    "description": "With `rate_limited`: the provider whose rate limit it was."
+                                  },
+                                  "status": {
+                                    "type": "integer",
+                                    "description": "With `rate_limited`: 429."
+                                  },
+                                  "spec": {
+                                    "const": true,
+                                    "description": "With `start_refused`: the provider refused the size or the image asked for."
+                                  }
+                                },
+                                "description": "With `broke_off`: the turn's computer could not be started, and why, as a failed run's `error.details` says it.",
+                                "x-agentrun-serve": "computerrest/1"
                               }
                             },
                             "description": "The run's turn was stopped, by a person (POST /runs/{run_id}/stop) or, with `reason`, by its model login, or broke off by itself, with `broke_off` (status input_required, state idle): it waits for a message, which starts its next turn. The run.needs_input webhook names the same kind.",
@@ -76370,7 +76402,7 @@
                 "description": "When it is asked for again, at the earliest."
               }
             },
-            "description": "On the run read alone, never a list's: the run's turn waits for a computer its provider would not start just now. The run reads `working` and nobody has anything to do: it goes on where it was once it has one. It is asked for three times more, after about 30, 60 and 120 seconds. Then the run fails, or, where it has set a wake on itself, rests until that wake or a message. Absent at any other time.",
+            "description": "On the run read alone, never a list's: the run's turn waits for a computer its provider would not start just now. The run reads `working` and nobody has anything to do: it goes on where it was once it has one. It is asked for three times more, after about 30, 60 and 120 seconds. Then the run fails, or, where it has worked in its folder before or has set a wake on itself, rests until a message or that wake. Absent at any other time.",
             "x-agentrun-serve": "computerwait/1"
           },
           "one_file_system": {
@@ -77212,7 +77244,7 @@
                   },
                   "message": {
                     "type": "string",
-                    "description": "With `reason`: what happened, in words that start with it. Absent on a run whose words are withheld."
+                    "description": "With `reason`: what happened, in words that start with it. With `computer_unavailable`: what happened. Absent on a run whose words are withheld."
                   },
                   "plan_limit": {
                     "type": "object",
@@ -77342,6 +77374,32 @@
                   "broke_off": {
                     "const": true,
                     "description": "The run's turn broke off by itself, and nobody stopped it. Absent when a person or the run's team stopped it, with `reason`, and where the server doesn't know: a turn that another runner took up."
+                  },
+                  "computer_unavailable": {
+                    "type": "object",
+                    "required": [
+                      "reason"
+                    ],
+                    "properties": {
+                      "reason": {
+                        "type": "string",
+                        "description": "`capacity`, `unreached`, `rate_limited`, `start_refused` or `start_failed`. An open set."
+                      },
+                      "provider": {
+                        "type": "string",
+                        "description": "With `rate_limited`: the provider whose rate limit it was."
+                      },
+                      "status": {
+                        "type": "integer",
+                        "description": "With `rate_limited`: 429."
+                      },
+                      "spec": {
+                        "const": true,
+                        "description": "With `start_refused`: the provider refused the size or the image asked for."
+                      }
+                    },
+                    "description": "With `broke_off`: the turn's computer could not be started, and why, as a failed run's `error.details` says it.",
+                    "x-agentrun-serve": "computerrest/1"
                   }
                 },
                 "description": "The run's turn was stopped, by a person (POST /runs/{run_id}/stop) or, with `reason`, by its model login, or broke off by itself, with `broke_off` (status input_required, state idle): it waits for a message, which starts its next turn. The run.needs_input webhook names the same kind.",
@@ -80224,7 +80282,7 @@
                   },
                   "message": {
                     "type": "string",
-                    "description": "With `reason`: what happened, in words that start with it. Absent on a run whose words are withheld."
+                    "description": "With `reason`: what happened, in words that start with it. With `computer_unavailable`: what happened. Absent on a run whose words are withheld."
                   },
                   "plan_limit": {
                     "type": "object",
@@ -80366,6 +80424,32 @@
                   "broke_off": {
                     "const": true,
                     "description": "The run's turn broke off by itself, and nobody stopped it. Absent when a person or the run's team stopped it, with `reason`, and where the server doesn't know: a turn that another runner took up."
+                  },
+                  "computer_unavailable": {
+                    "type": "object",
+                    "required": [
+                      "reason"
+                    ],
+                    "properties": {
+                      "reason": {
+                        "type": "string",
+                        "description": "`capacity`, `unreached`, `rate_limited`, `start_refused` or `start_failed`. An open set."
+                      },
+                      "provider": {
+                        "type": "string",
+                        "description": "With `rate_limited`: the provider whose rate limit it was."
+                      },
+                      "status": {
+                        "type": "integer",
+                        "description": "With `rate_limited`: 429."
+                      },
+                      "spec": {
+                        "const": true,
+                        "description": "With `start_refused`: the provider refused the size or the image asked for."
+                      }
+                    },
+                    "description": "With `broke_off`: the turn's computer could not be started, and why, as a failed run's `error.details` says it.",
+                    "x-agentrun-serve": "computerrest/1"
                   }
                 },
                 "description": "The run's turn was stopped, by a person (POST /runs/{run_id}/stop) or, with `reason`, by its model login, or broke off by itself, with `broke_off` (status input_required, state idle): it waits for a message, which starts its next turn. The run.needs_input webhook names the same kind.",

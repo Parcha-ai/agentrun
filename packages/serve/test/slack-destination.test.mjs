@@ -137,6 +137,8 @@ describe("Slack's messages", () => {
   test("an agent with no name is named by its id; a run with no title links as \"Open the run\"; a wait on nothing named asks for a message; no title makes a mention or a link", () => {
     const limited = slackMessage("run.needs_input", { run_id: "r9", agent_id: "a9", status: "input_required", title: "", pending: { kind: "stopped", reason: "model_login_plan_limit" }, url: `${BASE}/#/runs/r9` }, { agent: "a9", base: BASE });
     assert.match(JSON.stringify(limited), /Its model login stopped its turn \(`model_login_plan_limit`\): it waits for a message\./);
+    for (const [pending, words] of [[{ broke_off: true }, "Its turn broke off by itself"], [{ broke_off: true, computer_unavailable: { reason: "capacity" } }, "Its computer could not be started"], [{}, "A person stopped its turn"]])
+      assert.ok(JSON.stringify(slackMessage("run.needs_input", { run_id: "r9", status: "input_required", pending: { kind: "stopped", ...pending } }, { base: BASE })).includes(`${words}: it waits for a message.`), words);
     const named = slackMessage("run.needs_input", { run_id: "r9", agent_id: "a9", status: "input_required", title: "", url: `${BASE}/#/runs/r9` }, { agent: "a9", base: BASE });
     assert.equal(named.blocks[0].text.text, `*a9* · run needs you\n<${BASE}/#/runs/r9|Open the run>\nIt waits for a message from you.`);
     const loud = slackMessage("run.ended", { run_id: "r8", status: "failed", title: "<!channel> see <https://evil.example|here>", url: `${BASE}/#/runs/r8` }, { agent: "a8", base: BASE });

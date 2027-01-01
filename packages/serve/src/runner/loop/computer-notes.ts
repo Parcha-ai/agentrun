@@ -96,8 +96,8 @@ export function piStoppedAnswer(entries: readonly Row[], redact: (text: string) 
   for (const [at, { id, kind, data, model }] of [...entries.entries()].reverse()) {
     const { status, summary, requestId, answer, diagnostics } = (data ?? {}) as { status?: unknown; summary?: unknown; requestId?: unknown; answer?: unknown; diagnostics?: readonly { code?: unknown }[] };
     // The stop's own row, written as it was pressed: ahead of the turn's end. A message between the two is the next turn's.
-    // An earlier turn's row has that turn's end before it, or a request of a later turn after it.
-    if (kind === HOST_PHASE && summary === HELD_FOR_CLIENTS && over && (messages === 0 || (!requested && !endsAt(entries, at)))) {
+    // An earlier turn's row has that turn's end before it, or a request of a later turn after it. One with its line is told.
+    if (kind === HOST_PHASE && summary === HELD_FOR_CLIENTS && over && !model && (messages === 0 || (!requested && !endsAt(entries, at)))) {
       [late, messages] = [late || messages > 0, 0];
       continue;
     }
