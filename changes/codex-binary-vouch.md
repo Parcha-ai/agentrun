@@ -1,5 +1,0 @@
----
-packages: @parcha/agentrun-harness-codex, @parcha/agentrun-serve
-kind: fix
----
-A Codex run in a process of its own no longer hashes the Codex binary and its code-mode hosts at its start. Its runner checks them once against the pins, while they stay the same files, and hands the run its pass with the claim's look at the image's install, as it already did for claude-agent's CLI. The run keeps that pass only while the binary and each code-mode host are the files the runner checked: the same path, device, inode, size and change times. Otherwise, it checks them itself as before, and a binary or host that is not the pinned build is refused in the words it always was. A pass is given only for the image's own install and only where the platform pins both the binary's sha256 and its code-mode host's. A run of the data's own install checks Codex itself. On one CPU, a run's start went from about 560 ms of CPU for that check to none. `codexBinaryVouch` and `keepCodexBinaryVouch` are new in `@parcha/agentrun-harness-codex`.
