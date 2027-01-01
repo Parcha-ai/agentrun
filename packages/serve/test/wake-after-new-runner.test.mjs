@@ -10,10 +10,11 @@ import { WebSocket } from "ws";
 import { runFolder } from "../dist/workspace/index.js";
 import { startFauxGateway } from "./fixtures/faux-gateway.mjs";
 import { streamingSandbox } from "./fixtures/streaming-sandbox.mjs";
-import { wakeAtPause } from "./goes-on-support.mjs";
+import { HELD_FOR_CLIENTS, HOLD_TURN } from "../dist/runner/journal-kinds.js";
+import { dueWake, runEntries, wakeAtPause } from "./goes-on-support.mjs";
 // Named so the Postgres job runs this file too (scripts/test-pg-files.mjs).
 import {} from "./store-target.mjs";
-import { AS_CODEX, lost, onRunners, pause, SUBJECTS, talking, until, wordsIn } from "./stop-after-message-support.mjs";
+import { AS_CODEX, lost, onRunners, onWrite, pause, storeOf, SUBJECTS, talking, until, wordsIn } from "./stop-after-message-support.mjs";
 import { agent, scratch, wholeLines } from "./support.mjs";
 import { quickClock } from "./trigger-support.mjs";
 
@@ -60,8 +61,11 @@ export default async function reply({ messages }, faux) {
   return { faux, all, bodies: async () => all() };
 }
 
+/** How long a run claimed from now on is kept at rest for its terminal. */
+const idle = (ms) => { process.env.AGENTRUN_SERVE_CODEX_STANDIN = JSON.stringify({ ...JSON.parse(process.env.AGENTRUN_SERVE_CODEX_STANDIN), attachIdleMs: ms }); };
+
 /** A run that set a wake on itself, or with `news` started a worker, in its first turn, paused idle, and then at work on "say 2". */
-async function atWork(t, name, news) {
+async function atWork(t, name, news, stays = false) {
   const subject = SUBJECTS[name];
   const lets = { "say 2": false, "say 9": false, told: async () => {} };
   const first = news ? { name: "team", input: STARTS } : { name: "wake", input: SETS };
@@ -95,6 +99,7 @@ async function atWork(t, name, news) {
   const paused = () => until(async () => { const { state, runner } = await runs.get(talk.id); return state === "parked" && runner === null; }, "the run paused and released", 90_000);
   const times = async (words) => (await talk.asked()).filter((one) => one === words).length;
   await paused();
+  if (stays) idle(60_000);
   assert.equal((await talk.api("POST", "/messages", { content: "say 2" })).status, 202);
   await until(async () => (await times("say 2")) === 1, "the model asked with it", 60_000);
   return {
@@ -103,8 +108,8 @@ async function atWork(t, name, news) {
     /** Its runner closes, and the next one goes on with the turn. */
     changes: async () => { const had = await times("say 2"); await on.closes(); await on.next(); await until(async () => (await times("say 2")) > had, "the turn goes on", 90_000); },
     closes: on.closes, next: on.next,
-    /** A terminal that opens the paused run, its runner then lost: no turn. */
-    comesAndIsLost: async () => {
+    /** A terminal that opens the paused run, its runner then lost, `first` done before: no turn. */
+    comesAndIsLost: async (first = () => {}) => {
       const { epoch } = await runs.get(talk.id);
       const { url, token } = talk.server;
       const ask = () => new WebSocket(`${url.replace(/^http/, "ws")}/v2/runs/${talk.id}/attach/${subject.cli}`, { headers: { authorization: `Bearer ${token}`, "agentrun-wake": "1" } }).on("error", () => {});
@@ -112,6 +117,7 @@ async function atWork(t, name, news) {
       const again = setInterval(() => asks.push(ask()), 2_000);
       try {
         await until(async () => { const run = await runs.get(talk.id); return run.epoch > epoch && run.runner !== null; }, "a runner has the run for its terminal", 60_000);
+        await first();
       } finally {
         clearInterval(again);
         for (const one of asks) one.terminate();
@@ -122,7 +128,43 @@ async function atWork(t, name, news) {
   };
 }
 
-const opens = ({ talk, paused, asked, comesAndIsLost }, opens) => wakeAtPause(talk.server, { run: talk.id, agentId: "one", asked, paused, opens, back: [comesAndIsLost] });
+/** The run at rest after "say 2" with its terminal open, held on the record. `first`: given the terminal before its runner
+ *  changes. Then under another runner, where the run pauses. */
+async function atRest(t, name, { news = false, first = () => {}, ms = 500 } = {}) {
+  const at = await atWork(t, name, news, true);
+  const { talk } = at;
+  const holds = async () => (await runEntries(talk.server.store, talk.id)).filter(({ kind }) => kind === HOLD_TURN);
+  const before = (await holds()).length;
+  const terminal = await talk.rejoined();
+  await at.let("say 2");
+  await talk.answered("say 2");
+  await until(async () => (await holds()).length > before, "the run held for its terminal");
+  await first(terminal, { ...at, holds });
+  const posted = at.asked();
+  await at.closes();
+  idle(ms);
+  await at.next();
+  return { ...at, holds, posted };
+}
+
+const opens = ({ talk, paused, asked, comesAndIsLost }, opens, first) => wakeAtPause(talk.server, { run: talk.id, agentId: "one", asked, paused, opens, back: [() => comesAndIsLost(first)] });
+
+/** What the newest hold on the record says of the run's wakes. */
+const word = async ({ holds }) => (await holds()).at(-1)?.data.takesWakes;
+
+/** Its worker ends: the paused run hears of it, once. */
+async function newsOnce({ talk, paused, let: lets }) {
+  assert.equal((await talk.api("GET", "")).body.takes_wakes, true);
+  const [{ id: worker }] = await talk.server.store.runs.list({ labels: { started_by: talk.id } });
+  const told = async () => (await talk.requested()).filter(([, body]) => body.includes(`Run ${worker} ended`)).length;
+  assert.equal(await told(), 0);
+  await lets("say 9");
+  await until(async () => (await told()) > 0, "the lead hears of it", 90_000);
+  await paused();
+  await pause(3_000);
+  await paused();
+  assert.equal(await told(), 1);
+}
 
 for (const [name, { skip }] of Object.entries(SUBJECTS)) {
   for (const changes of [1, 2]) test(`${name}: a turn that goes on under ${changes === 1 ? "another runner" : "a third runner"} and completes leaves the run open to its own wake, which comes once`, { timeout: 300_000, skip }, async (t) => {
@@ -132,6 +174,85 @@ for (const [name, { skip }] of Object.entries(SUBJECTS)) {
     await at.talk.answered("say 2");
     await at.paused();
     await opens(at, true);
+  });
+
+  test(`${name}: a run at rest with its terminal open, and then under another runner, is open to its own wake, which comes once`, { timeout: 300_000, skip }, async (t) => {
+    const at = await atRest(t, name);
+    await at.paused();
+    assert.equal(at.asked(), at.posted, "no request made again");
+    await opens(at, true);
+  });
+
+  test(`${name}: a person's stop at a run at rest, then under another runner, leaves its wake to wait for the person's next message`, { timeout: 300_000, skip }, async (t) => {
+    const at = await atRest(t, name, { first: async (terminal, { holds }) => {
+      await terminal.stop();
+      await until(async () => (await word({ holds })) === false, "the stop on the record");
+    } });
+    await at.paused();
+    const { stopped_for, state } = (await at.talk.api("GET", "")).body;
+    assert.deepEqual([stopped_for, state], [null, "idle"], "its page says nothing of a stop");
+    await opens(at, false);
+  });
+
+  test(`${name}: a person's stop at a run at rest under another runner, which then changes too, leaves its wake to wait for the person's next message`, { timeout: 300_000, skip }, async (t) => {
+    const at = await atRest(t, name, { ms: 60_000 });
+    await until(async () => (await at.talk.server.store.runs.get(at.talk.id)).runner !== null, "the next runner has the run", 60_000);
+    await (await at.talk.rejoined()).stop();
+    await until(async () => (await word(at)) === false, "the stop on the record");
+    await at.closes();
+    idle(500);
+    await at.next();
+    await at.paused();
+    await opens(at, false);
+  });
+
+  test(`${name}: a person's stop as a terminal opens the paused run, its runner then lost, leaves its wake to wait for the person's next message`, { timeout: 300_000, skip }, async (t) => {
+    const at = await atRest(t, name);
+    await at.paused();
+    idle(60_000);
+    await at.comesAndIsLost(async () => {
+      await (await at.talk.rejoined()).stop();
+      await until(async () => (await word(at)) === false, "the stop on the record");
+      idle(500);
+    });
+    await at.paused();
+    await opens(at, false);
+  });
+
+  test(`${name}: a paused run that an older runner holds for its terminal stays open to its own wake, which comes once`, { timeout: 300_000, skip }, async (t) => {
+    const at = await atRest(t, name);
+    await at.paused();
+    // An older runner's hold has no word on wakes.
+    const db = await storeOf(at.talk.server.data);
+    await onWrite(db, "older_hold", "INSERT ON pi_entries", `NEW.run_id = '${at.talk.id}' AND NEW.record LIKE '%"${HOLD_TURN}"%'`,
+      `UPDATE pi_entries SET record = REPLACE(REPLACE(record, ',"takesWakes":true', ''), ',"takesWakes":false', '') WHERE run_id = NEW.run_id AND id = NEW.id`);
+    await db.close();
+    idle(60_000);
+    const held = (await at.holds()).length;
+    await opens(at, true, async () => {
+      await until(async () => (await at.holds()).length > held, "the run held for its terminal");
+      assert.equal(await word(at), undefined);
+      idle(500);
+    });
+  });
+
+  test(`${name}: a wake that comes due while another runner holds the run for its terminal is one turn`, { timeout: 300_000, skip }, async (t) => {
+    const at = await atRest(t, name, { ms: 60_000 });
+    const { talk, posted } = at;
+    const { runs } = talk.server.store;
+    await until(async () => (await runs.get(talk.id)).runner !== null, "the next runner has the run", 60_000);
+    const became = await dueWake(talk.server, "one", talk.id);
+    await until(async () => (await became())[0] !== "due", "what became of the wake", 60_000);
+    assert.deepEqual(await became(), ["sent", null]);
+    await until(async () => at.asked() > posted, "the wake's turn", 60_000);
+    await pause(3_000);
+    assert.equal(at.asked(), posted + 1, "one turn");
+  });
+
+  test(`${name}: a run at rest with its terminal open, and then under another runner, is open to its worker's news, which comes once`, { timeout: 300_000, skip }, async (t) => {
+    const at = await atRest(t, name, { news: true });
+    await at.paused();
+    await newsOnce(at);
   });
 
   for (const when of ["before", "after"]) test(`${name}: a turn that a person stopped ${when} another runner has its run leaves its wake to wait for the person's next message`, { timeout: 300_000, skip }, async (t) => {
@@ -156,15 +277,26 @@ for (const [name, { skip }] of Object.entries(SUBJECTS)) {
     await at.let("say 2");
     await talk.answered("say 2");
     await at.paused();
-    assert.equal((await talk.api("GET", "")).body.takes_wakes, true);
-    const [{ id: worker }] = await talk.server.store.runs.list({ labels: { started_by: talk.id } });
-    const told = async () => (await talk.requested()).filter(([, body]) => body.includes(`Run ${worker} ended`)).length;
-    assert.equal(await told(), 0);
-    await at.let("say 9");
-    await until(async () => (await told()) > 0, "the lead hears of it", 90_000);
-    await at.paused();
-    await pause(3_000);
-    await at.paused();
-    assert.equal(await told(), 1);
+    await newsOnce({ talk, ...at });
   });
 }
+
+test("pi: a person's stop from its terminal after a pause, its runner then lost, leaves its wake to wait for the person's next message", { timeout: 300_000, skip: SUBJECTS.pi.skip }, async (t) => {
+  const at = await atWork(t, "pi");
+  const { talk } = at;
+  const { runs } = talk.server.store;
+  const terminal = await talk.rejoined();
+  // Longer than a run at rest is kept for its terminal.
+  await pause(2_500);
+  // Lost as the stop is written, the turn still open.
+  const { epoch: had } = await runs.get(talk.id);
+  const db = await storeOf(talk.server.data);
+  await onWrite(db, "lose_claim", "INSERT ON pi_entries", `NEW.run_id = '${talk.id}' AND NEW.record LIKE '%${HELD_FOR_CLIENTS}%' AND EXISTS (SELECT 1 FROM pi_submissions WHERE run_id = NEW.run_id AND status NOT IN ('done', 'unanswered'))`,
+    `UPDATE runs SET runner = NULL, claimed_until = 0, epoch = epoch + 1 WHERE id = NEW.run_id AND epoch = ${had}`);
+  await db.close();
+  terminal.stop().catch(() => {});
+  await until(async () => (await runs.get(talk.id)).epoch > had + 1, "the next runner has the run", 60_000);
+  await at.let("say 2");
+  await at.paused();
+  await opens(at, false);
+});

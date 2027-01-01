@@ -1,7 +1,7 @@
 // When a turn that broke off by itself may be opened again by the run's own wake, read from the run's journal alone.
 import { refusalOf } from "./key-refusals.js";
 import { IDLE_PAUSED_WORDS } from "./idle-pause.js";
-import { type EndData, KINDS, toolCalls } from "./runner/journal-kinds.js";
+import { type EndData, HOLD_TURN, KINDS, toolCalls } from "./runner/journal-kinds.js";
 import { HOST_PHASE, isUserEntry, originMatcher } from "./timeline/index.js";
 import type { EntryLike } from "./timeline/timeline.js";
 import { TEAM_TOOL } from "./team.js";
@@ -49,10 +49,13 @@ const USED_UP = /\b(?:budget|credits?|quota|billing|insufficient[_ ](?:funds|bal
 /** Never "connection refused": the network's words. */
 const REFUSED = /\b(?:refusal|(?<!connection )refused|safety|content[_ ]?(?:filter|policy)|usage polic|flagged|invalid_prompt|moderat)/i;
 
-/** Whether the run's newest idle pause says that its own wakes may open it (`takesWakes`), and nothing was asked since. */
-export function pauseTakesWakes(entries: readonly Row[]): boolean {
-  const at = entries.findLastIndex(({ kind, data }) => kind === HOST_PHASE && (data as { summary?: unknown }).summary === IDLE_PAUSED_WORDS);
-  return at >= 0 && (entries[at]!.data as { takesWakes?: unknown }).takesWakes === true && !entries.slice(at + 1).some(startsTurn);
+/** Whether the run's newest rest, its idle pause or its hold for its clients, says that its own wakes may open it
+ *  (`takesWakes`), nothing was asked since and nobody stopped the run. A hold with no word on it is passed over: an older
+ *  runner writes none. */
+export function restTakesWakes(entries: readonly Row[]): boolean {
+  const at = entries.findLastIndex(({ kind, data }) => (kind === HOLD_TURN && (data as { takesWakes?: unknown }).takesWakes !== undefined) || (kind === HOST_PHASE && (data as { summary?: unknown }).summary === IDLE_PAUSED_WORDS));
+  return at >= 0 && (entries[at]!.data as { takesWakes?: unknown } | undefined)?.takesWakes === true
+    && !entries.slice(at + 1).some((entry) => startsTurn(entry) || (entry.kind === KINDS.end && (entry.data as unknown as EndData).state === "stopped"));
 }
 
 /** How often in a row the run's own wakes may open it again with no answer. */
