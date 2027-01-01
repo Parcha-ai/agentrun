@@ -661,8 +661,9 @@ for (const harness of ["claude-agent", "codex"]) {
     assert.deepEqual([stopped.state, stopped.outcome], ["stopped", "stopped"], JSON.stringify(stopped));
     const ended = await marks();
     assert.deepEqual(ended.map((entry) => entry.kind), [KINDS.turnStart, KINDS.turnEnd, KINDS.end]);
-    assert.equal(ended[1].data.status, "interrupted");
+    assert.deepEqual([ended[1].data.status, ended[1].data.byPerson], ["interrupted", undefined]);
     await answeredOnce(w, stopped, w.tool.requests());
+    assert.doesNotMatch(w.tool.asked().at(-1), /stopped your answer/, "a whole answer is not told as a stopped one");
     const kinds = (await marks()).map((entry) => entry.kind);
     assert.equal(kinds.filter((kind) => kind === KINDS.turnEnd).length, kinds.filter((kind) => kind === KINDS.turnStart).length, JSON.stringify(kinds));
     assert.ok(kinds.lastIndexOf(KINDS.turnEnd) > kinds.lastIndexOf(KINDS.turnStart), JSON.stringify(kinds));
