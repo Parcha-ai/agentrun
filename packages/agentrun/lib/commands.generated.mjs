@@ -6134,6 +6134,12 @@ export const COMMANDS = [
         "type": "string",
         "required": false,
         "description": "The package's sha as you read it (GET /templates `sha`, or an import's answer): the apply, or its plan, is 412 precondition_failed when the package stored under this id is another (an upload of the same name replaced it), nothing changed."
+      },
+      {
+        "name": "default_sandbox",
+        "type": "string",
+        "required": false,
+        "description": "The sandbox provider the agent gets, by its id (GET /computers), where the package asks for a shell or a sandbox: its `computer` list holds `shell`, or it has no list and its tools need a shell. In place of the one this server picks. The plan shows it as `computer.provider`, and the apply writes it as the agent's `definition.computer`, which each run reads. With `agent_id`, the agent moves to it, a warning under `computer` saying from what; a computer an edit of the agent set stays where the package has no `computer` list, and a warning says so. A provider this server does not offer, or that is not ready, is 409 `agent_not_runnable` with a field `default_sandbox` saying why, for the plan and the apply alike, and nothing is written: no other provider, nor the list's next choice, is taken for it. A package that asks for no shell is applied as without it. Only a server token may send it, naming a caller or not; any other credential is 403 `forbidden` with `details.reason` `server_token_only`. Absent: this server's own pick. Check `capabilities.features.default_sandbox` before sending it."
       }
     ],
     "hasBody": true,

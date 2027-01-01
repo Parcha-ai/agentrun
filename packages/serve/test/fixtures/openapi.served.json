@@ -650,6 +650,7 @@
         "Features.files_from_run",
         "Features.existing_computer",
         "Features.run_files_incomplete",
+        "Features.default_sandbox",
         "Features.computer_rest",
         "Features.computer_wait",
         "Features.run_mcp_grants",
@@ -57682,6 +57683,11 @@
                     "pattern": "^(?:[0-9a-f]{40}|[0-9a-f]{64})$",
                     "description": "The package's sha as you read it (GET /templates `sha`, or an import's answer): the apply, or its plan, is 412 precondition_failed when the package stored under this id is another (an upload of the same name replaced it), nothing changed.",
                     "x-agentrun-serve": "template-plan/1"
+                  },
+                  "default_sandbox": {
+                    "type": "string",
+                    "description": "The sandbox provider the agent gets, by its id (GET /computers), where the package asks for a shell or a sandbox: its `computer` list holds `shell`, or it has no list and its tools need a shell. In place of the one this server picks. The plan shows it as `computer.provider`, and the apply writes it as the agent's `definition.computer`, which each run reads. With `agent_id`, the agent moves to it, a warning under `computer` saying from what; a computer an edit of the agent set stays where the package has no `computer` list, and a warning says so. A provider this server does not offer, or that is not ready, is 409 `agent_not_runnable` with a field `default_sandbox` saying why, for the plan and the apply alike, and nothing is written: no other provider, nor the list's next choice, is taken for it. A package that asks for no shell is applied as without it. Only a server token may send it, naming a caller or not; any other credential is 403 `forbidden` with `details.reason` `server_token_only`. Absent: this server's own pick. Check `capabilities.features.default_sandbox` before sending it.",
+                    "x-agentrun-serve": "defaultsandbox/1"
                   }
                 }
               }
@@ -57980,7 +57986,7 @@
                                   "type": "null"
                                 }
                               ],
-                              "description": "The computer the apply picks from the package's list; null when the package names none."
+                              "description": "The computer the apply picks from the package's list, or the sandbox `default_sandbox` names for a package that asks for a shell; null when the package names none."
                             },
                             "mcp_tools": {
                               "type": "array",
@@ -58181,6 +58187,9 @@
           },
           "401": {
             "$ref": "#/components/responses/Unauthenticated"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
           },
           "404": {
             "$ref": "#/components/responses/NotFound"
@@ -69417,6 +69426,11 @@
             "type": "boolean",
             "description": "Whether a run read's `not_exportable` says `files_incomplete` (Run `not_exportable`). Absent on an earlier server, whose run read says nothing of it.",
             "x-agentrun-serve": "filesfromrun/1"
+          },
+          "default_sandbox": {
+            "type": "boolean",
+            "description": "Whether POST /templates/{template}/apply, its dry run too, takes `default_sandbox` from a server token: the sandbox provider the agent gets where its package asks for a shell or a sandbox. Earlier servers omit this feature and refuse the field (422).",
+            "x-agentrun-serve": "defaultsandbox/1"
           },
           "computer_rest": {
             "type": "boolean",

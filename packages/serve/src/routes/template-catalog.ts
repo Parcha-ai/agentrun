@@ -2,6 +2,7 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import { becameAgentic, editToolsUnnamed } from "../agent-edits.js";
 import { type AgentEntry, editOn, makeRevision } from "../agents-store.js";
 import { composioNoPublicUrl } from "../composio-triggers.js";
+import { refuseDefaultSandbox } from "../default-sandbox.js";
 import { templateInstallLink, templateLink, templatesLink } from "../console-links.js";
 import { ApiError, type InputIssue } from "../errors.js";
 import { attachment, typeOf } from "../file-types.js";
@@ -42,6 +43,7 @@ type Answer = { status: number; body: unknown; headers?: Record<string, string> 
 
 interface TemplateCatalogDeps {
   bodyOf(req: IncomingMessage): Promise<Json>;
+  byServerToken(req: IncomingMessage): boolean;
   keyedMake(req: IncomingMessage, path: string, body: Json, make: (receipt?: MutationKey) => Promise<Answer>, again: (id: string) => Promise<Answer | undefined>): Promise<Answer>;
   agentNamed(id: string): Promise<AgentEntry | null>;
   applyTemplate: ReturnType<typeof templateApply>["applyTemplate"];
@@ -68,7 +70,7 @@ interface TemplateCatalogDeps {
 }
 
 export function templateCatalogRoutes({
-  bodyOf, keyedMake, agentNamed, applyTemplate, resumeApply, mayHoldSecrets,
+  bodyOf, byServerToken, keyedMake, agentNamed, applyTemplate, resumeApply, mayHoldSecrets,
   uploadBody, importPackage, deletePackage,
   registry, marketplace, harnesses, shellHere, tiersHere, prepareApply, hasMonidKey, hasPublicUrl,
   updateDefinition, agentWorkspace, saveWarnings, triggerUnavailable,
@@ -246,6 +248,7 @@ export function templateCatalogRoutes({
   async function applyRoute(req: IncomingMessage, res: ServerResponse, id: string) {
     const pkg = needTemplate(id);
     const body = await bodyOf(req);
+    refuseDefaultSandbox(body, byServerToken(req));
     // A dry run writes nothing, so it keeps no Idempotency-Key record either: a retry reads the plan again.
     if (body.dry_run === true) return send(res, 200, await planTemplate(pkg, body));
     // The Idempotency-Key's record keeps the agent and triggers, so a retry under the key gets the same apply; it never

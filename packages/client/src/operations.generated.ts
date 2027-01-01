@@ -2435,6 +2435,7 @@ export type Features = {
   files_from_run?: boolean;
   existing_computer?: boolean;
   run_files_incomplete?: boolean;
+  default_sandbox?: boolean;
   computer_rest?: boolean;
   computer_wait?: boolean;
   run_mcp_grants?: boolean;
@@ -8443,6 +8444,7 @@ export type ApplyTemplateBody = {
   };
   revision?: string;
   sha?: string;
+  default_sandbox?: string;
 };
 export interface ApplyTemplateParams {
   "Idempotency-Key"?: string;
