@@ -9,6 +9,7 @@
 // flight, the agent's hand-over to the person and the person's own take-over in the live view, each on every one of
 // them. Goose and Cursor also run the snapshot and click on their own ACP adapter, with the ACP package's fake agent as
 // their binary.
+import { wholeLines } from "./whole-lines.mjs";
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -238,7 +239,7 @@ async function cliClaim(t, harness, cdpUrl, record, tools, instructions = "Snaps
       throw new Error(`${error.message}: ${JSON.stringify({ row: last, created: record.created, released: record.released, cdp: page.calls.map((call) => call.method) })}`);
     });
     const timeline = await runTimeline(opened.server, RUN, ctx);
-    const lines = existsSync(handed) ? readFileSync(handed, "utf8").trim().split("\n").filter(Boolean).map((line) => JSON.parse(line)) : [];
+    const lines = existsSync(handed) ? wholeLines(readFileSync(handed, "utf8")).map((line) => JSON.parse(line)) : [];
     const lists = lines.filter((line) => line.tools).map((line) => line.tools);
     // Each tool answer as the harness was handed it (faux-table.mjs answersKept).
     const answers = lines.filter((line) => line.answer).map((line) => line.answer);
@@ -405,7 +406,7 @@ async function planeRun(t, harness, table, tools, instructions = undefined) {
   await claim.opened.server.flush?.();
   claim.start("runner-a");
   const rested = await claim.rested(page);
-  const ops = () => readFileSync(log, "utf8").trim().split("\n").filter(Boolean).map((line) => JSON.parse(line));
+  const ops = () => wholeLines(readFileSync(log, "utf8")).map((line) => JSON.parse(line));
   return { ...rested, claim, page, record, pointer, ops };
 }
 

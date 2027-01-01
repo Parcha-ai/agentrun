@@ -6,7 +6,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
-import { agent, follow, scratch, serve, withEnv } from "./support.mjs";
+import { agent, follow, scratch, serve, withEnv, wholeLines } from "./support.mjs";
 
 const FREE_LOOP = new URL("./fixtures/faux-loop.mjs", import.meta.url).pathname;
 const PAID_LOOP = new URL("./fixtures/faux-loop-priced.mjs", import.meta.url).pathname;
@@ -26,7 +26,7 @@ async function runOn(t, faux, input, env, body = {}) {
   assert.equal(started.status, 202, JSON.stringify(started.body));
   await follow(api, started.body.run_id, ["completed", "failed", "input_required"], { deadlineMs: 120_000 });
   const view = (await api("GET", `/runs/${started.body.run_id}`)).body;
-  const sent = readFileSync(calls, "utf8").trim().split("\n").map((line) => JSON.parse(line));
+  const sent = wholeLines(readFileSync(calls, "utf8")).map((line) => JSON.parse(line));
   const rows = (await api("GET", `/runs/${started.body.run_id}/timeline`)).body.rows.filter((row) => row.kind === "phase" && /free-model requests left/.test(row.summary ?? ""));
   return { view, sent, rows };
 }

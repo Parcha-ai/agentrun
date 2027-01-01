@@ -11,7 +11,7 @@ import { createModels } from "@earendil-works/pi-ai/models";
 import * as faux from "@earendil-works/pi-ai/providers/faux";
 import { createRegistry, Harness, MemoryStorage } from "@earendil-works/pi-durable";
 import { chrome } from "./fixtures/faux-browser-tabs.mjs";
-import { scratch, toolLedger } from "./support.mjs";
+import { scratch, toolLedger, wholeLines } from "./support.mjs";
 
 const { FAUX_BROWSER_ENV } = await import("../dist/tools.js");
 const { FAUX_ENV } = await import("../dist/model.js");
@@ -76,7 +76,7 @@ test("a sub-agent that only finishes leaves the run's session, and the last one'
   process.env.FAUX_BROWSER_LOG = log;
   t.after(() => { delete process.env.FAUX_BROWSER_LOG; });
   const { call, goto, read, end } = await rig(t);
-  const made = (op) => readFileSync(log, "utf8").split("\n").filter((line) => line && JSON.parse(line).op === op).length;
+  const made = (op) => wholeLines(readFileSync(log, "utf8")).filter((line) => JSON.parse(line).op === op).length;
 
   await goto("child-a", A);
   await goto("child-b", B);

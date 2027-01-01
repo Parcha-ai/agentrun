@@ -8,7 +8,7 @@ import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { evidenceIn } from "../dist/tools.js";
 import { journalRecords } from "../dist/runner/journal-reader.js";
 import { localWorkspace } from "../dist/workspace/index.js";
-import { answerFlow, client, follow, scratch, serve } from "./support.mjs";
+import { answerFlow, client, follow, scratch, serve, wholeLines } from "./support.mjs";
 
 const FAUX_BROWSER = new URL("./fixtures/faux-browser.mjs", import.meta.url).pathname;
 const KEYS = ["BROWSERBASE_API_KEY", "BROWSERBASE_PROJECT_ID", "KERNEL_API_KEY"];
@@ -21,7 +21,7 @@ function withEnv(t, values) {
   Object.assign(process.env, values);
 }
 
-const ledger = async (file) => (await readFile(file, "utf8")).trim().split("\n").map((line) => JSON.parse(line));
+const ledger = async (file) => wholeLines(await readFile(file, "utf8")).map((line) => JSON.parse(line));
 
 test("capabilities list browser with the variables it is missing (names only), and a run of a revision naming it then starts without it, saying why", async (t) => {
   withEnv(t, { BROWSERBASE_PROJECT_ID: "fake-project" });

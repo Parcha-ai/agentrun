@@ -14,7 +14,7 @@ import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { pdfPrograms, skipIfMissing } from "../../../scripts/test-program.mjs";
 import { anthropicPolicy } from "@parcha/agentrun-harness-claude";
-import { flowAgent, follow, scratch, serve, startRun, withEnv } from "./support.mjs";
+import { flowAgent, follow, scratch, serve, startRun, withEnv, wholeLines } from "./support.mjs";
 
 const { openSqliteStore } = await import("../dist/store/index.js");
 const { startRunner } = await import("../dist/runner/runner.js");
@@ -258,7 +258,7 @@ test("a workflow run whose workflow begins in a process of its own is marked the
   const started = await server.api("POST", "/agents/marked/runs", { input: { documents: ["inputs/a.pdf", "inputs/b.pdf"] }, file_ids: fileIds });
   assert.equal(started.status, 202, JSON.stringify(started.body));
   const id = started.body.run_id;
-  const asked = async () => (await readFile(join(dir, "calls.jsonl"), "utf8").catch(() => "")).split("\n").filter(Boolean).length;
+  const asked = async () => wholeLines(await readFile(join(dir, "calls.jsonl"), "utf8").catch(() => "")).length;
   for (const end = Date.now() + 120_000; (await asked()) === 0; ) {
     const run = (await server.api("GET", `/runs/${id}`)).body;
     if (["completed", "failed", "cancelled"].includes(run.status)) assert.fail(`the run ended ${run.status} before its first decision: ${JSON.stringify(run.error ?? null)}`);

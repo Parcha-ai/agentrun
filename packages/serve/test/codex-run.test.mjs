@@ -12,7 +12,7 @@ import { processAlive } from "@parcha/agentrun-kernel/host";
 import { fileURLToPath } from "node:url";
 import { once } from "node:events";
 import { WebSocket } from "ws";
-import { agent, follow, journalOf, scratch, scratchDir, serve, serverLog, startInProcessRunner } from "./support.mjs";
+import { agent, follow, journalOf, scratch, scratchDir, serve, serverLog, startInProcessRunner, wholeLines } from "./support.mjs";
 import { copyStandIn } from "../../run-adapters-codex/test/stand-in.mjs";
 import { stranger } from "./fixtures/stranger.mjs";
 import { assertCliProcessStart, canonicalCliProcessStart, cliProcessStart, recordCliProcessStart } from "./cli-process-start.mjs";
@@ -270,7 +270,7 @@ test("a codex run's app-server starts with its session, and the run's first mess
   const marked = new RegExp(`^run ${run.body.run_id} wrote: at=(\\S+) event=step run=${run.body.run_id} step=loop\\.user_message `, "m").exec(logged.join("\n"));
   assert.ok(marked, `the run's loop.user_message mark is in its log: ${logged.join("\n").slice(-2000)}`);
   const markAt = Date.parse(marked[1]);
-  const received = (await readFile(frames, "utf8")).split("\n").filter(Boolean).map((line) => JSON.parse(line));
+  const received = wholeLines(await readFile(frames, "utf8")).map((line) => JSON.parse(line));
   const carrying = received.filter((f) => JSON.stringify(f.frame).includes("early-start-3c1d"));
   assert.ok(carrying.length >= 1, "the message reached Codex's process");
   for (const f of carrying) assert.ok(f.at >= markAt, `${f.frame.method} carried the run's message ${markAt - f.at} ms before its loop.user_message mark`);

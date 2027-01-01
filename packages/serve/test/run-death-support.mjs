@@ -2,12 +2,12 @@
 // run-child-death-fleet.test.mjs): a scripted faux model that dies in the run's own process, and a run's start and end
 // read through the API.
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readdirSync, writeFileSync } from "node:fs";
 import { rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after } from "node:test";
-import { agent, whenFree } from "./support.mjs";
+import { agent, jsonLines, whenFree } from "./support.mjs";
 
 export const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const scratch = [];
@@ -51,13 +51,7 @@ export default function reply(context, faux) {
   return faux.message(faux.toolCall("write", { path: "note.txt", content: "written once" }), { stopReason: "toolUse" });
 }
 `);
-  const rows = () => {
-    try {
-      return readFileSync(calls, "utf8").trim().split("\n").filter(Boolean).map((line) => JSON.parse(line));
-    } catch {
-      return [];
-    }
-  };
+  const rows = () => jsonLines(calls);
   const marked = () => {
     try {
       return readdirSync(marks).map(Number);

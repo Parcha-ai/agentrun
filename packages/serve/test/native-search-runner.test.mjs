@@ -11,7 +11,7 @@ import { test } from "node:test";
 import { startFauxGateway } from "./fixtures/faux-gateway.mjs";
 import { fakeOllama } from "./fixtures/fake-ollama.mjs";
 import { entriesOf } from "./learn-support.mjs";
-import { agent, follow, scratch, serve, withEnv } from "./support.mjs";
+import { agent, follow, scratch, serve, withEnv, wholeLines } from "./support.mjs";
 
 const SEARCH_TOOL = "web_search_20250305";
 
@@ -60,7 +60,7 @@ test("a pi run's own web_search, resolved native, searches on the runner through
   assert.equal(result?.tool_status, "success", JSON.stringify(rows.map((row) => [row.kind, row.tool_name, row.summary])));
   assert.doesNotMatch(JSON.stringify(result), /no model to search on/);
   assert.match(JSON.stringify(result), /public\.example/, JSON.stringify(result));
-  const sent = readFileSync(calls, "utf8").split("\n").filter(Boolean).map((line) => JSON.parse(line));
+  const sent = wholeLines(readFileSync(calls, "utf8")).map((line) => JSON.parse(line));
   assert.deepEqual(sent.map((call) => call.path), ["/v1/messages"], "one request to the provider's hosted search");
   // Booked on the run's one route: a side request labelled web_search, its search ($0.01) on top of its tokens.
   const records = await entriesOf({ data }, started.body.run_id, ["runner.request", "runner.turn"]);
@@ -100,7 +100,7 @@ test("under one native setting, a pi run is offered web_search by what its model
     assert.equal(view.status, "completed", JSON.stringify(view.error));
     return { launch: (await store.runs.launch(started.body.run_id)).body, results: rows.filter((row) => row.kind === "tool_result" && row.tool_name === "web_search") };
   };
-  const hosted = () => (existsSync(calls) ? readFileSync(calls, "utf8").split("\n").filter(Boolean).length : 0);
+  const hosted = () => (existsSync(calls) ? wholeLines(readFileSync(calls, "utf8")).length : 0);
   // The server's own read of a public model catalog, refused above as well, is no run's request.
   const elsewhere = () => outside.filter((to) => to !== "openrouter.ai/api/v1/models");
   const offered = (bodies) => bodies.map((body) => (body?.tools ?? []).some((tool) => (tool?.name ?? tool?.function?.name) === "web_search"));

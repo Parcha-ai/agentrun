@@ -10,7 +10,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { journalRecords } from "../dist/runner/journal-reader.js";
-import { agent, follow, scratch, serve, withEnv } from "./support.mjs";
+import { agent, follow, scratch, serve, withEnv, wholeLines } from "./support.mjs";
 
 const WRAPUP = new URL("./fixtures/faux-wrapup.mjs", import.meta.url).pathname;
 const ENDED = ["completed", "failed", "cancelled", "input_required"];
@@ -32,7 +32,7 @@ test("pi: a $4 cap at a rate of 2 winds down as a $2 cap without rates: the note
     const timeline = (await api("GET", `/runs/${runId}/timeline`)).body.rows;
     const rows = timeline.filter((row) => row.kind === "phase" && ROW.test(row.summary ?? ""));
     const refused = timeline.filter((row) => row.kind === "tool_result" && `${row.text ?? ""} ${row.summary ?? ""}`.includes("Budget nearly spent")).length;
-    const seen = readFileSync(calls, "utf8").trim().split("\n").map((line) => JSON.parse(line));
+    const seen = wholeLines(readFileSync(calls, "utf8")).map((line) => JSON.parse(line));
     const told = (await journalOf(store, runId)).filter((entry) => entry.kind === "agentrun.cap_wrapup").map((entry) => entry.data.capUsd);
     const read = { run, rows: rows.map((row) => row.summary), left: rows.length === 1 ? Number(ROW.exec(rows[0].summary)[1]) : undefined, refused, requests: seen.length, noted: seen.findIndex((call) => call.note), told };
     t.diagnostic(`${name}: ${run.status} ${run.pending?.kind ?? ""} ${JSON.stringify({ rows: read.rows, refused, requests: read.requests, noted: read.noted, told, cost: run.cost?.usd })}`);

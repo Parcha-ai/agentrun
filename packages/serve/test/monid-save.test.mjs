@@ -9,7 +9,7 @@ import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
 import { KEY, LISTING } from "./fixtures/faux-monid.mjs";
-import { agent, scratch, serve, withEnv } from "./support.mjs";
+import { agent, scratch, serve, withEnv, wholeLines } from "./support.mjs";
 
 const FAUX_MONID = new URL("./fixtures/faux-monid.mjs", import.meta.url).pathname;
 /** The warning a save gives for each endpoint priced by usage it pins. */
@@ -76,7 +76,7 @@ test("an inline agent's version already run keeps the pin its first run stamped:
   withEnv(t, { MONID_API_KEY: KEY, AGENTRUN_TEST_FAUX_MONID_CALLS: log });
   const { api } = await serve(t, { fauxMonid: FAUX_MONID });
   const inline = { external: { source: "grep", kind: "expert", id: "7", version: 1 }, definition: { name: "Expert 7", instructions: "Answer.", skills: [], tools: ["monid:faux/person/enrich"] }, input: { content: "Hi" } };
-  const inspects = async () => (await readFile(log, "utf8").catch(() => "")).split("\n").filter((line) => line.includes("/v1/inspect")).length;
+  const inspects = async () => wholeLines(await readFile(log, "utf8").catch(() => "")).filter((line) => line.includes("/v1/inspect")).length;
   const first = await api("POST", "/runs", inline);
   assert.equal(first.status, 202, JSON.stringify(first.body));
   assert.equal(await inspects(), 1, "the version's first run pins it");
@@ -92,7 +92,7 @@ test("an edit that leaves the monid grants as they were reads nothing of monid's
   const log = join(await scratch(t), "monid-calls.ndjson");
   withEnv(t, { MONID_API_KEY: KEY, AGENTRUN_TEST_FAUX_MONID_CALLS: log });
   const { api, store } = await serve(t, { fauxMonid: FAUX_MONID });
-  const reads = async () => (await readFile(log, "utf8").catch(() => "")).split("\n").filter(Boolean).map((line) => JSON.parse(line).path);
+  const reads = async () => wholeLines(await readFile(log, "utf8").catch(() => "")).map((line) => JSON.parse(line).path);
   const tools = ["monid:apollo/*", "monid:faux/person/enrich"];
   assert.equal((await api("POST", "/agents", agent("kept", { tools }))).status, 201);
   const first = await reads();
@@ -113,7 +113,7 @@ test("an endpoint already pinned under a kept grant is not read again when a wil
   const log = join(await scratch(t), "monid-calls.ndjson");
   withEnv(t, { MONID_API_KEY: KEY, AGENTRUN_TEST_FAUX_MONID_CALLS: log });
   const { api, store } = await serve(t, { fauxMonid: FAUX_MONID });
-  const reads = async () => (await readFile(log, "utf8").catch(() => "")).split("\n").filter(Boolean).map((line) => JSON.parse(line));
+  const reads = async () => wholeLines(await readFile(log, "utf8").catch(() => "")).map((line) => JSON.parse(line));
   const named = "monid:apollo/people/match";
   assert.equal((await api("POST", "/agents", agent("over", { tools: [named] }))).status, 201);
   const pinned = (await pinOf(store, "over"))[named];
@@ -137,7 +137,7 @@ test("a burst of saves on one key that monid limits by rate pins every grant: th
   const saved = await Promise.all(ids.map((id) => api("POST", "/agents", agent(id, { tools }))));
   assert.deepEqual(saved.map(({ status }) => status), ids.map(() => 201), JSON.stringify(saved.filter(({ status }) => status !== 201).map(({ body }) => body)));
   for (const id of ids) assert.deepEqual(Object.keys(await pinOf(store, id)).sort(), ["monid:apollo/news_articles/search", "monid:apollo/organizations/enrich", "monid:apollo/people/match", "monid:faux/person/enrich"], id);
-  const calls = (await readFile(log, "utf8")).split("\n").filter(Boolean).map((line) => JSON.parse(line));
+  const calls = wholeLines(await readFile(log, "utf8")).map((line) => JSON.parse(line));
   assert.ok(calls.some((call) => call.limited), "monid refused some of the burst for its rate");
   const answered = calls.filter((call) => !call.limited);
   assert.equal(answered.filter((call) => call.path === "/v1/endpoints").length, Math.ceil(LISTING.length / 2), "the listing's pages (two to a page), read once for all eight saves");

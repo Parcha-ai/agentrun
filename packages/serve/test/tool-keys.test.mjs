@@ -15,7 +15,7 @@ import { rowUnlocks, TOOL_KEYS, unlockedBy } from "../dist/tool-keys.js";
 import { schemaProblems } from "./schema-support.mjs";
 import { KEY as MONID_KEY } from "./fixtures/faux-monid.mjs";
 import { installGoose, needsGoose } from "./fixtures/goose-installed.mjs";
-import { agent, call, client, cookieOf, FAUX, follow, harnessData, printed, scratch, serve, startServe, storeBytes, withEnv } from "./support.mjs";
+import { agent, call, client, cookieOf, FAUX, follow, harnessData, printed, scratch, serve, startServe, storeBytes, withEnv, wholeLines } from "./support.mjs";
 import { runOffer } from "./harness-offer-support.mjs";
 
 const LAUNCHER = new URL("../launcher/agentrun-serve", import.meta.url).pathname;
@@ -291,7 +291,7 @@ test("a value the server is started with wins over one pasted before, for a tool
   const digest = (value) => createHash("sha256").update(value).digest("hex");
   // Faux monid accepts the pasted value, so it is kept; it refuses any other.
   withEnv(t, { AGENTRUN_SEAL_KEY: sealKey(), AGENTRUN_TEST_FAUX_MONID_CALLS: log, AGENTRUN_TEST_FAUX_MONID_ACCEPTS: digest(pasted.MONID_API_KEY) }, [...KEYS, "AGENTRUN_TEST_FAUX_MONID_CALLS", "AGENTRUN_TEST_FAUX_MONID_ACCEPTS"]);
-  const calls = () => (existsSync(log) ? readFileSync(log, "utf8").trim().split("\n").filter(Boolean).map((line) => JSON.parse(line)) : []);
+  const calls = () => (existsSync(log) ? wholeLines(readFileSync(log, "utf8")).map((line) => JSON.parse(line)) : []);
   const secretsOf = (view) => Object.fromEntries(view.keys.flatMap((key) => key.secrets.map(({ name, ...meta }) => [name, meta])));
   const data = join(await scratch(t), "agents");
   const first = await serve(t, { data, fauxMonid: FAUX_MONID });
@@ -460,7 +460,7 @@ test("a browser key saved by name reaches the run's browser with no restart: its
   assert.equal(started.status, 202, JSON.stringify(started.body));
   await follow(api, started.body.run_id, ["completed"]);
   // The fake browser's first line says whether each field reached the env its provider gets: set or unset, never a value.
-  const [seen] = readFileSync(log, "utf8").trim().split("\n").map((line) => JSON.parse(line));
+  const [seen] = wholeLines(readFileSync(log, "utf8")).map((line) => JSON.parse(line));
   assert.deepEqual(seen, { op: "env", BROWSERBASE_API_KEY: "set", BROWSERBASE_PROJECT_ID: "set" }, "the run's browser got both, saved");
 });
 

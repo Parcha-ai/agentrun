@@ -15,7 +15,7 @@ import { browserKeyRow, DEFAULT_BROWSER_VENDOR, keptFromBefore, keptVendor, NO_B
 import { FAUX_BROWSER_ENV, TOOLS } from "../dist/tools.js";
 import { heldRedactor, runnerSecrets, secretRedactor } from "../dist/runner/redact.js";
 import { calls as kernelCalls, KEY as KERNEL_KEY } from "./fixtures/faux-kernel-check.mjs";
-import { agent, follow, scratch, serve, storeBytes, withEnv } from "./support.mjs";
+import { agent, follow, scratch, serve, storeBytes, withEnv, wholeLines } from "./support.mjs";
 
 const FAUX_BROWSER = new URL("./fixtures/faux-browser.mjs", import.meta.url).pathname;
 const FAUX_KERNEL = new URL("./fixtures/faux-kernel-check.mjs", import.meta.url).pathname;
@@ -135,11 +135,11 @@ test("pick the browser through the API: a Kernel key saved and checked, Kernel p
   assert.deepEqual((await api("GET", "/agents/bb")).body.tools, [{ name: "browser", blurb: "Browse websites in a hosted browser", provider: "browserbase", provider_from: "agent", default_provider: "kernel", permission: "allow", permission_from: "default", default_permission: "allow", permissions: ["allow", "deny"], resolved: "browserbase" }]);
 
   const browse = async (id) => {
-    const before = (await readFile(log, "utf8").catch(() => "")).trim().split("\n").filter(Boolean).length;
+    const before = wholeLines(await readFile(log, "utf8").catch(() => "")).length;
     const started = await api("POST", `/agents/${id}/runs`, { input: { content: "Browse the example page." } });
     assert.equal(started.status, 202, JSON.stringify(started.body));
     await follow(api, started.body.run_id, ["completed"]);
-    const ops = (await readFile(log, "utf8")).trim().split("\n").slice(before).map((line) => JSON.parse(line));
+    const ops = wholeLines(await readFile(log, "utf8")).slice(before).map((line) => JSON.parse(line));
     const { body: launch } = await store.runs.launch(started.body.run_id);
     return { answer: (await api("GET", `/runs/${started.body.run_id}`)).body.result.final_answer, vendor: ops.find((op) => op.op === "vendor"), ops: ops.map((op) => op.op), plane: launch.plane };
   };

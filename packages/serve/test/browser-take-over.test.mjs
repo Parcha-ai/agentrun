@@ -15,7 +15,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { ASK } from "./fixtures/faux-browse-handoff.mjs";
 import { connect } from "./fixtures/ws-client.mjs";
-import { builtConsole, call, cookieAt, cookieOf, follow, runDir as runFolder, runRecordOf, scratch, serve, withEnv } from "./support.mjs";
+import { builtConsole, call, cookieAt, cookieOf, follow, runDir as runFolder, runRecordOf, scratch, serve, withEnv, wholeLines } from "./support.mjs";
 
 const { readLiveViewers } = await import("../dist/browser-live.js");
 
@@ -102,7 +102,7 @@ async function watched(t, { faux, cap, env = {}, hook, settled, viewer = true, h
   /** The next message of `type` on `ws`. */
   w.next = async (ws, type, ms = 10_000) => JSON.parse((await ws.until((m) => m.type === "text" && JSON.parse(m.data).type === type, ms)).item?.data ?? "null");
   /** What the run's browser was sent through the DevTools endpoint as input. */
-  w.inputs = () => readFileSync(log, "utf8").split("\n").filter(Boolean).map((line) => JSON.parse(line)).filter((line) => line.op === "devtools").map((line) => line.method);
+  w.inputs = () => wholeLines(readFileSync(log, "utf8")).map((line) => JSON.parse(line)).filter((line) => line.op === "devtools").map((line) => line.method);
   /** The owner types `text` while holding the browser, and it reaches the browser: sent again while the run's viewer says it
    *  was not delivered (a stream still following the page, under load), whatever it said kept for the failure. */
   w.typed = async (ws, text) => {
@@ -144,7 +144,7 @@ test("take over and hand back over the proxied socket: input outside a hold is d
   w.go("go1");
   const snapshots = async () => (await w.rows()).filter((row) => row.kind === "tool_result" && row.tool_name === "snapshot").length;
   // Its call has reached the browser and waits for the owner (tools.ts fauxModelWaits notes the wait as it starts).
-  const waits = () => readFileSync(w.log, "utf8").split("\n").filter(Boolean).map((line) => JSON.parse(line)).filter((line) => line.op === "model_waits").length;
+  const waits = () => wholeLines(readFileSync(w.log, "utf8")).map((line) => JSON.parse(line)).filter((line) => line.op === "model_waits").length;
   assert.ok(await until(() => waits() === 1, 30_000), "the agent's next browser call waits for the owner");
   const during = await w.view();
   assert.equal(during.status, "working", "a take-over leaves the run working");

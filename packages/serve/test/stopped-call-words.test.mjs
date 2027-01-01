@@ -3,6 +3,7 @@
 // host's bash, through the runner, the command a real process behind a fake computer. The call's row is marked `stopped`,
 // so a reader tells it from one a runner's shutdown cut.
 // And an agent over ACP whose process ends while the command runs: the row says why in plain words.
+import { wholeLines } from "./whole-lines.mjs";
 import assert from "node:assert/strict";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -118,7 +119,7 @@ async function running(t, harness, call, tools, { then = [], held = false, secre
   const steer = (text) => sendCommand(opened.server, "run-1", { kind: "steer", body: { text } });
   const outcome = async () => (await opened.server.runs.get("run-1")).outcome;
   const whole = async () => (await runTimeline(opened.server, "run-1", ctx, { calls: { result: 120_000 } })).find((row) => row.kind === "tool_result").tool_result_text;
-  const events = () => readFileSync(countFile, "utf8").trim().split("\n").map((line) => JSON.parse(line));
+  const events = () => wholeLines(readFileSync(countFile, "utf8")).map((line) => JSON.parse(line));
   const send = (kind, body) => sendCommand(opened.server, "run-1", { kind, body });
   return { runner, start, stop, store, server: opened.server, release: release.resolve, state, events, send, root, outcome, whole, results, rows, goOn, interrupt, steer, began: (file) => existsSync(join(root, file)) };
 }

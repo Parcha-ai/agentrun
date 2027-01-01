@@ -3,7 +3,7 @@ import {test} from 'node:test';
 import {mkdtemp,mkdir,symlink,chmod,readFile,writeFile,rm} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
-import {serve,follow,asOwner} from './support.mjs';
+import {serve,follow,asOwner,wholeLines} from './support.mjs';
 import {BACKGROUND_CONTEXT} from '@earendil-works/chord/context';
 import {journalRecords} from '../dist/runner/journal-reader.js';
 
@@ -56,7 +56,7 @@ test('native cancel releases source-directory serialization and prevents a secon
  const {api,id,home,project,store}=await fixture(t,'blocked');await api('PUT',`/agents/${id}/definition`,{definition:{instructions:'',learning:false}});
  const start=async()=>{const result=await api('POST',`/agents/${id}/runs`,{input:{content:'Wait for release.'}});assert.equal(result.status,202);return result.body.run_id;};
  const one=await start();
- const calls=async()=>{try{return (await readFile(join(home,'fixture-calls.jsonl'),'utf8')).trim().split('\n').map(JSON.parse).filter(c=>c.cwd===project);}catch{return [];}};
+ const calls=async()=>wholeLines(await readFile(join(home,'fixture-calls.jsonl'),'utf8').catch(()=>'')).map(JSON.parse).filter(c=>c.cwd===project);
  for(const end=Date.now()+10_000;!(await calls()).length;await new Promise(r=>setTimeout(r,25)))assert.ok(Date.now()<end,'the first run dispatches');
  const two=await start();
  for(const end=Date.now()+10_000;(await store.runs.get(two)).state!=='parked';await new Promise(r=>setTimeout(r,25)))assert.ok(Date.now()<end,'the second run waits for the source lock');
@@ -68,7 +68,7 @@ test('native cancel releases source-directory serialization and prevents a secon
 test('cancelling a native run waiting for the source project ends it without dispatching or disturbing the active run', {timeout:60_000},async t=>{
  const {api,id,home,project,store}=await fixture(t,'blocked');await api('PUT',`/agents/${id}/definition`,{definition:{instructions:'',learning:false}});
  const start=async()=>{const result=await api('POST',`/agents/${id}/runs`,{input:{content:'Wait for release.'}});assert.equal(result.status,202);return result.body.run_id;};
- const calls=async()=>{try{return (await readFile(join(home,'fixture-calls.jsonl'),'utf8')).trim().split('\n').map(JSON.parse).filter(c=>c.cwd===project);}catch{return [];}};
+ const calls=async()=>wholeLines(await readFile(join(home,'fixture-calls.jsonl'),'utf8').catch(()=>'')).map(JSON.parse).filter(c=>c.cwd===project);
  const active=await start();
  for(const end=Date.now()+10_000;!(await calls()).length;await new Promise(r=>setTimeout(r,25)))assert.ok(Date.now()<end,'the first run dispatches');
  const waiting=await start();

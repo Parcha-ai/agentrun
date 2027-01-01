@@ -16,7 +16,7 @@ import * as faux from "@earendil-works/pi-ai/providers/faux";
 import { createRegistry, Harness, MemoryStorage } from "@earendil-works/pi-durable";
 import fakeVendors, { calls as vendorCalls } from "./fixtures/faux-vendor-api.mjs";
 import { storeOn } from "./store-helpers.mjs";
-import { toolLedger, withEnv } from "./support.mjs";
+import { toolLedger, withEnv, wholeLines } from "./support.mjs";
 
 const signIns = await import("../dist/sign-ins-store.js");
 const tools = await import("../dist/tools.js");
@@ -47,7 +47,7 @@ async function runner(t) {
     await s.store.runs.create({ id: run, agentId: `agent-${agent}`, revisionId: `rev-${agent}` });
     claims[run] = await s.store.claim(run, "runner-1", { leaseMs: LEASE });
   }
-  const lines = (op) => readFileSync(log, "utf8").split("\n").filter(Boolean).map((line) => JSON.parse(line)).filter((line) => line.op === op);
+  const lines = (op) => wholeLines(readFileSync(log, "utf8")).map((line) => JSON.parse(line)).filter((line) => line.op === op);
   /** The run's ToolHost as the runner's: its store, claim and seal key, its claim's keys in its env. */
   const hostOf = (run, vendor, more = {}) => {
     const root = join(s.dir, "runs", run);

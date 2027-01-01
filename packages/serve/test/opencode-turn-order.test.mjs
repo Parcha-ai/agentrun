@@ -1,3 +1,4 @@
+import { wholeLines } from "./whole-lines.mjs";
 import assert from "node:assert/strict";
 import { channel } from "node:diagnostics_channel";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
@@ -161,7 +162,7 @@ async function start(t, {
     session = await openCodeAdapter(adapterOptions).open({ key: "turn-order", label: "turn", system: [], tools: [], context: "fresh" }, io);
     await session.send("Answer once.");
   }
-  const requests = () => readFileSync(trace, "utf8").trim().split("\n").map((line) => JSON.parse(line));
+  const requests = () => wholeLines(readFileSync(trace, "utf8")).map((line) => JSON.parse(line));
   return {
     abort, events, logs, answer, status: status.promise, messages: messages.promise, idleDelivered: secondMarker.promise, session,
     abortRequest: abortRequest.promise, history: history.promise, providerStarted: providerStarted.promise, bodyParts: bodyParts.map(({ promise }) => promise),

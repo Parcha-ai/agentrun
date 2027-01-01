@@ -15,7 +15,7 @@ import { copyStandIn } from "../../run-adapters-codex/test/stand-in.mjs";
 import { startFauxGateway } from "./fixtures/faux-gateway.mjs";
 import { streamingSandbox } from "./fixtures/streaming-sandbox.mjs";
 import { onPostgres, raw, serverStoreOnTarget } from "./store-target.mjs";
-import { agent, scratch, serve, startInProcessRunner, withEnv } from "./support.mjs";
+import { agent, scratch, serve, startInProcessRunner, withEnv, wholeLines } from "./support.mjs";
 import { MESSAGE_CHECK_FLOOR } from "../dist/runner/presence.js";
 import { Channel } from "../dist/runner/run-channel.js";
 import { RUNNER_STALE_MS } from "../dist/store/store.js";
@@ -79,7 +79,7 @@ export default function reply({ messages }, faux) {
   });
 }
 `);
-  return { faux: model, bodies: async () => (await readFile(asked, "utf8")).split("\n").slice(0, -1).map((line) => JSON.parse(line)) };
+  return { faux: model, bodies: async () => wholeLines(await readFile(asked, "utf8")).map((line) => JSON.parse(line)) };
 }
 
 /** A client on the attach route of the run, once the run's front is handed over. */

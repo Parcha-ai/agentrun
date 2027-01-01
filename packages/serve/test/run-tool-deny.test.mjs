@@ -12,7 +12,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { stores } from "./runner-support.mjs";
-import { agent, builtConsole, call, cookieOf, follow, scratch, serve, whenFree, withEnv } from "./support.mjs";
+import { agent, builtConsole, call, cookieOf, follow, scratch, serve, whenFree, withEnv, wholeLines } from "./support.mjs";
 
 const { defaultTools: allDefaults, runRevision } = await import("../dist/default-tools.js");
 /** The browser's part of a run's default tools: web_search and web_fetch are on by default too (web-default.test.mjs). */
@@ -547,7 +547,7 @@ test("through the API: a run that denies anything is no compile's trace and coun
   const api = client(server.baseUrl, TOKEN);
   const textOf = (value) => (typeof value === "string" ? value : Array.isArray(value) ? value.map((part) => (typeof part?.text === "string" ? part.text : "")).join("") : "");
   const sizeOf = () => { try { return statSync(file).size; } catch { return 0; } };
-  const compileAsks = (from) => readFileSync(file).subarray(from).toString("utf8").split("\n").filter(Boolean).map((line) => JSON.parse(line))
+  const compileAsks = (from) => wholeLines(readFileSync(file).subarray(from).toString("utf8")).map((line) => JSON.parse(line))
     .map((request) => textOf(request.messages.findLast((message) => message.role === "user")?.content)).filter((last) => askedForCompile(last));
   const run = async (content, extra = {}) => {
     const from = sizeOf();
