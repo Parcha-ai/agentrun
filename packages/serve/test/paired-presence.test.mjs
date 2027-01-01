@@ -278,6 +278,7 @@ test("a Stop pressed after the run between two runners is no longer the computer
 
   await dropped(Date.now() + 60_000);
   await pressed();
+  await until("the Stop's note", async () => /pressed Stop there/.test((await readRoute(store.settings, computer)).refused ?? ""));
   assert.deepEqual(stops, [["run-1", false]], "in the note's time, and no other run had it: run-1 is stopped");
 
   await dropped(Date.now() + 60_000);
@@ -287,6 +288,7 @@ test("a Stop pressed after the run between two runners is no longer the computer
   driver.stop();
   await until("it quit", () => !a.hub.online(computer));
   await pressed();
+  await until("the Stop's note", async () => /pressed Stop there/.test((await readRoute(store.settings, computer)).refused ?? ""));
   assert.deepEqual(stops, [["run-1", false], ["run-1", false]], "it dialed twice since: run-1 is stopped");
 
   await dropped(Date.now() + 60_000);
@@ -331,6 +333,7 @@ test("a runner gone, the computer dials back, its line drops and it dials again:
   await twice("run-1");
   clock.ahead = 100_000;
   await press(1);
+  await until("the Stop's note", async () => /pressed Stop there/.test((await readRoute(store.settings, computer)).refused ?? ""));
   assert.deepEqual(stops, [["run-1", false]], "100 s after the runner went");
 
   clock.ahead = 0;
