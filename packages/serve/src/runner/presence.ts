@@ -348,7 +348,7 @@ export async function refuseLowerCapWhileEarlierRunner(runners: Pick<Runners, "l
  *  LOWER_CAP_FLOOR's rule. */
 export const TURN_COST_FLOOR = "0.1.0-beta.1870";
 /** The first release that keeps a steer's limit and resumes a stopped run with a figure. */
-export const TURN_COST_KEPT_FLOOR = "0.1.0-beta.1950";
+export const TURN_COST_KEPT_FLOOR = "0.1.0-beta.1872";
 const knowsTurnCost = (beside: BesideRunner | undefined, floor = TURN_COST_FLOOR) => (version: string | null, server: string, row: RunnerRow): boolean =>
   knowsSince(floor, version, server) || (beside !== undefined && version === server && row.runner === beside.runner && row.incarnation === beside.incarnation);
 
