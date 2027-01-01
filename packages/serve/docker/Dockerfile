@@ -160,6 +160,7 @@ COPY packages/dsl/schema packages/dsl/schema
 COPY packages/client/src/run-status.ts packages/client/src/
 COPY packages/client/src/restart-policy.ts packages/client/src/
 COPY packages/serve/src/timeline packages/serve/src/timeline
+COPY packages/serve/src/message-api.ts packages/serve/src/
 COPY packages/serve/src/tool-names.ts packages/serve/src/
 COPY packages/serve/src/questions.ts packages/serve/src/
 COPY packages/serve/src/person-day.ts packages/serve/src/
