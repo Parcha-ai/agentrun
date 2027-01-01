@@ -59,12 +59,13 @@ test("E2B: its descriptor's mounts are [\"archil\"], and a synced folder derived
 	assert.deepEqual(derived(E2B), declared(provider));
 });
 
-test("only Daytona and Groundbox can opt in to a shared disk, independently of exclusive folders", async () => {
+test("Archil, Daytona and Groundbox can opt in to a shared disk, independently of exclusive folders", async () => {
+	const { ARCHIL } = await import("../dist/descriptors/archil.js");
 	const { GROUNDBOX } = await import("../dist/descriptors/groundbox.js");
 	const { GroundboxProvider } = await import("../dist/groundbox.js");
 	const spec = { image: "box", lifetimeMs: 60000, network: "none", labels: { "agentrun.run": "r1", "agentrun.epoch": "3" },
 		mount: { kind: "archil", shared: true, cwd: "agents/a1", disk: "demo/disk", region: "aws-east", token: "example-only-for-tests" } };
-	assert.deepEqual([DAYTONA, GROUNDBOX, MODAL, E2B].map(d => d.sharedMount), [true, true, false, false]);
+	assert.deepEqual([ARCHIL, DAYTONA, GROUNDBOX, MODAL, E2B].map(d => d.sharedMount), [true, true, true, false, false]);
 	for (const Provider of [DaytonaProvider, GroundboxProvider]) {
 		const options = { apiKey: "fake-test-key", daemonPath: DAEMON };
 		assert.ok(new Provider(options).check(spec).some(r => r.field === "mount"));

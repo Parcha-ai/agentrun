@@ -458,7 +458,7 @@ test("a turn that broke off, read before the run's own end, is told once, by its
   assert.deepEqual(said(), []);
   frame.view = { ...frame.view, pending: { kind: "stopped", broke_off: true } };
   assert.equal(await waits.tell({ ...heldRow, state: "stopped", runner: null, endedAt: 1_000 }), true);
-  assert.deepEqual(said(), [["stopped:1970-01-01T00:00:01.000Z", { kind: "stopped" }]]);
+  assert.deepEqual(said(), [["stopped:1970-01-01T00:00:01.000Z", { kind: "stopped", broke_off: true }]]);
   frame.view = { ...question, state: "idle", pending: null };
   assert.equal(await waits.tell({ ...heldRow, state: "parked", runner: null, epoch: 9 }), true);
   assert.deepEqual(said(), [["ask-1", undefined]]);

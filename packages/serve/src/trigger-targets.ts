@@ -349,8 +349,9 @@ export function triggerTargets(store: Store & RunsStore, deps: TriggerTargetDeps
       if (state !== "stopped" && !commands.some((row) => row.kind === "stop" && row.takenAt === null && row.refused === null)) return undefined;
       return (state === "stopped" ? pausedRun(row, commands) : pausedFor(commands)) ? WAITS_ON_A_PERSON : RUN_STOPPED;
     };
-    // But a wake of the run's own may open a turn that broke off, and a run paused idle (store.triggers.opensEnd); the write asks again.
-    const opens = wake !== undefined && (await store.triggers.opensEnd(triggerId, run.id));
+    // But a wake of the run's own may open a turn that broke off, and a run paused idle, and a lead's message its worker that
+    // rests for want of a computer (store.triggers.opensEnd); the write asks again.
+    const opens = conversation === undefined && (await store.triggers.opensEnd(triggerId, run.id));
     // Its wake that finds it held waits for that person's turn, as one that finds it at work does. Else one its host
     // stopped is its host's to go on with: brought too early, the wake is kept.
     const refused = async (why: string) => {

@@ -301,6 +301,38 @@ test("a worker ends while its lead rests for want of a computer: the lead is tol
   assert.deepEqual(await firings(), [["sent", null]]);
 });
 
+test("a worker that has worked rests as its next computer is refused: its lead is told once that it waits, and its next message goes on", { timeout: 240_000 }, async (t) => {
+  const desktop = fakeDesktopProvider({ resources: { cpus: 2, memoryMb: 4096 } });
+  const computer = { kind: "desktop", provider: "e2b" };
+  const provider = await desktop.load();
+  let none;
+  const create = async (spec, context) => (none && context.requestId.includes(none) ? { ok: false, error: { code: "limit", message: "none free" } } : await provider.create(spec, context));
+  const one = await teamed(t, {
+    env: { E2B_API_KEY: "fake-test-key" }, agents: { lead: { computer }, w1: { computer } },
+    options: { computers: { load: async () => ({ ...provider, create }) }, runnerTiming: { computerBackoffMs: 5 } },
+  });
+  const work = calls([team({ action: "list" })]);
+  await one.say(calls([team({ action: "start", agent_id: "w1", name: "a", content: work })]));
+  const worker = await one.started("a");
+  await one.is(worker);
+  const heard = async (words) => (await one.messages(one.lead)).filter((text) => text.includes(`Run ${worker} ${words}`)).length;
+  await until(async () => (await one.tick(), (await heard("ended")) > 0), 60_000, "the lead is told of its first end");
+  await one.is(one.lead);
+  none = worker;
+  await one.say(calls([team({ action: "message", name: "a", content: `Once more. ${work}` })]));
+  await until(async () => (await one.tick(), (await heard("waits: stopped")) > 0), 90_000, "the lead is told that it waits");
+  const { status, pending } = (await one.api("GET", `/runs/${worker}`)).body;
+  assert.deepEqual([status, pending.broke_off, pending.computer_unavailable], ["input_required", true, { reason: "capacity" }]);
+  for (let n = 0; n < 3; n++) await one.tick();
+  await one.is(one.lead);
+  assert.equal(await heard("waits: stopped"), 1);
+  none = undefined;
+  await one.say(calls([team({ action: "message", name: "a", content: `And again. ${work}` })]));
+  await until(async () => (await one.tick(), (await heard("ended")) > 1), 90_000, "it went on, and ended");
+  const all = (await one.messages(worker)).join("\n");
+  assert.deepEqual(["Once more.", "And again."].map((words) => all.split(words).length - 1), [1, 1], "both of its lead's messages are told, once");
+});
+
 test("a worker's end kept while its lead rests for want of a computer is told once, also when another worker's end opens the lead", { timeout: 240_000 }, async (t) => {
   const desktop = fakeDesktopProvider({ resources: { cpus: 2, memoryMb: 4096 } });
   const computer = { kind: "desktop", provider: "e2b" };

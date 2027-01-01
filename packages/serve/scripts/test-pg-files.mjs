@@ -9,11 +9,11 @@ const SIBLING = /\b(?:from\s+|import\s*\(\s*)(["'])\.\/([^/"'\s]+\.mjs)\1/g;
  *  to open it leaves this list. A file that opens none and isn't here fails the job (test/store-target.mjs). */
 export const NONE_OPENED = new Set([
   "access-settings-contract", "adapter-loop-phase", "adapter-pi-attached-stop", "adapter-pi-cap-cache-miss",
-  "adapter-pi-end-of-run", "adapter-pi-hand-back", "agent-delete", "approval-note-cut", "archil-throttled-read",
-  "background-end-final-sync", "cap-note-counted", "cap-unknown", "cap-words-harness", "cap-wrap-up",
+  "adapter-pi-end-of-run", "adapter-pi-hand-back", "approval-note-cut", "archil-throttled-read",
+  "cap-note-counted", "cap-unknown", "cap-words-harness", "cap-wrap-up",
   "checks-apart-run", "claude-run-attach", "client-hang-up", "codex-run-attach", "codex-run-wakes",
   "codex-seed-same-user", "composio-config-seal", "computer-held", "computer-janitor", "computer-live-http",
-  "computer-takeover-store", "final-sync-early-answer", "graph-redact",
+  "computer-takeover-store", "graph-redact",
   "held-computer-routes-contract", "held-live-usage", "host-model-login", "host-scope", "journal-big-writes",
   "learn-follow-up-cli", "learn-replay-api", "learn-reset-learning", "listener-takeover-contract", "mcp-allow-reads",
   "mcp-listing-fan-out", "mcp-meta", "mcp-pin-at-save", "mcp-shared-schema-harness", "native-end-controls",
@@ -21,7 +21,7 @@ export const NONE_OPENED = new Set([
   "owned-computers", "pane-loop-layers", "parse-apart", "person-day", "pi-summary-copy-note", "planted-run-reads",
   "question-record", "remote-script", "replaced-process-cap", "run-allowances-used", "run-child-end-ledger-stop",
   "run-egress", "run-end-cost", "run-end-repair", "run-end-teardown", "run-files-during-purge", "run-process-stop-signals",
-  "run-purge", "run-purge-bytes", "run-purge-usage", "run-recordings-read", "run-tools-cost",
+  "run-purge-bytes", "run-purge-usage", "run-recordings-read", "run-tools-cost",
   "runner-browser-computer", "runner-call-nodes", "runner-claim-affinity", "runner-close-hung-computer",
   "runner-failed-resume-computers", "runner-floor-hint", "runner-github-app-cli", "runner-keyed-learning",
   "runner-learning-claim-lost", "runner-learning-end-custody", "runner-live-redact", "runner-loop-flush",
@@ -111,6 +111,7 @@ export const ALONE = named({ "answer-at-question": 66, "message-at-stop": 110, "
 /** The other slow files, those of 60 s and more: the seconds their tests took together on Postgres in the merge queue, four
  *  files at a time (the tests' own times in the job's log, by name). */
 const SLOW = named({
+  "final-sync-early-answer": 626,
   "message-at-cancel": 485, "stop-past-message": 464, "own-key-wakes": 416, "run-team": 319, "usage-pause-wake": 292,
   "fal-meter": 265, "model-key-spent": 201, "run-end-inflight": 183, "view-build-outside-snapshot": 176,
   "run-team-who": 169, "run-wake-hosted": 165, "workspace-computer-reconnect": 161, "phone-calls-pg": 159,
@@ -118,7 +119,7 @@ const SLOW = named({
   "decisions-operator-child": 104, "background-end-tells-agent": 101, "runner-close-releases": 100,
   "taken-over-cli-run": 100, "run-wake-connection-gather": 97, "message-lower-cap": 96, "store-postgres": 86,
   "stop-right-after-a-message": 797, "stop-on-record": 279, "server-shared-pg": 76, "run-news": 74, "pi-message-row-late": 73,
-  "stop-before-recovery": 73, "runner-ask-browser-wait": 65, "media-chain": 63, "run-stop-wake-store": 63,
+  "stop-before-recovery": 73, "background-end-final-sync": 68, "runner-ask-browser-wait": 65, "media-chain": 63, "run-stop-wake-store": 63,
   "direct-tools": 62, "runner-computer-note-kept": 62, "chatgpt-plan": 61, "trigger-servers": 61,
   "harness-recipe-runs": 60,
 });
