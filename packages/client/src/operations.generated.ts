@@ -1515,7 +1515,7 @@ export type Run = {
     } | {
       kind: "compile";
       outcome: "not_due";
-      reason?: "runs" | "no_caller" | "run_failed" | "has_workflow" | "stopped" | "revise_asked";
+      reason?: "runs" | "no_caller" | "run_failed" | "has_workflow" | "stopped" | "revise_asked" | "no_action";
       runs?: number;
       compile_after?: number;
     } | {
@@ -7706,7 +7706,7 @@ export type GetRunLearningResponse = {
     reason: string;
   } | {
     outcome: "not_due";
-    reason?: "runs" | "no_caller" | "run_failed" | "has_workflow" | "stopped" | "revise_asked";
+    reason?: "runs" | "no_caller" | "run_failed" | "has_workflow" | "stopped" | "revise_asked" | "no_action";
     runs?: number;
     compile_after?: number;
   } | null;

@@ -52,6 +52,7 @@
 // alone); its champion meanwhile, and once it is held, is the revision it stepped down from, whose text then goes back
 // to the folder. A step-down serves no run its audit can't rebuild, nor any once the setting is off: the revision it
 // stepped down from serves those (servingNow's pick).
+import { sdkSourceProblem } from "../sdk/sources.js";
 import { sourceSyncOf } from "../source-sync/types.js";
 import type { AuxiliaryAdmitter } from "../source-sync/auxiliary.js";
 import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context";
@@ -72,13 +73,19 @@ import { WORKFLOWS_DIR } from "../learn/workflow-draft.js";
 import { isCliRecord, piShaped, runEntries, runTimeline } from "../store-reads/journal.js";
 import { rootAnswerRow } from "../timeline/index.js";
 import type { McpPin } from "../mcp-gateway.js";
-import { pinAnnotations, type Recorded, recordedCalls, type ReplayCalls, replayCalls, type Skipped, SKIPPED_WRITE, toolClassOf, toolWord, unmarkedWords } from "../learn/replay-calls.js";
+import { wireName } from "../catalog.js";
+import { AUDIT_READ_TOOLS } from "../learn/audit.js";
+import { runRevision } from "../default-tools.js";
+import { runDiskKept } from "../archil-settings.js";
+import { type ReplayActions, pinAnnotations, type Recorded, recordedCalls, type ReplayCalls, replayCalls, type Skipped, SKIPPED_WRITE, toolClassOf, toolWord, unmarkedWords } from "../learn/replay-calls.js";
 import { listed } from "../learning-words.js";
 import { isObject, type Json } from "../validate.js";
-import { egressUnread } from "../run-egress.js";
+import { builtinHarness } from "../harness-table.js";
+import { settingOfDefinition } from "../computer-setting.js";
+import type { AgenticBody, RevisionRow } from "../store/index.js";
 import { holdsPlace } from "../given-place.js";
-import { agentRun, deniedInLaunch, lastOwnRuns, newCompileAttempt, sinceReset, STOP_RESTARTS, stoppedRecord, stopsOf } from "../learn/compile.js";
-import { answerAt, answerValue, type CheckBar, type CheckDisagreement, type CheckKnown, type CheckRecord, type CheckTurns, checkShares, CHECK_TEXT_MAX, championOf, compareAnswers, type Compared, comparedGrade, comparedOf, correctionCounts, gradesOf, knownAnswerText, type PromotionRecord, promotionOf, promotionStartOf, promotionsOf, recordPromotion, servedLastOf, type ReplayLaunch, type ReplayOutcomes, type ReplayScore, replayingOf, sameAnswer, type SkippedTool, skippedToolsOf, valueAtPath } from "../learn/promote.js";
+import { agentRun, completedRun, deniedInLaunch, lastOwnRuns, lastRunsOf, newCompileAttempt, ownPageSize, sinceReset, STOP_RESTARTS, stoppedRecord, stopsOf } from "../learn/compile.js";
+import { agentDigest, answerAt, answerValue, type CheckBar, type CheckDisagreement, type CheckKnown, type CheckRecord, type CheckTurns, checkShares, CHECK_TEXT_MAX, championOf, compareAnswers, type Compared, comparedGrade, comparedOf, correctionCounts, gradesOf, knownAnswerText, type PromotionRecord, promotionOf, promotionStartOf, promotionsOf, recordPromotion, servedLastOf, type ReplayLaunch, type ReplayOutcomes, type ReplayScore, replayingOf, sameAnswer, type SkippedTool, skippedToolsOf, valueAtPath } from "../learn/promote.js";
 import { CORRECTIONS_CAP, correctionWords } from "../learn/corrections.js";
 import { check as checkFields, type CheckInput, type CheckTally, type FieldAnswers, jointSaid, KNOWN, READABLE_MIN, tallyOf, unreadWords } from "../learn/field-check.js";
 import { sendCommand } from "./commands.js";
@@ -205,12 +212,17 @@ export function replayLaid(launch: RunLaunch, laid: readonly LearnedWorkflow[]):
  *  the one served first, as the gate leaves a run to its agent. The money rule over what this hands the tool, the one
  *  its first choice stopped included, is runner/learned-first.ts's (workflow-first.ts toolStopsOf). A champion that is a
  *  step-down the run may not be served (stepDownWhy) is the revision it stepped down from here too (stepBack). */
-export async function toolFlowsFor(deps: Pick<PromotionDeps, "store" | "agentId" | "champion" | "log"> & Partial<Pick<PromotionDeps, "revisionId" | "fastModel">>, launch: RunLaunch, laid: readonly LearnedWorkflow[], choice: FirstChoice): Promise<LearnedWorkflow[]> {
+export async function toolFlowsFor(deps: Pick<PromotionDeps, "store" | "agentId" | "champion" | "log"> & Partial<Pick<PromotionDeps, "revisionId" | "fastModel" | "runId">>, launch: RunLaunch, laid: readonly LearnedWorkflow[], choice: FirstChoice): Promise<LearnedWorkflow[]> {
   const chosen = laidFor(laid, choice);
   if (launch.replay || !chosen.length) return chosen;
   const name = choice.serve?.name;
   let records: PromotionRecord[];
+  let expected: string;
+  let canAct: boolean;
   try {
+    const revision = await checkedRevision(deps);
+    expected = agentDigest(revision, launch);
+    canAct = await acts(revision, launch, deps.store, deps.runId);
     records = await promotionsOf(deps.store.learning, deps.agentId);
   } catch (error) {
     deps.log(`workflow-first: the promotions could not be read (${(error as Error)?.message ?? error}); the learned_workflow tool runs only the workflow chosen first`);
@@ -231,12 +243,12 @@ export async function toolFlowsFor(deps: Pick<PromotionDeps, "store" | "agentId"
     }
     const digest = workflowDigest(one);
     const why = championOf(records, one.name)?.step_down ? await bar() : undefined;
-    const { champion, text } = await championTextOf(records, one, deps.champion, why === undefined ? undefined : stepBack(deps, why));
+    const { champion, text } = await championTextOf(records, one, expected, deps.champion, why === undefined ? undefined : stepBack(deps, why));
     if (text === one) out.push(one);
     else if (text) {
       deps.log(`workflow-first: the learned_workflow tool runs ${one.name}'s champion at ${champion!.digest}, not ${digest}, which is not promoted`);
       out.push(text);
-    } else if (!champion && (await early()) && (await draftOffered(deps, records, one, digest))) {
+    } else if (!champion && !canAct && (await early()) && (await draftOffered(deps, records, one, digest))) {
       deps.log(`workflow-first: the learned_workflow tool offers ${one.name} at ${digest} as an unchecked draft: nothing serves it first until its check promotes it`);
       out.push({ ...one, draft: true });
     } else deps.log(`workflow-first: the learned_workflow tool leaves out ${one.name}: ${digest} is not promoted, and ${champion ? `its champion at ${champion.digest} could not be read from its learning commit` : "no revision of it serves"}`);
@@ -251,7 +263,7 @@ export async function toolFlowsFor(deps: Pick<PromotionDeps, "store" | "agentId"
  *  learning-end.ts correctedSince, as holdCorrected holds a promoted revision). A read that fails offers nothing. */
 async function draftOffered(deps: Pick<PromotionDeps, "store" | "agentId" | "log">, records: readonly PromotionRecord[], flow: LearnedWorkflow, digest: string): Promise<boolean> {
   const own = promotionOf(records, flow.name, digest);
-  if (own && own.decided !== "replaying") return false;
+  if (own && (own.decided !== "replaying" || records.some(one => one.workflow === flow.name && one.digest === digest && one.decided === "promote"))) return false;
   try {
     const path = `${WORKFLOWS_DIR}/${flow.name}/workflow.json`;
     const all = await deps.store.learning.versions(deps.agentId, "workflow", flow.name);
@@ -282,9 +294,10 @@ async function draftOffered(deps: Pick<PromotionDeps, "store" | "agentId" | "log
  *  promoted, or its text cannot be read (a purged run's text went with its rows). The one champion lookup a
  *  claim's gate (servingNow), the learned_workflow tool (toolFlowsFor) and a connected agent's start (sdk/runs.ts) share.
  *  `pick`: who the champion is, championOf but for a correction's words (servingChoiceOf). */
-export async function championTextOf(records: readonly PromotionRecord[], flow: LearnedWorkflow, read?: (name: string, commit: string) => Promise<LearnedWorkflow | undefined>, pick: (records: readonly PromotionRecord[], workflow: string) => PromotionRecord | undefined = championOf): Promise<{ champion?: PromotionRecord; text?: LearnedWorkflow }> {
+export async function championTextOf(records: readonly PromotionRecord[], flow: LearnedWorkflow, expected: string | null, read?: (name: string, commit: string) => Promise<LearnedWorkflow | undefined>, pick: (records: readonly PromotionRecord[], workflow: string) => PromotionRecord | undefined = championOf): Promise<{ champion?: PromotionRecord; text?: LearnedWorkflow }> {
   const champion = pick(records, flow.name);
-  if (!champion) return {};
+  // Historical lookups and the text to re-check pass null. Every delivery checks the selected record, including a step back.
+  if (!champion || (expected !== null && champion.agent_digest !== expected)) return {};
   if (champion.digest === workflowDigest(flow)) return { champion, text: flow };
   const text = champion.commit && read ? await read(flow.name, champion.commit).catch(() => undefined) : undefined;
   return text && workflowDigest(text) === champion.digest ? { champion, text } : { champion };
@@ -338,16 +351,92 @@ export const promotionGate = (deps: PromotionDeps): Promoted => {
   return Object.assign(gate, { champion });
 };
 
-/** What serves `workflow` (servingOf), and the champion's record it was read from. */
+/** A missing revision cannot establish what the check covered. */
+async function checkedRevision(deps: Pick<PromotionDeps, "store"> & { revisionId?: string }) {
+  const revision = deps.revisionId && await deps.store.agents.revision(deps.revisionId);
+  if (!revision) throw new Error("Missing agent revision");
+  return revision;
+}
+
+function actionSurface(body: AgenticBody, launch: RunLaunch) {
+  const computer = settingOfDefinition({ place: launch.place, ...body })?.computer;
+  const harness = launch.harness ?? body.harness;
+  return { computer, acts: !!launch.existingComputer || (!!computer && computer.kind !== "none") || !builtinHarness(harness)?.namedToolsOnly };
+}
+
+/** Unchecked draft delivery and missing replay recordings retain the narrower live-read policy.
+ *  A missing recording affords neither the default browser nor the private edit exception. */
+async function acts(revision: Awaited<ReturnType<typeof checkedRevision>>, launch: RunLaunch, store?: Store, runId?: string): Promise<boolean> {
+  const effective = runRevision(revision, launch);
+  const body = effective.body as AgenticBody;
+  const annotations = pinAnnotations(effective.mcpPin as McpPin | null);
+  if (actionSurface(body, launch).acts) return true;
+  const saved = (revision.body as { tools?: string[] }).tools;
+  for (const tool of body.tools ?? []) {
+    if (toolClassOf(tool, annotations) === "read") continue;
+    if (store && tool === "browser" && !saved?.includes(tool) && launch.defaultTools?.includes(tool)) continue;
+    if (store && (tool === "write" || tool === "edit")) {
+      const disk = runId ? await runDiskKept(store, runId, launch).catch(() => undefined) : launch.archilDisk;
+      if (disk?.kind === "agent") continue;
+    }
+    return true;
+  }
+  return false;
+}
+
+/** Use the same exclusions to decide whether an example is required and which matches can supply it.
+ *  Recovery reads this decision from the reservation, even if the run's disk has changed since. */
+async function checkedStart(revision: Awaited<ReturnType<typeof checkedRevision>>, launch: RunLaunch, store: Store, runId?: string, callTools: readonly string[] = []): Promise<NonNullable<PromotionRecord["required"]>> {
+  const effective = runRevision(revision, launch);
+  const { tools = [] } = effective.body as AgenticBody;
+  const { computer, acts } = actionSurface(effective.body as AgenticBody, launch);
+  const annotations = pinAnnotations(effective.mcpPin as McpPin | null);
+  // A replay may need the original recording even for a read. The audit list describes
+  // effects, while READ_TOOLS decides which calls a replay can run live.
+  const excluded = new Set([...AUDIT_READ_TOOLS, "grep", "glob", "find", "ls", "ask_person"]);
+  const named = (revision.body as { tools?: string[] }).tools;
+  if (computer?.kind !== "browser" && !named?.includes("browser") && launch.defaultTools?.includes("browser")) excluded.add("browser");
+  if (tools.includes("write") || tools.includes("edit")) {
+    const disk = runId ? await runDiskKept(store, runId, launch).catch(() => undefined) : launch.archilDisk;
+    if (disk?.kind === "agent") {
+      excluded.add("write");
+      excluded.add("edit");
+    }
+  }
+  // A draft sees the individual tools granted by a wildcard. A read cannot supply a matched action.
+  for (const tool of [...tools, ...callTools]) if (tool.startsWith("mcp:") && toolClassOf(tool, annotations) === "read") excluded.add(tool);
+  const action = acts || tools.some(tool => !excluded.has(tool));
+  return { action, question: !action && tools.includes("ask_person"), excluded: [...excluded] };
+}
+
 type ServingRead = { readonly serving?: Serving; readonly champion?: PromotionRecord };
 
 /** Who serves `workflow` now, the one answer every serving path asks: servingOf over the records read fresh. A champion
  *  that is a step-down serves only a run that may be served one (`why`, stepDownWhy: undefined): any other is served the
  *  revision it stepped down from (stepBack). */
 async function servingNow(deps: PromotionDeps, workflow: LearnedWorkflow, digest: string, laid: boolean, why: () => Promise<string | undefined>): Promise<ServingRead> {
-  const records = await promotionsOf(deps.store.learning, deps.agentId);
+  const expected = agentDigest(await checkedRevision(deps), deps.launch);
+  let records = await promotionsOf(deps.store.learning, deps.agentId);
+  // A champion can live at a different save from the laid revision. Finish its re-check there too.
+  const pending = replayingOf(records, workflow.name, digest).find(one => one.via !== "sdk" &&
+    records.some(old => old.workflow === one.workflow && old.digest === one.digest && old.decided === "promote"));
+  if (pending) {
+    await settleAhead(deps, workflow.name, pending);
+    records = await promotionsOf(deps.store.learning, deps.agentId);
+  }
   const bar = championOf(records, workflow.name)?.step_down ? await why() : undefined;
-  return servingOf(records, workflow, digest, laid, deps, bar === undefined ? undefined : stepBack(deps, bar));
+  const pick = bar === undefined ? championOf : stepBack(deps, bar);
+  const prior = pick(records, workflow.name);
+  if (prior && prior.agent_digest !== expected) {
+    if (forDefinition(records, workflow.name, prior.digest, expected)?.decided === "promote") return {};
+    const { text } = await championTextOf(records, workflow, null, deps.champion, () => prior);
+    if (text && (laid || prior.digest !== digest) && deps.launch.learning) {
+      const launch = prior.commit ? { ...deps.launch, learning: { ...deps.launch.learning, seed: prior.commit } } : deps.launch;
+      await startCheck({ ...deps, launch }, text, prior.digest, prior.step_down?.from, prior);
+    }
+    return {};
+  }
+  return servingOf(records, workflow, digest, laid, deps, expected, () => prior);
 }
 
 /** Why run `launch` is served no step-down, nor has one written or checked at its claim, in words (learn/step-down.ts
@@ -444,8 +533,8 @@ async function writeWorkflowText(deps: Pick<PromotionDeps, "store" | "agentId">,
  *  champion; `laid` false: it is not asked (the laid text does not take the input). Another champion: its text at its
  *  record's commit (its digest checked). No `serving` when none serves: none promoted, the champion held, or its text
  *  cannot be read (the agent takes the run). `champion`: the record it serves on. `pick`: as championTextOf's. */
-async function servingOf(records: readonly PromotionRecord[], workflow: LearnedWorkflow, digest: string, laid: boolean, deps: Pick<PromotionDeps, "champion" | "log">, pick?: (records: readonly PromotionRecord[], workflow: string) => PromotionRecord | undefined): Promise<ServingRead> {
-  const { champion, text } = await championTextOf(records, workflow, deps.champion, pick);
+async function servingOf(records: readonly PromotionRecord[], workflow: LearnedWorkflow, digest: string, laid: boolean, deps: Pick<PromotionDeps, "champion" | "log">, expected: string | null, pick?: (records: readonly PromotionRecord[], workflow: string) => PromotionRecord | undefined): Promise<ServingRead> {
+  const { champion, text } = await championTextOf(records, workflow, expected, deps.champion, pick);
   const own = promotionOf(records, workflow.name, digest);
   if (!champion) {
     if (own?.decided === "promote") deps.log(`workflow-first: ${workflow.name} at ${digest} was promoted, but the revision promoted after it is held; no revision serves, the agent takes this run`);
@@ -471,8 +560,8 @@ export async function servingChoiceOf(read: { readonly store: Store; readonly ag
   const main = (await readView(learningOf(read.store, read.agentId)))?.main;
   const laid = main ? await workflowsAt(read, main) : [];
   const deps = { champion: async (name: string, commit: string) => (await workflowsAt(read, commit)).find((one) => one.name === name), log: () => undefined };
-  const promoted: Promoted = Object.assign(async (workflow: LearnedWorkflow, digest: string) => (await servingOf(records, workflow, digest, true, deps, servedLastOf)).serving, {
-    champion: async (workflow: LearnedWorkflow, digest: string) => (await servingOf(records, workflow, digest, false, deps, servedLastOf)).serving,
+  const promoted: Promoted = Object.assign(async (workflow: LearnedWorkflow, digest: string) => (await servingOf(records, workflow, digest, true, deps, null, servedLastOf)).serving, {
+    champion: async (workflow: LearnedWorkflow, digest: string) => (await servingOf(records, workflow, digest, false, deps, null, servedLastOf)).serving,
   });
   const { replay: _replay, audit: _audit, workflowFirst: _off, ...asked } = launch;
   const choice = await workflowFirstOf("agentic", laid, { ...asked, learning: { seed: main ?? null, section: "" } }, undefined, undefined, promoted);
@@ -533,7 +622,7 @@ async function holdCorrected(deps: PromotionDeps, read: ServingRead): Promise<Se
   const digest = workflowDigest(serving.workflow);
   const records = await promotionsOf(deps.store.learning, deps.agentId);
   const current = promotionOf(records, name, digest);
-  if (current?.decided !== "promote" || current.at !== champion.at) {
+  if (current?.decided !== "promote" || current.at !== champion.at || current.agent_digest !== champion.agent_digest) {
     deps.log(`workflow-first: ${name} at ${digest} moved on after this claim read it promoted (its newest record ${current ? `says ${current.decided}` : "is gone"}); nothing serves this run, the agent takes it`);
     return undefined;
   }
@@ -593,7 +682,7 @@ async function decide(deps: PromotionDeps, workflow: LearnedWorkflow, digest: st
   const from = record ? undefined : await stepDownFrom(deps, workflow.name, digest);
   if (from === undefined) return startCheck(deps, workflow, digest);
   if (championOf(records, workflow.name)?.digest !== from) {
-    const bar: CheckBar = { ...(await loopOfRevision(deps)).loop, attempt: 1 };
+    const bar: CheckBar = { ...await loopOfRevision(deps), attempt: 1 };
     await holdUnchecked(deps, workflow.name, digest, bar, `${STEP_DOWN_GONE}: it is never checked`, (was) => was === undefined, { extra: { step_down: { from } } });
     return;
   }
@@ -608,10 +697,9 @@ async function decide(deps: PromotionDeps, workflow: LearnedWorkflow, digest: st
 /** Read the loop settings from the run's launch or, if the launch specifies none, its revision. Omitted values use
  *  their defaults. The `agree_on` setting selects the answer paths to compare. If the read fails, leave the run to its
  *  agent and retry on a later claim. Saving a check on defaults could make it compare the whole answer for its lifetime. */
-async function loopOfRevision(deps: Pick<PromotionDeps, "store" | "revisionId"> & Partial<Pick<PromotionDeps, "launch">>): Promise<{ readonly loop: CheckLoop; readonly early: boolean }> {
-  // With `early`: whether that `learning` drafts before its check (learning-setting.ts draftsEarly).
+async function loopOfRevision(deps: Pick<PromotionDeps, "store" | "revisionId"> & Partial<Pick<PromotionDeps, "launch">>): Promise<CheckLoop> {
   const setting = await learningOfRevision(deps, deps.launch);
-  return { loop: loopOf(setting), early: draftsEarly(setting) };
+  return loopOf(setting);
 }
 
 /** The `learning` run `launch` reads (runLearningOf): its start's settings, else its revision's definition's. */
@@ -641,61 +729,113 @@ export function attemptOf(records: readonly PromotionRecord[], name: string, dig
 /** The shadow runs a recompile's check runs on beside the agent's last runs: the disagreeing audit rows the workflow's
  *  newest audit hold names (a grade's row has no answer of the agent's to check against), when that hold is the
  *  workflow's newest record of another revision (a step-down's never read: its hold asks no recompile). */
-function auditInputsOf(records: readonly PromotionRecord[], name: string, digest: string): string[] {
+function auditInputsOf(records: readonly PromotionRecord[], name: string, digest?: string): string[] {
   const before = records.findLast((one) => one.workflow === name && one.digest !== digest && !one.step_down);
   if (before?.decided !== "hold" || !before.audit || before.audit.stopped) return [];
   return before.audit.disagreements.filter((one) => !one.graded && one.agent !== null).map((one) => one.run);
 }
 
-/** An agent run a check may read its input from: a completed run of its own (agentRun: no learned workflow answered it
- *  alone, and it is no replay), neither archived nor imported, and never the claimed run (lastOwnRuns' own rule). */
-const checkable = (deps: Pick<PromotionDeps, "runId">, row: RunRow): boolean =>
-  row.id !== deps.runId && agentRun(row) && row.archivedAt === null && !row.importedFrom;
+/** A workflow answer carries the start settings for a definition lookup. Only the agent's own answers supply check inputs. */
+const checkable = (deps: Pick<PromotionDeps, "runId">, row: RunRow, definitionOnly = false): boolean =>
+  row.id !== deps.runId && row.archivedAt === null && !row.importedFrom &&
+  (agentRun(row) || (definitionOnly && metricsOf(row).path === "workflow" && completedRun(row)));
 
-/** The inputs a check runs its draft on: the agent's runs `pick.of` names (a check's own, asked again; each still
- *  checkable), then the agent's last `pick.n` completed runs of its own (lastOwnRuns: never the claimed run, an archived
- *  or imported one), newest first, picked before anything else limits them: runs its workflow served since, however many,
- *  never push them out of the read. And `audited`: an audit hold's disagreeing shadow runs (auditInputsOf), each ended.
- *  Of those, the ones whose input `workflow` takes (fits), each with its launch read back; one with an uploaded file is
- *  never an input. With how many of the agent's runs it looked at (`looked`) and why each it looked at is no input
- *  (`unfit`, `files`). Every one of them a run of the agent's own (the named and audited ones are read by bare id, so a
- *  record naming another agent's run never makes it an input) on no named disk (one on a named disk learns nothing,
- *  learn/learning-of.ts) since the agent's learning's reset (sinceReset). Never one whose agent answered through
- *  `workflow` itself, unless its newest grade gives a known answer for what the check compares (trustedGrade, on `on`,
- *  the check's agree_on) (`own`, how many); `anyRevision` (a step-down's check, learn/step-down.ts): through any revision
- *  of it, the one it stepped down from included, whose answer it would repeat. */
-async function checkInputs(deps: Pick<PromotionDeps, "store" | "agentId" | "runId">, workflow: LearnedWorkflow, pick: { readonly of: readonly string[]; readonly n: number; readonly self?: string }, audited: readonly string[], of: CheckCallers, on?: readonly string[], anyRevision = false): Promise<{ inputs: ReplayInput[]; looked: number; unfit: number; files: number; own: number; unread: number }> {
-  const { resolveSchemaForWorkflow } = await import("@parcha/agentrun-dsl");
-  const since = await sinceReset(deps.store, deps.agentId);
-  const learns = (row: RunRow) => row.agentId === deps.agentId && (row.disk ?? null) === null && since(row);
-  const named = (await Promise.all(pick.of.map((id) => deps.store.runs.get(id)))).filter((row): row is RunRow => row !== undefined && checkable(deps, row) && learns(row));
-  // `self`: the run whose end wrote the revision (checkWritten), its answer given and its end not committed yet, so read
-  // by id and listed first: it completed (only a completed run compiles), and no workflow answered it (none was there).
-  const ending = pick.self === undefined ? undefined : await deps.store.runs.get(pick.self);
-  const selfRow = ending && learns(ending) && ending.archivedAt === null && !ending.importedFrom ? [ending] : [];
-  // A run whose launch keeps an egress this server does not read (run-launch.ts unreadEgress) is passed over before the
-  // limit, so older runs fill the window; how many were (`unread`) says whether a check with none left waits for them.
+type CheckPick = { of: readonly string[]; n: number; self?: string; saved: string; matching: string | undefined; owner?: true; recheck?: boolean };
+
+/** Filter before cutting the window. Only a recheck requires independent, fitting answers to fill it.
+ *  A writing run counts first, even before its end commits. Audit disagreements supplement a full window. */
+async function checkRunsOf(deps: Pick<PromotionDeps, "store" | "agentId" | "runId">, pick: CheckPick, of: CheckCallers,
+  audited: readonly string[], fitsRecheck?: (launch: RunLaunch) => boolean) {
+  const { store, agentId } = deps;
+  const since = await sinceReset(store, agentId);
+  const learns = (row: RunRow) => row.agentId === agentId && (row.disk ?? null) === null && since(row);
+  const revisions = new Map<string, RevisionRow | undefined>();
+  const own: { row: RunRow; launch: RunLaunch }[] = [];
+  let remaining = pick.owner ? Infinity : ownPageSize(pick.n);
   let unread = 0;
-  const readable = (body: unknown): boolean => (egressUnread(body) ? (unread += 1, false) : true);
-  const last = pick.n ? await lastOwnRuns(deps.store, deps.agentId, pick.n + pick.of.length, deps.runId, "caller" in of ? of.caller : undefined, undefined, readable) : [];
-  const listed = [...selfRow, ...named, ...last.filter((row) => !pick.of.includes(row.id) && row.id !== pick.self).slice(0, pick.n)];
-  // And an audit hold's disagreeing shadow runs: the agent's answers the recompile must say too.
-  for (const id of audited) {
-    const row = await deps.store.runs.get(id);
-    if (row && row.state === "ended" && learns(row) && !listed.some((one) => one.id === id)) listed.push(row);
+  const read = async (row: RunRow) => {
+    if (!row.revisionId || (fitsRecheck && workflowCallsIn(row.metrics).some(call => call.outcome === "answered"))) return false;
+    if (!revisions.has(row.revisionId)) revisions.set(row.revisionId, await store.agents.revision(row.revisionId)
+      .then(one => one && agentDigest(one) === pick.saved ? one : undefined).catch(() => undefined));
+    const revision = revisions.get(row.revisionId);
+    if (!revision) return false;
+    remaining--;
+    const body = await store.runs.launch(row.id).then(one => one.body, () => undefined);
+    const launch = readLaunchBody(body);
+    if (!launch || !isObject(body) || launch.replay || deniedInLaunch(body) || ("caller" in of && launch.caller !== of.caller)) return false;
+    if (body.harness !== undefined && !launch.harness) return false;
+    if ((body.tools_left_out !== undefined && !launch.toolsLeftOut) || (body.operator_system !== undefined && launch.operatorSystem === undefined)) return false;
+    try {
+      const digest = agentDigest(revision, launch);
+      if (pick.matching !== undefined && digest !== pick.matching) return false;
+    } catch { return false; }
+    if (await holdsPlace(store, row.id).catch(() => true)) return false;
+    if (launch.unreadEgress !== undefined) { unread++; return false; }
+    if (fitsRecheck && !fitsRecheck(launch)) return false;
+    own.push({ row, launch });
+    return true;
+  };
+  for (const id of pick.self ? [pick.self] : pick.of) {
+    const row = await store.runs.get(id);
+    if (row && learns(row) && (id === pick.self ? row.archivedAt === null && !row.importedFrom : checkable(deps, row))) await read(row);
   }
-  // Each with its launch; a check for one caller's run reads that caller's runs alone (run-caller.ts): the named and
-  // audited ones are read by bare id, so each is held to it here.
-  // A run whose start denied tools (RunCreate tool_settings) is outside learning (runs-over-store.ts learningStartFor):
-  // lastOwnRuns passes over it, and the named, audited and self runs read by bare id are held to it here, where a replay
-  // would run its caller's input with the tools that caller denied.
-  // Nor is a run that holds where a person is (given-place.ts): its answer, which may say it, would go to the grader.
-  // Nor is a run whose launch keeps an egress this server does not read (run-launch.ts unreadEgress): its replay's claim is
-  // refused (workspace/computer-deps.ts claimComputer), so it would be scored a failed input of a workflow that never ran.
-  const own = (await Promise.all(listed.map(async (row) => {
-    const body = await deps.store.runs.launch(row.id).then((one) => one.body, () => undefined);
-    return { row, launch: readLaunchBody(body), denied: deniedInLaunch(body), place: await holdsPlace(deps.store, row.id).catch(() => true) };
-  }))).filter(({ launch, denied, place }) => !denied && !place && (launch?.unreadEgress === undefined || (unread += 1, false)) && (!("caller" in of) || launch?.caller === of.caller));
+  if (pick.n > own.length) await lastRunsOf(store, agentId, pick.n - own.length,
+    row => checkable(deps, row, pick.matching === undefined) && learns(row) && row.id !== pick.self,
+    { state: "ended", archived: false, ...("caller" in of ? of : {}), firstPageOnly: !!fitsRecheck || pick.matching === undefined }, read, () => remaining <= 0);
+  const counted = own.length;
+  for (const id of audited) {
+    const row = await store.runs.get(id);
+    if (row && row.state === "ended" && learns(row) && !own.some(one => one.row.id === id)) await read(row);
+  }
+  return { own, counted, unread };
+}
+
+/** A draft has no schema yet. Use the check's window before schema matching, including the writing
+ *  run and any audit disagreements. One run must cover the requirement with no missing calls.
+ *  Read every eligible recording even after a match, since an unreadable input can hold the check. */
+export async function hasDraftEvidence(store: Store, start: { revision: RevisionRow; launch: RunLaunch },
+  draft: { agentId: string; runId: string; caller: string; tools: readonly string[]; window: number; held?: string },
+  records: readonly PromotionRecord[]): Promise<boolean> {
+  const { revision, launch } = start;
+  const { agentId, runId, caller, tools, window, held } = draft;
+  const required = await checkedStart(revision, launch, store, runId, tools);
+  // A call node cannot ask a person.
+  if (required.question) return false;
+  const excluded = new Set(required.excluded);
+  if (required.action && tools.every(tool => excluded.has(tool))) return false;
+  const allowed = new Map(tools.map(tool => [wireName(tool), tool]));
+  const { own } = await checkRunsOf({ store, agentId, runId },
+    { of: [], self: runId, saved: agentDigest(revision), matching: agentDigest(revision, launch), n: window },
+    { caller }, held ? auditInputsOf(records, held) : []);
+  let matched = false;
+  for (const { row, launch } of own) {
+    if (launch.files?.length || launch.filesFromRun) continue;
+    const calls = await recordingOf(store, row.id, BACKGROUND_CONTEXT).catch(() => undefined);
+    if (!calls) return false;
+    if (matched) continue;
+    let qualifies = !required.action;
+    for (const [key, first] of calls) {
+      if (first.isError && !first.more?.some(result => !result.isError)) continue;
+      const wire = key.slice(0, key.indexOf("\n"));
+      if (wire === "llm") continue;
+      const tool = allowed.get(wire);
+      if (!tool) {
+        qualifies = false;
+        break;
+      }
+      if (!excluded.has(tool)) qualifies = true;
+    }
+    matched = qualifies;
+  }
+  return matched;
+}
+
+async function checkInputs(deps: Pick<PromotionDeps, "store" | "agentId" | "runId">, workflow: LearnedWorkflow, pick: CheckPick,
+  audited: readonly string[], of: CheckCallers, on?: readonly string[], anyRevision = false) {
+  const { resolveSchemaForWorkflow } = await import("@parcha/agentrun-dsl");
+  const takes = (launch: RunLaunch) =>
+    !launch.files?.length && !launch.filesFromRun && !launch.replay && fits(workflow, launch.input, resolveSchemaForWorkflow as never);
+  const { own, counted, unread } = await checkRunsOf(deps, pick, of, audited, pick.recheck ? takes : undefined);
   // A run whose agent answered through this very revision (its learned_workflow call ran it and answered: an unchecked
   // draft the agent may call, toolFlowsFor) holds the draft's own answer, so the draft would agree with itself there: no
   // input, unless its newest grade gives the owner's known answer for what the check compares (trustedGrade). A grade
@@ -709,11 +849,11 @@ async function checkInputs(deps: Pick<PromotionDeps, "store" | "agentId" | "runI
   let files = 0;
   for (const { row, launch } of own) {
     if (launch?.files?.length || launch?.filesFromRun) files += 1;
-    if (!launch || launch.files?.length || launch.filesFromRun || launch.replay || self.has(row.id) || !fits(workflow, launch.input, resolveSchemaForWorkflow as never)) continue;
+    if (self.has(row.id) || !takes(launch)) continue;
     out.push({ run: row.id, launch });
   }
   const selfCounted = own.filter(({ row, launch }) => self.has(row.id) && !launch?.files?.length && !launch?.filesFromRun).length;
-  return { inputs: out, looked: own.length, unfit: own.length - out.length - files - selfCounted, files, own: selfCounted, unread };
+  return { inputs: out, counted, looked: own.length, unfit: own.length - out.length - files - selfCounted, files, own: selfCounted, unread };
 }
 
 /** Whether a run's newest grade gives the owner's known answer for everything a check compares on it (checkInputOf):
@@ -734,28 +874,18 @@ type CheckCallers = { readonly caller: string } | { readonly everyCaller: true }
 /** Starts a new revision's one check: a replay run of it on each input of the agent's last compile_after completed runs
  *  (checkInputs), at workflow cost, the agent taking the runs meanwhile; reserved with the bar its definition says now
  *  (CheckBar) and only while no other revision of the workflow is replaying (one at a time). A later claim, or the
- *  replay's read, decides it once its runs ended (settleCheck). With no input it takes (a workflow landed before any run
- *  it fits), it is decided at once: never promoted, it stops with nothing checked (stopUnchecked). A step-down's (`from`,
+ *  replay's read, decides it once its runs ended (settleCheck). A short window waits. With a full window but no
+ *  input it takes, it is decided at once: never promoted, it stops with nothing checked (stopUnchecked). A step-down's (`from`,
  *  the digest it stepped down from: learn/step-down.ts) is the same check at the same bar, a first attempt, on the
  *  agent's last runs alone (no audit hold's), never one the agent answered through any revision of the workflow unless
  *  graded; every record of it names `step_down`, and with nothing to check it on it is held, not stopped. */
-async function startCheck(deps: PromotionDeps, workflow: LearnedWorkflow, digest: string, from?: string): Promise<void> {
+async function startCheck(deps: PromotionDeps, workflow: LearnedWorkflow, digest: string, from?: string, prior?: PromotionRecord): Promise<void> {
   const { store, agentId, log } = deps;
   if ((deps.launch.sourceProject || sourceSyncOf((await store.agents.revision(deps.revisionId))?.body)) && !deps.admitAuxiliary) {
     log(`workflow-first: ${PROJECT_REPLAY_REFUSED}`);
     return;
   }
-  // An early draft (learning-setting.ts draftsEarly) is checked once the agent has serve_after completed runs of its own
-  // (the claimed run's caller's, as its inputs are; serveAfterOf, the bar's compile_after): until then it is an unchecked
-  // draft the agent may call (toolFlowsFor), nothing recorded or reserved for it. Any other draft compiled at serve_after
-  // and is checked now, as before draft_after.
-  // A check at the end of the run that wrote it (`own`) waits the same way, that run counted (checkRunsOf): with fewer, it
-  // starts on the claim of a later run, and the reads say how many more runs it needs (checkWaitsOf).
-  const { loop, early } = await loopOfRevision(deps);
-  if ((early || deps.own) && deps.launch.caller !== undefined) {
-    const has = await checkRunsOf(store, agentId, loop.compile_after, deps.launch.caller, deps.own ? deps.runId : undefined, deps.runId);
-    if (has < loop.compile_after) return void log(`workflow-first: ${workflow.name} at ${digest} is ${deps.own ? "new" : "a draft"}: its check waits for ${plural(loop.compile_after, "completed run")} of the agent's own (serve_after; ${has} of ${loop.compile_after} so far: it needs ${plural(loop.compile_after - has, "more run")}); it does not serve this run${deps.own ? "" : ", and the agent may call it"}`);
-  }
+  const loop = await loopOfRevision(deps);
   // Its replay runs are runs the runner starts: on the claimed run's own key while its claim holds it, else on the
   // server's; skipped where the run's key was erased, or the server holds none (claimSpendOff).
   const off = deps.spendOff?.("A learned workflow's replay check");
@@ -765,7 +895,7 @@ async function startCheck(deps: PromotionDeps, workflow: LearnedWorkflow, digest
   const keyed = deps.keyed?.() === true;
   if (keyed && !deps.ending) {
     if (!deps.atEnd || !deps.sealKey || !deps.runId) return void log(`workflow-first: ${workflow.name} at ${digest} is not checked on this claim: its runs would spend on this run's own key, which this claim cannot hand them; it does not serve this run`);
-    deps.atEnd.later(() => startCheck({ ...deps, ending: true }, workflow, digest, from));
+    deps.atEnd.later(() => startCheck({ ...deps, ending: true }, workflow, digest, from, prior));
     return void log(`workflow-first: ${workflow.name} at ${digest} is new: it is checked at this run's end, on this run's own key, out of what its cap leaves then; it does not serve this run`);
   }
   // Its inputs are runs of this run's caller alone (run-caller.ts): a run no caller started has none, and checks nothing.
@@ -773,7 +903,7 @@ async function startCheck(deps: PromotionDeps, workflow: LearnedWorkflow, digest
   if (caller === undefined) return void log(`workflow-first: ${workflow.name} at ${digest} is not checked on this claim: this run names no caller, so no earlier run is its own to check it against; it does not serve this run`);
   // Only the agent's newest revision is checked: a run pinned to an older save lays an older text.
   const newest = deps.newest ? await deps.newest(workflow.name) : undefined;
-  if (newest !== undefined && newest !== digest) {
+  if (!prior && newest !== undefined && newest !== digest) {
     log(`workflow-first: ${workflow.name} at ${digest} is not the agent's newest revision of it (${newest}); it is not checked and does not serve this run`);
     return;
   }
@@ -789,7 +919,12 @@ async function startCheck(deps: PromotionDeps, workflow: LearnedWorkflow, digest
   const down = from === undefined ? undefined : { step_down: { from } };
   const bar: CheckBar = { ...loop, attempt: down ? 1 : attemptOf(records, workflow.name, digest) };
   const self = deps.own && deps.runId !== undefined ? deps.runId : undefined;
-  const { inputs, looked, unfit, files, own, unread } = await checkInputs(deps, workflow, { of: [], n: self === undefined ? loop.compile_after : loop.compile_after - 1, ...(self !== undefined ? { self } : {}) }, down ? [] : auditInputsOf(records, workflow.name, digest), { caller }, loop.agree_on, down !== undefined);
+  const revision = await checkedRevision(deps);
+  const { inputs, counted: has, looked, unfit, files, own, unread } = await checkInputs(deps, workflow,
+    { of: [], saved: agentDigest(revision), matching: agentDigest(revision, deps.launch), n: loop.compile_after, recheck: !!prior, ...(self ? { self } : {}) },
+    down || prior ? [] : auditInputsOf(records, workflow.name, digest), { caller }, loop.agree_on, down !== undefined);
+  if (prior && inputs.length < loop.compile_after) return void log(`workflow-first: ${workflow.name} at ${digest} waits for a recheck with ${inputs.length} of ${loop.compile_after} fitting inputs under this definition`);
+  if (has < loop.compile_after) return void log(`workflow-first: ${workflow.name} at ${digest} is ${deps.own ? "new" : "a draft"}: its check waits for ${plural(loop.compile_after, "completed run")} of the agent's own (serve_after; ${has} of ${loop.compile_after} so far: it needs ${plural(loop.compile_after - has, "more run")}); it does not serve this run`);
   const through = own ? `${own} answered through ${down ? "a revision of it" : "this revision itself"}, never counted as the agent's own answer unless graded` : "";
   // No input it takes, and a run it could be checked on keeps an egress this server does not read (a newer server's,
   // mid-deploy), whatever the others held: no verdict, no stop and no hold, nothing recorded, as that run may hold the
@@ -822,7 +957,7 @@ async function startCheck(deps: PromotionDeps, workflow: LearnedWorkflow, digest
     return void log(`workflow-first: ${workflow.name} at ${digest} is not checked: what this run's learning bound (its cap and learning's runaway bound past it) leaves is too little for ${plural(inputs.length, "replay run")} on its own key (learning_bound); it does not serve this run`);
   }
   const said = `checking ${down ? `its answer on the fast tier (a step-down of ${from})` : "it"} on ${plural(inputs.length, "input")} of the agent's last ${plural(bar.compile_after, "completed run")} against its own answers${through ? ` (${through})` : ""}`;
-  const reserved = await reserve(deps, workflow, digest, inputs, said, (was) => was === undefined, bar, keyed ? { capUsd } : undefined, down);
+  const reserved = await reserve(deps, workflow, digest, inputs, said, (was) => prior ? was?.decided === "promote" && was.at === prior.at && was.agent_digest === prior.agent_digest : was === undefined, bar, keyed ? { capUsd } : undefined, down);
   if (!reserved.won) {
     log(`workflow-first: ${workflow.name} at ${digest}: another claim's decision on it came first; it does not serve this run`);
     return;
@@ -831,14 +966,6 @@ async function startCheck(deps: PromotionDeps, workflow: LearnedWorkflow, digest
   // The check of what the run wrote at its own end is decided as soon as its replays end: nothing else would until the
   // agent's next run. A check a claim started is decided at a later claim, as before.
   if (deps.own) settleWhenEnded(deps, workflow, digest);
-}
-
-/** How many of the agent's completed runs of `caller`'s own (lastOwnRuns: since its learning's reset, never an archived or
- *  imported one, nor `except`) a check counts toward the `n` it waits for, at most `n`: with `self`, the run whose end
- *  wrote the revision (its end not committed yet), counted first. */
-async function checkRunsOf(store: Store, agentId: string, n: number, caller: string, self: string | undefined, except: string | undefined): Promise<number> {
-  const counted = self === undefined ? 0 : 1;
-  return counted + (n - counted > 0 ? (await lastOwnRuns(store, agentId, n - counted, except, caller)).length : 0);
 }
 
 /** How long a reserved check's watcher waits between reads of its replay runs: the first reads soon (a replay runs one
@@ -895,20 +1022,27 @@ export async function checkWritten(deps: PromotionDeps): Promise<void> {
   }
 }
 
-/** How many more of the agent's completed runs the check of each active learned workflow at main waits for, by name:
- *  only one whose text has no promotion record yet (its check has not started) and whose check waits for runs
- *  (startCheck: serve_after, counted over the runs of the caller of the run that wrote it; a person's text, every
- *  caller's). The learning read's `needs_runs` says it beside `checking`. A read that fails says nothing. */
-export async function checkWaitsOf(read: { readonly store: Store; readonly agentId: string; readonly shown: () => Promise<Shown> }, records: readonly PromotionRecord[]): Promise<Map<string, number>> {
+/** The newest readable start under the saved definition, within the first page of completed runs. */
+export async function checkDefinition(store: Store, agentId: string, revision: RevisionRow) {
+  const saved = agentDigest(revision);
+  const { own: [latest] } = await checkRunsOf({ store, agentId }, { saved, matching: undefined, of: [], n: 1 }, { everyCaller: true }, []);
+  return { saved, launch: latest?.launch, matching: agentDigest(revision, latest?.launch) };
+}
+
+/** Use the same window as the claim, including the fitting-input rule for a stale champion. */
+export async function checkWaitsOf(read: { readonly store: Store; readonly agentId: string; readonly shown: () => Promise<Shown>; revision?: RevisionRow | null; expected?: string }, records: readonly PromotionRecord[]): Promise<Map<string, number>> {
   const out = new Map<string, number>();
   try {
     const view = await readView(learningOf(read.store, read.agentId));
     if (!view) return out;
     const texts = await workflowsAt(read, view.main);
+    const expected = "expected" in read || !read.revision ? read.expected : (await checkDefinition(read.store, read.agentId, read.revision)).matching;
     for (const item of view.workflows) {
       const text = item.status === "active" ? texts.find((one) => one.name === item.name) : undefined;
-      if (!text || promotionOf(records, item.name, workflowDigest(text))) continue;
-      const needs = await checkNeedsOf(read.store, read.agentId, item.run);
+      if (!text) continue;
+      const record = promotionOf(records, item.name, workflowDigest(text));
+      if (record && (record.decided !== "promote" || record.via === "sdk" || !read.revision || record.agent_digest === expected)) continue;
+      const needs = await checkNeedsOf(read.store, read.agentId, item.run, read.revision, record && text, expected);
       if (needs > 0) out.set(item.name, needs);
     }
   } catch {
@@ -917,22 +1051,25 @@ export async function checkWaitsOf(read: { readonly store: Store; readonly agent
   return out;
 }
 
-/** How many more of the agent's completed runs a check of a revision run `run` wrote waits for (0: none): with its
- *  `learning` drafting early (learning-setting.ts draftsEarly, read as that run read it: runLearningOf over its launch and
- *  revision; a person's text, the agent's current revision's), whose check waits at every claim (startCheck), serve_after
- *  (its loop's compile_after) less the completed runs of that run's caller (every caller's for a person's text) since the
- *  agent's learning's reset. Any other check waits at its writing run's end alone, which counts the runs it had then:
- *  the next claim checks it on what there is, so 0. A run no caller started checks nothing: 0. */
-export async function checkNeedsOf(store: Store, agentId: string, run: string | null): Promise<number> {
+/** The writer identifies the caller. The current definition determines which answers count. */
+export async function checkNeedsOf(store: Store, agentId: string, run: string | null, current?: RevisionRow | null, recheck?: LearnedWorkflow, expected?: string): Promise<number> {
   const row = run === null ? undefined : await store.runs.get(run);
   const launch = row ? await store.runs.launch(row.id).then((one) => readLaunchBody(one.body), () => undefined) : undefined;
   if (row && launch?.caller === undefined) return 0;
-  const revisionId = row?.revisionId ?? (await store.agents.get(agentId))?.currentRevision;
-  const revision = revisionId ? await store.agents.revision(revisionId) : undefined;
-  const setting = launch?.learning?.settings ? runLearningOf(launch, undefined) : runLearningOf(launch, revision?.body);
-  if (!draftsEarly(setting)) return 0;
-  const { compile_after: n } = loopOf(setting);
-  return n - (await lastOwnRuns(store, agentId, n, undefined, launch?.caller)).length;
+  const id = current?.id ?? (await store.agents.get(agentId))?.currentRevision;
+  if (!current && !id) return 0;
+  const revision = current ?? await checkedRevision({ store, revisionId: id! });
+  const body = revision.body as AgenticBody;
+  if (body.sdk || body.native || body.cli_learning) {
+    const setting = runLearningOf(launch, row?.revisionId ? (await store.agents.revision(row.revisionId))?.body : body);
+    const n = loopOf(setting).compile_after;
+    return draftsEarly(setting) ? n - (await lastOwnRuns(store, agentId, n, undefined, launch?.caller)).length : 0;
+  }
+  const { compile_after: n } = loopOf(await learningOfAgentNow(store, agentId, revision));
+  const pick = { of: [], n, saved: agentDigest(revision), matching: expected ?? (await checkDefinition(store, agentId, revision)).matching, recheck: !!recheck };
+  const of: CheckCallers = launch?.caller ? { caller: launch.caller } : { everyCaller: true };
+  const window = recheck ? await checkInputs({ store, agentId }, recheck, pick, [], of) : await checkRunsOf({ store, agentId }, pick, of, []);
+  return n - window.counted;
 }
 
 /** The words a stopped check's record starts with when it had nothing to check its draft on. */
@@ -975,7 +1112,7 @@ const stopUnchecked = (deps: DecideDeps, name: string, digest: string, bar: Chec
  *  the agent's answer was right. `corrected`: the owner's correction that run took by message (correctionOf), in their
  *  words, when no grade's expected answer stands (learn/promote.ts correctionCounts): the known answer is the agent's
  *  as the correction changes it, the agent's own known wrong. */
-export type CheckRow = { readonly of: string; readonly input: string; readonly agent: string | null; readonly outcome: ReplayOutcome; readonly answer: string | null; readonly escalated?: string; readonly skipped?: Skipped; readonly unstarted?: true; readonly compared?: Compared; readonly expected?: Readonly<Record<string, unknown>>; readonly correct?: boolean; readonly corrected?: string };
+export type CheckRow = { readonly of: string; readonly input: string; readonly agent: string | null; readonly outcome: ReplayOutcome; readonly answer: string | null; readonly escalated?: string; readonly skipped?: Skipped; readonly actions?: ReplayActions; readonly unstarted?: true; readonly compared?: Compared; readonly expected?: Readonly<Record<string, unknown>>; readonly correct?: boolean; readonly corrected?: string };
 
 /** The field a check judges a whole answer as, with no agree_on. */
 export const WHOLE_ANSWER = "answer";
@@ -1082,6 +1219,8 @@ async function checkRows(deps: Pick<PromotionDeps, "store" | "agentId" | "contex
       continue;
     }
     const outcome = outcomeOf(run);
+    const actions = metricsOf(run).replay?.actions ?? (record.agent_digest && outcome === "answered"
+      ? { unreadable: true as const, matched: [], missing: [] } : undefined);
     const stoppedAt = outcome === "skipped_write" ? metricsOf(run).replay?.skipped : undefined;
     // The grader's verdict on this pair, asked at the replay run's end (runner/compare-end.ts).
     const compared = outcome === "answered" ? comparedOf(metricsOf(run).replay?.compared) : undefined;
@@ -1091,6 +1230,7 @@ async function checkRows(deps: Pick<PromotionDeps, "store" | "agentId" | "contex
       answer: outcome === "answered" ? await answerOf(store, run.id, context) : null,
       ...(outcome === "handed_back" ? { escalated: (await handedBackOf(store, run.id, context)) ?? "" } : {}),
       ...(stoppedAt ? { skipped: stoppedAt } : {}),
+      ...(actions ? { actions } : {}),
       ...(await graded(replayed, compared, outcome === "answered")),
     });
   }
@@ -1120,8 +1260,8 @@ async function settleCheck(deps: PromotionDeps, workflow: LearnedWorkflow, diges
   const newest = await newestSaveOf(deps);
   const read = await checkRows(deps, record);
   if (!read) return undefined;
-  const bar: CheckBar = record.check ?? { ...(await loopOfRevision(deps)).loop, attempt: 1 };
-  const decided = await decideCheck(deps, name, digest, bar, { ...read, newest }, (was) => sameReplay(was, record), { ...(record.runs ? { runs: record.runs } : {}), ...(record.replay_id ? { replay_id: record.replay_id } : {}), ...(record.commit ? { commit: record.commit } : {}), ...(record.step_down ? { step_down: record.step_down } : {}) });
+  const bar: CheckBar = record.check ?? { ...await loopOfRevision(deps), attempt: 1 };
+  const decided = await decideCheck(deps, name, digest, bar, { ...read, newest }, (was) => sameReplay(was, record), { ...(record.required ? { required: record.required } : {}), ...(record.agent_digest ? { agent_digest: record.agent_digest } : {}), ...(record.runs ? { runs: record.runs } : {}), ...(record.replay_id ? { replay_id: record.replay_id } : {}), ...(record.commit ? { commit: record.commit } : {}), ...(record.step_down ? { step_down: record.step_down } : {}) });
   if (decided.won) {
     const cancelled = await cancelUnended(deps, record);
     if (cancelled) deps.log(`workflow-first: ${name} at ${digest}: ${plural(cancelled, "replay run")} still at work past the check's deadline cancelled`);
@@ -1158,7 +1298,7 @@ async function judgeRows(deps: Pick<DecideDeps, "shown">, bar: CheckBar, rows: r
     const value = miss.known !== "grade" && miss.known !== "correction" ? undefined : cut(typeof miss.expected === "string" ? miss.expected : JSON.stringify(miss.expected) ?? "");
     known.set(miss.input_id, [...(known.get(miss.input_id) ?? []), { field: miss.field, known: miss.known, ...(value !== undefined ? { value } : {}) }]);
   }
-  const disagreements: CheckDisagreement[] = [...(before?.disagreements ?? []), ...ran.filter((row) => row.outcome !== "answered" || missed.has(row.of)).map((row) => {
+  const disagreements: CheckDisagreement[] = [...(before?.disagreements ?? []), ...ran.filter((row) => row.outcome !== "answered" || row.actions?.missing.length || missed.has(row.of)).map((row) => {
     const differs = judged.get(row)!.compared?.differs_on;
     const fields = row.outcome === "answered" ? missed.get(row.of) : undefined;
     const expected = row.outcome === "answered" ? known.get(row.of) : undefined;
@@ -1173,8 +1313,27 @@ async function judgeRows(deps: Pick<DecideDeps, "shown">, bar: CheckBar, rows: r
   return { verdict, disagreements, grader, own };
 }
 
-/** The id of the agent's newest learning save, null before its first: read before a decision's evidence, so what is saved
- *  while it reads comes after (PromotionRecord.decided_save). */
+/** Hand-backs leave the action to the agent. Only an answered input demonstrates a recorded call. */
+function actionProblem(rows: readonly CheckRow[], sdk: boolean, required: PromotionRecord["required"]): string | undefined {
+  if (sdk) {
+    const actions = rows.flatMap(row => row.actions?.missing ?? []);
+    if (actions.length) return `the connected agent acted through ${listed(actions.map(toolWord))} and the shadow report cannot verify those calls`;
+  }
+  const answered = rows.filter(row => row.outcome === "answered");
+  const missing = [...new Set(answered.flatMap(row => row.actions?.missing ?? []))];
+  if (missing.length) return `it answered without making the recorded calls to ${listed(missing.map(toolWord))}`;
+  if (rows.some(row => row.actions?.unreadable)) return "the recording of an agent run could not be read";
+  const matched = new Set(answered.flatMap(row => row.actions?.matched ?? []));
+  if (required?.question && !matched.has("ask_person")) return "no answered input matched a recorded ask_person question";
+  if (required?.action && ![...matched].some(tool => !required.excluded.includes(tool)))
+    return "no answered input matched a recorded action";
+  const unsupported = skippedToolsOf(rows).filter(one => !matched.has(one.tool));
+  if (unsupported.length) return `no answered input made a recorded call to ${listed(unsupported.map(one => toolWord(one.tool)))}`;
+  if (rows.some(row => row.outcome === "skipped_write" && !row.skipped)) return "the skipped tool could not be identified";
+  return undefined;
+}
+
+/** The newest learning save before the decision reads its evidence. */
 const newestSaveOf = async (deps: Pick<DecideDeps, "store" | "agentId">): Promise<string | null> =>
   (await deps.store.learning.saves(deps.agentId, { limit: 1 })).saves[0]?.id ?? null;
 
@@ -1203,9 +1362,12 @@ export async function decideCheck(deps: DecideDeps, name: string, digest: string
   const saysJoint = jointSaid(Object.values(fields).map((one) => one.pass), joint.pass);
   // A step-down that would serve, once the revision it stepped down from serves no more (a correction held it, say), is
   // held instead: never promoted over it.
-  const serves = (records: readonly PromotionRecord[]) => !down || championOf(records, name)?.digest === down.from;
+  const serves = (records: readonly PromotionRecord[]) => !down || championOf(records, name)?.digest === down.from ||
+    (promotionOf(records, name, digest)?.decided === "replaying" && records.findLast(one => one.workflow === name && one.decided === "promote")?.digest === digest &&
+      promotionOf(records, name, down.from)?.decided === "promote");
   const gone = verdict.verdict === "serve" && !serves(await promotionsOf(deps.store.learning, deps.agentId));
-  const ok = verdict.verdict === "serve" && !gone;
+  const actionHold = actionProblem(read.rows, extra.via === "sdk", extra.required);
+  const ok = verdict.verdict === "serve" && !gone && !actionHold;
   const stopped = !ok && bar.attempt === 2 && !down;
   const pct = (value: number) => `${(value * 100).toFixed(1)}%`;
   const shares = checkShares(score);
@@ -1240,7 +1402,7 @@ export async function decideCheck(deps: DecideDeps, name: string, digest: string
   const example = disagreements.find((one) => one.differs_on !== undefined)?.differs_on;
   // Too few comparisons read to decide: the hold says that, never that the workflow decided otherwise.
   const verbatim = ok ? "" : undecided ? `; ${notDecidedWords(joint.alone, tally.alone, unread)}` : !whole ? "" : grader ? (differed > 0 ? `; ${differentDecisionWords(differed, whole.n, example)}` : "") : whole.workflow_right === 0 ? `; ${read.exactMismatchReason ?? NEVER_WORD_FOR_WORD}` : "";
-  const heldOn = `held${failing.length ? ` on ${listed(failing)}` : !joint.pass && fieldCount ? " on its fields together" : ""}${verbatim}`;
+  const heldOn = actionHold ? `held because ${actionHold}` : `held${failing.length ? ` on ${listed(failing)}` : !joint.pass && fieldCount ? " on its fields together" : ""}${verbatim}`;
   const reason = down
     ? ok ? `${said}: promoted, its answer on the fast tier serving in place of ${down.from}` : gone ? `${said}, but ${STEP_DOWN_GONE}: held, never promoted in its place` : `${said}: ${heldOn}; ${STEP_DOWN_BACK}`
     : ok ? `${said}: promoted` : stopped ? `${said}: ${heldOn}, and this was the recompile's check, so it stops: ${STOP_RESTARTS}` : `${said}: ${heldOn}; the agent's next run recompiles it once with the inputs it did not agree on`;
@@ -1264,7 +1426,10 @@ async function reserve(deps: PromotionDeps, workflow: LearnedWorkflow, digest: s
   const now = deps.now ?? Date.now;
   const ids = inputs.map(() => uuidv7());
   const launch = replayLaunchOf(deps, keyed);
-  const reserved = await recordPromotion(deps.store.learning, deps.agentId, { workflow: workflow.name, digest, at: iso(now()), decided: "replaying", reason, runs: ids, inputs: inputs.map((one) => one.run), replay_id: uuidv7(), launch, ...seedOf(deps), check, ...extra },
+  const revision = await checkedRevision(deps);
+  const agent_digest = agentDigest(revision, deps.launch);
+  const required = await checkedStart(revision, deps.launch, deps.store, deps.runId);
+  const reserved = await recordPromotion(deps.store.learning, deps.agentId, { workflow: workflow.name, digest, agent_digest, required, at: iso(now()), decided: "replaying", reason, runs: ids, inputs: inputs.map((one) => one.run), replay_id: uuidv7(), launch, ...seedOf(deps), check, ...extra },
     (was, items) => still(was) && replayingOf(items, workflow.name, digest).length === 0);
   if (reserved.won) for (const [i, one] of inputs.entries()) await startReplay(deps, workflow, digest, one.run, one.launch, ids[i]!, launch, deps.runId);
   return reserved;
@@ -1328,11 +1493,15 @@ const overtaken = (records: readonly PromotionRecord[], record: PromotionRecord)
   const at = own ? records.lastIndexOf(own) : -1;
   return at >= 0 && records.slice(at + 1).some((one) => one.workflow === record.workflow && one.digest !== record.digest);
 };
+/** Earlier definitions keep their check for this text. Only the current champion can serve. */
+const forDefinition = (records: readonly PromotionRecord[], name: string, digest: string, definition: string) =>
+  records.findLast(one => one.workflow === name && one.digest === digest && one.agent_digest === definition);
+
 /** The checks of `name` other than at `digest` that block reserving it: every replaying one but an overtaken SDK one. */
 const blocking = (records: readonly PromotionRecord[], name: string, digest: string) =>
   replayingOf(records, name, digest).filter((one) => one.via !== "sdk" || !overtaken(records, one));
 /** What every record of a connected agent's check carries on from its reservation. */
-const sdkExtra = (record: PromotionRecord): Partial<PromotionRecord> => ({ via: "sdk", ...(record.runs ? { runs: record.runs } : {}), ...(record.replay_id ? { replay_id: record.replay_id } : {}), ...(record.commit ? { commit: record.commit } : {}) });
+const sdkExtra = (record: PromotionRecord): Partial<PromotionRecord> => ({ via: "sdk", ...(record.agent_digest ? { agent_digest: record.agent_digest } : {}), ...(record.runs ? { runs: record.runs } : {}), ...(record.replay_id ? { replay_id: record.replay_id } : {}), ...(record.commit ? { commit: record.commit } : {}) });
 /** A connected agent's run input as a check row quotes it: the task text its start was given. */
 export const sdkInputText = (launch: RunLaunch | undefined): string => {
   const input = launch?.input;
@@ -1345,13 +1514,13 @@ export const sdkInputText = (launch: RunLaunch | undefined): string => {
  *  concurrent starts. First each SDK check of a candidate's workflow is moved on: one whose turn is past
  *  REPLAY_DEADLINE_MS is one failed row of its turns (sdkCheckDeadline), and one waiting at a revision the folder moved
  *  past is set aside. A managed replay's record (no `via`) is never touched here. */
-export async function reserveSdkCheck(deps: DecideDeps, turn: { readonly runId: string; readonly revision: string | null; readonly learning: unknown; readonly flows: readonly LearnedWorkflow[]; readonly takes: (flow: LearnedWorkflow) => boolean }): Promise<SdkWorkflowCheck | undefined> {
-  const { revision } = turn;
-  if (!revision) return;
+export async function reserveSdkCheck(deps: DecideDeps, turn: { readonly runId: string; readonly agentDigest: string; readonly revision: string | null; readonly learning: unknown; readonly flows: readonly LearnedWorkflow[]; readonly writers: Readonly<Record<string, readonly string[]>>; readonly takes: (flow: LearnedWorkflow) => boolean }): Promise<SdkWorkflowCheck | undefined> {
+  if (!turn.revision) return;
   const now = deps.now ?? Date.now;
   for (const flow of turn.flows) {
     const digest = workflowDigest(flow);
-    const before = await promotionsOf(deps.store.learning, deps.agentId);
+    const before = await promotionsOf(deps.store.learning, deps.agentId).catch(() => undefined);
+    if (!before) return;
     for (const pending of replayingOf(before, flow.name, null)) {
       if (pending.via !== "sdk" || overtaken(before, pending)) continue;
       if (pending.runs?.length) {
@@ -1359,16 +1528,31 @@ export async function reserveSdkCheck(deps: DecideDeps, turn: { readonly runId: 
       } else if (pending.digest !== digest) await setAside(deps, pending);
     }
     if (!turn.takes(flow)) continue;
-    const records = await promotionsOf(deps.store.learning, deps.agentId);
+    const records = await promotionsOf(deps.store.learning, deps.agentId).catch(() => undefined);
+    if (!records) return;
     const own = promotionOf(records, flow.name, digest);
-    if ((own && !waitingSdk(own)) || blocking(records, flow.name, digest).length) continue;
+    const same = forDefinition(records, flow.name, digest, turn.agentDigest);
+    if (same?.decided === "promote") continue;
+    const recheck = own?.decided === "promote" && own.agent_digest !== turn.agentDigest && championOf(records, flow.name)?.digest === digest;
+    if ((own && !recheck && !waitingSdk(own)) || blocking(records, flow.name, digest).length) continue;
     const id = uuidv7();
-    const check = own?.check ?? { ...loopOf(turn.learning), attempt: attemptOf(records, flow.name, digest) };
+    const revision = own?.commit ?? turn.revision;
+    // Turns are independent only within the same start definition.
+    const previous = waitingSdk(same) ? same?.check : undefined;
+    const check = previous ?? { ...loopOf(turn.learning), attempt: attemptOf(records, flow.name, digest) };
+    const still = (was: PromotionRecord | undefined, current: readonly PromotionRecord[]) =>
+      (recheck ? was?.decided === "promote" && was.at === own.at && was.agent_digest === own.agent_digest : own ? waitingSdk(was) && was!.replay_id === own.replay_id : was === undefined) && blocking(current, flow.name, digest).length === 0;
+    const problem = await sdkSourceProblem(deps.store, Object.hasOwn(turn.writers, flow.name) ? turn.writers[flow.name]! : []);
+    if (problem) {
+      await holdUnchecked(deps, flow.name, digest, check, `Held because ${excerptShown(problem, await deps.shown(), CHECK_TEXT_MAX)}. The agent answers the run.`, still,
+        { extra: { via: "sdk", agent_digest: turn.agentDigest, commit: revision } });
+      continue;
+    }
     const reserved = await recordPromotion(deps.store.learning, deps.agentId, {
-      workflow: flow.name, digest, at: iso(now()), decided: "replaying", via: "sdk",
+      workflow: flow.name, digest, at: iso(now()), decided: "replaying", via: "sdk", agent_digest: turn.agentDigest,
       reason: `Checking it in the connected agent against an independent native turn before it can be reused: ${sdkTurnsWords(check)}.`,
       replay_id: id, runs: [turn.runId], inputs: [turn.runId], commit: revision, check,
-    }, (was, current) => (own ? waitingSdk(was) && was!.replay_id === own.replay_id : was === undefined) && blocking(current, flow.name, digest).length === 0);
+    }, still);
     if (reserved.won) return { id, revision, digest, workflow: flow };
   }
 }
@@ -1382,7 +1566,7 @@ const sdkTurnsWords = (check: CheckRecord): string =>
  *  its compile_after inputs, and so does this one: the turn that makes compile_after decides on every turn collected
  *  (decideCheck, the same bar); a turn before it is scored and kept (check.turns), the record gives back its reserved
  *  turn, and the check waits for the next turn the draft takes, nothing decided or promoted, the agent answering
- *  meanwhile. No turn holds it early, as no input of a managed check does. Its rows are never skipped (a shadow stopped
+ *  meanwhile. A native action holds it immediately because the shadow report cannot verify the call. Its rows are never skipped (a shadow stopped
  *  at a write gives its turn back), so each is one of the n. Kept only while `still` holds of the digest's record; a
  *  check a newer revision overtook keeps no turn (it would hide the newer record), as a release does. */
 export async function sdkCheckTurn(deps: DecideDeps, record: PromotionRecord & { readonly check: CheckRecord }, row: CheckRow, still: Parameters<typeof recordPromotion>[3], read: { exactMismatchReason?: string; fresh_reads?: number } = {}) {
@@ -1392,7 +1576,7 @@ export async function sdkCheckTurn(deps: DecideDeps, record: PromotionRecord & {
   // The turn lands once: its completion and its deadline can both read the reservation, and the first to write takes
   // the turn off it, so the second finds it gone (heldTurn) and never adds the turn twice or replaces the first's row.
   const turnStill: typeof still = (was, current) => still(was, current) && heldTurn(was, record);
-  if ((before?.n ?? 0) + 1 >= bar.compile_after)
+  if (row.actions?.missing.length || (before?.n ?? 0) + 1 >= bar.compile_after)
     return decideCheck(deps, record.workflow, record.digest, bar, { rows: [row], cost: null, outcomes, unstarted: 0, newest: await newestSaveOf(deps), ...read, ...(before ? { before } : {}) }, turnStill, sdkExtra(record));
   if (overtaken(await promotionsOf(deps.store.learning, deps.agentId), record)) {
     deps.log(`workflow-first: ${record.workflow} at ${record.digest} checked a native turn; a newer revision has a record since, so it is left as it is`);
@@ -1477,6 +1661,7 @@ function replayLaunchOf(deps: PromotionDeps, keyed?: { readonly capUsd: number |
     input: null,
     title: "",
     place: launch.place,
+    operatorSystem: launch.operatorSystem, toolQuotas: launch.toolQuotas, subagents: launch.subagents,
     ...(launch.harness !== undefined ? { harness: launch.harness } : {}),
     ...(launch.model ? { model: launch.model } : {}),
     ...(launch.effort !== undefined ? { effort: launch.effort } : {}),
@@ -1665,7 +1850,7 @@ export async function correctionOf(store: Pick<Store, "learning">, runId: string
   return kept.length ? kept.join("\n") : undefined;
 }
 
-const metricsOf = (row: RunRow | undefined) => (isObject(row?.metrics as Json) ? (row!.metrics as { replay?: { outcome?: unknown; skipped?: Skipped; compared?: unknown }; path?: unknown; workflow?: unknown; workflow_digest?: unknown }) : {});
+const metricsOf = (row: RunRow | undefined) => (isObject(row?.metrics as Json) ? (row!.metrics as { replay?: { outcome?: unknown; skipped?: Skipped; actions?: ReplayActions; compared?: unknown }; path?: unknown; workflow?: unknown; workflow_digest?: unknown }) : {});
 
 /** What a replay run did, read from its row alone: answered, handed back or skipped at a write once it ended as such; any
  *  other end, or one not ended (past the check's deadline), failed: no evidence either way. */
@@ -1779,10 +1964,17 @@ export async function askReplay(ask: ReplayAsk, name: string, digest: string, in
   // asked to learn's settings, the ones its replay runs launch with, and its current revision's definition's): with no
   // earlier check, its last compile_after completed runs, as the claim's check picks them (startCheck), never the default's.
   const current = (await ask.store.agents.get(ask.agentId).catch(() => undefined))?.currentRevision;
-  const loop = loopOf(await learningOfAgentNow(ask.store, ask.agentId, current ? await ask.store.agents.revision(current) : undefined));
-  const { inputs: picked } = await checkInputs({ store: ask.store, agentId: ask.agentId }, found.workflow, { of: last ?? [], n: typeof inputs === "number" ? inputs : last ? 0 : loop.compile_after }, [], { everyCaller: true }, loop.agree_on);
-  if (!picked.length) throw new ReplayRefused("conflict", `${name} at ${digest} has no input to replay on: none of ${typeof inputs === "number" ? `the agent's newest ${plural(inputs, "completed run")}` : last ? "the runs it was last checked on" : "the agent's last completed runs"} has an input it fits. Nothing was started.`);
-  const { launch, revisionId } = await ask.launchOf(picked[0]!.launch.input as Json);
+  const revision = current && await ask.store.agents.revision(current);
+  if (!revision) throw new ReplayRefused("conflict", "The current agent definition is unavailable.");
+  const { saved, matching, launch: recent } = await checkDefinition(ask.store, ask.agentId, revision);
+  const loop = loopOf(await learningOfAgentNow(ask.store, ask.agentId, revision));
+  const { inputs: picked } = await checkInputs({ store: ask.store, agentId: ask.agentId }, found.workflow, { saved, matching, owner: true, of: last ?? [], n: typeof inputs === "number" ? inputs : last ? 0 : loop.compile_after }, [], { everyCaller: true }, loop.agree_on);
+  if (!picked.length) throw new ReplayRefused("conflict", `${name} at ${digest} has no input to replay on under the current definition: none of ${typeof inputs === "number" ? `the agent's newest ${plural(inputs, "completed run")}` : last ? "the runs it was last checked on" : "the agent's last completed runs"} has an input it fits. Nothing was started.`);
+  const { launch: prepared, revisionId } = await ask.launchOf(picked[0]!.launch.input as Json);
+  const launch = { ...prepared, operatorSystem: prepared.operatorSystem ?? recent?.operatorSystem,
+    toolQuotas: prepared.toolQuotas ?? recent?.toolQuotas, subagents: prepared.subagents ?? recent?.subagents };
+  if (revisionId !== current || launch.existingComputer || launch.revisionMoves?.length || agentDigest(revision, launch) !== matching)
+    throw new ReplayRefused("conflict", "This replay cannot start with the same settings as the agent's latest run.");
   if (launch.sourceProject || sourceSyncOf((await ask.store.agents.revision(revisionId))?.body) && !ask.admitAuxiliary) throw new ReplayRefused("conflict", PROJECT_REPLAY_REFUSED);
   if (!launch.learning || launch.learning.noWorkflows) throw new ReplayRefused("conflict", `A replay runs ${name} as a run of the agent that learns does, and the agent's runs do not take learned workflows here (its learning is off, it takes no workflows, or this server's is off).`);
   const deps: PromotionDeps = { store: ask.store, agentId: ask.agentId, revisionId, launch: { ...launch, learning: { ...launch.learning, seed: found.commit } }, context: ask.context, log: ask.log, shown: ask.shown, ...(ask.admitAuxiliary ? { admitAuxiliary: ask.admitAuxiliary } : {}), ...(ask.now ? { now: ask.now } : {}) };
@@ -1869,19 +2061,36 @@ export async function replayView(ask: ReplayAsk, name: string, digest: string, i
   return checkView(ask, record, id, name, digest);
 }
 
+async function recordingOf(store: Store, runId: string, context: Context) {
+  const entries = await runEntries(store, runId, context);
+  return recordedCalls(isCliRecord(entries) ? piShaped(entries) : entries);
+}
+
 /** A replay run's recording (launch.replay; learn/replay-calls.ts): the agent run's recorded calls, read from its journal
  *  (a CLI's record shaped as pi's; another run's, which only a runner reads: learned-first.ts). Undefined for any other
- *  run. A recording that cannot be read is an empty one: every write is then skipped, never run. */
-export async function replayRecordedFor(store: Store, launch: RunLaunch, context: Context): Promise<Map<string, Recorded> | undefined> {
+ *  run. Null means the recording could not be read and the run can act. */
+export async function replayRecordedFor(store: Store, launch: RunLaunch, context: Context, revisionId: string): Promise<Map<string, Recorded> | null | undefined> {
   if (!launch.replay) return undefined;
-  const entries = await runEntries(store, launch.replay.of, context).catch(() => []);
-  return recordedCalls(isCliRecord(entries) ? piShaped(entries) : entries);
+  try {
+    return await recordingOf(store, launch.replay.of, context);
+  } catch {
+    const revision = await store.agents.revision(revisionId).catch(() => undefined);
+    if (!revision || await acts(revision, launch)) return null;
+    // The replay launch does not inherit the original run's pane grants.
+    const original = await store.runs.launch(launch.replay.of).then(one => readLaunchBody(one.body), () => undefined);
+    return !original || await acts(revision, original) ? null : new Map();
+  }
 }
 
 /** The replay's call nodes over `recorded`, each tool classed by run `runId`'s own MCP pin (its servers' annotations as
  *  they listed them) or the built-in list. */
-export async function replayCallsOver(store: Pick<Store, "mcp">, runId: string, recorded: ReadonlyMap<string, Recorded>): Promise<ReplayCalls> {
+export async function replayCallsOver(store: Pick<Store, "mcp">, runId: string, recorded: ReadonlyMap<string, Recorded> | null): Promise<ReplayCalls> {
   const pin = (await store.mcp.pin(runId).catch(() => undefined))?.body as McpPin | undefined;
   const annotations = pinAnnotations(pin);
-  return replayCalls(recorded, (tool) => toolClassOf(tool, annotations));
+  const catalog = new Map<string, string>();
+  for (const [server, listing] of Object.entries(pin ?? {})) for (const { name } of listing.tools) {
+    const tool = `mcp:${server}/${name}`;
+    catalog.set(wireName(tool), tool);
+  }
+  return replayCalls(recorded, (tool) => toolClassOf(tool, annotations), catalog);
 }

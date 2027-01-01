@@ -39,7 +39,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { BACKGROUND_CONTEXT as ctx } from "@earendil-works/chord/context";
 import { startFauxGateway } from "./fixtures/faux-gateway.mjs";
-import { landWorkflows, readmeOf, startAt, putPromotions } from "./learned-workflow-seed-support.mjs";
+import { landWorkflows, readmeOf, startAt, currentDigest, putPromotions } from "./learned-workflow-seed-support.mjs";
 
 const { openSqliteStore } = await import("../dist/store/sqlite/store.js");
 const { startRunner } = await import("../dist/runner/runner.js");
@@ -168,7 +168,7 @@ async function world(t, { learning, prior = 0, env = FAST, grader, priced, cap, 
     await ended(`prior-${i}`);
   }
   const seed = await landWorkflows(server, "agent-1", [{ name: "answer", description: "Answers a question as a number", workflow: FIRST }]);
-  await putPromotions(server, "agent-1", [{ workflow: "answer", digest: DIGEST, at: new Date().toISOString(), decided: "promote", reason: "checked: promoted", check: { compile_after: 3, agree_min: 0.8, alone_min: 0.7, attempt: 1, n: 3, agreed: 3, alone: 3, of: [] }, commit: seed }]);
+  await putPromotions(server, "agent-1", [{ workflow: "answer", digest: DIGEST, at: new Date().toISOString(), decided: "promote", agent_digest: await currentDigest(server, "agent-1"), reason: "checked: promoted", check: { compile_after: 3, agree_min: 0.8, alone_min: 0.7, attempt: 1, n: 3, agreed: 3, alone: 3, of: [] }, commit: seed }]);
   const launches = async (pick) => {
     const out = [];
     for (const row of await server.runs.list({ agentId: "agent-1" })) {

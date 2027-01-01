@@ -60,7 +60,7 @@ export const fastModelOf = (env: NodeJS.ProcessEnv | undefined): { fastModel?: s
 export interface LearnedFirst {
   readonly choice: FirstChoice;
   readonly workflows: LearnedWorkflow[];
-  readonly recorded?: [string, Recorded][];
+  readonly recorded?: [string, Recorded][] | null;
 }
 
 /** The claim's learned first choice over `laid`, the workflows its seed lay laid (see the file's head). A replay run's
@@ -82,7 +82,7 @@ export async function learnedFirst(deps: LearnedFirstDeps, laid: readonly Learne
   let choice: FirstChoice = learns ? await workflowFirstOf(deps.kind, laidFlows, launch, log, past, promotionGate(promotion), deps.outputSchema) : { reason: "none_laid" };
   // A replay run runs only its revision, while it still replays: else its claim is refused (the run ends failed, no agent).
   await replayClaimed(store, agentId, runId, launch, choice);
-  const recorded = await replayRecordedFor(store, launch, context);
+  const recorded = await replayRecordedFor(store, launch, context, revisionId);
   // The tool runs what serves, never a revision not promoted (promotion.ts toolFlowsFor), nor one the money rule stops,
   // whoever made its calls (workflow-first.ts toolStopsOf): a learning run's, not a replay's (it runs its revision, read
   // past or not). A shadow has no learning start (runner/audit.ts): it lays no workflow and reads no past.
@@ -95,7 +95,7 @@ export async function learnedFirst(deps: LearnedFirstDeps, laid: readonly Learne
     const stop = money.stops[0];
     if (stop && !choice.serve && !choice.revise) choice = { ...choice, reason: "cost_stop", revise: { ...stop, revision: launch.learning.seed, ...(deps.outputSchema !== undefined ? { outputSchema: deps.outputSchema } : {}) } };
   }
-  return { choice, workflows, ...(recorded ? { recorded: [...recorded] } : {}) };
+  return { choice, workflows, ...(recorded === undefined ? {} : { recorded: recorded && [...recorded] }) };
 }
 
 /** learnedFirst where the claim is held: a runner's own (its seal key), else, in a run's own process, its runner's

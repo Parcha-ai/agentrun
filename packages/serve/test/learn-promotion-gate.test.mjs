@@ -2,11 +2,12 @@
 // time, only the folder's newest, on the inputs of the agent's last compile_after completed runs; reserved before its
 // runs start.
 import assert from "node:assert/strict";
+import { storeOn } from "./store-helpers.mjs";
 import { test } from "node:test";
 import { BACKGROUND_CONTEXT as ctx } from "@earendil-works/chord/context";
 
 const { promotionGate } = await import("../dist/runner/promotion.js");
-const { putGrade, promotionOf, promotionsOf, recordPromotion } = await import("../dist/learn/promote.js");
+const { agentDigest, putGrade, promotionOf, promotionsOf, recordPromotion } = await import("../dist/learn/promote.js");
 const { secretsShown } = await import("../dist/learning.js");
 const { workflowDigest } = await import("../dist/runner/workflow-first.js");
 
@@ -54,7 +55,7 @@ function memorySettings() {
  *  `replaying`: a promotion record already replaying with its runs (rows given). For the challenger and deadline checks.
  *  `path`: the path each graded run took (`agent`, or `workflow`: one a learned workflow answered alone). Its runs list
  *  newest first (a check's inputs, runner/promotion.ts checkInputs), and its revision's definition says `learning`. */
-async function replayStoreOf({ graded = 6, rows: given = [], records = [], newest, champion, raced = [], creating, path = "agent", learning: setting = true, sourceBinding, denied = [] } = {}) {
+async function replayStoreOf({ graded = 6, rows: given = [], records = [], newest, champion, raced = [], creating, path = "agent", learning: setting = { serve_after: graded || 6 }, sourceBinding, denied = [] } = {}) {
   const learning = learningRowsOf();
   const rows = new Map(given.map((row) => [row.id, row]));
   const launches = new Map(given.filter((row) => row.launch).map((row) => [row.id, row.launch]));
@@ -126,7 +127,7 @@ test("two revisions claimed at once: one challenger reserved, one set of replay 
 test("a check passes over the inputs of runs whose start denied tools", async () => {
   const flow = flowOf();
   const digest = workflowDigest({ workflow: flow });
-  const open = await replayStoreOf({ newest: digest, denied: [0, 2] });
+  const open = await replayStoreOf({ newest: digest, learning: { serve_after: 4 }, denied: [0, 2] });
   assert.equal(await open.gateOf()({ name: "answer", workflow: flow }, digest), undefined);
   const [record] = (await promotionsOf(open.learning, "a")).filter((one) => one.decided === "replaying");
   assert.deepEqual([...record.inputs].sort(), ["graded-1", "graded-3", "graded-4", "graded-5"], "graded-0 and graded-2 denied tools at their start");
@@ -137,7 +138,7 @@ test("a check passes over the inputs of runs whose start denied tools", async ()
 test("a check passes over the inputs of runs that hold where a person is, and of those it can't tell of", async () => {
   const flow = flowOf();
   const digest = workflowDigest({ workflow: flow });
-  const { learning, created, gateOf, store } = await replayStoreOf({ newest: digest });
+  const { learning, created, gateOf, store } = await replayStoreOf({ newest: digest, learning: { serve_after: 4 } });
   await store.settings.putIfAbsent("run_holds_place:graded-1", true);
   store.commands = async (id) => (id === "graded-4" ? Promise.reject(new Error("unreadable")) : []);
   assert.equal(await gateOf()({ name: "answer", workflow: flow }, digest), undefined);
@@ -215,7 +216,7 @@ test("drafts that come while a check runs wait: no second check starts while its
   const a = flow.replace("Answer.", "Answer, revision A.");
   const A = workflowDigest({ workflow: a });
   const at = new Date().toISOString();
-  const champion = { workflow: "answer", digest: "champion", at, decided: "promote", reason: "promoted", commit: "commit-champion", check: { compile_after: 20, agree_min: 0.8, alone_min: 0.7, attempt: 1, n: 6, agreed: 6, alone: 6 } };
+  const champion = { workflow: "answer", digest: "champion", at, decided: "promote", agent_digest: agentDigest(revision), reason: "promoted", commit: "commit-champion", check: { compile_after: 20, agree_min: 0.8, alone_min: 0.7, attempt: 1, n: 6, agreed: 6, alone: 6 } };
   const running = { workflow: "answer", digest: A, at, decided: "replaying", reason: "checking", runs: ["r-0", "r-1"], inputs: ["graded-0", "graded-1"], replay_id: "check-a", commit: "commit-a", check: { compile_after: 20, agree_min: 0.8, alone_min: 0.7, attempt: 1 } };
   const rows = ["r-0", "r-1"].map((id, i) => ({ id, state: "running", metrics: null, archivedAt: null, launch: { input: { question: `Question ${i}` }, title: `Question ${i}`, place: { mode: "runner" }, caller: CALLER, replay: { of: `graded-${i}`, workflow: "answer", digest: A } } }));
   let main = A;
@@ -260,17 +261,14 @@ test("a revision with no record that is not the agent's newest starts no check",
 });
 
 // A check's label is the agent's own recorded answer: a run a learned workflow answered alone (path workflow) has none
-// of the agent's, so it is never a check input. With only those, the check has nothing to run on: it is never promoted
-// unchecked (review on #3032: the no-input promotion raced a newer revision's check), it stops, its record naming why;
-// with the agent's own runs, each is an input.
+// of the agent's, so it is never a check input. With only those, the check waits.
 test("runs a workflow answered alone are no check input; the agent's own completed runs each get a check run", async () => {
   const text = flowOf();
   const digest = workflowDigest({ workflow: text });
   const served = await replayStoreOf({ path: "workflow" });
   assert.equal(await served.gateOf()({ name: "answer", workflow: text }, digest), undefined, "nothing to check it on: it never serves");
-  const stopped = (await promotionsOf(served.learning, "a")).at(-1);
-  assert.deepEqual([stopped.decided, stopped.check?.n, stopped.check?.stopped, served.created], ["hold", 0, true, []], `${JSON.stringify(stopped)}\n${served.logs.join("\n")}`);
-  assert.equal(stopped.reason, "nothing to check it on: the agent has no completed run of its own to check it against. It is not promoted, and it stops: nothing compiles again until a correction or compile_after new runs of the agent's own restart it");
+  assert.deepEqual([await promotionsOf(served.learning, "a"), served.created], [[], []]);
+  assert.ok(served.logs.some(line => line.includes("0 of 6")));
   const { learning, created, logs, gateOf } = await replayStoreOf({ path: "agent" });
   assert.equal(await gateOf()({ name: "answer", workflow: text }, digest), undefined, "it does not serve while it is checked");
   const record = (await promotionsOf(learning, "a")).at(-1);
@@ -421,8 +419,8 @@ async function twoChampionsOf({ held = false, kept } = {}) {
   const b = { name: "answer", workflow: a.workflow.replace("Answer.", "Answer, revision B.") };
   const [da, db] = [workflowDigest(a), workflowDigest(b)];
   const at = (n) => new Date(n * 1000).toISOString();
-  await recordPromotion(learning, "a", { workflow: "answer", digest: da, at: at(1), decided: "promote", reason: "promoted", commit: "commit-a" }, () => true);
-  await recordPromotion(learning, "a", { workflow: "answer", digest: db, at: at(2), decided: "promote", reason: "promoted", commit: "commit-b" }, () => true);
+  await recordPromotion(learning, "a", { workflow: "answer", digest: da, at: at(1), decided: "promote", agent_digest: agentDigest(revision), reason: "promoted", commit: "commit-a" }, () => true);
+  await recordPromotion(learning, "a", { workflow: "answer", digest: db, at: at(2), decided: "promote", agent_digest: agentDigest(revision), reason: "promoted", commit: "commit-b" }, () => true);
   if (held) await recordPromotion(learning, "a", { workflow: "answer", digest: db, at: at(3), decided: "hold", reason: "held on its graded runs" }, () => true);
   const texts = new Map([["commit-a", a], ["commit-b", b]]);
   const logs = [];
@@ -498,7 +496,7 @@ test("a correction hold another claim writes between this claim's champion read 
   const flow = { name: "answer", workflow: flowOf() };
   const digest = workflowDigest(flow);
   const at = (n) => new Date(n * 1000).toISOString();
-  await recordPromotion(learning, "a", { workflow: "answer", digest, at: at(1), decided: "promote", reason: "promoted", commit: "commit-a" }, () => true);
+  await recordPromotion(learning, "a", { workflow: "answer", digest, at: at(1), decided: "promote", agent_digest: agentDigest(revision), reason: "promoted", commit: "commit-a" }, () => true);
   // A correction merged after the promotion: the one A's claim held it for.
   learning.saves = async () => ({ saves: [{ version: 2, id: "save-2", at: 2_000, by: { person: "correction", file: "corrections.md" }, reason: "the owner's correction", files: ["corrections.md"], mergeKey: null }], more: false });
   const records = learning.records;
@@ -513,4 +511,193 @@ test("a correction hold another claim writes between this claim's champion read 
   assert.ok(reads >= 3, `the gate read the promotions ${reads} times: ${logs.join("\n")}`);
   assert.equal(got, undefined, `claim B is not served once A's hold landed after B read the promotion: ${logs.join("\n")}`);
   assert.deepEqual((await promotionsOf(learning, "a")).map(({ decided }) => decided), ["promote", "hold"], "B writes no second record");
+});
+
+test("a promotion without the check digest waits for one check before either serving path uses it", async () => {
+  const { toolFlowsFor } = await import("../dist/runner/promotion.js");
+  const flow = { name: "answer", workflow: flowOf() }, digest = workflowDigest(flow);
+  const w = await replayStoreOf({ learning: { serve_after: 2 }, graded: 2, records: [{ workflow: flow.name, digest, at: new Date(0).toISOString(), decided: "promote", reason: "Checked." }] });
+  const deps = { store: w.store, agentId: "a", revisionId: "rev", log() {} };
+  for (const row of w.rows.values()) row.revisionId = "rev";
+  assert.deepEqual(await toolFlowsFor(deps, {}, [flow], {}), []);
+  assert.equal(await w.gateOf()(flow, digest), undefined);
+  assert.equal(await w.gateOf()(flow, digest), undefined);
+  assert.equal(w.created.length, 2, w.logs.join("\n"));
+  assert.equal((await promotionsOf(w.learning, "a")).filter(one => one.decided === "replaying").length, 1);
+});
+
+for (const [change, patch] of Object.entries({
+  instructions: { instructions: "Answer briefly." }, tools: { tools: ["web_search"] },
+  permission: { toolSettings: { email_send: { permission: "ask" } } },
+})) test(`changed ${change} requires a full window of matching agent inputs`, async t => {
+  const flow = { name: "answer", workflow: flowOf() }, digest = workflowDigest(flow);
+  const w = await replayStoreOf({ graded: 3 });
+  const body = { instructions: "Answer.", tools: ["email_send"], toolSettings: { email_send: { permission: "allow" } }, learning: { serve_after: 2 } };
+  const { store } = await storeOn(t);
+  await store.agents.create({ id: "a", name: "Agent" }, { id: "old", kind: "agentic", body });
+  await store.agents.addRevision({ id: "rev", agentId: "a", kind: "agentic", body: { ...body, ...patch } });
+  w.store.agents = store.agents;
+  await recordPromotion(w.learning, "a", { workflow: flow.name, digest, at: new Date(0).toISOString(), decided: "promote", reason: "Checked.", agent_digest: agentDigest(await store.agents.revision("old")) }, () => true);
+  for (const row of w.rows.values()) row.revisionId = "old";
+  w.rows.get("graded-0").revisionId = "rev";
+  assert.equal(await w.gateOf()(flow, digest), undefined);
+  assert.equal(w.created.length, 0);
+  w.rows.get("graded-1").revisionId = "rev";
+  await w.gateOf()(flow, digest);
+  assert.deepEqual((await promotionsOf(w.learning, "a")).at(-1).inputs, ["graded-1", "graded-0"], w.logs.join("\n"));
+});
+
+test("an unreadable revision leaves both paths to the agent", async () => {
+  const { toolFlowsFor } = await import("../dist/runner/promotion.js");
+  const flow = { name: "answer", workflow: flowOf() }, digest = workflowDigest(flow);
+  const w = await replayStoreOf({ records: [{ workflow: flow.name, digest, at: new Date(0).toISOString(), decided: "promote", reason: "Checked.", agent_digest: agentDigest(revision) }] });
+  w.store.agents.revision = async () => undefined;
+  assert.equal(await w.gateOf()(flow, digest), undefined);
+  assert.deepEqual(await toolFlowsFor({ store: w.store, agentId: "a", revisionId: "rev", log() {} }, {}, [flow], {}), []);
+});
+
+test("an unreadable journal differs from a recording with no actions", async () => {
+  const { replayRecordedFor, replayCallsOver } = await import("../dist/runner/promotion.js");
+  const store = { readJournal() { throw new Error("unavailable"); }, mcp: { pin: async () => undefined },
+    runs: { launch: async () => ({ body: { input: {}, title: "", place: { mode: "runner" } } }) },
+    agents: { revision: async id => ({ body: { tools: [id] } }) } };
+  for (const tool of ["email_send", "web_search"]) {
+    const recording = await replayRecordedFor(store, { replay: { of: "prior" } }, ctx, tool);
+    const calls = await replayCallsOver(store, "replay", recording);
+    assert.equal(!!calls.actions.unreadable, tool === "email_send");
+  }
+});
+
+async function recheckOf(t, saves) {
+  const flow = { name: "answer", workflow: flowOf() }, digest = workflowDigest(flow);
+  const w = await replayStoreOf({ graded: 0, records: [{ workflow: flow.name, digest, at: new Date(0).toISOString(), decided: "promote", reason: "Checked." }] });
+  const { store } = await storeOn(t);
+  for (const id of ["first", "second", "third"]) {
+    const revision = { id, kind: "agentic", body: { instructions: `Use the ${id} format.`, learning: { draft_after: 1, serve_after: 2 } } };
+    if (id === "first") await store.agents.create({ id: "a", name: "Agent" }, revision);
+    else await store.agents.addRevision({ ...revision, agentId: "a" });
+  }
+  w.store.agents = store.agents;
+  const add = (revisionId) => {
+    const id = `input-${w.rows.size}`;
+    w.rows.set(id, { id, revisionId, state: "ended", metrics: { path: "agent" }, archivedAt: null });
+    w.launches.set(id, { input: { question: "Ready?" }, title: "Ready", place: { mode: "runner" }, caller: CALLER, learning: LEARNING });
+    return id;
+  };
+  for (const id of saves) add(id);
+  const claim = (id = "first") => w.gateOf(Date.now, id)(flow, digest);
+  return { ...w, claim, add, digest, latest: async () => (await promotionsOf(w.learning, "a")).at(-1) };
+}
+
+test("a recheck reads at most one page on every start with older definitions", async t => {
+  const w = await recheckOf(t, ["first", "first", ...Array(500).fill("second")]);
+  const { launch, list } = w.store.runs;
+  for (let turn = 0; turn < 3; turn++) {
+    let reads = 0;
+    const limits = [];
+    w.store.runs.launch = id => { reads++; return launch(id); };
+    w.store.runs.list = query => { limits.push(query.limit); return list(query); };
+    assert.equal(await w.claim(), undefined);
+    assert.ok(reads <= 200, `${reads} launches read`);
+    assert.deepEqual(limits, [200]);
+    assert.equal(w.created.length, 0);
+  }
+});
+
+test("a recheck fills its window past a run with files", async t => {
+  const w = await recheckOf(t, ["first", "first", "first"]);
+  w.launches.get("input-1").files = ["upload"];
+  await w.claim();
+  assert.deepEqual((await w.latest()).inputs, ["input-2", "input-0"], w.logs.join("\n"));
+});
+
+test("a waiting recheck logs the number of fitting independent inputs", async t => {
+  const w = await recheckOf(t, ["first", "first", "first", "first"]);
+  w.launches.get("input-1").input = { unrelated: true };
+  w.rows.get("input-2").metrics.workflow_calls = [{ workflow: "answer", digest: w.digest, caller: "agent", outcome: "answered", usd: 0 }];
+  w.launches.get("input-3").files = ["upload"];
+  await w.claim();
+  assert.equal(w.created.length, 0);
+  assert.equal(w.logs.filter(line => /1 of 2 fitting inputs/.test(line)).length, 1, w.logs.join("\n"));
+  w.add("first");
+  await w.claim();
+  assert.deepEqual((await w.latest()).inputs, ["input-4", "input-0"]);
+});
+
+test("thirty alternating starts check each of three definitions once on its own full window", async t => {
+  const w = await recheckOf(t, []);
+  const saves = ["first", "second", "third"];
+  const inputs = new Map(saves.map(id => [id, []]));
+  const checked = [];
+  for (let turn = 0; turn < 30; turn++) {
+    const id = saves[turn % saves.length];
+    const own = inputs.get(id);
+    const served = await w.claim(id);
+    const record = await w.latest();
+    const expected = agentDigest(await w.store.agents.revision(id));
+    if (served) assert.equal(record.agent_digest, expected);
+    if (record.decided === "replaying") {
+      assert.equal(own.length >= 2, true);
+      assert.equal(record.agent_digest, expected);
+      assert.deepEqual(record.inputs, own.slice(-2).reverse());
+      checked.push(id);
+      // Finish this reservation successfully before the next claim.
+      await recordPromotion(w.learning, "a", { ...record, decided: "promote", reason: "Checked." }, was => was.replay_id === record.replay_id);
+    }
+    if (!served) own.push(w.add(id));
+  }
+  assert.deepEqual(checked, saves);
+  assert.equal(w.created.length, 6);
+});
+
+test("a claim reserves read exclusions with its own grants before launching any replay", async () => {
+  const flow = { name: "answer", workflow: flowOf() }, digest = workflowDigest(flow);
+  for (const send of [false, true]) {
+    const tools = ["read", "email_read", "calendar_events", "email_search", "ls", ...(send ? ["email_send"] : [])];
+    const w = await replayStoreOf({ newest: digest });
+    w.store.agents.revision = async id => ({ id, body: { instructions: "Answer.", tools, learning: { serve_after: 6 } } });
+    const create = w.store.runs.create;
+    const seen = [];
+    w.store.runs.create = async (...args) => {
+      seen.push((await promotionsOf(w.learning, "a")).at(-1).required);
+      return create(...args);
+    };
+    await w.gateOf()(flow, digest);
+    assert.equal(seen.length, 6, w.logs.join("\n"));
+    for (const required of seen) {
+      assert.equal(required.action, send);
+      assert.equal(required.question, false);
+      for (const name of tools) assert.equal(required.excluded.includes(name), name !== "email_send", name);
+    }
+  }
+});
+
+for (const [name, before, after, recheck] of [
+  ["browser to desktop", { kind: "browser" }, { kind: "desktop" }, true],
+  ["exec", { kind: "desktop", exec: true }, { kind: "desktop", exec: false }, true],
+  ["surface", { kind: "phone" }, { kind: "phone", surface: "code" }, true],
+  ["explicit defaults", { kind: "desktop" }, { kind: "desktop", exec: true, surface: "tools", provider: "other", record: true }, false],
+  ["no computer", undefined, { kind: "none" }, false],
+]) test(`computer definition governs rechecking for ${name}`, async () => {
+  const flow = { name: "answer", workflow: flowOf() }, digest = workflowDigest(flow);
+  const def = computer => ({ body: { instructions: "Answer.", computer, learning: { serve_after: 1 } } });
+  const w = await replayStoreOf({ graded: 1, records: [{ workflow: flow.name, digest, at: new Date(0).toISOString(),
+    decided: "promote", reason: "Checked.", agent_digest: agentDigest(def(before)) }] });
+  w.store.agents.revision = async () => def(after);
+  assert.equal(!!await w.gateOf()(flow, digest), !recheck);
+  assert.equal(w.created.length, Number(recheck));
+});
+
+for (const kind of ["other revision", "other operator instructions", "workflow answers"]) test(`a first check limits launches past ${kind}`, async () => {
+  const served = kind === "workflow answers", w = await replayStoreOf({ graded: served ? 302 : 300, learning: { serve_after: 2 } });
+  const flow = { name: "answer", workflow: flowOf() }, { launch } = w.store.runs;
+  let reads = 0;
+  w.store.agents.revision = async id => ({ id, body: { instructions: id, learning: { serve_after: 2 } } });
+  w.store.runs.launch = id => { reads++; return launch(id); };
+  if (served) for (const row of [...w.rows.values()].slice(2)) row.metrics.path = "workflow";
+  if (kind === "other operator instructions") for (const launch of w.launches.values()) launch.operatorSystem = "Use metric units.";
+  assert.equal(await w.gateOf(Date.now, kind === "other revision" ? "current" : "rev")(flow, workflowDigest(flow)), undefined);
+  const records = await promotionsOf(w.learning, "a");
+  if (served) assert.deepEqual([records[0]?.inputs, w.created.length], [["graded-1", "graded-0"], 2]);
+  else assert.deepEqual([reads, w.created, records], [kind === "other revision" ? 0 : 200, [], []]);
 });

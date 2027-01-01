@@ -11,7 +11,7 @@ import { workflowNodesOf } from "../dist/learn/workflow-nodes.js";
 import { putLearning } from "./learn-support.mjs";
 import { schemaProblems } from "./schema-support.mjs";
 import { agent, serve, withEnv } from "./support.mjs";
-import { putPromotions } from "./learned-workflow-seed-support.mjs";
+import { putChecked, putPromotions } from "./learned-workflow-seed-support.mjs";
 
 const flow = (label) => ({
   v: 2, name: "answer",
@@ -60,7 +60,7 @@ test("the promotions read has the champion's own revision, by its recorded diges
     await land(text, `run-${i}`);
     items.push({ workflow: "answer", digest: digestOf(text), at: new Date(Date.UTC(2026, 10, 17, 7, i)).toISOString(), decided: "hold", reason: "its draft failed its checks", check: { ...bar, attempt: 2, n: 5, agreed: 0, alone: 0, of: [] } });
   }
-  await putPromotions(store, "source", items);
+  await putChecked(store, "source", items);
   // A page of the workflow's history (20 changes by default) no longer holds the champion.
   const page = (await api("GET", "/agents/source/learning/workflows/answer/revisions")).body;
   assert.ok(!page.revisions.some((one) => one.digest === digestOf(champion)), "the champion is past the history's default page");

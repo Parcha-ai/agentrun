@@ -19,7 +19,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { startFauxGateway } from "./fixtures/faux-gateway.mjs";
-import { landWorkflows, startAt, putPromotions } from "./learned-workflow-seed-support.mjs";
+import { currentDigest, landWorkflows, startAt, putPromotions } from "./learned-workflow-seed-support.mjs";
 import { schemaProblems } from "./schema-support.mjs";
 
 const { openSqliteStore } = await import("../dist/store/sqlite/store.js");
@@ -116,7 +116,7 @@ async function world(t, { learning = true, flow, submit, revise = "broken" }) {
   const logs = [];
   const deps = { env: {}, data: dir, journal: (claim) => store.journal(claim), store, sealKey: SEAL_KEY, routeOf: async () => route, computerForClaim: async () => ({ release: async () => {} }), log: (line) => logs.push(line) };
   const seed = await landWorkflows(server, "agent-1", [{ name: "answer", description: "Answers a question as a number", workflow: flow }]);
-  await putPromotions(server, "agent-1", [{ workflow: "answer", digest: digestOf(flow), at: new Date().toISOString(), decided: "promote", reason: "checked: promoted", check: { compile_after: 5, agree_min: 0.8, alone_min: 0.7, attempt: 1, n: 5, agreed: 5, alone: 5, of: [] }, commit: seed }]);
+  await putPromotions(server, "agent-1", [{ workflow: "answer", digest: digestOf(flow), at: new Date().toISOString(), decided: "promote", agent_digest: await currentDigest(server, "agent-1"), reason: "checked: promoted", check: { compile_after: 5, agree_min: 0.8, alone_min: 0.7, attempt: 1, n: 5, agreed: 5, alone: 5, of: [] }, commit: seed }]);
   const specOf = async (claim, run) => adapterRunSpecFromLaunch(readLaunchBody((await store.runs.launch(claim.runId)).body), run, deps, claim);
   runner = startRunner({ store, name: "runner-a", ...TIMING, createLoop: createAdapterLoop(specOf) });
   const ended = (id) => until(async () => {

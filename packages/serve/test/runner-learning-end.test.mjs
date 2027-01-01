@@ -739,3 +739,76 @@ test("ownerWords: a subagent's task prompt (a child conversation's user_message)
   assert.deepEqual(ownerWords([], [...job, child, answer]), [], "a subagent's prompt");
   assert.deepEqual(ownerWords([], [...job, child, answer, row("0:10", "user_message", { text: "Why 42?" })]), ["Why 42?"], "a root follow-up after a subagent ran");
 });
+
+for (const [harness, tool] of [["claude-agent", "bash"], ["codex", "write"], ["pi", "email_send"], ["pi", "ask_person"]]) {
+  test(`A draft is asked for only where its check can pass (${harness}, ${tool}).`, async t => {
+    const w = await world(t, { instructions: "Answer.", harness, tools: [tool], learning: { serve_after: 2 } }, learnsFrom);
+    const requests = [];
+    await w.start(deps => learningEndOfRun(w.launch, deps), { ...scriptedCall(tool), requests });
+    for (let n = 1; n <= 4; n++) {
+      const id = `run-${n}`;
+      if (n > 1) await w.server.runs.create({ id, agentId: "agent-1", revisionId: "rev-1" }, { body: w.launch });
+      await w.ended(id);
+      assert.equal(requests.length, n * 2);
+      assert.equal((await w.server.learning.proposal(id)).proposal.compile.reason, n === 1 ? "runs" : "no_action");
+    }
+    assert.deepEqual(await w.server.learning.records("agent-1", "promotion"), []);
+  });
+}
+
+test("A draft is asked for only where its check can pass (recordings).", async t => {
+  const tool = "mcp:desk/change";
+  const w = await world(t, { instructions: "Answer.", tools: [tool], approvals: "never", learning: { draft_after: 2, serve_after: 4 } }, learnsFrom);
+  const requests = [];
+  let unreadable = false;
+  await w.start(deps => {
+    const read = deps.store.readJournal.bind(deps.store);
+    deps.store.readJournal = (id, options) => {
+      const journal = read(id, options);
+      if (id === "run-1" && unreadable) journal.scanConversations = async () => { throw new Error("Recording unavailable"); };
+      return journal;
+    };
+    return learningEndOfRun(w.launch, deps);
+  }, { ...scriptedCall(tool, compiledBlock()), requests });
+  await w.ended();
+  for (let n = 2; n <= 4; n++) {
+    unreadable = n < 4;
+    const id = `run-${n}`;
+    await w.server.runs.create({ id, agentId: "agent-1", revisionId: "rev-1" }, { body: w.launch });
+    await w.ended(id);
+    const { compile } = (await w.server.learning.proposal(id)).proposal;
+    assert.equal(requests.length, 2 * n + (unreadable ? 0 : 1));
+    if (unreadable) assert.deepEqual(compile, { outcome: "not_due", reason: "no_action" });
+    else assert.equal(compile.outcome, "kept");
+  }
+});
+
+for (const [harness, tools] of [
+  ["claude-agent", ["mcp:desk/change", "bash"]],
+  ["codex", ["mcp:desk/change", "bash"]],
+  ["pi", ["read"]],
+]) {
+  test(`A draft is asked for only where its check can pass (${harness}, ${tools.join(", ")}).`, async t => {
+    const w = await world(t, { instructions: "Answer.", harness, tools, approvals: "never", learning: { serve_after: 2 } }, learnsFrom);
+    const requests = [];
+    const calls = tools.map(tool => ({ call: wireName(tool) }));
+    const script = [{ calls }, { say: "Done." }, { say: compiledBlock() }];
+    await w.start(deps => learningEndOfRun(w.launch, deps), {
+      script, requests, tools: Object.fromEntries(calls.map(({ call }) => [call, { name: call, run: async () => "Done." }])),
+    });
+    for (let n = 1; n <= 4; n++) {
+      const id = `run-${n}`;
+      if (n > 1) await w.server.runs.create({ id, agentId: "agent-1", revisionId: "rev-1" }, { body: w.launch });
+      await w.ended(id);
+      assert.equal(requests.length, n * 2);
+      assert.equal((await w.server.learning.proposal(id)).proposal.compile.reason, n === 1 ? "runs" : "no_action");
+    }
+    // The same grants, with one run that left the shell or file tool unused.
+    if (calls.length === 2) script[0] = calls[0];
+    else script.shift();
+    await w.server.runs.create({ id: "run-5", agentId: "agent-1", revisionId: "rev-1" }, { body: w.launch });
+    await w.ended("run-5");
+    assert.equal(requests.length, 8 + script.length);
+    assert.equal((await w.server.learning.proposal("run-5")).proposal.compile.outcome, "kept");
+  });
+}

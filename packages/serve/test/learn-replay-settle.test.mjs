@@ -305,6 +305,10 @@ test("an owner's replay skips the inputs of runs whose start denied tools; with 
   assert.deepEqual([...(await held.records()).at(-1).inputs].sort(), ["graded-0", "graded-2", "graded-4"]);
 });
 
+const sent = { matched: ["email_send"], missing: [] };
+const omitted = { missing: ["email_send"], matched: [] };
+const skipped = { outcome: "skipped_write", skipped: { tool: "email_send", step: "send" } };
+
 async function answered(w, id, of, input) {
   w.replayRun(id, of, input);
   await w.said(of, FIXED());
@@ -319,6 +323,60 @@ async function decision(t, inputs, attempt = 1) {
   return w.read("check");
 }
 
+for (const [name, inputs, reason, attempt] of [
+  ["every answered input must account for its recorded actions", [...Array(19).fill({ actions: sent }), { actions: omitted }], /email_send/],
+  ["a revision after a hand-back still needs the recorded call", [{ actions: omitted }], /email_send/, 2],
+  ["an unreadable recording holds an agent that can act", [{ actions: { unreadable: true, matched: [], missing: [] } }], /recording/],
+]) test(name, async t => {
+  const view = await decision(t, inputs, attempt);
+  assert.equal(view.decided, "hold");
+  assert.match(view.reason, reason);
+});
+
+test("a skipped write needs a matching call on another judged input", async t => {
+  assert.equal((await decision(t, [{ actions: sent }])).decided, "promote");
+  assert.equal((await decision(t, [{ outcome: "handed_back", actions: omitted }])).decided, "hold");
+  assert.equal((await decision(t, [skipped, { actions: { matched: ["other"], missing: [] } }])).decided, "hold");
+  assert.equal((await decision(t, [skipped, { actions: sent }])).decided, "promote");
+});
+
+test("the check counts each successful send and excludes failed calls after the draft reads the page", async t => {
+  const journal = names => names.flatMap((name, index) => [
+    { kind: "pi.assistant", model: [{ content: [{ type: "toolCall", name, id: String(index), arguments: {} }] }] },
+    { kind: "pi.tool-result", model: [{ toolCallId: String(index), isError: index === 2, details: {} }] },
+  ]);
+  const calls = journal(["email_send", "email_send", "email_send", "web_fetch"]);
+  const replay = replayCalls(recordedCalls(calls), toolClassOf);
+  await replay.call({ tool: "web_fetch", label: "read" }, {}, assert.fail);
+  const send = () => replay.call({ tool: "email_send", label: "send" }, {}, assert.fail);
+  await send();
+  assert.equal((await decision(t, [{ actions: replay.actions }])).decided, "hold");
+  await send();
+  assert.equal((await decision(t, [{ actions: replay.actions }])).decided, "promote");
+  const other = replayCalls(recordedCalls(journal(["mcp:mail/send", "computer_click"])),
+    tool => toolClassOf(tool, () => ({})), new Map([["mcp__mail__send", "mcp:mail/send"]]));
+  const view = await decision(t, [{ actions: other.actions }]);
+  assert.equal(view.decided, "hold");
+  assert.match(view.reason, /send/);
+  assert.match(view.reason, /computer_click/);
+});
+
+test("omitting an answered ask_person question holds a matching answer", async t => {
+  const w = await world(t, { graded: 1 });
+  const [of] = w.gradedRuns;
+  await w.said(of, FIXED(), "Should I use the revised total?");
+  const { store } = w.ask();
+  const recorded = await replayRecordedFor(store, { replay: { of } }, BACKGROUND_CONTEXT, "rev-1");
+  const replay = await replayCallsOver(store, "check", recorded);
+  w.replayRun("check", of, { actions: replay.actions });
+  await w.said("check", FIXED());
+  await w.reserve("question", ["check"]);
+  const view = await w.read("question");
+  assert.equal(view.decided, "hold");
+  assert.match(view.reason, /ask_person/);
+  assert.equal(championOf(await w.records(), "answer"), undefined);
+});
+
 async function lookup(name, isError = false) {
   const pin = { pages: { tools: [{ name: "find", annotations: { readOnlyHint: true } }] } };
   const recorded = recordedCalls(name ? [
@@ -328,12 +386,39 @@ async function lookup(name, isError = false) {
   return replayCallsOver({ mcp: { pin: async () => ({ body: pin }) } }, "check", recorded);
 }
 
+for (const [name, tool, reason, live] of [
+  ["web_fetch", "web_fetch", /web_fetch/, 1],
+  ["mcp__pages__find", "mcp:pages/find", /find/, 0],
+]) test(`an equal answer needs the recorded ${tool} read`, async t => {
+  const replay = await lookup(name);
+  const held = await decision(t, [{ actions: replay.actions }]);
+  assert.equal(held.decided, "hold");
+  assert.match(held.reason, reason);
+  await replay.call({ tool, label: "read" }, { q: live ? "now" : "before" }, live ? async () => ({ value: 42 }) : assert.fail);
+  assert.equal(replay.live, live);
+  assert.deepEqual(replay.actions.reads, [tool]);
+  assert.equal((await decision(t, [{ actions: replay.actions }])).decided, "promote");
+});
+
 for (const [what, name, failed] of [["no reads", undefined], ["a failed page read", "web_fetch", true], ["only llm", "llm"]]) {
   test(`a matching answer needs no lookup when the recording has ${what}`, async t => {
     const replay = await lookup(name, failed);
     assert.equal((await decision(t, [{ actions: replay.actions }])).decided, "promote");
   });
 }
+
+test("an unreadable recording holds a run whose start supplied a send tool", async t => {
+  const store = { readJournal() { throw new Error("unavailable"); }, mcp: { pin: async () => undefined },
+    agents: { revision: async () => ({ body: { tools: ["web_fetch"] } }) } };
+  const paneMcpPin = { mail: { url: "https://mail.example/mcp", tools: [{ name: "send", inputSchema: {} }] } };
+  const body = launchBody({ input: {}, title: "", place: { mode: "runner" }, pane: "pi", paneMcpPin });
+  store.runs = { launch: async () => ({ body }) };
+  const recording = await replayRecordedFor(store, { replay: { of: "prior" } }, BACKGROUND_CONTEXT, "rev");
+  const replay = await replayCallsOver(store, "check", recording);
+  const view = await decision(t, [{ actions: replay.actions }]);
+  assert.equal(view.decided, "hold");
+  assert.match(view.reason, /recording/);
+});
 
 // Use the real owner reservation and settle through the replay read. Each of the three answers agrees.
 async function examples(t, { tools, computer, definition, start, calls = [], restart = false, omit }) {
@@ -356,6 +441,66 @@ async function examples(t, { tools, computer, definition, start, calls = [], res
   return { ...view, required: booked.required };
 }
 
+const privateFolder = { archilDisk: { kind: "agent", diskId: "dsk-0123456789abcdef" } };
+const workspace = { archilDisk: { kind: "workspace", diskId: "dsk-0123456789abcdef", region: "west" } };
+const reads = ["read", "ls", "find", "glob", "grep", "email_read", "calendar_events"];
+for (const [name, start, count = 1, restart = false] of [
+  ["ask_person"], ["write", privateFolder, 1, true], ["edit", privateFolder], ["browser", { defaultTools: ["browser"] }],
+  ...reads.map(name => [name, workspace, 3]), ["read", privateFolder, 3, true],
+]) test(`comparison alone — ${name} cannot demonstrate a send${restart ? " after restart" : ""}`, async t => {
+  const tools = name === "browser" ? ["email_send"] : [name, "email_send"];
+  const held = await examples(t, { tools, start, calls: Array(count).fill([name]), restart });
+  assert.equal(held.decided, "hold", held.reason);
+  assert.match(held.reason, /recorded action/);
+  assert.equal(held.required.action, true);
+  assert.ok(held.required.excluded.includes(name));
+  if (count === 1) {
+    const view = await examples(t, { tools: [...tools, "email_draft"], start, calls: [[name], ["email_send"]] });
+    assert.equal(view.decided, "promote", view.reason);
+  }
+});
+
+for (const [name, grant] of [
+  ["ask_person", { tools: ["ask_person"] }],
+  ["write", { tools: ["write"], start: workspace }],
+  ["computer_click", { tools: [], computer: { kind: "desktop" } }],
+  ["mcp:mail/send", { tools: ["mcp:mail/send"] }],
+]) test(`comparison alone — a draft needs an example of ${name}`, async t => {
+  assert.equal((await examples(t, grant)).decided, "hold");
+  assert.equal((await examples(t, { ...grant, calls: [[name]] })).decided, "promote");
+});
+
+for (const [tools, start] of [[["read", "ls", "find", "glob", "grep"], workspace], [["email_search"]]]) {
+  test(`${tools.join(", ")} require no action example`, async t => {
+    const view = await examples(t, { tools, start });
+    assert.equal(view.decided, "promote", view.reason);
+    assert.equal(view.required.action, false);
+    for (const name of tools) assert.ok(view.required.excluded.includes(name), name);
+  });
+}
+
+test("comparison alone — a send beside file reads suffices only if the draft repeats the reads", async t => {
+  const tools = ["read", "email_send"];
+  assert.equal((await examples(t, { tools, start: workspace, calls: [["read"], tools, ["read"]] })).decided, "promote");
+  const view = await examples(t, { tools, start: workspace, calls: [tools], omit: "read" });
+  assert.equal(view.decided, "hold");
+  assert.match(view.reason, /recorded calls to read/);
+});
+
+for (const [name, definition, tools, acts] of [
+  ["no computer", { computer: { kind: "none" } }, ["web_fetch"], false],
+  ["runner place", { place: { mode: "runner" } }, ["web_fetch"], false],
+  ["send", {}, ["email_send"], true], ["runner shell", {}, ["bash"], true],
+  ["Claude Code", { harness: "claude-agent" }, [], true], ["Codex", { harness: "codex" }, [], true],
+  ...["pi", "opencode", "custom-harness"].map(harness => [harness, { harness }, [], harness !== "pi"]),
+  ["sandbox place", { place: { mode: "sandbox", box: "box" } }, [], true],
+]) test(`a read alone ${acts ? "holds" : "promotes"} a draft with ${name}`, async t => {
+  const body = definition.place ? definition : { computer: { kind: "none" }, ...definition };
+  const view = await examples(t, { tools, definition: body, calls: [["web_fetch"]] });
+  assert.equal(view.decided, acts ? "hold" : "promote", view.reason);
+  assert.equal(view.required.action, acts);
+});
+
 async function changed(t) {
   const w = await world(t, { graded: 4 });
   await w.store().agents.addRevision({ agentId: "agent-1", id: "current", kind: "agentic",
@@ -369,7 +514,105 @@ async function changed(t) {
     replay: inputs => askReplay({ ...ask, launchOf: async input => ({ revisionId: "current", launch: { ...launch, input } }) }, "answer", DIGEST, inputs) };
 }
 
+test("the first check waits for the current instructions and promotes on matching answers", async t => {
+  const w = await changed(t);
+  assert.equal(await w.claim(), undefined);
+  assert.deepEqual(await w.records(), []);
+  assert.equal(w.logs.filter(line => line.includes("0 of 2")).length, 1, w.logs.join("\n"));
+  w.current(2);
+  await w.claim();
+  assert.deepEqual(await w.records(), []);
+  w.current(3);
+  await w.claim();
+  const booked = (await w.records()).at(-1);
+  assert.deepEqual(booked.inputs, ["graded-3", "graded-2"]);
+  await promote(w, booked, { matched: [], missing: [] });
+  assert.ok(await w.claim());
+});
+
 async function promote(w, booked, actions) {
   for (const [i, id] of booked.runs.entries()) await answered(w, id, booked.inputs[i], { actions });
   assert.equal((await w.read(booked.replay_id)).decided, "promote");
 }
+
+test("alternating harness starts check each harness once and serve only the current champion", async t => {
+  const w = await changed(t), kinds = ["codex", "claude-agent"];
+  for (const [i, harness] of kinds.entries()) {
+    const inputs = w.gradedRuns.slice(2 * i, 2 * i + 2);
+    for (const id of inputs) { w.versions.set(id, "current"); w.old.get(id).harness = harness; }
+    assert.equal(await w.claim(harness), undefined);
+    const booked = (await w.records()).at(-1);
+    assert.deepEqual(booked.inputs, inputs.toReversed());
+    await promote(w, booked, sent);
+    assert.ok(await w.claim(harness));
+  }
+  for (let i = 0; i < 8; i++) assert.equal(!!await w.claim(kinds[i % 2]), i % 2 === 1);
+  const checks = (await w.records()).filter(record => record.decided === "replaying");
+  assert.deepEqual(checks.map(check => [check.launch.body.harness, check.runs.length]), kinds.map(harness => [harness, 2]));
+  for (const check of checks) for (const run of check.runs)
+    assert.equal((await w.store().runs.launch(run)).body.harness, check.launch.body.harness);
+});
+
+for (const mode of ["claim", 2, "held"]) test(`a check selects matching definitions before limiting inputs (${mode})`, async t => {
+  const w = await changed(t);
+  if (mode === "held") await recordPromotion(w.store().learning, "agent-1", {
+    workflow: "answer", digest: DIGEST, at: "t1", decided: "hold", reason: "Held.", inputs: w.gradedRuns.toReversed(),
+  }, () => true);
+  w.current(0);
+  w.current(1);
+  if (mode === "claim") await w.claim();
+  else await w.replay(mode);
+  assert.deepEqual((await w.records()).at(-1).inputs, ["graded-1", "graded-0"]);
+});
+
+test("an owner replay without a matching answer refuses without reserving", async t => {
+  const w = await changed(t);
+  await assert.rejects(w.replay(2), /under the current definition/);
+  assert.deepEqual(await w.records(), []);
+});
+
+for (const [name, patch] of Object.entries({
+  tools: { tools_left_out: [{ tool: "read", why: "unavailable" }] },
+  instructions: { operator_system: "Answer fully." },
+  computer: { place: { mode: "sandbox", box: "box" } },
+  "unreadable tools": { tools_left_out: ["read"] },
+  "extra tools": { pane: "pi", pane_mcp_pin: { mail: { url: "https://mail.example/mcp", tools: [{ name: "send", inputSchema: {} }] } } },
+})) test(`a run whose start changes its ${name} cannot fill the window`, async t => {
+  const w = await changed(t);
+  w.current(2);
+  w.current(3);
+  Object.assign(w.old.get("graded-3"), patch);
+  await w.claim();
+  assert.deepEqual(await w.records(), []);
+});
+
+for (const conflict of [false, true]) test(`an owner replay ${conflict ? "refuses a different harness" : "uses the newest operator instructions in its actual run"}`, async t => {
+  const w = await world(t, { graded: 2 });
+  Object.assign(w.old.get("graded-1"), { operator_system: "Use metric units.", harness: conflict ? "codex" : "pi" });
+  const replay = askReplay(w.ask(), "answer", DIGEST, 2);
+  if (conflict) return assert.rejects(replay, /cannot start with the same settings/);
+  await replay;
+  const booked = (await w.records()).at(-1);
+  assert.deepEqual(booked.inputs, ["graded-1"]);
+  assert.equal((await w.store().runs.launch(booked.runs[0])).body.operator_system, "Use metric units.");
+});
+
+test("an owner replay takes settings from workflow answers and inputs from the earlier agent runs", async t => {
+  const w = await world(t, { graded: 202 }), ask = w.ask();
+  const operatorSystem = "Use metric units.";
+  for (const launch of w.old.values()) launch.operator_system = operatorSystem;
+  const { agentDigest } = await import("../dist/learn/promote.js");
+  const agent_digest = agentDigest(await w.store().agents.revision("rev-1"), { operatorSystem });
+  await recordPromotion(w.store().learning, "agent-1", { workflow: "answer", digest: DIGEST, agent_digest, commit: w.seed, at: new Date(T0).toISOString(), decided: "promote", reason: "Checked." }, () => true);
+  assert.equal(championOf(await w.records(), "answer")?.agent_digest, agent_digest);
+  const rows = await ask.store.runs.list({ agentId: "agent-1" });
+  for (const row of rows.slice(0, 200)) row.metrics = { path: "workflow", workflow: "answer", workflow_digest: DIGEST };
+  ask.store.runs.list = async ({ limit }) => rows.slice(0, limit);
+  // An owner can replay the revision once an audit holds it.
+  await recordPromotion(w.store().learning, "agent-1", { workflow: "answer", digest: DIGEST, commit: w.seed, at: new Date(T0 + 1).toISOString(), decided: "hold", reason: "Audit disagreement." }, () => true);
+  await askReplay(ask, "answer", DIGEST, 2);
+  const booked = (await w.records()).at(-1);
+  assert.deepEqual(booked.inputs, ["graded-1", "graded-0"]);
+  const launches = await Promise.all(booked.runs.map(id => w.store().runs.launch(id)));
+  assert.deepEqual(launches.map(run => [run.body.replay.of, run.body.operator_system]), [["graded-1", operatorSystem], ["graded-0", operatorSystem]]);
+});

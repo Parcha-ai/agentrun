@@ -97,12 +97,12 @@ test("GET /agents/{id}/learning: a workflow whose check waits for more runs (dra
     assert.deepEqual([first.status, Object.hasOwn(first, "needs_runs")], ["checking", false], JSON.stringify(first));
   }
   {
-    // No early draft: its check never waits at a claim (the next run's claim checks it on what there is).
+    // A regular draft also waits for a complete window.
     const { end, learningRead, store } = await world(t, { compile_after: 4 });
     await end("u-1", { kept: wrote });
     await putLearning(store, "source", { "workflows/answer/workflow.json": JSON.stringify(FLOW), "workflows/answer/README.md": readmeOf("answer", "Answers a question") }, { runId: "u-1" });
     const [first] = (await learningRead()).workflows;
-    assert.deepEqual([first.status, Object.hasOwn(first, "needs_runs")], ["checking", false], JSON.stringify(first));
+    assert.deepEqual([first.status, first.needs_runs], ["checking", 3], JSON.stringify(first));
   }
 });
 
@@ -144,4 +144,40 @@ test("a served run lists its audit's shadow in learning_work from its start: run
   const over = await run("served-2");
   assert.deepEqual([over.learning_work.shadow?.state, over.learning_receipt.items.find((item) => item.kind === "workflow_audited")], ["failed", { kind: "workflow_audited", workflow: "answer", ended: true, agreed: null }], JSON.stringify(over));
   assert.match(over.learning_receipt.text, /An audit reran this job and reached no verdict\./);
+});
+
+for (const operator_system of [undefined, "Use metric units."]) test(operator_system ? "the learning view counts runs with operator instructions" : "the learning view counts only completed runs under the current instructions", async t => {
+  const { end, learningRead, store } = await world(t, { draft_after: 1, serve_after: 2 });
+  await end("old");
+  await end("writer", { kept: wrote });
+  await putLearning(store, "source", { "workflows/answer/workflow.json": JSON.stringify(FLOW), "workflows/answer/README.md": readmeOf("answer", "Answers a question") }, { runId: "writer" });
+  await store.agents.addRevision({ agentId: "source", id: "current", kind: "agentic", body: { instructions: "Explain.", learning: { serve_after: 2 } } });
+  for (const left of [2, 1, 0]) {
+    assert.equal((await learningRead()).workflows[0].needs_runs, left || undefined);
+    if (!left) break;
+    await store.runs.create({ id: `new-${left}`, agentId: "source", revisionId: "current" }, { body: { ...learns(), operator_system } });
+    await end(`new-${left}`, { created: true });
+  }
+});
+
+const servedPage = "a page of workflow answers precedes the agent answers";
+for (const scenario of ["serving", "existing computer", servedPage]) test(`operator instructions in both learning reads when ${scenario}`, async t => {
+  const { end, learningRead, api, store } = await world(t, { serve_after: 1 });
+  const body = { ...learns(), operator_system: "Use metric units." };
+  await end("writer", { body, kept: wrote });
+  const commit = await putLearning(store, "source", { "workflows/answer/workflow.json": JSON.stringify(FLOW), "workflows/answer/README.md": readmeOf("answer", "Answers a question") }, { runId: "writer" });
+  const { agentDigest } = await import("../dist/learn/promote.js");
+  const digest = (await import("../dist/runner/workflow-first.js")).workflowDigest({ workflow: JSON.stringify(FLOW) });
+  const revision = await store.agents.revision((await store.agents.get("source")).currentRevision);
+  const agent_digest = agentDigest(revision, { operatorSystem: body.operator_system, place: body.place });
+  await putPromotions(store, "source", [{ workflow: "answer", digest, agent_digest, commit, at: new Date().toISOString(), decided: "promote", reason: "Checked." }]);
+  if (scenario === "existing computer") await end("later", { body: { ...learns(), existing_computer: { provider: "box", id: "desk", region: "east", folder: "/work" } } });
+  if (scenario === servedPage) {
+    await end("own", { body });
+    const call = { workflow: "answer", digest, caller: "platform", outcome: "answered", usd: 0.01 };
+    const metrics = { path: "workflow", workflow: "answer", workflow_digest: digest, first_choice: "served", workflow_calls: [call] };
+    for (let i = 0; i < 200; i++) await end(`served-${i}`, { body, metrics, costUsd: call.usd, kept: null });
+  }
+  const line = (await api("GET", "/agents/source/learning/promotions")).body.serving[0];
+  assert.deepEqual([(await learningRead()).workflows[0].status, line.state, line.digest, line.champion?.digest], ["serving", "serving", digest, digest]);
 });

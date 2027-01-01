@@ -27,7 +27,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { startFauxGateway } from "./fixtures/faux-gateway.mjs";
-import { landWorkflows, readmeOf, startAt } from "./learned-workflow-seed-support.mjs";
+import { currentDigest, landWorkflows, readmeOf, startAt } from "./learned-workflow-seed-support.mjs";
 import { raw } from "./store-target.mjs";
 
 const { openSqliteStore } = await import("../dist/store/sqlite/store.js");
@@ -142,7 +142,7 @@ async function holdingProxy(t, origin, held) {
  *  `says`, before `flows` landed in its learning folder, and a runner claiming every run from its stored launch. The
  *  node submits `submit(requestText)` ({answer: 42, sure: true} by default). `hold`: a model request whose body it
  *  matches is held until its run is cancelled or `proxy.release()`. */
-async function world(t, { prior = 6, learning = true, says = AGENT_SAYS, flows = FLOWS, submit, hold, env = {}, runsCreate, pastUnread = false, priorExtra = () => ({}) } = {}) {
+async function world(t, { prior = 6, learning = { serve_after: 6 }, says = AGENT_SAYS, flows = FLOWS, submit, hold, env = {}, runsCreate, pastUnread = false, priorExtra = () => ({}) } = {}) {
   const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "runner-promote-replay-"));
   const server = await openSqliteStore({ dataDir: dir, role: "server" });
   const opened = await openSqliteStore({ dataDir: dir, role: "runner" });
@@ -265,7 +265,7 @@ test("each replay run has its earlier run's list with its egress, never the clai
 // the refused run scored a failed input of a workflow that never ran, holding a right one and spending its attempt.
 test("an earlier run whose egress this server does not read is never a check's input: never replayed, never scored", { timeout: 180_000 }, async (t) => {
   const unread = { 0: "open-v2", 1: "closed" };
-  const { server, start, launchOf, ended, replaysEnded, dir } = await world(t, { priorExtra: (i) => (unread[i] ? { egress: unread[i] } : {}) });
+  const { server, start, launchOf, ended, replaysEnded, dir } = await world(t, { learning: { serve_after: 4 }, priorExtra: (i) => (unread[i] ? { egress: unread[i] } : {}) });
   await server.runs.create({ id: "run-1", agentId: "agent-1", revisionId: "rev-1" }, { body: launchOf("What is six times seven", (await seedOf(dir, server, "agent-1")).sha) });
   await ended("run-1");
   const readable = PRIORS.slice(2);
@@ -300,7 +300,7 @@ test("a check's window passes over runs whose egress this server does not read b
 // Every run a check could use keeps an egress this server does not read (mid-deploy, a newer server's): no verdict, no
 // stop; the draft is checked by a later claim once they read.
 test("a check whose every run keeps an egress this server does not read is left undecided, not stopped: once they read, the next claim checks it", { timeout: 180_000 }, async (t) => {
-  const { server, start, replays, replaysEnded, dir } = await world(t, { prior: 3, priorExtra: () => ({ egress: "open-v2" }) });
+  const { server, start, replays, replaysEnded, dir } = await world(t, { prior: 3, learning: { serve_after: 4 }, priorExtra: () => ({ egress: "open-v2" }) });
   const first = await start("run-1", "What is six times seven");
   assert.equal(first.metrics?.path, "agent", JSON.stringify(first.metrics));
   assert.deepEqual(await promotionsOf(server.learning, "agent-1"), [], "no record: neither a stop nor a hold");
@@ -325,7 +325,7 @@ test("a check whose every run keeps an egress this server does not read is left 
 // A run it could be checked on keeps an egress this server does not read, and the one it reads takes no input of it (no
 // `question`): no verdict, no stop, as the unread run may hold an input it takes; once it reads, the next claim checks it.
 test("a check with no input it takes, where one run it could be checked on keeps an egress this server does not read and another doesn't fit, is left undecided, not stopped: once that run reads, the next claim checks it", { timeout: 180_000 }, async (t) => {
-  const { server, start, replays, replaysEnded, dir } = await world(t, { prior: 2, priorExtra: (i) => (i === 0 ? { egress: "open-v2" } : { input: { content: "Hello?" } }) });
+  const { server, start, replays, replaysEnded, dir } = await world(t, { prior: 2, learning: { serve_after: 3 }, priorExtra: (i) => (i === 0 ? { egress: "open-v2" } : { input: { content: "Hello?" } }) });
   const first = await start("run-1", "What is six times seven");
   assert.equal(first.metrics?.path, "agent", JSON.stringify(first.metrics));
   assert.deepEqual(await promotionsOf(server.learning, "agent-1"), [], "no record: neither a stop nor a hold");
@@ -349,7 +349,7 @@ test("a new digest is checked before it serves: the agent takes the run meanwhil
   const first = await start("run-1", "What is six times seven");
   assert.equal(first.state, "ended");
   assert.equal(first.metrics?.path, "agent", `the agent took the run while its workflow is checked: ${JSON.stringify(first.metrics)}`);
-  assert.ok(logs.some((line) => line.includes(`answer at ${DIGEST} is new: checking it on 6 inputs of the agent's last 20 completed runs against its own answers before it serves`)), logs.join("\n"));
+  assert.ok(logs.some((line) => line.includes(`answer at ${DIGEST} is new: checking it on 6 inputs of the agent's last 6 completed runs against its own answers before it serves`)), logs.join("\n"));
   // Nothing of the workflow serves while its only revision is checked: the agent's learned_workflow tool is not given it
   // to run in the workflow's place either (chain14b: four runs ran a replaying draft through the tool).
   const asked = gw.requests.filter((request) => !isNode(request));
@@ -375,7 +375,7 @@ test("a new digest is checked before it serves: the agent takes the run meanwhil
   const records = await promotionsOf(server.learning, "agent-1");
   assert.deepEqual(records.map(({ decided }) => [decided]), [["replaying"], ["promote"]]);
   const { fields, ...check } = records[1].check;
-  assert.deepEqual({ ...check, of: [...check.of].sort() }, { compile_after: 20, agree_min: 0.8, alone_min: 0.7, attempt: 1, n: 6, agreed: 6, alone: 6, agent_agreed: 6, joint: true, of: PRIORS, cost_usd: check.cost_usd, outcomes: { answered: 6, handed_back: 0, failed: 0, skipped_write: 0 } });
+  assert.deepEqual({ ...check, of: [...check.of].sort() }, { compile_after: 6, agree_min: 0.8, alone_min: 0.7, attempt: 1, n: 6, agreed: 6, alone: 6, agent_agreed: 6, joint: true, of: PRIORS, cost_usd: check.cost_usd, outcomes: { answered: 6, handed_back: 0, failed: 0, skipped_write: 0 } });
   assert.ok(check.cost_usd > 0, "what the check cost is on its record");
   assert.deepEqual(Object.entries(fields).map(([name, one]) => [name, one.n, one.workflow_right, one.known, one.pass]), [["answer", 6, 6, "agent", true]], "the whole answer, judged against the agent's own");
   assert.equal(records[1].digest, DIGEST);
@@ -445,14 +445,14 @@ test("a replay whose agent run is purged after the check read its input is never
 // Review on #3032 (PRRT_kwDOUmdVMs64I-7l): a promotion with no input raced a newer revision's check. There is none now: a
 // draft with nothing to check it on is never promoted. It stops with its cause on the record, and spends no recompile.
 test("nothing to check it on (no completed run of the agent's it takes): never promoted; it stops naming the cause, and later runs check nothing", { timeout: 120_000 }, async (t) => {
-  const { server, start, replays } = await world(t, { prior: 0 });
+  const { server, start, replays } = await world(t, { priorExtra: () => ({ input: { content: "Hello?" } }) });
   const first = await start("run-1", "What is six times seven");
   assert.equal(first.metrics?.path, "agent", `never served unchecked: ${JSON.stringify(first.metrics)}`);
   assert.deepEqual(await replays(), [], "no replay run");
   const [record, ...more] = await promotionsOf(server.learning, "agent-1");
   assert.deepEqual(more, []);
   assert.deepEqual({ decided: record.decided, digest: record.digest, n: record.check.n, stopped: record.check.stopped, attempt: record.check.attempt }, { decided: "hold", digest: DIGEST, n: 0, stopped: true, attempt: 1 });
-  assert.equal(record.reason, "nothing to check it on: the agent has no completed run of its own to check it against. It is not promoted, and it stops: nothing compiles again until a correction or compile_after new runs of the agent's own restart it");
+  assert.equal(record.reason, "nothing to check it on: none of the agent's last 6 completed runs has an input it takes. It is not promoted, and it stops: nothing compiles again until a correction or compile_after new runs of the agent's own restart it");
   const second = await start("run-2", "What is seven times six");
   assert.equal(second.metrics?.path, "agent", JSON.stringify(second.metrics));
   assert.deepEqual(await promotionsOf(server.learning, "agent-1"), [record], "stopped: no check starts again, nothing is promoted");
@@ -551,7 +551,7 @@ async function landRevision(w, runId, flow, seed) {
  *  is checked on the agent's six earlier runs. */
 async function championWorld(t, opts = {}) {
   const w = await world(t, opts);
-  await recordPromotion(w.server.learning, "agent-1", { workflow: "answer", digest: DIGEST, at: new Date().toISOString(), decided: "promote", reason: "promoted", commit: w.seed }, (was) => was === undefined);
+  await recordPromotion(w.server.learning, "agent-1", { workflow: "answer", digest: DIGEST, at: new Date().toISOString(), decided: "promote", agent_digest: await currentDigest(w.server, "agent-1"), reason: "promoted", commit: w.seed }, (was) => was === undefined);
   const served = await w.start("run-1", "What is six times seven");
   assert.deepEqual([served.metrics?.path, served.metrics?.workflow_digest], ["workflow", DIGEST], "the champion serves");
   await landRevision(w, "compile-1", revisedFlow, w.seed);
@@ -732,7 +732,7 @@ test("a run pinned to an older revision, launched after the newest one's check s
 test("a revision that adds a required input field leaves its champion serving the inputs the champion takes", { timeout: 180_000 }, async (t) => {
   const w = await world(t, { prior: 0 });
   const { server, start, seed } = w;
-  await recordPromotion(server.learning, "agent-1", { workflow: "answer", digest: DIGEST, at: new Date().toISOString(), decided: "promote", reason: "promoted", commit: seed }, (was) => was === undefined);
+  await recordPromotion(server.learning, "agent-1", { workflow: "answer", digest: DIGEST, at: new Date().toISOString(), decided: "promote", agent_digest: await currentDigest(server, "agent-1"), reason: "promoted", commit: seed }, (was) => was === undefined);
   // The revision asks for a locale too: a run with a question alone does not fit it, and does fit the champion.
   const wide = { ...answerFlow, schemas: { ...answerFlow.schemas, In: { type: "object", required: ["question", "locale"], properties: { question: { type: "string" }, locale: { type: "string" } } } } };
   await landRevision(w, "compile-1", wide, seed);
@@ -743,7 +743,7 @@ test("a revision that adds a required input field leaves its champion serving th
 test("a held revision whose input the champion does not take: the agent takes the run, and its learned_workflow tool runs the champion, never the held revision", { timeout: 180_000 }, async (t) => {
   const w = await world(t, { prior: 0 });
   const { server, gw, logs, seed, dir, ended, launchOf } = w;
-  await recordPromotion(server.learning, "agent-1", { workflow: "answer", digest: DIGEST, at: new Date().toISOString(), decided: "promote", reason: "promoted", commit: seed }, (was) => was === undefined);
+  await recordPromotion(server.learning, "agent-1", { workflow: "answer", digest: DIGEST, at: new Date().toISOString(), decided: "promote", agent_digest: await currentDigest(server, "agent-1"), reason: "promoted", commit: seed }, (was) => was === undefined);
   // The revision on the folder's main takes a `query` where the champion takes a `question`; its check held it.
   const renamed = { ...answerFlow, schemas: { ...answerFlow.schemas, In: { type: "object", required: ["query"], properties: { query: { type: "string" } } } } };
   await landRevision(w, "compile-1", renamed, seed);

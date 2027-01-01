@@ -15,7 +15,8 @@ import { learningOf } from "../dist/learn/rows.js";
 import { settleAudits } from "../dist/runner/audit.js";
 import { launchBody } from "../dist/run-launch.js";
 import { ended, learningAt, learningText, putLearning, started } from "./learn-support.mjs";
-import { putPromotions } from "./learned-workflow-seed-support.mjs";
+import { sdkDigest } from "../dist/learn/promote.js";
+import { currentDigest, putChecked as putPromotions } from "./learned-workflow-seed-support.mjs";
 import { until } from "./runner-support.mjs";
 import { storeOn } from "./store-helpers.mjs";
 import { atTestEnd, dropSchema, freshSchema, PG_URL, raw } from "./store-target.mjs";
@@ -419,7 +420,7 @@ test("a purge of the champion's run leaves the version before it, and the earlie
   // A revision `later` promotes after the purge is the champion over v1.
   const v3 = answerAt("in tens");
   const promoted = await learned(store, "crowned", (learning) => learningCommit(learning, { runId: later, reason: "It revised answer.", files: filesOf("in tens") }));
-  await store.learning.addRecord("crowned", "promotion", { runId: null, workflow: "answer", digest: digestOf(v3[path]), data: recordOf("answer", digestOf(v3[path]), "promote", promoted) });
+  await store.learning.addRecord("crowned", "promotion", { runId: null, workflow: "answer", digest: digestOf(v3[path]), data: recordOf("answer", digestOf(v3[path]), "promote", promoted, { agent_digest: await currentDigest(store, "crowned") }) });
   assert.deepEqual(await reads("What is six times six?"), { holds: false, champion: promoted, served: digestOf(v3[path]) }, "a revision promoted after the purge is the champion and serves, not v1");
 });
 
@@ -664,7 +665,7 @@ test("an SDK start sent again never answers a workflow a purged run wrote: its r
   await endedRuns(api, store, id, [writer, "sdk-other"], false);
   const merge = await learned(store, id, (learning) => learningCommit(learning, { runId: writer, reason: "It learned status.", files: [{ path: "workflows/status/workflow.json", text: v1 }, { path: "workflows/status/README.md", text: "---\nname: status\ndescription: Read release status.\n---\n" }] }));
   const next = await learned(store, id, (learning) => learningCommit(learning, { runId: "sdk-other", reason: "It waits longer.", files: [{ path: "workflows/status/workflow.json", text: v2 }, { path: "workflows/status/README.md", text: "---\nname: status\ndescription: Read release status.\n---\n" }] }));
-  await putPromotions(store, id, [recordOf("status", digestOf(v1), "promote", merge), recordOf("status", digestOf(v2), "hold", next)]);
+  await putPromotions(store, id, [recordOf("status", digestOf(v1), "promote", merge), recordOf("status", digestOf(v2), "hold", next)], body);
   const start = async (key) => {
     const res = await api("POST", `/agents/${id}/sdk-runs`, body, { "Idempotency-Key": key });
     return res.status === 201 ? { status: 201, workflows: res.body.learning.workflows.map(({ workflow }) => digestOf(workflow)) } : { status: res.status, code: res.body?.error?.code, run: res.body?.error?.details?.run_id };
@@ -693,7 +694,7 @@ test("an SDK start whose champion's writer is purged between its text read and i
   const readme = { path: "workflows/status/README.md", text: "---\nname: status\ndescription: Read release status.\n---\n" };
   const merge = await learned(store, id, (learning) => learningCommit(learning, { runId: writer, reason: "It learned status.", files: [{ path: "workflows/status/workflow.json", text: v1 }, readme] }));
   const next = await learned(store, id, (learning) => learningCommit(learning, { runId: "sdk-racing-other", reason: "It waits longer.", files: [{ path: "workflows/status/workflow.json", text: v2 }, readme] }));
-  await putPromotions(store, id, [recordOf("status", digestOf(v1), "promote", merge), recordOf("status", digestOf(v2), "hold", next)]);
+  await putPromotions(store, id, [recordOf("status", digestOf(v1), "promote", merge), recordOf("status", digestOf(v2), "hold", next)], body);
   // The purge lands right after the selection's first read at the champion's save: its text read, its writer not yet.
   // SdkRuns over this store, whose itemsAt purges the writer at that read (the start's selection, as the route calls it).
   const { SdkRuns } = await import("../dist/sdk/runs.js");
@@ -708,7 +709,7 @@ test("an SDK start whose champion's writer is purged between its text read and i
     return at;
   } } });
   const sdk = new SdkRuns(Object.create(store, { learning: { value: learning } }), data, "sdk-secret");
-  const selected = await sdk.selectedWorkflows(id, next, sdkWorkflowManifest([tool], undefined));
+  const selected = await sdk.selectedWorkflows(id, next, sdkWorkflowManifest([tool], undefined), sdkDigest(body));
   assert.ok(purged, "the purge ran inside the selection's reads");
   const delivered = selected.workflows.map((flow) => [digestOf(typeof flow.workflow === "string" ? flow.workflow : JSON.stringify(flow.workflow)), selected.writers.get(flow) ?? null]);
   assert.deepEqual(delivered.filter(([digest]) => digest === digestOf(v1)), [], `the purged run's v1 is not delivered, as no run's or any: ${JSON.stringify(delivered)}`);
@@ -727,7 +728,7 @@ test("an SDK start whose selection sees a normal save land during every read is 
   await endedRuns(api, store, id, ["busy-writer"], false);
   const readme = { path: "workflows/status/README.md", text: "---\nname: status\ndescription: Read release status.\n---\n" };
   const merge = await learned(store, id, (learning) => learningCommit(learning, { runId: "busy-writer", reason: "It learned status.", files: [{ path: "workflows/status/workflow.json", text: v1 }, readme] }));
-  await putPromotions(store, id, [recordOf("status", digestOf(v1), "promote", merge)]);
+  await putPromotions(store, id, [recordOf("status", digestOf(v1), "promote", merge)], body);
   const { SdkRuns } = await import("../dist/sdk/runs.js");
   const { sdkWorkflowManifest } = await import("../dist/sdk/workflows.js");
   let saves = 0;
@@ -738,7 +739,7 @@ test("an SDK start whose selection sees a normal save land during every read is 
     return at;
   } } });
   const sdk = new SdkRuns(Object.create(store, { learning: { value: learning } }), data, "sdk-secret");
-  const selected = await sdk.selectedWorkflows(id, merge, sdkWorkflowManifest([tool], undefined));
+  const selected = await sdk.selectedWorkflows(id, merge, sdkWorkflowManifest([tool], undefined), sdkDigest(body));
   assert.ok(saves > 0, "a save landed during the selection");
   assert.deepEqual(selected.workflows.map((flow) => digestOf(typeof flow.workflow === "string" ? flow.workflow : JSON.stringify(flow.workflow))), [digestOf(v1)], "the start is given the champion");
 });
@@ -832,7 +833,7 @@ test("a DELETE of a run empties every SDK run's inbox of the workflow text it wr
     await endedRuns(api, store, id, [writer], false);
     const text = JSON.stringify(flowOf(5, label));
     const merge = await learned(store, id, (learning) => learningCommit(learning, { runId: writer, reason: "It learned status.", files: [{ path: "workflows/status/workflow.json", text }, readme] }));
-    await putPromotions(store, id, [recordOf("status", digestOf(text), "promote", merge)]);
+    await putPromotions(store, id, [recordOf("status", digestOf(text), "promote", merge)], body);
   };
   const inboxes = async () => JSON.stringify((await store.settings.all({ prefix: "sdk-run:" })).map((row) => row.value));
   await promoted("inbox-writer", "INBOXWORD");
@@ -880,7 +881,7 @@ test("an SDK start names every run whose file it delivers: a DELETE of the run t
   const readme = { path: "workflows/status/README.md", text: "---\nname: status\ndescription: Read release status, READMEWORD.\n---\n" };
   await learned(store, id, (learning) => learningCommit(learning, { runId: "readme-writer", reason: "It learned status.", files: [{ path: "workflows/status/workflow.json", text: v1 }, readme] }));
   const merge = await learned(store, id, (learning) => learningCommit(learning, { runId: "json-writer", reason: "It waits longer.", files: [{ path: "workflows/status/workflow.json", text: v2 }, readme] }));
-  await putPromotions(store, id, [recordOf("status", digestOf(v2), "promote", merge)]);
+  await putPromotions(store, id, [recordOf("status", digestOf(v2), "promote", merge)], body);
   const inboxes = async () => JSON.stringify((await store.settings.all({ prefix: "sdk-run:" })).map((row) => row.value));
   const pinned = await api("POST", `/agents/${id}/sdk-runs`, body, { "Idempotency-Key": "pinned" });
   assert.equal(pinned.status, 201, JSON.stringify(pinned.body));
@@ -908,7 +909,7 @@ test("an SDK start pinned before learning rows (its inbox names no writers) neve
   assert.equal((await api("POST", `/agents/${id}/sdk-runs`, body, { "Idempotency-Key": "first" })).status, 201);
   await endedRuns(api, store, id, ["legacy-writer", "bystander"], false);
   const merge = await learned(store, id, (learning) => learningCommit(learning, { runId: "legacy-writer", reason: "It learned status.", files: [{ path: "workflows/status/workflow.json", text: flow }, { path: "workflows/status/README.md", text: "---\nname: status\ndescription: Read release status.\n---\n" }] }));
-  await putPromotions(store, id, [recordOf("status", digestOf(flow), "promote", merge)]);
+  await putPromotions(store, id, [recordOf("status", digestOf(flow), "promote", merge)], body);
   const inboxes = async () => JSON.stringify((await store.settings.all({ prefix: "sdk-run:" })).map((row) => row.value));
   const pinned = await api("POST", `/agents/${id}/sdk-runs`, body, { "Idempotency-Key": "pinned" });
   assert.equal(pinned.status, 201, JSON.stringify(pinned.body));

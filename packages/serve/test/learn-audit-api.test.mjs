@@ -16,7 +16,7 @@ import { putLearning } from "./learn-support.mjs";
 import { schemaProblems } from "./schema-support.mjs";
 import { agent, follow, serve, withEnv } from "./support.mjs";
 import { outboxOf, PRIVATE_OK, receiver } from "./webhook-support.mjs";
-import { putPromotions } from "./learned-workflow-seed-support.mjs";
+import { currentDigest, putPromotions } from "./learned-workflow-seed-support.mjs";
 
 /** The faux model at $100 per million output tokens, 400 a request: every model request costs $0.04. */
 const PRICED = new URL("./fixtures/faux-workflow-priced.mjs", import.meta.url).pathname;
@@ -54,7 +54,7 @@ async function world(t, learning, tools = [], options = {}) {
   assert.equal((await api("POST", "/agents", agent("source", { learning, tools }))).status, 201);
   const files = { "workflows/answer/workflow.json": TEXT, "workflows/answer/README.md": "---\nname: answer\ndescription: Answers a question as a number; use when the person asks for the answer\n---\n" };
   const main = await putLearning(store, "source", files);
-  await putPromotions(store, "source", [{ workflow: "answer", digest: DIGEST, at: new Date().toISOString(), decided: "promote", reason: "checked: promoted", check: { compile_after: 5, agree_min: 0.8, alone_min: 0.7, attempt: 1, n: 5, agreed: 5, alone: 5, of: [] }, commit: main }]);
+  await putPromotions(store, "source", [{ workflow: "answer", digest: DIGEST, agent_digest: await currentDigest(store, "source"), at: new Date().toISOString(), decided: "promote", reason: "checked: promoted", check: { compile_after: 5, agree_min: 0.8, alone_min: 0.7, attempt: 1, n: 5, agreed: 5, alone: 5, of: [] }, commit: main }]);
   const doc = await (await fetch(`${baseUrl}/openapi.json`)).json();
   const meets = (path, value, method = "get", status = "200") => assert.deepEqual(schemaProblems(doc, doc.paths[path][method].responses[status].content["application/json"].schema, value), [], `${path}: ${JSON.stringify(value)}`);
   /** Starts a run of `input` that learns nothing new (`use`) and follows it to its end. */
@@ -244,4 +244,19 @@ test("(w) a shadow run sends no webhook of any kind and is in no run list: the h
     const ids = (await api("GET", path)).body.runs.map((one) => one.run_id);
     assert.ok(ids.includes(served) && !ids.includes(shadow.id), `${path}: ${JSON.stringify(ids)}`);
   }
+});
+
+test("both learning reads show checking until the changed instructions pass a check", async t => {
+  const { api, store, main } = await world(t, { serve_after: 2 });
+  const expect = async (state, digest) => {
+    const line = (await api("GET", "/agents/source/learning/promotions")).body.serving[0];
+    const flow = (await api("GET", "/agents/source/learning")).body.workflows[0];
+    assert.deepEqual([line.state, line.digest, line.champion?.digest ?? null, flow.status], [state, digest, digest, state]);
+  };
+  await expect("serving", DIGEST);
+  await store.agents.addRevision({ agentId: "source", id: "changed", kind: "agentic", body: { instructions: "Explain.", learning: { serve_after: 2 } } });
+  await expect("checking", null);
+  await putPromotions(store, "source", [{ workflow: "answer", digest: DIGEST, agent_digest: await currentDigest(store, "source"),
+    at: new Date().toISOString(), decided: "promote", reason: "Checked.", commit: main }]);
+  await expect("serving", DIGEST);
 });

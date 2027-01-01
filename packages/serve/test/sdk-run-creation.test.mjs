@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { test } from "node:test";
 import { learningCommit } from "../dist/learn/commit.js";
-import { promotionsOf } from "../dist/learn/promote.js";
+import { promotionsOf, sdkDigest } from "../dist/learn/promote.js";
 import { learningOf } from "../dist/learn/rows.js";
 import { seedAt } from "../dist/learning.js";
 import { SdkRuns } from "../dist/sdk/runs.js";
@@ -95,7 +95,7 @@ test("an SDK start refuses a selected workflow whose writer is purged before the
   const { store, start, agentId, writer, workflow, saved, request, deps } = await workflowFixture(t);
   await putPromotions(store, agentId, [{
     workflow: "status", digest: createHash("sha256").update(workflow).digest("hex").slice(0, 16),
-    at: new Date().toISOString(), decided: "promote", reason: "Checked the status workflow.", commit: saved.commit,
+    at: new Date().toISOString(), decided: "promote", agent_digest: sdkDigest(request), reason: "Checked the status workflow.", commit: saved.commit,
   }]);
   const intact = await start(request, undefined, deps);
   assert.deepEqual((await store.settings.get(inboxKey(intact.run_id))).learning_writers, [writer]);

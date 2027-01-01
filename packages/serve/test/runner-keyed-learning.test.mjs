@@ -27,7 +27,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { startFauxGateway } from "./fixtures/faux-gateway.mjs";
-import { landWorkflows, putPromotions, startAt } from "./learned-workflow-seed-support.mjs";
+import { currentDigest, landWorkflows, putPromotions, startAt } from "./learned-workflow-seed-support.mjs";
 import { runsOfLoops } from "./runner-support.mjs";
 import { storeBytes } from "./support.mjs";
 
@@ -130,7 +130,7 @@ async function holdingFront(t, origin, held) {
  *  store the runner is handed, made of its own (a spy, a fault). `restart(clock)` kills the runner (a crash: it writes nothing more, its
  *  claims lapse at their lease) and starts another on the same store, `clock` its learning clock; the killed runner's
  *  loops are stopped at the test's end, as its process's death would have stopped them, and each must have ended. */
-async function world(t, { learning = true, prior = 0, promoted = false, hold, learningClock, usage, pollMs, lease, call, wrap, priced } = {}) {
+async function world(t, { learning = { serve_after: 6 }, prior = 0, promoted = false, hold, learningClock, usage, pollMs, lease, call, wrap, priced } = {}) {
   const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "runner-keyed-learning-"));
   const server = await openSqliteStore({ dataDir: dir, role: "server" });
   const store = await openSqliteStore({ dataDir: dir, role: "runner" });
@@ -223,7 +223,7 @@ async function world(t, { learning = true, prior = 0, promoted = false, hold, le
     await ended(`prior-${i}`);
   }
   const seed = await landWorkflows(dir, "agent-1", FLOWS);
-  if (promoted) await putPromotions(server, "agent-1", [{ workflow: "answer", digest: DIGEST, at: new Date().toISOString(), decided: "promote", reason: "checked: promoted", check: { compile_after: 5, agree_min: 0.8, alone_min: 0.7, attempt: 1, n: 5, agreed: 5, alone: 5, of: [] }, commit: seed }]);
+  if (promoted) await putPromotions(server, "agent-1", [{ workflow: "answer", digest: DIGEST, at: new Date().toISOString(), decided: "promote", agent_digest: await currentDigest(server, "agent-1"), reason: "checked: promoted", check: { compile_after: 5, agree_min: 0.8, alone_min: 0.7, attempt: 1, n: 5, agreed: 5, alone: 5, of: [] }, commit: seed }]);
   /** Makes run `id` on `question`, handed the run key RUN_KEY bound to the gateway's origin and capped at `capUsd`, at the
    *  agent's newest learning save now, as the server's start makes it. */
   const keyed = async (id, question, capUsd) => server.runs.create({ id, agentId: "agent-1", revisionId: "rev-1" }, {

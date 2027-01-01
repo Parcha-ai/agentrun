@@ -23,7 +23,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { startFauxGateway } from "./fixtures/faux-gateway.mjs";
-import { landWorkflows, putPromotions, readmeOf, startAt } from "./learned-workflow-seed-support.mjs";
+import { currentDigest, landWorkflows, putPromotions, readmeOf, startAt } from "./learned-workflow-seed-support.mjs";
 import { hookServer } from "./trigger-support.mjs";
 import { CORRECTED_HOLD } from "../dist/runner/promotion.js";
 import { runLearningEnd } from "../dist/store-reads/learning.js";
@@ -109,7 +109,7 @@ const until = async (done, what, ms = 60_000) => {
  *  that passes the checks. `env`: the runner's environment (a secret-named value in it is one the run refuses). `hook`: a
  *  launch hook's host (trigger-support.mjs hookServer) that judges what the agent learned, as an API-only server's does:
  *  its row, and the server's relay to it. `wait`: what a model request waits for before it is answered. */
-async function world(t, { learning, prior = 0, flows = [{ name: "answer", description: "Answers a question as a number", workflow: FIRST }], submit, landsRevision = false, revision, env = {}, draftName, childRuns = false, hook, wait } = {}) {
+async function world(t, { learning, tools = ["read"], prior = 0, flows = [{ name: "answer", description: "Answers a question as a number", workflow: FIRST }], submit, landsRevision = false, revision, env = {}, draftName, childRuns = false, hook, wait } = {}) {
   const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "learn-promote-once-"));
   const server = await openSqliteStore({ dataDir: dir, role: "server" });
   const store = await openSqliteStore({ dataDir: dir, role: "runner" });
@@ -128,7 +128,7 @@ async function world(t, { learning, prior = 0, flows = [{ name: "answer", descri
     await server.close().catch(() => {});
     rmSync(dir, { recursive: true, force: true });
   });
-  await server.agents.create({ id: "agent-1", name: "Learns" }, { id: "rev-1", kind: "agentic", body: { instructions: "Answer.", tools: ["read"], learning } });
+  await server.agents.create({ id: "agent-1", name: "Learns" }, { id: "rev-1", kind: "agentic", body: { instructions: "Answer.", tools, learning } });
   if (hook) {
     await server.settings.put(LEARNING_JUDGE_KEY, { v: 1, judged: true, relay: true });
     relay = startLearningRelay({ settings: server.settings, hook: { url: hook.url, secret: mintSecret() } });
@@ -459,7 +459,7 @@ for (const [name, champion, heldText, refusing, keeping] of HELD_CASES) for (con
   if (champion) {
     // Promoted at the save that landed it (the record's commit, where its champion's text is read), then main revised.
     const landed = (await w.server.learning.seed("agent-1")).save.id;
-    await recordPromotion(w.server.learning, "agent-1", { workflow: "answer", digest: DIGEST, commit: landed, at: at(), decided: "promote", reason: "promoted", check: { ...bar, attempt: 1, n: 5, alone: 5, agreed: 5 } }, () => true);
+    await recordPromotion(w.server.learning, "agent-1", { workflow: "answer", digest: DIGEST, commit: landed, at: at(), decided: "promote", agent_digest: await currentDigest(w.server, "agent-1"), reason: "promoted", check: { ...bar, attempt: 1, n: 5, alone: 5, agreed: 5 } }, () => true);
     await landRevision(w.server, answerFlow(REVISED), "land-revision");
   }
   await recordPromotion(w.server.learning, "agent-1", { workflow: "answer", digest: champion ? DIGEST_2 : DIGEST, at: at(), decided: "hold", reason: "held", check: { ...bar, attempt: 1, n: 5, alone: 4, agreed: 2 } }, () => true);
@@ -1010,3 +1010,18 @@ test("AQ-20: a correction saved after the promotion but stamped 300 ms before it
   const third = await w.start("run-3", "What is two times twenty-one");
   assert.equal(third.metrics?.path, "agent", JSON.stringify(third.metrics));
 });
+
+for (const stopped of [false, true]) {
+  test(`A draft is asked for only where its check can pass (${stopped ? "restart" : "revision"}).`, async t => {
+    const w = await world(t, { learning: { serve_after: 1 }, tools: ["email_send"] });
+    const check = { compile_after: 1, agree_min: 0.8, alone_min: 0.7, attempt: stopped ? 2 : 1, stopped, n: 1, agreed: 0, alone: 1 };
+    await recordPromotion(w.server.learning, "agent-1", { workflow: "answer", digest: DIGEST, at: new Date(0).toISOString(), reason: "Held.", decided: "hold", check }, () => true);
+    for (const id of ["first", "second"]) {
+      const run = await w.start(id, "What is six times seven");
+      assert.equal(run.state, "ended");
+      assert.deepEqual(w.asks.get(id), []);
+      assert.deepEqual((await w.server.learning.proposal(id)).proposal.compile, { outcome: "not_due", reason: "no_action" });
+    }
+    assert.deepEqual(await decisions(w.server), [[DIGEST, "hold"]]);
+  });
+}

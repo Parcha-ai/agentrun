@@ -168,6 +168,8 @@ export function heldNamesOf(records: readonly PromotionRecord[]): Set<string> {
   return new Set([...new Set(records.map(({ workflow }) => workflow))].filter((name) => {
     const champion = championOf(records, name)?.digest;
     const newest = records.findLast((one) => one.workflow === name && one.digest !== champion && !one.step_down);
+    // No native turn was reserved. A revise cannot change the source calls the shadow cannot verify.
+    if (newest?.via === "sdk" && !newest.replay_id) return false;
     return newest?.decided === "hold" && !newest.check?.stopped && !newest.audit?.stopped;
   }));
 }
@@ -242,22 +244,22 @@ export const draftAnswered = (metrics: unknown): boolean => {
 
 /** The first page of the agent's runs lastRunsOf reads; each page after it is OWN_PAGE_GROWTH times the one before,
  *  until it holds `n` of the runs it keeps or the agent has no more. */
-const OWN_PAGE_MIN = 200;
+export const ownPageSize = (n: number) => Math.max(200, 3 * n);
 const OWN_PAGE_GROWTH = 4;
 
 /** The agent's newest `n` runs that `keep` keeps (of those the store lists by `listed`: e.g. only ended, not archived,
  *  or only one caller's, run-caller.ts), newest first, picked before anything else limits them: runs it does not keep,
  *  however many, never push them out of the read (it reads more of the agent's runs until it has `n`, or there are no
- *  more). Only runs on no named disk: a run on one learns nothing (learn/learning-of.ts), so learning never reads it. */
-export async function lastRunsOf(store: Pick<Store, "runs">, agentId: string, n: number, keep: (row: RunRow) => boolean, listed: { readonly state?: "ended"; readonly archived?: false; readonly caller?: string } = {}, read?: (row: RunRow) => Promise<boolean>): Promise<RunRow[]> {
+ *  more). A recheck at a start stops after the first page (firstPageOnly). Only runs on no named disk: a run on one learns nothing (learn/learning-of.ts), so learning never reads it. */
+export async function lastRunsOf(store: Pick<Store, "runs">, agentId: string, n: number, keep: (row: RunRow) => boolean, { firstPageOnly, ...listed }: { readonly state?: "ended"; readonly archived?: false; readonly caller?: string; readonly firstPageOnly?: boolean } = {}, read?: (row: RunRow) => Promise<boolean>, exhausted?: () => boolean): Promise<RunRow[]> {
   // `read`: a second test that reads the store, asked only of a row `keep` kept, in order, until `n` are found, and once
   // a row however many pages are read.
   const asked = new Map<string, Promise<boolean>>();
-  for (let limit = Math.max(OWN_PAGE_MIN, 3 * n); ; limit *= OWN_PAGE_GROWTH) {
+  for (let limit = ownPageSize(n); ; limit *= OWN_PAGE_GROWTH) {
     const page = await store.runs.list({ agentId, disk: null, ...listed, limit });
     const found: RunRow[] = [];
     for (const row of page) {
-      if (found.length >= n) break;
+      if (found.length >= n || exhausted?.()) return found;
       if (!keep(row)) continue;
       if (read) {
         let kept = asked.get(row.id);
@@ -266,7 +268,7 @@ export async function lastRunsOf(store: Pick<Store, "runs">, agentId: string, n:
       }
       found.push(row);
     }
-    if (found.length >= n || page.length < limit) return found;
+    if (firstPageOnly || exhausted?.() || found.length >= n || page.length < limit) return found;
   }
 }
 
@@ -606,6 +608,8 @@ export function compilePrompt(ask: CompileAsk): string {
       ];
   return [
     ...why,
+    "When you answer, make every call that acts on the user's behalf, with the same arguments and as many times as the job requires. Never leave one out.",
+    "Look again with each tool the agent used to gather information. Never answer from what earlier runs found.",
     ...(sdk ? [SDK_WORKFLOW_SELECTION, SDK_WORKFLOW_APPLICABILITY] : []),
     "Use no tool in this turn.",
     "",

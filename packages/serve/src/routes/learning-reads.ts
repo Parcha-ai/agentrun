@@ -18,11 +18,16 @@ import { type Place, resolvePlace } from "../place.js";
 import type { servedRunDiff, servedRunLearning } from "../run-learning-served.js";
 import { noServerKeyFor } from "../run-model-key.js";
 import { notAuditableOf } from "../runner/audit.js";
-import { askReplay, checkWaitsOf, type ReplayAsk, ReplayRefused, replayView } from "../runner/promotion.js";
+import { askReplay, checkDefinition, checkWaitsOf, type ReplayAsk, ReplayRefused, replayView } from "../runner/promotion.js";
 import { sdkOf } from "../sdk/runs.js";
 import { agentCostOverStore, agentLearningOverStore, costStopOverStore } from "../store-reads/learning.js";
 import type { AgenticBody, Store } from "../store/index.js";
 import { type Json, unknownFields } from "../validate.js";
+
+async function managedDigest(store: Store, { agent, revision }: AgentEntry) {
+  const body = revision?.body as AgenticBody | undefined;
+  return revision?.kind === "agentic" && body && !sdkOf(body) && !nativeOf(body) && !body.cli_learning ? (await checkDefinition(store, agent.id, revision)).matching : undefined;
+}
 
 interface LearningReadDeps {
   readonly store: Store;
@@ -71,8 +76,9 @@ export function learningReadRoutes({
     const body = entry.revision?.body as AgenticBody | undefined;
     const modelEnv = !body || sdkOf(body) || nativeOf(body) ? getEnv() : envAtPlace(getEnv(), resolvePlace(body.place as Place | undefined, await fallbackPlace(entry.revision!.kind === "workflow" ? "workflow" : "agentic", body.tools ?? [])));
     // A workflow whose check waits for more of the agent's runs says how many more (promotion.ts checkWaitsOf).
-    const waits = await checkWaitsOf({ store, agentId: id, shown: () => learningShown(id) }, records);
-    return send(res, 200, { ...await agentLearning(store, id, await learningShown(id), counts, impact, (workflow) => servingStateOf(records, workflow, costStop), (workflow) => waits.get(workflow)), learning_model: await learningModelOf(modelEnv, entry.revision) });
+    const expected = await managedDigest(store, entry);
+    const waits = await checkWaitsOf({ store, expected, revision: entry.revision, agentId: id, shown: () => learningShown(id) }, records);
+    return send(res, 200, { ...await agentLearning(store, id, await learningShown(id), counts, impact, (workflow) => servingStateOf(records, workflow, costStop, expected), (workflow) => waits.get(workflow)), learning_model: await learningModelOf(modelEnv, entry.revision) });
   }
 
   async function listLearningPromotions(res: ServerResponse, id: string) {
@@ -83,13 +89,14 @@ export function learningReadRoutes({
     // numbers and its audit line (learn/audit.ts servingLinesOf), at the agent's numbers.
     const records = await promotionsOf(store.learning, id);
     const shown = await learningShown(id);
-    const shownRead = promotionsShown(records, shown);
+    const expected = await managedDigest(store, entry);
+    const shownRead = promotionsShown(records, shown, expected);
     // A ledger that can't be read now leaves each audit line at no rows, never the read refused.
     // The audit numbers its agent-level readers take (agent-run-learning.ts): the newer of its newest asking run's and its revision's.
     const loop = auditLoopOf(await learningOfAgentNow(store, id, entry.revision));
     // Each one's state with the money rule's decision a run's launch reads (costStopOverStore): a champion it stopped
     // running first reads `stopped`.
-    const lines = servingLinesOf(records, await auditsOfAgent(id).catch(() => []), loop, await costStopOverStore(store, id));
+    const lines = servingLinesOf(records, await auditsOfAgent(id).catch(() => []), loop, await costStopOverStore(store, id), expected);
     // Why its runs are never audited, when the agent can call a tool that writes (learn/audit.ts auditWriterOf, the
     // rule startAudit reads); and how many of the serving revision's runs a trigger started (never audited).
     const writer = auditWriterOf(entry.revision ?? undefined);
@@ -109,7 +116,7 @@ export function learningReadRoutes({
       }
       return shownDeep({ digest, commit: read?.commit ?? null, nodes: doc === undefined ? null : workflowNodesOf(doc), check: record?.check ?? null }, shown);
     };
-    const serving = await Promise.all(servingOf(records).map(async (one, i) => ({
+    const serving = await Promise.all(servingOf(records, expected).map(async (one, i) => ({
       ...shownRead.serving[i]!, ...lines[i]!, audits_off: auditsOff,
       not_auditable: one.digest === null ? 0 : await notAuditableOf(store, id, one.workflow, one.digest, loop).catch(() => 0),
       champion: one.digest === null ? null : await championRead(one.workflow, one.digest),

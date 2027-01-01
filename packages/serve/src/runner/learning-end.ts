@@ -38,7 +38,7 @@ import { missingDraftFiles, repickSiteOf } from "../learn/check.js";
 import { repickLabelOf, repickRewrite } from "../learn/repick.js";
 import { holdsSave, learningOf, type LearningRead, readAt, readLearning, readOf, runMergeOf } from "../learn/rows.js";
 import { completedRun, learnedRuns, type CompileAsk, compileStoppedOf, CORRECTED_SAVES, lastOwnRuns, STOP_RESTARTS, stoppedRecord, stopsOf, sinceReset, type CompileTrace, compileDue, compilePrompt, compileReference, COMPILE_TRACES, DRAFT_FAILED, draftFailedOf, type DraftChecked, type DraftRepick, type HeldAsk, heldNamesOf, newCompileAttempt } from "../learn/compile.js";
-import { heldOnGiveBacks, reviseAttemptOf, sdkInputText, servingChoiceOf } from "./promotion.js";
+import { hasDraftEvidence, heldOnGiveBacks, reviseAttemptOf, sdkInputText, servingChoiceOf } from "./promotion.js";
 import { draftAfterOf, draftsEarly, loopOf, repickOf, runLearningOf } from "../learning-setting.js";
 import { CORRECTIONS_FILE } from "../learn/corrections.js";
 import { CHECK_TEXT_MAX, type PromotionRecord, promotionOf, promotionsOf, recordPromotion, resetAtOf } from "../learn/promote.js";
@@ -54,7 +54,7 @@ import type { RunPath } from "../learning-cost.js";
 import { type CorrectionApplies, said, seedStopped } from "../learning-words.js";
 import { learningStartOf, readLaunchBody, type RunLaunch, seedFailed } from "../run-launch.js";
 import type { SignInReader } from "../run-view.js";
-import { type AlsoRow, type Command, FINAL_STATES, type LearningProposal, type McpServerRow, type Store } from "../store/store.js";
+import { type AlsoRow, type Command, FINAL_STATES, type LearningProposal, type McpServerRow, type RevisionRow, type Store } from "../store/store.js";
 import type { RateOf } from "@parcha/agentrun-kernel";
 import { rateOfLimits } from "../run-limits.js";
 import { turnRate, turnRatesOf } from "../turn-rates.js";
@@ -74,6 +74,7 @@ import { fits, sdkTakes, workflowDigest } from "./workflow-first.js";
 import { pendingFeedbackOf } from "./feedback-round.js";
 import type { EndOfRunTurn } from "./loop-contract.js";
 import { type Committed, createReflectHook, type DraftCommit } from "./reflect-hook.js";
+import { pinSdkSources, sdkTraceRuns, type SdkCompile } from "../sdk/sources.js";
 import { sdkDraftTools, type SdkWorkflowTool } from "../sdk/workflows.js";
 import { runnerSecrets } from "./redact.js";
 import { mcpNameOf } from "../tool-names.js";
@@ -85,6 +86,7 @@ import { revisionWithheld, withheldWorkflowsOf } from "./learning-served.js";
  *  a correction is refused for), and what the run was handed (its claim's keys, its sign-in's pointers through
  *  `signIns`), which it never learns. */
 export interface LearningEndDeps {
+  readonly sdkCompile?: SdkCompile;
   readonly store: Store;
   readonly data: string;
   readonly env?: NodeJS.ProcessEnv;
@@ -1184,6 +1186,11 @@ export async function compileAskOf(deps: LearningEndDeps, input: { runId: string
   let read: { workflows: number; current?: string; description?: string; held?: PromotionRecord; main?: string };
   // Whether the held workflow a revise would be asked of was withheld by a claim's host (`withheld`).
   let withheldAtClaim = false;
+  const sdk = input.sdkTask === undefined ? undefined : deps.sdkCompile;
+  const pinned = sdk && sdkTraceRuns(sdk);
+  if (input.sdkTask !== undefined && (sdk?.claim.runId !== input.runId || pinned === null))
+    return skip({ outcome: "errored", reason: "the original compile sources could not be read" });
+  const baseSave = sdk?.inbox.compile_base;
   try {
     const readFrom = async ({ view, text: textAt }: LearningRead) => {
       const workflows = (view?.workflows ?? []).filter(({ status }) => status === "active" || status === "pending");
@@ -1215,7 +1222,9 @@ export async function compileAskOf(deps: LearningEndDeps, input: { runId: string
     // turn is decided again as that merge read it (the save before it), and the replayed answer lands on the merge it
     // made (learn/commit.ts learningCommit: a round merges once), never a drop that leaves its save unrecorded.
     const own = await runMergeOf(learning, input.runId, input.round);
-    const before = own ? (own.parent ? await readAt(learning, own.parent) : readOf(undefined)) : undefined;
+    const before = baseSave ? await readAt(learning, baseSave)
+      : own ? (own.parent ? await readAt(learning, own.parent) : readOf(undefined)) : undefined;
+    if (baseSave && !before) return skip({ outcome: "errored", reason: "the original revision could not be read" });
     read = before ? await readFrom(before) : await readLearning(learning, readFrom);
   } catch (error) {
     return skip({ outcome: "errored", reason: `the agent's learning could not be read: ${error instanceof Error ? error.message : String(error)}` });
@@ -1269,15 +1278,27 @@ export async function compileAskOf(deps: LearningEndDeps, input: { runId: string
   if (!held && (stopped || !dueWith(read.workflows))) return sayLeftOut(), skip(hookWithheld || withheldAtClaim ? { outcome: "refused", reason: "hook_withheld" } : notDue(read.workflows));
   // Its input and its trace are in the ask: a run that holds a person's place is never compiled, nor read by another's (traceOf).
   if (await holdsPlace(deps.store, input.runId)) return sayLeftOut(), skip({ outcome: "not_due" });
+  const { tools, decisions, outputSchema, workflowAdapters, described: sdkCatalog, start } = await draftTools(deps, input.runId);
+  // SDK checks collect future native turns instead of replaying these runs.
+  if (!sdk && (!start || !await hasDraftEvidence(deps.store, start, {
+    agentId, runId: input.runId, caller, tools, window: compileAfter, ...(held ? { held: held.workflow } : {}),
+  }, records))) return sayLeftOut(), skip({ outcome: "not_due", reason: "no_action" });
   // An earlier run's trace is cut of each value it held (traceFrom); one that still holds a secret (a value in a call's
   // input spelled in JSON escapes, a shape the cut does not take) is left out whole.
-  const traces = (await Promise.all((await learnedRuns(deps.store, done, COMPILE_TRACES)).reverse().map((run) => traceOf(deps.store, run.id, input.refuse).catch(() => undefined)))).filter((one): one is CompileTrace => {
-    if (one === undefined) return false;
-    if (!holds(one)) return true;
-    leftOut.traces += 1;
-    return false;
-  });
-  const { tools, decisions, outputSchema, workflowAdapters, described: sdkCatalog } = await draftTools(deps, input.runId);
+  const recent = pinned ?? (await learnedRuns(deps.store, done, COMPILE_TRACES)).reverse().map(run => run.id);
+  const traceRuns: string[] = [];
+  const traces: CompileTrace[] = [];
+  const selected = await Promise.all(recent.map(id => traceOf(deps.store, id, input.refuse).catch(() => undefined)));
+  for (const [index, trace] of selected.entries()) {
+    if (!trace) {
+      if (sdk) return skip({ outcome: "errored", reason: "a compile trace could not be read" });
+      continue;
+    }
+    if (holds(trace)) { leftOut.traces += 1; continue; }
+    traceRuns.push(recent[index]!);
+    traces.push(trace);
+  }
+  if (pinned && traces.length !== pinned.length) return skip({ outcome: "errored", reason: "the original compile traces could not be read" });
   const allowed = draftDecisionProviders(decisions);
   const judges = workflowAdapters !== undefined ? workflowAdapters.includes("runJudge") : allowed.length > 0;
   const described = sdkCatalog ?? await describedOf(tools, deps.store, input.runId);
@@ -1303,6 +1324,15 @@ export async function compileAskOf(deps: LearningEndDeps, input: { runId: string
     deps.log?.(`learning: run ${input.runId}: the compile turn asked nothing: its prompt holds a secret`);
     return skip({ outcome: "refused", reason: "secret_in_prompt" });
   }
+  if (sdk) {
+    const reason = await pinSdkSources(deps.store, sdk, traceRuns, held ? {
+      name: held.workflow, agent: agentId, save: read.main!,
+      // Include the whole check even when its disagreements were filtered for this caller.
+      rows: [...(read.held?.check?.of ?? []), ...(read.held?.check?.turns?.of ?? []),
+        ...(read.held?.check?.disagreements ?? []).map(one => one.run)],
+    } : undefined);
+    if (reason) return skip({ outcome: "errored", reason: excerptShown(reason, shown, CHECK_TEXT_MAX) });
+  }
   return ask;
 }
 
@@ -1318,7 +1348,7 @@ async function sameCallerRuns(store: Store, caller: string, ids: readonly string
 /** The tools a workflow draft may name: the revision's own, as its run's gate reads them with the server's settings
  *  (from the store) and the agent's, or an SDK run's manifest (`manifest`, its prices with it); none for a workflow
  *  revision. */
-async function draftTools(deps: LearningEndDeps, runId: string): Promise<{ tools: string[]; gated: Record<string, string>; deniedBy: Record<string, "agent" | "server" | "default">; decisions?: DraftDecisions; outputSchema?: unknown; workflowAdapters?: readonly ("runNode" | "runJudge")[]; described?: { name: string; does: string }[]; manifest?: readonly SdkWorkflowTool[] }> {
+async function draftTools(deps: LearningEndDeps, runId: string): Promise<{ start?: { revision: RevisionRow; launch: RunLaunch }; tools: string[]; gated: Record<string, string>; deniedBy: Record<string, "agent" | "server" | "default">; decisions?: DraftDecisions; outputSchema?: unknown; workflowAdapters?: readonly ("runNode" | "runJudge")[]; described?: { name: string; does: string }[]; manifest?: readonly SdkWorkflowTool[] }> {
   const run = await deps.store.runs.get(runId);
   const launch = run ? readLaunchBody((await deps.store.runs.launch(runId)).body) : undefined;
   const revision = run ? await deps.store.agents.revision(run.revisionId) : undefined;
@@ -1343,7 +1373,8 @@ async function draftTools(deps: LearningEndDeps, runId: string): Promise<{ tools
   // A draft's decision nodes (LS-07): the host's decision providers, each held to the gate by its bare id as the run's
   // gate holds it (tool-plane.ts DECISION_PROVIDER_KEYS); deny alone refuses one.
   const providers = await deps.decisionProviders?.();
-  if (!providers) return { tools, gated, deniedBy, ...shaped };
+  const start = launch ? { start: { revision, launch } } : {};
+  if (!providers) return { tools, gated, deniedBy, ...shaped, ...start };
   const decided: Record<string, string> = {};
   const decisionDeniedBy: Record<string, "agent" | "server" | "default"> = {};
   for (const id of DECISION_PROVIDER_KEYS) {
@@ -1352,5 +1383,5 @@ async function draftTools(deps: LearningEndDeps, runId: string): Promise<{ tools
     decided[id] = permission;
     if (permission === "deny") decisionDeniedBy[id] = from as "agent" | "server" | "default";
   }
-  return { tools, gated, deniedBy, decisions: { providers: providers.providers, default: providers.default, gated: decided, deniedBy: decisionDeniedBy }, ...shaped };
+  return { ...start, tools, gated, deniedBy, decisions: { providers: providers.providers, default: providers.default, gated: decided, deniedBy: decisionDeniedBy }, ...shaped };
 }

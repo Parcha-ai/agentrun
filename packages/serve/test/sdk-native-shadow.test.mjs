@@ -209,6 +209,7 @@ test('client-side redaction cannot turn different protected native and shadow an
   assert.equal(waiting.decided, 'replaying', 'A redacted turn is no baseline: it is given back, and the draft waits for another.');
   assert.equal(waiting.runs, undefined);
   assert.equal(waiting.check.released, 1);
+  assert.match(waiting.reason, /protected value/);
   const written = JSON.stringify(uploads);
   assert.ok(!written.includes(nativeAnswer) && !written.includes(shadowAnswer), 'Neither protected value leaves the client.');
 });

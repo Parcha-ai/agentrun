@@ -1,7 +1,7 @@
 // What a learned_workflow call keeps of its workflow's run beside itself in the run's journal: each node that ran, as
 // the workflow DSL ended it (learned-workflow.ts runLearned writes it; store-reads/journal.ts runTimeline puts it on the
 // call's result row as `learned_nodes`). Its own module, so the timeline's reader needs none of the tool's imports.
-import type { Skipped } from "./learn/replay-calls.js";
+import type { ReplayActions, Skipped } from "./learn/replay-calls.js";
 
 /** The journal entry a learned_workflow call keeps beside itself, its record, whatever ran: `{ call, workflow, digest,
  *  caller, nodes, loops? }`, its call's id, the workflow's name and digest (runner/workflow-first.ts workflowDigest), who
@@ -110,4 +110,10 @@ export function replaySkippedIn(entries: readonly { readonly kind: string; reado
     if (skipped && typeof skipped.tool === "string" && typeof skipped.step === "string") return { tool: skipped.tool, step: skipped.step, ...(skipped.unmarked === true ? { unmarked: true as const } : {}) };
   }
   return undefined;
+}
+
+/** The action evidence kept alongside the replayed workflow's node trace. */
+export function replayActionsIn(entries: readonly { readonly kind: string; readonly data?: unknown }[]): ReplayActions | undefined {
+  const last = entries.findLast(entry => entry.kind === LEARNED_NODES);
+  return (last?.data as { replay_actions?: ReplayActions } | undefined)?.replay_actions;
 }

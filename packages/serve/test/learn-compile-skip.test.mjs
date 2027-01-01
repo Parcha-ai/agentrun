@@ -76,3 +76,43 @@ function checkInputs(harness) {
   const ask = () => compileAskOf({ store }, { runId: "now", agentId: "agent-1", outcome: "completed", refuse: [], caller: CALLER });
   return { ask, calls, listing };
 }
+
+test("A draft is asked for only where its check can pass (check inputs).", async () => {
+  const { ask, calls, listing } = checkInputs("codex");
+  // The writing run and own-3 fill the window. A different harness and an older call cannot supply it.
+  assert.equal(await ask(), undefined);
+  for (const status of ["refused", "failed", "done"]) {
+    calls.set("own-3", [opened(change), ended(change, status)]);
+    assert.equal((await ask())?.mode, status === "done" ? "new" : undefined, status);
+  }
+  listing.annotations = { readOnlyHint: true };
+  assert.equal(await ask(), undefined, "the pinned tool only reads");
+});
+
+test("A draft is asked for only where its check can pass (call results).", async () => {
+  const { ask, calls } = checkInputs("codex");
+  for (const status of ["failed", "refused"]) {
+    calls.set("now", [...action, opened("bash"), ended("bash", status)]);
+    assert.equal((await ask())?.mode, "new", status);
+  }
+  calls.set("now", [...action, opened("bash"), ended("bash", "failed"), opened("bash", "again"), ended("again")]);
+  assert.equal(await ask(), undefined);
+  const reads = [opened("llm"), ended("llm"), opened("mcp__desk__lookup"), ended("mcp__desk__lookup")];
+  calls.set("own-3", reads);
+  assert.equal(await ask(), undefined, "the action must be in the qualifying run");
+  calls.set("own-3", [...reads, ...action]);
+  assert.equal((await ask())?.mode, "new", "an earlier run in the window qualifies");
+});
+
+for (const [harness, helper, entries] of [
+  ["claude-agent", "ToolSearch", [opened("ToolSearch"), ended("ToolSearch"), ...action]],
+  ["codex", "exec", [opened("exec"), opened(change, "inner", "exec"), ended("inner"), ended("exec")]],
+]) {
+  test(`A draft is asked for only where its check can pass (${helper}).`, async () => {
+    const { ask, calls } = checkInputs(harness);
+    calls.set("now", action);
+    assert.equal((await ask())?.mode, "new");
+    calls.set("now", entries);
+    assert.equal(await ask(), undefined);
+  });
+}

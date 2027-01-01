@@ -16,7 +16,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { startFauxGateway } from "./fixtures/faux-gateway.mjs";
-import { landWorkflows, putPromotions, startAt } from "./learned-workflow-seed-support.mjs";
+import { currentDigest, landWorkflows, putPromotions, startAt } from "./learned-workflow-seed-support.mjs";
 
 /** Who each run here was started for (run-caller.ts): one caller, so each run learns from the others. */
 const CALLER = "token:default";
@@ -74,7 +74,7 @@ const until = async (done, what, ms = 90_000) => {
 /** An agent whose definition has no learning, with `prior` earlier runs of its own and `answer` landed in its learning
  *  (`promoted`: as its check promoted it, so it serves first); a runner on a gateway that holds no key of its own, its
  *  route reading the key the claim's model env holds. */
-async function world(t, { prior = 0, promoted = false } = {}) {
+async function world(t, { prior = 0, promoted = false, operatorSystem } = {}) {
   const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "runner-run-learning-"));
   const server = await openSqliteStore({ dataDir: dir, role: "server" });
   const store = await openSqliteStore({ dataDir: dir, role: "runner" });
@@ -108,7 +108,7 @@ async function world(t, { prior = 0, promoted = false } = {}) {
     await ended(`prior-${i}`);
   }
   const seed = await landWorkflows(dir, "agent-1", FLOWS);
-  if (promoted) await putPromotions(server, "agent-1", [{ workflow: "answer", digest: DIGEST, at: new Date().toISOString(), decided: "promote", reason: "checked: promoted", check: { compile_after: 5, agree_min: 0.8, alone_min: 0.7, attempt: 1, n: 5, agreed: 5, alone: 5, of: [] }, commit: seed }]);
+  if (promoted) await putPromotions(server, "agent-1", [{ workflow: "answer", digest: DIGEST, at: new Date().toISOString(), decided: "promote", agent_digest: await currentDigest(server, "agent-1", { operatorSystem }), reason: "checked: promoted", check: { compile_after: 5, agree_min: 0.8, alone_min: 0.7, attempt: 1, n: 5, agreed: 5, alone: 5, of: [] }, commit: seed }]);
   /** Run `id` on `question` as the server's start makes one that asked to learn with `settings`: handed RUN_KEY, capped at
    *  `capUsd`, its learning start at the agent's newest save with the run's settings on it. */
   const asked = async (id, question, capUsd, settings, operatorSystem, extra = {}) => server.runs.create({ id, agentId: "agent-1", revisionId: "rev-1" }, {
@@ -187,12 +187,12 @@ test("a run that asked to learn whose cap leaves too little for its check still 
 });
 
 test("a run that asked to learn with audit_every 1, on a revision with no learning, has its served answer audited where the revision's default (1 in 10) would not draw it; its shadow takes only what its learning bound leaves: the run and its shadow book at most that bound", { timeout: 240_000 }, async (t) => {
-  const w = await world(t, { promoted: true });
+  const section = "Use headings.\nKeep names intact.";
+  const w = await world(t, { promoted: true, operatorSystem: section });
   // A run id the default (audit_every 10) does not draw, so only the run's own audit_every 1 audits it.
   const id = Array.from({ length: 200 }, (_, i) => `served-${i}`).find((one) => !auditDrawn(one, 10));
   const CAP = 1;
   const BOUND = 3;
-  const section = "Use headings.\nKeep names intact.";
   await w.asked(id, "What is six times seven", CAP, { audit_every: 1 }, section);
   const served = await w.ended(id);
   assert.deepEqual([served.state, served.metrics?.path], ["ended", "workflow"], JSON.stringify(served.metrics));

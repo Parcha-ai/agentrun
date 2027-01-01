@@ -18,7 +18,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
-import { checkedOf, landWorkflows } from "./learned-workflow-seed-support.mjs";
+import { checkedOf, currentDigest, landWorkflows, sdkWriter } from "./learned-workflow-seed-support.mjs";
 import { agent, follow, serve, withEnv } from "./support.mjs";
 
 const { decideCheck, reserveSdkCheck } = await import("../dist/runner/promotion.js");
@@ -140,7 +140,7 @@ const T0 = Date.UTC(2026, 10, 20, 6, 0, 0);
 const at = (minute) => T0 + minute * 60_000;
 
 /** A check's ports as runner/promotion.ts takes them, with its clock at `now`. */
-const checkDeps = (store, agentId, now) => ({ store: { learning: store.learning }, agentId, log: () => undefined, shown: async () => secretsShown([]), now: () => now });
+const checkDeps = (store, agentId, now) => ({ store: { learning: store.learning, settings: store.settings }, agentId, log: () => undefined, shown: async () => secretsShown([]), now: () => now });
 
 /** A check of `workflow` at `digest` decided on two of the agent's inputs at `now`, as runner/promotion.ts decides one:
  *  promoted when its answers say the agent's (`answer`), held when they do not, and stopped for good when held at a
@@ -191,7 +191,7 @@ async function served(t, seen) {
   // drawn anyway (about 1 test in 500) adds a row beside it, which no assert below reads.
   assert.equal((await api("POST", "/agents", agent("source", { learning: { audit_every: 1000 } }))).status, 201);
   const main = await landWorkflows(store, "source", [{ name: "answer", description: "Answers a question as a number; use when the person asks for the answer", workflow: FLOW }]);
-  assert.equal((await decided(store, "source", "answer", DIGEST, { answer: 42, now: at(0), extra: { commit: main } })).decided, "promote");
+  assert.equal((await decided(store, "source", "answer", DIGEST, { answer: 42, now: at(0), extra: { commit: main, agent_digest: await currentDigest(store, "source") } })).decided, "promote");
   const run = async (content) => {
     const started = await api("POST", "/agents/source/runs", { input: { content }, learning: "use" });
     assert.equal(started.status, 202, JSON.stringify(started.body));
@@ -275,7 +275,7 @@ async function ledger(t, seen) {
   await ended("ledger", "run-01", 1, 1, { path: "agent" });
   await ended("ledger", "run-02", 2, 1.3, { path: "agent" }, { rows: await compileRound("run-02", "ledger", at(2), { kept: true }) });
   for (const [id, minute] of [["replay-1", 3], ["replay-2", 4]]) await ended("ledger", id, minute, 0.3, { path: "replay", workflow: "answer", workflow_digest: DIGEST, replay: { of: "run-01", outcome: "answered" } }, { launch: { ...body, replay: { of: "run-01", workflow: "answer", digest: DIGEST } } });
-  assert.equal((await decided(store, "ledger", "answer", DIGEST, { answer: 42, now: at(5) })).decided, "promote");
+  assert.equal((await decided(store, "ledger", "answer", DIGEST, { answer: 42, now: at(5), extra: { agent_digest: await currentDigest(store, "ledger") } })).decided, "promote");
   for (let i = 0; i < 20; i++) await ended("ledger", `served-${String(i + 1).padStart(2, "0")}`, 6 + i, 0.1, servedBy);
   assert.equal((await decided(store, "ledger", "second", await digestOf("second"), { answer: 41, now: at(30) })).decided, "hold");
   await ended("ledger", "run-03", 31, 1, { path: "agent" }, { rows: await compileRound("run-03", "ledger", at(31), { kept: false }) });
@@ -283,7 +283,8 @@ async function ledger(t, seen) {
   assert.equal(stopped.decided, "hold");
   assert.equal(stopped.check?.stopped, true, JSON.stringify(stopped.check));
   const fourth = { ...named("fourth"), workflow: JSON.stringify(named("fourth").workflow) };
-  const reserved = await reserveSdkCheck(checkDeps(store, "ledger", at(33)), { runId: "run-03", revision: "c".repeat(40), learning: { compile_after: 2 }, flows: [fourth], takes: () => true });
+  await sdkWriter(store, "run-learned-4");
+  const reserved = await reserveSdkCheck(checkDeps(store, "ledger", at(33)), { runId: "run-03", agentDigest: "d".repeat(64), revision: "c".repeat(40), learning: { compile_after: 2 }, flows: [fourth], writers: { fourth: ["run-learned-4"] }, takes: () => true });
   assert.equal(reserved?.workflow.name, "fourth", "a connected agent's check of `fourth` reserved");
 
   await ended("pricey", "p-01", 1, 0.1, { path: "agent" });

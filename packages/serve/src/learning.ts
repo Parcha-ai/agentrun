@@ -85,8 +85,9 @@ export type CompileRefused = (typeof COMPILE_REFUSED)[number];
  *  `compile_after`); `no_caller`, the run names no caller, so no earlier run is its own; `run_failed`, the run did not
  *  complete; `has_workflow`, the agent has a learned workflow and none of it is held; `stopped`, its compile stopped on a
  *  recompile's failed drafts until new evidence restarts it; `revise_asked`, its held workflow was asked its one revise
- *  already. */
-export const COMPILE_NOT_DUE = ["runs", "no_caller", "run_failed", "has_workflow", "stopped", "revise_asked"] as const;
+ *  already. With `no_action`, the check lacks a usable recording of the action it needs, or no run
+ *  whose calls its draft may all make. */
+export const COMPILE_NOT_DUE = ["runs", "no_caller", "run_failed", "has_workflow", "stopped", "revise_asked", "no_action"] as const;
 export type CompileNotDue = (typeof COMPILE_NOT_DUE)[number];
 export const COMPILE_OUTCOMES = ["kept", "kept_nothing", "refused", "errored", "not_due"] as const;
 /** What became of a run's ask for a compile turn (runner/reflect-hook.ts), kept with its learning: `kept`, a draft passed

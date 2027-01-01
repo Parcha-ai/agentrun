@@ -25,7 +25,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { startFauxGateway } from "./fixtures/faux-gateway.mjs";
-import { landWorkflows, readmeOf, startAt, putPromotions } from "./learned-workflow-seed-support.mjs";
+import { currentDigest, landWorkflows, readmeOf, startAt, putPromotions } from "./learned-workflow-seed-support.mjs";
 import { gradeRow } from "../dist/runner/audit.js";
 import { putGrade } from "../dist/learn/promote.js";
 
@@ -159,7 +159,7 @@ async function world(t, { learning, prior = 0, submit, paused = false, env = {},
   }
   const seed = await landWorkflows(server, "agent-1", [{ name: "answer", description: "Answers a question as a number", workflow: FIRST }]);
   // Promoted by its check, as S3a's claim records it: it serves every fitting run first from here.
-  await putPromotions(server, "agent-1", [{ workflow: "answer", digest: DIGEST, at: new Date().toISOString(), decided: "promote", reason: "checked: promoted", check: { compile_after: 5, agree_min: 0.8, alone_min: 0.7, attempt: 1, n: 5, agreed: 5, alone: 5, of: [] }, commit: seed }]);
+  await putPromotions(server, "agent-1", [{ workflow: "answer", digest: DIGEST, at: new Date().toISOString(), decided: "promote", agent_digest: await currentDigest(server, "agent-1"), reason: "checked: promoted", check: { compile_after: 5, agree_min: 0.8, alone_min: 0.7, attempt: 1, n: 5, agreed: 5, alone: 5, of: [] }, commit: seed }]);
   /** The shadow runs: those whose launch names the run they audit, whatever their state. */
   const shadows = async () => {
     const out = [];
@@ -641,7 +641,7 @@ test("(r3) an audit hold, then the owner's replay promotes it again: the next cl
   const held = records.at(-1);
   assert.deepEqual([held.decided, held.audit.stopped], ["hold", undefined], JSON.stringify(held));
   // The owner's replay of the held digest passes: the record runner/promotion.ts decideCheck writes (a check's promote).
-  const promoted = { workflow: "answer", digest: DIGEST, at: new Date().toISOString(), decided: "promote", reason: "checked on 5 of the agent's inputs: promoted", check: { compile_after: 5, agree_min: 0.8, alone_min: 0.7, attempt: 1, n: 5, agreed: 5, alone: 5, of: [], cost_usd: 0, outcomes: { answered: 5, handed_back: 0, failed: 0, skipped_write: 0 } }, commit: records[0].commit };
+  const promoted = { workflow: "answer", digest: DIGEST, at: new Date().toISOString(), decided: "promote", agent_digest: await currentDigest(w.server, "agent-1"), reason: "checked on 5 of the agent's inputs: promoted", check: { compile_after: 5, agree_min: 0.8, alone_min: 0.7, attempt: 1, n: 5, agreed: 5, alone: 5, of: [], cost_usd: 0, outcomes: { answered: 5, handed_back: 0, failed: 0, skipped_write: 0 } }, commit: records[0].commit };
   assert.equal((await recordPromotion(w.server.learning, "agent-1", promoted, (was) => was?.at === held.at)).won, true);
   const next = await w.start(quiet[1], `Question for ${quiet[1]}`);
   assert.deepEqual([next.metrics?.path, next.metrics?.workflow_digest], ["workflow", DIGEST], `served again: ${JSON.stringify(next.metrics)}\n${w.logs.filter((line) => line.includes("workflow-first")).join("\n")}`);

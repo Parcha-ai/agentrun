@@ -3,6 +3,7 @@
 // budget check reads the cap the run is held to now, its newest raise's (adapter-loop.ts capNow, the one each request is
 // admitted under), never its launch's. Through the server: the run pauses at its first request, the owner raises the
 // cap, the job completes having spent past the cap it started with, and its compile turn's workflow is saved.
+import { compileTools } from "./fixtures/compile-action.mjs";
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { ended, LEARN, learner, learningAt, made, mergesOf, started } from "./learn-support.mjs";
@@ -16,9 +17,9 @@ const SETTLED = ["input_required", "completed", "failed", "cancelled"];
 
 for (const harness of ["pi", "codex"]) {
   test(`on ${harness}, a run whose cap is raised mid-run, then spends past the cap it started with, compiles under the raised cap and saves its workflow`, { timeout: 180_000 }, async (t) => {
-    const { api, store } = await serve(t, { learning: "on", faux: LEARN, harnessTable: fauxTable(LEARN) });
+    const { api, store } = await serve(t, { learning: "on", faux: LEARN, harnessTable: fauxTable(new URL("./fixtures/faux-carry.mjs", import.meta.url)) });
     const id = `raised-${harness}`;
-    await made(api, learner(id, { harness, learning: { compile_after: 1 } }));
+    await made(api, learner(id, { harness, tools: harness === "pi" ? [] : await compileTools(t, api), learning: { compile_after: 1 } }));
     const runId = await started(api, id, "Go.", { max_cost_usd: CAP });
     await follow(api, runId, SETTLED, { deadlineMs: 60_000 });
     const paused = (await api("GET", `/runs/${runId}`)).body;

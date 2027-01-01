@@ -9383,7 +9383,7 @@ class _RunLearningReceiptItemsItem16Required(TypedDict):
 
 
 class RunLearningReceiptItemsItem16(_RunLearningReceiptItemsItem16Required, total=False):
-    reason: Literal["runs", "no_caller", "run_failed", "has_workflow", "stopped", "revise_asked"]
+    reason: Literal["runs", "no_caller", "run_failed", "has_workflow", "stopped", "revise_asked", "no_action"]
     runs: int
     compile_after: int
 
@@ -11774,7 +11774,7 @@ class _GetRunLearningResponseObjectCompile5Required(TypedDict):
 
 
 class GetRunLearningResponseObjectCompile5(_GetRunLearningResponseObjectCompile5Required, total=False):
-    reason: Literal["runs", "no_caller", "run_failed", "has_workflow", "stopped", "revise_asked"]
+    reason: Literal["runs", "no_caller", "run_failed", "has_workflow", "stopped", "revise_asked", "no_action"]
     runs: int
     compile_after: int
 

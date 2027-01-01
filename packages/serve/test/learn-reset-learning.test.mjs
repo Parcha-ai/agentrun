@@ -33,7 +33,7 @@ import { startRunner } from "../dist/runner/runner.js";
 import { openSqliteStore, RunFinal } from "../dist/store/index.js";
 import { closeOpenSessions, piAdapterSpec } from "./conformance-pi-adapter.mjs";
 import { startFauxGateway } from "./fixtures/faux-gateway.mjs";
-import { landWorkflows, putPromotions, startAt } from "./learned-workflow-seed-support.mjs";
+import { landWorkflows, sdkWriter, currentDigest, putPromotions, startAt } from "./learned-workflow-seed-support.mjs";
 import { learningAt, putLearning } from "./learn-support.mjs";
 import { raw } from "./store-target.mjs";
 import { agent, cookieOf, follow, serve, withEnv } from "./support.mjs";
@@ -73,7 +73,7 @@ const GRADE = { run: "r1", correct: true, source: "feedback", at: new Date(0).to
 async function learned(store, id) {
   const files = { "corrections.md": CORRECTION, "workflows/answer/workflow.json": TEXT, "workflows/answer/README.md": "---\nname: answer\ndescription: Answers a question as a number; use when the person asks for the answer\n---\n" };
   const main = await putLearning(store, id, files, { runId: "run-learned", reason: "learned" });
-  await putPromotions(store, id, [{ workflow: "answer", digest: DIGEST, at: new Date().toISOString(), decided: "promote", reason: "checked: promoted", check: { compile_after: 5, agree_min: 0.8, alone_min: 0.7, attempt: 1, n: 5, agreed: 5, alone: 5, of: [] }, commit: main }]);
+  await putPromotions(store, id, [{ workflow: "answer", digest: DIGEST, at: new Date().toISOString(), decided: "promote", agent_digest: await currentDigest(store, id), reason: "checked: promoted", check: { compile_after: 5, agree_min: 0.8, alone_min: 0.7, attempt: 1, n: 5, agreed: 5, alone: 5, of: [] }, commit: main }]);
   await store.learning.addRecord(id, "grade", { runId: "r1", workflow: null, digest: null, data: GRADE });
   return main;
 }
@@ -323,6 +323,7 @@ async function sdkAgent(t, id) {
   const server = await serve(t, { learning: "on", runner: false });
   assert.equal((await server.api("POST", "/agents", { definition: { id, name: id, instructions: "Report readiness.", sdk: { runtime: "eve" }, learning: { compile_after: 200 }, tools: [] } })).status, 201);
   await landWorkflows(server.store, id, [SDK_FLOW]);
+  await sdkWriter(server.store);
   const entry = await getAgent(server.store, id);
   const sdk = new SdkRuns(server.store, server.data, "s".repeat(32));
   /** An SDK start of the agent through SdkRuns.start, as POST /agents/{id}/sdk-runs makes it, `afterSeed` called once its
@@ -610,7 +611,7 @@ const offers = (body, name) => (body?.tools ?? []).some((tool) => tool?.name ===
 const hasResult = (body) => (body?.messages ?? []).some((message) => Array.isArray(message.content) && message.content.some((block) => block?.type === "tool_result"));
 
 test("(b) a run whose claim started a check's replays, then ended: the reset cancels the replays and waits for them, and no promotion record is left, the replays' own ends included; the next run is the agent's and records none", { timeout: 180_000 }, async (t) => {
-  const w = await storeWorld(t, { instructions: "Answer.", tools: ["read"], learning: true });
+  const w = await storeWorld(t, { instructions: "Answer.", tools: ["read"], learning: { serve_after: 3 } });
   // Each replay's workflow node asks the model and is held there, in flight, until its run is cancelled.
   const gw = await startFauxGateway({
     hang: ({ body }) => offers(body, "submit"),

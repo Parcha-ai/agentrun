@@ -12,7 +12,7 @@ import { schemaProblems } from "./schema-support.mjs";
 // These tests isolate callback and schema admission after a workflow has passed its independent check.
 async function landPromoted(data, store, id, flows) {
   await landWorkflows(data, id, flows);
-  await promoteChecked(store, id, flows);
+  await promoteChecked(store, id, flows, body);
 }
 
 const tool = { name: "mcp:backend/status", description: "Read release status.", input_schema: { type: "object" }, permission: "allow", price_usd: 0 };
@@ -88,21 +88,24 @@ test("SDK workflow selection combines scoped labels, declared callbacks and retr
   const scoped = labels => ({ ...toolFlow, root: { node: "chain", steps: labels.map(child) } });
   const judged = { ...modelFlow, schemas: { ...modelFlow.schemas, Check: { type: "object", properties: { right: { type: "boolean", description: "Is the answer correct?" } }, required: ["right"] } }, root: { node: "chain", steps: [modelFlow.root, { node: "judge", label: "check", state: { answer: "{answer}" }, out: "Check", as: "check" }] } };
   // Include active snapshots made before these admission checks existed; delivery must independently validate them.
-  await landPromoted(data, store, id, [
+  const flows = [
     { name: "scoped-distinct", description: "Distinct parents may each have a status step.", workflow: scoped(["left", "right"]) },
     { name: "scoped-repeated", description: "The same scoped step is repeated.", workflow: scoped(["same", "same"]) },
     { name: "needs-node", description: "Needs the backend model callback.", workflow: modelFlow },
     { name: "needs-judge", description: "Needs both backend callbacks.", workflow: judged },
     { name: "automatic-retry", description: "Needs unsupported automatic retry.", workflow: { ...toolFlow, root: { ...toolFlow.root, retry: { attempts: 2 } } } },
     { name: "single-call", description: "One delegated tool call.", workflow: toolFlow },
-  ]);
+  ];
+  await landWorkflows(data, id, flows);
   for (const [index, [adapters, expected]] of [
     [[], ["scoped-distinct", "single-call"]],
     [["runNode"], ["needs-node", "scoped-distinct", "single-call"]],
     [["runNode", "runJudge"], ["needs-judge", "needs-node", "scoped-distinct", "single-call"]],
   ].entries()) {
     await t.test(`declared callbacks: ${adapters.join(", ") || "none"}`, async () => {
-      const started = await api("POST", `/agents/${id}/sdk-runs`, { ...body, workflow_adapters: adapters }, { "Idempotency-Key": `main5a-${index}` });
+      const start = { ...body, workflow_adapters: adapters };
+      await promoteChecked(store, id, flows, start);
+      const started = await api("POST", `/agents/${id}/sdk-runs`, start, { "Idempotency-Key": `main5a-${index}` });
       assert.equal(started.status, 201, JSON.stringify(started.body));
       assert.deepEqual(started.body.learning.workflows.map(flow => flow.name).sort(), expected);
       assert.deepEqual((await store.runs.launch(started.body.run_id)).body.learning.workflows.toSorted(), expected, "durable launch and delivered bridge agree");
@@ -262,10 +265,12 @@ for (const [runtime, priced] of [["claude-agent-sdk", true], ["codex-sdk", true]
   assert.equal((await api("POST", "/agents", { definition: { id, name: id, instructions: body.instructions, sdk: { runtime }, learning: { compile_after: 5 }, tools: [] } })).status, 201);
   const manifest = priced ? tool : { ...tool, price_usd: undefined };
   const start = (input, key, extra = {}) => api("POST", `/agents/${id}/sdk-runs`, { ...body, workflow_tools: [manifest], runtime, input, ...extra }, { "Idempotency-Key": key });
+  const runs = [];
   let learned;
   for (let n = 0; n <= 4; n++) {
     const result = await start(n === 0 ? "Teach release status: follow the backend status procedure for future releases." : `Check release status ${n}.`, `workflow-${n}`);
     assert.equal(result.status, 201, JSON.stringify(result.body));
+    runs.push(result.body.run_id);
     assert.deepEqual(result.body.learning.workflows, [], "no workflow is learned yet");
     const sdk = client(server.baseUrl, result.body.token), path = `/sdk-runs/${result.body.run_id}`;
     assert.equal((await sdk("POST", `${path}/events`, { sequence: 1, events: [
@@ -280,6 +285,8 @@ for (const [runtime, priced] of [["claude-agent-sdk", true], ["codex-sdk", true]
     if (n === 4) assert.equal(learned.learning.state, "merged", JSON.stringify(learned));
     else assert.deepEqual([learned.learning.state, learned.learning.detail], ["dropped", said.empty], JSON.stringify(learned));
   }
+  const writer = await store.settings.get(`sdk-run:${runs.at(-1)}`);
+  assert.deepEqual(writer.compile_sources, [runs.at(-1), ...runs.slice(0, -1)]);
   const next = await start("Check release readiness.", "next-workflow");
   assert.equal(next.status, 201, JSON.stringify(next.body));
   if (!priced) {
@@ -322,4 +329,26 @@ for (const [runtime, priced] of [["claude-agent-sdk", true], ["codex-sdk", true]
   const protectedNow = new SdkRuns(store, data, server.token, () => ["mcp:backend/status"]);
   await assert.rejects(protectedNow.receipt(next.body.run_id, "https://console.example"), (error) => error.code === "unavailable");
   for (const receipt of [promoted.body, off.body, incompatible.body]) await client(server.baseUrl, receipt.token)("POST", `/sdk-runs/${receipt.run_id}/complete`, { status: "cancelled", answer: "" });
+});
+
+test("a completed native action asks for no first draft", async t => {
+  const { client, follow } = await import("./support.mjs");
+  const server = await serve(t, { faux: new URL("./fixtures/sdk-workflow-model.mjs", import.meta.url).pathname });
+  const requests = globalThis.sdkModelRequests = [];
+  t.after(() => { delete globalThis.sdkModelRequests; });
+  const id = "acting-source";
+  assert.equal((await server.api("POST", "/agents", { definition: {
+    id, name: id, instructions: body.instructions, sdk: { runtime: body.runtime }, learning: { compile_after: 1 }, tools: [],
+  } })).status, 201);
+  const result = await server.api("POST", `/agents/${id}/sdk-runs`, body, { "Idempotency-Key": "acting" });
+  assert.equal(result.status, 201);
+  const sdk = client(server.baseUrl, result.body.token), path = `/sdk-runs/${result.body.run_id}`;
+  assert.equal((await sdk("POST", `${path}/events`, { sequence: 1, events: [
+    { type: "tool", id: "status", name: tool.name, status: "started", input: {} },
+    { type: "tool", id: "status", name: tool.name, status: "completed", output: { ready: true } },
+  ] })).status, 200);
+  assert.equal((await sdk("POST", `${path}/complete`, { status: "completed", answer: '{"ready":true}' })).status, 200);
+  await follow(server.api, result.body.run_id, ["completed"]);
+  assert.equal(requests.length, 0);
+  assert.deepEqual((await server.api("GET", `/agents/${id}/learning`)).body.workflows, []);
 });

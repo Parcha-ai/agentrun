@@ -329,6 +329,7 @@ export function createSdkLoop(
             await settleCheck(inbox, source.agentId);
             if (result.status === "completed") {
               const end = learningEndOfRun(launch, {
+                sdkCompile: { claim, inbox, dispatched: previous.some(entry => entry.kind === `${MARK}.reflecting`) },
                 store: host.store,
                 data: host.data,
                 env: host.env ?? process.env,

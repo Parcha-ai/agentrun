@@ -36,7 +36,7 @@ import { runFolder, scratchFolder, scratchLeftFolder } from "../dist/workspace/p
 import { archilControlFetch } from "./archil-control-fake.mjs";
 import { FakeArchilDisk } from "./fixtures/archil-fake.mjs";
 import { ended, learningAt, learningText, started } from "./learn-support.mjs";
-import { putPromotions } from "./learned-workflow-seed-support.mjs";
+import { putChecked } from "./learned-workflow-seed-support.mjs";
 import { onPostgres, raw, serverStoreOnTarget, storeAtRest } from "./store-target.mjs";
 import { agent, answerFlow, builtConsole, call, cookieOf, FAUX, follow, serve as startServer, startInProcessRunner, startRun, WINDOW, withEnv } from "./support.mjs";
 
@@ -1106,7 +1106,7 @@ test("a run's purge scrubs its text from its agent's learning rows: its workflow
   const digestOf = (text) => createHash("sha256").update(text).digest("hex").slice(0, 16);
   const [digest, soloDigest] = [digestOf(v1), digestOf(solo)];
   const record = (workflow, at) => ({ workflow, digest: at, at: new Date().toISOString(), decided: "promote", reason: "checked: promoted", commit: merge });
-  await putPromotions(store, "keeper", [record("answer", digest), record("solo", soloDigest)]);
+  await putChecked(store, "keeper", [record("answer", digest), record("solo", soloDigest)]);
   const championOf = (read, workflow) => read.promotions.serving.find((line) => line.workflow === workflow)?.champion;
 
   const reads = async () => {
