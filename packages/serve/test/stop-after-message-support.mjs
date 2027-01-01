@@ -359,6 +359,7 @@ export const onRunners = (t, subject, more, runner = {}) => {
     return expose.call(this, name, name !== "runner" || typeof target !== "function" ? target : (method, args, ...rest) => {
       if (on.quiet && method === "clients" && args[0] === false) return undefined;
       const answer = target(method, args, ...rest);
+      if (on.sending && method === "flush") return on.sending(answer);
       if (!on.ending || method !== "drainModelReports") return answer;
       return Promise.resolve(answer).then(async (read) => { on.ending.reached(); await on.ending.told; return read; });
     });
@@ -380,6 +381,20 @@ export const onRunners = (t, subject, more, runner = {}) => {
       on.ending = { reached, told, tell };
     }),
     next: async () => { on.ending = undefined; await start(); },
+    /** The next waiting message of `talk` stays on its way to its session, `there` once it is, until `goes`. */
+    holdsSend: async (talk) => {
+      const sent = () => heldIn(talk, "agentrun.message.sending");
+      const before = await sent();
+      let reached, goes;
+      const there = new Promise((resolve) => (reached = resolve));
+      const told = new Promise((resolve) => (goes = resolve));
+      on.sending = async (answer) => {
+        const value = await answer;
+        if (on.sending && (await sent()) > before) { on.sending = undefined; reached(); await told; }
+        return value;
+      };
+      return { there, goes };
+    },
   });
 };
 

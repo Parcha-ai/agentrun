@@ -90,6 +90,28 @@ test("a deferred message keeps its gate but reads the session, hook and record a
   assert.deepEqual(calls.slice(4), ["hook", ["message", first.text, origin], "end"]);
 });
 
+test("a message is on its way until its session has it, or until its sending failed", async () => {
+  for (const fails of [undefined, "before", "flush", "send"]) {
+    const placed = Promise.withResolvers();
+    const step = async (name) => {
+      if (name === fails) throw new Error("not sent");
+      if (name === "send") await placed.promise;
+    };
+    const claim = createTurnMessages({
+      cliRecord: { sending: async () => false, message: async () => assert.equal(claim.sendsNext(), false) },
+      flush: () => step("flush"),
+      session: { send: () => step("send"), turnEnd: () => end },
+    });
+    assert.equal(claim.sendsNext(), false);
+    const result = claim.sendAfterTurn({ expect: async () => {} }, first, () => step("before"));
+    assert.equal(claim.sendsNext(), true);
+    placed.resolve();
+    if (fails) await assert.rejects(result, /not sent/);
+    else assert.equal(await result, end);
+    assert.equal(claim.sendsNext(), false, `${fails ?? "nothing"} failed`);
+  }
+});
+
 const entry = (kind, data) => ({ type: "entry", value: { id: 31, kind, data } });
 const submission = requestId => ({ type: "submission", value: { id: 32, requestId } });
 const person = { role: "person", text: first.text };
