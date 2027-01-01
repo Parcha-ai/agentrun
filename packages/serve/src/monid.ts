@@ -31,8 +31,8 @@
 // above it, so a fixed-price call is never charged past what it was held at. A call priced by usage can be; its charge
 // is booked as charged, and the run stops at once.
 //
-// A paid call is sent once. Only a capped estimate can repeat, after a server error with no evidence of a run. An async
-// provider answers 202 with a run id, read again every POLL_MS until it ends, for at most WAIT_MS in all; a run the
+// A paid call is sent once. A capped estimate can repeat only after a 5xx other than 504 with no evidence of a run.
+// An async provider answers 202 with a run id, read again every POLL_MS until it ends, for at most WAIT_MS in all; a run the
 // caller stops, one that outlasts the wait, or one monid's reads of have failed for UNREAD_MS, is asked to stop, and
 // read once more when monid does not take the stop (it may have ended). A gateway's web page in place of an answer is
 // said as its status in words, never as markup. Every answer reaches the model as JSON, cut at CLIP
@@ -279,7 +279,8 @@ export function monidReceipt(answer: MonidAnswer): AwaitingCharge | undefined {
 
 /** The HTTP reply before outcome translates it. Even an unfamiliar state or an unusable cost rules out another send. */
 function bareServerError({ status, body }: { status: number; body: Json }): boolean {
-  return status >= 500 && status < 600 && !("runId" in body || "status" in body || "state" in body || "cost" in body) &&
+  return status >= 500 && status < 600 && status !== 504 &&
+    !("runId" in body || "status" in body || "state" in body || "cost" in body) &&
     !(isObject(body.billing) && "reportedCost" in body.billing);
 }
 

@@ -112,6 +112,14 @@ test("a lost response without a provider ID cannot be looked up by the local run
   assert.deepEqual(lines.map(l => l.usd), [null]);
 });
 
+test(title, async t => {
+  const { reads, lines, stops, logs } = await probe(t, { message: "private" }, undefined, { status: 504 });
+  assert.equal(reads, 0);
+  assert.deepEqual(lines.map(l => l.usd), [null]);
+  assert.deepEqual(stops.map(s => s.forGood), [true]);
+  assert.deepEqual(logs, [["[runner] monid unknown cost request=estimate status=504 runId=no receipt=not-asked asks=1"]]);
+});
+
 function fakeWaits(t) {
   t.mock.timers.enable({ apis: ["Date", "setTimeout"] });
   syncBuiltinESMExports();
@@ -138,7 +146,7 @@ test(title, async t => {
   const [{ reads, lines, stops, logs }] = await Promise.all([pending, advance()]);
   assert.deepEqual(times, [0, 1_000, 4_000]);
   assert.deepEqual(timeout.mock.calls.map(c => c.arguments[0]), [150_000, 10_000, 10_000]);
-  assert.deepEqual(logs, [["[runner] monid unknown cost request=estimate status=5xx runId=no receipt=not-asked asks=3"]]);
+  assert.deepEqual(logs, [["[runner] monid unknown cost request=estimate status=500 runId=no receipt=not-asked asks=3"]]);
   assert.equal(reads, 0);
   assert.equal(stops.length, 1);
   assert.deepEqual(lines.map(l => l.usd), [null]);
@@ -242,7 +250,7 @@ test(title, async t => {
 
 test(title, async t => {
   const { logs } = await probe(t, sequence(quote, failure), undefined, { posts: [0, 0.03] });
-  assert.deepEqual(logs, [["[runner] monid unknown cost request=call status=5xx runId=no receipt=not-asked asks=1"]]);
+  assert.deepEqual(logs, [["[runner] monid unknown cost request=call status=500 runId=no receipt=not-asked asks=1"]]);
 });
 
 for (const body of [{ status: "RUNNING" }, { cost }, { billing: { reportedCost: cost } }]) test(title, async t => {
@@ -252,7 +260,7 @@ for (const body of [{ status: "RUNNING" }, { cost }, { billing: { reportedCost: 
 
 for (const [status, kind] of [["RUNNING", "not-ended"], ["FAILED", "ended-without-cost"]]) test(title, async t => {
   const { logs } = await probe(t, { runId }, () => Response.json({ runId, status }), { status: 500 });
-  assert.deepEqual(logs, [[`[runner] monid unknown cost request=estimate status=5xx runId=yes receipt=${kind} asks=1`]]);
+  assert.deepEqual(logs, [[`[runner] monid unknown cost request=estimate status=500 runId=yes receipt=${kind} asks=1`]]);
 });
 
 test(title, async t => {

@@ -220,11 +220,11 @@ export function monidCaller(pin: MonidPinBody | undefined, env: NodeJS.ProcessEn
     const faux = await fauxFetch(env, FAUX_MONID_ENV);
     return monidClient({ key: env[MONID_KEY_ENV] ?? "", ...(faux ? { fetch: faux } : {}) });
   };
-  /** Log only categories from the final request, never the endpoint, run id or response text. */
+  /** Log only the final status and request categories, never the endpoint, run id or response text. */
   const unknownCost = (request: "estimate" | "call", answer: MonidAnswer, status: number, asks: number, receipt: "not-asked" | "not-ended" | "ended-without-cost" = "not-asked") => {
-    const group = status ? `${Math.floor(status / 100)}xx` : "none";
+    const loggedStatus = status >= 500 && status < 600 ? status : status ? `${Math.floor(status / 100)}xx` : "none";
     const id = typeof answer.runId === "string" && answer.runId ? "yes" : "no";
-    console.error(`[runner] monid unknown cost request=${request} status=${group} runId=${id} receipt=${receipt} asks=${asks}`);
+    console.error(`[runner] monid unknown cost request=${request} status=${loggedStatus} runId=${id} receipt=${receipt} asks=${asks}`);
   };
   /** A paid call, sent once even if its price is zero. */
   const run = async (args: Parameters<ReturnType<typeof monidClient>["run"]>[0], signal: AbortSignal): Promise<MonidAnswer> => {
