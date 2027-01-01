@@ -24,9 +24,11 @@ import { wakeTarget } from "../dist/run-wakes.js";
 import { attachMessage, startRunFront, STOP_NOT_KEPT, STOP_NOT_SURE } from "../dist/runner/codex-run-front.js";
 import { journalRecords } from "../dist/runner/journal-reader.js";
 import { mintSecret } from "../dist/standard-webhooks.js";
-import { AS_CODEX, claude, heldIn, inJson, KEY, lost, lostAt, modelFor, onRunners, onWrite, pause, settledOnce, stopped, storeOf, SUBJECTS, talking, until, wordsIn } from "./stop-after-message-support.mjs";
+import { AS_CODEX, claude, heldIn, inJson, KEY, lost, lostAt, modelFor, onRunners, onWrite, pause, recordOf, settledOnce, stopped, storeOf, SUBJECTS, talking, TURN_OVER, until, wordsIn } from "./stop-after-message-support.mjs";
 
 const NOTE = "stopped before any work on it began";
+/** The booking of an answer. */
+const ANSWERED = '%"rule":"answered"%';
 const once1 = (text, words) => text.split(words).length - 1;
 
 for (const [name, subject] of Object.entries(SUBJECTS)) {
@@ -620,8 +622,9 @@ for (const [name, subject] of Object.entries(SUBJECTS)) {
   });
 }
 
-for (const [name, subject] of Object.entries(SUBJECTS)) for (const [when, ms, claimed, next] of [["right behind it", 0], ...(name === "pi" ? [["300 ms after a runner has the run", 300, true], ["a second after a runner has the run", 1_000, true]] : [["300 ms behind it", 300], ["a second behind it", 1_000]]), ["once a runner has the run", 0, true], ["a moment after a runner has the run", 30, true], ["once a runner has the run, the next message right behind it,", 0, true, "message"], ["once a runner has the run, a trigger's event next,", 0, true, "event"],
-  ["once a runner has the run, a wake of the run's own right behind it,", 0, true, "wake"], ["once a runner has the run, that runner then lost,", 0, true, "lost"], ["once a runner has the run, the runner after it lost,", 0, true, "lost after"]]) {
+for (const [name, subject] of Object.entries(SUBJECTS)) for (const [when, ms, claimed, next, at] of [["right behind it", 0], ...(name === "pi" ? [["300 ms after a runner has the run", 300, true], ["a second after a runner has the run", 1_000, true]] : [["300 ms behind it", 300], ["a second behind it", 1_000]]), ["once a runner has the run", 0, true], ["a moment after a runner has the run", 30, true], ["once a runner has the run, the next message right behind it,", 0, true, "message"], ["once a runner has the run, a trigger's event next,", 0, true, "event"],
+  ["once a runner has the run, a wake of the run's own right behind it,", 0, true, "wake"], ["once a runner has the run, that runner then lost,", 0, true, "lost"], ["once a runner has the run, the runner after it lost,", 0, true, "lost after", "%Run isolation%"],
+  ...(name === "pi" ? [["once a runner has the run, a second runner after it,", 0, true, "lost after", TURN_OVER], ["once a runner has the run, a third runner after it,", 0, true, "lost after", ANSWERED]] : [])]) {
   test(`${name}: a message wakes a run paused with nothing to do, and a stop ${when} stops that message: the model is not asked with it, and the next message is answered once`, { timeout: 300_000, skip: subject.skip }, async (t) => {
     const env = async (model, t) => {
       const given = await subject.env(model, t);
@@ -661,19 +664,19 @@ for (const [name, subject] of Object.entries(SUBJECTS)) for (const [when, ms, cl
       assert.deepEqual((await store.commands(talk.id, 0)).filter(({ body, takenAt, refused }) => body?.text === "look again" && (takenAt === null || refused === null)), []);
       assert.equal((await talk.posted()) - posted - out, 0);
     }
-    const { epoch } = await store.runs.get(talk.id);
+    const lostFrom = at && (await lostAt(talk, at, { next: true }));
     assert.equal((await (behind ?? talk.api("POST", "/messages", { content: "say 3" }))).status, 202);
-    if (next === "lost after") {
-      await until(async () => { const now = await store.runs.get(talk.id); return now.runner !== null && now.epoch > epoch; }, "the next runner has the run", 60_000);
-      await lost(talk);
-    }
     await talk.over("say 3");
-    // One that left as the stop was on its way to the runner is that turn's too.
+    if (at) assert.ok((await store.runs.get(talk.id)).epoch > lostFrom + 1, "the runner after it was lost");
+    // One that left as the stop was on its way to the runner is that turn's too. The next message's answer lost with its
+    // runner is asked for again.
+    const asked = (await talk.asked()).filter((one) => one !== "say 1");
     const more = (await talk.posted()) - posted - out;
-    assert.ok(when === "right behind it" ? more === 1 : more + out <= 2, `${more} requests after the stop`);
-    assert.equal((await talk.asked()).at(-1), "say 3");
-    assert.ok((await talk.asked()).filter((one) => one === "drop 2").length <= 1, "the stopped message is not asked again");
-    await once2(talk, "say 3");
+    const told = `asked ${JSON.stringify(asked)}, ${out} of them as the stop was answered; the run's record: ${await recordOf(talk)}`;
+    assert.ok(asked.filter((one) => one === "drop 2").length <= 1, `the stopped message is not asked again: ${told}`);
+    assert.ok(when === "right behind it" ? more === 1 : more + out <= (at === ANSWERED ? 3 : 2), `${more} requests after the stop: ${told}`);
+    assert.equal(asked.at(-1), "say 3", told);
+    await once2(talk, "say 3", at === ANSWERED ? 2 : 1);
     // Stopped before a runner had it, it is refused with words that say so; after, it stands on the timeline once. A CLI
     // that was being handed the message, or a runner lost as it sent it, leaves words that say that.
     const words = name !== "pi" || next?.startsWith("lost") ? /stopped (?:before|as) this message/ : /stopped before this message/;
@@ -681,7 +684,7 @@ for (const [name, subject] of Object.entries(SUBJECTS)) for (const [when, ms, cl
     const shown = (await talk.texts("user_message")).filter((text) => text.includes("drop 2")).length;
     assert.equal(refused + shown, 1, "the stopped message is told of once");
     // One that pi's conversation holds is said to be stopped right behind it, once, whichever runner ended its turn.
-    if (name === "pi" && shown) assert.equal((await talk.last()).split(NOTE).length - 1, 1, "the model is told that a person stopped it");
+    if (name === "pi" && shown) assert.equal((await talk.last()).split(NOTE).length - 1, 1, `the model is told that a person stopped it: ${told}`);
   });
 }
 
