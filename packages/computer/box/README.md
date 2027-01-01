@@ -69,6 +69,8 @@ builds and tests with. Those are gcc, g++ and make with the common C headers, Go
 (the box image's Node 24 stays `node`), PostgreSQL 17 with pgvector, Valkey (also `redis-server` and `redis-cli`), and
 what terminal tests use: tmux to run a CLI in, `ip` (iproute2) to bring up loopback in a network namespace of their own,
 and strace to slow a program's calls.
+`gh` is GitHub CLI's own release at `/usr/local/bin`, ahead of the box image's Debian `gh` on PATH, whose `gh pr edit` fails
+on GitHub. The release collects pseudonymous telemetry by default; `GH_TELEMETRY=false` turns it off.
 Tools never get root, so anything a run needs from apt has to be baked in here. The build adds no setuid or setgid file: what
 its packages bring with one (openssh-client's `ssh-keysign` and `ssh-agent`) loses the bit, and the build's checks fail on
 any it adds. `dev/install-dev.sh` is the whole build.

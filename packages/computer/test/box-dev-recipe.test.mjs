@@ -70,12 +70,13 @@ test("install-dev.sh is POSIX shell that stops at the first failure, reads the n
     "https://github.com/oven-sh/bun/releases/download/bun-v${BUN_VERSION}/bun-linux-${bun_arch}.zip",
     "https://github.com/astral-sh/uv/releases/download/${UV_VERSION}/uv-${uv_arch}-unknown-linux-gnu.tar.gz",
     "https://registry.npmjs.org/pnpm/-/pnpm-${PNPM_VERSION}.tgz",
+    "https://github.com/cli/cli/releases/download/v${GH_VERSION}/gh_${GH_VERSION}_linux_${arch}.tar.gz",
   ]);
-  for (const name of ["GO", "NODE22", "BUN", "UV"]) for (const arch of ["AMD64", "ARM64"]) assert.match(pin(`${name}_SHA256_${arch}`) ?? "", /^[0-9a-f]{64}$/, `${name} ${arch}`);
+  for (const name of ["GO", "NODE22", "BUN", "UV", "GH"]) for (const arch of ["AMD64", "ARM64"]) assert.match(pin(`${name}_SHA256_${arch}`) ?? "", /^[0-9a-f]{64}$/, `${name} ${arch}`);
   assert.match(pin("PNPM_SHA512") ?? "", /^[0-9a-f]{128}$/);
-  assert.equal(INSTALL.match(/\bfetch "https/g)?.length, 5, "every download goes through fetch");
+  assert.equal(INSTALL.match(/\bfetch "https/g)?.length, 6, "every download goes through fetch");
   assert.equal(INSTALL.match(/\| sh\b|\| bash\b/g), null, "no script piped into a shell");
-  assert.match(INSTALL, /^""\) packages; go_release; node22_release; bun_release; uv_release; pnpm_release; services; setid_stripped; checked ;;$/m, "the whole build, in order");
+  assert.match(INSTALL, /^""\) packages; go_release; node22_release; bun_release; uv_release; pnpm_release; gh_release; services; setid_stripped; checked ;;$/m, "the whole build, in order");
 });
 
 test("the pins are the versions this repository builds with: pnpm its packageManager, bun its .bun-version, Go at least its go.mod's, Node 22 beside the box's 24", () => {
@@ -974,6 +975,48 @@ test("the dev image installs no way to root: no sudo or its kin from apt, no set
   assert.match(INSTALL, /^setid_stripped\(\) \{\n\tsetid \| LC_ALL=C comm -13 "\$SETID_BASE" - \| while IFS= read -r file; do chmod ug-s "\$file"; done\n\}$/m);
 });
 
+test("gh is the vendor's release at 2.82.1 or newer, each arch's download checked by its pinned sum before it is unpacked, beside Debian's /usr/bin/gh", () => {
+  assert.equal(pin("GH_VERSION"), "2.108.0");
+  assert.ok(atLeast(parts(pin("GH_VERSION")), parts("2.82.1")), "no gh pr edit asks for classic projects");
+  // GitHub CLI's gh_2.108.0_checksums.txt.
+  assert.equal(pin("GH_SHA256_AMD64"), "09e70fd99387e52be0194131aafbac111d3404970ccc0a936f77654bba5f691e");
+  assert.equal(pin("GH_SHA256_ARM64"), "46bb1b078dc84ce817b6a14dc1eeb3e1d7c7e6c16f61a84b73ed8a2f4466df02");
+  assert.match(INSTALL, /^amd64\) .*\bgh_sum=\$GH_SHA256_AMD64 ;;$/m);
+  assert.match(INSTALL, /^arm64\) .*\bgh_sum=\$GH_SHA256_ARM64 ;;$/m);
+  const step = INSTALL.match(/^gh_release\(\) \{\n([^]*?)^\}$/m)?.[1] ?? "";
+  assert.match(step, /^\tif \[ "\$\(tool_gh_version \/usr\/local\/bin\/gh 2>\/dev\/null\)" != "\$GH_VERSION" \]; then$/m, "the step looks for what it makes first");
+  const at = (text) => {
+    assert.ok(step.includes(text), text);
+    return step.indexOf(text);
+  };
+  assert.ok(at('fetch "https://github.com/cli/cli/') < at("tar -xzf /tmp/gh.tar.gz"), "the sum is checked before anything is unpacked");
+  at('/tmp/gh.tar.gz "$gh_sum" sha256sum');
+  at("install -m 0755 -o root -g root /tmp/gh/bin/gh /usr/local/bin/gh");
+  assert.doesNotMatch(INSTALL.replace(/^\s*#.*$/gm, ""), /\/usr\/bin\/gh\b/, "Debian's gh is left alone");
+});
+
+test("the build's gh check passes the pinned version alone, asked as the tool user on its PATH, under a home it removes", (t) => {
+  const bin = mkdtempSync(join(tmpdir(), "box-dev-gh-"));
+  t.after(() => rmSync(bin, { recursive: true, force: true }));
+  const log = join(bin, "asked");
+  writeFileSync(join(bin, "dpkg"), "#!/bin/sh\necho amd64\n", { mode: 0o755 });
+  writeFileSync(join(bin, "chown"), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+  writeFileSync(join(bin, "setpriv"), '#!/bin/sh\nprintf \'%s\\n\' "$@" > "$FAKE_LOG"\n[ -z "$FAKE_GH" ] || printf \'gh version %s (2026-12-16)\\nhttps://github.com/cli/cli\\n\' "$FAKE_GH"\n', { mode: 0o755 });
+  const check = (version) => spawnSync("sh", [fileURLToPath(dev("install-dev.sh")), "tool_gh"], { encoding: "utf8", env: { PATH: `${bin}:${process.env.PATH}`, FAKE_GH: version, FAKE_LOG: log, TMPDIR: bin } });
+  const ok = check(pin("GH_VERSION"));
+  assert.equal(ok.status, 0, ok.stderr);
+  const asked = readFileSync(log, "utf8").trim().split("\n");
+  const home = asked.find((word) => word.startsWith("HOME="));
+  assert.deepEqual(asked, ["--reuid=2510", "--regid=2510", "--clear-groups", "env", "-i", "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", home, "GH_TELEMETRY=false", "gh", "--version"]);
+  assert.ok(home.startsWith(`HOME=${bin}/`) && !existsSync(home.slice("HOME=".length)), "a home of its own, removed");
+  for (const version of ["2.46.0", `${pin("GH_VERSION")}0`, `${pin("GH_VERSION")}-1`, ""]) {
+    const refused = check(version);
+    assert.equal(refused.status, 1, version);
+    assert.match(refused.stderr, /the tool user's gh is not /, version);
+  }
+  assert.match(INSTALL.match(/^checked\(\) \{\n([^]*?)^\}$/m)?.[1] ?? "", /^\ttool_gh$/m, "the build's checks run it");
+});
+
 test("the build's tool-user check passes 2510:2510 alone, read from the passwd it is given", (t) => {
   const home = mkdtempSync(join(tmpdir(), "box-dev-uid-"));
   t.after(() => rmSync(home, { recursive: true, force: true }));
@@ -1016,6 +1059,7 @@ test("licenses.json lists each pinned tool at install-dev.sh's version", () => {
   assert.equal(version("bun"), pin("BUN_VERSION"));
   assert.equal(version("uv"), pin("UV_VERSION"));
   assert.equal(version("pnpm"), pin("PNPM_VERSION"));
+  assert.equal(version("GitHub CLI (gh)"), pin("GH_VERSION"));
   for (const name of ["PostgreSQL", "pgvector", "Valkey"]) assert.ok(version(name), name);
   const op = /^OP_VERSION=(\S+)$/m.exec(OP)?.[1];
   assert.ok(version("1Password CLI (op)").startsWith(`${op} `), "the op shim's pinned version, never in the image");

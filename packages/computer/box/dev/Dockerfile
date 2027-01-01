@@ -8,6 +8,8 @@
 #     libffi-dev, libssl-dev), from Debian;
 #   - Go, a second Node (22, at /opt/node22, beside the box image's 24, which stays the default), bun, uv and pnpm,
 #     each a release pinned by version and checked by sha256 (pnpm's npm tarball by its sha512);
+#   - gh, GitHub CLI's own release, pinned and checked the same way, at /usr/local/bin ahead of the box image's Debian gh,
+#     whose `gh pr edit` fails on GitHub;
 #   - PostgreSQL 17 with pgvector and Valkey (Redis's protocol, also as redis-server and redis-cli; Debian's own redis
 #     is Redis 8, under the AGPL), from Debian, with no cluster and nothing started: agentrun-dev-services starts both
 #     as the tool user, on 127.0.0.1 alone, with their data under that user's home;
