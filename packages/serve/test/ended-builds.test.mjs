@@ -12,7 +12,12 @@ const { endedBuilds } = await import("../dist/ended-builds.js");
 const { KeptAnswers } = await import("../dist/kept-answers.js");
 const { forgetServed } = await import("../dist/store-view.js");
 
-const settled = async () => { for (let n = 0; n < 20; n++) await sleep(1); };
+/** The last lookup of a run's row or workspace (held): they end in the order they were asked, so the reads come in theirs. */
+let lookups = Promise.resolve();
+const settled = async () => {
+  for (let last; last !== lookups; ) await (last = lookups);
+  for (let n = 0; n < 20; n++) await sleep(1);
+};
 const until = async (what, holds) => {
   for (let n = 0; !holds(); n++) {
     assert.ok(n < 2_000, `never: ${what}`);
@@ -35,6 +40,14 @@ async function held(t, ids) {
     await store.runs.create({ id, agentId: workspace, revisionId: `rev-${workspace}`, workspace }, { body: { input: { message: "Go." }, title: "Ended", place: { mode: "runner" } } });
     await end(store, id, { pairs: 0 });
     assert.equal(await store.runs.workspace(id), workspace);
+  }
+  for (const name of ["get", "workspace"]) {
+    const lookup = store.runs[name].bind(store.runs);
+    store.runs[name] = (...args) => {
+      const found = lookups.then(() => lookup(...args));
+      lookups = found.catch(() => {});
+      return found;
+    };
   }
   const lines = [];
   const kept = new KeptAnswers({ store, serverSecrets: () => [] }, (sources) => sources, (line) => lines.push(line));
@@ -167,6 +180,20 @@ test("one that asks not to wait is refused at once when no place is free, and an
   assert.equal((await waits).id, "a-4");
   await Promise.all(two);
   assert.deepEqual(begun(), ["a-1", "a-2", "a-3", "a-4"]);
+});
+
+test("one that asks not to wait is refused at once while its answer is being built, and the next ask gets what was built", async (t) => {
+  const { builds, read } = await held(t, ["a-1"]);
+  const first = read("a-1");
+  await until("its build", () => builds.length === 1);
+  const waits = read("a-1");
+  const refused = await Promise.race([refusedOf(read("a-1", { now: true })), sleep(5_000, "late", { ref: false })]);
+  assert.deepEqual([refused.status, refused.extra?.details], [503, { reason: "reads_full" }]);
+  builds[0].go();
+  const made = await first;
+  assert.deepEqual(await waits, made, "one that waits gets it");
+  assert.deepEqual(await read("a-1", { now: true }), made);
+  assert.equal(builds.length, 1);
 });
 
 test("at most eight requests of one workspace wait, shared ones counted; another workspace's first begins", async (t) => {
@@ -389,6 +416,46 @@ test("a long poll of a run that ended and is not settled holds no place while it
   free.resolve();
   await taken;
   assert.equal((await polls).final, true);
+});
+
+test("a long poll whose look meets a build of its page under way ends within its wait", { timeout: 60_000 }, async (t) => {
+  const { runTimelineRoute } = await import("../dist/routes/run-timeline.js");
+  const { store } = await storeOn(t);
+  await seedRun(store, "run-1", { pairs: 0 });
+  const kept = new KeptAnswers({ store, serverSecrets: () => [] }, (sources) => sources);
+  const gate = Promise.withResolvers();
+  let looks = 0;
+  let other;
+  const timeline = runTimelineRoute({
+    store, servedTimelineDeps: {}, context: {}, pollMs: 10,
+    keptAnswers: {
+      read: async (runId, key, build, asker) => {
+        if (asker.now && ++looks === 2) {
+          // Another request's build of the same page begins right before this look, and goes on past the poll's wait.
+          const begun = Promise.withResolvers();
+          other = kept.read(runId, key, async () => {
+            begun.resolve();
+            await gate.promise;
+            return { body: {}, final: false };
+          });
+          await begun.promise;
+        }
+        return kept.read(runId, key, build, asker);
+      },
+    },
+    runView: async () => ({ status: "completed", state: "ended", poll_after_ms: 1_000 }),
+    timelineRows: async () => [],
+  });
+  const answer = (query) => new Promise((resolve, reject) => {
+    const res = { writeHead: () => res, end: (body) => resolve(JSON.parse(body.toString())), once: () => res };
+    timeline({ headers: {} }, res, new URL(`http://local/?${query}`), "run-1", true, {}).catch(reject);
+  });
+  const { next_after } = await answer("after=0");
+  const polls = answer(`after=${next_after}&wait_ms=1000`);
+  assert.equal((await Promise.race([polls, sleep(5_000, "late", { ref: false })])).final, false, "it answers the page it has");
+  assert.ok(looks > 2, "it looked while the build was under way");
+  gate.resolve();
+  await other;
 });
 
 /** The events of run `id`'s timeline stream, read until it ends or `enough` of them came. */

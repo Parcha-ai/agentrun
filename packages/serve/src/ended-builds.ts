@@ -8,10 +8,11 @@
 //
 // At most `waiting` requests of one workspace wait at once, for a place or for another's build to end; one more is refused.
 // A request waits at most `waitMs` for a build it takes to begin, then is refused 503 `unavailable` with Retry-After. One
-// that asked not to wait (`Prefer: wait=0`) is refused the same at once when no place is free; a place, or a kept answer, it
-// gets as any other does. One whose client has gone waits no longer, and a build nobody waits for any more never begins.
-// One that has begun holds its place until it ends, whoever has gone, or for `holdMs`: one still under way then goes on
-// without a place, for those who took it alone, and a request that comes later begins another.
+// that asked not to wait (`Prefer: wait=0`) is refused the same at once when no place is free or another's build of its answer
+// is under way; a place, or a kept answer, it gets as any other does. One whose client has gone waits no longer, and a
+// build nobody waits for any more never begins. One that has begun holds its place until it ends, whoever has gone, or for
+// `holdMs`: one still under way then goes on without a place, for those who took it alone, and a request that comes later
+// begins another.
 import { ApiError } from "./errors.js";
 import { logLine } from "./log-line.js";
 
@@ -36,7 +37,7 @@ type Flight = {
   readonly done: Promise<unknown>;
 };
 
-/** One request for a build. `signal`: aborted when its client has gone. `now`: it does not wait for a place. */
+/** One request for a build. `signal`: aborted when its client has gone. `now`: it waits for no place and no other's build. */
 export type Waiter = { readonly signal?: AbortSignal; readonly now?: boolean };
 
 /** What a request got: what its build made, or that one under way ended and the kept answer is to be looked for again.
@@ -86,6 +87,7 @@ export class EndedBuilds {
   async join<T>(key: string, asked: number, workspace: string | undefined, build: () => Promise<T>, waiter: Waiter = {}): Promise<Joined<T>> {
     const { signal } = waiter;
     let flight = this.#flights.get(key);
+    if (waiter.now && flight?.begun !== undefined) throw this.#refused(performance.now());
     if (flight?.begun !== undefined && flight.begun < asked) {
       await this.#waits(workspace, () => within(flight!.over, signal));
       return { again: true, waited: true };
