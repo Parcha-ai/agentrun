@@ -431,8 +431,8 @@ for (const [name, read, progress] of [
 
   test(`${name} respects Retry-After and stops before a retry crosses the deadline`, async () => {
     const time = clock();
-    await assert.rejects(read({ ...time, deadlineMs: 60_000, fetch: async () => json({}, 503, { 'retry-after': '40' }) }), /was not read within 1 minutes/);
-    assert.deepEqual(time.waits, [40_000]);
+    await assert.rejects(read({ ...time, deadlineMs: 120_000, fetch: async () => json({}, 503, { 'retry-after': '70' }) }), /was not read within 2 minutes/);
+    assert.deepEqual(time.waits, [70_000]);
   });
 }
 
@@ -487,4 +487,31 @@ test('table and offer requests share 25 minutes including retries', async () => 
   assert.deepEqual(time.waits, [1496000]);
   assert.equal(result.failed, true);
   assert.match(result.text, /## Could offer[^#]*was not read within 25 minutes, after 0 of 5 endpoints/);
+});
+
+test('offer counts and fresh model length rules use the second price read', async () => {
+  const offer = ['image', 'video', 'other', 'missing', 'unknown'].map((name) => ({ id: `fal-ai/${name}` }));
+  const diff = { offer, fresh: ['fal-ai/video', 'fal-ai/family/new', 'fal-ai/missing'] };
+  const documents = [];
+  const checks = await pricingChecks(TABLE, diff, 'k', {
+    priceIn, derivesLength: () => true, falRateDecided: () => true,
+    readFalOpenApi: () => async (id) => { documents.push(id); return {}; },
+    falLengthRuleOf: () => ({ rule: {} }),
+  }, {
+    ...clock(),
+    fetch: async (url) => {
+      const ids = new URL(url).searchParams.getAll('endpoint_id');
+      if (ids.includes('fal-ai/unknown')) return json({}, 404);
+      const prices = ids.filter((id) => id !== 'fal-ai/missing').map((id) => {
+        const unit = id === 'fal-ai/image' ? 'images' : id === 'fal-ai/other' ? 'minutes' : 'seconds';
+        return { ...samplePrice(id), unit };
+      });
+      return json({ prices });
+    },
+  });
+  assert.deepEqual([checks.priced, checks.unpricedOffers, checks.noPrice], [1, 1, 1]);
+  assert.deepEqual(checks.uncounted, [{ unit: 'minutes', ids: ['fal-ai/other'] }]);
+  assert.deepEqual(documents, ['fal-ai/video', 'fal-ai/family/new']);
+  assert.deepEqual(checks.lengths, { perSecond: 1, derived: 1, refused: 0, unread: 0, freshDerived: 2 });
+  assert.deepEqual(checks.diff.fresh, ['fal-ai/missing']);
 });
