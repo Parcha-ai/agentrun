@@ -7,16 +7,24 @@ import { isDeepStrictEqual } from "node:util";
 import { type ComputerSpec, type CreateContext, type CreatedComputer, computerNameFor, type ReadBackSpec, requestIdProblem } from "./provider.js";
 import type { ComputerErrorCode, Result } from "./result.js";
 
-/** The most request names one provider remembers as ended, the oldest let go first: a bound, not a ledger. */
-const ENDED_MAX = 4_096;
+/** Each provider keeps this many entries in each request history, oldest first. */
+const REQUEST_MAX = 4_096;
 
+/**
+ * After REQUEST_MAX later distinct creates, a retry can find the browser only by its label at the vendor
+ * (by name on Archil or by directory on local Chrome). Ended requests have their own history.
+ */
 export class MadeBrowsers {
 	readonly #ids = new Map<string, string>();
 
-	constructor(readonly limit = ENDED_MAX) {}
+	constructor(readonly limit = REQUEST_MAX) {}
 
 	set(request: string, id: string): void {
 		this.#ids.set(request, id);
+		if (this.#ids.size > this.limit) {
+			const oldest = this.#ids.keys().next();
+			if (!oldest.done) this.#ids.delete(oldest.value);
+		}
 	}
 
 	get(request: string): string | undefined {
@@ -142,12 +150,12 @@ export class CreateRequests {
 		}
 	}
 
-	/** A request's computer given up on or deleted: its name remembered, the oldest let go past ENDED_MAX. */
+	/** A request's computer given up on or deleted: its name remembered, the oldest let go past REQUEST_MAX. */
 	end(name: string): void {
 		this.#ended.delete(name);
 		this.#ended.add(name);
 		for (const oldest of this.#ended) {
-			if (this.#ended.size <= ENDED_MAX) break;
+			if (this.#ended.size <= REQUEST_MAX) break;
 			this.#ended.delete(oldest);
 		}
 	}
