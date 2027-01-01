@@ -183,6 +183,7 @@ test("a name that can't be kept is said quoted, on one line and cut short, whate
   const kept = (kind) => `the saved copy holds a ${kind} of that name, which is kept until the others are mended`;
   assert.equal(unkeptWords({ named: [{ path: "a", dir: false, reason: "folder" }, { path: "b", dir: true, reason: "file" }], count: 2, entries: 4 }, keepText), `"a" (${kept("folder")}), "b/" (${kept("file")})`);
   assert.equal(unkeptWords({ named: [{ path: "a", dir: true, reason: "unlisted" }], count: 1, entries: 1 }, keepText), '"a/" (it could not be listed, so what is in it is not in this save: move it out of the folder)');
+  assert.equal(unkeptWords({ named: [{ path: "a", dir: false, reason: "too_long" }], count: 1, entries: 1 }, keepText), '"a" (its path is longer than the computer can read: move it nearer the top of the folder)');
 });
 
 test("a name reads as a name, whatever it says: in a command's answer and on the run's root it stands quoted, escaped and cut inside the sentence, however many there are", async () => {
