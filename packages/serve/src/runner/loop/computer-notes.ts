@@ -1,6 +1,6 @@
 // The server's notes to the model, as the conversation holds them: that an earlier claim's computer was
 // replaced, how far this one reaches, where the run's files are, which background command a person stopped there, and
-// what the model had written of an answer a person stopped. Each is said once and stays where it was said, so
+// what the model had written of an answer that a stop cut. Each is said once and stays where it was said, so
 // every later request holds it at the same place and a summary reads it like any other message. The server writes its row
 // (COMPUTER_NOTE) with it. On pi the row itself is the message; a CLI is handed the words beside its next message
 // (SessionIO.hostNotes) and the row is written then.
@@ -53,31 +53,32 @@ function shortened(text: string): string {
 /** The marks around the quote, in any spelling, as text: an answer that holds one ends neither the quote nor the note. */
 const MARKS = /<(?=\s*(?:\/\s*)?(?:stopped-answer|system-reminder))/gi;
 
-/** The note of the answer `text` that a person stopped, `answer` the entry that says so: none with nothing written, or
- *  once the conversation holds it. `redact` cuts the whole text before it is shortened, so no cut parts a held value. */
-function answerNote(entries: readonly Row[], answer: number, text: string, redact: (text: string) => string): ComputerNote | undefined {
+/** The note of the answer `text` that a stop cut, `answer` the entry that says so: none with nothing written, or once the
+ *  conversation holds it. It names a person only where one sent the stop (`byPerson`). `redact` cuts the whole text before
+ *  it is shortened, so no cut parts a held value. */
+function answerNote(entries: readonly Row[], answer: number, text: string, redact: (text: string) => string, byPerson: boolean): ComputerNote | undefined {
   if (!text.trim() || entries.some((entry) => entry.kind === COMPUTER_NOTE && (entry.data as NoteData | undefined)?.answer === answer)) return undefined;
-  return { words: `${SERVER_NOTE_LABEL}the person stopped your answer while you were writing it, and the conversation above does not hold it. What you had written until then, in your own words:\n\n${STOPPED_ANSWER}\n${shortened(redact(text)).replace(MARKS, "&lt;")}\n</stopped-answer>`, answer };
+  return { words: `${SERVER_NOTE_LABEL}${byPerson ? "the person stopped your answer" : "your answer was stopped"} while you were writing it, and the conversation above does not hold it. What you had written until then, in your own words:\n\n${STOPPED_ANSWER}\n${shortened(redact(text)).replace(MARKS, "&lt;")}\n</stopped-answer>`, answer };
 }
 
 /** A CLI's stopped answer the model has not been told, over the record on the root's `entries`: what it had written
- *  since its last call or message in the newest turn that said or did anything, where a person's stop ended that turn.
+ *  since its last call or message in the newest turn that said or did anything, where a stop ended that turn.
  *  A turn with neither (a message stopped before the model was asked) leaves the one before it the newest. */
 export function cliStoppedAnswer(entries: readonly Row[], redact: (text: string) => string): ComputerNote | undefined {
   let said = "";
   let worked = false;
-  let newest: { readonly at: number; readonly text: string } | undefined;
+  let newest: { readonly at: number; readonly text: string; readonly byPerson: boolean } | undefined;
   for (const { id, kind, data } of entries) {
-    const { role, text, byPerson } = (data ?? {}) as { role?: unknown; text?: unknown; byPerson?: unknown };
+    const { role, text, byPerson, byOthers } = (data ?? {}) as { role?: unknown; text?: unknown; byPerson?: unknown; byOthers?: unknown };
     if (kind === KINDS.message && role === "model") [said, worked] = [said + String(text ?? ""), true];
     else if (kind === KINDS.callStart || kind === KINDS.callEnd) [said, worked] = ["", true];
     else if (kind === KINDS.turnStart || kind === KINDS.message || kind === KINDS.input) said = "";
     else if (kind === KINDS.turnEnd && worked && id !== undefined) {
-      newest = { at: id, text: byPerson === true ? said : "" };
+      newest = { at: id, text: byPerson === true ? said : "", byPerson: byOthers !== true };
       [said, worked] = ["", false];
     }
   }
-  return newest && answerNote(entries, newest.at, newest.text, redact);
+  return newest && answerNote(entries, newest.at, newest.text, redact, newest.byPerson);
 }
 
 /** Said where a person stopped a turn between two of its steps. */
@@ -116,7 +117,7 @@ export function piStoppedAnswer(entries: readonly Row[], redact: (text: string) 
     else if (kind === "pi.assistant") {
       const { stopReason, content = [] } = (model?.[0] ?? {}) as { stopReason?: unknown; content?: readonly { type?: unknown; text?: unknown }[] };
       const text = content.map((part) => (part.type === "text" ? String(part.text ?? "") : "")).join("");
-      if (stopReason === "aborted" && !asked && id !== undefined && text.trim()) return answerNote(entries, id, text, redact);
+      if (stopReason === "aborted" && !asked && id !== undefined && text.trim()) return answerNote(entries, id, text, redact, byPerson);
       if (messages > 0 || !UNANSWERED_STOPS.has(stopReason)) break;
     }
   }

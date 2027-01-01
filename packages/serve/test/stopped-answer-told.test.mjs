@@ -6,6 +6,7 @@ import { randomBytes, randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
+import { ROOT_CONVERSATION_ID } from "@earendil-works/pi-durable";
 import { WebSocket } from "ws";
 import { copyStandIn } from "../../run-adapters-codex/test/stand-in.mjs";
 import { startFauxGateway } from "./fixtures/faux-gateway.mjs";
@@ -13,6 +14,7 @@ import { streamingSandbox } from "./fixtures/streaming-sandbox.mjs";
 import { raw } from "./store-target.mjs";
 import { agent, journalOf, scratch, serve, startInProcessRunner, withEnv } from "./support.mjs";
 import { runFolder } from "../dist/workspace/index.js";
+import { turnStoppedByPerson } from "../dist/runner/loop/cli-record.js";
 import { cliStoppedAnswer, computerNoteRow, piStoppedAnswer } from "../dist/runner/loop/computer-notes.js";
 import { COMPUTER_NOTE, HOST_PHASE, REQUEST_STARTED } from "../dist/timeline/index.js";
 import { HELD_FOR_CLIENTS, HOLD_TURN, KINDS } from "../dist/runner/journal-kinds.js";
@@ -49,6 +51,15 @@ test("only the last stopped answer counts, and a turn that ended any other way a
   const row = computerNoteRow(told);
   assert.equal(read(...turn("one"), [row.kind, row.data]), undefined, "said once");
   assert.equal(row.data.words, undefined, "the row holds no words for the Timeline");
+});
+
+test("a turn's end that a stop wrote is left alone, and the note names a person only where one sent it", () => {
+  for (const [marks, words] of [[{ byPerson: true }, NOTE], [{ byPerson: true, byOthers: true }, NOBODYS_NOTE]]) {
+    const entries = entriesOfKinds(turn("one", { status: "interrupted", ...marks })).map((entry) => ({ ...entry, conversationId: ROOT_CONVERSATION_ID }));
+    assert.equal(turnStoppedByPerson(entries), true, words);
+    const note = cliStoppedAnswer(entries, asItIs);
+    assert.deepEqual([quoted(note), [NOTE, NOBODYS_NOTE].filter((some) => note.words.includes(some))], ["one", [words]]);
+  }
 });
 
 test("a stopped answer is redacted whole before it is shortened, and never cut through a surrogate pair", () => {
@@ -273,7 +284,8 @@ const SUBJECTS = {
   },
 };
 
-const NOTE = "stopped your answer";
+const NOTE = "the person stopped your answer";
+const NOBODYS_NOTE = "your answer was stopped while you were writing it";
 const UNWORKED = "(The message above was stopped before any work on it began.)";
 const STOPPED_WORK = "(The person stopped the work above here.)";
 const count = (text, words) => text.split(words).length - 1;
@@ -324,14 +336,15 @@ async function talking(t, subject, more = {}) {
       return request;
     },
     /** `words` sent, its answer left to stream, and stopped: by the terminal's Esc, or by the run's stop, a person's or
-     *  its host's own. */
+     *  its host's own (`run`, the stop's body). */
     async stopped(words, { run: stopRun = false } = {}) {
       assert.equal(await talk.say(words), undefined);
       await until(async () => (await askedWith(words)).length > 0, `the model asked ${words}`, 120_000);
       // The words are on their way to the session: what a client is sent of them differs by harness.
       await pause(2_000);
       if (stopRun) {
-        assert.equal((await api("POST", `/runs/${id}/stop`)).status, 200);
+        if (stopRun === true) assert.equal((await api("POST", `/runs/${id}/stop`)).status, 200);
+        else await server.store.command(id, { kind: "stop", body: stopRun });
         await until(async () => (await state()).pending?.kind === "stopped", "the run stopped", 90_000);
       } else {
         await talk.stop();
@@ -348,18 +361,18 @@ const placeOf = (body, words) => itemsOf(body).flatMap((item, at) => (textOf(ite
 const wordsAt = (body, words) => placeOf(body, words).at(-1);
 
 /** `next`'s request holds the stopped answer once, beside the person's words; `after`'s holds it at the same place. */
-function toldOnce(next, after, own) {
+function toldOnce(next, after, own, told = NOTE) {
   for (const [where, body] of [["the next request", next], ["the request after", after]]) {
     const whole = JSON.stringify(body);
-    assert.deepEqual([count(whole, FIRST), count(whole, SECOND), count(whole, NOTE)], [1, 1, 1], `${where} holds the stopped answer once: ${whole.slice(-3_000)}`);
+    assert.deepEqual([FIRST, SECOND, NOTE, NOBODYS_NOTE].map((words) => count(whole, words)), [1, 1, told === NOTE ? 1 : 0, told === NOTE ? 0 : 1], `${where} holds the stopped answer once: ${whole.slice(-3_000)}`);
     // The person stopped it: no process was lost, and the agent is not to carry on with what was stopped.
     assert.equal(count(whole, "[Recovery]"), 0, `${where} tells of no lost process`);
     assert.equal(count(whole, UNWORKED), 0, `${where} has its own note alone`);
   }
-  const [note] = placeOf(next, NOTE);
+  const [note] = placeOf(next, told);
   assert.deepEqual(placeOf(next, FIRST), [note], "the words are in the note");
   assert.ok(wordsAt(next, own) - note >= 0 && wordsAt(next, own) - note <= 1, `beside the person's words: the note at ${note}, the words at ${wordsAt(next, own)}`);
-  assert.deepEqual(placeOf(after, NOTE), [note], "at the same place, never said again");
+  assert.deepEqual(placeOf(after, told), [note], "at the same place, never said again");
 }
 
 for (const [name, subject] of Object.entries(SUBJECTS)) {
@@ -586,6 +599,47 @@ for (const [where, holds] of [
       toldOnce(next, await talk.turn("thank you", { api: true }), "go on from there");
       assert.deepEqual(ended.filter(answerNote).map((entry) => entry.data.answer), [before.find(cutAnswer).id]);
     }
+  });
+}
+
+for (const [name, subject] of Object.entries(SUBJECTS)) {
+  const HOSTS = { by_host: true };
+  /** How the run's record says its cut turn ended: pi's own record says it, with no such row. */
+  const cutTurns = (talk) => journalOf(talk.server.data, talk.id).filter(({ kind, data }) => kind === KINDS.turnEnd && data.status === "interrupted").map(({ data }) => [data.byPerson, data.byOthers]);
+
+  test(`${name}: an answer its host's stop cut is told once, naming no person`, { timeout: 300_000, skip: subject.skip }, async (t) => {
+    const talk = await talking(t, subject);
+    await talk.stopped("tell the story", { run: HOSTS });
+    if (name !== "pi") assert.deepEqual(cutTurns(talk), [[true, true]]);
+    const next = await talk.turn("go on from there", { api: true });
+    toldOnce(next, await talk.turn("thank you", { api: true }), "go on from there", NOBODYS_NOTE);
+  });
+
+  test(`${name}: a turn its host stopped is not asked again under another runner, and its answer is told the same`, { timeout: 300_000, skip: subject.skip }, async (t) => {
+    let [talk, takeover, stopping] = [];
+    talk = await talking(t, subject, {
+      failJournalCommit: (_n, batches) => {
+        if (!stopping || takeover || !batches.flat().some((write) => write.type === "entry" && runEnd(write.value))) return;
+        // Kill synchronously, before this commit can land. The replacement waits for the claim to expire.
+        takeover = talk.takeOver();
+        return new Error("runner lost at the journal write");
+      },
+    });
+    const { data, store } = talk.server;
+    assert.equal(await talk.say("tell the story"), undefined);
+    await until(async () => (await talk.askedWith("tell the story")).length > 0, "the model asked");
+    await pause(2_000);
+    stopping = true;
+    await store.command(talk.id, { kind: "stop", body: HOSTS });
+    await until(() => takeover !== undefined, "the first runner lost");
+    assert.equal(journalOf(data, talk.id).some(runEnd), false);
+    await takeover;
+    await loseClaim(data, talk.id);
+    await until(() => journalOf(data, talk.id).some(runEnd), "the next runner ended the stopped run", 120_000);
+    if (name !== "pi") assert.deepEqual(cutTurns(talk), [[true, true]]);
+    const next = await talk.turn("go on from there", { api: true });
+    assert.equal((await talk.askedWith("tell the story")).length, 1, "the stopped turn is not asked again");
+    toldOnce(next, await talk.turn("thank you", { api: true }), "go on from there", NOBODYS_NOTE);
   });
 }
 
