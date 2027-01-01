@@ -85,9 +85,14 @@ export async function dial(t, { url, token, store }, id, cli, headers = {}) {
     const ws = new WebSocket(`${url.replace(/^http/, "ws")}/v2/runs/${id}/attach/${cli}`, { headers: { authorization: `Bearer ${token}`, ...headers }, handshakeTimeout: 60_000 });
     t.after(() => ws.terminate());
     const got = [];
+    let closed;
     ws.on("message", (data) => got.push(JSON.parse(String(data))));
+    ws.on("close", (code, why) => { closed = `its terminal was closed: ${code} ${why}`; });
     if (await new Promise((resolve) => (ws.once("open", () => resolve(true)), ws.once("error", () => resolve(false)), ws.once("unexpected-response", () => resolve(false))))) {
-      return { got, send: (frame) => ws.send(JSON.stringify(frame)), answer: async (find, what) => (await until(() => got.some(find), what, 60_000), got.find(find)), close: async () => (ws.close(), await once(ws, "close")) };
+      return { got, send: (frame) => ws.send(JSON.stringify(frame)), answer: async (find, what) => {
+        await until(() => got.some(find), what, 60_000).catch((error) => { throw closed ? new Error(`${error.message}; ${closed}`) : error; });
+        return got.find(find);
+      }, close: async () => (ws.close(), await once(ws, "close")) };
     }
     if (Date.now() > end) assert.fail("the route never took the client");
   }
