@@ -667,7 +667,8 @@ for (const [name, subject] of Object.entries(SUBJECTS)) for (const [when, ms, cl
     const lostFrom = at && (await lostAt(talk, at, { next: true }));
     assert.equal((await (behind ?? talk.api("POST", "/messages", { content: "say 3" }))).status, 202);
     await talk.over("say 3");
-    if (at) assert.ok((await store.runs.get(talk.id)).epoch > lostFrom + 1, "the runner after it was lost");
+    // Lost as the message's own turn ended, the run has its answer before another runner has the run.
+    if (at) await until(async () => (await store.runs.get(talk.id)).epoch > lostFrom + 1, `another runner has the run once claim ${lostFrom} is lost`);
     // One that left as the stop was on its way to the runner is that turn's too. The next message's answer lost with its
     // runner is asked for again.
     const asked = (await talk.asked()).filter((one) => one !== "say 1");
