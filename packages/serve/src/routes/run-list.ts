@@ -9,10 +9,9 @@ import { factoryRunsPage } from "../factory-runs.js";
 import type { Lister } from "../run-listing.js";
 import type { KeptListing, ListedFilter, RunRow, Store } from "../store/store.js";
 import { builtOfNow, keptFactory, listedItem, liveOf, type ViewDeps } from "../store-view.js";
-import { archivedParam, nextCursor, pageOf } from "../http-list-params.js";
+import { archivedParam, failedSinceElsewhere, instantParam, nextCursor, pageOf } from "../http-list-params.js";
 import { labelFilter } from "../run-labels.js";
 import { isRunStatus, STATUSES } from "../run-status.js";
-import { utcOf } from "../stats.js";
 import { ID } from "../validate.js";
 import type { RunCut } from "../run-cut.js";
 import { workingSpend } from "../working-spend.js";
@@ -30,15 +29,7 @@ function sourceParam(url: URL): string | undefined {
 /** GET /runs' `from` and `to`, each once: ISO instants with a zone (the server reads no time zone of its own), the window
  *  [from, to) of the runs' starts, in ms. Either one alone; a `from` after `to` is 400, one equal to it an empty window. */
 function windowParams(url: URL): { startedFrom?: number; startedBefore?: number } {
-  const instant = (name: "from" | "to"): number | undefined => {
-    const given = url.searchParams.getAll(name);
-    if (given.length === 0) return undefined;
-    // As the analytics' bounds read (stats.ts utcOf): an RFC 3339 date-time that exists, to the ms.
-    const iso = given.length === 1 ? utcOf(given[0]!) : undefined;
-    if (iso === undefined) throw new ApiError("bad_request", `${name} is one RFC 3339 date-time with its zone (2026-11-01T00:00:00Z, or an offset such as +01:00), to the millisecond; once`);
-    return Date.parse(iso);
-  };
-  const from = instant("from"), to = instant("to");
+  const from = instantParam(url, "from"), to = instantParam(url, "to");
   if (from !== undefined && to !== undefined && from > to) throw new ApiError("bad_request", "from is at or before to: the window [from, to) of the runs' starts");
   return { ...(from !== undefined ? { startedFrom: from } : {}), ...(to !== undefined ? { startedBefore: to } : {}) };
 }
@@ -72,8 +63,7 @@ function runListFilters(url: URL, filter: { agent?: string; revision?: string })
 const STATUS_READ_MOST = 1_000;
 /** Most builds of one run's listing a list makes when writes keep moving its mark (runsPage listNow). */
 const LIST_TRIES = 3;
-/** How long one page builds listings, in ms: past it, no further build starts and the page ends early, with the cursor of
- *  the first run it left out. The builds made are kept, so the next pages find them. */
+/** Time for recent lookups and builds on one page, in ms. A short page resumes at the first run left out. */
 const LIST_BUILD_MS = 5_000;
 
 interface RunListDeps {
@@ -86,6 +76,8 @@ interface RunListDeps {
   runCut(runId: string): Promise<RunCut>;
   /** Runs are woken here (AGENTRUN_RUN_WAKES): a completed run that will wake says so. */
   readonly wakes?: boolean;
+  /** This server asks a launch hook's host of a wake (runWakesOf). */
+  readonly hooked?: boolean;
   /** Runs lead teams here (AGENTRUN_RUN_TEAMS): a run says how many workers it started, or whose it is. */
   readonly teams?: boolean;
   scopeOf(): { workspace?: string };
@@ -96,7 +88,7 @@ interface RunListDeps {
 }
 
 export function runListRoutes({
-  store, ctx, lister, viewDepsFor, serverSecrets, runCut, scopeOf, needAgent, linkOrigin, wakes = false, teams = false, clock = () => performance.now(),
+  store, ctx, lister, viewDepsFor, serverSecrets, runCut, scopeOf, needAgent, linkOrigin, wakes = false, hooked = false, teams = false, clock = () => performance.now(),
 }: RunListDeps) {
   /** `work`, which calls `begin` before it builds a listing: from there to its end the lister renews none. */
   async function building<T>(work: (begin: () => void) => Promise<T>): Promise<T> {
@@ -143,7 +135,8 @@ export function runListRoutes({
         runs.push({ ...summary, ...(await runComputerRead(store, row.id, summary, { context: ctx, existing: factory.existingComputer })) });
       }
       return runs;
-    }, Date.now, wakes && runCut);
+    }, Date.now, wakes && runCut, hooked);
+    if (url.searchParams.has("failed_since")) throw failedSinceElsewhere();
     const { limit, offset } = pageOf(url);
     const { status, archived, labels } = runListFilters(url, filter);
     // The page from the runs' rows alone (store/schema.ts RUN_LISTING_COLUMNS): filtered (`status` on the listing's status),
@@ -151,24 +144,65 @@ export function runListRoutes({
     // journals. An audit's shadow run is no row of the list (learn/audit.ts): it is read by id, and its cost is its served
     // run's. A run's archive is its own or its agent's.
     const where = { ...(filter.agent !== undefined ? { agentId: filter.agent } : {}), ...(filter.revision !== undefined ? { revisionId: filter.revision } : {}), ...(labels ? { labels } : {}), ...only, archived, ...scopeOf() };
-    // A run at work is shown as its last build has it while that is recent (Lister.recent), so its own writes never have it
-    // built over and over; any other is built until its write lands.
-    const listNow = async (row: RunRow, read: number) => {
+    const started = clock();
+    let rows = 0, skippedBeforeFirst = 0, builds = 0;
+    let storeMs = 0, recentMs = 0, buildMs = 0, longestBuildMs = 0;
+    const spent = () => recentMs + buildMs >= LIST_BUILD_MS;
+    const readPage = async (filter: ListedFilter) => {
+      const start = clock();
+      const page = await store.runs.listed(filter);
+      storeMs += clock() - start;
+      rows += page.rows.length;
+      return page;
+    };
+    const recentOf = async (row: RunRow) => {
+      const start = clock();
+      const listing = await lister.recent(row, vd);
+      recentMs += clock() - start;
+      return listing;
+    };
+    const build = async (row: RunRow, mark: number) => {
+      const start = clock();
+      const result = await lister.build(row.id, mark, vd);
+      const ms = clock() - start;
+      builds++;
+      buildMs += ms;
+      longestBuildMs = Math.max(longestBuildMs, ms);
+      return result;
+    };
+    // null ends the page before this row. An absent listing (undefined) still consumes the row.
+    // A plain cursor counts rows. A status cursor counts matches, so even past the budget we must
+    // reach the first match after the offset or the next request would repeat this page.
+    const listNow = async (row: RunRow, read: number, progress: number) => {
+      const stop = () => res.destroyed || (progress > 0 && spent());
+      if (stop()) return null;
+      const held = await recentOf(row);
+      if (held) return held;
+      if (stop()) return null;
+      begin();
+      // A status page takes one build. A plain page retries a lost write while the run keeps moving.
       for (let mark: number | undefined = read, tries = 1; ; tries++) {
-        const { listing, written } = await lister.build(row.id, mark, vd);
-        if (!listing || written || tries === LIST_TRIES) return listing;
+        const { listing, written } = await build(row, mark);
+        if (status !== null || !listing || written || tries === LIST_TRIES) return listing;
         const moved = await store.runs.get(row.id);
-        const recent = moved && (await lister.recent(moved, vd));
+        if (stop()) return null;
+        const recent = moved && (await recentOf(moved));
         if (recent) return recent;
         if ((mark = await store.runs.listMark(row.id)) === undefined) return listing;
+        if (stop()) return null;
       }
     };
     const secrets = serverSecrets(), passing = vd.passingSecrets?.() ?? [];
     const runs: Record<string, unknown>[] = [];
-    // After a lasting secret changed, every run on the page is built again, which can take longer than a client waits. So
-    // the page's builds share LIST_BUILD_MS, from the first one's start: at least one is made, so every page gets further.
-    let began: number | undefined;
-    const spent = () => began !== undefined && clock() - began >= LIST_BUILD_MS;
+    const finish = (next_cursor: string | null, early = false) => {
+      const ms = clock() - started;
+      if (ms > 2_000) console.warn("slow run list " + JSON.stringify({
+        ms: Math.round(ms), filtered: Number(status !== null), limit, rows, skipped: skippedBeforeFirst, listed: runs.length,
+        builds, buildMs: Math.round(buildMs), longestBuildMs: Math.round(longestBuildMs),
+        recentMs: Math.round(recentMs), storeMs: Math.round(storeMs), early: Number(early),
+      }));
+      return { runs, next_cursor };
+    };
     // A status filter: only a run still going whose listing is behind can show another status than its row says (a
     // settled run's list_status is set by the write that settled it, and a current listing's by its build), so the rows
     // the status names are read together with those runs (orStale), in the list's order, and only those are built, once
@@ -179,58 +213,53 @@ export function runListRoutes({
       // The offset counts matches as their fresh builds say, so it is applied here, not in the read. Each read is the rows
       // after the last one read (ListedFilter.after), never an offset: a build in between moves a row out of the set. With
       // nothing behind, one read of the page's rows answers it, as the plain page does.
-      let skipped = 0;
+      let skipped = 0, scanned = 0;
       const batch = Math.min(offset + limit, STATUS_READ_MOST);
       for (let after: { startedAt: number; id: string } | undefined; ; ) {
-        const read = await store.runs.listed({ ...where, status, orStale: true, limit: batch, ...(after ? { after } : {}) });
+        const read = await readPage({ ...where, status, orStale: true, limit: batch, ...(after ? { after } : {}) });
         // A full page with a row past it has a next page. That row may be a run whose fresh build says another status, so
         // the next page can come back short, never one that leaves out a match.
-        const full = () => ({ runs, next_cursor: nextCursor(offset + limit, Infinity) });
+        const full = () => finish(nextCursor(offset + limit, Infinity));
         for (const { row, agentArchivedAt, agentName, listing, listMark, listStatus, behind } of read.rows) {
           if (runs.length === limit) return full();
+          scanned++;
           // A row the offset skips is built only when its row may not say its status: an ended or failed run's does.
           if (skipped < offset && listStatus === status && (row.state === "ended" || row.state === "failed")) { skipped++; continue; }
-          let kept: typeof listing | undefined = listing;
-          if (listing === null || behind || !builtOfNow(listing, secrets, passing)) kept = await lister.recent(row, vd);
-          if (!kept) {
-            // The offset counts matches, so a page cut short before its first one would be given again: it goes on to that.
-            if (res.destroyed || (runs.length > 0 && spent())) return { runs, next_cursor: nextCursor(offset + runs.length, Infinity) };
-            began ??= clock();
-            begin();
-            kept = (await lister.build(row.id, listMark, vd)).listing;
-          }
+          const kept = listing === null || behind || !builtOfNow(listing, secrets, passing)
+            ? await listNow(row, listMark, runs.length) : listing;
+          if (kept === null) return finish(nextCursor(offset + runs.length, Infinity), true);
           if (!kept || kept.item.status !== status) continue;
           if (skipped < offset) { skipped++; continue; }
+          if (runs.length === 0) skippedBeforeFirst = scanned - 1;
           runs.push(listedItem(kept, origin, row.archivedAt ?? agentArchivedAt, secrets, passing, agentName));
         }
         const last = read.rows.at(-1)?.row;
-        if (!read.more || !last) return { runs, next_cursor: null };
+        if (!read.more || !last) {
+          if (!runs.length) skippedBeforeFirst = scanned;
+          return finish(null);
+        }
         if (runs.length === limit) return full();
         after = { startedAt: last.startedAt, id: last.id };
       }
     }
-    const page = await store.runs.listed({ ...where, limit, offset });
+    const page = await readPage({ ...where, limit, offset });
     for (const [i, { row, agentArchivedAt, agentName, listing, listMark, behind }] of page.rows.entries()) {
       // One cut of other secrets (a secret saved since, or the server's own keys at another start) is built again too: at most the page's `limit` builds, and each writes
       // its listing back, so the next list finds it current.
-      let kept: typeof listing | undefined = listing;
-      if (listing === null || behind || !builtOfNow(listing, secrets, passing)) kept = await lister.recent(row, vd);
-      if (!kept) {
-        // The offset counts the rows read, listed or not.
-        if (res.destroyed || spent()) return { runs, next_cursor: nextCursor(offset + i, Infinity) };
-        began ??= clock();
-        begin();
-        kept = await listNow(row, listMark);
-      }
+      const kept = listing === null || behind || !builtOfNow(listing, secrets, passing)
+        ? await listNow(row, listMark, i) : listing;
+      if (kept === null) return finish(nextCursor(offset + i, Infinity), true);
+      if (!kept && runs.length === 0) skippedBeforeFirst++;
       if (kept) runs.push(listedItem(kept, origin, row.archivedAt ?? agentArchivedAt, secrets, passing, agentName));
     }
-    return { runs, next_cursor: nextCursor(offset + limit, offset + limit + (page.more ? 1 : 0)) };
+    return finish(nextCursor(offset + limit, offset + limit + (page.more ? 1 : 0)));
   }
 
   /** GET /runs?status=working&view=light (runslight/1): the runs last listed working, from their rows alone
    *  (Runs.lastWorking), for a host that polls which of its runs still work. Where the full list builds every working run
    *  whose listing is behind, which is nearly all of them while they work, this builds none. */
   async function lightRunsPage(url: URL) {
+    if (url.searchParams.has("failed_since")) throw failedSinceElsewhere();
     const taken = new Set(["view", "status", "limit", "cursor", "spend"]);
     const keys = [...url.searchParams.keys()];
     if (url.searchParams.get("view") !== "light" || url.searchParams.get("status") !== "working" || (url.searchParams.has("spend") && url.searchParams.get("spend") !== "true") || keys.some((key) => !taken.has(key)) || new Set(keys).size !== keys.length) {
@@ -246,8 +275,8 @@ export function runListRoutes({
   /** `page` with each run's next wake and missed one (run-wake-view.ts), and how many workers it leads or whose it is
    *  (run-team-view.ts), each read once for them all. */
   async function withWakes<P extends { runs: Record<string, unknown>[] }>(page: P): Promise<P> {
-    // needs_person already read the wakes that determined membership.
-    const [next, led] = await Promise.all([wakes && !("scope" in page && page.scope === "needs_person") ? runWakesOf(store, page.runs, runCut) : undefined, teams ? teamsOf(store, page.runs) : undefined]);
+    // needs_person and wake_missed already read the wakes that determined membership.
+    const [next, led] = await Promise.all([wakes && !("scope" in page && (page.scope === "needs_person" || page.scope === "wake_missed")) ? runWakesOf(store, page.runs, runCut, hooked) : undefined, teams ? teamsOf(store, page.runs) : undefined]);
     if (!next?.size && !led?.size) return page;
     return { ...page, runs: page.runs.map((run) => ({ ...run, ...next?.get(String(run.run_id)), ...led?.get(String(run.run_id)) })) };
   }

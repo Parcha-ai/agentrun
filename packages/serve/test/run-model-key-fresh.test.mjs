@@ -12,7 +12,8 @@ import { queue, stores, until } from "./runner-support.mjs";
 const { startRunner } = await import("../dist/runner/runner.js");
 const { createAdapterLoop } = await import("../dist/runner/adapter-loop.js");
 const { sendCommand } = await import("../dist/runner/commands.js");
-const { claimModelKey } = await import("../dist/runner/claim-secrets.js");
+const { claimMcpGateway, claimModelKey } = await import("../dist/runner/claim-secrets.js");
+const { heldRedactor, secretRedactor } = await import("../dist/runner/redact.js");
 const { sealRunLaunch } = await import("../dist/store/index.js");
 const TIMING = { leaseMs: 60_000, renewEveryMs: 1_000, stopMarginMs: 5_000, pollMs: 20, commandPollMs: 30 };
 const quiet = { beforeIntent: async () => {}, beforeResult: async () => {} };
@@ -44,6 +45,18 @@ function flakyLaunch(sealKey, runId, current, fail, events) {
     },
   };
 }
+
+test("the run's key as its claim's tool gateway sends it is carried by the run's redactor first, the one it starts on and each a message hands it", async () => {
+  const sealKey = randomBytes(32);
+  const current = { key: KEY_ONE };
+  const redact = heldRedactor(secretRedactor([]));
+  const { modelGateway } = await claimMcpGateway({ store: flakyLaunch(sealKey, "run-1", current, { reads: 0 }, []), sealKey, env: ENV, redact }, "run-1", ["mcp:gw/add"]);
+  const written = () => redact.carried("run-1")?.(`${KEY_ONE} and ${KEY_TWO}.`);
+  assert.deepEqual([modelGateway.key(), written()], [KEY_ONE, `[redacted] and ${KEY_TWO}.`]);
+  current.key = KEY_TWO;
+  await modelGateway.fresh();
+  assert.deepEqual([modelGateway.key(), written()], [KEY_TWO, "[redacted] and [redacted]."]);
+});
 
 test("fresh() reads the run's launch again within a bound: a read that fails is tried again; one that keeps failing throws, and the key held is never taken for the message's", async () => {
   const sealKey = randomBytes(32);

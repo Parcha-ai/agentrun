@@ -16,6 +16,8 @@ supports them. Use `--origin URL` for another server and `agentrun connect statu
 delivery. To include the selected sessions’ conversation, tool arguments and tool results for workspace
 members, use `agentrun connect --share-session-details` with a destination that supports it.
 The first connection prepares a private Python runtime on macOS or Linux (including WSL).
+If Python 3.12 or newer is unavailable on `PATH`, `agentrun connect` downloads a verified Python archive
+through `HTTPS_PROXY` when set and reaches hosts in `NO_PROXY` directly. Lowercase names work too.
 
 To inspect connection options without pairing or starting a server:
 
@@ -221,6 +223,10 @@ open in this folder: one still going opens as it is; for one that ended the comm
 your next message, then opens the TUI on the whole conversation. `--task TEXT` with either sends that message for you.
 `agentrun claude`, `pi`, `grok` and `muse` take the same flags. A repo whose bound agents are all on another harness is refused before any run starts: name a Codex
 agent with `--agent`.
+
+On AgentRun Cloud, a terminal opens only in a workspace that has it: in any other, the run refuses the terminal and says
+so. A workspace can have a harness and not its terminal. Its runs are then started and answered in the console or with
+`agentrun runs`.
 
 If the run's session goes away while the TUI is open (its runner handing the run over, a server restart), the terminal
 says it is reconnecting and comes back by itself, your draft kept. A message sent meanwhile goes back into the box: press

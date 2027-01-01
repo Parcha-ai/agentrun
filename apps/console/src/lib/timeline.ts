@@ -28,9 +28,11 @@ export const rowDetail = (row: TimelineRow): string | null =>
 /** A call refused before it ran (the server's `refused` mark: a tool set to deny, a person's deny, a call held for an
  *  approval the run ended without): it never ran, so it never failed. */
 export const rowRefused = (row: TimelineRow) => row.refused === true;
-/** A call cut off before it ended (the server's `interrupted` mark: its run was stopped, or the process running it ended):
- *  no failure of its own. */
+/** A call cut off before it ended (the server's `interrupted` mark): no failure of its own. */
 export const rowInterrupted = (row: TimelineRow) => row.interrupted === true;
+/** Of the cut calls, one that a stop or a cancel of the run cut (the server's `stopped` mark, beside `interrupted`). A
+ *  row without it names no cause. */
+export const rowStopped = (row: TimelineRow) => row.stopped === true;
 /** A row that failed: a call that ran and whose result says it did not do its work, or an error. A refused call is not,
  *  nor one cut off. */
 export const rowFailed = (row: TimelineRow) => (row.tool_status === "failed" && !rowRefused(row) && !rowInterrupted(row)) || row.kind === "error";
@@ -80,7 +82,8 @@ export function steps(rows: readonly TimelineRow[]): Step[] {
     if (r.tool_name === "ask_person" && (r.kind === "tool_use" || r.kind === "tool_result") && asked(r)) { before = undefined; continue; }
     // A result whose call is on the timeline folds into the call's step.
     if (r.kind === "tool_result" && r.tool_use_id && called.has(r.tool_use_id)) { before = byCall.get(r.tool_use_id); continue; }
-    if (r.kind === "phase" && r.path && before && (before.row.kind === "tool_result" || before.row.kind === "tool_use") && !before.saved) { before.saved = r.path; continue; }
+    const owner = r.tool_use_id ? byCall.get(r.tool_use_id) : before;
+    if (r.kind === "phase" && r.path && owner && (owner.row.kind === "tool_result" || owner.row.kind === "tool_use") && !owner.saved) { owner.saved = r.path; continue; }
     const prev = out.at(-1);
     if (r.kind === "error" && prev?.row.kind === "error" && prev.row.summary === r.summary && prev.row.text === r.text && (prev.row.agent_label ?? null) === (r.agent_label ?? null)) {
       prev.times = (prev.times ?? 1) + 1; prev.until = r.timestamp; before = prev; continue;

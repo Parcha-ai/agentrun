@@ -146,6 +146,59 @@ export const CASES = [
 		},
 	},
 	{
+		name: "a folder its user may list and not enter: nothing of it is deleted, and it is named; entered again, the sync is whole",
+		setup: "mkdir -p d/in && printf 'a\\n' > d/a && printf 'b\\n' > d/in/b",
+		async run(folder) {
+			await folder.sh("chmod 644 d");
+			// Root enters it all the same.
+			const root = await folder.sh("test ! -x d").then(() => false, () => true);
+			const synced = await folder.asked(10_000);
+			if (!synced.ok) assert.deepEqual([synced.error.code, synced.error.unsaved.unkept], ["refused", { named: [{ path: "d", dir: true, reason: "unreadable" }], count: 1, entries: 1 }]);
+			else assert.ok(root);
+			assert.deepEqual(folder.sink.calls.filter(([call]) => call === "remove"), []);
+			await folder.sh("chmod 755 d && rm d/a");
+			assert.equal((await folder.asked(20_000)).ok, true);
+			assert.deepEqual(folder.sink.calls.filter(([call]) => call === "remove"), [["remove", "d/a", "file"]]);
+		},
+	},
+	{
+		name: "a folder moved so deep that its path is longer than the system takes: it is left out and named, and the rest is saved, what is above it too",
+		// Two halves of a path no program can name in one.
+		setup: "n=$(printf %0200d 0) && p=$n/$n/$n/$n/$n/$n/$n/$n/$n/$n/$n && mkdir -p a/$p b/$p && printf a > a/$p/f && printf b > b/$p/f",
+		async run(folder) {
+			const p = Array(11).fill("0".repeat(200)).join("/");
+			await folder.sh("n=$(printf %0200d 0) && mv b a/$n/$n/$n/$n/$n/$n/$n/$n/$n/$n/$n/b && printf n > new");
+			const synced = await folder.asked(10_000);
+			await folder.sh("n=$(printf %0200d 0) && mv a/$n/$n/$n/$n/$n/$n/$n/$n/$n/$n/$n/b b");
+			assert.equal(synced.error?.code, "refused", JSON.stringify(synced).slice(0, 500));
+			const [{ path, dir, reason }, ...others] = synced.error.unsaved.unkept.named;
+			assert.deepEqual([others, dir, reason, path.startsWith(`a/${p}/b/0`)], [[], true, "too_long", true]);
+			assert.deepEqual(folder.sink.calls.filter(([method]) => method === "put"), [["put", "new", "n"]]);
+			assert.deepEqual(folder.sink.calls.filter(([method]) => method === "remove"), []);
+			// Back where it was: what was saved of it there is as it was, and only the folders made for it are deleted.
+			assert.deepEqual(await folder.sync(20_000), { put: 0, mkdir: 0, removed: 10, meta: false });
+			assert.deepEqual(folder.sink.calls.filter(([method, path]) => method === "remove" && !path.startsWith(`a/${p}/b`)), []);
+		},
+	},
+	{
+		name: "the synced folder itself, its user may list it and not enter: the sync fails and deletes nothing; entered again, it is whole; emptied, its files are deleted",
+		setup: "mkdir d && printf 'a\\n' > d/a",
+		async run(folder) {
+			const enters = await folder.chmod("644");
+			const shut = await folder.asked(10_000);
+			// Root enters it all the same.
+			if (enters) assert.equal(shut.ok, true);
+			else assert.deepEqual([shut.error.code, shut.error.unsaved], ["denied", undefined]);
+			assert.deepEqual(folder.sink.calls.filter(([call]) => call !== "meta"), []);
+			await folder.chmod("755");
+			assert.equal((await folder.asked(20_000)).ok, true);
+			assert.deepEqual(folder.sink.calls.filter(([call]) => call !== "meta"), []);
+			await folder.sh("rm -r d");
+			assert.equal((await folder.asked(30_000)).ok, true);
+			assert.deepEqual(folder.sink.calls.filter(([call]) => call === "remove").map(([, path]) => path), ["d/a", "d"]);
+		},
+	},
+	{
 		name: "a move: the file put at its new path before it is removed from its old, each once",
 		setup: "printf 'a\\n' > a.txt && mkdir keep && printf 'k\\n' > keep/k",
 		async run(folder) {
@@ -195,6 +248,17 @@ export const CASES = [
 			await folder.sh("chmod 0644 a.sh && chmod 0755 bin");
 			assert.deepEqual(await folder.sync(10_000), { put: 0, mkdir: 0, removed: 0, meta: true });
 			assert.deepEqual(folder.sink.calls[1], ["meta", { modes: {}, links: {} }]);
+		},
+	},
+	{
+		name: "a folder left with a link alone: the file that went is deleted, at a sync and at the last, and the folder stays",
+		setup: "mkdir -p d e && chmod 700 e && printf a > d/a && printf b > e/b && ln -s x d/l && ln -s x e/l",
+		async run(folder) {
+			await folder.sh("rm d/a");
+			assert.equal((await folder.asked(10_000)).ok, true);
+			await folder.sh("rm e/b");
+			assert.equal((await folder.asked(20_000, { last: true })).ok, true);
+			assert.deepEqual(folder.sink.calls.filter(([call]) => call === "remove" || call === "mkdir"), [["mkdir", "d"], ["remove", "d/a", "file"], ["mkdir", "e"], ["remove", "e/b", "file"]]);
 		},
 	},
 	{
@@ -339,6 +403,12 @@ export async function folderOf(client, base, name, setup, { pieces = false } = {
 	assert.equal(baseline.ok, true, JSON.stringify(baseline));
 	return {
 		sh,
+		/** The folder itself given `mode`: whether the computer's user can still enter it. */
+		async chmod(mode) {
+			const ran = await client.call("exec.run", { argv: ["sh", "-c", 'chmod "$2" "$1" && if test -x "$1"; then echo yes; fi', "sh", root, mode], timeoutMs: 30_000 });
+			assert.equal(ran.ok && ran.value.exitCode, 0, JSON.stringify(ran));
+			return Buffer.from(ran.value.stdout, "base64").toString() === "yes\n";
+		},
 		sink,
 		reads,
 		/** `entries` pushed into the folder as a runner pushes them (FolderSync.push), its baseline taken again. */
@@ -347,9 +417,9 @@ export async function folderOf(client, base, name, setup, { pieces = false } = {
 			assert.equal(pushed.ok, true, JSON.stringify(pushed));
 		},
 		/** What a sync at `now` answered, a refusal among them. */
-		async asked(now) {
+		async asked(now, options) {
 			clock = now;
-			return engine.sync();
+			return engine.sync(options);
 		},
 		async sync(now) {
 			const synced = await this.asked(now);

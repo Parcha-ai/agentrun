@@ -31,10 +31,11 @@
 // its last conversation by it), private to this user (0700). The agent file there and the MCP config in agy's home are
 // written at the start and removed at the stop. The sandbox gets a link at that path to /workspace before each command,
 // so a path under it names the same files there.
+import type { CapCut } from "@parcha/agentrun-kernel";
 import { mkdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { basename, join } from "node:path";
 import type { CapRefusalSaid, ProviderPolicy } from "@parcha/agentrun-kernel/host";
-import { CAP_REFUSAL_CODE, money, SPEND_CAP_REACHED } from "@parcha/agentrun-kernel/kernel/cap";
+import { CAP_REFUSAL_CODE, NO_SUM_REFUSAL, money, SPEND_CAP_REACHED } from "@parcha/agentrun-kernel/kernel/cap";
 import { AGY_CLI } from "../attach-clis.js";
 import { claudeBinOf, PANE_SH, RUNNER_CWD_ENV } from "./claude-attach.js";
 import { linkScript } from "../workspace/folder-link.js";
@@ -154,11 +155,11 @@ export function agyServersOf(files: { readonly name: string; readonly url: strin
 
 /** What an agy pane's person reads in place of the model's answer when the run's spend cap refuses their prompt: the
  *  cap's own words (what the run spent of its cap, what the step needs, the cap that sends it) without their code, and,
- *  when a raise sends it, the command that raises the cap to that figure. agy shows any error only inside its own frame
+ *  when it names a raise in server dollars, the command that raises the cap to that figure. agy shows any error only inside its own frame
  *  ("Error 400, Message: …, Status: …, Details: []"). */
 export function agyCapWords(runId: string, refusal: CapRefusalSaid): string {
   const words = refusal.message.startsWith(CAP_REFUSAL_CODE) ? refusal.message.slice(CAP_REFUSAL_CODE.length) : refusal.message.startsWith(`${SPEND_CAP_REACHED}: `) ? refusal.message.slice(SPEND_CAP_REACHED.length + 2) : refusal.message;
-  const raise = refusal.figures ? `\n\nTo raise it, run \`agentrun runs raise-cap ${runId} --max-cost-usd ${refusal.figures.leastCapUsd.toFixed(2)}\`, then send your prompt again.` : "";
+  const raise = refusal.figures && !refusal.hostAmounts && words !== NO_SUM_REFUSAL ? `\n\nTo raise it, run \`agentrun runs raise-cap ${runId} --max-cost-usd ${refusal.figures.leastCapUsd.toFixed(2)}\`, then send your prompt again.` : "";
   return `agentrun: ${words}${raise}`;
 }
 
@@ -166,9 +167,10 @@ export function agyCapWords(runId: string, refusal: CapRefusalSaid): string {
  *  cap left, ran out): where the cap stopped it, and the cap that gives the same step twice that output (kernel/cap
  *  port.ts shareRaiseUsd: the step at twice its cut, beside what the run has spent and holds), with the command that
  *  raises it. agy itself would discard the answer, ask again four times, and show "Output retries exhausted". */
-export function agyCapCutWords(runId: string, cut: { capUsd: number; raiseToUsd: number }, outputTokens: number | undefined): string {
+export function agyCapCutWords(runId: string, cut: CapCut, outputTokens: number | undefined): string {
   const at = outputTokens !== undefined && Number.isSafeInteger(outputTokens) && outputTokens > 0 ? ` at ${outputTokens.toLocaleString("en-US")} tokens` : "";
   const raise = cut.raiseToUsd.toFixed(2);
+  if (cut.limit === "turn") return `agentrun: the turn's ${money(cut.capUsd)} limit stopped the model${at}. Send a message with a turn limit of at least $${raise} to finish this step.`;
   return `agentrun: the run's ${money(cut.capUsd)} cap stopped the model${at}, before it finished this step. To finish this step, raise the cap to at least $${raise}.\n\nTo raise it, run \`agentrun runs raise-cap ${runId} --max-cost-usd ${raise}\`, then ask again.`;
 }
 

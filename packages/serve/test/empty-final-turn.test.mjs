@@ -2,9 +2,10 @@
 // the model once more, in the same session, to go on (the server's message, its requests admitted and booked under the
 // run's one cap like any turn's), and a second turn with no answer fails the run with no answer (`run_failed`,
 // `details.reason` `no_answer`), never completed. The output contract's retry is never sent for an empty answer: what it
-// asks for is the answer the run does not have yet. Only a natural stop of a run no person has spoken in since its input
+// asks for is the answer the run does not have yet. Only a natural stop of a run no person has opened a turn in since its input
 // is asked again: a turn the cap's wrap-up ended, one a person stopped, a harness's halt, and a person's own follow-up
-// that shows nothing (a CLI's /compact) end as they did before. One whose cap leaves no room to ask again ends as it did
+// that shows nothing (a CLI's /compact) end as they did before. A turn a person's message joined is asked too, and with
+// nothing again its run ends as it is (message-joins-silent-turn.test.mjs). One whose cap leaves no room to ask again ends as it did
 // too, field for field, and its timeline says why it has no answer, in one line (NO_ROOM).
 import assert from "node:assert/strict";
 import { existsSync } from "node:fs";
@@ -127,6 +128,40 @@ test("pi: a person who spoke in the run is there to see its turn: their own mess
   const rows = (await api("GET", `/runs/${runId}/timeline`)).body.rows;
   assert.equal(run.status, "completed", JSON.stringify(run.error));
   assert.equal(continuesOf(rows).length, 0, "never asked to go on once a person spoke");
+});
+
+test("pi: a person's message that joins the running turn leaves it owing an answer: asked once, and with nothing again the run ends as it is", { timeout: 120_000 }, async (t) => {
+  const { api } = await serve(t);
+  assert.equal((await api("POST", "/agents", agent("joined"))).status, 201);
+  const gate = join(await scratch(t), "go");
+  const started = await api("POST", "/agents/joined/runs", { input: { content: `Answer with nothing to anyone once ${gate} exists.` } });
+  const runId = started.body.run_id;
+  await until("the run works", async () => (await api("GET", `/runs/${runId}`)).body.status === "working");
+  for (const content of ["And the date?", "And the hour?"]) assert.equal((await api("POST", `/runs/${runId}/messages`, { content })).status, 202);
+  await writeFile(gate, "");
+  await follow(api, runId, ["completed", "failed"], { deadlineMs: 55_000 });
+  const run = (await api("GET", `/runs/${runId}`)).body;
+  const rows = (await api("GET", `/runs/${runId}/timeline`)).body.rows;
+  assert.equal(run.status, "completed", JSON.stringify(run.error));
+  assert.equal(continuesOf(rows).length, 1, "one question for the turn, however many messages joined it");
+  assert.equal(rows.filter((row) => row.summary === "The model gave no answer to the last message.").length, 1, JSON.stringify(rows.map((row) => [row.kind, row.summary])));
+});
+
+test("pi: a person's message that joins the running turn, its cap leaving no room to ask again: the run ends as it is, with the line that says so", { timeout: 120_000 }, async (t) => {
+  const { api } = await serve(t, { faux: OUTPUT_PRICED });
+  assert.equal((await api("POST", "/agents", agent("joined"))).status, 201);
+  const gate = join(await scratch(t), "go");
+  const started = await api("POST", "/agents/joined/runs", { input: { content: `Answer with nothing to anyone once ${gate} exists.` }, max_cost_usd: 0.105 });
+  const runId = started.body.run_id;
+  await until("the run works", async () => (await api("GET", `/runs/${runId}`)).body.status === "working");
+  assert.equal((await api("POST", `/runs/${runId}/messages`, { content: "And the date?" })).status, 202);
+  await writeFile(gate, "");
+  await follow(api, runId, ["completed", "failed", "input_required"], { deadlineMs: 55_000 });
+  const run = (await api("GET", `/runs/${runId}`)).body;
+  const rows = (await api("GET", `/runs/${runId}/timeline`)).body.rows;
+  assert.equal(run.status, "completed", JSON.stringify(run.error ?? run.pending));
+  assert.equal(continuesOf(rows).length, 0);
+  assert.equal(noRoomOf(rows).length, 1, JSON.stringify(rows.map((row) => [row.kind, row.summary])));
 });
 
 test("pi: a turn a person stops is not asked to go on: the run ends stopped as before", { timeout: 120_000 }, async (t) => {
@@ -332,7 +367,7 @@ function silentAtCap({ id, content, answer, usd, basis, cap, room, tokens }) {
       ...cost, tools_usd: 0, billable_usd: usd, learning_usd: 0, all_in_usd: usd, compile_usd: 0, followup_usd: 0, shadow_usd: 0, check_usd: 0, share_usd: 0,
       learning_spend: { room_usd: room, billable_usd: 0, absorbed_usd: 0, bill_usd: usd, lines: ["compile", "followup", "check", "shadow"].map(line) },
     },
-    paid_calls_refused: [], refused_messages: [], after_message_id: null, audit_of: null,
+    paid_calls_refused: [], refused_messages: [], lost_turns: [], after_message_id: null, audit_of: null,
     learning_work: { state: "none", runs: [], ended_at: null, deadline_at: null },
     workflow_calls: [], first_choice: null, approvals: "ask", recordings: [], poll_after_ms: 0, last_progress_at: null, learning_receipt: null,
   };

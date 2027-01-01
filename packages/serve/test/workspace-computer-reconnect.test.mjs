@@ -128,8 +128,8 @@ async function claim(t, { signal, reconnect = BOUNDS, kind = "sandbox", synced =
           if (dead || !machine.up) return refuse();
           if (machine.socket !== (stays ? live : using)) { using = machine.socket; return refuse(); }
           seen.sent.push([id, method, params]);
-          // `mumbles`: a machine that answers whether it started again with nothing to read.
-          if (machine.mumbles && method === "exec.run") return ok({ exitCode: 0, stdout: "", stderr: "" });
+          // `mumbles`: a machine that answers whether it started again with nothing to read (`"age"`: that alone).
+          if (machine.mumbles && method === "exec.run" && (machine.mumbles === true || params.argv[1] === "-c")) return ok({ exitCode: 0, stdout: "", stderr: "" });
           return new Promise((resolve) => {
             pending.add(resolve);
             options?.signal?.addEventListener("abort", () => resolve(err("aborted")), { once: true });
@@ -225,6 +225,86 @@ test("a connection that dies while a command runs: the command says it was cut a
   assert.ok(Math.abs(paid.spentUsd() - 0.07) < 1e-9);
   assert.equal(paid.heldUsd(), 0);
   await answer.release();
+});
+
+/** A computer with this run's folder mounted, whose first program its user can't see, taken by the claim: `kernel` is what it
+ *  reads as its kernel's start and mount table, changed by a test as a start would. */
+async function mountedClaim(t, options) {
+  const kernel = { boot: "boot-1", init: "7000", entry: "91", mounted: true, read: 0 };
+  const table = () => ["25 1 0:21 / /proc rw - proc proc rw,hidepid=2", ...(kernel.mounted ? [`${kernel.entry} 1 0:47 / /workspace rw,relatime shared:9 - fuse.archil disk-1:/runs/run-1 rw`] : [])].join("\n");
+  const one = await claim(t, { ...options, before: ({ machine }) => {
+    if (machine.id !== "c1") return;
+    machine.computer.overrides["files.read"] = ({ path }) => {
+      const text = path === "/proc/sys/kernel/random/boot_id" ? kernel.boot : path === "/proc/self/stat" ? `12 (a (b) c) S ${"0 ".repeat(18)}${kernel.init} 0 0` : path === "/proc/self/mountinfo" ? table() : undefined;
+      if (text === undefined) throw new Error(`not read here: ${path}`);
+      kernel.read += 1;
+      return { data: Buffer.from(`${text}\n`).toString("base64"), size: text.length + 1, eof: true };
+    };
+  } });
+  const { machine, answer } = one;
+  machine.mumbles = "age";
+  machine.attach = ok({ id: "c1", name: "c1", spec: { image: "prepared", network: "none", mount: { kind: "archil", disk: "disk-1", region: "aws-us-east-1", folder: "runs/run-1", epoch: 1, exclusive: true } } });
+  assert.equal((await answer.computer.computer.readBack()).ok, true, "as the run's folder is read back at its attach");
+  await until(() => kernel.read === 3);
+  await pause(0);
+  // One line says whether what it is known by again could be read.
+  assert.deepEqual(one.seen.lines.filter((line) => line.includes("computer_marked")).map((line) => / read=(\w+)/.exec(line)[1]), ["yes"]);
+  return { ...one, kernel };
+}
+
+for (const [how, change, same] of [
+  ["runs on, as after a pause", () => {}, true],
+  ["started again, its folder no longer mounted", (kernel) => Object.assign(kernel, { boot: "boot-2", mounted: false }), false],
+  ["started again, the same folder mounted anew", (kernel) => (kernel.boot = "boot-2"), false],
+  ["is a container started again on the same host, its folder no longer mounted", (kernel) => (kernel.mounted = false), false],
+  ["is a container started again on the same host, the same folder mounted anew", (kernel) => (kernel.entry = "140"), false],
+  ["is a container started again on the same host, the same folder mounted anew under the same number", (kernel) => (kernel.init = "9000"), false],
+  ["doesn't say when its kernel started", (kernel) => (kernel.boot = ""), false],
+]) {
+  test(`a dead connection to a computer with a mounted folder that ${how}: ${same ? "the run goes on with it" : "it never passes for the same one"}`, async (t) => {
+    const { seen, answer, call, machine, asked, kernel } = await mountedClaim(t);
+    change(kernel);
+    machine.cut(true);
+    const cut = await call(...RUN);
+    assert.equal((await call(...STAT)).ok, true);
+    if (!same) assert.match(cut.error.message, /Check your files\. What lay outside your folder or ran in the background is gone\./);
+    assert.deepEqual([seen.created, seen.released], same ? [["c1"], []] : [["c1", "c2"], ["c1"]]);
+    assert.equal(asked().at(-1).includes("found=back"), same, asked().at(-1));
+    assert.equal(asked().some((line) => line.includes("unsaid=started_again")), !same, "the log says what the computer did not");
+    await answer.release();
+  });
+}
+
+test("a computer with a mounted folder that answers nothing on the connection it has: a second one takes its place, and a command at work is told as one that may still run, started once", { timeout: 20_000 }, async (t) => {
+  const { seen, answer, call, pass, machine, asked } = await mountedClaim(t, { reconnect: { ...BOUNDS, quietMs: 30, pingMs: 20 } });
+  const free = hush(machine);
+  const look = call(...STAT);
+  const change = call(...RUN);
+  pass(5_000);
+  assert.equal((await look).ok, true);
+  assert.match((await change).error.message, /may have run to its end, it may still be running, and it was not run again/);
+  assert.ok(asked().at(-1).includes("found=back"), asked().at(-1));
+  assert.deepEqual([sentAs(seen, "true"), seen.connects, seen.created, seen.released], [1, 2, ["c1"], []]);
+  free();
+  await answer.release();
+});
+
+test("a computer with a mounted folder whose claim ends while its second connection is asked whether it is the same one: that connection is closed, and nothing of the run is sent on it", async (t) => {
+  const { seen, answer, call, machine, asked } = await mountedClaim(t);
+  const asks = [];
+  const free = Promise.withResolvers();
+  machine.hold = (method, nth) => (nth > 1 && method === "files.read" ? (asks.push(method), free.promise) : undefined);
+  machine.cut(true);
+  const waiting = call(...STAT);
+  await until(() => asks.length === 3);
+  const ended = answer.release();
+  await pause(20);
+  free.resolve();
+  await ended;
+  assert.equal((await waiting).ok, false);
+  await until(() => seen.closed === seen.connects);
+  assert.ok(!asked().some((line) => line.includes("found=back")), asked().join("\n"));
+  assert.deepEqual([sentAs(seen, "files.stat"), seen.created], [0, ["c1"]]);
 });
 
 test("two calls cut together share one wait: one connect at a time, one new connection", async (t) => {
@@ -622,9 +702,10 @@ function hush(machine, ...but) {
 }
 const sentAs = (seen, name) => seen.sent.filter(([, method, params]) => method === name || params.argv?.[0] === name).length;
 
+for (const [kind, claimed] of [["a connection", claim], ["a connection to a computer with a mounted folder", mountedClaim]])
 for (const [when, step, ...before] of [["while a command runs", "process.read", "process.start"], ["as a finished command's exit code is asked for", "process.wait", "process.start", "process.read"]])
-test(`a connection that stands and answers nothing ${when}: a second one takes its place, the command's output and end come over it once, and it is never run a second time`, { timeout: 20_000 }, async (t) => {
-  const { seen, answer, as, client, root, pass, machine } = await claim(t, { reconnect: SILENT });
+test(`${kind} that stands and answers nothing ${when}: a second one takes its place, the command's output and end come over it once, and it is never run a second time`, { timeout: 20_000 }, async (t) => {
+  const { seen, answer, as, client, root, pass, machine } = await claimed(t, { reconnect: SILENT });
   const free = hush(machine, ...before);
   const command = as("command", () => attachedWorkspace(localWorkspace(root), { id: "c", client, readBack: async () => ok({}) }).exec(["sh", "-c", "build secret-name"], { timeoutMs: 15_000 }));
   await until(() => sentAs(seen, step) > 0);
@@ -658,22 +739,41 @@ test("two calls on a connection that answers nothing, one that looks and one tha
 });
 
 test("a computer that answers on no second connection either is not given up for its silence: nothing is lost or deleted, and the call has its answer when it comes", { timeout: 20_000 }, async (t) => {
-  const { seen, answer, call, pass, machine } = await claim(t, { reconnect: SILENT });
+  const silent = [];
+  const { seen, answer, call, pass, machine } = await claim(t, { reconnect: SILENT, deps: { onComputerSilent: (since) => silent.push(since) } });
   let free;
   const never = new Promise((resolve) => (free = resolve));
   machine.hold = () => never;
   const long = call(...RUN);
   await until(() => sentAs(seen, "true") === 1);
+  pass(3_000);
+  await until(() => seen.connects >= 2);
+  assert.deepEqual(silent, [], "not said before a minute without a sign of life");
   pass(400_000);
-  await until(() => seen.connects >= 3);
+  await until(() => seen.connects >= 3 && silent.length > 0);
   assert.deepEqual([seen.created, seen.released, seen.notes], [["c1"], [], []]);
+  assert.equal(silent.length, 1, "said once, however often it is tried again");
+  assert.ok(Date.now() - silent[0] >= 400_000, "since its last answer");
   machine.hold = undefined;
   free();
   const said = await long;
   assert.ok(said.ok || /may have run to its end/.test(said.error.message), said.error?.message);
   assert.equal(sentAs(seen, "true"), 1);
   assert.deepEqual([seen.created, seen.released], [["c1"], []]);
+  await until(() => silent.length === 2);
+  assert.equal(silent[1], undefined, "over once it answers");
   await answer.release();
+});
+
+test("a computer told as silent is told no more once the claim lets go of it", { timeout: 20_000 }, async (t) => {
+  const silent = [];
+  const { answer, call, pass, machine } = await claim(t, { reconnect: SILENT, deps: { onComputerSilent: (since) => silent.push(since) } });
+  machine.hold = () => new Promise(() => {});
+  void call(...RUN);
+  pass(400_000);
+  await until(() => silent.length > 0);
+  await answer.release();
+  assert.deepEqual(silent.slice(1), [undefined]);
 });
 
 test("a computer under heavy load that answers each ask too late is left alone: no second connection, and the command ends as it would", { timeout: 20_000 }, async (t) => {
@@ -992,6 +1092,48 @@ test("a desktop's last copy at the run's end, its connection dead: it connects a
   assert.deepEqual([seen.created, seen.released], [["c1"], []]);
   await answer.release();
   assert.deepEqual(seen.released, ["c1"]);
+});
+
+/** The pings the claim's one computer was sent, and the fields its saves' lines end with. */
+const pingsOf = (seen) => sentAs(seen, "ping");
+const pingSaid = (seen) => seen.lines.map((line) => /step=computer\.sync .*\bping_ms=(\S+)/.exec(line)?.[1]).filter(Boolean);
+
+// Given up once its own time is over while the save goes on, or as the save ends with the ping still out.
+for (const [given, readMs] of [["after its own time", 8_400], ["as the save ends", 4_000]]) test(`a save whose ping is never answered, given up ${given}, ends well: the computer is neither silent nor lost for it, nothing is connected again and nothing new is made`, { timeout: 40_000 }, async (t) => {
+  const { seen, answer, call, machine, disk } = await claim(t, { synced: true });
+  writeFileSync(join(machine.root, "slow.txt"), "read slowly");
+  machine.hold = (method) => (method === "ping" ? new Promise(() => {}) : method === "files.read" ? pause(readMs) : undefined);
+  const connects = seen.connects;
+  assert.equal((await answer.finalSync.sync()).ok, true);
+  assert.ok(disk.files.has(`${SYNCED}/slow.txt`));
+  assert.deepEqual([pingsOf(seen), pingSaid(seen)], [1, ["none"]], "one ping, given up");
+  machine.hold = undefined;
+  assert.equal((await call(...STAT)).ok, true);
+  assert.deepEqual([seen.connects, seen.created, seen.released, seen.notes], [connects, ["c1"], [], []]);
+  assert.ok(!seen.lines.some((line) => /computer_(?:quiet|silent|reconnect|lost)/.test(line)), seen.lines.join("\n"));
+  await answer.release();
+});
+
+test("a loss that a save's ping finds is still told to the tool call that finds it next, and only then is a new computer made", { timeout: 40_000 }, async (t) => {
+  const { seen, answer, call, as, machine, disk } = await claim(t, { synced: true });
+  assert.equal((await call(...STAT)).ok, true);
+  writeFileSync(join(machine.root, "a.txt"), "a file");
+  const store = gate();
+  disk.hold = store.shut;
+  const save = as("saves", () => answer.finalSync.sync());
+  await pause(1_000);
+  machine.cut();
+  await pause(3_400);
+  assert.deepEqual(seen.created, ["c1"], "the ping makes no new one");
+  disk.hold = undefined;
+  store.open();
+  await save;
+  const next = await call(...STAT);
+  assert.equal(next.ok, false);
+  assert.match(next.error.message, /lost before this call ran/);
+  assert.equal((await call(...STAT)).ok, true);
+  assert.deepEqual(seen.created, ["c1", "c2"]);
+  await answer.release();
 });
 
 test("a desktop that is gone at the run's end: its last copy fails, so the run says files may be missing, and it is deleted", async (t) => {

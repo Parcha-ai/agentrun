@@ -86,7 +86,7 @@ describe.each([["the run page", header], ["the runs list", list]])("where %s say
     expect(text).not.toContain("Resting");
     expect(text).not.toContain("Wakes ");
   });
-  it.each([["no wake", { wake: null }, "Resting"], ["a server that knows no wakes", {}, "Resting"], ["at work", { wake: WAKE, status: "working", state: "working", ended_at: null }, "Working"], ["cancelled", { wake: WAKE, status: "cancelled" }, "Cancelled"]] as const)("%s: as before", (_case, more, label) => {
+  it.each([["no wake", { wake: null }, "Resting"], ["a server that knows no wakes", {}, "Resting"], ["at work", { wake: WAKE, status: "working", state: "working", ended_at: null }, "Working"], ["cancelled", { wake: WAKE, status: "cancelled" }, "Resting"]] as const)("%s: as before", (_case, more, label) => {
     const text = shown(run(more as Partial<Sleeper>));
     expect(text).toContain(label);
     expect(text).not.toContain(WAKE.why);
@@ -138,9 +138,21 @@ it("the run page links the pull request a run waits for, in a new tab; the list,
   expect(links(renderToStaticMarkup(createElement(RunsList, { runs: [waits], agentName: () => "Fixer", onOpen: () => {} })))).toEqual([]);
 });
 
+// The run page knows how the run's computer stands; the list's rows don't.
+it.each([["the run page", header, "Waits for a free place."], ["the runs list", list, "It hasn't begun yet."]])("%s says that a run was cancelled, or hasn't begun, beside its word", (_name, shown, begins) => {
+  expect(shown(run({ status: "cancelled" }))).toContain("It was cancelled.");
+  expect(shown(run({ status: "queued", state: "working", ended_at: null })).replaceAll("&#x27;", "'")).toContain(begins);
+});
+
 it.each([["the run page", header], ["the runs list", list]])("%s says how a run goes on whose wake didn't run", (_name, shown) => {
   expect(shown(run({ wake_missed: { at: MISSED, reason: "wakes_off" } }))).toContain(`It couldn't be woken at ${when(MISSED)}. Write to it to go on.`);
   expect(shown(run({ wake: WAKE, wake_missed: { at: MISSED, reason: "wakes_off" } }))).not.toContain("Write to it");
+});
+
+it("the header of a completed lead names once whose news its missed wake held", () => {
+  const text = header(run({ wake_missed: { at: MISSED, reason: "wakes_off", workers: ["ada"] } }));
+  expect(text).toContain(`It couldn't be woken at ${when(MISSED)} with news of ada. Write to it to go on.`);
+  expect(text.split("ada")).toHaveLength(2);
 });
 
 it("a run whose agent was archived says that its wake is off, and offers no message: it takes none", () => {

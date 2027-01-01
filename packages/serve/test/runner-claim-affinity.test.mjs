@@ -24,6 +24,7 @@ import { readBackOf } from "@parcha/agentrun-computer";
 import { BACKGROUND_CONTEXT as ctx } from "@earendil-works/chord/context";
 import { commitWrites } from "@earendil-works/pi-durable/testing";
 import { closeOpenSessions, scriptedOrigin } from "./conformance-pi-adapter.mjs";
+import { runsOfLoops } from "./runner-support.mjs";
 
 const { openSqliteStore, RUNNER_STALE_MS } = await import("../dist/store/index.js");
 const { startRunner } = await import("../dist/runner/runner.js");
@@ -218,9 +219,9 @@ function told(target, changed, depth = 1) {
  *  between the gate and its return (`inFlight`, counted by pass() and leave()), so a poll already past the gate when it
  *  closed has ended before the test goes on. holdNext() holds the next claimMany that gets past the gate, between the
  *  gate and the store's claim, until the test calls its release(): `waiting` says it is held, `waitedOn` that a close()
- *  waits on it. */
+ *  waits on it. letGo(), at the test's end: every claimMany held goes on, and none is held after it. */
 function claimGate() {
-  const gate = { shut: false, opened: Promise.resolve(), inFlight: 0, drained: [], hold: undefined, held: undefined };
+  const gate = { shut: false, opened: Promise.resolve(), inFlight: 0, drained: [], hold: undefined, held: undefined, over: false };
   gate.close = () => {
     let open;
     gate.opened = new Promise((resolve) => (open = resolve));
@@ -235,9 +236,9 @@ function claimGate() {
   };
   /** Into the gate: waits while it is shut (again, if it shut again as it opened), then counts the call in flight. */
   gate.pass = async () => {
-    while (gate.shut) await gate.opened;
+    while (gate.shut && !gate.over) await gate.opened;
     gate.inFlight += 1;
-    const hold = gate.hold;
+    const hold = gate.over ? undefined : gate.hold;
     if (hold) {
       gate.hold = undefined;
       gate.held = hold;
@@ -260,13 +261,20 @@ function claimGate() {
     gate.hold = hold;
     return hold;
   };
+  gate.letGo = () => {
+    gate.over = true;
+    gate.open?.();
+    gate.held?.release();
+  };
   return gate;
 }
 
-/** A run that only holds its runner's drain open: its turn is over when the test calls its `finish`. */
-const heldLoop = (holds, changed) => (deps) => {
+/** A run that only holds its runner's drain open: its turn is over when the test calls its `finish`, or at the test's end
+ *  (`letGo` settles), its runner killed or not. */
+const heldLoop = (holds, changed, letGo) => (deps) => {
   let over;
   const done = new Promise((resolve) => (over = resolve));
+  void letGo.then(() => over("stopped"));
   return {
     async start(claim) {
       holds.set(claim.runId, { runner: claim.runner, finish: () => over("ended") });
@@ -299,11 +307,23 @@ async function parkedOnA(t, { skewMs = 0, runnerA = {}, price = () => 0, launch 
   const server = await openSqliteStore({ dataDir: dir, role: "server", now });
   const stores = [];
   const runners = [];
+  const runs = runsOfLoops();
+  const gate = claimGate();
+  /** Ends each run of the "hold" harness still waiting. */
+  let endHeld;
+  const letGo = new Promise((resolve) => (endHeld = resolve));
   t.after(async () => {
+    // A row can break off anywhere: what it holds goes on first, so no poll and no drain waits as the runners close.
+    gate.letGo();
+    endHeld();
     for (const runner of runners) await runner.close().catch(() => {});
-    for (const store of stores) await store.close().catch(() => {});
-    await server.close().catch(() => {});
-    rmSync(dir, { recursive: true, force: true });
+    try {
+      await runs.ended();
+    } finally {
+      for (const store of stores) await store.close().catch(() => {});
+      await server.close().catch(() => {});
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
   await server.agents.create({ id: "agent-1", name: "Desk" }, { id: "rev-1", kind: "agentic", body: { instructions: "Look.", computer: DESKTOP, tools: ["read"], toolSettings: { desktop: { permission: "ask" } } } });
   await server.runs.create({ id: RUN, agentId: "agent-1", revisionId: "rev-1" }, { body: { input: { content: "Look." }, title: "t", place: { mode: "runner" }, harness: "pi", model: { provider: "anthropic", modelId: "claude-sonnet-5.5" }, ...launch } });
@@ -337,12 +357,11 @@ async function parkedOnA(t, { skewMs = 0, runnerA = {}, price = () => 0, launch 
         if (event.type === "drained") drains.push([event.held, event.left]);
         changed.fire();
       },
-      createLoop: createDispatchLoop({ launchOf: (runId) => store.runs.launch(runId), resolve: (harness, given) => (harness === "pi" ? createAdapterLoop((claim, run) => adapterRunSpecFromLaunch(given, run, deps, claim)) : harness === "hold" ? heldLoop(holds, changed) : undefined) }),
+      createLoop: runs.of(createDispatchLoop({ launchOf: (runId) => store.runs.launch(runId), resolve: (harness, given) => (harness === "pi" ? createAdapterLoop((claim, run) => adapterRunSpecFromLaunch(given, run, deps, claim)) : harness === "hold" ? heldLoop(holds, changed, letGo) : undefined) })),
     });
     runners.push(runner);
     return runner;
   };
-  const gate = claimGate();
   const refusal = { words: undefined };
   const a = await start("runner-a", "a", { gate, refusal, ...runnerA });
   const parked = await until(changed, async () => {
@@ -782,6 +801,7 @@ for (const [when, how] of [["in it", async (t) => {
     assert.equal(one.drain.closed, false, "gone on while A was still draining");
     assert.deepEqual([creates(one.hosts.a), creates(one.hosts.b)], [["a-d1"], []], "the same desktop, none made elsewhere");
     assert.equal((await one.server.runs.get(RUN)).epoch, from + 2, "claimed once and released once");
+    assert.equal(one.requests.length, 2, "the model is asked with the message");
     one.release();
     await one.drain.closing;
   });
@@ -884,20 +904,25 @@ test("a drain: a parked run brought to its cap, then answered in it, asks the mo
   assert.deepEqual(creates(one.hosts.a), ["a-d1"], "on the same desktop");
 });
 
-/** A model whose second request is held until `let go`: the resumed turn is in flight while the test acts. */
+/** A model whose second request is held until its signal aborts, or until `letGo()` fails it (a killed runner's close
+ *  aborts none): the resumed turn is in flight while the test acts. */
 function heldSecond() {
   let asked = 0;
   let inFlight;
   const reached = new Promise((resolve) => (inFlight = resolve));
+  let letGo = () => {};
   const wrapFetch = (fetch) => async (url, init) => {
     asked += 1;
     if (asked === 2) {
       inFlight();
-      await new Promise((_, reject) => init.signal?.addEventListener("abort", () => reject(init.signal.reason), { once: true }));
+      await new Promise((_, reject) => {
+        letGo = () => reject(new Error("the runner died"));
+        init.signal?.addEventListener("abort", () => reject(init.signal.reason), { once: true });
+      });
     }
     return fetch(url, init);
   };
-  return { wrapFetch, reached, asked: () => asked };
+  return { wrapFetch, reached, asked: () => asked, letGo: () => letGo() };
 }
 
 for (const how of ["cut at the drain's end", "killed"]) {
@@ -930,6 +955,7 @@ for (const how of ["cut at the drain's end", "killed"]) {
       }
     } finally {
       if (how === "killed") one.release();
+      model.letGo();
     }
   });
 }

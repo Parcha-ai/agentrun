@@ -415,7 +415,7 @@ in `/work` (its home) and `/tmp`; the image's root-owned directories are `denied
 | `files.read` | `path, offset?, length?` | `{data, eof, size}`: at most 512 KiB a call; a larger `length` is `limit` |
 | `files.write` | `path, data, offset?, append?, mode?, parents?` | `{size}`: replaces the file unless `offset` or `append`; makes it if missing (through a dangling symlink too); `mode` is set when given (a new file gets 0644); `parents` makes missing directories |
 | `files.stat` | `path, follow?` | `{type, size, mode, mtimeMs, uid, gid, target?}`: `type` is `file`, `dir`, `symlink` or `other`; a symlink is reported as one unless `follow` |
-| `files.list` | `path, depth?, offset?` | `{entries, truncated}`: entries carry the stat fields and `path`, in walk order (by name, a directory before its contents); `depth` 1 (default) to 16; symlinks are listed, never entered; at most 1000 entries (and 768 KiB) a reply: when `truncated`, list again with `offset` plus the entries read |
+| `files.list` | `path, depth?, offset?` | `{entries, truncated}`: entries carry the stat fields and `path`, in walk order (by name, a directory before its contents); `depth` 1 (default) to 16; symlinks are listed, never entered; at most 1000 entries (and 768 KiB) a reply: when `truncated`, list again with `offset` plus the entries read; `missed`, where present, names what could not be read (`{path, dir, why}`, `why` being `denied`, `too_long` or `fault`), at most 20 a reply, and counts the rest in `more` |
 | `files.mkdir` | `path, parents?, mode?` | `{}`: mode 0755 unless given; a directory already there is `exists`, or fine with `parents` |
 | `files.move` | `from, to, overwrite?` | `{}`: a rename; without `overwrite` it never replaces what is at `to` (`exists`), checked in the same step as the rename (renameat2 with RENAME_NOREPLACE; a file is linked and unlinked where that is missing, a directory refused); across filesystems is `unsupported` |
 | `files.remove` | `path, recursive?` | `{}`: a directory with entries is `is_dir` unless `recursive`; a symlink is removed, never followed; `/` is `denied` |
@@ -529,6 +529,7 @@ A provider declares its machine kind in `capabilities().kind`. An agent selects 
   | daytona | Daytona | sandbox | `DAYTONA_API_KEY`; `DAYTONA_API_URL`, `DAYTONA_TARGET`, `DAYTONA_ARCHIL_EGRESS`, `DAYTONA_ATTACH_EGRESS`, `DAYTONA_PUBLIC_EGRESS`, `DAYTONA_LISTED_MS`, `DAYTONA_WARM_POOL` (optional) | none (`unmounted`: archil); archil with `DAYTONA_ARCHIL_EGRESS` (`mountsWith`) | yes |
   | modal | Modal | sandbox | `MODAL_TOKEN_ID`, `MODAL_TOKEN_SECRET` | archil | yes |
   | e2b | E2B | sandbox, desktop | `E2B_API_KEY`; `AGENTRUN_E2B_DOMAIN`, `AGENTRUN_E2B_API_URL`, `AGENTRUN_E2B_TEMPLATE` (optional) | archil | yes |
+  | groundbox | Groundbox | sandbox, desktop | `GROUNDBOX_API_KEY`, `GROUNDBOX_ARCHIL_MOUNT` (optional) | sync by default, archil with `GROUNDBOX_ARCHIL_MOUNT=1` | yes |
   | orgo | Orgo | desktop (Linux; Windows and macOS with `os`) | `ORGO_API_KEY` | none | yes |
   | phone-harness | Phone harness | phone | `PHONE_HARNESS_API_KEY` | none | yes |
   | browserbase | Browserbase | browser | `BROWSERBASE_API_KEY`, `BROWSERBASE_PROJECT_ID` | none | yes |
@@ -879,6 +880,7 @@ live under:
   | `BOXD_API_KEY`, `BOXD_ORG`, `BOXD_REGION` | boxd's `apiKey`, `org` and `region` (unset: the key's own org, the API's home region) |
   | `SMOLCLOUD_API_KEY` | smol cloud's `apiKey` |
   | `GROUNDBOX_API_KEY` | Groundbox's `apiKey` |
+  | `GROUNDBOX_ARCHIL_MOUNT` | Groundbox's `archilMount` (optional). Set to `1` to allow Archil mounts. |
   | `VERCEL_TOKEN`, `VERCEL_TEAM_ID`, `VERCEL_PROJECT_ID` | Vercel Sandbox's `token`, `teamId` and `projectId`, all required |
   | `SPRITES_TOKEN` | Fly Sprites' `token`: the name Fly's own CLI reads |
   | `INSTABOX_API_KEY` | InstaBox's `apiKey`: the name InstaBox's own CLI and SDK read |
@@ -1808,10 +1810,8 @@ calls: 91-129 ms in the 11 starts under 300 ms, 150-214 ms in the 9 over it. A r
 landed 5 of its 20 on one runner whose calls all took longer (the exec call
 423-463 ms, after the create 805-945 ms); the other 15 gave 181-473 ms.
 
-On Daytona's hosted cloud, a Daytona computer takes no mount of the run's folder: Archil's client hangs on its
-sandboxes (its FUSE session never answers a `statx` of the mountpoint), so a provider made without `archilEgress`
-declares `capabilities().mount` `[]`, and `check()` refuses an Archil mount up front, code `refused`, in the
-descriptor's `unmounted.archil` words, before anything is asked of Daytona.
+By default Daytona uses a synced folder. Without `archilEgress`, `check()` refuses an exclusive Archil folder
+before contacting Daytona. Whole disks have a separate experimental opt-in (see [the box image](box/README.md)).
 
 A self-hosted Daytona target whose sandboxes reach Archil through an Archil egress relay does mount it (a run there
 completed in Mode 2 on 11-14). Give that relay as `archilEgress` (`DAYTONA_ARCHIL_EGRESS` in Settings,
@@ -3822,7 +3822,10 @@ What Groundbox refuses or this host works around:
 - `PATCH` replaces the whole metadata map, so `extend` reads it and sends it back with the deadline label changed.
 - A computer may live up to 30 days less 6 minutes (Groundbox's longest timer, less the backstop margin), a day unless
   `maxLifetimeMs` says otherwise.
-- Sandboxes are amd64. No Archil mount yet (`/dev/fuse` opens in the guest; untried). Groundbox's own
+- The run's folder is synced by default. Set `GROUNDBOX_ARCHIL_MOUNT=1` in Settings or pass `archilMount: "1"` to
+  `providerFor` to allow Archil mounts too. Any other value passed to the provider fails at construction. Without
+  the option, the provider refuses an Archil mount before it contacts Groundbox.
+- Sandboxes are amd64. Groundbox's own
   egress allowlist is not used: network none, open and a list are init's. Pause, fork and save points are not used.
 
 ### Conformance on Groundbox
@@ -3845,9 +3848,15 @@ its own computers ([PROVIDERS.md](PROVIDERS.md), "The live sweep").
 The conformance module, `dist/conformance/groundbox.js`, checks `AGENTRUN_COMPUTER_LIVE_GROUNDBOX=1` first, then reads
 `COMPUTER_GROUNDBOX_API_KEY` (`apiKey`, required), `COMPUTER_GROUNDBOX_API_URL` (`apiUrl`), `COMPUTER_GROUNDBOX_IMAGE`
 (the run's image, default the box image), `COMPUTER_GROUNDBOX_DAEMON` (`daemonPath`), `COMPUTER_GROUNDBOX_USER`
-(`daemonUser`) and `COMPUTER_GROUNDBOX_KIND` (`kind`: `linux` by default, or `desktop`), never `GROUNDBOX_API_KEY`. Every computer of a run lives at most 30 minutes. The live sweep is the
+(`daemonUser`), `COMPUTER_GROUNDBOX_ARCHIL_MOUNT` (`archilMount`, set to `1` to allow Archil mounts)
+and `COMPUTER_GROUNDBOX_KIND` (`kind`: `linux` by default, or `desktop`), never `GROUNDBOX_API_KEY`. Every computer of a run lives at most 30 minutes. The live sweep is the
 shared one; its scope is the key's team. `test/groundbox/conformance.groundbox.test.mjs` (`pnpm run test:groundbox`) runs
 the suite one test per case (building the fixture with Go), and skips unless the switch and the key are both set.
+
+For the Archil cases on either a sandbox or a desktop, set `COMPUTER_GROUNDBOX_ARCHIL_MOUNT=1` and supply
+`COMPUTER_ARCHIL_DISK`, `COMPUTER_ARCHIL_REGION`, `COMPUTER_ARCHIL_TOKEN`, `COMPUTER_ARCHIL_API_KEY` and
+`COMPUTER_ARCHIL_S3_URL` together. The CLI and the live test use `mountFor` to give each case a fresh folder.
+Without the opt-in or with all five disk settings absent, the Archil cases skip.
 
 ### Live runs
 

@@ -68,9 +68,10 @@ export interface Dialect {
    *  run whose holder is merely writing is read as it is once that write ends, never skipped as held. */
   readonly claimOneLock: string;
   /** After a SELECT of a run row a write depends on (a command's insert, a live or viewer put, a fenced write that keeps
-   *  the epoch: a journal commit, a take, a retry, a pin): hold it shared, so a write that moves the run's epoch (a claim,
-   *  a release, a run's end, each of which takes the row `lockRow(..., "update")`) waits for this one, and this waits for
-   *  one in flight, then reads its outcome. A lease-only renew can take its lock alongside this shared lock. */
+   *  the epoch: a journal commit, a retry, a pin; a take holds it as `lockRow` does): hold it shared, so a write that
+   *  moves the run's epoch (a claim, a release, a run's end, each of which takes the row `lockRow(..., "update")`) waits
+   *  for this one, and this waits for one in flight, then reads its outcome. A lease-only renew can take its lock
+   *  alongside this shared lock. */
   readonly shareLock: string;
   /** Holds the row `table`.`column` = `value` until the transaction ends: a read-modify-write of what hangs off it (a
    *  trigger's firings, an agent's current revision) is not interleaved with another. `"update"`: the run row of a write
@@ -80,7 +81,7 @@ export interface Dialect {
    *  holds the writer lock and returns undefined. */
   lockRows(tx: LockExecutor, table: string, column: string, values: readonly string[]): Promise<ReadonlyMap<string, boolean> | undefined>;
   /** Holds the named lock until the transaction ends: two transactions that each check, then write what the other checks. */
-  lockKey(tx: LockExecutor, key: string): Promise<void>;
+  lockKey(tx: LockExecutor, key: string, mode?: "shared"): Promise<void>;
 }
 
 /** Text as both stores write it: a NUL (which Postgres's TEXT cannot hold) becomes U+FFFD, a visible mark, so a model's stray

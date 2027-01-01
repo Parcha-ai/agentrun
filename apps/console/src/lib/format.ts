@@ -170,14 +170,18 @@ export const chargeWords = (u: { usd: number | null; so_far_usd?: number; unpric
  *  its tokens ("41.2K tokens · Using ChatGPT plan"), never "$0.00"; one that also spent dollars says them, then "+ ChatGPT
  *  plan". A run on Claude Code's login says "on your Claude plan" in the same places, and one on an OpenCode Go plan "on
  *  an OpenCode Go plan". A run whose every model request went to a free model (`free`: its known price is $0 for every
- *  token) says why its cost is $0 (FREE_COST). */
-export function cost(c: Cost | null | undefined, { ended = false }: { ended?: boolean } = {}): string {
+ *  token) says why its cost is $0 (FREE_COST). One that still waits to begin (`queued`) says nothing before it spent. */
+export function cost(c: Cost | null | undefined, { ended = false, queued = false }: { ended?: boolean; queued?: boolean } = {}): string {
+  if (queued && unspent(c)) return "";
   const plan = planOf(c);
   const [alone, beside] = plan?.on === "claude_code" ? ["On your Claude plan", "your Claude plan"] : plan?.on === "opencode_go" ? ["On an OpenCode Go plan", "OpenCode Go plan"] : ["Using ChatGPT plan", "ChatGPT plan"];
   if (plan && c?.usd === 0) return `${compact(plan.tokens)} tokens · ${alone}`;
   const words = dollarWords(c, ended);
   return plan ? `${words} + ${beside}` : words;
 }
+/** Whether a run that waits to begin has spent nothing: no dollars, or the 0 the server says before any request, no part
+ *  of them, no plan, no free model and no reason why the cost is not known. */
+export const unspent = (c: Cost | null | undefined): boolean => !c || (!c.usd && !freeCost(c) && !c.unknown && !soFar(c) && !planOf(c));
 function dollarWords(c: Cost | null | undefined, ended: boolean): string {
   const known = soFar(c);
   const est = basisMark;
@@ -206,9 +210,10 @@ export function compact(n: number): string {
 /** A run's cost as its header says it, beside its spend cap when it has one (`cap`, the run's `cost.cap_usd`): "$0.0059
  *  est. of $1.00". A cost that is not one figure (unknown, or known so far with calls not priced) keeps its words, the cap
  *  after them ("Unknown · cap $1.00"). `text`: the cost already worded (a workflow run's graph totals). No cap: the cost. */
-export function costOfCap(c: Cost | null | undefined, cap: number | null | undefined, { ended = false, text }: { ended?: boolean; text?: string } = {}): string {
-  const shown = text ?? cost(c, { ended });
+export function costOfCap(c: Cost | null | undefined, cap: number | null | undefined, { ended = false, queued = false, text }: { ended?: boolean; queued?: boolean; text?: string } = {}): string {
+  const shown = text ?? cost(c, { ended, queued });
   if (typeof cap !== "number") return shown;
+  if (!shown) return `cap ${capDollars(cap)}`;
   // One figure ("$0.0059 est.", "<$0.0001"): "of" the cap. A partial total ("$0.0188 + 2 unknown") or a word: the cap after.
   const figure = text !== undefined ? ONE_FIGURE.test(text) : !soFar(c) && !planOf(c) && !!c && c.usd !== null && !freeCost(c);
   return figure ? `${shown} of ${capDollars(cap)}` : `${shown} · cap ${capDollars(cap)}`;
@@ -229,9 +234,20 @@ export type LinkedFiles = { paths: readonly string[]; from?: string; images?: fa
   /** A run file's URL on its file route (client.ts fileUrl), for the files the Markdown embeds (`![title](path)`): an
    *  image draws from it, a video or a sound plays from it. Absent: an embedded run file opens in the viewer instead. */
   url?: (path: string) => string | undefined;
+  /** The run's id: a file of its own folder in its agent's (`/workspace/runs/<id>/work/x`) is the run file `x`. */
+  run?: string;
   /** The run's main artifact's file, drawn above the report (ArtifactView): the report's own embed of it is left out,
    *  so it is never shown twice. */
   shown?: string };
+
+/** The run file `path`, one under /workspace/, names: itself, or the file of the run's own folder it is. */
+function listed(path: string, { paths, run }: LinkedFiles): string | null {
+  if (paths.includes(path)) return path;
+  const own = `runs/${run}/work/`;
+  const at = run === undefined ? -1 : `/${path}`.indexOf(`/${own}`);
+  const name = path.slice(at + own.length);
+  return at >= 0 && paths.includes(name) ? name : null;
+}
 
 /** A /workspace/ path starts at the run root. Other absolute paths belong to the server. Relative links resolve
  *  from the document folder as in a browser, with each folder name encoded so #, ? and % stay literal. */
@@ -240,8 +256,7 @@ function runFile(href: string, files: LinkedFiles): string | null {
     // Read as written, never through a URL parser, which would collapse ".." and drop a query: it is one of the run's
     // files to the letter, or none.
     try {
-      const path = decodeURIComponent(href.slice(WORKSPACE.length));
-      return files.paths.includes(path) ? path : null;
+      return listed(decodeURIComponent(href.slice(WORKSPACE.length)), files);
     } catch { return null; }
   }
   // A URL with a scheme (https://cdn/images/x.png) is elsewhere, never the run file its path happens to share.
@@ -249,7 +264,7 @@ function runFile(href: string, files: LinkedFiles): string | null {
   const from = files.from ? `${files.from.replace(/\/*$/, "").split("/").map(encodeURIComponent).join("/")}/` : "";
   try {
     const path = decodeURIComponent(new URL(href, `file:///${from}`).pathname.slice(1));
-    return files.paths.includes(path) ? path : null;
+    return listed(path, files);
   } catch { return null; }
 }
 

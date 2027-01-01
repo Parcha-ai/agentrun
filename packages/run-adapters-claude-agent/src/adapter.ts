@@ -19,6 +19,7 @@ import { bridgeTool, capCutOf, ChildTurns, eachResultBudget, keptCapCuts, journa
 import { type BinaryProbe, binaryIdentity, checkedOnce, checkedOnceAsync, hostHeaderProblems, keepPassed, type ModelProxyOptions, serialWriter, startModelProxy } from "@parcha/agentrun-kernel/host";
 import { AGENT_TOOLS, childIds, type SubagentsOption } from "./children.js";
 import { answerStoppedCalls } from "./resume.js";
+import { SentInto } from "./sent-into.js";
 import { anthropicPolicy, isoDay, withWebSearches } from "./host/policy.js";
 import { facts } from "./facts.js";
 import { findClaudeExecutable, platformSuffix } from "./binary.js";
@@ -223,6 +224,10 @@ export interface ClaudeAttachSession extends AdapterSession {
   attach(client: AttachClient, door: AttachDoor): Attached;
   /** The run's background commands alive now: each list replaces the last for every client (attach.ts background). */
   background(tasks: readonly { task_id: string; description: string }[]): void;
+  /** The host is about to stop the running turn at its question to the person (ClaudeAttachHub.cutAtQuestion). */
+  cutAtQuestion(): Promise<void>;
+  /** The host holds the session on that question: clients are told it (ClaudeAttachHub.questionHeld). */
+  questionHeld(recorded?: Promise<unknown>): void;
 }
 
 /** How long the CLI waits on a silent stream from a model on the host's own machine (an Ollama model): the longest the
@@ -540,7 +545,8 @@ export function claudeAgentAdapter(options: ClaudeAgentAdapterOptions): AgentAda
       // Set by the harness's PreCompact hook, read by the session's model proxy: a summary takes no note of the host's.
       const summary = { words: SUMMARY_NOTE, asked: false };
       // The cap's cut of the turn's last answer request, which a turn whose final answer is cut says on its end.
-      const capCuts = keptCapCuts(io.models);
+      const sentInto = new SentInto(options.log, options.barrierTimers);
+      const capCuts = keptCapCuts(io.models, (request) => sentInto.before(request.conversation === undefined && !request.unanswered ? request.sentInto : undefined, request.signal));
       const acquire = localMachine({
         dir,
         // The host's workspace, when it names one: the CLI works where the host's file tools write (io.cwd).
@@ -649,6 +655,7 @@ export function claudeAgentAdapter(options: ClaudeAgentAdapterOptions): AgentAda
         ...(io.gate ? { gate: (call: GateCall) => io.gate!(call) } : {}),
         ...(io.crosses ? { crosses: io.crosses } : {}),
         ...(io.hostNotes ? { hostNotes: io.hostNotes } : {}),
+        ...(provider ? { sentInto } : {}),
       });
 
       /** The calls of the CLI's own (its WebSearch, ToolSearch) opened on the host's record, by call id. */
@@ -681,7 +688,7 @@ export function claudeAgentAdapter(options: ClaudeAgentAdapterOptions): AgentAda
         if (e?.type === "text_end") io.onEvent({ type: "text_end", ...whose });
         if (e?.type === "notice" && typeof (e as { text?: unknown }).text === "string") io.onEvent({ type: "notice", text: (e as { text: string }).text, ...((e as { error?: unknown }).error === true ? { error: true as const } : {}), ...whose });
         // The CLI took these submissions (its transcript holds the message that carried them): a steer reached the model.
-        if (e?.type === "message_taken" && Array.isArray(e.ids)) io.onEvent({ type: "message_taken", ids: e.ids.filter((id): id is string => typeof id === "string") });
+        if (e?.type === "message_taken" && Array.isArray(e.ids)) io.onEvent({ type: "message_taken", ids: e.ids.filter((id): id is string => typeof id === "string"), ...((e as { next?: unknown }).next === true ? { next: true as const } : {}) });
         // The harness handed these submissions to the CLI: a steer() waiting on one returns. Not the host's to hear.
         if (e?.type === "message_sent" && Array.isArray(e.ids)) for (const id of e.ids) if (typeof id === "string") sentWaiters.get(id)?.();
         // The tool bridge's `tool_end` comes once the call's outcome is in the session's records: only then does the host
@@ -841,19 +848,21 @@ export function claudeAgentAdapter(options: ClaudeAgentAdapterOptions): AgentAda
         get state() { return session.state; },
         get turning() { return session.phase === 'turning' && hub?.rested !== true; },
         get ending() { return (session.phase === 'turning' || session.phase === 'idle') && hub?.rested === true; },
-        ...(hub ? { attach: (client: AttachClient, door: AttachDoor) => hub.join(client, door), background: (tasks: readonly { task_id: string; description: string }[]) => hub.background(tasks), said: (words: string, options?: { readonly keep?: boolean }) => hub.said(words, options) } : {}),
+        ...(hub ? { attach: (client: AttachClient, door: AttachDoor) => hub.join(client, door), background: (tasks: readonly { task_id: string; description: string }[]) => hub.background(tasks), said: (words: string, options?: { readonly keep?: boolean }) => hub.said(words, options), cutAtQuestion: async () => hub.cutAtQuestion(), questionHeld: (recorded?: Promise<unknown>) => hub.questionHeld(recorded) } : {}),
         async send(text, sent) {
           if (calls.draining) throw new Error("agentrun-harness-claude: the session is pausing; no new turn");
-          await ready();
-          // A session with clients keeps the host's id: a client's turn is shown to it under its own id, and the runner's says
-          // the text is no person's (attach.ts). One placed before is sent under a new id that names the first (attach.ts sentAs).
-          const runners = sent?.id !== undefined && RUNNER_ID.test(sent.id);
-          const kept = hub && sent?.id && (runners || CLIENT_ID.test(sent.id)) ? sent.id : undefined;
-          const placed = hub !== undefined && sent?.id !== undefined && drive.state().submissions.some((one) => one.id === sent.id);
-          const id = placed ? `${sent!.id}:${randomUUID()}` : (kept ?? randomUUID());
-          await drive.submit({ id, kind: "prompt", text });
-          // Sent by the turn a steer started meanwhile, if one did; else a turn of its own.
-          kick();
+          return session.inLine(async () => {
+            await ready();
+            // A session with clients keeps the host's id: a client's turn is shown to it under its own id, and the runner's says
+            // the text is no person's (attach.ts). One placed before is sent under a new id that names the first (attach.ts sentAs).
+            const runners = sent?.id !== undefined && RUNNER_ID.test(sent.id);
+            const kept = hub && sent?.id && (runners || CLIENT_ID.test(sent.id)) ? sent.id : undefined;
+            const placed = hub !== undefined && sent?.id !== undefined && drive.state().submissions.some((one) => one.id === sent.id);
+            const id = placed ? `${sent!.id}:${randomUUID()}` : (kept ?? randomUUID());
+            await drive.submit({ id, kind: "prompt", text });
+            // Sent by the turn a steer started meanwhile, if one did; else a turn of its own.
+            kick();
+          });
         },
         // A person's message: mid-turn, sent by the harness's steering loop at priority `next`, so the CLI hands it to the
         // model at its next step (after the tool calls in flight finish), in the same turn; with no turn in flight, a turn of
@@ -872,19 +881,31 @@ export function claudeAgentAdapter(options: ClaudeAgentAdapterOptions): AgentAda
               if (lostPrompts(folded, [submissionId], transcript).length === 0) io.onEvent({ type: "message_taken", ids: [submissionId] });
             }
             // What a stop left unsent starts nothing here, on the drive the stop halted: recover() sends it, or the next message.
-            if (!drive.signal.aborted) kick();
+            if (!turning()) await session.inLine(async () => void (!drive.signal.aborted && !session.stoppedOpen && kick()));
             return;
           }
-          // A drive an interrupt halted is opened again before anything is written through it.
-          if (!turning()) await ready();
           // steer() returns once the CLI has the message (the turn in flight then takes it at its next step), or once the
           // turn that would have sent it is over: a host that lets the work go on after steer() returns has not raced it.
           let wake!: () => void;
           const sent = new Promise<void>((resolve) => (wake = resolve));
           sentWaiters.set(submissionId, wake);
           try {
-            await drive.submit({ id: submissionId, kind: mode === "followUp" ? "followUp" : "steer", text });
-            kick();
+            const place = () => drive.submit({ id: submissionId, kind: mode === "followUp" ? "followUp" : "steer", text });
+            const stops = session.haltEpoch;
+            const intoTurn = turning();
+            if (intoTurn) await place();
+            // Between turns, or its turn over since: one of its own.
+            if (!turning()) await session.inLine(async () => {
+              // Where a stop ended that turn it begins nothing: it waits for recover(), or the next message.
+              if (intoTurn && session.haltEpoch !== stops) return;
+              if (!drive.state().submissions.some((one) => one.id === submissionId)) {
+                // A drive an interrupt halted is opened again before anything is written through it.
+                if (!turning()) await ready();
+                await place();
+              }
+              // Nor in one a stop had ended before it came.
+              if (!session.stoppedOpen) kick();
+            });
             const turn = session.running;
             await Promise.race([sent, ...(turn ? [turn.then(() => undefined, () => undefined)] : [])]);
           } finally {
@@ -902,43 +923,84 @@ export function claudeAgentAdapter(options: ClaudeAgentAdapterOptions): AgentAda
         async recover() {
           if (session.state !== "open_turn") throw new Error("agentrun-harness-claude: there is no turn to recover");
           const stops = session.haltEpoch;
-          await ready();
-          // A message that came meanwhile started the turn: it carries what the stopped one left unread too.
-          if (turning()) return;
-          // Another stop, while the drive opened again, stops this turn too.
-          if (session.haltEpoch !== stops) drive.halt?.(new SessionHalt(session.phase === "closed" ? "closed" : "interrupted"));
-          void run();
+          return session.inLine(async () => {
+            // A message that came first started the turn: it carries what the stopped one left unread too. Asked before ready(),
+            // which waits for a turn that runs to its end: one that waits for an approval may not get there while this waits.
+            if (session.state !== "open_turn") return;
+            await ready();
+            if (session.state !== "open_turn") return;
+            // Another stop, while the drive opened again, stops this turn too.
+            if (session.haltEpoch !== stops) drive.halt?.(new SessionHalt(session.phase === "closed" ? "closed" : "interrupted"));
+            void run();
+          });
         },
         async settleOpenTurn(options = {}) {
           if (session.state !== "open_turn") throw new Error("agentrun-harness-claude: there is no turn to settle");
-          await ready();
-          // The turn's end in the session's own transcript, as a turn that ends writes it: the next open finds no open turn,
-          // and the next turn carries no recovery of this one. Nothing is sent. A prompt the turn placed that the CLI never
-          // recorded (the stop came before the CLI read it) is carried into the next message, as an unplaced one is; a
-          // follow-up's own is not. The record is the CLI's transcript as the session keeps it (lostPrompts over the
-          // journal's transcript store), the history a resumed CLI is given: a message it lacks the next turn's model never
-          // saw, so carrying it never sends it twice.
-          const folded = drive.state();
-          const transcript = new JournalSessionStore(new NativeJournal(drive), { records: await new NativeJournal(drive).read() });
-          const unsent = lostPrompts(folded, recoveryNote(folded)?.turn.placed ?? [], transcript);
-          // Before the turn's end: lost in between, the turn is still open, and the next settle answers what is left.
-          if (options.stopped) await answerStopped(transcript);
-          await settleTurn(drive, { unsent, ...(options.opening === undefined ? {} : { host: options.opening }) });
-          session.settled();
+          return session.inLine(async () => {
+            // A message that came first took the turn up, or another settled it. ready() would wait for that turn's end.
+            if (session.state !== "open_turn") return;
+            await ready();
+            if (session.state !== "open_turn") return;
+            // The turn's end in the session's own transcript, as a turn that ends writes it: the next open finds no open turn,
+            // and the next turn carries no recovery of this one. Nothing is sent. A prompt the turn placed that the CLI never
+            // recorded (the stop came before the CLI read it) is carried into the next message, as an unplaced one is; a
+            // follow-up's own is not. The record is the CLI's transcript as the session keeps it (lostPrompts over the
+            // journal's transcript store), the history a resumed CLI is given: a message it lacks the next turn's model never
+            // saw, so carrying it never sends it twice.
+            const folded = drive.state();
+            const transcript = new JournalSessionStore(new NativeJournal(drive), { records: await new NativeJournal(drive).read() });
+            const unsent = lostPrompts(folded, recoveryNote(folded)?.turn.placed ?? [], transcript);
+            // Before the turn's end: lost in between, the turn is still open, and the next settle answers what is left.
+            if (options.stopped) await answerStopped(transcript);
+            await settleTurn(drive, { unsent, ...(options.opening === undefined ? {} : { host: options.opening, ...(options.stopped && { keepSteers: false }) }), ...(options.givenBack ? { givenBack: options.givenBack } : {}) });
+            session.settled();
+          });
         },
         async stopCalls() {
           if (session.state !== "open_turn") throw new Error("agentrun-harness-claude: there is no open turn");
-          await ready();
-          const transcript = new JournalSessionStore(new NativeJournal(drive), { records: await new NativeJournal(drive).read() });
-          await answerStopped(transcript);
-          const folded = drive.state();
-          if (await settleUnread(drive, lostPrompts(folded, recoveryNote(folded)?.turn.placed ?? [], transcript))) session.settled();
+          return session.inLine(async () => {
+            // A message that came first took the turn up, or another settled it. ready() would wait for that turn's end.
+            if (session.state !== "open_turn") return;
+            await ready();
+            if (session.state !== "open_turn") return;
+            const transcript = new JournalSessionStore(new NativeJournal(drive), { records: await new NativeJournal(drive).read() });
+            await answerStopped(transcript);
+            const folded = drive.state();
+            if (await settleUnread(drive, lostPrompts(folded, recoveryNote(folded)?.turn.placed ?? [], transcript))) session.settled();
+          });
         },
         stoppedUnread: (id) => stoppedUnread(drive.state(), id),
         async stopUnread(ids) {
-          await ready();
-          const transcript = new JournalSessionStore(new NativeJournal(drive), { records: await new NativeJournal(drive).read() });
-          await withdrawStopped(drive, ids, lostPrompts(drive.state(), [...ids], transcript));
+          return session.inLine(async () => {
+            // A turn a message ahead of this one began has what was unread: nothing is left to withdraw, and its end may be far off.
+            if (session.phase === "turning") return;
+            await ready();
+            const transcript = new JournalSessionStore(new NativeJournal(drive), { records: await new NativeJournal(drive).read() });
+            await withdrawStopped(drive, ids, lostPrompts(drive.state(), [...ids], transcript));
+          });
+        },
+        async finished(id, { joined = false } = {}) {
+          if (turning() || session.state !== "idle") return undefined;
+          const state = drive.state();
+          const written = transcriptOf(state);
+          const ends = written.flatMap(({ data, at }) => (data?.type === "turn" ? [{ ...(data as { status?: TurnStatus; stopReason?: string; waiting?: string[] }), at }] : []));
+          const end = ends.at(-1);
+          // A turn's last words are written right before its end. A message that made a call names it, and is no answer.
+          const said = written[written.findLastIndex(({ data }) => data?.type === "turn") - 1]?.data;
+          if (end?.status !== "completed" || end.stopReason !== undefined || said?.type !== "message" || said.role !== "assistant" || said.toolCalls?.length || !said.text.trim()) return undefined;
+          const steps = (n: number) => state.effectOrder.slice((ends[n - 1]?.at ?? -1) + 1, ends[n]!.at);
+          const taken = (n: number) => [...(ends[n - 1]?.waiting ?? []), ...steps(n).filter(({ name }) => !name.startsWith("tool.")).flatMap(({ placed }) => placed)].filter((one) => !ends[n]!.waiting?.includes(one));
+          const last = ends.length - 1;
+          if (steps(last).some(({ name, status }) => name.startsWith("tool.") && status !== "completed" && status !== "failed")) return undefined;
+          // None of a turn that Claude Code began itself.
+          const its = taken(last);
+          if (!joined || its.length === 0) return its.length === 1 && its[0] === id ? said.text : undefined;
+          // A message that came while it answered has a turn of its own behind that one: the run's turn began with the first of them.
+          for (let n = last; n >= 0; n--) {
+            if (taken(n).includes(id)) return said.text;
+            if (!ends[n - 1]?.waiting?.length) return undefined;
+          }
+          return undefined;
         },
         async turnEnd() {
           if (session.running) return session.running;

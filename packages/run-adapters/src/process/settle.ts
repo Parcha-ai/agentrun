@@ -1,7 +1,7 @@
 // AgentRun's own (not copied): how a process harness settles a turn its session left open.
 import { abortedOutcome, type Drive, pendingSubmissions, SessionHalt } from "../kernel/index.js";
 import { NativeJournal } from "./journal.js";
-import { openTurn, stoppedOpen } from "./records.js";
+import { lastStop, openTurn, stoppedOpen } from "./records.js";
 
 /** How a settle treats the open turn's prompts beyond those still pending. */
 export interface SettleOptions {
@@ -9,10 +9,18 @@ export interface SettleOptions {
    *  as a pending one is. */
   readonly unsent?: readonly string[];
   /** The submission of a host's own prompt (`AdapterSession.settleOpenTurn`'s `opening`): withdrawn
-   *  while pending, never carried, and the only one withdrawn. */
+   *  while pending, never carried, leaving other prompts alone. */
   readonly host?: string;
-  /** Leaves the steers still pending: the session goes on, and they are its next turn's (`settleUnread`). */
+  /** The host sends these again, each as a turn of its own: they leave this one. Every other message of the turn that its
+   *  harness never had, a steer too, is then carried (`AdapterSession.settleOpenTurn`'s `givenBack`). */
+  readonly givenBack?: readonly string[];
+  /** Leaves the steers still pending: the session goes on, and they are its next turn's (`settleUnread`).
+   *  Explicitly false when the host returns them to its own queue, even with a named opening. */
   readonly keepSteers?: boolean;
+  /** A person stopped the turn: its end says so, and how many messages it held (`lastStop`). */
+  readonly stopped?: boolean;
+  /** A call of the stopped turn had no result yet: its own says that it was stopped. */
+  readonly inCall?: boolean;
 }
 
 /**
@@ -28,25 +36,30 @@ export interface SettleOptions {
  */
 export async function settleTurn(drive: Drive, options: SettleOptions = {}): Promise<void> {
   const state = drive.state();
+  // A turn that gave its CLI no message leaves the conversation as the one before it did.
+  const given = new Set(openTurn(state)?.placed.filter((id) => !options.unsent?.includes(id))).size;
+  const stop = !given ? lastStop(state) : options.stopped ? { stopped: given, ...(options.inCall ? { inCall: true as const } : {}) } : {};
   // A placed prompt or follow-up its CLI never recorded (the stop landed between its placement and the CLI's record of
   // it) is carried too, first, as it came first. It stays placed, so nothing sends it on its own. A host's is not.
   for (const id of options.unsent ?? []) {
     const submission = state.submissions.find((s) => s.id === id);
-    if (id === options.host || !state.placed.has(id) || (submission?.kind !== "prompt" && submission?.kind !== "followUp")) continue;
+    if (id === options.host || !state.placed.has(id) || options.givenBack?.includes(id)) continue;
+    if (submission?.kind !== "prompt" && submission?.kind !== "followUp" && !(options.givenBack && submission?.kind === "steer")) continue;
     await drive.submit({ id: `withdraw:${id}`, kind: "withdraw", target: id, carry: true, unsent: true });
   }
-  // A host's settle of its own prompt names it (`host`): that one is withdrawn and never carried, and the rest is left
-  // as it is. A person's stop withdraws every prompt pending.
-  const pending = pendingSubmissions(drive.state()).filter((s) => (options.host === undefined || s.id === options.host) && !(options.keepSteers && s.kind === "steer"));
+  const pending = pendingSubmissions(drive.state()).filter((s) => {
+    if (s.kind === "steer" && options.keepSteers !== undefined) return !options.keepSteers;
+    return options.host === undefined || s.id === options.host;
+  });
   for (const submission of pending) {
     // A prompt or follow-up the person stopped stays in the conversation: its text is carried into the next one
     // (pendingSubmissions). A stopped steer is dropped, and so is a host's prompt: one that never ran is not sent.
-    const carry = submission.kind !== "steer" && submission.id !== options.host;
+    const carry = (options.givenBack ? !options.givenBack.includes(submission.id) : submission.kind !== "steer") && submission.id !== options.host;
     await drive.submit({ id: `withdraw:${submission.id}`, kind: "withdraw", target: submission.id, ...(carry ? { carry: true as const } : {}) });
   }
   const { status, error } = abortedOutcome(AbortSignal.abort(new SessionHalt("interrupted")));
   const journal = new NativeJournal(drive);
-  journal.message({ type: "turn", status, ...(error === undefined ? {} : { error }) });
+  journal.message({ type: "turn", status, ...(error === undefined ? {} : { error }), ...stop });
   await journal.flush();
 }
 

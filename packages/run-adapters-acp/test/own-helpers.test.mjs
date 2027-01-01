@@ -1061,8 +1061,8 @@ function inSessions(sids, { ended = false } = {}) {
   return found;
 }
 
-/** Starts `script` (sh -c, in a session of its own, as an agent is started) with the files it touches once it is up, and
- *  ends it with endBelow, after the looks `looks` takes (none by default). Its signals go only to processes in the
+/** Starts `script` (sh -c, in a session of its own, as an agent is started) with the files its shell writes once it is up
+ *  (the shell itself: a program that wrote them could still run as the sessions are counted), and ends it with endBelow, after the looks `looks` takes (none by default). Its signals go only to processes in the
  *  sessions made below it (the launch's, and each a process below it leads); any other's is kept back and returned. A
  *  guard in a session of its own stays up. Resolves once nothing in those sessions runs. */
 async function endTree(t, script, files, looks = async () => {}) {
@@ -1097,7 +1097,7 @@ async function endTree(t, script, files, looks = async () => {}) {
 }
 
 test('endBelow on this host: a sleep forked twice in a session made below the launch, its parent gone and no walk reaching it, ends with its group', { skip: skip || (!existsSync('/usr/bin/setsid') && 'needs /usr/bin/setsid') }, async (t) => {
-  const { kept, ran } = await endTree(t, 'setsid sh -c \'sleep 30 & (sleep 30 &); touch "$0"; wait\' "$1" & wait', 1);
+  const { kept, ran } = await endTree(t, 'setsid sh -c \'sleep 30 & (sleep 30 &); : > "$0"; wait\' "$1" & wait', 1);
   assert.equal(ran, 4, 'the launch, the session leader, its sleep and the one forked twice');
   assert.deepEqual(kept, [], 'nothing outside those sessions signalled');
 });
@@ -1106,7 +1106,7 @@ test('endBelow on this host: a tree past what one look of the watch reads (256),
   // A session of 120 sleeps and 20 forked twice, then 160 sleeps in the launch's group: one look of the watch reads the
   // launch's two children, the session's 120 and 134 of the 160. The last look reads them all; the 20 forked twice, their
   // parents gone, no walk reads.
-  const fan = (n, twice = 0) => `i=0; while [ $i -lt ${n} ]; do sleep 30 & i=$((i+1)); done; i=0; while [ $i -lt ${twice} ]; do (sleep 30 &); i=$((i+1)); done; touch "$0"; wait`;
+  const fan = (n, twice = 0) => `i=0; while [ $i -lt ${n} ]; do sleep 30 & i=$((i+1)); done; i=0; while [ $i -lt ${twice} ]; do (sleep 30 &); i=$((i+1)); done; : > "$0"; wait`;
   const { kept, ran } = await endTree(t, `setsid sh -c '${fan(120, 20)}' "$1" & sh -c '${fan(160)}' "$2" & wait`, 2, async (root) => {
     assert.equal(ownProcesses(root).length, 256);
     assert.throws(() => ownProcesses(root, { strict: true }), /more than 256 processes run below it/, 'the watch\'s look never takes the first 256 for all');
@@ -1121,7 +1121,7 @@ test('endBelow on this host: a sleep a supervisor in a session of its own starts
   const left = join(dir, 'left.pid');
   let sleep;
   // The launch reaps the supervisor once it ends, then runs on as a sleep.
-  const script = `setsid sh -c 'touch "$0"; while [ ! -e "${go}" ]; do sleep 0.01; done; sleep 30 & echo $! > "${left}"' "$1" & wait; exec sleep 30`;
+  const script = `setsid sh -c ': > "$0"; while [ ! -e "${go}" ]; do sleep 0.01; done; sleep 30 & echo $! > "${left}"' "$1" & wait; exec sleep 30`;
   const { kept } = await endTree(t, script, 1, async (root, seen) => {
     // A look reads the supervisor, in its session and group; then, no look between, it starts a sleep and ends.
     const below = ownProcesses(root);

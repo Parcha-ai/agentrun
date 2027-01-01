@@ -10,12 +10,9 @@
 // can be audited, every one of its first STEP_DOWN_AUDITED served runs is audited, and one disagreement among them holds
 // it (runner/audit.ts). A run's receipt says when it served, was checked or fell back.
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { storeOn } from "./store-helpers.mjs";
 import { test } from "node:test";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
-import { openSqliteStore } from "../dist/store/index.js";
 import { putPromotions } from "./learned-workflow-seed-support.mjs";
 import { schemaProblems } from "./schema-support.mjs";
 import { agent, serve } from "./support.mjs";
@@ -68,12 +65,7 @@ function memorySettings() {
  *  own (own-0 is the oldest) on inputs P takes, each with its `calls` (metrics.workflow_calls) and `paths`, each graded
  *  as `grades` says (none: ungraded). */
 async function worldOf(t, { learning = ON, tools = ["web_fetch"], runs = 4, calls = {}, paths = {}, grades = {} } = {}) {
-  const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "agentrun-step-down-"));
-  const db = await openSqliteStore({ dataDir: dir, role: "server" });
-  t.after(async () => {
-    await db.close().catch(() => {});
-    rmSync(dir, { recursive: true, force: true });
-  });
+  const { store: db, dir } = await storeOn(t);
   await db.agents.create({ id: "a", name: "Learns" }, { id: "rev", kind: "agentic", body: { instructions: "Answer.", tools, learning } });
   await seedOf(dir, db, "a");
   const landed = await learningCommit(learningOf(db, "a"), { runId: "run-compile", reason: "compiled", files: [{ path: JSON_PATH, text: P }, { path: `workflows/${NAME}/README.md`, text: README }] });
@@ -83,7 +75,7 @@ async function worldOf(t, { learning = ON, tools = ["web_fetch"], runs = 4, call
   const created = [];
   for (let i = 0; i < runs; i++) {
     const id = `own-${i}`;
-    rows.set(id, { id, state: "ended", startedAt: 1_000 + i, metrics: { path: paths[id] ?? "agent", ...(calls[id] ? { workflow_calls: calls[id] } : {}) }, archivedAt: null, disk: null });
+    rows.set(id, { id, revisionId: "rev", state: "ended", startedAt: 1_000 + i, metrics: { path: paths[id] ?? "agent", ...(calls[id] ? { workflow_calls: calls[id] } : {}) }, archivedAt: null, disk: null });
     launches.set(id, { ...AUDITABLE, input: { content: `Request ${i}` }, title: `Request ${i}` });
     if (grades[id]) await putGrade(db.learning, "a", { run: id, source: "eval", at: `t${i}`, path: "agent", ...grades[id] });
   }

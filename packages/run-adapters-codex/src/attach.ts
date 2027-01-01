@@ -54,6 +54,8 @@ export interface Attached {
 export interface AttachLink {
   readonly init: unknown;
   readonly threadId: string;
+  /** The session's folders where app-server runs, each with the name a client is shown for it (CodexAttachHub.folders). */
+  readonly folders?: ReadonlyMap<string, string>;
   /** The threads of the run's sub-agents, each with whether its turn runs now. */
   children?(): ReadonlyMap<string, boolean>;
   /** While sub-agents work, a client's Esc stops the main thread's turn alone, as Codex's own does. False: the host stops
@@ -91,8 +93,8 @@ export const RUNNER_ID = /^(recover:|harness:|agentrun:(?!input$|command:))/;
 
 /** The run's log of how turns were ended early, so a later drive reads them as they were. */
 export const QUESTION_STREAM = 'codex.question';
-/** `stopped`: a stop that was not the question's cut. */
-export type QuestionTurn = { turn: string; stopped?: true };
+/** `stopped`: a stop that was not the question's cut. `unasked`: the messages of a turn a person stopped that no request of it had. */
+export type QuestionTurn = { turn: string; stopped?: true; byPerson?: true; unasked?: readonly string[] };
 
 /** How long a session holds app-server after its last client left. */
 export const ATTACH_GRACE_MS = 30_000;
@@ -340,6 +342,7 @@ export class CodexAttachHub implements AttachPoint {
   private readonly stops = new Set<string>();
   /** The last stop, until the halted drive has it for the log. */
   private stoppedNow: QuestionTurn | undefined;
+  private stillUnasked: () => readonly string[] = () => [];
   /** The running turn's newest question that was asked. */
   private question: { turn: unknown; item: Fields } | undefined;
   /** The turn that ended at its question, and the clients that heard it end and have had no answer with the question
@@ -404,8 +407,16 @@ export class CodexAttachHub implements AttachPoint {
     return () => this.listeners.delete(listener);
   }
 
+  /** The newest drive's folders and the names a client is shown for them. The hub renames nothing: the front does, in what
+   *  its redactor already cut, so no held value is changed before the redactor sees it. */
+  folders(): ReadonlyMap<string, string> {
+    return this.named;
+  }
+  private named: ReadonlyMap<string, string> = new Map();
+
   link(link: AttachLink): void {
     this.live = link;
+    this.named = link.folders ?? new Map();
     this.linked.resolve(link);
     this.changed();
   }
@@ -490,19 +501,26 @@ export class CodexAttachHub implements AttachPoint {
     await this.keep({ turn });
   }
 
-  /** The session is about to be interrupted: unless that is the question's cut, the running turn was stopped. Nothing is
-   *  written here: a write the stop cuts off would end the drive's log before its last lines are kept. */
-  stopping(): void {
+  /** The session is about to be interrupted: unless that is the question's cut, the running turn was stopped, by a person
+   *  or by the host (`byPerson`). Nothing is written here: a write the stop cuts off would end the drive's log before its last lines are kept. */
+  stopping(byPerson = false, unasked: () => readonly string[] = () => []): void {
     const turn = this.turnId;
     if (turn === undefined || this.cuts.has(turn)) return;
     this.stops.add(turn);
-    this.stoppedNow = { turn, stopped: true };
+    // A person's stop stays one where the host stops the same turn beside it.
+    if (this.stoppedNow?.turn === turn && this.stoppedNow.byPerson) return;
+    this.stoppedNow = { turn, stopped: true, ...(byPerson ? { byPerson: true } : {}) };
+    const had = byPerson ? unasked() : [];
+    // One that a request took along after all, its turn not cut yet, is that turn's.
+    this.stillUnasked = () => { const now = new Set(unasked()); return had.filter((id) => now.has(id)); };
   }
 
   stoppedTurn(): QuestionTurn | undefined {
     const record = this.stoppedNow;
     this.stoppedNow = undefined;
-    return record;
+    if (!record?.byPerson) return record;
+    const unasked = this.stillUnasked();
+    return unasked.length ? { ...record, unasked } : record;
   }
 
   private async keep(record: QuestionTurn): Promise<void> {

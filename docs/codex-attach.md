@@ -47,8 +47,9 @@ app-server.
    one is told to clients as completed, live and read back, and a read-back gives the call as the agent's message with
    the question and its choices. That holds whichever call of the turn came last: the host says which turns it cut at
    their question, and the run's log keeps that, and keeps a stop, which reads as interrupted.
-   **Live**, a run that parks on the question closes its session, and `agentrun codex` says the question in its own
-   line. A run that holds its session on it (a browser is open) closes nothing, so the hub tells the question as the
+   **Live**, when a run parks on a question and closes its session, `agentrun codex` shows the question in a line
+   or opens Codex's own picker for single-choice questions, where Esc goes back to typing.
+   A run that holds its session on it (a browser is open) closes nothing, so the hub tells the question as the
    agent's message, to the clients that heard the turn end, less those a read's answer has given it since, and to any
    still resuming. A client whose read is still under way is told too, so it can get it twice under one id. That message is marked
    (`agentrunAsked`): should the session close later, `agentrun codex` asks for the answer without saying the question
@@ -119,6 +120,7 @@ app-server.
   (`message-guards.ts`): its harness offered, written in its agent's delete turn, and cut of what the run holds.
   On a run with a model key of its own, a turn sent once the run has ended, or a stop of it is asked, is refused and
   nothing is written: the next message, sent to the run with its key, goes on with it.
+  `agentrun codex` keeps such a turn's words and sends them as that next message (see "`agentrun codex`" below).
 - **The hold.** A regular run ends after its turn. While a client is attached, the run holds between turns instead, and
   takes the next message as its next turn, with no cap on how long, as on a laptop. The front pings each client and
   drops one it has not heard from for 60 s (a laptop shut mid-session), as the computer's attach does, and one that
@@ -130,6 +132,18 @@ app-server.
   `--run RUN_ID` attaches to a run already started, and `--continue` to the one last open in the folder; one that ended
   takes its next message first, typed in the shell or given as `--task`, since its session is gone until a message
   opens it again. There is no pane and no joining.
+  A turn the run refuses because it has ended (`details.reason` is `mode_not_expected`) is not told to Codex as
+  refused: its request stays open, and once the connection has closed its words go to the run as its next message
+  (`POST /runs/{run_id}/messages`), once, under Codex's own id for them (`clientUserMessageId`, the `Idempotency-Key`).
+  The terminal stays open for it at a stopped run too. Where the connection is still up 8 seconds after the refusal (a
+  long last save, or a computer its owner holds), or has dropped while the run still reads as at work, the words go
+  then, once, and the terminal says that they are in and go on after the end. Several go each once, in the order typed.
+  Each says how it may be taken (`expect_mode`): `follow_up`, then `steer` where the run is at work by then. A run that
+  waits for an answer by then refuses both, and the message goes back into Codex's box, never sent as the answer. A run
+  still ending takes no steer, so there a message behind another waits: it is sent again in rounds (after 5 seconds,
+  20, then each minute), each under a key of its own, and a last time once the run reads as ended or its session is
+  back. One the run does not take goes back into the box with the server's sentence. Those behind it go back too, and
+  none is tried again by itself. Codex sends what it queued itself once it is back on the run.
 
 ## Carry-over from the pane path (later steps, same shape)
 

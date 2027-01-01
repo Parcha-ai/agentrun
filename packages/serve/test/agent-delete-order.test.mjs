@@ -14,13 +14,19 @@ const { LearningInFlight } = await import("../dist/learn/delete.js");
 function fakeHost({ runs = { r1: "ended", r2: "working" }, cannot = [], busy = false, fails = false, endAfter = 1, waitMs = 2_000, upstreamFails = false, sourceWriting = false } = {}) {
   const calls = [];
   const states = new Map(Object.entries(runs));
+  const ids = [...states.keys()];
+  const reads = ids.flatMap(id => ["run_pack:" + id, "computer_kept:" + id]).concat(ids.map(id => "run_pack:" + id));
   const cancelled = new Map();
   const store = {
     // A store's own origin is itself (Store.origin): the readers' caches key on it (store-view.ts forgetServed).
     get origin() {
       return this;
     },
-    settings: { all: async ({ prefix }) => {
+    settings: { get: async key => {
+      assert.equal(calls[0], "refuse:a", "block starts before cancelling kept commands");
+      assert.equal(key, reads.shift(), "check each pack before stopping commands and again before removing the disk");
+      return undefined;
+    }, all: async ({ prefix }) => {
       assert.match(prefix, /^source-sync\.io\.[a-f0-9]{64}\.$/);
       calls.push('source-io');
       return sourceWriting ? [{ key: prefix + 'fixture', value: { kind: 'snapshot' } }] : [];
@@ -62,7 +68,7 @@ function fakeHost({ runs = { r1: "ended", r2: "working" }, cannot = [], busy = f
     removeTrigger: async (id) => calls.push(`removeTrigger:${id}`),
     forgetSignIns: async (agentId) => calls.push(`forgetSignIns:${agentId}`),
     removeOwnComputer: async (agentId) => calls.push(`removeOwnComputer:${agentId}`),
-    removeDisk: async (agentId) => calls.push(`removeDisk:${agentId}`),
+    removeDisk: async (agentId) => { assert.deepEqual(reads, []); calls.push(`removeDisk:${agentId}`); },
     forgetRun: async (agentId, runId) => calls.push(`forgetRun:${runId}`), forgetLeftMark: async () => {},
     forgetAgent: async (agentId) => calls.push(`forgetAgent:${agentId}`),
     waitMs,
@@ -88,12 +94,12 @@ test("the delete runs in its order: refuse, cancel each run going and wait for i
     "removeDisk:a",
     "forgetRun:r1",
     "settings.remove:run_holds_place:r1",
-    "settings.remove:run_folder_going:r1",
     "runs.remove:r1",
+    "settings.remove:run_folder_going:r1",
     "forgetRun:r2",
     "settings.remove:run_holds_place:r2",
-    "settings.remove:run_folder_going:r2",
     "runs.remove:r2",
+    "settings.remove:run_folder_going:r2",
     "forgetAgent:a",
     "agents.remove:a",
   ]);

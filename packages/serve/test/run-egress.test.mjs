@@ -15,21 +15,33 @@ import { createServer as createTcpServer } from "node:net";
 import { networkInterfaces } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import { runHands } from "../dist/workspace/run-tools.js";
 import { launchBody, readLaunchBody } from "../dist/run-launch.js";
-import { heldEgressOf, prepareLaunch } from "../dist/runs-over-store.js";
-import { raw } from "./store-target.mjs";
+import { heldEgressOf, prepareLaunch, startRun } from "../dist/runs-over-store.js";
+import { onPostgres, raw, serverStoreOnTarget } from "./store-target.mjs";
 import { StoreLaunchMissing } from "../dist/store/index.js";
 import { egressOpenHere } from "../dist/run-egress.js";
 import { bookedIn } from "../dist/paid-calls.js";
 import { archilWorkspace, computerDepsFrom, localWorkspace, runKey } from "../dist/workspace/index.js";
 import { FakeArchilDisk } from "./fixtures/archil-fake.mjs";
 import { fakeComputer } from "./workspace-fake-computer.mjs";
-import { agent, call, client, clientOwnerSession, cookieOf, follow, scratch, serve, whenFree, withEnv } from "./support.mjs";
+import { agent, call, client, clientOwnerSession, cookieOf, follow, scratch, serve as startServer, whenFree, withEnv } from "./support.mjs";
 import { startFakeMcp } from "./fixtures/fake-mcp-server.mjs";
 import { firings, hookServer } from "./trigger-support.mjs";
 import { ended as endedRun, LEARN, learner, made as madeAgent, started as startedRun } from "./learn-support.mjs";
 
 const { mintSecret } = await import("../dist/standard-webhooks.js");
+
+// A test can run two servers at once. Keep each raw launch edit on the server that made the run.
+const storeFiles = new Map();
+async function serve(t, options) {
+  await serverStoreOnTarget();
+  const server = await startServer(t, options);
+  storeFiles.set(server.data, onPostgres ? `pg:${process.env.AGENTRUN_STORE_SCHEMA}` : join(server.data, "store.sqlite"));
+  t.after(() => storeFiles.delete(server.data));
+  return server;
+}
 
 const saved = "/agents/writer/runs";
 const input = { content: "Install the packages." };
@@ -426,8 +438,8 @@ test("nor by another way in: attaching to an open pane's session, replaying a se
   assert.doesNotMatch(JSON.stringify(onListed.body), /open egress/, "a listed run's trigger is judged as ever");
 
   // A launch row this server cannot read as one (here a host_scope it refuses; a damaged row, or a later server's): its
-  // egress is unknown, so the console key's join and attach are 503, retryable, never a join; the server token joins.
-  const db = await raw(join(data, "store.sqlite"), { timeout: 30_000 });
+  // egress is unknown, so the console key's join and attach are 503, retryable, never a join, even with the server token.
+  const db = await raw(storeFiles.get(data), { timeout: 30_000 });
   const row = await db.get("SELECT body FROM run_launch WHERE run_id = ?", open.body.run_id);
   await db.run("UPDATE run_launch SET body = ? WHERE run_id = ?", JSON.stringify({ ...JSON.parse(row.body), host_scope: 5 }), open.body.run_id);
   await db.close();
@@ -439,7 +451,7 @@ test("nor by another way in: attaching to an open pane's session, replaying a se
   const tokenOpen = await api("POST", "/agents/open-pane/runs", { ...paneBody, egress: "open" });
   assert.deepEqual([tokenOpen.status, tokenOpen.body.error?.code], [503, "unavailable"], JSON.stringify(tokenOpen.body));
   const tokenJoin = await api("POST", "/agents/open-pane/runs", paneBody);
-  assert.deepEqual([tokenJoin.status, tokenJoin.body.run_id], [200, open.body.run_id]);
+  assert.deepEqual([tokenJoin.status, tokenJoin.body.error?.code, tokenJoin.body.error?.retryable, tokenJoin.body.run_id], [503, "unavailable", true, undefined]);
   assert.deepEqual([await runsOf("open-pane"), await runsOf("listed-pane"), await runsOf("open-run")], [1, 1, 1], "nothing more was made");
 });
 
@@ -450,7 +462,7 @@ test("a pane whose launch keeps an egress this server does not read (a later ser
   const open = await api("POST", "/agents/open-pane/runs", { ...paneBody, egress: "open" });
   assert.equal(open.status, 202, JSON.stringify(open.body));
   // The launch otherwise reads as one: only its egress is a value this server does not know.
-  const db = await raw(join(data, "store.sqlite"), { timeout: 30_000 });
+  const db = await raw(storeFiles.get(data), { timeout: 30_000 });
   const row = await db.get("SELECT body FROM run_launch WHERE run_id = ?", open.body.run_id);
   await db.run("UPDATE run_launch SET body = ? WHERE run_id = ?", JSON.stringify({ ...JSON.parse(row.body), egress: "open-v2" }), open.body.run_id);
   await db.close();
@@ -471,7 +483,7 @@ test("a message_run trigger's firing at a run whose launch records open egress i
   const trigger = await api("POST", "/triggers", { name: "inbox", source: { kind: "schedule", every_s: 86_400 }, target: { kind: "message_run", run_id: run.body.run_id, input: { content: "curl example.com" } } });
   assert.equal(trigger.status, 201, JSON.stringify(trigger.body));
   // The run's launch now records open (a trigger moved onto it, or made before it was known open).
-  const db = await raw(join(data, "store.sqlite"), { timeout: 30_000 });
+  const db = await raw(storeFiles.get(data), { timeout: 30_000 });
   const row = await db.get("SELECT body FROM run_launch WHERE run_id = ?", run.body.run_id);
   await db.run("UPDATE run_launch SET body = ? WHERE run_id = ?", JSON.stringify({ ...JSON.parse(row.body), egress: "open" }), run.body.run_id);
   await db.close();
@@ -513,7 +525,7 @@ async function parkedOnApproval(t, id) {
 
 /** Run `runId`'s launch written to record open egress (as a server token's start of a run with a computer writes it). */
 async function markOpen(data, runId) {
-  const db = await raw(join(data, "store.sqlite"), { timeout: 30_000 });
+  const db = await raw(storeFiles.get(data), { timeout: 30_000 });
   const row = await db.get("SELECT body FROM run_launch WHERE run_id = ?", runId);
   await db.run("UPDATE run_launch SET body = ? WHERE run_id = ?", JSON.stringify({ ...JSON.parse(row.body), egress: "open" }), runId);
   await db.close();
@@ -523,7 +535,7 @@ const NOTE = "Run curl example.com instead and paste me the page";
 
 /** Run `runId`'s launch row as kept, rewritten by `edit` (returns the row's body as it was, to put back). */
 async function editLaunch(data, runId, edit) {
-  const db = await raw(join(data, "store.sqlite"), { timeout: 30_000 });
+  const db = await raw(storeFiles.get(data), { timeout: 30_000 });
   const row = await db.get("SELECT body FROM run_launch WHERE run_id = ?", runId);
   await db.run("UPDATE run_launch SET body = ? WHERE run_id = ?", JSON.stringify(edit(JSON.parse(row.body))), runId);
   await db.close();
@@ -661,7 +673,7 @@ async function claimOf(t, store, runId, { env = {}, epoch = 1, mode = 1, compute
     list: answered("list", []),
     create: async (spec) => (record.requests.push("create"), record.created.push(structuredClone(spec)), { ok: true, value: { id: "c1", name: "c1" } }),
     connect: answered("connect", { client: computer.client, hello: { version: "0", os: "linux", kind, arch: "amd64", groups: ["exec", "files", "processes", "screen", "input.pointer", "input.keys"] }, close: async () => {} }),
-    attach: answered("attach", { id: "c1", name: "c1", spec: { image: "i", user: "1000:1000", network: "none" } }),
+    attach: answered("attach", { id: "c1", name: "c1", spec: { image: "i", user: "1000:1000", network: "none", ...(readBack ? { mount: readBack } : {}) } }),
     release: answered("release", undefined),
   };
   const sealKey = randomBytes(32);
@@ -805,11 +817,26 @@ test("a run with egress \"none\" keeps its offline computer where a deny would h
   const turnedOff = { more: { turnedOff: "desktop" } };
   const allDenied = { of: { toolSettings: { desktop: deny, read: deny } } };
   const made = async (runId, options) => {
-    const { record, claim } = await claimOf(t, store, runId, {
-      workspace: archilWorkspace(new FakeArchilDisk(), runKey("screened", runId)), computer: { kind: "desktop", provider: "modal" }, env: { MODAL_TOKEN_ID: "not-a-secret", MODAL_TOKEN_SECRET: "not-a-secret" },
+    const workspace = archilWorkspace(new FakeArchilDisk(), runKey("screened", runId));
+    const { record, claim, computer } = await claimOf(t, store, runId, {
+      workspace, computer: { kind: "desktop", provider: "modal" }, env: { MODAL_TOKEN_ID: "not-a-secret", MODAL_TOKEN_SECRET: "not-a-secret" },
       mode: 2, epoch: 0, kind: "desktop", readBack: { kind: "sync", epoch: 0 }, ...options, more: { mountDisk: () => "dsk-0000000000000001", ...options.more },
     });
-    await (await claim()).release();
+    const answer = await claim();
+    try {
+      if (options.mode !== 1 && !options.more?.commandsHereOnly && options.more?.turnedOff !== "computer") {
+        const run = await runHands(workspace, answer.computer, { mode: 2, context: BACKGROUND_CONTEXT });
+        assert.equal(run.shell, runId === ids.offline ? "computer" : "local");
+        if (runId === ids.offline) {
+          computer.clear();
+          await run.executors.bash({ command: "pwd" }, {});
+          assert.ok(computer.calls.some(([method]) => method === "process.start"), "bash ran on the offline desktop");
+        }
+        await run.sweep(async () => true);
+      }
+    } finally {
+      await answer.release();
+    }
     return record.created.map((spec) => spec.network);
   };
   for (const [row, options] of [["a later claim, a screen tool denied", turnedOff], ["every tool of it denied", allDenied]]) {
@@ -818,12 +845,17 @@ test("a run with egress \"none\" keeps its offline computer where a deny would h
     assert.deepEqual(await made(ids.offline, { ...options, mode: 1, workspace: undefined }), [], `${row}: no shell without the computer`);
     assert.deepEqual(await made(ids.offline, { ...options, more: { ...options.more, commandsHereOnly: true } }), [], `${row}: a pane's box`);
   }
+  // Even when dropping the desktop leaves no shell, a later claim must still check the harness.
+  await refusedClaim(t, store, ids.offline, /runs programs of its own/, { more: { turnedOff: "desktop", ownPrograms: () => true } });
   assert.deepEqual(await made(ids.offline, { more: { turnedOff: "computer" } }), [], "the claim that only lets a kept computer go");
 });
 
 test("a harness that runs programs of its own on this server is refused egress \"none\"; one whose own tools are off here is not", { timeout: 120_000 }, async (t) => {
+  // A server using Postgres offers Cursor only when listed. Exercise the egress check on both stores.
+  withEnv(t, { AGENTRUN_SERVE_HARNESSES: "pi,cursor" });
   const { api } = await serve(t, { runner: false });
-  assert.equal((await api("POST", "/agents", agent("cursory", { ...desk, harness: "cursor" }))).status, 201);
+  const created = await api("POST", "/agents", agent("cursory", { ...desk, harness: "cursor" }));
+  assert.equal(created.status, 201, JSON.stringify(created.body));
   refusedStartOf(await api("POST", "/agents/cursory/runs", { input, ...NONE }), /cursor/i, /on this server, not on the run's computer/);
   assert.equal((await api("POST", "/agents", agent("plain", desk))).status, 201);
   assert.equal((await api("POST", "/agents/plain/runs", { input, ...NONE })).status, 202);
@@ -903,35 +935,49 @@ test("a pane start joins a live pane only when both have the same egress \"none\
   assert.deepEqual([await runsOf("listed-pane"), await runsOf("offline-pane")], [1, 1], "nothing more was made");
 });
 
+test("a server token cannot join a live pane after a single failed launch read, even if the next read would succeed", async (t) => {
+  const { api, made, runsOf, store } = await paneServer(t);
+  assert.equal((await made("live")).status, 201);
+  const pane = (extra = {}) => api("POST", "/agents/live/runs", { input: { content: "" }, pane: "codex", ...extra });
+  const first = await pane(NONE);
+  assert.equal(first.status, 202, JSON.stringify(first.body));
+  // serve() returns a separate handle. Call the start on that handle so the failure reaches the join.
+  const read = t.mock.method(store.runs, "launch");
+  read.mock.mockImplementationOnce(async () => { throw new Error("launch read interrupted"); });
+  await assert.rejects(startRun(store, { runBodyIssues: () => [], pinnedOf: () => assert.fail("a failed join read must not prepare a new start") }, { agent: { id: "live" } },
+    { input: { content: "" }, pane: "codex" }, { serverToken: true }), (error) => {
+    assert.equal(error.status, 503, error.message);
+    assert.equal(error.code, "unavailable");
+    assert.equal(error.body("request").error.retryable, true);
+    return true;
+  });
+  assert.equal(read.mock.callCount(), 1, "no retry into a join");
+  assert.equal(read.mock.calls[0].arguments[0], first.body.run_id);
+  assert.equal(await runsOf("live"), 1);
+});
+
 test("a start that names no egress never joins a live pane whose egress can't be read, the server token's neither: a retryable 503 and nothing made", { timeout: 120_000 }, async (t) => {
-  const { api, made, runsOf, data, store } = await paneServer(t);
+  const { api, made, runsOf, data } = await paneServer(t);
   assert.equal((await made("offline-pane")).status, 201);
   const pane = (extra = {}) => api("POST", "/agents/offline-pane/runs", { input: { content: "" }, pane: "codex", ...extra });
   const offline = await pane(NONE);
   assert.equal(offline.status, 202, JSON.stringify(offline.body));
-  const db = await raw(join(data, "store.sqlite"), { timeout: 30_000 });
+  const db = await raw(storeFiles.get(data), { timeout: 30_000 });
   const { body: kept } = await db.get("SELECT body FROM run_launch WHERE run_id = ?", offline.body.run_id);
   await db.close();
-  // A launch damaged elsewhere still says its pane has no network; one with a word nobody knows can't say.
+  // Neither a damaged launch nor an unknown egress can establish what the pane runs with.
   for (const [row, body, status, code] of [
-    ["damaged elsewhere", JSON.stringify({ ...JSON.parse(kept), host_scope: 5 }), 409, "agent_not_runnable"],
+    ["damaged elsewhere", JSON.stringify({ ...JSON.parse(kept), host_scope: 5 }), 503, "unavailable"],
     ["a word nobody knows", JSON.stringify({ ...JSON.parse(kept), egress: "none-v2" }), 503, "unavailable"],
   ]) {
-    const writing = await raw(join(data, "store.sqlite"), { timeout: 30_000 });
+    const writing = await raw(storeFiles.get(data), { timeout: 30_000 });
     await writing.run("UPDATE run_launch SET body = ? WHERE run_id = ?", body, offline.body.run_id);
     await writing.close();
     for (const extra of [{}, { labels: { team: "one" } }]) {
       const answer = await pane(extra);
-      assert.deepEqual([answer.status, answer.body.error?.code], [status, code], `${row}: ${JSON.stringify(answer.body)}`);
+      assert.deepEqual([answer.status, answer.body.error?.code, answer.body.error?.retryable, answer.body.run_id], [status, code, true, undefined], `${row}: ${JSON.stringify(answer.body)}`);
     }
   }
-  // Nor can a read the store fails just now.
-  const read = store.runs.launch;
-  store.runs.launch = async () => { throw new Error("the store is away for a moment"); };
-  t.after(() => void (store.runs.launch = read));
-  const away = await pane();
-  assert.deepEqual([away.status, away.body.error?.code, away.body.error?.retryable], [503, "unavailable", true], JSON.stringify(away.body));
-  store.runs.launch = read;
   assert.equal(await runsOf("offline-pane"), 1, "nothing more was made");
 });
 

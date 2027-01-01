@@ -22,6 +22,7 @@ import { foldCapRaiseState } from "./cap-raise-state.js";
 import { ratedTurn } from "../turn-budget.js";
 import { roomOf } from "../paid-calls.js";
 import { GUARD_USD } from "../turn-limits.js";
+import { refusalMoney, saidInMoney } from "../host-cap.js";
 import { turnAdmission, turnPolicy } from "./turn-limits.js";
 import { MediaBudget, MediaUsageWait, recoverMediaTurn, type MediaJobState } from "./media-job.js";
 import { FAL_LENGTH_RULES } from "../fal-length-rule.js";
@@ -100,7 +101,7 @@ async function mediaHost(host: AdapterSpecDeps, deps: LoopDeps, claim: Claim, la
   const env = { ...(host.env ?? process.env) };
   const modelKey = await claimModelKey({ store: host.store, env, sealKey: host.sealKey }, runId);
   if (!modelKey?.key()) throw new Error("Media needs a run key.");
-  holdRunKey(mustHold(deps.redact, "Media"), modelKey);
+  holdRunKey(mustHold(deps.redact, "Media"), modelKey, runId);
   const route = falRouteOf(layGatewayRunKey(env, modelKey));
   if (route?.route !== "gateway" || !route.base || !route.key?.()) throw new Error("Media needs a model gateway.");
   const settings = body.toolSettings?.fal as { models?: unknown; only_listed?: boolean } | undefined;
@@ -110,6 +111,7 @@ async function mediaHost(host: AdapterSpecDeps, deps: LoopDeps, claim: Claim, la
   const allowances = launch.limits?.allowances;
   const absorbed = absorbedProviders(env);
   const cap = runCap({
+    refusalMoney: refusalMoney(launch, host.store, claim.runId),
     ...turnAdmission(launch, host.store, claim),
     sessions: sessions as unknown as RunSessions, capUsd: () => launch.maxCostUsd, modelOf: () => undefined,
     stopped: signal, ...(rateOf ? { rateOf } : {}), servedBy: servedProviderOfHost,
@@ -207,7 +209,7 @@ async function keyedBudget(error: unknown, tools: NonNullable<MediaHost["tools"]
   const spent = rated.spentMicros + (guard ? 0 : rated.earlierMicros);
   const held = (guard ? rated.turnMicros : rated.runMicros) - spent;
   const needs = decision.rated_cost_micros / 1e6;
-  const { text, figures } = paidRefusal(cap, spent / 1e6, held / 1e6, "media", needs, "quote");
+  const { text, figures } = saidInMoney(paidRefusal(cap, spent / 1e6, held / 1e6, "media", needs, "quote"), await refusalMoney(launch, host.store, candidate.run_id)());
   return new MediaBudget(step, { refuse: text, figures }, needs, room / 1e6);
 }
 

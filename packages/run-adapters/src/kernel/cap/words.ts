@@ -36,6 +36,8 @@ export const raiseFigure = (cap: number, total: number): number => {
   return (cents / 100 > cap + CAP_TOLERANCE ? cents : Math.floor((cap + CAP_TOLERANCE) * 100) + 1) / 100;
 };
 export const raiseTo = (cap: number, total: number): string => `$${raiseFigure(cap, total).toFixed(2)}`;
+/** The least figure for a turn that sends a step needing `needsUsd`: whole cents, a cent at least. */
+export const leastFigure = (needsUsd: number): number => raiseFigure(0, needsUsd);
 /** The raise a run parked at its cap is offered: what was taken plus 10 times the refused step's least, rounded up to a
  *  whole dollar (a hair under, so a float just past a dollar stays that dollar), and above the cap past a float's tail. */
 export const suggestedRaise = (cap: number, spentUsd: number, needsUsd: number): number => {
@@ -57,13 +59,40 @@ const spentOf = (spent: number, held: number, cap: number, atMost?: boolean): st
   return holds !== "$0" ? `spent ${spendWords(spent, atMost)} and holds ${holds} for steps still running, of its ${money(cap)} cap` : `spent ${spendWords(spent, atMost)} of its ${money(cap)} cap`;
 };
 
+/** A refusal's code and what it says of the step: a model request's least, or a paid call's hold, by name. */
+const nextStep = (needsUsd: number, step: RefusalFigures["step"]): [string, string] =>
+  step ? [`${SPEND_CAP_REACHED}: `, `the next step, ${step.name}, could cost up to ${money(step.holdUsd)} (${step.basis})`] : [CAP_REFUSAL_CODE, `the next step needs at least ${leastMoney(needsUsd)}`];
+
+/** How a turn refused at its figure goes on: with a message, whose figure counts from it. */
+const goOnWith = (leastUsd: number): string => `Send a message to go on; a figure for its turn of at least $${leastUsd.toFixed(2)} sends this step.`;
+
+/** A step past what the run's turn may cost (TurnFigure): a model request's least (`step` absent) or a paid call's hold.
+ *  `spent` and `held` are the turn's own. No raise is named: a message goes on. */
+export function turnRefusal(figureUsd: number, spent: number, held: number, needsUsd: number, step?: RefusalFigures["step"], atMost?: boolean): { text: string; figures: RefusalFigures } {
+  const leastCapUsd = leastFigure(needsUsd);
+  const figures: RefusalFigures = { limit: "turn", turnUsd: figureUsd, spentUsd: spent, heldUsd: held, needsUsd, leastCapUsd, ...(step ? { step } : {}), ...(atMost ? { spentAtMost: true } : {}) };
+  return { text: turnWords(figureUsd, figures), figures };
+}
+
+function turnWords(figureUsd: number, { spentUsd: spent, heldUsd: held = 0, needsUsd, step, spentAtMost: atMost, leastCapUsd }: RefusalFigures): string {
+  const [code, needs] = nextStep(needsUsd, step);
+  const holds = centsMoney(held);
+  const holding = holds !== "$0" ? ` and holds ${holds} for steps still running,` : "";
+  const has = spent === 0 && held === 0 ? `this turn may cost ${money(figureUsd)}` : `this turn has spent ${spendWords(spent, atMost)}${holding} of the ${money(figureUsd)} it may cost`;
+  return `${code}Not sent: ${has}, and ${needs}. ${goOnWith(leastCapUsd)}`;
+}
+
 /** A model request what is left cannot buy the least of. */
 export function roomRefusal(cap: number, spent: number, held: number, least: number, atMost?: boolean): { text: string; figures: RefusalFigures } {
   const leastCapUsd = raiseFigure(cap, spent + held + least);
   const figures: RefusalFigures = { spentUsd: spent, heldUsd: held, needsUsd: least, leastCapUsd, ...(atMost ? { spentAtMost: true } : {}) };
+  return { text: roomWords(cap, figures), figures };
+}
+
+function roomWords(cap: number, { spentUsd: spent, heldUsd: held = 0, needsUsd: least, leastCapUsd, spentAtMost: atMost }: RefusalFigures): string {
   const [need, raise] = [leastMoney(least), `$${leastCapUsd.toFixed(2)}`];
-  if (spent === 0 && held === 0) return { text: `${CAP_REFUSAL_CODE}Not sent: the next step needs at least ${need}, and this run's cap is ${money(cap)}. Raise the cap to at least ${raise} to continue.`, figures };
-  return { text: `${CAP_REFUSAL_CODE}Not sent: this run has ${spentOf(spent, held, cap, atMost)}, and the next step needs at least ${need}. Raise the cap to at least ${raise} to continue.`, figures };
+  if (spent === 0 && held === 0) return `${CAP_REFUSAL_CODE}Not sent: the next step needs at least ${need}, and this run's cap is ${money(cap)}. Raise the cap to at least ${raise} to continue.`;
+  return `${CAP_REFUSAL_CODE}Not sent: this run has ${spentOf(spent, held, cap, atMost)}, and the next step needs at least ${need}. Raise the cap to at least ${raise} to continue.`;
 }
 
 /** A step that does not fit even once the steps in flight settle, so no wait sends it (`figures`, the refusal's as if none
@@ -74,19 +103,23 @@ export function roomRefusal(cap: number, spent: number, held: number, least: num
 export function aloneRefusal(cap: number, figures: RefusalFigures): string {
   const holds = centsMoney(figures.heldUsd ?? 0);
   const holding = holds !== "$0" ? ` and is holding ${holds} for steps still running` : "";
-  const [code, needs] = figures.step
-    ? [`${SPEND_CAP_REACHED}: `, `the next step, ${figures.step.name}, could cost up to ${money(figures.step.holdUsd)} (${figures.step.basis})`]
-    : [CAP_REFUSAL_CODE, `the next step needs at least ${leastMoney(figures.needsUsd)}`];
+  const [code, needs] = nextStep(figures.needsUsd, figures.step);
+  if (figures.limit === "turn") {
+    return `${code}Not sent: this turn has spent ${spendWords(figures.spentUsd, figures.spentAtMost)} of the ${money(figures.turnUsd!)} it may cost${holding}, and ${needs}, more than it leaves even once the steps still running settle. ${goOnWith(figures.leastCapUsd)}`;
+  }
   return `${code}Not sent: this run has spent ${spendWords(figures.spentUsd, figures.spentAtMost)} of its ${money(cap)} cap${holding}; ${needs}, more than the cap leaves even once the steps still running settle. Raise the cap to at least $${figures.leastCapUsd.toFixed(2)} to continue.`;
 }
 
 /** A paid call what is left cannot hold. */
 export function paidRefusal(cap: number, spent: number, held: number, name: string, holdUsd: number, basis: string, atMost?: boolean): { text: string; figures: RefusalFigures } {
   const leastCapUsd = raiseFigure(cap, spent + held + holdUsd);
-  return {
-    text: `${SPEND_CAP_REACHED}: Not sent: this run has ${spentOf(spent, held, cap, atMost)}, and the next step, ${name}, could cost up to ${money(holdUsd)} (${basis}). Raise the cap to at least $${leastCapUsd.toFixed(2)} to continue.`,
-    figures: { spentUsd: spent, heldUsd: held, needsUsd: holdUsd, leastCapUsd, step: { name, holdUsd, basis }, ...(atMost ? { spentAtMost: true } : {}) },
-  };
+  const step = { name, holdUsd, basis };
+  const figures = { spentUsd: spent, heldUsd: held, needsUsd: holdUsd, leastCapUsd, step, ...(atMost ? { spentAtMost: true as const } : {}) };
+  return { text: paidWords(cap, figures, step), figures };
+}
+
+function paidWords(cap: number, { spentUsd: spent, heldUsd: held = 0, leastCapUsd, spentAtMost: atMost }: RefusalFigures, { name, holdUsd, basis }: NonNullable<RefusalFigures["step"]>): string {
+  return `${SPEND_CAP_REACHED}: Not sent: this run has ${spentOf(spent, held, cap, atMost)}, and the next step, ${name}, could cost up to ${money(holdUsd)} (${basis}). Raise the cap to at least $${leastCapUsd.toFixed(2)} to continue.`;
 }
 
 /** What a step may draw on a run with allowances: its provider's allowance left and the pool left (AllowanceRoom). */
@@ -99,9 +132,13 @@ export const roomLeftUsd = (room: AllowanceRoom): number => (room.allowanceLeftU
 export function allowanceRefusal(cap: number, spent: number, held: number, room: AllowanceRoom, needsUsd: number, step?: { name: string; holdUsd: number; basis: string }): { text: string; figures: RefusalFigures } {
   const leastCapUsd = raiseFigure(cap, cap - roomLeftUsd(room) + needsUsd);
   const figures: RefusalFigures = { spentUsd: spent, heldUsd: held, needsUsd, leastCapUsd, ...(step ? { step } : {}), allowance: room };
+  return { text: allowanceWords(figures, room), figures };
+}
+
+function allowanceWords({ step, needsUsd, leastCapUsd }: RefusalFigures, room: AllowanceRoom): string {
   const [code, needs] = step ? [`${SPEND_CAP_REACHED}: `, `the next step, ${step.name}, could cost up to ${money(step.holdUsd)} (${step.basis})`] : [CAP_REFUSAL_CODE, `the next step needs at least ${leastMoney(needsUsd)}`];
   const pool = centsMoney(Math.max(0, room.poolLeftUsd));
-  // "Raise the cap to at least $X" is the cap words' own phrase: a pause's reader takes its least cap from it.
+  // A pause carries leastCapUsd separately. Its words may use a different currency.
   const raise = (through: string) => `Raise the cap to at least $${leastCapUsd.toFixed(2)}, through ${through}, to continue.`;
   const who = room.provider;
   const text = who === null
@@ -109,7 +146,7 @@ export function allowanceRefusal(cap: number, spent: number, held: number, room:
     : room.allowanceLeftUsd === null
       ? `Not sent: ${who} has no allowance, and the run's remaining budget can't cover this request: it has ${pool} left, and ${needs}. ${raise(`the run's remaining budget or an allowance for ${who}`)}`
       : `Not sent: ${who}'s allowance and the run's remaining budget can't cover this request: ${who}'s allowance has ${centsMoney(Math.max(0, room.allowanceLeftUsd))} left and the run's remaining budget ${pool}, and ${needs}. ${raise(`${who}'s allowance or the run's remaining budget`)}`;
-  return { text: `${code}${text}`, figures };
+  return `${code}${text}`;
 }
 
 /** A paid call refused for room (`figures`, a paid call's: paidRefusal's or allowanceRefusal's with its `step`) on a run
@@ -130,7 +167,50 @@ export function unraisedRefusal(figures: RefusalFigures & { readonly step: NonNu
       : room.allowanceLeftUsd === null
         ? ` (${room.provider} has no allowance on this run, and the run's remaining budget has ${pool} left)`
         : ` (${room.provider}'s allowance has ${spentMoney(Math.max(0, room.allowanceLeftUsd))} left and the run's remaining budget ${pool})`;
-  return `${SPEND_CAP_REACHED}: Not sent: ${name} could cost up to ${money(holdUsd)} (${basis}), more than this run has left for it${left}. Nothing was sent or charged, and this run's budget will not be raised: go on without ${name}.`;
+  return `${SPEND_CAP_REACHED}: Not sent: ${name} could cost up to ${money(holdUsd)} (${basis}), more than this ${figures.limit === "turn" ? "turn" : "run"} has left for it${left}. Nothing was sent or charged, and this run's budget will not be raised: go on without ${name}.`;
+}
+
+/** A host may name its own cap and the rate for reporting amounts. Only refusal text uses this view. */
+export type RefusalMoney = { readonly host?: true; readonly unavailable?: true; readonly most?: number; readonly may?: number; readonly rate: number };
+
+/** Include what a raise without a new host amount allows, as the team tool does. */
+export const mostOf = ({ most, may }: RefusalMoney): number | undefined =>
+  most === undefined && may === undefined ? undefined : Math.max(most ?? 0, may ?? 0);
+
+export const NO_SUM_REFUSAL = "Not sent: the next step doesn't fit what this run may still spend.";
+
+/** Render the final verdict. Keep the admission figures untouched, including the minimum after other holds settle.
+ *  A paid call also carries the words to use if the host never raises its cap. */
+export function hostRefusal(figures: RefusalFigures, view: RefusalMoney, alone = false): { text: string; unraised?: string } {
+  const { step, allowance } = figures;
+  const amount = (usd: number, up = false) => {
+    const value = usd * view.rate;
+    return up ? Math.ceil((value - FIT_TOLERANCE) * 100) / 100 : value;
+  };
+  // The host supplied the turn's figure even when it named no run cap. Its minimum buys a fresh turn,
+  // so it can be lower than the current figure. A failed rate read still leaves all amounts unquoted.
+  const turn = figures.limit === "turn";
+  const cap = turn ? amount(figures.turnUsd!) : view.most === undefined ? undefined : mostOf(view);
+  const leastCapUsd = amount(figures.leastCapUsd, true);
+  if (view.unavailable || cap === undefined || (turn ? !Number.isFinite(cap) : leastCapUsd <= cap) || !Number.isFinite(leastCapUsd)) {
+    const text = (step ? `${SPEND_CAP_REACHED}: ` : CAP_REFUSAL_CODE) + NO_SUM_REFUSAL;
+    return step ? { text, unraised: text } : { text };
+  }
+  const shown = {
+    limit: figures.limit, turnUsd: turn ? cap : undefined,
+    spentUsd: amount(figures.spentUsd), spentAtMost: figures.spentAtMost,
+    heldUsd: amount(figures.heldUsd ?? 0, true), needsUsd: amount(figures.needsUsd, true), leastCapUsd,
+    step: step && { ...step, holdUsd: amount(step.holdUsd, true) },
+    allowance: allowance && {
+      provider: allowance.provider, poolLeftUsd: amount(allowance.poolLeftUsd),
+      allowanceLeftUsd: allowance.allowanceLeftUsd === null ? null : amount(allowance.allowanceLeftUsd),
+    },
+  };
+  const text = shown.allowance ? allowanceWords(shown, shown.allowance)
+    : alone ? aloneRefusal(cap, shown)
+    : turn ? turnWords(cap, shown)
+    : shown.step ? paidWords(cap, shown, shown.step) : roomWords(cap, shown);
+  return shown.step ? { text, unraised: unraisedRefusal({ ...shown, step: shown.step }) } : { text };
 }
 
 /** The decimals an over-cap sentence gives its figures: cents, unless the cap read to the cent is off by more than 1% of

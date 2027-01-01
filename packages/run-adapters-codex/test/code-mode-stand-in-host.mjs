@@ -10,6 +10,10 @@
 //                                                                         ended)
 //   node code-mode-stand-in-host.mjs end-after-call REAL_HOST ARGS...    (the same, but the script's stream is ended in order
 //                                                                         first, with no outcome, then the host is SIGKILLed)
+//   node code-mode-stand-in-host.mjs quiet-after-call REAL_HOST ARGS...  (the same relay: the script's first nested call runs,
+//                                                                         Codex is told the host took its result, and the
+//                                                                         host is never handed it: the script goes quiet)
+//   node code-mode-stand-in-host.mjs quiet-on-wait REAL_HOST ARGS...     (the same relay: a wait on a cell is never answered)
 // ARGS are the arguments Codex started the host with, handed to the real host as they came.
 // STAND_IN_QUIET, a file: written once the stand-in has gone quiet in MODE's way, so a test moves its clock only from there.
 import { spawn } from 'node:child_process';
@@ -40,7 +44,10 @@ const method = (headers) => String(headers[':path'] ?? '').split('/').pop();
 
 const MODES = ['open-unimplemented', 'open-error', 'open-exit0', 'open-exit1', 'open-hang', 'open-notproto', 'open-ended', 'opened-exit0', 'opened-exit1', 'opened-closeout', 'opened-hang', 'nolimits-hang', 'execute-error', 'execute-exit1', 'execute-kill9', 'started-exit1', 'started-garbage', 'started-stray', 'started-hang', 'started-ended', 'started-ended-exit', 'started-ended-late'];
 
-if (mode === 'kill-on-execute' || mode === 'kill-after-call' || mode === 'end-after-call') {
+/** The relay's modes that go quiet, each at the one call it keeps from the host. */
+const QUIET_AT = { 'quiet-after-call': 'CompleteToolCall', 'quiet-on-wait': 'Wait' };
+
+if (mode === 'kill-on-execute' || mode === 'kill-after-call' || mode === 'end-after-call' || QUIET_AT[mode]) {
   // The real host behind an HTTP/2 relay: each call goes through as it came, until the one MODE names (Execute, or the
   // CompleteToolCall that answers the script's nested call after the tool ran), which kills the host before it reaches it.
   const kill = mode === 'kill-on-execute' ? 'Execute' : 'CompleteToolCall';
@@ -53,7 +60,17 @@ if (mode === 'kill-on-execute' || mode === 'kill-after-call' || mode === 'end-af
   const server = http2.createServer();
   server.on('stream', (stream, headers) => {
     stream.on('error', () => {});
-    if (method(headers) === kill) {
+    if (method(headers) === QUIET_AT[mode]) {
+      stream.resume();
+      // The nested call's result is taken (one empty message, OK), so Codex waits on the script; a wait is left open.
+      if (mode === 'quiet-after-call') {
+        stream.respond({ ':status': 200, 'content-type': 'application/grpc' }, { waitForTrailers: true });
+        stream.once('wantTrailers', () => stream.sendTrailers({ 'grpc-status': '0' }));
+        stream.end(Buffer.alloc(5));
+      }
+      return quiet();
+    }
+    if (!QUIET_AT[mode] && method(headers) === kill) {
       if (mode === 'end-after-call' && execute) {
         execute.once('close', () => setImmediate(() => child.kill('SIGKILL')));
         execute.end();

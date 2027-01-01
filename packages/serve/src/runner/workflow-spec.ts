@@ -1,5 +1,6 @@
 import { turnRate } from "../turn-rates.js";
 import { outsideEventNote } from "../run-manifest.js";
+import { refusalMoney } from "../host-cap.js";
 import { turnAdmission, turnPolicy } from "./turn-limits.js";
 // The claim-time builder for a workflow run on the runner: it turns a claim (plus the run's launch, row and revision) into
 // the WorkflowRunSpec the workflow loop runs (createWorkflowLoop(specOf)). This is where the run's money lives, the same
@@ -379,7 +380,7 @@ export function workflowSpecOf(deps: WorkflowSpecDeps): (claim: WorkflowClaim, r
     // its start handed, for the run's life.
     const runKey = await claimModelKey({ store: deps.store, sealKey: deps.sealKey, env: deps.env ?? process.env }, claim.runId);
     if (keyedAtClaim(runKey)) withoutModelKeys(claimedEnv);
-    if (runKey) holdRunKey(redact, runKey);
+    if (runKey) holdRunKey(redact, runKey, claim.runId);
     // Jev on the gateway route runs on this key alone (claim-secrets.ts layJevRunKey), never the server's.
     layJevRunKey(claimedEnv, runKey);
     const providerOf = deps.providerOf ?? routeProviderOf(claimModelEnv(deps.env ?? process.env, [claimedEnv], runKey, claim));
@@ -624,7 +625,7 @@ export function workflowSpecOf(deps: WorkflowSpecDeps): (claim: WorkflowClaim, r
         // Its launch's rates (limits.rates), which a raise never changes: each charge counts at its provider's rate.
         const rateOf = read.launch?.features?.turn_budget_v1 ? turnRate(read.launch.turnRates, claim.runId) : rateOfLimits(claimed.limits);
         const admission = turnAdmission(read.launch, deps.store, claim);
-        const run = runCap({ ...hostDecisionCharger(claimedEnv), ...admission, sessions: sessions as unknown as RunSessions, capUsd: () => effectiveCapUsd, modelOf: capModelOf, freeRequests: freeRequestLimitOf(deps.env ?? process.env, (claimed.revision.body as WorkflowBody).maxRequests), ...(maxRequestsOf((claimed.revision.body as WorkflowBody).maxRequests) === undefined ? {} : { maxRequests: maxRequestsOf((claimed.revision.body as WorkflowBody).maxRequests) }), ...(context.abortSignal ? { stopped: context.abortSignal } : {}), ...(allowances?.length ? { allowances: () => allowances, servedBy } : {}), ...(rateOf ? { rateOf, servedBy } : {}), absorbs: (provider) => absorbed.has(provider) });
+        const run = runCap({ refusalMoney: refusalMoney(read.launch, deps.store, claim.runId), ...hostDecisionCharger(claimedEnv), ...admission, sessions: sessions as unknown as RunSessions, capUsd: () => effectiveCapUsd, modelOf: capModelOf, freeRequests: freeRequestLimitOf(deps.env ?? process.env, (claimed.revision.body as WorkflowBody).maxRequests), ...(maxRequestsOf((claimed.revision.body as WorkflowBody).maxRequests) === undefined ? {} : { maxRequests: maxRequestsOf((claimed.revision.body as WorkflowBody).maxRequests) }), ...(context.abortSignal ? { stopped: context.abortSignal } : {}), ...(allowances?.length ? { allowances: () => allowances, servedBy } : {}), ...(rateOf ? { rateOf, servedBy } : {}), absorbs: (provider) => absorbed.has(provider) });
         booking = await modelPortFor(writer, {
           key: SESSION,
           label: SESSION,
@@ -884,7 +885,7 @@ export function runPause(hooks: Pick<WorkflowHostHooks, "paused" | "pause">): Ru
  *  stop cut short is booked only once its proxy sees the provider's side end, which can be after its node ended, and the
  *  run's end waits for it (bookingsSettled), as the pi adapter's loop does. */
 function deferredHooks() {
-  let port: { beforeRequest(r: unknown): Promise<unknown>; afterRequest(u: unknown, t?: unknown, e?: unknown): Promise<void>; responded?(ids: unknown, t?: unknown): Promise<void>; note?(m: string, r?: unknown): string | undefined; noteReturned?(n: string): void; outputMost?(m: string, of: unknown): number | undefined; lastAnswered?(m: string, of: unknown): unknown; cutRequest?(text: string): string; spentUsd?(): number | null } | undefined;
+  let port: { beforeRequest(r: unknown): Promise<unknown>; afterRequest(u: unknown, t?: unknown, e?: unknown): Promise<void>; responded?(ids: unknown, t?: unknown): Promise<void>; note?(m: string, r?: unknown): string | undefined; noteReturned?(n: string): void; outputMost?(m: string, of: unknown): number | undefined; lastAnswered?(m: string, of: unknown): unknown; sealedAnswers?(): Iterable<unknown>; cutRequest?(text: string): string; spentUsd?(): number | null } | undefined;
   let loop: WorkflowHostHooks | undefined;
   let unbooked = 0;
   const bookedAll: (() => void)[] = [];
@@ -908,6 +909,7 @@ function deferredHooks() {
       noteReturned: (note: never) => (port ?? missing()).noteReturned?.(note),
       outputMost: (model: never, of: never) => (port ?? missing()).outputMost?.(model, of),
       lastAnswered: (model: never, of: never) => (port ?? missing()).lastAnswered?.(model, of) as never,
+      sealedAnswers: () => ((port ?? missing()).sealedAnswers?.() ?? []) as never,
       spentUsd: (): number | null => (port ?? missing()).spentUsd?.() ?? null,
       // A booking with no cut throws, and the proxy refuses the request unsent: a model node's body never leaves uncut.
       cutRequest: (text: string): string => {

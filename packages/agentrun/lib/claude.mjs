@@ -17,7 +17,7 @@ import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { claudeLaunch, startClaudeShim } from "./claude-shim.mjs";
 import { childSignals, endedFirst, keptTerminal, textMessages } from "./codex.mjs";
-import { printable } from "./follow.mjs";
+import { printable, questionOf } from "./follow.mjs";
 import { AGENT_ID, againCommand, attachPath, attachRefusal, atCap, backgroundLine, call, CLOSE_MS, ctrlC, endOf, endReason, GOES_ON, goOn, ID, joinRun, notYet, paneUp, personMessage, probe, QUIET, recordPace, REFUSED, signalled, silentMsOf, startPaneRun, targetFlags, unopened, waitingOn, WATCH_MS, WATCH_READ_MS, wokenOf } from "./pane.mjs";
 import { PinError, cacheOf, pinnedPackage, programToRun, roomIn } from "./pin.mjs";
 
@@ -281,14 +281,23 @@ export const CLAUDE = {
           // A stop is told from the next one by the last thing said before it.
           return { ended: status, end: run.ended_at ?? talk?.at(-1)?.id, movedAt: movedAt(run), answer: typeof run.result?.final_answer === "string" ? run.result.final_answer : undefined, talk };
         }
-        if (run?.pending?.kind === "question") return { asks: printable(run.pending.question).slice(0, 500), id: run.pending.asked_at ?? run.pending.question, at: run.pending.asked_at, questions: run.pending.questions };
+        if (questionOf(run)) return { asks: printable(run.pending.question).slice(0, 500), id: run.pending.asked_at ?? run.pending.question, at: run.pending.asked_at, questions: run.pending.questions };
         return { waits: waitingOn(run?.pending, (tool) => printable(String(tool ?? "")).slice(0, 100)) };
       };
+      // The mode each message goes by after a run refused it as a follow-up: sent again under its key, it says the same.
+      const modes = new Map();
       const post = async (content, key, was) => {
-        const said = await call(cli, target, io, "POST", `/runs/${encodeURIComponent(runId)}/messages`, { ...(typeof content === "string" ? { content } : content), ...(was.at ? { question_asked_at: was.at } : {}) }, { headers: { "idempotency-key": key }, signal: AbortSignal.timeout(POST_MS) }).catch(() => undefined);
+        // An answer names its question. A message to go on after an end names its mode, so that a run which asks by now
+        // refuses it rather than take it for the answer.
+        const mode = was.asks ? undefined : modes.has(key) ? modes.get(key) : "follow_up";
+        const said = await call(cli, target, io, "POST", `/runs/${encodeURIComponent(runId)}/messages`, { ...(typeof content === "string" ? { content } : content), ...(was.at ? { question_asked_at: was.at } : {}), ...(mode ? { expect_mode: mode } : {}) }, { headers: { "idempotency-key": key }, signal: AbortSignal.timeout(POST_MS) }).catch(() => undefined);
         if (said?.answer) return { id: said.answer.message_id };
-        // The run is past the question the person saw: these words never answer another.
-        if (said?.refused?.status === 412) return { moved: true };
+        // The run takes it otherwise by now. One that works again after its end takes it as a word to it. One still ending,
+        // with no end read yet, takes it naming no mode, and goes on with it once it has stopped: a steer would be refused.
+        const takes = said?.refused?.status === 412 ? said.refused.details?.mode : undefined;
+        if (takes === "steer" && mode === "follow_up") return modes.set(key, was.ended ? "steer" : undefined), post(content, key, was);
+        // The run is past the question the person saw, or asks one they haven't: these words never answer another.
+        if (said?.refused?.status === 412) return { moved: true, ...(takes === "answer" ? { asks: true } : {}) };
         const later = notYet(said?.refused);
         if (said?.refused?.status < 500 || later) return { refused: printable(said.refused.message), ...later };
         const again = typeof content === "string" ? "your message: send the same words again, and it is still one message" : "what you picked. If the question opens again, pick again: it is still one answer";

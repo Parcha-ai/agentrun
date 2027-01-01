@@ -941,3 +941,217 @@ test("a claim given back before its loop starts keeps its turn's self-closes too
   assert.deepEqual([next?.runId, next?.turn, next?.selfCloses], [RUN, 1, 1], `the same turn, its close counted: ${JSON.stringify(rows)}`);
   await a.release(next, {});
 });
+
+const shortClose = { leaseMs: 600, renewEveryMs: 100, stopMarginMs: 150, cleanupMs: 50, releaseMarginMs: 50, drainMs: 10 };
+
+// The loop is still in a command at the end of the stop window. Its process never gets to release.
+async function closeInCommand(t, store, loops, i, clock) {
+  let killed = false;
+  const runner = runnerOn(t, store, loops, `runner-${i}`, {
+    ...shortClose,
+    createLoop: deps => ({ ...loops.createLoop(deps), async stop() {}, killNow() { killed = true; } }),
+  });
+  await until(() => loops.state.booked === i + 1, "the command started");
+  await runner.close();
+  assert.equal(killed, true);
+  assert.equal((await store.runs.get(RUN)).runner, runner.name);
+  runOut(clock);
+}
+
+test("three closes in a command without a release still let the fourth claim finish the turn", async t => {
+  const { server, runners, clock } = await stores({ runners: 4 });
+  await queue(server, RUN);
+  const loops = bookingLoops([{ usd: [] }, { usd: [] }, { usd: [] }, { usd: [], end: true }]);
+  for (let i = 0; i < 3; i++) await closeInCommand(t, runners[i], loops, i, clock);
+  runnerOn(t, runners[3], loops, "runner-3");
+  const row = await until(async () => {
+    const run = await server.runs.get(RUN);
+    return run.state !== "running" && run;
+  }, "the fourth claim finished");
+  assert.equal(row.state, "ended", row.summary);
+  assert.deepEqual(loops.claims.map(c => [c.turn, c.attempt]), [[1, 1], [1, 2], [1, 3], [1, 4]]);
+  assert.deepEqual((await server.runAttempts.forRun(RUN)).map(a => [a.cause, a.cut]),
+    [[null, "drain"], ["drain", "drain"], ["drain", "drain"], ["drain", null]]);
+});
+
+test("two takeovers after closes without releases book each answered request once", async t => {
+  const { journalEntries } = await import("../dist/runner/journal-reader.js");
+  const { runCostOf } = await import("../dist/runner/metrics.js");
+  const { server, runners, clock } = await stores({ runners: 3 });
+  await queue(server, RUN);
+  const loops = bookingLoops([{ usd: [0.01] }, { usd: [0.02, 0.04] }, { usd: [0.08], end: true }]);
+  for (let i = 0; i < 2; i++) await closeInCommand(t, runners[i], loops, i, clock);
+  runnerOn(t, runners[2], loops, "runner-2");
+  await rested(server);
+  const usage = await runUsageOverStore(server, RUN);
+  const cost = runCostOf(await journalEntries(server.readJournal(RUN), BACKGROUND_CONTEXT));
+  assert.deepEqual(usage.lines.map(l => [l.attempt, l.requests, l.billable, micro(l.usd)]),
+    [[1, 1, true, 10000], [2, 2, true, 60000], [3, 1, true, 80000]]);
+  assert.deepEqual([cost.requests, micro(cost.usd), micro(usage.total.usd), usage.infra_usd], [4, 150000, 150000, 0]);
+  assert.deepEqual((await server.runAttempts.forRun(RUN)).map(a => a.cause), [null, "drain", "drain"]);
+});
+
+test("a runner killed during its drain still counts as a crash", async t => {
+  const { server, runners: [a], clock } = await stores();
+  await queue(server, RUN);
+  const loops = bookingLoops([{ usd: [] }]);
+  const first = runnerOn(t, a, loops, "runner-a", { drainMs: 50 });
+  await until(() => loops.state.booked === 1, "turn started");
+  const closing = first.close();
+  first.kill();
+  await closing;
+  runOut(clock);
+  const next = await server.claim(RUN, "runner-b");
+  const rows = await server.runAttempts.forRun(RUN);
+  assert.deepEqual([rows[0].cut, rows[1].cause, lostInARow(rows, next)], [null, "crash", 1]);
+});
+
+for (const failure of ["refused", "unanswered"]) {
+  test(`the drain writes once before the stop read and the loops stop even when the write is ${failure}`, async t => {
+    const { server, runners: [a] } = await stores();
+    for (const id of [RUN, "run-2"]) await queue(server, id);
+    const order = [];
+    const batches = [];
+    const events = [];
+    a.runAttempts.drained = async claims => {
+      order.push("write");
+      batches.push(claims.map(c => [c.runId, c.epoch]).sort());
+      if (failure === "refused") throw new Error("drain write failed");
+      await new Promise(() => {});
+    };
+    const read = a.commandsOf.bind(a);
+    a.commandsOf = (...args) => {
+      if (order.includes("drained")) order.push("read");
+      return read(...args);
+    };
+    const loops = { createLoop() {
+      const end = Promise.withResolvers();
+      return {
+        start: () => end.promise,
+        async command() { return { taken: true }; },
+        async stop() { order.push("stop"); end.resolve({ state: "interrupted" }); },
+      };
+    } };
+    const runner = runnerOn(t, a, loops, "runner-a", { ...shortClose, loops: 2, onEvent(event) {
+      events.push(event);
+      if (event.type === "drained") order.push("drained");
+    } });
+    await until(() => runner.held().length === 2, "both runs claimed");
+    const held = runner.held().map(c => [c.runId, c.epoch]).sort();
+    await within(runner.close(), "the close's one window", 1500);
+    assert.deepEqual(batches, [held]);
+    assert.deepEqual(order, ["drained", "write", "read", "stop", "stop"]);
+    if (failure === "refused") assert.ok(events.some(e => e.type === "error" && e.message.includes("drain write failed")));
+    for (const [id] of held) assert.deepEqual((await server.runAttempts.forRun(id)).map(a => a.cut), ["drain"]);
+  });
+}
+
+test("a late drain corrects only its own takeover and leaves a real lapse alone", async () => {
+  const { server, runners: [a], clock } = await stores();
+  await queue(server, RUN);
+  const one = await a.claim(RUN, "runner-a");
+  runOut(clock);
+  const two = await server.claim(RUN, "runner-b");
+  runOut(clock);
+  await server.claim(RUN, "runner-c");
+  assert.deepEqual((await server.runAttempts.forRun(RUN)).map(a => a.cause), [null, "crash", "crash"]);
+  await a.runAttempts.drained([one]);
+  assert.deepEqual((await server.runAttempts.forRun(RUN)).map(a => a.cause), [null, "drain", "crash"]);
+  await server.runAttempts.lapsed(RUN, two.epoch);
+  await a.runAttempts.drained([one, two]);
+  await assert.rejects(a.release(one, { cut: "retry", died: "signal" }), Fenced);
+  assert.deepEqual((await server.runAttempts.forRun(RUN)).map(a => [a.cause, a.cut]),
+    [[null, "drain"], ["drain", "lease_lapse"], ["lease_lapse", null]]);
+});
+
+test("a release after the drain records its own cut and the next claim counts the death or store fault", async () => {
+  const { server, runners: [a] } = await stores();
+  await queue(server, RUN);
+  let claim = await a.claim(RUN, "runner-a");
+  for (const [release, deaths, faults] of [[{ cut: "drain" }, 0, 0], [{ cut: "retry", died: "signal" }, 1, 0], [{ cut: "retry", fault: "store" }, 1, 1]]) {
+    await a.runAttempts.drained([claim]);
+    await a.release(claim, release);
+    await a.runAttempts.drained([claim]);
+    claim = await a.claim(RUN, "runner-b");
+    assert.deepEqual([claim.deaths, claim.storeFaults, claim.selfCloses], [deaths, faults, 0]);
+  }
+  assert.deepEqual((await server.runAttempts.forRun(RUN)).map(a => [a.cause, a.cut]),
+    [[null, "drain"], ["drain", "retry"], ["retry", "retry"], ["retry", null]]);
+});
+
+test("a turn ending on either side of the drain write leaves no cut for a follow-up, park or uncut release", async () => {
+  const { server, runners: [a] } = await stores();
+  await queue(server, RUN);
+  let claim = await a.claim(RUN, "runner-a");
+  for (const end of ["ended", "parked", "uncut"]) {
+    for (const early of [true, false]) {
+      let message;
+      if (early) await a.runAttempts.drained([claim]);
+      if (end === "ended") {
+        await a.runs.update(claim, { state: "ended" });
+        message = await server.runs.reopen(RUN, { kind: "steer", body: { text: "Continue." } });
+      } else await a.release(claim, end === "parked" ? { state: "parked", wakeAt: 0 } : {});
+      await a.runAttempts.drained([claim]);
+      const next = await a.claim(RUN, "runner-b");
+      if (message) await a.take(next, message.id);
+      assert.deepEqual([next.turn, next.attempt], [claim.turn + 1, 1], end);
+      await a.runAttempts.drained([claim]);
+      assert.ok((await server.runAttempts.forRun(RUN)).every(a => a.cut === null && a.cause === null));
+      claim = next;
+    }
+  }
+});
+
+test("a drain waits for a takeover still writing its attempt and corrects the crash it read", async () => {
+  const { server, runners: [a], file, clock } = await stores();
+  await queue(server, RUN);
+  const claim = await a.claim(RUN, "runner-a");
+  runOut(clock);
+  const takeover = await heldTakeover(file, RUN);
+  let finished = false;
+  const marking = a.runAttempts.drained([claim]).then(() => { finished = true; });
+  try {
+    await new Promise(resolve => setTimeout(resolve, 300));
+    assert.equal(finished, false);
+  } finally {
+    await takeover.insert(claim.epoch + 1);
+    await takeover.commit();
+  }
+  await marking;
+  assert.deepEqual((await server.runAttempts.forRun(RUN)).map(a => [a.cause, a.cut]),
+    [[null, "drain"], ["drain", null]]);
+});
+
+test("a process death reported after the drain overrides its cut and counts on the next claim", async t => {
+  const { server, runners: [a] } = await stores();
+  await queue(server, RUN);
+  const end = Promise.withResolvers();
+  let started = false;
+  const loops = { createLoop: () => ({
+    start() { started = true; return end.promise; },
+    async command() { return { taken: true }; },
+    async stop() { end.resolve({ state: "interrupted", died: "oom-kill" }); },
+  }) };
+  const runner = runnerOn(t, a, loops, "runner-a");
+  await until(() => started, "the process started");
+  await runner.close();
+  const next = await server.claim(RUN, "runner-b");
+  assert.deepEqual([next.turn, next.attempt, next.deaths], [1, 2, 1]);
+  assert.deepEqual((await server.runAttempts.forRun(RUN)).map(a => [a.cause, a.cut]),
+    [[null, "retry"], ["retry", null]]);
+});
+
+test("a committed park clears the drain even if the runner disappears before release", async () => {
+  const { server, runners: [a], clock } = await stores();
+  await queue(server, RUN);
+  const claim = await a.claim(RUN, "runner-a");
+  await a.runAttempts.drained([claim]);
+  await a.runs.update(claim, { state: "parked" });
+  await a.runAttempts.drained([claim]);
+  runOut(clock);
+  await server.command(RUN, { kind: "approve", body: { approval: "resume" } });
+  const next = await server.claim(RUN, "runner-b");
+  assert.deepEqual([next.from, next.turn, next.attempt], ["parked", 2, 1]);
+  assert.deepEqual((await server.runAttempts.forRun(RUN)).map(a => [a.cause, a.cut]),
+    [[null, null], [null, null]]);
+});

@@ -34,6 +34,9 @@ export interface DownloadsWorkspace {
   writeNew(path: string, data: Uint8Array | string): Promise<boolean>;
   /** File `path` removed; nothing there is no failure with `force`. */
   remove(path: string, options?: { readonly force?: boolean }): Promise<void>;
+  /** The absolute path the model reaches this workspace by, where a relative path of its file tools is another folder's:
+   *  the answer names each file under it. Absent: by its path here. */
+  readonly at?: string;
 }
 
 /** What a skipped download the browser is still writing says: the next call files it. */
@@ -120,8 +123,9 @@ export async function fetchDownloads(options: { provider: Pick<BrowserProvider, 
     throw refusedError(`${DOWNLOADS_DIR}/ in the workspace is not a directory the browser can copy into (${words(error)}); move it, then call browser_downloads again.`);
   }
   const manifest = await readManifest(workspace);
-  const result: DownloadsResult = { fetched: [], already_fetched: [], skipped: [], manifest: DOWNLOADS_MANIFEST };
-  const entry = (row: ManifestRow): DownloadEntry => ({ name: row.name, path: row.path, sizeBytes: row.sizeBytes, sha256: row.sha256 });
+  const told = (path: string): string => (workspace.at === undefined ? path : `${workspace.at}/${path}`);
+  const result: DownloadsResult = { fetched: [], already_fetched: [], skipped: [], manifest: told(DOWNLOADS_MANIFEST) };
+  const entry = (row: ManifestRow): DownloadEntry => ({ name: row.name, path: told(row.path), sizeBytes: row.sizeBytes, sha256: row.sha256 });
 
   const remote = await provider.downloads.list(ref);
   let attempted = 0;

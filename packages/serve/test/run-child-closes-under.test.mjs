@@ -26,11 +26,11 @@ const agentsOn = (data) => readdirSync("/proc").filter((pid) => /^\d+$/.test(pid
 
 const readsIn = (rows) => rows.filter((row) => row.kind === "tool_result").length;
 
-async function working(t) {
+async function working(t, extra = {}) {
   const data = join(await scratch(t), "agents");
   const lines = [];
   const options = { data, harnessTable: TABLE, childRuns: { log: (line) => void lines.push(line) } };
-  const first = await serve(t, options);
+  const first = await serve(t, { ...options, ...extra });
   const made = await first.api("POST", "/agents", agent("stopped", { harness: "goose", tools: ["read"] }));
   assert.equal(made.status, 201, JSON.stringify(made.body));
   const run = await first.api("POST", "/agents/stopped/runs", { input: { content: "Work." } });
@@ -43,20 +43,31 @@ async function working(t) {
   return { first, options, runId: run.body.run_id, end, lines };
 }
 
-test("the agent's program ended as its runner closes: the run is handed back and the next runner ends it, its call made once", { skip, timeout: 180_000 }, async (t) => {
-  const { first, options, runId, end, lines } = await working(t);
-  const closing = first.closeRunner();
-  end();
-  await closing;
-  const row = await first.store.runs.get(runId);
-  assert.deepEqual([row.state, row.runner], ["running", null], `${row.summary}\n${lines.join("\n")}`);
-  assert.deepEqual((await first.store.runAttempts.forRun(runId)).map((one) => one.cut), ["drain"]);
-  await first.stop();
-  const second = await serve(t, options);
-  const { last, rows } = await follow(second.api, runId, ["completed", "failed"], { deadlineMs: 90_000 });
-  assert.equal(last.status, "completed", JSON.stringify(last).slice(0, 600));
-  assert.equal(readsIn(rows), 1);
-});
+for (const drainMs of [0, 30_000]) {
+  const when = drainMs ? "before the loop is stopped" : "as its runner closes";
+  test(`the agent's program ended ${when}: the run is handed back and the next runner ends it, its call made once`, { skip, timeout: 180_000 }, async (t) => {
+    const events = [];
+    const { first, options, runId, end, lines } = await working(t, { runnerTiming: { drainMs }, onEvent: e => events.push(e) });
+    const closing = first.closeRunner();
+    end();
+    await closing;
+    const row = await first.store.runs.get(runId);
+    assert.deepEqual([row.state, row.runner], ["running", null], `${row.summary}\n${lines.join("\n")}`);
+    assert.deepEqual((await first.store.runAttempts.forRun(runId)).map((one) => one.cut), ["drain"]);
+    if (drainMs) {
+      // The CLI asked its host while the drain was still open. No loop remained for the shutdown to stop.
+      assert.deepEqual(events.filter(e => e.type === "drained").map(e => e.left), [0]);
+      assert.ok(events.findIndex(e => e.type === "handed-back" && e.cause === "drain") >= 0);
+    }
+    await first.stop();
+    const second = await serve(t, options);
+    const { last, rows } = await follow(second.api, runId, ["completed", "failed"], { deadlineMs: 90_000 });
+    assert.equal(last.status, "completed", JSON.stringify(last).slice(0, 600));
+    assert.equal(readsIn(rows), 1);
+    assert.deepEqual((await second.store.runAttempts.forRun(runId)).map(a => [a.turn, a.attempt, a.cause, a.cut]),
+      [[1, 1, null, "drain"], [1, 2, "drain", null]]);
+  });
+}
 
 test("(control) the same end while its runner goes on fails the run", { skip, timeout: 120_000 }, async (t) => {
   const { first, runId, end } = await working(t);

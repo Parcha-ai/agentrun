@@ -1,3 +1,4 @@
+import { missedCommands } from "./command-watch.js";
 // A run's computer, composed once per process: the runner (runner/main.ts) and the server both take computerForClaim and
 // its process-wide deps from computerDepsFrom, so nothing composes them a second time. A spec builder adds only the
 // claim's own (its mode, its Workspace, the seal key, the Archil mount's revoke). The computerForClaim it gives
@@ -43,11 +44,13 @@ import { storeLedger } from "./computer-ledger.js";
 import { PHONE_KEY_PLACEHOLDER, phoneFetchOf, readPhoneCalls } from "../phone-calls.js";
 import { existingForClaim } from "./existing-for-claim.js";
 import { ownWords } from "./provider-error-words.js";
+import { packRecorded, PACK_UNREADABLE } from "./packed-folder.js";
 import { existingComputerIssues } from "../existing-computer-rules.js";
 import { machineEnd, NOT_FOR_RUN } from "../existing-computer-words.js";
 import { computerProviderFactories, computerProviderMakers, type ProviderLoad, providerSecretsOf } from "./computer-providers.js";
 import { besideOffload, offloadComputers, type OffloadComputers, withOffload } from "./offload-computer.js";
 import { filesKeepWords } from "./own-disk.js";
+import type { RunPlaces } from "./run-places.js";
 import { servesOthers, type ServesOthersFacts } from "../serves-others.js";
 import { claimNetwork, NetworkRefused } from "../computer-network.js";
 import { runsOwnPrograms } from "../harness-table.js";
@@ -185,6 +188,8 @@ export interface ComputerDepsOptions {
   /** The store: its sealed keys (a provider's saved keys), its computer ledger (the phone provider's) and its paired
    *  computers (a test's stand-in may have none). */
   readonly store: Pick<Store, "sealedKeys" | "computerLedger"> & Partial<Pick<Store, "settings">> & { readonly pairedComputers?: Pick<Store["pairedComputers"], "list">; readonly ownedComputers?: Pick<Store["ownedComputers"], "get"> };
+  /** Whether a sandbox is kept for files its run's last save left (env-switch.ts KEEP_UNSAVED_ENV). */
+  readonly keepsUnsaved?: boolean;
   /** Whether a person's own computers are served (env-switch.ts OWNED_COMPUTERS_ENV). */
   readonly ownedComputers?: boolean;
   /** The server's AttachHub, where this runner shares the server's process (runner/beside.ts): a paired computer's
@@ -374,6 +379,8 @@ const savedCopy = ({ kind, folder }: Replaced): boolean => kind === "sandbox" &&
 
 /** The run's folder where the computer before was still being paused as the new one took it (Replaced.unsaved). */
 const KEPT_AS_SAVED = "The run folder is kept as it was last saved; the newest changes made on the one before may be missing.";
+/** What a mounted folder may miss: it is let go of before its computer is ended, and a program at work there wrote on. */
+const LAST_WRITES = " What a program you had left running wrote last may be missing.";
 
 /** The run's timeline phase once its claim's computer is connected (computerForClaim's onConnected): what it says it
  *  is, in its hello's own facts, such as "The phone is ready: Android 15 (arm64), from Phone harness." A computer that
@@ -420,18 +427,19 @@ export const computerKeptWords = (kind: KeptKind): string => `The ${kind} is kep
  *  claim's (the adapter loop's computer note), labelled as the server's (SERVER_NOTE_LABEL): a desktop's or a phone's
  *  screen and refs are gone, so it looks again; a sandbox's files and processes are gone, so it checks its files again.
  *  `folder`: how the new one holds the run's folder, where that is known: a sandbox's note then says what is in it, and
- *  of one found on this machine (`found`), which may be older than work done elsewhere since, to check its files. */
-export const computerReplacedNote = (replaced: Replaced): string => {
+ *  of one found on this machine (`found`), which may be older than work done elsewhere since, to check its files.
+ *  `places`: a run on its agent's one folder, where more than the run's own folder is kept. */
+export const computerReplacedNote = (replaced: Replaced, places?: RunPlaces): string => {
   const { kind, folder } = replaced;
   const gone = `${SERVER_NOTE_LABEL}your computer was replaced. The earlier one is gone, with its`;
-  if (kind !== "sandbox") return `${gone} screen and refs. Look at the screen again before acting.${folder ? ` ${replaced.unsaved ? KEPT_AS_SAVED : "The run folder is kept."}` : ""}`;
+  if (kind !== "sandbox") return `${gone} screen and refs. Look at the screen again before acting.${folder ? ` ${replaced.unsaved ? KEPT_AS_SAVED : `The run folder is kept.${folder === "archil" ? LAST_WRITES : ""}`}` : ""}`;
   const left = !folder
     ? "Check its files again before relying on them."
     : savedCopy(replaced)
       ? "The new one starts with the run folder as it was last saved; anything outside it is gone."
       : replaced.unsaved
         ? `${KEPT_AS_SAVED} Anything outside it is gone. Check its files again before relying on them.`
-        : `The run folder is kept; anything outside it is gone.${replaced.found ? " Check its files again before relying on them." : ""}`;
+        : `${places ? `Everything under ${places.root} is kept` : "The run folder is kept"}; anything outside it is gone.${folder === "archil" ? LAST_WRITES : ""}${replaced.found ? " Check its files again before relying on them." : ""}`;
   return `${gone} files and processes. ${left}`;
 };
 
@@ -468,7 +476,8 @@ export const claimComputer = async (
   let claimDeps: ComputerForClaimDeps = deps;
   const beside = async (own: ClaimLaunch) => {
     second = offloadComputers(own, store, deps);
-    return withOffload(await computerForClaim(own, store, besideOffload(claimDeps, () => second)), second);
+    const got = await computerForClaim({ ...own, ...(named?.packedFolder ? { packedFolder: true as const } : {}), commandSeconds: named?.commandSeconds }, store, besideOffload(claimDeps, () => second));
+    return withOffload(missed?.length ? { ...got, missed: [...got.missed ?? [], ...missed] } : got, second);
   };
   const row = await store.runs.get(launch.runId);
   if (!row) throw new Error(`run ${launch.runId}: its row is gone from the store, so no computer is made for it`);
@@ -480,7 +489,10 @@ export const claimComputer = async (
   // A machine somebody else made, in place of the agent's own setting, and with no second computer beside it (offload).
   // A launch that names one this server can't read gets no computer: never another in its place.
   const named = readLaunchBody(kept);
+  const missed = named?.commandSeconds && launch.epoch > 1
+    ? await missedCommands(store as Store, row.agentId, launch.runId) : undefined;
   if (named?.existingComputer) {
+    if (named.packedFolder && await packRecorded(store.settings, launch.runId)) throw refused(PACK_UNREADABLE);
     const revision = await store.agents.revision(row.revisionId);
     if (!revision) throw new Error(`run ${launch.runId}: its revision is gone from the store, so its computer is not opened`);
     // Its start refuses these first: a launch outlives the server that wrote it. Loaded here, since default-tools reads the
@@ -594,6 +606,7 @@ export function computerDepsFrom(options: ComputerDepsOptions): { computerForCla
     check: { readBackOf },
     keyOf: callingKeyOf(keyReader(store, sealKey, env), new Set(calling.flatMap((one) => one.keys.map((key) => key.name))), serverMakes),
     archilCleanup: () => ({ env }),
+    ...(options.keepsUnsaved ? { keepsUnsaved: true } : {}),
     ...(store.settings ? { askComputer: computerAskOf(store.settings, options.data) } : {}),
     // Under --faux, its launch makes a faux provider's computer, its keys beside the package's: any other provider's is
     // made as without it.

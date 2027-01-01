@@ -1,3 +1,6 @@
+import { commandResultKey } from "../store/command-keys.js";
+import { carriedCommands, lostCommands, clearReasons, LEASE, noteReason, runningCommands, sendPending, watchKeptCommands, type Commands } from "./command-watch.js";
+import { heldFolderStore } from "./held-files.js";
 // The run's computer at its claim, the one call both runner specs make (the adapter loop's and the CLI's): the agent's
 // computer setting, resolved in the server's mode against the computer module's kind registry (resolveComputer), started
 // for this run under this claim (labels agentrun.run and agentrun.epoch, the run's folder mounted only where the provider
@@ -61,14 +64,14 @@ import { randomUUID } from "node:crypto";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { isObject } from "../validate.js";
 import { takeChoice } from "../computer-availability.js";
-import type { ArchilForce, ArchilTakeOver, AttachContext, AttachedComputer, BrowserComputerProvider, BrowserSpec, CallerImage, CapacityChoice, CdpTarget, ComputerClient, ComputerConnection, ComputerError, ComputerInfo, ComputerOwner, ComputerProvider, ComputerRef, ComputerSpec, DaemonMethod, DaemonMethods, HelloResult, ImageSpec, MountKind, MountReadBack, PortOpen, Result, ScreenWatch, ScreenWatchHandlers, WatchOptions } from "@parcha/agentrun-computer";
+import type { ArchilForce, ArchilTakeOver, AttachContext, AttachedComputer, BrowserComputerProvider, BrowserSpec, CallerImage, CapacityChoice, CdpTarget, ComputerClient, ComputerConnection, ComputerError, ComputerInfo, ComputerOwner, ComputerProvider, ComputerRef, ComputerSpec, CreateContext, Undeleted, DaemonMethod, DaemonMethods, HelloResult, ImageSpec, MountKind, MountReadBack, PortOpen, Result, ScreenWatch, ScreenWatchHandlers, WatchOptions } from "@parcha/agentrun-computer";
 import { accountOf, dropPin, keepStartedImage, type PinnedImage, pinImage, pinnedImage } from "../image-builds.js";
-import { PROVIDERS, EPOCH_LABEL, epochOf, gpuStartingImage, isBrowserProvider, OWNER_LABEL, ownerFilter, ownerOf, releaseOlder, releaseUnheld, RUN_LABEL, RUN_SERVER_LABEL, RUN_START_LABEL, runLabels } from "@parcha/agentrun-computer";
+import { archilSync, BOX_DEV_IMAGE, boxDevImageRef, boxImageRef, PROVIDERS, EPOCH_LABEL, epochOf, gpuStartingImage, isBrowserProvider, OWNER_LABEL, ownerFilter, ownerOf, releaseOlder, releaseUnheld, requestEnded, RUN_LABEL, RUN_SERVER_LABEL, RUN_START_LABEL, runLabels } from "@parcha/agentrun-computer";
 import { type RecordInput, type Recording, type RecordWatch, startRecording } from "../computer-record.js";
 import { computerOfPlace, type ComputerSetting as RevisionComputer, type PlaceView } from "../computer-setting.js";
 import { KEY_TABLE, type KeyTable, type ProviderSettings, providerOptions, settingOptions } from "../computer-keys.js";
-import { capacityEndMessage, createRefusal, NO_SCREEN_LEFT_WORDS, NO_SCREEN_WORDS, startRefusedEnd, startRefusedEndMessage, unreachedEndMessage } from "../computer-capacity.js";
-import { backLookAgainWords, CONNECTION_BACK, connectionCutWords, connectionLostWords, cutInCallWords, FILES_MAY_MISS, FOREIGN_WORDS, gaveUpWords, keptWords, LOST_RECREATES, lostBeforeCallWords, lostEnd, lostInCallWords, lostRecreatedWords, noneInPlaceWords, noNewOneWords, RESTARTED_WORDS, UNASKED_LOSS_WORDS, waitingWords, unansweredInCallWords } from "../computer-lost.js";
+import { capacityEndMessage, createRefusal, NO_SCREEN_LEFT_WORDS, NO_SCREEN_WORDS, type PassingRefusal, passingRefusal, startRefusedEnd, startRefusedEndMessage, unreachedEndMessage } from "../computer-capacity.js";
+import { backLookAgainWords, CONNECTION_BACK, connectionCutWords, connectionLostWords, cutInCallWords, FILES_MAY_MISS, FOLDER_UNREAD_WORDS, FOREIGN_MOUNTED_WORDS, FOREIGN_STAYS_WORDS, FOREIGN_WORDS, gaveUpWords, keptWords, LOST_ONE_STAYS_LONG_WORDS, LOST_ONE_STAYS_WORDS, LOST_ONE_UNSAVED_LONG_WORDS, LOST_ONE_UNSAVED_WORDS, LOST_RECREATES, lostBeforeCallWords, lostEnd, lostInCallWords, lostRecreatedWords, noneInPlaceWords, noNewOneWords, OLDER_UNSAVED_WORDS, OLDER_WAITS_WORDS, RESTARTED_WORDS, UNASKED_LOSS_WORDS, UNSAVED_MOUNTED_WORDS, UNSAVED_STAYS_WORDS, waitingWords, unansweredInCallWords } from "../computer-lost.js";
 import { missingNeeds, needsNoSandboxWords, needsWords } from "../computer-needs.js";
 import { answerRead, callConversation, callExecution, inToolCall, paidCallId, stopRun } from "../paid-calls.js";
 import { archilBoxRegion, archilRegionsEnabled } from "../archil-settings.js";
@@ -84,12 +87,14 @@ import { notOwnedWords, ownedFor, personOf } from "./owned-computers.js";
 import { type AttachedComputers, namesPaired, pairedProvider, scopedPairedWords, withPaired } from "./attached-computers.js";
 import { computerHold, type HeldComputer, heldHands } from "./computer-hold.js";
 import { launchFields, launchResult } from "./claim-launch-result.js";
-import { endingDeletes, figuresOf, type IntervalWrites, intervalWrites, stderrLog } from "./computer-intervals.js";
+import type { Json } from "../validate.js";
+import { endingDeletes, figuresOf, type IntervalWrites, intervalWrites, keptSize, stderrLog } from "./computer-intervals.js";
 import { byProvider, noteStart, type StartNote } from "./provider-last-start.js";
-import { bookOwed, type ComputeLedger, type ComputeMeter, computeMeter, type ComputeMeterOptions, teeMeter, unsized } from "../compute-cost.js";
+import { bookOwed, type ComputeLedger, type ComputeMeter, computeMeter, type ComputeMeterOptions, keptTimeApart, teeMeter, unsized } from "../compute-cost.js";
 import { type OwnedComputerRow, StoreLaunchMissing } from "../store/index.js";
 import { readLaunchBody } from "../run-launch.js";
-import { bounded, capKeepKeyOf, capKeepOf, deleteKept, endedOrRevoked, endKept, finishedKept, HANDOVER_KEEP_MS, heldElsewhere, keepKept, KEEP_MS, keepWithdrawn, KEPT_DELETE_MS, type Kept, keptBy, type KeptHolder, keptTaken, KEPT_METHODS, type ParkCause, type ParkedEnd, ownUntil, pinnedOf, readKept, restampKept, restoreKept, returningWords, SAVE_KEPT_MS, SAVE_STAMP_MS, savingKept, stillKept, takeHandedOver, TAKE_PAUSED_MS, takeKept, takenOver, untakeKept, type Untold, waitingKept, wakingKept } from "./computer-kept.js";
+import { KEEP_FOR, SAVE_TIME, type KeepReasons, type SaveTime } from "../store/store.js";
+import { rowOf, keptKeyOf, bounded, capKeepKeyOf, capKeepOf, deleteKept, dropUnsaved, endedOrRevoked, endKept, endsAtOnce, finishedKept, forgetAtOnce, HANDOVER_KEEP_MS, heldElsewhere, KEEP_MS, keepKept, keepWithdrawn, type Kept, KEPT_DELETE_MS, KEPT_METHODS, keptBy, type KeptHolder, keptTaken, keptUnsaved, leftPaths, recordedDaemon, noteUnsaved, ownUntil, type ParkCause, type ParkedEnd, pinnedOf, readKept, restampKept, restoreKept, returningWords, SAVE_KEPT_MS, SAVE_STAMP_MS, savingKept, stillKept, TAKE_PAUSED_MS, takeHandedOver, takeKept, takenOver, UNSAVED_GPU_KEEP_MS, unsavedKeepKeyOf, unsavedKeepOver, unsavedSince, untakeKept, type Untold, waitingKept, wakingKept } from "./computer-kept.js";
 import { expiryResult, keeperResult, type KeptResult, noKeptReason, provesReplacement, replacementOf, restoredResult } from "./kept-result.js";
 import { type ProviderLedger, storeLedger } from "./computer-ledger.js";
 import { type Left, leaveComputer, takeLeft } from "./computer-left.js";
@@ -101,15 +106,22 @@ import { type RunToolSettings, withRunToolSettings } from "../run-tool-settings.
 import { ClaimRelease, type Reservation } from "./claim-release.js";
 import { loadToolSettings } from "../tool-plane.js";
 import { computerDeniedWords, computerStillOffWords } from "../refusal-words.js";
+import { LET_GO_ASK_MS } from "../runner/loop-contract.js";
 import type { LazySandbox, RunComputer, RunHold } from "./run-tools.js";
 import { logLine } from "../print.js";
 import type { DialHandover } from "../dial-handover.js";
-import { comeBack, dialedBack, type Ended, type Line, lineOf, RECONNECT, type ReconnectBounds, type Renewed, type Tried, within } from "./computer-reconnect.js";
+import { comeBack, dialedBack, type Ended, type Line, lineOf, LOST_STAYS, RECONNECT, type ReconnectBounds, type Renewed, type Tried, within } from "./computer-reconnect.js";
 import type { CutCommand, LeftCommand, LeftEnd, RunnerClose } from "./open-commands.js";
 import { earlierFolderKey, folderUnmade } from "./earlier-folder-row.js";
-import { claimHolds, type CopyLost, FINAL_SYNC_MS, fencedStore, folderSaveFailedLine, type FolderStore, type HeldFolder, holdSynced, type StoredFolder, storedFolder, finalSyncFailedLine, type LostCopy, lostWithin, type ReleaseCopyBounds, type SyncHow } from "./synced-folder.js";
+import { lostNote } from "../runner/final-sync.js";
+import { packedFolder, type PackedFolder, PACK_UNREADABLE, packRecorded } from "./packed-folder.js";
+import { claimHolds, releaseCopy, FINAL_SYNC_MAX_MS, type CopyLost, FINAL_SYNC_MS, fencedStore, folderSaveFailedLine, type FolderStore, type HeldFolder, type StoredFolder, storedFolder, finalSyncFailedLine, type LostCopy, lostOf, lostWithin, type ReleaseCopyBounds, type SyncHow } from "./synced-folder.js";
+import { holdFolder } from "./shared-copy.js";
+import { lostStarts } from "./lost-starts.js";
+import { olderComputerKeyOf } from "../store/older-computer-key.js";
+import { olderWait, waitsFor } from "./older-computer.js";
 import { asOwnWords, downAnswered, isOwnWords, isProviderError, ownWords, providerError, type ProviderAt, providerErrorClass, providerErrorWords, providerFailed, type ProviderTell, redactedProviderText, reworded } from "./provider-error-words.js";
-import { stepFrom, stepLine, stepMarks, stepNow } from "../step-marks.js";
+import { distanceLine, stepFrom, stepLine, stepMarks, stepNow } from "../step-marks.js";
 import { redactSecrets } from "../redact/secrets.js";
 import type { Workspace } from "./workspace.js";
 import { BOX_ALLOW_ENV } from "../box-settings.js";
@@ -136,6 +148,8 @@ export interface ClaimIdentity {
 /** What the claim knows of the run: its identity (ClaimIdentity), and where its computer setting is (the launch's own,
  *  else the revision's, else the launch's place, its v2 view). */
 export interface ClaimLaunch extends ClaimIdentity {
+  readonly packedFolder?: true;
+  readonly commandSeconds?: number;
   /** The run's agent: the owner of its own computer where its setting is persistent (agent-computer.ts). */
   readonly agentId?: string;
   /** The claim itself, as the live view's registration fences on it (absent: its run and epoch). */
@@ -260,6 +274,7 @@ export interface ComputerForClaimDeps {
    *  there with no run lookup (computer-kept.ts Kept.disk). A computer taken back keeps the disk its row named. Absent:
    *  nothing was minted (Mode 1). */
   readonly mountDisk?: () => string;
+  readonly packDisk?: import("./archil-disk.js").ArchilDisk;
   /** Whether a client holds a folder of that disk now (the Archil claim's folderHeld), for the line a forced mount
    *  writes on the log. */
   readonly mountHeld?: (folder: string, signal?: AbortSignal) => Promise<boolean>;
@@ -309,6 +324,9 @@ export interface ComputerForClaimDeps {
    *  before the computer is sent anything (false). Meanwhile the claim holds nothing that is at work, so a runner that
    *  drains hands the run on (LoopDeps.heldForClients). Absent: nothing is told. */
   readonly onPauseWait?: (waiting: boolean) => void;
+  /** Told since when (ms, its last answer) the claim's computer gives no sign of life while it is tried again, once that is
+   *  SILENT_SAID_MS, and undefined once it answers, or another takes its place, or it is given up. Absent: nothing is told. */
+  readonly onComputerSilent?: (since: number | undefined) => void;
   /** Told each time the claim's current sandbox is found lost, with serve's words for the loss (never the provider's).
    *  A caller whose calls come from outside the run's tool calls, where no new one is started in its place (lostAware), lets
    *  the claim go here and makes another: a Codex pane's sandbox (pane-loop.ts). Absent: nothing is told. */
@@ -329,11 +347,17 @@ export interface ComputerForClaimDeps {
   /** This runner's part in handing a dialing computer from a runner that stops to the run's next one (dial-handover.ts).
    *  Absent: such a computer ends with its runner's stop. */
   readonly dialHandover?: DialHandover;
+  /** A run whose folder's last save failed keeps its sandbox for its next message (AGENTRUN_KEEP_UNSAVED_FILES). Absent: it
+   *  goes with the run's end. */
+  readonly keepsUnsaved?: boolean;
   /** How long the release waits for a last copy of a synced folder it makes itself, and how long the syncs behind a
    *  command answered early may stand still (`openStillMs`). Default releaseCopy's and earlyAnswers' (synced-folder.ts). */
   readonly releaseCopy?: ReleaseCopyBounds;
   /** Told of such a copy that did not land (synced-folder.ts CopyLost). Absent: the log line alone says it. */
   readonly onCopyLost?: CopyLost;
+  /** The run's redactor, through which a save's answer names the entries of a synced folder it can't keep (synced-folder.ts
+   *  unkeptWords). Absent: they are only counted. */
+  readonly redact?: (text: string) => string;
   /** Stops the run for good in `words`, from any caller (paid-calls.ts stopRunWith over the run's ledger's pause): how a
    *  loss past `recreates` ends the run, whoever's call found it (the owner's computer channel too). Absent: the ledger
    *  of the tool call that found it (stopRun), and a loss found outside one stops nothing. */
@@ -342,6 +366,16 @@ export interface ComputerForClaimDeps {
    *  since the server serves another daemon than this runner's (code daemon_mismatch). True: the run is handed back, or
    *  ends for a stop sent before, and that create answers as one the claim's signal cut. Absent, or false: it is refused. */
   readonly passOn?: () => Promise<boolean>;
+  /** Hands the run back to ask for its computer again after a wait (loop-contract.ts LoopDeps.waitForComputer): told when
+   *  the start at the run's first call is refused for its provider's moment (computer-capacity.ts passingRefusal). True: the
+   *  run is handed back, or ends for a stop sent before, and the call answers as one the claim's signal cut. */
+  readonly waitForComputer?: () => Promise<boolean>;
+  /** Told in place of onComputerNote, in its `words`, that a start was refused for its provider's moment, before the run is
+   *  handed back or ended for it. `calls`: the run's tool calls that waited for it, none of which reached a computer. */
+  readonly onRefused?: (words: string, reason: PassingRefusal, calls: readonly string[]) => Promise<void> | void;
+  /** Whether the run was refused a computer and has had none since (computer-journal.ts refusedLast): a sandbox is then
+   *  started at the claim, before any model is asked, never at its first call. Asked at a later claim only. */
+  readonly refusedLast?: () => Promise<boolean>;
   /** Whether the run's journal says an earlier claim made the run a computer of its own (`onMade`, recorded by the
    *  adapter loop: computer-journal.ts hadComputer): asked at a later claim that makes a fresh one, before anything
    *  is rented (a sandbox made at the run's first call of it: at the claim), so a claim that finds no older computer of the run to let go (the earlier claim let its own go at its
@@ -355,6 +389,8 @@ export interface ComputerForClaimDeps {
   /** The run needs its computer at the claim (a held run, whose owner calls it before the agent starts; a checkout made
    *  through it): a sandbox is started then, never at its first call. */
   readonly startNow?: true;
+  /** False for a caller whose failed start is not handed back to be tried again (a pane): it fails as any refused start. */
+  readonly waitsForOlder?: false;
   /** The run is a computer held with no agent (run-launch.ts hold.agent false, POST /v2/computers/held): its computer
    *  holds no run's folder, in either mode, on any provider (resolve-computer.ts resolveComputer noFolder), so nothing of
    *  this machine or the run's disk is mounted in it. */
@@ -369,6 +405,11 @@ export interface ComputerForClaimDeps {
   /** Told before a sandbox its provider lost is made again with the run's folder mounted: the new one mounts under a
    *  credential of its own, and the lost one's goes once it has (archil-claim.ts renew). Absent: revokeMount. */
   readonly renewMount?: () => void;
+  /** Told before that new sandbox is asked for again under another request, the one before it having ended: its credential
+   *  removed first (archil-claim.ts renewEnded). Rejects where it was not: no sandbox is asked for then. Absent: revokeMount. */
+  readonly renewEndedMount?: () => Promise<void>;
+  /** The waits between failed starts of it in a row (lost-starts.ts LOST_START_PAUSES_MS unless given). */
+  readonly lostStartPausesMs?: readonly number[];
   /** Told once a new computer has the run's folder mounted (Mode 2): archil-claim.ts mounted. */
   readonly folderMounted?: () => void;
   /** The kind of the run's computer an earlier claim's deny turned off for the run (runner/computer-journal.ts
@@ -405,6 +446,11 @@ export interface ComputerForClaimDeps {
  *  the live view closed ("released" when the computer goes before the run's end, "ended" at the run's end), the
  *  owner's view let go, then the computer. */
 export interface ClaimComputer {
+  readonly packed?: { missing: boolean };
+  copyAfterCommands?(): Promise<boolean | "abandoned" | { recovered: string }>;
+  keepCommands?(told: readonly string[]): Promise<boolean>;
+  readonly carriedCommands?: () => Promise<{ expired: string[]; told: string[] }>;
+  readonly missed?: { commands: string[]; words: string }[];
   readonly computer?: RunComputer;
   /** The agent's computer was not started: every tool it serves the run is set to deny (tool-gate.ts computerDenied), or
    *  an earlier claim's deny turned it off for the run (ComputerForClaimDeps.turnedOff). The run goes on without it, and
@@ -437,6 +483,10 @@ export interface ClaimComputer {
    *  made: before, its park keeps nothing (keepRow answers false). Absent: a park lets the computer go as the run's end
    *  does. */
   readonly keeps?: KeptKind;
+  /** The computer's size as its row in the store has it now (computer-size.ts sizeEnv's shape), asked as each command
+   *  starts; null while no computer is made or its row says none. Absent where this claim makes none through a
+   *  provider. */
+  size?(): Promise<Json | null>;
   /** Books the time of every computer this claim holds up to now on the run's ledger, its holds let go, its meter
    *  stopped (compute-cost.ts): run before the run's end or park is written (the spec's lifecycle's settle,
    *  runner/final-sync.ts), so the end's cost holds it; at the run's end, after its project capture. Absent where
@@ -467,33 +517,44 @@ export interface ClaimComputer {
    *  further so far, so a copy still working is told from one that stands still. `lostAtKeep`: why the copy
    *  `keepRow` made for the park did not land, when that is why it answered false; undefined when it landed, or when
    *  something else kept nothing (the final sync's own failure among them, said already). `computer`: the id of the
-   *  computer that holds the folder, so the claim that takes it back can take back a note that it did not land. */
-  readonly finalSync?: { readonly provider: string; sync(how?: SyncHow): Promise<Result<void> | undefined>; copy(): Promise<Result<void> | undefined>; copyLeft?(): void; open?(): Promise<void>; moves?(): number | Promise<number>; lostAtKeep(): Promise<LostCopy | undefined>; computer?(): Promise<string | undefined> };
+   *  computer that holds the folder, so the claim that takes it back can take back a note that it did not land.
+   *  `keepUnsaved`: asked at the run's end where that final sync failed, before the end is written: every program in the
+   *  computer is ended, and the computer kept KEEP_MS for the run's next message, which takes it back and saves the
+   *  folder (`parkUnsaved`). True when it is; false, said on the log with why, and it goes with the run's end.
+   *  `mounted`: the folder is mounted in the computer, not copied out of it. */
+  readonly finalSync?: { readonly provider: string; readonly mounted?: true; sync(how?: SyncHow): Promise<Result<void> | undefined>; copy(): Promise<Result<void> | undefined>; copyLeft?(): void; open?(): Promise<void>; moves?(): number | Promise<number>; lostAtKeep(): Promise<LostCopy | undefined>; computer?(): Promise<string | undefined>; keepUnsaved?(): Promise<boolean> };
   /** The id of the kept computer this claim took back, its synced folder pulled whole at the claim's start: a note that a
    *  copy out of that computer did not land holds no longer (runner/final-sync.ts landedNote). */
   readonly savedWhole?: string;
+  /** The id of the kept computer this claim took back for the files the run's last save left, its folder saved while the
+   *  turn goes on in it (an Archil mount's by its last save at the run's end): that note holds until a final sync out of the same computer lands (runner/final-sync.ts). */
+  readonly savedBeside?: string;
   /** Opens `port` of the claim's computer through its provider's own tunnel (ComputerProvider.port): its URL and how the
    *  provider guards it. Only a desktop, a phone or a sandbox this claim made or took back through its provider opens one;
    *  a sandbox not made yet, or one whose provider opens no port, is refused unsupported in words. Absent: the claim's
    *  computer is none a provider made here (none, a browser, a paired computer, --faux's), and opens none. The port
    *  closes with the computer. */
   port?(port: number, signal?: AbortSignal): Promise<Result<PortOpen>>;
-  release(why?: ViewEnd): Promise<void>;
+  /** `beforeLetGo`: as park's, for a caller that ran that step already, where the computer may not be kept. */
+  release(why?: ViewEnd, beforeLetGo?: BeforeLetGo): Promise<void>;
   /** The claim's release at the run's park, for `cause`: a computer it `keeps` is kept for KEEP_MS (computer-kept.ts),
    *  its live view closed with the park's cause and the keep's time (ParkedEnd) and its hold ended, but the machine left
-   *  running and its mount credential left in place, and true is answered; any other is released as `release` does, and
-   *  false. A synced folder's delta lands first: one that does not keeps nothing, and the park throws as `release` does.
-   *  A shutdown's (`shutdown`) keeps it for another runner's claim, so one only this runner reaches (pinnedOf) is
-   *  released as `release` does, and one whose last sync failed or has not answered is kept: that claim pulls its folder whole.
-   *  Idempotent with `release`. */
-  park?(cause: ParkCause): Promise<boolean>;
+   *  running and its mount credential left in place, and true is answered; any other is released as `release` does, once
+   *  `beforeLetGo` is done, and false. A synced folder's delta lands first: one that does not keeps nothing, and the park
+   *  throws as `release` does. A shutdown's (`shutdown`) keeps it for another runner's claim, so one only this runner
+   *  reaches (pinnedOf) is released as `release` does, and one whose last sync failed or has not answered is kept: that
+   *  claim pulls its folder whole. Idempotent with `release`. */
+  park?(cause: ParkCause, beforeLetGo?: BeforeLetGo): Promise<boolean>;
+  /** The claim's release at the run's end where `finalSync.keepUnsaved` kept its computer: true, and nothing goes but the
+   *  claim's hold on it. False where it kept none: nothing is done, and `release` is still to come. */
+  parkUnsaved?(): Promise<boolean>;
   /** The claim's release at a claim its runner lost while it goes on claiming (LoopDeps.claimLost): a computer it `keeps`
    *  is left running for LEFT_MS for the same runner's next claim of the run (computer-left.ts), its live view and hold
    *  ended, its connection closed and its meter stopped, but the machine and its mount credential left as they are, and
-   *  true is answered; with no runner named on the claim (ClaimLaunch.holder), it is released as `release` does, and
-   *  false. One no claim takes back is deleted at LEFT_MS, its interval ended and its credential removed. Idempotent
-   *  with `release`. */
-  leave?(): Promise<boolean>;
+   *  true is answered; with no runner named on the claim (ClaimLaunch.holder), it is released as `release` does, once
+   *  `beforeLetGo` is done, and false. One no claim takes back is deleted at LEFT_MS, its interval ended and its
+   *  credential removed. Idempotent with `release`. */
+  leave?(beforeLetGo?: BeforeLetGo): Promise<boolean>;
   /** The park's keep written ahead of the park, before the run's timeline says it (adapter-loop.ts keepAtPark): the
    *  folder's delta landed, then the row (computer-kept.ts keepKept), once; true when the park will keep the computer.
    *  False: the park keeps nothing (nothing to keep, a delta that did not land, no clock read, another runner's row still
@@ -502,6 +563,20 @@ export interface ClaimComputer {
    *  host's clock (`now`: a fal delivery's park, its own end); absent, KEEP_MS from the stamp, and never longer. */
   keepRow?(deadline?: number): Promise<boolean>;
 }
+
+/** What a park or a leave that keeps nothing runs while the computer still answers, before it is let go: the run's
+ *  tools' end and checkout removal (spec-holds.ts; a `release` given one already ran it), which reject past
+ *  BEFORE_LET_GO_MS (loop-contract.ts), or a little before the close's releaseBy, so the folder's last save, the delete
+ *  and the booking still have their time. It answers what it found of the computer (LetGoFound), and a rejection of its
+ *  own holds that as `found`. Not run where another release is letting the computer go already, nor where the run's next
+ *  claim has it. */
+export type BeforeLetGo = () => Promise<LetGoFound | void>;
+
+/** What that step found of the computer, for the sign of life its release asks it for to book its time (silentFor).
+ *  `silent`: a call of the step, or of the run's end before it, ran out of its own time or found its connection gone, so
+ *  none is asked for and, unless it answered within the last FRESH_MS, its time is booked to its last answer. `askMs`: in
+ *  a close, how long at most that sign of life is waited for. */
+export type LetGoFound = { readonly silent?: boolean; readonly askMs?: number };
 
 /** Where a computer reaches, where that is less than the internet: "none", nowhere; a list, those hosts alone. */
 export type Reach = "none" | { readonly allow: readonly string[] };
@@ -595,8 +670,9 @@ export const claimRequestId = (claim: ClaimIdentity): string => {
   return `${base}#again-${claim.again}`;
 };
 
-/** The create request of the claim's `times`th sandbox made after a loss: the claim's own, then the count. */
-export const lostRequestId = (claim: ClaimIdentity, times: number) => `${claimRequestId(claim)}#lost-${times}`;
+/** The create request of the claim's `times`th sandbox made after a loss: the claim's own, then the count, then how many
+ *  made for it before had ended, where any had. */
+export const lostRequestId = (claim: ClaimIdentity, times: number, ended = 0) => `${claimRequestId(claim)}#lost-${times}${ended === 0 ? "" : `.${ended}`}`;
 
 /** The labels of a computer of this claim: its run's, its epoch's (`epoch`, the claim's unless given: a computer kept or
  *  left by an earlier one), its server's and its run's start (runLabels). */
@@ -648,7 +724,7 @@ function fencedReleases(provider: ComputerProvider, claim: ClaimIdentity, runs: 
  *  this server (its run removed and made again), whose computer a failed delete left at any epoch, which neither fences
  *  this claim nor is released by it: the computer janitor ends it at its deadline (computer-janitor.ts). A browser's
  *  sessions carry both labels as every computer of the claim does (claimLabels), and are held to them alike. */
-async function releaseOlderClaims(given: ComputerProvider, claim: ClaimIdentity, signal: AbortSignal | undefined, ending?: { readonly entry: string; readonly writes: IntervalWrites; readonly keptGone?: KeptGone; readonly retry?: LaunchRetry; readonly log?: (line: string) => void; /** Told where one is still being paused. */ readonly pausing?: () => void }, runs?: Pick<Store["runs"], "get">): Promise<readonly ComputerRef[]> {
+async function releaseOlderClaims(given: ComputerProvider, claim: ClaimIdentity, signal: AbortSignal | undefined, ending?: { readonly entry: string; readonly writes: IntervalWrites; readonly keptGone?: KeptGone; readonly retry?: LaunchRetry; readonly log?: (line: string) => void; /** Told which could not be deleted, before the failure is thrown. */ readonly undeleted?: (left: readonly Undeleted[], entry: string) => void; /** Told where one is still being paused. */ readonly pausing?: () => void }, runs?: Pick<Store["runs"], "get">): Promise<readonly ComputerRef[]> {
   if (claim.epoch <= 1) return [];
   // Each release asks the store first, where it is given: never one by a claim the run moved past (fencedReleases).
   const provider = runs ? fencedReleases(given, claim, runs) : given;
@@ -658,7 +734,13 @@ async function releaseOlderClaims(given: ComputerProvider, claim: ClaimIdentity,
   const labels = { [RUN_SERVER_LABEL]: claim.server, [RUN_START_LABEL]: String(claim.startedAt) };
   const letting = ending?.keptGone ? keptDeletes(releasing, ending.keptGone) : releasing;
   const older = await releaseOlder(letting, claim.runId, claim.epoch, { labels, leaveParking: true, leaveStarting: true, ...(signal ? { signal } : {}) });
-  if (!older.ok) throw failed(older.error);
+  if (!older.ok) {
+    if (older.error.undeleted) ending?.undeleted?.(older.error.undeleted, ending.entry);
+    const why = failed(older.error);
+    if (!older.error.undeleted?.some((one) => one.left)) throw why;
+    (ending?.log ?? stderrLog)(`run ${claim.runId}: ${redactedProviderText(why)}`);
+    throw ownWords(OLDER_UNSAVED_WORDS);
+  }
   for (const ref of older.value.parking ?? []) stderrLog(`run ${claim.runId}'s computer ${ref.name} is still being paused, so this claim goes on without it and leaves it for the janitor`);
   if (older.value.parking?.length) ending?.pausing?.();
   // One still starting whose delete was refused holds nothing up. It may never have run, or be a kept one being woken with
@@ -1029,7 +1111,7 @@ export function claimBrowser(provider: ComputerProvider, spec: ComputerSpec, ser
 /** A run's computer of `provider` the claim holds, connected: its groups from its hello, its read-back the provider's
  *  own, its connection's `close` (a park keeps the machine), and its release, which deletes it. */
 type EndInterval = (confirm?: () => void) => Promise<void>;
-type ProviderComputer = LaunchedComputer & { readonly line: Omit<Line, "client" | "close">; readonly lost?: () => boolean; readonly untold?: () => readonly Untold[]; readonly keep?: () => void; release: EndInterval; readonly client: ComputerClient; readBack(options?: ReadBackOptions): Promise<Result<MountReadBack>>; machine: string; hello: ComputerSaid["hello"]; watch?: WatchOf; ref: { readonly id: string; readonly name: string }; stands?(signal?: AbortSignal): Promise<ComputerError | undefined>; close(): Promise<void> };
+type ProviderComputer = LaunchedComputer & { readonly line: Omit<Line, "client" | "close">; readonly lost?: () => boolean; readonly untold?: () => readonly Untold[]; readonly keep?: (nextHasIt?: true) => void; release: EndInterval; readonly client: ComputerClient; readBack(options?: ReadBackOptions): Promise<Result<MountReadBack>>; machine: string; hello: ComputerSaid["hello"]; watch?: WatchOf; ref: { readonly id: string; readonly name: string }; stands?(signal?: AbortSignal): Promise<ComputerError | undefined>; close(): Promise<void> };
 
 /** What the next claim is handed with a computer this one keeps: who is still to be told of a loss before it. */
 const stillUntold = ({ untold }: ProviderComputer): Pick<Kept, "untold"> => {
@@ -1317,10 +1399,10 @@ async function providerLaunch(
   claim: ClaimIdentity,
   spec: ComputerSpec,
   signal: AbortSignal | undefined,
-  interval: { readonly choice?: CapacityChoice; readonly writes: IntervalWrites; readonly entry: string; readonly kind: string; readonly meter?: ComputeMeter; readonly keptGone?: KeptGone; readonly olderGone?: true; readonly runs?: Pick<Store["runs"], "get"> },
+  interval: { readonly choice?: CapacityChoice; readonly writes: IntervalWrites; readonly entry: string; readonly kind: string; readonly meter?: ComputeMeter; readonly keptGone?: KeptGone; readonly olderGone?: true; readonly undeleted?: (left: readonly Undeleted[], entry: string) => void; readonly runs?: Pick<Store["runs"], "get"> },
   log: (line: string) => void,
   stop: (words: string) => Promise<void>,
-  { request = claimRequestId(claim), retry = LAUNCH_RETRY, secrets = [], attaches, takeOver, force, heal, onProgress, attachAhead, look }: { readonly look?: ScreenLook; readonly onProgress?: (words: string) => void; readonly attachAhead?: true; readonly request?: string; readonly retry?: LaunchRetry; readonly secrets?: readonly string[]; readonly attaches?: AttachMarks; readonly takeOver?: ArchilTakeOver; readonly force?: ArchilForce; readonly heal?: ImageHeal } = {},
+  { request = claimRequestId(claim), retry = LAUNCH_RETRY, secrets = [], attaches, takeOver, force, heal, onProgress, attachAhead, look, distance }: { readonly distance?: CreateContext["mountDistance"]; readonly look?: ScreenLook; readonly onProgress?: (words: string) => void; readonly attachAhead?: true; readonly request?: string; readonly retry?: LaunchRetry; readonly secrets?: readonly string[]; readonly attaches?: AttachMarks; readonly takeOver?: ArchilTakeOver; readonly force?: ArchilForce; readonly heal?: ImageHeal } = {},
 ): Promise<ProviderComputer & { releasedOlder: boolean; startedFrom: string | undefined }> {
   // The spec a try creates from: the one given, or, once healed, the same with its rebuilt image (`startedFrom`, which a
   // new one in place of a lost one is made from).
@@ -1343,7 +1425,7 @@ async function providerLaunch(
   // computer.vendor.<step>, under the provider's registry id.
   const mark = stepMarks(claim.runId, log);
   let at = stepNow();
-  const releasedOlder = !interval.olderGone && (await releaseOlderClaims(provider, claim, signal, { entry, writes, retry, log, ...(keptGone ? { keptGone } : {}) }, interval.runs)).length > 0;
+  const releasedOlder = !interval.olderGone && (await releaseOlderClaims(provider, claim, signal, { entry, writes, retry, log, ...(keptGone ? { keptGone } : {}), ...(interval.undeleted ? { undeleted: interval.undeleted } : {}) }, interval.runs)).length > 0;
   if (!interval.olderGone) mark("computer.release_older", at);
   const vendor = { vendor: entry };
   const told = (step: string, ms: number) => log(stepLine(claim.runId, `computer.vendor.${step}`, ms, vendor));
@@ -1468,7 +1550,7 @@ async function providerLaunch(
     at = stepNow();
     const sentAt = Date.now();
     const startWithinMs = times === 0 && interval.kind === "sandbox" ? retry.secondAfterMs : undefined;
-    const created = await byProvider(() => provider.create(creating, { ...(startWithinMs !== undefined ? { startWithinMs } : {}), ...(onProgress ? { onProgress } : {}), ...(times === 0 && interval.choice ? { choice: interval.choice } : {}), requestId: times === 0 ? request : retryRequestId(claim, times, request), mark: told, ...(cut ? { signal: cut } : {}), ...(takeOver ? { archilTakeOver: takeOver } : {}), ...(force ? { archilForce: force } : {}), ...(attachAhead ? { attachAhead } : {}) }));
+    const created = await byProvider(() => provider.create(creating, { ...(startWithinMs !== undefined ? { startWithinMs } : {}), ...(onProgress ? { onProgress } : {}), ...(times === 0 && interval.choice ? { choice: interval.choice } : {}), requestId: times === 0 ? request : retryRequestId(claim, times, request), mark: told, ...(cut ? { signal: cut } : {}), ...(takeOver ? { archilTakeOver: takeOver } : {}), ...(force ? { archilForce: force } : {}), ...(attachAhead ? { attachAhead } : {}), ...(distance ? { mountDistance: distance } : {}) }));
     mark("computer.create", at, vendor);
     if (!created.ok) {
       const back = ahead?.drop();
@@ -1608,7 +1690,7 @@ type Renewal = {
    *  its start, as the runner's attach is part of a start at the claim: its calls reach it while they run. `may`:
    *  whether another may still be made in place of one that failed (renewal.may, and the claim not released since).
    *  Absent: lostAware is handed the first one made. */
-  first?(own: (held: ProviderComputer) => ComputerClient, setUp: (fresh: ProviderComputer) => Promise<void>, may: () => boolean): Promise<ProviderComputer>;
+  first?(own: (held: ProviderComputer) => ComputerClient, setUp: (fresh: ProviderComputer) => Promise<void>, may: () => boolean, /** The run's tool calls that wait for it. */ waiting: ReadonlySet<string>): Promise<ProviderComputer>;
   /** Told once, as the run's process's first ask to make the first one (lazy.make) reaches here, when it asked (epoch ms,
    *  step-marks.ts stepEpoch): the hop's mark (computer.hop). */
   hop?(askedAt: number): void;
@@ -1632,6 +1714,10 @@ type Renewal = {
   readonly replaces: boolean;
   /** How long a dead connection is waited for (computer-reconnect.ts). */
   readonly bounds: ReconnectBounds;
+  /** Whether the run's folder is mounted in it, so none starts before the lost one is known to have ended. */
+  readonly mounts: boolean;
+  /** Whether the claim still holds its run: a store that does not say is a no. */
+  readonly holds: () => Promise<boolean>;
   /** Whether the run's folder is copied from the computer, so a loss may miss what was written since the last copy. */
   readonly copies: boolean;
   /** Who is still to be told of a loss an earlier claim had, where this one took back the computer that came after it. */
@@ -1646,13 +1732,22 @@ type Renewal = {
   renewed(held: ProviderComputer, how: Renewed, ms: number): void;
   /** Told `held` is the claim's current one, and how to ask how long it has been silent (0 while it answers). */
   timed(held: ProviderComputer, silentFor: () => Promise<number>): void;
+  /** What the step before the claim's computer was let go found of it: nothing before it ran, or where none does. */
+  letGoFound(): LetGoFound;
   /** Told a call of `held`'s has gone unanswered for two asks of the computer, once for all unanswered at the same time,
    *  and whether it answered them, which touch no file (silentFor); then the same call's end, `then`. */
   quiet(held: ProviderComputer, said: Quiet): void;
   /** `held`'s time ended, at that last answer. */
   untimed(held: ProviderComputer): Promise<void>;
+  /** `held` left a second connection unanswered too, as it does at each try until it answers. None: the claim lets go of
+   *  its computer, so nobody waits for it any more. */
+  silent(held: ProviderComputer | undefined): void;
 };
 
+/** A computer that gave no sign of life for this long is told as silent (ComputerForClaimDeps.onComputerSilent). */
+export const SILENT_SAID_MS = 60_000;
+/** How often a computer told as silent is looked at for an answer that came meanwhile. */
+const SILENCE_LOOK_MS = 1_000;
 /** An answer this recent is a sign of life by itself: the computer is not asked for another. */
 const FRESH_MS = 2_000;
 /** A call unanswered for `seconds`, by its method: `box`, whether the computer itself answered then; or `then`, its end:
@@ -1665,6 +1760,9 @@ const ASKED_AGAIN: ReadonlySet<string> = new Set<DaemonMethod>(["ping", "files.s
 const FOR_THE_SCREEN = /^(?:input|ui|apps)\./;
 /** How long an unanswered ask for a sign of life stands before the computer is asked again. */
 const SIGN_MS = 30_000;
+
+/** `work` within a call's time, and no longer than `ms`: undefined once either passed, or the claim is over. */
+type InTime = <T>(work: Promise<T>, ms?: number) => Promise<T | undefined>;
 
 /**
  * `first`, a sandbox the claim made through its provider (or took back from the run's park), held so its loss is not the
@@ -1679,8 +1777,10 @@ const SIGN_MS = 30_000;
  * next call made inside one of the run's tool calls starts a new one in its place (`renewal.remake`, one at a time
  * however many calls ask) and goes to it: the lost one let go, the run's Timeline told (`started`). Each new one is the
  * claim's, under its epoch: a later claim lets it go as it lets any of the run's older computers go. A start that fails
- * answers its words and counts for nothing: the next call tries again under the same request, so a retry finds what an
- * earlier try made. A call in flight on one another call found lost (or already replaced) is cut by the
+ * answers its words and is none of the new ones counted: the next call tries again under the same request, so a retry
+ * finds what an earlier try made, or under another once that one is known to have ended. Starts that fail in a row wait
+ * longer each time, up to a most per turn (lost-starts.ts). Where the folder is mounted, none starts before the lost one's
+ * delete answered ok. A call in flight on one another call found lost (or already replaced) is cut by the
  * same loss: an answer that says gone fails in lostInCallWords too, and any other answer stands; neither marks the new
  * one lost. A loss once `renewal.max` new ones were started ends the run at once (`renewal.stop`, computer-lost.ts
  * lostEnd's words, code computer_unavailable), the call that found it answering those words, as every later call does.
@@ -1737,16 +1837,26 @@ function lostAware(first: ProviderComputer | undefined, renewal: Renewal): Provi
   /** The computers this claim is done with whose delete failed: tried again every bounds.deleteAgainMs while the claim
    *  goes on, at the next new one and at the release. */
   const unfreed = new Set<ProviderComputer>();
+  /** Those whose provider's delete answered ok, whether or not their interval's end could be written. */
+  const deleted = new WeakSet<ProviderComputer>();
+  /** Those whose provider kept them from their delete, as files in them are not saved yet (ComputerError.left). */
+  const holding = new WeakSet<ProviderComputer>();
   const lettingGo = new WeakMap<ProviderComputer, Promise<boolean>>();
   /** `gone` let go: whether its delete answered ok and its interval ended. One delete at a time. */
-  const letGoOf = (gone: ProviderComputer): Promise<boolean> => {
+  const letGoOf = (gone: ProviderComputer, asked?: true): Promise<boolean> => {
     let going = lettingGo.get(gone);
     if (!going) {
       going = (async () => {
+        // `asked`: whose it is was read just now.
+        if (!asked && (await leftToOthers(gone))) {
+          unfreed.delete(gone);
+          lettingGo.delete(gone);
+          return false;
+        }
         // An overlapping release can still win the race to end the interval. Publish the receipt only after the delete,
         // meter stop and store write have finished.
         let ended = false;
-        await gone.release(() => { ended = true; }).catch(() => undefined);
+        await gone.release(() => { ended = true; }).then(() => void deleted.add(gone), (error: unknown) => void ((error as ComputerError).left && holding.add(gone)));
         if (ended) unfreed.delete(gone);
         else unfreed.add(gone);
         lettingGo.delete(gone);
@@ -1759,8 +1869,8 @@ function lostAware(first: ProviderComputer | undefined, renewal: Renewal): Provi
   };
   /** `gone` let go with no call waiting for it. A new one may be the current one by then, with a loss of its own, which
    *  this says nothing of. */
-  const letGoAside = async (gone: ProviderComputer): Promise<void> => {
-    if ((await letGoOf(gone)) && state.current === gone) record({ type: "let-go", ended: gone });
+  const letGoAside = async (gone: ProviderComputer, asked?: true): Promise<void> => {
+    if ((await letGoOf(gone, asked)) && state.current === gone) record({ type: "let-go", ended: gone });
   };
   /** The wait before the failed deletes are asked again: one for all, and none once the claim ends or leaves its
    *  computer, which the release or a later claim takes on from there. */
@@ -1782,8 +1892,11 @@ function lostAware(first: ProviderComputer | undefined, renewal: Renewal): Provi
    *  owner's computer channel), its own code in those words, as every later call outside one answers the loss. */
   const cutBy = (held: ProviderComputer, why: ComputerError): ComputerError => {
     const words = lossWords.get(held) ?? ofLoss(renewal.words(why));
-    return renewal.may() ? { code: "gone", message: missing(lostInCallWords(renewal.replaces)) } : { code: why.code, message: words };
+    return renewal.may() ? { code: "gone", message: missing(lostInCallWords(renewal.replaces, stays(held))) } : { code: why.code, message: words };
   };
+  /** Why `held` was left standing with the run's folder mounted in it, so that none starts in its place: whoever has it
+   *  now, or files in it that are not saved. undefined for any other. */
+  const stays = (held: ProviderComputer): string | undefined => (!renewal.mounts || !foreign.has(held) ? undefined : unsaved.has(held) ? UNSAVED_STAYS_WORDS : FOREIGN_STAYS_WORDS);
   /** `words`, with what a loss may miss of the run's folder. */
   const missing = (words: string): string => (renewal.copies ? `${words} ${FILES_MAY_MISS}` : words);
   const cutError = (): ComputerError => ({ code: "gone", message: cutInCallWords(renewal.replaces) });
@@ -1793,7 +1906,7 @@ function lostAware(first: ProviderComputer | undefined, renewal: Renewal): Provi
    *  end, at once. The provider's words go to the runner's log once, here (renewal.said); every answer is serve's. */
   const lose = async (held: ProviderComputer, why: ComputerError, end: Ended & { readonly is: "lost" | "foreign" }): Promise<void> => {
     // Read before anything waits: from here every other call sees the loss.
-    const told = end.is === "foreign" ? FOREIGN_WORDS : end.gaveUp ? gaveUpWords(renewal.bounds.withinMs) : end.error.code === "stale" ? RESTARTED_WORDS : undefined;
+    const told = end.is === "foreign" && unsaved.has(held) ? UNSAVED_MOUNTED_WORDS : end.is === "foreign" ? (renewal.mounts ? FOREIGN_MOUNTED_WORDS : FOREIGN_WORDS) : end.error.folderOnly ? FOLDER_UNREAD_WORDS : end.gaveUp ? gaveUpWords(renewal.bounds.withinMs) : end.error.code === "stale" ? RESTARTED_WORDS : undefined;
     // Lost over lines nobody asked for: no new one, and the run goes on without a computer.
     const refused = why.unasked === true || end.error.unasked === true || held.line.over();
     const own = refused ? UNASKED_LOSS_WORDS : told === undefined ? undefined : ofLoss(told);
@@ -1819,11 +1932,30 @@ function lostAware(first: ProviderComputer | undefined, renewal: Renewal): Provi
     await renewal.untimed(held).catch(() => undefined);
     // Given up with no word of what became of it: it may run on, so it goes now, not at the next call. One that is not
     // replaced has no next call to let it go, whatever its provider said of it.
-    if (end.is === "lost" && (end.gaveUp || !renewal.replaces || refused)) void letGoAside(held);
+    if (end.is === "lost" && (end.gaveUp || !renewal.replaces || refused)) void letGoAside(held, true);
     if (spent && !refused) await renewal.stop(state.spent!.message);
   };
   const lost = new WeakSet<ProviderComputer>();
   const foreign = new WeakSet<ProviderComputer>();
+  /** Those a try of the wait for them found unable to save the run's folder (ComputerError.left), until one is back: this
+   *  claim ends none of them. */
+  const unsaved = new WeakSet<ProviderComputer>();
+  /** Those whose folder alone did not read back at a try to reach them again, until one is back. */
+  const unread = new WeakSet<ProviderComputer>();
+  /** Told each answer of a try to reach `held` again. */
+  const answeredTry = (held: ProviderComputer, tried: Tried, ms: number): void => {
+    if (tried.is === "back") unsaved.delete(held);
+    if (tried.is === "back") unread.delete(held);
+    else if (tried.error.folderOnly) unread.add(held);
+    renewal.asked(held, tried, ms);
+  };
+  /** Whether `held` is not this claim's to end. One that could not save is left to the next claim, whose delete saves
+   *  first. One whose folder alone did not read back is ended by the claim that made or took it, and by no other: a later
+   *  claim of the run may have mounted the folder in it anew. */
+  const leftToOthers = async (held: ProviderComputer): Promise<boolean> => {
+    if (!foreign.has(held) && unread.has(held) && !(await renewal.holds())) foreign.add(held);
+    return foreign.has(held) || unsaved.has(held);
+  };
   /** Those whose wait ended without the connection back: never shown to be the machine they were. */
   const unproven = new WeakSet<ProviderComputer>();
   /** The wait for the current one's connection, while one goes on: `done` settles once it is back (true), or the claim
@@ -1853,8 +1985,14 @@ function lostAware(first: ProviderComputer | undefined, renewal: Renewal): Provi
   /** The claim keeps its computer for a later one, or closed its line: a dead connection is its own doing from here, or
    *  the next claim's to find. Nothing waits for the computer, calls it lost or deletes it. */
   let kept = false;
-  const keep = (): void => {
+  /** The run's next claim has it already (leftToNext): nothing is asked of it, not even whether it answers. */
+  let theirs = false;
+  /** Aborted as the claim lets its computer go or leaves it: a call that waits for the lost one's end waits no more. */
+  const leaving = new AbortController();
+  const keep = (nextHasIt?: true): void => {
     kept = true;
+    if (nextHasIt) theirs = true;
+    leaving.abort();
     askNoMore();
     cut?.stop.abort();
   };
@@ -1878,7 +2016,7 @@ function lostAware(first: ProviderComputer | undefined, renewal: Renewal): Provi
     // With no id, whether it sent something is not known.
     const none = id !== undefined && !sentBy.get(held)?.get(id);
     if (!none) over(held);
-    return { code: "gone", message: missing(none ? lostBeforeCallWords(why, renewal.replaces) : lostInCallWords(renewal.replaces)) };
+    return { code: "gone", message: missing(none ? lostBeforeCallWords(why, renewal.replaces && !stays(held)) : lostInCallWords(renewal.replaces, stays(held))) };
   };
   const cutOf = (held: ProviderComputer): Cut | undefined => (cut?.held === held ? cut : undefined);
   /** The wait for `held`, whose call answered `why`: the one going on, or a new one. */
@@ -1893,10 +2031,15 @@ function lostAware(first: ProviderComputer | undefined, renewal: Renewal): Provi
       await Promise.resolve();
       if (why.goneReason !== "provider_deleted") noted = setTimeout(() => renewal.note(connectionCutWords(bounds.withinMs)), bounds.sayMs);
       const refused = held.line.over();
-      const end: Ended = why.goneReason === "provider_deleted" || refused
+      const found: Ended = why.goneReason === "provider_deleted" || refused
         ? { is: "lost", error: why }
-        : await comeBack(held.line, { bounds, signal: stop.signal, resume: (signal) => renewal.provider.attach({ id: held.ref.id }, { signal }), asked: (tried, ms) => renewal.asked(held, tried, ms), renewed: (how, ms) => renewal.renewed(held, how, ms) });
+        : await comeBack(held.line, { bounds, signal: stop.signal, resume: (signal) => renewal.provider.attach({ id: held.ref.id }, { signal }), asked: (tried, ms) => { if (tried.is !== "back" && tried.error.left) unsaved.add(held); answeredTry(held, tried, ms); }, renewed: (how, ms) => renewal.renewed(held, how, ms) });
       clearTimeout(noted);
+      // Told what became of it: it ended, its folder is not mounted in it any more, or it is another's.
+      if ((found.is === "lost" || found.is === "foreign") && !found.gaveUp) unsaved.delete(held);
+      // Also where the wait was stopped: the release that stopped it deletes no other's.
+      const theirsNow = found.is !== "back" && !kept && (await leftToOthers(held));
+      const end: Ended = found.is === "lost" && theirsNow ? { is: "foreign", error: found.error } : found;
       if (end.is !== "back") unproven.add(held);
       if (kept) {
         cut = undefined;
@@ -1926,13 +2069,19 @@ function lostAware(first: ProviderComputer | undefined, renewal: Renewal): Provi
     return cutError();
   };
   /** How long `held` has been silent, in ms: 0 while it answers, asked with a call of its own, so a quiet connection or a
-   *  long command never reads as dead; else since its last answer. Its time is booked up to then and no further. */
+   *  long command never reads as dead; else since its last answer. Its time is booked up to then and no further. After the
+   *  step before the let go (LetGoFound): one found silent is not asked, and in a close the answer is waited for a shorter
+   *  time. */
   const silentFor = async (held: ProviderComputer): Promise<number> => {
     const { line } = held;
     const since = (): number => Math.max(0, Date.now() - line.answeredAt());
     if (letGoAlive.has(held)) return 0;
     if (lost.has(held) || cutOf(held)) return since();
     if (since() < FRESH_MS) return 0;
+    // One the next claim has isn't asked: its time runs to now, as where it answers.
+    if (theirs) return 0;
+    const { silent, askMs } = renewal.letGoFound();
+    if (silent) return since();
     const turn = line.turn();
     // One ask serves all who ask at once, or soon after it went unanswered: the run's end asks more than once.
     let sign = signs.get(held);
@@ -1940,6 +2089,8 @@ function lostAware(first: ProviderComputer | undefined, renewal: Renewal): Provi
       sign = { at: Date.now(), heard: line.answeredAt(), answer: within(held.client.call("ping", {}).catch(() => undefined), [], renewal.bounds.pingMs) };
       signs.set(held, sign);
     }
+    // A shorter wait after that step in a close, kept with the ask, so no later one waits for it again.
+    if (askMs !== undefined) signs.set(held, (sign = { ...sign, answer: within(sign.answer, [], askMs) }));
     const answered = await sign.answer;
     if (answered?.ok || line.turn() !== turn || since() < FRESH_MS) return 0;
     if (answered && !answered.ok && answered.error.code === "gone" && !kept && !state.released && !state.spent && !superseded(state, held)) recover(held, answered.error);
@@ -1966,7 +2117,7 @@ function lostAware(first: ProviderComputer | undefined, renewal: Renewal): Provi
       const signal = renewal.signal ? AbortSignal.any([renewal.signal, bound]) : bound;
       const tried = await within(held.line.reconnect(signal).catch((error: unknown): Tried => ({ is: "again", error: { code: "unreachable", message: String(error) } })), [signal]);
       if (tried === undefined) return false;
-      renewal.asked(held, tried, Date.now() - at);
+      answeredTry(held, tried, Date.now() - at);
       if (tried.is === "back") {
         for (const one of [...flying]) if (one.held === held && one.turn !== held.line.turn()) one.cut();
         return true;
@@ -2008,7 +2159,7 @@ function lostAware(first: ProviderComputer | undefined, renewal: Renewal): Provi
         quiet.add(held);
         renewal.quiet(held, { call: method, seconds: seconds(), box: silent >= 2 ? "silent" : "answers" });
       }
-      if (silent >= 2) await relink(held);
+      if (silent >= 2 && !(await relink(held)) && !ended) renewal.silent(held);
       if (!ended) next(n + 1);
     };
     const next = (n: number): void => {
@@ -2088,11 +2239,13 @@ function lostAware(first: ProviderComputer | undefined, renewal: Renewal): Provi
       held.client.close();
     },
   });
+  /** The tool calls that asked for the first one (firstMade). */
+  const waitingFirst = new Set<string>();
   /** The first one, where the claim made none: made, or the run ended in why not. */
   const begin = async (): Promise<ComputerError | undefined> => {
     let fresh: ProviderComputer;
     try {
-      fresh = await renewal.first!(ownOf, setUpIn, () => !state.released && renewal.may());
+      fresh = await renewal.first!(ownOf, setUpIn, () => !state.released && renewal.may(), waitingFirst);
     } catch (error) {
       const refusal: ComputerError = { code: "refused", message: error instanceof Error ? error.message : String(error) };
       record({ type: "start-failed", cause: error, error: refusal });
@@ -2108,12 +2261,38 @@ function lostAware(first: ProviderComputer | undefined, renewal: Renewal): Provi
     }
     return undefined;
   };
+  /** For each lost one that had not ended: since when the run's calls wait for it, and how many did. */
+  const stayed = new WeakMap<ProviderComputer, { readonly since: number; readonly calls: number }>();
+  /** Whether nothing may be started any more: the run was stopped, or the claim is done with its computer. */
+  const claimOver = (): boolean => renewal.signal?.aborted === true || leaving.signal.aborted;
+  /** `gone`'s delete has no answer, and no new one may start beside it: the call that began at `from` waits, longer than the
+   *  one before, and asks for the delete once more; then its words, where it still stands. Each such answer is a turn of
+   *  the model's, so it never comes at once. Calls made meanwhile share the wait (share), and a stop ends it. */
+  const stayedOut = async (gone: ProviderComputer, from: number, inTime: InTime): Promise<string> => {
+    const { pausesMs, longMs } = renewal.bounds.stays ?? LOST_STAYS;
+    const { since, calls } = stayed.get(gone) ?? { since: from, calls: 0 };
+    stayed.set(gone, { since, calls: calls + 1 });
+    await inTime(new Promise<never>(() => {}), pausesMs[Math.min(calls, pausesMs.length - 1)]);
+    if (!claimOver()) await inTime(letGoAside(gone));
+    const long = performance.now() - since >= longMs;
+    if (holding.has(gone)) return long ? LOST_ONE_UNSAVED_LONG_WORDS : LOST_ONE_UNSAVED_WORDS;
+    return long ? LOST_ONE_STAYS_LONG_WORDS : LOST_ONE_STAYS_WORDS;
+  };
   /** A new one in place of the lost one, or why the run has none now. */
   const renew = async (why: ComputerError, gone: ProviderComputer): Promise<ComputerError | undefined> => {
+    const from = performance.now();
+    /** `work` for as long as the call may wait for the lost one's end. A delete it leaves goes on behind it. */
+    const inTime: InTime = (work, ms = Infinity) =>
+      renewal.mounts ? within(work, [renewal.signal, leaving.signal], Math.max(0, Math.min(ms, from + (renewal.bounds.stays ?? LOST_STAYS).answerMs - performance.now()))) : work;
     // The lost one's resources go first: a vendor's delete of one it no longer has is done already.
-    if (!state.loss?.letGo) record({ type: "let-go", ended: (await letGoOf(gone)) ? gone : undefined });
+    if (!state.loss?.letGo) await inTime(letGoOf(gone).then((ended) => void (state.current === gone && record({ type: "let-go", ended: ended ? gone : undefined }))));
     // One whose delete failed is tried again before another is made beside it.
-    else await Promise.all([...unfreed].map(letGoOf));
+    else await inTime(Promise.all([...unfreed].map((one) => letGoOf(one))));
+    if (renewal.mounts && (!deleted.has(gone) || claimOver())) {
+      const waited = stays(gone) === undefined ? await stayedOut(gone, from, inTime) : "";
+      // Nothing is started for a call whose wait ended with the claim, whether or not the lost one ended with it.
+      if (!deleted.has(gone) || claimOver()) return { code: "gone", message: noneInPlaceWords(stays(gone) ?? waited) };
+    }
     let fresh: ProviderComputer;
     try {
       fresh = await renewal.remake(state.made + 1, ownOf);
@@ -2138,8 +2317,11 @@ function lostAware(first: ProviderComputer | undefined, renewal: Renewal): Provi
     return undefined;
   };
   /** The first one made, inside one of the run's tool calls, or why there is none: outside one, none yet. */
-  const firstMade = (): Promise<ComputerError | undefined> =>
-    renewal.may() ? (state.pending ?? share(begin().finally(() => record({ type: "settled" })))) : Promise.resolve({ code: "refused", message: NO_COMPUTER_YET });
+  const firstMade = (): Promise<ComputerError | undefined> => {
+    const id = paidCallId();
+    if (id !== undefined && renewal.may()) waitingFirst.add(id);
+    return renewal.may() ? (state.pending ?? share(begin().finally(() => record({ type: "settled" })))) : Promise.resolve({ code: "refused", message: NO_COMPUTER_YET });
+  };
   const readBack = (options?: ReadBackOptions): Promise<Result<MountReadBack>> =>
     state.current ? state.current.readBack(options) : Promise.resolve({ ok: false, error: { code: "refused", message: NO_COMPUTER_YET } });
   /** The hop of the run's process's first ask to make the first one was marked (renewal.hop). */
@@ -2178,7 +2360,11 @@ function lostAware(first: ProviderComputer | undefined, renewal: Renewal): Provi
           // A loss no call was answered (found between two, or after the cut call had answered) is this one's to say.
           if (untold?.held === gone && untold.told !== "lost") return { ok: false, error: unsentAnswer(gone, why.message, untold) };
           if (!renewal.replaces) return { ok: false, error: unsentAnswer(gone, why.message) };
-          const failed = await (state.pending ?? share(renew(why, gone).finally(() => record({ type: "settled" }))));
+          // A call that is stopped while it waits answers at once; the new one comes for the others and the next call.
+          const stopped = { ok: false, error: { code: "aborted", message: `${method} was aborted while it waited for a new computer. It did not run.` } } as const;
+          if (options?.signal?.aborted) return stopped;
+          const failed = await within(state.pending ?? share(renew(why, gone).finally(() => record({ type: "settled" }))), [options?.signal]);
+          if (options?.signal?.aborted) return stopped;
           if (failed) return { ok: false, error: failed };
           continue;
         }
@@ -2286,7 +2472,9 @@ function lostAware(first: ProviderComputer | undefined, renewal: Renewal): Provi
       const starting = held === undefined ? state.pending : undefined;
       const waiting = held && cutOf(held);
       record({ type: "released" });
+      leaving.abort();
       askNoMore();
+      renewal.silent(undefined);
       // The wait ends with the claim: nothing connects to the computer again, and its delete goes out now.
       waiting?.stop.abort();
       if (held && !waiting && !lost.has(held) && (await silentFor(held)) === 0) letGoAlive.add(held);
@@ -2294,8 +2482,8 @@ function lostAware(first: ProviderComputer | undefined, renewal: Renewal): Provi
       // A first start still under way lets its computer go and ends its interval before release returns.
       await starting?.catch(() => undefined);
       // Its own ask of each, never a wait for one under way that may hang, as for the current one below.
-      const others = [...unfreed].filter((one) => one !== held).map((one) => one.release().catch(() => undefined));
-      await (held === undefined || foreign.has(held) || (state.loss && state.loss.ended === held) ? undefined : held.release());
+      const others = [...unfreed].filter((one) => one !== held).map(async (one) => ((await leftToOthers(one)) ? undefined : one.release().catch(() => undefined)));
+      await (held === undefined || (state.loss && state.loss.ended === held) || (await leftToOthers(held)) ? undefined : held.release());
       await Promise.all(others);
     },
     ...(first === undefined
@@ -2348,23 +2536,6 @@ async function keptLaunch(provider: ComputerProvider, kept: Pick<Kept, "id" | "n
   return providerComputer(provider, ref, connected.value, ended, undefined, attaches);
 }
 
-/** `provider`, told the daemon version the server recorded putting in the computer `id` (Kept.daemon): its attach and
- *  connect of that computer, this claim's later ones included, expect exactly that version. Every other computer is held
- *  to the provider's own. */
-function recordedDaemon(provider: ComputerProvider, id: string, daemonVersion: string | undefined): ComputerProvider {
-  if (daemonVersion === undefined) return provider;
-  const attach: ComputerProvider["attach"] = (target, context) => provider.attach(target, "id" in target && target.id === id ? { ...context, daemonVersion } : context);
-  const connect: ComputerProvider["connect"] = (ref, context) => provider.connect(ref, ref.id === id ? { ...context, daemonVersion } : context);
-  return new Proxy(provider, {
-    get(target, name) {
-      if (name === "attach") return attach;
-      if (name === "connect") return connect;
-      const value: unknown = Reflect.get(target, name, target);
-      return typeof value === "function" ? value.bind(target) : value;
-    },
-  });
-}
-
 /** `provider`, whose every connect tells `failed` the code of each save of a mounted folder that failed. */
 function savesTold(provider: ComputerProvider, failed: (code: string) => void): ComputerProvider {
   const connect: ComputerProvider["connect"] = (ref, context) => provider.connect(ref, { ...context, onSaveFailed: failed });
@@ -2386,6 +2557,15 @@ const KEEP_FIRST_MS = 2_000;
 /** How long a create whose run was passed on waits for the claim's signal: a run's own process is told it a hop later. */
 const PASSED_ON_CUT_MS = 10_000;
 
+/** Waits until the claim's `signal` cuts the call whose run was handed back. */
+async function cutOff(signal: AbortSignal | undefined): Promise<void> {
+  if (!signal || signal.aborted) return;
+  await new Promise<void>((resolve) => {
+    const timer = setTimeout(resolve, PASSED_ON_CUT_MS);
+    signal.addEventListener("abort", () => { clearTimeout(timer); resolve(); }, { once: true });
+  });
+}
+
 /** `provider`, a create of it refused for the server's daemon (daemon_mismatch) told to `passOn` first
  *  (ComputerForClaimDeps.passOn): once that hands the run back, the create answers aborted, after the claim's `signal` is. */
 function passingOn(provider: ComputerProvider, passOn: ComputerForClaimDeps["passOn"], signal: AbortSignal | undefined): ComputerProvider {
@@ -2393,12 +2573,7 @@ function passingOn(provider: ComputerProvider, passOn: ComputerForClaimDeps["pas
   const create: ComputerProvider["create"] = async (spec, context) => {
     const made = await provider.create(spec, context);
     if (made.ok || made.error.code !== "daemon_mismatch" || !(await passOn())) return made;
-    if (signal && !signal.aborted) {
-      await new Promise<void>((resolve) => {
-        const timer = setTimeout(resolve, PASSED_ON_CUT_MS);
-        signal.addEventListener("abort", () => { clearTimeout(timer); resolve(); }, { once: true });
-      });
-    }
+    await cutOff(signal);
     return { ok: false, error: { code: "aborted", message: "the run was handed back for a runner that has the server's daemon" } };
   };
   return new Proxy(provider, {
@@ -2430,6 +2605,8 @@ type OwnedContext = {
   readonly tell: ProviderTell;
   /** The provider and the kind of computer as a person reads them ("Orgo", "desktop"). */
   readonly said: Pick<ProviderAt, "provider" | "kind">;
+  /** Told how far a computer made here is from the folder it mounts (CreateContext.mountDistance). */
+  readonly distance: NonNullable<CreateContext["mountDistance"]>;
 };
 
 /**
@@ -2515,7 +2692,7 @@ async function ownedStart(
     made = false;
     note(`Attached this agent's computer ${ref.name}, kept from its last run.`);
   } else {
-    const created = await byProvider(() => provider.create(spec, { ...call, requestId: claimRequestId(claim) }));
+    const created = await byProvider(() => provider.create(spec, { ...call, requestId: claimRequestId(claim), mountDistance: context.distance }));
     if (!created.ok) throw createRefusal(created.error, claim.runId, context.provider, context.tell.log, context.tell.secrets);
     ref = { id: created.value.id, name: created.value.name };
     made = true;
@@ -2620,11 +2797,23 @@ export async function computerForClaim(
   const runs = store.runs;
   const holds = runs ? claimHolds((runId) => runs.get(runId), launch) : undefined;
   const fence = (launch.claim ?? { runId: launch.runId, epoch: launch.epoch }) as Claim;
+  let copying: string | undefined;
+  const mayWrite = async () => {
+    if (!copying || !store.settings || !runs) return holds!();
+    const kept = await readKept(store.settings, launch.runId);
+    if (kept?.commands?.owner !== copying || !kept.commands.saving || kept.commands.finishing ||
+        kept.taking !== undefined || kept.until <= await store.sealedKeys.clock()) return false;
+    // A claim which could not attach can explicitly wait for this copy.
+    const waiting = kept.commands.waiting;
+    return waiting === undefined ? holds!() : (await runs.get(launch.runId))?.epoch === waiting;
+  };
   const diskOf = (): FolderStore | undefined => {
     const disk = deps.workspace.syncStore?.();
-    return disk && holds ? fencedStore(disk, holds) : disk;
+    const target = disk && launch.commandSeconds && deps.redact ? heldFolderStore(disk, deps.redact) : disk;
+    return target && holds ? fencedStore(target, mayWrite) : target;
   };
   /** The claim's synced folder, held at the start and again by each new sandbox in place of a lost one. */
+  let packed: PackedFolder | undefined;
   const folderHeld: HeldFolder = { cut: new AbortController() };
   const table = deps.keyTable ?? KEY_TABLE;
   // The paired computers, each one more provider of the registry (attached-computers.ts): a setting names one by its id.
@@ -2685,11 +2874,15 @@ export async function computerForClaim(
   const storeClock = (): Promise<number> => store.sealedKeys.clock();
   /** Each computer this claim makes through its provider, from its create to its proven delete. */
   // How an older claim's computer still starting is asked again to go (releaseOlderClaims).
-  const asking = { ...(deps.launchRetry ? { retry: deps.launchRetry } : {}), ...(deps.log ? { log: deps.log } : {}) };
+  const asking = { ...(deps.launchRetry ? { retry: deps.launchRetry } : {}), ...(deps.log ? { log: deps.log } : {}), undeleted: (left: readonly Undeleted[], entry: string) => void (olderLeft = { left, entry }) };
+  /** The run's computers of earlier claims that this claim's start could not delete, once it failed of that. */
+  let olderLeft: { readonly left: readonly Undeleted[]; readonly entry: string } | undefined;
   const written = intervalWrites(store, deps.log, now, fence);
   /** How long each sandbox has been silent (lostAware's silentFor), by provider and id: one with none here is booked up
    *  to now, as any computer is. */
   const signs = new Map<string, () => Promise<number>>();
+  /** What the step before this claim's computer was let go found of it (BeforeLetGo). */
+  let letGoFound: LetGoFound = {};
   const signOf = (provider: string, providerId: string): string => `${provider}\u0000${providerId}`;
   /** When each lost one last answered, for a provider that never says a computer's size: no meter prices its time, so its
    *  interval is the one measure of it, and ends there, never at the delete that came after the wait for it. */
@@ -2742,11 +2935,45 @@ export async function computerForClaim(
    *  follows no park. */
   let kept = store.settings && launch.epoch > 1 ? await readKept(store.settings, launch.runId).catch(() => void unsureOfKept()) : undefined;
   if (kept?.started !== launch.startedAt) kept = undefined;
+  // The copy is still takeable. Only deletion, including a mounted
+  // folder's checkin, excludes a replacement. Never mount over that row.
+  const mountGone = (row: Kept) => async () => {
+    const { env, mountControl } = deps.archilCleanup?.() ?? { env: {} };
+    await keptMountRevoke({ settings: store.settings!, sealedKeys: store.sealedKeys, env, sealKey: deps.sealKey, mountControl }, storeClock)(launch.runId, row);
+  };
+  const waitForCommand = async (record: Kept) => {
+    const settings = store.settings!;
+    const limit = Date.now() + FINAL_SYNC_MAX_MS + KEPT_DELETE_MS;
+    let row: Kept | undefined = record;
+    while (row?.commands && row.commands.owner === record.commands!.owner) {
+      deps.signal?.throwIfAborted();
+      if (Date.now() >= limit || row.until <= await storeClock())
+        throw unavailable("The previous computer is still releasing the run's folder.");
+      if (!row.commands.finishing && row.commands.waiting !== launch.epoch) {
+        const next = rowOf({ ...row, commands: { ...row.commands, waiting: launch.epoch } });
+        await settings.replaceIf(keptKeyOf(launch.runId), row, next, fence);
+      }
+      await new Promise(resolve => setTimeout(resolve, 40));
+      row = await readKept(settings, launch.runId);
+    }
+    return row;
+  };
+  if (kept?.commands?.finishing) kept = await waitForCommand(kept);
+  const original = kept;
+  let previousCommands = kept?.commands;
+  let interrupted: ClaimComputer["missed"];
+  let carried: ReturnType<typeof carriedCommands> | undefined;
   /** The kept computer's time passed before this claim: the new one says so (Replaced.lapsed). */
   const expiredAt = (record: Kept) => (at: number) => at >= record.until;
   let keptResult: KeptResult = noKeptReason;
   /** The kept computer this claim took back, by its id. */
   let takenBack: string | undefined;
+  /** Its row, where an earlier end of the run kept it for files its last save left. */
+  let takenUnsaved: Kept | undefined;
+  /** That computer's row while its folder is saved beside the turn. `off`: the row taken off, once, as the save is over or
+   *  this claim keeps the computer or lets it go; false where a later claim has it. `putBack`: a start undone before
+   *  that, the computer left to the run's next claim; false where the row is off. */
+  let beside: { off(): Promise<boolean>; putBack(): Promise<boolean> } | undefined;
   /** Starts its meter. */
   let meterTakenBack: (() => Promise<void>) | undefined;
   /** What a park of this claim keeps (ClaimComputer.park): a desktop, a phone or a sandbox it made through its provider, or took
@@ -2911,6 +3138,16 @@ export async function computerForClaim(
     // The run's own size (its setting's, resolve-computer.ts) over the operator's for every computer (dockerLimitsOf).
     return { ...asked, image: from, labels: labelsOfLaunch(), ...(gpu ? { gpu } : {}), ...(volumes ? { volumes: { ...volumes } } : {}), ...(size?.cpus === undefined ? {} : { cpus: size.cpus }), ...(size?.memoryMb === undefined ? {} : { memoryMb: size.memoryMb }) };
   };
+  /** What a create of `spec` is given to say how far its computer is from the run's mounted folder: one step line,
+   *  `computer.mount_distance` (step-marks.ts distanceLine). `image`: `box` for this release's box images, `own` for one
+   *  the run's setting names, left out where the claim can't tell. `named`: the setting's image. */
+  const distanceOf = (entry: ProviderEntry, spec: ComputerSpec, named: CallerImage | undefined): NonNullable<CreateContext["mountDistance"]> => (measured) => {
+    const box = spec.image === boxImageRef() || spec.image === boxDevImageRef() || (entry.id === "archil" && named === BOX_DEV_IMAGE);
+    const image = box ? "box" : named === undefined ? undefined : "own";
+    try {
+      (deps.log ?? stderrLog)(distanceLine(launch.runId, "ms" in measured ? measured.ms : undefined, { provider: entry.id, ...(image ? { image } : {}), ..."why" in measured ? { why: measured.why } : {} }));
+    } catch {}
+  };
   /** How a sandbox of `provider` this claim holds is started again once its provider lost it (lostAware): made from
    *  `specNow` (the lost one's spec, or for one taken back from the park this claim's own, read when it is needed), under
    *  this claim's labels and its own request (the claim's, then which new one), so a retry of it under this epoch finds
@@ -2919,65 +3156,133 @@ export async function computerForClaim(
    *  from the disk and held (synced-folder.ts holdSynced), so the claim's sync goes on from the new one's manifest. The
    *  provider's own words its loss leaves on the runner log are cut of its `keys` (the ones it was made with), as the
    *  claim's start cuts them (resolve-computer.ts). */
+  const starts = lostStarts({ settings: store.settings, runId: launch.runId, resumed: resumedClaim(launch), turn: (launch.claim as { turn?: number } | undefined)?.turn, pausesMs: deps.lostStartPausesMs, now });
+  /** The claim lets its computer go. */
+  let lettingGo = false;
+  /** A start of a new one that failed, thrown again once it is counted; one the claim's own end cut is no failure. */
+  const failedStart = async (error: unknown): Promise<never> => {
+    if (deps.signal?.aborted !== true && !(error instanceof TripwireRefused)) await starts.failed();
+    throw error;
+  };
+  /** The new one being asked for: the claim's `times`th, how many made for it had ended, and whether the request it is
+   *  asked for under now has a mount credential of its own. */
+  let renewing = { times: 0, ended: 0, keyed: false };
+  /** The silence told now (ComputerForClaimDeps.onComputerSilent), and the look that ends it at the computer's next answer. */
+  let silence: { readonly held: ProviderComputer; readonly since: number; readonly look: NodeJS.Timeout } | undefined;
+  /** Ends the silence told of `held`, or of whichever one, when none is given. */
+  const silenceOver = (held?: ProviderComputer): void => {
+    if (!silence || (held && silence.held !== held)) return;
+    clearInterval(silence.look);
+    silence = undefined;
+    deps.onComputerSilent?.(undefined);
+  };
+  /** Tells that `held` gives no sign of life, once its last answer is SILENT_SAID_MS ago. */
+  const saySilent = (held: ProviderComputer): void => {
+    const since = held.line.answeredAt();
+    if (!deps.onComputerSilent || Date.now() - since < SILENT_SAID_MS || (silence?.held === held && silence.since === since)) return;
+    if (silence) clearInterval(silence.look);
+    const look = setInterval(() => {
+      if (held.line.answeredAt() !== since) silenceOver(held);
+    }, SILENCE_LOOK_MS);
+    look.unref?.();
+    silence = { held, since, look };
+    deps.onComputerSilent(since);
+  };
   const renewalOf = (provider: ComputerProvider, entry: ProviderEntry, keys: Readonly<Record<string, string>>, specNow: () => Promise<ComputerSpec>, folder: MountKind | undefined, kind: MadeKind = "sandbox", untold?: readonly Untold[]): Renewal => ({
     provider,
     ...(untold ? { untold } : {}),
     replaces: kind === "sandbox",
     max: deps.recreates ?? LOST_RECREATES,
     async remake(times, own) {
+      await starts.may();
+      if (renewing.times !== times) renewing = { times, ended: 0, keyed: false };
+      const one = renewing;
+      const under = one.ended;
+      /** The sandbox made for this request has ended: the next one is asked for under another. Said late, once that one is
+       *  asked for, it says nothing of it. */
+      const over = (): void => {
+        if (one.ended === under) ((one.ended += 1), (one.keyed = false));
+      };
       deps.onStarting?.({ provider: entry.label, kind: "sandbox" });
       const spec = await specNow();
       let mount: ComputerSpec["mount"];
       // The store is read whole before anything is made, so a folder over a cap rents nothing.
       const store = folder === "sync" ? diskOf() : undefined;
       if (folder === "sync" && !store) throw ownWords("this runner keeps no synced folder for the run");
-      const stored = store ? await storedMarked(store) : undefined;
+      const stored = store && !packed ? await storedMarked(store) : undefined;
       if (folder === "sync") mount = { kind: "sync" };
       else if (folder !== undefined) {
-        if (deps.renewMount) deps.renewMount();
-        else await deps.revokeMount?.();
-        mount = await deps.workspace.mountSpec();
+        // One credential to a request: the same request asked again mounts under the one it had.
+        if (!renewing.keyed) {
+          if (renewing.ended === 0 && deps.renewMount) deps.renewMount();
+          else if (renewing.ended > 0 && deps.renewEndedMount) await deps.renewEndedMount().catch(failedStart);
+          else await deps.revokeMount?.();
+          renewing.keyed = true;
+        }
+        mount = await deps.workspace.mountSpec().catch(failedStart);
       }
+      let sent = false;
+      let ahead: Awaited<ReturnType<ComputeMeter["before"]>>;
       const call = deps.signal ? { signal: deps.signal } : {};
       const labels = labelsOfLaunch();
       // Its create through its connect is the provider's start, kept as its last start (provider-last-start.ts).
-      const { ref, connected, ended, tripwire } = await noteStart((async () => {
+      const { ref, connected, ended, tripwire, stood } = await noteStart((async () => {
         // A stop while the hold is out ends this start as a stopped create does; the meter has let go what it held.
-        const ahead = await meter?.before(entry.id, figuresOf(spec), deps.signal)?.catch((error: unknown) => {
+        ahead = await meter?.before(entry.id, figuresOf(spec), deps.signal)?.catch((error: unknown) => {
           throw deps.signal?.aborted ? createRefusal({ code: "aborted", message: "the run was stopped before its computer started" }, launch.runId, entry.id, deps.log ?? stderrLog, Object.values(keys)) : error;
         });
-        const created = await byProvider(() => provider.create({ ...spec, labels, ...(mount ? { mount } : {}) }, { requestId: lostRequestId(launch, times), ...call, ...(deps.archilTakeOver ? { archilTakeOver: deps.archilTakeOver } : {}), archilForce: forcedMount(deps, launch.runId, entry.id, () => deps.onComputerNote?.(MOUNT_UNSAVED)) }));
+        sent = true;
+        const created = await byProvider(() => provider.create({ ...spec, labels, ...(mount ? { mount } : {}) }, { requestId: lostRequestId(launch, times, under), ...call, ...(deps.archilTakeOver ? { archilTakeOver: deps.archilTakeOver } : {}), archilForce: forcedMount(deps, launch.runId, entry.id, () => deps.onComputerNote?.(MOUNT_UNSAVED)), mountDistance: distanceOf(entry, spec, undefined) }));
         if (!created.ok) {
-          void ahead?.drop();
+          if (requestEnded(created.error)) over();
           throw createRefusal(created.error, launch.runId, entry.id, deps.log ?? stderrLog, Object.values(keys));
         }
-        if (mount?.kind === "archil") deps.folderMounted?.();
         const ref = { id: created.value.id, name: created.value.name };
         // Its tripwire watched from here, before the connect, as a launch's is (providerLaunch).
         const tripwire = created.value.tripwire ? tripwireWatch(created.value.tripwire, (words) => (deps.stopRun ?? stopRun)(words)) : undefined;
         const figures = figuresOf(spec, created.value.resources);
+        const made = now();
         await writes.opened(entry.id, ref.id, launch.runId, "sandbox", figures);
-        await meter?.start(entry.id, ref.id, figures, ahead);
-        const ended: EndInterval = (confirm) => writes.ended(entry.id, ref.id, confirm);
+        let stands = false;
+        const ended: EndInterval = (confirm) => {
+          if (!stands) over();
+          return writes.ended(entry.id, ref.id, confirm);
+        };
         const connected = await byProvider(() => provider.connect(ref));
         if (!connected.ok) throw await connectFailed(provider, ref, ended, connected.error, tripwire);
         await writes.connected(entry.id, ref.id);
-        return { ref, connected: connected.value, ended, tripwire };
-      })(), startNote(entry, "sandbox", deps.signal));
+        // Held by the claim, from when it was made, only once it stands: one that never served a call is no time of the run's,
+        // nor is one that stands only after the claim let go.
+        const stood = async (): Promise<void> => {
+          stands = true;
+          if (lettingGo || deps.signal?.aborted) void ahead?.drop();
+          else await meter?.start(entry.id, ref.id, figures, ahead, made);
+        };
+        return { ref, connected: connected.value, ended, tripwire, stood };
+      })(), startNote(entry, "sandbox", deps.signal)).catch((error: unknown) => {
+        void ahead?.drop();
+        return sent ? failedStart(error) : Promise.reject(error);
+      });
       const again = providerComputer(provider, ref, connected, ended, tripwire, attaches);
       if (mount) {
         try {
-          if (store && stored) folderHeld.folder = await holdSynced(store, own(again), stored, deps.signal);
+          if (store && packed) await packed.hold(own(again), store, false, deps.signal);
+          else if (store && stored) folderHeld.folder = await holdFolder(store, own(again), stored, deps.signal);
           // Its read-back cut by the claim's signal, as the create and the synced folder above are.
-          await deps.workspace.attach({ id: ref.id, client: again.client, readBack: () => again.readBack({ caller: "remake", ...(deps.signal ? { signal: deps.signal } : {}) }) },{ ...deps.check, epoch: deps.check.epoch ?? launch.epoch, ...(store ? { sync: true as const } : {}) });
+          await deps.workspace.attach({ id: ref.id, client: again.client, readBack: () => again.readBack({ caller: "remake", ...(deps.signal ? { signal: deps.signal } : {}) }) },{ ...deps.check, ...(packed ? { packed: true as const } : {}), epoch: deps.check.epoch ?? launch.epoch, ...(store ? { sync: true as const } : {}) });
         } catch (error) {
+          void ahead?.drop();
           await again.release().catch(() => undefined);
-          throw error;
+          return failedStart(error);
         }
       }
+      if (mount?.kind === "archil") deps.folderMounted?.();
+      await stood();
+      await starts.done();
       return again;
     },
     started: (name) => {
+      silenceOver();
       // A park after this keeps the new one, whose labels and mount are this claim's epoch's and disk's (a kept one taken
       // back carried its park's).
       if (keepable) {
@@ -2994,13 +3299,29 @@ export async function computerForClaim(
     ...(deps.onSandboxLost ? { sandboxLost: deps.onSandboxLost } : {}),
     bounds: deps.reconnect ?? RECONNECT,
     copies: folder === "sync",
+    mounts: folder === "archil",
+    holds: async () => (await holds?.().catch(() => false)) ?? true,
     ...(deps.signal ? { signal: deps.signal } : {}),
     note: (words) => deps.onComputerNote?.(words),
-    asked: (held, tried, ms) => (deps.log ?? stderrLog)(logLine("computer_reconnect", { run: launch.runId, provider: entry.id, computer: held.ref.name, found: tried.is, ...(held.line.endedBy() ? { ended: held.line.endedBy() } : {}), ...(tried.is === "back" ? {} : { code: tried.error.code, ...(tried.error.standing ? { standing: tried.error.standing } : {}), ...(tried.error.goneReason ? { reason: tried.error.goneReason } : {}), ...(tried.error.refusal ? { refusal: tried.error.refusal } : {}) }), ms })),
+    asked: (held, tried, ms) => {
+      if (tried.is === "again") saySilent(held);
+      else silenceOver(held);
+      (deps.log ?? stderrLog)(logLine("computer_reconnect", { run: launch.runId, provider: entry.id, computer: held.ref.name, found: tried.is, ...(held.line.endedBy() ? { ended: held.line.endedBy() } : {}), ...(tried.is === "back" ? {} : { code: tried.error.code, ...(tried.error.standing ? { standing: tried.error.standing } : {}), ...(tried.error.goneReason ? { reason: tried.error.goneReason } : {}), ...(tried.error.refusal ? { refusal: tried.error.refusal } : {}), ...(tried.unsaid ? { unsaid: "started_again" } : {}) }), ms }));
+    },
     renewed: (held, how, ms) => (deps.log ?? stderrLog)(logLine("computer_line_renewed", { run: launch.runId, provider: entry.id, computer: held.ref.name, line: how, ms })),
-    quiet: (held, said) => (deps.log ?? stderrLog)(logLine("then" in said ? "computer_silent_over" : "computer_silent", { run: launch.runId, provider: entry.id, computer: held.ref.name, ...said, ...("box" in said && said.box === "silent" ? { level: "warn" } : {}) })),
-    timed: (held, silentFor) => void signs.set(signOf(entry.id, held.ref.id), silentFor),
+    quiet: (held, said) => {
+      if ("then" in said) silenceOver(held);
+      else if (said.box === "silent") saySilent(held);
+      (deps.log ?? stderrLog)(logLine("then" in said ? "computer_silent_over" : "computer_silent", { run: launch.runId, provider: entry.id, computer: held.ref.name, ...said, ...("box" in said && said.box === "silent" ? { level: "warn" } : {}) }));
+    },
+    timed: (held, silentFor) => {
+      signs.set(signOf(entry.id, held.ref.id), silentFor);
+      held.line.marking((read) => (deps.log ?? stderrLog)(logLine("computer_marked", { run: launch.runId, provider: entry.id, computer: held.ref.name, read: read ? "yes" : "no", ...(read ? {} : { level: "warn" }) })));
+    },
+    letGoFound: () => letGoFound,
+    silent: (held) => (held ? saySilent(held) : silenceOver()),
     untimed: async (held) => {
+      silenceOver(held);
       if (unsized(entry.id)) lastHeard.set(signOf(entry.id, held.ref.id), now() - Math.max(0, Date.now() - held.line.answeredAt()));
       await meter?.stop(entry.id, held.ref.id);
     },
@@ -3013,12 +3334,15 @@ export async function computerForClaim(
    *  capacity, whose provider was not reached, or that its provider would not start for another reason, is said on the
    *  run's timeline in the run's error's words. A start cut by the claim's own signal (a stop, a cancel, the claim given
    *  up) is no failure of its provider's: nothing is said of it. */
-  const startFailed = async (error: unknown): Promise<void> => {
+  const startFailed = async (error: unknown, waiting: ReadonlySet<string> = new Set()): Promise<void> => {
     await meter?.stopAll().catch(() => undefined);
     await Promise.resolve(deps.revokeMount?.()).catch(() => undefined);
     const message = (error as Error | null)?.message;
     const said = capacityEndMessage(message) ?? unreachedEndMessage(message) ?? startRefusedEndMessage(message);
-    if (said !== undefined && !deps.signal?.aborted && !startCut.signal.aborted) deps.onComputerNote?.(said);
+    if (said === undefined || deps.signal?.aborted || startCut.signal.aborted) return;
+    const passing = passingRefusal(message);
+    if (passing !== undefined && deps.onRefused) await deps.onRefused(said, passing, [...waiting]);
+    else deps.onComputerNote?.(said);
   };
   /** What a new `kind` computer that holds the run's folder as `folder` is said to have of it (Replaced.folder). A folder on
    *  the run's disk (Mode 2) outlives every computer. One bound from this machine is said only of a sandbox, and only where
@@ -3070,12 +3394,15 @@ export async function computerForClaim(
     /** What it was made with: a new one in place of a lost one is made from it. */
     let madeWith: ComputerSpec | undefined;
     const renewal = renewalOf(provider, entry, keys, async () => madeWith!, lazy.folder);
+    /** The run is handed back to ask for its computer again. */
+    let waits = false;
     const sandbox: ProviderComputer = lostAware(undefined, {
       ...renewal,
       hop: (askedAt) => stepMarks(launch.runId, tell.log)("computer.hop", stepFrom(askedAt)),
-      // A start the release cut ends no run: the claim is over, or goes on with a computer of its next pass.
-      stop: (words) => (startCut.signal.aborted ? Promise.resolve() : renewal.stop(words)),
-      async first(own, setUp, may) {
+      // A start the release cut ends no run: the claim is over, or goes on with a computer of its next pass. Nor does one
+      // the run was handed back for.
+      stop: (words) => (startCut.signal.aborted || waits ? Promise.resolve() : renewal.stop(words)),
+      async first(own, setUp, may, waiting) {
         const start = async (request?: string): Promise<ProviderComputer> => {
           const mount = await lazy.mount();
           let fresh: ProviderComputer;
@@ -3083,7 +3410,7 @@ export async function computerForClaim(
           try {
             spec = { ...(await specOf(entry, provider, "sandbox", configuration, signal, { gpu, size, image, keys, volumes })), ...(mount ? { mount } : {}) };
             deps.onStarting?.({ provider: entry.label, kind: "sandbox" });
-            const launched = await noteStart(providerLaunch(provider, launch, { ...spec, labels: labelsOfLaunch() }, signal, { writes, entry: entry.id, kind: "sandbox", olderGone: true, ...(meter ? { meter } : {}) }, deps.log ?? stderrLog, (words) => (deps.stopRun ?? stopRun)(words), { ...(request ? { request } : {}), ...(deps.launchRetry ? { retry: deps.launchRetry } : {}), secrets: [...(tell.secrets ?? []), ...Object.values(keys)], attaches, heal: healOf(entry, provider, keys), ...(mount ? { attachAhead: true } : {}), ...(deps.onComputerNote ? { onProgress: deps.onComputerNote } : {}), ...(deps.archilTakeOver ? { takeOver: deps.archilTakeOver } : {}), force: forcedMount(deps, launch.runId, entry.id, () => (unsaved = true)) }), startNote(entry, "sandbox", signal));
+            const launched = await noteStart(providerLaunch(provider, launch, { ...spec, labels: labelsOfLaunch() }, signal, { writes, entry: entry.id, kind: "sandbox", olderGone: true, ...(meter ? { meter } : {}) }, deps.log ?? stderrLog, (words) => (deps.stopRun ?? stopRun)(words), { distance: distanceOf(entry, spec, image), ...(request ? { request } : {}), ...(deps.launchRetry ? { retry: deps.launchRetry } : {}), secrets: [...(tell.secrets ?? []), ...Object.values(keys)], attaches, heal: healOf(entry, provider, keys), ...(mount ? { attachAhead: true } : {}), ...(deps.onComputerNote ? { onProgress: deps.onComputerNote } : {}), ...(deps.archilTakeOver ? { takeOver: deps.archilTakeOver } : {}), force: forcedMount(deps, launch.runId, entry.id, () => (unsaved = true)) }), startNote(entry, "sandbox", signal));
             fresh = launched;
             // The image it started from, a stale pin's rebuild where the start healed one: a new one in its place too.
             spec = withImage(spec, launched.startedFrom);
@@ -3135,7 +3462,11 @@ export async function computerForClaim(
         try {
           return await start();
         } catch (error) {
-          await startFailed(error);
+          await startFailed(error, waiting);
+          if (passingRefusal((error as Error | null)?.message) !== undefined && !startCut.signal.aborted && (await deps.waitForComputer?.())) {
+            waits = true;
+            await cutOff(deps.signal);
+          }
           throw error;
         }
       },
@@ -3203,16 +3534,40 @@ export async function computerForClaim(
         const again = await leftBack(entry, back, { kind, keys, configuration, ...(image === undefined ? {} : { image }), folder, gpu, size, ...(volumes ? { volumes } : {}), signal });
         if (again) return again;
       }
-      const record = kept;
+      const found = kept;
       kept = undefined;
-      if (!record || !store.settings) return undefined;
-      if (persistent || paired.some((row) => row.id === entry.id) || (deps.launch && (deps.launches?.(entry.id) ?? true)) || record.provider !== entry.id || record.kind !== kind || record.folder !== folder) return undefined;
+      if (!found || !store.settings) return undefined;
+      let record: Kept = found;
+      if (!ours || record.provider !== entry.id || record.kind !== kind || record.folder !== folder) {
+        if (record.commands?.saving) await waitForCommand(record);
+        else if (record.commands && record.folder === "archil") await endKeptNow(undefined, record);
+        return undefined;
+      }
       // Kept pinned to another runner (or another process of this runner's name): the claim rule let this claim have the
       // run only once that runner was gone, or no longer claiming. Taken off its row, it is tried here all the same (a
       // runner on the same host, sharing its Docker engine, finds it); one this claim cannot reach is lost to this claim,
       // said so.
       const elsewhere = record.runner !== undefined && !keptBy(record, launch.holder);
       const settings = store.settings;
+      // While a copy is in flight, find out whether we can use its machine
+      // before fencing the writer. A failed connection leaves the copy alone.
+      let connected: ProviderComputer | undefined;
+      if (record.commands && (record.commands.saving || record.folder === "archil")) {
+        if (record.ending || record.ended || record.taking !== undefined || record.until <= await storeClock()) {
+          if (!record.ended) throw unavailable("The previous computer is still releasing the run's folder.");
+          return undefined;
+        }
+        const provider = recordedDaemon(savesTold(await vendorProvider(entry, keys, configuration), saveFailed(entry.id)), record.id, record.daemon);
+        const ref = { id: record.id, name: record.name };
+        const attached = await provider.attach({ id: ref.id }, signal ? { signal } : {});
+        const connection = attached.ok && await provider.connect(ref);
+        if (!connection || !connection.ok) {
+          if (record.commands.saving) await waitForCommand(record);
+          else await endKeptNow(undefined, record);
+          return undefined;
+        }
+        connected = providerComputer(provider, ref, connection.value, (confirm) => writes.ended(entry.id, record.id, confirm), undefined, attaches);
+      }
       /** The row as this claim marked it taking (takeKept), until this claim gave it back. */
       let taking: Kept | undefined;
       /** Whether this claim ever marked the row: until it has, a later claim may take it. */
@@ -3286,17 +3641,26 @@ export async function computerForClaim(
         // marked it ending between its two reads of the run, run-end-computers.ts), or another claim marked it. Said as
         // a row read ending is: lapsed only once its time passed, else a new one said as any replaced one is.
         const handover = record.from === undefined ? undefined : deps.dialHandover;
-        if (!(taking = handover && fence ? await takeHandedOver(handover, launch.runId, record, fence) : await takeKept(settings, launch.runId, record, launch.epoch, fence, record.provider === "archil" ? at + TAKE_PAUSED_MS : undefined, launch.holder))) {
+        while (!(taking = handover && fence ? await takeHandedOver(handover, launch.runId, record, fence) : await takeKept(settings, launch.runId, record, launch.epoch, fence, record.provider === "archil" ? at + TAKE_PAUSED_MS : undefined, launch.holder))) {
+          const current = record.commands && await readKept(settings, launch.runId);
+          if (current?.commands && current.commands.owner === record.commands?.owner && current.taking === undefined && !current.ending && !current.ended) {
+            if (current.commands.finishing) await waitForCommand(current);
+            else if (current.until > await storeClock()) { record = current; continue; }
+          }
           keptResult = expiryResult(await storeClock().then(expiredAt(record), () => true));
           return undefined;
         }
         marked = true;
+        if (taking.commands) {
+          previousCommands = taking.commands;
+          await sendPending(store as Store, launch.runId, taking, at);
+        }
         const recorded = record.kind === "sandbox" && record.methods === KEPT_METHODS ? record.daemon : undefined;
         if (recorded !== undefined) daemons.set(record.id, recorded);
         const provider = recordedDaemon(savesTold(await vendorProvider(entry, keys, configuration), saveFailed(entry.id)), record.id, recorded);
         vendor = provider;
         const reach = reachSpec(entry, provider, record.kind, configuration);
-        const taken = await keptLaunch(provider, record, signal, (confirm) => writes.ended(entry.id, record.id, confirm), attaches, { onParking: () => {
+        const taken = connected ?? await keptLaunch(provider, record, signal, (confirm) => writes.ended(entry.id, record.id, confirm), attaches, { onParking: () => {
           pausedAt = Date.now();
           const mark = taking!;
           saidWaiting = waitingKept(settings, launch.runId, mark, fence).then((row) => void (taking = row), (error: unknown) => void (lost = error instanceof Fenced ? error : undefined));
@@ -3344,6 +3708,7 @@ export async function computerForClaim(
           return undefined;
         }
         reached = taken;
+        connected = undefined;
         // Reached: the mark taken off, only while it still reads so. A row changed since is its end begun (at its time,
         // or a park or a stop marked it ending): the machine goes, so this claim never uses it, and goes on on a new one.
         // Where the run's folder is copied out of it, that copy may be all there is of its last files: the mark stays, as
@@ -3364,8 +3729,24 @@ export async function computerForClaim(
         // Metered again once this claim holds its folder (after start), with what its interval says it was made with: the
         // time it was kept, and the pull that saves its folder again, are no claim's.
         const row = meter ? (await store.computerIntervals?.forRun(launch.runId).catch(() => undefined))?.find((one) => one.provider === entry.id && one.providerId === record.id) : undefined;
-        if (row) meterTakenBack = async () => void (await meter?.start(entry.id, record.id, row));
+        const reasons = await settings.get(KEEP_FOR + launch.runId) as KeepReasons | undefined;
+        const wake = reasons && reasons.id === record.id && reasons.epoch === record.epoch && reasons.for.wake;
+        meterTakenBack = async () => {
+          if (row) await meter?.start(entry.id, record.id, row);
+          if (wake) await settings.removeIf(KEEP_FOR + launch.runId, reasons);
+          const key = SAVE_TIME + launch.runId, times = await settings.get(key) as SaveTime[] | undefined;
+          const last = times?.at(-1);
+          if (times && last?.id === record.id && last.provider === entry.id && last.resumed === undefined) {
+            const resumed = await storeClock();
+            if (!await settings.replaceIf(key, times, [...times.slice(0, -1), { ...last, resumed }], fence)) throw new Error("The interval changed.");
+          }
+        };
         takenBack = record.id;
+        if (record.commands && holds) {
+          carried = carriedCommands(taken.own ?? taken.client, record.commands, await storeClock(), holds);
+        }
+        takenUnsaved = launch.agentId !== undefined && (await keptUnsaved(settings, { agentId: launch.agentId, runId: launch.runId }, record)) ? record : undefined;
+        const removed = new Set<string>(), left = takenUnsaved ? await leftPaths(settings, launch.runId, "pickup", removed) : new Set<string>();
         deps.inheritMount?.();
         // A sandbox taken back is started again when it is lost as one this claim made (lostAware): the new one is this
         // claim's, made from this claim's spec, its folder mounted.
@@ -3381,28 +3762,40 @@ export async function computerForClaim(
         let mark = saving;
         let [stampedAt, stamping] = [now(), Promise.resolve()];
         const stampAgain = async (): Promise<void> => void (mark = await restampKept(settings, launch.runId, mark!, (await storeClock()) + SAVE_KEPT_MS, fence));
-        return { ...again, epoch: record.epoch, ...(mark ? {
+        // Apply workspace edits before the turn can reuse their paths.
+        let off: Promise<boolean> | undefined;
+        const savedRow = (): Promise<boolean> => (off ??= stamping.then(() => keptTaken(settings, launch.runId, mark!)));
+        const putRowBack = async (): Promise<void> => {
+          await stamping;
+          await untakeKept(settings, launch.runId, mark!, fence, (await storeClock()) + KEEP_MS).catch(() => false);
+          await taken.close().catch(() => undefined);
+        };
+        if (!packed && mark && !left.size && (takenUnsaved || wake)) {
+          beside = {
+            off: () => savedRow().catch(() => false),
+            putBack: async () => {
+              if (off) return false;
+              folderHeld.cut?.abort(new Error("the claim's start was undone"));
+              await putRowBack();
+              return true;
+            },
+          };
+        }
+        return { ...again, epoch: record.epoch, left, removed, ...(beside ? { beside: true as const } : {}), ...(mark ? {
           saving: () => {
             if (now() - stampedAt < SAVE_STAMP_MS) return;
             stampedAt = now();
             stamping = stamping.then(stampAgain).catch(() => undefined);
           },
-          saved: async () => {
-            await stamping;
-            return keptTaken(settings, launch.runId, mark!);
-          },
-          putBack: async () => {
-            await stamping;
-            await untakeKept(settings, launch.runId, mark!, fence, (await storeClock()) + KEEP_MS).catch(() => false);
-            await taken.close().catch(() => undefined);
-          },
+          saved: savedRow,
+          putBack: putRowBack,
         } : {}) };
       } catch (error) {
         await saidWaiting;
         waited(signal?.aborted ? "stopped" : "new");
         // A claim the run moved past (its take refused by its fence) makes nothing and lets nothing go: the kept machine is
         // the newest claim's to take back, never deleted here as an older claim's.
-        if (error instanceof Fenced) throw error;
+        if (error instanceof Fenced || (record.commands && !marked)) throw error;
         // A shutdown or a stop cut the wait: the box is still the run's, so its row goes back as the park wrote it. The cut can
         // come after attach resumed the box, so it is paused again first, while the row still reads taking and no claim
         // takes it. A box never resumed reads paused already, and nothing is sent.
@@ -3431,6 +3824,8 @@ export async function computerForClaim(
         if (error instanceof NetworkRefused) throw error;
         keptResult = keeperResult(keptResult, there);
         return undefined;
+      } finally {
+        await connected?.close().catch(() => undefined);
       }
     },
     async launch(entry, { kind, keys, configuration, image, mount, gpu, size, volumes, persistent, lazy, signal }) {
@@ -3464,7 +3859,9 @@ export async function computerForClaim(
       // A resumed claim's sandbox started at the claim (resumedWithOne): the older claims' machines go first, before its
       // image, as a lazy start lets them go at the claim, so a start that fails (its image, its provider's refusal) leaves
       // none of them running while the run is handed back to try again. Whether it deleted one, else undefined.
+      const releaseAt = stepNow();
       const sweptFirst = resumedWithOne && kind === "sandbox" && !pairedRow && !persistent && !keptUnsure ? (await releaseOlderClaims(provider, launch, signal, { entry: entry.id, writes, ...asking, ...(keptGone ? { keptGone } : {}) }, runs)).length > 0 : undefined;
+      if (sweptFirst !== undefined) stepMarks(launch.runId, deps.log ?? stderrLog)("computer.release_older", releaseAt);
       const spec: ComputerSpec = { ...(await saying(specOf(entry, provider, kind, configuration, signal, { gpu, size, image, keys, volumes }))), ...(mount ? { mount } : {}) };
       // A paired computer is a person's own, its network theirs: the spec's network says nothing of it.
       const reach = !pairedRow && kind !== "browser" ? reachOf(spec.network) : undefined;
@@ -3504,6 +3901,7 @@ export async function computerForClaim(
           note: deps.onComputerNote ?? (() => {}),
           tell: { ...tell, secrets: [...(tell.secrets ?? []), ...Object.values(keys)] },
           said: { provider: entry.label, kind },
+          distance: distanceOf(entry, spec, image),
         }, signal), startNote(entry, kind, signal));
       } else {
         deps.onStarting?.({ provider: entry.label, kind: kind as Exclude<ComputerSettingKind, "none"> });
@@ -3515,7 +3913,7 @@ export async function computerForClaim(
         let unsaved = false;
         const creating = pairedRow ? spec : { ...spec, labels: labelsOfLaunch() };
         const choice = entry.gpuShapes && store.settings && !pairedRow ? await takeChoice(store.settings, launch.runId, entry.id) : undefined;
-        const fresh = await saying(noteStart(providerLaunch(provider, launch, creating, signal, pairedRow ? { writes: intervalWrites(undefined), entry: entry.id, kind } : { writes, entry: entry.id, kind, ...(choice ? { choice } : {}), ...(meter ? { meter } : {}), ...(runs ? { runs } : {}), ...(sweptFirst !== undefined || keptUnsure ? { olderGone: true as const } : keptGone ? { keptGone } : {}) }, deps.log ?? stderrLog, (words) => (deps.stopRun ?? stopRun)(words), { ...(kind === "phone" && !pairedRow ? { look: deps.screenLook ?? SCREEN_LOOK } : {}), ...(pairedRow ? { retry: NO_LAUNCH_RETRY } : deps.launchRetry ? { retry: deps.launchRetry } : {}), secrets: [...(tell.secrets ?? []), ...Object.values(keys)], attaches, heal: healOf(entry, provider, keys), ...(deps.onComputerNote ? { onProgress: deps.onComputerNote } : {}), ...(deps.archilTakeOver ? { takeOver: deps.archilTakeOver } : {}), force: forcedMount(deps, launch.runId, entry.id, () => (unsaved = true)) }), pairedRow ? undefined : startNote(entry, kind, signal)));
+        const fresh = await saying(noteStart(providerLaunch(provider, launch, creating, signal, pairedRow ? { writes: intervalWrites(undefined), entry: entry.id, kind } : { writes, entry: entry.id, kind, undeleted: asking.undeleted, ...(choice ? { choice } : {}), ...(meter ? { meter } : {}), ...(runs ? { runs } : {}), ...(sweptFirst !== undefined || keptUnsure ? { olderGone: true as const } : keptGone ? { keptGone } : {}) }, deps.log ?? stderrLog, (words) => (deps.stopRun ?? stopRun)(words), { distance: distanceOf(entry, spec, image), ...(kind === "phone" && !pairedRow ? { look: deps.screenLook ?? SCREEN_LOOK } : {}), ...(pairedRow ? { retry: NO_LAUNCH_RETRY } : deps.launchRetry ? { retry: deps.launchRetry } : {}), secrets: [...(tell.secrets ?? []), ...Object.values(keys)], attaches, heal: healOf(entry, provider, keys), ...(deps.onComputerNote ? { onProgress: deps.onComputerNote } : {}), ...(deps.archilTakeOver ? { takeOver: deps.archilTakeOver } : {}), force: forcedMount(deps, launch.runId, entry.id, () => (unsaved = true)) }), pairedRow ? undefined : startNote(entry, kind, signal)));
         // A sandbox the claim made is started again when its provider loses it mid-run (lostAware): never a paired
         // computer, nor a desktop or a phone (a person may hold or watch it), nor the agent's own (persistent, above). Each
         // is waited for all the same when its connection dies.
@@ -3546,13 +3944,17 @@ export async function computerForClaim(
   /** A park the claim cannot use because the computer is off or the account changed. Only
    *  endKept's compare-and-set lets us delete the box and remove its mount. A failed or
    *  timed-out delete or revoke leaves the row ending for the janitor. */
-  const endKeptNow = async (oldRegion?: string): Promise<void> => {
-    const record = kept;
+  const endKeptNow = async (oldRegion?: string, record = kept): Promise<void> => {
     kept = undefined;
     const settings = store.settings;
     const entry = record && kinds.PROVIDERS.find((one) => one.id === record.provider);
     if (!record || record.ended || !settings || !entry) return;
     const secrets = new Set<string>();
+    const mountedCommand = record.commands !== undefined && record.folder === "archil";
+    if (record.commands?.saving) {
+      await waitForCommand(record);
+      return;
+    }
     const remove = async () => {
       if (oldRegion !== undefined) {
         // The new claim cannot inherit this mount. Use the janitor's account and revocation
@@ -3565,11 +3967,16 @@ export async function computerForClaim(
         const make = Object.hasOwn(deps.providers, entry.id) ? deps.providers[entry.id] : undefined;
         if (!make) throw new Error(`No provider for ${entry.id}`);
         const provider = await make(options.options, { ledger: storeLedger(store.computerLedger, entry.id) });
-        if (await deleteKept(provider, record)) await writes.ended(entry.id, record.id);
-        if (record.folder === "archil") {
-          const revoke = keptMountRevoke({ settings, sealedKeys: store.sealedKeys, env, sealKey, mountControl }, storeClock, secrets);
+        if (await deleteKept(provider, record, mountedCommand ? mountGone(record) : undefined)) await writes.ended(entry.id, record.id);
+        if (!mountedCommand && record.folder === "archil") {
+          const revoke = keptMountRevoke({ verify: deps.keepsUnsaved, settings, sealedKeys: store.sealedKeys, env, sealKey, mountControl }, storeClock, secrets);
           await revoke(launch.runId, record, deps.signal);
         }
+        return;
+      }
+      if (record.commands) {
+        const provider = await vendorProvider(entry, await side.keysOf(entry.id), {});
+        if (await deleteKept(provider, record, mountedCommand ? mountGone(record) : undefined)) await writes.ended(entry.id, record.id);
         return;
       }
       deps.inheritMount?.();
@@ -3581,34 +3988,44 @@ export async function computerForClaim(
       }
     };
     try {
-      await endKept(settings, launch.runId, record, () => bounded(KEPT_DELETE_MS, remove(), deps.signal), fence, oldRegion !== undefined);
+      const ended = await endKept(settings, launch.runId, record, () => bounded(KEPT_DELETE_MS, remove(), deps.signal), fence, mountedCommand || oldRegion !== undefined);
+      if (ended && record.commands && !mountedCommand) await clearReasons(settings, launch.runId, record);
+      if (mountedCommand) {
+        if (!ended) throw unavailable("The previous computer is still releasing the run's folder.");
+        await clearReasons(settings, launch.runId, record);
+      }
     } catch (error) {
       if (error instanceof Fenced) throw error;
+      if (mountedCommand) throw unavailable("The previous computer is still releasing the run's folder.");
       const why = redactedProviderText(error instanceof Error ? error : String(error), [...secrets]);
       (deps.log ?? stderrLog)(`the ${record.kind} kept for run ${launch.runId} was left for the janitor's next pass: ${why}`);
     }
   };
+  // "computer" is the release-only claim (lettingKeptGo), never a denied kind. It runs no tools.
+  const checkNetwork = launch.egress === RUN_EGRESS_NONE && deps.turnedOff !== "computer";
+  const setting = deps.turnedOff && !checkNetwork ? undefined : await settingOf(launch, store);
+  const asked: ComputerSetting = setting ?? { kind: "none" };
+  const configured = runShellOf(asked, deps.mode, kinds, deps.noExec);
+  // A pane and an agentless hold have no shell elsewhere. Otherwise dropping the computer can move bash
+  // to serverless exec. Keep the offline computer in that case, with the tool denials still enforced by the gate.
+  const without: ShellPlace = deps.commandsHereOnly || deps.noFolder ? "none" : shellPlaceOf(false, deps.mode, deps.noExec);
+  const denied = deps.turnedOff ?? (setting && (await deniedKind(launch, setting, store, configured)));
+  const off = checkNetwork && without === "local" ? undefined : denied;
+  if (checkNetwork) {
+    const harness = launch.harness ?? harnessOfBody((launch.revisionId ? (await store.agents.revision(launch.revisionId))?.body : undefined) ?? {});
+    const why = noNetworkRefusal({ harness, ownPrograms: deps.ownPrograms?.(harness) ?? true, setting: asked, entry: kinds.PROVIDERS.find((one) => one.id === asked.provider), shell: off ? without : configured });
+    if (why !== undefined) throw new NetworkRefused(why);
+  }
+  // A denial can leave the offline computer running. Check the pack before releasing any kept computer.
+  const recorded = launch.packedFolder && store.settings && await packRecorded(store.settings, launch.runId);
+  const packedOff = "This run's computer is turned off. Its files are kept, but the run can't go on without it.";
+  if (recorded && off) throw unavailable(packedOff);
+  if (recorded && !deps.packDisk) throw unavailable(PACK_UNREADABLE);
   if (kept?.region !== undefined && kept.region !== regionOf(kept.provider, kept.folder)) await endKeptNow(kept.region);
-  // A run with no network (egress "none") keeps its computer where, without it, its shell would be Archil's serverless
-  // exec, which has a network (shellPlaceOf): a deny still refuses the computer's own tools (RunGate.turnOff). Not for a
-  // caller with no shell elsewhere (commandsHereOnly; noFolder, a held computer's), nor for a turnedOff of "computer",
-  // which is no kind: that claim only lets a kept computer go (kept-folder.ts lettingKeptGo's callers).
-  const keepsShell = launch.egress === RUN_EGRESS_NONE && deps.turnedOff !== "computer" && deps.commandsHereOnly !== true && deps.noFolder !== true && shellPlaceOf(false, deps.mode, deps.noExec) === "local";
-  // The run's computer turned off by an earlier claim's deny: none is started, and the one a park kept goes now.
-  if (deps.turnedOff && !keepsShell) {
+  if (deps.turnedOff && off) {
     deps.onComputerNote?.(computerStillOffWords(deps.turnedOff));
     await endKeptNow();
     return { computer: undefined, off: true, release: noop };
-  }
-  const setting = await settingOf(launch, store);
-  // A run with no network (egress "none", run-egress.ts), asked again of what this claim would use, since the agent's
-  // setting, the server's folder mode and its harnesses may have changed since its start: refused before the provider is
-  // sent anything. The computer's spec then holds the live provider to the same (computer-deps.ts networkOf).
-  if (launch.egress === RUN_EGRESS_NONE) {
-    const asked = setting ?? { kind: "none" };
-    const harness = launch.harness ?? harnessOfBody((launch.revisionId ? (await store.agents.revision(launch.revisionId))?.body : undefined) ?? {});
-    const why = noNetworkRefusal({ harness, ownPrograms: deps.ownPrograms?.(harness) ?? true, setting: asked, entry: kinds.PROVIDERS.find((one) => one.id === asked.provider), shell: runShellOf(asked, deps.mode, kinds, deps.noExec) });
-    if (why !== undefined) throw new NetworkRefused(why);
   }
   // The run row is authoritative even when all tenants share the same inline agent. Never send its raw workspace
   // name to a vendor. The claim's existing unique identity still controls recovery and release on every adapter.
@@ -3634,10 +4051,9 @@ export async function computerForClaim(
   }
   // A computer every tool of which is set to deny (tool-gate.ts computerDenied) serves the run nothing: none is started,
   // nothing is rented or checked, and the run goes on without it, its timeline saying why.
-  const denied = !keepsShell && setting && (await deniedKind(launch, setting, store, runShellOf(setting, deps.mode, kinds, deps.noExec)));
-  if (denied) {
+  if (off) {
     deps.onSandbox?.(denial("computer_denied"));
-    deps.onComputerNote?.(computerDeniedWords(denied));
+    deps.onComputerNote?.(computerDeniedWords(off));
     await endKeptNow();
     return { computer: undefined, off: true, release: noop };
   }
@@ -3645,7 +4061,15 @@ export async function computerForClaim(
   const owned = setting?.volumes === undefined ? setting : { ...setting, volumes: ownedVolumes(setting.volumes, await volumeOwnerOf(launch, store)) };
   const resolved = await resolveComputer(owned, deps.mode, kinds, side, { noFolder: deps.noFolder === true, ...(deps.servesOwner ? { servesOwner: deps.servesOwner } : {}) });
   if ("refused" in resolved) throw unavailable(resolved.refused);
-  if (resolved.kind === "none") return { computer: undefined, release: noop };
+  if (recorded && resolved.folder !== "sync") throw unavailable(PACK_UNREADABLE);
+  // The new provider cannot read the previous computer's uncopied bytes.
+  // Wait for a copy already under way. Otherwise tell this turn what was lost.
+  if (kept?.commands && kept.folder === "sync" &&
+      (kept.kind !== resolved.kind || kept.provider !== resolved.provider || kept.folder !== resolved.folder)) {
+    if (!kept.commands.saving) interrupted = [lostCommands(kept.commands)];
+    await endKeptNow();
+  }
+  if (resolved.kind === "none") return { computer: undefined, release: noop, ...(interrupted ? { missed: interrupted } : {}) };
   // The program its provider runs on this machine (the phone's adb) is checked before anything is rented.
   const hostRefusal = resolved.provider ? deps.hostWhy?.(resolved.provider) : undefined;
   if (hostRefusal) throw unavailable(`This agent's computer is a ${resolved.kind} on ${resolved.provider}, and this runner cannot run it: ${hostRefusal.replace(/[.!?]+$/, "")}.`);
@@ -3663,24 +4087,43 @@ export async function computerForClaim(
   // provider that refuses it then refuses before anything of the turn runs on this claim, and the run is handed back to
   // try again later (runner.ts computerRefusedBack) rather than failed at a tool call mid-turn.
   const resumedWithOne = resolved.kind === "sandbox" && launch.epoch > 1 && resumedClaim(launch) && (await hadOne());
-  const lazy = resolved.kind === "sandbox" && provider !== null && !resumedWithOne && !deps.startNow && !needs?.length && setting?.persistent !== true && kept === undefined && !paired.some((row) => row.id === provider) && !(deps.launch && (deps.launches?.(provider) ?? true));
+  if (launch.packedFolder && resolved.folder === "sync" && deps.packDisk) {
+    if (!store.settings || !runs || !launch.agentId || !deps.redact) throw unavailable("The run cannot open its packed folder.");
+    packed = packedFolder({
+      disk: deps.packDisk, store: store as Store, agent: launch.agentId, claim: fence, redact: deps.redact,
+      note: deps.onComputerNote, moved: () => { folderHeld.moves = (folderHeld.moves ?? 0) + 1; },
+      watching: () => copying, holds: mayWrite,
+    });
+  }
+  const lazy = !packed && resolved.kind === "sandbox" && provider !== null && !resumedWithOne && !deps.startNow && !needs?.length && setting?.persistent !== true && kept === undefined && !paired.some((row) => row.id === provider) && !(deps.launch && (deps.launches?.(provider) ?? true)) && !(launch.epoch > 1 && (await deps.refusedLast?.()));
   let started: Awaited<ReturnType<typeof resolved.start>>;
   try {
     // The mount check carries the claim's epoch (a disk read-back under another epoch is refused) unless it names one.
     const disk = diskOf();
+    if (packed && !disk) throw unavailable(PACK_UNREADABLE);
     // Links and modes an earlier run's folder brought that this disk could not make itself (runner/earlier-folder.ts).
     const { settings } = store;
     const copied = settings && deps.mode === 2 && deps.noExec !== undefined ? await settings.get(earlierFolderKey(launch.runId)) : undefined;
     const unmade = settings && folderUnmade(copied) ? async () => { await settings.replaceIf(earlierFolderKey(launch.runId), copied, { ...(copied as object), unmade: false }, fence); } : undefined;
-    started = await resolved.start({ ...(unmade ? { unmade } : {}), ...(deps.folderMounted ? { mounted: deps.folderMounted } : {}), workspace: deps.workspace, check: { ...deps.check, epoch: deps.check.epoch ?? launch.epoch }, ...(disk ? { store: disk } : {}), held: folderHeld, tell, ...(lazy ? { lazy: true as const } : {}), ...(deps.mode === 2 && deps.noExec === undefined ? { metaOnDisk: true as const } : {}), ...(lazy ? { signal: deps.signal ? AbortSignal.any([deps.signal, startCut.signal]) : startCut.signal } : deps.signal ? { signal: deps.signal } : {}), ...(deps.releaseCopy ? { copyBounds: deps.releaseCopy } : {}), ...(deps.onCopyLost ? { copyLost: deps.onCopyLost } : {}), ...(deps.close ? { close: deps.close } : {}) });
+    started = await resolved.start({ ...(packed ? { packed } : {}), ...(unmade ? { unmade } : {}), ...(deps.folderMounted ? { mounted: deps.folderMounted } : {}), workspace: deps.workspace, check: { ...deps.check, epoch: deps.check.epoch ?? launch.epoch }, ...(disk ? { store: disk } : {}), held: folderHeld, tell, ...(lazy ? { lazy: true as const } : {}), ...(deps.mode === 2 && deps.noExec === undefined ? { metaOnDisk: true as const } : {}), ...(lazy ? { signal: deps.signal ? AbortSignal.any([deps.signal, startCut.signal]) : startCut.signal } : deps.signal ? { signal: deps.signal } : {}), ...(deps.releaseCopy ? { copyBounds: deps.releaseCopy } : {}), ...(deps.onCopyLost ? { copyLost: deps.onCopyLost } : {}), ...(deps.redact ? { redact: deps.redact } : {}), ...(deps.close ? { close: deps.close } : {}) });
   } catch (error) {
     await startFailed(error);
-    throw error;
+    const { left, entry } = olderLeft ?? { left: [], entry: "" };
+    if (!store.settings || deps.waitsForOlder === false || deps.signal?.aborted || !waitsFor(left, entry)) throw error;
+    const wait = await olderWait(store.settings, { runId: launch.runId, turn: (launch.claim as { turn?: number } | undefined)?.turn, now: now() });
+    if (wait.first) deps.onComputerNote?.(OLDER_WAITS_WORDS);
+    throw unavailable(wait.words);
   }
+  // The run has its computer: its next wait, in this turn too, has its own time.
+  if (started.computer && launch.epoch > 1) await store.settings?.remove(olderComputerKeyOf(launch.runId)).catch(() => undefined);
+  /** A start that fails once its computer is there: the computer goes, but for one whose folder is still to be saved. */
+  const undone = async (): Promise<void> => {
+    if (!(await beside?.putBack())) await started.release().catch(() => undefined);
+  };
   try {
     await meterTakenBack?.();
   } catch (error) {
-    await started.release().catch(() => undefined);
+    await undone();
     await meter?.stopAll().catch(() => undefined);
     await revoke().catch(() => undefined);
     throw error;
@@ -3693,7 +4136,7 @@ export async function computerForClaim(
     // A sandbox setting whose start gave no sandbox is no box to check: refused as one that could not be asked.
     const answer = computer?.kind === "sandbox" ? await missingNeeds(computer.computer.client, needs, deps.signal) : { unchecked: "its start gave no sandbox" };
     if ("unchecked" in answer || answer.missing.length > 0) {
-      await started.release().catch(() => undefined);
+      await undone();
       await meter?.stopAll().catch(() => undefined);
       await revoke().catch(() => undefined);
       throw unavailable(needsWords(answer, needs, kinds.PROVIDERS.find((one) => one.id === resolved.provider)));
@@ -3747,13 +4190,14 @@ export async function computerForClaim(
   /** Why the park's keep's own copy of the folder did not land (keepRow), once it did not. */
   let lostAtKeep: LostCopy | undefined;
   /** This claim's end where the run's next claim has its computer already (keepWithdrawn): the live view, the hold and the
-   *  connection end and the time is booked, and the machine, its mount credential and its folder are left as they are. */
+   *  connection end and the time is booked, and the machine, its mount credential and its folder are left as they are.
+   *  Nothing is asked of the machine from here. */
   const leftToNext = async (why: ViewEnd): Promise<void> => {
     folderHeld.cut?.abort(new Error("the run's computer is its next claim's"));
     await Promise.all(recordings.map((one) => one.stop(typeof why === "object" ? "parked" : why)));
     await Promise.resolve(view?.close(why)).catch(() => undefined);
     endHold();
-    keepable?.computer.keep?.();
+    keepable?.computer.keep?.(true);
     await Promise.resolve(keepable?.computer.close()).catch(() => undefined);
     await meter?.stopAll();
     await Promise.all(recordings.map((one) => one.kept()));
@@ -3770,29 +4214,55 @@ export async function computerForClaim(
     const own = row?.id === reserved.row.id && row.until === reserved.row.until && row.taking === undefined;
     return own ? to : Math.min(to, reserved.stamped);
   };
-  const release = (why: ViewEnd = "released"): Promise<void> =>
-    closing.release(async () => {
+  let watching: (() => Promise<void>) | undefined;
+  const letGo = (why: ViewEnd, beforeLetGo?: BeforeLetGo): Promise<void> => {
+    lettingGo = true;
+    return closing.release(async () => {
       // A row written for a park that never followed (the run's timeline refused its keep line: a lost claim) is taken
       // off, only while it reads as written: its machine goes here, and a row naming this live runner would keep a later
       // claim's park from keeping anything (keepKept).
       // One no longer this claim's (the next claim has the machine) lets nothing go.
       const reserved = await closing.reserved();
+      if (watching && reserved && store.settings && await stillKept(store.settings, launch.runId, reserved.row)) {
+        const run = await runs?.get(launch.runId);
+        if (run?.state === "ended" && (run.outcome === null || run.outcome === "completed")) return watching();
+      }
       if (reserved && store.settings && (await nextHasIt(reserved.row))) return leftToNext(why);
+      if (!reserved && beside && !(await beside.off())) return leftToNext(why);
+      // Here, and no sooner: the computer is this release's to let go, and still answers. A step that fails (one past its
+      // limit, a run's process that is gone) never keeps it.
+      if (typeof beforeLetGo === "function") {
+        letGoFound = (await beforeLetGo().catch((error: unknown) => {
+          (deps.log ?? stderrLog)(`run ${launch.runId}'s step before its computer was let go failed: ${error instanceof Error ? error.message : String(error)}`);
+          // One that failed with no word of the computer (a run's process that is gone): its sign of life says.
+          return (error as { found?: LetGoFound } | undefined)?.found ?? (deps.close?.closing() ? { askMs: LET_GO_ASK_MS } : {});
+        })) ?? {};
+      }
       await Promise.all(recordings.map((one) => one.stop(typeof why === "object" ? "parked" : why)));
       await Promise.resolve(view?.close(why)).catch(() => undefined);
       endHold();
+      if (settings && reserved && watching) await clearReasons(settings, launch.runId, reserved.row);
+      if ((unsavedKeep || leftAtPark) && settings) await dropUnsaved(settings, launch.runId, unsavedKeepKeyOf(launch.agentId!, launch.runId)).catch(() => undefined);
+      else if (settings) await forgetAtOnce(settings, launch.runId).catch(() => undefined);
       if (made === undefined) startCut.abort(new Error("the claim let its computer go"));
       try {
         await started.release();
       } finally {
         // A computer whose delete failed is held by no claim from here: its time is booked up to now, and no more.
         await meter?.stopAll();
+        // The turn's count of failed starts ends with it, not with a runner that closes or has lost the run.
+        if (!deps.close?.closing() && (await holds?.().catch(() => false)) !== false) await starts.done();
         await revoke();
         // Its recordings' files put on the run's disk (Mode 2) after the computer went, so neither the computer nor its
         // time waits on an upload; the claim's release still does, so the runner never goes before they are there.
         await Promise.all(recordings.map((one) => one.kept()));
       }
     });
+  };
+  const release = (why: ViewEnd = "released", beforeLetGo?: BeforeLetGo): Promise<void> => {
+    carried?.stop();
+    return letGo(why, beforeLetGo);
+  };
   // A park keeps the desktop, phone or sandbox this claim made or took back, while the claim still holds it (park(): one its
   // release already let go is not). A sandbox made at the run's first call of it is keepable once made: before, a park
   // keeps nothing, and the run's next claim starts its sandbox at its first call again. One that was lost, or is not this
@@ -3804,15 +4274,20 @@ export async function computerForClaim(
   /** Whether the folder a park for `cause` would keep is on its disk, its last copy made here where none was before, once.
    *  Always true at a runner's shutdown, which keeps the computer whatever that copy answered. */
   let landing: Promise<boolean> | undefined;
-  const landed = (cause?: ParkCause): Promise<boolean> =>
+  const landed = (cause?: ParkCause | "unsaved"): Promise<boolean> =>
     (landing ??= (async () => {
       // A final sync made before this park (finalSync, the spec's beforeRelease) that failed, or that has not answered
       // (its hook gave up at its deadline): the folder it would keep did not land, and a sync now would queue behind the
       // hung one (syncOf), so the park keeps nothing and lets the computer go, never waiting on it. A runner's shutdown
       // keeps it, whether that sync failed or has not answered: the computer holds what did not land, and the claim that
       // takes it back pulls the folder whole (pullFolder).
+      // One kept for what that sync left (keepUnsaved) is kept as it is.
+      if (cause === "unsaved") return true;
+      if (packed) return cause === "shutdown" || finalTaken?.answered === "ok" || finalTaken?.over === true;
+      // Nor is one taken back for such files let go before they are saved.
+      if (beside && folderHeld.folder === undefined) return true;
       const cut = cause === "shutdown" && finalTaken !== undefined && finalTaken.answered !== "ok";
-      if (finalTaken && finalTaken.answered !== "ok" && !cut) return false;
+      if (finalTaken && finalTaken.answered !== "ok" && !cut) return leftToSave(finalTaken.over === true);
       // A synced folder's own sync at the keep (what was written since its final sync landed) has the final sync's bound
       // (FINAL_SYNC_MS): one that has not landed by then keeps nothing (a shutdown keeps its computer, as above), and the
       // computer goes as at the run's end, never holding the park. An Archil mount's (its modes and links recorded,
@@ -3826,8 +4301,8 @@ export async function computerForClaim(
       } else if (resolved.folder !== "archil" && started.final && started.sync) {
         lostAtKeep = await lostWithin(started.sync, FINAL_SYNC_MS);
         if (lostAtKeep) {
-          (deps.log ?? stderrLog)(finalSyncFailedLine({ run: launch.runId, provider: resolved.provider ?? "none", code: lostAtKeep.code, deadlineMs: FINAL_SYNC_MS }));
-          if (cause !== "shutdown") return false;
+          (deps.log ?? stderrLog)(finalSyncFailedLine({ run: launch.runId, provider: resolved.provider ?? "none", code: lostAtKeep.code, deadlineMs: FINAL_SYNC_MS, ...(lostAtKeep.leftOut === undefined ? {} : { leftOut: lostAtKeep.leftOut }), ...(lostAtKeep.changing ? { changing: true } : {}) }));
+          if (cause !== "shutdown") return leftToSave(lostAtKeep.leftOut !== undefined);
         }
       } else if (started.sync) {
         const recorded = await started.sync();
@@ -3838,6 +4313,13 @@ export async function computerForClaim(
       }
       return true;
     })());
+  let leftAtPark = false;
+  const leftToSave = async (over: boolean): Promise<boolean> => {
+    if (!deps.keepsUnsaved || over) return false;
+    const why = await unsavedRefused(true).catch(() => "store_failed");
+    if (why !== undefined) sayUnsaved(why);
+    return (leftAtPark = why === undefined);
+  };
   /** The park's row written, once: a synced folder's delta landed first (an Archil mount's modes and links recorded; one
    *  that does not land keeps nothing), but at a runner's shutdown, where the row comes first and the park lands the
    *  delta after it; then the keep's end stamped on the store's clock (the one the claim rule's pin,
@@ -3847,7 +4329,7 @@ export async function computerForClaim(
    *  Every write is under this claim (keepKept's claim, the store's fence): one that lost the run by now (its lease ran
    *  out, another claim may have parked and kept since) writes and marks nothing. No clock read, no row, a row this park
    *  may not write over, or a claim fenced: undefined, and the park keeps nothing. */
-  const keepRow = (deadline?: number, handover?: DialHandover, cause?: ParkCause): Promise<Reservation | undefined> =>
+  const keepRow = (deadline?: number, handover?: DialHandover, cause?: ParkCause | "unsaved", commands?: Commands): Promise<Reservation | undefined> =>
     closing.reserve(async () => {
       if (!closing.available(keepsNow()) || !settings) return undefined;
       // A shutdown's row waits for no copy: the computer is kept whatever that answers, and a runner ended before it
@@ -3855,6 +4337,8 @@ export async function computerForClaim(
       if (cause !== "shutdown" && !(await landed(cause))) return undefined;
       const keeps = closing.available(keepsNow());
       if (!keeps) return undefined;
+      // Its own row, where the folder's save beside the turn is still to come, makes way for the keep's.
+      if (beside && !(await beside.off())) return undefined;
       try {
         const at = await storeClock();
         const stamped = now();
@@ -3862,11 +4346,23 @@ export async function computerForClaim(
         // runner's, across the run's child too). The row's `until` is on the store's clock: `at` was read just before
         // `stamped`, so a deadline D on this host's clock is at + (D - stamped) on the store's, whatever their skew.
         const most = handover ? HANDOVER_KEEP_MS : KEEP_MS;
-        const ms = deadline === undefined ? most : Math.min(most, Math.max(0, deadline - stamped));
+        const ms = commands ? Math.min(LEASE, ...commands.items.map(p => p.until - at))
+          : Math.min(most, deadline === undefined ? most : Math.max(0, deadline - stamped), leftAtPark && gpuKept ? UNSAVED_GPU_KEEP_MS : most);
         const ref = keeps.computer.ref;
         const disk = resolved.folder === "archil" ? keeps.disk ?? deps.mountDisk?.() : undefined;
+        if (commands && resolved.folder === "archil" && !disk) return undefined;
         const region = regionOf(keeps.entry, resolved.folder);
-        const row = await keepKept(settings, launch.runId, { provider: keeps.entry, kind: keeps.kind, id: ref.id, name: ref.name, epoch: keeps.epoch, until: at + ms, ...(resolved.folder ? { folder: resolved.folder } : {}), ...(disk ? { disk } : {}), ...(region ? { region } : {}), ...(keeps.kind === "sandbox" ? { daemon: daemons.get(ref.id) ?? keeps.provider.version, methods: KEPT_METHODS } : {}), ...(handover ? { from: handover.holder } : keeps.pinned && launch.holder ? { runner: launch.holder.runner, incarnation: launch.holder.incarnation } : {}), started: launch.startedAt, ...stillUntold(keeps.computer) }, { ...(store.runners ? { runners: store.runners } : {}), ...(launch.holder ? { self: launch.holder } : {}) }, fence);
+        const row = await keepKept(settings, launch.runId, { commands, provider: keeps.entry, kind: keeps.kind, id: ref.id, name: ref.name, epoch: keeps.epoch, until: at + ms, ...(resolved.folder ? { folder: resolved.folder } : {}), ...(disk ? { disk } : {}), ...(region ? { region } : {}), ...(keeps.kind === "sandbox" ? { daemon: daemons.get(ref.id) ?? keeps.provider.version, methods: KEPT_METHODS } : {}), ...(handover ? { from: handover.holder } : keeps.pinned && launch.holder ? { runner: launch.holder.runner, incarnation: launch.holder.incarnation } : {}), started: launch.startedAt, ...stillUntold(keeps.computer) }, { ...(store.runners ? { runners: store.runners } : {}), ...(launch.holder ? { self: launch.holder } : {}) }, fence);
+        if (row && leftAtPark) {
+          const why = await noteLeft(row).catch(() => "store_failed");
+          sayUnsaved(why);
+          if (why !== undefined) {
+            leftAtPark = false;
+            await dropUnsaved(settings, launch.runId, unsavedKeepKeyOf(launch.agentId!, launch.runId)).catch(() => undefined);
+            await keepWithdrawn(settings, launch.runId, row);
+            return undefined;
+          }
+        }
         return row ? { row, stamped, keepMs: ms } : undefined;
       } catch {
         return undefined;
@@ -3893,6 +4389,159 @@ export async function computerForClaim(
     }
   };
   let stampedAfter = false;
+  const liveUsage = async (): Promise<boolean> =>
+    (await store.runs?.launch(launch.runId).then((found) => readLaunchBody(found.body)?.features?.live_usage_v1 === true, (error: unknown) => !(error instanceof StoreLaunchMissing))) ?? false;
+  /** Why the computer is not kept for the files its folder's final sync left, or undefined where it is: its programs
+   *  ended, its row written, and the note beside it that has the run's end leave it (computer-kept.ts keptPastEnd), all
+   *  under this claim and before the end is. */
+  const keptForUnsaved = async (): Promise<string | undefined> => {
+    const why = await unsavedRefused();
+    if (why !== undefined && why !== "no_price") return why;
+    const kept = await keepRow(gpuKept ? now() + UNSAVED_GPU_KEEP_MS : undefined, undefined, "unsaved");
+    return kept ? noteLeft(kept.row, why === "no_price") : "no_row";
+  };
+  let gpuKept = false;
+  const unsavedRefused = async (atPark = false): Promise<string | undefined> => {
+    const keeps = closing.available(keepsNow());
+    if (!settings || !keeps || launch.agentId === undefined) return "nothing_to_keep";
+    if (keeps.kind !== "sandbox" || resolved.folder === undefined || resolved.folder === "bind") return "not_a_sandbox";
+    // Its usage is final only once its computers have ended, and its next message waits for that.
+    if (await liveUsage()) return "live_usage";
+    const made = (await store.computerIntervals?.forRun(launch.runId))?.find((one) => one.provider === keeps.entry && one.providerId === keeps.computer.ref.id);
+    if ((!launch.commandSeconds || atPark) && !(await started.quiet?.())) return "programs_not_ended";
+    gpuKept = !made || made.gpuType != null || (made.gpuCount ?? 0) > 0;
+    return deps.compute && made && keptTimeApart(keeps.entry, made, deps.compute.env) ? undefined : "no_price";
+  };
+  const noteLeft = async (row: Kept, pickupOnly = false): Promise<string | undefined> => {
+    const run = { agentId: launch.agentId!, runId: launch.runId };
+    if (await endsAtOnce(settings!, run.runId, launch.startedAt)) return "told_to";
+    const workspace = (await store.runs?.workspace(run.runId)) ?? null;
+    const sealed = pickupOnly ? undefined : store.runs ? (await store.runs.launch(run.runId)).sealed : null;
+    const full = await noteUnsaved(settings!, { ...run, workspace, sealed }, row, await storeClock(), fence);
+    if (full !== undefined) return full === "agent" ? "too_many" : "too_many_in_workspace";
+    if (!(await endsAtOnce(settings!, run.runId, launch.startedAt))) return undefined;
+    await dropUnsaved(settings!, run.runId, unsavedKeepKeyOf(run.agentId, run.runId));
+    return "told_to";
+  };
+  const sayUnsaved = (why: string | undefined): void =>
+    (deps.log ?? stderrLog)(logLine("unsaved_files_keep", { level: "warn", run: launch.runId, provider: resolved.provider ?? "none", outcome: why ?? "kept" }));
+  let unsavedKeep: Promise<boolean> | undefined;
+  const keepUnsaved = (): Promise<boolean> =>
+    (unsavedKeep ??= keptForUnsaved().catch(() => "store_failed").then((why) => {
+      sayUnsaved(why);
+      return why === undefined;
+    }));
+  type Keeps = NonNullable<ReturnType<typeof keepsNow>>;
+  /** Lets the computer `keeps` go into its row `kept`, its live view closed with `ends`: the machine and its mount
+   *  stay, and this process ends it at the row's time unless the saver owns its deadline. */
+  const intoRow = async (keeps: Keeps, kept: Reservation, ends: ViewEnd, handover?: DialHandover, bySaver = false): Promise<void> => {
+    carried?.stop();
+    const ref = keeps.computer.ref;
+    await writes.kept(keeps.entry, ref.id);
+    // The live view ends (its frames and any take-over), saying what the run waits for and until when the computer is
+    // kept, never that it ended; the hold with it; the machine and its mount stay. A provider that parks by pause
+    // (capabilities.parks) pauses it then (release stop): its memory, processes and mount kept, no compute while the
+    // run waits, and the resume's attach runs it again. A pause that fails leaves it running, kept as any other is.
+    const close = closing.publish((async () => {
+      // The recording pauses: the claim that resumes the run goes on in a new file.
+      await Promise.all(recordings.map((one) => one.stop(typeof ends === "object" ? "parked" : ends)));
+      await Promise.resolve(view?.close(ends)).catch(() => undefined);
+      endHold();
+      await keeps.computer.close();
+      handover?.letGo(ref.name);
+      // Its recordings' files on the run's disk before the claim lets its disk go: a resumed run may be another runner's.
+      await Promise.all(recordings.map((one) => one.kept()));
+      if (keeps.provider.capabilities().parks === "pause") {
+        const paused = await keeps.provider.release(ref, "stop").catch((error: unknown) => ({ ok: false as const, error: { message: error instanceof Error ? error.message : String(error) } }));
+        if (!paused.ok) (deps.log ?? stderrLog)(`the ${keeps.kind} kept for run ${launch.runId} was left running, as its pause failed: ${paused.error.message}`);
+      }
+    })());
+    await close;
+    // Its end at its time, by this process (KEEP_MS after the stamp, counted on its own clock, so the store's clock
+    // being off from it changes nothing); the janitor's (computer-kept.ts sweepKept) whatever becomes of it. Either
+    // deletes it, a synced folder with no read-back. A delete or a mount revoke that fails leaves the row ending, said
+    // here: the janitor's next pass ends it again, the credential's remove with it.
+    if (bySaver) return;
+    const timer = setTimeout(() => {
+      void endKept(settings!, launch.runId, kept.row, () => endedOrRevoked(async () => {
+        if (await deleteKept(keeps.provider, ref)) await writes.ended(keeps.entry, ref.id);
+      }, revoke)).catch((error: unknown) => (deps.log ?? stderrLog)(`the ${keeps.kind} kept for run ${launch.runId} was left for the janitor's next pass: ${error instanceof Error ? error.message : String(error)}`));
+    }, Math.max(0, kept.stamped + kept.keepMs - now()));
+    timer.unref?.();
+  };
+  if (settings && takenBack && previousCommands && original) await clearReasons(settings, launch.runId, original);
+  if (takenUnsaved && settings) {
+    // Taken back: the note has said what it had to.
+    const note = unsavedKeepKeyOf(launch.agentId!, launch.runId);
+    (deps.log ?? stderrLog)(unsavedKeepOver(launch.runId, takenUnsaved, "taken_back", { since: await unsavedSince(settings, note, takenUnsaved), now: await storeClock().catch(() => now()) }));
+    await dropUnsaved(settings, launch.runId, note, takenUnsaved).catch(() => undefined);
+  }
+  const copyAfterCommands = async (began = performance.now(), client?: ComputerClient) => {
+    const maxMs = (deps.releaseCopy?.maxMs ?? FINAL_SYNC_MAX_MS) - (performance.now() - began);
+    if (maxMs <= 0) return false;
+    const copy = async (): Promise<Result<void>> => {
+      if (client && resolved.folder === "archil") {
+        const synced = await archilSync(client)();
+        if (!synced.ok) return synced;
+      }
+      return started.sync ? started.sync() : { ok: true, value: undefined };
+    };
+    const result = await releaseCopy(copy(), started.moves ?? (() => 0), undefined, { ...deps.releaseCopy, maxMs });
+    if (packed && result.lateMs !== undefined) {
+      packed.stop();
+      started.copyLeft?.();
+    }
+    if (packed && copying && !result.synced.ok && deps.redact && resolved.provider && await mayWrite()) {
+      const lost = result.lateMs === undefined ? lostOf(result.synced.error) : { code: "timeout", late: true as const };
+      await (store as Store).runs.copyLostAfterEnd(fence, lostNote(lost, resolved.provider, result.lateMs ?? maxMs, deps.redact, keepsNow()?.computer.ref.id));
+    }
+    return result.lateMs === undefined ? result.synced.ok : "abandoned" as const;
+  };
+  const keepCommands = async (told: readonly string[]) => {
+    const keeps = closing.available(keepsNow());
+    const { runId, commandSeconds } = launch;
+    if (!keeps || !commandSeconds || !settings || !deps.redact || !runs) return false;
+    const client = keeps.computer.own ?? keeps.computer.client;
+    const items = await runningCommands(client, await storeClock(), commandSeconds, previousCommands);
+    if (!items.length) return false;
+    const commands = { items, turn: launch.epoch, ...(finalTaken?.answered === "failed" ? { retry: true } : {}), owner: randomUUID(), told: [...new Set([...previousCommands?.told ?? [], ...told])] };
+    let reserved = await keepRow(undefined, undefined, "unsaved", commands);
+    if (reserved && !reserved.row.commands) {
+      if ((reserved.row.folder === "archil" && !reserved.row.disk) || !await unsavedKeep) return false;
+      const at = await storeClock();
+      const until = Math.min(at + LEASE, ...items.map(item => item.until));
+      const row = rowOf({ ...reserved.row, commands, until });
+      if (!await settings.replaceIf(keptKeyOf(runId), reserved.row, row, fence)) return false;
+      reserved = closing.rewritten({ row, stamped: now(), keepMs: until - at });
+    }
+    if (!reserved || !await noteReason(settings, runId, reserved.row, "command", Math.max(...items.map(p => p.until)), fence)) return false;
+    const { row } = reserved;
+    watching = async () => {
+      keeps.computer.keep?.();
+      await writes.kept(keeps.entry, row.id);
+      await Promise.all(recordings.map(one => one.stop("ended")));
+      await Promise.all(recordings.map(one => one.kept()));
+      await meter?.stopAll();
+      endHold();
+      await Promise.resolve(view?.close("ended")).catch(() => {});
+      watchKeptCommands({ packed: !!packed, store: store as Store, id: runId, row, client, redact: deps.redact!, log: deps.log,
+        save: began => {
+          copying = commands.owner;
+          return copyAfterCommands(began, client);
+        },
+        close: async () => {
+          folderHeld.cut?.abort();
+          await keeps.computer.close();
+        },
+        destroy: async () => {
+          if (await deleteKept(keeps.provider, row, row.folder === "archil" ? mountGone(row) : undefined)) await writes.ended(keeps.entry, row.id);
+        },
+      }, await storeClock());
+    };
+    return true;
+  };
+  const result = launch.commandSeconds && launch.epoch > 1 && settings
+    ? await settings.get(commandResultKey(launch.runId)) as { started: number; commands: string[]; words: string } | undefined : undefined;
   // The run's journal told of the computer this claim made or took back (a lazy sandbox's, once made).
   if (outcome.ownKind) await deps.onMade?.(outcome.ownKind);
   const keepsKind = keepsNow()?.kind ?? (lazy && computer && store.settings ? "sandbox" : undefined);
@@ -3901,17 +4550,38 @@ export async function computerForClaim(
     ...(hold ? { hold } : {}),
     ...(held ? { held } : {}),
     ...launchFields(outcome, runComputer),
+    ...(packed ? { packed: { missing: packed.missing() } } : {}),
     ...(paired.some((row) => row.id === resolved.provider) ? { paired: true as const } : {}),
     ...(keepsKind ? { keeps: keepsKind } : {}),
-    ...(takenBack !== undefined && folderHeld.whole ? { savedWhole: takenBack } : {}),
+    ...(takenBack === undefined ? {} : beside || (takenUnsaved && resolved.folder === "archil") ? { savedBeside: takenBack } : folderHeld.whole ? { savedWhole: takenBack } : {}),
     ...(meter ? { settle: async () => {
       await meter.stopAll();
       await bookOwedTime(false);
     }, ending: () => meter.ending() } : {}),
     // A computer this claim made, or took back, through its provider (keepable, once a lazy sandbox is made): that
     // provider's tunnel to its port. A browser, a paired computer and --faux's open none.
+    ...(lazy || keepable ? { size: keptSize(store, launch.runId, () => keepable && { entry: keepable.entry, id: keepable.computer.ref?.id }) } : {}),
     ...(lazy || keepable ? { port: (port: number, signal?: AbortSignal): Promise<Result<PortOpen>> => portOf(keepable, outcome.reach, port, signal, deps.onSandbox) } : {}),
     release,
+    ...(interrupted ? { missed: interrupted } : result && result.started === launch.startedAt ? { missed: [{ commands: result.commands, words: result.words }] } : {}),
+    ...(launch.commandSeconds ? { keepCommands } : {}),
+    ...(launch.commandSeconds && resolved.folder === "sync" ? { copyAfterCommands: async () => {
+      const keeps = keepsNow();
+      if (!keeps) return made === undefined;
+      if (packed && (finalTaken?.answered !== "ok" || deps.close?.closing())) return true;
+      const quiet = await started.quiet?.();
+      // A resumed computer can have writers from before this claim's first call.
+      if (quiet && outcome.startedHere && resolved.kind === "sandbox" && finalTaken?.answered === "ok" && started.untouched?.()) return true;
+      const saved = await copyAfterCommands();
+      if (quiet === false) return false;
+      if (saved === true && finalTaken?.answered === "failed") {
+        // Release the reservation for unsaved files along with this claim.
+        if (unsavedKeep) unsavedKeep = Promise.resolve(false);
+        return { recovered: keeps.computer.ref.id };
+      }
+      return saved;
+    } } : {}),
+    ...(previousCommands ? { carriedCommands: async () => carried?.state() ?? { expired: [], told: previousCommands?.told ?? [] } } : {}),
     ...(started.endCommands ? { endCommands: async () => {
       // The release's first step, before the folder's last copy: that copy may take all the time the closing runner has.
       // A store that doesn't answer holds up the commands' end by KEEP_FIRST_MS at most, and the row is still written once
@@ -3924,10 +4594,11 @@ export async function computerForClaim(
       return started.endCommands!();
     } } : {}),
     ...(started.lookAtLeft ? { lookAtLeft: started.lookAtLeft } : {}),
-    ...(started.final && resolved.provider ? { finalSync: finalSyncOf({ final: started.final, copy: started.copy, copyLeft: started.copyLeft, open: started.open, moves: started.moves, lostAtKeep: () => lostAtKeep, computer: () => keepable?.computer.ref.id }, resolved.provider, closing, (taken) => void (finalTaken = taken)) } : {}),
+    ...(started.final && resolved.provider ? { finalSync: finalSyncOf({ final: started.final, copy: started.copy, copyLeft: started.copyLeft, open: started.open, moves: started.moves, lostAtKeep: () => lostAtKeep, computer: () => keepable?.computer.ref.id, mounted: resolved.folder === "archil" }, resolved.provider, closing, (taken) => void (finalTaken = taken), deps.keepsUnsaved && !packed ? keepUnsaved : undefined) } : {}),
     async syncProject(signal) {
       const cancellation = signal && deps.signal ? AbortSignal.any([signal, deps.signal]) : signal ?? deps.signal;
       cancellation?.throwIfAborted();
+      if (packed) return;
       if (started.sync) { if (!(await started.sync()).ok) throw new Error("The project folder could not be durably synchronized."); }
       else if (resolved.folder === "bind") {
         // A bind is already this Workspace's filesystem, so there is no remote folder delta to pull. File tools
@@ -3946,11 +4617,11 @@ export async function computerForClaim(
     async keepRow(deadline?: number): Promise<boolean> {
       return (await landedAfter(await keepRow(deadline), "shutdown", deadline)) !== undefined;
     },
-    async leave(): Promise<boolean> {
+    async leave(beforeLetGo?: BeforeLetGo): Promise<boolean> {
       const holder = launch.holder;
       const keeps = closing.available(keepsNow());
       if (!keeps || !holder) {
-        await release();
+        await letGo("released", beforeLetGo);
         return false;
       }
       keeps.computer.keep?.();
@@ -3961,7 +4632,7 @@ export async function computerForClaim(
       const close = closing.publish((async () => {
         // A park row written ahead of a park that never followed (keepRow) is taken off, as the release does.
         const reserved = await closing.reserved();
-        if (reserved && settings && (await nextHasIt(reserved.row))) {
+        if ((reserved && settings && (await nextHasIt(reserved.row))) || (!reserved && beside && !(await beside.off()))) {
           gone = true;
           return leftToNext("released");
         }
@@ -3987,12 +4658,12 @@ export async function computerForClaim(
       leaveComputer({ runId: launch.runId, server: launch.server, startedAt: launch.startedAt, holder, epoch: keeps.epoch, provider: keeps.entry, kind: keeps.kind, id: ref.id, name: ref.name, ...(resolved.folder ? { folder: resolved.folder } : {}), ...(disk ? { disk } : {}), ...(region ? { region } : {}), ...(daemons.has(ref.id) ? { daemon: daemons.get(ref.id)! } : {}), ...stillUntold(keeps.computer), drop }, undefined, deps.log ?? stderrLog);
       return true;
     },
-    async park(cause: ParkCause): Promise<boolean> {
+    async park(cause: ParkCause, beforeLetGo?: BeforeLetGo): Promise<boolean> {
       // A shutdown hands the run to another runner: a computer only this one reaches is no use to that claim.
       // One that dials is handed over instead, where this runner does so (dial-handover.ts).
       const handover = cause === "shutdown" ? handoverOf(closing.available(keepsNow())) : undefined;
       if (cause === "shutdown" && closing.available(keepsNow())?.pinned && !handover) {
-        await release();
+        await letGo("released", beforeLetGo);
         return false;
       }
       // A command still running would go on in the kept computer behind the run's next claim: ended already by the release's
@@ -4005,75 +4676,61 @@ export async function computerForClaim(
       const keeps = closing.available(keepsNow());
       // A row an earlier keep of this claim wrote pins it to this runner, which is no use to the next one.
       if (!kept || !keeps || !settings || (handover && !kept.row.from)) {
-        await release();
+        await letGo("released", beforeLetGo);
         return false;
       }
       // Another runner saves the folder from here on, once this claim is let go: what this one still has out is cut first.
-      if (cause === "shutdown") folderHeld.cut?.abort(new Error("the run's computer was handed to its next runner"));
+      if (cause === "shutdown" || leftAtPark) folderHeld.cut?.abort(new Error("the run's computer was handed to its next runner"));
       keeps.computer.keep?.();
-      const ref = keeps.computer.ref;
-      const row: Kept = kept.row;
-      /** The keep's end on this process's clock: its length from the stamp, its own timer and its live view count from it. */
-      const localUntil = kept.stamped + kept.keepMs;
-      const liveUsage = async (): Promise<boolean> =>
-        (await store.runs?.launch(launch.runId).then((found) => readLaunchBody(found.body)?.features?.live_usage_v1 === true, (error: unknown) => !(error instanceof StoreLaunchMissing))) ?? false;
-      // A stop of a run parked at its cap leaves the keep for the raise (keptForRaise). One not written ends it then, as
+      // A stop of a run parked at its cap leaves the keep for the raise (keptPastEnd). One not written ends it then, as
       // does a run with live usage: its delete and its follow-up wait on final usage, which needs the computer ended.
       // A failed read of the launch counts as live usage.
-      if ((cause === "cap" || cause === "refusal") && !(await liveUsage())) await settings.put(capKeepKeyOf(launch.runId), capKeepOf(row)).catch(() => undefined);
-      await writes.kept(keeps.entry, ref.id);
-      // The live view ends (its frames and any take-over), saying what the run waits for and until when the computer is
-      // kept, never that it ended; the hold with it; the machine and its mount stay. A provider that parks by pause
-      // (capabilities.parks) pauses it then (release stop): its memory, processes and mount kept, no compute while the
-      // run waits, and the resume's attach runs it again. A pause that fails leaves it running, kept as any other is.
-      const close = closing.publish((async () => {
-        // The recording pauses: the claim that resumes the run goes on in a new file.
-        await Promise.all(recordings.map((one) => one.stop("parked")));
-        // The viewer counts down on this process's clock, so it is told the end on it.
-        await Promise.resolve(view?.close({ parked: cause, until: localUntil })).catch(() => undefined);
-        endHold();
-        await keeps.computer.close();
-        handover?.letGo(ref.name);
-        // Its recordings' files on the run's disk before the claim lets its disk go: a resumed run may be another runner's.
-        await Promise.all(recordings.map((one) => one.kept()));
-        if (keeps.provider.capabilities().parks === "pause") {
-          const paused = await keeps.provider.release(ref, "stop").catch((error: unknown) => ({ ok: false as const, error: { message: error instanceof Error ? error.message : String(error) } }));
-          if (!paused.ok) (deps.log ?? stderrLog)(`the ${keeps.kind} kept for run ${launch.runId} was left running, as its pause failed: ${paused.error.message}`);
-        }
-      })());
-      await close;
-      // Its end at its time, by this process (KEEP_MS after the stamp, counted on its own clock, so the store's clock
-      // being off from it changes nothing); the janitor's (computer-kept.ts sweepKept) whatever becomes of it. Either
-      // deletes it, a synced folder with no read-back. A delete or a mount revoke that fails leaves the row ending, said
-      // here: the janitor's next pass ends it again, the credential's remove with it.
-      const timer = setTimeout(() => {
-        void endKept(settings, launch.runId, row, () => endedOrRevoked(async () => {
-          if (await deleteKept(keeps.provider, ref)) await writes.ended(keeps.entry, ref.id);
-        }, revoke)).catch((error: unknown) => (deps.log ?? stderrLog)(`the ${keeps.kind} kept for run ${launch.runId} was left for the janitor's next pass: ${error instanceof Error ? error.message : String(error)}`));
-      }, Math.max(0, localUntil - now()));
-      timer.unref?.();
+      if ((cause === "cap" || cause === "refusal") && !(await liveUsage())) await settings.put(capKeepKeyOf(launch.runId), capKeepOf(kept.row)).catch(() => undefined);
+      // The viewer counts down on this process's clock, so it is told the end on it.
+      await intoRow(keeps, kept, { parked: cause, until: kept.stamped + kept.keepMs }, handover, leftAtPark);
       return true;
     },
+    ...(deps.keepsUnsaved || launch.commandSeconds ? { parkUnsaved: async (): Promise<boolean> => {
+      if (watching) {
+        await release("ended");
+        return true;
+      }
+      const kept = (await unsavedKeep) ? await closing.reserved() : undefined;
+      if (kept && launch.commandSeconds && !await started.quiet?.()) return false;
+      const keeps = closing.available(keepsNow());
+      if (!kept || !keeps || !settings) return false;
+      folderHeld.cut?.abort(new Error("the run's folder is saved by a runner from here on"));
+      keeps.computer.keep?.();
+      await intoRow(keeps, kept, "ended", undefined, true);
+      return true;
+    } } : {}),
   };
 }
 
 /** A final sync made before the run's end or park, as a park reads it: "pending" until it answers. */
-type FinalTaken = { answered: "pending" | "ok" | "failed" };
+type FinalTaken = { answered: "pending" | "ok" | "failed"; /** It left out what no save can take. */ over?: boolean };
 
 /** A claim's final sync of its synced folder (ClaimComputer.finalSync): made unless its release began already (its
- *  computer let go, or going: nothing to sync). `taken`: told once it is made, its answer filled in when it comes. */
-function finalSyncOf({ final, copy, copyLeft, open, moves, lostAtKeep, computer }: { final(how?: SyncHow): Promise<Result<void>>; copy: (() => Promise<Result<void>>) | undefined; copyLeft: (() => void) | undefined; open: (() => Promise<void>) | undefined; moves: (() => number) | undefined; lostAtKeep(): LostCopy | undefined; computer(): string | undefined }, provider: string, closing: ClaimRelease, taken: (made: FinalTaken) => void): NonNullable<ClaimComputer["finalSync"]> {
+ *  computer let go, or going: nothing to sync). `mounted`: an Archil mount's, saved at the run's end alone, so one made at a
+ *  park answers undefined too: nothing was saved. `taken`: told once it is made, its answer filled in when it comes. */
+function finalSyncOf({ final, copy, copyLeft, open, moves, lostAtKeep, computer, mounted }: { mounted: boolean; final(how?: SyncHow): Promise<Result<void>>; copy: (() => Promise<Result<void>>) | undefined; copyLeft: (() => void) | undefined; open: (() => Promise<void>) | undefined; moves: (() => number) | undefined; lostAtKeep(): LostCopy | undefined; computer(): string | undefined }, provider: string, closing: ClaimRelease, taken: (made: FinalTaken) => void, keepUnsaved: (() => Promise<boolean>) | undefined): NonNullable<ClaimComputer["finalSync"]> {
   let made: FinalTaken | undefined;
   return {
     provider,
+    ...(mounted ? { mounted: true as const } : {}),
     async sync(how) {
       if (!closing.available(final)) return undefined;
       if (!made) {
         const state: FinalTaken = (made = { answered: "pending" });
         taken(state);
-        void final(how).then((synced) => void (state.answered = synced.ok ? "ok" : "failed"), () => void (state.answered = "failed"));
+        void final(how).then((synced) => {
+          const lost = synced.ok ? undefined : lostOf(synced.error);
+          if (lost) state.over = lost.leftOut !== undefined;
+          state.answered = synced.ok ? "ok" : "failed";
+        }, () => void (state.answered = "failed"));
       }
-      return final();
+      const answered = await final();
+      return mounted && !how?.last && answered.ok ? undefined : answered;
     },
     copy: async () => closing.available(copy)?.(),
     ...(copyLeft ? { copyLeft } : {}),
@@ -4081,5 +4738,6 @@ function finalSyncOf({ final, copy, copyLeft, open, moves, lostAtKeep, computer 
     ...(moves ? { moves } : {}),
     lostAtKeep: async () => lostAtKeep(),
     computer: async () => computer(),
+    ...(keepUnsaved ? { keepUnsaved: async () => (made ? keepUnsaved() : false) } : {}),
   };
 }

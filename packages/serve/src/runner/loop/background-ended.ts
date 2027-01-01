@@ -1,4 +1,4 @@
-import { type BackgroundEnd, LOG_CAPPED } from "@parcha/agentrun-kernel/kernel";
+import { type BackgroundEnd, isLostKey, LOG_CAPPED } from "@parcha/agentrun-kernel/kernel";
 import { COMPUTER_NOTE, type MessageOrigin, originOf } from "../../timeline/index.js";
 import { widestForm } from "../../held-form.js";
 import { type CallEndData, KINDS, toolCalls, type TurnRecordData } from "../journal-kinds.js";
@@ -38,7 +38,8 @@ export type StoppedData = { readonly key: string; readonly ranMs: number };
 export const idOfKey = (key: string): string => key.split("@")[0]!;
 const notedOf = (entry: Row): readonly string[] => {
   const { stopped, lost } = (entry.data ?? {}) as { stopped?: unknown; lost?: unknown };
-  return [stopped, lost].filter((key) => typeof key === "string");
+  const keys = (entry.data as { commands?: unknown } | undefined)?.commands;
+  return [stopped, lost, ...Array.isArray(keys) ? keys : []].filter((key): key is string => typeof key === "string");
 };
 
 /** The keys of the ends a tool's answer gave the model. pi's result entry is what the model's context holds, so it counts
@@ -53,7 +54,8 @@ const endsReadIn = (entry: Row): readonly string[] => {
  *  background start at all (a look is due), and whether a start's answer since the run's last end said that its end is told
  *  (TOLD_AT_END): a later claim holds the run for it too. An end stops the commands, and a message that opens the run again finds no promise to keep. */
 export function backgroundIn(entries: readonly Row[], replaced = false) {
-  const pending = new Map<string, { id: string; command: string; startedAt: number }>();
+  // `again`: started under the number of one lost before it that nothing has told yet.
+  const pending = new Map<string, { id: string; command: string; startedAt: number; again?: true }>();
   const { ran, args } = toolCalls(entries, "bash_background");
   const told = new Set<string>();
   const stopped = new Map<string, StoppedData>();
@@ -69,7 +71,10 @@ export function backgroundIn(entries: readonly Row[], replaced = false) {
     const keys = originOf(data?.origin)?.kind === "server" ? backgroundKeys(data?.requestId) : entry.kind === COMPUTER_NOTE ? notedOf(entry) : endsReadIn(entry);
     for (const key of keys) {
       told.add(key);
-      pending.delete(idOfKey(key));
+      const now = pending.get(idOfKey(key));
+      // The loss told is the older one's: the one that has its number now is still to be settled.
+      if (now?.again && isLostKey(key)) pending.set(now.id, { id: now.id, command: now.command, startedAt: now.startedAt });
+      else pending.delete(idOfKey(key));
     }
     if (!replaced) continue;
     if (entry.kind === KINDS.end) pending.clear();
@@ -79,7 +84,7 @@ export function backgroundIn(entries: readonly Row[], replaced = false) {
     if (!call || !ran.has(call)) continue;
     const id = /^Started background process (\d+)\b/.exec(String(end?.output ?? result?.content?.[0]?.text))?.[1];
     const command = (args.get(call) as { command?: unknown } | undefined)?.command;
-    if (id && typeof command === "string") pending.set(id, { id, command, startedAt: end?.at ?? result?.timestamp ?? Date.now() });
+    if (id && typeof command === "string") pending.set(id, { id, command, startedAt: end?.at ?? result?.timestamp ?? Date.now(), ...(pending.has(id) ? { again: true as const } : {}) });
   }
   const promised = entries.slice(entries.findLastIndex((entry) => entry.kind === KINDS.end) + 1).some((entry) => {
     // A CLI's answer is its call's end; pi's is its tool result (a call nested in a script's ends as a CLI's does).
@@ -90,7 +95,7 @@ export function backgroundIn(entries: readonly Row[], replaced = false) {
     const end = entry.kind === KINDS.callEnd ? (entry.data as CallEndData) : undefined;
     return end !== undefined && ran.has(end.callId) && String(end.output).includes(PROMISE);
   });
-  return { told, stopped, started: ran.size > 0, promised, ...(replaced ? { lost: [...pending.values()] } : {}) };
+  return { told, stopped, started: ran.size > 0, promised, ...(replaced ? { lost: [...pending.values()].map(({ id, command, startedAt }) => ({ id, command, startedAt })) } : {}) };
 }
 
 export const lasted = (ms: number): string => {
@@ -132,3 +137,6 @@ export function backgroundWords(ends: readonly BackgroundEnd[], redact: (text: s
     ]),
   ].join("\n")).join("\n\n");
 }
+
+export const commandDescription = (seconds: number): string =>
+  `It can run for up to ${seconds} seconds after this turn and its end wakes you. It can be cut off early, so write results to files as you go. A program started with & in bash does not continue. A server or watcher can keep the computer running at your expense for the whole time. Stop it before answering unless you need it.`;

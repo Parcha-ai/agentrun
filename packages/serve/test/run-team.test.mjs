@@ -7,27 +7,36 @@ import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { test } from "node:test";
-import { givePlace } from "../dist/given-place.js";
+import { givePlace, holdsPlace } from "../dist/given-place.js";
+import { givenUntold } from "../dist/given-untold.js";
+import { pointerHash, saveSignIn } from "../dist/sign-ins-store.js";
 import { saidIn, teamCall } from "../dist/runner/team-rows.js";
 import { sendCommand } from "../dist/runner/commands.js";
 import { WAKE_KEPT_PAST_MS, WAKE_KEPT_TOO_LONG, WAKE_RESTS, wakeTarget } from "../dist/run-wakes.js";
 import { sealRunLaunch } from "../dist/store/seal.js";
-import { startRowId, TEAM_STOPPED, stoppedByTeam } from "../dist/team.js";
+import { fromAgent, startRowId, TEAM_STOPPED, stoppedByTeam } from "../dist/team.js";
 import { teamWakeId } from "../dist/team-workers.js";
 import { saved } from "../dist/team-tool.js";
 import { localWorkspace } from "../dist/workspace/index.js";
+import { sourceSnapshotsFolder } from "../dist/workspace/paths.js";
 import { isMessageRow } from "../dist/timeline/index.js";
-import { raw, serverStoreOnTarget } from "./store-target.mjs";
+import { fakeDesktopProvider } from "./computer-live-support.mjs";
+import { agentOf, box } from "./revision-move-support.mjs";
+import { onPostgres, raw, serverStoreOnTarget } from "./store-target.mjs";
+import { personText } from "./fixtures/faux-model.mjs";
 import { fauxTable } from "./fixtures/faux-table.mjs";
 import { runEntries } from "./goes-on-support.mjs";
 import { agent, follow, scratch, serve, withEnv } from "./support.mjs";
 import { mintSecret } from "../dist/standard-webhooks.js";
 import { openStore } from "../dist/store/index.js";
+import { TOLD_AT_NEXT_OPENING } from "../dist/store/store.js";
 import { moneyOf } from "../dist/host-cap.js";
 import { readLaunchBody } from "../dist/run-launch.js";
+import { revisionMoveOf } from "../dist/run-revision-move.js";
+import { TurnSince } from "../dist/runs-over-store.js";
 import { Triggers } from "../dist/triggers.js";
 import { stopMarkerOf } from "../dist/webhooks.js";
-import { armed, fakeClock, hookServer, until } from "./trigger-support.mjs";
+import { armed, fakeClock, hookServer, looked, until } from "./trigger-support.mjs";
 
 const FAUX_TEAM = new URL("./fixtures/faux-team.mjs", import.meta.url).pathname;
 const calls = (list, more = "") => `Calls ${JSON.stringify(list)}${more ? `\n${more}` : ""}`;
@@ -117,6 +126,177 @@ async function teamed(t, { env = {}, options: more = {}, agents: own = {} } = {}
   return one;
 }
 
+const senderLine = `${fromAgent("lead")}\n\n`;
+const atLimit = "😀" + "x".repeat(20_000 - senderLine.length - 2);
+
+test("a message to a worker delivers exactly 20000 characters including the sender", { timeout: 180_000 }, async (t) => {
+  const one = await teamed(t);
+  const run = await one.worker("reader");
+  await one.is(run);
+  assert.deepEqual(await one.call({ action: "message", name: "reader", content: atLimit }), { sent: "reader" });
+  await until(async () => {
+    await one.tick();
+    const entries = await runEntries(one.store(), run);
+    return entries.some(({ model }) => model?.some((part) => part.role === "user" && personText(part).includes(senderLine + atLimit)));
+  }, 60_000, "the worker receives the whole text");
+});
+
+test("a message to a worker refuses 20001 characters before counting the message", async (t) => {
+  const one = await teamed(t);
+  await one.is(await one.worker("reader"));
+  const snapshot = async () => {
+    const rows = await one.store().triggers.all();
+    return {
+      ids: rows.map((row) => row.id).sort(),
+      starts: rows.filter((row) => row.target.kind === "start_run").length,
+      messages: rows.filter((row) => row.target.kind === "message_run").length,
+      workers: (await one.workers()).length,
+    };
+  };
+  const before = await snapshot();
+  const error = await one.call({ action: "message", name: "reader", content: atLimit + " " });
+  assert.match(error, /20000/);
+  assert.match(error, /20001/);
+  assert.match(error, /shorter|two messages/i);
+  assert.deepEqual(await snapshot(), before);
+});
+
+test("a worker's letter to its lead arrives whole above 20000 characters", async (t) => {
+  const one = await teamed(t);
+  const content = `Report: ${"x".repeat(20_000)} done.`;
+  const worker = await one.worker("writer", calls([team({ action: "message", to: "lead", content })]));
+  await one.is(worker);
+  // The lead reads successful letters from the journal before bounding the preview in its tool answer.
+  assert.deepEqual(saidIn(await runEntries(one.store(), worker)).letters, [content]);
+  const read = await one.call({ action: "read", name: "writer" });
+  assert.match(read.letters[0], /^Report: /);
+});
+
+// The server's two numbers: AGENTRUN_TEAM_OPEN and AGENTRUN_TEAM_STARTS.
+
+/** The sha256 of the tool's summary and description under the usual numbers. */
+const USUAL_SUMMARY = "ea84ef1f8e2f450cbdc26a4500e1d7faf329dcf0ed79698516c0c0231ad8e369";
+const USUAL_DESCRIPTION = "e01a0478c2b72f63c3647881cd9c2a4e5b73e9947292ff4274e7ac1aab14d54e";
+const sha = (text) => createHash("sha256").update(text).digest("hex");
+const set = (open, starts) => ({ AGENTRUN_TEAM_OPEN: open, AGENTRUN_TEAM_STARTS: starts });
+const summaryOf = async (one) => (await one.api("GET", "/capabilities")).body.tools.find((tool) => tool.name === "team").summary;
+/** The description of the tool that run `run`'s model is offered at its next turn. */
+const describedTo = async (one, run = one.lead) => {
+  const wrote = async () => (await runEntries(one.store(), run)).length;
+  const before = await wrote();
+  await one.say("Say team's text.", run);
+  return until(async () => {
+    const { words } = saidIn(await runEntries(one.store(), run));
+    return (await wrote()) > before && words.startsWith("Lead a team") && (await one.api("GET", `/runs/${run}`)).body.status === "completed" && words;
+  }, 60_000, "the description");
+};
+const starts = (one, run = one.lead) => (name) => one.call({ action: "start", agent_id: "w1", name, content: "c" }, { run });
+
+test("a server set to 7 open and 9 starts holds a lead to them, in its refusals and its tool's text, and the lead keeps them when the setting changes", { timeout: 300_000 }, async (t) => {
+  const one = await teamed(t, { env: set("7", "9"), options: { runner: true } });
+  const start = starts(one);
+  const summary = await summaryOf(one);
+  assert.match(summary, /At most 7 at once, 9 in all and 90 messages\.$/);
+  const text = await describedTo(one);
+  assert.match(text, /At most 7 open at once and 9 starts in all\./);
+  assert.equal(text.match(/20000/g)?.length, 1, "one limit for messages to workers");
+  // The next starts wait for no runner, so each stays "starting", which is open.
+  await one.restart({ runner: false });
+  for (let n = 1; n <= 7; n++) assert.equal((await start(`n${n}`)).name, `n${n}`);
+  assert.match(await start("n8"), /: 7 workers are open, the most at once: stop one/);
+  // The setting changes while the lead is at work.
+  Object.assign(process.env, set("2", "3"));
+  await one.restart({ runner: true });
+  assert.match(await summaryOf(one), /At most 2 at once, 3 in all and 30 messages\.$/);
+  assert.equal(await describedTo(one), text);
+  for (const name of ["n1", "n2", "n3", "n4", "n5", "n6", "n7"]) await one.call({ action: "stop", name });
+  for (const name of ["n8", "n9"]) assert.equal((await start(name)).name, name);
+  assert.match(await start("n10"), /you have started 9 workers, the most one run may/);
+});
+
+test("with neither setting, or an empty one, the summary and the description are the usual ones byte for byte, and the launch holds no number", { timeout: 240_000 }, async (t) => {
+  for (const given of [undefined, ""]) await t.test(`set to ${JSON.stringify(given) ?? "nothing"}`, async (t) => {
+    const one = await teamed(t, { env: set(given ?? "", given ?? "") });
+    if (given === undefined) for (const name of ["AGENTRUN_TEAM_OPEN", "AGENTRUN_TEAM_STARTS"]) delete process.env[name];
+    assert.equal(sha(await summaryOf(one)), USUAL_SUMMARY);
+    assert.equal(sha(await describedTo(one)), USUAL_DESCRIPTION);
+    assert.ok(!("team_bounds" in (await one.store().runs.launch(one.lead)).body));
+  });
+});
+
+test("a value out of bounds starts the server with the usual number, and one line in its log says so", { timeout: 240_000 }, async (t) => {
+  const written = [];
+  const write = process.stderr.write.bind(process.stderr);
+  t.mock.method(process.stderr, "write", (chunk, ...rest) => (String(chunk).includes("event=team_setting") ? (written.push(String(chunk)), true) : write(chunk, ...rest)));
+  const lines = () => written.splice(0).map((line) => line.replace(/^at=\S+ /, ""));
+  const said = (name, top, usual) => `event=team_setting level=warn setting=${name} min=1 max=${top} using=${usual} reason=invalid meaning="a whole number from 1 to ${top}"\n`;
+  const [open, all] = [said("AGENTRUN_TEAM_OPEN", 30, 5), said("AGENTRUN_TEAM_STARTS", 60, 20)];
+  const one = await teamed(t, { env: set("0", "61") });
+  assert.equal(sha(await summaryOf(one)), USUAL_SUMMARY);
+  await summaryOf(one);
+  assert.equal(sha(await describedTo(one)), USUAL_DESCRIPTION);
+  assert.deepEqual(lines().sort(), [open, all]);
+  for (const [value, wrong] of [["31", [open]], ["2.5", [open, all]], ["many", [open, all]]]) {
+    Object.assign(process.env, set(value, value === "31" ? "31" : value));
+    await one.restart();
+    const summary = await summaryOf(one);
+    assert.match(summary, value === "31" ? /At most 5 at once, 31 in all and 310 messages\.$/ : /At most 5 at once, 20 in all and 200 messages\.$/, value);
+    assert.deepEqual(lines().sort(), wrong, value);
+  }
+  Object.assign(process.env, set("30", "60"));
+  await one.restart();
+  assert.match(await summaryOf(one), /At most 30 at once, 60 in all and 600 messages\.$/);
+  assert.deepEqual(lines(), []);
+});
+
+test("a run whose launch holds no number has 5, 20 and 200 after the setting changes, in its text and its refusals", { timeout: 300_000 }, async (t) => {
+  const one = await teamed(t, { env: set("", "") });
+  const start = starts(one);
+  const asker = await one.worker("asker", calls([["ask_person", { question: "Which?" }]]));
+  await one.is(asker, "input_required");
+  Object.assign(process.env, set("7", "9"));
+  await one.restart();
+  assert.equal(sha(await describedTo(one)), USUAL_DESCRIPTION);
+  await one.restart({ runner: false });
+  for (const name of ["a", "b", "c", "d"]) assert.equal((await start(name)).name, name);
+  assert.match(await start("e"), /: 5 workers are open/);
+  for (const name of ["a", "b", "c", "d"]) await one.call({ action: "stop", name });
+  for (let n = 6; n <= 20; n++) {
+    assert.equal((await start(`n${n}`)).name, `n${n}`);
+    await one.call({ action: "stop", name: `n${n}` });
+  }
+  assert.match(await start("one-more"), /you have started 20 workers/);
+  for (let n = 0; n < 200; n++) assert.deepEqual(await one.call({ action: "message", name: "asker", content: `note ${n}` }), { sent: "asker" });
+  assert.match(await one.call({ action: "message", name: "asker", content: "one more" }), /has sent 200 messages/);
+});
+
+test("with one start allowed a team sends ten messages, a worker's among them, and the eleventh is refused", { timeout: 240_000 }, async (t) => {
+  const one = await teamed(t, { env: set("", "1") });
+  const asker = await one.worker("asker", calls([["ask_person", { question: "Which?" }]]));
+  await one.is(asker, "input_required");
+  assert.match(await one.call({ action: "start", agent_id: "w1", name: "b", content: "c" }), /you have started 1 worker, the most one run may/);
+  for (let n = 0; n < 9; n++) assert.deepEqual(await one.call({ action: "message", name: "asker", content: `note ${n}` }), { sent: "asker" });
+  assert.equal((await one.call({ action: "message", to: "lead", content: "tenth" }, { run: asker })).sent, "lead");
+  assert.match(await one.call({ action: "message", name: "asker", content: "eleventh" }), /has sent 10 messages, the most one may/);
+  assert.match(await one.call({ action: "message", to: "lead", content: "eleventh" }, { run: asker }), /has sent 10 messages/);
+});
+
+test("two starts at the same moment with one place left start one worker, of those open at once and of all starts", { timeout: 240_000 }, async (t) => {
+  const one = await teamed(t, { env: set("2", "3") });
+  const start = starts(one);
+  await one.restart({ runner: false });
+  assert.equal((await start("a")).name, "a");
+  const both = async (names, refusal) => {
+    const said = await Promise.all(names.map(start));
+    assert.equal(said.filter((answer) => answer.run_id === "starting").length, 1, JSON.stringify(said));
+    assert.match(said.find((answer) => typeof answer === "string"), refusal);
+    return said.find((answer) => answer.name).name;
+  };
+  const second = await both(["b", "c"], /2 workers are open/);
+  for (const name of ["a", second]) await one.call({ action: "stop", name });
+  await both(["d", "e"], /you have started 3 workers/);
+});
+
 test("without a launch hook a lead with browser send limits starts nobody", async (t) => {
   const one = await teamed(t);
   const { body, status } = await one.api("POST", "/agents/lead/runs", { input: { content: "Hello." } }, { "agentrun-browser-sends": "run=3" });
@@ -124,6 +304,124 @@ test("without a launch hook a lead with browser send limits starts nobody", asyn
   await one.is(body.run_id);
   assert.match(await one.call({ action: "start", agent_id: "w1", name: "a", content: "x" }, { run: body.run_id }), /holds limits a worker would not/);
   assert.ok(!(await one.store().triggers.get(startRowId(body.run_id, "a"))));
+});
+
+test("a worker ends while its lead rests for want of a computer: the lead is told of it once, with its person's next message", { timeout: 240_000 }, async (t) => {
+  const desktop = fakeDesktopProvider({ resources: { cpus: 2, memoryMb: 4096 } });
+  const computer = { kind: "desktop", provider: "e2b" };
+  const provider = await desktop.load();
+  let none = false;
+  let refused = 0;
+  const made = [];
+  const create = async (spec, context) => {
+    if (none) return (refused++, { ok: false, error: { code: "limit", message: "none free" } });
+    const got = await provider.create(spec, context);
+    made.push(context.requestId);
+    return got;
+  };
+  const one = await teamed(t, {
+    env: { E2B_API_KEY: "fake-test-key" }, agents: { lead: { computer }, w1: { computer } },
+    options: { computers: { load: async () => ({ ...provider, create }) }, runnerTiming: { computerBackoffMs: 5 } },
+  });
+  const hold = join(one.dir, "worker-goes-on");
+  await one.say(calls([["wake", { action: "set", reason: "look again", in_s: 86_400 }], team({ action: "start", agent_id: "w1", name: "a", content: calls([team({ action: "list" })], `Hold until ${hold}.`) })]));
+  const worker = await one.started("a");
+  await one.is(one.lead);
+  await until(() => made.some((request) => request.includes(worker)), 60_000, "the worker has its computer");
+  none = true;
+  writeFileSync(hold, "");
+  await one.is(worker);
+  const firings = async () => (await one.store().triggers.firings(teamWakeId(one.lead))).map(({ status, reason }) => [status, reason]);
+  await until(async () => (await one.tick(), (await firings()).some(([status]) => status === "skipped")), 60_000, "the lead rests, its news kept");
+  const rests = (await one.api("GET", `/runs/${one.lead}`)).body;
+  assert.deepEqual([rests.status, rests.pending.broke_off, refused >= 4], ["input_required", true, true]);
+  assert.deepEqual(await firings(), [["skipped", TOLD_AT_NEXT_OPENING]]);
+  const ends = async () => (await one.messages(one.lead)).filter((text) => text.includes(`Run ${worker} ended`)).length;
+  assert.equal(await ends(), 0, "not told yet");
+  none = false;
+  await one.say("How is it going?");
+  await one.is(one.lead);
+  await until(async () => (await ends()) > 0, 60_000, "the lead is told");
+  for (let n = 0; n < 3; n++) await one.tick();
+  await one.is(one.lead);
+  assert.equal(await ends(), 1);
+  assert.equal((await one.messages(one.lead)).filter((text) => text.includes("How is it going?")).length, 1);
+  assert.deepEqual(await firings(), [["sent", null]]);
+});
+
+test("a worker that has worked rests as its next computer is refused: its lead is told once that it waits, and its next message goes on", { timeout: 240_000 }, async (t) => {
+  const desktop = fakeDesktopProvider({ resources: { cpus: 2, memoryMb: 4096 } });
+  const computer = { kind: "desktop", provider: "e2b" };
+  const provider = await desktop.load();
+  let none;
+  const create = async (spec, context) => (none && context.requestId.includes(none) ? { ok: false, error: { code: "limit", message: "none free" } } : await provider.create(spec, context));
+  const one = await teamed(t, {
+    env: { E2B_API_KEY: "fake-test-key" }, agents: { lead: { computer }, w1: { computer } },
+    options: { computers: { load: async () => ({ ...provider, create }) }, runnerTiming: { computerBackoffMs: 5 } },
+  });
+  const work = calls([team({ action: "list" })]);
+  await one.say(calls([team({ action: "start", agent_id: "w1", name: "a", content: work })]));
+  const worker = await one.started("a");
+  await one.is(worker);
+  const heard = async (words) => (await one.messages(one.lead)).filter((text) => text.includes(`Run ${worker} ${words}`)).length;
+  await until(async () => (await one.tick(), (await heard("ended")) > 0), 60_000, "the lead is told of its first end");
+  await one.is(one.lead);
+  none = worker;
+  await one.say(calls([team({ action: "message", name: "a", content: `Once more. ${work}` })]));
+  await until(async () => (await one.tick(), (await heard("waits: stopped")) > 0), 90_000, "the lead is told that it waits");
+  const { status, pending } = (await one.api("GET", `/runs/${worker}`)).body;
+  assert.deepEqual([status, pending.broke_off, pending.computer_unavailable], ["input_required", true, { reason: "capacity" }]);
+  for (let n = 0; n < 3; n++) await one.tick();
+  await one.is(one.lead);
+  assert.equal(await heard("waits: stopped"), 1);
+  none = undefined;
+  await one.say(calls([team({ action: "message", name: "a", content: `And again. ${work}` })]));
+  await until(async () => (await one.tick(), (await heard("ended")) > 1), 90_000, "it went on, and ended");
+  const all = (await one.messages(worker)).join("\n");
+  assert.deepEqual(["Once more.", "And again."].map((words) => all.split(words).length - 1), [1, 1], "both of its lead's messages are told, once");
+});
+
+test("a worker's end kept while its lead rests for want of a computer is told once, also when another worker's end opens the lead", { timeout: 240_000 }, async (t) => {
+  const desktop = fakeDesktopProvider({ resources: { cpus: 2, memoryMb: 4096 } });
+  const computer = { kind: "desktop", provider: "e2b" };
+  const provider = await desktop.load();
+  let none = false;
+  let refused = 0;
+  const made = [];
+  const create = async (spec, context) => {
+    if (none) return (refused++, { ok: false, error: { code: "limit", message: "none free" } });
+    const got = await provider.create(spec, context);
+    made.push(context.requestId);
+    return got;
+  };
+  const one = await teamed(t, {
+    env: { E2B_API_KEY: "fake-test-key" }, agents: { lead: { computer }, w1: { computer } },
+    options: { computers: { load: async () => ({ ...provider, create }) }, runnerTiming: { computerBackoffMs: 5 } },
+  });
+  const hold = join(one.dir, "worker-goes-on"), holdB = join(one.dir, "b-goes-on");
+  const task = (file) => calls([team({ action: "list" })], `Hold until ${file}.`);
+  await one.say(calls([["wake", { action: "set", reason: "look again", in_s: 86_400 }], team({ action: "start", agent_id: "w1", name: "a", content: task(hold) }), team({ action: "start", agent_id: "w1", name: "b", content: task(holdB) })]));
+  const worker = await one.started("a"), b = await one.started("b");
+  await one.is(one.lead);
+  await until(() => [worker, b].every((id) => made.some((request) => request.includes(id))), 60_000, "both have their computer");
+  none = true;
+  writeFileSync(hold, "");
+  await one.is(worker);
+  const firings = async () => (await one.store().triggers.firings(teamWakeId(one.lead))).map(({ status, reason }) => [status, reason]);
+  await until(async () => (await one.tick(), (await firings()).some(([status]) => status === "skipped")), 60_000, "the lead rests, its news kept");
+  const rests = (await one.api("GET", `/runs/${one.lead}`)).body;
+  assert.deepEqual([rests.status, rests.pending.broke_off, refused >= 4], ["input_required", true, true]);
+  assert.deepEqual(await firings(), [["skipped", TOLD_AT_NEXT_OPENING]]);
+  const ends = async () => (await one.messages(one.lead)).filter((text) => text.includes(`Run ${worker} ended`)).length;
+  assert.equal(await ends(), 0, "not told yet");
+  none = false;
+  writeFileSync(holdB, "");
+  await one.is(b);
+  const endsOf = async (id) => (await one.messages(one.lead)).join("\n").split(`Run ${id} ended`).length - 1;
+  await until(async () => (await one.tick(), (await endsOf(b)) > 0), 60_000, "the lead is told of b");
+  for (let n = 0; n < 3; n++) await one.tick();
+  await one.is(one.lead);
+  assert.deepEqual([await endsOf(worker), await endsOf(b)], [1, 1]);
 });
 
 test("a lead starts a worker, is told of its end and its message by id alone, and reads both", { timeout: 240_000 }, async (t) => {
@@ -215,6 +513,32 @@ test("a worker whose turn broke off sleeps while a wake of its own is to open it
   assert.equal(await told(run), 1, "once, over a restart");
 });
 
+for (const stopped of [false, true]) test(`a lead whose turn broke off ${stopped ? "and that a person stopped then is opened by no news of its worker" : "is opened by its worker's end, once"}`, { timeout: 240_000 }, async (t) => {
+  const hold = join(await scratch(t), "gate");
+  // Every turn of this lead breaks off; it can start a worker of one name once.
+  const instructions = `${calls([team({ action: "start", agent_id: "w1", name: "a", content: "Hello." })])}\nEnd interrupted.\nEvery turn so.`;
+  const one = await teamed(t, { options: { harnessTable: fauxTable(new URL("./fixtures/faux-goes-on.mjs", import.meta.url).pathname) }, agents: {
+    other: { harness: "claude-agent", tools: ["team", "wake", "ask_person"], tool_settings: { team: { agents: ["w1"] } }, instructions },
+    w1: { harness: "claude-agent", instructions: `Wait for ${hold}` },
+  } });
+  const lead = await one.start("other");
+  await stoppedOf(one, lead);
+  assert.deepEqual(await pendingOf(one, lead), { kind: "stopped", broke_off: true });
+  const worker = await one.started("a", lead);
+  const opensBy = async () => (await one.api("GET", `/runs/${lead}`)).body.wake?.trigger_id;
+  assert.equal(await opensBy(), teamWakeId(lead), "while the worker is at work the run says what is to open it");
+  if (stopped) assert.equal((await one.api("POST", `/runs/${lead}/stop`)).body.stopped, true);
+  const told = async () => (await one.messages(lead)).filter((text) => text.includes(`Run ${worker}`)).length;
+  await writeFile(hold, "");
+  await (stopped ? stoppedOf(one, worker) : one.is(worker));
+  if (!stopped) await until(async () => (await one.tick(), (await told()) > 0), 60_000, "the lead hears of it");
+  for (let n = 0; n < 3; n++) await one.tick();
+  // The last worker is told, so the turn that broke off again waits for the person, as any run's.
+  await stoppedOf(one, lead);
+  assert.deepEqual([await told(), (await one.workers(lead)).length, await opensBy()], [stopped ? 0 : 1, 1, undefined]);
+  if (stopped) assert.deepEqual(await pendingOf(one, lead), { kind: "stopped" });
+});
+
 test("a worker whose turn broke off is cancelled as it sleeps: its lead hears that once, and not that it waits", { timeout: 240_000 }, async (t) => {
   const instructions = `${calls([["wake", { action: "set", reason: "Look again.", in_s: 36_000 }]])}\nEnd interrupted.`;
   const one = await teamed(t, { options: { harnessTable: fauxTable(new URL("./fixtures/faux-goes-on.mjs", import.meta.url).pathname) }, agents: { lead: { harness: "claude-agent" }, w2: { harness: "claude-agent", tools: ["wake"], instructions } } });
@@ -244,6 +568,22 @@ test("a worker its own wakes opened three times with no answer waits for its per
   for (let n = 0; n < 2; n++) await one.tick();
   assert.deepEqual([await told(), await ends()], [1, [true, true, true, false]]);
   assert.doesNotMatch(await one.state("a"), /^sleeps/);
+});
+
+test("a held worker's repeating wake waits for its person, and its lead hears of the worker once, however often that wake's time comes", { timeout: 280_000 }, async (t) => {
+  const instructions = `${calls([["wake", { action: "set", reason: "Look again.", in_s: 60 }]])}\nEvery turn so.\nEnd interrupted.`;
+  const one = await teamed(t, { options: { harnessTable: fauxTable(new URL("./fixtures/faux-goes-on.mjs", import.meta.url).pathname) }, agents: { lead: { harness: "claude-agent" }, w2: { harness: "claude-agent", tools: ["wake"], instructions } } });
+  const run = await one.worker("a", "Hello.", { agentId: "w2" });
+  const told = async () => (await one.messages(one.lead)).filter((text) => text.includes(`Run ${run}`)).length;
+  const ends = async () => (await runEntries(one.store(), run)).filter(({ kind }) => kind === "agentrun.end").length;
+  await until(async () => (await one.tick(), (await ends()) > 3 && (await told()) > 0), 180_000, "held, and the lead hears of it");
+  const due = one.clock.now() + 1_000;
+  await one.store().triggers.create({ id: "again", agentId: "w2", name: "again", enabled: true, source: { kind: "schedule", every_s: 60, start_at: new Date(due).toISOString() }, target: wakeTarget(run, { by: "run", reason: "Look again." }), nextAt: due, catchupWindowS: 3600 });
+  const fired = async () => (await one.store().triggers.firings("again")).map(({ status }) => status);
+  await until(async () => (await one.tick(), (await fired()).length > 2), 60_000, "its time comes three times");
+  for (let n = 0; n < 2; n++) await one.tick();
+  assert.deepEqual([[...new Set(await fired())], (await one.store().triggers.get("again")).enabled], [["due"], true], "it waits");
+  assert.deepEqual([await told(), await ends()], [1, 4]);
 });
 
 test("a worker with a model key of its own whose turn broke off is not opened by its wake, which brings none: its lead hears of the stop, once", { timeout: 240_000 }, async (t) => {
@@ -434,8 +774,7 @@ test("five open at once, twenty starts in all, and no worker past what the lead'
   assert.equal((await one.api("POST", `/runs/${other}/stop`)).status, 200);
   assert.equal((await one.store().triggers.get(startRowId(other, "z"))).disabled.reason, TEAM_STOPPED);
   // Nothing of the stopped starts runs.
-  await one.tick();
-  await sleep(2_000);
+  await looked.atRows(one.store(), (row) => row.target.team, one.tick);
   assert.equal((await one.workers()).length, 0);
   // An agent with a cap of its own gives a capped lead's start its number.
   assert.equal((await one.api("POST", "/agents", agent("w5", { tools: [], max_cost_usd: 0.4 }))).status, 201);
@@ -569,6 +908,19 @@ test("a lead's message reaches a sleeping and a working worker, and waits while 
   assert.equal((await one.call({ action: "read", name: "asker" })).question, "Which colour?");
   await one.say("blue", asker);
   await heard(asker, "asker");
+});
+
+test("a worker works on its agent's one folder as its lead does, whatever the server is set to when it starts", { timeout: 300_000 }, async (t) => {
+  for (const [first, then] of [["1", "0"], ["0", "1"]]) {
+    const one = await teamed(t, { env: { AGENTRUN_ONE_FILE_SYSTEM: first } });
+    process.env.AGENTRUN_ONE_FILE_SYSTEM = then;
+    await one.restart();
+    const on = async (run) => readLaunchBody((await one.store().runs.launch(run)).body).oneFileSystem === "agent";
+    // An agent that had a synced project once: the copies still lie in its folder, so its runs keep to their own, a worker's too.
+    mkdirSync(sourceSnapshotsFolder(join(one.dir, "agents"), "w2"), { recursive: true });
+    assert.deepEqual([await on(one.lead), await on(await one.worker("a")), await on(await one.start("other"))], [first === "1", first === "1", then === "1"]);
+    assert.equal(await on(await one.worker("synced", "Hello.", { agentId: "w2" })), false);
+  }
 });
 
 test("a person's stop of the lead ends its open workers and its waiting start, a restart too", { timeout: 300_000 }, async (t) => {
@@ -729,7 +1081,8 @@ test("a wake left between the two halves of its lead's stop opens no worker: at 
       return rows;
     } });
     assert.deepEqual(await one.call({ action: "stop", name }, { deps: { store: over(one.store(), { triggers }) } }), { stopped: name });
-    assert.equal(reads, 2);
+    // Twice for the stop itself, once for its answer: which others wait for their person.
+    assert.equal(reads, 3);
   };
   const [a, b] = [await one.worker("a"), await one.worker("b")];
   for (const run of [a, b]) await one.is(run);
@@ -956,6 +1309,40 @@ async function handedWorker(t) {
   return { ...one, run, put, hand, row, end: () => writeFileSync(go, ""), ended, read, saved };
 }
 
+test("a worker's name never holds a value its lead's run holds: refused before anything is written, and another name starts", { timeout: 240_000 }, async (t) => {
+  const one = await teamed(t);
+  const go = join(one.dir, "go");
+  const boss = await one.start("lead", `Hold second until ${go}.\n${calls([["write", { path: "first.txt", content: "x" }], ["write", { path: "second.txt", content: "x" }]])}`);
+  await until(async () => (await one.store().runs.get(boss)).state === "running", 60_000, "it works");
+  const start = (name) => one.call({ action: "start", agent_id: "w1", name, content: "Hello." }, { run: boss });
+  const before = (await one.store().triggers.all()).length;
+  await sendCommand(one.store(), boss, { kind: "steer", body: { text: "Go on." } }, { launchSealed: () => sealRunLaunch(one.sealKey, boss, { keys: { TOOL_KEY: HANDED } }) });
+  for (const name of [HANDED, `fix ${HANDED}`]) {
+    const said = await start(name);
+    assert.match(said, /not started: that name holds a value that is kept secret/);
+    assert.ok(!said.includes(HANDED), "nor is it said again");
+  }
+  assert.equal((await one.store().triggers.all()).length, before, "no start, and no wake of the team");
+  assert.deepEqual((await one.call({ action: "list" }, { run: boss })).workers, []);
+  assert.equal((await start("fix the key")).name, "fix the key");
+  writeFileSync(go, "");
+});
+
+test("a lead that was handed a browser sign-in starts a worker, by any name that does not hold it", { timeout: 120_000 }, async (t) => {
+  const one = await teamed(t);
+  const pointer = "ctx-the-lead-was-handed-1";
+  const store = one.store();
+  await saveSignIn(store, one.sealKey, { agentId: "lead", name: "site", provider: "browserbase", pointer });
+  const over = (of, own) => new Proxy(of, { get: (_, key) => own[key] ?? (typeof of[key] === "function" ? of[key].bind(of) : of[key]) });
+  const runs = over(store.runs, {
+    get: async (id) => ({ ...(await store.runs.get(id)), ...(id === one.lead ? { signInHanded: [pointerHash(pointer)] } : {}) }),
+    launchWithCensusDigest: async (id) => { const row = await store.runs.launchWithCensusDigest(id); return { ...row, body: { ...row.body, plane: { ...row.body.plane, browser: "browserbase" } } }; },
+  });
+  const start = (name) => one.call({ action: "start", agent_id: "w1", name, content: "Hello." }, { deps: { store: over(store, { runs }) } });
+  assert.match(await start(`use ${pointer}`), /not started: that name holds a value that is kept secret/);
+  assert.equal((await start("look it up")).name, "look it up");
+});
+
 test("a worker's file is read and saved cut of a key the worker was handed, while it works and once its end erased the key", { timeout: 240_000 }, async (t) => {
   const one = await handedWorker(t);
   await one.put("notes.txt", `# ñandú\nseen ${HANDED} here\n`);
@@ -1046,8 +1433,7 @@ test("a message is read at the worker's next step; one that may ask its person r
       await one.tick();
       return (await one.store().commands(run, 0)).some((row) => row.kind === "steer");
     }, 60_000, `the message to ${name} is on its way`);
-    // The runner hands it to the session within its poll.
-    await sleep(2_000);
+    await looked.atCommands(one.store(), run);
     writeFileSync(go, "");
     await one.is(run);
     await until(async () => (await one.messages(run)).some((text) => text.includes("Leave the rest.")), 60_000, `${name} read it`);
@@ -1076,7 +1462,7 @@ test("after a stop no message opens a worker again: one it had not read, one on 
   await one.store().triggers.create({ id: "trg_late", agentId: "w1", name: "late", enabled: true, source: { kind: "schedule", at: new Date(at).toISOString() }, target: { kind: "message_run", run_id: ended, input: { content: "Late." }, team: { lead: one.lead, name: "ended" } }, nextAt: at, catchupWindowS: 3600 });
   await until(async () => (await one.tick(), (await one.store().triggers.firings("trg_late"))[0]?.status === "skipped"), 60_000, "the late one is skipped");
   writeFileSync(go, "");
-  await sleep(1_000);
+  await looked.atRows(one.store(), (row) => row.target.team, one.tick);
   assert.deepEqual([(await one.store().runs.get(busy)).state, (await one.store().runs.get(ended)).state], ["stopped", "ended"]);
   assert.equal((await one.messages(ended)).length, 1);
 });
@@ -1203,7 +1589,7 @@ test("a run says how many workers it started, and a worker whose it is, on its o
   const asked = [];
   const counting = async (...args) => {
     const store = await openStore(...args);
-    for (const name of ["workersOf", "leadsOf"]) {
+    for (const name of ["workersOf", "leadsOf", "mayWait"]) {
       const read = store.triggers[name];
       store.triggers[name] = (...of) => (asked.push(name), read.apply(store.triggers, of));
     }
@@ -1224,7 +1610,7 @@ test("a run says how many workers it started, and a worker whose it is, on its o
   await one.store().triggers.create({ id: startRowId("another-run", "odd"), agentId: "w1", name: "odd", enabled: false, source: { kind: "schedule", at: "2030-01-01T00:00:00.000Z" }, target: { kind: "start_run", agent_id: "w1", input: { content: "a\u0000b\ud800c" }, team: { lead: "another-run", name: "odd" } }, nextAt: null, catchupWindowS: 3600 });
   asked.length = 0;
   const page = await listed();
-  assert.deepEqual([page.size, asked.sort()], [4, ["leadsOf", "workersOf"]], "each read once for the page");
+  assert.deepEqual([page.size, asked.sort()], [4, ["leadsOf", "mayWait", "workersOf"]], "each read once for the page");
   assert.deepEqual([one.lead, a, b, alone].map((run) => page.get(run)), [{ workers: 2 }, { lead: one.lead, name: "a" }, { lead: one.lead, name: "b" }, undefined]);
   assert.deepEqual([(await read(a)).team, (await read(b)).team], [{ lead: one.lead, name: "a" }, { lead: one.lead, name: "b" }]);
   assert.ok(!("team" in (await read(alone))));
@@ -1367,6 +1753,59 @@ test("a place given to a worker stays with its team, a worker started later too,
   assert.ok((await one.api("GET", `/runs/${later}/export`)).status >= 400);
 });
 
+/** Writes what lead `run`'s launch says it was offered, `undefined` for one from before launches said so. */
+async function offered(one, run, offers, told) {
+  const db = await raw(onPostgres ? `pg:${process.env.AGENTRUN_STORE_SCHEMA}` : join(one.dir, "agents", "store.sqlite"));
+  const { device_answers: _, device_answers_told: _told, ...body } = JSON.parse((await db.get("SELECT body FROM run_launch WHERE run_id = ?", run)).body);
+  await db.run("UPDATE run_launch SET body = ? WHERE run_id = ?", JSON.stringify({ ...body, ...(offers ? { device_answers: offers } : {}), ...(told ? { device_answers_told: told } : {}) }), run);
+  await db.close();
+}
+
+test("a worker is offered nothing that stays with a run unless its lead was, and nothing of it where its lead's launch does not say", { timeout: 240_000 }, async (t) => {
+  const one = await teamed(t, { options: { deviceAnswers: "location,contact,confirm" } });
+  const offers = async (run) => (await one.store().runs.launch(run)).body.device_answers;
+  await offered(one, one.lead, ["location", "confirm"]);
+  assert.deepEqual(await offers(await one.worker("some", "Hello.", { agentId: "w2" })), ["location", "confirm"]);
+  await offered(one, one.lead, undefined);
+  assert.deepEqual(await offers(await one.worker("none", "Hello.", { agentId: "w3" })), ["confirm"]);
+});
+
+test("a worker whose own files end with it asks with the word on files where its lead's may stay, for the lead reads what it answers", { timeout: 240_000 }, async (t) => {
+  const one = await teamed(t, { options: { deviceAnswers: "location,contact,confirm" } });
+  await offered(one, one.lead, ["confirm"], ["location"]);
+  const { device_answers, device_answers_told } = (await one.store().runs.launch(await one.worker("told", "Hello.", { agentId: "w2" }))).body;
+  assert.deepEqual([device_answers, device_answers_told], [["confirm"], ["location"]]);
+});
+
+test("a lead offered nothing that stays with it is not moved to a computer that outlasts it once a worker was given a place; one whose team holds nothing moves", { timeout: 240_000 }, async (t) => {
+  const one = await teamed(t, { options: { deviceAnswers: "location,confirm" } });
+  const free = await one.start("lead");
+  await one.is(free);
+  const asks = await one.worker("asks", `Tag a.\n${calls([["ask_person", { questions: [{ question: "Where are you?", wants: "location" }] }]])}`, { agentId: "w2" });
+  await one.is(asks, "input_required");
+  const { pending } = (await one.api("GET", `/runs/${asks}`)).body;
+  assert.equal((await one.api("POST", `/runs/${asks}/messages`, { answers: [{ question: 0, given: { latitude: 52.52, longitude: 13.38, accuracy_m: 1000, at: "2026-12-28T14:03:00Z" } }], question_asked_at: pending.asked_at })).status, 202);
+  await one.is(asks);
+  // As a lead started while the server offered no place has it: its workers were offered one after the setting changed.
+  for (const run of [one.lead, free]) await offered(one, run, ["confirm"]);
+  // Given in the worker's question, by somebody who was not told of files: it counts at the claim of any other member too.
+  assert.deepEqual(await Promise.all([one.lead, asks, free].map((run) => givenUntold(one.store(), run))), [true, true, false]);
+  const { deps, entry, revision } = agentOf({ computer: box });
+  const next = agentOf({ computer: { ...box, volumes: { "/data": "shared" } } }, "r2").revision;
+  const move = async (id, to = next) => {
+    const [row, { body }] = [await one.store().runs.get(id), await one.store().runs.launch(id)];
+    const moved = await revisionMoveOf(deps, entry, row, readLaunchBody(body), revision, { revision: to, version: 2 }, { asked: "r2", content: "Go on.", keys: [], ownModelKey: false, holds: () => holdsPlace(one.store(), id) });
+    return (afterTurn = `${row.epoch}.${row.endedAt}`) => moved.relaunch(body, { messageId: "m", afterTurn, at: Date.now() }).device_answers;
+  };
+  await assert.rejects(move(one.lead), (error) => error.code === "not_continuable" && /keeps files after a run/.test(error.message));
+  const moved = await move(free);
+  assert.deepEqual(moved(), ["confirm"], "what it may ask for is as it was");
+  // A turn since that was read may have given a worker one.
+  assert.throws(() => moved("9999.1"), TurnSince);
+  // To a computer that ends with the run it moves whatever its team holds.
+  assert.deepEqual((await move(one.lead, agentOf({ computer: box, instructions: "Ask again." }, "r2").revision))("9999.1"), ["confirm"]);
+});
+
 test("a worker is never offered a place shared while it works, and takes none", { timeout: 240_000 }, async (t) => {
   const one = await teamed(t, { options: { deviceAnswers: "location", liveLocation: "1" } });
   const asks = await one.worker("asks", `Tag a.\n${calls([["ask_person", { questions: [{ question: "Where are you?", wants: "location", live: true }] }]])}`, { agentId: "w2" });
@@ -1377,7 +1816,8 @@ test("a worker is never offered a place shared while it works, and takes none", 
   const given = { latitude: 52.52, longitude: 13.38, accuracy_m: 1000, at: "2026-12-28T14:03:00Z" };
   const answer = (more) => one.api("POST", `/runs/${asks}/messages`, { answers: [{ question: 0, given: { ...given, ...more } }], question_asked_at: pending.asked_at });
   const refused = await answer({ live: true });
-  assert.deepEqual([refused.status, refused.body.error?.fields?.[0]?.field], [422, "answers[0].given.live"], JSON.stringify(refused.body));
+  // Its question is one for a single place, for that is all it was offered.
+  assert.deepEqual([refused.status, refused.body.error?.fields?.[0]?.field], [422, "answers[0].given"], JSON.stringify(refused.body));
   assert.equal((await answer({})).status, 202);
   await one.is(asks);
   assert.equal((await one.store().settings.all({ prefix: "run_live_" })).length, 0);

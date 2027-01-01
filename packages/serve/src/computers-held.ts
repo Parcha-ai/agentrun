@@ -483,19 +483,7 @@ function hardware(gpu: GpuSpec | undefined, size: Json | null) {
  *  calls run as that user, and /etc is root's. */
 export const SIZE_FILE = `${WORK}/.agentrun/size`;
 
-/** A held computer's size (sizeJson's, or a run's label of it) as the env its commands get (computers_exec, and a
- *  call's exec.run and process.start, computer-exec.ts sizedCall):
- *  AGENTRUN_CPUS, AGENTRUN_MEMORY_MB (its memory_gb in MiB, rounded up, as a run's create asks for it), AGENTRUN_DISK_GB
- *  and AGENTRUN_SIZE (its name), each where the size says it; none for none known. */
-export function sizeEnv(size: Json | null): Record<string, string> {
-  if (!isObject(size)) return {};
-  const env: Record<string, string> = {};
-  if (typeof size.cpus === "number") env.AGENTRUN_CPUS = String(size.cpus);
-  if (typeof size.memory_gb === "number") env.AGENTRUN_MEMORY_MB = String(Math.ceil(size.memory_gb * 1024));
-  if (typeof size.disk_gb === "number") env.AGENTRUN_DISK_GB = String(size.disk_gb);
-  if (typeof size.name === "string") env.AGENTRUN_SIZE = size.name;
-  return env;
-}
+export { sizeEnv } from "./computer-size.js";
 
 /** Writes computer `run`'s size (its label's, sizedOf) to SIZE_FILE on it, through its call route as the owner's call
  *  (files.write, the directories made, 0644): SIZE_FILE once written, null where no size is known or the computer
@@ -1489,8 +1477,9 @@ const ENDED_BY: Readonly<Record<string, string>> = { release: "release", cancel:
 const isEnded = (run: RunRead): boolean => isTerminalStatus(run.status) || run.computer?.held?.state === "released";
 
 /** When computer `run` is let go if nothing else lets it go first: its hold's until (when no call comes for its minutes),
- *  or its cap's time (capAtOf) where that is sooner. Null once it was let go. */
-function untilOf(run: RunRead): string | null {
+ *  or its cap's time (capAtOf) where that is sooner. Null once it was let go. The held computer's answers and its run's
+ *  record (computer-held-routes.ts runComputerRead) both name it. */
+export function untilOf(run: RunRead): string | null {
   const held = run.computer?.held?.until;
   const cap = capAtOf(run.labels);
   if (isEnded(run) || held === undefined) return held ?? null;

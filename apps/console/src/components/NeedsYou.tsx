@@ -1,11 +1,18 @@
 import { CircleAlert, CircleDollarSign, MessageCircleQuestion, Moon } from "lucide-react";
 import { type FormEvent, useRef, useState } from "react";
+import { agentHash } from "@/components/AgentPage";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/field";
 import { ClientError } from "@/lib/client";
-import type { RunView } from "@/lib/runState";
+import { agentArchived, type RunView } from "@/lib/runState";
 import { cn } from "@/lib/utils";
-import type { BudgetPending, RaiseAnswer, TimelineRow } from "@/lib/v2";
+import type { BudgetPending, RaiseAnswer, Run, TimelineRow } from "@/lib/v2";
+
+/** The server takes no message for an archived run until it is unarchived (409 not_continuable). */
+export function archiveWords(run: Run, purpose: "write" | "answer") {
+  if (!agentArchived(run)) return purpose === "answer" ? "It is archived. Unarchive it to answer." : "It is archived and takes no message.";
+  return <>Its agent is archived. <a className="underline underline-offset-2" href={agentHash(run.agent_id)}>Unarchive the agent</a>{purpose === "answer" ? " to answer." : " to write to it."}</>;
+}
 
 /** A cap in dollars as the server words it: two decimals, or as many as it takes (up to eight) to show it whole. */
 export function capWords(usd: number): string {
@@ -14,19 +21,29 @@ export function capWords(usd: number): string {
   return `$${usd.toFixed(8)}`;
 }
 
+/** A pause at what this turn may cost (the message's `max_turn_cost_usd`), not at the run's cap: its figures are the
+ *  turn's, a message goes on from it, and a raise starts from the run's cap, never from these. */
+export const atTurnFigure = (pending: Pick<BudgetPending, "limit"> | null | undefined): boolean => pending?.limit === "turn";
+
 /** "Paused at its $X spend cap", or without the figure when the run's `pending` names none (a server that sends only its
  *  kind: the console reads what is there, never a field it lacks). */
-export const pausedWords = (pending: BudgetPending): string =>
-  `Paused at its ${typeof pending.cap_usd === "number" && Number.isFinite(pending.cap_usd) ? `${capWords(pending.cap_usd)} ` : ""}spend cap`;
+export const pausedWords = (pending: BudgetPending): string => {
+  const usd = typeof pending.cap_usd === "number" && Number.isFinite(pending.cap_usd) ? capWords(pending.cap_usd) : null;
+  if (atTurnFigure(pending)) return `Paused at ${usd === null ? "what" : `the ${usd}`} this turn may cost`;
+  return `Paused at its ${usd === null ? "" : `${usd} `}spend cap`;
+};
 
 /** A run paused at its spend cap: why, in the cap's own words. It takes no message (409 budget_reached) until its cap is
- *  raised, so it offers no answer. */
-export function BudgetPaused({ pending }: { pending: BudgetPending }) {
+ *  raised, so it offers no answer. One paused at what its turn may cost goes on with its next message. */
+export function BudgetPaused({ pending, unwritable }: { pending: BudgetPending; unwritable: boolean }) {
+  const turn = atTurnFigure(pending);
   return (
-    <section className="border border-warning/50 bg-warning/5 p-4" aria-label="Paused at its spend cap">
+    <section className="border border-warning/50 bg-warning/5 p-4" aria-label={turn ? "Paused at what this turn may cost" : "Paused at its spend cap"}>
       <p className="caps flex items-center gap-2 text-label text-warning-text"><CircleDollarSign className="size-3.5" aria-hidden /> {pausedWords(pending)}</p>
-      {typeof pending.said === "string" && <p className="mt-2 text-prose leading-relaxed">{pending.said}</p>}
-      <p className="mt-1 text-body text-muted-foreground">It waits for its cap to be raised; a message can't go on until then.</p>
+      {(!turn || !unwritable) && <>
+        {typeof pending.said === "string" && <p className="mt-2 text-prose leading-relaxed">{pending.said}</p>}
+        <p className="mt-1 text-body text-muted-foreground">{turn ? "It waits for your next message, which goes on." : "It waits for its cap to be raised; a message can't go on until then."}</p>
+      </>}
     </section>
   );
 }
@@ -34,11 +51,11 @@ export function BudgetPaused({ pending }: { pending: BudgetPending }) {
 /** The server's suggested new cap for a run paused at its cap (`pending.suggested_cap_usd`), shown as served: the
  *  console computes none, and with none served (a pause that names no `spent_usd` names no raise either) the raise
  *  starts empty. */
-export const suggestedCap = (pending: Pick<BudgetPending, "suggested_cap_usd"> | null | undefined): number | null =>
-  typeof pending?.suggested_cap_usd === "number" && Number.isFinite(pending.suggested_cap_usd) ? pending.suggested_cap_usd : null;
+export const suggestedCap = (pending: Pick<BudgetPending, "suggested_cap_usd" | "limit"> | null | undefined): number | null =>
+  !atTurnFigure(pending) && typeof pending?.suggested_cap_usd === "number" && Number.isFinite(pending.suggested_cap_usd) ? pending.suggested_cap_usd : null;
 /** The least cap that sends the refused request (`pending.least_cap_usd`), as served; none for a pause that names no least. */
-export const leastCap = (pending: Pick<BudgetPending, "least_cap_usd"> | null | undefined): number | null =>
-  typeof pending?.least_cap_usd === "number" && Number.isFinite(pending.least_cap_usd) ? pending.least_cap_usd : null;
+export const leastCap = (pending: Pick<BudgetPending, "least_cap_usd" | "limit"> | null | undefined): number | null =>
+  !atTurnFigure(pending) && typeof pending?.least_cap_usd === "number" && Number.isFinite(pending.least_cap_usd) ? pending.least_cap_usd : null;
 
 /** Why a raise was not taken, in words: the server's own for a 422 (what it wants of the cap), an ended run and a run
  *  it no longer has in the console's, anything else by its message. */
@@ -108,13 +125,14 @@ export function RaiseCap({ cap, suggested, least = null, paused, onRaise }: { ca
 }
 
 /** What a run shows above the composer while no turn is under way: the agent's question, or why it needs somebody or
- *  rests (`why`: lib/runState stateWords). */
-export function NeedsYou({ waiting, state, why }: { waiting: Pick<TimelineRow, "text" | "summary"> | null; state: Pick<RunView, "label" | "tone" | "cause">; why: string | null }) {
+ *  rests (`why`: lib/runState stateWords). `unwritable`: the page offers no box to write to it in.
+ *  `archived` keeps the question visible without highlighting it as actionable. */
+export function NeedsYou({ waiting, state, why, unwritable = false, archived = false }: { archived?: boolean; waiting: Pick<TimelineRow, "text" | "summary"> | null; state: Pick<RunView, "label" | "tone" | "cause">; why: string | null; unwritable?: boolean }) {
   if (waiting) {
     const question = (waiting.text ?? waiting.summary ?? "").replace(/^Waiting for you:\s*/, "");
     return (
-      <section className="border border-warning/50 bg-warning/5 p-4" aria-label="The agent asks">
-        <p className="caps flex items-center gap-2 text-label text-warning-text"><MessageCircleQuestion className="size-3.5" aria-hidden /> Needs you</p>
+      <section className={cn("border p-4", !archived && "border-warning/50 bg-warning/5")} aria-label="The agent asks">
+        <p className={cn("caps flex items-center gap-2 text-label", archived ? "text-muted-foreground" : "text-warning-text")}><MessageCircleQuestion className="size-3.5" aria-hidden /> Needs you</p>
         <p className="mt-2 whitespace-pre-line text-prose leading-relaxed">{question}</p>
       </section>
     );
@@ -123,7 +141,7 @@ export function NeedsYou({ waiting, state, why }: { waiting: Pick<TimelineRow, "
   return (
     <section className={cn("border p-4", red ? "border-destructive/50" : needs ? "border-warning/50 bg-warning/5" : "border-border-strong/60")} aria-label={state.label}>
       <p className={cn("caps flex items-center gap-2 text-label", red ? "text-destructive-text" : needs ? "text-warning-text" : "text-muted-foreground")}><Icon className="size-3.5" aria-hidden /> {state.label}</p>
-      <p className={cn("mt-2 break-words text-lead", !needs && "text-muted-foreground")}>{why ?? "It waits for you."}{state.cause === "broke_off" && <span className="text-muted-foreground"> Send a message to go on.</span>}</p>
+      <p className={cn("mt-2 break-words text-lead", !needs && "text-muted-foreground")}>{why ?? "It waits for you."}{state.cause === "broke_off" && !unwritable && <span className="text-muted-foreground"> Send a message to go on.</span>}</p>
     </section>
   );
 }

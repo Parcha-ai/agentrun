@@ -56,8 +56,8 @@ export type AgentFactoryBoardProps = {
 };
 
 const LANES: { id: FactoryCard["lane"]; label: string; note: string; tone: ChipTone }[] = [
-  { id: "waiting", label: "Waiting", note: "Queued or waiting for a prerequisite.", tone: "plain" },
-  { id: "working", label: "Working", note: "Reported as executing.", tone: "active" },
+  { id: "waiting", label: "Resting", note: "Its turn is over, or it goes on by itself later.", tone: "plain" },
+  { id: "working", label: "Working", note: "At work, or about to start.", tone: "active" },
   { id: "attention", label: "Needs you", note: "A decision or approval is needed.", tone: "warning" },
   { id: "unknown", label: "Unknown", note: "Current activity is unavailable.", tone: "muted" },
 ];
@@ -355,7 +355,7 @@ function SessionRow({ card, group, link }: { card: FactoryCard; group: Group; li
   // A child whose parent is a row of this same state sits under it, set in; one whose parent is elsewhere is a row like
   // any other. Either way it names its parent.
   const nested = card.parentLabel !== undefined && group.cards.some((each) => each.id === card.runId && each.parentLabel === undefined);
-  // The group says the state: the source's own word for it follows only when it says more ("Queued", "Resting").
+  // The group says the state: the source's own word for it follows only when it says more ("Reported active").
   const said = card.stateLabel.toLowerCase() !== group.label.toLowerCase();
   const activity = validTime(card.activityAt) ? <time dateTime={card.activityAt}>{when(card.activityAt)}</time> : null;
   const repository = card.githubLinks.length > 0 ? <GithubLinks links={card.githubLinks} /> : card.repo;

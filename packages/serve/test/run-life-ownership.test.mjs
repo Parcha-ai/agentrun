@@ -1,6 +1,7 @@
 // A claim changes ownership under the lock that picked the run. A release
 // gives it back under the same fence as any other write by that owner.
 import assert from "node:assert/strict";
+import { diskRead } from "./run-life-disk.mjs";
 import { createHash } from "node:crypto";
 import { test } from "node:test";
 import { DAEMON_VERSION } from "@parcha/agentrun-computer";
@@ -77,24 +78,34 @@ async function record(dialect, last = { state: "parked", wakeAt: T0 + 42 }) {
 // Captured before extracting the writes, and again with the wait for a runner of this build (its clause, and its row's
 // delete at a claim) and for one of another daemon (its clause). The claim now also asks that a runner of another build
 // holding a drain hand-back has no drain mark for its incarnation, and takes a released run whose stop or cancel waits beside
-// a message tried before (its clause), and leaves a run opened again to the runner that keeps its computer (its clause).
+// a message tried before, or while the run waits for its last computer (its clause), and leaves a run opened again to the runner that keeps its computer (its clause).
+// A claim also checks for a numeric max_turn_cost_usd on a message that answers nothing. Such a delivery can
+// wake a run paused at its turn limit. The wakes flag still applies.
 // It reads the run's labels in the same SELECT. A release that parks the run ends a place shared with it: one UPDATE of
-// settings, right after the move of the epoch and under the same row lock. Include SQL whitespace, locks, parameters in
+// settings, right after the move of the epoch and under the same row lock. A release settles the drain its runner's close
+// wrote: one that names a cut writes over it, any other clears it. Include SQL whitespace, locks, parameters in
 // bind order, fence expectations and transaction options.
 for (const [dialect, expected] of [
-  [SQLITE, "a37e59463b2044a727e4ac1b60d0039bbff7f052dd1e40e0a48cd91a9cdc35dd"],
-  [postgresDialect("ownership"), "bbb1d41659760cf4ec4947e35e67212b49117f6fed3ad1a6d04273cc454c0acd"],
+  [SQLITE, "023d313680051e297f534667bafa52d78cdc99e52b5d81e98f6ed306bbbf7b8b"],
+  [postgresDialect("ownership"), "f0415fc2ef1bf73e589ba5f041563d4e502c99fe822c107beff28cf3842156a0"],
 ]) {
   test(`${dialect.name} claim and release keep the recorded locks, SQL and binds`, async () => {
     const calls = await record(dialect);
-    assert.equal(digest(calls), expected, JSON.stringify(calls, null, 2));
+    const reads = calls.flatMap(([, sql], i) => typeof sql === "string" && sql.startsWith(selection) ? [i + 1] : []);
+    assert.deepEqual(reads.map(i => calls[i]), [
+      ["all", ...diskRead(dialect, runId)],
+      ["all", ...diskRead(dialect, runId, "run-2")],
+    ]);
+    const before = calls.filter((_, i) => !reads.includes(i));
+    assert.equal(digest(before), expected, JSON.stringify(calls, null, 2));
   });
 
   test(`${dialect.name}: a release that parks ends a shared place, one statement, nothing else`, async () => {
     const calls = await record(dialect);
     const ends = ["run", ...endsLive("run-2", "other")];
     const at = calls.findIndex(([, sql]) => sql === ends[1]);
-    assert.deepEqual(calls.slice(at), [ends, ["commit"]], "in the park's own transaction, its last write");
+    const drained = ["run", "UPDATE run_attempts SET cut = NULL WHERE run_id = ? AND epoch = ? AND cut = 'drain'", "run-2", 7];
+    assert.deepEqual(calls.slice(at), [ends, drained, ["commit"]], "in the park's own transaction, beside the attempt it settles");
     assert.match(calls[at - 1][1].sql, /^UPDATE runs SET epoch = epoch \+ 1/, "right after the move of the epoch");
     // The claims and the release for another try before it write no settings, nor does a release that parks nothing or says
     // that the sharing goes on.

@@ -30,8 +30,8 @@ export const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
  *  runCap's options), until the run is not running or `ms` passes. `asked`: each request the cap judged, with its answer;
  *  `sent`: each body the provider got. */
 export async function capRun(t, options) {
-  strictOptions("capRun", options, ["script", "runCap", "cap", "specOf", "during", "journalOf", "endOfRun", "storesOf", "ms"]);
-  const { script, runCap, cap: parkCap, specOf, during, journalOf, endOfRun, storesOf, ms = 20_000 } = options;
+  strictOptions("capRun", options, ["script", "runCap", "cap", "specOf", "during", "journalOf", "endOfRun", "storesOf", "redact", "ms"]);
+  const { script, runCap, cap: parkCap, specOf, during, journalOf, endOfRun, storesOf, redact, ms = 20_000 } = options;
   const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "agentrun-adapter-cap-"));
   let server;
   let store;
@@ -65,7 +65,7 @@ export async function capRun(t, options) {
   }), { restartLimit: MAX_RESTARTS });
   // `journalOf(journal)`: the claim's journal as the loop sees it (a test's commit hook), else the store's own.
   const createLoop = (deps) => loop({ ...deps, ...(journalOf ? { journal: (claim) => journalOf(deps.journal(claim)) } : {}) });
-  runner = startRunner({ store, createLoop, name: "runner-a", ...STEADY });
+  runner = startRunner({ store, createLoop, name: "runner-a", ...(redact ? { redact } : {}), ...STEADY });
   // `during(server)`: what a test does while the run runs (a person's stop once a request is out), awaited before the read.
   const acting = during ? during(server) : undefined;
   acting?.catch(() => undefined);
@@ -85,15 +85,16 @@ export async function capRun(t, options) {
 export const specCap = (capUsd) => ({ capUsd, park: (refusal) => cap.parkOf(refusal, capUsd) });
 
 /** The data of each root entry of `kind` in run-1's journal, read under a reader's claim at the run's epoch; with no
- *  `kind`, every root entry whole (for the run's Timeline). */
-export async function rootEntries(store, kind) {
+ *  `kind`, every root entry whole (for the run's Timeline). `key`: those of that session's conversation instead. */
+export async function rootEntries(store, kind, key) {
   const { BACKGROUND_CONTEXT: ctx } = await import("@earendil-works/chord/context");
   const { createModels } = await import("@earendil-works/pi-ai/models");
   const { createRegistry, Harness } = await import("@earendil-works/pi-durable");
   const row = await store.runs.get("run-1");
   const harness = await Harness.open(store.journal({ runId: "run-1", runner: "test-reader", epoch: row.epoch, until: 0, from: row.state }), { models: createModels(), registry: createRegistry(), onReport: () => {} }, ctx);
   try {
-    const root = await harness.root(ctx);
+    let root = await harness.root(ctx);
+    if (key !== undefined) root = await harness.conversation((await root.entries({ order: "ascending" }, 500, undefined, ctx)).items.findLast((e) => e.kind === "agentrun.session.key" && e.data.key === key).data.conversation, ctx);
     const out = [];
     for (let cursor; ; ) {
       const page = await root.entries({ order: "ascending" }, 500, cursor, ctx);

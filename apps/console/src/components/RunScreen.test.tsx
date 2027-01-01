@@ -1,6 +1,7 @@
 import { act, createElement } from "react";
 import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { turnPause } from "@/fixtures/turnPause";
 import { RunDetail } from "./RunDetail";
 import { keptUntilOf, useRunScreen, type ScreenView } from "./RunScreen";
 import { messageFeatures, runFixture } from "@/fixtures";
@@ -494,6 +495,18 @@ describe("the Screen tab for every kind, and the agent's ask", () => {
     expect(p.panel()!.textContent).toContain("Waiting for the desktop. Its screen shows here once it is up.");
   });
 
+  it.each([
+    ["turn", "Waiting for your next message."],
+    ["run", "Waiting for you to raise the spend cap."],
+  ] as const)("says why a desktop waits at the %s limit and until when it is kept", async (limit, words) => {
+    const timestamp = "2026-11-05T09:10:00Z";
+    const at = new Date("2026-11-05T09:20:00Z").toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+    const rows = [{ kind: "phase", summary: "The desktop is kept for 10 minutes while you decide.", timestamp }] as TimelineRow[];
+    const run = { ...desktop, status: "input_required", state: "waiting", pending: limit === "turn" ? { ...turnPause, at: timestamp } : { kind: "budget", limit, at: timestamp, said: "Not sent." } } as Run;
+    const p = await screen(async () => ({ state: "none", kind: "desktop", hold: "agent", session: "closed" }), run, { tab: "screen", rows });
+    expect(p.panel()!.textContent).toContain(`${words} The desktop is kept until ${at}.`);
+  });
+
   it("a desktop kept at the run's park says what the run waits for and until when (its park's row's time and minutes), never released or ended; past that time, that it wasn't kept", async () => {
     const PARKED = "2026-11-05T09:10:00Z";
     const UNTIL = "2026-11-05T09:20:00Z";
@@ -601,10 +614,10 @@ describe("the Screen tab for every kind, and the agent's ask", () => {
     const phone = { ...working, status: "queued", computer: { kind: "phone", provider: "phone-harness", state: "starting" } } as Run;
     const p = await screen(async () => ({ state: "none", kind: "phone", hold: "agent", session: "opening" }), phone, { tab: "screen" });
     expect(p.panel()!.textContent).toContain("Waiting for the phone. Its screen shows here once it is up.");
-    // The run's badge says the phone is starting, never that the run is queued.
+    // The run's header says that it hasn't begun, never that it waits for a place: its phone may be starting.
     const badge = p.host.querySelector("header")!.textContent ?? "";
-    expect(badge).toContain("Starting");
-    expect(badge).not.toContain("Queued");
+    expect(badge).toContain("It hasn't begun yet.");
+    expect(badge).not.toContain("Waits for a free place");
   });
 
   it("a live phone's frame fits the page's visible height below it, so the whole phone shows without scrolling; on a short page it keeps a usable size", async () => {

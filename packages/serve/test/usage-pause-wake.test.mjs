@@ -9,7 +9,7 @@ import { after, describe, test } from "node:test";
 import { closeOpenSessions } from "./conformance-pi-adapter.mjs";
 import { recordKept } from "./fixtures/record-kept.mjs";
 import { model, PROGRAMS, RUN, SECOND, until, WORDS } from "./message-programs.mjs";
-import { release, stores } from "./runner-support.mjs";
+import { release, runsOfLoops, stores } from "./runner-support.mjs";
 import { linkHarnesses } from "./support.mjs";
 
 const { startRunner } = await import("../dist/runner/runner.js");
@@ -52,13 +52,19 @@ async function woken(t, harness, { at = "start", lost = false, second = false, f
   const opened = await stores({ runners: 2, t });
   const { server } = opened;
   const runners = [];
+  const runs = runsOfLoops();
+  // Before the clean-up, so that it closes first: a killed runner's run ends once the request it waits on is gone.
+  const llm = await model(t, [...(at === "start" ? [] : at === "round" || at === "raised" ? ["read"] : [undefined]), lost === "middle" ? "silent" : fails ? "fail" : undefined]);
   t.after(async () => {
     for (const runner of runners) await runner.close().catch(() => {});
-    await release(opened);
-    rmSync(dir, { recursive: true, force: true });
+    try {
+      await runs.ended();
+    } finally {
+      await release(opened);
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
   const program = PROGRAMS[harness];
-  const llm = await model(t, [...(at === "start" ? [] : at === "round" || at === "raised" ? ["read"] : [undefined]), lost === "middle" ? "silent" : fails ? "fail" : undefined]);
   if (harness !== "pi") await linkHarnesses(dir);
   await server.settings.put("approvers", { approvers: true });
   await server.agents.create({ id: "agent-2", name: "Agent" }, { id: "rev-2", kind: "agentic", body: { instructions: "Answer briefly.", harness, tools: ["read"] } });
@@ -98,7 +104,7 @@ async function woken(t, harness, { at = "start", lost = false, second = false, f
       };
       return made;
     };
-    runners.push(startRunner({ store, name: `runner-${n}`, leaseMs: LEASE_MS, renewEveryMs: 1_000, stopMarginMs: 2_000, createLoop }));
+    runners.push(startRunner({ store, name: `runner-${n}`, leaseMs: LEASE_MS, renewEveryMs: 1_000, stopMarginMs: 2_000, createLoop: runs.of(createLoop) }));
   };
   /** The woken turn's request is on the record with no booking yet, its message taken, and the second message with the runner. */
   const underWay = async () => {

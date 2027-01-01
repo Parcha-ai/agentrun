@@ -843,6 +843,163 @@ for (const ends of ['stopped', 'closed']) test(`a message that comes while the t
   assert.equal(saw.at(-1).split('and this?').length - 1, 1, `the model has the message, once: ${JSON.stringify(saw)}`);
 });
 
+for (const act of ['stopCalls', 'settleOpenTurn', 'stopUnread']) for (const by of ['steer', 'send']) for (const first of ['the stop', 'the message']) {
+  // A steer there before the settle belongs to the turn it settles, and is dropped with it.
+  if (act === 'settleOpenTurn' && by === 'steer' && first === 'the message') continue;
+  test(`${act} and a message (${by}) together after a stop, ${first} first: the message has its turn, once`, { timeout: 30_000 }, async (t) => {
+    const spec = { key: 'step:both', label: 'both', system: [], tools: [], context: 'fresh' };
+    const store = memorySessionStore();
+    const inner = await store.open(spec.key);
+    // A slow store, so that each is in the middle of its write when the other comes.
+    let ms = 0;
+    const writer = { key: inner.key, sync: () => inner.sync(), read: () => inner.read(), append: async (records) => {
+      if (ms) await new Promise((resolve) => setTimeout(resolve, ms));
+      return inner.append(records);
+    } };
+    const { session: a, model } = await lookedUp(t, spec, store, writer);
+    await a.interrupt();
+    assert.equal((await a.turnEnd()).status, 'interrupted');
+    ms = 3;
+    const both = [() => a[act](act === 'stopUnread' ? ['none'] : { stopped: true }), () => (by === 'steer' ? a.steer('and now?', 'second') : a.send('and now?'))];
+    await Promise.all((first === 'the stop' ? both : both.reverse()).map((one) => one()));
+    // A steer starts nothing in a turn a stop left open: the host goes on with it.
+    if (a.state === 'open_turn') await a.recover();
+    assert.equal((await a.turnEnd()).status, 'completed');
+    await a.close();
+    assert.equal(seenBy(model).filter((text) => text.includes('and now?')).length, 1);
+  });
+}
+
+// The turn it starts may wait for its person (an approval): what comes up behind the message is not held up until it ends.
+for (const act of ['recover', 'stopCalls', 'settleOpenTurn', 'stopUnread']) test(`${act} right behind a message that starts the turn returns while that turn is at work`, { timeout: 60_000 }, async (t) => {
+  const { session, lookup } = await atWork(t);
+  await session.interrupt();
+  assert.equal((await session.turnEnd()).status, 'interrupted');
+  const sent = session.send('and now?');
+  await session[act](act === 'stopUnread' ? ['none'] : {});
+  await sent;
+  while (lookup.runs < 2) await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.equal(session.state, 'idle', 'the turn is not open: it runs');
+  await session.interrupt();
+  assert.equal((await session.turnEnd()).status, 'interrupted', 'it was at work until now');
+  assert.equal(lookup.runs, 2, 'one turn for the message');
+});
+
+test('a stop while a second message waits for the turn: the turn ends at once, and the message is the next one', { timeout: 60_000 }, async (t) => {
+  const { session, lookup } = await atWork(t);
+  const second = session.send('and now?');
+  await session.interrupt();
+  await second;
+  while (lookup.runs < 2) await new Promise((resolve) => setTimeout(resolve, 10));
+});
+
+/** A session whose first turn is at work, its one call answered. */
+async function lookedUp(t, spec, store, writer) {
+  const { adapter: codex, provider: model } = adapter(['idle after lookup']);
+  const { promise: looked, resolve: ended } = Promise.withResolvers();
+  const lookup = { name: 'lookup', description: 'Look a thing up.', inputSchema: { type: 'object', properties: {} }, replay: 'safe', call: async () => ({ text: 'found' }) };
+  const session = await codex.open({ ...spec, tools: [lookup] }, { store, writer, models: MODELS, signal: new AbortController().signal, onEvent: (e) => { if (e.type === 'tool_end') ended(); } });
+  t.after(() => session.close());
+  await session.send('go');
+  await looked;
+  return { session, model };
+}
+
+/** A session whose turn stands at a call that ends only when it is stopped, as every later turn of it does. */
+async function atWork(t) {
+  const store = memorySessionStore();
+  const { adapter: codex } = adapter(['call lookup {}', 'call lookup {}', 'call lookup {}']);
+  const lookup = { runs: 0 };
+  const { promise: looked, resolve: looking } = Promise.withResolvers();
+  const tool = { name: 'lookup', description: 'Look a thing up.', inputSchema: { type: 'object', properties: {} }, replay: 'safe', call: (_args, { signal }) =>
+    ((lookup.runs += 1), looking(), new Promise((_, reject) => signal.addEventListener('abort', () => reject(new Error('cut off')), { once: true }))) };
+  const session = await codex.open({ key: 'step:behind', label: 'behind', system: [], tools: [tool], context: 'fresh' }, { store, writer: await store.open('step:behind'), models: MODELS, signal: new AbortController().signal, onEvent: () => {} });
+  t.after(() => session.close());
+  await session.send('go');
+  await looked;
+  return { session, lookup };
+}
+
+for (const settle of ['first', 'second']) test(`a message sent into a turn that is stopped before Codex has it, the settle asked ${settle}: no turn begins by itself, and the turn that goes on has it once`, { timeout: 30_000 }, async (t) => {
+  const spec = { key: 'step:into-stopped', label: 'stopped', system: [], tools: [], context: 'fresh' };
+  const store = memorySessionStore();
+  // The message's own write is held until the turn is over and, `first`, its settle asked for.
+  const { writer, reached, release } = holdingWriter(await store.open(spec.key), (r) => r.kind === 'kernel.submission' && r.data?.id === 'said-1');
+  const { session: a, model } = await lookedUp(t, spec, store, writer);
+  const steered = a.steer('and this?', 'said-1');
+  await reached;
+  await a.interrupt();
+  const settled = settle === 'first' ? a.stopCalls() : undefined;
+  release();
+  await steered;
+  await (settled ?? a.stopCalls());
+  const before = model.seen.length;
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  assert.equal(model.seen.length, before, 'no turn began by itself');
+  assert.equal((await a.turnEnd()).status, 'interrupted');
+  await a.send('and now?');
+  assert.equal((await a.turnEnd()).status, 'completed');
+  await a.close();
+  assert.equal(seenBy(model).at(-1).split('and this?').length - 1, 1);
+});
+
+const TOLD = '(The message above was stopped before any work on it began.)';
+const TOLD_WORK = '(The person stopped the work above here.)';
+
+/** The person's messages and the notes in the last request of a session that was sent `turns`, in order. By how it begins,
+ *  a message is stopped by the person ("stop") or cut by its host ("pause") with nothing of the model's behind it, or its
+ *  turn fails ("fail"): "after a step" once a call of it has its result, "in a step" while the call runs. Of a pair, the
+ *  second goes into the first's turn. */
+async function askedAtLast(t, turns) {
+  const requests = [];
+  const said = (input) => input.filter((item) => item.role === 'user').map((item) => item.content.map((part) => part.text).join(''));
+  const fetch = async (_url, { body, signal }) => {
+    const { input } = JSON.parse(body);
+    const now = said(input);
+    requests.push(now);
+    const steps = now.at(-1).endsWith('a step') && input.at(-1).type !== 'function_call_output';
+    if (/^(stop|pause)/.test(now.at(-1)) && !steps) return new Promise((_, reject) => signal.addEventListener('abort', () => reject(signal.reason), { once: true }));
+    if (now.at(-1).startsWith('fail')) return new Response('{"error":{"message":"no"}}', { status: 400, headers: { 'content-type': 'application/json' } });
+    if (now.at(-1).startsWith('slow')) await new Promise((resolve) => setTimeout(resolve, 500));
+    const events = [steps ? { type: 'response.output_item.done', item: { type: 'function_call', name: 'step', arguments: '{}', call_id: `call_${requests.length}` } } : { type: 'response.output_text.delta', delta: 'Done.' }, { type: 'response.completed', response: { usage: { input_tokens: 12, output_tokens: 3 } } }];
+    return new Response(`${events.map((e) => `data: ${JSON.stringify(e)}\n\n`).join('')}data: [DONE]\n\n`, { status: 200, headers: { 'content-type': 'text/event-stream' } });
+  };
+  const { adapter: codex } = adapter([], { fetch, standInEnv: { FAKE_CODEX_MODEL: 'responses', FAKE_CODEX_CUT: 'drop' } });
+  let stepping = 0;
+  const step = { name: 'step', description: 'One step.', inputSchema: { type: 'object', properties: {} }, replay: 'safe', call: async (_args, { signal }) => {
+    stepping += 1;
+    if (requests.at(-1).at(-1).includes('in a step')) await new Promise((_, reject) => signal.addEventListener('abort', () => reject(signal.reason), { once: true }));
+    return { text: 'stepped' };
+  } };
+  const store = memorySessionStore();
+  const session = await codex.open({ key: 'step:told', label: 'told', system: [], tools: [step], context: 'fresh' }, { store, writer: await store.open('step:told'), models: MODELS, signal: new AbortController().signal, onEvent: () => {} });
+  t.after(() => session.close());
+  for (const [words, into] of turns.map((turn) => [turn].flat())) {
+    const [before, steps] = [requests.length + (words.endsWith('after a step') ? 1 : 0), stepping];
+    await session.send(words);
+    while (requests.length <= before || (words.endsWith('in a step') && stepping === steps)) await new Promise((resolve) => setTimeout(resolve, 20));
+    if (into) await session.steer(into, 'said-into');
+    if (/^(stop|pause)/.test(words)) await session.interrupt();
+    assert.equal((await session.turnEnd()).status, { stop: 'interrupted', pause: 'interrupted', fail: 'failed' }[words.split(' ')[0]] ?? 'completed');
+    if (session.state === 'open_turn') await session.settleOpenTurn(words.startsWith('stop') ? { stopped: true } : {});
+  }
+  return requests.at(-1);
+}
+
+for (const [name, turns, asked] of [
+  ['once, where it stands', ['stop one', 'two', 'three'], ['stop one', TOLD, 'two', 'three']],
+  ['two of them, each once', ['stop one', 'stop two', 'three'], ['stop one', TOLD, 'stop two', TOLD, 'three']],
+  ['it alone, behind one whose turn failed and one its host cut', ['fail one', 'pause two', 'stop three', 'four'], ['fail one', 'pause two', 'stop three', TOLD, 'four']],
+  ['not one its host cut', ['pause one', 'two'], ['pause one', 'two']],
+  ['between two steps, once', ['stop after a step', 'two', 'three'], ['stop after a step', TOLD_WORK, 'two', 'three']],
+  ['in a step, by the step alone', ['stop in a step', 'two'], ['stop in a step', 'two']],
+  ['not between two steps by its host', ['pause after a step', 'two'], ['pause after a step', 'two']],
+  ['not one that a message sent into its turn follows', [['slow one', 'and this'], 'two'], ['slow one', 'and this', 'two']],
+]) test(`a message a person stopped is told as stopped: ${name}`, { timeout: 60_000 }, async (t) => {
+  const last = await askedAtLast(t, turns);
+  assert.deepEqual(last.map((words) => words.replace(/<\/?system-reminder>/g, '')), asked);
+});
+
 test('a message sent again after settling the stopped turn reaches the model once', { timeout: 30_000 }, async (t) => {
   const spec = { key: 'step:while-stopping-settled', label: 'stopping', system: [], tools: [], context: 'fresh' };
   const store = memorySessionStore();

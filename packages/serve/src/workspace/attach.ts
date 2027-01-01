@@ -76,6 +76,7 @@ import { logLine } from "../print.js";
 import { stderrLog } from "./computer-intervals.js";
 import { readUntil } from "../paid-calls.js";
 import { relativeSegments } from "./paths.js";
+import type { RunPlaces } from "./run-places.js";
 import {
   abortError, type Entry, EXEC_OUTPUT_MAX, type ExecOptions, type ExecResult, type GrepOptions, type GrepResult, READ_MAX, type Stat,
   type Workspace, WorkspaceError, type WorkspaceErrorCode,
@@ -91,7 +92,7 @@ export const MOUNT_AT: typeof WORKSPACE = "/workspace";
  *  as one, under the epoch. `readBackOf` may answer as a promise: a run's own process (run-child.ts) hands its check to
  *  the runner's Workspace across the run channel, where a function is a handle whose call is answered later.
  *  `behind`: a synced folder's, told of each command answered early. */
-export type MountCheck = { readonly readBackOf: (spec: MountSpec, epoch?: number) => MountReadBack | Promise<MountReadBack>; readonly epoch?: number; readonly sync?: true; readonly behind?: Behind };
+export type MountCheck = { readonly readBackOf: (spec: MountSpec, epoch?: number) => MountReadBack | Promise<MountReadBack>; readonly epoch?: number; readonly sync?: true; readonly packed?: true; readonly behind?: Behind };
 
 /** Told of each command answered before its end and the sync after it were seen: `wait` settles once both were, or once
  *  they are given up, and never fails. The run's end and park wait for it (synced-folder.ts earlyAnswers). */
@@ -217,8 +218,10 @@ const RUNNERS_LOG: { readonly runId?: string; readonly log: (line: string) => vo
  * says that the folder is a copy the run syncs once more before its end or park is written: `copied.behind` is told of
  * that wait before the answer goes out. `root`: the absolute folder in the computer the paths are
  * under, MOUNT_AT unless given; `logs`: the one a background process's log is under, `root` unless given.
+ * `around`: the computer mounts more than this folder, which is then `places.run`; the rest is the Workspace's `around`.
+ * `durable`: a write there is, once the computer answered it. Otherwise the computer syncs the file itself.
  */
-export function attachedWorkspace(base: Pick<Workspace, "grep" | "mountSpec">, computer: Pick<AttachableComputer, "id" | "client">, options: { readonly root?: string; readonly logs?: string; readonly synced?: (path: string, only?: "file") => Promise<boolean>; readonly copied?: { readonly runId?: string; readonly log: (line: string) => void; readonly behind?: Behind }; readonly late?: { readonly runId?: string; readonly log: (line: string) => void } } = {}): Workspace {
+export function attachedWorkspace(base: Pick<Workspace, "grep" | "mountSpec">, computer: Pick<AttachableComputer, "id" | "client">, options: { readonly root?: string; readonly logs?: string; readonly around?: { readonly places: RunPlaces; readonly durable: boolean }; readonly synced?: (path: string, only?: "file") => Promise<boolean>; readonly copied?: { readonly runId?: string; readonly log: (line: string) => void; readonly behind?: Behind }; readonly late?: { readonly runId?: string; readonly log: (line: string) => void } } = {}): Workspace {
   const call = <M extends DaemonMethod>(method: M, params: DaemonMethods[M]["params"], options?: LandedOptions): Promise<Result<DaemonMethods[M]["result"]>> => (options === undefined ? computer.client.call(method, params) : computer.client.call(method, params, options));
   /** What the computer's list says of process `id`: whether it ended, whether it ran for less than `ms` by the
    *  computer's own clock, and how it ended. No answer within LIST_MS, or a list without it: neither, and why is not read. */
@@ -231,7 +234,9 @@ export function attachedWorkspace(base: Pick<Workspace, "grep" | "mountSpec">, c
     if (one === undefined || one.endedAt === null) return { ended: false, within: false };
     return { ended: true, within: one.endedAt - one.startedAt < ms, exitCode: one.exitCode, signal: one.signal };
   };
-  const { copied, late = copied ?? RUNNERS_LOG, root = MOUNT_AT } = options;
+  const { copied, late = copied ?? RUNNERS_LOG, root = options.around?.places.run ?? MOUNT_AT } = options;
+  const { around } = options;
+  const beside = (at: string): Workspace => attachedWorkspace({ mountSpec: () => base.mountSpec(), grep: async () => { throw new WorkspaceError("REFUSED", "this server searches the run's own folder alone: search the rest with bash (grep or rg)"); } }, computer, { root: at, logs: root, late, synced: async () => around!.durable });
   /** `call`, for a step that may still wait once what it is part of was answered (`unread`, aborted then). */
   const callUntil = (unread: AbortSignal): typeof call => (method, params, asked) => readUntil(unread, () => call(method, params, asked));
   /** `call`, for a step whose failure is dropped. */
@@ -729,6 +734,8 @@ export function attachedWorkspace(base: Pick<Workspace, "grep" | "mountSpec">, c
       if (unsaved !== undefined) throw failureOf(unsaved, rel, seen ? ran : undefined);
       return ran;
     },
+
+    ...(around ? { around: { root: beside(around.places.root), cwd: beside(around.places.cwd) } } : {}),
 
     mountSpec: () => base.mountSpec(),
 

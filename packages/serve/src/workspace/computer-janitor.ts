@@ -8,18 +8,15 @@
 // - one whose agentrun.run.server label is this server's id and whose agentrun.run and agentrun.run.start labels name a run
 //   in this server's store and its start (or, where the provider keeps only a hash, agentrun.run.hash is the hash of one
 //   of them with this server's id and its start, runHashOf): a vendor account or a Docker host shared with another
-//   server lists that server's computers too, of runs whose ids may be this store's, and they are left to it; so is one
-//   with no server or start label (made before computers carried them), and one of an earlier run this store removed
-//   and made again under its id (another start), whose claims never hold it. The one exception, so that none is left
-//   with no janitor at all: a run's computer, of whichever server or none, whose deadline is readable and has passed by
-//   more than the clocks' skew (DEADLINE_SKEW_MS, 15 minutes), is ended (no run uses it any more: its own server's
-//   janitor would end it the same). The deadline was set by its own server's clock: within the skew a claim there may
-//   hold it still;
+//   server lists that server's computers too, of runs whose ids may be this store's, and they are left to it whatever
+//   their deadline: only that server knows whether a run still holds one, or its files are still to be saved. So is one
+//   with no server label (made before computers carried them), and one whose hash is of no run here. Those past their
+//   deadline are counted in the log (sayNoServer, sayLeft), and a person ends them;
+// - one that names this server and a run this store no longer has, or made again under its id (another start), whose
+//   claims never hold it: once its deadline is readable and has passed by more than the clocks' skew (DEADLINE_SKEW_MS);
 // - never one a claim of this store holds, at the computer's own epoch: whether a claim holds the run now is the store's
 //   to say (runs.heldAt), by its own clock, never this process's. A claim that ran out holds nothing, so a run a crashed
-//   runner left parked under its name still has its computer swept at the deadline. Another server's claims are not
-//   this store's to read: its computer, held or not, is ended by the exception above, once its deadline and the skew
-//   have passed;
+//   runner left parked under its name still has its computer swept at the deadline;
 // - past its deadline, by the computer package's sweep (janitor.ts): the deadline label, or over the provider's cap; or
 //   its run is over (final in the store), whatever its deadline: the run's end lets go of every claim's computer
 //   (run-end-computers.ts), and this is for one a server that stopped before then left.
@@ -49,9 +46,10 @@
 // An agent's own computer (a persistent setting, agent-computer.ts) is this server's when its owner names this server's
 // id, never by its run: it goes only when its agent no longer wants it (ownerGoneOf: gone, archived, or no longer
 // persistent on that provider), never by a deadline. Without the store's settings and agents, none is this server's.
+import timers from "node:timers/promises";
 import { createHash } from "node:crypto";
-// Without the store's settings this server has no id, so no run's computer is this server's either: only the exception's.
-import { type ComputerInfo, type ComputerProvider, DEADLINE_LABEL, epochOf, fail, ok, OWNER_LABEL, ownerOf, RUN_HASH_LABEL, RUN_LABEL, RUN_START_LABEL, type Result, runHashOf, RUN_SERVER_LABEL, sweep, type Swept } from "@parcha/agentrun-computer";
+// Without the store's settings this server has no id, so no run's computer is this server's either, and none is ended.
+import { type ComputerInfo, type ComputerProvider, DEADLINE_LABEL, epochOf, fail, ok, OWNER_LABEL, ownerOf, RUN_HASH_LABEL, RUN_LABEL, RUN_ROLE_LABEL, RUN_START_LABEL, type Result, runHashOf, RUN_SERVER_LABEL, sweep, type Swept } from "@parcha/agentrun-computer";
 import { ARCHIL_S3_URLS, archilBoxRegion, archilRegionsEnabled, checkDeletedDisk, loadArchilSettings, providerSettingsNow, UNUSED_DISK_PREFIX, unusedDiskOf, withArchilRegion } from "../archil-settings.js";
 import { KEY_TABLE, type KeyTable, type ProviderSettings, providerOptions } from "../computer-keys.js";
 import { envValue } from "../key-meta.js";
@@ -62,9 +60,9 @@ import type { keeperImporter } from "../store/lease-import.js";
 import { agentLease, deleteUnderHold, ownerGoneOf, SERVER_ID_KEY, serverIdOf, wantsOn } from "./agent-computer.js";
 import { deleteDisk } from "./archil-disks.js";
 import { archilAccount, archilKeyEnv, regionalArchilKey, withArchilKey } from "./archil-key.js";
-import { archilHasExec, removeRunMountTokens } from "./archil-mount-credential.js";
+import { archilHasExec, listTokenUsers, removeRunMountTokens } from "./archil-mount-credential.js";
 import type { ComputerDeps } from "./computer-deps.js";
-import { endingKeptMachine, finishedKept, type Kept, KEPT_DELETE_MS, keptForRaise, keptKeyOf, type KeptHolder, type KeptMountRevoke, keptOf, type KeptSweep, sweepKept } from "./computer-kept.js";
+import { endingKeptMachine, finishedKept, type Kept, KEPT_DELETE_MS, keptPastEnd, keptKeyOf, type KeptHolder, type KeptMountRevoke, keptOf, type KeptSweep, sweepKept } from "./computer-kept.js";
 import { MOUNT_TTL_MS } from "./archil-claim.js";
 import { sweepOffload } from "./offload-computer.js";
 import { storeLedger } from "./computer-ledger.js";
@@ -72,19 +70,21 @@ import { type MountRevokeStart, sweepMountRevokes } from "./mount-revoke-left.js
 import { providerKeys } from "./resolve-computer.js";
 import { intervalWrites } from "./computer-intervals.js";
 import { redactedProviderText } from "./provider-error-words.js";
+import { type KeptSaveDeps, startKeptSaves } from "./kept-save.js";
+import { runFolderStore } from "./server-run-workspace.js";
+import { launchValuesOf } from "../launch-values.js";
 import { releaseBoundMs } from "../runner/loop-contract.js";
+import { heldRedactorOf, runnerSecrets } from "../runner/redact.js";
+import { storeSecrets } from "../runner/store-secrets.js";
 
 /** How often the janitor sweeps after its first sweep at the runner's start. */
 export const JANITOR_EVERY_MS = 10 * 60_000;
 /**
- * How far past its deadline another server's run computer, or one with no server label, must be before this server's
- * janitor ends it (pastDeadline): 15 minutes. Its deadline label was written by its own server's clock and is read here
- * by this one, and a claim of its own server may hold it until that server's clock reaches the deadline, so a clock
- * running ahead here would end a held computer early. 15 minutes is three times Kerberos' default clock tolerance (5
- * minutes), and above the 10 minutes of skew the red-team case drove; a host off by more than that is off NTP and fails
- * other checks too. The cost: a computer whose own server is gone runs up to 15 minutes more past its deadline before
- * another server ends it, beside the up to JANITOR_EVERY_MS (10 minutes) between sweeps. This server's own computers are
- * held to their deadline alone, read by its own clock.
+ * How far past its deadline a run's computer must be before this server ends one of its own whose run it no longer has,
+ * or counts one it leaves (pastRunDeadline): 15 minutes. The deadline label may have been written by another machine's
+ * clock and is read here by this one. 15 minutes is three times Kerberos' default clock tolerance (5 minutes); a host off
+ * by more than that is off NTP and fails other checks too. This server's computers of runs it has are held to their
+ * deadline alone.
  */
 export const DEADLINE_SKEW_MS = 15 * 60_000;
 /** The longest close() waits for a sweep it cut: a vendor call that ignores the cut is left to finish on its own. */
@@ -104,7 +104,7 @@ const UNUSED_DISK_TTL_MS = 7 * 24 * 60 * 60_000;
 export interface JanitorDeps {
   /** The store: whose runs a computer's run label names, and the phone provider's ledger; with `settings` and `agents`,
    *  this server's id and its agents, whose own computers it then sweeps by their owner. */
-  readonly store: Pick<Store, "runs" | "computerLedger"> & Partial<Pick<Store, "settings" | "agents" | "computerIntervals" | "runners">> & {
+  readonly store: Pick<Store, "runs" | "computerLedger"> & Partial<Pick<Store, "settings" | "agents" | "computerIntervals" | "runners" | "sealedSecrets">> & {
     /** The store's sealed keys: the saved Archil account key the kept pass removes a mount credential with
      *  (archil-key.ts), and the store's clock (Store.sealedKeys.clock), by which the kept pass judges each kept row's
      *  `until`, the clock it was stamped on (computer-kept.ts Kept.until), never this process's. */
@@ -121,7 +121,7 @@ export interface JanitorDeps {
   readonly self?: KeptHolder;
   /** The run's computers as the runner composed them (computer-deps.ts computerDepsFrom): the registry, the provider
    *  makers and the key reader. */
-  readonly computers: Pick<ComputerDeps, "kinds" | "providers" | "keyOf"> & { readonly settings?: ProviderSettings; readonly keyTable?: KeyTable };
+  readonly computers: Pick<ComputerDeps, "kinds" | "providers" | "keyOf" | "keepsUnsaved"> & { readonly settings?: ProviderSettings; readonly keyTable?: KeyTable };
   /** The runs' environment: under --faux (AGENTRUN_SERVE_FAUX) the janitor never starts. */
   readonly env: NodeJS.ProcessEnv;
   /** Where a sweep's outcome and a provider's failure are said. */
@@ -160,7 +160,7 @@ async function runOf(store: JanitorDeps["store"], labels: ComputerInfo["labels"]
   const hash = labels[RUN_HASH_LABEL];
   if (labels[RUN_SERVER_LABEL] === undefined && hash === undefined) return undefined;
   const ours = await readOurs();
-  if (ours === undefined) return undefined;
+  if (!ours || (labels[RUN_SERVER_LABEL] !== undefined && labels[RUN_SERVER_LABEL] !== ours.serverId)) return undefined;
   let id: string | undefined;
   let start: string | undefined;
   if (typeof named === "string" && named !== "") {
@@ -183,9 +183,8 @@ type RunScope = { readonly serverId: string; readonly byHash: RunsByHash };
 type Ours = () => Promise<RunScope | undefined>;
 
 /** Whether a listed computer is a run's computer (its run label, or its hash), whose deadline is readable and passed by
- *  more than the clocks' skew (DEADLINE_SKEW_MS) at `at`: the one rule a run's computer of another server (or of no
- *  server label) is ended by, so a claim of its own server, whose clock may be behind this one, still holds it. A
- *  computer of no run is never ended so. */
+ *  more than the clocks' skew (DEADLINE_SKEW_MS) at `at`: what one of a run this store no longer has is ended by, and
+ *  what one that is left to somebody else is counted by. A computer of no run is neither. */
 const pastRunDeadline = (labels: ComputerInfo["labels"], deadline: number, at: number): boolean => {
   const named = labels[RUN_LABEL];
   const hash = labels[RUN_HASH_LABEL];
@@ -193,15 +192,20 @@ const pastRunDeadline = (labels: ComputerInfo["labels"], deadline: number, at: n
   return Number.isFinite(deadline) && deadline + DEADLINE_SKEW_MS <= at;
 };
 
+/** Why a run's computer past its deadline is left: its labels name another server, or only a hash of no run here. */
+type Left = "other_server" | "no_run_known";
+const isLeft = (mine: boolean | "over" | Left): mine is Left => mine === "other_server" || mine === "no_run_known";
+
 /** Whether a listed computer is this server's and no claim holds it: its run (by its label beside this server's, or its
  *  hash with this server's id) is in this store, and no claim holds the run now (by the store's clock), or one holds it
  *  at a later epoch than the computer's. "over" for one of these whose run is over (final in the store): no claim of the
- *  run will use it again. A run's computer that is not so (another server's, one with no server label, or one whose run
- *  is no longer in this store) is ended only once its deadline, readable, and the clocks' skew have passed by `at`
- *  (pastRunDeadline). An agent's own computer
+ *  run will use it again. One that names this server and a run no longer in this store is ended only once its deadline,
+ *  readable, and the clocks' skew have passed by `at` (pastRunDeadline). Past that, one of another server's
+ *  ("other_server"), or one whose hash is of no run here ("no_run_known"), is left all the same, and told apart so that
+ *  it is counted; one with no server label is counted by sayNoServer. An agent's own computer
  *  (owned, or an owner label, readable or not) is this server's when its owner names `serverId`, whatever its run: the
  *  sweep's ownerGone then decides. */
-async function sweepable(store: JanitorDeps["store"], info: ComputerInfo, ours: Ours, serverId: string | undefined, at: number): Promise<boolean | "over"> {
+async function sweepable(store: JanitorDeps["store"], info: ComputerInfo, ours: Ours, serverId: string | undefined, at: number): Promise<boolean | "over" | Left> {
   const { labels } = info;
   const label = ownerOf(labels);
   const owner = info.owner ?? (label.ok ? label.value : undefined);
@@ -209,7 +213,12 @@ async function sweepable(store: JanitorDeps["store"], info: ComputerInfo, ours: 
   const run = await runOf(store, labels, ours);
   // Not a run of this server's here: another server's computer, or one with no server label, or of a run gone since
   // (made again under its id or not).
-  if (!run) return pastRunDeadline(labels, info.deadline instanceof Date ? info.deadline.getTime() : Number.NaN, at);
+  if (!run) {
+    if (!pastRunDeadline(labels, info.deadline instanceof Date ? info.deadline.getTime() : Number.NaN, at)) return false;
+    const server = labels[RUN_SERVER_LABEL];
+    if (server === undefined) return labels[RUN_LABEL] ? false : "no_run_known";
+    return server === (await ours())?.serverId || "other_server";
+  }
   const held = await store.runs.heldAt(run.id);
   // A claim holds its own epoch's computer; one of an older epoch is a lost claim's (releaseOlder's too).
   const epoch = epochOf(labels);
@@ -332,13 +341,20 @@ function sayNoServer(id: string, region: string | undefined, listed: readonly Co
   log(logLine("computers_without_server", { provider: id, ...(region ? { region } : {}), computers: found.length, past_deadline: past }));
 }
 
-/** `provider` as the sweep sees it: its list cut to this server's computers that no claim holds (and any run's computer
- *  past its deadline, sweepable), and its leftovers pass (where it has one) cut to this server's (leftoverMine).
+/** One line a sweep for the runs' computers past their deadline and the clocks' skew that it left (Left), so that a
+ *  person learns of those whose own server is gone. Nothing when there is none. */
+function sayLeft(id: string, region: string | undefined, left: readonly Left[], log: (line: string) => void): void {
+  if (left.length === 0) return;
+  const of = (why: Left) => left.filter((one) => one === why).length;
+  log(logLine("computers_left", { provider: id, ...(region ? { region } : {}), other_server: of("other_server"), no_run_known: of("no_run_known") }));
+}
+
+/** `provider` as the sweep sees it: its list cut to this server's computers that no claim holds (sweepable), and its leftovers pass (where it has one) cut to this server's (leftoverMine).
  *  A computer of a run that is over is listed past its deadline (the run's end is its deadline), so the sweep ends it
  *  now: a server that stopped before its run's end let go of an earlier claim's computer (run-end-computers.ts) leaves
  *  it for this sweep, never for its day-long deadline. Each call goes to the provider itself, so its own state is used
  *  as it is. */
-function thisServers(provider: ComputerProvider, store: JanitorDeps["store"], ours: Ours, ownerServer: string | undefined, at: number, ended: (id: string) => Promise<void>, keeps: KeptMarks | undefined, terminalRecovery: boolean, scopedList?: RecoveryList, bulkList?: RecoveryList, sayListed?: (listed: readonly ComputerInfo[]) => void) {
+function thisServers(provider: ComputerProvider, store: JanitorDeps["store"], ours: Ours, ownerServer: string | undefined, at: number, ended: (id: string) => Promise<void>, keeps: KeptMarks | undefined, terminalRecovery: boolean, scopedList?: RecoveryList, bulkList?: RecoveryList, sayListed?: (listed: readonly ComputerInfo[]) => void, tellLeft?: (left: readonly Left[]) => void) {
   // The agents' own computers the list kept, by id: their delete goes under the agent's hold (deleteUnderHold), which
   // also clears the agent's record of it, so its view no longer shows it deleting.
   const ownedBy = new Map<string, string>();
@@ -374,11 +390,14 @@ function thisServers(provider: ComputerProvider, store: JanitorDeps["store"], ou
   /** Whether `info` is the machine a stop at the run's cap left for its raise, its keep's time still ahead. */
   const forRaise = async (info: ComputerInfo, run: RunRow): Promise<boolean> => {
     if (!settings) return false;
-    const row = keptOf(await settings.get(keptKeyOf(run.id)).catch(() => undefined));
-    if (!row || row.ending || row.ended || row.id !== info.ref.id || !(await keptForRaise(settings, run, run.id, row))) return false;
-    return (await store.sealedKeys.clock()) < row.until;
+    const row = keptOf(await settings.get(keptKeyOf(run.id)));
+    if (!row || row.id !== info.ref.id) return false;
+    if (row.commands && !row.ended) return true; // Only the kept pass recovers a lost watch.
+    const now = await store.sealedKeys.clock();
+    return (await keptPastEnd(settings, run, run.id, row, now)).until > now;
   };
   const recoverTerminal = terminalRecovery ? async (info: ComputerInfo): Promise<boolean> => {
+    if (info.labels[RUN_ROLE_LABEL] === "keep") return false;
     if (scopedList && candidates.size > 0) return false;
     const owner = ownerOf(info.labels);
     const epoch = epochOf(info.labels);
@@ -448,18 +467,22 @@ function thisServers(provider: ComputerProvider, store: JanitorDeps["store"], ou
       // The vendor sweep checks its listed machines through recoverTerminal, never through the expiry rules.
       if (!listed.ok || terminalRecovery) return listed;
       const kept: ComputerInfo[] = [];
+      const left: Left[] = [];
       for (const info of listed.value) {
+        if (info.labels[RUN_ROLE_LABEL] === "keep") continue;
         const mine = await sweepable(store, info, ours, ownerServer, at);
-        if (!mine) continue;
+        if (isLeft(mine)) left.push(mine);
+        if (!mine || isLeft(mine)) continue;
         // Its run's kept row, read before any delete: whether it keeps this machine.
         const run = (keeps || mine === "over") && await runOf(store, info.labels, ours);
-        if (run && mine === "over" && (await forRaise(info, run))) continue;
+        if (run && (await forRaise(info, run))) continue;
         if (run) await rememberKept(info, run);
         const label = ownerOf(info.labels);
         const owner = info.owner ?? (label.ok ? label.value : undefined);
         if (owner !== undefined) ownedBy.set(info.ref.id, owner.agent);
         kept.push(mine === "over" ? { ...info, deadline: new Date(at - 1) } : info);
       }
+      if (!context?.signal?.aborted) tellLeft?.(left);
       return ok(kept);
     },
   };
@@ -536,7 +559,7 @@ export async function sweepServerComputers(deps: Pick<JanitorDeps, "store" | "co
   // A kept machine on Archil this sweep deletes has its park's mount credential removed before its row is marked ended,
   // its ttl judged on the store's clock, as the kept pass judges it. Without the runs' environment, its row is left
   // ending for the kept pass.
-  const revokeMount = settings && deps.env ? keptMountRevoke({ settings, sealedKeys: store.sealedKeys, env: deps.env, sealKey: deps.sealKey, ...(deps.mountControl ? { mountControl: deps.mountControl } : {}) }, () => store.sealedKeys.clock(), secrets) : undefined;
+  const revokeMount = settings && deps.env ? keptMountRevoke({ verify: deps.computers.keepsUnsaved, settings, sealedKeys: store.sealedKeys, env: deps.env, sealKey: deps.sealKey, ...(deps.mountControl ? { mountControl: deps.mountControl } : {}) }, () => store.sealedKeys.clock(), secrets) : undefined;
   let identity: Promise<string> | undefined;
   const serverId = () => settings?.putIfAbsent ? (identity ??= serverIdOf({ settings })) : undefined;
   const ownerServer = agents ? await serverId() : undefined;
@@ -563,7 +586,7 @@ export async function sweepServerComputers(deps: Pick<JanitorDeps, "store" | "co
     const { log } = deps;
     const region = account && !account.byDefault ? account.region : undefined;
     const sayListed = log && ((listed: readonly ComputerInfo[]) => sayNoServer(id, region, listed, at, log));
-    const { scoped, recoverTerminal } = thisServers(provider, store, ours, ownerServer, at, (machine) => writes.ended(id, machine), keeps, terminalRecovery, scopedList, bulkList, sayListed);
+    const { scoped, recoverTerminal } = thisServers(provider, store, ours, ownerServer, at, (machine) => writes.ended(id, machine), keeps, terminalRecovery, scopedList, bulkList, sayListed, log && ((left) => sayLeft(id, region, left, log)));
     const ms = scopedList ? Math.min(deps.providerMs ?? SCOPED_PROVIDER_MS, SCOPED_PROVIDER_MS) : deps.providerMs ?? JANITOR_PROVIDER_MS;
     const swept = await bounded(ms, signal, (cut) => sweep(scoped, { now: new Date(at), signal: cut, ...(ownerGone ? { ownerGone } : {}), ...(recoverTerminal ? { recoverTerminal } : {}) }));
     out.push({ provider: id, ...(region ? { region } : {}), swept, ...(terminalRecovery ? { terminalRecovery: true } : {}) });
@@ -629,6 +652,7 @@ export async function sweepServerComputers(deps: Pick<JanitorDeps, "store" | "co
  *  minted before the park, so it has ended at its ttl. `signal` cuts its calls to Archil (the janitor's bound passed).
  *  Throws where the remove failed, or this server's Archil settings are gone. */
 export function keptMountRevoke(deps: {
+  readonly verify?: boolean | undefined;
   readonly settings: NonNullable<JanitorDeps["store"]["settings"]>;
   readonly sealedKeys: Pick<Store["sealedKeys"], "get">;
   readonly env: NodeJS.ProcessEnv;
@@ -639,6 +663,7 @@ export function keptMountRevoke(deps: {
   return async (runId, kept, signal) => {
     const { disk } = kept;
     if (disk === undefined) {
+      if ("commands" in kept && kept.commands) throw new Error("The mounted computer has no recorded disk.");
       deps.log?.(`the computer janitor removed no mount credential of run ${runId}: its kept computer held the run's folder on Archil, but its row names no disk, so the credential lapses at its ttl`);
       return;
     }
@@ -649,10 +674,46 @@ export function keptMountRevoke(deps: {
       defaults: archil, store: deps, env: deps.env, sealKey: deps.sealKey, ...(deps.mountControl ? { control: deps.mountControl } : {}),
     });
     secrets?.add(account.control.key());
-    await removeRunMountTokens({ ...account.control, disk }, runId, kept.epoch, signal ? { signal } : {});
+    const options = { ...account.control, disk }, context = signal ? { signal } : {};
+    const removed = await removeRunMountTokens(options, runId, kept.epoch, context);
+    const listed = async () => (await listTokenUsers(options, context)).some(user => removed.includes(user.identifier));
+    if ((deps.verify || ("commands" in kept && kept.commands)) && removed.length && await listed()) {
+      await timers.setTimeout(3000, undefined, context);
+      if (await listed()) throw new Error("The disk still lists the removed mount credential.");
+    }
   };
 }
 
+/** The provider a kept row names, made with this server's keys; undefined where this server can't make it. */
+export const keptProviders = (deps: Pick<JanitorDeps, "computers" | "env" | "sealKey"> & { readonly store: Pick<Store, "computerLedger" | "sealedKeys"> & Partial<Pick<Store, "settings">> }, secrets?: Set<string>) =>
+  async (id: string, region?: string): Promise<ComputerProvider | undefined> => {
+    const { computers, store } = deps;
+    const make = Object.hasOwn(computers.providers, id) ? computers.providers[id] : undefined;
+    if (!make || !computers.kinds.PROVIDERS.some((entry) => entry.id === id)) return undefined;
+    const options = await cleanupProviderOptions(id, region, deps, key => secrets?.add(key));
+    return options.ok ? make(options.options, { ledger: storeLedger(store.computerLedger, id) }) : undefined;
+  };
+
+function keptSaveDeps(deps: JanitorDeps): KeptSaveDeps | undefined {
+  const { store, env, sealKey, log } = deps;
+  const { settings } = store;
+  if (!settings) return undefined;
+  const secrets = new Set<string>();
+  const said = (line: string): void => log(redactedProviderText(line, [...secrets]));
+  const writes = intervalWrites(store, said, deps.now);
+  return {
+    store: store as KeptSaveDeps["store"], log: said, providerOf: keptProviders(deps, secrets),
+    folderOf: (run) => runFolderStore({ ...store, settings }, run, { sealKey, env, log: said }),
+    redactFor: async (runId, sealed) => {
+      const handed = launchValuesOf(sealKey, runId, sealed);
+      if (handed === "unreadable" || !store.sealedSecrets) return undefined;
+      return heldRedactorOf(runnerSecrets(env), [...(await storeSecrets({ sealedSecrets: store.sealedSecrets }, sealKey)), ...handed]);
+    },
+    revokeMount: keptMountRevoke({ verify: deps.computers.keepsUnsaved, settings, sealedKeys: store.sealedKeys, env, sealKey, ...(deps.mountControl ? { mountControl: deps.mountControl } : {}), log: said }, () => store.sealedKeys.clock(), secrets),
+    deleted: (provider, id) => writes.ended(provider, id),
+    ...(deps.self ? { self: deps.self } : {}),
+  };
+}
 /** The pass over the desktops and phones kept at a run's park (computer-kept.ts sweepKept): one past its time, or whose
  *  run ended, is ended through its provider, made with this server's keys, whatever its lifetime (a vendor's own end is
  *  hours away); one pinned to another runner still there (the store's runners) is left to that runner. One that held the
@@ -676,15 +737,10 @@ export async function sweepKeptComputers(deps: Pick<JanitorDeps, "computers" | "
   } catch (error) {
     return { ended: [], failed: [`the store's clock could not be read, so no kept computer's time could be judged this pass: ${error instanceof Error ? error.message : String(error)}`] };
   }
-  const revokeMount = keptMountRevoke({ settings, sealedKeys: store.sealedKeys, env: deps.env, sealKey: deps.sealKey, ...(deps.mountControl ? { mountControl: deps.mountControl } : {}), ...(deps.log ? { log: deps.log } : {}) }, async () => now, secrets);
-  const providerOf = async (id: string, region?: string): Promise<ComputerProvider | undefined> => {
-    const make = Object.hasOwn(computers.providers, id) ? computers.providers[id] : undefined;
-    if (!make || !computers.kinds.PROVIDERS.some((entry) => entry.id === id)) return undefined;
-    const options = await cleanupProviderOptions(id, region, deps, key => secrets?.add(key));
-    return options.ok ? make(options.options, { ledger: storeLedger(store.computerLedger, id) }) : undefined;
-  };
+  const revokeMount = keptMountRevoke({ verify: deps.computers.keepsUnsaved, settings, sealedKeys: store.sealedKeys, env: deps.env, sealKey: deps.sealKey, ...(deps.mountControl ? { mountControl: deps.mountControl } : {}), ...(deps.log ? { log: deps.log } : {}) }, async () => now, secrets);
+  const providerOf = keptProviders(deps, secrets);
   const bound = deps.deleteMs === undefined ? {} : { deleteMs: deps.deleteMs };
-  const kept = await sweepKept({ settings, runs: store.runs, now, providerOf, deleted: (provider, id) => writes.ended(provider, id), revokeMount, ...bound, ...(store.runners ? { runners: store.runners } : {}), ...(deps.self ? { self: deps.self } : {}), ...(deps.only === undefined ? {} : { only: deps.only }) });
+  const kept = await sweepKept({ store: store as Store, settings, runs: store.runs, now, providerOf, log: deps.log, deleted: (provider, id) => writes.ended(provider, id), revokeMount, ...bound, ...(store.runners ? { runners: store.runners } : {}), ...(deps.self ? { self: deps.self } : {}), ...(deps.only === undefined ? {} : { only: deps.only }) });
   if (deps.only !== undefined) return kept;
   // The removes a claim that kept nothing left at its end (mount-revoke-left.ts), by the same remove, its give-up and its
   // bound, so one Archil does not answer never holds the pass from its provider sweep and its next wake.
@@ -900,6 +956,9 @@ export function startJanitor(deps: JanitorDeps): { readonly first: Promise<void>
       await importKeepers();
     });
   const first = once();
+  const saving = deps.computers.keepsUnsaved ? keptSaveDeps(deps) : undefined;
+  const saves = saving && startKeptSaves({ ...saving, sweep: (runId) => sweepKeptComputers({ ...deps, leftStart, only: runId }, new Set()) });
+  void saves?.look();
   const timer = setInterval(() => void (cut.signal.aborted || running || once()), deps.everyMs ?? JANITOR_EVERY_MS);
   timer.unref();
   return {
@@ -908,11 +967,13 @@ export function startJanitor(deps: JanitorDeps): { readonly first: Promise<void>
       cut.abort();
       clearInterval(timer);
       clearTimeout(wake);
-      if (!running) return;
+      const saved = saves?.close();
+      if (!running) return saved;
       // A vendor call that ignores the cut (a release takes no signal) is left to finish on its own after this bound.
       let bound: NodeJS.Timeout | undefined;
       await Promise.race([running, new Promise<void>((resolve) => (bound = setTimeout(resolve, deps.closeMs ?? JANITOR_CLOSE_MS)))]);
       clearTimeout(bound);
+      await saved;
     },
   };
 }

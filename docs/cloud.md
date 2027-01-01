@@ -5,6 +5,9 @@ billing included. This page says what Cloud serves today: its harnesses, built-i
 commands, and which commands run only on a server of your own. The section between the markers below is generated
 from Cloud's own public answers, so it says what Cloud said on the date it names.
 
+Those are the answers anyone gets, signed out. Your workspace's own list of harnesses can be longer: signed in,
+`agentrun server capabilities` lists the harnesses it can use, with each one's default model and the models it runs.
+
 ## Sign in
 
 Create an account in the [console](https://console.agentrun.ai/). If you don't have the `agentrun` command yet, install
@@ -125,7 +128,7 @@ Read from `https://api.agentrun.ai/v2` on 2026-12-11: its `GET /openapi.json` an
 
 ### Commands
 
-Cloud serves 103 of the CLI's 204 API commands. Signed in to Cloud, `agentrun help` lists only these; `agentrun help --all` lists every one.
+Cloud serves 103 of the CLI's 206 API commands. Signed in to Cloud, `agentrun help` lists only these; `agentrun help --all` lists every one.
 
 #### On Cloud
 
@@ -153,6 +156,7 @@ Cloud answers these 501 `unsupported_here`, saying whether only a server of your
 - `agents`: bind-source-tool, connect-native, disconnect-native, discover-native, forget-sign-in, get-learning-loop, get-native, get-source-sync, list-learning-audits, list-learning-promotions, move-source-agent, panes, resolve-source-sync, review-source-project, set-source-sync, verify-native
 - `capabilities`: get-capacity, get-live
 - `cli-learning`: complete, enroll, events, get, list, revoke, start
+- `computers`: kept
 - `connectors`: complete-remote-command, enroll-remote-connector, grant-source-sync, import-remote-history, import-remote-target, list-remote-connectors, poll-remote-connector, publish-source-sync, register-remote-connector, remote-command-events, revoke-remote-connector, source-sync-failure
 - `fs`: cat, delete-disk, disk, ls, rm, setup, write
 - `harness-keys`: list
@@ -162,7 +166,7 @@ Cloud answers these 501 `unsupported_here`, saying whether only a server of your
 - `mcp-servers`: oauth-client, private-hosts, refresh
 - `Observations`: get-observations
 - `rollouts`: list
-- `runs`: changes, computer-call, computer-release, create-inline-run, create-run-computer-viewer, hand-back-run-computer, learning-diff, recordings, rollouts, start-held, take-over-run-computer
+- `runs`: changes, computer-call, computer-release, create-inline-run, create-run-computer-viewer, end-kept-computer, hand-back-run-computer, learning-diff, recordings, rollouts, start-held, take-over-run-computer
 - `sdk-runs`: complete, events, get, start
 - `slack`: deliveries, get, redeliver, test
 - `stats`

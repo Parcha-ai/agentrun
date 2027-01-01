@@ -2,7 +2,8 @@
 // No provider credentials, external network or paid request.
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { copyFileSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
+import { copyFileSync, mkdtempSync, readFileSync, rmSync, symlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { test } from 'node:test';
@@ -451,13 +452,14 @@ for (const taken of [true, false]) test(`a message sent while the main thread re
   await a.interrupt();
   await Promise.allSettled([placed, a.turnEnd()]);
   await until(() => w.open === 0, 5_000);
-  const said = w.events.filter((e) => e.type === 'message_taken' && e.ids.includes('late')).length;
-  t.diagnostic(JSON.stringify({ taken, said, main: w.bodies.filter((one) => one.who === ROOT && has(one)).length }));
   w.stopped = true;
   // As the runner goes on after a stop: the stopped turn is settled, then the next message is sent.
   await a.settleOpenTurn();
   await a.send('what now');
   assert.equal((await a.turnEnd()).status, 'completed');
+  // Read once the next turn is over: a message may be said taken after the stop.
+  const said = w.events.filter((e) => e.type === 'message_taken' && e.ids.includes('late')).length;
+  t.diagnostic(JSON.stringify({ taken, said, main: w.bodies.filter((one) => one.who === ROOT && has(one)).length }));
   const next = JSON.stringify(w.bodies.at(-1).body.input).split('hurry').length - 1;
   assert.equal(next, said, 'in the next request exactly when it was said to be taken');
   if (taken) assert.equal(said, 1);
@@ -503,6 +505,52 @@ test('an attached terminal lists the sub-agents, follows and reads each, and can
   await a.close();
 });
 
+for (const linked of [false, true]) test(`every folder of the session's own in what a terminal is sent${linked ? ', the run\'s reached by a link,' : ''} has a name for the front, and a path sent back opens nothing else`, { skip, timeout: 60_000 }, async (t) => {
+  const link = join(tmpdir(), `agentrun-codex-link-${randomUUID()}`);
+  const real = mkdtempSync(join(tmpdir(), 'agentrun-codex-linked-'));
+  symlinkSync(real, link);
+  t.after(() => [link, real].forEach((path) => rmSync(path, { recursive: true, force: true })));
+  let finish;
+  const work = new Promise((resolve) => (finish = resolve));
+  const w = world(t, CLASSIC, async (who, k) => (who !== ROOT ? (await work, [words('child done')]) : k === 0 ? [spawn('child_a')] : [words('waiting')]), { attach: { graceMs: 200 }, ...(linked ? { more: { sessionsDir: link } } : {}) });
+  const a = await w.open_();
+  const got = [];
+  const answers = new Map();
+  let n = 0;
+  const tui = a.attach({ send: (m) => (got.push(m), answers.get(m.id)?.(m)) }, { submit: (text, id) => a.send(text, { id }), interrupt: async () => {} });
+  const ask = (method, params = {}) => new Promise((resolve) => (answers.set(++n, resolve), tui.receive({ id: n, method, params })));
+  const home = (await ask('initialize', { clientInfo: { name: 'a-terminal', version: '1' } })).result.codexHome;
+  const { thread } = (await ask('thread/resume')).result;
+  // The front learns the work folder from the thread's answers (sessionFolderOf), its resolved path among them.
+  const names = new Map([...a.folders(), [thread.cwd, '/workspace'], [(await ask('thread/read')).result.thread.cwd, '/workspace']]);
+  assert.equal(names.get(home), '/workspace/.codex');
+  assert.ok(thread.path.startsWith(`${home}/`), thread.path);
+  await ask('turn/start', { input: [{ type: 'text', text: 'go' }] });
+  await until(() => w.events.some((e) => e.type === 'text' && e.delta === 'waiting'));
+  await until(() => w.children().get('child_a'));
+  const { id } = w.children().get('child_a');
+  for (const method of ['thread/list', 'thread/read', 'thread/turns/list', 'thread/items/list', 'thread/loaded/list', 'config/read', 'mcpServerStatus/list', 'skills/list', 'model/list']) await ask(method);
+  await ask('thread/list', { parentThreadId: thread.id });
+  await ask('thread/resume', { threadId: id });
+  await ask('thread/read', { threadId: id, includeTurns: true });
+  // A goal, and any method that would open a file by its name, is not offered.
+  for (const method of ['thread/goal/set', 'thread/goal/get', 'fs/readFile']) assert.match((await ask(method, { path: thread.path })).error.message, /not offered/);
+  // The name it was told, another thread's, one that leaves the folder and one that is there: each is the run's thread.
+  for (const path of [thread.path, thread.path.replaceAll(thread.id, id), '/workspace/.codex/../../etc/passwd', '/etc/passwd']) {
+    for (const method of ['thread/resume', 'thread/read']) assert.equal((await ask(method, { path, cwd: '/etc' })).result.thread.id, thread.id, `${method} ${path}`);
+  }
+  assert.equal((await ask('thread/resume', { path: thread.path, excludeTurns: true })).result.thread.path, thread.path, 'the same name each time');
+  // What is left of a text once each folder with a name is taken out of it.
+  const known = [...names.keys()].sort((one, other) => other.length - one.length);
+  const left = (text) => known.reduce((rest, folder) => rest.replaceAll(folder, ''), text);
+  const folders = linked ? [link, real] : [w.dir];
+  const named = (value, at = '') => (typeof value === 'string' ? (folders.some((folder) => left(value).includes(folder)) ? [`${at}: ${value}`] : []) : value && typeof value === 'object' ? Object.entries(value).flatMap(([key, one]) => [...(folders.some((folder) => left(key).includes(folder)) ? [`${at} key ${key}`] : []), ...named(one, `${at}.${key}`)]) : []);
+  assert.deepEqual(got.flatMap((m) => named(m, m.method ?? 'answer')), [], "no folder without a name");
+  finish();
+  await a.turnEnd();
+  await a.close();
+});
+
 test('Esc in an attached terminal stops the main thread alone, which takes a message while its sub-agent works', { skip, timeout: 60_000 }, async (t) => {
   let finish;
   const work = new Promise((resolve) => (finish = resolve));
@@ -514,16 +562,19 @@ test('Esc in an attached terminal stops the main thread alone, which takes a mes
   }, { attach: { graceMs: 200 } });
   const a = await w.open_();
   const answers = new Map();
+  const ended = [];
   let n = 0, stops = 0;
-  const tui = a.attach({ send: (m) => answers.get(m.id)?.(m) }, { submit: (text, id) => (text === 'go' ? a.send(text, { id }) : a.steer(text, id)), interrupt: async () => { stops += 1; } });
+  const tui = a.attach({ send: (m) => (m.method === 'turn/completed' && ended.push(m.params.turn.id), answers.get(m.id)?.(m)) }, { submit: (text, id) => (text === 'go' ? a.send(text, { id }) : a.steer(text, id)), interrupt: async () => { stops += 1; } });
   const ask = (method, params = {}) => new Promise((resolve) => (answers.set(++n, resolve), tui.receive({ id: n, method, params })));
   const say = (text) => ask('turn/start', { input: [{ type: 'text', text }] });
   const threadId = (await ask('thread/resume')).result.thread.id;
   const turnId = (await say('go')).result.turn.id;
-  await until(() => w.bodies.filter((b) => b.who === ROOT).length === 2 && w.bodies.some((b) => b.who !== ROOT));
+  // Esc stops the main thread alone once the session knows that a sub-agent works.
+  await until(() => w.bodies.filter((b) => b.who === ROOT).length === 2 && w.bodies.some((b) => b.who !== ROOT) && w.children().get('child_a'));
   assert.deepEqual((await ask('turn/interrupt', { threadId, turnId })).result, {});
+  // The next message is typed once the terminal is told the stopped turn is over.
+  await until(() => ended.includes(turnId));
   await new Promise((r) => setTimeout(r, 500));
-  await until(() => w.children().get('child_a'));
   assert.equal(w.children().get('child_a').state, 'running');
   assert.ok((await say('typed')).result.turn.id, 'the terminal is told its turn started');
   await until(() => w.events.some((e) => e.type === 'text' && e.delta === 'told it'));
@@ -1068,12 +1119,15 @@ test('a main conversation that keeps sending a broken call ends its turn after f
   await failed(5);
   w.waiting = () => session.steer('a waiting message', 'steer-1');
   await session.send('again');
-  await failed(15, 1);
   // On a slow machine Codex can use its last try before it has the waiting message; it then goes to the next turn.
+  await session.turnEnd();
+  const reached = w.bodies.some((one) => said(one) > 0);
+  const tried = reached || w.bodies.length > 10 ? 15 : 10;
+  await failed(tried, 1);
   let first = w.bodies.findIndex((one) => said(one) > 0);
   if (first < 0) {
     await session.send('once more');
-    await failed(20);
+    await failed(tried + 5);
     first = w.bodies.findIndex((one) => said(one) > 0);
   }
   assert.ok(first >= 0, 'the model has the waiting message');

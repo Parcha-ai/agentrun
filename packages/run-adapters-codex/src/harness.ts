@@ -5,7 +5,7 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomUUID } from 'node:crypto';
 import { dirname } from 'node:path';
 import { type CapCut, type GateAnswer, type GateCall, HOST_CALL_STOP_MS, type HostNotes, type OwnCalls, type CutSpan, startsOver, withdrawnSince } from '@parcha/agentrun-kernel';
-import { type DriveContext, EffectFailure, type EffectRecord, type Harness, type HostTool, type ReplayPolicy, Restart, type SessionState, type Submission, Unavailable, UNAVAILABLE_STEP, stoppedUnread } from './host/kernel.js';
+import { type DriveContext, EffectFailure, type EffectRecord, type Harness, type HostTool, type ReplayPolicy, Restart, type SessionState, type Submission, Unavailable, UNAVAILABLE_STEP, stoppedLine, stoppedUnread } from './host/kernel.js';
 import {
   type AcquireMachine,
   BuiltinCalls,
@@ -14,6 +14,7 @@ import {
   contextNote,
   hostNoteEntry,
   hostNoteText,
+  lastStop,
   failureText,
   gatewayCredential,
   gatewayHandler,
@@ -28,15 +29,16 @@ import {
   NOTE_HEAD,
   placeSubmissions,
   recoveryNote,
-  recoveryUserTurn,
   restartEvent,
   type ResultBudget,
   type TurnBudget,
   resumeUnstartedCalls,
+  STOPPED_ANSWER,
   STOPPED_CALL,
   type SessionMachine,
   type SessionProcess,
   settleAbandonedModelSteps,
+  openTurn,
   type ToolResult,
   toolBridges,
   unstartedCalls,
@@ -51,9 +53,9 @@ import { type AttachLink, type AttachPoint, QUESTION_STREAM } from './attach.js'
 import { threadInstructions } from './catalog.js';
 import { BARRIER_WAIT_MS, untilLogged } from './barrier.js';
 import { CallLine } from './call-line.js';
-import { codeMode, REAL_CLOCK, type SilenceClock } from './code-mode.js';
+import { codeMode, REAL_CLOCK, SILENT_STREAM, type SilenceClock, type SilentScript } from './code-mode.js';
 import { BEGIN_MS, childContext, Children, ChildNotice } from './children.js';
-import { NESTED_CALL } from './scripts.js';
+import { CODEX_CELL_LOG, NESTED_CALL } from './scripts.js';
 import { danglingCalls, lostTokenCount, nextRolloutOrdinal, settleCall } from './transcript.js';
 import { BUILTINS_ON, checkConfig, codexConfig, type SubagentsOption, type TomlValue, toToml } from './config.js';
 import {
@@ -61,6 +63,7 @@ import {
   endsTurn,
   isRolloutPath,
   isSessionMeta,
+  RolloutMirror,
   type RolloutCall,
   type RolloutSummary,
   rolloutPathIn,
@@ -69,6 +72,7 @@ import {
   summarizeRollout,
   THREAD_STREAM,
   type ThreadRecord,
+  unworkedAtEnd,
 } from './rollout.js';
 import { PAYER_STREAM, payerAt, type PayerRecord, type SessionPayer } from './payer.js';
 
@@ -391,12 +395,13 @@ interface TurnOutcome {
   capCut?: CapCut;
 }
 
-/** app-server's log filter (RUST_LOG): Codex's own default, errors alone, and the code-mode host's stderr, which Codex logs
- *  at debug ("code-mode host stderr: ..."), and nowhere else. A host that exits before Codex's handshake (a jail that
- *  refused to start it, say) says why only there; Codex's own answer is a transport error. Measured on the pinned Codex,
- *  the filter adds those lines and nothing else. The model's commands never see it: their environment is the policy's
+/** app-server's log filter (RUST_LOG): Codex's own default, errors alone; the code-mode host's stderr, which Codex logs at
+ *  debug ("code-mode host stderr: ..."), and nowhere else, since a host that exits before Codex's handshake (a jail that
+ *  refused to start it, say) says why only there, Codex's own answer being a transport error; and the lines that name a
+ *  code-mode call's cell (scripts.ts CODEX_CELL_LOG), one or more a tool call and a model request, read for that and kept out of
+ *  what stderr says (host/machine.ts). The model's commands never see it: their environment is the policy's
  *  (`inherit = "core"`). */
-export const CODEX_LOG_FILTER = 'error,codex_core::code_mode_host=debug';
+export const CODEX_LOG_FILTER = `error,codex_core::code_mode_host=debug,${CODEX_CELL_LOG}`;
 
 /** What the code-mode host said on its stderr, read off app-server's stderr as Codex logs it (CODEX_LOG_FILTER): its last
  *  three distinct lines, joined, capped at 240 characters; undefined when it said nothing. */
@@ -434,6 +439,11 @@ interface ActiveTurn {
   cut?: { outputTokens?: number; capCut?: CapCut };
   /** The code-mode host did not run a script of the turn (CodeModeDeps.hostFailed, what is said of it): the turn fails with it. */
   hostFailed?: string;
+  /** The code-mode host went silent on a script of the turn and app-server is being started anew for it: rejects with the
+   *  `Restart` once that is in the log. */
+  silent?: Promise<never>;
+  /** The client id its Codex turn was started under. */
+  clientId: string;
   /** A sub-agent never began the work it was given (BEGIN_MS): the turn fails with what is said here. */
   unbegun?: string;
   /** Codex went quiet in the turn with nothing out (CODEX_IDLE_MS): the turn fails with what is said here. */
@@ -565,6 +575,9 @@ export interface CodexHarness extends Harness {
 /** Marks the abort listener a session's start at open puts on its drive's signal, so a test can tell it from others
  *  without reading stacks (which a bundle renames): it goes once the drive takes the start, or once the session lets it go. */
 const EARLY_START_LISTENER: unique symbol = Symbol.for('agentrun.codex.early-start-listener');
+
+/** What the model is told of a person's stop between two steps. */
+const STOPPED_WORK = '(The person stopped the work above here.)';
 
 export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
   const builtinsOn = options.builtins ?? false;
@@ -1059,6 +1072,19 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
       // The rollout, mirrored line by line: every ROLLOUT_LOOK_MS while lines arrive
       // (group commit keeps that to a batch or so), and at every barrier
       // (a tool call, a turn's end), where it is drained (`SYNC`) and flushed.
+      const rollout = new RolloutMirror((line, client) => {
+        // Scope the receipt to this line so a reused client id never drops a message.
+        journal.append(stream, line, client ? { id: `${stream}:${journal.length(stream)}:${client}` } : {});
+        const id = callIdOf(line);
+        if (id) logged.add(id);
+        callLine.wrote(line);
+        children?.readLine(line);
+        if (endsTurn(line)) turnEnds++;
+      });
+      const flushPending = () => {
+        rollout.flush();
+        children?.flushPending();
+      };
       /** What Codex wrote to its rollout since the last read, into the journal. `closing`: a drive a stop halted keeps its
        *  last lines on the session's close checkpoint (finalMirror), where the drive's own writes are over. */
       const mirror = (closing = false) => {
@@ -1071,15 +1097,8 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
           return;
         }
         if (fresh.some(Boolean)) heard('rollout line');
-        for (const line of fresh) {
-          if (!line) continue;
-          journal.append(stream, line);
-          const id = callIdOf(line);
-          if (id) logged.add(id);
-          callLine.wrote(line);
-          children?.readLine(line);
-          if (endsTurn(line)) turnEnds++;
-        }
+        rollout.push(fresh);
+        if (closing) rollout.flush();
       };
       /** A halted drive's last rollout lines (mirror's `closing`), each step bounded by FINAL_MIRROR_MS: never more than that
        *  holds the stop. Lines it can't keep are said, and left as before (the next drive resumes from what is kept). */
@@ -1093,6 +1112,9 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
           const ended = options.attach?.stoppedTurn?.();
           if (ended) journal.append(QUESTION_STREAM, ended);
           await bound(children?.syncAll() ?? Promise.resolve());
+          children?.flushPending();
+          // The lines written below are each thread's last.
+          children?.close();
           await bound(journal.flush());
           // A host call whose line Codex wrote before the stop, never asked of the host (no intent in the log): the person
           // stopped it. Answered as not run in the thread the next drive resumes, so that drive never runs it (as it runs a
@@ -1133,8 +1155,36 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
       };
       /** The barrier's bound now: `BARRIER_WAIT_MS`, less when the invocation has less left than that before its commands' margin. */
       const barrierWaitMs = () => Math.min(BARRIER_WAIT_MS, deadline - Date.now() - COMMAND_MARGIN_MS);
-      const hostFailed = (text: string): void => {
+      /** The turns (`since`) a silent host has ended a script of: each starts app-server anew once. */
+      const silenced = new Set((await journal.read<SilentScript>(SILENT_STREAM)).map((r) => r.data.since));
+      const since = () => openTurn(ctx.state())?.since ?? -1;
+      /** The host went silent on `exec`, and the turn goes on without it: app-server is ended first, so it runs nothing more,
+       *  what it was on is put in the log, and the drive is rebuilt from the log (`Restart`), whose recovery tells the model.
+       *  Nothing here interrupts Codex's turn: the log keeps it open, as a crash leaves it. */
+      const startAnew = async (t: ActiveTurn, exec: string): Promise<never> => {
+        const cell = code.yieldedOn(exec);
+        const turn = since();
+        silenced.add(turn);
+        child.kill('SIGKILL');
+        journal.append(SILENT_STREAM, { since: turn, exec, ...(cell === undefined ? {} : { cell }), clientId: t.clientId, threadId } satisfies SilentScript);
+        await synced();
+        const said = takeSaid(t);
+        if (said) journal.message({ type: 'message', role: 'assistant', text: said });
+        await code.waitForEnds();
+        await journal.flush();
+        throw new Restart('codex-code-mode-host went silent on a script');
+      };
+      const hostFailed = (text: string, exec?: string, silent?: boolean): void => {
         const t = active;
+        // Its script is being ended already: what Codex says of it after is that ending's.
+        if (t?.silent) return;
+        // Once in a turn, within the restarts a turn has and the invocation's time; a stop, the cap's cut and a failure come first.
+        if (silent && exec !== undefined && t && t.hostFailed === undefined && t.idleFailed === undefined && !t.cut && !t.stopped && !ctx.signal.aborted && !machine.signal.aborted && ctx.attempt < APP_SERVER_RESTARTS && deadline - Date.now() > COMMAND_MARGIN_MS && !silenced.has(since())) {
+          log('codex: the code-mode host went silent on a script: app-server is started anew, and the model is told', { said: text.slice(0, 200), attempt: ctx.attempt });
+          t.silent = startAnew(t, exec);
+          t.silent.catch(() => {});
+          return t.done({ status: 'interrupted' });
+        }
         log('codex: codex-code-mode-host did not run a script: the turn fails', { said: text.slice(0, 200) });
         if (!t || t.hostFailed !== undefined || t.cut || t.stopped) return;
         t.hostFailed = text;
@@ -1149,7 +1199,7 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
         // writes for the exec it stopped ("aborted by user ...") is the stop's.
         deadline,
         ...(options.clock ? { clock: options.clock } : {}),
-        hostFailed: (text) => hostFailed(text),
+        hostFailed: (text, exec, silent) => hostFailed(text, exec, silent),
       });
       // Codex's own silence in an open turn (CODEX_IDLE_MS): when it last said or asked anything, or wrote a line, and what
       // it has out. Nothing out and nothing heard for the bound: Codex has stopped, and the turn fails naming it.
@@ -1195,7 +1245,7 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
         }, ms);
       };
       const idleCheck = (t: ActiveTurn) => {
-        if (active !== t || t.idleFailed !== undefined || t.hostFailed !== undefined || t.cut || t.stopped) return;
+        if (active !== t || t.idleFailed !== undefined || t.hostFailed !== undefined || t.silent || t.cut || t.stopped) return;
         const quiet = idleClock.now() - lastHeard;
         // Work out (its own bounds time it), or Codex heard from since: looked at again a whole bound after it last was.
         if (workOut() || quiet < idleMs) return idleArm(t, workOut() ? idleMs : idleMs - quiet);
@@ -1531,7 +1581,7 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
         if (n.method === 'item/completed' && p.item?.type === 'userMessage' && untaken.delete(p.item.clientId)) {
           // Recorded after the turn's last error: the turn asks nothing more, so no request holds it yet (`turn`).
           if (active?.error !== undefined) active.unasked = true;
-          ctx.live({ type: 'message_taken', ids: [p.item.clientId] });
+          ctx.live({ type: 'message_taken', ids: [p.item.clientId], next: true });
         }
         if (n.method === 'item/started' && p.item) void beginItem(p.item, typeof p.turnId === 'string' ? p.turnId : undefined);
         else if (n.method === 'item/completed' && p.item?.type === 'webSearch') {
@@ -1846,6 +1896,8 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
       // recovery note, a call with an intent and no outcome never run again), as the Claude harness restarts its CLI. Its
       // driver counts the rebuilds, APP_SERVER_RESTARTS a turn at most (adapter.ts); past that, the turn fails naming the exit.
       const died = rpc.closed.then((err) => {
+        // Ended here, for a silent host (startAnew): the `Restart` once that is in the log.
+        if (active?.silent) return active.silent;
         if (!finishing && !ctx.signal.aborted && !machine.signal.aborted) {
           log('codex: app-server exited mid-drive; the drive is rebuilt from the log', { why: err.message.slice(0, 200), attempt: ctx.attempt });
           throw new Restart(err.message);
@@ -1923,6 +1975,8 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
         linked = {
           init,
           threadId,
+          // Codex's own files and the session's others, under one name that stays the same over a restart, and the work folder.
+          folders: new Map([...[...homes, ...Object.values(dirs)].map((dir) => [dir, '/workspace/.codex'] as const), [cwd, '/workspace'] as const]),
           children: () => children?.threads() ?? new Map(),
           keepQuestionTurn: async (record) => {
             journal.append(QUESTION_STREAM, record);
@@ -1954,6 +2008,8 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
         approvalPolicy: 'untrusted',
         ...(options.effort ? { effort: options.effort } : {}),
       });
+      /** What the next turn says first of the person's last stop. */
+      let stopSaid: string | undefined;
       /** Whether the last Codex turn failed with a steer on the thread that no request held. */
       let unasked = false;
       /** One Codex turn, to its end line. The session's turn ends in `turn`. */
@@ -1970,19 +2026,23 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
         }
         let done!: ActiveTurn['done'];
         const completed = new Promise<Parameters<ActiveTurn['done']>[0]>((r) => (done = r));
-        const t: ActiveTurn = { said: [], saidAt: [], held: [], partial: new Map(), ends: 0, done, completed, stderrAt: proc?.stderrTail() ?? '' };
+        const t: ActiveTurn = { said: [], saidAt: [], held: [], partial: new Map(), ends: 0, done, completed, clientId, stderrAt: proc?.stderrTail() ?? '' };
         for (const until = Date.now() + STRAY_MS; strays.size > 0; await guard(sleep(50))) {
           if (Date.now() >= until) throw new Error('agentrun-harness-codex: a turn Codex started of its own did not end');
         }
         // The host's notes, in the thread before the turn as items of their own: a client draws none, and Codex's summary
         // keeps a user's items. In the log before they count as told: a crash between the two says one again, never none.
-        const words = options.hostNotes?.due() ?? [];
+        const due = options.hostNotes?.due() ?? [];
+        // A half-written answer has the host's own note of the stop.
+        const words = stopSaid && !due.some((said) => said.includes(STOPPED_ANSWER)) ? [stopSaid, ...due] : due;
+        stopSaid = undefined;
         if (words.length) {
           for (const said of words) journal.message(hostNoteEntry(said));
           await guard(rpc.request('thread/inject_items', { threadId, items: words.map((said) => ({ type: 'message', role: 'user', content: [{ type: 'input_text', text: hostNoteText(said) }] })) }));
           await guard(synced());
+          rollout.flush();
           await guard(journal.flush());
-          await guard(options.hostNotes!.told(words));
+          if (due.length) await guard(options.hostNotes!.told(due));
         }
         active = t;
         itemsOut.clear();
@@ -2010,6 +2070,7 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
           children?.wordsOver();
           await steering.stop();
         }
+        if (t.silent) await guard(t.silent);
         // A turn that did not come to its own end takes its sub-agents with it; what they said is out before its end is.
         if (children) {
           await guard(children.stop());
@@ -2023,8 +2084,12 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
           await guard(synced());
           if (turnEnds < endsBefore + Math.max(1, t.ends)) await sleep(100);
         }
+        // The end line itself may never arrive.
+        flushPending();
         // The last rollout lines can start a script's end while its opening row is still being written.
         await guard(Promise.all([code.waitForEnds(), children?.waitForEnds()]));
+        // Codex ended its turn before the line that says it gave up on the host was read.
+        if (t.silent) await guard(t.silent);
         const said = takeSaid(t);
         if (said) journal.message({ type: 'message', role: 'assistant', text: said });
         active = undefined;
@@ -2227,6 +2292,12 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
         await code.tellCutOff(lines);
         await notice?.tell(lines, synced);
       }
+      if (!note && resume) {
+        const { stopped = 0, inCall } = lastStop(ctx.state());
+        const left = unworkedAtEnd(lines, stopped);
+        if (left === 'work') stopSaid = inCall ? undefined : STOPPED_WORK;
+        else if (left) stopSaid = stoppedLine(left);
+      }
       if (note) {
         const summary = summarizeRollout(lines);
         const owed = owedSubmissions(ctx.state(), note.turn.placed, summary);
@@ -2244,12 +2315,15 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
           await guard(rpc.request('thread/inject_items', { threadId, items }));
           await guard(synced());
         }
+        // A turn whose script a silent host ended goes on, though Codex ended its own.
+        const quiet = (await journal.read<SilentScript>(SILENT_STREAM)).some((r) => r.data.since === note.turn.since && summary.lastTurnClientIds.has(r.data.clientId));
         // Codex finished the turn (its last turn was this one's, and completed): only the end was not in the log yet.
         const finished =
           resume &&
           summary.idle &&
           summary.lastTurn === 'completed' &&
           summary.dangling.length === 0 &&
+          !quiet &&
           !(await notice?.owes(lines)) &&
           owed.length === 0 &&
           [...summary.lastTurnClientIds].some((id) => note.turn.placed.includes(id) || id.startsWith(RECOVER_PREFIX));
@@ -2257,6 +2331,7 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
           const last = summary.lastAgentMessage;
           const said = note.turn.entries.some((e) => e.data.type === 'message' && e.data.role === 'assistant' && e.data.text === last);
           if (last && !said) journal.message({ type: 'message', role: 'assistant', text: last });
+          if (last) ctx.live({ type: 'text', delta: last, found: true });
           // A script of the turn the code-mode host did not run: Codex ended it completed before the interrupt reached it, and the
           // crash took the failed end the live turn was given. It ends failed here as it did there.
           const unrun = await code.unrunInLastTurn(lines);
@@ -2270,6 +2345,7 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
             text += `\n\nMessages that may not have reached you before the interruption:\n${owed.map((s) => quote(s.text ?? '')).join('\n')}`;
           }
           text = await code.resumeTurn(note, owed, lines);
+          if (resume) await code.tellSilent(lines, note.turn.since);
           if (resume) await code.tellCutOff(lines);
           if (resume) await notice?.tell(lines, synced);
           const n = transcriptOf(ctx.state()).filter((r) => r.data.type === 'message' && r.data.role === 'user').length;
@@ -2342,6 +2418,7 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
         const live = <T>(p: Promise<T>): Promise<T> => Promise.race([p, stopped, lost]);
         await live(synced());
         await live(children?.syncAll() ?? Promise.resolve());
+        flushPending();
         await live(journal.flush());
       }
     } finally {
@@ -2460,36 +2537,30 @@ export function recoveryClientId(n: number, carried: readonly Submission[]): str
   return `${RECOVER_PREFIX}${n}${carried.length ? `:${carried.map((s) => s.id).join(',')}` : ''}`;
 }
 
-/**
- * Placed submissions of the open turn that Codex never recorded: no user
- * message in the rollout has their id as its `client_id`, alone or among
- * the ids a recovery note's turn carried. A crash between placing and
- * sending, or a steer it accepted but had not written yet. One whose line
- * is in the rollout and not the next, which has its id, is not owed: a
- * line logged after the submission was placed, and saying what it says. An
- * earlier line with the same words is an earlier message.
- */
+/** Only a receipt for this submission (possibly carried on a recovery turn) proves delivery.
+ *  An unidentified user item could be Codex's own, so carry the submission again. */
 export function owedSubmissions(state: SessionState, placed: string[], { clientIds, unnamed, threadId }: Pick<RolloutSummary, 'clientIds' | 'unnamed' | 'threadId'>): Submission[] {
   const recorded = new Set<string>();
-  for (const id of clientIds) {
+  const remember = (id: string) => {
     recorded.add(id);
-    if (!id.startsWith(RECOVER_PREFIX)) continue;
+    if (!id.startsWith(RECOVER_PREFIX)) return;
     const at = id.indexOf(':', RECOVER_PREFIX.length);
     if (at >= 0) for (const carried of id.slice(at + 1).split(',')) recorded.add(carried);
+  };
+  for (const id of clientIds) remember(id);
+  if (threadId && unnamed.length && placed.some((id) => !recorded.has(id))) {
+    const stream = rolloutStream(threadId);
+    const records = journalRecords(state, stream);
+    for (const { line } of unnamed) {
+      const prefix = `${stream}:${line}:`;
+      const id = records[line]?.id;
+      if (id?.startsWith(prefix)) remember(id.slice(prefix.length));
+    }
   }
-  let owed = placed
+  return placed
     .filter((id) => !recorded.has(id) && !stoppedUnread(state, id))
     .map((id) => state.submissions.find((s) => s.id === id))
     .filter((s): s is Submission => !!s && (s.kind === 'prompt' || s.kind === 'steer' || s.kind === 'followUp'));
-  if (!threadId || owed.length === 0 || unnamed.length === 0) return owed;
-  const loggedAt = journalRecords(state, rolloutStream(threadId)).map((r) => r.at);
-  const placedAt = new Map(state.effectOrder.flatMap((e, at) => e.placed.map((id) => [id, at] as const)));
-  for (const { line, text } of unnamed) {
-    // The first of what is left, or the first few in one message, as a recovery's turn carries them.
-    const last = owed.findIndex((s, i) => (loggedAt[line] ?? -1) > placedAt.get(s.id)! && recoveryUserTurn(owed.slice(0, i + 1).map((o) => o.text ?? ''), []) === text);
-    owed = owed.slice(last + 1);
-  }
-  return owed;
 }
 
 /**

@@ -16,7 +16,7 @@ import { journalRecords } from "../dist/runner/journal-reader.js";
 
 /** A claim in which no message was stopped (createTurnMessages' stopIfStopped). */
 const createTurnMessages = (live) => {
-  for (const [name, one] of Object.entries({ stopIfStopped: () => undefined, begun() {}, escape: async () => {} })) live[name] ??= one;
+  for (const [name, one] of Object.entries({ stopIfStopped: () => undefined, stopKept: () => false, begun() {}, escape: async () => {} })) live[name] ??= one;
   return turnMessages(live);
 };
 
@@ -80,6 +80,49 @@ test("the model can take a steer during placement, but recording waits for the l
   assert.deepEqual(claim.steeredIn, [id]);
 });
 
+test("a request takes the messages the conversation held as it was made, and only as it leaves", async () => {
+  const claim = createTurnMessages({});
+  const taken = [];
+  const hand = (one) => place(claim, async () => { taken.push(one); }, one);
+  await hand("before");
+  // The session's word can come after the request that holds the message.
+  const refused = claim.requestMade({});
+  claim.sessionTook(["before"]);
+  refused();
+  await drain();
+  assert.deepEqual(taken, [], "a request that never leaves takes none");
+  const first = claim.requestMade({});
+  await hand("behind");
+  claim.sessionTook(["behind"], true);
+  claim.takenAt("asked");
+  first();
+  await drain();
+  assert.deepEqual(taken, ["before"]);
+  const second = claim.requestMade({});
+  claim.takenAt("asked");
+  second();
+  await drain();
+  assert.deepEqual(taken, ["before", "behind"]);
+});
+
+test("a request of a sub-agent, or another of the run's own, that leaves while one waits takes none of what that one holds", async () => {
+  const claim = createTurnMessages({ cliRecord: {} });
+  const taken = [];
+  // Each is told apart by its signal, on a copy of it too.
+  const [own, later, child] = [{}, {}, { conversation: "helper" }].map((one) => ({ ...one, signal: new AbortController().signal }));
+  const leaves = async (request) => { claim.takenAt("asked", false, { ...request }); await drain(); return taken; };
+  await place(claim, async () => { taken.push("held"); }, "held");
+  claim.sessionTook(["held"]);
+  claim.requestMade(own);
+  claim.requestMade(child);
+  assert.deepEqual(await leaves(child), []);
+  await place(claim, async () => { taken.push("next"); }, "next");
+  claim.sessionTook(["next"], true);
+  claim.requestMade(later);
+  assert.deepEqual(await leaves(own), ["held"]);
+  assert.deepEqual(await leaves(later), ["held", "next"]);
+});
+
 test("a batch wakes all waiters in receipt order and duplicates never repeat a write", async () => {
   const claim = createTurnMessages({});
   const writes = [];
@@ -90,8 +133,6 @@ test("a batch wakes all waiters in receipt order and duplicates never repeat a w
   assert.deepEqual(writes, []);
   claim.tookNow([other, id, id]);
   claim.tookNow([id]);
-  assert.deepEqual(writes, []);
-  await drain();
   assert.deepEqual(writes, ["other", "first", "second"]);
   await place(claim, note("already taken"));
   assert.deepEqual(writes, ["other", "first", "second", "already taken"]);
@@ -157,6 +198,154 @@ for (const [name, by, has, want] of [
     assert.deepEqual(calls, want);
   });
 }
+
+test("a message that comes once a person's stop cut the turn, theirs or another's, is not handed over, and is kept for a turn of its own; an answer is handed over", async () => {
+  const [steered, kept] = [[], []];
+  const on = { ...session, async stopUnread() {}, async steer(text) { steered.push(text); } };
+  const claim = createTurnMessages({ gate, session: on, escaped: true, async flush() {} });
+  const next = (text) => () => (kept.push(text), { taken: true });
+  const record = { async steered() {} };
+  assert.deepEqual(await claim.steerCli(on, record, gate, 7, "mine", id, undefined, undefined, false, undefined, false, next("mine")), { taken: true });
+  assert.deepEqual([steered, kept, claim.steeredIn, claim.takenAt("stopped", true)], [[], ["mine"], [], []]);
+  await claim.steerCli(on, record, gate, 8, "an answer", other, undefined, undefined, false, undefined, true, next("an answer"));
+  assert.deepEqual(await claim.steerCli(on, record, gate, 9, "a worker's", "9", origin, undefined, false, undefined, false, next("a worker's")), { taken: true });
+  assert.deepEqual(await claim.steerCli(on, record, gate, undefined, "the runner's", "10", origin, undefined, false, undefined, false, next("the runner's")), { taken: true });
+  assert.deepEqual([steered, kept], [["an answer"], ["mine", "a worker's", "the runner's"]]);
+});
+
+test("a person's stop while the runner's own word is on its way to be placed: the word goes into no turn, and is the next one, once", async () => {
+  const [steered, kept] = [[], []];
+  const on = { ...session, async stopUnread() {}, async steer(text) { steered.push(text); } };
+  const live = { gate, session: on, escaped: false, async flush() {} };
+  const claim = createTurnMessages(live);
+  let go;
+  const placing = claim.steerCli(on, { async steered() {} }, gate, undefined, "the runner's", "10", origin, undefined, false, (attempt) => new Promise((resolve) => (go = () => resolve(attempt()))), false, () => (kept.push("the runner's"), { taken: true }));
+  live.escaped = true;
+  go();
+  assert.deepEqual([await placing, steered, kept, claim.steeredIn], [{ taken: true }, [], ["the runner's"], []]);
+});
+
+/** A message placed in a turn whose session has it in the conversation, and what of it is known: the texts on the record,
+ *  the turns sent of their own, and the messages waiting. */
+async function inConversation(by, { said = true } = {}) {
+  const [written, sent] = [[], []];
+  const on = { ...session, state: "open_turn", async send(text, { id: under }) { sent.push([text, under]); }, async recover() { assert.fail("the stopped turn never goes on"); } };
+  const claim = createTurnMessages({ gate, session: on, async flush() {}, cliRecord: { async sending() { return false; }, async message(text) { written.push(text); } } });
+  await place(claim, async (text) => { written.push(text); }, id, on, by);
+  if (said) claim.sessionTook([id]);
+  await drain();
+  return { claim, on, written, sent };
+}
+
+test("a message in the conversation is taken as the next request leaves, the turn's first or a later one, never by the words of an answer asked for before it", async () => {
+  const { claim, written } = await inConversation();
+  assert.deepEqual(written, [], "no request carried it yet");
+  claim.takenAt("asked");
+  await drain();
+  assert.deepEqual(written, ["check"]);
+  assert.deepEqual(claim.stopLeaves(), []);
+  assert.deepEqual(claim.takenAt("stopped"), [], "a stop from here on is its turn's");
+  assert.equal(claim.steerAfterStop(), undefined);
+  claim.takenAt("asked");
+  await place(claim, async (text) => { written.push(text); }, other);
+  claim.sessionTook([other]);
+  claim.takenAt("answers");
+  await drain();
+  assert.deepEqual(written, ["check"], "no request carried the second yet");
+  claim.takenAt("asked");
+  await drain();
+  assert.deepEqual(written, ["check", "check"]);
+});
+
+test("a message the session has after a request left with it is taken at once, and a stop in between gives one no request carried back", async () => {
+  const { claim, written } = await inConversation();
+  claim.takenAt("asked");
+  await place(claim, async (text) => { written.push(text); }, other);
+  claim.takenAt("asked");
+  claim.sessionTook([other]);
+  await drain();
+  assert.deepEqual(written, ["check", "check"]);
+  const last = "33333333-3333-4333-8333-333333333333";
+  await place(claim, async (text) => { written.push(text); }, last);
+  claim.sessionTook([last]);
+  assert.deepEqual(claim.takenAt("stopped", true), [last]);
+  await drain();
+  assert.deepEqual(written, ["check", "check"]);
+});
+
+test("a stop before any request gives a person's message back: it is a turn of its own, once", async () => {
+  const { claim, on, written, sent } = await inConversation();
+  assert.deepEqual(claim.takenAt("stopped"), [id]);
+  assert.deepEqual(written, []);
+  assert.equal(claim.steerAfterStop(), id);
+  assert.equal(await claim.cliSteerAnswered(on, id), end);
+  assert.deepEqual([sent, written], [[["check", id]], ["check"]]);
+  assert.equal(claim.steerAfterStop(), undefined);
+});
+
+for (const [whose, by] of [["a trigger's or a team's", origin], ["the runner's own", { kind: "server" }]]) {
+  test(`a stop before any request opens no turn for ${whose} message: it is on the record, in the conversation the next message goes on with`, async () => {
+    const { claim, written, sent } = await inConversation(by);
+    assert.deepEqual(claim.takenAt("stopped"), []);
+    await drain();
+    assert.deepEqual([written, sent], [["check"], []]);
+    assert.equal(claim.steerAfterStop(), undefined);
+  });
+}
+
+for (const [when, tell] of [
+  ["right after the stop", async ({ claim }) => claim.sessionTook([id])],
+  ["as it is placed again", async ({ claim, on }) => void (on.steer = async () => claim.sessionTook([id]))],
+]) {
+  test(`a session that says ${when} that it has the message of a turn stopped before any request: it is a turn of its own`, async () => {
+    const all = await inConversation(undefined, { said: false });
+    assert.deepEqual(all.claim.takenAt("stopped"), [id]);
+    await tell(all);
+    assert.equal(all.claim.steerAfterStop(), id);
+    await all.claim.cliSteerAnswered(all.on, id);
+    assert.deepEqual([all.sent, all.written], [[["check", id]], ["check"]]);
+  });
+}
+
+test("a stop before any request of the turn that a message has of its own stops that message, and gives back the one behind it", async () => {
+  const { claim, on } = await inConversation(undefined, { said: false });
+  await place(claim, async () => {}, other, on);
+  claim.takenAt("asked");
+  claim.takenAt("over");
+  let ends;
+  Object.assign(on, { state: "idle", turnEnd: () => new Promise((resolve) => (ends = resolve)) });
+  const its = claim.cliSteerAnswered(on, id);
+  await drain();
+  claim.sessionTook([id, other]);
+  assert.deepEqual(claim.stopLeaves(), [other]);
+  ends({ status: "interrupted" });
+  await its;
+  assert.deepEqual(claim.takenAt("stopped"), [other]);
+  assert.equal(claim.steerAfterStop(), other);
+});
+
+test("a message its person stopped by itself stays stopped, also behind a turn stopped before any request", async () => {
+  const { claim, on, written, sent } = await inConversation(undefined, { said: false });
+  claim.takenAt("stopped");
+  Object.assign(on, { stoppedUnread: () => true, steer: async () => claim.sessionTook([id]) });
+  assert.equal(claim.steerAfterStop(), id);
+  assert.equal(await claim.cliSteerAnswered(on, id), end);
+  assert.deepEqual([sent, written], [[], ["check"]]);
+});
+
+test("a message the session took up before this claim handed it over is told apart once it is", async () => {
+  for (const [by, given] of [[undefined, [["check", id]]], [origin, []]]) {
+    const sent = [];
+    const on = { ...session, async send(text, { id: under }) { sent.push([text, under]); } };
+    const claim = createTurnMessages({ gate, session: on, async flush() {}, cliRecord: { async sending() { return false; }, async message() {} } });
+    claim.sessionTook([id]);
+    assert.deepEqual(claim.takenAt("stopped"), [id]);
+    await place(claim, async () => {}, id, on, by);
+    const next = claim.steerAfterStop();
+    if (next) await claim.cliSteerAnswered(on, next);
+    assert.deepEqual(sent, given);
+  }
+});
 
 test("a run stopped while its unread message is placed again starts no turn for it", async () => {
   const live = { stopped: false };
@@ -235,7 +424,7 @@ for (const [name, again, want, end] of [
 ]) {
   test("a stop kept for a message behind another: " + name, async () => {
     const log = [], stopped = new Set(["typed"]);
-    const claim = createTurnMessages({ specNow: { attached: { stopped: (one) => stopped.has(one) } }, begun: (one) => void stopped.delete(one), escape: async () => void log.push("stop") });
+    const claim = createTurnMessages({ stopKept: (one) => stopped.has(one), begun: (one) => void stopped.delete(one), escape: async () => void log.push("stop") });
     await place(claim, async () => void log.push("ahead"), "ahead");
     await place(claim, async () => void log.push("typed"), "typed");
     const on = {
@@ -275,7 +464,7 @@ for (const during of [false, true]) {
       claim.tookNow([id]);
       await drain();
     }
-    const before = during ? ["retry", "end", "record"] : ["end", "record"];
+    const before = during ? ["retry", "end", "record"] : ["record", "end"];
     assert.deepEqual(calls, before);
     write.resolve();
     await drain();
@@ -498,5 +687,69 @@ for (const [name, client, lives] of [["", undefined, false], [" under the client
     const taken = await commandRow(server, "run", row.id);
     assert.ok(taken.takenAt !== null && taken.refused === null, "its row is taken");
     assert.deepEqual(asked, { "runner-a": 0, "runner-b": 1 }, "only the next runner asks the model with it, once");
+  });
+}
+
+// A message that answers nothing comes to a turn in flight, held in its first call of two. A team's (mid_turn) is in that
+// turn's next request; any other's, and a team's to a run that may ask its person, is a turn of its own after it.
+const HARNESSES = [
+  ["claude-agent", claudeAgentSpec, closeOpenSessions],
+  ["codex", codexSpec, closeCodexSessions],
+];
+for (const [kind, specOf, closeAll] of HARNESSES) {
+  for (const [what, body, asks, turns] of [
+    ["a team's message is read at the turn's next step", { answers: false, mid_turn: true }, false, 1],
+    ["a team's message to a run that may ask its person waits for the turn's end", { answers: false, mid_turn: true }, true, 2],
+    ["a trigger's message waits for the turn's end", { answers: false }, false, 2],
+  ]) {
+    test(`${kind}: ${what}`, { timeout: 60_000 }, async (t) => {
+      const { server, runners } = await stores({ runners: 1 });
+      const { tools, slowStarted, letSlowGo } = suiteTools();
+      const text = "leave the rest";
+      const spec = specOf({ script: [{ call: "slow" }, { sayLastSteer: true }, { sayLastSteer: true }], tools, hooks: quiet });
+      const createLoop = createAdapterLoop(async (...args) => Object.assign(await spec(...args), asks ? { asksPerson: true } : {}));
+      await queue(server, "run");
+      const runner = startRunner({ store: runners[0], name: "runner", createLoop, loops: 1, ...STEADY_LEASE, pollMs: 20, commandPollMs: 30 });
+      t.after(async () => { letSlowGo(); await runner.close(); await closeAll(); });
+      await slowStarted;
+      const row = await sendCommand(server, "run", { kind: "steer", body: { text, origin, ...body } });
+      // The runner hands it to the session within its poll; the call in flight is let go after that.
+      await new Promise((resolve) => setTimeout(resolve, 1_000));
+      letSlowGo();
+      const run = () => server.runs.get("run");
+      await until(async () => (await run()).state === "ended", "the run ended", 30_000);
+      const { epoch, state } = await run();
+      const { entries } = await journalRecords(server.journal({ runId: "run", runner: "reader", epoch, until: 0, from: state }), BACKGROUND_CONTEXT);
+      const at = (name) => entries.flatMap((entry, n) => (entry.kind === name ? [n] : []));
+      assert.equal(at("agentrun.turn.start").length, turns);
+      assert.equal(at("agentrun.input").length, 1, "on the record once");
+      assert.ok(at("agentrun.input")[0] > at("agentrun.call.end")[0], "after the call in flight");
+      assert.match(entries.filter((entry) => entry.kind === "agentrun.message").at(-1).data.text, /leave the rest/, "and answered");
+      const { takenAt, refused } = await commandRow(server, "run", row.id);
+      assert.ok(takenAt !== null && refused === null, "its row is taken");
+    });
+  }
+  test(`${kind}: a person's stop before the model read a team's message ends the run stopped, and the message opens no turn`, { timeout: 60_000 }, async (t) => {
+    const { server, runners } = await stores({ runners: 1 });
+    const { tools, slowStarted, letSlowGo } = suiteTools();
+    const createLoop = createAdapterLoop(specOf({ script: [{ call: "slow" }, { sayLastSteer: true }], tools, hooks: quiet }));
+    await queue(server, "run");
+    const runner = startRunner({ store: runners[0], name: "runner", createLoop, loops: 1, ...STEADY_LEASE, pollMs: 20, commandPollMs: 30 });
+    t.after(async () => { letSlowGo(); await runner.close(); await closeAll(); });
+    await slowStarted;
+    // The lead's message is a one-shot trigger's (team.ts): a stop refuses it by that row.
+    await server.triggers.create({ id: origin.trigger_id, agentId: "agent-1", name: "message", enabled: true, source: { kind: "schedule", at: new Date(Date.now() + 3_600_000).toISOString() }, target: { kind: "message_run", run_id: "run", input: { content: "leave the rest" }, team: { lead: "lead-run", name: "w", from: "lead" } }, nextAt: Date.now() + 3_600_000, catchupWindowS: 3600 });
+    const row = await sendCommand(server, "run", { kind: "steer", body: { text: "leave the rest", origin, answers: false, mid_turn: true } });
+    await new Promise((resolve) => setTimeout(resolve, 1_000));
+    await sendCommand(server, "run", { kind: "stop", body: {} });
+    const run = () => server.runs.get("run");
+    await until(async () => (await run()).runner === null, "the run came to rest", 30_000);
+    await new Promise((resolve) => setTimeout(resolve, 1_000));
+    const { epoch, state, runner: held } = await run();
+    const { entries } = await journalRecords(server.journal({ runId: "run", runner: "reader", epoch, until: 0, from: state }), BACKGROUND_CONTEXT);
+    assert.deepEqual([state, held], ["stopped", null]);
+    assert.equal(entries.filter((entry) => entry.kind === "agentrun.turn.start").length, 1);
+    assert.equal(entries.filter((entry) => entry.kind === "agentrun.input").length, 0, "never on its record");
+    assert.equal((await commandRow(server, "run", row.id)).refused, "the run was stopped before this command was taken");
   });
 }

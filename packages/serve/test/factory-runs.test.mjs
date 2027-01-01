@@ -7,7 +7,7 @@ import { keptFactory, listingOverStore, summaryOverStore } from "../dist/store-v
 import { connect, connectable, deliver } from "./github-support.mjs";
 import { agentWithRevision, storeOn, T0 } from "./store-helpers.mjs";
 import { pageWakes, runWakesOf } from "../dist/run-wake-view.js";
-import { wakeTarget } from "../dist/run-wakes.js";
+import { AGENT_ARCHIVED, REMOVED_BY_PERSON, RUN_STOPPED, WAKE_KEPT_TOO_LONG, WAKE_UNHEARD, wakeTarget } from "../dist/run-wakes.js";
 import { openStore } from "../dist/store/index.js";
 import { raw, serverStoreOnTarget } from "./store-target.mjs";
 import { serve, withEnv } from "./support.mjs";
@@ -18,13 +18,13 @@ const url = (query = "scope=active") => new URL(`https://run.test/v2/runs?${quer
 // The page hands its rows to its caller together (factoryRunsPage): here each is its id alone.
 const brief = async (rows) => rows.map((row) => ({ run_id: row.id }));
 const launch = { body: { input: { content: "Work." }, title: "Work", place: { mode: "runner" } } };
-async function make(store, id, { state, outcome, agent = "agent-1", revision = "rev-1", labels } = {}) {
+async function make(store, id, { state, outcome, agent = "agent-1", revision = "rev-1", labels, endedAt = T0 + 1000 } = {}) {
   await store.runs.create({ id, agentId: agent, revisionId: revision, ...(labels ? { labels } : {}) }, launch);
   if (!state || state === "queued") return;
   const claim = await store.claim(id, "runner-test", { leaseMs: 60_000 });
   if (state === "running") return;
   if (state === "parked") return store.release(claim, { state: "parked" });
-  await store.runs.update(claim, { state, outcome, endedAt: T0 + 1000 });
+  await store.runs.update(claim, { state, outcome, endedAt });
 }
 
 test("factory active selects old work before limiting history; continuable, parked and archived executions stay visible", async (t) => {
@@ -421,7 +421,8 @@ test("needs_person reads one question beside 200 current stops, and rechecks sta
   await keep("stop-1", { kind: "stopped", reason: "login_required" });
   await keep("stop-2", { kind: "stopped", broke_off: true });
   await keep("stop-3", { kind: "stopped" }, clock.now);
-  assert.deepEqual((await store.runs.list({ scope: "needs_person" })).map(row => row.id), ["stop-3", "stop-2", "stop-1", "ask"]);
+  await keep("stop-4", { kind: "stopped", pause: "question", question: "Which file?" });
+  assert.deepEqual((await store.runs.list({ scope: "needs_person" })).map(row => row.id), ["stop-4", "stop-3", "stop-2", "stop-1", "ask"]);
 });
 
 test("needs_person stops after five reads and continues after the last candidate even on empty and short pages", async (t) => {
@@ -500,4 +501,352 @@ test("HTTP needs_person shows the run's missed wake, isolates an unreadable firi
   assert.ok((await api("POST", "/runs/miss/messages", { content: "Go on." })).status < 300);
   assert.equal((await api("GET", "/runs/miss")).body.wake_missed, undefined);
   assert.deepEqual(idsOf(await page("/agents/agent-1/runs")), []);
+});
+
+const DAY = 86_400_000;
+/** A week after the runs made at T0: `failed_since` here leaves last week's failures out. */
+const SINCE = T0 + 7 * DAY;
+const since = (ms, more = "") => url(`${needs}&failed_since=${new Date(ms).toISOString()}${more}`);
+/** Each row's summary as needsPerson reads it: a failed row failed, any other one waiting at a question. */
+const stood = async (rows) => rows.map((row) => ({ run_id: row.id, agent_id: row.agentId, status: row.state === "failed" ? "failed" : "input_required", state: "waiting" }));
+const cursorRefused = { code: "bad_request", message: "cursor is not a factory cursor for these filters" };
+
+test("needs_person with failed_since puts a waiting question on the first page, whatever number of older failures started after it", async (t) => {
+  const { store, clock } = await storeOn(t);
+  await agentWithRevision(store);
+  await make(store, "ask", { state: "parked" });
+  for (let n = 0; n < 150; n++) {
+    clock.now++;
+    await make(store, `old-${n}`, { state: "failed" });
+  }
+  const page = await factoryRunsPage(store, since(SINCE, "&limit=100"), {}, stood);
+  assert.deepEqual([idsOf(page), page.next_cursor], [["ask"], null]);
+});
+
+test("needs_person with failed_since leaves out a failure that ended before the time, and lists one that ended at it", async (t) => {
+  const { store } = await storeOn(t);
+  await agentWithRevision(store);
+  await make(store, "second-before", { state: "failed", endedAt: SINCE - 1000 });
+  await make(store, "at", { state: "failed", endedAt: SINCE });
+  assert.deepEqual(idsOf(await factoryRunsPage(store, since(SINCE), {}, stood)), ["at"]);
+  assert.deepEqual((await store.runs.list({ scope: "needs_person", failedSince: SINCE })).map((row) => row.id), ["at"], "chosen in the store's query");
+});
+
+test("needs_person with failed_since takes a time with milliseconds, to the millisecond", async (t) => {
+  const { store } = await storeOn(t);
+  await agentWithRevision(store);
+  const at = "2026-12-30T19:38:00.123Z";
+  await make(store, "before", { state: "failed", endedAt: Date.parse(at) - 1 });
+  await make(store, "at", { state: "failed", endedAt: Date.parse(at) });
+  assert.deepEqual(idsOf(await factoryRunsPage(store, url(`${needs}&failed_since=${at}`), {}, stood)), ["at"]);
+});
+
+test("needs_person goes by a failure's end, not its start: a run started last week that failed since the time is listed", async (t) => {
+  const { store, clock } = await storeOn(t);
+  await agentWithRevision(store);
+  await make(store, "long", { state: "failed", endedAt: SINCE + 5000 });
+  await make(store, "over", { state: "failed" });
+  clock.now = SINCE + 10_000;
+  assert.deepEqual(idsOf(await factoryRunsPage(store, since(SINCE), {}, stood)), ["long"]);
+});
+
+test("needs_person with failed_since takes a failed run whose row holds no end by when it was created", async (t) => {
+  const { store, clock, file } = await storeOn(t);
+  await agentWithRevision(store);
+  await make(store, "created-before", { state: "failed", endedAt: SINCE + 1000 });
+  clock.now = SINCE;
+  await make(store, "created-at", { state: "failed" });
+  const db = await raw(file);
+  try {
+    await db.run("UPDATE runs SET ended_at = NULL WHERE state = 'failed'");
+  } finally {
+    await db.close();
+  }
+  assert.deepEqual(idsOf(await factoryRunsPage(store, since(SINCE), {}, stood)), ["created-at"]);
+  assert.deepEqual((await store.runs.list({ scope: "needs_person", failedSince: SINCE })).map((row) => row.id), ["created-at"]);
+});
+
+test("needs_person with failed_since keeps everything else in the scope, whatever its age", async (t) => {
+  const { store } = await storeOn(t);
+  await agentWithRevision(store);
+  await store.agents.create({ id: "flow", name: "Flow" }, { id: "flow-rev", kind: "workflow", body: { workflow: { v: 2, name: "pause", root: { node: "chain", steps: [] } } } });
+  const shown = new Map();
+  for (const kind of ["question", "approval"]) {
+    await make(store, kind, { state: "parked" });
+    shown.set(kind, { status: "input_required", state: "waiting", pending: { kind } });
+  }
+  await make(store, "broken", { state: "stopped", outcome: "stopped" });
+  shown.set("broken", { status: "input_required", state: "idle", pending: { kind: "stopped", broke_off: true } });
+  await make(store, "escalated", { state: "ended", outcome: "escalated" });
+  await make(store, "missed", { state: "ended", outcome: "completed" });
+  await ownWake(store, "missed", "wake-missed", true);
+  await make(store, "paused", { agent: "flow", revision: "flow-rev" });
+  const claim = await store.claim("paused", "runner-test", { leaseMs: 60_000 });
+  const journal = store.journal(claim);
+  await commitWrites(journal, [{ type: "conversation", value: { id: 1 } }, { type: "entry", value: { id: await journal.mintId(), conversationId: 1, kind: "agentrun.pause", data: { takes: [] } } }], BACKGROUND_CONTEXT);
+  await store.runs.update(claim, { state: "parked", summary: "Paused." });
+  await make(store, "failed", { state: "failed" });
+  const real = summarize(store);
+  const read = (rows) => Promise.all(rows.map(async (row) => (shown.has(row.id) ? { run_id: row.id, agent_id: row.agentId, ...shown.get(row.id) } : (await real([row]))[0])));
+  const page = await factoryRunsPage(store, since(SINCE), {}, read);
+  assert.deepEqual(idsOf(page).sort(), ["approval", "broken", "escalated", "missed", "paused", "question"]);
+});
+
+test("needs_person with failed_since pages by a cursor bound to that time", async (t) => {
+  const { store, clock } = await storeOn(t);
+  await agentWithRevision(store);
+  await make(store, "old", { state: "failed" });
+  clock.now = SINCE;
+  for (const id of ["new-a", "new-b", "new-c"]) {
+    clock.now++;
+    await make(store, id, { state: "failed", endedAt: clock.now });
+  }
+  const first = await factoryRunsPage(store, since(SINCE, "&limit=2"), {}, stood);
+  assert.deepEqual(idsOf(first), ["new-c", "new-b"]);
+  const cursor = `&limit=2&cursor=${first.next_cursor}`;
+  const next = await factoryRunsPage(store, since(SINCE, cursor), {}, stood);
+  assert.deepEqual([idsOf(next), next.next_cursor], [["new-a"], null]);
+  // The same instant written with an offset is the same filter.
+  const offset = new Date(SINCE + 3_600_000).toISOString().replace("Z", "%2B01:00");
+  assert.deepEqual(idsOf(await factoryRunsPage(store, url(`${needs}&failed_since=${offset}${cursor}`), {}, stood)), ["new-a"]);
+  await assert.rejects(factoryRunsPage(store, since(SINCE + 1, cursor), {}, stood), cursorRefused);
+  await assert.rejects(factoryRunsPage(store, url(needs + cursor), {}, stood), cursorRefused);
+  const unbounded = await factoryRunsPage(store, url(needs + "&limit=2"), {}, stood);
+  await assert.rejects(factoryRunsPage(store, since(SINCE, `&limit=2&cursor=${unbounded.next_cursor}`), {}, stood), cursorRefused);
+});
+
+test("needs_person takes failed_since beside the workspace, agent, revision and label", async (t) => {
+  const { store } = await storeOn(t);
+  await store.agents.create({ id: "agent-1", name: "One", workspace: "org:one" }, { id: "rev-1", kind: "agentic", body: { instructions: "Answer." } });
+  await agentWithRevision(store, "other", "rev-2");
+  const labels = { team: "a" };
+  await make(store, "new", { state: "failed", endedAt: SINCE, labels });
+  await make(store, "old", { state: "failed", labels });
+  await make(store, "unlabelled", { state: "failed", endedAt: SINCE });
+  await make(store, "elsewhere", { state: "failed", endedAt: SINCE, labels, agent: "other", revision: "rev-2" });
+  for (const filter of [{ workspace: "org:one" }, { agent: "agent-1" }, { revision: "rev-1" }]) {
+    assert.deepEqual(idsOf(await factoryRunsPage(store, since(SINCE, "&label=team:a"), filter, stood)).filter((id) => id !== "elsewhere"), ["new"], JSON.stringify(filter));
+  }
+  assert.deepEqual(idsOf(await factoryRunsPage(store, since(SINCE, "&label=team:a"), { workspace: "org:one", agent: "agent-1", revision: "rev-1" }, stood)), ["new"]);
+});
+
+test("HTTP failed_since: on both runs lists with scope=needs_person, and 400 naming it for a text that is no time or any other list", async (t) => {
+  const { api, store } = await serve(t, { runner: false });
+  await agentWithRevision(store);
+  await make(store, "old", { state: "failed" });
+  await make(store, "new", { state: "failed", endedAt: SINCE });
+  const at = new Date(SINCE).toISOString();
+  for (const path of ["/runs", "/agents/agent-1/runs"]) {
+    const page = await api("GET", `${path}?${needs}&failed_since=${at}`);
+    assert.equal(page.status, 200, JSON.stringify(page.body));
+    assert.deepEqual(idsOf(page.body), ["new"], path);
+    assert.deepEqual(idsOf((await api("GET", `${path}?${needs}`)).body).sort(), ["new", "old"], `${path}: every failure without it`);
+    const refused = async (query, message) => {
+      const answer = await api("GET", `${path}?${query}`);
+      assert.equal(answer.status, 400, `${path}?${query}: ${JSON.stringify(answer.body)}`);
+      assert.equal(answer.body.error.code, "bad_request");
+      assert.match(answer.body.error.message, message, `${path}?${query}`);
+    };
+    const noTime = /^failed_since is one RFC 3339 date-time with its zone/;
+    for (const text of ["yesterday", "", "2026-12-30", "2026-12-30T19:38:00", "2026-02-30T00:00:00Z", "2026-12-30T19:38:00.1234Z", "2026-12-30T19:38:00+01:00", `${at}&failed_since=${at}`]) {
+      await refused(`${needs}&failed_since=${text}`, noTime);
+    }
+    const elsewhere = /^failed_since goes with scope=needs_person$/;
+    for (const query of ["", "scope=active&", "scope=review&"]) await refused(`${query}failed_since=${at}`, elsewhere);
+  }
+  const light = await api("GET", `/runs?view=light&status=working&failed_since=${at}`);
+  assert.equal(light.status, 400);
+  assert.equal(light.body.error.message, "failed_since goes with scope=needs_person");
+});
+
+const missedScope = "scope=wake_missed";
+const PULL = { kind: "github", pull_request: { repository: "acme/widgets", number: 12 } };
+const at = (ms) => new Date(ms).toISOString();
+/** A completed run made at the store clock's time. */
+const done = (store, id, more = {}) => make(store, id, { state: "ended", outcome: "completed", ...more });
+/** A wake of `run` as its row keeps it: spent (off), or, with `enabled`, on; with `status`, one firing that says so. */
+async function wakeRow(store, run, { id = `wake-${run}`, agent = "agent-1", when = T0, source = { kind: "schedule", at: at(when) }, enabled = false, nextAt = null, until, goal, disabled, status = "skipped", reason = "not_ready" } = {}) {
+  await store.triggers.create({ id, agentId: agent, name: id, enabled, source, target: wakeTarget(run, { by: "run", reason: "Check again.", ...(until === undefined ? {} : { until: at(until) }), ...(goal ? { goal } : {}) }), nextAt, catchupWindowS: 3600 });
+  if (status) await store.triggers.record(id, [{ key: "fire-" + id, by: "schedule", nominalAt: when, status, reason }]);
+  if (disabled) await store.triggers.update(id, { disabled: { at: at(when), ...disabled } });
+}
+/** Each row's summary as a completed run's. */
+const completed = async (rows) => rows.map((row) => ({ run_id: row.id, agent_id: row.agentId, status: "completed" }));
+const missedPage = (store, query = missedScope, filter = {}, read = summarize(store)) => factoryRunsPage(store, url(query), filter, read, Date.now, async () => ({ values: [] }));
+const everyId = async (store, query) => {
+  const ids = [];
+  for (let cursor = null; ;) {
+    const page = await missedPage(store, cursor ? `${query}&cursor=${cursor}` : query);
+    ids.push(...page.runs.filter((run) => query === missedScope || (run.status === "completed" && run.wake_missed)).map((run) => [run.run_id, run.wake_missed]));
+    if ((cursor = page.next_cursor) === null) return ids;
+  }
+};
+const HOUR = 3_600_000;
+
+/** One completed run of each kind, `listed-*` those whose latest wake was missed. */
+async function everyKind(store, clock) {
+  const names = ["listed-time", "listed-unheard", "listed-given-up", "listed-escalated", "out-to-come", "out-stands", "out-removed", "out-stopped", "out-written", "out-archived", "out-goal", "out-none"];
+  for (const id of names) {
+    clock.now++;
+    // out-written takes its message while at work, and ends below.
+    await (id === "out-written" ? make(store, id) : done(store, id, id === "listed-escalated" ? { outcome: "escalated" } : {}));
+  }
+  const later = Date.now() + HOUR;
+  await wakeRow(store, "listed-time");
+  await wakeRow(store, "listed-unheard", { source: PULL, enabled: true, until: T0, status: null });
+  await wakeRow(store, "listed-given-up", { reason: WAKE_KEPT_TOO_LONG });
+  await wakeRow(store, "listed-escalated");
+  await wakeRow(store, "out-to-come", { enabled: true, when: later, nextAt: later, status: null });
+  await wakeRow(store, "out-stands");
+  await wakeRow(store, "out-stands", { id: "stands", source: PULL, enabled: true, until: later, status: null });
+  await wakeRow(store, "out-removed", { disabled: { reason: REMOVED_BY_PERSON } });
+  await wakeRow(store, "out-stopped", { reason: RUN_STOPPED });
+  await wakeRow(store, "out-written");
+  clock.now += 1000;
+  const claim = await store.claim("out-written", "runner-test", { leaseMs: 60_000 });
+  await store.command("out-written", { kind: "steer", body: { message_id: "said", content: "Go on." } });
+  await store.runs.update(claim, { state: "ended", outcome: "completed", endedAt: clock.now });
+  await wakeRow(store, "out-archived");
+  await store.runs.archive("out-archived", true);
+  await wakeRow(store, "out-goal", { goal: true });
+}
+const LISTED = ["listed-escalated", "listed-given-up", "listed-time", "listed-unheard"];
+
+test("wake_missed lists a wake missed 60 days ago, and an old wake that still stands keeps its run out", async (t) => {
+  const then = Date.now() - 60 * DAY;
+  const { store } = await storeOn(t, { clock: { now: then } });
+  await agentWithRevision(store);
+  await done(store, "old", { endedAt: then });
+  await wakeRow(store, "old", { when: then });
+  await done(store, "waiting", { endedAt: then });
+  await wakeRow(store, "waiting", { when: then });
+  await wakeRow(store, "waiting", { id: "stands", source: PULL, enabled: true, until: Date.now() + DAY, status: null });
+  const page = await missedPage(store);
+  assert.deepEqual([idsOf(page), page.scope, page.next_cursor], [["old"], "wake_missed", null]);
+  assert.equal(page.runs[0].wake_missed.at, at(then));
+  assert.deepEqual((await store.runs.list({ scope: "wake_missed" })).map((row) => row.id), ["old"], "the standing wake's run is left out in the store's query");
+});
+
+test("wake_missed lists a wake missed by its time, a pull request wait that ended with no news and a wake given up by the host", async (t) => {
+  const { store, clock } = await storeOn(t);
+  await agentWithRevision(store);
+  await everyKind(store, clock);
+  const page = await missedPage(store);
+  const reasons = new Map(page.runs.map((run) => [run.run_id, run.wake_missed.reason]));
+  assert.deepEqual([...reasons.keys()].sort(), LISTED);
+  assert.equal(reasons.get("listed-time"), "not_ready");
+  assert.equal(reasons.get("listed-unheard"), WAKE_UNHEARD);
+  assert.equal(reasons.get("listed-given-up"), WAKE_KEPT_TOO_LONG);
+});
+
+test("wake_missed lists no wake to come, no wake a person removed, no run a person stopped or wrote to since and no archived run", async (t) => {
+  const { store, clock } = await storeOn(t);
+  await agentWithRevision(store);
+  await everyKind(store, clock);
+  assert.deepEqual(idsOf(await missedPage(store)).filter((id) => id.startsWith("out-")), []);
+});
+
+test("wake_missed holds the same runs as the completed ones with wake_missed in needs_person", async (t) => {
+  const { store, clock } = await storeOn(t);
+  await agentWithRevision(store);
+  await everyKind(store, clock);
+  await done(store, "failed-run", { state: "failed" });
+  await wakeRow(store, "failed-run");
+  const listed = await everyId(store, missedScope);
+  assert.deepEqual(listed, await everyId(store, needs));
+  assert.deepEqual(listed.map(([id]) => id).sort(), LISTED);
+});
+
+test("wake_missed and needs_person leave out a run whose agent was archived while it slept, until the agent is unarchived", async (t) => {
+  const { store } = await storeOn(t);
+  await agentWithRevision(store);
+  await done(store, "asleep");
+  const later = Date.now() + HOUR;
+  await wakeRow(store, "asleep", { enabled: true, when: later, nextAt: later, status: null });
+  await store.agents.archive("agent-1", true, { at: at(Date.now()), reason: AGENT_ARCHIVED });
+  for (const query of [missedScope, needs]) assert.deepEqual(idsOf(await missedPage(store, query)), [], query);
+  await store.agents.archive("agent-1", false);
+  for (const query of [missedScope, needs]) assert.deepEqual(idsOf(await missedPage(store, query)), ["asleep"], query);
+});
+
+test("wake_missed builds the one missed wake's summary beside 150 failures, on one page", async (t) => {
+  const { store, clock } = await storeOn(t);
+  await agentWithRevision(store);
+  await done(store, "missed");
+  await wakeRow(store, "missed");
+  for (let n = 0; n < 150; n++) {
+    clock.now++;
+    await make(store, `failed-${n}`, { state: "failed" });
+  }
+  const read = t.mock.fn(summarize(store));
+  const page = await missedPage(store, missedScope, {}, read);
+  assert.deepEqual([idsOf(page), page.next_cursor], [["missed"], null]);
+  assert.equal(read.mock.calls.flatMap((call) => call.arguments[0]).length, 1);
+});
+
+test("wake_missed names a run whose wakes can't be read and lists the others", async (t) => {
+  const { store } = await storeOn(t);
+  await agentWithRevision(store);
+  for (const id of ["a", "b", "c"]) {
+    await done(store, id);
+    await wakeRow(store, id);
+  }
+  const firings = store.triggers.firings.bind(store.triggers);
+  t.mock.method(store.triggers, "firings", async (id) => {
+    if (id === "wake-b") throw new Error("unavailable");
+    return firings(id);
+  });
+  const page = await missedPage(store);
+  assert.deepEqual([idsOf(page), page.wake_unreadable], [["c", "a"], ["b"]]);
+});
+
+test("wake_missed pages by a cursor bound to its scope and filters, newest start first", async (t) => {
+  const { store, clock } = await storeOn(t);
+  await agentWithRevision(store);
+  for (const id of ["a", "b", "c"]) {
+    clock.now++;
+    await done(store, id, { labels: { team: "x" } });
+    await wakeRow(store, id);
+  }
+  const first = await missedPage(store, `${missedScope}&limit=2`);
+  assert.deepEqual(idsOf(first), ["c", "b"]);
+  const next = await missedPage(store, `${missedScope}&limit=2&cursor=${first.next_cursor}`);
+  assert.deepEqual([idsOf(next), next.next_cursor], [["a"], null]);
+  for (const other of ["scope=needs_person", "scope=active", "scope=review", `${missedScope}&label=team:x`]) {
+    await assert.rejects(missedPage(store, `${other}&cursor=${first.next_cursor}`), cursorRefused, other);
+  }
+  const needing = await missedPage(store, `${needs}&limit=2`);
+  await assert.rejects(missedPage(store, `${missedScope}&cursor=${needing.next_cursor}`), cursorRefused);
+  for (const more of ["status=completed", "archived=false", "failed_since=" + at(T0)]) await assert.rejects(missedPage(store, `${missedScope}&${more}`), { code: "bad_request" }, more);
+  assert.deepEqual(idsOf(await missedPage(store, `${missedScope}&label=team:x`, { agent: "agent-1", revision: "rev-1" })), ["c", "b", "a"]);
+  assert.deepEqual(idsOf(await missedPage(store, missedScope, { agent: "other" })), []);
+});
+
+test("HTTP wake_missed holds a workspace's runs alone, and a token that must name a workspace is refused without one", async (t) => {
+  withEnv(t, { AGENTRUN_RUN_WAKES: "1" });
+  await serverStoreOnTarget();
+  const tokens = [{ id: "v2", token: "v2-".padEnd(48, "a") }, { id: "ops", token: "ops-".padEnd(48, "b") }];
+  const { store, url: base } = await serve(t, { runner: false, apiOnly: true, tokens, workspaceTokens: ["v2"] });
+  for (const [agent, workspace] of [["one", "org:one"], ["two", "org:two"]]) {
+    await store.agents.create({ id: agent, name: agent, workspace }, { id: `rev-${agent}`, kind: "agentic", body: { instructions: "Answer." } });
+    await done(store, `run-${agent}`, { agent, revision: `rev-${agent}` });
+    await wakeRow(store, `run-${agent}`, { agent });
+  }
+  const get = async (path, token, workspace) => {
+    const res = await fetch(`${base}/v2${path}`, { headers: { authorization: `Bearer ${tokens.find((one) => one.id === token).token}`, ...(workspace ? { "agentrun-workspace": workspace } : {}) } });
+    return { status: res.status, body: await res.json() };
+  };
+  const own = await get(`/runs?${missedScope}`, "v2", "org:one");
+  assert.deepEqual([own.status, idsOf(own.body)], [200, ["run-one"]], JSON.stringify(own.body));
+  assert.ok(own.body.runs[0].wake_missed);
+  assert.deepEqual(idsOf((await get(`/agents/two/runs?${missedScope}`, "v2", "org:two")).body), ["run-two"]);
+  const all = await get(`/runs?${missedScope}`, "ops");
+  assert.deepEqual(idsOf(all.body).sort(), ["run-one", "run-two"]);
+  const refusal = async (scope) => {
+    const answer = await get(`/runs?scope=${scope}`, "v2");
+    return [answer.status, answer.body.error.code, answer.body.error.message];
+  };
+  const refused = await refusal("wake_missed");
+  assert.ok(refused[0] >= 400);
+  for (const scope of ["active", "review", "needs_person"]) assert.deepEqual(await refusal(scope), refused, scope);
 });

@@ -714,6 +714,46 @@ test("a held value that is a path under the session's folder is withheld whole: 
   assert.equal(JSON.parse(item).params.item.command, "cat [REDACTED]");
 });
 
+/** A front over a session whose thread is in `real`, Codex's own files in `home`, and the frames a client on it is sent. */
+async function namedFolders(t, redact, more = {}) {
+  const [real, home] = ["/tmp/agentrun-runner/scratch/coder-ab12cd/run-9", "/tmp/agentrun-runner/scratch/coder-ab12cd/run-9/.own/codex-home"];
+  const thread = { id: "th-1", cwd: real, environments: [{ cwd: real }], path: `${home}/sessions/th-1.jsonl`, turns: [] };
+  const hub = new CodexAttachHub();
+  hub.link({ init: { userAgent: "codex/1", platformFamily: "unix", platformOs: "linux" }, threadId: "th-1", folders: new Map([[home, "/workspace/.codex"], [real, "/workspace"]]), request: async (method) => (method === "thread/resume" ? { thread } : { data: [] }) });
+  const front = await startRunFront({ session: { attach: (client, door) => hub.join(client, door), folders: () => hub.folders?.() ?? new Map() }, door: { submit: async () => {}, interrupt: async () => {} }, listen: { bind: "127.0.0.1" }, redact, ...more });
+  t.after(() => front.close());
+  const { ws } = await dialFront(t, front, front.token);
+  const frames = [];
+  ws.on("message", (raw) => frames.push(JSON.parse(String(raw))));
+  ws.send(JSON.stringify({ id: `r-${home}`, method: "thread/resume", params: { threadId: "any" } }));
+  await until(() => frames.some((f) => f.result?.thread), "the resume answered", 5_000);
+  const item = (id, text, method = "item/completed") => hub.notify({ method, params: { threadId: "th-1", turnId: "tu-1", item: { type: "agentMessage", id, text } } });
+  const said = async (id) => (await until(() => frames.some((f) => f.method === "item/completed" && f.params.item.id === id), "the item's end", 5_000), frames.find((f) => f.method === "item/completed" && f.params.item.id === id).params.item.text);
+  return { real, home, hub, frames, item, said };
+}
+
+test("Codex's own folder on the runner is named /workspace/.codex, the work folder it is in /workspace", async (t) => {
+  const { real, home, frames, item, said } = await namedFolders(t, (text) => text);
+  const { thread } = frames.find((f) => f.result?.thread).result;
+  assert.deepEqual([thread.cwd, thread.path], ["/workspace", "/workspace/.codex/sessions/th-1.jsonl"]);
+  item("i-1", `cd ${real} && ls ${home}, ${home}/a ${real}/b in ${real}. ${home}-old ${real}.bak ${real}@2 ${real}+x ${real}é /var${home}/c\n${home}/d\t${real}`);
+  assert.equal(await said("i-1"), `cd /workspace && ls /workspace/.codex, /workspace/.codex/a /workspace/b in /workspace. /workspace/.own/codex-home-old ${real}.bak ${real}@2 ${real}+x ${real}é /var${home}/c\n/workspace/.codex/d\t/workspace`);
+});
+
+for (const where of ["home", "real"]) for (const pieces of [false, true]) {
+  test(`a held value that is a path in ${where === "home" ? "Codex's own folder" : "the work folder"} is withheld whole ${pieces ? "across two streamed pieces" : "in one text"}, however the folder is named`, async (t) => {
+    let held;
+    const run = await namedFolders(t, (text) => (held ? text.split(held).join("[REDACTED]") : text), { held: () => (held ? [held] : []) });
+    held = `${run[where]}/creds/token-4f9a2c`;
+    run.item("i-1", "", "item/started");
+    if (pieces) for (const delta of [`see ${run[where]}/cre`, "ds/token-4f9a2c now"]) run.hub.notify({ method: "item/agentMessage/delta", params: { threadId: "th-1", turnId: "tu-1", itemId: "i-1", delta } });
+    run.item("i-1", pieces ? "the end" : `see ${held} now`);
+    const text = await run.said("i-1");
+    const streamed = run.frames.filter((f) => f.method === "item/agentMessage/delta").map((f) => f.params.delta).join("");
+    assert.equal(pieces ? streamed : text, "see [REDACTED] now");
+  });
+}
+
 test("a held value the folder's rewrite would make (one that names /workspace) never reaches a client: the redacted text goes unrewritten, on the main path and the notification fallback", async (t) => {
   const real = "/tmp/agentrun-runner/scratch/coder-ab12cd/run-9";
   const held = "/workspace/creds/token-4f9a2c";
@@ -1654,7 +1694,7 @@ test("a TUI's steer mid-turn lands in the turn in flight, once, as a steer; a cl
   const first = await attachWhenUp(t, url, token, id);
   assert.ok((await first.ask("initialize", { clientInfo: { name: "codex-tui" } })).result);
   assert.ok((await first.ask("thread/resume", { threadId: "any" })).result?.thread?.id);
-  // A turn that works until the test lets it go, saying nothing meanwhile.
+  // A turn that says a few words, then works until the test lets it go.
   const started = await first.ask("turn/start", { threadId: "any", clientUserMessageId: "tui-1", input: [{ type: "text", text: "busy item" }] });
   const turnId = started.result?.turn?.id;
   assert.equal(typeof turnId, "string", JSON.stringify(started));
@@ -1665,13 +1705,15 @@ test("a TUI's steer mid-turn lands in the turn in flight, once, as a steer; a cl
   const again = await attachWhenUp(t, url, token, id);
   assert.ok((await again.ask("initialize", { clientInfo: { name: "codex-tui" } })).result);
   assert.ok((await again.ask("thread/resume", { threadId: "any" })).result?.thread?.id);
+  await until(() => readFileSync(frames, "utf8").includes('"turn/steer"'), "Codex has the steer", 60_000);
   writeFileSync(release, "");
   await until(() => completed(again) >= 1, "the turn in flight ends", 60_000);
-  const { rows } = await follow(api, id, ["working", "completed"], { deadlineMs: 60_000, done: (now) => JSON.stringify(now).includes("check the totals") });
+  const orderOf = (rows) => rows.filter((row) => row.kind === "user_message" || row.kind === "final_answer").map((row) => row.kind === "final_answer" ? "answer" : row.text);
+  const { rows } = await follow(api, id, ["working", "completed"], { deadlineMs: 60_000, done: (now) => orderOf(now).join().endsWith("check the totals,answer") });
   // In the turn in flight: after its prompt, before its answer, once; no turn of its own (one turn, two model requests:
-  // its words while busy and its answer).
-  const order = rows.filter((row) => row.kind === "user_message" || row.kind === "final_answer").map((row) => row.kind === "final_answer" ? "answer" : row.text);
-  assert.deepEqual(order, ["busy item", "check the totals", "answer"], JSON.stringify(rows.map((row) => [row.kind, row.summary])));
+  // its words while busy and its answer). Its words while busy stand above the steer where they came first.
+  const order = orderOf(rows);
+  assert.deepEqual(order.filter((row, at) => !(row === "answer" && at === 1)), ["busy item", "check the totals", "answer"], JSON.stringify(rows.map((row) => [row.kind, row.summary])));
   assert.equal(completed(again), 1, "no turn of its own after it");
   assert.equal(server.gw.seen.length, 2, "the steer's turn is the one in flight");
   // Codex is sent the steer under the id the TUI gave it, which is how the TUI knows its queued copy was read.

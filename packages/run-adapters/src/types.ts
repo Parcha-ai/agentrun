@@ -109,7 +109,7 @@ export interface HostTool {
    *  way, by the child's key. `model`: the calling session's model as its harness resolves it (pi's: a pi-ai Model, whose
    *  input and input limits a file read sizes an image by); `output`: where the call's output goes while it runs (the
    *  session's live view of the running tool). Each is absent where a harness has none to give. */
-  call(args: unknown, context: { callId: string; signal: AbortSignal; sessionDir?: (key: string) => string; /** The kernel's attempt at this call: 0 the first time; above 0 when a crash cut an earlier attempt of a replay-safe tool and this one runs it again, so the earlier one may have been sent. */ attempt?: number; model?: unknown; output?(chunk: string): void; /** The session's other tools, called as calls of their own nested in this one (NestedCalls): given to a tool that `nests`, where the harness has a way to. */ nested?: NestedCalls }): Promise<{ text: string; isError?: boolean; images?: readonly ToolImage[]; /** The background processes whose end `text` says, for the call's record (the kernel's ToolAnswer). */ endsRead?: readonly string[]; /** The answer as a value (a computer tool's), its images' data left out: what a script's nested call reads (Codex's code mode) and an MCP client's structuredContent. */ structured?: JsonValue; /** A file edit's changed lines, beside `text`, for a person's display (a joined Claude Code terminal draws them): kept with the call's recorded outcome, read by no model and no script. */ hunks?: EditHunk[]; parked?: true; /** A tool that `nests` ended at a nested call the gate refused (a script that stopped there): an error whose Timeline rows read refused, as the nested call's do, never as a call that ran and failed. */ refused?: true }>;
+  call(args: unknown, context: { callId: string; signal: AbortSignal; /** The bridge reports the text handed to the harness in tool_end, including any cut at its bound. */ reportsModelText?: true; sessionDir?: (key: string) => string; /** The kernel's attempt at this call: 0 the first time; above 0 when a crash cut an earlier attempt of a replay-safe tool and this one runs it again, so the earlier one may have been sent. */ attempt?: number; model?: unknown; output?(chunk: string): void; /** The session's other tools, called as calls of their own nested in this one (NestedCalls): given to a tool that `nests`, where the harness has a way to. */ nested?: NestedCalls }): Promise<{ text: string; isError?: boolean; images?: readonly ToolImage[]; /** The background processes whose end `text` says, for the call's record (the kernel's ToolAnswer). */ endsRead?: readonly string[]; /** The answer as a value (a computer tool's), its images' data left out: what a script's nested call reads (Codex's code mode) and an MCP client's structuredContent. */ structured?: JsonValue; /** A file edit's changed lines, beside `text`, for a person's display (a joined Claude Code terminal draws them): kept with the call's recorded outcome, read by no model and no script. */ hunks?: EditHunk[]; parked?: true; /** A tool that `nests` ended at a nested call the gate refused (a script that stopped there): an error whose Timeline rows read refused, as the nested call's do, never as a call that ran and failed. */ refused?: true }>;
   /** The tool only calls the session's other tools (tools_call, codemode), each as a call of its own nested in this one
    *  (`context.nested`): each nested call passes the gate as itself and is recorded under its own id, so this call writes
    *  no intent or outcome of its own. A harness runs it again after a crash, its recorded nested calls answered from their
@@ -254,14 +254,18 @@ export interface SessionSpec {
  *  price, so the side request still fits under the cap after it. Absent: none kept back. */
 export type OutputShare = { readonly inFlight: number; readonly least: number; readonly most: number; readonly beside?: number };
 
-/** A request's bounds by itself, where the session's earlier answers may have set its own lower: what a new run that
- *  carries the same input is held at. Its input's (its bytes or a count of it), the least output it may be limited to, and
+/** A request's bounds by itself, where the session's earlier bills may have set its own lower. Its input's (its bytes or
+ *  a count of it, sealed reasoning at its answer's output where that is on record), the least output it may be limited to, and
  *  what it asks where that is not what the request itself asks (a share of what the run has left). */
 export interface RequestAlone {
   readonly inputTokensMax: number;
   readonly outputTokensLeast?: number;
   readonly outputTokensAsked?: number;
 }
+
+/** Of a request's input, the tokens its provider is expected to read from the cache its last recorded answer left, and
+ *  when that cache is no longer expected warm, in ms since the epoch. */
+export interface RecordedCache { readonly tokens: number; readonly until: number }
 
 export interface ModelRequest {
   model: string;
@@ -274,6 +278,9 @@ export interface ModelRequest {
   /** When that cache is no longer expected warm, in ms since the epoch (the earlier answer's read and CACHE_WARM_MS): a
    *  host that admits the request later (a wait for room) prices it uncached from then. Absent: no expiry. */
   inputTokensCachedUntil?: number;
+  /** The same, as the session's records say it, on a process with no answer of its own yet: for what a host tells the
+   *  model and keeps back, never for what it admits or holds. Absent: none. */
+  cachedByRecord?: RecordedCache;
   /** The most output tokens the request asks for, when its body says (the proxy's policy reads it). */
   outputTokensAsked?: number;
   /** The least output it may be limited to and still answer: its answer's 1,024 tokens, plus the least thinking its
@@ -331,6 +338,9 @@ export interface ModelRequest {
    *  kind, for a stop's own cost. */
   inputSize?: import("./booking.js").InputSize;
   inputSizeWithoutNote?: import("./booking.js").InputSize;
+  /** Its provider counted this request's input: that count stands, and none is taken from an earlier answer's bill
+   *  (BeforeRequest.inputTokensCounted). */
+  inputByProvider?: true;
   /** What tells a later request that carries this one's input whole (ProviderPolicy.inputMark): kept on its record. */
   inputMark?: import("./host/overhead.js").InputMark;
   /** The conversation the proxy's policy tells it apart by, where the client names none (ProviderPolicy.conversationOf). */
@@ -362,6 +372,11 @@ export interface ModelRequest {
   /** The names of the tools its body offers (host/offered.ts), names alone: kept on its record when they are not its
    *  conversation's last ones. Null: they cannot be said (offeredTools). Absent: not read (a paid step). */
   offered?: readonly string[] | null;
+  /** The messages its client says were sent into a turn as it ran, in the conversation it holds, in their words and order
+   *  (ProviderPolicy.sentInto): for the harness that sent them, never written on its record. */
+  sentInto?: readonly string[];
+  /** Its proxy says when it leaves (ModelPort.leaves): admitted, it may still wait, and never leave. */
+  leaves?: true;
   /** Aborted when the request's client goes (a stop, a cancel, a lost claim): a request still waiting for room under the
    *  run's cap (runBooking) leaves its line then, admitted for nothing and holding nothing. */
   signal?: AbortSignal;
@@ -410,6 +425,8 @@ export interface ModelUsage {
   /** The host of the deployment the response's gateway says served the request (LiteLLM's api_base, the model proxy's
    *  `servedHostOf`): kept on its booking so a reader can say whose money it drew. */
   servedHost?: string;
+  /** The hashes of the sealed reasoning items the answer made, for its booking alone (ModelPort.sealedAnswers). */
+  sealed?: readonly string[];
   /** A response its client stopped part way, its cost unknown, with what of it the client was sent (the model proxy's
    *  `stoppedAfterBytes`: its content's UTF-8 bytes where the policy reads it): the host counts it by what streamed
    *  (`Admission.stoppedUsd`), never more than its hold. */
@@ -431,6 +448,8 @@ export interface ModelPort {
   /** `ended`: how the request ended, as the model proxy saw it (booking.ts), what it is booked by; absent (a host from
    *  before it), booked as before, by `usd` and `stoppedAfterBytes`. */
   afterRequest(usage: ModelUsage, ticket?: ModelTicket, ended?: Ended): Promise<void>;
+  /** An admitted request leaves for its provider now (ModelRequest.leaves). */
+  leaves?(ticket?: ModelTicket): void;
   /** Set by a host whose run waits when the gateway refuses its own key for a spent budget (ModelProxyHooks.keySpent). */
   keySpent?(said?: string): void;
   /** What the session's answered requests have cost; null when one's price is unknown (ModelProxyHooks.spentUsd). */
@@ -450,6 +469,8 @@ export interface ModelPort {
   /** The last of the session's own requests on this model, conversation and thread that was answered with a bill: its mark
    *  and the input billed. None where that request's record has no mark. */
   lastAnswered?(model: string, of: { conversation?: string; thread?: string }): import("./host/overhead.js").RecordedRequest | undefined;
+  /** The sealed reasoning items of the session's recorded answers, by hash, each with the output its answer was billed. */
+  sealedAnswers?(): Iterable<import("./host/overhead.js").RecordedSealed>;
   /** The note `note` gave back: the request that took it left before its admission (its client gone, a refusal or an
    *  error before `beforeRequest`), so it was never sent, and the host may give it to the next request at once. */
   noteReturned?(note: string): void;
@@ -470,12 +491,13 @@ export interface ModelPort {
  *  count where the proxy took one, else its bytes) and the output it asks for and needs at least, as the model proxy reads
  *  them: ModelRequest's figures without the note (its `inputTokensMaxWithoutNote`), the same ones the cap admits it by.
  *  `inputSize`, `conversation` and `thread` as its record would keep them; `inputTokensCounted` as BeforeRequest's, which
- *  the booking adds. */
-export type NoteRequest = { inputTokensMax?: number; inputTokensCached?: number; inputTokensCachedUntil?: number; outputTokensAsked?: number; outputTokensLeast?: number; inputSize?: import("./booking.js").InputSize; conversation?: string; thread?: string; inputTokensCounted?: number };
+ *  the booking adds; `cachedByRecord` and `inputByProvider` as ModelRequest's. */
+export type NoteRequest = { inputByProvider?: true; inputTokensMax?: number; inputTokensCached?: number; inputTokensCachedUntil?: number; outputTokensAsked?: number; outputTokensLeast?: number; inputSize?: import("./booking.js").InputSize; conversation?: string; thread?: string; inputTokensCounted?: number; cachedByRecord?: RecordedCache };
 
-/** What a cut answer says when the run's cap limited its output: the cap, and the least cap that sends its request with
- *  all the output it asked (its whole input uncached and that output, beside what the run had spent and held), in USD. */
-export type CapCut = { capUsd: number; raiseToUsd: number };
+/** The USD limit that sized a cut answer at admission, and the least amount that sends its whole request.
+ *  With `limit: "turn"` both amounts refer to the turn and its own spend. Equal room counts as the turn.
+ *  An absent marker means the run cap, including on records written before the marker existed. */
+export type CapCut = { capUsd: number; raiseToUsd: number; limit?: "turn" };
 
 /** A cap's cut figure (CapCut.raiseToUsd) for its step asked again with `tokens` more input than it had (agy keeps the
  *  cut answer whole in its history, and its person sends the prompt again): the same figure before its rounding up to
@@ -569,6 +591,10 @@ export interface HostNotes {
 /** The record of a call of the harness's own that host tool calls nest in (SessionIO.ownCalls). Each is said from what the
  *  harness's own stream holds (the call's id, its input, its output), never a made-up id. */
 export interface OwnCalls {
+  /** A live exec or wait and the part it returned to the model. A missing byte count on an end
+   *  means the output was absent or included non-text content. An extra output shares a call id
+   *  but has unknown size and answers no script. Independent of the script's one recorded row. */
+  scriptPart?(...args: [exec: string, callId: string, part: "start" | { bytes?: number }] | [exec: undefined, callId: string, part: "extra"]): void;
   /** The call started, `input` what it was given (once per call id: a second says nothing). `conversation`: the sub-agent
    *  whose call it is, when it is one's. */
   opened(callId: string, name: string, input: unknown, conversation?: string): Promise<void>;
@@ -683,7 +709,9 @@ export type PlanRefusal = { readonly why: "plan_limit"; readonly limit: PlanLimi
  *  `tool_end`: its turn's `turn_end` closes it. */
 export type AdapterEvent =
   | ChildEvent
-  | ({ type: "text"; delta: string } & InConversation)
+  /** `found`: the open turn's last message, whole, read back from the session's records as another process takes the turn
+   *  over. The host may have it from the process before. */
+  | ({ type: "text"; delta: string; found?: true } & InConversation)
   /** The model's message ended inside the turn, and another may follow in it (a CLI that resumes a cut answer itself):
    *  what it said so far is one message. */
   | ({ type: "text_end" } & InConversation)
@@ -693,13 +721,14 @@ export type AdapterEvent =
   | ({ type: "tool_end"; callId: string; name: string; isError: boolean; result?: string; truncated?: true } & InConversation)
   /** `stopReason: "length"` only when the turn's final answer was cut at the model's output limit (unfinished), with that
    *  answer's output tokens when the adapter knows them: a host reads the answer as cut, never as the run's end. `capCut`:
-   *  the limit it was cut at was the run's cap's (ModelTicket.capCut), with the cap and the least cap that finishes it.
+   *  the limit at admission and the least amount that finishes the step (ModelTicket.capCut).
    *  `planLimit`: what the provider last said in the turn of the person's plan it ran on, when it said any. */
   | { type: "turn_end"; status: TurnStatus; stopReason?: "length"; outputTokens?: number; capCut?: CapCut; planLimit?: PlanLimit }
   /** The model was given these submissions (the ids `send` or `steer` placed them under): a steer placed mid-turn reaches
    *  it at the turn's next step, after the tool calls in flight. An adapter that records nothing of its own says it, so
-   *  its host records the message where the model read it. */
-  | { type: "message_taken"; ids: readonly string[] }
+   *  its host records the message where the model read it. `next`: no request made so far holds them, the next one does.
+   *  `inOrder`: said among the model's words where it took them, so every word before it was said before the message. */
+  | { type: "message_taken"; ids: readonly string[]; next?: true; inOrder?: true }
   /** Something of the adapter's own the person should read on the run, in its words (the ACP mirror past its budget): a
    *  host shows it as a step of the run, never as the model's text. `error`: the words are an error the harness reported
    *  on a turn cut before it could end in it, which a host that ends the run on that cut shows as the run's error. */
@@ -735,11 +764,15 @@ export interface AdapterSession {
   /** Record the open turn as ended, interrupted, and send nothing: the turn is not to be resumed (a person stopped it, and
    *  an interrupt writes no end in the session). Only when `state` is `open_turn`; the session is `idle` after, here and
    *  when a later process opens it, and the next `send` is a turn of its own. A host that closes a cut turn of its own
-   *  prompt names it (`opening`): that one is withdrawn and never carried, and the rest is left as it is. `stopped`: a
+   *  prompt names it (`opening`): that one is withdrawn and never carried. With both `opening` and `stopped`, the host
+   *  takes back queued steers, so the session drops its copies. With `opening` alone it leaves them pending. `stopped`: a
    *  person stopped the run, so each call the turn left with no answer is answered as stopped before the turn's end is
    *  written, its sub-agents' too, and the next turn runs none of them. An adapter whose next turn never runs a call an
-   *  ended turn left has nothing to do for it. */
-  settleOpenTurn(options?: { opening?: string; stopped?: boolean }): Promise<void>;
+   *  ended turn left has nothing to do for it. `notByPerson`: that stop was the host's or not known to be a person's, so
+   *  the model is told of none. `givenBack`: the messages of the turn (steer) that the host sends again, each
+   *  as a turn of its own. They leave the turn, and every other one its harness never had is carried by the next prompt, told
+   *  as stopped. Read by an adapter that has `stopUnread`. */
+  settleOpenTurn(options?: { opening?: string; stopped?: boolean; notByPerson?: boolean; givenBack?: readonly string[] }): Promise<void>;
   /** Answer as stopped each call the open turn left with no answer, its sub-agents' too, and leave the turn open: a person
    *  stopped the turn and the session goes on, so what comes next runs none of them. A call whose end is recorded keeps it.
    *  A turn stopped before its harness had the person's message is settled instead, the session `idle` after: the message
@@ -756,6 +789,13 @@ export interface AdapterSession {
   /** Whether the turn last sent was told to stop here (interrupt), so a host that parks on one of its calls can tell that
    *  the call goes with the turn. Absent: the harness's calls never park beside others that still run. */
   readonly stopped?: boolean;
+  /** Whether a client stopped the open turn, by the session's own record and in whichever process: a host that takes the run
+   *  over leaves that turn stopped. Absent: its record doesn't say. */
+  readonly stoppedOnRecord?: boolean;
+  /** Where the program's own log says a person stopped the open turn (interrupt's `byPerson`) and nothing of it ran since: the turn's messages (`turn`),
+   *  by which the host knows a turn of its own, and those it had not read (`givenBack`), each the next turn's. The host
+   *  settles that turn (settleOpenTurn). Undefined where the log says no such stop. Absent: the program keeps none. */
+  stopMarked?(): Promise<{ readonly turn: readonly string[]; readonly givenBack: readonly string[] } | undefined>;
   /** Resolves when the turn in flight ends. `reason`: its engine's own word for a failed end, for the host's log alone:
    *  it is no error of the turn's, so the run's end never reads it. */
   turnEnd(): Promise<{ status: TurnStatus; error?: string; reason?: string }>;
@@ -768,8 +808,10 @@ export interface AdapterSession {
    *  refuses new calls and paid requests meanwhile (the runner's `stop` does). An adapter that cannot drain stops at
    *  once, as with no `drainMs`. It only stops the turn: the turn stays open in the session's records, and an adapter
    *  whose session can tell reads `open_turn` after it while it does, so a host that is done with the turn (a person's
-   *  stop) settles it with `settleOpenTurn()`, and one that is not (a pause) leaves it for the next process. */
-  interrupt(options?: { drainMs?: number }): Promise<void>;
+   *  stop) settles it with `settleOpenTurn()`, and one that is not (a pause) leaves it for the next process. `byPerson`: the
+   *  stop is a person's own, which a session that keeps stops on its record says there (stopMarked), with the turn's
+   *  messages that no request of it had (`unasked`, asked at the stop and again as it is written). */
+  interrupt(options?: { drainMs?: number; byPerson?: boolean; unasked?: () => readonly string[] }): Promise<void>;
   /** Stop the harness's processes and let go of the session. */
   close(): Promise<void>;
   /** A person's message placed in the turn in flight, at its next boundary, for a harness that takes one mid-turn (pi).
@@ -788,6 +830,13 @@ export interface AdapterSession {
    *  have it (it was handed to the program, which ended before it wrote it). `steer` under the same id places nothing, so
    *  only a new turn delivers it. False while a turn runs or is open. */
   lost?(id: string): Promise<boolean>;
+  /** Whether recovering the open turn will carry a previously placed message again. A pending message
+   *  awaits its first delivery. Absent when the session cannot tell. */
+  resendsOnRecovery?(id: string): Promise<boolean>;
+  /** The answer of the session's last turn, where that turn was the message of this id alone, the program's history has the
+   *  message, and the turn completed with an answer. Undefined where any of that is missing. Absent when the session
+   *  cannot tell. `joined`: other messages may have joined that turn. */
+  finished?(id: string, options?: { readonly joined?: boolean }): Promise<string | undefined>;
   /** The session's own model route, for a request the host sends beside the harness's own (a learned workflow's model
    *  node): its model proxy's address with a side key minted for `label` (ModelProxy.sideKey), the model its policy
    *  takes and the API it speaks. Undefined while no proxy is up (no turn has attached one yet). Every model request of
@@ -826,6 +875,9 @@ export interface AdapterFacts {
   /** An answer a stop cuts while it is written is not in its conversation afterwards: a host tells the model what it had
    *  written. Absent: it keeps the cut answer, or nothing says it drops it. */
   readonly dropsCutAnswer?: true;
+  /** A message handed to it before its runner was lost is looked for in its saved session by the next one, which sends it no
+   *  second time. Absent: the host goes by its own record alone. */
+  readonly promptFromSession?: true;
   /** Its own sub-agents, which the host counts, checks, saves and shows. Absent: it has none, and the host offers none. */
   readonly subagents?: SubagentFacts;
   /** How many times the harness resumes an answer its model's output limit cut, itself, inside one turn (a CLI's own

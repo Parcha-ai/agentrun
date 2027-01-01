@@ -1,3 +1,5 @@
+import { createHash } from "node:crypto";
+import { createReadStream } from "node:fs";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { abortOnClose, send } from "../http-reply.js";
 import { type AgentEntry, ownedElsewhere } from "../agents-store.js";
@@ -6,20 +8,24 @@ import { BODY_FIELDS } from "../body-fields.js";
 import { ApiError, invalid } from "../errors.js";
 import { entryAt, FILE_LIST_CAP, fileListOf, listFiles, sendFile as sendWorkspaceFile, viewOf } from "../run-files.js";
 import type { Store } from "../store/index.js";
+import { CONTENT_PIECE, type Spooled } from "../uploads.js";
 import { type Json, unknownFields } from "../validate.js";
 import { diskFilePath, LISTED_BY_DEFAULT } from "../workspace-disk-files.js";
 import { workspaceNow } from "../workspace-scope.js";
-import { isWorkspaceError } from "../workspace/index.js";
+import { isWorkspaceError, type Workspace } from "../workspace/index.js";
+import { leftToPerson } from "../workspace/computer-kept.js";
+import { runKey } from "../workspace/paths.js";
 
 interface WorkspaceRouteDeps {
   readonly archil: ArchilRoutes;
-  readonly store: Pick<Store, "runs" | "agents">;
+  readonly store: Pick<Store, "runs" | "agents" | "settings" | "sealedKeys">;
   needAgent(id: string): Promise<AgentEntry>;
   listAgents(options: { archived: boolean | "any" }): Promise<AgentEntry[]>;
   boxesAgain(): Promise<void>;
   jsonBody(req: IncomingMessage): boolean;
   bodyOf(req: IncomingMessage): Promise<Json>;
-  bytesOf(req: IncomingMessage): Promise<Buffer>;
+  /** A raw body taken to a temp file, as an upload's is (Uploads.spool). */
+  takeBody(req: IncomingMessage): Promise<Spooled>;
   /** The server's own token, sent for no person (server.ts byHost). */
   byHost(req: IncomingMessage): boolean;
 }
@@ -31,8 +37,23 @@ function writablePath(first: string, verb: "written" | "removed") {
   return { rel, cut: rel.indexOf("/") };
 }
 
+const FOLDER_BEING_SAVED = "This run's files are being saved right now. Try again in a minute.";
+
+/** Whether file `path` on the disk is `size` bytes of this SHA-256, read a piece at a time. */
+async function diskHolds(disk: Pick<Workspace, "read">, path: string, size: number, sha256: string): Promise<boolean> {
+  const hash = createHash("sha256");
+  let offset = 0;
+  while (offset <= size) {
+    // One byte past the end, so a longer file shows.
+    const piece = await disk.read(path, { offset, length: Math.min(CONTENT_PIECE, size + 1 - offset) });
+    if (piece.length === 0) break;
+    hash.update(piece);
+    offset += piece.length;
+  }
+  return offset === size && hash.digest("hex") === sha256;
+}
 export function workspaceRoutes({
-  archil, store, needAgent, listAgents, boxesAgain, jsonBody, bodyOf, bytesOf, byHost,
+  archil, store, needAgent, listAgents, boxesAgain, jsonBody, bodyOf, takeBody, byHost,
 }: WorkspaceRouteDeps) {
   async function agentDisk(req: IncomingMessage, res: ServerResponse, name: "getAgentArchil" | "deleteAgentArchil", id: string) {
     // The agent's Archil disk (archil-routes.ts): its rules are the handler's; the dispatch reads the agent (archived, or
@@ -98,25 +119,55 @@ export function workspaceRoutes({
     return sendWorkspaceFile(req, res, url, folder(rel.slice(0, cut)), rel.slice(cut + 1), "a pane");
   }
 
+  async function changedByPerson(rel: string) {
+    const [, folder, runId, path] = /^(agents\/[^/]+\/runs\/([^/]+)\/work)\/(.+)$/s.exec(rel) ?? [];
+    if (!runId || !path) return;
+    const run = await store.runs.get(runId);
+    if (!run || runKey(run.agentId, runId) !== folder || ((await store.runs.workspace(runId)) ?? null) !== (workspaceNow() ?? null)) return;
+    const finish = await leftToPerson(store, run, path);
+    if (finish === "kept") throw new ApiError("home_busy", "You can change this file once the run continues or its computer is no longer kept.");
+    if (finish === "saving") throw new ApiError("home_busy", FOLDER_BEING_SAVED);
+    return finish === "free" ? undefined : finish;
+  }
   async function writeFile(req: IncomingMessage, res: ServerResponse, first: string) {
     // Under desk/ and agents/<agent>/ alone (workspace-disk-files.ts); each write lands whole, and of two at once the
     // last one wins.
     // A workspace with no disk is 404 before the path's rules are said, as a read's is.
     const folder = await archil.workspaceDiskFiles(workspaceNow() ?? null);
+    await folder.checkWrite();
     const { rel, cut } = writablePath(first, "written");
     const disk = folder(rel.slice(0, cut));
-    // The raw body is the file; a JSON body is {content}, its text as UTF-8 (the console's, whose writes are JSON).
-    let bytes: Buffer;
+    // The raw body is the file, taken to a temp file first, so nothing reaches the disk from one that breaks off or is too
+    // large; a JSON body is {content}, its text as UTF-8 (the console's, whose writes are JSON).
+    let text: Buffer | undefined, taken: Spooled | undefined;
     if (jsonBody(req)) {
       const body = await bodyOf(req);
       const issues = unknownFields(body, BODY_FIELDS.writeWorkspaceDiskFile);
       if (typeof (body as { content?: unknown } | null)?.content !== "string") issues.push({ field: "content", reason: "missing", message: "a JSON body is { content }: the file's text" });
       if (issues.length) throw invalid(issues);
-      bytes = Buffer.from((body as { content: string }).content, "utf8");
-    } else bytes = await bytesOf(req);
-    await disk.write(rel.slice(cut + 1), bytes).catch((error: unknown) => {
-      throw new ApiError("upstream_failed", `The workspace's disk did not take ${rel}: ${String((error as Error)?.message ?? error).slice(0, 300)}`);
-    });
+      text = Buffer.from((body as { content: string }).content, "utf8");
+    } else taken = await takeBody(req);
+    const path = rel.slice(cut + 1);
+    try {
+      await folder.checkWrite();
+      const finish = await changedByPerson(rel);
+      const put = async () => {
+        if (!taken) return disk.write(path, text!);
+        const chunks = createReadStream(taken.temp);
+        // Closed here: a disk that stops taking it leaves it half read.
+        await disk.writeStream(path, taken.size, chunks).finally(() => chunks.destroy());
+      };
+      await put().catch(async (error: unknown) => {
+        if (finish) {
+          const size = taken?.size ?? text!.length, sha256 = taken?.sha256 ?? createHash("sha256").update(text!).digest("hex");
+          await diskHolds(disk, path, size, sha256).then(finish, (e) => isWorkspaceError(e, "NOT_FOUND") && finish(false));
+        }
+        throw new ApiError("upstream_failed", `The workspace's disk did not take ${rel}: ${String((error as Error)?.message ?? error).slice(0, 300)}`);
+      });
+      await finish?.(true);
+    } finally {
+      await taken?.discard();
+    }
     const written = await entryAt(disk, rel.slice(cut + 1)).catch((error: unknown) => {
       throw new ApiError("upstream_failed", `The workspace's disk took ${rel} but could not be read back: ${String((error as Error)?.message ?? error).slice(0, 300)}`);
     });
@@ -128,6 +179,7 @@ export function workspaceRoutes({
     // A file under desk/ or agents/<agent>/ alone, by the write's rules (workspace-disk-files.ts), and a workspace with no
     // disk is 404 before them, as a write's is. A file alone: a folder is 400, as an agent's home file's delete says.
     const folder = await archil.workspaceDiskFiles(workspaceNow() ?? null);
+    await folder.checkWrite();
     const { rel, cut } = writablePath(first, "removed");
     const disk = folder(rel.slice(0, cut));
     // The disk's listing is a call to it as much as the remove is: a failure of either is 424, in words.
@@ -136,10 +188,14 @@ export function workspaceRoutes({
     });
     if (entry?.kind === "dir") throw new ApiError("invalid_file_path", `${rel} is a folder: name a file in it`);
     if (entry === undefined) throw new ApiError("not_found", "no such file");
-    await disk.remove(rel.slice(cut + 1)).catch((error: unknown) => {
+    await folder.checkWrite();
+    const finish = await changedByPerson(rel);
+    await disk.remove(rel.slice(cut + 1)).catch(async (error: unknown) => {
+      if (finish) await disk.read(rel.slice(cut + 1), { length: 1 }).then(() => finish(false), e => isWorkspaceError(e, "NOT_FOUND") && finish("removed"));
       if (isWorkspaceError(error, "NOT_FOUND")) throw new ApiError("not_found", "no such file");
       throw new ApiError("upstream_failed", `The workspace's disk did not remove ${rel}: ${String((error as Error)?.message ?? error).slice(0, 300)}`);
     });
+    await finish?.("removed");
     res.writeHead(204, { "cache-control": "no-store", "x-content-type-options": "nosniff" });
     return void res.end();
   }

@@ -62,6 +62,55 @@ describe("the page of a run that leads a team", () => {
     const [id, text, , askedAt] = sendMessage.mock.calls[0]!;
     expect([id, text, askedAt]).toEqual(["run-refund-copy", "Only the amount", (t.asks.pending as { asked_at: string }).asked_at]);
   });
+  const archivedLead: Run = { ...t.lead, status: "input_required", state: "waiting", pending: t.asks.pending, archived_at: t.lead.created_at };
+  describe.each([undefined, "run", "agent", "both"] as const)("lead archived with %s", (source) => {
+    it.each([false, true])("shows a plain question with one archive explanation, worker open %s", async (opened) => {
+      await page({ ...archivedLead, ...(source && { archived_with: source }) }, [t.working]);
+      const worker = await tile("cart-totals");
+      if (opened) await press(worker.querySelector("[data-open-worker]")!);
+      const card = document.querySelector('[aria-label="The lead needs you"]')!;
+      expect(card.textContent).toContain("The lead needs you");
+      expect(card.textContent).toContain(QUESTION);
+      const agent = source === "agent" || source === "both";
+      const answer = agent ? "Its agent is archived. Unarchive the agent to answer." : "It is archived. Unarchive it to answer.";
+      const write = agent ? "Its agent is archived. Unarchive the agent to write to it." : "It is archived and takes no message.";
+      expect(document.body.textContent!.split(answer)).toHaveLength(opened ? 2 : 1);
+      expect(document.body.textContent!.split(write)).toHaveLength(opened ? 1 : 2);
+      if (opened) expect(card.textContent).toContain(QUESTION + answer);
+      if (agent && opened) expect(card.querySelector("a")?.getAttribute("href")).toBe("#/agents/tech-lead");
+      expect(card.classList).toContain("border");
+      expect(card.classList).toContain("bg-card");
+      expect(card.classList).toContain("text-card-foreground");
+      expect(card.className).not.toContain("primary");
+    });
+  });
+
+  it("keeps an archived lead's approval orange with both actions", async () => {
+    const pending = { kind: "approval" as const, id: "ap1", tool: "bash", call_id: "call1", args_preview: "{}", requested_at: t.lead.created_at };
+    await page({ ...archivedLead, pending, archived_with: "agent" }, [t.working]);
+    const card = await until(() => document.querySelector('[aria-label="The lead needs you"]'));
+    expect(card.classList).toContain("bg-primary");
+    for (const label of ["Allow once", "Deny"]) expect(button(label, card)).toBeDefined();
+  });
+
+  it("keeps an archived worker's question on its orange tile without archive instructions", async () => {
+    await page(t.lead, [{ ...t.asks, archived_at: t.asks.created_at }]);
+    const worker = await tile("refund-copy");
+    expect(worker.textContent).toContain(QUESTION);
+    expect(worker.classList).toContain("bg-primary");
+    expect(worker.textContent).not.toMatch(/Unarchive|is archived/);
+  });
+
+  it("shows an archived lead's question with no field to answer it in", async () => {
+    const lead = { ...t.lead, status: "input_required", state: "waiting", pending: t.asks.pending } as Run;
+    const card = () => until(() => document.querySelector('[aria-label="The lead needs you"]'));
+    await page({ ...lead, archived_at: "2026-11-18T09:00:00Z" } as Run, [t.working]);
+    expect((await card()).textContent).toContain(QUESTION);
+    expect((await card()).querySelector("input, textarea, button")).toBeNull();
+    act(() => root?.unmount()); document.body.innerHTML = "";
+    await page(lead, [t.working]);
+    expect((await card()).querySelector("input, textarea")).not.toBeNull();
+  });
   it("says that nothing was sent when the question changed meanwhile, or this person may not answer", async () => {
     const sendMessage = vi.fn().mockRejectedValueOnce(new ClientError(412, "precondition_failed", "changed")).mockRejectedValueOnce(new ClientError(403, "forbidden", "You may not answer this run."));
     await page(t.lead, [t.asks], { sendMessage });
@@ -233,6 +282,14 @@ describe("the page of a run that leads a team", () => {
     expect(document.querySelectorAll("[data-start]")).toHaveLength(1);
     expect(listTriggers).toHaveBeenCalledTimes(1);
   });
+  it.each([["large", 1], ["middle", 5], ["small", 13]] as const)("says why a worker did not start in red, on %s tiles", async (size, n) => {
+    const listTriggers = vi.fn(async () => ({ triggers: [madeStart("stock", "No computer was free.")] }));
+    await page(t.lead, Array.from({ length: n }, (_, i) => ({ ...t.working, run_id: `run-w${i}`, team: { lead: "lead", name: `w${i}` } }) as Run), { listTriggers });
+    const did = await until(() => document.querySelector('[data-start="start-stock"]'));
+    expect((await tile("w0")).parentElement!.dataset.size).toBe(size);
+    const why = [...did.querySelectorAll("p")].find((p) => p.textContent === "No computer was free.")!;
+    expect([...why.classList].filter((c) => /warning|destructive|muted/.test(c))).toEqual(["text-destructive-text"]);
+  });
   it("opens a worker beside the wall, and Team goes back", async () => {
     await page(t.lead, [t.working, t.done]);
     await press((await tile("cart-totals")).querySelector("[data-open-worker]")!);
@@ -284,14 +341,55 @@ describe("the page of a run that leads a team", () => {
     const stop = (name: string, pending: object) => ({ ...t.working, run_id: `run-${name}`, team: { lead: "lead", name }, status: "input_required", state: "idle", pending: { kind: "stopped", ...pending } }) as unknown as Run;
     await page(t.lead, [t.working, t.asks, t.failed, t.asleep, t.done, stop("stopped-one", {}), stop("broken-one", { broke_off: true, message: "The model stopped answering." }),
       { ...t.working, run_id: "run-paused-one", team: { lead: "lead", name: "paused-one" }, status: "paused", state: "idle" } as unknown as Run,
-      { ...t.working, run_id: "run-idle-one", team: { lead: "lead", name: "idle-one" }, state: "idle", idle_paused: true } as unknown as Run]);
+      { ...t.working, run_id: "run-idle-one", team: { lead: "lead", name: "idle-one" }, state: "idle", idle_paused: true } as unknown as Run,
+      { ...t.working, run_id: "run-queued-one", team: { lead: "lead", name: "queued-one" }, status: "queued" } as unknown as Run]);
     await tile("cart-totals");
     const counts = () => [...document.querySelectorAll('[aria-label="Workers by state"] button')];
-    expect(counts().map((b) => b.textContent)).toEqual(["9 all", "3 needs you", "1 working", "4 resting", "1 paused"]);
+    expect(counts().map((b) => b.textContent)).toEqual(["10 all", "4 needs you", "2 working", "4 resting"]);
     await says("broken-one", "The model stopped answering.");
     await says("idle-one", "A message wakes it.");
+    await says("queued-one", "It hasn't begun yet.");
     await press(counts()[1]!);
-    expect([...document.querySelectorAll<HTMLElement>("[data-worker]")].map((e) => e.dataset.worker).sort()).toEqual(["run-broken-one", "run-refund-copy", "run-tax-rounding"]);
+    expect([...document.querySelectorAll<HTMLElement>("[data-worker]")].map((e) => e.dataset.worker).sort()).toEqual(["run-broken-one", "run-paused-one", "run-refund-copy", "run-tax-rounding"]);
+  });
+  it("a large tile says that its worker hasn't begun, or was cancelled", async () => {
+    await page(t.lead, [{ ...t.working, status: "queued", cost: { ...t.working.cost!, usd: null } } as Run, { ...t.failed, status: "cancelled", error: null } as Run]);
+    expect((await tile("cart-totals")).textContent).toContain("It hasn't begun yet.");
+    expect((await tile("cart-totals")).textContent).not.toContain("Unknown");
+    expect((await tile("tax-rounding")).textContent).toContain("It was cancelled.");
+  });
+  it.each([["large", 4], ["middle", 6], ["small", 13]] as const)("shows a used-up model login amber, a broken turn and a failed run red, and a stopped one in no colour, on %s tiles", async (size, n) => {
+    const stop = (name: string, pending: object) => ({ ...t.working, run_id: `run-${name}`, team: { lead: "lead", name }, status: "input_required", state: "idle", pending: { kind: "stopped", ...pending } }) as unknown as Run;
+    const used = stop("used-up", { reason: "plan_limit_reached", message: "The plan's limit is reached." });
+    const broke = stop("broken-one", { broke_off: true, message: "The model stopped answering." });
+    const others = Array.from({ length: n - 4 }, (_, i) => ({ ...t.working, run_id: `run-w${i}`, team: { lead: "lead", name: `w${i}` } }) as Run);
+    await page(t.lead, [used, broke, t.failed, stop("held-one", {}), ...others]);
+    const colours = (el: Element) => [...el.classList].filter((c) => /warning|destructive|muted/.test(c));
+    const looks = async (name: string, words: string) => {
+      const at = await tile(name);
+      const sentence = [...at.querySelectorAll("p")].find((p) => p.textContent === words)!;
+      return { border: colours(at), mark: colours(at.querySelector(".caps")!), sentence: colours(sentence) };
+    };
+    const red = { border: ["border-destructive/60"], mark: ["text-destructive-text"], sentence: ["text-destructive-text"] };
+    expect((await tile("used-up")).parentElement!.dataset.size).toBe(size);
+    expect(await looks("used-up", "The plan's limit is reached.")).toEqual({ border: ["border-warning/60"], mark: ["text-warning-text"], sentence: ["text-warning-text"] });
+    expect((await tile("used-up")).outerHTML).not.toContain("destructive");
+    expect(await looks("broken-one", "The model stopped answering.")).toEqual(red);
+    expect(await looks("tax-rounding", "The package registry did not answer.")).toEqual(red);
+    expect(await looks("held-one", "It was stopped. Write to it to go on.")).toEqual({ border: [], mark: ["text-muted-foreground"], sentence: size === "large" ? [] : ["text-muted-foreground"] });
+  });
+  it.each([["large", 3], ["small", 13]] as const)("shows an escalated run, and one that couldn't be woken, amber as their badges are, on %s tiles", async (size, n) => {
+    const of = (name: string, over: object) => ({ ...t.working, run_id: `run-${name}`, team: { lead: "lead", name }, state: "idle", ...over }) as unknown as Run;
+    const escalated = of("escalated-one", { status: "failed", error: { code: "escalated", message: "The two totals differ.", retryable: false } });
+    const missed = of("missed-one", { status: "completed", wake_missed: { at: "2026-11-18T10:39:00Z", reason: "The run's plan is used up." } });
+    await page(t.lead, [escalated, missed, ...Array.from({ length: n - 2 }, (_, i) => ({ ...t.working, run_id: `run-w${i}`, team: { lead: "lead", name: `w${i}` } }) as Run)]);
+    for (const name of ["escalated-one", "missed-one"]) {
+      const at = await tile(name);
+      expect(at.parentElement!.dataset.size).toBe(size);
+      expect(at.getAttribute("data-state")).toBe("failed");
+      expect(at.outerHTML, name).not.toContain("destructive");
+      expect(at.className).toContain("border-warning/60");
+    }
   });
   it("gives no time for a worker its lead stopped: when it stopped isn't known", async () => {
     const stopped = { ...t.working, status: "input_required", state: "idle", pending: { kind: "stopped", by_team: true } } as unknown as Run;

@@ -7,6 +7,8 @@ import { ApiError } from "./errors.js";
 import { attachment, DOWNLOAD_TYPE, INLINE_TYPES, typeOf } from "./file-types.js";
 import { type Entry, isWorkspaceError, type Workspace } from "./workspace/index.js";
 
+export const PACK_VIEW = "This turn is running. Files show the last folder pack.";
+
 /** The most files returned in a run, home or workspace disk listing. */
 export const FILE_LIST_CAP = 2_000;
 /** How many folders deep the list goes: a folder below it is not entered, and the list says it is not whole. */
@@ -30,9 +32,17 @@ export const cutsAsText = (type: string | undefined): boolean =>
 
 export type FileView = { path: string; size_bytes: number; modified_at: string; content_type: string | null; unreadable?: true };
 
-/** Apply the limit after the caller has ordered the entries. A complete listing can still be truncated by depth or count. */
+const packageFolder = (name: string): boolean => name === "node_modules" || name === "site-packages";
+
+/** Keep the caller's order within each group, including when it sorted the extra file into the first page. */
 export function fileListOf<T extends { path: string }>(files: readonly T[], deep: boolean) {
-  return { files: files.slice(0, FILE_LIST_CAP), complete: true as const, truncated: deep || files.length > FILE_LIST_CAP };
+  const ordinary: T[] = [];
+  const packages: T[] = [];
+  for (const file of files) {
+    const folders = file.path.split("/").slice(0, -1);
+    (folders.some(packageFolder) ? packages : ordinary).push(file);
+  }
+  return { files: ordinary.concat(packages).slice(0, FILE_LIST_CAP), complete: true as const, truncated: deep || files.length > FILE_LIST_CAP };
 }
 
 /** File `path` as the API lists it, from its Workspace listing entry. */
@@ -84,6 +94,10 @@ const HELD_AHEAD = 2 * LIST_AHEAD;
 export const SHARED_AHEAD = 4 * LIST_AHEAD;
 let sharedAhead = 0;
 
+/** listFiles' answer; `pages`, the listing requests it took: the pages of flat and shallow listings, or the folders
+ *  listed. */
+export type Listing = { files: FileView[]; deep: boolean; owned: string[]; pages: number };
+
 /** Paths in UTF-8 byte order, a disk's key order. */
 const byBytes = (a: string, b: string): number => Buffer.compare(Buffer.from(a), Buffer.from(b));
 /** Appended to a folder's path ("/" included), the start-after of a listing that passes it by: past every path in it
@@ -91,102 +105,277 @@ const byBytes = (a: string, b: string): number => Buffer.compare(Buffer.from(a),
  *  folder sorts after it too, so none is lost. */
 const PAST = "\u{10FFFF}";
 
+/** The fewest pages holding nothing the list takes that a flat listing reads through, on a disk that can't start past
+ *  them, before the folders are listed instead: past it, what that would cost is counted. */
+const READ_THROUGH = 2;
+
+/** What passes path `path` by, as the walk passes it: `folder` the folder left out, "<path>/" (unset when the path itself
+ *  is), `owned` its name at the root that the host owns, `deep` a folder past WALK_DEPTH. Undefined when it is listed. */
+function passedBy(path: string, kind: Entry["kind"], isOwned: (name: string) => boolean, deferPackages: boolean): { folder?: string; deferred?: string; owned?: string; deep?: true } | undefined {
+  const parts = path.split("/");
+  if (parts.includes("")) return {};
+  // How many of its parts are folders: all of a folder's, all but the last of a file's.
+  const folders = kind === "dir" ? parts.length : parts.length - 1;
+  // What the walk meets first on the way to it, part by part: a dot-name it leaves out, a name at the root the host
+  // owns, or a folder past WALK_DEPTH it does not enter (part WALK_DEPTH, counting from 0).
+  const dot = parts.findIndex((part) => part.startsWith("."));
+  const tooDeep = folders > WALK_DEPTH ? WALK_DEPTH : -1;
+  const at = (i: number) => (i < folders ? { folder: `${parts.slice(0, i + 1).join("/")}/` } : {});
+  if (dot === 0) return at(0);
+  if (isOwned(parts[0]!)) return { ...at(0), owned: parts[0]! };
+  if (deferPackages) {
+    const i = parts.findIndex(packageFolder);
+    if (i >= 0 && i < folders && i < WALK_DEPTH && (dot === -1 || i < dot)) {
+      const deferred = parts.slice(0, i + 1).join("/");
+      return { folder: `${deferred}/`, deferred };
+    }
+  }
+  if (dot !== -1 && (tooDeep === -1 || dot <= tooDeep)) return at(dot);
+  return tooDeep === -1 ? undefined : { ...at(tooDeep), deep: true };
+}
+
+/** What a flat listing of a folder gave: `head`, its entries in key order, each named by its path from the root; with
+ *  `after`, it stopped there, and the folder's paths past `after` are still to be listed folder by folder. */
+type Reading = { head: Entry[]; after?: string };
+
 /** listFiles on a Workspace that lists a whole folder flat (listDeep): the walk's files, `deep` and `owned`, from a few
  *  pages, not a listing a folder. A path below a dot-name, below a name the host owns at the root, or in a folder more
  *  than WALK_DEPTH deep is passed by as the walk passes that folder; when a page ends inside one, the next listing starts
- *  past it, so a big folder left out (a .git, a .venv) is not read to its end. A whole folder answers the walk's files;
- *  one past the cap, the first files in the disk's key order (the walk's are by name, folder by folder: the two differ
- *  only where a name holds a character before "/", such as "-" or "."). */
-async function listFlat(workspace: Workspace, cap: number, isOwned: ((name: string) => boolean) | undefined): Promise<{ files: FileView[]; deep: boolean; owned: string[] }> {
+ *  past it, so a big folder left out (a .git, a .venv) is not read to its end. On a disk that doesn't start there (it
+ *  answers from the first key), the listing is read on while that costs no more than listing the folders would; past
+ *  that, the folders are listed one at a time (a shallow listing), a passed folder never entered, and each folder entered
+ *  is listed flat in the same way, asked ahead as the walk asks. A whole folder answers the walk's files; one past the
+ *  cap, ordinary files first, then installed packages, each in the disk's key order (the walk's are by name,
+ *  folder by folder: the two differ only where a name holds a character before "/", such as "-" or "."). */
+async function listFlat(workspace: Workspace, cap: number, isOwned: ((name: string) => boolean) | undefined): Promise<Listing> {
   const files: FileView[] = [];
   const owned: string[] = [];
   let deep = false;
-  // The folder being passed by, "<path>/": in key order a folder's paths come together, so once a path is not in it,
-  // none later is, and one at a time is all there is to remember.
-  let passing: string | undefined;
+  let pages = 0;
+  let done = false;
   const hosts = new Map<string, boolean>();
   const hostOwned = (name: string): boolean => {
     let is = hosts.get(name);
     if (is === undefined) hosts.set(name, (is = isOwned?.(name) ?? false));
     return is;
   };
+  const deferred = new Set<string>();
+  let deferPackages = true;
+  const passed = (entry: Entry) => passedBy(entry.name, entry.kind, hostOwned, deferPackages);
   /** Takes `entry`: false once the list is past the cap. */
   const take = (entry: Entry): boolean => {
-    const path = entry.name;
-    if (passing !== undefined && path.startsWith(passing)) return true;
-    passing = undefined;
-    const parts = path.split("/");
-    if (parts.includes("")) return true;
-    // How many of its parts are folders: all of a folder's, all but the last of a file's.
-    const folders = entry.kind === "dir" ? parts.length : parts.length - 1;
-    // What the walk meets first on the way to it, part by part: a dot-name it leaves out, a name at the root the host
-    // owns, or a folder past WALK_DEPTH it does not enter (part WALK_DEPTH, counting from 0).
-    const dot = parts.findIndex((part) => part.startsWith("."));
-    const tooDeep = folders > WALK_DEPTH ? WALK_DEPTH : -1;
-    const pass = (at: number): true => {
-      if (at < folders) passing = `${parts.slice(0, at + 1).join("/")}/`;
+    const by = passed(entry);
+    if (by) {
+      if (by.owned !== undefined && !owned.includes(by.owned)) owned.push(by.owned);
+      if (by.deep) deep = true;
+      if (by.deferred !== undefined) deferred.add(by.deferred);
       return true;
-    };
-    if (dot === 0) return pass(0);
-    if (hostOwned(parts[0]!)) {
-      if (!owned.includes(parts[0]!)) owned.push(parts[0]!);
-      return pass(0);
-    }
-    if (dot !== -1 && (tooDeep === -1 || dot <= tooDeep)) return pass(dot);
-    if (tooDeep !== -1) {
-      deep = true;
-      return pass(tooDeep);
     }
     if (entry.kind === "dir") return true;
-    files.push(viewOf(path, entry));
+    files.push(viewOf(entry.name, entry));
     return files.length <= cap;
   };
-  let after: string | undefined;
-  // Whether the backend starts a listing after `after`: until one answers a path up to it, a page that ends inside a
-  // folder passed by starts the next listing past it; after, each is read through (its paths up to `after` passed by),
-  // so no listing is read again more than once.
-  let honoured = true;
-  // The folder the last listing started past: one a page ends inside again (paths in it after PAST) is read through, so
-  // each folder starts a listing once at most and the list always ends.
-  let started: string | undefined;
-  for (;;) {
-    let first = true;
-    let restart = false;
-    for await (const page of workspace.listDeep!("", after === undefined ? {} : { after })) {
-      for (const entry of page) {
-        if (after !== undefined && byBytes(entry.name, after) <= 0) {
-          if (first) honoured = false;
-          first = false;
+  const open = (dir: string, options: { after?: string; shallow?: boolean }) => workspace.listDeep!(dir, options)[Symbol.asyncIterator]();
+  const nextOf = async (source: AsyncIterator<readonly Entry[]>) => {
+    const page = await source.next();
+    if (!page.done) pages += 1;
+    return page;
+  };
+  const under = (dir: string): string => (dir === "" ? "" : `${dir}/`);
+  const named = (dir: string, entry: Entry): Entry => ({ ...entry, name: `${under(dir)}${entry.name}` });
+  const keyOf = (entry: Entry): string => (entry.kind === "dir" ? `${entry.name}/` : entry.name);
+
+  // Folder `dir`'s own entries, in key order: its shallow listing, up to the page whose files put it past the cap.
+  const owns = new Map<string, Promise<Entry[]>>();
+  const ownOf = (dir: string): Promise<Entry[]> => {
+    let own = owns.get(dir);
+    if (own === undefined) {
+      owns.set(dir, (own = (async () => {
+        const entries: Entry[] = [];
+        let shown = 0;
+        const source = open(dir, { shallow: true });
+        for (let page = await nextOf(source); !page.done; page = await nextOf(source)) {
+          for (const raw of page.value) {
+            const entry = named(dir, raw);
+            entries.push(entry);
+            if (entry.kind === "file" && !passed(entry)) shown += 1;
+          }
+          if (shown > cap || done) {
+            await source.return?.();
+            break;
+          }
+        }
+        return entries;
+      })()));
+    }
+    return own;
+  };
+
+  /** How many pages are worth reading through, in `dir`'s listing, before the folders are listed instead: half the
+   *  listings that entering the folders after `passing`, on the way down to it, would ask (they are asked several at a
+   *  time, the pages one after another), and no fewer than READ_THROUGH. */
+  const worth = async (dir: string, passing: string, shown: number): Promise<number> => {
+    let folders = 0;
+    for (let at = dir; ; ) {
+      const next = passing.slice(0, passing.indexOf("/", under(at).length) + 1);
+      for (const entry of await ownOf(at)) if (entry.kind === "dir" && !passed(entry) && byBytes(keyOf(entry), next) > 0) folders += 1;
+      if (next === passing) return Math.max(READ_THROUGH, Math.ceil(Math.min(folders, cap + 1 - shown) / 2));
+      at = next.slice(0, -1);
+    }
+  };
+
+  // Whether the disk starts a listing after `after`: unknown until a listing asked past a folder answers.
+  let honoured: boolean | undefined;
+  // Keep up to one page already received on the way past a package folder. Resume at its last key.
+  let saved: { dir: string; entries: Entry[]; after: string } | undefined;
+  /** A flat listing of folder `dir`. */
+  const read = async (dir: string): Promise<Reading> => {
+    const head: Entry[] = [];
+    const noted = new Set<string>();
+    let shown = files.length;
+    const resume = saved?.dir === dir ? saved.after : undefined;
+    let after = resume;
+    // The folder the last listing started past: one a page ends inside again (paths in it after PAST) is read through,
+    // so each folder starts a listing once at most and the list always ends.
+    let started: string | undefined;
+    // Pages read that held nothing the list takes, and how many of those are worth reading.
+    let wasted = 0;
+    let allowed: number | undefined;
+    let source = open(dir, resume ? { after: resume } : {});
+    let page = await nextOf(source);
+    while (!page.done) {
+      let passing: string | undefined;
+      let packageDir: string | undefined;
+      let took = false;
+      for (const raw of page.value) {
+        if (after !== undefined && byBytes(keyOf(raw), after) <= 0) continue;
+        const entry = named(dir, raw);
+        const by = passed(entry);
+        passing = by?.folder;
+        packageDir = by?.deferred;
+        if (!by) {
+          head.push(entry);
+          took = true;
+          if (entry.kind === "file" && ++shown > cap) return { head };
+        } else if (by.owned !== undefined || by.deep || by.deferred !== undefined) {
+          // One entry says it to take: the rest of what is passed by is not held.
+          const what = by.deferred !== undefined ? `${by.deferred}/` : by.owned ?? "";
+          if (!noted.has(what)) head.push(entry);
+          noted.add(what);
+        }
+      }
+      if (done) break;
+      if (passing !== undefined && honoured !== false && passing !== started) {
+        started = passing;
+        const past = `${passing.slice(under(dir).length)}${PAST}`;
+        const from = open(dir, { after: past });
+        const first = await nextOf(from);
+        const begins = first.done ? undefined : first.value[0];
+        if (begins === undefined || byBytes(keyOf(begins), past) > 0) {
+          if (begins !== undefined) honoured = true;
+          if (packageDir !== undefined && !saved) {
+            const prefix = under(packageDir);
+            const entries = page.value.filter((raw) => raw.name.startsWith(prefix.slice(under(dir).length))).map((raw) => named(dir, raw));
+            const last = entries.at(-1);
+            if (last) saved = { dir: packageDir, entries, after: keyOf(last).slice(prefix.length) };
+          }
+          await source.return?.();
+          [source, page, after] = [from, first, past];
           continue;
         }
-        first = false;
-        if (!take(entry)) return { files, deep, owned };
+        honoured = false;
+        await from.return?.();
       }
-      if (honoured && passing !== undefined && passing !== started) {
-        restart = true;
-        break;
+      if (passing !== undefined && honoured === false && !took && ++wasted >= READ_THROUGH) {
+        allowed ??= await worth(dir, passing, shown);
+        if (wasted >= allowed) {
+          await source.return?.();
+          return { head, after: `${passing}${PAST}` };
+        }
+      }
+      page = await nextOf(source);
+    }
+    return { head };
+  };
+
+  // The readings of folders asked ahead of the walk, held until it reaches them.
+  const held = new Map<string, Promise<Reading>>();
+  let ahead = 0;
+  const askAhead = (dirs: readonly string[]): void => {
+    for (const dir of dirs) {
+      if (ahead >= LIST_AHEAD - 1 || sharedAhead >= SHARED_AHEAD || held.size >= HELD_AHEAD) return;
+      if (held.has(dir)) continue;
+      ahead += 1;
+      sharedAhead += 1;
+      const reading = read(dir);
+      held.set(dir, reading);
+      // Its failure is the walk's alone, when it reads this folder.
+      void reading.catch(() => undefined).finally(() => {
+        ahead -= 1;
+        sharedAhead -= 1;
+      });
+    }
+  };
+
+  /** Folder `dir`'s paths, all of them or those past `from`: false once the list is past the cap. */
+  const walk = async (dir: string, from?: string): Promise<boolean> => {
+    let after = from;
+    if (after === undefined) {
+      const reading = held.get(dir) ?? read(dir);
+      held.delete(dir);
+      const { head, after: stopped } = await reading;
+      for (const entry of head) if (!take(entry)) return false;
+      if (stopped === undefined) return true;
+      after = stopped;
+    }
+    // A folder that holds `after` has been read flat up to there: it is listed folder by folder from the start.
+    const holds = (entry: Entry) => entry.kind === "dir" && after.startsWith(keyOf(entry));
+    const rest = (await ownOf(dir)).filter((entry) => holds(entry) || byBytes(keyOf(entry), after) > 0);
+    const enter = rest.filter((entry) => entry.kind === "dir" && !passed(entry) && !holds(entry)).map((entry) => entry.name);
+    let entered = 0;
+    for (const entry of rest) {
+      if (!take(entry)) return false;
+      if (entry.kind !== "dir" || passed(entry)) continue;
+      const through = holds(entry);
+      if (!through) askAhead(enter.slice((entered += 1), entered + LIST_AHEAD));
+      if (!(await walk(entry.name, through ? after : undefined))) return false;
+    }
+    return true;
+  };
+  try {
+    if (await walk("")) {
+      deferPackages = false;
+      for (const dir of deferred) {
+        if (saved?.dir === dir) {
+          for (const entry of saved.entries) if (!take(entry)) break;
+          if (files.length > cap) break;
+        }
+        if (!(await walk(dir))) break;
       }
     }
-    if (!restart) return { files, deep, owned };
-    started = passing;
-    after = `${passing}${PAST}`;
+  } finally {
+    // The list answers now: a reading asked ahead and not reached stops at its next page.
+    done = true;
   }
+  return { files, deep, owned, pages };
 }
 
 /** The files of `workspace`, walked from its root: each file's own size and time, a dot-name and all below it left
  *  out. It stops past `cap` files. `deep` when a folder more than WALK_DEPTH deep was there and not entered. A name at
  *  the root that `owned` says is the host's (an agent home's learning/) is named in `owned`, and nothing below it read.
- *  The answer is one folder at a time, in each listing's order; the listings are asked ahead of it, up to LIST_AHEAD at
- *  once, each folder once. A folder's listing that failed counts only when the walk reaches it: one past where the cap
+ *  Installed packages come last. Within each group the walk follows each listing's order. The listings are asked ahead
+ *  of it, up to LIST_AHEAD at once, each folder once. A folder's listing that failed counts only when the walk reaches it: one past where the cap
  *  stopped it fails nothing, and one still unanswered then does not hold the answer. */
-export async function listFiles(workspace: Workspace, cap: number, { owned: isOwned }: { owned?: (name: string) => boolean } = {}): Promise<{ files: FileView[]; deep: boolean; owned: string[] }> {
+export async function listFiles(workspace: Workspace, cap: number, { owned: isOwned }: { owned?: (name: string) => boolean } = {}): Promise<Listing> {
   if (workspace.listDeep !== undefined) return listFlat(workspace, cap, isOwned);
   const files: FileView[] = [];
   const owned: string[] = [];
   let deep = false;
+  const deferred: Found[] = [];
+  let deferPackages = true;
   /** The folder the walk enters for `entry` of folder `dir` at `level`, or undefined for one it passes by. */
   const entered = (dir: string, level: number, entry: Entry): string | undefined =>
-    entry.kind === "file" || entry.name.startsWith(".") || level + 1 > WALK_DEPTH || (dir === "" && isOwned?.(entry.name)) ? undefined : dir === "" ? entry.name : `${dir}/${entry.name}`;
+    entry.kind === "file" || entry.name.startsWith(".") || (deferPackages && packageFolder(entry.name)) || level + 1 > WALK_DEPTH || (dir === "" && isOwned?.(entry.name)) ? undefined : dir === "" ? entry.name : `${dir}/${entry.name}`;
 
   // The listings asked ahead: `held` by folder until the walk reads it, and `next` the folders found and not yet asked,
   // kept in the walk's order (each folder's place: its listings' positions from the root), so the ones asked ahead are
@@ -198,6 +387,7 @@ export async function listFiles(workspace: Workspace, cap: number, { owned: isOw
     return a.length < b.length;
   };
   const held = new Map<string, Promise<Entry[]>>();
+  let pages = 0;
   const next = walkOrder<Found>((a, b) => before(a.place, b.place));
   let reached: number[] | undefined;
   // This walk's listings asked ahead and not yet answered: LIST_AHEAD less the one the walk asks itself.
@@ -210,6 +400,7 @@ export async function listFiles(workspace: Workspace, cap: number, { owned: isOw
       ahead += 1;
       sharedAhead += 1;
     }
+    pages += 1;
     const listing = (async () => workspace.list(dir))();
     held.set(dir, listing);
     // Its folders are found here. Its failure, and any here, is the walk's alone, when it reads this listing: nothing
@@ -264,18 +455,22 @@ export async function listFiles(workspace: Workspace, cap: number, { owned: isOw
         files.push(viewOf(path, entry));
         if (files.length > cap) return false;
       } else if (level + 1 > WALK_DEPTH) deep = true;
+      else if (deferPackages && packageFolder(entry.name)) deferred.push({ dir: path, level: level + 1, place: [...place, i] });
       else if (!(await into(path, level + 1, [...place, i]))) return false;
     }
     return true;
   };
   try {
-    await into("", 0, []);
+    if (await into("", 0, [])) {
+      deferPackages = false;
+      for (const { dir, level, place } of deferred) if (!(await into(dir, level, place))) break;
+    }
   } finally {
     // The list answers now: a listing asked ahead and not read is left to settle on its own, and holds its share of
     // SHARED_AHEAD until it does.
     done = true;
   }
-  return { files, deep, owned };
+  return { files, deep, owned, pages };
 }
 
 /** The listing entry at `rel`, a file's or a folder's, or undefined when there is none: not there, or a link (never
@@ -342,12 +537,18 @@ export async function sendFile(req: IncomingMessage, res: ServerResponse, url: U
   const length = last - start + 1;
   // A GET reads its first chunk before the head: a file gone, or swapped for a link, since the listing is a 404, not a
   // broken 200. A HEAD reads none.
-  const first = req.method === "HEAD" ? new Uint8Array(0) : await workspace.read(rel, { offset: start, length: Math.min(SEND_CHUNK, length) }).catch((error: unknown) => {
+  const stream = req.method !== "HEAD" && length > SEND_CHUNK ? workspace.readStream?.(rel, start, length) : undefined;
+  const next = async (sent: number): Promise<Uint8Array> => {
+    if (!stream) return workspace.read(rel, { offset: start + sent, length: Math.min(SEND_CHUNK, length - sent) });
+    const part = await stream.next();
+    return part.done ? new Uint8Array() : part.value;
+  };
+  const first = req.method === "HEAD" ? new Uint8Array(0) : await next(0).catch((error: unknown) => {
     if (isWorkspaceError(error, "REFUSED")) throw unreadable();
     if (skipped(error)) throw new ApiError("not_found", "no such file");
     throw error;
   });
-  if (res.destroyed) return;
+  if (res.destroyed) { await stream?.return(undefined); return; }
   const type = typeOf(rel) ?? "application/octet-stream";
   const download = url.searchParams.get("download") === "1" || !INLINE_TYPES.has(type);
   res.writeHead(range ? 206 : 200, {
@@ -364,7 +565,7 @@ export async function sendFile(req: IncomingMessage, res: ServerResponse, url: U
   // The length said is the listing's: a file that changes while it is sent is cut there, or the answer ends short.
   try {
     let sent = 0;
-    for (let chunk = first; ; chunk = await workspace.read(rel, { offset: start + sent, length: Math.min(SEND_CHUNK, length - sent) })) {
+    for (let chunk = first; ; chunk = await next(sent)) {
       if (res.destroyed) return;
       if (chunk.length === 0) break;
       if (!res.write(chunk)) await drained(res);
@@ -375,6 +576,8 @@ export async function sendFile(req: IncomingMessage, res: ServerResponse, url: U
   } catch {
     // Mid-answer there is no status left to give: the answer ends, short of its length, which the client sees.
     return void res.destroy();
+  } finally {
+    await stream?.return(undefined);
   }
   res.end();
 }

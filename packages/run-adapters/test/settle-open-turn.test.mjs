@@ -127,6 +127,21 @@ test("a follow-up placed with a carry holds the carried text in the session's st
 // stopped before it was placed. A prompt the host wrote (a follow-up's,
 // `host`) is withdrawn and never carried: a host prompt that never ran is dropped.
 
+test("a turn's end says how many messages it held when a person stopped it, and a turn that gave its CLI none leaves that as it was", async () => {
+  const drive = await openOn(memorySessionStore());
+  const settled = async (texts, settle, place = true) => {
+    for (const text of texts) await drive.submit({ id: text, kind: 'followUp', text });
+    if (place) await processKit.placeSubmissions(drive, drive.pending());
+    await processKit.settleTurn(drive, settle);
+    return processKit.lastStop(drive.state());
+  };
+  assert.deepEqual(await settled(['a', 'b'], { stopped: true, inCall: true }), { stopped: 2, inCall: true });
+  assert.deepEqual(await settled(['c'], { stopped: true }, false), { stopped: 2, inCall: true }, 'never placed');
+  assert.deepEqual(await settled(['d'], { stopped: true, unsent: ['d'] }), { stopped: 2, inCall: true }, 'never sent');
+  assert.deepEqual(await settled(['e'], { stopped: true }), { stopped: 1 });
+  assert.deepEqual(await settled(['f'], {}), {}, 'no person stopped it');
+});
+
 test("a prompt placed but never sent, stopped: settleTurn's `unsent` carries it into the next one, and it stays placed, so nothing sends it on its own", async () => {
   const store = memorySessionStore();
   const drive = await openOn(store);
@@ -198,6 +213,15 @@ test("a host's follow-up prompt named to the settle (`host`) is withdrawn and ne
   await processKit.settleTurn(placed, { host: 'follow-up:k', unsent: ['follow-up:k'] });
   await placed.submit({ id: 'next', kind: 'followUp', text: 'and now?' });
   assert.deepEqual(placed.pending().map((s) => s.text), ['and now?'], "a host prompt placed and never sent is not carried either");
+});
+
+test("a host taking back unread steers drops its prompt and the session's copy of each steer", async () => {
+  const drive = await openOn(memorySessionStore());
+  await drive.submit({ id: 'opening', kind: 'prompt', text: 'Begin.' });
+  await drive.submit({ id: 'waiting', kind: 'steer', text: 'Check again.' });
+  await processKit.settleTurn(drive, { host: 'opening', keepSteers: false });
+  await drive.submit({ id: 'new', kind: 'prompt', text: 'Check again.' });
+  assert.deepEqual(drive.pending().map(s => [s.id, s.text]), [['new', 'Check again.']]);
 });
 
 // Why the settle and the next drive read the same log after a stop: a stopped drive writes nothing more. Its effects

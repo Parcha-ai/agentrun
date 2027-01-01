@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { harnessSteers, type MessageFeatures, runState as view } from "./runState";
+import { when } from "./format";
+import { harnessSteers, type MessageFeatures, runState as view, stateWords } from "./runState";
 
 // The server's features.messages as the recorded capabilities report them, and with each mode off.
 const ON: MessageFeatures = { steer: true, answer: true, follow_up: true, steer_workflow_runs: false };
@@ -8,11 +9,11 @@ const runState = (status: Parameters<typeof view>[0], state: Parameters<typeof v
 // The labels follow serve's contract table (statusOf); the actions follow its guards for messages, stop and cancel.
 describe("runState", () => {
   it("names the six statuses and keeps stopped, waiting and cancelled apart", () => {
-    expect(runState("queued", "working", "agentic")).toMatchObject({ label: "Queued", tone: "active", live: true });
+    expect(runState("queued", "working", "agentic")).toMatchObject({ cause: "queued", label: "Working", tone: "active", live: true });
     expect(runState("working", "working", "agentic")).toMatchObject({ label: "Working", tone: "active", live: true });
     expect(runState("completed", "idle", "agentic")).toMatchObject({ label: "Resting", tone: "muted", live: false });
     expect(runState("failed", "idle", "agentic")).toMatchObject({ label: "Needs you", tone: "error", live: false });
-    expect(runState("cancelled", "idle", "agentic")).toMatchObject({ label: "Cancelled", tone: "muted", live: false });
+    expect(runState("cancelled", "idle", "agentic")).toMatchObject({ cause: "cancelled", label: "Resting", tone: "muted", live: false });
     expect(runState("input_required", "waiting", "agentic")).toMatchObject({ label: "Needs you", tone: "warning", needsYou: true });
     expect(runState("input_required", "idle", "agentic")).toMatchObject({ label: "Resting", tone: "muted", needsYou: true });
   });
@@ -24,11 +25,11 @@ describe("runState", () => {
     expect(view("completed", "idle", "agentic", ON, true, { code: "escalated" }).cause, "only a failed run").toBe("ended");
   });
 
-  it("reads a queued run whose desktop or phone is starting as Starting, never Queued; a queued run with none stays Queued", () => {
+  it("tells a queued run whose desktop or phone is starting from one that waits for a place", () => {
     for (const kind of ["desktop", "phone"] as const) {
-      expect(view("queued", "working", "agentic", ON, true, null, undefined, { kind, state: "starting" })).toMatchObject({ label: "Starting", tone: "active", live: true, canMessage: true, messageMode: "steer" });
+      expect(view("queued", "working", "agentic", ON, true, null, undefined, { kind, state: "starting" })).toMatchObject({ cause: "starting", label: "Working", tone: "active", live: true, canMessage: true, messageMode: "steer" });
     }
-    expect(view("queued", "working", "agentic", ON, true, null, undefined, undefined).label).toBe("Queued");
+    expect(view("queued", "working", "agentic", ON, true, null, undefined, undefined).cause).toBe("queued");
     expect(view("working", "working", "agentic", ON, true, null, undefined, { kind: "phone", state: "ready" }).label).toBe("Working");
   });
 
@@ -101,5 +102,35 @@ describe("harnessSteers", () => {
     expect(harnessSteers("claude-agent", caps)).toBe(false);
     expect(harnessSteers(undefined, caps)).toBe(true);
     expect(harnessSteers("codex", [{ id: "codex", available: true, steer: true }])).toBe(true);
+  });
+});
+
+describe("stateWords for a run that wasn't woken", () => {
+  const at = "2026-11-18T10:39:00Z";
+  const run = { status: "completed", state: "idle", kind: "agentic", pending: null } as const;
+  const due = `It couldn't be woken at ${when(at)}.`;
+  const own = "This run was due to wake up, but it could not be started. Send it a message to go on.";
+
+  it.each([
+    "A worker has finished, but this run could not be told. Open the worker to see its result, or send this run a message.",
+    "A worker has news, but this run could not be told. Open the worker, or send this run a message.",
+    own,
+  ])("gives the advice once for %s", (reason) => {
+    expect(stateWords({ ...run, wake_missed: { at, reason } })).toBe(`${due} ${reason}`);
+  });
+
+  it("keeps the need for a new model key beside the server's advice", () => {
+    expect(stateWords({ ...run, on_model_key_spent: "wait", wake_missed: { at, reason: own } }))
+      .toBe(`${due} It goes on once a message brings a new model key. ${own}`);
+  });
+
+  const maybe = "Nobody can say whether the run heard this: the wake may have been missed.";
+  it.each([
+    ["The run's plan is used up.", `${due} Write to it to go on. The run's plan is used up.`],
+    [maybe, `It may not have been woken at ${when(at)}. Write to it to go on. ${maybe}`],
+    ["wakes_off", `${due} Write to it to go on.`],
+    [`${own} More news may follow.`, `${due} Write to it to go on. ${own} More news may follow.`],
+  ])("keeps the advice for %s", (reason, expected) => {
+    expect(stateWords({ ...run, wake_missed: { at, reason } })).toBe(expected);
   });
 });

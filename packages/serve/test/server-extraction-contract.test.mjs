@@ -81,14 +81,19 @@ test("dispatch keeps the order and match conditions of every route", () => {
   const routes = ROUTES.map(({ method, pattern, name, capability, raw }) => [
     method, pattern.source, pattern.flags, name, capability, raw,
   ]);
-  assert.equal(routes.length, 295);
+  assert.equal(routes.length, 298);
+  assert.deepEqual(routes.filter(([, , , name]) => name.includes("KeptComputer")), [
+    ["GET", /^\/kept-computers$/.source, "", "listKeptComputers", undefined, undefined],
+    ["POST", /^\/runs\/([^/]+)\/kept-computer\/end$/.source, "", "endKeptComputer", undefined, undefined],
+    ["POST", /^\/runs\/([^/]+)\/kept-computer\/until$/.source, "", "extendKeptComputer", undefined, undefined],
+  ]);
   const inventory = routes.filter(([, , , name]) => name === "listEmbeddedReservations");
   assert.deepEqual(inventory, [["GET", /^\/embedded-device\/reservations$/.source, "", "listEmbeddedReservations", undefined, undefined]]);
   const handed = routes.filter(([, , , name]) => name === "handPullRequestEvent");
   assert.deepEqual(handed, [["POST", /^\/runs\/([^/]+)\/pull-request-events$/.source, "", "handPullRequestEvent", undefined, undefined]]);
   const heard = routes.filter(([, , , name]) => name === "handWakeEvent");
   assert.deepEqual(heard, [["POST", /^\/runs\/([^/]+)\/wake-events$/.source, "", "handWakeEvent", undefined, undefined]]);
-  assert.equal(digest(JSON.stringify(routes)), "865b9b3dafb9f629dcbf9fa467ba6aead5f64998aba9a0cc8bab938bff9cfb1c");
+  assert.equal(digest(JSON.stringify(routes)), "8264f566e50758203a55e26c8aad1638939530f7a315f8c8534f35803e2da539");
 });
 
 test("the handlers ahead of dispatch keep their precedence and paths", () => {
@@ -121,13 +126,15 @@ async function refusal(server, path, status, code, message, authenticated = true
 }
 
 async function checkRuns(server) {
-  const waiting = await page(server, "/runs/run-1", "a6496f3698516e315d31b6b895fff7ec2412a696c048a54602eb7efe9f8f8a0f");
+  const waiting = await page(server, "/runs/run-1", "b5b52566b4cf1a8081f80f2a9643969f4c52044f73d4a4565e268be6f675e8c5");
+  assert.deepEqual(waiting.lost_turns, []);
   assert.equal(waiting.state, "waiting");
   assert.equal(waiting.pending.kind, "approval");
   assert.equal(waiting.pending.call_id, "c1");
   assert.equal(waiting.console_url, "http://127.0.0.1:7340/#/runs/run-1");
 
-  const working = await page(server, "/runs/run-2", "7ff00b5b4fc95eff90298110286ef0b30a9d1238bfd3df84c0ba70051e64ef80");
+  const working = await page(server, "/runs/run-2", "e9cdf1151772c21077ccf6dc715fd8abdd1a602481004ce71c0f69970af508b1");
+  assert.deepEqual(working.lost_turns, []);
   assert.equal(working.status, "working");
   assert.equal(working.ended_at, null);
   assert.equal(working.kind, "workflow");

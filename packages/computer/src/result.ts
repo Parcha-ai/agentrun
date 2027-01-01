@@ -35,6 +35,19 @@ export type ComputerErrorCode =
 /** How many lines nobody asked for, and how many bytes of them (client.ts). */
 export type UnaskedSent = { readonly lines: number; readonly bytes: number };
 
+/**
+ * The entries of a synced folder a sync left out because no sync can keep them: `count` of them, `named` the first few,
+ * `entries` with all that was listed under them. `path`: relative to the folder, as the computer has it, so a program's own
+ * text: shown only once its reader's secrets are cut from it, and never on a log line. `reason`: `name`, no sink takes its
+ * name (folderPathProblem says why); `unreadable`, a folder the computer's user can't read, whose saved files stay as saved; `file` or
+ * `folder`, what the sink holds in its place, kept with every other delete until the rest are mended.
+ */
+export interface Unkept {
+	readonly count: number;
+	readonly entries: number;
+	readonly named: readonly { readonly path: string; readonly dir: boolean; readonly reason: "name" | "unreadable" | "unlisted" | "too_long" | "file" | "folder" }[];
+}
+
 export interface ComputerError {
 	code: ComputerErrorCode;
 	message: string;
@@ -65,6 +78,11 @@ export interface ComputerError {
 	 */
 	readonly standing?: "failed" | "stopped" | "paused" | "starting" | "other";
 	/**
+	 * With standing other: the run's folder alone did not read back in it as its create recorded; its id, labels, deadline,
+	 * daemon and network did. So it is the computer that was asked for, and a caller that made it may end it.
+	 */
+	readonly folderOnly?: true;
+	/**
 	 * How the way to a computer its vendor says runs turned a connect away. connection: nothing took the connection.
 	 * device: it was taken, and no device showed on it. locked: the device did not open. For a log line, and for a caller
 	 * that may ask for a new way (ComputerProvider.renewLine).
@@ -87,8 +105,15 @@ export interface ComputerError {
 	 * A machine this create made may still be running: the provider gave up on it (gone, not found, a step that failed) and
 	 * its delete did not take, so it ends at its deadline. A caller never starts another machine for the same request on
 	 * this answer: a vendor's listing can show the first a moment late, and two would run and bill at once.
+	 * On an attach or a delete: a running computer on a shared disk could not save, so files in it may be nowhere else. It
+	 * was not deleted, and a caller neither ends it nor starts another on the same folder: a later delete saves first.
 	 */
 	readonly left?: true;
+	/**
+	 * The vendor could not make the image a create starts from, which it does before it makes any machine: so none was made,
+	 * and none can land after this answer.
+	 */
+	readonly noImage?: true;
 	/**
 	 * With code timeout: the machine this create made and gave up on before anything was put in it (CreateContext.startWithinMs),
 	 * its delete not asked yet: that is the caller's, by this ref. Said from what the provider itself sent, never from the
@@ -118,8 +143,13 @@ export interface ComputerError {
 	 * landed but deletes, which wait. `found`: one of them was refused by this sync. `links`: the folder holds links, so
 	 * two paths may be one file. With code limit, a sync of a folder over a cap that saved what fits: `left` answers
 	 * whether a path is of what it left out or holds some of it, `leftEntries` how many are, `found` says it left out more than the sync before.
+	 * `unkept`: entries left out whatever the caps, `left` and `found` as with a cap (code refused where nothing is over one).
 	 */
-	readonly unsaved?: { readonly paths: readonly string[]; readonly left?: (path: string) => boolean; readonly leftEntries?: number; readonly found?: true; readonly links?: true };
+	readonly unsaved?: { readonly paths: readonly string[]; readonly left?: (path: string) => boolean; readonly leftEntries?: number; readonly packedNames?: string; readonly unkept?: Unkept; readonly found?: true; readonly links?: true };
+	/** With a sync some of whose changes did not land: the first of them, each its path and why. With `keepAnswer` and none named, why the sync failed. A program's own text. */
+	readonly unlanded?: readonly string[];
+	/** The folder's last sync, made once more, still passed over what a folder holds: files in it may be missing. */
+	readonly changing?: true;
 	/** With code limit, the concurrent sessions the account allows, when the provider reported it. */
 	readonly sessionLimit?: number;
 	/**
@@ -129,6 +159,15 @@ export interface ComputerError {
 	 * log the error's code and words, never the result.
 	 */
 	readonly answer?: unknown;
+	/** With a releaseOlder that is incomplete: the run's computers whose delete failed, none of them an agent's own. */
+	readonly undeleted?: readonly Undeleted[];
+}
+
+/** A computer whose delete failed, with `code`. `left`: it was held back, as files in it are not saved (ComputerError.left). */
+export interface Undeleted {
+	readonly ref: ComputerRef;
+	readonly code: ComputerErrorCode;
+	readonly left?: true;
 }
 
 export const ok = <T>(value: T): Result<T, never> => ({ ok: true, value });

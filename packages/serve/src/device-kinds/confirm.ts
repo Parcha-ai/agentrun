@@ -23,4 +23,6 @@ export const confirm: DeviceKindSpec = {
     return isTime(given.at) ? undefined : { field: "at", reason: "wrong_type" };
   },
   line: ({ at }) => `they confirmed in the app at ${at}`,
+  otherwise: "Not confirmed: this answer came without the confirmation you asked for, whatever its words say. Don't take the step on it, even if it says yes. "
+    + "If they want it done, ask once more with wants confirm. If that is answered like this too, they may have no way to confirm there: say that the step waits for a confirmed yes, and don't take it.",
 };

@@ -42,13 +42,15 @@ import type { MountCheck, ReadBackOptions } from "./attach.js";
 import type { AgentComputer, LazySandbox, RunComputer } from "./run-tools.js";
 import { within } from "./computer-reconnect.js";
 import { makeMeta } from "./copy-folder.js";
-import { COPY_SAY_MS, type SyncHow, type CopyLost, emptyMeta, FINAL_SYNC_MS, finalSyncWords, folderSaveFailedLine, type FolderStore, earlyAnswers, finalGuarded, type HeldFolder, holdSynced, lostOf, notingStore, type PushFigures, pullFolder, recordMeta, recordMetaOnDisk, recordWords, releaseCopy, type ReleaseCopyBounds, type StoredFolder, storedFolder, syncOf } from "./synced-folder.js";
+import { COPY_SAY_MS, type SyncHow, type CopyLost, emptyMeta, FINAL_SYNC_MS, finalSyncFailedLine, finalSyncWords, folderSaveFailedLine, type FolderStore, earlyAnswers, finalGuarded, type HeldFolder, lostOf, notingStore, type PushFigures, recordMeta, recordMetaOnDisk, recordWords, releaseCopy, savedBeside, type ReleaseCopyBounds, type StoredFolder, storedFolder, syncOf } from "./synced-folder.js";
+import { folderBack, holdFolder } from "./shared-copy.js";
 import { type Workspace, WorkspaceError } from "./workspace.js";
 import { ArchilClaimRefused } from "./archil-claim.js";
 import { openCommands, type OpenCommands, type RunnerClose } from "./open-commands.js";
 import { stderrLog } from "./computer-intervals.js";
 import { isOwnWords, providerFailed, type ProviderTell } from "./provider-error-words.js";
 import { openStep } from "../open-steps.js";
+import { PACK_UNREADABLE, type PackedFolder } from "./packed-folder.js";
 import { stepMarks, stepNow } from "../step-marks.js";
 import { logLine } from "../print.js";
 
@@ -234,9 +236,10 @@ export type ClaimSide = {
    *  and a new one in place of it, once its provider loses it, holds the same. `saving`: told each time the copy of the run's
    *  folder out of it got further, so it is kept for as long as that goes on; `saved`: told once the run's
    *  folder is saved whole out of it, and false where a later claim has it by then; `putBack`: for a claim that could not
-   *  save it, the computer left to the run's next claim, or to the run's end where there is none. All absent where the
+   *  save it, the computer left to the run's next claim, or to the run's end where there is none. `beside`: that copy
+   *  is made while the turn goes on in the computer (synced-folder.ts savedBeside). All absent where the
    *  folder is not copied out of it. Never throws. Absent: always a launch. */
-  reattach?(entry: ProviderEntry, spec: { readonly kind: ComputerSettingKind; readonly keys: Readonly<Record<string, string>>; readonly configuration: KindCapabilities; readonly image?: CallerImage; readonly folder?: MountKind; readonly gpu?: GpuSpec; readonly volumes?: Readonly<Record<string, string>>; readonly size?: ComputerSize; readonly persistent?: true; readonly signal?: AbortSignal }): Promise<(LaunchedComputer & { readonly epoch: number; saving?(): void; saved?(): Promise<boolean>; putBack?(): Promise<void> }) | undefined>;
+  reattach?(entry: ProviderEntry, spec: { readonly kind: ComputerSettingKind; readonly keys: Readonly<Record<string, string>>; readonly configuration: KindCapabilities; readonly image?: CallerImage; readonly folder?: MountKind; readonly gpu?: GpuSpec; readonly volumes?: Readonly<Record<string, string>>; readonly size?: ComputerSize; readonly persistent?: true; readonly signal?: AbortSignal }): Promise<(LaunchedComputer & { readonly epoch: number; beside?: true; readonly left?: ReadonlySet<string>; readonly removed?: ReadonlySet<string>; saving?(): void; saved?(): Promise<boolean>; putBack?(): Promise<void> }) | undefined>;
 };
 
 /** A narrow port of the kernel's hands a computer fills: files, exec and processes where the folder is mounted; a
@@ -438,6 +441,9 @@ export type StartedComputer = {
   readonly endCommands?: OpenCommands["end"];
   /** ClaimComputer.lookAtLeft. */
   readonly lookAtLeft?: OpenCommands["look"];
+  /** Ends every program in it and says whether each has ended (open-commands.ts OpenCommands.quiet). Absent as `endCommands`. */
+  readonly quiet?: OpenCommands["quiet"];
+  readonly untouched?: OpenCommands["untouched"];
 };
 
 /** A setting resolved: its kind and provider, the run's folder in it where it mounts one, the ports, and how to start it. */
@@ -460,8 +466,8 @@ export type ResolvedComputer = {
    *  and links on the disk once the computer is let go (recordMetaOnDisk), not through the computer before.
    *  `copyBounds`: how long the release waits for a last copy it makes itself (default releaseCopy's), and how long
    *  the syncs behind an early answer may stand still (`openStillMs`, default earlyAnswers'). `copyLost`: told of
-   *  one that did not land. `close`: the runner's close, as the claim's commands are ended by it. */
-  start(run: { readonly workspace: Workspace; readonly check: MountCheck; readonly store?: FolderStore; readonly held: HeldFolder; readonly tell?: ProviderTell; readonly lazy?: true; readonly metaOnDisk?: true; readonly signal?: AbortSignal; readonly copyBounds?: ReleaseCopyBounds; readonly copyLost?: CopyLost; readonly close?: RunnerClose; /** The folder holds links and modes in sync.json alone (earlier-folder-row.ts folderUnmade): a computer that mounts it makes them before anything else runs there, then this is told. */ readonly unmade?: () => Promise<void>; /** Told once a new computer has the run's folder mounted (an Archil mount). */ readonly mounted?: () => void }): Promise<StartedComputer>;
+   *  one that did not land. `redact`: the run's redactor, for the names a save's answer says (syncOf). `close`: the runner's close, as the claim's commands are ended by it. */
+  start(run: { readonly packed?: PackedFolder; readonly workspace: Workspace; readonly check: MountCheck; readonly store?: FolderStore; readonly held: HeldFolder; readonly tell?: ProviderTell; readonly lazy?: true; readonly metaOnDisk?: true; readonly signal?: AbortSignal; readonly copyBounds?: ReleaseCopyBounds; readonly copyLost?: CopyLost; readonly redact?: (text: string) => string; readonly close?: RunnerClose; /** The folder holds links and modes in sync.json alone (earlier-folder-row.ts folderUnmade): a computer that mounts it makes them before anything else runs there, then this is told. */ readonly unmade?: () => Promise<void>; /** Told once a new computer has the run's folder mounted (an Archil mount). */ readonly mounted?: () => void }): Promise<StartedComputer>;
 };
 
 const SETTINGS = "Settings → Computers";
@@ -730,7 +736,7 @@ export async function resolveComputer(given: ComputerSetting | undefined, mode: 
     provider: entry.id,
     ...(folder ? { folder } : {}),
     ports,
-    async start({ workspace, check, store: disk, held, tell, lazy, metaOnDisk, signal, copyBounds, copyLost, close, unmade: metaUnmade, mounted: folderMounted }) {
+    async start({ workspace, check, packed, store: disk, held, tell, lazy, metaOnDisk, signal, copyBounds, copyLost, redact, close, unmade: metaUnmade, mounted: folderMounted }) {
       // A failure at the start, after `lead`: serve's own words as they are; a provider's (the computer's, or the run's
       // disk's, Archil) in serve's sentence for its class, the provider's own words on one log line with the run's id and
       // `site`, the provider's keys cut from it.
@@ -761,7 +767,7 @@ export async function resolveComputer(given: ComputerSetting | undefined, mode: 
       const madeInMount = async (own: ComputerClient | undefined): Promise<void> => {
         if (folder !== "archil" || !disk || !metaUnmade || !own) return;
         try {
-          const meta = await disk.readMeta(signal);
+          const meta = await (disk.shared?.own ?? disk).readMeta(signal);
           if (meta) await makeMeta(meta, async (argv) => {
             const ran = await own.call("exec.run", { argv, cwd: WORKSPACE, timeoutMs: 60_000 }, signal ? { signal } : undefined);
             return ran.ok && ran.value.exitCode === 0;
@@ -779,7 +785,7 @@ export async function resolveComputer(given: ComputerSetting | undefined, mode: 
       // anything is rented), and its mount (an Archil mount's credential minted).
       const readied = async (): Promise<MountSpec | undefined> => {
         await emptied();
-        if (store) {
+        if (store && !packed) {
           try {
             const storedAt = stepNow();
             stored = await storedFolder(store, (listing) => mark("computer.stored", storedAt, listing), signal);
@@ -841,6 +847,11 @@ export async function resolveComputer(given: ComputerSetting | undefined, mode: 
       const holds = async (store: FolderStore, own: ComputerClient): Promise<void> => {
         // A failure on the disk's side (a write, a read, the listing a kept computer's pull starts with) is said already,
         // in serve's words (notingStore); the computer's is sorted here.
+        if (packed) {
+          try { await packed.hold(own, store, !!again, signal); }
+          catch { throw unavailable(PACK_UNREADABLE); }
+          return;
+        }
         let diskSaid: string | undefined;
         const noted = notingStore(store, (words) => { diskSaid ??= words; });
         // Open while it runs, for a runner's stall profile.
@@ -848,8 +859,17 @@ export async function resolveComputer(given: ComputerSetting | undefined, mode: 
         try {
           const at = stepNow();
           let pushed: PushFigures | undefined;
-          if (again) Object.assign(held, await pullFolder(noted, own, signal, again.saving));
-          else held.folder = await holdSynced(noted, own, stored!, signal, (figures) => (pushed = figures));
+          if (again) {
+            const pulled = await folderBack(noted, own, signal, () => {
+              held.moves = (held.moves ?? 0) + 1;
+              held.moved?.();
+              again.saving?.();
+            }, again.removed);
+            if (again.left?.size && !pulled.whole && !pulled.leftOut) throw unavailable("The run's folder could not be saved before starting.");
+            // One saved beside the turn may have been lost, and another computer hold the folder by now.
+            if (!again.beside || held.folder === undefined) Object.assign(held, pulled);
+          }
+          else held.folder = await holdFolder(noted, own, stored!, signal, (figures) => (pushed = figures));
           mark("computer.folder", at, { vendor: entry.id, ...(pushed ? { files: pushed.files, bytes: pushed.bytes, largest: pushed.largest, disk_ms: pushed.diskMs, computer_ms: pushed.computerMs } : {}) });
         } catch (error) {
           computerGone = (error as { code?: unknown } | null)?.code === "gone";
@@ -889,6 +909,7 @@ export async function resolveComputer(given: ComputerSetting | undefined, mode: 
       const unmade = async (): Promise<boolean> => launched.lazy !== undefined && !(await launched.lazy.made());
       // One that can't hold the folder lets the computer go.
       let sync: ((asked?: SyncAsked, how?: SyncHow) => Promise<Result<void>>) | undefined;
+      let besideTurn: ReturnType<typeof savedBeside> | undefined;
       const own = launched.own ?? launched.client;
       if (!launched.lazy) {
         try {
@@ -899,7 +920,7 @@ export async function resolveComputer(given: ComputerSetting | undefined, mode: 
         }
       }
       if (store && own) {
-        if (!launched.lazy) {
+        if (!launched.lazy && !again?.beside) {
           try {
             await holds(store, own);
             if (again?.saved && !(await again.saved())) throw unavailable(`${entry.label} could not start a ${kind} computer: the run's computer is in use by a later claim of it`);
@@ -915,18 +936,32 @@ export async function resolveComputer(given: ComputerSetting | undefined, mode: 
           }
         }
         // Each sync a step mark (computer.sync), with the call that asked it.
-        const synced = syncOf(held, mark, told.runId, (code) => told.log(folderSaveFailedLine({ run: told.runId, provider: entry.id, code })));
-        sync = launched.lazy ? async (asked, how) => ((await unmade()) ? { ok: true, value: undefined } : synced(asked, how)) : synced;
+        const synced = packed ? packed.observe : syncOf(held, mark, told.runId, (code) => told.log(folderSaveFailedLine({ run: told.runId, provider: entry.id, code })), undefined, redact);
+        // Its first save is made beside the turn: one that fails is said on the log as any sync's is, and made again. The
+        // computer's row is over with the first, whatever came of it: from there on it is this claim's as any other.
+        besideTurn = again?.beside ? savedBeside(synced, held, async () => {
+          try {
+            await holds(store, own);
+          } catch (error) {
+            told.log(folderSaveFailedLine({ run: told.runId, provider: entry.id, code: String((error as { code?: unknown } | null)?.code ?? "failed") }));
+            throw error;
+          } finally {
+            await again.saved?.().catch(() => false);
+          }
+        }) : undefined;
+        sync = launched.lazy ? async (asked, how) => ((await unmade()) ? { ok: true, value: undefined } : synced(asked, how)) : besideTurn?.sync ?? synced;
       }
       // The final delta and every sync after it (synced-folder.ts finalGuarded): a sync asked while the final one has not
       // answered, or a copy before a look-back is past its deadline, fails at once, never queued behind one its hook left.
-      const guarded = sync ? finalGuarded(sync) : undefined;
+      const guarded = sync && !packed ? finalGuarded(sync) : undefined;
       const early = guarded && folder === "sync" ? earlyAnswers(guarded.sync, held, copyBounds?.openStillMs) : undefined;
-      sync = early?.sync ?? guarded?.sync;
-      const checked = mounts ? { ...check, ...(again ? { epoch: again.epoch } : {}), ...(folder === "sync" ? { sync: true as const } : {}) } : undefined;
+      sync = packed?.observe ?? early?.sync ?? guarded?.sync;
+      // The run's end and park wait for it as for the files of a command answered early.
+      if (besideTurn) early!.behind(besideTurn.save);
+      const checked = mounts ? { ...check, ...(packed ? { packed: true as const } : {}), ...(again ? { epoch: again.epoch } : {}), ...(folder === "sync" ? { sync: true as const } : {}) } : undefined;
       // The commands the run's calls start in it, noted under the folder's sync: ending them waits for no copy.
       const commands = launched.client && close ? openCommands(launched.client, () => launched.id, close) : undefined;
-      const endCommands = commands ? { endCommands: commands.end, lookAtLeft: commands.look } : {};
+      const endCommands = commands ? { endCommands: commands.end, lookAtLeft: commands.look, quiet: commands.quiet, untouched: commands.untouched } : {};
       const computer = runComputerOf(kind, launched, checked, { ...(setting.surface ? { surface: setting.surface } : {}), ...(noPrograms(setting) ? { exec: false as const } : {}) }, sync, signal, early, commands?.client);
       if (typeof computer === "string") {
         await launched.release();
@@ -979,6 +1014,25 @@ export async function resolveComputer(given: ComputerSetting | undefined, mode: 
           },
         };
       }
+      if (packed) {
+        let made: Promise<Result<void>> | undefined;
+        let began: number | undefined;
+        const finish = () => {
+          if (began !== undefined) mark("computer.sync", began, { why: "claim" });
+          began = undefined;
+        };
+        const save = () => {
+          began = stepNow();
+          return packed.save().finally(finish);
+        };
+        return {
+          computer, ...endCommands, sync: save,
+          final: () => made ??= close?.closing() ? Promise.resolve({ ok: true, value: undefined }) : save(),
+          copyLeft: () => { packed.stop(); finish(); },
+          moves: () => held.moves ?? 0,
+          release: () => launched.release(),
+        };
+      }
       if (!guarded) return { computer, ...endCommands, release: () => launched.release() };
       // A synced folder's release: a final delta (what a background program wrote since the last change), then the
       // computer goes, whatever the delta answered; a failed one is said in archilRelease's words. One made before the
@@ -1001,15 +1055,16 @@ export async function resolveComputer(given: ComputerSetting | undefined, mode: 
           // Said on the runner's log as an alert before the computer goes, so a delete that fails too still leaves it: the
           // run's end may be written before this release, so the run reads as ended while writes since its last sync may be
           // lost. Ids and a code alone. Said on the run too, where the caller can (copyLost); the delete never waits on it.
-          const code = synced.ok ? undefined : String(synced.error.code);
-          if (code !== undefined) told.log(logLine("final_sync_failed", { run: told.runId, provider: entry.id, level: "error", code, ...(lateMs === undefined ? {} : { deadline_ms: lateMs }) }));
-          const said = code === undefined || !copyLost ? undefined : Promise.resolve().then(() => copyLost({ ...(synced.ok ? { code } : lostOf(synced.error)), ...(lateMs === undefined ? {} : { late: true as const }) }, entry.id, lateMs ?? FINAL_SYNC_MS)).catch(() => told.log(logLine("final_sync_note_failed", { run: told.runId, level: "warn" })));
+          const lost = synced.ok ? undefined : lostOf(synced.error);
+          if (lost) told.log(finalSyncFailedLine({ run: told.runId, provider: entry.id, code: lost.code, ...(lateMs === undefined ? {} : { deadlineMs: lateMs }), ...(lost.leftOut === undefined ? {} : { leftOut: lost.leftOut }), ...(lost.changing ? { changing: true } : {}) }));
+          const said = !lost || !copyLost ? undefined : Promise.resolve().then(() => copyLost({ ...lost, ...(lateMs === undefined ? {} : { late: true as const }) }, entry.id, lateMs ?? FINAL_SYNC_MS)).catch(() => told.log(logLine("final_sync_note_failed", { run: told.runId, level: "warn" })));
           try {
             await launched.release();
           } finally {
             if (said) await within(said, [], copyBounds?.sayMs ?? COPY_SAY_MS);
           }
-          if (!synced.ok) throw new Error(finalSyncWords(synced.error.message));
+          // Its words may go to a log line, where no name of the folder's does: such entries are counted there.
+          if (!synced.ok) throw new Error(finalSyncWords(lost?.unkept ? `${lost.unkept.entries} of its entries can't be kept` : synced.error.message));
         },
       };
     },

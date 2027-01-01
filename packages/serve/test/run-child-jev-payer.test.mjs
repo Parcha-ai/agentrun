@@ -2,7 +2,7 @@
 // run's own process is started without the route and without a key, so its runner tells it. Each row starts the real
 // program of a run's process (runner/run-child.js) through childLoops and reads the answer inside that process.
 import assert from "node:assert/strict";
-import { readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
@@ -24,6 +24,8 @@ const SERVER = ["jev", "typesafe"];
 /** How long from a row's start it waits for its run's processes to end: under the row's own 60 s, so one that does not
  *  end fails the row with what it waited for and what was said meanwhile, not with the time alone. */
 const ENDED_BY_MS = 55_000;
+/** How long a process that has said its answer is given to exit by itself. */
+const EXIT_MS = 5_000;
 
 /** What each thread of the processes from `root` down is at, as Linux tells it: a process that does not end says so here,
  *  waiting on a lock (futex), on its events (epoll) or on a child. "" where there is no /proc. */
@@ -74,14 +76,25 @@ process.on("exit", () => writeFileSync(${JSON.stringify(out)}, JSON.stringify({ 
     });
     const claim = await store.claim("run", "fixture", { leaseMs: 60_000 });
     const started = loop.start(claim);
+    // What the process says it writes as it exits, whole or not yet. Node's own exit can wait for a thread of its own
+    // that never ends: that process is ended here, once it has said its answer.
+    const answer = () => { try { return JSON.parse(readFileSync(out, "utf8")); } catch { return undefined; } };
+    let ended = false;
+    while (!ended && Date.now() < by && answer() === undefined) ended = await settlesBy(started, Math.min(by, Date.now() + 100));
+    const killed = !ended && answer() !== undefined && !(await settlesBy(started, Math.min(by, Date.now() + EXIT_MS)));
+    if (killed) loop.killNow();
     if (!(await settlesBy(started, by))) {
       const state = loop.processRoot() === undefined ? "no process of the run was running" : `the run's process was still running, its threads:\n${threadsOf(loop.processRoot())}\n`;
       loop.killNow();
       assert.fail(`waited ${ENDED_BY_MS / 1000} s from the row's start for the run's process to end and its claim to settle: ${state}. Its runner had said:\n${said.join("\n")}`);
     }
-    await assert.rejects(started);
+    // A process that ended itself fails its run; one ended here is a death, which hands the run back.
+    await (killed ? started.catch(() => undefined) : assert.rejects(started));
     await store.release(claim, { cut: "drain" });
-    return JSON.parse(readFileSync(out, "utf8"));
+    const answered = answer();
+    rmSync(out, { force: true });
+    assert.ok(answered, `the run's process ended without its answer. Its runner had said:\n${said.join("\n")}`);
+    return answered;
   };
   const first = await start(env);
   return resumedWith ? [first, await start(resumedWith)] : first;

@@ -11,7 +11,7 @@ import { createServer } from "node:http";
 import { constants as osConstants, homedir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
-import { test } from "node:test";
+import { describe, test } from "node:test";
 import { attachOf, CLAUDE_INTEGRITY, CLAUDE_SDK_VERSION, CLAUDE_VERSION, claudeToRun, pinnedClaude } from "../lib/claude.mjs";
 import { CLI_USER_AGENT } from "../lib/own.mjs";
 import { PinError, cacheOf } from "../lib/pin.mjs";
@@ -98,6 +98,12 @@ const fakeClaude = (dir, name = "claude") => {
   return join(dir, name);
 };
 
+/** The rows that spend their time on the command's own clocks (its reads of the run, its dials, the waits a server names),
+ *  each with a server, a folder and programs of its own: run beside each other at the file's end, by their `place`. The rows
+ *  that send a signal while the command starts, draw on a terminal or hold a time to a second or two run one at a time. */
+const WAITING = [];
+const waiting = (place, ...row) => void WAITING.push({ place, row });
+
 /** A server's WebSocket frame, unmasked. */
 const frame = (op, payload) => {
   const body = Buffer.from(payload);
@@ -106,13 +112,13 @@ const frame = (op, payload) => {
 };
 const HISTORY = { history: [{ type: "user", uuid: "u-1", message: { role: "user", content: "hello" } }], open: false };
 
-/** The server. Agents by id (`agents`, each a definition); the run run-7, `first` its status (or read), its reads answered `runAnswers` in
+/** The server, which ends its side of a socket the client ended, as a server does (`stall`: it is quiet there too). Agents by id (`agents`, each a definition); the run run-7, `first` its status (or read), its reads answered `runAnswers` in
  *  turn first (a status each) or, with `stall`, never; the attach route answers 101 and the history, or `refused`
  *  ({ status, body }), or `answers` in turn (a status each, then 101); `historyWith101`: the 101 and the history in one
  *  write; `closeWith` ({ code, reason, afterMs, once }) closes each socket, once the file `once` names exists when it
  *  names one, `endsWith` the status the run reads once it did, or its read, whose attach route then answers 404;
  *  `staleReads` the reads after it still answered as before (an end written just after the close). */
-async function standIn(t, { agents = { coder: { harness: "claude-agent" } }, first = "queued", refused, answers = [], closeWith, endsWith, runAnswers = [], stall = false, historyAfterMs = 0, historyCutMs, historyWith101 = false, cancelAfterMs = 0, unansweredAfter, messageAnswers = [], cloud, onCreate, history: conversation = HISTORY, timeline = () => ({ rows: [], has_more: false, next_after: 0 }) } = {}) {
+async function standIn(t, { agents = { coder: { harness: "claude-agent" } }, first = "queued", refused, answers = [], closeWith, endsWith, runAnswers = [], stall = false, historyAfterMs = 0, historyCutMs, historyWith101 = false, cancelAfterMs = 0, unansweredAfter, messageAnswers = [], cloud, onCreate, history: conversation = HISTORY, timeline = () => ({ rows: [], has_more: false, next_after: 0 }), ackWith } = {}) {
   const seen = { requests: [], reads: [], creates: [], upgrades: [], cancels: 0, stalled: [], puts: [], messages: [] };
   let status = first;
   let stale = [];
@@ -159,7 +165,9 @@ async function standIn(t, { agents = { coder: { harness: "claude-agent" } }, fir
       const no = messageAnswers.shift();
       // `lost`: no answer at all.
       if (no?.lost) return void req.socket.destroy();
-      return no ? json(no.status, { error: { code: "refused", message: no.message, ...no.error } }) : json(202, { message_id: "message-1", run_id: "run-7" });
+      // `then`: the run's read from this answer on, parked there: no session to attach to.
+      if (no?.then) (status = no.then), (refused = { status: 404 });
+      return no && no.status ? json(no.status, { error: { code: "refused", message: no.message, ...no.error } }) : json(202, { message_id: "message-1", run_id: "run-7" });
     }
     // `cancelAfterMs`: a cancel answered that late (seen.cancelAnswered, when).
     if (req.method === "POST" && req.url === "/v2/runs/run-7/cancel") return (seen.cancels += 1), void setTimeout(() => ((seen.cancelAnswered = Date.now()), json(202, { already_terminal: false })), cancelAfterMs);
@@ -168,7 +176,14 @@ async function standIn(t, { agents = { coder: { harness: "claude-agent" } }, fir
   server.on("upgrade", (req, socket) => {
     seen.upgrades.push({ url: req.url, authorization: req.headers.authorization, agent: req.headers["user-agent"] });
     sockets.add(socket);
-    socket.on("error", () => {}).on("data", () => {});
+    socket.on("error", () => {}).on("end", () => stall || socket.end()).on("data", (chunk) => {
+      // `ackWith`: a terminal's turn (a masked text frame under 64 KiB) is answered with this error.
+      if (!ackWith || (chunk[0] & 0x0f) !== 1) return;
+      const at = (chunk[1] & 127) === 126 ? 4 : 2;
+      const mask = chunk.subarray(at, at + 4);
+      const { ack } = JSON.parse(Buffer.from(chunk.subarray(at + 4).map((byte, n) => byte ^ mask[n % 4])).toString("utf8"));
+      if (ack) socket.write(frame(1, JSON.stringify({ ack, error: ackWith })));
+    });
     // `unansweredAfter`: every upgrade past that many left unanswered (a server that took the wait's dial, then stalls).
     if (unansweredAfter !== undefined && seen.upgrades.length > unansweredAfter) return;
     const refusal = refused ?? (answers.length ? { status: answers.shift() } : undefined);
@@ -182,9 +197,10 @@ async function standIn(t, { agents = { coder: { harness: "claude-agent" } }, fir
     else if (!historyWith101) setTimeout(() => socket.writable && socket.write(history), historyAfterMs);
     if (closeWith) setTimeout(async () => {
       while (closeWith.once !== undefined && !existsSync(closeWith.once) && socket.writable) await sleep(20);
+      if (!socket.writable) return;
       if (endsWith && status !== endsWith) (stale = Array(closeWith.staleReads ?? 0).fill(status)), (status = endsWith);
       if (typeof endsWith === "object") refused = { status: 404 };
-      if (socket.writable) socket.end(frame(8, Buffer.concat([Buffer.from([closeWith.code >> 8, closeWith.code & 0xff]), Buffer.from(closeWith.reason)])));
+      socket.end(frame(8, Buffer.concat([Buffer.from([closeWith.code >> 8, closeWith.code & 0xff]), Buffer.from(closeWith.reason)])));
     }, closeWith.afterMs);
   });
   server.listen(0, "127.0.0.1");
@@ -193,16 +209,29 @@ async function standIn(t, { agents = { coder: { harness: "claude-agent" } }, fir
   return { seen, base: `http://127.0.0.1:${server.address().port}/v2`, turn: (next) => void (status = next), send: (message) => sockets.forEach((socket) => socket.writable && socket.write(frame(1, JSON.stringify({ message })))) };
 }
 
-/** A scratch HOME with a temp folder of its own (TMPDIR), the stand-in claude, and what it saw once it ran. */
-function setUp(name) {
+/** The processes whose command line names a file in `dir`: a row's command and its stand-in claude. */
+const programsIn = (dir) => execFileSync("ps", ["-A", "-ww", "-o", "pid=,args="], { encoding: "utf8", maxBuffer: 64 * 1024 * 1024 }).split("\n").filter((line) => line.includes(`${dir}/`)).map((line) => Number.parseInt(line, 10));
+
+/** A scratch HOME with a temp folder of its own (TMPDIR), the stand-in claude, and what it saw once it ran. No program of
+ *  it outlives the row, however the row ends. */
+function setUp(t, name) {
   const { dir, env } = scratch(name);
+  t.after(async () => {
+    for (let left; (left = programsIn(dir)).length; await sleep(20)) for (const pid of left) {
+      try {
+        process.kill(pid, "SIGKILL");
+      } catch {
+        // Gone by itself meanwhile.
+      }
+    }
+  });
   for (const key of ["CLAUDE_BIN", "AGENTRUN_CLAUDE_AGENT", "CLAUDE_CONFIG_DIR", "ANTHROPIC_MODEL", "ANTHROPIC_DEFAULT_MODEL"]) delete env[key];
   mkdirSync(join(dir, "tmp"));
   return { dir, claude: fakeClaude(dir), env: { ...env, TMPDIR: join(dir, "tmp"), AGENTRUN_API_KEY: TOKEN, SAW: join(dir, "saw.json") }, saw: () => JSON.parse(readFileSync(join(dir, "saw.json"), "utf8")) };
 }
 
 test("agentrun claude --agent: a regular run, its socket opened on the CLI's token, the TUI launched as claudeLaunch says with no AgentRun token or Anthropic key, and its folders gone after", { timeout: 60_000 }, async (t) => {
-  const { dir, claude, env, saw } = setUp("claude");
+  const { dir, claude, env, saw } = setUp(t, "claude");
   const { seen, base } = await standIn(t);
   const out = await cli({ ...env, ANTHROPIC_API_KEY: "fake", CLAUDE_CODE_OAUTH_TOKEN: "fake" }, ["claude", "--agent", "coder", "--base-url", base, "--claude", claude, "--max-cost-usd", "2"], { cwd: dir });
   assert.equal(out.code, 0, out.err);
@@ -232,7 +261,7 @@ test("agentrun claude --agent: a regular run, its socket opened on the CLI's tok
 });
 
 test("the TUI is launched on the run's effort, for a new run and for --run, by one read of the run; the person's own never, and a read refused or unanswered still opens it", { timeout: 60_000 }, async (t) => {
-  const { dir, claude, env, saw } = setUp("claude-effort");
+  const { dir, claude, env, saw } = setUp(t, "claude-effort");
   // `answers: [404]`: no session at the first dial, so the wait reads the run, and that read is the one used.
   const start = async (options, ...flags) => {
     const { seen, base } = await standIn(t, options);
@@ -251,7 +280,7 @@ test("the TUI is launched on the run's effort, for a new run and for --run, by o
 });
 
 test("--task with --run is the run's next message, sent once before the TUI opens on the run's effort; a blank one is none", { timeout: 60_000 }, async (t) => {
-  const { dir, claude, env, saw } = setUp("claude-task-run");
+  const { dir, claude, env, saw } = setUp(t, "claude-task-run");
   for (const [task, sent] of [["Fix it", ["Fix it"]], ["  ", []]]) {
     const { seen, base } = await standIn(t, { first: { status: "queued", effort: "low" } });
     const out = await cli(env, ["claude", "--run", "run-7", "--base-url", base, "--claude", claude, "--task", task], { cwd: dir });
@@ -263,7 +292,7 @@ test("--task with --run is the run's next message, sent once before the TUI open
 test("a plain start on AgentRun cloud is on the model a plain claude would start on: ANTHROPIC_MODEL, else the user settings' model, its [1m] mark off", { timeout: 60_000 }, async (t) => {
   const { ownModel } = await import("../lib/claude.mjs");
   const { ownAgentId, ownInstructions } = await import("../lib/pane.mjs");
-  const { dir, claude, env, saw } = setUp("claude-model");
+  const { dir, claude, env, saw } = setUp(t, "claude-model");
   const own = ownAgentId("claude", "team-1", TOKEN);
   const { seen, base } = await standIn(t, { cloud: { own }, agents: { [own]: { name: "claude", harness: "claude-agent", instructions: ownInstructions("claude", "Claude Code") }, coder: { harness: "claude-agent", model: "gateway/claude-y-1" }, plain: { harness: "claude-agent" } } });
   mkdirSync(join(dir, ".claude"));
@@ -286,8 +315,8 @@ test("a plain start on AgentRun cloud is on the model a plain claude would start
 });
 
 /** setUp with a start folder of its own, and `agentrun claude` run there, its program writing talk.txt. */
-function exporting(name) {
-  const set = setUp(name);
+function exporting(t, name) {
+  const set = setUp(t, name);
   const start = join(set.dir, "start");
   mkdirSync(start);
   const run = (base, args = ["--agent", "coder"], more = {}) => cli({ ...set.env, FAKE_WRITES: "talk.txt", ...more }, ["claude", ...args, "--base-url", base, "--claude", set.claude], { cwd: start });
@@ -300,7 +329,7 @@ test("a file the program wrote into its working folder is in the folder the pers
     ["ended", { closeWith: { code: 1000, reason: "the run ended", afterMs: 300 }, endsWith: "cancelled" }, undefined, 0],
     ["closed", { closeWith: { code: 1009, reason: "", afterMs: 300 } }, ["--run", "run-7"], 1],
   ]) {
-    const { dir, start, run, env, saw } = exporting(`claude-export-${name}`);
+    const { dir, start, run, env, saw } = exporting(t, `claude-export-${name}`);
     // Closed from outside, the program stays till then, having written its file before it says it is up.
     const { base } = await standIn(t, options.closeWith ? { ...options, closeWith: { ...options.closeWith, once: env.SAW } } : options);
     const out = await run(base, args, options.closeWith ? { FAKE_STAY_MS: "30000" } : {});
@@ -314,7 +343,7 @@ test("a file the program wrote into its working folder is in the folder the pers
 });
 
 test("a file of the person's is never written over: the saved one takes the next name", { timeout: 60_000 }, async (t) => {
-  const { start, run } = exporting("claude-export-taken");
+  const { start, run } = exporting(t, "claude-export-taken");
   const { base } = await standIn(t);
   writeFileSync(join(start, "talk.txt"), "mine\n");
   const out = await run(base);
@@ -325,7 +354,7 @@ test("a file of the person's is never written over: the saved one takes the next
 });
 
 test("a start folder that takes no writes: the launch folder stays, and the words say where the file is", { timeout: 60_000, skip: (process.getuid?.() === 0 || process.platform === "win32") && "needs a folder this user cannot write" }, async (t) => {
-  const { start, run, saw } = exporting("claude-export-readonly");
+  const { start, run, saw } = exporting(t, "claude-export-readonly");
   const { base } = await standIn(t);
   chmodSync(start, 0o500);
   t.after(() => chmodSync(start, 0o700));
@@ -338,7 +367,7 @@ test("a start folder that takes no writes: the launch folder stays, and the word
 });
 
 test("left while its program goes on (Claude Code's own agents screen, whose sessions no run has): the TUI is ended, and the CLI says how to come back", { timeout: 60_000 }, async (t) => {
-  const { dir, claude, env, saw } = setUp("claude-left");
+  const { dir, claude, env, saw } = setUp(t, "claude-left");
   const { base } = await standIn(t);
   const at = Date.now();
   const out = await cli({ ...env, FAKE_LEAVES: "1", FAKE_STAY_MS: "50000" }, ["claude", "--agent", "coder", "--base-url", base, "--claude", claude], { cwd: dir });
@@ -350,7 +379,7 @@ test("left while its program goes on (Claude Code's own agents screen, whose ses
 });
 
 test("left on a terminal: its modes are put back, and the CLI's lines start on a cleared row of their own", { timeout: 60_000, skip: process.platform !== "linux" && "util-linux script" }, async (t) => {
-  const { dir, claude, env } = setUp("claude-left-terminal");
+  const { dir, claude, env } = setUp(t, "claude-left-terminal");
   const { base } = await standIn(t);
   const command = [process.execPath, BIN, "claude", "--agent", "coder", "--base-url", base, "--claude", claude].map((word) => `'${word}'`).join(" ");
   const job = spawn("script", ["-qec", command, "/dev/null"], { cwd: dir, env: { ...env, FAKE_LEAVES: "1", FAKE_STAY_MS: "50000" }, stdio: ["pipe", "pipe", "inherit"] });
@@ -364,7 +393,7 @@ test("left on a terminal: its modes are put back, and the CLI's lines start on a
 });
 
 test("in a GitHub checkout on a server of one's own, the TUI is launched on the model of the repo's agent, one bound to it or one made now, with no read of the agent for it", { timeout: 60_000 }, async (t) => {
-  const { dir, claude, env, saw } = setUp("claude-repo-model");
+  const { dir, claude, env, saw } = setUp(t, "claude-repo-model");
   execFileSync("git", ["init", "-q", dir], { env, stdio: "ignore" });
   execFileSync("git", ["-C", dir, "remote", "add", "origin", "https://github.com/acme/widget.git"], { env, stdio: "ignore" });
   const start = async (agents) => {
@@ -382,7 +411,7 @@ test("in a GitHub checkout on a server of one's own, the TUI is launched on the 
 });
 
 test("agentrun claude refuses flags before any request, and an agent on another harness before any run; one on claude-agent needs no sandbox", { timeout: 60_000 }, async (t) => {
-  const { dir, claude, env, saw } = setUp("claude-flags");
+  const { dir, claude, env, saw } = setUp(t, "claude-flags");
   const { seen, base } = await standIn(t, { agents: { coder: { harness: "codex", computer: { kind: "sandbox" } }, plain: { harness: "claude-agent", computer: { kind: "none" } }, claude: { harness: "claude-agent" }, mine: { harness: "claude-agent" } } });
   const run = (args, extra = {}) => cli({ ...env, ...extra }, ["claude", ...args, "--base-url", base, "--claude", claude], { cwd: dir });
   for (const args of [["--agent", "a", "--run", "b"], ["--run", "bad id"], ["--agent", ".x"], ["--agent", "coder", "--max-cost-usd", "0"], ["--agent", "coder", "--effort", "high"], ["--agent", "coder", "--pane", "x"]]) {
@@ -411,7 +440,7 @@ test("agentrun claude refuses flags before any request, and an agent on another 
 });
 
 test("a refused attach says the server's words: the run this command started is cancelled, a --run one never is", { timeout: 60_000 }, async (t) => {
-  const { dir, claude, env } = setUp("claude-refused");
+  const { dir, claude, env } = setUp(t, "claude-refused");
   const refused = { status: 403, body: JSON.stringify({ error: { code: "forbidden", message: "This run's terminal belongs to someone else." } }) };
   const { seen, base } = await standIn(t, { refused });
   const made = await cli(env, ["claude", "--agent", "coder", "--base-url", base, "--claude", claude], { cwd: dir });
@@ -440,7 +469,7 @@ test("a refused attach says the server's words: the run this command started is 
 });
 
 test("a run this command started whose TUI never comes to it is cancelled, once, however the start failed", { timeout: 60_000 }, async (t) => {
-  const { dir, claude, env } = setUp("claude-start-failed");
+  const { dir, claude, env } = setUp(t, "claude-start-failed");
   // The session not up yet, and the run's read failing: the wait ends, and the run goes.
   const { seen, base } = await standIn(t, { answers: [404], runAnswers: [500] });
   const out = await cli(env, ["claude", "--agent", "coder", "--base-url", base, "--claude", claude], { cwd: dir });
@@ -456,7 +485,7 @@ test("a run this command started whose TUI never comes to it is cancelled, once,
 });
 
 test("a terminal that has no folder to write to starts no run, and a run whose program ends before it opened it is cancelled", { timeout: 60_000 }, async (t) => {
-  const { dir, claude, env } = setUp("claude-never-opened");
+  const { dir, claude, env } = setUp(t, "claude-never-opened");
   const { seen, base } = await standIn(t);
   const start = (given, more = {}, which = ["--agent", "coder"]) => cli({ ...env, ...more }, ["claude", ...which, "--base-url", base, "--claude", given], { cwd: dir });
   // Under a file: no user can make a folder there.
@@ -476,7 +505,7 @@ test("a terminal that has no folder to write to starts no run, and a run whose p
 });
 
 test("a program that leaves with 130 before it opened the run took a Ctrl-C itself: the run is not cancelled", { timeout: 60_000 }, async (t) => {
-  const { dir, env } = setUp("claude-interrupted");
+  const { dir, env } = setUp(t, "claude-interrupted");
   const { seen, base } = await standIn(t);
   const quits = join(dir, "quits");
   writeFileSync(quits, '#!/bin/sh\n[ "$1" = --version ] && echo "2.1.358 (Claude Code)" && exit\nexit 130\n');
@@ -506,7 +535,7 @@ async function readOn(seen, time, ms, count = 1) {
 }
 
 test("a --run that asks a question before it has a session: the question and how to answer it are said once, and the terminal opens once it goes on", { timeout: 60_000 }, async (t) => {
-  const { dir, claude, env, saw } = setUp("claude-asks");
+  const { dir, claude, env, saw } = setUp(t, "claude-asks");
   // As long as the question is, the command that answers it is said whole.
   const question = `Which branch${" of the two".repeat(30)}?`;
   const answers = Array(10_000).fill(404);
@@ -527,7 +556,7 @@ test("a --run that asks a question before it has a session: the question and how
 });
 
 test("a --run that waits for an approval before it has a session: said once, with the tool's name", { timeout: 60_000 }, async (t) => {
-  const { dir, claude, env } = setUp("claude-approval");
+  const { dir, claude, env } = setUp(t, "claude-approval");
   const { seen, base, turn } = await standIn(t, { answers: Array(10_000).fill(404), first: { status: "input_required", pending: { kind: "approval", tool: "bash" } } });
   const time = clock(dir, env);
   const running = cli(time.env, ["claude", "--run", "run-7", "--base-url", base, "--claude", claude], { cwd: dir });
@@ -542,7 +571,7 @@ test("a --run that waits for an approval before it has a session: said once, wit
 });
 
 test("the ten minutes don't run while the run waits for a person, and start anew once it goes on", { timeout: 60_000 }, async (t) => {
-  const { dir, claude, env } = setUp("claude-long-wait");
+  const { dir, claude, env } = setUp(t, "claude-long-wait");
   const { seen, base, turn } = await standIn(t, { answers: Array(10_000).fill(404), first: { status: "input_required", pending: { kind: "question", question: "Which branch?" } } });
   const time = clock(dir, env);
   let ended = false;
@@ -561,7 +590,7 @@ test("the ten minutes don't run while the run waits for a person, and start anew
 });
 
 test("a server gone quiet never holds the shell once the TUI is gone: not a watching read, nor the wait's own closed socket", { timeout: 60_000 }, async (t) => {
-  const { dir, claude, env } = setUp("claude-stalled-read");
+  const { dir, claude, env } = setUp(t, "claude-stalled-read");
   // The history in the 101's own write: nothing comes after the wait's close, so its own bound alone ends that socket.
   const { seen, base } = await standIn(t, { stall: true, historyWith101: true });
   const began = Date.now();
@@ -621,8 +650,8 @@ test("the shim's attach: passing failures (a 5xx, no server) are tried again wit
   }
 });
 
-test("a paused run woken straight to its cap: the TUI stays and is told the cap and its raise, read from the run, never the refusal", { timeout: 60_000 }, async (t) => {
-  const { dir, claude, env } = setUp("claude-paused-cap");
+waiting(8, "a paused run woken straight to its cap: the TUI stays and is told the cap and its raise, read from the run, never the refusal", { timeout: 60_000 }, async (t) => {
+  const { dir, claude, env } = setUp(t, "claude-paused-cap");
   const paused = await standIn(t, { closeWith: { code: 1000, reason: "the run is paused", afterMs: 300, once: env.SAW }, endsWith: { status: "input_required", pending: { kind: "budget", cap_usd: 1.06, suggested_cap_usd: 5 } } });
   const reads = join(dir, "reads.txt");
   const said = () => (existsSync(reads) ? readFileSync(reads, "utf8") : "");
@@ -636,11 +665,11 @@ test("a paused run woken straight to its cap: the TUI stays and is told the cap 
   await closed;
 });
 
-test("a message typed here that a stop withdrew: said in the TUI, once, while the run goes on and when the stop ended its session, which the TUI stays through; another's is never named", { timeout: 90_000 }, async (t) => {
+waiting(5, "a message typed here that a stop withdrew: said in the TUI, once, while the run goes on and when the stop ended its session, which the TUI stays through; another's is never named", { timeout: 90_000 }, async (t) => {
   const reason = "the run was stopped before this message was taken, so it did not run: send it again";
   const refused_messages = ["typed-1", "typed-elsewhere"].map((message_id) => ({ message_id, reason, refused_at: "2026-01-01T00:00:00.000Z" }));
   const goesOn = async () => {
-    const { dir, claude, env } = setUp("claude-withdrawn");
+    const { dir, claude, env } = setUp(t, "claude-withdrawn");
     const { base, seen } = await standIn(t, { first: { status: "running", refused_messages } });
     const reads = join(dir, "reads.txt");
     const job = spawn(process.execPath, [BIN, "claude", "--run", "run-7", "--base-url", base, "--claude", claude], { cwd: dir, env: { ...env, FAKE_READS: reads, FAKE_SENDS: join(dir, "sent"), FAKE_STAY_MS: "60000" }, stdio: "ignore" });
@@ -658,7 +687,7 @@ test("a message typed here that a stop withdrew: said in the TUI, once, while th
   };
   // The session closes before the run's end is written: the first reads after it may still say the run goes on.
   const endsWithIt = async (staleReads) => {
-    const { dir, claude, env } = setUp(`claude-withdrawn-end-${staleReads}`);
+    const { dir, claude, env } = setUp(t, `claude-withdrawn-end-${staleReads}`);
     const sent = join(dir, "sent");
     const { base } = await standIn(t, { first: "running", closeWith: { code: 1000, reason: "the run ended", afterMs: 300, once: sent, staleReads }, endsWith: { status: "input_required", pending: { kind: "stopped" }, refused_messages } });
     const reads = join(dir, "reads.txt");
@@ -676,17 +705,17 @@ test("a message typed here that a stop withdrew: said in the TUI, once, while th
 });
 
 test("left while a message typed in a cut still waits for the run: it is named by its words, never silent", async (t) => {
-  const { dir, claude, env } = setUp("claude-unsent");
+  const { dir, claude, env } = setUp(t, "claude-unsent");
   const { base, seen } = await standIn(t, { first: "running", closeWith: { code: 1012, reason: "restarting", afterMs: 0, once: env.SAW }, endsWith: { status: "running" } });
   const out = await cli({ ...env, FAKE_SENDS: join(dir, "sent"), FAKE_STAY_MS: "3000" }, ["claude", "--run", "run-7", "--base-url", base, "--claude", claude], { cwd: dir });
   assert.match(out.err, /agentrun claude: your message "fix the tests" was not sent: the terminal closed before the run was back/);
   assert.deepEqual(seen.messages, []);
 });
 
-test("a run that asks, or has ended, while its session is gone: the TUI stays and says so, and what is typed goes to the run under its own id; a refusal is said in the server's words", { timeout: 90_000 }, async (t) => {
+waiting(12, "a run that asks, or has ended, while its session is gone: the TUI stays and says so, and what is typed goes to the run under its own id; a refusal is said in the server's words", { timeout: 90_000 }, async (t) => {
   const asks = { status: "input_required", pending: { kind: "question", question: "Which\u001b color?", asked_at: "2026-01-01T00:00:00.000Z" } };
   const said = async (name, endsWith, words, as, messageAnswers = []) => {
-    const { dir, claude, env } = setUp(`claude-away-${name}`);
+    const { dir, claude, env } = setUp(t, `claude-away-${name}`);
     const { base, seen } = await standIn(t, { first: "running", closeWith: { code: 1012, reason: "restarting", afterMs: 0, once: env.SAW }, endsWith, messageAnswers });
     const reads = join(dir, "reads.txt");
     const job = spawn(process.execPath, [BIN, "claude", "--run", "run-7", "--base-url", base, "--claude", claude], { cwd: dir, env: { ...env, FAKE_READS: reads, FAKE_SENDS: join(dir, "sent"), FAKE_SENDS_AFTER: "agentrun: the run", FAKE_SAID: join(dir, "said"), FAKE_STAY_MS: "60000" }, stdio: "ignore" });
@@ -699,18 +728,21 @@ test("a run that asks, or has ended, while its session is gone: the TUI stays an
     await closed;
     return readFileSync(join(dir, "said"), "utf8");
   };
-  const [question, moved, ended] = await Promise.all([
+  const [question, paused, moved, ended] = await Promise.all([
     said("asks", asks, "agentrun: the run asks you: Which color? Your next message here is the answer.", { question_asked_at: "2026-01-01T00:00:00.000Z" }),
+    // Its host paused it at that question: its answer goes the same way.
+    said("paused", { ...asks, pending: { ...asks.pending, kind: "stopped", pause: "question" } }, "agentrun: the run asks you: Which color? Your next message here is the answer.", { question_asked_at: "2026-01-01T00:00:00.000Z" }),
     said("moved", asks, "agentrun: the run asks you: Which color?", { question_asked_at: "2026-01-01T00:00:00.000Z" }, [{ status: 412, message: "Not sent: the run waits on another question" }]),
-    said("ended", { status: "completed", result: { final_answer: "All 12 pass." } }, "All 12 pass.", {}, [{ status: 402, message: "this run's budget is spent" }]),
+    said("ended", { status: "completed", result: { final_answer: "All 12 pass." } }, "All 12 pass.", { expect_mode: "follow_up" }, [{ status: 402, message: "this run's budget is spent" }]),
   ]);
   assert.match(question, /^HTTP\/1\.1 200/);
+  assert.match(paused, /^HTTP\/1\.1 200/);
   assert.match(moved, /your message was not sent: the run has gone on meanwhile/);
   assert.match(ended, /this run's budget is spent/);
 });
 
-test("a run that asks with choices while its session is gone: what is picked in Claude Code's own picker goes to the run as the answer to that question", { timeout: 60_000 }, async (t) => {
-  const { dir, claude, env } = setUp("claude-away-picks");
+waiting(9, "a run that asks with choices while its session is gone: what is picked in Claude Code's own picker goes to the run as the answer to that question", { timeout: 60_000 }, async (t) => {
+  const { dir, claude, env } = setUp(t, "claude-away-picks");
   const asked_at = "2026-01-01T00:00:00.000Z";
   const questions = [{ question: "Which color?", multiSelect: false, options: [{ label: "Red" }, { label: "Green" }] }];
   const { base, seen } = await standIn(t, { first: "running", closeWith: { code: 1012, reason: "restarting", afterMs: 0, once: env.SAW }, messageAnswers: [{ status: 502, message: "bad gateway" }], endsWith: { status: "input_required", pending: { kind: "question", question: "Which color? [Red, Green]", asked_at, questions } } });
@@ -729,8 +761,8 @@ test("a run that asks with choices while its session is gone: what is picked in 
   await closed;
 });
 
-test("a run that ended, was sent more from elsewhere and ended again, all while its session is gone: each end comes with the messages and answers before it, the timeline read on from where it stopped; a stopped run, which has no end time, is dialed once for each of its stops", { timeout: 150_000 }, async (t) => {
-  const { dir, claude, env } = setUp("claude-away-elsewhere");
+waiting(1, "a run that ended, was sent more from elsewhere and ended again, all while its session is gone: each end comes with the messages and answers before it, the timeline read on from where it stopped; a stopped run, which has no end time, is dialed once for each of its stops", { timeout: 150_000 }, async (t) => {
+  const { dir, claude, env } = setUp(t, "claude-away-elsewhere");
   // A page is in the order its rows changed in, each with its place (`seq`) in the run.
   const row = (seq, text, kind = "user_message", { id = `1:${seq}`, ...more } = {}) => ({ id, seq, kind, text, ...more });
   const pages = {
@@ -775,13 +807,48 @@ test("a run that ended, was sent more from elsewhere and ended again, all while 
   await closed;
 });
 
+/** A 412 to a message sent to go on with an ended run: the run takes it as `mode` by now. */
+const takenAs = (mode) => ({ status: 412, message: "Not sent: the run is past that", error: { details: { reason: "mode_not_expected", mode } } });
+
+waiting(11, "a message to go on with an ended run says so: refused by a run that works again it goes as a word to it, and one that asks takes nothing: the terminal says the question", { timeout: 90_000 }, async (t) => {
+  const steered = async () => {
+    const { posted, said } = await sentToEnded(t, "steer", [takenAs("steer"), {}], { posts: 2 });
+    assert.deepEqual(posted, ["follow_up", "steer"].map((expect_mode) => ({ key: "typed-1", content: "fix the tests", expect_mode })));
+    assert.match(said, /^HTTP\/1\.1 200/);
+  };
+  const asks = async () => {
+    const question = { status: "input_required", pending: { kind: "question", question: "Which color?", asked_at: "2026-01-01T00:00:00.000Z" } };
+    const words = "agentrun: the run asks you: Which color? Your next message here is the answer.";
+    const { posted, said, shown } = await sentToEnded(t, "asks-now", [{ ...takenAs("answer"), then: question }], { until: words });
+    assert.deepEqual(posted, [{ key: "typed-1", content: "fix the tests", expect_mode: "follow_up" }], "nothing is sent again");
+    assert.match(said, /^HTTP\/1\.1 422/);
+    assert.match(said, /your message was not sent: the run waits on a question/);
+    assert.equal(times(shown, words), 1, shown);
+  };
+  await Promise.all([steered(), asks()]);
+});
+
+waiting(3, "a message a run still ending refused, its line up, goes to it by POST as a follow-up; refused as one to a run at work, it goes naming no mode, never as a steer the run's end would refuse", { timeout: 60_000 }, async (t) => {
+  const { dir, claude, env } = setUp(t, "claude-ending");
+  const ackWith = { message: "Send it again", data: { error: { details: { reason: "mode_not_expected", mode: "follow_up" } } } };
+  const { base, seen } = await standIn(t, { first: "running", ackWith, messageAnswers: [takenAs("steer")] });
+  const job = spawn(process.execPath, [BIN, "claude", "--run", "run-7", "--base-url", base, "--claude", claude], { cwd: dir, env: { ...env, FAKE_SENDS: join(dir, "sent"), FAKE_SAID: join(dir, "said"), FAKE_STAY_MS: "60000" }, stdio: "ignore" });
+  const closed = once(job, "close");
+  t.after(() => job.kill("SIGKILL"));
+  await until(() => seen.messages.length >= 2, 45_000);
+  await sleep(500);
+  assert.deepEqual(seen.messages, [{ key: "typed-1", content: "fix the tests", expect_mode: "follow_up" }, { key: "typed-1", content: "fix the tests" }]);
+  job.kill("SIGTERM");
+  await closed;
+});
+
 /** A refusal that is for now only, naming its wait. */
 const later = (retry_after_ms, message = "The server is busy.", status = 503) => ({ status, message, error: { retryable: true, retry_after_ms } });
 const goesInLine = (about, words = "The server is busy.") => `agentrun: ${words} It goes in by itself in about ${about}. Keep this terminal open until then.`;
 /** `agentrun claude` on a run that ended while its session was gone, one message typed, its POSTs answered by
  *  `messageAnswers`: what was posted, what the TUI's send was answered, and the session's events. */
 async function sentToEnded(t, name, messageAnswers, { posts = messageAnswers.length, until: words } = {}) {
-  const { dir, claude, env } = setUp(`claude-kept-${name}`);
+  const { dir, claude, env } = setUp(t, `claude-kept-${name}`);
   const { base, seen } = await standIn(t, { first: "running", closeWith: { code: 1012, reason: "restarting", afterMs: 0, once: env.SAW }, endsWith: { status: "completed" }, messageAnswers });
   const reads = join(dir, "reads.txt");
   const job = spawn(process.execPath, [BIN, "claude", "--run", "run-7", "--base-url", base, "--claude", claude], { cwd: dir, env: { ...env, FAKE_READS: reads, FAKE_SENDS: join(dir, "sent"), FAKE_SENDS_AFTER: "agentrun: the run", FAKE_SAID: join(dir, "said"), FAKE_STAY_MS: "60000" }, stdio: "ignore" });
@@ -796,15 +863,16 @@ async function sentToEnded(t, name, messageAnswers, { posts = messageAnswers.len
   return { posted: seen.messages, said: readFileSync(join(dir, "said"), "utf8"), shown: readFileSync(reads, "utf8") };
 }
 
-test("a message the server can't take yet is kept: its words and the wait said once, then sent once more under the same key", { timeout: 60_000 }, async (t) => {
+waiting(15, "a message the server can't take yet is kept: its words and the wait said once, then sent once more under the same key", { timeout: 60_000 }, async (t) => {
   const { posted, said, shown } = await sentToEnded(t, "taken", [later(200)], { posts: 2, until: goesInLine("1 s") });
-  assert.deepEqual(posted, [{ key: "typed-1", content: "fix the tests" }, { key: "typed-1", content: "fix the tests" }]);
+  const sent = { key: "typed-1", content: "fix the tests", expect_mode: "follow_up" };
+  assert.deepEqual(posted, [sent, sent]);
   assert.match(said, /^HTTP\/1\.1 200/);
   assert.equal(times(shown, goesInLine("1 s")), 1, shown);
   assert.doesNotMatch(shown + said, /may have your message/);
 });
 
-test("a message refused again after its wait is not sent a third time: the server's words are said", { timeout: 60_000 }, async (t) => {
+waiting(13, "a message refused again after its wait is not sent a third time: the server's words are said", { timeout: 60_000 }, async (t) => {
   const seconds = [["not-yet", later(200, "Still busy.")], ["conflict", { status: 409, message: "Still busy." }], ["fault", { status: 500, message: "Still busy." }]];
   await Promise.all(seconds.map(async ([name, second]) => {
     const { posted, said } = await sentToEnded(t, `twice-${name}`, [later(200), second]);
@@ -814,7 +882,7 @@ test("a message refused again after its wait is not sent a third time: the serve
   }));
 });
 
-test("a fault or no answer keeps its words, a refusal is said at once, and a wait past 10 minutes is not waited for: one POST each", { timeout: 60_000 }, async (t) => {
+waiting(14, "a fault or no answer keeps its words, a refusal is said at once, and a wait past 10 minutes is not waited for: one POST each", { timeout: 60_000 }, async (t) => {
   const lost = /may have your message: send the same words again/;
   const cases = [
     ["fault", { status: 503, message: "The server is busy." }, lost],
@@ -834,7 +902,7 @@ test("a fault or no answer keeps its words, a refusal is said at once, and a wai
 });
 
 test("left while a message is kept for the server's wait: it is not sent, and the last line says so", { timeout: 60_000 }, async (t) => {
-  const { dir, claude, env } = setUp("claude-kept-left");
+  const { dir, claude, env } = setUp(t, "claude-kept-left");
   const { base, seen } = await standIn(t, { first: "running", closeWith: { code: 1012, reason: "restarting", afterMs: 0, once: env.SAW }, endsWith: { status: "completed" }, messageAnswers: [later(4_000)] });
   const out = await cli({ ...env, FAKE_READS: join(dir, "reads.txt"), FAKE_SENDS: join(dir, "sent"), FAKE_SENDS_AFTER: "agentrun: the run", FAKE_LEAVES: "1", FAKE_STAY_MS: "50000" }, ["claude", "--run", "run-7", "--base-url", base, "--claude", claude], { cwd: dir });
   assert.equal(out.code, 0, out.err);
@@ -842,8 +910,8 @@ test("left while a message is kept for the server's wait: it is not sent, and th
   assert.equal(out.err.trimEnd().split("\n").at(-1), 'agentrun claude: your message "fix the tests" was not sent: the terminal closed before the run was back', out.err);
 });
 
-test("left while words whose first answer was lost are kept: the last line says the run may have them", { timeout: 60_000 }, async (t) => {
-  const { dir, claude, env } = setUp("claude-kept-doubt");
+waiting(4, "left while words whose first answer was lost are kept: the last line says the run may have them", { timeout: 60_000 }, async (t) => {
+  const { dir, claude, env } = setUp(t, "claude-kept-doubt");
   const { base, seen } = await standIn(t, { first: "running", closeWith: { code: 1012, reason: "restarting", afterMs: 0, once: env.SAW }, endsWith: { status: "completed" }, messageAnswers: [{ lost: true }, later(10_000)] });
   const out = await cli({ ...env, FAKE_READS: join(dir, "reads.txt"), FAKE_SENDS: join(dir, "sent"), FAKE_SENDS_AFTER: "agentrun: the run", FAKE_AGAIN: "1", FAKE_LEAVES: "1", FAKE_STAY_MS: "50000" }, ["claude", "--run", "run-7", "--base-url", base, "--claude", claude], { cwd: dir });
   assert.equal(out.code, 0, out.err);
@@ -853,7 +921,7 @@ test("left while words whose first answer was lost are kept: the last line says 
 });
 
 test("left while its run had ended, nothing typed here: its end is said, not that it holds a short while", { timeout: 60_000 }, async (t) => {
-  const { dir, claude, env } = setUp("claude-left-over");
+  const { dir, claude, env } = setUp(t, "claude-left-over");
   const { base } = await standIn(t, { first: "running", closeWith: { code: 1000, reason: "the run ended", afterMs: 0, once: env.SAW }, endsWith: { status: "completed" } });
   const out = await cli({ ...env, FAKE_STAY_MS: "4000" }, ["claude", "--run", "run-7", "--base-url", base, "--claude", claude], { cwd: dir });
   assert.equal(out.code, 0, out.err);
@@ -865,7 +933,7 @@ const LEFT_REASON = "the run was stopped before this message was taken, so it di
 const LEFT_REFUSED = [{ message_id: "typed-1", reason: LEFT_REASON, refused_at: "2026-01-01T00:00:00.000Z" }];
 /** `agentrun claude --run run-7` left at once, or once its message is sent (`sends`); `since`: when it left or sent. */
 async function leaves(t, name, options, sends = true) {
-  const { dir, claude, env } = setUp(`claude-left-${name}`);
+  const { dir, claude, env } = setUp(t, `claude-left-${name}`);
   const { base, seen } = await standIn(t, options);
   const sent = join(dir, "sent");
   const out = await cli({ ...env, ...(sends ? { FAKE_SENDS: sent } : {}), FAKE_LEAVES: "1", FAKE_STAY_MS: "50000" }, ["claude", "--run", "run-7", "--base-url", base, "--claude", claude], { cwd: dir });
@@ -906,8 +974,8 @@ test("left having typed nothing, no read of the run after the TUI; a read after 
   await unanswered();
 });
 
-test("a 429 on a watching read closes nothing: the run is read again no sooner than its Retry-After says, and an end no message goes on from is still said", { timeout: 60_000 }, async (t) => {
-  const { dir, claude, env } = setUp("claude-limited");
+waiting(2, "a 429 on a watching read closes nothing: the run is read again no sooner than its Retry-After says, and an end no message goes on from is still said", { timeout: 60_000 }, async (t) => {
+  const { dir, claude, env } = setUp(t, "claude-limited");
   // The 429 on the read for the effort, then, that one answered, on the first watching read.
   for (const before of [[], [200]]) {
     const run = { status: "running" };
@@ -923,8 +991,8 @@ test("a 429 on a watching read closes nothing: the run is read again no sooner t
   }
 });
 
-test("a 429 on the read that tells a paused run from one gone closes nothing: the TUI stays, and the run is read again after the wait it asks for", { timeout: 60_000 }, async (t) => {
-  const { dir, claude, env } = setUp("claude-paused-limited");
+waiting(10, "a 429 on the read that tells a paused run from one gone closes nothing: the TUI stays, and the run is read again after the wait it asks for", { timeout: 60_000 }, async (t) => {
+  const { dir, claude, env } = setUp(t, "claude-paused-limited");
   // The connection lost, and the run paused meanwhile: the dial after it finds no session, and the run's read says why.
   const { base, seen } = await standIn(t, { closeWith: { code: 1012, reason: "restarting", afterMs: 300, once: env.SAW }, endsWith: { status: "input_required", state: "idle", idle_paused: true }, runAnswers: [200, { status: 429, headers: { "retry-after": "2" } }] });
   const job = spawn(process.execPath, [BIN, "claude", "--run", "run-7", "--base-url", base, "--claude", claude], { cwd: dir, env: { ...env, FAKE_STAY_MS: "40000" }, stdio: "ignore" });
@@ -939,7 +1007,7 @@ test("a 429 on the read that tells a paused run from one gone closes nothing: th
 });
 
 test("a turn stopped with a call open is drawn as interrupted within about 5 seconds, though an open terminal reads its run every 15", { timeout: 60_000 }, async (t) => {
-  const { dir, claude, env } = setUp("claude-cut-soon");
+  const { dir, claude, env } = setUp(t, "claude-cut-soon");
   const run = { status: "working", state: "working" };
   const { base, seen, send } = await standIn(t, { first: run });
   const reads = join(dir, "reads.txt");
@@ -961,10 +1029,10 @@ test("a turn stopped with a call open is drawn as interrupted within about 5 sec
   await closed;
 });
 
-test("a call a stop cut is drawn as interrupted once the run reads idle or stopped, and not while the run works, waits for an approval or has completed", { timeout: 60_000 }, async (t) => {
+waiting(6, "a call a stop cut is drawn as interrupted once the run reads idle or stopped, and not while the run works, waits for an approval or has completed", { timeout: 60_000 }, async (t) => {
   const history = { history: [{ type: "assistant", uuid: "a-1", message: { id: "m-1", role: "assistant", content: [{ type: "tool_use", id: "t-1", name: "mcp__hands__bash", input: { command: "sleep 45" } }] } }], open: false };
   const attached = async (state, status = "working", then) => {
-    const { dir, claude, env } = setUp(`claude-cut-${status}-${state}`);
+    const { dir, claude, env } = setUp(t, `claude-cut-${status}-${state}`);
     const run = { status, state };
     const { base, seen } = await standIn(t, { first: run, history });
     const reads = join(dir, "reads.txt");
@@ -988,7 +1056,7 @@ test("a call a stop cut is drawn as interrupted once the run reads idle or stopp
 });
 
 terminalEnds("claude", "Claude Code", async (t, run, watch) => {
-  const { dir, claude, env } = setUp("claude-last");
+  const { dir, claude, env } = setUp(t, "claude-last");
   // A normal close without the end marker lets a completed or stopped run close instead of waiting for input.
   const reason = run?.status === "failed" || !run ? "the run ended" : "";
   const { base } = await standIn(t, watch ? { first: run } : {
@@ -998,8 +1066,8 @@ terminalEnds("claude", "Claude Code", async (t, run, watch) => {
   return { ...out, base };
 });
 
-test("the run's end closes the TUI and says so; a message too large for the run's socket (1009) is said in plain words, exit 1", { timeout: 60_000 }, async (t) => {
-  const { dir, claude, env } = setUp("claude-end");
+waiting(7, "the run's end closes the TUI and says so; a message too large for the run's socket (1009) is said in plain words, exit 1", { timeout: 60_000 }, async (t) => {
+  const { dir, claude, env } = setUp(t, "claude-end");
   const ended = await standIn(t, { closeWith: { code: 1000, reason: "the run ended", afterMs: 300 }, endsWith: "cancelled" });
   const started = Date.now();
   const out = await cli({ ...env, FAKE_STAY_MS: "30000" }, ["claude", "--agent", "coder", "--base-url", ended.base, "--claude", claude], { cwd: dir });
@@ -1043,7 +1111,7 @@ test("the run's end closes the TUI and says so; a message too large for the run'
 });
 
 test("a close that refuses the terminal (1008, 4401, 4403) is said by its reason alone, never with the command to attach again, exit 1", { timeout: 60_000 }, async (t) => {
-  const { dir, claude, env } = setUp("claude-refused-close");
+  const { dir, claude, env } = setUp(t, "claude-refused-close");
   for (const code of [4403, 1008, 4401]) {
     const { base } = await standIn(t, { closeWith: { code, reason: "this terminal may not attach", afterMs: 300 } });
     const out = await cli({ ...env, FAKE_STAY_MS: "30000" }, ["claude", "--run", "run-7", "--base-url", base, "--claude", claude], { cwd: dir });
@@ -1189,7 +1257,7 @@ test("a SIGTERM or SIGHUP, to the CLI alone or to its group, is passed on to the
   t.after(() => assert.equal(seen.cancels, 0, "a run its TUI came to is never cancelled by a signal"));
   for (const [signal, group] of [["SIGTERM", false], ["SIGHUP", false], ["SIGTERM", true], ["SIGHUP", true], ["SIGINT", true]]) {
     const what = `${signal} to the ${group ? "group" : "CLI"}`;
-    const { dir, claude, env } = setUp(`claude-signal-${signal}-${group ? "group" : "cli"}`);
+    const { dir, claude, env } = setUp(t, `claude-signal-${signal}-${group ? "group" : "cli"}`);
     // A group of its own, as a terminal gives a foreground job, so a signal to the group reaches the CLI and its TUI only.
     const child = spawn(process.execPath, [BIN, "claude", "--agent", "coder", "--base-url", base, "--claude", claude], { env: { ...env, FAKE_STAY_MS: "60000" }, cwd: dir, stdio: ["pipe", "pipe", "pipe"], detached: true });
     t.after(() => child.kill("SIGKILL"));
@@ -1231,7 +1299,7 @@ test("a pinned package's archive with a member outside its folder (`..`, or an a
 
 test("stopped while it starts (Ctrl-C, a SIGTERM), before its TUI: the run it started is cancelled, and it exits as signalled", { timeout: 90_000 }, async (t) => {
   for (const [signal, group] of [["SIGTERM", false], ["SIGINT", true]]) {
-    const { dir, claude, env } = setUp(`claude-starting-${signal}`);
+    const { dir, claude, env } = setUp(t, `claude-starting-${signal}`);
     // A session that never comes up: the command waits on it.
     const { seen, base } = await standIn(t, { answers: Array(400).fill(404) });
     const child = spawn(process.execPath, [BIN, "claude", "--agent", "coder", "--base-url", base, "--claude", claude], { env, cwd: dir, stdio: ["pipe", "pipe", "pipe"], detached: true });
@@ -1252,7 +1320,7 @@ test("stopped while it starts (Ctrl-C, a SIGTERM), before its TUI: the run it st
 
 test("stopped while its run is made (SIGINT, SIGTERM): the late run is cancelled once, it exits as signalled, and no TUI starts", { timeout: 60_000 }, async (t) => {
   for (const [signal, group] of [["SIGTERM", false], ["SIGINT", true]]) {
-    const { dir, claude, env } = setUp(`claude-creating-${signal}`);
+    const { dir, claude, env } = setUp(t, `claude-creating-${signal}`);
     let release;
     const { seen, base } = await standIn(t, {
       onCreate: (_entry, { json }) => void (release = () => json(201, { run_id: "run-7", status: "queued" })),
@@ -1278,7 +1346,7 @@ test("stopped while its run is made (SIGINT, SIGTERM): the late run is cancelled
 
 test("a stop while it starts that waits on a slow cancel: no TUI is started meanwhile, and no launch folder left; a stop during a refusal's cancel waits on that one cancel", { timeout: 60_000 }, async (t) => {
   // The conversation comes while the cancel is still out.
-  const { dir, claude, env } = setUp("claude-starting-slow");
+  const { dir, claude, env } = setUp(t, "claude-starting-slow");
   const { seen, base } = await standIn(t, { historyAfterMs: 600, cancelAfterMs: 1_500 });
   const child = spawn(process.execPath, [BIN, "claude", "--agent", "coder", "--base-url", base, "--claude", claude], { env, cwd: dir, stdio: ["pipe", "pipe", "pipe"] });
   t.after(() => child.kill("SIGKILL"));
@@ -1292,7 +1360,7 @@ test("a stop while it starts that waits on a slow cancel: no TUI is started mean
   assert.deepEqual(readdirSync(join(dir, "tmp")), [], "no launch folder");
 
   // A refusal's cancel still out when the signal comes: one cancel, and the command ends after it is answered.
-  const refusedRun = setUp("claude-starting-refused");
+  const refusedRun = setUp(t, "claude-starting-refused");
   const refusing = await standIn(t, { refused: { status: 409, body: JSON.stringify({ error: { code: "conflict", message: "in use" } }) }, cancelAfterMs: 1_500 });
   const second = spawn(process.execPath, [BIN, "claude", "--agent", "coder", "--base-url", refusing.base, "--claude", refusedRun.claude], { env: refusedRun.env, cwd: refusedRun.dir, stdio: ["pipe", "pipe", "pipe"] });
   t.after(() => second.kill("SIGKILL"));
@@ -1305,8 +1373,8 @@ test("a stop while it starts that waits on a slow cancel: no TUI is started mean
   assert.ok(refusing.seen.cancelAnswered !== undefined && refusing.seen.cancelAnswered <= endedAt, "ended once the cancel was answered");
 });
 
-test("a first history that never comes in time ends the command once it says so: the dials the shim was still making stop with it", { timeout: 150_000 }, async (t) => {
-  const { dir, claude, env } = setUp("claude-first-late");
+waiting(0, "a first history that never comes in time ends the command once it says so: the dials the shim was still making stop with it", { timeout: 150_000 }, async (t) => {
+  const { dir, claude, env } = setUp(t, "claude-first-late");
   const stalls = await standIn(t, { unansweredAfter: 1 });
   const started = Date.now();
   const out = await cli(env, ["claude", "--run", "run-7", "--base-url", stalls.base, "--claude", claude], { cwd: dir, timeout: 120_000 });
@@ -1316,4 +1384,10 @@ test("a first history that never comes in time ends the command once it says so:
   // the command to its own 15 s, some 67 s in.
   assert.ok(Date.now() - started < 64_000, `exited ${Date.now() - started} ms in, its dials stopped`);
   assert.ok(stalls.seen.upgrades.length >= 2, "the wait's dial answered, the shim's left unanswered");
+});
+
+// Five at once: all but a moment of each is a wait, so two processors carry them, and together they take little longer than
+// the longest, which comes first as it holds the command to a time.
+describe("agentrun claude: rows that only wait", { concurrency: 5 }, () => {
+  for (const { row } of WAITING.sort((a, b) => a.place - b.place)) test(...row);
 });

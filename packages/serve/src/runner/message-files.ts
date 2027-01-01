@@ -8,6 +8,7 @@
 // again by a later claim, and its files then land where they were, never beside themselves under a second name.
 import { ApiError } from "../errors.js";
 import { filesLine, UNREAD_FILES } from "../run-manifest.js";
+import { dayToSay, personDayOf, withPersonDay } from "../person-day.js";
 import type { Command, Store } from "../store/index.js";
 import { type StepMarks, stepNow } from "../step-marks.js";
 import { CONTENT_PIECE, copyFilesInto, INPUTS_DIR, UPLOADS_DIR, type UploadedFile, Uploads, uploadTestHooks } from "../uploads.js";
@@ -47,6 +48,17 @@ export function messageFileIds(command: Pick<Command, "kind" | "body">): readonl
   if (command.kind !== "steer" && command.kind !== "deny") return [];
   const ids = (command.body as { file_ids?: unknown } | null)?.file_ids;
   return Array.isArray(ids) ? ids.filter((id): id is string => typeof id === "string") : [];
+}
+
+/** `command` as the agent is to read it as it is handed over: with the day it was for the person who wrote it where that has
+ *  to be said (person-day.ts dayToSay, with the run's days), which is then no longer beside its words: a command handed on
+ *  twice says it once. */
+export function sayPersonDay(command: Command, runs: readonly string[] | undefined): Command {
+  const { person_day: stored, person_day_changed: changed, ...body } = (command.body ?? {}) as Record<string, unknown>;
+  const day = command.kind === "steer" || command.kind === "deny" ? personDayOf(stored) : undefined;
+  if (day === undefined) return command;
+  const field = command.kind === "deny" ? "note" : "text";
+  return { ...command, body: { ...body, [field]: withPersonDay(String(body[field] ?? ""), dayToSay(day, runs, changed === true)) } } as Command;
 }
 
 type Control = NonNullable<ArchilUploadsOptions["control"]>;
@@ -161,7 +173,7 @@ export async function placeMessageFiles(from: MessageFiles, workspace: Workspace
       const began = stepNow();
       machine.mark("computer.copy_in", began, await copyIn(into, whileCopying(machine.files, over.signal), { under: dir, signal: over.signal }));
     }
-    const line = filesLine(readable ? "Files for this message" : UNREAD_FILES, files.map((file, i) => ({ path: toldPath(machine?.files ?? {}, placed[i]!), size: file.size_bytes })))!;
+    const line = filesLine(readable ? "Files for this message" : UNREAD_FILES, files.map((file, i) => ({ path: toldPath(machine?.files ?? workspace, placed[i]!), size: file.size_bytes })))!;
     const field = command.kind === "deny" ? "note" : "text";
     return { ...command, body: { ...body, [field]: `${String(body[field] ?? "")}\n\n${line}` } } as Command;
   };

@@ -1,15 +1,16 @@
 #!/bin/sh
 # agentrun-archil: the root helper of a remote computer, which keeps one run's work folder (or, EXPERIMENTAL, its
 # agent's workspace, agents/<agent>/workspace, the one folder each Codex pane of the agent mounts) on the owner's
-# Archil disk at /workspace. It does four things and nothing else, each with fixed arguments to the archil client, to find and chown,
+# Archil disk at /workspace. Each verb uses fixed arguments to the archil client, to find and chown,
 # or to computerd:
 #
 #   mount  <disk> <region> <folder> [egress=<gateway>:<mount lane>:<data lane>]   the token on fd 0
 #   revoke <disk> <region> <folder> [egress=<gateway>:<mount lane>:<data lane>]   the token on fd 0
 #
 # where <folder> is agents/<agent>/runs/<run>/work or agents/<agent>/workspace.
+#   share <disk> <region> agents/<agent> [readOnly=<name> ...] [hidden=<name> ...] [egress=...] [restart]
 #   serve
-#   checkin
+#   checkin [end]
 #
 # mount   archil mount <disk>:/<path> /workspace --region <region>: exclusive, so no other client writes the folder;
 #         then every path of the mounted tree that is not agentrun-tool's is given to it (the links themselves, never
@@ -29,7 +30,8 @@
 # serve   becomes `computerd sync-serve`, resident, holding no token: on its socket it takes one fixed byte and answers
 #         the exit code of `archil sync /workspace` (every write so far durable), coalesced; it exits when the mount
 #         goes or its socket is taken away.
-# checkin takes serve's socket away, then archil checkin /workspace: lets go of the folder.
+# checkin releases a folder or syncs and unmounts a shared disk. Plain checkin and share refuse live programs.
+#         checkin end (sleep or deletion) and share with restart (a lost disk) end background programs first.
 #
 # The archil client and serve run as root in the computer's own network namespace, which reaches Archil; init and every
 # tool run in a namespace of their own with loopback alone (computerd init --own-network), so the tools have no network
@@ -59,8 +61,14 @@ IFS=${IFS%x}
 unset ENV CDPATH
 
 ARCHIL=/usr/bin/archil
+SHARED=/opt/archil-shared/client
+SHARED_BINARY=/opt/archil-shared/usr/bin/archil
+UMOUNT=/usr/bin/umount
+PASSWD=/etc/passwd
 MP=/workspace
 MOUNTS=/proc/self/mounts
+PROC_ROOT=/proc
+PYTHON=/usr/local/bin/python3
 MOUNT=/usr/bin/mount
 CHOWN=/usr/bin/chown
 FIND=/usr/bin/find
@@ -100,7 +108,9 @@ take() {
   disk=$1 region=$2 folder=$3 egress=${4-}
   matches "$disk" 'dsk-[0-9a-f]{16}|[A-Za-z0-9][A-Za-z0-9._@+-]{0,127}/[A-Za-z0-9][A-Za-z0-9._-]{0,127}' || refuse "the disk is a disk id (dsk-...) or owner/name"
   matches "$region" '[a-z0-9]+-[a-z0-9][a-z0-9-]{0,62}' || refuse "the region is a provider, a dash and its region, lowercase letters, digits and dashes"
-  matches "$folder" 'agents/[A-Za-z0-9][A-Za-z0-9_-]{0,127}/(runs/[A-Za-z0-9][A-Za-z0-9_-]{0,127}/work|workspace)' || refuse "the folder is agents/<agent>/runs/<run>/work or agents/<agent>/workspace, nothing else"
+  if [ "$verb" != share ]; then
+    matches "$folder" 'agents/[A-Za-z0-9][A-Za-z0-9_-]{0,127}/(runs/[A-Za-z0-9][A-Za-z0-9_-]{0,127}/work|workspace)' || refuse "the folder is agents/<agent>/runs/<run>/work or agents/<agent>/workspace, nothing else"
+  fi
   if [ "$#" -eq 4 ]; then
     # egress=<IPv4>:<port>:<port>, as mount-archil.ts checks it; computerd archil-relay checks the same again.
     port='([1-9][0-9]{0,3}|[1-5][0-9]{4}|6[0-4][0-9]{3}|65[0-4][0-9]{2}|655[0-2][0-9]|6553[0-5])'
@@ -118,6 +128,7 @@ take() {
     printf 'agentrun-archil: /proc is not mounted with hidepid=2 (or invisible): the run'"'"'s tools could see the root archil client'"'"'s processes\n' >&2
     exit 4
   fi
+  if [ "$verb" = share ] && listed any; then refuse "$MP is mounted already"; fi
   if listed fuse.archil; then
     # This folder, mounted here already (a computer found again): nothing to do. Any other is refused.
     awk -v m="$MP" -v a="$disk:/$folder" -v b="$disk:/$folder[$region]" '$2 == m && $3 == "fuse.archil" && ($1 == a || $1 == b) { f = 1 } END { exit !f }' "$MOUNTS" || refuse "$MP holds another archil mount"
@@ -127,13 +138,22 @@ take() {
   listed any && refuse "$MP is another mount"
   [ ! -L "$MP" ] && [ -d "$MP" ] || refuse "$MP is not a real directory"
   [ "$(realpath -e "$MP")" = "$MP" ] || refuse "$MP is not its own real path"
-  [ -z "$(ls -A "$MP")" ] || refuse "$MP is not empty"
+  contents=$(ls -A "$MP") || refuse "cannot read $MP"
+  [ -z "$contents" ] || refuse "$MP is not empty"
+  if [ "$verb" = share ]; then safe_image; fi
   token=
   IFS= read -r token || [ -n "$token" ] || refuse "no token on fd 0"
   [ "${#token}" -ge 16 ] && [ "${#token}" -le 4096 ] || refuse "the token is not a disk token"
   case "$token" in *[!A-Za-z0-9._~+/=-]*) refuse "the token is not a disk token" ;; esac
   # Every argument and the token checked: the way out is set right before the client that takes it.
   [ -z "$egress" ] || route
+  if [ "$verb" = share ]; then
+    gate "$mode"
+    listed any && failed "$MP is already mounted"
+    quiet
+    mount_shared 9<&-
+    return
+  fi
   # In the environment of archil's command alone (an assignment before the command, never exported to this shell's own,
   # which was fixed at its start), and archil runs as root, so no other user reads it there.
   rc=0
@@ -153,6 +173,384 @@ take() {
     printf 'agentrun-archil: %s is mounted, but this computer cannot give its tree to %s, so the tools could not write it\n' "$MP" "$TOOL" >&2
     exit 4
   }
+}
+
+# share takes one argument per protected name. Neither a path nor a mount option
+# can enter a list. With globbing off, their space-separated representation is exact.
+share() {
+  [ "$#" -ge 3 ] || refuse "share takes <disk> <region> agents/<agent>"
+  disk=$1 region=$2 folder=$3
+  shift 3
+  set -f
+  export LC_ALL=C
+  matches "$folder" 'agents/[A-Za-z0-9][A-Za-z0-9_-]{0,127}' || refuse "cwd must be agents/<agent>"
+  readonly_names=repos hidden_names= way= mode=hold
+  for opt in "$@"; do
+    case "$opt" in
+      restart) [ "$mode" = hold ] || refuse "give restart once"; mode=end; continue ;;
+      egress=*) [ -z "$way" ] || refuse "give egress once"; way=$opt; continue ;;
+      readOnly=*|hidden=*) name=${opt#*=} ;;
+      *) refuse "share takes readOnly, hidden and egress options" ;;
+    esac
+    matches "$name" '[.]?[A-Za-z0-9][A-Za-z0-9_-]{0,127}' || refuse "expected a top-level name"
+    case " agents $readonly_names $hidden_names " in *" $name "*) refuse "reserved or repeated top-level name" ;; esac
+    case "$opt" in
+      readOnly=*) readonly_names="$readonly_names $name" ;;
+      hidden=*) hidden_names="$hidden_names $name" ;;
+    esac
+  done
+  cd /
+  HOME=/root
+  ARCHIL_AUTO_UPGRADE=false
+  export HOME ARCHIL_AUTO_UPGRADE
+  unset BASH_ENV GIT_CONFIG GIT_CONFIG_GLOBAL XDG_CONFIG_HOME
+  take "$disk" "$region" "$folder" ${way:+"$way"}
+}
+
+failed() {
+  printf 'agentrun-archil: %s\n' "$1" >&2
+  exit 4
+}
+
+# Drop groups and privilege exactly as init does, including for the access probes.
+tool() {
+  setpriv --reuid="$TOOL_UID" --regid="$TOOL_UID" --clear-groups --no-new-privs -- "$@"
+}
+
+safe_image() {
+  [ "$(stat -c %u "$MP")" = "$ROOT_UID" ] && [ "$(stat -c %a "$MP")" = 555 ] || failed "the empty mountpoint must be root's, mode 0555"
+  [ "$(id -u "$TOOL"):$(id -g "$TOOL")" = 2510:2510 ] && [ "$(tool id -u)" = 2510 ] || failed "commands must run as uid 2510, never root"
+  home=$(awk -F: -v u="$TOOL" '$1 == u {print $6}' "$PASSWD")
+  for path in "$home" /work; do
+    case "$path" in /*) ;; *) failed "the tool user's home must be an absolute path" ;; esac
+    real=$(realpath -m "$path") || failed "cannot check the tool user's home"
+    case "$real" in "$MP"|"$MP"/*|/workspace|/workspace/*) failed "the tool user's home must be outside /workspace" ;; esac
+  done
+  if command -v sudo >/dev/null; then failed "sudo gives the tool user a way to root"; fi
+  # init normally starts later. A computer found with an existing command
+  # daemon must already run it as the tool user. Check the kernel's uid.
+  (
+    set +f
+    for exe in "$PROC_ROOT"/[0-9]*/exe; do
+      [ "$exe" -ef "$COMPUTERD" ] || continue
+      proc=${exe%/*}
+      [ "$(tr '\000' '\n' < "$proc/cmdline" | sed -n '2p')" = init ] || continue
+      awk -v u="$TOOL_UID" '$1 == "Uid:" && $2 == u && $3 == u {ok=1} END {exit !ok}' "$proc/status" || exit 1
+    done
+    exit 0
+  ) || failed "computerd must run commands as uid 2510, never as root"
+  suid=$("$FIND" / -xdev -path "$MP" -prune -o -type f -perm -4000 -print -quit) || failed "cannot check for setuid programs"
+  [ -z "$suid" ] || failed "the image contains a setuid program"
+  # A non-root process may never supply the executable behind the wrapper.
+  ( COMPUTERD=$SHARED_BINARY; rootsalone ) || failed "the Archil 1.2.0 binary must be owned by root alone"
+  rootsalone || failed "computerd must be owned by root alone"
+  ( COMPUTERD=$SHARED; rootsalone ) || failed "the Archil 1.2.0 client must be owned by root alone"
+  version=$("$SHARED" --version </dev/null 2>/dev/null) || failed "a shared disk needs Archil 1.2.0 on amd64"
+  case "$version" in *"v1.2.0-1797639690,"*|*"v1.2.0-1797639690") ;; *) failed "a shared disk needs Archil 1.2.0-1797639690" ;; esac
+}
+
+# Only a disk root (possibly with region) uses the second client. Never guess
+# from the presence of its executable, which every amd64 image has.
+shared_root() {
+  awk -v m="$MP" '$2 == m && $3 == "fuse.archil" {
+    sub(/\[[a-z0-9-]+\]$/, "", $1)
+    if ($1 !~ /:\/.+/) found=1
+  } END {exit !found}' "$MOUNTS"
+}
+
+# One mount only, with the kernel flags actually in effect.
+protected() {
+  awk -v m="$1" -v kind="$2" -v d="$disk" -v region="$region" '
+    $2 == m {
+      n++
+      opts="," $4 ","
+      if (opts !~ /,nosuid,/ || opts !~ /,nodev,/) next
+      if (kind == "root" ? opts !~ /,rw,/ : opts !~ /,ro,/) next
+      if (kind == "hidden") {
+        ok=($1 == "agentrun-hidden" && $3 == "tmpfs" && opts ~ /,mode=700,/)
+      } else {
+        suffix="[" region "]"
+        if (substr($1,length($1)-length(suffix)+1) == suffix) $1=substr($1,1,length($1)-length(suffix))
+        ok=($3 == "fuse.archil" && ($1 == d || $1 == d ":" || $1 == d ":/"))
+      }
+    } END {exit !(n == 1 && ok)}' "$MOUNTS"
+}
+
+# A concurrent mkdir is fine. Never follow a link, including a dangling one.
+directory() {
+  [ ! -L "$1" ] || failed "$1 must not be a link"
+  [ -e "$1" ] || mkdir -m 0755 "$1" 2>/dev/null || :
+  [ ! -L "$1" ] && [ -d "$1" ] || failed "$1 must be a real directory"
+}
+
+locked() {
+  [ "$(stat -c %u "$1")" = "$ROOT_UID" ] || failed "$1 must belong to root"
+  mode=$(stat -c %a "$1") || failed "cannot check $1 permissions"
+  [ $((0$mode & 0022)) -eq 0 ] || failed "$1 must not be writable by group or other users"
+  if tool test -w "$1"; then failed "$1 must not be writable by the tool user"; fi
+}
+
+protect() {
+  if [ "$2" = hidden ]; then
+    "$MOUNT" -t tmpfs -o ro,nosuid,nodev,noexec,mode=0700,size=4k agentrun-hidden "$1" || return 1
+  else
+    "$MOUNT" --bind "$1" "$1" || return 1
+    "$MOUNT" -o remount,bind,ro,nosuid,nodev "$1" || return 1
+  fi
+}
+
+# Only the two exec hosts with a child init offer shared mounts. Serialize
+# changes on the root helper inode. Stop admission on *every* connection by
+# stopping init itself, including all its threads, before looking for programs.
+# Keep its identity through cleanup so a reused pid is never resumed.
+processes() {
+  "$PYTHON" -IS - "$PROC_ROOT" "$TOOL_UID" "$COMPUTERD" "$@" <<'PY'
+import os, signal, subprocess, sys, time
+from pathlib import Path
+
+base, uid, daemon, action, *args = sys.argv[1:]
+root = Path(base)
+paused = set(args)
+
+def verify_visibility():
+    # hidepid must hide root from the tools, never the tools from the scan.
+    # Verify with a known process, before freezing or signalling anything.
+    with subprocess.Popen(["/bin/cat"], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
+                          user=int(uid), group=int(uid), extra_groups=[]) as probe:
+        try:
+            p = root / str(probe.pid)
+            if p not in root.iterdir() or uid.encode() not in uids(p):
+                raise RuntimeError()
+            os.close(os.pidfd_open(probe.pid))
+        finally:
+            probe.stdin.close()
+
+def uids(p):
+    ids = next(line.split()[1:] for line in (p / "status").read_bytes().splitlines() if line.startswith(b"Uid:"))
+    if len(ids) != 4:
+        raise RuntimeError()
+    return ids
+
+def state(p):
+    # comm in parentheses may itself contain spaces and parentheses.
+    fields = (p / "stat").read_bytes().rsplit(b") ", 1)[1].split()
+    return fields[0], p.name + ":" + fields[19].decode()
+
+def stopped(p):
+    threads = list((p / "task").iterdir())
+    return threads and all(state(t)[0] in (b"T", b"Z", b"X") for t in threads)
+
+def send(p, identity, sig):
+    fd = os.pidfd_open(int(p.name))
+    try:
+        if state(p)[1] != identity:
+            raise RuntimeError()
+        signal.pidfd_send_signal(fd, sig)
+    finally:
+        os.close(fd)
+
+def resume():
+    for identity in paused:
+        p = root / identity.split(":")[0]
+        try:
+            send(p, identity, signal.SIGCONT)
+        except (ProcessLookupError, FileNotFoundError):
+            pass
+
+def scan(freeze=False):
+    programs = []
+    for p in root.iterdir():
+        if not p.name.isdecimal():
+            continue
+        try:
+            status, identity = state(p)
+            if status in (b"Z", b"X"):
+                continue
+            if uid.encode() not in uids(p):
+                continue
+            if identity in paused:
+                continue
+            if (p / "cmdline").read_bytes().split(b"\0")[1:2] == [b"init"] and os.path.samefile(p / "exe", daemon):
+                if not freeze:
+                    raise RuntimeError()
+                # The lock is ours. Adopt a stop left by a killed helper, with
+                # the same identity and all-thread checks as a fresh stop.
+                if status != b"T":
+                    send(p, identity, signal.SIGSTOP)
+                paused.add(identity)
+                until = time.monotonic() + 2
+                while not stopped(p):
+                    if time.monotonic() > until:
+                        raise RuntimeError()
+                    time.sleep(.01)
+            else:
+                programs.append((p, identity))
+        except (FileNotFoundError, ProcessLookupError):
+            if p.exists() and state(p)[0] not in (b"Z", b"X"):
+                raise RuntimeError()
+    # A program exiting during the scan could have sent CONT. Check admission
+    # again after the other processes, before authorizing a mount change.
+    for identity in paused:
+        p = root / identity.split(":")[0]
+        if state(p)[1] != identity or not stopped(p):
+            raise RuntimeError()
+    return programs
+
+def drain():
+    programs = scan()
+    if not programs:
+        return
+    for sig, grace in [(signal.SIGTERM, 3), (signal.SIGKILL, 1)]:
+        for p, identity in programs:
+            try:
+                send(p, identity, sig)
+            except (FileNotFoundError, ProcessLookupError):
+                pass
+        until = time.monotonic() + grace
+        while time.monotonic() < until:
+            programs = scan()
+            if not programs:
+                print("Background programs were ended.", file=sys.stderr)
+                return
+            time.sleep(.05)
+    raise RuntimeError()
+
+# The shell owns cancellation. Finish handing it the paused identities even
+# when the provider signals the whole process group.
+for sig in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
+    signal.signal(sig, signal.SIG_IGN)
+
+try:
+    if action == "resume":
+        resume()
+    elif action == "check":
+        if scan():
+            raise RuntimeError()
+    else:
+        if root.samefile("/proc"):
+            verify_visibility()
+        scan(True)
+        if action == "end":
+            drain()
+        if scan():
+            raise RuntimeError()
+        print(" ".join(paused))
+except Exception:
+    if action in ("end", "hold"):
+        resume()
+    sys.exit(4)
+PY
+}
+
+quiet() {
+  processes check $paused || failed "busy: a tool program is still running or the process list cannot be verified"
+}
+
+gate() {
+  exec 9<"$0"
+  /usr/bin/flock -n 9 || failed "busy: another shared mount change is in progress"
+  paused=
+  trap resume EXIT
+  trap 'exit 4' TERM HUP INT
+  paused=$(processes "$1") || failed "busy: cannot stop new commands or a tool program is still running"
+}
+
+resume() {
+  trap '' TERM HUP INT
+  if [ -n "$paused" ]; then processes resume $paused || failed "cannot resume computerd"; fi
+}
+
+# The mount call can fail after installing a FUSE mount. Undo even a partial
+# bind, from the leaves up. No delegation, force or recursive chown here.
+rollback() {
+  trap '' TERM HUP INT
+  trap - EXIT
+  for name in $hidden_names $readonly_names; do
+    if awk -v m="$MP/$name" '$2 == m {seen=1} END {exit !seen}' "$MOUNTS"; then
+      "$UMOUNT" -c -- "$MP/$name" || :
+    fi
+  done
+  if listed any; then
+    "$SHARED" unmount "$MP" >/dev/null 2>&1 || "$UMOUNT" -- "$MP" || failed "busy: rollback failed, keeping commands stopped"
+  fi
+  listed any && failed "busy: rollback left the disk mounted, keeping commands stopped"
+  resume
+  exit 4
+}
+
+mount_shared() {
+  trap rollback EXIT
+  ARCHIL_MOUNT_TOKEN=$token "$SHARED" mount "$disk" "$MP" --region "$region" </dev/null >/dev/null 2>&1 || failed "the shared Archil mount failed"
+  token=
+  awk -v m="$MP/" 'index($2,m)==1 {exit 1}' "$MOUNTS" || failed "unexpected mount inside $MP"
+  "$MOUNT" -o remount,bind,rw,nosuid,nodev "$MP" || failed "could not set nosuid and nodev on $MP"
+  protected "$MP" root || failed "expected only the requested Archil disk at $MP, nosuid and nodev"
+  locked "$MP"
+  for name in $readonly_names; do
+    path=$MP/$name
+    directory "$path"
+    protect "$path" bind && protected "$path" bind || failed "could not bind $path read-only"
+    tool test -r "$path" && tool test -x "$path" || failed "the tool user cannot read $path"
+    if tool test -w "$path"; then failed "the tool user can write $path"; fi
+  done
+  for name in $hidden_names; do
+    path=$MP/$name
+    directory "$path"
+    protect "$path" hidden && protected "$path" hidden || failed "could not hide $path"
+  done
+  directory "$MP/agents"
+  locked "$MP/agents"
+  cwd=$MP/$folder
+  if mkdir -m 0755 "$cwd" 2>/dev/null; then
+    "$CHOWN" -h "$TOOL_UID:$TOOL_UID" "$cwd" || failed "could not give the new agent directory to uid 2510"
+  fi
+  [ ! -L "$cwd" ] && [ -d "$cwd" ] || failed "$cwd must be a real directory"
+  owner=$(stat -c %u "$cwd") || failed "cannot check the agent directory owner"
+  [ "$owner" = "$TOOL_UID" ] || failed "$cwd belongs to uid $owner, expected uid $TOOL_UID"
+  tool test -x "$cwd" && tool test -w "$cwd" || failed "the tool user cannot write $cwd"
+  protected "$MP" root || failed "the disk disappeared"
+  trap resume EXIT
+}
+
+# Only the local binds and covers have to come off first. Restore them if
+# the client refuses to let the disk go, leaving serve available for retry.
+leave_shared() {
+  cd /
+  export LC_ALL=C ARCHIL_AUTO_UPGRADE=false HOME=/root
+  gate "$1"
+  shared_root || failed "the shared mount disappeared"
+  "$SHARED" sync "$MP" 9<&- >/dev/null 2>&1 || failed "shared disk sync failed, leaving it mounted"
+  set -f
+  children=$(awk -v p="$MP/" 'index($2,p)==1 {print ($3=="tmpfs" ? "hidden" : "bind") ":" substr($2,length(p)+1)}' "$MOUNTS")
+  for child in $children; do
+    name=${child#*:}
+    matches "$name" '[.]?[A-Za-z0-9][A-Za-z0-9_-]{0,127}' || failed "unexpected mount under $MP"
+  done
+  quiet
+  trap busy EXIT
+  for child in $children; do
+    "$UMOUNT" -c -- "$MP/${child#*:}" || exit 4
+  done
+  "$SHARED" unmount "$MP" 9<&- >/dev/null 2>&1 || exit 4
+  trap resume EXIT
+  rm -f -- "$SOCK"
+}
+
+busy() {
+  trap '' TERM HUP INT
+  trap - EXIT
+  # A signal can arrive after umount but before the shell records its
+  # result. Restore exactly the missing protections while admission is shut.
+  if shared_root; then
+    for child in $children; do
+      path=$MP/${child#*:}
+      if ! awk -v m="$path" '$2 == m {seen=1} END {exit !seen}' "$MOUNTS"; then
+        protect "$path" "${child%%:*}" || failed "busy: a protected folder could not be restored, keeping commands stopped"
+      fi
+    done
+  fi
+  resume
+  failed "the shared disk is busy or a program still has a file open, leaving it mounted"
 }
 
 # The archil client's way out through the egress gateway: the relay first, so every redirected connection meets it, then
@@ -214,6 +612,7 @@ serve() {
   held "$@"
   rootsalone || { printf 'agentrun-archil: computerd at %s is not root'"'"'s alone, so serve runs nothing\n' "$COMPUTERD" >&2; exit 4; }
   gid=$(id -g "$TOOL" 2>/dev/null) || { printf 'agentrun-archil: there is no user %s\n' "$TOOL" >&2; exit 4; }
+  if shared_root; then cd /; ARCHIL=$SHARED; export HOME=/root ARCHIL_AUTO_UPGRADE=false; fi
   exec "$COMPUTERD" sync-serve --socket "$SOCK" --mountpoint "$MP" --mounts "$MOUNTS" --archil "$ARCHIL" --gid "$gid" </dev/null
 }
 
@@ -223,8 +622,17 @@ shift
 case "$verb" in
   mount) force= && take "$@" ;;
   revoke) force=--force && take "$@" ;;
+  share) share "$@" ;;
   serve) serve "$@" ;;
   # serve's socket goes first, so serve exits and no sync is asked of a folder let go.
-  checkin) held "$@" && rm -f -- "$SOCK" && exec "$ARCHIL" checkin "$MP" ;;
+  checkin)
+    if [ "$#" = 1 ] && [ "$1" = end ]; then
+      held
+      shared_root || refuse "checkin end requires a shared disk"
+      leave_shared end
+    else
+      held "$@"
+      if shared_root; then leave_shared hold; else rm -f -- "$SOCK" && exec "$ARCHIL" checkin "$MP"; fi
+    fi ;;
   *) refuse "say mount, revoke, serve or checkin" ;;
 esac

@@ -144,7 +144,8 @@ async function reconcile(job: Pick<MediaJob, "gateway" | "signal" | "tools">, in
   }
 }
 
-const awaiting = (r: MediaReceipt) => ({ awaitingCharge: { key: falChargeKey(r.model, r.request_id, r.step) } });
+// An unknown charge takes its result's report. A known one is lowered by the job's failure alone.
+const awaiting = (r: MediaReceipt) => ({ awaitingCharge: { key: falChargeKey(r.model, r.request_id, r.step), ...(r.usd === null ? {} : { ceilingUsd: r.usd, failedOnly: true as const }) } });
 
 /** Before opening the cap (which books cut requests), finish an interrupted submit on
  *  its original tool turn. An already answered turn can never be settled a second time. */
@@ -164,7 +165,7 @@ export async function recoverMediaTurn(writer: SessionWriter, job: Pick<MediaJob
   const receipt = "request_id" in state ? receiptOf(state, state) : job.tools ? undefined : await reconcile(job, state);
   const booking = await modelPortFor(writer, { key: writer.key, label: writer.key, records });
   await booking.models.afterRequest({ input: 0, output: 0, cacheRead: 0, usd: job.tools ? 0 : receipt!.usd,
-    ...(!job.tools && receipt && receipt.usd === null ? awaiting(receipt) : {}),
+    ...(!job.tools && receipt && receipt.usd !== 0 ? awaiting(receipt) : {}),
   }, { turn });
   await writer.sync();
   return receipt;

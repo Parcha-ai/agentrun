@@ -27,7 +27,7 @@ import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { codexGaps } from "./codex-gap.mjs";
 import { CODEX_VERSION, codexToRun } from "./codex-pin.mjs";
-import { printable } from "./follow.mjs";
+import { printable, questionOf } from "./follow.mjs";
 import { CLI_USER_AGENT } from "./own.mjs";
 import { PinError, cacheOf, roomIn, socketIn } from "./pin.mjs";
 import { AGENT_ID, againCommand, atCap, attachPath, attachRefusal, backgroundLine, call, ctrlC, dial, endOf, endReason, END_READ_MS, endRead, goOn, ID, joinRun, leastCapOf, notYet, paneUp, PAUSED_WORDS, pausedWait, probe, QUIET, recordPace, REFUSED, refusedMessages, RUN_PAUSED, signalled, silentMsOf, spoken, startingSignals, startPaneRun, targetFlags, terminalSafe, unopened, waitingOn, WATCH_MS } from "./pane.mjs";
@@ -378,47 +378,74 @@ export function textMessages(onText, { handshake = false, wanted = () => true, l
 /** Whether a close the server sent is one the TUI is to have (the run ended or paused, the attach refused). Any other is
  *  its session going away: a gap (codex-gap.mjs). */
 export const serversClose = (code, reason) => (code === RUN_PAUSED.code && reason === RUN_PAUSED.reason) || REFUSED_CLOSES.has(code);
-const runsEnd = (code, reason) => code === RUN_ENDED.code && reason === RUN_ENDED.reason;
+/** Whether it is the one for the run's end. */
+export const runsEnd = (code, reason) => code === RUN_ENDED.code && reason === RUN_ENDED.reason;
 
 /** A refusal of a redial that no later dial changes: a 4xx but 404 (a session not up yet, or a run that is gone: the
  *  run's read says which), 408 and 429. */
 const finalRefusal = (status) => status >= 400 && status < 500 && status !== 404 && status !== 408 && status !== 429;
 
 /** What run `answer` (GET /runs/{id}) waits for, for the TUI of a session it has none of (codex-gap.mjs): a person's
- *  answer to its question, the message that goes on with a finished run, or an answer given elsewhere. */
-export function waitsFor(answer) {
-  if (answer?.status === "completed") return { words: "The run is finished. Your next message here goes on with it.", takes: { ended: true } };
+ *  answer to its question, the message that goes on with a finished run (with `stays`, a stopped one too), or an answer
+ *  given elsewhere. */
+export function waitsFor(answer, stays) {
+  if (answer?.status === "completed") return { words: "The run is finished. Your next message here goes on with it.", takes: { ended: "completed" } };
+  if (stays && endOf(answer) === "stopped") return { words: "The run was stopped. Your next message here goes on with it.", takes: { ended: "stopped" } };
   if (answer?.status !== "input_required") return undefined;
-  const { kind, question, id, asked_at: at } = answer.pending ?? {};
+  const { question, questions, id, asked_at: at } = questionOf(answer) ?? {};
   // The run read gives the words (including choices) and asked_at, currently no Codex item id.
-  if (kind === "question" && at) return { question: { id, text: question }, words: `The run asks: ${printable(question ?? "")} Your next message here is the answer.`, short: "Your next message here is the answer.", takes: { at } };
+  if (at) return { question: { id, text: question }, words: `The run asks: ${printable(question ?? "")} Your next message here is the answer.`, short: "Your next message here is the answer.", takes: { at, ...(questions ? { questions } : {}) } };
   const words = waitingOn(answer.pending, (tool) => printable(tool ?? "").slice(0, 100));
   return words && { words: `The run ${words}.` };
 }
 
+/** A message meant for a run that had ended, which asks or waits for something by now. */
+export const NO_ANSWER = "Not sent: the run waits for something else by now, and this message would be taken as the answer.";
+/** One a run still ending takes in no way yet. */
+export const STILL_ENDING = "Not sent: the run is still ending. Send it again once it has ended.";
 const UNSURE = "Not confirmed: no answer came, and the run may have it. Look before you send it again.";
 
 /** Whether a refusal says as little as no answer does of whether the message is written: a fault of the server's, or the
  *  first send under its key still at work. */
 const unsaid = (refused) => refused.status >= 500 || refused.status === 408 || refused.code === "idempotency_in_progress";
 
-/** Hands a message typed in the TUI to a run with no session (codex-gap.mjs `post`; `takes`, waitsFor's). While no answer
+/** Hands text or picker answers from the TUI to a run with no session (codex-gap.mjs `post`; `takes`, waitsFor's). While no answer
  *  says whether the run has it, it is sent again under the same key, so the run has it once. Once Codex is left (`left`),
- *  the send under way has POST_LEFT_MS more, and there is no other. */
+ *  the send under way has POST_LEFT_MS more, and there is no other.
+ *
+ *  `takes.next`, a message meant for a run that had ended, says how it may be taken (`expect_mode`), so the server never
+ *  writes it as an answer: `follow_up` first; `steer` where the run is at work by then (with the message before it, say).
+ *  A run still ending reads as at work while a message waits in it, and takes no steer: why is then `ending`, nothing
+ *  written. A refused follow_up leaves its key free for the steer. A refused steer's is settled as never written, so the
+ *  caller sends the message again under another. */
 export function messagePost({ cli, target, io, runId, againMs = POST_AGAIN_MS }) {
-  const unconfirmed = new Set(); // the keys of messages left not confirmed
-  return async (content, { at }, key, left) => {
+  const unconfirmed = new Map(); // the keys of messages left not confirmed, each with the mode it was sent with last
+  return async (message, { at, next }, key, left) => {
+    const body = Array.isArray(message) ? { answers: message } : { content: message };
+    // Sent again under its key, it is the same request: another body under one key is refused.
+    let as = unconfirmed.has(key) ? unconfirmed.get(key) : next ? "follow_up" : undefined;
     const late = new AbortController();
     let timer;
     const onLeave = () => {
       timer = setTimeout(() => late.abort(), POST_LEFT_MS).unref();
     };
-    const send = () => call(cli, target, io, "POST", `/runs/${encodeURIComponent(runId)}/messages`, { content, ...(at ? { question_asked_at: at } : {}) }, { headers: { "idempotency-key": key }, signal: AbortSignal.any([late.signal, AbortSignal.timeout(POST_MS)]) }).catch(() => ({}));
+    const send = () => call(cli, target, io, "POST", `/runs/${encodeURIComponent(runId)}/messages`, { ...body, ...(at ? { question_asked_at: at } : {}), ...(as ? { expect_mode: as } : {}) }, { headers: { "idempotency-key": key }, signal: AbortSignal.any([late.signal, AbortSignal.timeout(POST_MS)]) }).catch(() => ({}));
     left?.addEventListener("abort", onLeave, { once: true });
     try {
       for (let n = 1; ; n++) {
         const { answer, refused } = await send();
         if (answer) return undefined;
+        if (as && refused?.details?.reason === "mode_not_expected") {
+          const { mode } = refused.details;
+          unconfirmed.delete(key);
+          if (mode === "answer") return { words: NO_ANSWER, moved: true };
+          if (as === "steer" || left?.aborted) return { words: STILL_ENDING, ending: true };
+          if (mode === "steer") {
+            as = mode;
+            n = 0;
+            continue;
+          }
+        }
         // A temporary refusal cannot settle an earlier send. Give the terminal back at once for a named wait.
         const again = unconfirmed.has(key);
         const later = (n === 1 || again) && refused?.code !== "idempotency_in_progress" ? notYet(refused) : undefined;
@@ -426,7 +453,7 @@ export function messagePost({ cli, target, io, runId, againMs = POST_AGAIN_MS })
         if (later) return { words: `Not sent: ${printable(refused.message).slice(0, 300)} Send it again in about ${later.about}.` };
         if (refused && !unsaid(refused) && !(refused.status === 429 && (n > 1 || again))) return { words: `Not sent: ${printable(refused.message).slice(0, 300)}` };
         if (n < POSTS) await sleep(againMs, undefined, { signal: left }).catch(() => {});
-        if (n === POSTS || left?.aborted) return unconfirmed.add(key), { words: UNSURE, unsure: true };
+        if (n === POSTS || left?.aborted) return unconfirmed.set(key, as), { words: UNSURE, unsure: true };
       }
     } finally {
       left?.removeEventListener("abort", onLeave);
@@ -436,8 +463,9 @@ export function messagePost({ cli, target, io, runId, againMs = POST_AGAIN_MS })
 }
 
 /** One dial of run `runId`'s session while it is away (codex-gap.mjs): "up", "away", what the run waits for (waitsFor), or
- *  "over", the TUI then closed through `onRefused(words)`, or `onEnd(run)` with the read of a run that waits at its cap or ended for good. */
-function sessionDial({ cli, target, io, runId, path, onRefused, onEnd }) {
+ *  "over", the TUI then closed through `onRefused(words)`, or `onEnd(run)` with the read of a run that waits at its cap or ended for good.
+ *  `stays()`: whether the TUI stays at a stopped run (codexGaps). */
+function sessionDial({ cli, target, io, runId, path, onRefused, onEnd, stays }) {
   const base = new URL(target.base);
   return async (signal) => {
     const { status, message } = await probe(base, path, target.token, signal, { refusal: finalRefusal });
@@ -447,7 +475,7 @@ function sessionDial({ cli, target, io, runId, path, onRefused, onEnd }) {
     if (read?.refused && [401, 403, 404, 410].includes(read.refused.status)) return onRefused(read.refused.status === 404 ? `Run ${runId} was not found.` : read.refused.message, false), "over";
     // Paused at its cap, it has no session until the cap is raised: said, never waited out.
     if (atCap(read?.answer, runId, "")) return onEnd(read.answer), "over";
-    const waits = waitsFor(read?.answer);
+    const waits = waitsFor(read?.answer, stays());
     if (waits) return waits;
     return endOf(read?.answer) ? (onEnd(read.answer), "over") : "away";
   };
@@ -627,10 +655,14 @@ export const CODEX = {
     };
     const finished = async () => {
       const read = await endRead(async (signal) => (await readRun(signal))?.answer, true).catch(() => undefined);
-      return endOf(read) === "completed" || (end(undefined, read), false);
+      const over = endOf(read);
+      // One its host paused at its question asks it still. With a message of the TUI's to go on with it, a stopped run
+      // stays too, and one whose end is not read yet.
+      if (over === "completed" || questionOf(read)?.pause || (gaps.stays() && (over === "stopped" || (over === undefined && !atCap(read, runId, ""))))) return true;
+      return end(undefined, read), false;
     };
     const gaps = codexGaps({
-      dialSession: sessionDial({ cli, target, io, runId, path, onRefused, onEnd: (run) => end(undefined, run) }),
+      dialSession: sessionDial({ cli, target, io, runId, path, onRefused, onEnd: (run) => end(undefined, run), stays: () => gaps.stays() }),
       post: messagePost({ cli, target, io, runId }),
       over: serversClose,
       // At the run's end a TUI with its conversation stays where the run is finished, for its next message; any other end, or
@@ -694,7 +726,7 @@ export const CODEX = {
         const over = endOf(read?.answer);
         // At its end the TUI goes with the run: said after.
         if (!over) unsaid = unsaid.filter((line) => !gaps.say(line));
-        if (over && !(over === "completed" && gaps.holds())) end(over, read.answer);
+        if (over && !(over === "completed" ? gaps.holds() : over === "stopped" && gaps.stays())) end(over, read.answer);
         // Paused while this terminal was not connected to hear it (a laptop asleep): as at the server's close for it.
         else if (first !== true && read?.answer?.idle_paused === true) pause();
       };
@@ -711,9 +743,9 @@ export const CODEX = {
       if (!paused && code !== 0 && !signals.by && !ended && refusedWith === undefined) paused = (await readRun(AbortSignal.timeout(END_READ_MS)))?.answer?.idle_paused === true;
       // Left with a message on its way: settled before anything is said of the run, and said if the run may not have it.
       const typed = signals.by ? undefined : await gaps.left();
-      if (typed) unsaid.push(`agentrun codex: your last message: ${typed}`);
-      // Left while the run was finished: told as ended.
-      if (gaps.waits()?.ended) ended ??= { status: "completed" };
+      if (typed) unsaid.push(`agentrun codex: your last message: ${printable(typed)}`);
+      // Left while the run was finished, or stopped: told as ended.
+      if (gaps.waits()?.ended) ended ??= { status: gaps.waits().ended };
       if (!paused || signals.by || ended || refusedWith !== undefined) {
         signals.off();
         break;

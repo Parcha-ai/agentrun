@@ -209,6 +209,10 @@ export const EXEC_OUTPUT_MAX = 16 * 1024 * 1024;
 
 /** A run's folder: every path is relative to its root. */
 export interface Workspace {
+  readonly lastPack?: true;
+  readonly packIncomplete?: boolean;
+  /** A contiguous byte range for downloads, on a backend that can serve it in one request. */
+  readStream?(path: string, offset: number, length: number): AsyncGenerator<Uint8Array>;
   /** The bytes of file `path`, or `length` of them from `offset` (a range past the end gives what is there). `signal`, the
    *  caller's (a tool call's): a read that waits for others (pieced.ts) is let go when it aborts. */
   read(path: string, range?: { readonly offset?: number; readonly length?: number; readonly signal?: AbortSignal }): Promise<Uint8Array>;
@@ -236,9 +240,10 @@ export interface Workspace {
   /** Optional, on a backend that lists a whole folder in one call a page (a disk's file API): everything under directory
    *  `dir` ("" for the root), files and folders, flat, a page at a time, each entry's `name` its path under `dir`, in the
    *  backend's key order (UTF-8 bytes), the paths after `after` alone when it is given. A backend may answer paths up to
-   *  `after` too (one that ignores it); the caller passes them by. A list of a folder not there is empty. Without it, a
+   *  `after` too (one that ignores it); the caller passes them by. With `shallow`, `dir`'s own files and folders alone,
+   *  in the same order, a folder where its name and "/" sorts. A list of a folder not there is empty. Without it, a
    *  whole folder is listed one folder at a time (run-files.ts listFiles). */
-  listDeep?(dir: string, options?: { readonly after?: string }): AsyncIterable<readonly Entry[]>;
+  listDeep?(dir: string, options?: { readonly after?: string; readonly shallow?: boolean }): AsyncIterable<readonly Entry[]>;
   /** Directory `dir` made, with its parents (mkdir -p); one already there is fine. */
   mkdir(dir: string): Promise<void>;
   /** Lines matching the regex `pattern` (JavaScript syntax), in files under `options.path`, binary files skipped. */
@@ -265,6 +270,9 @@ export interface Workspace {
   /** The absolute path the run's model reaches this folder by, where a relative path of its is another folder's (the
    *  run's own files on a machine's own disk: machine-disk.ts). Absent: a relative path is this folder's. */
   readonly at?: string;
+  /** This folder attached to a computer that mounts more than it (run-places.ts): what it mounts, and the folder the
+   *  run starts in, each reached through the same computer. Absent where the computer holds this folder alone. */
+  readonly around?: { readonly root: Workspace; readonly cwd: Workspace };
 }
 
 /** `path` of `work`, as the run's model is told it so that its own file tools find it there. */

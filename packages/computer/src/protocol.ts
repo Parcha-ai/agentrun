@@ -333,6 +333,8 @@ export interface FileStat {
 	/** The permission bits, with setuid, setgid and sticky: 0o7777. */
 	mode: number;
 	mtimeMs: number;
+	/** Inode change time, including fractional milliseconds where available. */
+	ctimeMs?: number;
 	uid: number;
 	gid: number;
 	/** A symlink's target, as written. */
@@ -366,6 +368,24 @@ export interface FilesListResult {
 	entries: FileEntry[];
 	/** More entries follow: list again after the last one, or with offset + entries.length. */
 	truncated: boolean;
+	/** What could not be read between this page's entries; absent where all was. A daemon from before it says nothing. */
+	missed?: FilesMissed;
+}
+
+export interface FilesMissed {
+	/** The first of them, in walk order. */
+	entries: FilesMissedEntry[];
+	/** How many there are after those. */
+	more?: number;
+}
+
+/** An entry that could not be read, so it is not listed; or a directory whose names could not all be read, listed or not. */
+export interface FilesMissedEntry {
+	path: string;
+	dir: boolean;
+	/** The computer's user may not read it; its path is longer than the system takes; or any other fault, such as an input
+	 *  or output error. */
+	why: "denied" | "too_long" | "fault";
 }
 
 export interface FilesMkdirParams {
@@ -390,6 +410,10 @@ export interface FilesRemoveParams {
 }
 
 export interface TarPullBeginParams {
+	/** When nonempty, select these relative names from a directory walk. */
+	only?: readonly string[];
+	/** During a directory walk, omit vanished or inaccessible entries before writing their headers. */
+	skipUnreadable?: boolean;
 	/** A file (one entry, its name) or a directory (entries relative to it). */
 	path: string;
 }
@@ -1116,7 +1140,7 @@ export interface ComputerClient {
 	/** `keepAnswer`: a save that fails after this call keeps the call's own answer on its error (ComputerError.answer).
 	 *  `saveFailed` fires once the caller already fails for a save that did not land: from then the call asks for no save,
 	 *  waits no more for one, and answers as the computer did. Only a client that saves (syncingClient) reads them, and
-	 *  only a caller that hands a command's output on gives them. */
+	 *  only a caller that hands a command's output on, or tells a failed save from a failed call, gives them. */
 	call<M extends DaemonMethod>(method: M, params: DaemonMethods[M]["params"], options?: { signal?: AbortSignal; keepAnswer?: true; saveFailed?: AbortSignal }): Promise<Result<DaemonMethods[M]["result"]>>;
 	/** What the computer has sent on this connection that answers no request, where the client counts it; undefined for none.
 	 *  A caller that leaves a connection still up reads it here: no error says it. */

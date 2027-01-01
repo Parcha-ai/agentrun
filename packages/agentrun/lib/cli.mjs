@@ -24,7 +24,7 @@ import { guarded, refusalExit } from "./login.mjs";
 import { LOCAL } from "./local.mjs";
 import { CLI_USER_AGENT } from "./own.mjs";
 import { noAgentThere, refusalOf } from "./pane.mjs";
-import { apiBase, checkedBase, consoleOf, entitlementLine } from "./target.mjs";
+import { apiBase, bare404Words, checkedBase, consoleOf, entitlementLine } from "./target.mjs";
 
 /** Names of removed commands, and pi's, removed and built in again. An older CLI installed agentrun-NAME programs for them,
  *  so PATH is never searched for these (`agentrun PI` never finds an old agentrun-pi on a disk that ignores case). They
@@ -412,6 +412,12 @@ function clientOf(target, io) {
       const code = error?.cause?.code ?? error?.name;
       return new Exit(3, target.unreachable ?? target.far?.(code) ?? `Cannot reach the server at ${target.base} (${code}); ${START}.`);
     },
+    // A bare 404 to a request a key may be refused (target.mjs bare404Words), as this CLI's error in its place. Its code is
+    // the one refusalOf gives a bare 404, never `not_found`, which a pane's start takes for a missing agent.
+    bareNotFound(method, path, response, bytes, list) {
+      const message = bare404Words(target.base, method, path, response.status, jsonOf(bytes)?.value, list);
+      return message === undefined ? undefined : Buffer.from(JSON.stringify({ error: { code: "http_404", status: 404, message } }));
+    },
     refused(response, bytes) {
       // A 501 is no refusal: the server does not offer the operation here. Its error's JSON says so, with the capability
       // that is off when it names one; exit 5.
@@ -478,7 +484,8 @@ async function request(client, { method, path, headers, body, type, signal, retr
       if (response.ok) return { response, bytes: answered };
       // A gateway's 5xx in front of the server (a CDN's 520 page) is this CLI's `unavailable`, never its page.
       const edge = edgeError(response, answered);
-      const bytes = edge ?? answered;
+      const bare = client.bareNotFound(method, path, response, answered);
+      const bytes = edge ?? bare ?? answered;
       // A gateway's 5xx is waited out as a restart is only by a request with a key (a start's): it may have been taken.
       if (restartable && (RESTART_REASONS.get(jsonOf(bytes)?.value?.error?.details?.reason) === response.status || (edge && sent.has(IDEMPOTENCY_KEY)))) {
         since ??= Date.now();
@@ -490,7 +497,7 @@ async function request(client, { method, path, headers, body, type, signal, retr
         }
       }
       const again = retryable ? retryAfterOf(response, bytes) : undefined;
-      return again === undefined ? { code: client.refused(response, bytes), status: response.status, resent: since !== undefined } : { retryAfterMs: again, response, bytes };
+      return again === undefined ? { code: client.refused(response, bytes), status: response.status, resent: since !== undefined, bare: bare !== undefined } : { retryAfterMs: again, response, bytes };
     } catch (error) {
       if (signal?.aborted) return { late: true };
       if (retryable) return { dropped: error };
@@ -811,6 +818,81 @@ async function api(argv, env, io) {
   return send(client, { method: verb, path, headers, body, type });
 }
 
+/** A capabilities answer can say no. A failed read leaves the next send free to ask again. */
+function zoneOffer(caps) {
+  if (caps && typeof caps === "object" && !Array.isArray(caps)) return caps.features?.messages?.time_zone === true;
+}
+
+/** One optional read, without the restart waits or error output of an ordinary command. */
+async function offersZone(client, signal) {
+  try {
+    const limit = AbortSignal.timeout(2_000);
+    const response = await client.fetch("/capabilities", { signal: signal ? AbortSignal.any([signal, limit]) : limit });
+    if (response.ok) return zoneOffer(await response.json());
+    await response.body?.cancel();
+  } catch {
+    return undefined;
+  }
+}
+
+function machineZone() {
+  try {
+    const zone = Intl.DateTimeFormat().resolvedOptions().timeZone;
+    if (!zone || !/^[A-Za-z]/.test(zone)) return;
+    // A remote terminal can inherit a server's UTC default. Regional names remain useful even at zero offset.
+    if (/^Etc\//i.test(zone) || /^(?:UTC|UCT|Universal|Zulu|Greenwich|GMT(?:[+-]?\d+)?)$/i.test(zone)) return;
+    new Intl.DateTimeFormat("en", { timeZone: zone });
+    return zone;
+  } catch {
+    return undefined;
+  }
+}
+
+/** Leave explicit fields and machine requests alone. Insert into the original JSON so even large numbers in input
+ *  survive a --body unchanged. The command's retry loops all take the resulting bytes. */
+async function withMachineZone(client, body) {
+  const value = body === undefined ? undefined : jsonOf(body)?.value;
+  if (!value || typeof value !== "object" || Array.isArray(value) || Object.hasOwn(value, "time_zone") || "trigger_firing" in value || value.resolve_only) return body;
+  const zone = machineZone();
+  if (!zone || !(await offersZone(client))) return body;
+  return body.toString().replace(/{/, `{"time_zone":${JSON.stringify(zone)}${Object.keys(value).length ? "," : ""}`);
+}
+
+/** Reuse a terminal's capabilities answer from choosing its agent or from an optional lookup on a write.
+ *  Reconnecting clients can send the same key again after an uncertain response, even through a quiet
+ *  client with no stdin of its own. Only the pending keys need to remember the choice. */
+function terminalRequest() {
+  let offered;
+  async function zoneForSend(client, signal) {
+    const zone = machineZone();
+    if (!zone) return;
+    // Share an in-flight read. Only a real answer, including a negative one, survives the send.
+    const read = offered ??= offersZone(client, signal);
+    const answer = await read;
+    if (offered === read) offered = answer;
+    return answer ? zone : undefined;
+  }
+  const pending = new Map();
+  return async (client, req) => {
+    if (req.method === "GET" && req.path === "/capabilities") {
+      offered = undefined;
+      const result = await request(client, req);
+      if (result.bytes !== undefined) offered = zoneOffer(jsonOf(result.bytes)?.value);
+      return result;
+    }
+    if (req.method !== "POST" || !/^\/(agents\/[^/]+\/runs|runs\/[^/]+\/messages)$/.test(req.path)) return request(client, req);
+    const body = jsonOf(req.body)?.value;
+    // A terminal can open with no words at all.
+    if (!body || body.input?.content === "" || Object.hasOwn(body, "time_zone")) return request(client, req);
+    const key = new Headers(req.headers).get(IDEMPOTENCY_KEY);
+    if (!pending.has(key)) pending.set(key, zoneForSend(client, req.signal));
+    const zone = await pending.get(key);
+    const result = await request(client, zone ? { ...req, body: JSON.stringify({ ...body, time_zone: zone }) } : req);
+    if (result.bytes !== undefined || key === null) pending.delete(key);
+    return result;
+  };
+}
+
 async function command(entry, argv, env, io) {
   const options = { ...GLOBAL };
   for (const f of [...entry.query, ...entry.headers, ...entry.bodyFlags]) options[flag(f.name)] = { type: f.type === "boolean" ? "boolean" : "string" };
@@ -900,9 +982,12 @@ async function command(entry, argv, env, io) {
   if (values.attach !== undefined) {
     const firingId = body === undefined ? undefined : jsonOf(body)?.value?.trigger_firing?.firing_id;
     const seed = headers[IDEMPOTENCY_KEY] ?? (typeof firingId === "string" && firingId ? `firing ${firingId}` : undefined);
-    const files = await attached(client, body, type, values.attach, seed);
+    const files = await attached(client, body, type, values.attach, seed, path);
     if (files.code !== undefined) return files.code;
     body = files.body;
+  }
+  if (io.stdin?.isTTY && (starting || entry.operationId === "sendMessage") && !headers["AgentRun-Replay-Only"]) {
+    body = await withMachineZone(client, body);
   }
   const req = { method: entry.method, path: `${path}${search}`, headers, body, type, raw: entry.raw };
   if (values.follow) return followTimeline(client, req.path, headers);
@@ -1011,14 +1096,15 @@ async function sayNoAgent(client, req, { say, flags }, within = AGENT_READ_MS) {
 
 /** `runs start` without --wait: the start sent as `send` sends it (a gateway's 5xx or a server restarting waited out
  *  under its key, as request does for a keyed request), and a start that fails ends with its key (keyLine) on stderr. A
- *  404 whose agent is not there says that in the key's place (sayNoAgent, `from`). */
+ *  404 whose agent is not there says that in the key's place (sayNoAgent, `from`). A bare 404 to the only try says no key. */
 async function keyedStart(client, req, from) {
   const key = req.headers[IDEMPOTENCY_KEY];
   try {
-    const { response, bytes, code, status, resent } = await request(client, req);
+    const { response, bytes, code, status, resent, bare } = await request(client, req);
     if (code === undefined) return printed(client, req, response, bytes);
     const none = status === 404 && !resent && (await sayNoAgent(client, req, from));
-    if (key !== undefined && !none) client.io.stderr.write(`${keyLine(key)}\n`);
+    // A bare 404 to the only try (bareNotFound) is a refusal: no run to get with the key.
+    if (key !== undefined && !none && !(bare && !resent)) client.io.stderr.write(`${keyLine(key)}\n`);
     return code;
   } catch (error) {
     if (error instanceof Exit && key !== undefined) error.message = `${error.message}\n${keyLine(key)}`;
@@ -1032,8 +1118,8 @@ async function keyedStart(client, req, from) {
  *  firing's id, the firing's start taking no key of its own), the file's place and its bytes' sha256: the same command
  *  sent again with the same key or firing uploads each file once, and the upload's key stays well under the server's
  *  255 characters however long the start's. `{ body }`, or `{ code }` once an upload was refused (its error on
- *  stderr), no run started. */
-async function attached(client, body, type, files, seed) {
+ *  stderr), no run started. An upload's bare 404 is said as one to the start it is for (`start`, its path). */
+async function attached(client, body, type, files, seed, start) {
   if (!JSON_TYPE.test(type)) throw usageError(`--attach adds to the JSON body's file_ids, and this body is ${type}.`);
   const object = body === undefined ? {} : jsonOf(body).value;
   if (object === null || typeof object !== "object" || Array.isArray(object)) throw usageError("--body is not a JSON object, so --attach cannot add to its file_ids.");
@@ -1050,8 +1136,9 @@ async function attached(client, body, type, files, seed) {
     }
   });
   const ids = [...(object.file_ids ?? [])];
+  const uploads = { ...client, bareNotFound: (_method, _path, response, answer) => client.bareNotFound("POST", start, response, answer) };
   for (const [i, { file, name, bytes }] of read.entries()) {
-    const up = await uploaded(client, name, bytes, seed, i);
+    const up = await uploaded(uploads, name, bytes, seed, i);
     if (up.code !== undefined) return client.io.stderr.write(`--attach ${file} was not uploaded; no run was started.\n`), { code: up.code };
     if (up.id === undefined) return client.io.stderr.write(`--attach ${file}: the server's answer names no file_id; no run was started.\n`), { code: 1 };
     ids.push(up.id);
@@ -1198,7 +1285,7 @@ async function startAndWait(client, req, agentId, timeout, waiting, from) {
     }
     if (started.code !== undefined) {
       const none = started.status === 404 && tries === 1 && (await sayNoAgent(client, req, from, timeout === undefined ? undefined : deadline - Date.now()));
-      if (key !== undefined && !none) io.stderr.write(`${keyLine(key)}\n`);
+      if (key !== undefined && !none && !(started.bare && tries === 1 && !started.resent)) io.stderr.write(`${keyLine(key)}\n`);
       return started.code;
     }
     const run = jsonOf(started.bytes)?.value;
@@ -1250,6 +1337,7 @@ async function local(entry, argv, env, io) {
   // starts runs of its own (team run): the same paths, never a copy of them, their words naming that command (`from`).
   const from = { say: `agentrun ${entry.command.join(" ")}`, flags: targetFlags(values) };
   const cli = { fail: (code, message) => new Exit(code, message), baseOf, targetOf, localToken, clientOf, request, privateFile, alive, BAD_HEADER, startAndWait: (client, req, agentId, timeout, waiting) => startAndWait(client, req, agentId, timeout, waiting, from), keyedStart: (client, req) => keyedStart(client, req, from), uploaded };
+  if (io.stdin?.isTTY && ["codex", "claude", "pi", "grok", "muse"].includes(entry.command[0])) cli.request = terminalRequest();
   // How many of `args` came before `--`: a command that passes words on reads those it is to judge itself.
   const dash = argv.indexOf("--");
   const plain = dash < 0 ? args.length : Math.max(0, args.length - (argv.length - dash - 1));

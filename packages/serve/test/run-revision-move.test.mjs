@@ -5,7 +5,8 @@ import { randomBytes } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
-import { openRunLaunch } from "../dist/store/index.js";
+import { givePlace } from "../dist/given-place.js";
+import { openRunLaunch, openStore } from "../dist/store/index.js";
 import { sealRunLaunch } from "../dist/store/seal.js";
 import { RevisionMovedOn } from "../dist/store/store.js";
 import { WAKE_WORDS } from "../dist/run-wakes.js";
@@ -233,6 +234,81 @@ test("on pi a person's follow-up names a version beside the turn it follows and 
   await toldIn(run, 3);
   const kept = (await store.commands(run, 0)).filter(({ kind }) => kind === "steer").map(({ body }) => [body.said, body.learn]);
   assert.deepEqual(kept, [["Go on.", undefined], [undefined, false]]);
+});
+
+/** Agent `mover`, `runs` runs of it after a turn each, and its version `kept`, whose computer keeps files. `on.write` is called before a message is written, `on.go` right before each try to open a run again
+ *  with "Go on."; `written` has the texts of the messages that tried to open a run again. */
+async function toKept(t, runs) {
+  const on = {}, written = [];
+  const opened = async (...args) => {
+    const store = await openStore(...args);
+    const { reopen } = store.runs;
+    t.mock.method(store.runs, "reopen", async function (run, command, ...more) {
+      written.push(command.body.text);
+      if (command.body.text === "Go on.") await on.go?.();
+      return reopen.call(this, run, command, ...more);
+    });
+    return store;
+  };
+  const { api, data, store, edit, start, send } = await server(t, { runner: false, openStore: opened, beforeSubmit: () => on.write?.() });
+  assert.equal((await api("POST", "/agents", agent("mover", V1))).status, 201);
+  /** Runs what `run` was sent, as a runner does. */
+  const turn = async (run) => {
+    const claim = await store.claim(run, "runner-a", { leaseMs: 60_000 });
+    for (const { id, takenAt } of await store.commands(run, 0)) if (takenAt === null) await store.take(claim, id);
+    await store.runs.update(claim, { state: "ended", outcome: "completed", summary: "Done.", costUsd: 0 });
+  };
+  const ids = [];
+  for (let n = 0; n < runs; n++) await turn(ids[ids.push(await start("mover")) - 1]);
+  /** Another's message to `run` through another server on the store, and the turn it opens, to its end. */
+  const other = async (run) => {
+    await store.runs.reopen(run, { kind: "steer", body: { text: "Another's.", message_id: randomBytes(8).toString("hex") } });
+    await turn(run);
+  };
+  const kept = await edit("mover", { instructions: "Version two." });
+  // No computer that keeps files is set up here, so the version's row alone says it has one.
+  const db = await raw(onPostgres ? `pg:${process.env.AGENTRUN_STORE_SCHEMA}` : join(data, "store.sqlite"), { timeout: 30_000 });
+  const { body } = await db.get("SELECT body FROM revisions WHERE id = ?", kept);
+  await db.run("UPDATE revisions SET body = ? WHERE id = ?", JSON.stringify({ ...JSON.parse(body), computer: { kind: "none", volumes: { "/data": "shared" } } }), kept);
+  await db.close();
+  return { store, send, on, written, ids, kept, other, said: async (run) => (await store.commands(run, 0)).map((row) => row.body.text) };
+}
+
+test("another's turn that ends while a move to a computer that keeps files is written is told to nobody: it goes through once, and is refused where the team was given a place in that turn", { timeout: 120_000 }, async (t) => {
+  const { store, send, on, written, ids: [plain, given], kept, other, said } = await toKept(t, 2);
+  on.write = () => other(plain);
+  const key = { "idempotency-key": "move-1" };
+  const moved = await send(plain, { content: "Go on.", revision: kept }, key);
+  assert.equal(moved.status, 202, JSON.stringify(moved.body));
+  assert.deepEqual([(await store.runs.get(plain)).revisionId, await said(plain)], [kept, ["Another's.", "Go on."]]);
+  delete on.write;
+  const again = await send(plain, { content: "Go on.", revision: kept }, key);
+  assert.deepEqual([again.body.message_id, (await said(plain)).length], [moved.body.message_id, 2], "a repeat is answered as the first");
+
+  written.length = 0;
+  on.write = async () => {
+    await other(given);
+    await givePlace(store, given, "location", async () => undefined);
+  };
+  const { revisionId } = await store.runs.get(given);
+  const no = await send(given, { content: "Go on.", revision: kept });
+  assert.deepEqual([no.status, no.body.error.details?.reason], [409, "revision_computer"], JSON.stringify(no.body));
+  assert.match(no.body.error.message, /keeps files after a run/);
+  assert.deepEqual([(await store.runs.get(given)).revisionId, await said(given), written], [revisionId, ["Another's."], ["Go on."]], "refused at the first look anew");
+});
+
+test("a move to a computer that keeps files with a turn ended at each of three tries writes nothing and says to send it again, which it takes under the same key", { timeout: 120_000 }, async (t) => {
+  const { store, send, on, written, ids: [run], kept, other, said } = await toKept(t, 1);
+  const { revisionId } = await store.runs.get(run);
+  on.go = () => other(run);
+  const move = () => send(run, { content: "Go on.", revision: kept }, { "idempotency-key": "move-1" });
+  const { status, body: { error } } = await move();
+  assert.deepEqual([status, error.code, error.message], [503, "unavailable", "The run moved on while this message was written, so nothing was: send it again."]);
+  assert.equal(written.length, 3);
+  assert.deepEqual([(await store.runs.get(run)).revisionId, (await said(run)).includes("Go on.")], [revisionId, false]);
+  delete on.go;
+  assert.equal((await move()).status, 202);
+  assert.deepEqual([(await store.runs.get(run)).revisionId, (await said(run)).filter((text) => text === "Go on.").length], [kept, 1]);
 });
 
 test("a run at work is moved by no message: 412, and its turn ends on the version it began with", { timeout: 120_000 }, async (t) => {

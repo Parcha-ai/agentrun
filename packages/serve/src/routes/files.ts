@@ -43,7 +43,7 @@ export function fileRoutes({
         if (await mkdir(dir, { mode: 0o700 }).then(() => true, (error: NodeJS.ErrnoException) => (error.code === "EEXIST" ? false : Promise.reject(error)))) await syncDir(dirname(dir));
       }
     }
-    if ((await lstat(root).catch(() => null))?.isDirectory()) return localWorkspace(root);
+    if ((await lstat(root).catch(() => null))?.isDirectory()) return localWorkspace(root, { under: data });
     if (make) throw new ApiError("system_file_forbidden", LINK_REFUSED, { details: { reason: "link" } });
     return null;
   }

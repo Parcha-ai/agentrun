@@ -1,11 +1,13 @@
 // A run's file list (run-files.ts listFiles) over a disk that lists a whole folder flat (Workspace.listDeep: Archil's
 // recursive listing): a few pages, not a listing a folder, and the walk's answer. A whole folder answers the walk's
 // files, `deep` and `owned`; one past the cap, the first files in the disk's key order. A dot-name, a host-owned name at
-// the root and a folder past WALK_DEPTH are passed by as the walk passes them, and a big one is not read to its end.
+// the root and a folder past WALK_DEPTH are passed by as the walk passes them, and a big one is not read to its end. On a
+// disk that ignores start-after, where reading it through would cost more, the folders are listed one at a time.
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { packagesLast } from "./fixtures/packages-last.mjs";
 import { listFiles, WALK_DEPTH } from "../dist/run-files.js";
-import { readRunFile } from "../dist/run-reads-over-store.js";
+import { listRunFiles, readRunFile } from "../dist/run-reads-over-store.js";
 import { archilWorkspace } from "../dist/workspace/archil.js";
 import { readOnlyWorkspace } from "../dist/workspace/server-run-workspace.js";
 import { FakeArchilDisk, FakeDiskError } from "./fixtures/archil-fake.mjs";
@@ -227,4 +229,111 @@ test("a folder not there lists nothing, and a disk that fails fails the list as 
   const flat = await failure(archilWorkspace(disk, ROOT));
   assert.equal(flat?.code, "UNAVAILABLE");
   assert.deepEqual(flat, await failure(walked(archilWorkspace(disk, ROOT))));
+});
+
+/** The first pages of a folder of a disk that ignores start-after, and what they cost: `diskOf` with that. */
+function ignoring(paths, options) {
+  const disk = diskOf(paths, options);
+  disk.ignoresStartAfter = true;
+  return disk;
+}
+const many = (count, path) => Array.from({ length: count }, (_, i) => path(String(i).padStart(5, "0")));
+const listed = async (disk, cap = 2000) => pathsOf(await listFiles(archilWorkspace(disk, ROOT), cap));
+const shallow = (disk) => listings(disk).filter((call) => !call.recursive);
+
+test("on a disk that ignores start-after, a big folder passed by is not read through: the folders are listed instead", async () => {
+  const paths = [...many(80_000, (i) => `node_modules/.pnpm/p/f${i}`), ...many(200, (i) => `node_modules/pkg${i}`), ...many(2500, (i) => `src/f${i}`)];
+  const honouring = diskOf(paths);
+  const expected = await listed(honouring);
+  assert.equal(expected.files.length, 2001);
+  // Three listings of the whole folder, as before: one into .pnpm, one past it, its next page.
+  assert.equal(listings(honouring).length, 4);
+  assert.equal(shallow(honouring).length, 0);
+  const disk = ignoring(paths);
+  assert.deepEqual(await listed(disk), expected);
+  assert.ok(listings(disk).length <= 10, `${listings(disk).length} listings`);
+  assert.ok(shallow(disk).every((call) => !call.prefix.includes(".pnpm")), "nothing listed in the folder passed by");
+});
+
+test("many small folders are still listed flat, a few pages, on either disk", async () => {
+  const paths = many(3000, (i) => `d${i}/f`);
+  for (const disk of [diskOf(paths), ignoring(paths)]) {
+    assert.equal((await listed(disk)).files.length, 2001);
+    assert.equal(listings(disk).length, 5);
+    assert.equal(shallow(disk).length, 0);
+  }
+});
+
+test("folders that would cost more to list than the pages left to read are read through", async () => {
+  const paths = [...many(5000, (i) => `.git/o${i}`), ...many(3000, (i) => `d${i}/f`)];
+  const disk = ignoring(paths);
+  assert.equal((await listed(disk)).files.length, 2001);
+  // The whole listing's pages, the one try past .git, and the root's own three pages, which count its folders.
+  assert.ok(listings(disk).length <= 15, `${listings(disk).length} listings`);
+  assert.ok(listings(disk).every((call) => !call.prefix.startsWith(`${ROOT}/d`)), "no folder listed on its own");
+});
+
+test("listed folder by folder, the list is the flat one name by name: nested folders, a dot file beside a dot folder, an empty folder, a cut inside a folder", async () => {
+  const paths = [
+    "a/.cache.txt", ...many(40, (i) => `a/.cache/k${i}`), "a/b/c/one.txt", "a/b/two.txt", "a/d/three.txt", "a/z.txt",
+    "a-b.txt", "empty/", "m/x.txt", "m-/n.txt", "z/1.txt", "z/2.txt", "z/3.txt",
+  ];
+  const all = ["a-b.txt", "a/b/c/one.txt", "a/b/two.txt", "a/d/three.txt", "a/z.txt", "m-/n.txt", "m/x.txt", "z/1.txt", "z/2.txt", "z/3.txt"];
+  for (let cap = 0; cap <= all.length; cap += 1) {
+    for (const disk of [diskOf(paths, { pageSize: 4 }), ignoring(paths, { pageSize: 4 })]) {
+      const found = await listed(disk, cap);
+      assert.deepEqual(found, { files: all.slice(0, cap + 1), deep: false, owned: [] }, `cap ${cap}`);
+      assert.equal(shallow(disk).length > 0, disk.ignoresStartAfter && cap > 0, `cap ${cap}: listed folder by folder`);
+    }
+  }
+});
+
+test("a folder that sorts before the one passed by only by its name is no sign the disk ignores start-after", async () => {
+  // "m/" sorts after "m-/.d/", while the name "m" sorts before it.
+  const disk = diskOf([...many(6, (i) => `m-/.d/k${i}`), "m/", ...many(20, (i) => `m/.e/k${i}`), "z.txt"], { pageSize: 4 });
+  assert.deepEqual((await listed(disk)).files, ["z.txt"]);
+  assert.equal(shallow(disk).length, 0);
+  assert.equal(listings(disk).filter((call) => call.startAfter !== undefined).length, 2);
+});
+
+test("a shallow listing that fails fails the list", async () => {
+  const disk = ignoring([...many(40, (i) => `.cache/k${i}`), "src/a.txt"], { pageSize: 4 });
+  const real = disk.listPage.bind(disk);
+  disk.listPage = async (prefix, options) => {
+    if (!options.recursive) throw new FakeDiskError(500, "InternalError", "the disk is not well");
+    return real(prefix, options);
+  };
+  await assert.rejects(listFiles(archilWorkspace(disk, ROOT), 2000), (error) => error.code === "UNAVAILABLE");
+});
+
+test("a list of a run's files logs what it cost: its pages and time, no path", async () => {
+  const disk = diskOf(["out/real.txt"]);
+  const lines = [];
+  const deps = { withheld: async () => false, runWorkspace: async () => readOnlyWorkspace(archilWorkspace(disk, ROOT)), gone: async () => false, log: (line) => lines.push(line) };
+  const { files } = await listRunFiles({ runs: { get: async () => ({}) }, settings: { get: async () => undefined } }, "r1", deps);
+  assert.equal(files.length, 1);
+  assert.equal(lines.length, 1);
+  assert.match(lines[0], /^at=\S+ event=run_files_list run=r1 pages=1 ms=\d+$/);
+});
+
+packagesLast((paths, fail) => {
+  const disk = diskOf(paths);
+  if (fail) {
+    const list = disk.listPage.bind(disk);
+    disk.listPage = async (prefix, options) => {
+      if (prefix === `${ROOT}/node_modules/`) throw new FakeDiskError(500, "InternalError", "unavailable");
+      return list(prefix, options);
+    };
+  }
+  return { workspace: archilWorkspace(disk, ROOT), calls: () => listings(disk).map(({ prefix }) => prefix.slice(ROOT.length + 1, -1)) };
+});
+
+test("a flat list starts past packages and visits them in turn with either cursor behavior", async () => {
+  for (const ignores of [false, true]) {
+    const disk = diskOf([...many(40, (i) => `a/node_modules/p${i}`), "b/out"], { pageSize: 4 });
+    disk.ignoresStartAfter = ignores;
+    const { files } = await listFiles(archilWorkspace(disk, ROOT), 2);
+    assert.deepEqual(files.map((file) => file.path), ["b/out", "a/node_modules/p00000", "a/node_modules/p00001"]);
+    assert.ok(listings(disk).some((call) => call.startAfter?.startsWith(`${ROOT}/a/node_modules/`)));
+  }
 });

@@ -5,7 +5,8 @@
 // provider's on the server's log, and is not retryable. The sandbox starts at the run's first tool call that uses it
 // (computer-for-claim.ts lazyLaunch), so the refusal ends the run at that call, after the model's first request. Through
 // the runner, its store and the spec builder pi really uses (adapter-run-spec.ts); the provider is a stand-in whose
-// create answers the refusal, and the model a script whose first answer writes a file.
+// create answers the refusal, and the model a script whose first answer writes a file. The turn asks again after its waits,
+// here of milliseconds (computerBackoffMs), and the run fails after the last.
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -26,7 +27,7 @@ const { BACKGROUND_CONTEXT: ctx } = await import("@earendil-works/chord/context"
 
 const RUN = "run-1";
 const SEAL_KEY = Buffer.alloc(32, 7);
-const TIMING = { leaseMs: 60_000, renewEveryMs: 1_000, stopMarginMs: 5_000, pollMs: 20, commandPollMs: 30, interruptBackoffMs: 20 };
+const TIMING = { leaseMs: 60_000, renewEveryMs: 1_000, stopMarginMs: 5_000, pollMs: 20, commandPollMs: 30, interruptBackoffMs: 20, computerBackoffMs: 5 };
 after(closeOpenSessions);
 
 /** Daytona's own refusal of a create past its organization's memory limit, as its REST host words it. */
@@ -80,7 +81,7 @@ async function failedRun(t, refusal) {
   await server.flush?.();
   const vendor = refusing(refusal);
   const logged = [];
-  const computerDeps = { kinds: KINDS, providers: { docker: () => vendor.provider }, spec: () => ({ image: "agentrun/computer:test", lifetimeMs: 60_000, network: "none" }), check: { readBackOf }, log: (line) => logged.push(line) };
+  const computerDeps = { kinds: KINDS, providers: { docker: () => vendor.provider }, spec: () => ({ image: "agentrun/computer:test", lifetimeMs: 60_000, network: "none" }), check: { readBackOf }, launchRetry: { pausesMs: [1, 1], leastMs: 1, totalMs: 60_000 }, log: (line) => logged.push(line) };
   const ends = [];
   const store = await openSqliteStore({ dataDir: dir, role: "runner" });
   stores.push(store);
@@ -102,7 +103,7 @@ async function failedRun(t, refusal) {
 
 test("a create the provider refuses for capacity fails the run computer_unavailable, retryable, in the server's words on the run read and the Timeline; the vendor's words reach the server's log alone", { timeout: 120_000 }, async (t) => {
   const run = await failedRun(t, { code: "limit", message: VENDOR });
-  assert.deepEqual(run.creates, [`${run.whose}#1`], "one create, never sent again by the claim");
+  assert.deepEqual(run.creates, [1, 3, 5, 7].map((epoch) => `${run.whose}#${epoch}`), "one create for each of the turn's four claims, never sent again by a claim");
   assert.equal(run.requests.length, 1, "the model's first request alone: the run ended at the call that needed the sandbox");
   assert.deepEqual(run.served.error, { code: "computer_unavailable", message: OURS, retryable: true, details: { reason: "capacity" } }, JSON.stringify(run.served.error));
   assert.equal(run.served.status, "failed");

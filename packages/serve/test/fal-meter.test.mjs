@@ -3070,6 +3070,7 @@ import { BACKGROUND_CONTEXT as ctx } from "@earendil-works/chord/context";
 import { createRegistry, Harness } from "@earendil-works/pi-durable";
 import { createModels } from "@earendil-works/pi-ai/models";
 import { journalSessions } from "../dist/runner/sessions.js";
+import { receiptBarrier } from "../dist/runner/paid-receipts.js";
 import { lostFalReceipt, protectedLedger, runnerLedgerKey } from "../dist/runner/runner-ledger.js";
 import { usageJournalSample } from "../dist/run-usage.js";
 import { turnAdmission } from "../dist/runner/turn-limits.js";
@@ -3101,7 +3102,9 @@ async function protectedRun(t, maxCostUsd = 5) {
   const open = async (owner, db = store) => {
     const harness = await Harness.open(db.journal(owner), { models: createModels(), registry: createRegistry(), onReport: () => {} }, ctx);
     t.after(() => harness.close(ctx).catch(() => {}));
-    const sessions = journalSessions(harness, ctx, db);
+    // The claim beside the store's flush, as the runner's loop hands them: each runner's bookings are its own, so a run's
+    // next runner never waits for a request the one before it still has out in this process.
+    const sessions = journalSessions(harness, ctx, { flush: () => db.flush(), claim: owner });
     const writer = await sessions.open(cap.TOOL_SESSION);
     const policy = turnAdmission(launch, db, owner);
     const tickets = new Map();
@@ -3923,6 +3926,43 @@ test("a full kernel fal ceiling permits work before and after a synced lowering"
   assert.equal(after.row.settled, 3100000);
   assert.equal(after.child, 3.1);
   assert.equal(after.row.charges[Object.keys(original.row.charges)[0]].corrected, true);
+});
+
+// A charge above its hold that only the job's failure lowers: it is known at its highest, so the next paid step goes on.
+for (const side of ["paid", "child"]) for (const failed of [false, true]) {
+  test(`a known charge above its hold never holds back the next paid step (${side}, failed=${failed})`, async t => {
+    const run = await protectedRun(t);
+    const ledger = run[side];
+    await ledger.admit({ ...another("known", 0.25), chargedBy: "fal" });
+    await ledger.settle("known", 0.4, { awaitingCharge: { key: "known", ceilingUsd: 0.4, failedOnly: true } });
+    await spend(run.paid, 1);
+    if (failed) {
+      await ledger.amend("known", (_unit, _receipt, ceiling) => Math.min(0.1, ceiling));
+      await ledger.amend("known", () => assert.fail("lowered twice"));
+    }
+    await spend(run.paid, 2);
+    const after = await run.snapshot(true);
+    assert.equal(after.row.settled, failed ? 3100000 : 3400000);
+    assert.equal(after.child, failed ? 3.1 : 3.4);
+  });
+}
+
+test("beside a known charge, an unknown one still holds back the next paid step", async t => {
+  const run = await protectedRun(t);
+  await run.paid.admit({ ...another("known", 0.25), chargedBy: "fal" });
+  await run.paid.settle("known", 0.4, { awaitingCharge: { key: "known", ceilingUsd: 0.4, failedOnly: true } });
+  await run.paid.admit({ ...another("job", 1), chargedBy: "fal" });
+  await run.paid.settle("job", null, { awaitingCharge: { key: "job" } });
+  await assert.rejects(spend(run.paid, 1), /still unknown/);
+  await run.paid.amend("job", () => 0.5);
+  await spend(run.paid, 1);
+});
+
+test("a store with no journal waits for an unknown charge alone", async () => {
+  const awaiting = (receipt) => receiptBarrier({}, "run", { open: {}, awaiting: { job: { fal: true, ...receipt } } }, new Set(), () => false);
+  await assert.doesNotReject(awaiting({ ceilingUsd: 0.4, failedOnly: true }));
+  await assert.rejects(awaiting({ ceilingUsd: 0.4 }), /still unknown/);
+  await assert.rejects(awaiting({}), /still unknown/);
 });
 
 for (const state of ["original", "lowered", "wrong owner", "missing boundary", "ambiguous boundary", "missing attempt", "equal starts", "split start", "split end"]) {

@@ -348,6 +348,7 @@ test("cancelling a run stops its children: their requests are aborted and nothin
   await new Promise((resolve) => setTimeout(resolve, 1_000));
   assert.equal(requests(lines()).length, asked, "nothing asked its model after the cancel");
   assert.ok(!resultsOf(done.rows).some((row) => row.tool_status === "success"), "no child answered");
+  assert.deepEqual(resultsOf(done.rows).map((row) => [row.interrupted, row.stopped]), [[true, true], [true, true]], "both sub-agent rows read stopped");
 });
 
 test("a child's answer cut at its model's output limit fails its call, saying so, with what it wrote", { timeout: 240_000 }, async (t) => {

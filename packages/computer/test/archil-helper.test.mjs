@@ -4,12 +4,13 @@
 // and runs nothing but the client, with fixed arguments; the token comes on fd 0 and reaches the client's environment
 // alone.
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { spawn, spawnSync } from "node:child_process";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir, userInfo } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
+import { SHARED_CLIENT_OPTIONS } from "./fake-archil.mjs";
 
 /** A fresh scratch directory, removed when the test ends. */
 async function scratch(t) {
@@ -514,4 +515,436 @@ test("the region has one rule, ARCHIL_REGION, which archilRefusals and the helpe
     assert.equal(ran.status, taken ? 0 : 2, `the helper ${taken ? "takes" : "refuses"} ${JSON.stringify(region)}: ${ran.stderr}`);
     if (!taken) assert.deepEqual(ran.calls, [], `nothing ran for ${JSON.stringify(region)}`);
   }
+});
+
+// Keep the box's real scratch tree. Stand in for privileged operations, account lookups and the second client.
+// The recorded mount table is the kernel's side of each bind, remount, cover and unmount.
+const python = spawnSync("python3", ["-IS", "-c", "import sys; print(sys.executable)"], { encoding: "utf8" }).stdout.trim();
+const SHARE = ["share", DISK, REGION, "agents/a1"];
+async function sharedBox(t, { tree = "", version = "1.2.0-1797639690", home = "/work", owner = 2510, top = 0, sudo = false, setuid = false, uid = 2510 } = {}) {
+  const b = await box(t);
+  const { dir, mp, mounts } = b;
+  const bin = join(dir, "bin");
+  mkdirSync(join(dir, "proc"));
+  mkdirSync(bin);
+  const cmd = (name, script) => writeFileSync(join(bin, name), "#!/bin/sh\n" + script + "\n", { mode: 0o755 });
+  const helper = join(dir, "agentrun-archil");
+  const passwd = join(dir, "passwd");
+  writeFileSync(passwd, `agentrun-tool:x:2510:2510::${home}:/bin/sh\n`);
+  writeFileSync(helper, readFileSync(helper, "utf8")
+    .replace(/^PATH=/m, `PATH=${bin}:`)
+    .replace("command -v sudo", `test -x ${bin}/sudo`)
+    .replace(/^PROC_ROOT=.*/m, `PROC_ROOT=${dir}/proc`)
+    .replace(/^PYTHON=.*/m, `PYTHON=${python}`)
+    .replace(/^SHARED_BINARY=.*/m, `SHARED_BINARY=${bin}/shared`)
+    .replace(/^SHARED=.*/m, `SHARED=${bin}/shared`)
+    .replace(/^TOOL_UID=.*/m, "TOOL_UID=2510")
+    .replace(/^TOOL=.*/m, "TOOL=agentrun-tool")
+    .replace(/^PASSWD=.*/m, `PASSWD=${passwd}`)
+    .replace(/^FIND=.*/m, `FIND=${bin}/find`)
+    .replace(/^MOUNT=.*/m, `MOUNT=${bin}/mount`)
+    .replace(/^UMOUNT=.*/m, `UMOUNT=${bin}/umount`));
+  cmd("id", `if [ "$#" -gt 1 ]; then echo ${uid}; else /usr/bin/id "$@"; fi`);
+  if (sudo) cmd("sudo", "exit 1");
+  cmd("find", setuid ? "echo /bin/suid" : "exit 0");
+  cmd("stat", `case "$*" in
+    "-c %u ${mp}") if grep -q fuse.archil '${mounts}'; then echo ${top === 0 ? process.getuid() : top}; else /usr/bin/stat "$@"; fi ;;
+    "-c %u ${mp}/agents/a1") echo ${owner} ;;
+    *) exec /usr/bin/stat "$@" ;;
+  esac`);
+  cmd("setpriv", `echo "probe $*" >> '${dir}/calls'
+    case "$*" in
+      *"test -w ${mp}/agents/a1") [ ! -e '${dir}/write-fails' ] ;;
+      *"test -w "*|*"test -x ${mp}/secret"*) exit 1 ;;
+      *"id -u") echo 2510 ;;
+      *) exit 0 ;;
+    esac`);
+  cmd("shared", `[ "$ARCHIL_AUTO_UPGRADE" = false ] || exit 8
+    echo "shared $*" >> '${dir}/calls'
+    case "$1" in
+      --version) echo 'Archil Client: v${version}, 1001' ;;
+      mount)
+        [ "$ARCHIL_MOUNT_TOKEN" = '${TOKEN}' ] || exit 9
+        chmod 755 '${mp}'
+        echo "$2[${REGION}] ${mp} fuse.archil ${SHARED_CLIENT_OPTIONS} 0 0" >> '${mounts}'
+        ${tree}
+        [ ! -e '${dir}/mount-fails' ] || { echo "$ARCHIL_MOUNT_TOKEN" >&2; exit 1; } ;;
+      unmount) [ ! -e '${dir}/busy-fails' ] || exit 1
+        echo '${PROC.trim()}' > '${mounts}' ;;
+      sync) exit 0 ;;
+      *) exit 7 ;;
+    esac`);
+  cmd("mount", `echo "mount $*" >> '${dir}/calls'
+    for last do :; done
+    [ "$last" != /proc ] || exit 0
+    if [ "$*" = "-o remount,bind,rw,nosuid,nodev ${mp}" ]; then
+      [ ! -e '${dir}/remount-fails' ] || exit 1
+      exec sed -i 's| ${mp} fuse.archil rw,| ${mp} fuse.archil rw,nosuid,nodev,|' '${mounts}'
+    fi
+    [ ! -e '${dir}/bind-fails' ] || exit 1
+    case "$*" in
+      *tmpfs*) echo "agentrun-hidden $last tmpfs ro,nosuid,nodev,mode=700 0 0" >> '${mounts}' ;;
+      *remount*) sed -i "\\| $last |d" '${mounts}'; echo "${DISK} $last fuse.archil ro,nosuid,nodev 0 0" >> '${mounts}' ;;
+      *) echo "${DISK} $last fuse.archil rw,nosuid,nodev 0 0" >> '${mounts}' ;;
+    esac`);
+  cmd("umount", `echo "uncover $*" >> '${dir}/calls'; for last do :; done; sed -i "\\| $last |d" '${mounts}'`);
+  chmodSync(mp, 0o555);
+  t.after(() => { if (existsSync(mp)) chmodSync(mp, 0o755); });
+  return b;
+}
+
+test("share sets nosuid and nodev on the disk's writable root", async t => {
+  const b = await sharedBox(t);
+  const r = b.run(SHARE);
+  assert.equal(r.status, 0, r.stderr);
+  assert.ok(r.calls.includes(`mount -o remount,bind,rw,nosuid,nodev ${b.mp}`));
+  assert.ok(readFileSync(b.mounts, "utf8").includes(` ${b.mp} fuse.archil rw,nosuid,nodev,relatime,user_id=0,group_id=0,allow_other 0 0\n`));
+});
+
+test("share keeps init stopped until rollback removes a disk whose remount failed", async t => {
+  const b = await sharedBox(t);
+  const init = await program(t, b, { daemon: true });
+  b.fail("remount");
+  const client = join(b.dir, "bin/shared");
+  writeFileSync(client, readFileSync(client, "utf8").replace("unmount)", `unmount)
+        grep -q ') T ' '${init.proc}/stat' && echo 'init stopped' >> '${b.dir}/calls'\n`));
+  const r = b.run(SHARE);
+  assert.equal(r.status, 4);
+  assert.equal(r.stderr, `agentrun-archil: could not set nosuid and nodev on ${b.mp}\n`);
+  assert.deepEqual(r.calls.slice(-2), [`shared unmount ${b.mp}`, "init stopped"]);
+  assert.equal(readFileSync(b.mounts, "utf8"), PROC);
+  assert.doesNotMatch(readFileSync(join(init.proc, "stat"), "utf8"), /\) T /);
+});
+
+test("share mounts the root with the second client and locks down each top-level name before giving away only the new cwd", async t => {
+  const b = await sharedBox(t, { tree: `mkdir -p "$3/agents/a2" "$3/secret" "$3/.git/hooks"
+    echo hello > "$3/agents/a2/file"
+    for f in .gitconfig .profile .git/hooks/post-checkout; do echo "touch '$3/ran'" > "$3/$f"; done` });
+  const r = b.run([...SHARE, "hidden=secret", "hidden=.other", "readOnly=desk"]);
+  assert.equal(r.status, 0, r.stderr);
+  assert.ok(r.calls.includes(`shared mount ${DISK} ${b.mp} --region ${REGION}`));
+  assert.deepEqual(r.calls.filter(s => s.startsWith("chown ")), [`chown -h 2510:2510 ${b.mp}/agents/a1`]);
+  assert.ok(!r.calls.join(" ").includes(TOKEN));
+  assert.ok(!existsSync(join(b.mp, "ran")));
+  assert.equal(readFileSync(join(b.mp, "agents/a2/file"), "utf8"), "hello\n");
+  const mounts = readFileSync(b.mounts, "utf8");
+  for (const name of ["repos", "desk", "secret", ".other"]) {
+    const path = join(b.mp, name);
+    assert.ok(existsSync(path));
+    const hidden = ["secret", ".other"].includes(name);
+    assert.ok(mounts.includes(` ${path} ${hidden ? "tmpfs" : "fuse.archil"} ro,nosuid,nodev`));
+    assert.ok(r.calls.some(line => line.startsWith("mount ") && line.includes("nosuid") && line.includes("nodev") && line.endsWith(path)));
+    if (hidden) assert.ok(r.calls.some(line => line.includes("mode=0700") && line.endsWith(path)));
+  }
+  assert.ok(b.run(["serve"]).calls.some(line => line.includes(`--archil ${b.dir}/bin/shared`)));
+  const end = b.run(["checkin"]);
+  assert.equal(end.status, 0, end.stderr);
+  assert.deepEqual(end.calls.filter(s => s.startsWith("shared ")).slice(-2), [`shared sync ${b.mp}`, `shared unmount ${b.mp}`]);
+  assert.ok(!end.calls.some(s => /checkin|--force/.test(s)));
+});
+
+test("a second shared mount and a busy unmount leave the first computer's disk alone", async t => {
+  const first = await sharedBox(t);
+  const second = await sharedBox(t, { tree: 'mkdir -p "$3/agents/a1" "$3/repos"' });
+  for (const b of [first, second]) {
+    const r = b.run(SHARE);
+    assert.equal(r.status, 0, r.stderr);
+    if (b === second) assert.ok(!r.calls.some(line => line.startsWith("chown ")));
+  }
+  second.fail("busy");
+  const busy = second.run(["checkin"]);
+  assert.notEqual(busy.status, 0);
+  assert.match(busy.stderr, /busy|open/);
+  assert.match(readFileSync(second.mounts, "utf8"), /repos fuse.archil ro/);
+  rmSync(join(second.dir, "busy-fails"));
+  assert.equal(second.run(["checkin"]).status, 0);
+  assert.match(readFileSync(first.mounts, "utf8"), /repos fuse.archil ro/);
+});
+
+test("share refuses bad arguments and unsafe images before mounting", async t => {
+  for (const args of [SHARE.slice(0, 3), [...SHARE.slice(0, 3), "agents/.."], [...SHARE, "hidden=../x"], [...SHARE, "hidden=.."], [...SHARE, "readOnly=agents"], [...SHARE, "hidden=repos"], [...SHARE, "folder=x"]]) {
+    const r = (await sharedBox(t)).run(args);
+    assert.equal(r.status, 2);
+    assert.deepEqual(r.calls, []);
+  }
+  for (const [options, words] of [[{ version: "0.10.1" }, /1\.2\.0/], [{ home: "/workspace/home" }, /home/i], [{ uid: 0 }, /root/], [{ sudo: true }, /sudo/], [{ setuid: true }, /setuid/], [{}, /0555/]]) {
+    const b = await sharedBox(t, options);
+    if (!Object.keys(options).length) chmodSync(b.mp, 0o755);
+    const r = b.run(SHARE);
+    assert.notEqual(r.status, 0);
+    assert.match(r.stderr, words);
+    assert.ok(!r.calls.some(line => line.startsWith("shared mount")));
+  }
+});
+
+test("share rolls back failures including links, wrong owners, partial mount, bind and access failures", async t => {
+  for (const [options, failure, words] of [
+    [{ tree: 'ln -s / "$3/repos"' }], [{ tree: 'ln -s / "$3/agents"' }],
+    [{ tree: 'mkdir "$3/agents"; ln -s / "$3/agents/a1"' }],
+    [{ tree: 'mkdir -p "$3/agents/a1"', owner: 1234 }, null, /1234.*2510/],
+    [{ top: 1234 }, null, /root/], [{}, "mount"], [{}, "bind"], [{}, "write"],
+  ]) {
+    const b = await sharedBox(t, options);
+    if (failure) b.fail(failure);
+    const r = b.run(SHARE);
+    assert.equal(r.status, 4, r.stderr);
+    if (words) assert.match(r.stderr, words);
+    assert.ok(!r.stderr.includes(TOKEN));
+    assert.ok(r.calls.includes(`shared unmount ${b.mp}`));
+    if (failure !== "write") assert.ok(!r.calls.some(line => line.startsWith("chown ")));
+    assert.equal(readFileSync(b.mounts, "utf8"), PROC);
+  }
+});
+
+// Only one uid maps in this namespace. Keep the account and /proc privacy
+// stand-ins, but enforce the disk protections and busy unmount in the kernel.
+test("two shared roots see one disk, enforce read-only binds and restore covers on busy unmount", async t => {
+  const disk = await scratch(t);
+  if (spawnSync("unshare", ["-rm", "mount", "-t", "tmpfs", "tmpfs", disk]).status !== 0) return t.skip("needs user and mount namespaces");
+  const boxes = [await sharedBox(t), await sharedBox(t)];
+  for (const box of boxes) {
+    const helper = join(box.dir, "agentrun-archil");
+    writeFileSync(helper, readFileSync(helper, "utf8")
+      .replaceAll("fuse.archil", "tmpfs")
+      .replace(/^ROOT_UID=.*/m, "ROOT_UID=0")
+      .replace(/^UMOUNT=.*/m, "UMOUNT=/usr/bin/umount")
+      .replace('  if [ "$verb" = share ] && listed any;', '  MOUNTS=/proc/self/mounts\n  if [ "$verb" = share ] && listed any;')
+      .replace('  if ! listed tmpfs;', '  MOUNTS=/proc/self/mounts\n  if ! listed tmpfs;'));
+    writeFileSync(join(box.dir, "bin/mount"), '#!/bin/sh\n[ "$3" = /proc ] || exec /usr/bin/mount "$@"\n');
+    writeFileSync(join(box.dir, "bin/shared"), `#!/bin/sh
+      case "$1" in
+        --version) echo v1.2.0-1797639690 ;;
+        mount) /usr/bin/mount --bind "$DISK" "$3" ;;
+        sync) sync "$2" ;;
+        unmount) /usr/bin/umount "$2" ;;
+        *) exit 1 ;;
+      esac\n`);
+  }
+  const result = spawnSync("unshare", ["-rm", "sh", "-ec", `
+    mount -t tmpfs -o mode=0755 "$SOURCE" "$DISK"
+    mkdir "$DISK/secret"
+    touch "$DISK/secret/private"
+    for d in "$A" "$B"; do
+      printf '%s\\n' example-only-for-tests | "$d/agentrun-archil" share "$SOURCE" "$REGION" agents/a1 hidden=secret readOnly=desk
+      test -z "$(ls -A "$d/workspace/secret")"
+      for name in repos desk; do
+        if touch "$d/workspace/$name/new" 2>/dev/null; then exit 1; fi
+      done
+    done
+    echo hi > "$DISK/repos/seen"
+    test "$(cat "$B/workspace/repos/seen")" = hi
+    echo answer > "$B/workspace/agents/a1/file"
+    exec 8<"$B/workspace/agents/a1/file"
+    if "$B/agentrun-archil" checkin; then exit 1; fi
+    test -z "$(ls -A "$B/workspace/secret")"
+    if touch "$B/workspace/repos/new" 2>/dev/null; then exit 1; fi
+    exec 8<&-
+    python3 -IS - "$B" <<'SERVER'
+import subprocess, os, sys
+from pathlib import Path
+box = Path(sys.argv[1])
+server = """
+import http.server, signal
+from pathlib import Path
+httpd = http.server.HTTPServer(("127.0.0.1", 0), http.server.BaseHTTPRequestHandler)
+def stop(*_):
+    Path("workspace/agents/a1/last").write_text("saved")
+    sys.exit(0)
+import sys
+signal.signal(signal.SIGTERM, stop)
+httpd.timeout = .001
+print("ready", flush=True)
+while True:
+    if Path("workspace/secret/private").exists():
+        Path("leak").touch()
+    httpd.handle_request()
+"""
+with subprocess.Popen([sys.executable, "-IS", "-c", server], cwd=box, stdout=subprocess.PIPE, text=True) as child:
+    try:
+        assert child.stdout.readline().strip() == "ready"
+        proc = box / "proc" / str(child.pid)
+        proc.mkdir()
+        for name in ("stat", "cmdline", "exe"):
+            (proc/name).symlink_to(Path("/proc")/str(child.pid)/name)
+        (proc/"status").write_text("Uid: 2510 2510 2510 2510")
+        helper = str(box / "agentrun-archil")
+        busy = subprocess.run([helper, "checkin"], capture_output=True)
+        assert busy.returncode == 4 and b"busy" in busy.stderr and child.poll() is None
+        assert not (box/"workspace/secret/private").exists()
+        subprocess.run([helper, "checkin", "end"], check=True)
+        assert child.wait(timeout=2) == 0 and not (box/"leak").exists()
+    finally:
+        if child.poll() is None:
+            child.kill()
+SERVER
+    test "$(cat "$A/workspace/agents/a1/last")" = saved
+    test -z "$(ls -A "$B/workspace")"
+    test "$(cat "$A/workspace/agents/a1/file")" = answer
+    "$A/agentrun-archil" checkin
+    test -z "$(ls -A "$A/workspace")"
+  `], { encoding: "utf8", env: { PATH: process.env.PATH, A: boxes[0].dir, B: boxes[1].dir, DISK: disk, SOURCE: DISK, REGION } });
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stderr, /busy/);
+});
+
+// Only children of this fixture appear in its private process list. The helper
+// uses real pidfds for these processes, never the uid of the test runner.
+async function program(t, b, { ignore = false, daemon = false } = {}) {
+  const child = spawn(process.execPath, ["-e", `
+    const fs = require("node:fs");
+    const server = require("node:http").createServer((req,res) => res.end("running"));
+    server.listen(0, "127.0.0.1", () => process.stdout.write("ready"));
+    process.on("SIGTERM", () => {
+      if (${ignore}) return;
+      fs.appendFileSync("calls", "last write\\n");
+      fs.writeFileSync("last", "saved");
+      process.exit(0);
+    });
+  `, "init"], { cwd: b.dir });
+  t.after(() => { if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL"); });
+  await new Promise((resolve, reject) => {
+    child.stdout.once("data", resolve);
+    child.once("error", reject);
+    child.once("exit", () => reject(new Error("server ended before listening")));
+  });
+  const proc = join(b.dir, "proc", String(child.pid));
+  mkdirSync(proc);
+  const actual = "/proc/" + child.pid;
+  for (const file of ["stat", "task"]) symlinkSync(join(actual, file), join(proc, file));
+  writeFileSync(join(proc, "status"), "Uid:\t2510\t2510\t2510\t2510\n");
+  symlinkSync(daemon ? b.computerd : process.execPath, join(proc, "exe"));
+  writeFileSync(join(proc, "cmdline"), daemon ? "computerd\0init\0" : "server\0");
+  return { child, proc };
+}
+
+test("ordinary checkin and a second share refuse a live program without disturbing protections or the program", async t => {
+  const first = await sharedBox(t);
+  const other = await sharedBox(t);
+  assert.equal(first.run([...SHARE, "hidden=secret"]).status, 0);
+  const original = readFileSync(first.mounts, "utf8");
+  const { child } = await program(t, first);
+  symlinkSync(join(first.dir, "proc", String(child.pid)), join(other.dir, "proc", String(child.pid)));
+  for (const [box, args] of [[first, ["checkin"]], [other, SHARE]]) {
+    const r = box.run(args);
+    assert.match(r.stderr, /busy/);
+    assert.equal(r.status, 4);
+    assert.ok(!r.calls.some(line => /uncover|shared unmount|last write/.test(line)));
+    if (box === other) assert.ok(!r.calls.some(line => /shared mount/.test(line)));
+    assert.equal(readFileSync(first.mounts, "utf8"), original);
+    assert.equal(child.kill(0), true);
+  }
+});
+
+test("ending a shared computer stops a web server before sync and unmount, even when it ignores TERM", async t => {
+  for (const ignore of [false, true]) {
+    const b = await sharedBox(t);
+    assert.equal(b.run([...SHARE, "hidden=secret"]).status, 0);
+    const { child } = await program(t, b, { ignore });
+    const result = b.run(["checkin", "end"]);
+    assert.equal(result.status, 0, result.stderr);
+    const order = result.calls.filter(line => /last write|shared sync|uncover|shared unmount/.test(line));
+    if (!ignore) {
+      assert.equal(order.shift(), "last write");
+      assert.equal(readFileSync(join(b.dir, "last"), "utf8"), "saved");
+    }
+    assert.match(order[0], /^shared sync/);
+    assert.match(order[1], /^uncover/);
+    assert.match(order.at(-1), /^shared unmount/);
+    assert.equal(readFileSync(b.mounts, "utf8"), PROC);
+    await new Promise(resolve => child.once("exit", resolve));
+    assert.equal(child.signalCode, ignore ? "SIGKILL" : null);
+  }
+});
+
+test("restart ends a stale computer's background program before mounting and tells it once", async t => {
+  const b = await sharedBox(t);
+  await program(t, b);
+  const result = b.run([...SHARE, "restart"]);
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stderr, /^Background programs were ended\.\n$/);
+  assert.ok(result.calls.indexOf("last write") < result.calls.findIndex(line => line.startsWith("shared mount")));
+});
+
+test("init cannot start another command across a shared transition, and a late program blocks uncovering", async t => {
+  const b = await sharedBox(t);
+  assert.equal(b.run([...SHARE, "hidden=secret"]).status, 0);
+  const init = await program(t, b, { daemon: true });
+  const late = await program(t, b);
+  renameSync(late.proc, join(b.dir, "late"));
+  const client = join(b.dir, "bin/shared");
+  writeFileSync(client, readFileSync(client, "utf8").replace("sync) exit 0", `sync)
+    grep -q ') T ' '${init.proc}/stat' || exit 7
+    mv '${b.dir}/late' '${late.proc}'
+    exit 0`));
+  const r = b.run(["checkin", "end"]);
+  assert.match(r.stderr, /busy/);
+  assert.ok(!r.calls.some(line => /uncover|shared unmount/.test(line)));
+  assert.match(readFileSync(b.mounts, "utf8"), /agentrun-hidden/);
+  assert.doesNotMatch(readFileSync(join(init.proc, "stat"), "utf8"), /\) T /);
+});
+
+test("a new program before the mount blocks it and the helper resumes init without touching the disk", async t => {
+  const b = await sharedBox(t);
+  const init = await program(t, b, { daemon: true });
+  const late = await program(t, b);
+  renameSync(late.proc, join(b.dir, "late"));
+  const helper = join(b.dir, "agentrun-archil");
+  writeFileSync(helper, readFileSync(helper, "utf8").replace('    gate "$mode"', `    gate "$mode"
+    grep -q ') T ' '${init.proc}/stat' || exit 7
+    mv '${b.dir}/late' '${late.proc}'`));
+  const r = b.run([...SHARE, "restart"]);
+  assert.match(r.stderr, /busy/);
+  assert.ok(!r.calls.some(line => /shared mount|last write/.test(line)));
+  assert.doesNotMatch(readFileSync(join(init.proc, "stat"), "utf8"), /\) T /);
+});
+
+test("a program the helper cannot signal keeps every cover in place and reports busy", async t => {
+  const b = await sharedBox(t);
+  assert.equal(b.run([...SHARE, "hidden=secret"]).status, 0);
+  const original = readFileSync(b.mounts, "utf8");
+  const helper = join(b.dir, "agentrun-archil");
+  const { child } = await program(t, b);
+  writeFileSync(helper, readFileSync(helper, "utf8").replace("signal.pidfd_send_signal(fd, sig)", "raise PermissionError()"));
+  const r = b.run(["checkin", "end"]);
+  assert.equal(r.status, 4);
+  assert.match(r.stderr, /busy/);
+  assert.equal(readFileSync(b.mounts, "utf8"), original);
+  assert.ok(!r.calls.some(line => /shared sync|uncover|shared unmount/.test(line)));
+  assert.equal(child.kill(0), true);
+});
+
+for (const signal of ["KILL", "TERM", "HUP", "INT"]) test(`checkin interrupted by ${signal} while init is stopped releases admission or hands it to the next lock holder`, async t => {
+  const b = await sharedBox(t);
+  assert.equal(b.run([...SHARE, "hidden=secret"]).status, 0);
+  const init = await program(t, b, { daemon: true });
+  const client = join(b.dir, "bin/shared");
+  const original = readFileSync(client, "utf8");
+  writeFileSync(client, original.replace("sync) exit 0", `sync)
+    grep -q ') T ' '${init.proc}/stat' || exit 7
+    kill -${signal} "$PPID"
+    exit 0`));
+  const interrupted = b.run(["checkin"]);
+  assert.notEqual(interrupted.status, 0);
+  assert.match(readFileSync(b.mounts, "utf8"), /agentrun-hidden/);
+  const stopped = () => /\) T /.test(readFileSync(join(init.proc, "stat"), "utf8"));
+  assert.equal(stopped(), signal === "KILL", "only KILL bypasses the exit trap");
+  writeFileSync(client, original);
+  const next = b.run(["checkin"]);
+  assert.equal(next.status, 0, next.stderr);
+  assert.equal(readFileSync(b.mounts, "utf8"), PROC);
+  assert.equal(stopped(), false, "the lock holder resumed init");
+});
+
+test("TERM just after uncovering a hidden folder restores the protections before resuming init", async t => {
+  const b = await sharedBox(t);
+  assert.equal(b.run([...SHARE, "hidden=secret"]).status, 0);
+  const init = await program(t, b, { daemon: true });
+  const umount = join(b.dir, "bin/umount");
+  writeFileSync(umount, readFileSync(umount, "utf8") + 'if [ "${last##*/}" = secret ]; then kill -TERM "$PPID"; fi\n');
+  const r = b.run(["checkin"]);
+  assert.notEqual(r.status, 0);
+  const mounts = readFileSync(b.mounts, "utf8");
+  assert.match(mounts, /agentrun-hidden .*\/secret tmpfs ro,nosuid,nodev/);
+  assert.match(mounts, /\/repos fuse.archil ro,nosuid,nodev/);
+  assert.doesNotMatch(readFileSync(join(init.proc, "stat"), "utf8"), /\) T /);
 });

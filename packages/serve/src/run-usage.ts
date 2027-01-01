@@ -1,3 +1,4 @@
+import { SAVE_TIME, type SaveTime } from "./store/store.js";
 import { turnRate, type Rate } from "./turn-rates.js";
 import { createHash } from "node:crypto";
 import { isUsageFinal, type JournalThrough, type LedgerCharge, type UsageCutLine, type UsageSourceSample, type UsageTurnBoundary } from "./store/usage-snapshots.js";
@@ -1167,11 +1168,14 @@ export function receiptProjection(entries: readonly EntryLike[]) {
   const paid = sessionConversations(entries).get(TOOL_SESSION);
   if (paid === undefined) return;
   const receipts = new Map<number, { turn: number; key: string }>();
+  // Without the reports, a charge that only the job's failure lowers is shown as it was booked.
+  const failedOnly = new Set<number>();
   for (const [index, entry] of entries.entries()) {
     if (entry.kind !== RUNNER_RECORDS.turn || entry.conversationId !== paid) continue;
     const data = entry.data as { turn?: number; usd?: number | null; awaitingCharge?: AwaitingCharge } | undefined;
     if (typeof data?.turn === "number" && typeof data.usd === "number" && data.awaitingCharge?.ceilingUsd === data.usd) {
       receipts.set(index, { turn: data.turn, key: data.awaitingCharge.key });
+      if (data.awaitingCharge.failedOnly) failedOnly.add(index);
     }
   }
   if (!receipts.size) return;
@@ -1199,6 +1203,7 @@ export function receiptProjection(entries: readonly EntryLike[]) {
     for (const [index, receipt] of receipts) {
       const entry = entries[index]!;
       if (!reports) {
+        if (failedOnly.has(index)) continue;
         // Only the receipts awaiting a price check are unknown. Preserve
         // the other bookings in the known subtotal.
         projected[index] = { ...entry, data: { turn: receipt.turn, usd: null } };
@@ -1238,7 +1243,7 @@ export function mayHaveRedelivered(entries: readonly EntryLike[]): boolean {
   for (const entry of entries) {
     if (entry.conversationId !== paid || entry.kind !== RUNNER_RECORDS.turn) continue;
     const data = entry.data as { usd?: number | null; awaitingCharge?: AwaitingCharge } | undefined;
-    if (!data?.awaitingCharge) continue;
+    if (!data?.awaitingCharge || data.awaitingCharge.failedOnly) continue;
     keyed++;
     if (data.awaitingCharge.unitLimit !== undefined && (data.usd === null || typeof data.usd === "number")) bounded = true;
   }
@@ -1274,7 +1279,7 @@ async function usageReadsAhead(store: Store, runId: string): Promise<void> {
   await operatorDecisions(store, runId);
   // Read whether the build asks for them or not: a read the build makes and this did not is a miss.
   await decisionsOverStore(store, runId, BACKGROUND_CONTEXT).catch(() => undefined);
-  if (store.computerIntervals) await store.computerIntervals.forRun(runId);
+  if (store.computerIntervals && (await store.computerIntervals.forRun(runId)).some(row => row.kept && row.kind === "sandbox")) await store.settings.get(SAVE_TIME + runId);
   if (store.runAttempts) await store.runAttempts.forRun(runId);
 }
 
@@ -1489,12 +1494,27 @@ async function usageIn(snapshot: Store, runId: string, boundaries?: readonly Usa
   const rows = snapshot.computerIntervals ? await snapshot.computerIntervals.forRun(runId) : [];
   // Its claims' attempts in the same snapshot; a store that keeps none (a test's) reads as a run of no attempts.
   const attempts = snapshot.runAttempts ? await snapshot.runAttempts.forRun(runId) : [];
+  // Exclude saves from usage while retaining provider timestamps.
+  const saves = rows.some(row => row.kept && row.kind === "sandbox") && await snapshot.settings.get(SAVE_TIME + runId) as SaveTime[] | undefined;
+  const measured = !saves ? rows : rows.flatMap(row => {
+    const spans: ComputerIntervalRow[] = [];
+    let start = row.startedAt, booked = row.bookedMs;
+    for (const save of saves) {
+      if (save.provider !== row.provider || save.id !== row.providerId || save.since < start || (row.endedAt != null && save.since > row.endedAt)) continue;
+      const ms = Math.min(booked, save.since - start);
+      spans.push({ ...row, startedAt: start, endedAt: save.since, bookedMs: ms });
+      booked -= ms;
+      if (save.resumed === undefined || (row.endedAt != null && save.resumed >= row.endedAt)) return spans;
+      start = save.resumed;
+    }
+    return [...spans, { ...row, startedAt: start, bookedMs: booked }];
+  });
   buildsOutside.seen?.("usage");
   const operator = await operatorDecisions(snapshot, runId);
   const prefixes = journalThrough && new JournalPrefixes(launch?.features?.turn_budget_v1 ? turnRate(launch.turnRates, runId) : rateOfLimits(launch?.limits),
     prefixSessions(entries, !!launch?.pane), await runAbsorbed(snapshot, runId));
   const overlap: OperatorOverlap = { rankTags: new Map(), pending: new Set() };
-  const booked = { ...overlap, ...usageLinesOf(entries, launch, receipts, { rows, at: Date.now() }, attempts, records.entries as unknown as readonly EntryLike[], { ended: FINAL_STATES.includes(run.state), uncheckedReceipts: reports === null, pendingRedirects: reports?.pendingRedirects, boundaries, ledgerCharges, prefixes, ...(unknowns && { unknowns }), operator, overlap }) };
+  const booked = { ...overlap, ...usageLinesOf(entries, launch, receipts, { rows: measured, at: Date.now() }, attempts, records.entries as unknown as readonly EntryLike[], { ended: FINAL_STATES.includes(run.state), uncheckedReceipts: reports === null, pendingRedirects: reports?.pendingRedirects, boundaries, ledgerCharges, prefixes, ...(unknowns && { unknowns }), operator, overlap }) };
   if (prefixes) {
     // Every entry of the run, its compile rounds' too, numbers each session's requests (JournalPrefixes.write).
     const all = records.entries as unknown as readonly EntryLike[];

@@ -130,6 +130,59 @@ test("an Archil sandbox is kind linux with daemon child in a microVM, ended by t
 	assert.deepEqual(provider.host.facts.labels, { count: 32, packed: { valueBytes: 63 } }, "Archil's labels, packed: at most 32, each value 1 to 63 of letters, digits and ._-");
 });
 
+test("a create that mounts the Archil folder says once how far it is, without waiting for it; a mount anew says it again; a synced folder says nothing", async () => {
+	let answer = { exitCode: 0, output: "ms=7\n" };
+	const { vendor, provider } = await setup({}, { host: { ...QUIET.host, archil: { distance: () => answer } } });
+	const told = [];
+	const measured = async (spec) => {
+		let tell;
+		const said = new Promise((resolve) => (tell = resolve));
+		const computer = made(await provider.create(spec, { requestId: `req-${++requests}`, mountDistance: (distance) => (told.push(distance), tell()) }));
+		await said;
+		return computer;
+	};
+	const first = await measured(archilSpec());
+	assert.deepEqual(told, [{ ms: 7 }]);
+	const runs = vendor.fake.events.filter((event) => event.machine === vendor.machineOf(first.id).id).map(({ what }) => what);
+	assert.ok(runs.indexOf("run serve") < runs.indexOf("run distance"), runs.join(", "));
+	assert.equal(made(await provider.release(first, "delete")), undefined);
+	answer = { exitCode: 0, output: "why=no_connection\n" };
+	const second = await measured({ ...archilSpec(), labels: runLabels(RUN, 2) });
+	assert.deepEqual(told, [{ ms: 7 }, { why: "no_connection" }]);
+	made(await provider.release(second, "delete"));
+	const synced = await provider.create({ ...SPEC, labels: runLabels(RUN, 3), mount: { kind: "sync" } }, { requestId: `req-${++requests}`, mountDistance: (distance) => void told.push(distance) });
+	made(synced);
+	await delay(20);
+	assert.equal(told.length, 2, "a copied folder is measured by no one");
+	assert.equal(vendor.fake.rootRuns.filter(({ verb }) => verb === "distance").length, 2);
+});
+
+test("a measurement that never answers holds no create back, and is given up after 3 s", async () => {
+	const { provider } = await setup({}, { host: { ...QUIET.host, archil: { distance: "hang" } } });
+	let tell;
+	const said = new Promise((resolve) => (tell = resolve));
+	let told;
+	const from = Date.now();
+	made(await provider.create(archilSpec(), { requestId: `req-${++requests}`, mountDistance: (distance) => (told = distance, tell()) }));
+	assert.equal(told, undefined, "the create answered first");
+	assert.ok(Date.now() - from < 2_500, `${Date.now() - from} ms`);
+	await said;
+	assert.deepEqual(told, { why: "timeout" });
+});
+
+test("a computer let go while it is measured says why=ended, at once", async () => {
+	for (const how of ["delete", "stop"]) {
+		const { provider } = await setup({}, { host: { ...QUIET.host, archil: { distance: "hang" } } });
+		let tell;
+		const said = new Promise((resolve) => (tell = resolve));
+		const computer = made(await provider.create(archilSpec(), { requestId: `req-${++requests}`, mountDistance: tell }));
+		const from = Date.now();
+		made(await provider.release(computer, how));
+		assert.deepEqual(await said, { why: "ended" }, how);
+		assert.ok(Date.now() - from < 2_500, `${how}: ${Date.now() - from} ms`);
+	}
+});
+
 test("create with an Archil mount: the image's root helper mounts the folder with the token on stdin alone, before init; create sends Archil no mounts; every exec detached before its shell ended, so init, the mount and sync-serve outlive it; release checks in, stops, then deletes", async () => {
 	const { vendor, provider } = await setup({}, QUIET);
 	const spec = archilSpec();
@@ -653,6 +706,139 @@ test("an owner comes from the spec alone and keeps no run's mount", async () => 
 	assert.deepEqual(vendorCalls(vendor), []);
 });
 
+const SHARED = { kind: "archil", shared: true, disk: DISK, region: REGION, token: TOKEN, cwd: "agents/a1" };
+const sharedSpec = () => archilSpec({ mount: SHARED });
+
+/** The helper and sandbox calls in the order the SDK received them. */
+function sharedReleaseSteps(vendor) {
+	return vendor.calls.flatMap(([name, , , options]) => {
+		if (name === "run" && options.env.AGENTRUN_ARGV_1 === "checkin") return [`checkin ${options.env.AGENTRUN_ARGV_2}`];
+		return ["pause", "stop", "delete"].includes(name) ? [name] : [];
+	});
+}
+
+async function remount(provider, ref) {
+	const { rootOf } = await import("../dist/hosted/process.js");
+	const { archilMount } = await import("../dist/mount-archil.js");
+	made(await archilMount({
+		root: rootOf(provider.host, ref.id, ref.name), self: ref, mount: SHARED, remount: true,
+		timeoutMs: TIMEOUTS.mountMs, releaseOlder: () => assert.fail("a shared mount takes no folder over"),
+	}));
+}
+
+test("Archil refuses a shared disk without the option before any vendor call and still takes an exclusive folder", async () => {
+	const { vendor, provider } = await setup();
+	assert.ok(provider.check(sharedSpec()).some(({ field, message }) => field === "mount" && message.includes("sharedMount")));
+	assert.equal((await create(provider, sharedSpec())).error.code, "refused");
+	assert.deepEqual(provider.check(archilSpec()), []);
+	assert.deepEqual(vendorCalls(vendor), []);
+});
+
+test("Archil shares before init, reads the disk back, checks both sides of a command and checks in before deletion", async () => {
+	let drop = false;
+	const { vendor, provider } = await setup({ sharedMount: true }, { host: {
+		...QUIET.host, onStep(method, machine) { if (drop && method === "exec.run") machine.box.mounted = undefined; },
+	} });
+	const ref = made(await create(provider, sharedSpec()));
+	const { fake } = vendor;
+	const [[, request]] = vendor.named("create");
+	assert.equal(request.network, undefined, "the root helper can reach the disk");
+	assert.equal("mounts" in request, false);
+	noToken(request, "create");
+	const steps = fake.events.map(({ what }) => what).filter(what => ["run share", "run serve", "run start"].includes(what));
+	assert.deepEqual(steps, ["run share", "run serve", "run start"]);
+	const shares = () => fake.rootRuns.filter(({ verb }) => verb === "share");
+	assert.deepEqual(shares()[0].argv.slice(1), ["share", DISK, REGION, SHARED.cwd]);
+	assert.equal(shares()[0].stdin, TOKEN + "\n");
+	const [info] = made(await provider.list(sharedSpec().labels));
+	assert.deepEqual(info.mount, { kind: "archil", shared: true, disk: DISK, region: REGION, cwd: SHARED.cwd, exclusive: false, epoch: 1 });
+	const attached = made(await provider.attach({ id: ref.id }));
+	assert.deepEqual(attached.spec.mount, info.mount);
+	noToken([info, attached], "read-back");
+	const first = made(await provider.connect(ref));
+	const run = conn => conn.client.call("exec.run", { argv: ["pwd"] });
+	const commands = () => fake.requests.filter(r => r.params.argv?.[0] === "pwd");
+	const before = fake.syncs.length;
+	made(await run(first));
+	assert.equal(commands().at(-1).params.cwd, "/workspace/agents/a1");
+	assert.ok(fake.syncs.length > before);
+	drop = true;
+	const lost = await run(first);
+	assert.equal(lost.error.code, "stale");
+	assert.match(lost.error.message, /may be missing/);
+	await first.close();
+	drop = false;
+	assert.equal((await provider.attach({ id: ref.id })).error.code, "stale");
+	const fresh = made(await provider.connect(ref));
+	const count = commands().length;
+	assert.equal((await run(fresh)).error.code, "stale");
+	assert.equal((await fresh.client.call("process.start", { argv: ["pwd"] })).error.code, "stale");
+	assert.equal(commands().length, count, "no command started without the disk");
+	await remount(provider, ref);
+	assert.deepEqual(shares()[1].argv.slice(1), ["share", DISK, REGION, SHARED.cwd, "restart"]);
+	made(await run(fresh));
+	assert.equal(commands().at(-1).params.cwd, "/workspace/agents/a1");
+	await fresh.close();
+	made(await provider.release(ref, "delete"));
+	assert.deepEqual(sharedReleaseSteps(vendor), ["checkin end", "stop", "delete"]);
+	assert.equal(vendor.machineOf(ref.id).box.mounted, undefined);
+	assert.equal(vendor.records.get(ref.id).status, "deleted");
+});
+
+test("Archil lets the shared disk go before pause and commands after wake are stale until remount", async () => {
+	const { vendor, provider } = await setup({ sharedMount: true }, QUIET);
+	const ref = made(await create(provider, sharedSpec()));
+	await made(await provider.connect(ref)).close();
+	made(await provider.release(ref, "stop"));
+	assert.deepEqual(sharedReleaseSteps(vendor), ["checkin end", "pause"]);
+	assert.equal(vendor.machineOf(ref.id).box.mounted, undefined);
+	assert.equal(vendor.records.get(ref.id).status, "paused");
+	assert.equal((await provider.attach({ id: ref.id })).error.code, "stale");
+	assert.deepEqual(vendor.named("resume"), [["resume", ref.id]]);
+	const conn = made(await provider.connect(ref));
+	const run = () => conn.client.call("exec.run", { argv: ["pwd"] });
+	assert.equal((await run()).error.code, "stale");
+	assert.equal(vendor.fake.requests.some(r => r.params.argv?.[0] === "pwd"), false);
+	await remount(provider, ref);
+	made(await run());
+	await conn.close();
+	made(await provider.release(ref, "delete"));
+});
+
+test("Archil stays awake with the shared disk and its deadline when checkin refuses a running command", async () => {
+	const started = Promise.withResolvers();
+	const finish = Promise.withResolvers();
+	let busy = false;
+	const { vendor, provider } = await setup({ sharedMount: true }, { host: {
+		...QUIET.host,
+		onStep(method) {
+			if (busy && method === "exec.run") {
+				started.resolve();
+				return finish.promise;
+			}
+		},
+		archil: { checkin: () => busy ? { exitCode: 4, output: "busy" } : { exitCode: 0, output: "" } },
+	} });
+	const ref = made(await create(provider, sharedSpec()));
+	const machine = vendor.machineOf(ref.id);
+	const deadline = machine.init.deadline;
+	const conn = made(await provider.connect(ref));
+	busy = true;
+	const command = conn.client.call("exec.run", { argv: ["pwd"] });
+	await Promise.race([started.promise, command.then(() => assert.fail("command ended before checkin"))]);
+	const refused = await provider.release(ref, "stop");
+	assert.match(refused.error.message, /busy/);
+	assert.deepEqual(sharedReleaseSteps(vendor), ["checkin end"]);
+	assert.equal(vendor.records.get(ref.id).status, "running");
+	assert.equal(machine.init.deadline, deadline);
+	assert.equal(machine.box.mounted.disk, DISK);
+	busy = false;
+	finish.resolve();
+	made(await command);
+	await conn.close();
+	made(await provider.release(ref, "delete"));
+});
+
 test("a run's park: release stop pauses an Archil sandbox, its processes and mount kept; attach resumes it and reads it back running with its mount; capabilities say it parks by pause", async () => {
 	const { vendor, provider } = await setup({}, QUIET);
 	assert.equal(provider.capabilities().parks, "pause", "the provider says a stop parks by pause");
@@ -1002,6 +1188,32 @@ test("Archil's states read as the adapter's: pending starting, paused and stoppe
 	assert.equal(await provider.host.get(id, CTX), undefined);
 });
 
+const DISK_SETTINGS = {
+	COMPUTER_ARCHIL_DISK: DISK, COMPUTER_ARCHIL_REGION: REGION, COMPUTER_ARCHIL_TOKEN: TOKEN,
+	COMPUTER_ARCHIL_API_KEY: KEY, COMPUTER_ARCHIL_S3_URL: "https://s3.us-east-1.aws.example.archil.com",
+};
+
+test("the conformance CLI runs the shared disk case in the mount group for --provider archil", async () => {
+	const { main } = await import("../dist/conformance/cli.js");
+	const vendor = fakeArchil(QUIET);
+	test.after(() => vendor.cleanup());
+	const objects = fakeObjects();
+	const providerOptions = {
+		env: { ...DISK_SETTINGS, AGENTRUN_COMPUTER_LIVE_ARCHIL: "1" }, Archil: vendor.Archil,
+		archil: { objects }, daemonPath: DAEMON_PATH, timeouts: TIMEOUTS,
+	};
+	let text = "";
+	const stdout = { write: (chunk, done) => ((text += chunk), done?.(), true) };
+	const code = await main(["--provider", "archil", "--only", "mount.archil-shared", "--json"], { stdout, providerOptions });
+	assert.equal(code, 3, "a mount case alone is a partial run");
+	const report = JSON.parse(text);
+	assert.deepEqual(report.results.map(({ id, group, status }) => [id, group, status]), [["mount.archil-shared", "mount", "pass"]]);
+	assert.equal(vendor.fake.requests.some(r => r.method === "exec.run" && r.params.cwd === "/workspace/agents/conformance-shared"), true);
+	assert.deepEqual(vendor.fake.rootRuns.at(-1).argv.slice(1), ["checkin", "end"]);
+	assert.equal(objects.objects.size, 0);
+	noToken(report, "the report");
+});
+
 test("the conformance module reads COMPUTER_ARCHIL_* alone after its live switch, and mountFor(\"archil\") gives a fresh run folder on the disk COMPUTER_ARCHIL_* name, with the token, as E2B's module does", async () => {
 	const module = await sandboxModule();
 	const { ENV, settingsFromEnv, createProvider, createHost, mountFor, cases } = module;
@@ -1015,7 +1227,7 @@ test("the conformance module reads COMPUTER_ARCHIL_* alone after its live switch
 	assert.equal((await createProvider({ env: { ...env, [ENV.live]: "1" }, Archil: vendor.Archil })).capabilities().maxLifetimeMs, 30 * 60_000);
 	assert.equal((await createHost({ env, Archil: vendor.Archil })).descriptor.id, "archil");
 	// The mount's settings are the shared ones (conformance/archil.ts ARCHIL_ENV), the key and region among them.
-	const settings = { COMPUTER_ARCHIL_DISK: DISK, COMPUTER_ARCHIL_REGION: REGION, COMPUTER_ARCHIL_TOKEN: TOKEN, COMPUTER_ARCHIL_API_KEY: KEY, COMPUTER_ARCHIL_S3_URL: "https://s3.green.us-east-1.aws.prod.archil.com" };
+	const settings = DISK_SETTINGS;
 	assert.equal(await mountFor("bind", { env: { ...settings, [ENV.live]: "1" } }), undefined);
 	assert.equal(await mountFor("disk", { env: { ...settings, [ENV.live]: "1" } }), undefined, "no disk kind");
 	assert.equal(await mountFor("archil", { env: {} }), undefined, "nothing named: the Archil mount cases skip");
@@ -1031,7 +1243,7 @@ test("the conformance module reads COMPUTER_ARCHIL_* alone after its live switch
 	await folder.close();
 	assert.equal(objects.objects.size, 0);
 	noToken(objects.calls, "the object API's calls");
-	assert.deepEqual(cases.map(({ id }) => id), ["archil.pause-resume", "archil.leftovers"]);
+	assert.deepEqual(cases.map(({ id }) => id), ["archil.pause-resume", "archil.leftovers", "mount.archil-shared"]);
 	vendor.cleanup();
 });
 
@@ -1055,11 +1267,12 @@ async function casesOf(ids) {
 
 test("on the fake, the module's own cases, the provider group's Core cases, persistence and the undeclared kinds' case pass, and nothing is left", async () => {
 	const { conformanceCases, runConformance } = await import("../dist/conformance/index.js");
-	const { cases } = await sandboxModule();
-	const { vendor, provider } = await setup();
+	const { cases, mountFor } = await sandboxModule();
+	const { vendor, provider } = await setup({ sharedMount: true }, QUIET);
+	const options = { env: { ...DISK_SETTINGS, AGENTRUN_COMPUTER_LIVE_ARCHIL: "1" }, archil: { objects: fakeObjects() } };
 	const core = conformanceCases.filter((one) => one.group === "provider" && one.level === "core" && one.id !== "provider.deadline");
 	const more = await casesOf(["mount.undeclared-kind", "provider.persistence"]);
-	const report = await runConformance(provider, { image: IMAGE, cases: [...core, ...more, ...cases], caseTimeoutMs: 20_000, cleanupTimeoutMs: 5_000 });
+	const report = await runConformance(provider, { image: IMAGE, cases: [...core, ...more, ...cases], mountFor: kind => mountFor(kind, options), caseTimeoutMs: 20_000, cleanupTimeoutMs: 5_000 });
 	assert.deepEqual(
 		report.results.filter(({ status }) => status !== "pass").map(({ id, status, reason }) => `${id} ${status}: ${reason}`),
 		[],

@@ -376,9 +376,11 @@ const withMargin = (tokens: number, items: number, opaque: number): number => Ma
 export interface SealedAnswer { readonly outputTokens: number }
 
 /** What one local count says of the reasoning items with `encrypted_content` its body carried: how many there were
- *  (`sealed`), how many of them it counted at their answer's output (`matched`), and how many tokens lower than at their
- *  bytes the count is for it (`matchedLess`). */
-export interface SealedTally { sealed?: number; matched?: number; matchedLess?: number }
+ *  (`sealed`), and how many of them it counted at their answer's output (`matched`). */
+export interface SealedTally { sealed?: number; matched?: number }
+
+/** One recorded answer's sealed reasoning: the hashes of its items (`sealedMemory`) and the output it was billed for. */
+export interface RecordedSealed { readonly hashes: readonly string[]; readonly outputTokens: number }
 
 /** The most sealed items remembered: past it the oldest is let go, and counts at its bytes again. */
 const SEALED_KEPT = 4_096;
@@ -392,7 +394,7 @@ const SEALED_KEPT = 4_096;
  * (https://developers.openai.com/api/docs/guides/reasoning), and a reasoning item seals that reasoning. That what is
  * billed for carrying it back is no more than those tokens is taken from this: OpenAI's documentation states no figure
  * for it. Only a `reasoning` item is counted so: a compaction item carries earlier state too, which no one answer's
- * output covers. An item not remembered (another process made it, its answer reported no usage, its content changed)
+ * output covers. An item not remembered (its answer is on no record, its answer reported no usage, its content changed)
  * counts at its bytes.
  */
 export function sealedMemory() {
@@ -468,14 +470,9 @@ export async function responsesLocalInputTokens(body: Record<string, unknown>, s
   // Messages tool_result's blocks), each tool and the instructions.
   const outputParts = list(body.input).reduce<number>((sum, item) => sum + (plain(item) && item.type === "function_call_output" ? list(item.output).filter(plain).length : 0), 0);
   const items = list(body.input).length + outputParts + list(body.tools).length + (typeof body.instructions === "string" && body.instructions !== "" ? 1 : 0);
-  let less = 0;
-  for (const [answer, bytes] of answers) {
-    opaque += Math.min(answer.outputTokens, bytes);
-    less += Math.max(0, bytes - answer.outputTokens);
-  }
+  for (const [answer, bytes] of answers) opaque += Math.min(answer.outputTokens, bytes);
   tally.sealed = sealed;
   tally.matched = carried.size;
-  tally.matchedLess = less;
   return withMargin(await o200kTokens(text), items, opaque);
 }
 
@@ -530,6 +527,8 @@ export interface BilledRequest {
   /** The body as its client sent it, where the host placed a note in it (the cap's wrap-up): what a later request of the
    *  client's carries, never the note. Absent: `body` is the client's own. */
   readonly clientBody?: Record<string, unknown>;
+  /** The most input the request was admitted at. */
+  readonly atMost?: number;
 }
 
 /** How long after an earlier request's answer a later one is expected to read what it left in its provider's cache: 4
@@ -583,8 +582,9 @@ const readOf = (name: string | undefined, value: unknown): string => {
  *  `withoutPrompt` and `noted`. */
 export type InputMark = { readonly items: number; readonly hash: string; readonly withoutPrompt?: string; readonly noted?: boolean };
 
-/** An answered request as the session's records say it: its mark, and the input its provider billed for it. */
-export interface RecordedRequest { readonly mark: InputMark; readonly inputTokens: number }
+/** An answered request as the session's records say it: its mark, the input its provider billed for it, how much of that
+ *  input it read from and wrote to its cache (`cached`), and when it was booked (`at`, in ms since the epoch). */
+export interface RecordedRequest { readonly mark: InputMark; readonly inputTokens: number; readonly cached?: number; readonly at?: number; /** The most input it was admitted at. */ readonly atMost?: number }
 
 /** A recorded answer's bound on a request that carries its input whole under another system prompt: at most `atMost`
  *  input tokens, none of them to be taken as cached (the prompt is at the very start of what a provider caches). */
@@ -626,12 +626,17 @@ function sharedReasoningBytes(api: "messages" | "responses", items: unknown[], s
   return bytes;
 }
 
+/** What the shared items of an earlier request bill in a later one, that went with a note: its bill and all the shared
+ *  reasoning (`reasoning`), never more than it was admitted at (`atMost`), which holds every item it carried. */
+const sharedAfterNote = (inputTokens: number, reasoning: number, atMost: number | undefined): number =>
+  tokens(atMost) && atMost >= inputTokens ? Math.min(inputTokens + reasoning, atMost) : inputTokens + reasoning;
+
 /** The bound an earlier request's record gives on one that carries its first `mark.items` items: `inputTokens`, what the
  *  items it adds can be billed (`added`), and its shared thinking. Under the same fields, a number. Under another system
  *  prompt (`prompt`) and the same fields otherwise, all of the new prompt's bytes as well: the old one is in the bill, so
  *  the figure is never too few. The shared thinking is then counted at full bytes, as after a note. */
 function afterMark(
-  api: "messages" | "responses", { mark, inputTokens }: RecordedRequest, now: InputMark | undefined, prompt: unknown, items: unknown[],
+  api: "messages" | "responses", { mark, inputTokens, atMost }: RecordedRequest, now: InputMark | undefined, prompt: unknown, items: unknown[],
   added: (added: readonly unknown[]) => number | undefined,
 ): number | PromptChangedBound | undefined {
   if (!tokens(inputTokens) || !now) return undefined;
@@ -639,8 +644,10 @@ function afterMark(
   if (!same && (mark.withoutPrompt === undefined || now.withoutPrompt !== mark.withoutPrompt)) return undefined;
   const more = added(items.slice(mark.items));
   if (more === undefined) return undefined;
-  const bound = inputTokens + sharedReasoningBytes(api, items, mark.items, same ? mark.noted : true) + more;
-  if (same) return bound;
+  const reasoning = sharedReasoningBytes(api, items, mark.items, same ? mark.noted : true);
+  // A record that doesn't say a note went keeps all of the reasoning.
+  if (same) return sharedAfterNote(inputTokens, reasoning, mark.noted === true ? atMost : undefined) + more;
+  const bound = inputTokens + reasoning + more;
   return { atMost: bound + (prompt === undefined ? 0 : Buffer.byteLength(JSON.stringify(prompt), "utf8")), promptChanged: true };
 }
 
@@ -687,7 +694,7 @@ export function messagesInputAfter(earlier: BilledRequest, body: Record<string, 
   const messages = list(body.messages);
   if (plain(earlier.clientBody)) shared = Math.max(shared, messagesShared(earlier.clientBody, body) ?? 0);
   const added = messagesAdded(messages.slice(shared), body.model);
-  return added === undefined ? undefined : earlier.inputTokens + sharedReasoningBytes("messages", messages, shared, plain(earlier.clientBody)) + added;
+  return added === undefined ? undefined : sharedAfterNote(earlier.inputTokens, sharedReasoningBytes("messages", messages, shared, plain(earlier.clientBody)), earlier.atMost) + added;
 }
 
 /** How many of `before`'s messages `after` carries unchanged from its first, as the model reads them (`readOf`): undefined
@@ -765,6 +772,13 @@ export function responsesCachedAfter(earlier: BilledRequest, body: Record<string
   return Math.floor(prefix / OPENAI_CACHE_STEP_TOKENS) * OPENAI_CACHE_STEP_TOKENS;
 }
 
+/** `responsesCachedAfter` for a process that knows the earlier request by its record alone: its whole input, in OpenAI's
+ *  steps. Where it carried the host's note, whose size its record has not, what it read. */
+export function responsesCachedAfterRecord({ mark, inputTokens, cached }: RecordedRequest): number | undefined {
+  if (mark.noted) return cached;
+  return inputTokens < OPENAI_CACHE_LEAST_TOKENS ? undefined : Math.floor(inputTokens / OPENAI_CACHE_STEP_TOKENS) * OPENAI_CACHE_STEP_TOKENS;
+}
+
 /**
  * Of a Responses `body`'s input, the tokens its provider is expected to read from its cache after `earlier`, the session's
  * last request on the same model that the provider billed: what `earlier`'s answer reported read from and written to the
@@ -823,7 +837,7 @@ export function responsesInputAfter(earlier: BilledRequest, body: Record<string,
   const most = responsesAdded(added, body.model);
   if (most === undefined) return undefined;
   const input = list(body.input);
-  return earlier.inputTokens + sharedReasoningBytes("responses", input, input.length - added.length, plain(earlier.clientBody)) + most;
+  return sharedAfterNote(earlier.inputTokens, sharedReasoningBytes("responses", input, input.length - added.length, plain(earlier.clientBody)), earlier.atMost) + most;
 }
 
 /** The most input the items `added` can be billed for: their bytes, each image at the most it is billed as in place of its

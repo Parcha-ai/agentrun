@@ -15,6 +15,7 @@ import { join } from "node:path";
 import { scratch, serve, startRun, withEnv } from "./support.mjs";
 
 const { attemptBody, attemptId, EXEC_KEEP_MS, HELD_CAP_WORDS, heldComputersRoute, KEY_SPACE, runOverIn, SIZE_FILE, sizeEnv, WALK } = await import("../dist/computers-held.js");
+const { heldSizeEnv } = await import("../dist/computer-size.js");
 const { uuidv7Ms } = await import("../dist/ids.js");
 const { fauxComputers } = await import("../dist/faux-computers.js");
 const { ApiError } = await import("../dist/errors.js");
@@ -770,7 +771,7 @@ test("a start that asks no size, on a provider whose catalog says the size it gi
     const got = await routes.route("startHeldComputer", { body: { kind: "sandbox", provider } });
     assert.deepEqual([got.status, got.body.provider, got.body.size, got.body.size_file], [201, provider, size, SIZE_FILE], `${provider}: ${JSON.stringify(got.body)}`);
     assert.deepEqual(routes.computerCalls.map((one) => [one.method, one.params.path, JSON.parse(Buffer.from(one.params.data, "base64").toString())]), [["files.write", SIZE_FILE, size]], `${provider}: its default size, written once`);
-    assert.deepEqual(sizeEnv(got.body.size), { AGENTRUN_CPUS: String(size.cpus), AGENTRUN_MEMORY_MB: String(size.memory_gb * 1024), AGENTRUN_SIZE: "default" }, `${provider}: its commands' env follows it`);
+    assert.deepEqual(sizeEnv(got.body.size), { AGENTRUN_CPUS: String(size.cpus), AGENTRUN_MEMORY_MB: String(size.memory_gb * 1024), AGENTRUN_SIZE: "default", OMP_NUM_THREADS: String(size.cpus) }, `${provider}: its commands' env follows it`);
     const read = (await routes.route("getHeldComputer", { id: got.body.id })).body;
     assert.deepEqual([read.size, read.size_file], [size, SIZE_FILE], `${provider}: its read says it too`);
   }
@@ -870,11 +871,15 @@ test("the sweep's runOver reads the store's own state: ended, stopped (a cancel'
   assert.deepEqual(read, { e: true, s: true, f: true, q: false, r: false, p: false, none: undefined });
 });
 
-test("a held computer's size as its commands' env (sizeEnv): AGENTRUN_CPUS, AGENTRUN_MEMORY_MB (memory_gb in MiB, rounded up), AGENTRUN_DISK_GB and AGENTRUN_SIZE where the size says each; none for no size", () => {
-  assert.deepEqual(sizeEnv({ via: "configuration", name: "daytona-medium", cpus: 2, memory_gb: 4, disk_gb: 8 }), { AGENTRUN_CPUS: "2", AGENTRUN_MEMORY_MB: "4096", AGENTRUN_DISK_GB: "8", AGENTRUN_SIZE: "daytona-medium" });
-  assert.deepEqual(sizeEnv({ via: "range", cpus: 0.5, memory_gb: 0.3 }), { AGENTRUN_CPUS: "0.5", AGENTRUN_MEMORY_MB: "308" });
-  assert.deepEqual(sizeEnv({ via: "range", cpus: 8 }), { AGENTRUN_CPUS: "8" });
+test("a held computer's size as its commands' env (sizeEnv): AGENTRUN_CPUS, AGENTRUN_MEMORY_MB (memory_gb in MiB, rounded up), AGENTRUN_DISK_GB, AGENTRUN_SIZE and OMP_NUM_THREADS (the whole CPUs, at least 1) where the size says each; none for no size", () => {
+  assert.deepEqual(sizeEnv({ via: "configuration", name: "daytona-medium", cpus: 2, memory_gb: 4, disk_gb: 8 }), { AGENTRUN_CPUS: "2", AGENTRUN_MEMORY_MB: "4096", AGENTRUN_DISK_GB: "8", AGENTRUN_SIZE: "daytona-medium", OMP_NUM_THREADS: "2" });
+  assert.deepEqual(sizeEnv({ via: "range", cpus: 0.5, memory_gb: 0.3 }), { AGENTRUN_CPUS: "0.5", AGENTRUN_MEMORY_MB: "308", OMP_NUM_THREADS: "1" });
+  assert.equal(sizeEnv({ via: "range", cpus: 2.5 }).OMP_NUM_THREADS, "2");
+  assert.deepEqual(sizeEnv({ via: "range", cpus: 8 }), { AGENTRUN_CPUS: "8", OMP_NUM_THREADS: "8" });
   assert.deepEqual(sizeEnv(null), {});
+  // An image spec that sets its own thread count keeps it.
+  assert.deepEqual(heldSizeEnv({ cpus: 8 }, { from: "i", env: { OMP_NUM_THREADS: "1" } }), { AGENTRUN_CPUS: "8" });
+  assert.deepEqual(heldSizeEnv({ cpus: 8 }, "i"), { AGENTRUN_CPUS: "8", OMP_NUM_THREADS: "8" });
 });
 
 test("a command's kept end goes once its keep is over (EXEC_KEEP_MS, a test's timing.execKeepMs); one with no end kept stays while its computer is held and goes once its run has ended", async () => {

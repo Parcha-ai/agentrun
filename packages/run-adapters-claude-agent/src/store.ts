@@ -169,6 +169,8 @@ export class JournalSessionStore {
   private readonly loaded = new Map<string, TranscriptLine[]>();
   private readonly calls = new Set<string>();
   private readonly users = new Set<string>();
+  /** Those of `users` the CLI took into a running turn. */
+  private readonly intoTurn = new Set<string>();
   private readonly userWaiters = new Map<string, (() => void)[]>();
   private readonly waiters = new Map<string, (() => void)[]>();
   private readonly results = new Set<string>();
@@ -246,6 +248,11 @@ export class JournalSessionStore {
   whenUser(uuid: string): Promise<void> {
     if (this.users.has(uuid)) return Promise.resolve();
     return new Promise<void>((resolve) => this.userWaiters.set(uuid, [...(this.userWaiters.get(uuid) ?? []), resolve]));
+  }
+
+  /** Whether the CLI took the message of this `uuid` into a running turn: the request it makes next holds it. */
+  tookIntoTurn(uuid: string): boolean {
+    return this.intoTurn.has(uuid);
   }
 
   /** Whether a transcript holds the CLI's word that this run of a sub-agent ended (its answer, handed to who started it). */
@@ -353,7 +360,27 @@ export class JournalSessionStore {
 
   async load(key: SessionKey): Promise<TranscriptLine[] | null> {
     const entries = this.loaded.get(streamOf(key));
-    return entries?.length ? entries : null;
+    if (!entries?.length) return null;
+    if (key.subpath) return entries;
+    // The CLI renders queued commands after the next prompt. When the request that would have read
+    // them failed (including a turn limit), restore those words as user lines in their original positions.
+    // Keep the journal and its source ids intact for placement, attachment and recovery.
+    let restored: TranscriptLine[] | undefined;
+    for (let i = 0; i < entries.length; i++) {
+      const end = entries[i]!;
+      if (end.type !== 'assistant' || end.isApiErrorMessage !== true || end.isSidechain) continue;
+      for (let j = i - 1; j >= 0; j--) {
+        const { attachment, ...line } = entries[j]!;
+        if (line.type === 'user' || line.type === 'assistant') break;
+        // CLI notes can separate the queued messages from the error. Leave them in place and keep looking.
+        if (line.type !== 'attachment' || line.isMeta || line.isSidechain) continue;
+        const queued = attachment as { type?: unknown; source_uuid?: unknown; prompt?: unknown; isMeta?: unknown; origin?: unknown } | undefined;
+        if (queued?.type !== 'queued_command' || queued.isMeta || queued.origin || typeof queued.source_uuid !== 'string') continue;
+        if (typeof queued.prompt !== 'string' && !Array.isArray(queued.prompt)) continue;
+        (restored ??= entries.slice())[j] = { ...line, type: 'user', message: { role: 'user', content: queued.prompt } };
+      }
+    }
+    return restored ?? entries;
   }
 
   async listSubkeys(_key: { projectKey: string; sessionId: string }): Promise<string[]> {
@@ -426,7 +453,10 @@ export class JournalSessionStore {
     const attachment = entry.type === 'attachment' ? (entry.attachment as { type?: unknown; source_uuid?: unknown; origin?: unknown } | undefined) : undefined;
     const run = ((entry.type === 'user' ? entry.origin : attachment?.origin) as { runId?: unknown } | undefined)?.runId;
     if (typeof run === 'string') this.notifications.add(run);
-    if (attachment?.type === 'queued_command' && typeof attachment.source_uuid === 'string') this.user(attachment.source_uuid);
+    if (attachment?.type === 'queued_command' && typeof attachment.source_uuid === 'string') {
+      this.intoTurn.add(attachment.source_uuid);
+      this.user(attachment.source_uuid);
+    }
     for (const id of toolUseIds(entry)) {
       this.calls.add(id);
       for (const w of this.waiters.get(id) ?? []) w();

@@ -264,7 +264,11 @@ for (const model of [CODE, CLASSIC]) test(`${model}: a turn does not wait for a 
 for (const model of [CODE, CLASSIC]) test(`${model}: a sub-agent that has begun may be slow, in its request and in its call, past the time it had to begin`, { skip, timeout: 60_000 }, async (t) => {
   const slow = () => new Promise((r) => setTimeout(r, 2_500));
   const w = world(t, model, async (who, k) => {
-    if (who === ROOT) return k === 0 ? [spawn('child_a')] : [words(`main ${k}`)];
+    // The main thread rests only once the sub-agent has asked its model: the time to begin is not what this row is about.
+    if (who === ROOT) {
+      if (k === 1) await until(() => children(w).length === 1);
+      return k === 0 ? [spawn('child_a')] : [words(`main ${k}`)];
+    }
     if (k > 0) return [words('answer')];
     await slow();
     return [lookupBy(model, 'x')];
@@ -642,4 +646,22 @@ for (const model of [CODE, CLASSIC]) test(`${model}: work given again whose turn
   assert.ok(!w.asked.slice(asked).includes(id));
   assert.equal(children(w).length, 2, 'nothing of it runs again by itself');
   await c.close();
+});
+
+test('a sub-agent\'s file is read no more once the last lines of its thread are kept', async () => {
+  const written = [];
+  const lines = ['{"ordinal":1,"type":"event_msg"}'];
+  const machine = { signal: new AbortController().signal };
+  const children = new Children({ main: async () => {}, machine, journal: { append: (_stream, line) => void written.push(line) } });
+  const child = { record: { threadId: 'one', agentPath: '/root/one' }, lines: [], logged: new Set(), entry: { wrote() {} }, tail: { sync: async () => {}, read: () => lines.splice(0), close() {} } };
+  children.known.set('one', child);
+  await children.syncAll();
+  // A read that has begun, and one after it.
+  const begun = children.syncAll();
+  children.close();
+  lines.push('{"ordinal":2,"type":"event_msg"}');
+  await begun;
+  await children.syncAll();
+  children.mirror();
+  assert.deepEqual(written, ['{"ordinal":1,"type":"event_msg"}']);
 });

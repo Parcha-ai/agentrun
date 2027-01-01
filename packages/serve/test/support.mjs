@@ -729,6 +729,8 @@ function read({ status, headers, text }) {
 }
 
 export function client(baseUrl, token, { owner = false } = {}) {
+  // Host amounts are write-only. Remember what this client sent so the pause check can compare like units.
+  const hostCaps = new Map();
   return api;
   /** `raiseCheck: false`: no raise guard read after this request (raisedReadsQueued), for a test whose server goes away
    *  once the raise is answered. */
@@ -742,7 +744,16 @@ export function client(baseUrl, token, { owner = false } = {}) {
         : { ...(token ? { authorization: `Bearer ${token}` } : {}), ...(body === undefined ? {} : { "content-type": "application/json" }), ...headers },
       ...(body === undefined ? {} : { body: JSON.stringify(body) }),
     }));
-    budgetSaysItsLeast(answer.body, `${method} ${path}`);
+    const id = answer.body?.run_id ?? /^\/runs\/([^/]+)/.exec(path)?.[1];
+    if (id && answer.status < 300 && (method === "POST" || method === "PATCH")) {
+      const previous = hostCaps.get(id);
+      if (body?.host_cap) {
+        hostCaps.set(id, { usd: body.host_cap.usd, rate: Math.max(previous?.rate ?? 1, body.host_cap.rate) });
+      } else if (previous && previous.usd !== "none" && typeof body?.max_cost_usd === "number") {
+        previous.lowered = path.endsWith("/messages") ? body.max_cost_usd * previous.rate : undefined;
+      }
+    }
+    budgetSaysItsLeast(answer.body, `${method} ${path}`, hostCaps);
     if (raiseCheck && method === "PATCH" && answer.status === 200 && answer.body?.resumed === true) await raisedReadsQueued(baseUrl, token, path);
     return answer;
   };
@@ -795,15 +806,24 @@ async function ownerSessionOf(baseUrl, token) {
   return session;
 }
 
-/** A guard on every pause a test reads: a run paused at its cap that serves its figures serves `least_cap_usd` with them,
- *  the very cap its words name ("Raise the cap to at least $X", runs.ts budgetPending), so the figure and the sentence are
- *  never apart. A pause serves its figures whole or not at all (no refusal mark: none). */
-function budgetSaysItsLeast(body, where) {
-  const pendings = [body?.pending, ...(Array.isArray(body?.runs) ? body.runs.map((run) => run?.pending) : [])];
-  for (const pending of pendings) {
+/** Every pause with figures carries the server minimum. Check the sentence against that figure in its own units. */
+function budgetSaysItsLeast(body, where, hostCaps) {
+  for (const run of [body, ...(Array.isArray(body?.runs) ? body.runs : [])]) {
+    const pending = run?.pending;
     if (pending?.kind !== "budget" || pending.spent_usd === undefined) continue;
-    const named = Number(/Raise the cap to at least \$(\d+\.\d\d)\b/.exec(pending.said ?? "")?.[1]);
-    assert.equal(pending.least_cap_usd, named, `${where}: least_cap_usd is the cap its words name: ${JSON.stringify(pending)}`);
+    const host = hostCaps.get(run.run_id ?? run.id);
+    const least = pending.least_cap_usd;
+    const turn = pending.limit === "turn";
+    assert.ok(Number.isFinite(least) && least > (turn ? 0 : pending.cap_usd), `${where}: missing or insufficient minimum`);
+    const expected = host ? Math.ceil(least * host.rate * 100 - 1e-10) / 100 : least;
+    if (!turn && host && (host.usd === "none" || expected <= Math.min(host.usd, host.lowered ?? Infinity))) {
+      assert.equal(pending.said, "Not sent: the next step doesn't fit what this run may still spend.");
+      continue;
+    }
+    // A pause at a turn's figure names the least figure for a turn, which a message carries: no raise lifts that one.
+    const words = turn ? /a figure for its turn of at least \$(\d+\.\d\d)\b/ : /Raise the cap to at least \$(\d+\.\d\d)\b/;
+    const named = Number(words.exec(pending.said ?? "")?.[1]);
+    assert.equal(named, expected, `${where}: least_cap_usd and the quoted minimum disagree: ${JSON.stringify(pending)}`);
   }
 }
 
@@ -1049,9 +1069,9 @@ export async function claimsAfterRow(store, runId, rowId, before, beats, polls =
 }
 
 /** Apply timeline pages from `after` the way a client must (drop, then upsert), until the run's status is in `until`: an end
- *  once its page is final, any other status on the first page that leaves no change behind it. `done(rows, page)`: and
- *  until the rows so far say what the case waits on (a run that is not final, such as one paused, may say its status
- *  before every row behind it is written); it reads on, on the same long poll, until they do. */
+ *  once its page is final, any other status on the first page that leaves no change behind it. `done(rows, page)`
+ *  may be async. Keep reading until it returns true, since the status can arrive before the rows or other state
+ *  the case waits for. */
 export async function follow(api, runId, until, { after = 0, deadlineMs = 30_000, done = () => true } = {}) {
   const view = new Map();
   const pages = [];
@@ -1070,10 +1090,11 @@ export async function follow(api, runId, until, { after = 0, deadlineMs = 30_000
     for (const id of page.drop) view.delete(id);
     for (const row of page.rows) view.set(row.id, row);
     after = page.next_after;
-    // A page's status and its rows are read together, so a page with no more to come has every row up to that status. A
-    // second, empty page to confirm it would only return when its long poll runs out.
+    // A page's status and its rows are read together, so a page with no more to come has every row up to that status.
     const settled = ["completed", "failed", "cancelled"].includes(page.status) ? page.final : !page.has_more;
-    if (until.includes(page.status) && settled && done(rowsNow(), page)) break;
+    if (until.includes(page.status) && settled && await done(rowsNow(), page)) break;
+    // A final page answers immediately even with wait_ms. Pause before polling it again.
+    if (page.final) await delay(Math.min(50, Math.max(0, end - Date.now())));
     assert.ok(Date.now() < end, `the run did not reach ${until.join("|")}${until.includes(page.status) && settled ? " with the rows the case waits on" : ""}: last ${page.status}/${page.state}`);
   }
   return { rows: rowsNow(), pages, after, last: pages.at(-1) };
@@ -1083,7 +1104,7 @@ export async function follow(api, runId, until, { after = 0, deadlineMs = 30_000
  *  `asked` lists every request's method and path, `bodies` each POST's JSON body, `models` the model each asked for,
  *  `authorizations` each POST's authorization header.
  *  `incomplete`: each answer stops at its length instead (response.incomplete, max_output_tokens: pi's stopReason "length"). */
-export async function responsesEndpoint(t, text, tokens, { incomplete = false, replies = [] } = {}) {
+export async function responsesEndpoint(t, text, tokens, { incomplete = false, replies = [], wait } = {}) {
   const asked = [];
   const bodies = [];
   const models = [];
@@ -1094,9 +1115,10 @@ export async function responsesEndpoint(t, text, tokens, { incomplete = false, r
     if (req.method === "POST") authorizations.push(req.headers.authorization ?? null);
     const chunks = [];
     req.on("data", (chunk) => chunks.push(chunk));
-    req.on("end", () => {
+    req.on("end", async () => {
       if (req.method === "POST") bodies.push(JSON.parse(Buffer.concat(chunks).toString("utf8") || "null"));
       if (req.method === "POST") models.push(bodies.at(-1)?.model);
+      if (wait && req.method === "POST") await wait(bodies.length);
       // `replies` answers the requests in turn ({ text, incomplete } each); past them, `text` and `incomplete` answer. An
       // `incomplete` that is a string is the provider's reason (content_filter); true, the output limit's.
       const { text: said = text, incomplete: cut = incomplete } = replies[bodies.length - 1] ?? {};

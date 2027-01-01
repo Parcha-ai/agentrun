@@ -14,12 +14,14 @@
 // the answer. A lost claim or a shutdown seals the journal and ends the loop interrupted, writing nothing more, so the
 // next claim resumes where the journal stands.
 import type { Context } from "@earendil-works/chord/context";
-import { RUNNER_RECORDS, type SessionRecord } from "@parcha/agentrun-kernel";
+import { RUNNER_RECORDS, type CapCut, type SessionRecord } from "@parcha/agentrun-kernel";
 import { type CommitResult, type ConversationId, type EntryRecord, ROOT_CONVERSATION_ID, type StorageWrite } from "@earendil-works/pi-durable";
 import type { KernelHooks, ToolCall } from "./conformance/subject.js";
 import { type CallStartData, type ChildData, KINDS, type TurnRecordData } from "./journal-kinds.js";
 import { type Command, cutAtLimit, cutByCap, type HeldState, type Journal, type LoopDeps } from "./loop-contract.js";
 import { PI_STOP } from "./pi-stop.js";
+import { CLIENT_GONE, INTERRUPTED_TEXT } from "@parcha/agentrun-kernel/kernel";
+import { AGENT_STOPPED_BEFORE_ANSWER, STOPPED_BEFORE_FINISHED } from "../refusal-words.js";
 import type { Staged } from "../store/store.js";
 
 /** pi's own default restart limit (pi-durable 1.5.0 agent settings). */
@@ -192,11 +194,13 @@ export class Gate {
     return new Promise((landed, failed) => this.#pending.push({ match, expected, landed, failed }));
   }
 
-  /** Every later commit is refused with `error`; a pending expectation fails with it. */
+  /** Every later commit is refused with `error`; a pending expectation fails with it. One that takes a command is still
+   *  staged on its row if a through() lets that row in: a command is taken with its effect or not at all. */
   seal(error: Error): void {
     this.#sealed ??= error;
     seals.add(this.#sealed);
-    for (const pending of this.#pending.splice(0)) pending.failed(error);
+    for (const pending of this.#pending) pending.failed(error);
+    this.#pending = this.#pending.filter(({ expected }) => expected.take?.length);
   }
 
   /** `write`, its commits taken even once the gate is sealed, while `open` holds when each is made (always, by default):
@@ -266,6 +270,22 @@ export class Interrupted extends Error {
     this.kind = reason;
   }
 }
+/** A call's answer `text` as it is stored and read: where a person's stop or cancel (`reason`, the signal's that cut the
+ *  call) stands in it in the loop's words, said in plain ones; what the call had printed stays. Any other stop's call is
+ *  the next runner's, and its text is left as it is. */
+export function plainStop(text: string, reason: unknown): string {
+  return reason instanceof Interrupted && reason.kind === "command" ? text.replaceAll(reason.message, STOPPED_BEFORE_FINISHED) : text;
+}
+/** `text`, the answer of a call whose signal is `cut`, as it is stored and read: after a person's stop or cancel
+ *  (`reason`), plainStop's words. Where the call was cut because its agent's client went away (CLIENT_GONE): that stop's
+ *  words still, else, with the runner `closing`, the kernel's words for an outcome not known, as a call a change of runner
+ *  cut reads, else that the agent stopped. A call not cut keeps a text that holds the sentence (a file it read). */
+export async function plainCut(text: string, reason: unknown, cut: AbortSignal | undefined, closing: (() => Promise<boolean>) | undefined): Promise<string> {
+  const stopped = plainStop(text, reason);
+  if ((cut?.reason as Error | undefined)?.message !== CLIENT_GONE || !stopped.includes(CLIENT_GONE)) return stopped;
+  const byPerson = reason instanceof Interrupted && reason.kind === "command";
+  return stopped.replaceAll(CLIENT_GONE, byPerson ? STOPPED_BEFORE_FINISHED : (await closing?.()) ? INTERRUPTED_TEXT : AGENT_STOPPED_BEFORE_ANSWER);
+}
 /** The kernel's own fault between a call and its result: the Session restarts, the call before its result. */
 export class KernelFault extends Error {
   constructor(call: ToolCall, cause: unknown) {
@@ -294,12 +314,12 @@ export function heldStateOf(value: unknown): HeldState | undefined {
  *  answer's request was booked with among the root session's `records`, runner.ts afterRequest). Unfinished, so the
  *  run never reads ended. A cut answer the run went on from (a later turn answered after it) is not its last, and
  *  changes nothing. */
-export type AnswerCut = { readonly by: "limit"; readonly outputTokens?: number } | { readonly by: "cap"; readonly outputTokens?: number; readonly capCut: { readonly capUsd: number; readonly raiseToUsd: number } };
+export type AnswerCut = { readonly by: "limit"; readonly outputTokens?: number } | { readonly by: "cap"; readonly outputTokens?: number; readonly capCut: Readonly<CapCut> };
 export function cutOf(entries: readonly EntryRecord[], records: readonly SessionRecord[] = []): AnswerCut | undefined {
   // The newest model answer: pi's assistant entry, or a CLI record's model message (its turn_end's stop reason).
   const last = [...entries].reverse().find((entry) => entry.kind === "pi.assistant" || (entry.kind === KINDS.message && (entry.data as { role?: unknown } | undefined)?.role === "model"));
   if (last?.kind === KINDS.message) {
-    const said = last.data as { stopReason?: string; outputTokens?: number; capCut?: { capUsd?: unknown; raiseToUsd?: unknown } };
+    const said = last.data as { stopReason?: string; outputTokens?: number; capCut?: unknown };
     if (said.stopReason !== "length") return undefined;
     const tokens = said.outputTokens !== undefined ? { outputTokens: said.outputTokens } : {};
     // Cut at the output the run's cap limited it to: the cap's cut, named with the cap that lets it finish.
@@ -317,8 +337,8 @@ export function cutOf(entries: readonly EntryRecord[], records: readonly Session
 
 /** A cap cut from a record's `capCut`, the cap and the least cap that finishes the answer, when it is one. */
 function capCutOf(value: unknown, tokens: { outputTokens?: number }): AnswerCut | undefined {
-  const { capUsd, raiseToUsd } = (value ?? {}) as { capUsd?: unknown; raiseToUsd?: unknown };
-  return typeof capUsd === "number" && Number.isFinite(capUsd) && typeof raiseToUsd === "number" && Number.isFinite(raiseToUsd) ? { by: "cap", capCut: { capUsd, raiseToUsd }, ...tokens } : undefined;
+  const { capUsd, raiseToUsd, limit } = (value ?? {}) as Partial<CapCut>;
+  return typeof capUsd === "number" && Number.isFinite(capUsd) && typeof raiseToUsd === "number" && Number.isFinite(raiseToUsd) ? { by: "cap", capCut: { capUsd, raiseToUsd, ...(limit === "turn" ? { limit } : {}) }, ...tokens } : undefined;
 }
 
 /** The words a run cut so (cutOf) fails in: loop-contract's cutAtLimit, or cutByCap with the cap that lets it finish. */
@@ -335,8 +355,13 @@ export function cutLast(entries: readonly EntryRecord[]): string | undefined {
  *  contract's retry checks against the agent's output schema (adapter-loop.ts). */
 export function lastAnswerText(entries: readonly { kind: string; data?: unknown }[]): string {
   const last = [...entries].reverse().find((entry) => entry.kind === "pi.assistant" || (entry.kind === KINDS.message && (entry.data as { role?: unknown } | undefined)?.role === "model"));
-  if (last?.kind === KINDS.message) return String((last.data as { text?: unknown }).text ?? "");
-  const content = (last as { model?: { content?: unknown }[] } | undefined)?.model?.[0]?.content;
+  return last ? textOfMessage(last) : "";
+}
+
+/** A message entry's text: a CLI record's, or a pi one's text blocks, joined as the Timeline joins them. */
+function textOfMessage(entry: { kind: string; data?: unknown }): string {
+  if (entry.kind === KINDS.message) return String((entry.data as { text?: unknown }).text ?? "");
+  const content = (entry as { model?: { content?: unknown }[] }).model?.[0]?.content;
   if (typeof content === "string") return content;
   return Array.isArray(content) ? content.filter((block) => block?.type === "text" && typeof block.text === "string").map((block) => block.text as string).join("\n") : "";
 }
@@ -345,8 +370,18 @@ export function lastAnswerText(entries: readonly { kind: string; data?: unknown 
  *  nests calls, `<callId>/<key>`, or a workflow callback its learned_workflow call): the model made the call it is in. */
 const inAnother = (data: CallStartData | undefined): boolean => data?.parent !== undefined || data?.parentCallId !== undefined || String(data?.callId ?? "").includes("/");
 
+/** Whether person's message `entry` asks for words back: a CLI's own command (`/compact`) shows nothing by design. A path
+ *  (`/reports/may.md is ready`) is no command: a command's name ends at a space or with the message. */
+export const asksWords = (entry: { kind: string; data?: unknown }): boolean => !/^\s*\/[\w:-]+(?:\s|$)/.test(textOfMessage(entry));
+
+/** A person's message that joined a CLI's turn in flight: what the turn said before it is no answer to it. */
+export const joinedTurn = (entry: { kind: string; data?: unknown }): boolean => {
+  const data = entry.data as { role?: unknown; origin?: unknown } | undefined;
+  return entry.kind === KINDS.message && data?.role === "steer" && data.origin === undefined && asksWords(entry);
+};
+
 /** Whether the turn the run would end on ended of the model's own accord with no answer: nothing said after its last
- *  call. On pi, its newest assistant message stopped (stop reason "stop") with no text and no call: the model's last
+ *  call, or after the last message of a person's that joined it (joinedTurn). On pi, its newest assistant message stopped (stop reason "stop") with no text and no call: the model's last
  *  call, if it made one, had its result, and the model said nothing after it. On a CLI's record (`cli`), the same rule,
  *  one for every CLI harness: its newest turn (KINDS.turnStart), ended on the record (KINDS.turnEnd), has no model
  *  message with text after its last call's start (KINDS.callStart; a call that runs inside another, its start naming
@@ -372,7 +407,7 @@ export function saidNothing(entries: readonly EntryRecord[], cli: boolean): bool
     // A turn its model's output limit cut (its end keeps the cut) did not end of the model's own accord.
     if ((ended?.data as TurnRecordData | undefined)?.cut === "length") return false;
     const turn = entries.slice(opened + 1);
-    const called = turn.findLastIndex((entry) => entry.kind === KINDS.callStart && !inAnother(entry.data as CallStartData | undefined));
+    const called = turn.findLastIndex((entry) => joinedTurn(entry) || (entry.kind === KINDS.callStart && !inAnother(entry.data as CallStartData | undefined)));
     return !turn.slice(called + 1).some((entry) => {
       if (entry.kind !== KINDS.message) return false;
       const said = entry.data as { role?: unknown; text?: unknown; stopReason?: unknown } | undefined;

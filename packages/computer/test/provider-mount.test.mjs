@@ -45,7 +45,7 @@ test("Modal: its descriptor's mounts are [\"archil\"], and a synced folder deriv
 	assert.deepEqual(derived(MODAL), declared(provider));
 });
 
-test("Daytona: its descriptor's mounts are [] (Archil's client hangs on its sandboxes), and a synced folder derived, what its provider declares", () => {
+test("Daytona: its descriptor's mounts are [] by default, and a synced folder derived, what its provider declares", () => {
 	const provider = new DaytonaProvider({ apiKey: "fake-test-key", apiUrl: "https://api.daytona.test/api", daemonPath: DAEMON, fetch: async () => assert.fail("no request") });
 	assert.deepEqual([...DAYTONA.mounts], []);
 	assert.deepEqual(derived(DAYTONA), ["sync"]);
@@ -57,4 +57,21 @@ test("E2B: its descriptor's mounts are [\"archil\"], and a synced folder derived
 	assert.deepEqual([...E2B.mounts], ["archil"]);
 	assert.deepEqual(derived(E2B), ["archil", "sync"]);
 	assert.deepEqual(derived(E2B), declared(provider));
+});
+
+test("Archil, Daytona and Groundbox can opt in to a shared disk, independently of exclusive folders", async () => {
+	const { ARCHIL } = await import("../dist/descriptors/archil.js");
+	const { GROUNDBOX } = await import("../dist/descriptors/groundbox.js");
+	const { GroundboxProvider } = await import("../dist/groundbox.js");
+	const spec = { image: "box", lifetimeMs: 60000, network: "none", labels: { "agentrun.run": "r1", "agentrun.epoch": "3" },
+		mount: { kind: "archil", shared: true, cwd: "agents/a1", disk: "demo/disk", region: "aws-east", token: "example-only-for-tests" } };
+	assert.deepEqual([ARCHIL, DAYTONA, GROUNDBOX, MODAL, E2B].map(d => d.sharedMount), [true, true, true, false, false]);
+	for (const Provider of [DaytonaProvider, GroundboxProvider]) {
+		const options = { apiKey: "fake-test-key", daemonPath: DAEMON };
+		assert.ok(new Provider(options).check(spec).some(r => r.field === "mount"));
+		const provider = new Provider({ ...options, sharedMount: true });
+		assert.deepEqual(provider.check(spec), []);
+		const { shared, cwd, ...fields } = spec.mount;
+		assert.ok(provider.check({ ...spec, mount: { ...fields, folder: "agents/a1/runs/r1/work" } }).some(r => r.field === "mount"));
+	}
 });

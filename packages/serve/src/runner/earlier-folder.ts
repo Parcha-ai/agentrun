@@ -54,7 +54,7 @@ export type EarlierFolderDeps = {
 
 /** Puts the folder of the run `launch` names into the claimed run's, once for the run (this module's header). Nothing for
  *  a run started without one. The run's own folder is there already (openRunWorkspace). `archil`: the claim's, in Mode 2. */
-export async function takeEarlierFolder(deps: EarlierFolderDeps, claim: Claim, agentId: string, launch: Pick<RunLaunch, "filesFromRun" | "files" | "filesPlaced">, archil: Pick<ArchilClaim, "disk" | "region"> | undefined, options: { readonly signal?: AbortSignal; readonly pauseMs?: (tries: number) => number } = {}): Promise<void> {
+export async function takeEarlierFolder(deps: EarlierFolderDeps, claim: Claim, agentId: string, launch: Pick<RunLaunch, "filesFromRun" | "files" | "filesPlaced">, archil: Pick<ArchilClaim, "disk" | "region" | "serverFiles"> | undefined, options: { readonly signal?: AbortSignal; readonly pauseMs?: (tries: number) => number } = {}): Promise<void> {
   const from = launch.filesFromRun;
   if (!from) return;
   const { store } = deps;
@@ -82,15 +82,15 @@ export async function takeEarlierFolder(deps: EarlierFolderDeps, claim: Claim, a
   /** How the earlier run's folder is found and read. */
   const there: ServerRunWorkspaceOptions = { data: deps.data, sealKey: deps.sealKey, env: withSecrets(deps.env ?? {}, "own"), log, ...(deps.makeArchilDisk ? { makeDisk: deps.makeArchilDisk } : {}) };
   const folder = runFolder(deps.data, agentId, claim.runId);
-  const disk: Workspace & { syncStore(): Parameters<typeof fencedStore>[0] } | undefined = archil && archilWorkspace(archil.disk, runKey(agentId, claim.runId), { region: archil.region, tell: { runId: claim.runId, log } });
+  const disk: Workspace & { syncStore(): Parameters<typeof fencedStore>[0] } | undefined = archil && archilWorkspace(archil.disk, runKey(agentId, claim.runId), { serverFiles: archil.serverFiles === true, region: archil.region, tell: { runId: claim.runId, log } });
   // The start's own uploads first, where its claim places them (uploads.ts placeRunInputs, which then finds inputs/ there):
   // each at a name the earlier run's folder leaves free.
   const uploads = filesToCopy(launch);
   if (uploads.length && before === undefined) {
     const taken = await serverRunWorkspace(store, from.run, there);
-    await copyRunFiles(deps.data, claim.runId, disk ?? localWorkspace(folder), uploads, taken ?? undefined);
+    await copyRunFiles(deps.data, claim.runId, disk ?? localWorkspace(folder, { under: deps.data }), uploads, taken ?? undefined);
   }
-  const to = (disk ? fencedStore(disk.syncStore(), claimHolds((id) => store.runs.get(id), claim)) : localFolderStore(folder)) as FolderTarget;
+  const to = (disk ? fencedStore(disk.syncStore(), claimHolds((id) => store.runs.get(id), claim)) : localFolderStore(folder, deps.data)) as FolderTarget;
   // What the folder held before any copy (the start's uploads): never written over, by this claim or a later one.
   const held = rowOf(before);
   const own: string[] = held ? [...held.own] : [];
@@ -102,16 +102,13 @@ export async function takeEarlierFolder(deps: EarlierFolderDeps, claim: Claim, a
     const row = rowOf(await store.settings.putIfAbsent(key, begun, undefined, claim));
     if (row?.epoch !== claim.epoch) throw gone();
   } else if (!(await store.settings.replaceIf(key, before, begun, claim))) throw gone();
-  if (!disk) await clearLocalCopy(folder, new Set(own));
+  if (!disk) await clearLocalCopy(folder, new Set(own), deps.data);
 
-  const source = await runFolderSource(store, from.run, there);
-  if (!source) {
-    await stands();
-    throw not("its folder is not there");
-  }
   let made = true;
   let copied: Awaited<ReturnType<typeof copyFolder>>;
   try {
+    const source = await runFolderSource(store, from.run, there, signal);
+    if (!source) throw new FolderNotCopied("its folder is not there");
     copied = await copyFolder(source, to, { leave: staysBehind, own: new Set(own), ...options, ...(tries > 1 ? { listed: ({ files, bytes }) => log(logLine("earlier_folder_again", { run: claim.runId, try: tries, files, bytes })) } : {}) });
     if (disk) made = await madeOnDisk(disk, to, archil!, signal);
   } catch (error) {

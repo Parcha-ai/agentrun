@@ -14,8 +14,8 @@
 import { randomUUID } from "node:crypto";
 import { setTimeout as sleep } from "node:timers/promises";
 import { attachOf, refusal, refusedClose } from "./claude.mjs";
-import { endedFirst } from "./codex.mjs";
-import { printable } from "./follow.mjs";
+import { endedFirst, runsEnd } from "./codex.mjs";
+import { printable, questionOf } from "./follow.mjs";
 import { AGENT_ID, againCommand, atCap, attachPath, call, endOf, endReason, endRead, goOn, ID, joinRun, keepLastRun, notYet, paneUp, PAUSED_POLL_MS, QUIET, READY_MS, REFUSED, refusedMessages, startPaneRun, targetFlags, waitingOn, waitProgress, WATCH_MS } from "./pane.mjs";
 
 /** The model of the agent this command makes on AgentRun cloud when there is none to run, by its provider there: the
@@ -55,7 +55,7 @@ export const PI = {
   summary: "pi's TUI as a client of a new run on the pi harness, on a sandbox (its loop and tools run in AgentRun)",
   route: "POST /agents/{agent_id}/runs, GET /runs/{run_id}/attach/pi",
   help: [
-    ["--agent AGENT_ID", `the agent to start a run of, on the pi harness with a sandbox computer (default: in a checkout whose origin is on GitHub, the agent bound to that repo, made when there is none; elsewhere AGENTRUN_PI_AGENT, else the agent pi; on AgentRun cloud, AGENTRUN_PI_AGENT, else the pi agent made for you in the workspace, made when there is none. One made runs on a sandbox; on AgentRun cloud, on ${PI_MODEL})`],
+    ["--agent AGENT_ID", "Choose a Pi agent for a new run (defaults to your workspace agent on AgentRun cloud, otherwise the repo's agent or pi)."],
     ["--run RUN_ID", "attach to a run on the pi harness, on a sandbox, at its conversation; one that ended goes on with your next message, asked for here"],
     ["--continue", "attach to the run last open in this folder, as --run does"],
     ["--task TEXT", "the run's first message, its first turn (default: none: the run waits for the TUI's first message); with --run or --continue, its next one"],
@@ -295,7 +295,9 @@ export const PI = {
       }
     };
     const talk = (signal) => talkOf(async (after) => (await call(cli, target, QUIET, "GET", `/runs/${encodeURIComponent(runId)}/timeline?after=${after}&wait_ms=0`, undefined, { signal }).catch(() => undefined))?.answer, signal);
-    const running = runPiTui({ runId, attach, post, ended, talk, talkMs: watchMs, pausing: (tui) => (pausing = tui) });
+    const back = againCommand(say, values, runId, agent);
+    const asks = async ({ code, reason }) => runsEnd(code, reason) && questionOf(await endRead(async (signal) => (await readRun(signal))?.answer, true))?.pause;
+    const running = runPiTui({ runId, back, attach, post, ended, talk, talkMs: watchMs, asks, pausing: (tui) => (pausing = tui) });
     // The TUI's own handlers are in place (SIGTERM and SIGHUP leave it): the start's are off.
     starting?.off();
     const how = await running;
@@ -331,10 +333,9 @@ export const PI = {
     }
     for (const line of unsaid) io.stderr.write(`${line}\n`);
     if (finished) {
-      io.stderr.write(`${say}: run ${runId} ended${finished.status ? ` (${finished.status})` : ""}: its pi session with it${endReason(finished.run)}${goOn(finished.status, againCommand(say, values, runId, agent))}\n`);
+      io.stderr.write(`${say}: run ${runId} ended${finished.status ? ` (${finished.status})` : ""}: its pi session with it${endReason(finished.run)}${goOn(finished.status, back)}\n`);
       return done(0);
     }
-    const back = againCommand(say, values, runId, agent);
     if (how.paused) {
       io.stderr.write(`${say}: run ${runId} stays paused; a message wakes it. To attach again: ${back}\n`);
       return done(0);

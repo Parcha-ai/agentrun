@@ -53,7 +53,7 @@ function tokenless(t: CaseContext, asked: MountSpec, read: unknown, what: string
  * the agentrun.run label), else a fresh one.
  */
 function labelsFor(t: CaseContext, folder: RunFolder, epoch: number, name: string): Record<string, string> {
-	const ofFolder = folder.mount.kind === "archil" ? /^agents\/[^/]+\/runs\/([^/]+)\/work$/.exec(folder.mount.folder)?.[1] : undefined;
+	const ofFolder = folder.mount.kind === "archil" && !folder.mount.shared ? /^agents\/[^/]+\/runs\/([^/]+)\/work$/.exec(folder.mount.folder)?.[1] : undefined;
 	return { ...t.runLabels, ...claimLabels(folder.run ?? ofFolder ?? `mount-${randomBytes(6).toString("hex")}`, epoch), [CASE_LABEL]: name };
 }
 

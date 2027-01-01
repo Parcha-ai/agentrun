@@ -1,5 +1,5 @@
 // A remote sandbox on the runner path with Archil on (Mode 2), through computerForClaim, on the computer package's own
-// kind registry: Modal and E2B take Archil mounts there, and Daytona none (Archil's client hangs on its hosted cloud), so a
+// kind registry: Modal and E2B take Archil mounts there, and Daytona none by default, so a
 // Mode 2 Daytona sandbox holds the run's folder as a synced folder, with no token minted, unless DAYTONA_ARCHIL_EGRESS
 // names a self-hosted target's Archil egress relay and AGENTRUN_DAYTONA_SNAPSHOT names the snapshot with Archil's client:
 // then it takes the same Archil path, its provider built with archilEgress. Each provider built by the computer
@@ -215,7 +215,7 @@ test("the computer package's registry gives Modal and E2B Archil mounts, the rem
   for (const id of ["modal", "e2b"]) assert.deepEqual(PROVIDERS.find((one) => one.id === id)?.mounts, ["archil", "sync"], id);
   const daytona = PROVIDERS.find((one) => one.id === "daytona");
   assert.deepEqual(daytona?.mounts, ["sync"]);
-  assert.deepEqual(daytona?.unmounted, { archil: "Archil mounts don't work on Daytona's hosted cloud, where Archil's client hangs on its sandboxes; a self-hosted Daytona target takes one once its operator sets DAYTONA_ARCHIL_EGRESS" });
+  assert.deepEqual(daytona?.unmounted, { archil: "Daytona uses a synced folder by default. To mount an Archil folder, set DAYTONA_ARCHIL_EGRESS" });
 });
 
 test("a Mode 2 Modal sandbox on the real registry: providerFor with its saved token pair by name, the Archil mount with the minted token, no key or credential in the box, the kinded sandbox, release removes the token", async (t) => {
@@ -263,4 +263,13 @@ test("a Mode 2 Daytona sandbox with DAYTONA_ARCHIL_EGRESS and AGENTRUN_DAYTONA_S
 
 test("a Mode 2 E2B sandbox on the real registry takes the same Archil path, built from its saved key", async (t) => {
   await fullArchilPath(t, "e2b");
+});
+
+test("a claim's final sync says whether the run's folder is mounted in its computer, so the run's end knows which to end its programs before", async (t) => {
+  for (const [provider, mounted] of [["modal", true], ["daytona", undefined]]) {
+    const { run } = await archilSandbox(t, provider);
+    const answer = await run();
+    assert.deepEqual([answer.finalSync?.provider, answer.finalSync?.mounted], [provider, mounted]);
+    await answer.release();
+  }
 });

@@ -2,12 +2,20 @@
 // read anywhere on the disk, every pane's folder too; written under desk/ and agents/<agent>/ alone; and GET
 // /v2/workspace/disk naming each agent's folder. Over the fake control plane and fake disks; nothing leaves this process.
 import assert from "node:assert/strict";
+import { createHash, randomBytes } from "node:crypto";
+import { existsSync, readdirSync, statSync } from "node:fs";
+import { request } from "node:http";
+import { join } from "node:path";
 import { test } from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
 import { saveArchilSettings } from "../dist/archil-settings.js";
-import { agentInstructionsKey, DESK_SEED } from "../dist/workspace/workspace-disk.js";
+import { launchBody } from "../dist/run-launch.js";
+import { keptKeyOf, leftPaths, unsavedKeepKeyOf } from "../dist/workspace/computer-kept.js";
+import { agentFolderKey, agentInstructionsKey, DESK_SEED } from "../dist/workspace/workspace-disk.js";
 import { archilControlFetch } from "./archil-control-fake.mjs";
 import { FakeArchilDisk } from "./fixtures/archil-fake.mjs";
 import { serve, withEnv } from "./support.mjs";
+import { serverStoreOnTarget } from "./store-target.mjs";
 
 const KEY = "fake-archil-account-key-0004";
 
@@ -22,8 +30,8 @@ async function setup(t) {
   const server = await serve(t, { runner: false, archilControl: { baseUrl: control.baseUrl, fetch: control.fetch, makeDisk } });
   await saveArchilSettings(server.store, { region: "aws-us-east-1", s3Url: "https://s3.green.us-east-1.aws.prod.archil.com" });
   /** A raw request: its status, text and parsed JSON (when it is). */
-  const raw = async (method, path, body) => {
-    const res = await fetch(`${server.baseUrl}${path}`, { method, headers: { authorization: `Bearer ${server.token}`, ...(body === undefined ? {} : { "content-type": "text/markdown" }) }, ...(body === undefined ? {} : { body }) });
+  const raw = async (method, path, body, type = "text/markdown") => {
+    const res = await fetch(`${server.baseUrl}${path}`, { method, headers: { authorization: `Bearer ${server.token}`, ...(body === undefined ? {} : { "content-type": type }) }, ...(body === undefined ? {} : { body }) });
     const text = await res.text();
     let json;
     try { json = JSON.parse(text); } catch { json = undefined; }
@@ -170,6 +178,36 @@ test("a file under desk/ or an agent's folder is deleted (204), then gone; elsew
   assert.match(failed.json.error.message, /desk\/notes\/keep\.md/);
 });
 
+test("a shared copy kept for files not saved: a confirmed change by hand is recorded, and waits (409, retryable) while that sandbox's files are being saved", { timeout: 120_000 }, async (t) => {
+  await serverStoreOnTarget();
+  const env = await setup(t), { store } = env;
+  const agentId = (await env.api("POST", "/agents", { definition: { version: 1, name: "Billing", instructions: "Answer.", skills: [], tools: [] } })).body.agent_id;
+  const made = await env.api("POST", "/workspace/disk"), disk = env.disks.get(made.body.workspace_disk.disk_id);
+  const { currentRevision: revisionId } = await store.agents.get(agentId);
+  await store.runs.create({ id: "run-kept", agentId, revisionId }, { body: launchBody({ oneFileSystem: "agent", input: { content: "Answer." }, title: "Answer", place: { mode: "runner" } }) });
+  const run = await store.runs.get("run-kept"), now = await store.sealedKeys.clock();
+  const kept = { id: "c1", provider: "daytona", kind: "sandbox", name: "n", epoch: 1, started: run.startedAt, until: now + 600_000, folder: "sync" };
+  await store.settings.put(keptKeyOf("run-kept"), kept);
+  await store.settings.put(unsavedKeepKeyOf(agentId, "run-kept"), { id: "c1", epoch: 1 });
+  const file = `${agentInstructionsKey(agentId).replace(/AGENTS\.md$/, "")}runs/run-kept/work/notes.txt`;
+  const url = `/workspace/disk/files/${file}`;
+  assert.equal((await env.raw("PUT", url, "mine\n")).status, 200);
+  assert.deepEqual([...(await leftPaths(store.settings, "run-kept"))], ["notes.txt"]);
+  await store.settings.put(keptKeyOf("run-kept"), { ...kept, taking: now, taker: { by: { runner: "r-1", incarnation: "i-1" }, until: now + 600_000, saving: true } });
+  for (const method of ["PUT", "DELETE"]) {
+    const answer = await env.raw(method, url, method === "PUT" ? "again\n" : undefined);
+    assert.deepEqual([answer.status, answer.json.error.code, answer.json.error.retryable], [409, "home_busy", true], answer.text);
+    assert.match(answer.json.error.message, /being saved right now/);
+    assert.equal(Buffer.from(disk.files.get(file)).toString(), "mine\n", "nothing changed");
+  }
+  assert.equal((await env.raw("PUT", url.replace("notes.txt", "pending.txt"), "wait")).status, 409);
+  assert.deepEqual([...(await leftPaths(store.settings, "run-kept"))], ["notes.txt"], "the refused write did not change the disk");
+  assert.equal((await env.raw("PUT", "/workspace/disk/files/desk/other.md", "x\n")).status, 200, "any other file as ever");
+  await store.settings.put(keptKeyOf("run-kept"), kept);
+  assert.equal((await env.raw("DELETE", url)).status, 204);
+  assert.deepEqual([...(await leftPaths(store.settings, "run-kept"))], ["notes.txt"]);
+});
+
 test("the fake disk enumerates its keys once per listing index generation", async (t) => {
   const disk = new FakeArchilDisk();
   disk.files.set("desk/a.txt", Buffer.from("a"));
@@ -277,4 +315,242 @@ test("DELETE /v2/workspace/disk: 412 while an agent is there, archived or not; u
   env.control.disks.delete = real;
   const removed = await env.api("DELETE", "/workspace/disk");
   assert.deepEqual([removed.status, removed.body], [200, { on: true, workspace_disk: null, removed: { disk_id: diskId } }]);
+});
+
+const MIB = 2 ** 20;
+/** `limits.max_upload_bytes`, and the part a large file is put on the disk in. */
+const LARGEST = 50 * MIB, PART = 8 * MIB;
+const shaOf = (bytes) => createHash("sha256").update(bytes).digest("hex");
+
+/** A disk made, and what the large writes' rows look at. */
+async function large(t) {
+  const env = await setup(t);
+  const made = await env.api("POST", "/workspace/disk");
+  assert.equal(made.status, 200, JSON.stringify(made.body));
+  const disk = env.disks.get(made.body.workspace_disk.disk_id);
+  /** The temp files a body is taken to, beside the uploads' own. */
+  const temps = () => {
+    try { return readdirSync(join(env.data, "files")).filter((name) => name.endsWith(".tmp")); } catch { return []; }
+  };
+  const put = (path, body, type = "application/octet-stream") => env.raw("PUT", `/workspace/disk/files/${path}`, body, type);
+  /** Path `path`'s bytes as the server reads them back. */
+  const read = async (path) => {
+    const res = await fetch(`${env.baseUrl}/workspace/disk/files/${path}`, { headers: { authorization: `Bearer ${env.token}` } });
+    assert.equal(res.status, 200);
+    return Buffer.from(await res.arrayBuffer());
+  };
+  /** A PUT of `length` bytes whose headers alone are sent: the caller sends the body, or none. */
+  const open = (path, length) => {
+    const req = request(`${env.baseUrl}/workspace/disk/files/${path}`, { method: "PUT", headers: { authorization: `Bearer ${env.token}`, "content-type": "application/octet-stream", "content-length": length } });
+    const answer = new Promise((resolve, reject) => {
+      req.on("error", reject);
+      req.on("response", (res) => {
+        let text = "";
+        res.on("data", (chunk) => (text += chunk));
+        res.on("end", () => resolve({ status: res.statusCode, text }));
+      });
+    });
+    req.flushHeaders();
+    return { req, answer };
+  };
+  return { ...env, disk, temps, put, read, open };
+}
+
+const until = async (done, what) => {
+  for (const end = Date.now() + 20_000; !(await done()); await delay(20)) assert.ok(Date.now() < end, `timed out: ${what}`);
+};
+
+test("a raw body of 20 MiB is written: read back whole, and put on the disk in parts", { timeout: 120_000 }, async (t) => {
+  const env = await large(t);
+  const bytes = randomBytes(20 * MIB);
+  const wrote = await env.put("desk/data/large.bin", bytes);
+  assert.equal(wrote.status, 200, wrote.text);
+  assert.deepEqual([wrote.json.path, wrote.json.size_bytes], ["desk/data/large.bin", bytes.length]);
+  assert.equal(shaOf(await env.read("desk/data/large.bin")), shaOf(bytes));
+  const puts = env.disk.calls.filter((call) => call.key === "desk/data/large.bin" && (call.op === "putObject" || call.op === "uploadPart"));
+  assert.deepEqual(puts.map((call) => [call.op, call.size]), [["uploadPart", PART], ["uploadPart", PART], ["uploadPart", 4 * MIB]]);
+  assert.equal(env.disk.uploads.size, 0);
+  assert.deepEqual(env.temps(), []);
+});
+
+test("a raw body one byte over the largest upload is 413 max_upload_bytes; one of exactly that many is written", { timeout: 120_000 }, async (t) => {
+  const env = await large(t);
+  assert.equal((await env.put("desk/big.bin", "old\n")).status, 200);
+  const calls = env.disk.calls.length;
+  const over = await env.put("desk/big.bin", Buffer.alloc(LARGEST + 1, 1));
+  assert.equal(over.status, 413, over.text);
+  assert.deepEqual([over.json.error.code, over.json.error.details.limit], ["payload_too_large", "max_upload_bytes"]);
+  assert.equal(env.disk.calls.slice(calls).filter((call) => /put|upload/i.test(call.op)).length, 0, "nothing is sent to the disk");
+  assert.equal((await env.read("desk/big.bin")).toString(), "old\n");
+  assert.deepEqual(env.temps(), []);
+  const most = await env.put("desk/big.bin", Buffer.alloc(LARGEST, 2));
+  assert.equal(most.status, 200, most.text);
+  assert.equal(most.json.size_bytes, LARGEST);
+});
+
+test("a client that hangs up halfway leaves the old file, no upload open on the disk and no temp file", { timeout: 120_000 }, async (t) => {
+  const env = await large(t);
+  assert.equal((await env.put("desk/half.bin", "old\n")).status, 200);
+  const calls = env.disk.calls.length;
+  const { req, answer } = env.open("desk/half.bin", 20 * MIB);
+  req.write(Buffer.alloc(10 * MIB, 3));
+  await until(() => env.temps().some((name) => statSync(join(env.data, "files", name)).size === 10 * MIB), "the first half taken");
+  const [temp] = env.temps();
+  assert.match(temp, /^\.incoming\.\d+\.[0-9a-f]{12}\.tmp$/, "named as an upload's, so a start's sweep removes a stopped server's");
+  assert.equal(statSync(join(env.data, "files", temp)).mode & 0o777, 0o600);
+  req.destroy();
+  await answer.catch(() => undefined);
+  await until(() => env.temps().length === 0, "the temp file removed");
+  assert.equal(env.disk.calls.slice(calls).filter((call) => /put|upload/i.test(call.op)).length, 0, "nothing is sent to the disk");
+  assert.equal(env.disk.uploads.size, 0);
+  assert.equal((await env.read("desk/half.bin")).toString(), "old\n");
+});
+
+test("a disk that fails at the last step is 424, and leaves the old file, no upload open and no temp file", { timeout: 120_000 }, async (t) => {
+  const env = await large(t);
+  assert.equal((await env.put("desk/last.bin", "old\n")).status, 200);
+  env.disk.completeUpload = async () => { throw Object.assign(new Error("boom"), { status: 500, code: "InternalError" }); };
+  const failed = await env.put("desk/last.bin", Buffer.alloc(9 * MIB, 4));
+  assert.equal(failed.status, 424, failed.text);
+  assert.equal(failed.json.error.code, "upstream_failed");
+  assert.match(failed.json.error.message, /did not take desk\/last\.bin/);
+  assert.equal(env.disk.uploads.size, 0);
+  assert.equal((await env.read("desk/last.bin")).toString(), "old\n");
+  assert.deepEqual(env.temps(), []);
+});
+
+test("a folder at the path is 424 in words, and the file is not saved under another name", { timeout: 120_000 }, async (t) => {
+  const env = await large(t);
+  assert.equal((await env.put("desk/notes/plan.md", "plan\n")).status, 200);
+  const before = [...env.disk.files.keys()];
+  for (const body of [Buffer.from("x"), Buffer.alloc(9 * MIB, 5)]) {
+    const refused = await env.put("desk/notes", body);
+    assert.equal(refused.status, 424, refused.text);
+    assert.match(refused.json.error.message, /is a directory/);
+  }
+  assert.deepEqual([...env.disk.files.keys()], before);
+  assert.equal(env.disk.uploads.size, 0);
+  assert.deepEqual(env.temps(), []);
+});
+
+test("on a file a kept computer has not saved, a large write whose answer is lost is marked changed only when it landed", { timeout: 120_000 }, async (t) => {
+  await serverStoreOnTarget();
+  const env = await large(t), { store } = env;
+  const agentId = (await env.api("POST", "/agents", { definition: { version: 1, name: "Billing", instructions: "Answer.", skills: [], tools: [] } })).body.agent_id;
+  const { currentRevision: revisionId } = await store.agents.get(agentId);
+  await store.runs.create({ id: "run-kept", agentId, revisionId }, { body: launchBody({ oneFileSystem: "agent", input: { content: "Answer." }, title: "Answer", place: { mode: "runner" } }) });
+  const run = await store.runs.get("run-kept"), now = await store.sealedKeys.clock();
+  await store.settings.put(keptKeyOf("run-kept"), { id: "c1", provider: "daytona", kind: "sandbox", name: "n", epoch: 1, started: run.startedAt, until: now + 600_000, folder: "sync" });
+  await store.settings.put(unsavedKeepKeyOf(agentId, "run-kept"), { id: "c1", epoch: 1 });
+  const folder = `${agentInstructionsKey(agentId).replace(/AGENTS\.md$/, "")}runs/run-kept/work/`;
+  const complete = env.disk.completeUpload.bind(env.disk);
+
+  // Nothing landed, though the file there is as long as the one sent: not marked.
+  await env.disk.putObject(`${folder}lost.bin`, Buffer.alloc(9 * MIB, 6));
+  env.disk.completeUpload = async () => { throw Object.assign(new Error("lost"), { status: 500 }); };
+  assert.equal((await env.put(`${folder}lost.bin`, Buffer.alloc(9 * MIB, 7))).status, 424);
+  assert.deepEqual([...(await leftPaths(store.settings, "run-kept"))], []);
+
+  // Landed, its answer lost: marked.
+  env.disk.completeUpload = async (...args) => { await complete(...args); throw Object.assign(new Error("lost"), { status: 500 }); };
+  const answer = await env.put(`${folder}landed.bin`, Buffer.alloc(9 * MIB, 8));
+  assert.equal(answer.status, 424, answer.text);
+  assert.deepEqual([...(await leftPaths(store.settings, "run-kept"))], ["landed.bin"]);
+  assert.deepEqual(env.temps(), []);
+});
+
+test("a forbidden path and a workspace with no disk are refused before the body is taken; an empty file and JSON content are as before", { timeout: 120_000 }, async (t) => {
+  const env = await setup(t);
+  // Headers alone: an answer comes though no byte of the body was sent.
+  const refused = async (path) => {
+    const req = request(`${env.baseUrl}/workspace/disk/files/${path}`, { method: "PUT", headers: { authorization: `Bearer ${env.token}`, "content-type": "application/octet-stream", "content-length": 20 * MIB } });
+    t.after(() => req.destroy());
+    const status = await new Promise((resolve, reject) => {
+      req.on("error", reject);
+      req.on("response", (res) => (res.resume(), resolve(res.statusCode)));
+      req.flushHeaders();
+    });
+    req.destroy();
+    return status;
+  };
+  assert.equal(await refused("desk/large.bin"), 404, "no disk");
+  assert.equal(await refused("wt/pane-a/large.bin"), 404, "no disk is said before the path's rules");
+  assert.equal((await env.api("POST", "/workspace/disk")).status, 200);
+  assert.equal(await refused("wt/pane-a/large.bin"), 403);
+  assert.ok(!existsSync(join(env.data, "files")), "no temp file was made, nor the folder for one");
+
+  const empty = await env.raw("PUT", "/workspace/disk/files/desk/empty", "", "application/octet-stream");
+  assert.equal(empty.status, 200, empty.text);
+  assert.equal(empty.json.size_bytes, 0);
+  assert.equal((await env.raw("GET", "/workspace/disk/files/desk/empty")).text, "");
+  // A JSON body keeps its limit of 1 MiB, the whole body counted.
+  const frame = JSON.stringify({ content: "" }).length;
+  const under = await env.api("PUT", "/workspace/disk/files/desk/under.txt", { content: "a".repeat(MIB - frame) });
+  assert.equal(under.status, 200, JSON.stringify(under.body));
+  assert.equal(under.body.size_bytes, MIB - frame);
+  const over = await env.api("PUT", "/workspace/disk/files/desk/over.txt", { content: "a".repeat(MIB - frame + 1) });
+  assert.deepEqual([over.status, over.body.error?.details?.limit], [413, "max_body_bytes"]);
+});
+
+async function makeAgentFolder(api) {
+  const made = await api("POST", "/agents", { definition: { version: 1, name: "Notes", instructions: "Answer.", skills: [], tools: [] } });
+  assert.equal(made.status, 201);
+  return agentFolderKey(made.body.agent_id);
+}
+
+test("What the server keeps for an agent lies in a folder of its own.", async t => {
+  const { store, raw, api, disks } = await setup(t);
+  const folder = await makeAgentFolder(api);
+  const { disk_id: id } = (await api("POST", "/workspace/disk")).body.workspace_disk;
+  const path = "/workspace/disk/files/" + folder + "/source-snapshots/file";
+  const step = name => store.runs.diskStep(id, "copy", name, 60_000);
+  const refuse = async () => {
+    for (const method of ["PUT", "DELETE"]) {
+      const result = await raw(method, path, method === "PUT" ? "other" : undefined);
+      assert.equal(result.status, 503, result.text);
+      assert.match(result.json.error.message, /try again shortly/i);
+    }
+    assert.equal((await raw("GET", path)).text, "original");
+  };
+  assert.equal((await raw("PUT", path, "original")).status, 200);
+  await step("begin");
+  await refuse();
+  await step("own");
+  await step("switch");
+  await step("release");
+  await refuse();
+  await step("begin");
+  await step("done");
+  assert.equal((await raw("PUT", path, "mine")).status, 200);
+  const { takeServerFiles } = await import("../dist/workspace/server-files.js");
+  assert.equal((await takeServerFiles(store, disks.get(id), 60_000)).done, true);
+  assert.equal((await raw("GET", path)).text, "mine");
+  assert.equal((await raw("DELETE", path)).status, 204);
+});
+
+test("What the server keeps for an agent lies in a folder of its own.", async t => {
+  const { mkdir, readFile, writeFile } = await import("node:fs/promises");
+  const { join } = await import("node:path");
+  const { volumeDisk } = await import("./fixtures/server-files-volume.mjs");
+  const { takeServerFiles } = await import("../dist/workspace/server-files.js");
+  await serverStoreOnTarget();
+  const { api, raw, store, data } = await setup(t);
+  const folder = await makeAgentFolder(api);
+  const { disk_id: id } = (await api("POST", "/workspace/disk")).body.workspace_disk;
+  const volume = join(data, "volume"), path = folder + "/source-snapshots/mine";
+  await mkdir(volume);
+  const disk = volumeDisk(volume, id), exec = disk.exec;
+  disk.exec = async request => {
+    if (request.command.split("\n", 1)[0].includes("'clean'")) {
+      await mkdir(join(volume, path, ".."), { recursive: true });
+      await writeFile(join(volume, path), "mine");
+    }
+    return exec(request);
+  };
+  const result = await takeServerFiles(store, disk, 60_000);
+  assert.equal(result.done, true);
+  assert.deepEqual(result.left, [path]);
+  assert.equal(result.leftCount, 1);
+  assert.equal(await readFile(join(volume, path), "utf8"), "mine");
+  assert.equal((await raw("PUT", "/workspace/disk/files/desk/note", "open")).status, 200);
 });

@@ -373,6 +373,27 @@ test("a wake whose turn its host ended unrun is fired again under a new key, eac
   assert.equal((await at.row("w")).failuresInARow, 0);
 });
 
+test("a wake its host took, and says at the next asking that its turn never ran, is fired again under a new key and told once", { timeout: 120_000 }, async (t) => {
+  const at = await hosted(t);
+  await at.wake("w");
+  await at.on(T + MINUTE, 1);
+  await atHost(at);
+  at.host.say = answers(409, { code: "wake_unrun", wake: "unrun", retry_after_s: 60 });
+  await at.on(T + 11 * MINUTE + 1, 2);
+  await waits(at, "w", T + 12 * MINUTE + 1);
+  at.host.say = TAKEN;
+  await at.on(T + 12 * MINUTE + 1, 3);
+  await atHost(at);
+  const [first, asked, again] = at.hands();
+  assert.deepEqual(asked, first, "asked about by the same key and words");
+  assert.notEqual(again.firing_id, first.firing_id);
+  assert.deepEqual(again.earlier_firing_ids, [first.firing_id]);
+  assert.equal(refusal(await at.deliver(first)), "not_due", "a late delivery of the first writes nothing");
+  assert.equal((await at.deliver(again)).status, 202);
+  assert.equal((await at.messages(2)).length, 2, "one turn");
+  assert.equal((await at.row("w")).failuresInARow, 0);
+});
+
 test("a repeating wake its host has no try left for ends that time alone: it stays on, the run says it missed one, and its next time is handed with no earlier firing named and told once", { timeout: 120_000 }, async (t) => {
   const at = await hosted(t);
   await at.wake("w", { every_s: 3_600 });
@@ -801,4 +822,92 @@ test("with wakes on, an agent that was not given the wake tool and its schedule 
   assert.ok(!unset.model[0].tools.some((tool) => tool.name === "wake"), "a server that was not switched on offers it to nobody");
   const given = await daily(t, { wakes: true, tools: ["wake"] });
   assert.ok(given.model[0].tools.some((tool) => tool.name === "wake"), "an agent that was given it is offered it");
+});
+
+const UNTOLD_OWN = "This run was due to wake up, but it could not be started. Send it a message to go on.";
+const DOWN = answers(500, {});
+const missed = async (at) => (await at.api("GET", `/runs/${at.run}`)).body.wake_missed;
+const autoPause = (at, id) => at.store().triggers.update(id, { enabled: false, nextAt: null, failuresInARow: 5, disabled: { at: iso(T), reason: "auto_paused" } });
+
+test("a run's own wake that repeats stays on after five times its host took no try of, says so once, and comes the next time", { timeout: 200_000 }, async (t) => {
+  const said = [];
+  const at = await hosted(t, { log: (line) => said.push(line) });
+  await at.wake("w", { every_s: 3_600 });
+  at.host.say = DOWN;
+  let n = 0;
+  for (let time = 0; time < 5; time++) {
+    let now = T + MINUTE + time * HOUR;
+    for (const wait of [5_000, 15_000, 60_000, 300_000]) {
+      await at.on(now, ++n);
+      await waits(at, "w", now + wait);
+      now += wait;
+    }
+    await at.on(now, ++n);
+    await settled(at, "w", time + 1);
+  }
+  const row = await at.row("w");
+  assert.deepEqual([row.enabled, row.disabled, row.failuresInARow], [true, null, 5]);
+  assert.equal((await at.fired("w")).at(-1).error.code, "hook_failed");
+  assert.equal((await missed(at))?.reason, UNTOLD_OWN);
+  const failing = () => said.filter((line) => line.includes("trigger_wake_failing"));
+  // Said just after the firing is written as failed.
+  await until(() => failing().length > 0, 10_000, "the fifth failure is said");
+  const lines = failing();
+  assert.ok(lines.length === 1 && lines[0].includes(`trigger=w run=${at.run} failures=5`), lines.join("\n"));
+  at.host.say = TAKEN;
+  await at.on(T + MINUTE + 5 * HOUR, ++n);
+  await atHost(at);
+  assert.equal((await at.deliver(at.hands().at(-1))).status, 202);
+  assert.equal((await at.messages(2)).length, 2);
+  assert.equal(await missed(at), undefined);
+});
+
+test("a person's message turns on a run's own repeating wake that failures turned off, and no wake of one time or one a person turned off", { timeout: 120_000 }, async (t) => {
+  const at = await hosted(t);
+  await at.wake("again", { every_s: 3_600 });
+  await at.wake("once");
+  await at.wake("off", { every_s: 3_600 });
+  await autoPause(at, "again");
+  await autoPause(at, "once");
+  const off = { at: iso(T), reason: "turned_off_by_person" };
+  await at.store().triggers.update("off", { enabled: false, nextAt: null, disabled: off });
+  await at.again();
+  assert.equal((await at.api("POST", `/runs/${at.run}/messages`, { content: "Say hello again." })).status, 202);
+  const row = await at.row("again");
+  assert.deepEqual([row.enabled, row.disabled, row.failuresInARow], [true, null, 0]);
+  assert.ok(row.nextAt > at.clock.now(), String(row.nextAt));
+  assert.equal((await at.row("once")).disabled.reason, "auto_paused");
+  assert.deepEqual((await at.row("off")).disabled, off);
+});
+
+test("a run's own repeating wake that failures turned off rests with a person's stop, and the next message does not turn it on", { timeout: 120_000 }, async (t) => {
+  const at = await hosted(t);
+  await at.wake("again", { every_s: 3_600 });
+  await autoPause(at, "again");
+  await at.again();
+  assert.ok((await at.api("POST", `/runs/${at.run}/stop`)).status < 300);
+  const rests = async () => { const { enabled, disabled, failuresInARow } = await at.row("again"); return [enabled, disabled?.reason, failuresInARow]; };
+  assert.deepEqual(await rests(), [false, "wake_rests", 0]);
+  assert.equal((await at.api("POST", `/runs/${at.run}/messages`, { content: "Say hello again." })).status, 202);
+  assert.deepEqual(await rests(), [false, "wake_rests", 0]);
+});
+
+test("a schedule, a webhook, a mailbox and a pull request trigger that is no wake is still turned off at the fifth failure in a row", { timeout: 120_000 }, async (t) => {
+  const at = await hosted(t);
+  const { triggers } = at.store();
+  const targets = { start_run: { kind: "start_run", agent_id: "chat", input: { content: "x" } }, message_run: { kind: "message_run", run_id: at.run, input: { content: "x" } } };
+  const sources = { schedule: { kind: "schedule", every_s: 3_600 }, webhook: { kind: "webhook" }, email: { kind: "email" }, github: { kind: "github", accept: [] } };
+  for (const [kind, source] of Object.entries(sources)) {
+    for (const [to, target] of Object.entries(targets)) {
+      const id = `${kind}-${to}`;
+      await triggers.create({ id, agentId: "chat", name: id, enabled: true, source, target, nextAt: null, catchupWindowS: 3_600 });
+      for (let n = 0; n < 5; n++) {
+        assert.equal((await triggers.get(id)).enabled, true, `${id} after ${n}`);
+        await triggers.record(id, [{ key: `${id}-${n}`, by: kind, nominalAt: T, status: "due", shown: false }]);
+        await triggers.settle(id, `${id}-${n}`, { status: "failed", error: { code: "internal", message: "No." } }, { failure: true, pauseAt: 5 });
+      }
+      const row = await triggers.get(id);
+      assert.deepEqual([row.enabled, row.disabled?.reason], [false, "auto_paused"], id);
+    }
+  }
 });

@@ -8,6 +8,27 @@ turn goes through the run's one door.
 no tools of its own. The run's journal holds the conversation; the console, the API and every attached terminal read
 the same history.
 
+## Starting a run
+
+`agentrun pi --agent AGENT_ID` starts a new run of a Pi agent with a sandbox. Without `--agent`, the choice depends on where you run it.
+
+- On AgentRun cloud, `AGENTRUN_PI_AGENT` takes precedence. Otherwise the CLI uses your workspace Pi agent, creating it on a sandbox with `agent-model/particle-1` if needed.
+- On another server, in a checkout with a GitHub origin, the CLI uses the Pi agent bound to that repository. If no agent is bound, it creates one with a sandbox. If only other harnesses are bound, name a Pi agent with `--agent`.
+- Elsewhere the CLI uses `AGENTRUN_PI_AGENT` if set, then the agent named `pi`.
+
+## Terminal commands
+
+Type `/` at the start of a message to see Pi's command list. Tab completes the selection and Enter runs it.
+Esc closes the list. Once it is closed, Esc stops one turn or waiting message as described below.
+
+- `/help` explains the terminal and `/hotkeys` lists its shortcuts.
+- `/copy` copies the last answer to your local clipboard.
+- `/session` shows the run ID, the model when known and the command to reattach.
+- `/quit` leaves the terminal while the run continues.
+
+These commands stay in the terminal. Each runs only when the line is that word alone (`/exit` is `/quit`); a line with
+more on it goes to the run as a message. It cannot show Pi's changelog. Paths and unrecognized prompt names go to the run as typed.
+
 ## Which pi runs take a terminal
 
 pi is the default harness, so only a pi run whose computer is a sandbox takes one. Its computer is read as its claim
@@ -27,8 +48,22 @@ The frames are Claude's envelope with pi's own shapes inside; the hub's header s
 (`packages/serve/src/runner/adapters/pi-attach.ts`). Once, first: `{history, open, model?, truncated?, error?}`, the
 conversation's user, assistant and tool result messages from the journal. Then, live to every client, pi's events:
 `agent_start`, `message_end`, `tool_execution_start`, `tool_execution_end`, `queue_update` and `agent_settled`; and
-`background`, the run's background commands (below). A turn from another terminal, the console, the API or a trigger
-looks the same as one's own. While a pi assistant answer is being written (`pi.live`), its text blocks stream ahead as
+`background`, the run's background commands (below).
+
+In both history and live `message_end` events, the hub keeps the `user` role, including on record-backed runs.
+For a trigger (including a wake) or the server, the hub adds `origin: "trigger"` or `origin: "server"` from the
+host's input entry. It sends no other attribution details. Older clients can ignore the field. A person's message
+and a message sent with an API key have no such field.
+While a message waits for its turn, `queue_update` shows it without its origin.
+
+When the frame's `error` says the conversation could not be read, `agentrun pi` attaches again by itself, up to three
+times in a row, with what is on the screen left there, and only then says so.
+
+`agentrun pi` shows the full text of these inputs in dim type under "agentrun: this came in through a trigger:"
+or "agentrun: the server wrote this:". They stay out of the person's message boxes and up-arrow history.
+They never confirm delivery of a person's message with the same words.
+
+While a pi assistant answer is being written (`pi.live`), its text blocks stream ahead as
 `{live: {id, at, text}}` deltas (never thinking or tool input), cleared
 with `{live: {id, clear: true}}` on retry, reset, or settle without a final message, and replaced by the whole redacted
 message at `message_end`. A client that joins mid-answer is sent, right after its
@@ -97,6 +132,8 @@ A sandbox pi run with nothing to do for 10 minutes, a terminal open or not yet l
 
 - `agentrun pi` stays open and says "paused, press Enter to wake it". Enter wakes the run with the same conversation.
   Text typed there is sent once the run is back.
+- Esc takes a message that still waits for the run back into the editor, unsent, once no turn and no sent message is
+  left to stop; a wake already begun goes on.
 - A message from the console, the API or a trigger wakes it too.
 - So does a wake the run set on itself, while its read says `takes_wakes: true` (its last turn completed).
 - A terminal that reconnects by itself does not wake it. Only a person's action does.
@@ -106,6 +143,10 @@ A sandbox pi run with nothing to do for 10 minutes, a terminal open or not yet l
   open too: the next message typed there goes through `POST /v2/runs/{run_id}/messages` with an `Idempotency-Key` and
   rejoins once the session is back. A single line typed while reconnecting waits and goes in once the run is back (or
   goes back to the editor if the run is waiting on a question or an approval).
+
+If a run ends or pauses again between reads while the terminal stays parked, a new final answer appears once
+under the dim line "agentrun: the run went on meanwhile and answered:". An answer to a message sent here
+appears without that line.
 
 ## Coming back to a question
 

@@ -10,6 +10,7 @@ import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { archilControlFetch } from "./archil-control-fake.mjs";
 import { FakeArchilDisk } from "./fixtures/archil-fake.mjs";
+import { serverStoreOnTarget } from "./store-target.mjs";
 import { agent, client, flowAgent, follow, serve, withEnv } from "./support.mjs";
 
 const { earlierRuns } = await import("../dist/earlier-run.js");
@@ -135,6 +136,8 @@ test("an earlier run whose last files may be missing is taken, and the start's a
   const { epoch } = await store.runs.get(first);
   assert.equal(await store.runs.copyLostAfterEnd({ runId: first, epoch: epoch - 1 }, { words, code: "failed", timed_out: false, deadline_ms: 1, provider: "e2b", at: Date.now() }), true);
   assert.equal((await api("GET", `/runs/${first}`)).body.folder_sync_failed.message, words);
+  const list = async (id) => { const { complete, folder_sync_failed: lost } = (await api("GET", `/runs/${id}/files`)).body; return [complete, lost?.message]; };
+  assert.deepEqual([await list(first), await list(whole)], [[false, words], [true, undefined]], "and so its list of files says it too");
   const said = (answer) => (assert.equal(answer.status, 202, JSON.stringify(answer.body)), (answer.body.warnings ?? []).map(({ field, reason }) => [field, reason]));
   const missing = [["files_from_run", "files_may_be_missing"]];
   const send = () => api("POST", "/agents/one/runs", { input, files_from_run: first }, { "idempotency-key": "again-1" });
@@ -203,6 +206,39 @@ test("another workspace's run is not found, whoever asks", async (t) => {
   }).named("one", run);
   assert.equal((await named("w1", "w1")).run, run);
   for (const [ofRun, ofAgent, out] of [["w1", "w2"], ["w1", null], [null, "w1"], ["w1", "w1", true]]) await assert.rejects(named(ofRun, ofAgent, out), (error) => error.extra.fields[0].reason === "not_found");
+});
+
+for (const files of [{ report: "seed" }, {}]) test(files.report
+  ? "files_from_run warns before the first pack and copies the starting files" : "files_from_run warns before the first pack where no file was there at the start", async t => {
+  await serverStoreOnTarget();
+  const { start, ended, store, claimed, textOf } = await world(t, { runner: false });
+  const first = await ended(files);
+  await store.settings.put("run_pack:" + first, { disk: "dsk-00000000000fa4e0" });
+  const made = await start({ files_from_run: first });
+  assert.equal(made.status, 202, made.text);
+  assert.deepEqual((made.body.warnings ?? []).map(w => [w.field, w.reason]), [["files_from_run", "files_may_be_missing"]]);
+  const id = made.body.run_id, { launch, take } = await claimed(id);
+  assert.equal(launch.filesFromRun.missing, true);
+  if (!files.report) return void await take().catch(error => assert.match(error.message, /its folder is not there/));
+  await take();
+  assert.equal(await textOf(id, "report"), "seed");
+  assert.equal(folderFinished(await store.settings.get(earlierFolderKey(id))), true);
+});
+
+for (const when of ["claim", "unpacked"]) test(when === "unpacked"
+  ? "files_from_run copies an ordinary folder" : "files_from_run refuses a pack without its disk at claim", async t => {
+  await serverStoreOnTarget();
+  const { start, ended, store, claimed, textOf, data } = await world(t, { runner: false });
+  const first = await ended({ report: "ordinary" });
+  const made = await start({ files_from_run: first });
+  const id = made.body.run_id, { take } = await claimed(id);
+  if (when === "claim") {
+    await store.settings.put("run_pack:" + first, { pack: { name: "saved.tar" } });
+    await assert.rejects(take(), /its folder is not there.*Its agent was not started/);
+    assert.equal(await (await import("../dist/workspace/server-run-workspace.js")).runFolderSource(store, first, { data }), null);
+  } else await take();
+  assert.equal(await textOf(id, "report"), when === "claim" ? "" : "ordinary");
+  assert.equal(folderFinished(await store.settings.get(earlierFolderKey(id))), when === "unpacked");
 });
 
 test("a run that has not ended, one whose computer is still kept and one that never began are refused in words, and nothing starts", async (t) => {

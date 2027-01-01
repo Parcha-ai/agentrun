@@ -16,12 +16,11 @@
 //                                                a run's scratch folder moved aside whole, in one rename under the
 //                                                scratch's hold, and removed after the hold is let go
 //                                                (scratchAsideFolder; runner/cli-run-spec.ts setAside)
-//   <data>/disk/agents/<agent>/runs/<run>/recordings
-//                                                a run's screen recordings (recordingsFolder): beside work/, never in
-//                                                its Workspace, so the agent neither reads nor changes them; on this
-//                                                machine in either mode, as the runner records them
-//                                                (computer-record.ts). In Mode 2 each finished file then goes to the
-//                                                run's disk at the same key (recordingsKey) and leaves this machine
+//   <data>/recordings/<agent>/<run>              a run's screen recordings (recordingsFolder): in no agent's folder, so
+//                                                no agent reads or changes them; on this machine in either mode, as
+//                                                the runner records them (computer-record.ts). In Mode 2 each finished
+//                                                file then goes to the run's disk (recordingsKey, beside work/) and
+//                                                leaves this machine
 //                                                (recordings-disk.ts), so a server apart from its runner reads it
 // <agent> is the id in lower case, a dash, and 16 hex digits of the id's SHA-256, so ids that differ only in case never
 // share a folder on a disk that folds case.
@@ -40,6 +39,12 @@ import { WorkspaceError } from "./workspace.js";
 /** The disk's folder under the data directory: everything the agents make. */
 export const DISK_DIR = "disk";
 
+/** Only the seven kinds of files the server keeps on switched Archil disks use this prefix. Local paths always keep their original keys. */
+export const SERVER_FOLDER = "server";
+export function serverKey(key: string, switched: boolean): string {
+  return switched && !key.startsWith(`${SERVER_FOLDER}/`) ? `${SERVER_FOLDER}/${key}` : key;
+}
+
 function checkId(id: string, what: "agent" | "run"): string {
   if (typeof id !== "string" || !ID.test(id)) throw new Error(`${JSON.stringify(id)} is not a ${what} id (letters, digits, ".", "_" and "-", starting with a letter or digit, at most 128)`);
   return id;
@@ -52,17 +57,24 @@ export const agentDirName = (agentId: string): string =>
 /** Agent `agentId`'s folder: `<data>/disk/agents/<agent>`. */
 export const agentFolder = (dataDir: string, agentId: string): string => join(dataDir, DISK_DIR, "agents", agentDirName(agentId));
 
+/** Agent `agentId`'s folder as a key from a disk's root: `agents/<agent>`. */
+export const agentKey = (agentId: string): string => `agents/${agentDirName(agentId)}`;
+
 /** Run `runId`'s folder as a key from a disk's root: `agents/<agent>/runs/<run>/work` (an Archil workspace's root). */
 export const runKey = (agentId: string, runId: string): string => `agents/${agentDirName(agentId)}/runs/${checkId(runId, "run")}/work`;
 
 /** Run `runId`'s folder, the root of its Workspace: `<data>/disk/agents/<agent>/runs/<run>/work`. */
 export const runFolder = (dataDir: string, agentId: string, runId: string): string => join(dataDir, DISK_DIR, runKey(agentId, runId));
 
-/** The recordings folder's name: beside a run's folder on this machine, and the run files route's path to it. */
+/** The recordings folder's name: the data folder's, the one beside a run's folder on a disk, and the run files route's
+ *  path to a run's. */
 export const RECORDINGS = "recordings";
 
-/** Run `runId`'s recordings on this machine, beside its folder: `<data>/disk/agents/<agent>/runs/<run>/recordings`. */
-export const recordingsFolder = (dataDir: string, agentId: string, runId: string): string => join(dirname(runFolder(dataDir, agentId, runId)), RECORDINGS);
+/** Run `runId`'s recordings on this machine: `<data>/recordings/<agent>/<run>`. */
+export const recordingsFolder = (dataDir: string, agentId: string, runId: string): string => join(agentRecordingsFolder(dataDir, agentId), checkId(runId, "run"));
+
+/** The recordings of every run of agent `agentId` on this machine. */
+export const agentRecordingsFolder = (dataDir: string, agentId: string): string => join(dataDir, RECORDINGS, agentDirName(agentId));
 
 /** Run `runId`'s recordings as a key from a disk's root, beside its folder: `agents/<agent>/runs/<run>/recordings`. */
 export const recordingsKey = (agentId: string, runId: string): string => `${posix.dirname(runKey(agentId, runId))}/${RECORDINGS}`;
@@ -221,3 +233,7 @@ const macSpellings = (path: string): string[] => {
  */
 export const piToolPaths = (given: string): string[] =>
   given.startsWith("file://") ? [given] : [...new Set([...macSpellings(given), ...macSpellings(given.replace(UNICODE_SPACES, " "))])];
+
+/** Only the runner and server use this directory, beside the run's other records. */
+export const packsKey = (agentId: string, runId: string): string =>
+  serverKey(`${posix.dirname(runKey(agentId, runId))}/packs`, true);

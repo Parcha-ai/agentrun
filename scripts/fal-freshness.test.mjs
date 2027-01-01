@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { falTable, priceIn } from '../packages/serve/dist/fal-price.js';
-import { diffTable, entryOf, FAL_MODELS, FAL_PRICING, issuePlan, lengthRules, NEW_DAYS, priceShape, pricedOffers, readCatalogPages, readFalCatalog, readPrices, report, tokenRatesShape, noPriceOffers, UNCOUNTED_SHOWN, UNCOUNTED_UNITS, uncountedOffers, UNRECOGNISED_UNIT, withLengths } from './fal-freshness.mjs';
+import { diffTable, entryOf, FAL_MODELS, FAL_PRICING, issuePlan, lengthRules, NEW_DAYS, priceShape, pricedOffers, pricingChecks, readCatalogPages, readFalCatalog, readPrices, report, tokenRatesShape, noPriceOffers, UNCOUNTED_SHOWN, UNCOUNTED_UNITS, uncountedOffers, UNRECOGNISED_UNIT, withLengths } from './fal-freshness.mjs';
 
 const NOW = Date.parse('2026-12-07T12:00:00Z');
 const json = (body, status = 200, headers = {}) => new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json', ...headers } });
@@ -392,4 +392,173 @@ test('every offer is counted once: priced, per second, uncounted, unpriced or wi
   const noPrice = noPriceOffers(offer, prices, unpriced);
   assert.deepEqual({ priced, perSecond, uncounted, unpriced: unpriced.size, noPrice }, { priced: 1, perSecond: 1, uncounted: 2, unpriced: 1, noPrice: 1 });
   assert.equal(priced + perSecond + uncounted + unpriced.size + noPrice, offer.length);
+});
+
+const samplePrice = (endpoint_id) => ({ endpoint_id, unit_price: 0.2, unit: 'seconds', currency: 'USD' });
+
+for (const [name, read, progress] of [
+  ['pricing', (options) => readPrices(['fal-ai/a'], 'k', priceIn, options), '0 of 1 endpoints'],
+  ['catalog', readCatalogPages, '0 models'],
+]) {
+  test(`${name} retries transient responses and network failures on the same page`, async () => {
+    for (const failure of [500, 502, 503, 504, new TypeError('fetch failed'), new DOMException('timeout', 'TimeoutError')]) {
+      const time = clock();
+      const urls = [];
+      const result = await read({ ...time, fetch: async (url) => {
+        urls.push(url);
+        if (urls.length === 1) {
+          if (failure instanceof Error) throw failure;
+          return json({}, failure);
+        }
+        return json({ models: [{ endpoint_id: 'fal-ai/a' }], prices: [samplePrice('fal-ai/a')] });
+      } });
+      assert.deepEqual(urls, [urls[0], urls[0]]);
+      assert.deepEqual(time.waits, [5000]);
+      assert.deepEqual([...result], name === 'catalog' ? [{ id: 'fal-ai/a' }] : [['fal-ai/a', { unitPrice: 0.2, unit: 'seconds' }]]);
+    }
+  });
+
+  test(`${name} reports progress after four 503s or one permanent error`, async () => {
+    for (const status of [503, 401, 403, 501]) {
+      const time = clock();
+      let calls = 0;
+      await assert.rejects(read({ ...time, fetch: async () => { calls++; return json({}, status); } }),
+        new RegExp(`answered ${status}, after ${progress}`));
+      assert.equal(calls, status === 503 ? 4 : 1);
+      assert.deepEqual(time.waits, status === 503 ? [5000, 15000, 45000] : []);
+    }
+  });
+
+  test(`${name} respects Retry-After and stops before a retry crosses the deadline`, async () => {
+    const time = clock();
+    await assert.rejects(read({ ...time, deadlineMs: 120_000, fetch: async () => json({}, 503, { 'retry-after': '70' }) }), /was not read within 2 minutes/);
+    assert.deepEqual(time.waits, [70_000]);
+  });
+}
+
+test('pricing progress includes completed endpoints without a price', async () => {
+  let calls = 0;
+  await assert.rejects(readPrices(Array.from({ length: 51 }, (_, i) => `fal-ai/m${i}`), 'k', priceIn, {
+    ...clock(), fetch: async () => ++calls === 1 ? json({ prices: [] }) : json({}, 503),
+  }), /answered 503, after 50 of 51 endpoints/);
+  assert.equal(calls, 5);
+});
+
+async function checkPrices(fetch, time = clock()) {
+  const diff = diffTable(TABLE, MODELS, NOW);
+  const checks = await pricingChecks(TABLE, diff, 'k', { priceIn }, { fetch, ...time });
+  return report({ table: TABLE, readAt: day(0), ...checks });
+}
+
+test('Could offer reports a failed read alongside a changed table price', async () => {
+  const batches = [];
+  const result = await checkPrices(async (url) => {
+    const ids = new URL(url).searchParams.getAll('endpoint_id');
+    batches.push(ids);
+    return batches.length === 1 ? json({ prices: ids.map(samplePrice) }) : json({}, 503);
+  });
+  assert.deepEqual(batches[0], ['fal-ai/veo3.1', 'fal-ai/veo3.1/fast', 'fal-ai/ace-step']);
+  assert.deepEqual(batches.slice(1), Array(4).fill(['fal-ai/flux/schnell', 'fal-ai/flux-3/pro', 'fal-ai/flux-3/old', 'fal-ai/veo3.1/ultra', 'ideogram/v4']));
+  assert.equal(result.failed, true);
+  assert.match(result.text, /## Price shape[^#]*\$0.2 a unit, its tiers decided against \$0.4/);
+  assert.match(result.text, /## Could offer[^#]*offers' prices could not be read[^#]*answered 503/);
+});
+
+test('Price shape reports a table failure and each read rejects all lone 404s', async () => {
+  for (const status of [401, 404]) {
+    const result = await checkPrices(async () => json({}, status));
+    assert.equal(result.failed, true);
+    assert.match(result.text, new RegExp(`## Price shape[^#]*The check failed .*answered ${status}`));
+  }
+  let calls = 0;
+  const result = await checkPrices(async () => ++calls === 1 ? json({ prices: [] }) : json({}, 404));
+  assert.equal(result.failed, true);
+  assert.match(result.text, /## Could offer[^#]*answered 404 for each of the 5 ids alone/);
+});
+
+test('table and offer requests share 25 minutes including retries', async () => {
+  const time = clock();
+  let calls = 0;
+  const result = await checkPrices(async () => {
+    if (++calls === 1) return json({}, 429, { 'retry-after': '1495' });
+    return calls === 2 ? json({ prices: [] }) : json({}, 503);
+  }, time);
+  assert.equal(calls, 3);
+  assert.deepEqual(time.waits, [1496000]);
+  assert.equal(result.failed, true);
+  assert.match(result.text, /## Could offer[^#]*was not read within 25 minutes, after 0 of 5 endpoints/);
+});
+
+test('offer counts and fresh model length rules use the second price read', async () => {
+  const offer = ['image', 'video', 'other', 'missing', 'unknown'].map((name) => ({ id: `fal-ai/${name}` }));
+  const diff = { retired: [], offer, fresh: ['fal-ai/video', 'fal-ai/family/new', 'fal-ai/missing'] };
+  const documents = [];
+  const checks = await pricingChecks(TABLE, diff, 'k', {
+    priceIn, derivesLength: () => true, falRateDecided: () => true,
+    readFalOpenApi: () => async (id) => { documents.push(id); return {}; },
+    falLengthRuleOf: () => ({ rule: {} }),
+  }, {
+    ...clock(),
+    fetch: async (url) => {
+      const ids = new URL(url).searchParams.getAll('endpoint_id');
+      if (ids.includes('fal-ai/unknown')) return json({}, 404);
+      const prices = ids.filter((id) => id !== 'fal-ai/missing').map((id) => {
+        const unit = id === 'fal-ai/image' ? 'images' : id === 'fal-ai/other' ? 'minutes' : 'seconds';
+        return { ...samplePrice(id), unit };
+      });
+      return json({ prices });
+    },
+  });
+  assert.deepEqual([checks.priced, checks.unpricedOffers, checks.noPrice], [1, 1, 1]);
+  assert.deepEqual(checks.uncounted, [{ unit: 'minutes', ids: ['fal-ai/other'] }]);
+  assert.deepEqual(documents, ['fal-ai/video', 'fal-ai/family/new']);
+  assert.deepEqual(checks.lengths, { perSecond: 1, derived: 1, refused: 0, unread: 0, freshDerived: 2 });
+  assert.deepEqual(checks.diff.fresh, ['fal-ai/missing']);
+});
+
+test('table batches exclude only endpoints missing from a complete catalog', async () => {
+  const endpoints = Array.from({ length: 101 }, (_, i) => ({ endpoint: `fal-ai/m${i}`, units: ['seconds'], base: 0.2 }));
+  const table = { ...TABLE, endpoints };
+  const ids = endpoints.map((entry) => entry.endpoint);
+  const listed = ids.slice(1, 100);
+  const models = listed.map((id) => ({ id }));
+  models[0].retires_at = day(-1);
+  const diff = diffTable(table, models, NOW);
+  const batches = [];
+  const fetch = async (url) => {
+    const batch = new URL(url).searchParams.getAll('endpoint_id');
+    batches.push(batch);
+    return json({ prices: batch.map(samplePrice) });
+  };
+  const readers = { priceIn, readFalOpenApi: () => async () => assert.fail('no offers') };
+  const checks = await pricingChecks(table, diff, 'k', readers, { ...clock(), fetch });
+  assert.deepEqual(batches, [listed.slice(0, 50), listed.slice(50)]);
+  const { text, failed } = report({ table, readAt: day(0), ...checks });
+  assert.equal(failed, false);
+  assert.match(text, /### Retired[^#]*`fal-ai\/m0`[^#]*`fal-ai\/m100`/);
+  const shape = text.split('## Price shape')[1].split('##')[0];
+  assert.match(shape, /2 endpoints.*catalog no longer lists/);
+  assert.match(shape, /99 .*endpoints.*priced/);
+  assert.doesNotMatch(shape, /101 endpoints|fal-ai\/m/);
+
+  batches.length = 0;
+  const fallback = await pricingChecks(table, undefined, 'k', readers, { ...clock(), fetch });
+  assert.deepEqual(batches, [ids.slice(0, 50), ids.slice(50, 100), ids.slice(100)]);
+  assert.match(report({ table, catalogFailed: 'unavailable', ...fallback }).text, /Each of the table's 101 endpoints/);
+});
+
+test('a failure starting the length read preserves the table result and fails the report', async () => {
+  const diff = diffTable(TABLE, MODELS, NOW);
+  const checks = await pricingChecks(TABLE, diff, 'k', {
+    priceIn, derivesLength: () => true, falRateDecided: () => true,
+    readFalOpenApi: () => { throw new Error('length reader unavailable'); },
+  }, {
+    ...clock(),
+    fetch: async (url) => json({ prices: new URL(url).searchParams.getAll('endpoint_id').map(samplePrice) }),
+  });
+  const result = report({ table: TABLE, readAt: day(0), ...checks });
+  assert.equal(result.failed, true);
+  assert.match(result.text, /## Price shape[^#]*\$0.2 a unit, its tiers decided against \$0.4/);
+  assert.match(result.text, /## Could offer[^#]*length reader unavailable/);
+  assert.deepEqual(checks.diff.fresh, diff.fresh);
 });

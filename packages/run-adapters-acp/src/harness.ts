@@ -19,7 +19,7 @@ import { basename, dirname, isAbsolute, join, normalize } from "node:path";
 import { fileURLToPath } from "node:url";
 import { PROTOCOL_VERSION, type ContentBlock, type InitializeResponse, type McpServer as AcpMcpServer, type PermissionOption, type RequestPermissionRequest, type RequestPermissionResponse, type SessionNotification, type SystemPrompt } from "@agentclientprotocol/sdk";
 import { type GateAnswer, type GateCall, HOST_CALL_STOP_MS, type HostNotes, type CutSpan, withdrawnSince } from "@parcha/agentrun-kernel";
-import type { Drive, DriveContext, HostTool, SessionState } from "@parcha/agentrun-kernel/kernel";
+import { CLIENT_GONE, type Drive, type DriveContext, type HostTool, type SessionState } from "@parcha/agentrun-kernel/kernel";
 import { askGate, clip, contextNote, HOST_NOTE, hostNoteEntry, hostNoteText, indentNoted as indent, journalRecords, journalTurn, NativeJournal, openTurn, placeSubmissions, recoveryNote, resumeUnstartedCalls, stoppedCalls, toolBridge, toolKey, transcriptOf, type CallOutcome, type DanglingCall, type ResultBudget, type ToolBridge, type TranscriptEntry } from "@parcha/agentrun-kernel/process";
 export { contextNote, NOTE_BYTES, NOTE_CUT, NOTE_INPUT_CHARS, NOTE_RESULT_CHARS, NOTE_UNFINISHED } from "@parcha/agentrun-kernel/process";
 import { watchedProcessOf, type ParentWatch } from "@parcha/agentrun-kernel/host";
@@ -227,7 +227,7 @@ export interface AcpHarnessOptions {
   resultBudget?: ResultBudget;
   /** Proxy billing: what each agent process gets to reach the host's model proxy (its variables, and `files` written
    *  into its HOME once the proxy is up), closed with it. `halt` ends the drive the process serves. */
-  proxy?: (drive: { halt(reason: unknown): void; step: StepTold; server: string; said(): readonly string[]; runId?: string }) => Promise<{ env: Record<string, string>; files?: Readonly<Record<string, string>>; close(): Promise<void>; failed?(): string | undefined; begin?(kept?: StepTries): void; nothing?(): string | undefined; admit?(pid: number): void }>;
+  proxy?: (drive: { listing: readonly { name: string; description: string }[]; halt(reason: unknown): void; step: StepTold; server: string; said(): readonly string[]; runId?: string }) => Promise<{ env: Record<string, string>; files?: Readonly<Record<string, string>>; close(): Promise<void>; failed?(): string | undefined; begin?(kept?: StepTries): void; nothing?(): string | undefined; admit?(pid: number): void }>;
   /** Run before every start of the agent's process, a restart included: the host's check of the binary it runs. A throw
    *  refuses that start, so a binary replaced after the adapter was made is checked before it ever runs. `start` is its
    *  HOME, the session's kept files already back in it, its work folder, and the signal that ends it: once that aborts,
@@ -1120,7 +1120,8 @@ export function acpHarness(options: AcpHarnessOptions, control?: (drive: DriveCo
         await closeProxy();
         // A recipe that names a credential the agent derives from its key (Cursor's auth.json): its HOME and tmp go with
         // its process, whole, so no credential outlives the drive. What the next start needs comes back from the records.
-        if (recipe.credentials?.length) {
+        // Grok also files long tool lists under its private HOME. Only its mirrored sessions survive a start.
+        if (recipe.credentials?.length || recipe.id === "grok") {
           rt.wiped = true;
           for (const dir of [home, tmp]) {
             try {
@@ -1176,7 +1177,7 @@ export function acpHarness(options: AcpHarnessOptions, control?: (drive: DriveCo
             void now.journal.flush().catch(() => {});
           },
         };
-        proxy = await options.proxy({ halt, step, server: serverName, said: () => saidSoFar(ctx.state()), runId: ctx.runId });
+        proxy = await options.proxy({ listing: listed.map(({ name, description }) => ({ name, description })), halt, step, server: serverName, said: () => saidSoFar(ctx.state()), runId: ctx.runId });
         rt.unanswered = proxy.failed;
         rt.begin = proxy.begin;
         rt.nothing = proxy.nothing;
@@ -1516,6 +1517,8 @@ export function acpHarness(options: AcpHarnessOptions, control?: (drive: DriveCo
     const gate = options.gate;
     // The gate is asked once the call's `seen` record is in the log: a call the gate parks is found again on a resume.
     const bridge = toolBridge(ctx, options.tools, {
+      // A lost MCP client cuts the call. The turn decides whether to leave the run open as the host closes.
+      endsAlone: true,
       ...(gate ? { gate: async (call: GateCall) => (await journal.flush(), gate(call)) } : {}),
       beforeNever: () => journal.flush(),
       ...(options.resultBudget ? { budget: options.resultBudget } : {}),
@@ -1662,7 +1665,9 @@ export function acpHarness(options: AcpHarnessOptions, control?: (drive: DriveCo
         // On a prompt answered well the abort is only tidying up: the calls that had answered are let go first. A call still
         // running stays on the signal, and so does every call of a turn that ended any other way.
         if (!failure && answer?.stopReason === "end_turn") for (const letGo of turn.answered) letGo();
-        turn.stop.abort();
+        // A call still running as the turn ends any other way was left by its agent: the same cut as its MCP client going,
+        // whichever of the two is heard first.
+        turn.stop.abort(!failure && answer?.stopReason === "end_turn" ? undefined : new Error(CLIENT_GONE));
         // The calls of ours still running were told to stop (the turn's signal): the turn ends once they did, so none
         // writes to the records after it.
         if (!(await settledWithin(cur.inflight, CALL_STOP_MS))) log("acp: a call of ours did not stop with its turn", { waitedMs: CALL_STOP_MS });

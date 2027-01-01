@@ -16,6 +16,7 @@ import { existsSync, readdirSync } from "node:fs";
 import { mkdir, readFile, rename } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
+import { pdfPrograms, skipIfMissing } from "../../../scripts/test-program.mjs";
 import { anthropicPolicy } from "@parcha/agentrun-harness-claude";
 import { scratch } from "./support.mjs";
 import { FakeArchilDisk } from "./fixtures/archil-fake.mjs";
@@ -184,6 +185,7 @@ function sawItsPage(row, seen) {
 }
 
 test("on Archil, a workflow run reads its input from its folder on the run's disk and draws its pages there: parked at its decision and resumed by another runner, it finds its page; nothing is minted and each claim lets its keys go", async (t) => {
+  if (skipIfMissing(pdfPrograms, t)) return;
   const got = await onArchil(t);
   // The run's document in its inputs/, as the server's start placed it (uploads-archil.ts place).
   await got.disk.putObject(`${KEY}/inputs/doc.pdf`, await pdf(got.temp, "On the disk"));
@@ -212,6 +214,7 @@ test("on Archil, a workflow run reads its input from its folder on the run's dis
 });
 
 test("on Archil, a workflow run begun in a folder of its own under the temporary folder, before runs there worked on the disk, keeps it: it finds its page there, no Archil step is taken, and no folder is made on the disk", async (t) => {
+  if (skipIfMissing(pdfPrograms, t)) return;
   const got = await onArchil(t);
   const own = runTempFolder(got.temp, "run-1");
   await mkdir(own, { mode: 0o700 });
@@ -234,6 +237,7 @@ test("on Archil, a workflow run begun in a folder of its own under the temporary
 });
 
 test("on Archil, a workflow run begun in the shared temporary folder before runs had folders of their own keeps it, even where its runner made its folder on the disk at an earlier claim", async (t) => {
+  if (skipIfMissing(pdfPrograms, t)) return;
   const got = await onArchil(t);
   const own = runTempFolder(got.temp, "run-1");
   await pdf(got.temp, "Saved by the run");
@@ -257,6 +261,7 @@ test("on Archil, a workflow run begun in the shared temporary folder before runs
 });
 
 test("on Archil, a workflow run given a documents folder works in its folder on the run's disk: pdf_pages finds the document in the documents folder and draws its page in the run's folder, and nothing is written in the documents folder", async (t) => {
+  if (skipIfMissing(pdfPrograms, t)) return;
   const got = await onArchil(t);
   const docs = await scratch(t);
   await pdf(docs, "In the documents folder");
@@ -274,6 +279,7 @@ test("on Archil, a workflow run given a documents folder works in its folder on 
 });
 
 test("on Archil, a workflow run begun in the documents folder before workflow runs worked in their folders keeps it: resumed, it finds its page under the work file's name it drew it by, and nothing is made on the disk", async (t) => {
+  if (skipIfMissing(pdfPrograms, t)) return;
   const got = await onArchil(t);
   const docs = await scratch(t);
   await pdf(docs, "In the documents folder");
@@ -296,6 +302,7 @@ test("on Archil, a workflow run begun in the documents folder before workflow ru
 });
 
 test("on Archil, a workflow run begun in the documents folder as a folder of its own, before runs there worked on the disk, keeps it: its journal says so, it finds its page there, no Archil step is taken, and nothing is made on the disk", async (t) => {
+  if (skipIfMissing(pdfPrograms, t)) return;
   const got = await onArchil(t);
   const docs = await scratch(t);
   await pdf(docs, "In the documents folder");

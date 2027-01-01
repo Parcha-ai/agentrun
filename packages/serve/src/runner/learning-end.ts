@@ -34,7 +34,7 @@ import type { AgentLearning } from "../learn/rows.js";
 import { type CorrectionJudge, correctionRefused, learningCommit, type LearningChange, type LearningCommitResult, purgedSinceRead } from "../learn/commit.js";
 import { type LearningJudge, learningJudgeOf, type LearningQuestion, type ServedCheck, servedCheckOf } from "../learning-judge.js";
 import { CAPS, type Change, checkDraft, correctionLine, problemWords, type Problem, unstorable } from "../learn/index.js";
-import { repickSiteOf } from "../learn/check.js";
+import { missingDraftFiles, repickSiteOf } from "../learn/check.js";
 import { repickLabelOf, repickRewrite } from "../learn/repick.js";
 import { holdsSave, learningOf, type LearningRead, readAt, readLearning, readOf, runMergeOf } from "../learn/rows.js";
 import { completedRun, learnedRuns, type CompileAsk, compileStoppedOf, CORRECTED_SAVES, lastOwnRuns, STOP_RESTARTS, stoppedRecord, stopsOf, sinceReset, type CompileTrace, compileDue, compilePrompt, compileReference, COMPILE_TRACES, DRAFT_FAILED, draftFailedOf, type DraftChecked, type DraftRepick, type HeldAsk, heldNamesOf, newCompileAttempt } from "../learn/compile.js";
@@ -573,7 +573,11 @@ export async function capSpendOf(store: Pick<Store, "runs" | "settings">, runId:
  * merges). Any failure is logged by its reason alone.
  */
 export async function commitDirect(deps: { readonly learning: AgentLearning; readonly log: (line: string) => void; readonly judge?: CorrectionJudge }, change: LearningChange): Promise<LearningCommitResult> {
-  const done = await learningCommit(deps.learning, change, deps.judge ? { judge: deps.judge } : {});
+  // A save replaces the whole workflow folder. It cannot inherit a missing file from the previous revision.
+  const missing = missingDraftFiles(change.files, change.refuseValues);
+  const done: LearningCommitResult = missing.length
+    ? { ok: false, reason: "refused", problems: missing }
+    : await learningCommit(deps.learning, change, deps.judge ? { judge: deps.judge } : {});
   if (!done.ok) deps.log(`learning: run ${change.runId}: its merge could not be written (${done.reason})`);
   return done;
 }
@@ -596,14 +600,16 @@ export type TakenMessage = { readonly ids?: readonly string[]; readonly text: st
  *  the list, so its row still pairs with it (personWords), never with a later message of the same text. */
 export function messagesOf(commands: readonly Command[]): TakenMessage[] {
   return commands.flatMap((command) => {
-    const body = (command.body ?? {}) as { text?: unknown; note?: unknown; said?: unknown; learn?: unknown; origin?: unknown; feedback?: unknown; message_id?: unknown };
+    const body = (command.body ?? {}) as { text?: unknown; added?: unknown; note?: unknown; said?: unknown; learn?: unknown; origin?: unknown; feedback?: unknown; message_id?: unknown };
     const text = command.kind === "steer" ? body.text : command.kind === "deny" ? body.note : undefined;
     // A grade's feedback round (its steer's `feedback`, written by the server alone: feedback-round.ts openFeedbackRound)
     // is no message of the job's: its rows are left out (withoutFeedbackRounds), so its command is too, or a later message
     // with its text would pair with it and keep the grade's words in place of its own.
     if (command.refused !== null || typeof text !== "string" || !text.trim() || body.origin !== undefined || body.feedback !== undefined) return [];
     const request = commandRequest(command.id);
-    return [{ ids: [request, ...(typeof body.message_id === "string" ? [body.message_id] : [])], text: text.trim(), ...(typeof body.said === "string" ? { said: body.said } : {}), ...(body.learn === false ? { learn: false as const } : {}) }];
+    // What the server wrote after their words for the agent alone (runs-over-store.ts message).
+    const words = typeof body.said === "string" ? body.said : typeof body.added === "string" && text.endsWith(body.added) ? text.slice(0, -body.added.length).trim() : undefined;
+    return [{ ids: [request, ...(typeof body.message_id === "string" ? [body.message_id] : [])], text: text.trim(), ...(words !== undefined ? { said: words } : {}), ...(body.learn === false ? { learn: false as const } : {}) }];
   });
 }
 

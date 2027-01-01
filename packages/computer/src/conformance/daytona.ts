@@ -37,7 +37,7 @@ export const DAYTONA_ENV = {
 	gpuSnapshot: "COMPUTER_DAYTONA_GPU_SNAPSHOT",
 	/**
 	 * archilEgress: a self-hosted Daytona target's Archil egress relay, <IPv4 gateway>:<mount lane>:<data lane>. Set, the
-	 * provider takes an Archil mount; unset, it refuses one (Archil's client hangs on Daytona's hosted cloud).
+	 * provider takes an Archil mount; unset, it refuses one.
 	 */
 	archilEgress: "COMPUTER_DAYTONA_ARCHIL_EGRESS",
 	/** attachEgress: a self-hosted Daytona target's attach relay, <IPv4 relay>:<port>, which its machines that dial go through. */

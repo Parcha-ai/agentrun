@@ -413,8 +413,8 @@ export function downloadingConnection(
 	const pullCall = async <M extends DaemonMethod>(method: M, params: DaemonMethods[M]["params"], options?: { signal?: AbortSignal }): Promise<Result<DaemonMethods[M]["result"]>> => {
 		if (method === "tar.pull.begin") {
 			const begun = await client.call(method, params, options);
-			const { path } = params as TarPullBeginParams;
-			if (begun.ok && !closed && path.startsWith("/") && !cleaned(path).startsWith("/proc/")) {
+			const { path, only, skipUnreadable } = params as TarPullBeginParams;
+			if (!only && !skipUnreadable && begun.ok && !closed && path.startsWith("/") && !cleaned(path).startsWith("/proc/")) {
 				trees.set((begun.value as TarPullBeginResult).id, { path: cleaned(path), stop: new AbortController(), turn: Promise.resolve(), begun: 0, k: 0, left: new Uint8Array(), last: false });
 			}
 			return begun;
@@ -455,7 +455,8 @@ export function downloadingConnection(
 		async call<M extends DaemonMethod>(method: M, params: DaemonMethods[M]["params"], options?: { signal?: AbortSignal }): Promise<Result<DaemonMethods[M]["result"]>> {
 			if (!closed && (method === "tar.pull.begin" || method === "tar.pull.read" || method === "tar.pull.end")) return pullCall(method, params, options);
 			if (method !== "files.read" || closed) {
-				letAllGo();
+				// A ping changes no file, so the copies are still theirs.
+				if (method !== "ping") letAllGo();
 				const answer = await client.call(method, params, options);
 				return method === "files.list" && !closed ? byCopies(answer) : answer;
 			}

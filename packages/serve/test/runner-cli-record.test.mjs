@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { KINDS } from "../dist/runner/journal-kinds.js";
+import { HELD_FOR_CLIENTS, KINDS } from "../dist/runner/journal-kinds.js";
 import { openCliRecord } from "../dist/runner/loop/cli-record.js";
 
 function fixture() {
@@ -126,6 +126,16 @@ test("a park keeps what a sub-agent says while its earlier words are written, an
   assert.ok(said().length > 3);
 });
 
+test("a sub-agent a stop had cut, working again, is closed by a later end without that stop's mark", async () => {
+  const { open, entries } = fixture();
+  // As a run's end writes one a person's stop cut.
+  entries.push({ id: 1, conversationId: 1, kind: KINDS.child, data: { id: "a", conversation: 2, state: "unknown", stopped: true } });
+  const record = await open();
+  record.onEvent({ type: "child", id: "a", state: "running" });
+  await record.written();
+  assert.deepEqual(record.cutChildren().map(({ state, stopped }) => [state, stopped]), [["unknown", undefined]]);
+});
+
 test("a park waits for the writes under way no longer than its limit", { timeout: 10_000 }, async () => {
   const { open, entries, hold } = fixture();
   const record = await open();
@@ -170,4 +180,28 @@ test("the error of a cut turn is the run's only until another turn ends or start
   const started = await cut();
   await started.message("again");
   assert.equal(started.cutError(), undefined);
+});
+
+test("a person's stop is on the open turn's record once, before its end, with the messages it gives back; one whose write failed is written by the next", async () => {
+  const { open, entries, failNext, hold } = fixture();
+  const stops = () => entries.filter(({ data }) => data?.summary === HELD_FOR_CLIENTS).map(({ data }) => data.givenBack ?? []);
+  const record = await open();
+  await record.stopped(() => ["none"]);
+  assert.deepEqual([stops(), record.stopKept()], [[], undefined], "no turn is open");
+  await record.followUp("one", "m1");
+  failNext();
+  await assert.rejects(record.stopped(() => ["m2"]), /append failed/);
+  assert.equal(record.stopKept(), undefined);
+  await record.stopped(() => ["m2"]);
+  await record.stopped(() => ["m3"]);
+  assert.deepEqual([stops(), record.stopKept(), (await open()).stopKept()], [[["m2"]], ["m2"], ["m2"]], "once, and the next runner has it");
+  await record.turnEnded("interrupted");
+  await record.followUp("two", "m3");
+  assert.deepEqual([record.stopKept(), (await open()).stopKept()], [undefined, undefined], "that turn's alone");
+  const ending = Promise.withResolvers();
+  hold(ending.promise);
+  const both = [record.turnEnded("completed"), record.stopped(() => ["m4"])];
+  ending.resolve();
+  await Promise.all(both);
+  assert.deepEqual([stops(), entries.at(-1).kind], [[["m2"]], KINDS.turnEnd], "nothing after its turn's end");
 });

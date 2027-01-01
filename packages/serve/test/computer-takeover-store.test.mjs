@@ -19,7 +19,7 @@ import { openSqliteStore } from "../dist/store/index.js";
 import { Connection } from "../dist/store/sqlite/connection.js";
 import { startRunner } from "../dist/runner/runner.js";
 import { closeOpenSessions, piAdapterSpec } from "./conformance-pi-adapter.mjs";
-import { STEADY_LEASE } from "./runner-support.mjs";
+import { runsOfLoops, STEADY_LEASE } from "./runner-support.mjs";
 
 const { createAdapterLoop } = await import("../dist/runner/adapter-loop.js");
 const { computerRoute, computerViewOf } = await import("../dist/computer-routes.js");
@@ -45,11 +45,19 @@ async function setup(t, { computer = { kind: "desktop", provider: "e2b" } } = {}
   let server = await openSqliteStore({ dataDir: dir, role: "server" });
   const runners = [];
   const stores = [];
+  const runs = runsOfLoops();
+  // What a run may wait on, let go at the test's end: a look in its shot, a person's hold of the desktop, a step.
+  const hung = [];
   t.after(async () => {
+    for (const letGo of hung) letGo();
     for (const runner of runners) await runner.close().catch(() => {});
-    for (const store of stores) await store.close().catch(() => {});
-    await server.close().catch(() => {});
-    rmSync(dir, { recursive: true, force: true });
+    try {
+      await runs.ended();
+    } finally {
+      for (const store of stores) await store.close().catch(() => {});
+      await server.close().catch(() => {});
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
   await server.agents.create({ id: "agent-1", name: "Desk" }, { id: "rev-1", kind: "agentic", body: { computer } });
   await server.runs.create({ id: "run-1", agentId: "agent-1", revisionId: "rev-1" });
@@ -96,7 +104,7 @@ async function setup(t, { computer = { kind: "desktop", provider: "e2b" } } = {}
   const begin = async (loop, options = {}) => {
     const store = await openSqliteStore({ dataDir: dir, role: "runner" });
     stores.push(store);
-    const runner = startRunner({ store, createLoop: loop, name: "runner-a", ...TIMING, ...options });
+    const runner = startRunner({ store, createLoop: runs.of(loop), name: "runner-a", ...TIMING, ...options });
     runners.push(runner);
     return runner;
   };
@@ -110,9 +118,12 @@ async function setup(t, { computer = { kind: "desktop", provider: "e2b" } } = {}
     const inShot = new Promise((resolve) => (shotStarted = resolve));
     let letGo;
     const released = new Promise((resolve) => (letGo = resolve));
+    hung.push(() => letGo());
     const loopOf = () => createAdapterLoop(async (claim, run) => {
       const hold = computerHold();
       holds.push(hold);
+      // A killed runner's run ends once the person's hold it waits on is over.
+      hung.push(() => hold.close());
       const ends = [];
       hold.on((event) => event.type === "state" && event.ended && ends.push(event.ended));
       const held = heldHands({ computer: { groups: ["screen"], call: async () => { shotStarted(); await released; return { png: "AA==" }; } } }, hold);
@@ -247,7 +258,7 @@ async function setup(t, { computer = { kind: "desktop", provider: "e2b" } } = {}
     if (row.state !== "running" && row.state !== "queued") return { over: row };
     return (await check()) && { running: row };
   }, what);
-  return { route, answer, hold, live, restart, rows, holdEntries, start, startEnding, startPerClaim, lapse, startAsking, startBrowserAsking, read, computerState, until, ended, runningUntil, server: () => server };
+  return { hung, route, answer, hold, live, restart, rows, holdEntries, start, startEnding, startPerClaim, lapse, startAsking, startBrowserAsking, read, computerState, until, ended, runningUntil, server: () => server };
 }
 
 test("a person takes over a runner run's desktop and hands it back: the take waits out the agent's call in flight, the run read's computer.state is taken_over while the person holds it, and the Timeline says both at their own times", async (t) => {
@@ -555,7 +566,7 @@ test("a take-over after the hand-back, while the run's end-of-run step runs, is 
   let finishStep;
   const stepDone = new Promise((resolve) => (finishStep = resolve));
   const run = await world.startEnding({ endStep: async () => { stepStarted(); await stepDone; return { also: [] }; } });
-  t.after(() => finishStep());
+  world.hung.push(() => finishStep());
   await heldWhileAnswering(world, run);
   const words = holdWords("desktop");
   const seen = await world.runningUntil(async () => (await world.rows()).includes(words.ending), "the run says it waits for the hand-back");

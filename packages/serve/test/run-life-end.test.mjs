@@ -1,6 +1,7 @@
 // Reopening a completed turn and failing a queued run each publish their
 // commands only after the transaction that changed the run has committed.
 import assert from "node:assert/strict";
+import { diskRead } from "./run-life-disk.mjs";
 import { createHash } from "node:crypto";
 import { test } from "node:test";
 import { watchCommandsAt } from "../dist/store/command-wake.js";
@@ -11,6 +12,7 @@ import { storeOver } from "../dist/store/sqlite/store.js";
 import { agentWithRevision, storeOn, T0 } from "./store-helpers.mjs";
 import { PG_URL, raw, schemaOf } from "./store-target.mjs";
 import { forgetsRead } from "../dist/store/live-place-keys.js";
+import { TOLD_AT_NEXT_OPENING } from "../dist/store/store.js";
 
 const runId = "run-1";
 const message = { kind: "steer", body: { text: "one more" } };
@@ -106,6 +108,8 @@ const TAKEN = "(state = 'ended' OR (state = 'stopped' AND outcome = 'stopped')";
 // The plain launch read a reopen makes: no census (Runs.launch).
 const LAUNCH_READ = "SELECT run_id, body, sealed, created_at FROM run_launch WHERE run_id = ?";
 const LAUNCH_READ_FIRST = "SELECT run_id, body, sealed, census, created_at FROM run_launch WHERE run_id = ?";
+const WORKER_READ = "SELECT labels FROM runs WHERE id = ?";
+const HELD_READ = "SELECT id, body FROM commands WHERE run_id = ? AND refused = ? ORDER BY id";
 
 // Digests of the calls with only completed turns taken, no failed end and the launch read with its census, as they first were (each is asserted apart, exact), including SQL whitespace, ordered binds,
 // the read of the live runners' versions (new-runner-wait.ts), both turn guards alone and together, a receipt, a lost claim race, the usage head read and transaction boundaries.
@@ -162,7 +166,16 @@ for (const [dialect, expected] of [
     // commit: one keyed write, asserted apart, too where no sender is kept.
     const forgets = calls.flatMap((call, i) => (typeof call[1] === "string" && call[1].startsWith("DELETE FROM settings") ? [i] : []));
     assert.deepEqual(forgets.map((i) => calls[i].slice(1)), [forgetsRead(runId)]);
-    const before = calls.filter((_, i) => !forgets.includes(i)).map((call) => call.map((part) => (typeof part === "string" ? part.replace(FOLLOWABLE, "state = 'ended'").replace(MACHINE_FAILED, "").replace(LAUNCH_READ, LAUNCH_READ_FIRST) : part)));
+    // Each reopen by a person's message that lands reads whether its run is a worker (store/sqlite/team-start.ts): one keyed
+    // read, asserted apart too.
+    const workers = calls.flatMap((call, i) => (call[1] === WORKER_READ ? [i] : []));
+    assert.deepEqual(workers.map((i) => calls[i]), Array(4).fill(["get", WORKER_READ, runId]));
+    // Each reopen that lands reads the messages kept for it (store/sqlite/run-patch.ts tellHeld), none here: one read, apart too.
+    const held = calls.flatMap((call, i) => (call[1] === HELD_READ ? [i] : []));
+    assert.deepEqual(held.map((i) => calls[i]), Array(4).fill(["all", HELD_READ, runId, TOLD_AT_NEXT_OPENING]));
+    const reads = calls.flatMap(([, sql], i) => typeof sql === "string" && sql.startsWith("SELECT version FROM runners") ? [i - 1] : []);
+    assert.deepEqual(reads.map(i => calls[i]), Array(4).fill(["all", ...diskRead(dialect, runId)]));
+    const before = calls.filter((_, i) => !forgets.includes(i) && !workers.includes(i) && !reads.includes(i) && !held.includes(i)).map((call) => call.map((part) => (typeof part === "string" ? part.replace(FOLLOWABLE, "state = 'ended'").replace(MACHINE_FAILED, "").replace(LAUNCH_READ, LAUNCH_READ_FIRST) : part)));
     assert.equal(digest(before), expected, JSON.stringify(calls, null, 2));
   });
 }

@@ -14,7 +14,12 @@ const ENDED_MAX = 4_096;
 export type Refuse = (code: ComputerErrorCode, message: string) => Result<never>;
 
 /** The words of a request whose computer has ended (provider.md). */
-export const endedWords = (name: string) => `${name} was made for this request and has ended: create with a new request id`;
+export const endedWords = (name: string) => `${name}${ENDED}`;
+const ENDED = " was made for this request and has ended: create with a new request id";
+
+/** Whether a create was refused since the computer made for its request has ended: every provider says so in these words
+ *  (conformance/cases/provider.ts), and one that is another spec's, or still being made, in others. */
+export const requestEnded = (error: { readonly code: ComputerErrorCode; readonly message: string }): boolean => error.code === "exists" && error.message.includes(ENDED);
 
 /** The words of a request whose computer is another spec's. */
 export const otherSpecWords = (name: string, seen: "is being made" | "was made", differ: string[]) => `${name} ${seen} for this request with another spec, so it is not returned: ${differ.join("; ")}; create with a new request id`;
@@ -40,6 +45,10 @@ export function specDiffer(asked: ComputerSpec, have: ComputerSpec, { userOf = (
 	const fields = new Set([...Object.keys(asked), ...Object.keys(have)] as Array<keyof ComputerSpec>);
 	for (const field of fields) {
 		if (field === "lifetimeMs" || field === "labels" || field === "user") continue;
+		if (field === "mount" && (asked.mount?.kind === "archil" || have.mount?.kind === "archil")) {
+			if (!isDeepStrictEqual(asked.mount, have.mount)) differ.push(`mount differs from the Archil mount ${seen}`);
+			continue;
+		}
 		if (!isDeepStrictEqual(asked[field], have[field])) differ.push(`${field}: asked ${show(asked[field])}, ${seen} ${show(have[field])}`);
 	}
 	const [user, held] = [userOf(asked), userOf(have)];
