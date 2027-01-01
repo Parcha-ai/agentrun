@@ -179,6 +179,24 @@ test("a message that comes while the one before it is being sent, and one that c
   ends();
 });
 
+test("a wake that waits for its turn holds no person's message back: that one joins the turn that runs", { timeout: 60_000 }, async (t) => {
+  const at = await atWork(t, { steered: (io, id) => io.onEvent({ type: "message_taken", ids: [id], next: true }) });
+  const { opened: { server }, seen } = at;
+  const ends = () => { at.says("Done."); at.state = "idle"; at.end("completed"); };
+  await begun(at, 1);
+  await sendCommand(server, "run-1", { kind: "steer", body: { text: "wake 2", answers: false, origin: { kind: "trigger", trigger_id: "trg_1", source: "schedule", owner: true } } });
+  // Many times the runner's own look for its messages (commandPollMs).
+  await new Promise((resolve) => setTimeout(resolve, 600));
+  assert.deepEqual(seen, ["turn Go."], "the wake waits for the turn's end");
+  await sendCommand(server, "run-1", { kind: "steer", body: { text: "say 3", message_id: NEXT } });
+  await until(() => seen.length === 2, "the person's message", 20_000);
+  assert.deepEqual(seen, ["turn Go.", "joined say 3"]);
+  ends();
+  await until(() => seen.length === 3, "the wake's turn", 20_000);
+  assert.match(seen[2], /^turn .*wake 2/s);
+  ends();
+});
+
 for (const [whose, news] of [["a person's message", {}], ["a worker's news", { answers: false, mid_turn: true, origin: { kind: "trigger", trigger_id: "trg_1", source: "run", owner: true } }]]) test(`${whose} that comes while a person's stop ends the turn joins nothing in it: it is one turn, the next`, { timeout: 60_000 }, async (t) => {
   const at = await atWork(t);
   const { seen } = at;

@@ -894,7 +894,7 @@ for (const name of ["Codex", "Claude Code"]) for (const twice of [false, true]) 
   await settledOnce(talk);
 });
 
-for (const [name, also] of [["Codex"], ["Claude Code"], ["Claude Code", "lost"], ["Codex", "stop"]]) {
+for (const [name, also] of [["Codex"], ["Claude Code"], ["Claude Code", "lost"], ["Codex", "stop"], ["Claude Code", "stop"]]) {
   test(`${name}: two messages after a turn that a person stopped, the run taken up by another runner${also === "lost" ? ", which is lost too" : ""}: ${also === "stop" ? "a stop before the first has begun says that it was not done, and the second is answered once" : "each is answered once, in the order they were sent"}`, { timeout: 300_000, skip: SUBJECTS[name].skip }, async (t) => {
     const on = onRunners(t, SUBJECTS[name], name === "Codex" ? AS_CODEX : {});
     const talk = await talking(t, on.subject, { runner: false });
