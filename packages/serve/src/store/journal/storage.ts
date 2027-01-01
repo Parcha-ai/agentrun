@@ -52,7 +52,7 @@ import { lightMaxOf, lightRecord } from "./light-record.js";
 import { isStateHead, stateStub, withoutStateColumn } from "./state-record.js";
 import type { StoreConnection, Tx } from "../sqlite/connection.js";
 import { claimFence, storeNow } from "../fence.js";
-import { markFolderUnsaved } from "../folder-unsaved-mark.js";
+import { folderUnsavedKey, markFolderUnsaved } from "../folder-unsaved-mark.js";
 import { readableJson } from "../sqlite/run-launch.js";
 import { applyRunPatch, nameUnanswered, refuseLeftovers, refuseTurnOnly } from "../sqlite/run-patch.js";
 import { type Claim, CommandTaken, EndCommandChanged, Fenced, type Journal, type Staged } from "../store.js";
@@ -152,12 +152,11 @@ export type CopyLostNote = { readonly words: string; readonly code: string; read
 
 /** The one entry a run takes after its end: `note`, a FOLDER_SYNC_FAILED on its root, by the claim that ended it, whose
  *  computer's release ran on past that end. Every other write stays under the claim's fence (store/fence.ts), which this
- *  does not loosen: the row must be final, with no runner, at the one epoch `claim`'s own end left it (its epoch + 1), so a
+ *  does not loosen: the row must be final or parked, with no runner, at the one epoch `claim`'s own end left it (its epoch + 1), so a
  *  run reopened, claimed again or purged since takes nothing. The run's row keeps its state, end, cost and metrics, and no
  *  ledger is written; only its listing mark moves, as with every commit. False: refused, nothing written. */
 export async function writeCopyLostAfterEnd(tx: SqliteExecutor & { readonly dialect: Dialect }, claim: { readonly runId: string; readonly epoch: number }, note: CopyLostNote): Promise<boolean> {
-  const { words, code, timed_out, deadline_ms, provider, at, left_out } = note;
-  return writeAfterEnd(tx, claim, { kind: FOLDER_SYNC_FAILED, data: { words, code, timed_out, deadline_ms, provider, at, ...(left_out === undefined ? {} : { left_out }) } });
+  return writeReleaseNote(tx, claim, note);
 }
 
 /** That such a run's folder is saved now, out of the same `computer` (FOLDER_SYNC_LANDED). */
@@ -171,21 +170,52 @@ export async function writeFolderSavedAfterEnd(tx: SqliteExecutor & { readonly d
   return !left || writeAfterEnd(tx, claim, { kind: FOLDER_SYNC_FAILED, data: { ...left } }, note.parked);
 }
 
-async function writeAfterEnd(tx: SqliteExecutor & { readonly dialect: Dialect }, { runId, epoch }: { readonly runId: string; readonly epoch: number }, entry: { readonly kind: string; readonly data: Record<string, JsonValue> }, parked = false): Promise<boolean> {
+type HeldRelease = { now: () => number; reserve: (next: number) => number };
+
+/** A release under the live claim, or a confirmed save after its end or park. */
+export async function writeReleaseNote(tx: SqliteExecutor & { readonly dialect: Dialect }, claim: { runId: string; epoch: number }, note: CopyLostNote | FolderSavedNote, live?: HeldRelease): Promise<boolean> {
+  const { words, computer, at } = note;
+  if (!("code" in note)) return writeAfterEnd(tx, claim, { kind: FOLDER_SYNC_LANDED, data: { words, computer: note.computer, at } }, "either", live);
+  const { code, timed_out, deadline_ms, provider, left_out } = note;
+  return writeAfterEnd(tx, claim, { kind: FOLDER_SYNC_FAILED, data: { words, code, timed_out, deadline_ms, provider, at, ...(computer === undefined ? {} : { computer }), ...(left_out === undefined ? {} : { left_out }) } }, "either", live);
+}
+
+async function writeAfterEnd(tx: SqliteExecutor & { readonly dialect: Dialect }, { runId, epoch }: { readonly runId: string; readonly epoch: number }, entry: { readonly kind: string; readonly data: Record<string, JsonValue> }, parked: boolean | "either" = false, live?: HeldRelease): Promise<boolean> {
   // A commit's own lock order: the run's row, then its journal's key.
   await tx.run(`SELECT 1 FROM runs WHERE id = ?${tx.dialect.shareLock}`, runId);
   await tx.dialect.lockKey(tx as never, `journal:${runId}`);
-  const state = parked ? "state = 'parked'" : `state IN (${FINAL_SQL}) AND ended_at IS NOT NULL`;
-  const ended = await tx.get(`SELECT 1 AS one FROM runs WHERE id = ? AND epoch = ? AND runner IS NULL AND ${state} AND purged_at IS NULL`, runId, epoch + 1);
+  const final = `state IN (${FINAL_SQL}) AND ended_at IS NOT NULL`;
+  const state = parked === "either" ? `(state = 'parked' OR (${final}))` : parked ? "state = 'parked'" : final;
+  const held = live && claimFence({ runId, epoch }, storeNow(tx.dialect, live.now));
+  const ended = held
+    ? await tx.get(`SELECT 1 FROM runs WHERE ${held.where} AND runner IS NOT NULL AND purged_at IS NULL`, ...held.params)
+    : await tx.get(`SELECT 1 FROM runs WHERE id = ? AND epoch = ? AND runner IS NULL AND ${state} AND purged_at IS NULL`, runId, epoch + 1);
   const metadata = ended && (await tx.get<{ next_id: string; next_seq: number }>(`SELECT next_id, next_seq FROM ${T.metadata} WHERE run_id = ?`, runId));
-  if (!metadata) return parked && !!ended && entry.kind === FOLDER_SYNC_LANDED;
-  const id = Number(metadata.next_id);
+  if (!metadata) return parked === true && !!ended && entry.kind === FOLDER_SYNC_LANDED;
+  // Serialized by the journal lock with the end's own note and other releases. A machine
+  // that disappeared cannot retract a loss, nor can a late save retract a stopped_at_once note.
+  if (entry.data.computer && (parked === "either" || held)) {
+    if (entry.kind === FOLDER_SYNC_LANDED && !await tx.get("SELECT 1 FROM settings WHERE key = ?", folderUnsavedKey(runId))) return true;
+    const notes = await tx.all<{ record: string }>(
+      `SELECT record FROM ${T.entries} WHERE run_id = ? AND conversation_id = ? AND record LIKE ? ORDER BY id DESC`,
+      runId, ROOT_CONVERSATION, '%"agentrun.folder_sync_%');
+    const last = notes.map(row => JSON.parse(row.record)).find(note =>
+      (note.kind === FOLDER_SYNC_FAILED || note.kind === FOLDER_SYNC_LANDED) && note.data?.computer === entry.data.computer);
+    if (entry.kind === FOLDER_SYNC_LANDED && (!last || last.data.code === "stopped_at_once")) return true;
+    if (last?.kind === entry.kind) {
+      if (entry.kind === FOLDER_SYNC_FAILED && last.data.code === "stopped_at_once" && entry.data.code !== "stopped_at_once") {
+        await markFolderUnsaved(tx, runId, Number(entry.data.at), entry.data.code);
+      }
+      return true;
+    }
+  }
+  const id = live ? live.reserve(Number(metadata.next_id)) : Number(metadata.next_id);
   const seq = Number(metadata.next_seq);
   await tx.run(`INSERT INTO ${T.recordIds} (run_id, id, record_type) VALUES (?, ?, ?)`, runId, id, "entry");
   await tx.run(`INSERT INTO ${T.entries} (run_id, id, conversation_id, head, commit_seq, record) VALUES (?, ?, ?, ?, ?, ?)`, runId, id, ROOT_CONVERSATION, null, seq,
     encodeJson({ id, conversationId: ROOT_CONVERSATION, ...entry }));
   await tx.run(`UPDATE ${T.metadata} SET next_id = ?, next_seq = ? WHERE run_id = ?`, String(id + 1), seq + 1, runId);
-  if (entry.kind === FOLDER_SYNC_FAILED) await markFolderUnsaved(tx, runId, Number(entry.data.at));
+  if (entry.kind === FOLDER_SYNC_FAILED) await markFolderUnsaved(tx, runId, Number(entry.data.at), entry.data.code);
   await tx.run("UPDATE runs SET list_mark = list_mark + 1 WHERE id = ?", runId);
   return true;
 }
@@ -927,6 +957,15 @@ export class RunStorage implements Journal {
     }
   }
 
+  /** Under the journal lock, share the live claim's id sequence with a release
+   *  written directly in the store. It may already have minted ids for its next commit. */
+  reserveReleaseId(next: number): number {
+    const id = Number.isNaN(this.#nextId) ? next : Math.max(next, this.#nextId);
+    if (!Number.isSafeInteger(id)) throw new Error("ID space is exhausted");
+    this.#nextId = id + 1;
+    return id;
+  }
+
   async mintId<I extends Id<string>>(): Promise<I> {
     this.#assertOpen();
     await this.#opened();
@@ -1403,7 +1442,7 @@ export class RunStorage implements Journal {
         const value = write.value as EntryRecord & { head?: number };
         await this.#claimId(executor, value.id as unknown as number, "entry");
         await executor.run(`INSERT INTO ${T.entries} (run_id, id, conversation_id, head, commit_seq, record) VALUES (?, ?, ?, ?, ?, ?)`, run, value.id as unknown as number, value.conversationId as unknown as number, value.head ?? null, seq as unknown as number, encodeJson(value));
-        if (value.kind === FOLDER_SYNC_FAILED) await markFolderUnsaved(executor, run, this.#now());
+        if (value.kind === FOLDER_SYNC_FAILED) await markFolderUnsaved(executor, run, this.#now(), (value.data as { code?: unknown } | undefined)?.code);
         break;
       }
       case "task": {

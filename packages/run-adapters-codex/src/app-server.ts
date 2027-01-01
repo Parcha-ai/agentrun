@@ -1,6 +1,8 @@
 // Copyright 2026 Vercel Inc. Licensed under the Apache License, Version 2.0; see LICENSE in this package.
 // From github.com/vercel-labs/durable-harness, packages/harness-codex/src/app-server.ts at ea8aa4060c (UPSTREAM.json records its blob and sha256).
 // Changed by Parcha, and AgentRun's own since the port from upstream froze on 2026-11-07.
+import { wellFormed } from '@parcha/agentrun-kernel/host';
+export { wellFormed };
 import type { LineChannel } from './host/process.js';
 
 /**
@@ -36,31 +38,6 @@ export class RpcError extends Error {
     super(`codex app-server ${method}: ${message} (${code})`);
     this.said = message;
   }
-}
-
-/** A `\udXXX` escape in JSON.stringify's output, after an even run of backslashes (a real escape, not an escaped backslash
- *  and text): JSON.stringify writes a whole surrogate pair as its character, so an escaped surrogate is always a lone one. */
-const LONE_SURROGATE_ESCAPE = /(?<!\\)((?:\\\\)*)\\u[dD][89a-fA-F][0-9a-fA-F]{2}/g;
-
-/**
- * `value` as Codex can read it: its JSON form with every lone UTF-16 surrogate replaced by U+FFFD. Text cut by UTF-16 index
- * (a script's `line.slice(0, 99)` on a line with an emoji) can end in half a character, and JSON.stringify writes that half
- * as a `\udXXX` escape, which Codex's reader refuses: it drops the whole message ("Failed to deserialize JSONRPCMessage:
- * unexpected end of hex escape") and never says so, so a call answered that way stays unanswered and its turn waits for
- * good. The JSON form is what is repaired, so a key, and text a `toJSON` returns, are too. A value whose JSON holds no lone
- * surrogate is returned itself; one that cannot be serialized is returned as given, for the channel to refuse as before.
- */
-export function wellFormed<T>(value: T): T {
-  let text: string | undefined;
-  try {
-    text = JSON.stringify(value);
-  } catch {
-    return value;
-  }
-  if (text === undefined) return value;
-  LONE_SURROGATE_ESCAPE.lastIndex = 0;
-  if (!LONE_SURROGATE_ESCAPE.test(text)) return value;
-  return JSON.parse(text.replace(LONE_SURROGATE_ESCAPE, '$1\\ufffd')) as T;
 }
 
 /** What `p` settles to, or what `late` gives once `ms` pass. The timer is cleared as soon as the wait is over, also when `p` rejects. */

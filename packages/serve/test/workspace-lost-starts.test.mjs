@@ -540,11 +540,14 @@ for (const [last, attach] of [["at every look", () => LEFT], ["at the first look
     assert.deepEqual([w.said.made, w.said.ended], [["c1"], []]);
     // Still not saved: the next claim's own delete of it is refused, and nothing is made beside it.
     w.said.releases = () => LEFT;
-    await assert.rejects(w.claim(4, 1, SHORT), /could not start a sandbox computer: files in the computer from before are not saved yet, so it was left running until its time is up, and no new one was started\. The next message tries again/);
+    const { olderComputerKeyOf } = await import("../dist/store/older-computer-key.js");
+    await assert.rejects(w.claim(4, 1, SHORT), { message: "computer_unavailable: The computer from before has not ended yet. The run goes on as soon as it has." });
+    assert.deepEqual(await w.settings.get(olderComputerKeyOf("run-1")), { since: w.clock.now, turn: 1, unsaved: true });
     assert.ok(w.said.log.some((line) => /shared disk save failed/.test(line)), "its provider's words are in the log");
     assert.deepEqual([w.said.made, w.said.ended], [["c1"], []]);
     w.said.releases = () => undefined;
     const next = await w.claim(5, 1, SHORT);
+    assert.equal(await w.settings.get(olderComputerKeyOf("run-1")), undefined);
     assert.equal((await next.call()).ok, true);
     assert.deepEqual([w.said.made, w.said.ended], [["c1", "c2"], ["c1"]]);
   });

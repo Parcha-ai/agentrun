@@ -195,3 +195,23 @@ for (const [how, leave] of [
   await leave(store, claim);
   assert.equal(await store.runs.copyLostAfterEnd(claim, NOTE), false);
 });
+
+test("a parked run records the computer once and a real failure supersedes a stopped_at_once mark", async t => {
+  const { store } = await storeOn(t);
+  await queued(store);
+  const claim = await store.claim("run-1", "runner-a", { leaseMs: 30_000 });
+  await commitWrites(store.journal(claim), [{ type: "conversation", value: { id: 1 } }], BACKGROUND_CONTEXT);
+  await store.release(claim, { state: "parked" });
+  const write = (computer, code) => store.runs.copyLostAfterEnd(claim, { ...NOTE, code, computer });
+  const mark = () => store.settings.get(folderUnsavedKey("run-1"));
+  assert.equal(await write("c1", "stopped_at_once"), true);
+  assert.equal(await mark(), "stopped_at_once");
+  await Promise.all([write("c2", "failed"), write("c2", "failed")]);
+  assert.equal(await mark(), true);
+  await write("c3", "stopped_at_once");
+  assert.equal(await mark(), true);
+  assert.deepEqual((await entriesOf(store)).map(e => e.data.computer), ["c1", "c2", "c3"]);
+  await store.command("run-1", { kind: "steer", body: { text: "Again." } });
+  assert.ok(await store.claim("run-1", "runner-b", { leaseMs: 30_000 }));
+  assert.equal(await write("c4", "failed"), false);
+});

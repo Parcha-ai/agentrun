@@ -1,7 +1,7 @@
 import { CONTENT_FILTER_WORDS, contentFiltered, MODERATED } from "./content-filter.js";
 import { CAPACITY_REASON, capacityEndMessage, rateLimitedDetails, rateLimitedEndMessage, startRefusedDetails, startRefusedEndMessage, startRefusedRetryable, UNREACHED_REASON, unreachedEndMessage } from "./computer-capacity.js";
 import { unofferedEndMessage } from "./computer-unoffered.js";
-import { COMPUTER_UNAVAILABLE_CODE, lostEndMessage, olderStaysEndMessage } from "./computer-lost.js";
+import { COMPUTER_UNAVAILABLE_CODE, lostEndMessage, olderUnsavedEnd, OLDER_UNSAVED_WORDS, olderStaysEndMessage } from "./computer-lost.js";
 import { machineEndMessage } from "./existing-computer-words.js";
 import type { CapLimit } from "./cap.js";
 import { refusedEndMessage, RUNNER_REFUSED_CODE } from "./runner/presence.js";
@@ -73,6 +73,7 @@ export const errorOfRow = (summary: string | null, stop?: EndData["stop"], kept?
   const lost = lostEndMessage(summary);
   if (lost !== undefined) return { code: COMPUTER_UNAVAILABLE_CODE, message: lost, retryable: false };
   // The computer of an earlier claim that did not end in its time (computer-lost.ts olderStaysEnd): retryable, as one not reached.
+  if (summary === olderUnsavedEnd) return { code: COMPUTER_UNAVAILABLE_CODE, message: OLDER_UNSAVED_WORDS, retryable: true, details: { reason: "start_refused" } };
   const stays = olderStaysEndMessage(summary);
   if (stays !== undefined) return { code: COMPUTER_UNAVAILABLE_CODE, message: stays, retryable: true, details: { reason: UNREACHED_REASON } };
   // A machine somebody else made that the run could not work on: retryable, since its owner can change why, and the run

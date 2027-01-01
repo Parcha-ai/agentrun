@@ -3,8 +3,10 @@
 // runs.update and for the journal's commit (store/journal), which stages the patch and calls this inside its own
 // transaction: the run's end and its outbox rows commit with the journal's last entry, or none of them do. The fence is
 // the first statement: `WHERE id = ? AND epoch = ?` changing no row throws Fenced, and the caller's transaction rolls back.
+import { olderComputerKeyOf } from "../older-computer-key.js";
+import { olderUnsavedEnd } from "../../computer-lost.js";
 import { endsLive, forgetsRead } from "../live-place-keys.js";
-import { CapFenced, CENSUS_UNSCANNED, endedReason, Fenced, lastMessageId, NEVER_DELIVERED, RUNNER_STALE_MS, STOPPED_WHILE_SENDING, TOLD_AT_NEXT_OPENING, UNANSWERED_AT_CANCEL, WAKE_OPENS, WITHDRAWN_BY_STOP, type AlsoRow, type Claim, type ImportedFrom, type RunOutcome, type RunLabels, type RunPatch, type RunRow, type RunState } from "../store.js";
+import { atOnceKey, CapFenced, CENSUS_UNSCANNED, endedReason, Fenced, lastMessageId, NEVER_DELIVERED, RUNNER_STALE_MS, STOPPED_WHILE_SENDING, TOLD_AT_NEXT_OPENING, UNANSWERED_AT_CANCEL, WAKE_OPENS, WITHDRAWN_BY_STOP, type AlsoRow, type Claim, type ImportedFrom, type RunOutcome, type RunLabels, type RunPatch, type RunRow, type RunState } from "../store.js";
 import { machineFailed, NOT_A_LEARNING_RUN, openableRun, reopenableRun } from "../run-life-sql.js";
 import { FINAL_SQL, isFinalRunState } from "../run-states.js";
 import { type Dialect, settledBody, SQLITE } from "../dialect.js";
@@ -341,6 +343,12 @@ const personsMessage = (d: Dialect): string => {
   return `${d.jsonText(body, ["origin"])} IS NULL AND ${d.jsonText(body, ["feedback"])} IS NULL`;
 };
 
+/** A stop at rest withdraws a person's message still waiting for the next opening. */
+export async function withdrawHeldMessages(tx: Pick<SqliteExecutor, "run"> & { dialect: Dialect }, runId: string): Promise<void> {
+  await tx.run(`UPDATE commands SET refused = ?, ${settledBody(tx.dialect)} WHERE run_id = ? AND refused = ? AND kind = 'steer' AND ${personsMessage(tx.dialect)}`,
+    WITHDRAWN_BY_STOP, runId, TOLD_AT_NEXT_OPENING);
+}
+
 /** The pauses before a run is opened again for a message its last end left untaken too: the first such end opens it at once
  *  (the message came as the run was ending), and the end after the last pause refuses the message. */
 const MESSAGE_WAITS_MS: readonly number[] = [0, 5_000, 15_000, 45_000, 120_000];
@@ -428,8 +436,14 @@ export async function refuseLeftovers(tx: Pick<SqliteExecutor, "run" | "get" | "
   // message is refused.
   if (state === "stopped" && endEntry !== undefined) {
     const end = await tx.get<{ record: string }>("SELECT record FROM pi_entries WHERE run_id = ? AND id = ?", runId, endEntry);
-    if (end && (JSON.parse(end.record) as { data?: { noComputer?: unknown } | null }).data?.noComputer === true) {
+    const data = end && (JSON.parse(end.record) as { data?: { noComputer?: unknown; summary?: unknown } }).data;
+    if (data?.noComputer === true) {
       await holdWakes(tx, runId, now, dialect);
+      // A turn waiting on a save never tried to start a computer. Keep its original
+      // messages and raises in order. The stop already withdrew pending tool calls.
+      if (data.summary === olderUnsavedEnd) {
+        await tx.run("UPDATE commands SET taken_at = ?, refused = ? WHERE run_id = ? AND taken_at IS NULL AND refused IS NULL AND kind IN ('steer', 'raise')", now, TOLD_AT_NEXT_OPENING, runId);
+      }
       await tx.run("UPDATE commands SET taken_at = ?, refused = ? WHERE run_id = ? AND taken_at IS NULL AND refused IS NULL AND kind = 'steer'", now, NEVER_DELIVERED, runId);
     }
   }
@@ -445,6 +459,7 @@ export async function refuseLeftovers(tx: Pick<SqliteExecutor, "run" | "get" | "
       runId,
     );
     if (reopened) {
+      await tx.run("DELETE FROM settings WHERE key IN (?, ?)", atOnceKey(runId), olderComputerKeyOf(runId));
       if (wait) await tx.run("UPDATE runs SET backoff_until = ? WHERE id = ?", now + wait, runId);
       await tx.run(`UPDATE commands SET taken_at = ?, refused = ?, ${settledBody(dialect)} WHERE run_id = ? AND taken_at IS NULL AND kind <> 'steer'`, now, endedReason(state), runId);
       // A message already waiting as the stop arrived opens the worker here, after withdrawn messages are gone.
@@ -514,7 +529,7 @@ async function dropHeld(tx: Pick<SqliteExecutor, "run">, runId: string, id: numb
 export async function tellHeld(tx: Pick<SqliteExecutor, "run" | "get" | "all"> & { readonly dialect: Dialect }, runId: string): Promise<void> {
   for (const { id, body } of await tx.all<{ id: number; body: string }>("SELECT id, body FROM commands WHERE run_id = ? AND refused = ? ORDER BY id", runId, TOLD_AT_NEXT_OPENING)) {
     const { message, firing } = readWake(body);
-    if (!(await tx.get("SELECT 1 AS there FROM triggers WHERE id = ? AND disabled IS NULL", firing[0])) && !(await tellsOfAnother(tx, tx.dialect, runId, firing[1], true))) {
+    if (firing[0] && !(await tx.get("SELECT 1 AS there FROM triggers WHERE id = ? AND disabled IS NULL", firing[0])) && !(await tellsOfAnother(tx, tx.dialect, runId, firing[1], true))) {
       await dropHeld(tx, runId, id, firing, endedReason("stopped"));
       continue;
     }
