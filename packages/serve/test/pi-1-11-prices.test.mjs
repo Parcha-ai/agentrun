@@ -1,14 +1,17 @@
 // Moving pi from 1.8.0 to 1.11.0 changes no price a model gateway's run is held or booked at. pi-ai 1.11.0 lists another
 // price for some of these models and drops others, so serve keeps 1.8.0's (local-models.ts PRICE_OVERRIDES,
 // EARLIER_PRICES, GATEWAY_PRICE_IDS, GATEWAY_KEPT). The figures here are what serve gave each one on pi-ai 1.8.0, USD per
-// million tokens; Kimi K2.6's is the one it had through 1.11.0, which 1.12.0 moved. To take a new price on purpose, change its row and its figure here. No network.
+// million tokens; Kimi K2.6's is the one it had through 1.11.0, which 1.12.0 moved. The bare Gemini Flash,
+// Robotics ER 2 and 2.5 Pro ids use Google's January 2027 prices. Update figures here for deliberate changes. No network.
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { catalogPrice, catalogPrices, catalogThinking, gatewayOutputCeiling, MODEL_PROVIDER, runModels } from "../dist/model.js";
 
 const price = (input, output, cacheRead, cacheWrite, tier) => ({ input, output, cacheRead, cacheWrite, ...(tier ? { tiers: [tier] } : {}) });
 const above = (inputTokensAbove, input, output, cacheRead, cacheWrite) => ({ inputTokensAbove, input, output, cacheRead, cacheWrite });
-const GEMINI_FLASH = price(0.75, 3.75, 0.075, 0);
+const VERTEX_FLASH = price(1.65, 8.25, 0.165, 0);
+const ROBOTICS_ER_2 = price(2, 10, 0.2, 0);
+const GEMINI_PRO = price(1.25, 10, 0.125, 0, above(200_000, 2.5, 15, 0.25, 0));
 const DEEPSEEK_FLASH = price(0.3, 1.2, 0.006, 0);
 const DEEPSEEK_PRO = price(1.925, 3.828, 0.165, 0);
 const INKLING = price(1, 4.05, 0.17, 0);
@@ -17,8 +20,8 @@ const SONNET_4_5 = price(3, 15, 0.3, 3.75, above(200_000, 6, 22.5, 0.6, 7.5));
 const BEDROCK_SOL = price(4.4, 22, 0.44, 5.5, above(272_000, 8.8, 33, 0.88, 11));
 
 const GATEWAY = {
-  "gemini-3.6-flash": GEMINI_FLASH, "google/gemini-3.6-flash": price(0.75, 3.75, 0.075, 0.041667), "gemini-3.7-flash": GEMINI_FLASH, "google/gemini-3.7-flash": price(0.75, 3.75, 0.075, 0.041667),
-  "gemini-3.8-flash": GEMINI_FLASH, "google/gemini-3.8-flash": price(0.825, 4.125, 0.0825, 0.041667), "gemini-2.5-pro": GEMINI_FLASH, "gemini-robotics-er-2-preview": price(1, 5, 0.1, 0),
+  "gemini-3.6-flash": VERTEX_FLASH, "google/gemini-3.6-flash": price(0.75, 3.75, 0.075, 0.041667), "gemini-3.7-flash": VERTEX_FLASH, "google/gemini-3.7-flash": price(0.75, 3.75, 0.075, 0.041667),
+  "gemini-3.8-flash": VERTEX_FLASH, "google/gemini-3.8-flash": price(0.825, 4.125, 0.0825, 0.041667), "gemini-2.5-pro": GEMINI_PRO, "gemini-robotics-er-2-preview": ROBOTICS_ER_2,
   "google/gemini-4-carbon": price(4, 20, 0.2, 0.375), "google/gemini-4-neon": price(3, 15, 0.15, 0.083333), "google/gemini-4-hydrogen": price(1.5, 7.5, 0.075, 0.083333),
   "deepseek-v4.1-flash": DEEPSEEK_FLASH, "fireworks/deepseek-v4.1-flash": DEEPSEEK_FLASH, "baseten/deepseek-v4.1-flash": DEEPSEEK_FLASH,
   "deepseek-v4-pro": DEEPSEEK_PRO, "fireworks/deepseek-v4-pro": DEEPSEEK_PRO,
@@ -28,7 +31,21 @@ const GATEWAY = {
   "moonshotai/kimi-k2.6": price(0.95, 4, 0.16, 0),
 };
 
-test("each gateway model keeps its pi 1.8.0 price, in every form a run or a host names it", async () => {
+test("Google and Vertex list their own Gemini Flash, Robotics ER 2 and Pro prices", async () => {
+  const catalog = await catalogPrices();
+  const own = (provider, id) => catalog.get(id)?.find((entry) => entry.provider === provider)?.cost;
+  for (const id of ["gemini-3.6-flash", "gemini-3.7-flash", "gemini-3.8-flash"]) {
+    assert.deepEqual(own("google", id), price(1.5, 7.5, 0.15, 0), id);
+    assert.deepEqual(own("google-vertex", id), VERTEX_FLASH, id);
+    assert.deepEqual(own("openrouter", `google/${id}`), GATEWAY[`google/${id}`], id);
+  }
+  for (const provider of ["google", "google-vertex"]) {
+    assert.deepEqual(own(provider, "gemini-robotics-er-2-preview"), ROBOTICS_ER_2, provider);
+  }
+  assert.deepEqual(own("google", "gemini-2.5-pro"), GEMINI_PRO);
+});
+
+test("each gateway model has its expected price, in every form a run or a host names it", async () => {
   const catalog = await catalogPrices();
   for (const form of [(id) => [`${MODEL_PROVIDER}/${id}`, MODEL_PROVIDER], (id) => [`${MODEL_PROVIDER}/${id}`, undefined], (id) => [id, undefined]]) {
     assert.deepEqual(Object.fromEntries(Object.keys(GATEWAY).map((id) => [id, catalogPrice(catalog, ...form(id))])), GATEWAY);
