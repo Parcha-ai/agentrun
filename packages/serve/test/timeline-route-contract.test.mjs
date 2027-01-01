@@ -81,8 +81,12 @@ test("Last-Event-ID wins over after and a terminal replay drains every page befo
   assert.equal(Object.hasOwn(plain.body.rows[1], "tool_input"), false);
   assert.deepEqual(whole.body.rows[1].tool_input, { url: "https://example.test" });
   assert.deepEqual((await page("&wait_ms=100")).body, plain.body);
-  assert.deepEqual(read.mock.calls.map(({ arguments: [, key] }) => key), [
-    "timeline 0 1 false", "timeline 0 5 false", "timeline 0 5 true", "timeline 0 5 false",
+  // The stream asks for each of its pages the way a plain read of that page does.
+  const asked = (key) => key.replace(/\d{2,}/, (after) => String(change(Number(after), now)));
+  assert.deepEqual(read.mock.calls.map(({ arguments: [, key] }) => asked(key)), [
+    "timeline 0 1 false",
+    ...[1782864000000002, ...ids.slice(0, 3)].map((after) => `timeline ${after} 1 false`),
+    "timeline 0 5 false", "timeline 0 5 true", "timeline 0 5 false",
   ]);
 });
 

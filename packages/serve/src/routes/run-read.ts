@@ -6,7 +6,7 @@ import type { Context } from "@earendil-works/chord/context";
 import { waitingForRunner } from "../capacity.js";
 import { runComputerRead } from "../computer-held-routes.js";
 import { ApiError } from "../errors.js";
-import type { KeptAnswers, Sources } from "../kept-answers.js";
+import type { Asker, KeptAnswers, Sources } from "../kept-answers.js";
 import type { LearningMode, Shown } from "../learning.js";
 import { learningSpendOf } from "../learning-cost.js";
 import { type Receipt, receiptOverStore, type ReceiptView, withLearningCost } from "../learning-receipt.js";
@@ -35,7 +35,7 @@ export type ReadSources = Sources & Required<Pick<ViewDeps, "serverSecrets" | "s
 
 interface RunReadDeps {
   readonly readSources: ReadSources;
-  readonly keptAnswers: Pick<KeptAnswers<ReadSources>, "read">;
+  readonly keptAnswers: Pick<KeptAnswers<ReadSources>, "read" | "placed">;
   readonly ctx: Context;
   readonly learning: LearningMode;
   learningShown(agentId: string, from: ReadSources): Promise<Shown>;
@@ -161,7 +161,7 @@ export function runReadRoutes({
   /** Whether the read `run` shows it ended or stopped (a stopped run's `pending` says so, or that its model key was spent). */
   const atRest = (run: Record<string, unknown>) => run.poll_after_ms === 0 || ["stopped", "model_key_spent"].includes(String((run.pending as { kind?: unknown } | null | undefined)?.kind));
 
-  async function getRun(res: ServerResponse, url: URL, id: string, origin: string, ended: boolean, trusted: boolean, showKeep: boolean) {
+  async function getRun(res: ServerResponse, url: URL, id: string, origin: string, ended: boolean, trusted: boolean, showKeep: boolean, asker: Asker) {
     const kept_computer = showKeep ? await keptRead(readSources.store.settings, id).catch(() => void log?.("Could not read the kept computer.")) ?? undefined : undefined;
     const shape = url.searchParams.get("claims");
     if (shape !== null && shape !== "whole") throw new ApiError("bad_request", "claims is whole, or absent");
@@ -184,7 +184,7 @@ export function runReadRoutes({
       try {
         const head = await usage.head(id);
         if (head?.turnBudgetV1) {
-          const run = await runRead(id, origin);
+          const run = await inPlace(id, ended, asker, () => runRead(id, origin));
           if (!run) throw new ApiError("not_found", `no run ${id}`);
           const cut = await usage.cut(id, head.sequence);
           const cost = run.cost as { cap_usd: number | null; limits?: unknown };
@@ -209,7 +209,7 @@ export function runReadRoutes({
         const run = await runRead(id, origin, from);
         if (!run) throw new ApiError("not_found", `no run ${id}`);
         return { body: run, final: run.poll_after_ms === 0 };
-      });
+      }, asker);
       // The kept bytes are shared with delegated callers. Add scope only to this response.
       const wake = wakes && (await wakeNow(JSON.parse(kept.toString()) as Record<string, unknown>));
       const team = teams ? await teamNow(JSON.parse(kept.toString()) as Record<string, unknown>) : undefined;
@@ -232,14 +232,16 @@ export function runReadRoutes({
     return send(res, 200, read);
   }
 
-  async function getRunGraph(res: ServerResponse, id: string) {
-    await needRun(id);
+  /** `build`, which reads run `id`'s whole journal: of an ended run, in its place (ended-builds.ts). */
+  const inPlace = <T>(id: string, ended: boolean, asker: Asker, build: () => Promise<T>): Promise<T> => (ended ? keptAnswers.placed(id, build, asker) : build());
+
+  async function getRunGraph(res: ServerResponse, id: string, ended: boolean, asker: Asker) {
     // The workflow run's graph from its journal over the store (run-reads-over-store): an agentic run has none (404),
     // a run whose output is withheld is refused (403), as the route refused it.
-    return send(res, 200, await graphOf(id));
+    return send(res, 200, await inPlace(id, ended, asker, async () => (await needRun(id), graphOf(id))));
   }
 
-  async function getRunUsage(res: ServerResponse, id: string, ended: boolean) {
+  async function getRunUsage(res: ServerResponse, id: string, ended: boolean, asker: Asker) {
     // The run's lines from its booking (run-usage.ts), the figures its cost.usd joins: none, with why, while it is at work
     // or where its figure is not its booking's.
     // Names through the run's cut, and a withheld run refused (403), as its trace is.
@@ -257,19 +259,23 @@ export function runReadRoutes({
       const usage = await usageOf(id, from);
       // A computer still open is billed up to now: its usage moves with the clock.
       return { body: usage, final: usage !== undefined && usage.reason !== "running" && (usage.computer_intervals ?? []).every((one) => one.ended_at !== null) };
-    }));
+    }, asker));
   }
 
-  async function getRunExport(res: ServerResponse, id: string, url: URL) {
-    await needRun(id);
+  async function getRunExport(res: ServerResponse, id: string, url: URL, ended: boolean, asker: Asker) {
     const restore = restoreIdsOf(url);
     const origin = exportView();
     let bundle: { body: string };
+    let found = false;
     // Its scrubs run in the export worker (export-pool.ts exportOffLoop), never on this loop: a large run's took 58 s.
     try {
-      bundle = await exportBundle(id, origin, restore);
+      bundle = await inPlace(id, ended, asker, async () => {
+        await needRun(id);
+        found = true;
+        return exportBundle(id, origin, restore);
+      });
     } catch (error) {
-      if (error instanceof ApiError) throw error;
+      if (error instanceof ApiError || !found) throw error;
       // Fails closed: a scrub that failed, a read-back that found a value, or anything else that threw while the
       // bundle was made. Not one byte of it: a 500 with an empty body. The log names why (what threw by its class),
       // never a word of the run. A scrub past its budget is no failure here: 413 export_too_large, an ApiError.
@@ -291,7 +297,7 @@ export function runReadRoutes({
     return send(res, 200, await rolloutsOf(id, url));
   }
 
-  async function getRunTrace(res: ServerResponse, id: string, ended: boolean) {
+  async function getRunTrace(res: ServerResponse, id: string, ended: boolean, asker: Asker) {
     // The run's spans over its served Timeline rows and its journal (run-trace.ts): cut by the run's one cut, as its
     // Timeline is; a run withheld is refused (403), as its graph is.
     // Routing already checked workspace and purge, at every request, a kept trace's too.
@@ -304,13 +310,12 @@ export function runReadRoutes({
       let whole = true;
       const trace = await traceOf(id, from, () => void (whole = false));
       return { body: trace, final: whole };
-    }));
+    }, asker));
   }
 
-  async function getRunChanges(res: ServerResponse, id: string) {
-    await needRun(id);
+  async function getRunChanges(res: ServerResponse, id: string, ended: boolean, asker: Asker) {
     // Over the run's served Timeline rows (run-changes.ts), so cut by its one cut; a run withheld is refused (403).
-    return send(res, 200, await changesOf(id));
+    return send(res, 200, await inPlace(id, ended, asker, async () => (await needRun(id), changesOf(id))));
   }
 
   return { runRead, getRun, getRunGraph, getRunUsage, getRunExport, listRollouts, listRunRollouts, listRunRecordings, getRunTrace, getRunChanges };
