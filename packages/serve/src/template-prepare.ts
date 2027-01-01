@@ -234,7 +234,11 @@ export function templatePreparation({
     // whose entries is met (a shell alone, where there is none) refuses the apply: nothing is made.
     // With a default sandbox (default-sandbox.ts), a package that asks for a shell or a sandbox takes that provider's, by
     // its list or, having none, as one of [shell]; an update of one with no list leaves a computer an edit set.
-    const asks = defaultSandbox !== undefined && wantsSandbox(pkg, await runnerShellNow());
+    // With neither list, updateDefinition gives an agentic revision the tools of its current place.
+    const current = onto?.revision;
+    const inherited = !pkg.computer && pkg.tools === undefined && current?.kind === "agentic" && isObject(current.body)
+      ? defaultToolsAt(current.body.place) : undefined;
+    const asks = defaultSandbox !== undefined && wantsSandbox(inherited ? { ...pkg, tools: [...inherited] } : pkg, await runnerShellNow());
     const keepsOwn = asks && !pkg.computer && onto !== undefined && setByAnEdit(onto.revision, await revisionsOf(onto.agent.id));
     const named = asks && !keepsOwn ? await shellNamed(defaultSandbox, { workspace: workspace ?? null, ...(onto ? { agent: onto.agent.id } : {}) }) : undefined;
     if (named && "none" in named) throw defaultSandboxRefused(pkg, defaultSandbox!, named);

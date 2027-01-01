@@ -54,7 +54,7 @@ async function world(t, { region = "gcp-us-central1", ...options } = {}) {
     assert.equal(answer.status, 201, JSON.stringify(answer.body));
     return answer.body.agent_id;
   };
-  return { ...server, apply, agentOf, count, made };
+  return { ...server, templates, apply, agentOf, count, made };
 }
 
 const planOf = (answer) => (assert.equal(answer.status, 200, JSON.stringify(answer.body)), answer.body.plan);
@@ -157,6 +157,35 @@ test("an agent applied before moves to the named provider only when it is applie
   assert.equal((await apply("bare", { agent_id: bare, default_sandbox: NAMED })).body.agent_change, "updated");
   assert.deepEqual((await agentOf(bare)).definition.computer, sandbox(NAMED));
 });
+
+for (const provider of [NAMED, UNREADY]) {
+  test(`a Mode 2 update omitting computer and tools ${provider === NAMED ? "moves the inherited shell to the named sandbox" : "refuses an unavailable sandbox without writing"}`, async (t) => {
+    const first = await world(t);
+    const id = await first.made("shell");
+    const before = await first.agentOf(id);
+    assert.deepEqual(before.definition.computer, sandbox(PICKED));
+    await first.stop();
+
+    await writeFile(join(first.templates, "shell", "agent.md"), "---\nname: shell\nversion: 2.0.0\ndescription: Runs a command.\n---\nRun the command.\n");
+    const { api } = await serve(t, { data: first.data, templates: first.templates, faux: undefined, runner: false });
+    const apply = (dry_run) => api("POST", "/templates/shell/apply", { agent_id: id, default_sandbox: provider, dry_run });
+    const plan = await apply(true);
+    assert.equal((await api("GET", `/agents/${id}`)).body.revision, before.revision);
+    const applied = await apply(false);
+    const after = (await api("GET", `/agents/${id}`)).body;
+    if (provider === NAMED) {
+      assert.deepEqual(planOf(plan).computer, sandbox(NAMED));
+      assert.equal(applied.status, 200, JSON.stringify(applied.body));
+      assert.deepEqual(after.definition.computer, sandbox(NAMED));
+      assert.ok(after.definition.tools.includes("bash"));
+    } else {
+      for (const { status, body } of [plan, applied]) {
+        assert.deepEqual([status, body.error?.code, body.error?.fields?.[0]?.field], [409, "agent_not_runnable", "default_sandbox"]);
+      }
+      assert.equal(after.revision, before.revision);
+    }
+  });
+}
 
 test("a named provider that is not ready, or not offered here, refuses the plan and the apply in words, and none is taken in its place", async (t) => {
   const { apply, agentOf, count, made } = await world(t);
