@@ -3188,6 +3188,64 @@ for (const [what, extra, usd] of [
   if (what === "no report") near(run.capSpent(), 0);
 });
 
+// Recast reserves 45 seconds at $0.24. Nano Banana 3 reserves image, text and thinking
+// tokens up to its output limit. Neither bound says what fal actually billed.
+for (const [job, rate, hold, unitLimit, units, billed] of [
+  [{ endpoint_id: "fal-ai/recast-pro", input: { video_url: "https://v3.fal.media/source.mp4", resolution: "720p" } }, 0.05, 10.8, 216, 12, 0.6],
+  [{ endpoint_id: NB3, input: { prompt: "a fox" } }, 1, 0.614937, 0.614937, 0.25, 0.25],
+]) {
+  const { endpoint_id } = job;
+  const price = { rate, unit: "units", capUsd: 20 };
+  const lost = (_, message) => message?.params?.name === "run_model" ? { status: 502, body: {} } : undefined;
+  const done = { request_id: "req-1", endpoint_id, status: "completed", terminal: true, result: {} };
+  const cost = usd => ({ ...done, result: { usage: { cost: usd } } });
+  const reported = { ...done, billable_units: units };
+  const cases = [
+    ["no report", done, null],
+    ["reported cost", cost(0.1), 0.1],
+    ["unverified units", reported, null],
+    ["verified units", reported, billed, new Set([endpoint_id])],
+  ];
+
+  for (const [what, entry, usd, verifiedUnits] of [
+    ...cases,
+    ["lost reply", undefined, null],
+    ["cost above the bound", cost(15), hold],
+    ["failed job", failedEntry("req-1"), 0],
+  ]) test(`gateway bound for ${endpoint_id} with ${what}`, async t => {
+    const run = await gatewayMeter(t, { ...price, verifiedUnits, ...(entry ? { run: () => asText({ ...entry, endpoint_id }) } : { gate: lost }) });
+    await run.call("run_model", job);
+    assert.equal(run.admits[0].holdUsd, hold);
+    assert.deepEqual(await run.turns(), [usd]);
+  });
+
+  for (const [what, entry, usd, verifiedUnits] of cases) {
+    test(`gateway bound for ${endpoint_id} with ${what} on a later claim`, async t => {
+      const first = await gatewayMeter(t, { ...price, verifiedUnits, run: () => submittedReply("req-1", endpoint_id) });
+      await first.call("submit_job", job);
+      const next = await reclaim(t, first, () => waitedReply(entry));
+      assert.deepEqual(await next.turns(), [null], "the claim change never books the bound");
+      const receipt = (await next.records()).find(r => r.kind === "runner.turn").data.awaitingCharge;
+      assert.deepEqual([receipt.limitUsd, receipt.unitLimit, receipt.unitUsd], [hold, unitLimit, verifiedUnits ? rate : undefined]);
+      await wait(next);
+      await wait(next);
+      assert.deepEqual(await chargesOf(next), usd === null ? [] : [usd]);
+      assert.equal((await batchUsage(next)).usd, usd);
+    });
+  }
+
+  test(`server price keeps the original bound for ${endpoint_id}`, async t => {
+    const pricing = () => asText({ prices: [{ endpoint_id, currency: "USD", unit: "units", unit_price: rate }] });
+    for (const options of [{ gate: lost }, { run: () => asText(done) }]) {
+      const run = await gatewayMeter(t, { ...price, pricing, ...options });
+      await run.call("run_model", job);
+      assert.deepEqual(run.reads, []);
+      assert.equal(run.admits[0].holdUsd, hold);
+      assert.deepEqual(await run.turns(), [hold]);
+    }
+  });
+}
+
 test("gateway price books only the exact job after a lost reply", async t => {
   const run = await gatewayMeter(t, { gate: (_, message) => message?.params?.name === "run_model" ? { status: 502, body: {} } : undefined });
   for (const job of [editJob, seedJob]) await run.call("run_model", job);

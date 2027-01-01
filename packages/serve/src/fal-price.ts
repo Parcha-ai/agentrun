@@ -4164,6 +4164,17 @@ export function falMeter({ media, upload, gatewayPrice, now = Date.now, onlyFalM
     });
     if (price.fallback) {
       if ("why" in quoted) return { job, ...price.fallback, gap: "no_price_read" };
+      // Both table bounds and token quotes reserve usage that only fal can report.
+      // Keep an existing estimate's limits, including its verified rate.
+      if (!quoted.estimated && (quoted.bounded || TOKEN_BILLED.has(job.endpoint))) {
+        return {
+          ...quoted, gatewayPrice: true, estimated: true,
+          limits: {
+            limitUsd: quoted.holdUsd, unitLimit: quoted.units,
+            ...(verifiedUnits.has(job.endpoint) ? { unitUsd: quoted.unitPrice } : {}),
+          },
+        };
+      }
       return { ...quoted, gatewayPrice: true };
     }
     if ("why" in quoted || quoted.admissionOnly) {
