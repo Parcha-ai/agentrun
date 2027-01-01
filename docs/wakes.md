@@ -132,9 +132,11 @@ The agent calls the tool itself; you only write in its instructions what to wait
 Each needs a `reason`: the agent's note to itself, read back to it when it wakes. `{"action": "list"}` shows its wakes and
 `{"action": "remove", "id": "..."}` takes one back.
 
-The last two need more than the switch. A pull request needs a connected GitHub App, and a connection needs a
-[launch hook](../packages/serve/README.md#runs-that-wake-themselves-agentrun_run_wakes1) whose host hears of its events.
-Such news can be missed, so let the agent set a time beside it.
+The last two need more than the switch. A run in a workspace needs a
+[launch hook](../packages/serve/README.md#runs-that-wake-themselves-agentrun_run_wakes1) for both: its host has the
+GitHub App and hears of the connection's events. A run in no workspace hears of a pull request through a GitHub App
+connected to your server, and can't wait on a connection. Such news can be missed, so let the agent set a time beside
+it.
 
 An agent that leads others hears of them by a wake too, which the server sets for it: see
 [Tech leads and agent teams](tech-leads-and-teams.md).
@@ -157,7 +159,8 @@ An agent that leads others hears of them by a wake too, which the server sets fo
 | `AGENTRUN_RUN_WAKES=1` | Switches wakes on. Set it on the server and on every runner, once all of them run a version that has wakes. Switch it off before you go back to an older one: wakes then stay in the store, and none comes. |
 | `"tools": ["wake"]` | Gives the agent the tool. Without the switch it is left out, and the run can set no wake. |
 
-With the switch on, a trigger of yours that sends a message to a run opens a completed run again too.
+With the switch on, a trigger of yours that sends a message to a run opens a completed run again too. On a server with a
+launch hook it doesn't: there only a run's own wake does.
 
 ## Limits
 
