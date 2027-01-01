@@ -366,6 +366,24 @@ export interface FilesListResult {
 	entries: FileEntry[];
 	/** More entries follow: list again after the last one, or with offset + entries.length. */
 	truncated: boolean;
+	/** What could not be read between this page's entries; absent where all was. A daemon from before it says nothing. */
+	missed?: FilesMissed;
+}
+
+export interface FilesMissed {
+	/** The first of them, in walk order. */
+	entries: FilesMissedEntry[];
+	/** How many there are after those. */
+	more?: number;
+}
+
+/** An entry that could not be read, so it is not listed; or a directory whose names could not all be read, listed or not. */
+export interface FilesMissedEntry {
+	path: string;
+	dir: boolean;
+	/** The computer's user may not read it; its path is longer than the system takes; or any other fault, such as an input
+	 *  or output error. */
+	why: "denied" | "too_long" | "fault";
 }
 
 export interface FilesMkdirParams {
