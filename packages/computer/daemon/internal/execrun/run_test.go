@@ -149,21 +149,34 @@ func TestEnvAddsToAMinimalDefault(t *testing.T) {
 
 func TestProgramLocale(t *testing.T) {
 	execrun.SetImageEnvPath(t, filepath.Join(t.TempDir(), "none"))
+	dir := t.TempDir()
+	if err := os.Mkdir(filepath.Join(dir, "C.utf8"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "C.utf8", "LC_CTYPE"), []byte("locale"), 0o644); err != nil {
+		t.Fatal(err)
+	}
 	t.Setenv("LANG", "C")
 	t.Setenv("LC_ALL", "C")
 	for _, tc := range []struct {
 		name string
+		dir  string
 		env  map[string]string
 		want string
 	}{
-		{"default", nil, "LANG=C.UTF-8"},
-		{"LANG", map[string]string{"LANG": "C"}, "LANG=C"},
-		{"LC_ALL", map[string]string{"LC_ALL": "C"}, "LC_ALL=C"},
-		{"LC_CTYPE", map[string]string{"LC_CTYPE": "C"}, "LC_CTYPE=C"},
-		{"empty", map[string]string{"LANG": ""}, "LANG="},
+		{"default", dir, nil, "LANG=C.UTF-8"},
+		{"LANG", dir, map[string]string{"LANG": "C"}, "LANG=C"},
+		{"LC_ALL", dir, map[string]string{"LC_ALL": "C"}, "LC_ALL=C"},
+		{"LC_CTYPE", dir, map[string]string{"LC_CTYPE": "C"}, "LC_CTYPE=C"},
+		{"empty", dir, map[string]string{"LANG": ""}, "LANG="},
+		{"unavailable", t.TempDir(), nil, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			execrun.SetLocaleDir(t, tc.dir)
 			res := run(t, execrun.Spec{Argv: []string{"env"}, Env: tc.env})
+			if res.ExitCode == nil || *res.ExitCode != 0 || !strings.Contains(string(res.Stdout), "PATH=") {
+				t.Fatal("program did not print its environment")
+			}
 			var locale []string
 			for line := range strings.Lines(string(res.Stdout)) {
 				key, _, _ := strings.Cut(line, "=")

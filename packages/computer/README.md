@@ -76,7 +76,9 @@ extension](#the-protocol-extension-kind-daemon-modes-screen-input-apps-lifetime)
   both, in base64, fit one 1 MiB line. The rest is read and dropped, and `truncated` is true.
 - The environment is PATH (the daemon's), HOME, USER and LOGNAME for the user, then, when init relays to an egress
   proxy (`init --egress`, [below](#open-and-an-allowlist-the-egress-proxy)), `HTTP_PROXY`, `HTTPS_PROXY`, their lowercase forms
-  and `NO_PROXY`, then `env` over them. Nothing else of the daemon's environment is passed on.
+  and `NO_PROXY`, then `env` over them. Programs default to `LANG=C.UTF-8` when the locale is installed and neither
+  the image's declared environment nor `env` sets `LANG`, `LC_ALL` or `LC_CTYPE`. Nothing else of the daemon's environment
+  is passed on.
 - `user` is a name or `uid[:gid]`. A daemon without CAP_SETUID and CAP_SETGID cannot switch users and answers `denied`.
   Init leaves itself no capability (below), so a command runs as the daemon's own user.
 - Requests run at once; replies may come in any order. A line over 1 MiB gets an error reply and the connection goes

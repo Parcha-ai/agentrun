@@ -168,6 +168,19 @@ func imageEnv() map[string]string {
 	return vars
 }
 
+// The daemon is static. Check for installed locale data without running a program from the image.
+var localeDir = "/usr/lib/locale"
+
+func hasUTF8Locale() bool {
+	for _, name := range []string{"C.utf8", "C.UTF-8"} {
+		info, err := os.Stat(filepath.Join(localeDir, name, "LC_CTYPE"))
+		if err == nil && info.Mode().IsRegular() {
+			return true
+		}
+	}
+	return false
+}
+
 // environment is PATH (the daemon's, or a standard one), the image's declared env over it (imageEnv: a PATH there wins,
 // as the image set it), HOME, USER and LOGNAME for the account, the egress relay's proxy variables when init has one,
 // then the request's variables over them. Nothing else of the daemon's environment is passed on.
@@ -191,6 +204,12 @@ func environment(acct account, extra map[string]string) []string {
 	}
 	for key, value := range extra {
 		vars[key] = value
+	}
+	_, lang := vars["LANG"]
+	_, all := vars["LC_ALL"]
+	_, ctype := vars["LC_CTYPE"]
+	if !lang && !all && !ctype && hasUTF8Locale() {
+		vars["LANG"] = "C.UTF-8"
 	}
 	env := make([]string, 0, len(vars))
 	for key, value := range vars {
