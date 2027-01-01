@@ -4352,6 +4352,8 @@ Sign in once in one of an agent's runs (for now, through the run's browser while
 agent starts from that signed-in browser. Sign-ins are kept per agent, never shared between agents, and the server
 picks which one a run gets, never the model.
 
+A run that a lead started begins with its browser signed out.
+
 - **Where the cookies are.** At the browser's vendor: a Browserbase context, or a Kernel profile under a random name
   (`agentrun-` and 24 hex digits: Kernel's names are its account's, so a name derived from the agent would be any
   server's that shares the key). This
