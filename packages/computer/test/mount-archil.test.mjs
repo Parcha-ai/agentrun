@@ -1299,3 +1299,19 @@ test("a refused exclusive save offers a read of the mount, and a successful save
 		if (table === mounted) assert.deepEqual(calls[2], ["files.stat", "/workspace"]);
 	}
 });
+
+test("a missing sync socket offers the same mount check and preserves not_found", async () => {
+	const calls = [];
+	const client = { async call(method) {
+		calls.push(method);
+		if (method === "mount.sync") return fail("not_found", "no Archil sync server answers");
+		if (method === "files.read") return ok({ data: Buffer.from("rootfs / rootfs rw 0 0\n").toString("base64"), eof: true });
+		return ok({ type: "dir" });
+	} };
+	const told = [], checks = [];
+	const save = archilSync(client, code => told.push(code), async look => checks.push(await look(AbortSignal.timeout(500))));
+	assert.equal((await save()).error.code, "not_found");
+	assert.deepEqual(told, ["not_found"]);
+	assert.deepEqual(checks, [true]);
+	assert.deepEqual(calls, ["mount.sync", "files.read", "files.stat"]);
+});

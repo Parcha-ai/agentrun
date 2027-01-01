@@ -737,8 +737,9 @@ export function archilSync(client: ComputerClient, failed?: (code: ComputerError
 				failed?.(synced.error.code);
 			} catch {}
 		}
-		// The changing call may have failed too, masking this refusal in its own answer.
-		if (watch && (synced.ok || synced.error.code === "refused")) {
+		// The changing call may mask a failed save. Once the mount disappears,
+		// the sync server removes its socket, so later saves can return not_found.
+		if (watch && (synced.ok || synced.error.code === "refused" || synced.error.code === "not_found")) {
 			try {
 				await watch(synced.ok ? undefined : signal => missingMount(client, signal));
 			} catch {

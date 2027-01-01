@@ -495,8 +495,15 @@ async function mountedRun(t, steps, options = {}) {
       if (mount.saved) writeFileSync(join(root, "notes.md"), mount.saved);
       mount.failing = false;
       const call = box.client.call.bind(box.client);
+      let socketGoneAt;
       box.client.call = async (method, params, opts) => {
         if (method === "mount.sync") {
+          // The resident server polls once a second. A sync can fail before
+          // that poll, or find that the server has already closed its socket.
+          if (mount.failing && mount.absent) socketGoneAt ??= mount.now + 1000;
+          if (mount.failing && (mount.noServer || (socketGoneAt !== undefined && mount.now >= socketGoneAt))) {
+            return { ok: false, error: { code: "not_found", message: "no Archil sync server answers" } };
+          }
           const file = join(root, "notes.md");
           if (!mount.failing && existsSync(file)) mount.saved = readFileSync(file, "utf8");
           const later = join(root, "later");
@@ -510,7 +517,7 @@ async function mountedRun(t, steps, options = {}) {
           const table = "rootfs / rootfs rw 0 0\n" + (mount.absent ? "" : "disk:/work /workspace fuse.archil rw 0 0\n");
           return { ok: true, value: { data: Buffer.from(table).toString("base64"), eof: true } };
         }
-        if (mount.failing && !mount.busy && (method === "files.write" || (method === "files.stat" && params.path === "/workspace"))) {
+        if (mount.failing && !mount.absent && !mount.busy && (method === "files.write" || (method === "files.stat" && params.path === "/workspace"))) {
           return { ok: false, error: { code: "invalid", message: "transport endpoint is not connected" } };
         }
         if (mount.busy && method === "files.move" && params.to === "/workspace/later") mount.failing = true;
@@ -549,8 +556,12 @@ const FAIL = { fail: true };
 const DONE = { say: "done" };
 const missingFiles = /since .*last saved may be missing/;
 
-for (const absent of [true, false]) test(`a live sandbox loses its folder (${absent ? "unmounted" : "disconnected"}), then another takes the next call`, async t => {
-  const run = await mountedRun(t, [WRITE, FAIL, { ...FAIL, after: 14999 }, { ...FAIL, after: 1 }, READ, DONE], { absent });
+for (const [condition, options] of [
+  ["unmounted", { absent: true }],
+  ["unmounted before the first save fails", { absent: true, noServer: true }],
+  ["disconnected", {}],
+]) test(`a live sandbox loses its folder (${condition}), then another takes the next call`, async t => {
+  const run = await mountedRun(t, [WRITE, FAIL, { ...FAIL, after: 14999 }, { ...FAIL, after: 1 }, READ, DONE], options);
   assert.deepEqual(run.mount.events, ["start c1", "delete c1", "start c2", "delete c2"]);
   assert.equal(run.mount.looks.length, 2);
   assert.equal(run.mount.looks[1] - run.mount.looks[0], 15000);
@@ -579,6 +590,15 @@ for (const count of [1, 5]) test(`a readable mount keeps its files for a later s
   assert.equal(run.view.folder_sync_failed, undefined);
   assert.equal(run.mount.later, "later", "a later successful sync saved the file");
   assert.equal(run.mount.diskReads.length, 0);
+});
+
+test("a missing sync server alone never replaces a readable mount", async t => {
+  const run = await mountedRun(t, [WRITE, FAIL, FAIL, READ, DONE], { busy: true, noServer: true });
+  assert.equal(run.mount.looks.length, 2);
+  assert.deepEqual(run.mount.diskReads, []);
+  assert.deepEqual(run.docker.made, ["c1"]);
+  assert.equal(run.view.folder_sync_failed, undefined);
+  assert.equal(run.mount.later, "later");
 });
 
 for (const condition of ["silent", "away", "gone"]) test(`a refused last save with no further tool call (${condition})`, async t => {
@@ -654,6 +674,7 @@ test("a sandbox given up for a lost mount never holds the next call or message f
       await run.start("runner-b", scriptedOrigin([...run.script, READ, DONE], run.requests));
       await until(async () => run.requests.length > steps.length && await run.isSettled(["ended"]), next);
     }
+    await until(() => run.mount.events.includes("delete c2"), `${next}: the replacement is deleted`);
     assert.deepEqual(releases, next === "tool" ? [true] : [true, true], next);
     assert.deepEqual(run.mount.events, ["start c1", "delete c1", "start c2", "delete c2"], next);
     assert.match(answersOf(run.requests), /written before the change/, next);

@@ -693,8 +693,8 @@ export interface CdpTarget {
 	maxMessageBytes?: number;
 }
 
-/** An exclusive mount's refused save offers a check on that same connection. A save
- *  that lands clears earlier evidence of a lost mount. */
+/** A refused save or a missing sync server offers a check of the exclusive mount on
+ *  that same connection. A save that lands clears earlier evidence of a lost mount. */
 export type MountWatch = (missing?: (signal: AbortSignal) => Promise<boolean>) => Promise<void>;
 
 /** A live connection to a computer's daemon. */
