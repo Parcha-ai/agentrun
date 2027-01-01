@@ -271,6 +271,17 @@ class T(unittest.TestCase):
                     if w.runs: continue
                     self.assertIn("An App gets no further one", w.told[0]); w.comments = [{"user": {"id": ME}, "body": w.told[0]}]; w.go(); self.assertEqual((len(w.told), w.runs, w.closed), (1, [], []))  # told once, and the check of the last review stays
 
+    def test_an_ask_for_a_read_commit_is_answered_once(self):
+        """One comment for each commit, by our own account; no run and no check. A new answer in an open thread has it read again."""
+        w = self.world(); w.answer = A(earlier=[FIXED]); w.go(); w.checks = [{"id": 1, "status": "completed", "conclusion": w.closed[0]["conclusion"], "external_id": w.closed[0]["external_id"], "app": {"id": APP}}]
+        checked = lambda: [(m, p) for m, p, b in w.log if m != "GET" and "/check-runs" in p]
+        again = lambda: (w.log.clear(), w.go(), self.assertIsNone(w.error))
+        no = f'Commit {w.head[:12]} has been read, and the check "Re-review" on it holds the result. A new push, or a new comment or answer in an open thread, lets it be asked for again.'
+        w.comments = [{"user": {"id": GR}, "body": no}]; again(); self.assertEqual((w.told, w.runs, checked()), ([no], [], []))  # the same words by another account are not ours
+        for x in ("@our-bot", "<!--", "/5"): self.assertNotIn(x, no)
+        w.comments.append({"user": {"id": ME}, "body": w.told[0]}); again(); self.assertEqual((w.told, w.runs, checked()), ([], [], []))
+        w.threads = [self.world_thread(w, {"answers": [("not so", 5, "User", "miguel")]})]; again(); self.assertEqual((w.told, len(w.runs)), ([], 1))
+
     def test_a_failed_run_is_counted(self):
         """From start to end: three runs that fail, each asked for by an App; the fourth ask starts nothing, a person's does."""
         w = self.world(); w.kind, w.uid, w.status, w.comments = "Bot", 33, "failed", []
@@ -295,10 +306,11 @@ class T(unittest.TestCase):
                 else: self.unread(w); self.assertIn("since the other reviewer read it", w.told[0])
 
     def test_score(self):
-        """What is still open weighs as it did when it was new; a grade nobody can read weighs as a P1."""
+        """The gravest finding open gives the score, new or old; a grade nobody can read weighs as a P1."""
         old = lambda *g: [{"grade": x} for x in g]; new = lambda *g: [{"priority": x} for x in g]
-        for f, left, want in (((), (), 5), (("P2",), (), 4), (("P1",), (), 2), (("P0",), (), 1), ((), ("P0",), 1), ((), ("P1",), 2), ((), ("unknown",), 2), ((), ("P3",), 3), ((), ("P2",), 3), (("P2",), ("P2",), 3), (("P2",), ("P2", "P0"), 1)):
+        for f, left, want in (((), (), 5), (("P2",), (), 4), (("P1",), (), 2), (("P0",), (), 1), ((), ("P0",), 1), ((), ("P1",), 2), ((), ("unknown",), 2), ((), ("P3",), 4), ((), ("P2",), 4), (("P2",), ("P2",), 4), (("P2",), ("P2", "P0"), 1)):
             with self.subTest(new=f, old=left): self.assertEqual(R.score(new(*f), old(*left)), want)
+        self.assertEqual((R.score([], [], ["103.0"]), R.score(new("P2"), [], ["103.0"]), R.score([], old("P1"), ["103.0"])), (4, 4, 2))
 
     def test_too_long(self):
         calls = []; clock = iter(range(0, 10**6, 400)).__next__
@@ -434,7 +446,7 @@ class T(unittest.TestCase):
 
     def test_asked_again_without_a_push(self):
         """Read already: nothing. Somebody settled, reopened or answered since then: read again. An App's hand changes nothing."""
-        w = self.world(); w.answer = A(earlier=[FIXED]); w.go(); o = w.closed[0]
+        w = self.world(); w.comments = []; w.answer = A(earlier=[FIXED]); w.go(); o = w.closed[0]
         for how, again in ((dict(), 0), (dict(resolved=True), 0), (dict(resolved=True, closer="miguel"), 1), (dict(answers=[("not so", 5, "User", "miguel")]), 1)):
             with self.subTest(how): w.log = []; w.sent = {}; w.threads = [self.world_thread(w, how)]; w.checks = [{"id": 1, "status": "completed", "conclusion": o["conclusion"], "external_id": o["external_id"], "output": o["output"], "started_at": "2026-01-01T00:00:00Z", "app": {"id": APP}}]; w.answer = A(earlier=[FIXED] if not how.get("closer") else []); w.go(); self.assertIsNone(w.error); self.assertEqual(len(w.runs), again)
 
@@ -498,10 +510,10 @@ class T(unittest.TestCase):
                 w, b, c = go(T); self.assertIn("no longer read as it wrote them: 1.", b); self.assertEqual((c["conclusion"], c["output"]["title"]), ("failure", "4/5")); self.assertIn("1 missing", c["output"]["summary"]); self.assertEqual("did not write as they stand: 1." in b, bool(other)); self.assertEqual(state(b)["open"], ["103.0"])
                 self.assertNotIn("Bug one", str(w.runs)); self.assertNotIn("All is well", str(w.runs))
         w, b, c = go(lambda w: [], open=(), settled=("103.0",)); self.assertEqual(c["output"]["title"], "5/5"); self.assertNotIn("Earlier findings of this reviewer", b)  # settled first, deleted then
-        w, b, c = go(lambda w: [ours(w)]); self.assertEqual(c["output"]["title"], "3/5"); self.assertNotIn("no longer read", b); self.assertEqual(state(b)["open"], ["103.0"])
+        w, b, c = go(lambda w: [ours(w)]); self.assertEqual(c["output"]["title"], "4/5"); self.assertNotIn("no longer read", b); self.assertEqual(state(b)["open"], ["103.0"])
         w, b, c = go(lambda w: [ours(w, resolved=True, closer="miguel")]); self.assertEqual(c["output"]["title"], "5/5"); self.assertEqual(state(b)["open"], [])
         w, b, c = go(lambda w: [ours(w), {**ours(w), "id": "T9"}]); self.assertIn("1 still open", c["output"]["summary"])  # a copy adds nothing
-        old = lambda w: own_review(w.last, "103.0", when="2026-01-01T10:00:00Z"); w, b, c = go(lambda w: [ours(w)], reviews=lambda w: [own_review(w.last, open=["103.0"]), old(w)]); self.assertEqual(c["output"]["title"], "3/5")  # an old one written once more says nothing new
+        old = lambda w: own_review(w.last, "103.0", when="2026-01-01T10:00:00Z"); w, b, c = go(lambda w: [ours(w)], reviews=lambda w: [own_review(w.last, open=["103.0"]), old(w)]); self.assertEqual(c["output"]["title"], "4/5")  # an old one written once more says nothing new
 
     def test_words_as_github_keeps_them(self):
         """Other line ends, blanks at the end, a byte left out: still ours. One word more: not."""
@@ -889,7 +901,7 @@ class T(unittest.TestCase):
 
     def test_a_new_comment_asks_again(self):
         """Read already: a person's new comment, or answer, lets the same commit be read once more; a stranger's does not."""
-        w = self.world(); w.threads = []; w.answer = A(); w.go(); o = w.closed[0]; w.checks = [{"id": 1, "status": "completed", "conclusion": o["conclusion"], "external_id": o["external_id"], "app": {"id": APP}}]
+        w = self.world(); w.comments = []; w.threads = []; w.answer = A(); w.go(); o = w.closed[0]; w.checks = [{"id": 1, "status": "completed", "conclusion": o["conclusion"], "external_id": o["external_id"], "app": {"id": APP}}]
         for threads, again in (([], 0), ([w.other(301, "from a stranger", login="mallory")], 0), ([w.other(302, "from a person")], 1), ([w.other(302, "from a person", answers=[("more", 5, "User", "ana")])], 1)):
             with self.subTest(again=again, n=len(threads)): w.guest = "mallory"; w.threads = threads; w.log = []; w.sent = {}; w.go(); self.assertIsNone(w.error); self.assertEqual(len(w.runs), again)
 

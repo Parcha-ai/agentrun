@@ -14,6 +14,9 @@
 Ask for a re-review with a comment that begins with `@agentrun-reviewer`. The check is green only when no finding is open. "Not
 reviewed" is red and means that nobody has looked at this commit; ask again. The check is never an approval.
 
+The score follows the gravest finding open, new or old: 1 for a P0, 2 for a P1, 4 for a P2, 5 for none, and 4 at most while an earlier finding is missing.
+An ask for a commit that is already read gets one comment that says so, once for each commit, and starts no run and changes no check.
+
 ## What it reads first
 
 A re-review settles what was open, then looks at what the push changed.
