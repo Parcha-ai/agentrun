@@ -804,7 +804,63 @@ async function loseAtFigure(t, harness, { usagePause = false } = {}) {
   return { ...at, begin, followUp };
 }
 
+async function stoppedAtWork(t, harness = "pi") {
+  const at = await behindGateway(t, { harness, price: "0,20" });
+  at.state.usage.input = 10;
+  at.state.hang = true;
+  const start = await at.api("POST", "/agents/spender/runs", { input: { content: "Count the plates." } });
+  assert.equal(start.status, 202, JSON.stringify(start.body));
+  const id = start.body.run_id;
+  await until(() => at.posts() === 1, 60_000, "a request is out");
+  const stop = await at.api("POST", `/runs/${id}/stop`, {});
+  assert.equal(stop.body.stopped, true, JSON.stringify(stop.body));
+  await until(async () => {
+    const row = await at.store.runs.get(id);
+    return row.state === "stopped" && row.runner === null;
+  }, 60_000, "the stop is on record and the claim released");
+  at.state.hang = false;
+  const run = await at.read(id);
+  assert.equal(run.pending?.kind, "stopped");
+  assert.ok(run.cost.usd > 0, JSON.stringify(run.cost));
+  return { at, id, spent: run.cost.usd };
+}
+
+test("two figures at a stopped run open only one turn", { timeout: 300_000 }, async (t) => {
+  const { at, id } = await stoppedAtWork(t);
+  at.state.hang = true;
+  const replies = await Promise.all([ONE, TURN].map((max_turn_cost_usd) => at.send(id, { max_turn_cost_usd })));
+  assert.deepEqual(replies.map((r) => r.status).sort(), [202, 422]);
+  assert.deepEqual((await at.rows(id)).map((row) => row.max_turn_cost_usd), [replies[0].status === 202 ? ONE : TURN]);
+});
+
+test("a stopped run waits without sending when no request fits the new figure", { timeout: 300_000 }, async (t) => {
+  const { at, id } = await stoppedAtWork(t);
+  const sent = await at.send(id, { max_turn_cost_usd: NONE });
+  assert.equal(sent.status, 202, JSON.stringify(sent.body));
+  waitsAtTurn(await at.settle(id), NONE);
+  assert.equal(at.posts(), 1);
+});
+
 for (const [name, harness] of [["Codex", "codex"], ["Claude Code", "claude-agent"], ["Pi", "pi"]]) {
+  test(`${name} opens a stopped run once with a fresh turn figure`, { timeout: 300_000, skip: harness !== "pi" && noSetpriv }, async (t) => {
+    const { at, id, spent } = await stoppedAtWork(t, harness);
+    const content = "Count the silver forks.";
+    const send = () => at.send(id, { content, max_turn_cost_usd: ONE }, { "idempotency-key": "after-stop" });
+    const sent = await send();
+    assert.equal(sent.status, 202, JSON.stringify(sent.body));
+    assert.equal((await at.settle(id)).status, "completed");
+    const again = await send();
+    assert.deepEqual([again.status, again.body], [202, sent.body]);
+    assert.equal((await at.rows(id)).length, 1);
+    const figures = (await runEntries(at.store, id)).filter((e) => e.kind === KINDS.turnFigure);
+    assert.deepEqual(figures.map(({ data }) => [data.usd, data.fromUsd]), [[ONE, spent]]);
+    const requests = at.gw.requests.filter((r) => r.method === "POST");
+    assert.equal(requests.length, 2);
+    assert.equal(requests[1].raw.split(content).length - 1, 1);
+    const tokens = requests[1].body.max_output_tokens ?? requests[1].body.max_tokens;
+    assert.ok(tokens > 0 && tokens <= 5_000, "the new figure buys 5,000 output tokens");
+  });
+
   test(`${name} asks nothing more of a stopped turn and answers the next message once under another runner`, { timeout: 300_000, skip: harness !== "pi" && noSetpriv }, async (t) => {
     const at = await loseAtFigure(t, harness);
     at.state.hang = true;

@@ -75,7 +75,7 @@ import { type ApprovalDecision, raiseFollowUpId, type RunMoment } from "./run-vi
 import { TURN_FIGURE_FIELD, turnFigureDue } from "./runner/journal-kinds.js";
 import { sendCommand } from "./runner/commands.js";
 import { refuseRunKeyWaitWhileEarlierRunner, type BesideRunner, PRESENCE_RENEW_MS, refuseExpectModeWhileEarlierRunner, refuseHarnessSharingUser, refuseHarnessWhileEarlierRunner, refuseLearnWhileEarlierRunner, refuseTurnWhileEarlierRunner, refuseLowerCapWhileEarlierRunner, refuseMessageFilesWhileEarlierRunner, refuseSaidWhileEarlierRunner, refuseTurnCostWhileEarlierRunner, refuseWhileNoRunner } from "./runner/presence.js";
-import { type RunLaunchInput, RevisionMoved, PaneLimit, PaneLive, PaneStopping, FINAL_STATES, AgentDeleting, AgentPurged, AgentArchived, AnswerTaken, CapFenced, RunKeyNeeded, lastMessageId as newestMessageId, CommandRaced, ExternalBodyConflict, ExternalWorkspaceConflict, FiringMoved, type LaunchSealed, type MessageFiring, type NewRevision, type RevisionRow, RunFinal, type RunOrigin, type Relaunch, type RunRow, type Store, StoreConstraint, StoreLaunchMissing } from "./store/index.js";
+import { type RunLaunchInput, RevisionMoved, PaneLimit, PaneLive, PaneStopping, FINAL_STATES, stoppedByPerson, AgentDeleting, AgentPurged, AgentArchived, AnswerTaken, CapFenced, RunKeyNeeded, lastMessageId as newestMessageId, CommandRaced, ExternalBodyConflict, ExternalWorkspaceConflict, FiringMoved, type LaunchSealed, type MessageFiring, type NewRevision, type RevisionRow, RunFinal, type RunOrigin, type Relaunch, type RunRow, type Store, StoreConstraint, StoreLaunchMissing } from "./store/index.js";
 import { canonical } from "./store/agent-body.js";
 import type { CommandReceipt } from "./store/mutation-receipt.js";
 import type { FiringStart, TriggerRow } from "./store/store.js";
@@ -718,8 +718,8 @@ async function steerOrReopen(store: RunsStore, moment: RunMoment, command: Steer
   const named = afterMessageId === undefined ? {} : { afterMessageId };
   const sealedAs = (mode?: MessageMode) => (receipt ? { receipt: receipt(mode), ...(launchSealed ? { launchSealed } : {}), ...named } : launchSealed || afterMessageId !== undefined ? { ...(launchSealed ? { launchSealed } : {}), ...named } : undefined);
   const sealed = receipt && anyMode ? { ...sealedAs(), wakesParked: true as const } : sealedAs();
+  const fence = questionMark ?? turnMark;
   const sent = async (): Promise<{ skipped?: string }> => {
-    const fence = questionMark ?? turnMark;
     const { plainMessage, clearTurnAfter, expectSteer } = command;
     const options = { ...sealed, by, plainMessage, clearTurnAfter, expectSteer };
     const skipped = queue ? (await queue(command))?.skipped : void (await sendCommand(store, moment.id, command, fence === undefined ? options : { ...options, questionMark: fence, ...(settings ? { settings, unshared } : {}) }));
@@ -731,19 +731,25 @@ async function steerOrReopen(store: RunsStore, moment: RunMoment, command: Steer
     if (!(error instanceof RunFinal)) throw error;
     // The answer to the question its host paused the run at opens its next turn, while the run is as it was read.
     const paused = moment.pausedFor !== undefined;
-    if (turnMark !== undefined || (questionMark !== undefined && !paused)) throw new CommandRaced(moment.id, command.kind);
+    if (questionMark !== undefined && !paused) throw new CommandRaced(moment.id, command.kind);
+    // A person's stop reads as idle but is final in the store. Keep the same mark through reopen
+    // so another message opening the turn first sends this caller back to read the run again.
+    if (turnMark !== undefined) {
+      const row = await store.runs.get(moment.id);
+      if (!row || !stoppedByPerson(row, moment.kind)) throw new CommandRaced(moment.id, command.kind);
+    }
     // A message sent as a steer alone (expect_mode steer) never opens again a run that ended since it was read.
     if (steerOnly && !paused) throw modeNotExpected("follow_up");
     await refuseNeverFits(store, moment, env);
     await refuseReopen?.();
     try {
-      await store.runs.reopen(moment.id, command, { ...sealedAs(paused ? "answer" : "follow_up"), ...(firing ? { firing } : {}), ...(questionMark === undefined ? {} : { questionMark, by, ...(settings ? { settings, unshared } : {}) }) });
+      await store.runs.reopen(moment.id, command, { ...sealedAs(paused ? "answer" : "follow_up"), ...(firing ? { firing } : {}), ...(fence === undefined ? {} : { questionMark: fence, by, ...(settings ? { settings, unshared } : {}) }) });
       return { reopened: true };
     } catch (again) {
       if (again instanceof TurnConflict) throw staleTurn();
       if (again instanceof RunKeyNeeded) throw keyNeeded(again);
       if (!(again instanceof RunFinal)) throw again;
-      if (questionMark !== undefined) throw new CommandRaced(moment.id, command.kind);
+      if (fence !== undefined) throw new CommandRaced(moment.id, command.kind);
       // Another message opened it meanwhile: a figure for a turn never joins that one.
       const opened = (await store.runs.get(moment.id))?.state;
       if (typeof command.body[TURN_FIGURE_FIELD] === "number" && opened !== undefined && !(FINAL_STATES as readonly string[]).includes(opened)) throw new CommandRaced(moment.id, command.kind);

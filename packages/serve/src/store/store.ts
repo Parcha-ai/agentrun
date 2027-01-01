@@ -1882,7 +1882,8 @@ export interface Runs {
    *  the run's launch body is its answer to the body and the end the run had, written with the rest; one that throws
    *  writes nothing. With `revision`, the run is on version `to` from this write on: only a run that completed (any other
    *  is RunFinal) and is still on `from` (else RevisionMovedOn), and `to` a version of its own agent. An answer to the
-   *  question its host paused the run at has its `questionMark` and `settings` (CommandWrite), as at an open question. */
+   *  question its host paused the run at has its `questionMark` and `settings` (CommandWrite), as at an open question. So
+   *  has a message that says what its turn may cost, to a run a person stopped. */
   reopen(runId: string, command: { kind: string; body?: unknown }, options?: LaunchSealedWrite & { readonly relaunch?: Relaunch; readonly revision?: RevisionChange; readonly endedAt?: number; readonly epoch?: number; readonly receipt?: CommandReceipt; readonly firing?: MessageFiring; readonly feedbackEpoch?: number; readonly turn?: TurnReopen; readonly afterMessageId?: string | null } & Pick<CommandWrite, "questionMark" | "settings" | "unshared" | "by">): Promise<Command & { readonly acknowledgement?: CommandReceipt["answer"] }>;
   /** A cancel of a run a person stopped that still stands (an agentic run, not imported, not purged, its row stopped with
    *  outcome 'stopped': it reads input_required and idle, and a message continues it). Its row is already final, so no
