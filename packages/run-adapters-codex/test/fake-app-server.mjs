@@ -404,7 +404,11 @@ async function modelTurn(turnId) {
     if (calls.length) {
       // Every call the answer made is on the rollout as it streamed in; then each runs, in the model's order, its output
       // written as it ends (a later call that blocks leaves the earlier ones' outputs written).
-      for (const call of calls) write('response_item', { type: 'function_call', name: call.name, arguments: call.arguments ?? '{}', call_id: call.call_id });
+      // `FAKE_CODEX_LAG_MS`: those lines reach the file that many ms late, the drive asked for the calls meanwhile.
+      const late = Number(process.env.FAKE_CODEX_LAG_MS ?? 0);
+      const lines = () => { for (const call of calls) write('response_item', { type: 'function_call', name: call.name, arguments: call.arguments ?? '{}', call_id: call.call_id }); };
+      if (late > 0) setTimeout(lines, late);
+      else lines();
       for (const call of calls) {
         const callId = call.call_id;
         const tool = call.name;
@@ -722,8 +726,10 @@ async function runTurn(turnId, clientId, text) {
     last = '';
   } else if (together) {
     // One answer's calls: each asked `after` ms after the one before it, their lines written together, in the answer's
-    // order, `FAKE_CODEX_LAG_MS` after the first was asked. A call with `line: false` never gets its line.
-    const calls = JSON.parse(together[1]).map((one) => ({ ...one, args: one.args ?? {}, callId: `call_${randomUUID().replaceAll('-', '').slice(0, 20)}` }));
+    // order, `FAKE_CODEX_LAG_MS` after the first was asked. A call with `line: false` never gets its line, and one with
+    // `open: true` is not waited for: the turn ends with the host still at it. One with `nested: true` has the id of a
+    // code-mode script's call.
+    const calls = JSON.parse(together[1]).map((one) => ({ ...one, args: one.args ?? {}, callId: one.nested ? `exec-${randomUUID()}` : `call_${randomUUID().replaceAll('-', '').slice(0, 20)}` }));
     const lines = () => { for (const one of calls) if (one.line !== false) write('response_item', { type: 'function_call', name: one.tool, arguments: one.raw ?? JSON.stringify(one.args), call_id: one.callId }); };
     const held = process.env.FAKE_CODEX_LINES_HELD;
     if (held) void (async () => { while (!existsSync(held)) await sleep(20); lines(); })();
@@ -732,7 +738,10 @@ async function runTurn(turnId, clientId, text) {
     for (const one of calls) {
       const ask = () => request('item/tool/call', { threadId: thread.id, turnId, callId: one.callId, namespace: null, tool: one.tool, arguments: one.args });
       if (one.asked === false) answers.push({});
-      else if (one.at !== undefined) answers.push(sleep(one.at).then(ask));
+      else if (one.open) {
+        void ask().catch(() => {});
+        answers.push({});
+      } else if (one.at !== undefined) answers.push(sleep(one.at).then(ask));
       else {
         await sleep(one.after ?? 0);
         answers.push(ask());

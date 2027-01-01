@@ -19,6 +19,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, un
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { after, test } from "node:test";
+import { ownedDirectory } from "./fixtures/owned-directory.mjs";
 import { promisify } from "node:util";
 import { EGRESS_IMAGE, readBackOf } from "@parcha/agentrun-computer";
 import { DockerProvider } from "@parcha/agentrun-computer/docker";
@@ -200,7 +201,7 @@ function realHost(dir, runId) {
 
 /** The fake Docker host (computer/test/fake-docker.mjs) behind the wrapper: its containers and volumes are its state files. */
 function fakeHost(dir, runId) {
-  const fake = fakeDocker({ settleMs: 1_000, settleQuietMs: 200 });
+  const fake = fakeDocker({ daemonCache: ownedDirectory(), settleMs: 1_000, settleQuietMs: 200 });
   const front = wrapper(dir, fake.program);
   const state = dirname(fake.options.daemonPath);
   const read = (file) => (existsSync(join(state, file)) ? JSON.parse(readFileSync(join(state, file), "utf8")) : []);

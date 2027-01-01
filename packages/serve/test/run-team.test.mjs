@@ -455,6 +455,16 @@ test("a lead starts a worker, is told of its end and its message by id alone, an
   assert.equal(typeof listed.cost_usd, "number");
 });
 
+// A worker's computer is its own agent's, on the server's list: a lead with no network (egress "none", run-egress.ts)
+// starts none, so nothing it was handed reaches one with network.
+test("a lead whose computer has no network starts no worker", { timeout: 240_000 }, async (t) => {
+  const one = await teamed(t);
+  const lead = await one.start("lead", "Hello.", { egress: "none" });
+  await one.is(lead);
+  assert.equal(await one.call({ action: "start", agent_id: "w1", name: "a", content: "x" }, { run: lead }), "team: your run's computer has no network and a worker's would, so it starts none.");
+  assert.deepEqual(await one.workers(lead), []);
+});
+
 test("a read of a worker says its state in list's words: at work, ended, stopped by its lead; a file's part says none", { timeout: 240_000 }, async (t) => {
   const one = await teamed(t);
   const done = await one.worker("done", calls([["write", { path: "out/notes.txt", content: "notes" }]]), { agentId: "w3" });
@@ -911,6 +921,21 @@ test("a worker works on its agent's one folder as its lead does, whatever the se
     assert.deepEqual([await on(one.lead), await on(await one.worker("a")), await on(await one.start("other"))], [first === "1", first === "1", then === "1"]);
     assert.equal(await on(await one.worker("synced", "Hello.", { agentId: "w2" })), false);
   }
+});
+
+test("a worker of a lead whose launch can't say what it mounts has its agent's folder alone, and its read says so", { timeout: 300_000 }, async (t) => {
+  const one = await teamed(t, { env: { AGENTRUN_ONE_FILE_SYSTEM: "0" } });
+  const db = await raw(onPostgres ? `pg:${process.env.AGENTRUN_STORE_SCHEMA}` : join(one.dir, "agents", "store.sqlite"));
+  try {
+    const { body } = await db.get("SELECT body FROM run_launch WHERE run_id = ?", one.lead);
+    const launch = { ...(typeof body === "string" ? JSON.parse(body) : body), one_file_system: "from-a-later-version" };
+    assert.equal((await db.run("UPDATE run_launch SET body = ? WHERE run_id = ?", JSON.stringify(launch), one.lead)).changes, 1);
+  } finally {
+    await db.close();
+  }
+  const worker = await one.worker("a");
+  assert.equal(readLaunchBody((await one.store().runs.launch(worker)).body).oneFileSystem, "agent");
+  assert.equal((await one.api("GET", `/runs/${worker}`)).body.one_file_system, "agent");
 });
 
 test("a person's stop of the lead ends its open workers and its waiting start, a restart too", { timeout: 300_000 }, async (t) => {

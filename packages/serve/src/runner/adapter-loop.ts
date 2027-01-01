@@ -1238,7 +1238,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
    *  already under way when the shutdown comes (one a run began in the close's drain) takes both from then: its cut is set
    *  again by the window, and its commits, the cut's charge and record among them, are taken through the seal the
    *  shutdown makes. */
-  const releaseHost = async (on: Harness | undefined, how: { readonly end?: true } = {}): Promise<void> => {
+  const releaseHost = async (on: Harness | undefined, how: { readonly end?: true; readonly cancelled?: boolean } = {}): Promise<void> => {
     try {
       await releaseHostNow(on, how);
     } finally {
@@ -1254,7 +1254,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
   let modelsSet = false;
   /** Whether pi's next summary goes up to its last answer (PiRun.summariseAll). */
   let summariseAll = false;
-  const releaseHostNow = async (on: Harness | undefined, how: { readonly end?: true }): Promise<void> => {
+  const releaseHostNow = async (on: Harness | undefined, how: { readonly end?: true; readonly cancelled?: boolean }): Promise<void> => {
     endWait();
     if (!on) return;
     if (hostReleased) {
@@ -1263,7 +1263,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
     }
     hostReleased = true;
     if (how.end) settleOwed = true;
-    const release = releaseWindow.hooksFor(on, how.end ? "end" : "release");
+    const release = releaseWindow.hooksFor(on, how.end ? "end" : "release", how.cancelled);
     const journal = gate;
     const letThrough = modelsSet || specNow?.record === "loop";
     if (!letThrough) releaseWindow.releaseHold?.();
@@ -6544,7 +6544,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
     // their own commits, the end's patch reading the cost they book), and its requests' bookings come first. Its
     // computers' meters stop ticking now, their settle left for after the project capture (settleHost, below).
     if (!theGate.sealed) await openEnded();
-    await releaseHost(on, { end: true });
+    await releaseHost(on, { end: true, cancelled: base.outcome === "cancelled" });
     // A request still out beside the last answer (pi's compaction) is waited for and booked; one that is not, by the
     // bound or a stop, is booked cut at its hold, before the end's patch reads the cost.
     await endSiblingsSettled(modelPass);

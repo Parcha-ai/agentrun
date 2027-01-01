@@ -2579,6 +2579,32 @@ four observations, with at most one report per reason and phase every five secon
 Missing rows give no assurance. This covers the adapter loop, including CLI adapters. It does not establish
 confinement of a CLI's own descendants, interactive panes, workflow code or external services.
 
+**One run with no network.** A run started with `egress: "none"` has no network in the programs on its computer,
+whatever `AGENTRUN_BOX_ALLOW` says: no request to a host, no name lookup, and no way to the provider's metadata address,
+the local network or the storage the run's folder is kept on (the folder is still saved, by its own way). It does not
+cover the tools that work on the server (web search, web fetch, the browser tool, MCP servers): those are the agent's own
+setting. Anyone who may start the run may send it, since it only narrows. It is kept for the run: every claim and turn of
+it, an audit's shadow and every replay of it, its owner's too; a message or a cap raise that names `egress` is refused; a
+pane start joins a live pane only when both have it or neither does; and the run starts no team workers. A run that
+can't be held to it never gets the list instead. Its start is refused 422, or, where what it would use changed since, its
+claim, before the provider is sent anything:
+
+- a computer whose provider makes no network `none`: a browser or a phone of a vendor's, and a paired computer;
+- a computer the agent keeps between its runs, or one that exists already, neither made for the run;
+- a shell on Archil's serverless exec (an agent with no computer, or with one that doesn't mount the folder, on a server
+  whose folders are on Archil), since it has a network;
+- a harness that runs programs of its own on the server: Cursor, and a recipe or module harness that does not refuse its
+  own tools;
+- a native job and a workflow run.
+
+On a server whose folders are on Archil, its computer that holds the shell stays on where a deny of its tools would
+otherwise turn it off (the denied tools are still refused), since the shell would move to a place with a network.
+
+The second computer such a run takes for a heavy command (`offload`, below) has no network either, or none is made.
+
+An agent with no computer and no shell takes it. `capabilities.features.egress_none` says the server takes the word; a
+runner from before it makes no computer for such a run.
+
 **One run's open egress.** A run started with `egress: "open"` reaches the public internet in place of the list, where
 its computer's provider makes an open network through its egress proxy; a provider that makes none keeps the list, and
 `AGENTRUN_BOX_ALLOW=none` still means no network. Only a server token sends it: the host decides which runs get it, and any other
@@ -2597,7 +2623,7 @@ the default refusal. While its launch can't be read, an answer with a note is a 
 caller gets 409 (`not_continuable`, reason `open_egress`) and nothing is written, or a retryable 503 while the launch
 can't be read; a grade without one goes through. A learning replay of such a run that the server starts (a claim's check) carries its egress, on its own
 run's list; one the owner asks for runs on that list without it. A replay reserved before this version runs without open egress. A pane with open egress is told the workspace disk's `desk/AGENTS.md` and agent `AGENTS.md` as its start read them at every later claim (a wake, a move), so a file written there after its start doesn't reach it. Its first claim keeps them whole or not at all: when one can't be read in time, the claim starts no CLI and a later claim reads them again, up to four claims, after which the run fails saying its instruction layers could not be read. The same goes when a key granted to the agent in 1Password can't be read in time to cut it from them, and the run then fails saying the keys could not be read. A folder with no AGENTS.md is no layer, and a pane that starts on no workspace disk keeps none, so a disk made later isn't read for it. It is told them as kept, cut of what the run carries, as a wake is. Codex panes on every network treat the working folder as untrusted on start and wake. They skip `.codex/config.toml` and set `project_doc_max_bytes` to zero to skip project instructions, including nested and fallback files. A `message_run` trigger, whose firings are its own, targets no such run. A launch that does not read just now, or does not read as one, is a
-retryable 503 for such a caller, never taken for a launch without egress. A run whose computer resolves to none (and a native job or workflow run) is refused the field,
+retryable 503 for such a caller, never taken for a launch without egress. A run whose computer resolves to none (and a native job or workflow run) is refused `open`,
 422. `capabilities.features.egress_open` is true only where the list is not `none` and a provider set up here, with no
 run refused it, makes an open network through its proxy for a computer the list would not leave open already (a sandbox
 under any list; a desktop or Local Chrome only under a list the operator set).
@@ -5861,6 +5887,15 @@ as they do for any run. The agent is told both paths, and its commands have the 
   started with; a team's worker does as its lead. A run started with it that goes on under an earlier version starts in
   its own folder there: its agent's files stay, and that run doesn't see them.
 
+**The whole workspace's disk.** A start may ask for it with `one_file_system: "workspace"`, from a server token alone.
+The switch above has nothing to do with it. No computer mounts the disk itself yet, so `capabilities.features.whole_disk`
+is false, and such a start is refused, naming the computer. A run that somebody outside the workspace can start or wake
+is never given the whole disk. It starts without it: with its agent's folder alone, and its read says `agent`, or in a
+folder of its own where it takes no agent's folder (see what the switch leaves out, above). A run that has the whole disk
+is woken by the clock and by its workers' news alone. A wake or a message trigger on anything else is refused as it is
+set; one on record is put to rest when it comes due, and a message that comes all the same opens a run of its own. An
+event for a run that a person stopped, that was cancelled or that is archived is skipped, and opens nothing.
+
 #### Conversations: one run per sender thread
 
 `conversation: true` makes each request an event in a sender's thread (a chat thread, a ticket, an email chain), and
@@ -8261,8 +8296,9 @@ in the background, that names every file the index doesn't (those of an older se
 first; until it ends, a list reads its own files' records and those of the files the pass found unnamed, so after a
 restart on a disk whose files are all named it reads only its own. Later lists use the index. When a run is started with `file_ids`, the server copies each file into the run's folder on its disk, at
 `work/inputs/<path>` (the launch's `archil_disk`, else its agent's, made first when the agent has none), before the run
-is queued, for at most 65 s. The server copies 2 files at a time across all the runs it is starting, because Archil
-resets a connection carrying more large writes at once; 20 files of 10 MiB took 11 to 14 s. A copy that fails or takes
+is queued, for at most 65 s. The server copies at most 3 files at a time across all the runs it is starting, at most 2
+of them over 1 MiB, because Archil resets a connection carrying more large writes at once; so a small file does not wait
+for another run's large ones. 20 files of 10 MiB, copied 2 at a time, took 11 to 14 s. A copy that fails or takes
 longer refuses the start with `424 upstream_failed`; one that took too long says how many files and how much it was. No
 run is made and what was copied is removed. While the copy runs, a cancel of the run's id (one the create named in
 `run_id`) stops it: the create is refused with `409 agent_not_runnable`, and the cancel is `404`, since there is no run.

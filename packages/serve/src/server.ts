@@ -92,7 +92,7 @@ import { harnessSubagents, serverSubagents, subagentsCapability, subagentsIssues
 import { allowedOnly, type HarnessAllow, harnessAllow, HARNESS_NOT_ALLOWED, harnessRefusal, listedHarnesses, SERVE_HARNESSES_ENV } from "./harness-allow.js";
 import { readsRemedies, withoutRemedies, withoutServerNames } from "./capability-words.js";
 import { type Lookup, loopbackBind, loopbackBound, servesOthers as servesOthersOf, type ServesOthersFacts, systemLookup } from "./serves-others.js";
-import { HARNESS_MODULES_ENV, HARNESS_MODULES_SETTING, HARNESS_RECIPES_ENV, HARNESS_RECIPES_SETTING, HARNESS_TABLE_ENV, factsOf, harnessIds, harnessModulesEnv, harnessOf, harnessRecipesEnv, harnessTable, planRecipesOf, recipeHarness, tableIds } from "./harness-table.js";
+import { HARNESS_MODULES_ENV, HARNESS_MODULES_SETTING, HARNESS_RECIPES_ENV, HARNESS_RECIPES_SETTING, HARNESS_TABLE_ENV, factsOf, harnessIds, harnessModulesEnv, harnessOf, harnessRecipesEnv, harnessTable, planRecipesOf, recipeHarness, runsOwnPrograms, tableIds } from "./harness-table.js";
 import { claudeCliOf, cleanInstallLinks, HARNESS_INSTALLS, HarnessInstall, type HarnessInstaller, installDirOf, NPM_STOP_GRACE_MS, npmInstall } from "./harness-install.js";
 import { DEFAULT_PORT, type Health, healthOf, hostMemory, maxRunsOf, runsThatFit } from "./host.js";
 import { readAheadFallbacks } from "./read-ahead.js";
@@ -126,7 +126,7 @@ import { openapiDocument, servedOpenapi, UNSUPPORTED } from "./openapi.js";
 import { boxAvailability, boxesLine, defaultPlaceOf, NEW_AGENT_TOOLS, newAgentPlace, noBoxReason, noBoxRefusal, type NoExecAsker, type Place, placesOf, resolvePlace, type RunnerShell } from "./place.js";
 import { networkPolicy, savedNetwork } from "./computer-network.js";
 import { boxAllowOf, boxAllowSetIn } from "./box-settings.js";
-import { egressOpenHere, RUN_EGRESS_OPEN, runEgressIssues } from "./run-egress.js";
+import { egressOpenHere, noNetworkRefusal, RUN_EGRESS_OPEN, runEgressIssues } from "./run-egress.js";
 import { extendKept, keptEnd, keptList, requestEnd, startKeepPass, teardownKeeps } from "./workspace/keep-computer.js";
 import { computerDepsFrom, dockerLimitsOf, listedImagesOf } from "./workspace/computer-deps.js";
 import { Owner } from "./owner.js";
@@ -1190,6 +1190,9 @@ function capabilitiesWith(env: NodeJS.ProcessEnv, maxRuns: number, harnesses: Ha
        *  runIdIssues), so a host that queues runs can name the id before the launch. */
       caller_run_id: true,
       lost_turns: true,
+      /** Whether a start with `one_file_system: "workspace"` can be given the workspace's whole disk here: no computer
+       *  mounts the disk itself yet. */
+      whole_disk: false,
       /** A run started in a workspace (the workspace header, taken on an API-only server alone) whose `archil_disk` is that workspace's own disk learns as a
        *  run on its agent's disk does (launchDiskOf), so a host names that disk only on a server that says so. */
       workspace_disk_learns: switched.apiOnly === true,
@@ -1199,6 +1202,8 @@ function capabilitiesWith(env: NodeJS.ProcessEnv, maxRuns: number, harnesses: Ha
        *  capabilities route answers it (egressOpenHere); false here, where no server's options are read. A runner from before
        *  it ignores the field and holds the run to the list, which reaches less. */
       egress_open: false as boolean,
+      /** A run's `egress: "none"` is taken (runegressnone/1, run-egress.ts): its computer has no network, or it is refused. */
+      egress_none: true as boolean,
       /** Whether a listed server token's run can work on a computer that exists already here (RunCreate `computer`,
        *  existingcomputer/1): the operator lists a token for it, the launch hook has a host to ask for one that does not
        *  run, a provider's key opens one, and every runner knows the field. The capabilities route answers it; false here,
@@ -2869,6 +2874,13 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     // A start while every runner here refused to claim is refused in their words (runner/presence.ts).
     runnersRefused: refusedNow,
     harnessBehind: (harness: string) => harnessBehind(store.runners, harness),
+    // A start with egress "none" (run-egress.ts): what its run would use, by the registry and the shell's place as a claim
+    // reads them. The claim asks the same again.
+    noNetworkRefusal: async (setting, harness) => {
+      const provider = setting.kind === "none" ? undefined : setting.provider;
+      const registry = provider === undefined ? claimRegistry() : withPaired(claimRegistry(), await pairedRows(provider));
+      return noNetworkRefusal({ harness, ownPrograms: runsOwnPrograms(env, harness), setting, entry: registry.PROVIDERS.find((one) => one.id === provider), shell: await shellOf(setting) });
+    },
     refuseSharedUser: (harness: string) => refuseHarnessSharingUser(store.runners, store.settings, harness),
     // A start with its own denies while a runner that would read its launch without them is there (runner/presence.ts).
     refuseRunToolDenies: () => refuseRunToolDeniesWhileEarlierRunner(store.runners),
@@ -4412,6 +4424,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     if (!isObject(body.input)) issues.push({ field: "input", reason: body.input === undefined ? "missing" : "wrong_type", message: "input is an object" });
     if (body.revision !== undefined && (typeof body.revision !== "string" || !ID.test(body.revision))) issues.push({ field: "revision", reason: "wrong_type", message: "revision is a revision id of this agent" });
     if (body.effort !== undefined && !(EFFORTS as readonly unknown[]).includes(body.effort)) issues.push({ field: "effort", reason: "not_an_option", message: `effort is one of ${EFFORTS.join(", ")}` });
+    if (body.one_file_system !== undefined && body.one_file_system !== "workspace") issues.push({ field: "one_file_system", reason: "not_an_option", message: `one_file_system is "workspace" or absent: absent, the run is never given the whole disk.` });
     if (body.max_cost_usd !== undefined && !(typeof body.max_cost_usd === "number" && body.max_cost_usd > 0 && Number.isFinite(body.max_cost_usd))) issues.push({ field: "max_cost_usd", reason: "wrong_type", message: "max_cost_usd is a number above 0" });
     issues.push(...limitsIssues(body, knownProviders));
     // How far its host may raise the run's cap (ceiling/1): beside a cap, at or above it.
@@ -4425,7 +4438,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     // runners' where it has none of its own: the route's check, run-create.ts), and
     // the body's own fields that would run it another way; who may send it is the route's check (run-create.ts).
     issues.push(...modelAccessBodyIssues(body, { launchHook: options.launchHook !== undefined, isolation: options.runnerApart ? "uid" : isolation }));
-    // Open egress for its computer (runegress/1): "open" alone; who may send it is the route's check (run-create.ts).
+    // Its computer's egress (run-egress.ts): "none" or "open"; who may send which is the route's check (run-create.ts).
     issues.push(...runEgressIssues(body.egress));
     // Whether the run's harness may start sub-agents, over its revision's and the server's (subagents-setting.ts).
     if (body.subagents !== undefined) issues.push(...subagentsIssues(body.subagents, "subagents"));

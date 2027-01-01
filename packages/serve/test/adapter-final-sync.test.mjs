@@ -248,7 +248,7 @@ async function copiedUnder(t, copy, fails = () => false, lands = false) {
   const loop = createAdapterLoop(async (claim, run) => {
     const life = hostLifecycle();
     const finalSync = { provider: "daytona", copy: () => copy(++copies, opened.server), sync: async () => ({ ok: true, value: undefined }) };
-    registerComputerRelease(life.register, { finalSync }, { runId: claim.runId, log: () => {}, redact: (text) => text, deadlineMs: 5_000 });
+    registerComputerRelease(life.register, { finalSync, quietBeforePack: async () => { steps.push("quiet"); return true; } }, { runId: claim.runId, log: () => {}, redact: (text) => text, deadlineMs: 5_000 });
     return { ...(await spec(claim, run)), agentId: "agent-1", endOfRun: async ({ cut }) => void steps.push(cut ?? "look-back"), lifecycle: life };
   }, { restartLimit: MAX_RESTARTS });
   const journalOf = (journal) => new Proxy(journal, {
@@ -282,6 +282,16 @@ async function copiedUnder(t, copy, fails = () => false, lands = false) {
   const { entries } = await journalRecords(opened.server.journal({ runId: "run-1", runner: "reader", epoch: row.epoch, until: 0, from: row.state }), BACKGROUND_CONTEXT);
   return { row, read, copies, steps, faults, notes: entries.filter((entry) => entry.kind === FOLDER_SYNC_FAILED).length };
 }
+
+test("a cancel taken before the look-back ends programs at the final pack", async t => {
+  const result = await copiedUnder(t, async (_n, server) => {
+    await server.command("run-1", { kind: "cancel" });
+    await new Promise(resolve => setTimeout(resolve, 600));
+    return { ok: true, value: undefined };
+  });
+  assert.equal(result.row.outcome, "cancelled");
+  assert.equal(result.steps.filter(step => step === "quiet").length, 1);
+});
 
 test("a stop taken while the folder is copied before the look-back ends the run stopped, with no look-back", async (t) => {
   const stopped = await copiedUnder(t, async (_n, server) => {

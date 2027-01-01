@@ -699,6 +699,52 @@ test("a run that goes on between the read of its row and of its view is told as 
   assert.equal(sent.filter((line) => !line.startsWith("computer.")).length, 2, "once");
 });
 
+test("A stopped run that is cancelled is told as one end.", async () => {
+  const sent = [];
+  const stopped = { agentId: "desk", state: "stopped", outcome: "stopped", importedFrom: null, epoch: 1, runner: null, labels: {}, endedAt: 1_000 };
+  let row = stopped;
+  const view = async (id) => id === "waiting" ? { status: "input_required", state: "idle", pending: { kind: "stopped" } } : { status: "cancelled" };
+  const subscriber = (name) => ({
+    hears: () => true,
+    emit: async (type, run, marker) => void sent.push([name, type, run.status, marker]),
+  });
+  const notices = createRunNotices({
+    store: { runs: { get: async (id) => ({ id, ...row }) }, agents: { get: async () => undefined } },
+    webhooks: subscriber("webhook"), slack: subscriber("slack"), push: { hears: () => false },
+    starter: { tell: async (run, marker, wait) => void sent.push(["starter", wait ?? "end", run.status, marker]) },
+    summary: async (id) => {
+      if (id === "between") row = { ...stopped, outcome: "cancelled", endedAt: 2_000 };
+      return view(id);
+    },
+    view, timeline: async () => [], log: (line) => assert.fail(line), rereadMs: 5_000,
+  });
+  const end = (marker) => [
+    ["webhook", "run.ended", "cancelled", marker],
+    ["slack", "run.ended", "cancelled", marker],
+    ["starter", "end", "cancelled", marker],
+  ];
+  const at = new Date(1_000).toISOString();
+  assert.equal(await notices.tellEnd("in-turn"), true);
+  assert.deepEqual(sent, end(at));
+  assert.equal(await notices.tellEnd("in-turn"), true);
+  assert.deepEqual(sent.splice(0), end(at));
+
+  assert.equal(await notices.tellEnd("waiting"), true);
+  assert.deepEqual(sent.splice(0), [
+    ["webhook", "run.needs_input", "input_required", `stopped:${at}`],
+    ["slack", "run.needs_input", "input_required", `stopped:${at}`],
+    ["starter", "stopped", "input_required", `stopped:${at}`],
+  ]);
+
+  const told = await notices.tellEnd("between");
+  assert.deepEqual(sent, []);
+  assert.equal(told, false);
+  assert.equal(await notices.tellEnd("between"), true);
+  assert.deepEqual(sent, end(new Date(2_000).toISOString()));
+  assert.equal(await notices.tellEnd("between"), true);
+  assert.deepEqual(sent, end(new Date(2_000).toISOString()));
+});
+
 test("a question the run was paused at reaches a person as that question, once, and its host as the pause; a phone's message queued before the pause is still sent", async () => {
   const sent = [];
   const ask = { question: "Which region?", asked_at: "2026-12-06T00:00:05.000Z" };

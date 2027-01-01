@@ -916,7 +916,7 @@ export function harnessTable(env: NodeJS.ProcessEnv): Readonly<Record<string, Ha
       if (Object.hasOwn(built, entry.id)) throw new Error(`harness recipe ${file} names ${entry.id}, which a harness module or another recipe already adds`);
       built[entry.id] = entry;
       const { recipe, sha256 } = loadedFile;
-      madeByRecipe.set(entry, { billing: recipe.model.billing, label: recipe.label, keys: Object.freeze([...recipe.keys]), digest: sha256 });
+      madeByRecipe.set(entry, { billing: recipe.model.billing, label: recipe.label, keys: Object.freeze([...recipe.keys]), digest: sha256, ...(recipe.ownTools ? { ownTools: recipe.ownTools } : {}) });
     }
     table = Object.freeze(built);
     loaded.set(key, table);
@@ -926,7 +926,7 @@ export function harnessTable(env: NodeJS.ProcessEnv): Readonly<Record<string, Ha
 
 /** What harnessTable kept of each entry it made from a recipe (HARNESS_RECIPES_ENV): its billing, its label, the names
  *  of the keys it runs on (recipe.keys) and the sha256 of its file as loaded. */
-type RecipeMade = { readonly billing: "proxy" | "plan"; readonly label: string; readonly keys: readonly string[]; readonly digest: string };
+type RecipeMade = { readonly billing: "proxy" | "plan"; readonly label: string; readonly keys: readonly string[]; readonly digest: string; readonly ownTools?: "refused" };
 const madeByRecipe = new WeakMap<HarnessEntry, RecipeMade>();
 
 /** How `id` on `env`'s table is billed when it is a recipe's harness, else undefined. A recipe's install, its check's
@@ -996,6 +996,20 @@ export const offeredIds = (env: NodeJS.ProcessEnv): readonly string[] => Object.
 /** The ids of every harness `env`'s table has, hidden ones too: those a definition may name (a save warns of a hidden one,
  *  a run is refused with why). */
 export const tableIds = (env: NodeJS.ProcessEnv): readonly string[] => Object.keys(harnessTable(env));
+
+/** The built-in harnesses whose every program runs on the run's computer: pi runs AgentRun's tools alone, Claude Code,
+ *  Codex and OpenCode have their own shell off, Goose has every extension of its own off (its recipe), and agy, Muse and
+ *  Grok are refused their own tools (ownTools "refused"). Cursor's own shell runs on this server, behind its approvals. */
+const PROGRAMS_ON_THE_COMPUTER: ReadonlySet<string> = new Set([DEFAULT_HARNESS, "claude-agent", "codex", "opencode", "goose", "agy", "muse", "grok"]);
+/** Whether harness `id` (none: the default, pi) may run a program of its own on this server, not on the run's computer,
+ *  which a run with no network may not (run-egress.ts noNetworkRefusal). Fails closed: a recipe that doesn't refuse its
+ *  own tools, a harness module's and any other id may. */
+export const runsOwnPrograms = (env: NodeJS.ProcessEnv, id: string | undefined): boolean => {
+  const key = id ?? DEFAULT_HARNESS;
+  const entry = harnessTable(env)[key];
+  const recipe = entry === undefined ? undefined : madeByRecipe.get(entry);
+  return recipe ? recipe.ownTools !== "refused" : !PROGRAMS_ON_THE_COMPUTER.has(key);
+};
 
 /** The built-in entry of harness `id` (none: the default, pi), for what a test's entry never changes: its memory (host.ts),
  *  which a stand-in reserves as the harness it stands in for does, so tests admit as a real server does. */

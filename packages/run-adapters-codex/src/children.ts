@@ -73,7 +73,7 @@ export interface ChildrenDeps {
   guard: CodeModeDeps['guard'];
   waitMs(): number;
   declined: string;
-  deadline: number;
+  deadline?: number;
   /** The main thread's rollout read into the log: what started a sub-agent is there before anything the sub-agent does. */
   main(): Promise<void>;
   /** The calls of the main thread's rollout. */
@@ -82,8 +82,9 @@ export interface ChildrenDeps {
   broken(err: unknown): void;
   /** A sub-agent's turn started or ended. */
   changed(): void;
-  /** The code-mode host did not run a sub-agent's script: the session's turn fails, as for one of the main thread's. */
-  hostFailed(text: string): void;
+  /** The code-mode host did not run a sub-agent's script (`silent`: it went quiet on it): the session's turn fails, as for
+   *  one of the main thread's. */
+  hostFailed(text: string, silent?: boolean): void;
   /** The host's record of a script, as the sub-agent's own. */
   ownCalls?: OwnCalls;
   /** A search the provider ran for the sub-agent `conversation` (Codex's `webSearch` item): kept at once, and its call
@@ -320,7 +321,7 @@ export class Children {
         waitMs: deps.waitMs,
         declined: deps.declined,
         budget: { ...deps.budget, ...(deps.crosses ? { crosses: deps.crosses } : {}) },
-        deadline: deps.deadline,
+        ...(deps.deadline === undefined ? {} : { deadline: deps.deadline }),
         ...(own ? { ownCalls: {
           opened: async (exec, name, input) => (inherited(exec) ? undefined : own.opened(exec, name, input, id)),
           nestedIn: (callId, exec) => own.nestedIn(callId, exec),
@@ -328,8 +329,8 @@ export class Children {
         } } : {}),
         // What Codex writes for a script whose sub-agent was interrupted is the stop's, not the host's. An inherited one
         // was answered by its parent (a restart's answer to one has no status either).
-        hostFailed: (text, exec) => {
-          if (!text.includes(': aborted by user') && !inherited(exec!)) deps.hostFailed(text);
+        hostFailed: (text, exec, silent) => {
+          if (!text.includes(': aborted by user') && !inherited(exec!)) deps.hostFailed(text, silent);
         },
         // Its rollout may open with a script of its parent's, whose end it never holds: Codex's own bound on a quiet host serves.
         timed: false,

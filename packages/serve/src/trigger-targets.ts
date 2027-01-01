@@ -10,7 +10,7 @@ import { runWakes } from "./env-switch.js";
 import { ApiError, type InputIssue, unsupported } from "./errors.js";
 import { namesPaired } from "./workspace/attached-computers.js";
 import { OWNED_TRIGGER_WORDS } from "./workspace/owned-computers.js";
-import { type HostDriven, hostDrivenOf, message, type MessageMode, modeNotExpected, type NewKey, modeOf, type RunMoment, takesAs, type RunsStore, startRun, type StartDeps, type StartOptions, type SteerCommand, stop, WAITS_ON_A_PERSON } from "./runs-over-store.js";
+import { type HostDriven, hostDrivenOf, message, type MessageMode, modeNotExpected, type NewKey, modeOf, refuseArchived, type RunMoment, takesAs, type RunsStore, startRun, type StartDeps, type StartOptions, type SteerCommand, stop, WAITS_ON_A_PERSON } from "./runs-over-store.js";
 import { runOfOrigin } from "./store-reads/runs.js";
 import { readLaunchBody } from "./run-launch.js";
 import { launchOf, WITHHELD_MESSAGE } from "./handed-values.js";
@@ -26,7 +26,7 @@ import { isObject, type Json } from "./validate.js";
 import type { RevisionMove } from "./run-revision-move.js";
 import { idlePaused } from "./idle-pause.js";
 import { offReason, RUN_STOPPED, WAKE_BEHIND_TURN, wakeOf } from "./run-wakes.js";
-import { pausedFor, pausedRun } from "./host-pause.js";
+import { byHostAlone, pausedFor, pausedRun, stopsStanding } from "./host-pause.js";
 import { knownWorkerLimits, startRowId, TEAM_STOPPED, teamOf, WorkerLimitsRefused, WORKER_LABEL, WORKER_STOPPED } from "./team.js";
 import { moneyNow } from "./team-workers.js";
 import { STARTED_BY } from "./wake-run.js";
@@ -251,6 +251,7 @@ export type TriggerTargets = {
   targetRefusal(target: Target): Promise<ApiError | undefined>;
   start(target: Extract<Target, { kind: "start_run" }>, input: unknown, origin: RunTrigger, from: MessageOrigin, title: string | undefined, previous: boolean, host?: HostStart): Promise<{ run_id: string }>;
   turnPauseOf(runId: string): Promise<string | undefined>;
+  closedTo(runId: string): Promise<string | undefined>;
   message(target: Extract<Target, { kind: "message_run" }>, input: Json, key: string, from: MessageOrigin, bound: { max: number; reason: string }, options?: { conversation?: string; handed?: MessageHanded; expectMode?: MessageMode; wake?: WakeSend; /** The delivery names the version its turn runs on: the run's move there, or null where the run was not at rest when it was read. */ move?: RevisionMove | null }): Promise<void | { skipped: string; working?: true }>;
   statusOf(runId: string): Promise<string | null>;
   interrupted(runId: string): Promise<boolean>;
@@ -504,7 +505,7 @@ export function triggerTargets(store: Store & RunsStore, deps: TriggerTargetDeps
         // A host's start (`host`) starts the firing it was handed in the run's own write: refused, with nothing written,
         // once that firing has moved (its host released it meanwhile).
         // A worker carries who started it, written here alone (server.ts refuses the label from a caller).
-        { trigger, origin: { key: trigger.firing_key }, from, ...(team ? { ownRepo: true, oneFileSystem: leadLaunch?.oneFileSystem ?? false } : {}), ...(teamOf(target) ? { labels: { [STARTED_BY]: target.team!.lead, [WORKER_LABEL]: target.team!.name } } : {}), ...(title ? { title } : {}), ...(host?.sealed ? { sealed: host.sealed } : {}), ...(host?.keys ? { keys: host.keys } : {}), ...(host?.ownModelKey ? { ownModelKey: true } : {}), ...(host?.fetchGroup !== undefined ? { fetchGroup: host.fetchGroup } : {}), ...(browserSends ? { browserSends } : {}), ...(host ? { firing: { triggerId: trigger.id, key: trigger.firing_key, admittedAt: host.admittedAt } } : {}) },
+        { trigger, origin: { key: trigger.firing_key }, from, ...(team ? { ownRepo: true, oneFileSystem: leadLaunch?.oneFileSystem ?? (leadLaunch?.oneFileSystemUnread ? "agent" as const : false) } : {}), ...(teamOf(target) ? { labels: { [STARTED_BY]: target.team!.lead, [WORKER_LABEL]: target.team!.name } } : {}), ...(title ? { title } : {}), ...(host?.sealed ? { sealed: host.sealed } : {}), ...(host?.keys ? { keys: host.keys } : {}), ...(host?.ownModelKey ? { ownModelKey: true } : {}), ...(host?.fetchGroup !== undefined ? { fetchGroup: host.fetchGroup } : {}), ...(browserSends ? { browserSends } : {}), ...(host ? { firing: { triggerId: trigger.id, key: trigger.firing_key, admittedAt: host.admittedAt } } : {}) },
       );
       return { run_id: run.id };
     },
@@ -590,6 +591,19 @@ export function triggerTargets(store: Store & RunsStore, deps: TriggerTargetDeps
     },
     statusOf(runId) {
       return deps.runStatus(runId);
+    },
+    async closedTo(runId) {
+      const moment = await deps.momentOf(runId);
+      if (!moment) return undefined;
+      const archived = await refuseArchived(store, moment).then(() => undefined, (error: unknown) => (error instanceof ApiError ? error.message : Promise.reject(error)));
+      if (archived !== undefined) return archived;
+      if (moment.cancelled) return RUN_STOPPED;
+      const row = await store.runs.get(runId);
+      const commands = await store.commands(runId, 0);
+      // Stopped from the moment a person asks. A turn that broke off, and a stop or a pause of its host's own, are no
+      // person's.
+      if (row?.state !== "stopped" && !commands.some(({ kind, takenAt, refused }) => kind === "stop" && takenAt === null && refused === null)) return undefined;
+      return stopsStanding(commands).some(({ refused, body }) => !refused && !byHostAlone(body) && (body as { pause?: unknown } | null)?.pause === undefined) ? RUN_STOPPED : undefined;
     },
     interrupted: (runId) => deps.interrupted(runId),
     async turnPauseOf(runId) {

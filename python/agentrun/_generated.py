@@ -8624,7 +8624,7 @@ class Run(_RunRequired, total=False):
     model_payer: RunModelPayer
     plan_limit: RunPlanLimit
     github: Literal["operator"]
-    egress: Literal["open"]
+    egress: Literal["none", "open"]
     cap_pricing: Literal["expected"]
     on_model_key_spent: Literal["wait"]
     raises: Literal["never"]
@@ -11217,7 +11217,7 @@ class RunCreateInline(_RunCreateInlineRequired, total=False):
     limits: RunCreateInlineLimits
     subagents: RunCreateInlineSubagents
     github: Literal["operator"]
-    egress: Literal["open"]
+    egress: Literal["none", "open"]
     computer: RunCreateInlineComputer
     command_seconds: int
     files_from_run: str
@@ -11238,6 +11238,7 @@ class RunCreateInline(_RunCreateInlineRequired, total=False):
     hold: bool
     hold_minutes: int
     run_id: str
+    one_file_system: Literal["workspace"]
     tool_quotas: list[RunCreateInlineToolQuotasItem]
     tool_settings: dict[str, RunCreateInlineToolSettingsValue]
     pane: Literal["codex"]
@@ -12070,7 +12071,7 @@ class RunCreate(_RunCreateRequired, total=False):
     limits: RunCreateLimits
     subagents: RunCreateSubagents
     github: Literal["operator"]
-    egress: Literal["open"]
+    egress: Literal["none", "open"]
     computer: RunCreateComputer
     command_seconds: int
     files_from_run: str
@@ -12091,6 +12092,7 @@ class RunCreate(_RunCreateRequired, total=False):
     hold: bool
     hold_minutes: int
     run_id: str
+    one_file_system: Literal["workspace"]
     tool_quotas: list[RunCreateToolQuotasItem]
     tool_settings: dict[str, RunCreateToolSettingsValue]
     pane: Literal["codex"]
@@ -12951,6 +12953,7 @@ class Features(_FeaturesRequired, total=False):
     model_login_store: bool
     operator_system: bool
     egress_open: bool
+    egress_none: bool
     command_seconds: bool
     files_from_run: bool
     existing_computer: bool
@@ -12964,6 +12967,7 @@ class Features(_FeaturesRequired, total=False):
     subagents: FeaturesSubagents
     caller_run_id: bool
     lost_turns: bool
+    whole_disk: bool
     workspace_disk_learns: bool
     run_learning: bool
     browser_live: FeaturesBrowserLive

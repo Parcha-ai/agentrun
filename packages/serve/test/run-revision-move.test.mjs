@@ -151,6 +151,17 @@ test("a run without a cap stays without one, whatever the new version's", { time
   assert.equal((await api("GET", `/runs/${run}`)).body.cost.cap_usd, null);
 });
 
+test("a run with no network moved to another version keeps none", { timeout: 120_000 }, async (t) => {
+  const { api, store, edit, start, send, toldIn } = await server(t);
+  await api("POST", "/agents", agent("mover", V1));
+  const run = await start("mover", { egress: "none" });
+  await toldIn(run, 1);
+  const two = await edit("mover", { instructions: "Version two." });
+  assert.equal((await send(run, { content: "Go on.", revision: two })).status, 202);
+  assert.equal((await toldIn(run, 2)).version, "two");
+  assert.deepEqual([(await store.runs.launch(run)).body.egress, (await api("GET", `/runs/${run}`)).body.egress], ["none", "none"]);
+});
+
 test("what a run can't move to is refused in words, and the run is as it was", { timeout: 180_000 }, async (t) => {
   const { api, store, edit, start, send, toldIn, refused, ...rest } = await server(t);
   for (const id of ["mover", "other"]) await api("POST", "/agents", agent(id, V1));

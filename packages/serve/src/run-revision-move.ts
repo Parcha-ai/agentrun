@@ -18,6 +18,7 @@ import { harnessOf } from "./harness-table.js";
 import type { McpPin } from "./mcp-gateway.js";
 import type { AccessMove } from "./model-access-move.js";
 import { nativeOf } from "./native/binding.js";
+import { RUN_EGRESS_NONE } from "./run-egress.js";
 import { launchBody, readRevisionMoves, revisionMovesBody, type RunLaunch } from "./run-launch.js";
 import { limitsBody } from "./run-limits.js";
 import type { ModelKeyTarget } from "./run-model-key.js";
@@ -147,6 +148,8 @@ export async function revisionMoveOf(
     ...(effort !== undefined ? { effort } : {}),
     ...(launch.toolSettings ? { tool_settings: launch.toolSettings as Json } : {}),
     ...(disk ? { archil_disk: { disk_id: disk.diskId } } : {}),
+    // A run with no network stays held to it: the new version is checked as such a start of it is (run-egress.ts).
+    ...(launch.egress === RUN_EGRESS_NONE ? { egress: launch.egress } : {}),
     // It stays on the computer its host named, whatever computer either version has.
     ...(launch.existingComputer ? { computer: existingComputerBody(launch.existingComputer) } : {}),
   };
