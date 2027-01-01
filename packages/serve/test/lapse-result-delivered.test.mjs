@@ -20,7 +20,7 @@ import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { piAdapterSubject, closeOpenSessions as closePi } from "./conformance-pi-adapter.mjs";
 import { claudeAgentSubject, closeOpenSessions as closeClaude } from "./conformance-claude-agent.mjs";
 import { codexSubject, closeOpenSessions as closeCodex } from "./conformance-codex.mjs";
-import { PG_URL } from "./store-target.mjs";
+import { askedPgUrl } from "./store-target.mjs";
 
 const { startRunner } = await import("../dist/runner/runner.js");
 const { openCaseStore, suiteTools } = await import("../dist/runner/conformance/harness.js");
@@ -66,7 +66,7 @@ function renewsStall(store, stalled) {
 for (const subject of [piAdapterSubject, claudeAgentSubject, codexSubject]) {
   test(`${subject.name}: a replay-safe read whose result a lease lapse cut reaches the model after the resume`, { timeout: 120_000 }, async (t) => {
     const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "agentrun-lapse-result-"));
-    const target = storeTarget(dir, {}, PG_URL ?? "");
+    const target = storeTarget(dir, {}, askedPgUrl() ?? "");
     const storeEnv = target.kind === "postgres" ? { AGENTRUN_STORE_SCHEMA: `lapse_${randomBytes(6).toString("hex")}` } : {};
     const env = { ...process.env, ...storeEnv };
     const url = target.kind === "postgres" ? target.url : "";

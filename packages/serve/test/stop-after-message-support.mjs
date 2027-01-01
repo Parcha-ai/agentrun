@@ -301,7 +301,8 @@ export const onRunners = (t, subject, more, runner = {}) => {
   });
 };
 
-/** Each request the model had is on the run's journal once, and settled once. */
+/** Each request the model had is on the run's journal once, and settled once. One whose program left while its hold was
+ *  written was never sent: it is settled at nothing. */
 export const settledOnce = async (talk) => {
   const db = await storeOf(talk.server.data);
   const rows = await db.all("SELECT record FROM pi_entries WHERE run_id = ? AND CAST(record AS TEXT) LIKE '%runner.%' ORDER BY id", talk.id);
@@ -309,7 +310,9 @@ export const settledOnce = async (talk) => {
   const entries = rows.map(({ record }) => (typeof record === "string" ? JSON.parse(record) : record));
   const turns = (of) => entries.filter(({ kind }) => kind === of).map(({ data }) => data.turn).sort();
   assert.deepEqual(turns("runner.turn"), turns("runner.request"), "each request is settled once");
-  assert.equal(turns("runner.request").length, await talk.posted(), "each request is held once");
+  const unsent = entries.filter(({ kind, data }) => kind === "runner.turn" && data.rule === "nothing:never_left").map(({ data }) => [data.usd, data.bookedUsd]);
+  assert.deepEqual(unsent, unsent.map(() => [0, 0]), "one never sent is booked at nothing");
+  assert.equal(turns("runner.request").length - unsent.length, await talk.posted(), "each request is held once");
 };
 
 // Claude Code's request waits until the log's write of the message it holds is over.

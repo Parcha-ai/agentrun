@@ -97,6 +97,17 @@ const withoutRequests = (journal, lost, gone = false) => new Proxy(journal, { ge
   };
 } });
 
+/** `journal`, its run's stopped end as an earlier version writes it: not who stopped the run, nor whether it was at work. */
+const endsAsBefore = (journal) => new Proxy(journal, { get(target, property) {
+  const value = Reflect.get(target, property, target);
+  if (property !== "commit") return typeof value === "function" ? value.bind(target) : value;
+  return (batches, ...rest) => value.call(target, batches.map((batch) => batch.map((write) => {
+    if (write.value?.kind !== "agentrun.end") return write;
+    const { byPerson: _byPerson, atWork: _atWork, ...data } = write.value.data;
+    return { ...write, value: { ...write.value, data } };
+  })), ...rest);
+} });
+
 /** `journal`, its reads without the entries of `kind`. */
 const leavingOut = (journal, kind) => new Proxy(journal, { get(target, property) {
   const value = Reflect.get(target, property, target);
@@ -174,9 +185,9 @@ test("a failed removal reports the late file after later cleanups run", async (t
  *  `older`: the first runner's record names no request for its calls, as an earlier version's does not, and that runner is
  *  lost as the first call's end is kept. `beside`: how long a call beside the question may keep its turn waiting.
  *  `stopped`: the first write (with `approval` the first read) goes on until its turn is stopped, and ends well a moment later; the run's terminal is attached
- *  while `here.now`. `unread`: a kind of entry the first runner's reads leave out. `first`: a message sent before the
- *  first answer comes. */
-async function open(t, harness, round, { approval = false, cap = false, lose = false, hang = false, paid = false, then, origin, held: waitsFor, older = false, stopped = false, beside, settleMs, parkSiblingsMs, copied, unread, first } = {}) {
+ *  while `here.now`. `unread`: a kind of entry the first runner's reads leave out. `oldEnd`: the first
+ *  runner writes the run's end as an earlier version does. `first`: a message sent before the first answer comes. */
+async function open(t, harness, round, { approval = false, cap = false, lose = false, hang = false, paid = false, then, origin, held: waitsFor, older = false, stopped = false, beside, settleMs, parkSiblingsMs, copied, unread, oldEnd = false, first } = {}) {
   const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "question-beside-"));
   const opened = await stores({ runners: 2, t });
   const { server } = opened;
@@ -228,6 +239,10 @@ async function open(t, harness, round, { approval = false, cap = false, lose = f
     if (unread && n === 0) {
       const plainJournal = store.journal.bind(store);
       store.journal = (claim) => leavingOut(plainJournal(claim), unread);
+    }
+    if (oldEnd && n === 0) {
+      const plainJournal = store.journal.bind(store);
+      store.journal = (claim) => endsAsBefore(plainJournal(claim));
     }
     if (older && n === 0) {
       const plainJournal = store.journal.bind(store);
@@ -341,12 +356,14 @@ async function open(t, harness, round, { approval = false, cap = false, lose = f
       await until(async () => (await server.runs.get(RUN)).state === "stopped", "the run stopped", 30_000);
     },
     reopen: () => server.runs.reopen(RUN, { kind: "steer", body: { text: WORDS, message_id: "m-1" } }), llm, look, untilSeen, command, recordOf, submitted, hung, now, timeline, served, usage: () => runUsageOverStore(server, RUN),
-    loseRunner: async (late) => {
+    /** `meanwhile`: done once the runner is gone and before the next one starts. */
+    loseRunner: async (late, meanwhile) => {
       runners[0].kill();
       // A parked run may already have released its claim. Otherwise change only its deadline,
       // leaving the runner and epoch in place for the ordinary takeover.
       const [claim] = await server.runs.claimsOf(runners[0].name);
       if (claim) await server.renew(claim, { leaseMs: 0 });
+      await meanwhile?.();
       startOne(1, late);
     },
     answerWhileRunning: async (id = "m-1", more = {}) => {
@@ -355,6 +372,12 @@ async function open(t, harness, round, { approval = false, cap = false, lose = f
     },
     answer: (id = "m-1", text = WORDS, more = {}) => command("steer", { text, message_id: id, ...more }),
     state: async () => (await server.runs.get(RUN)).state,
+    /** Another runner takes the parked run and is gone at once, nothing written. */
+    claimAndLose: async () => {
+      const claim = await server.claim(RUN, "runner-gone", { leaseMs: 30_000 });
+      assert.equal(claim?.from, "parked");
+      await server.renew(claim, { leaseMs: 0 });
+    },
     refused: async () => refusedMessagesOf(await server.refusedMessages(RUN), (text) => text),
     raise: async () => ((shut = false), command("raise", { capUsd: 50 })),
     // The message as the API's route takes it while an approval waits.
@@ -1056,6 +1079,7 @@ const behindThePark = (round) => {
   };
   return { round, held: { write: wait, read: wait }, approval: true, stopped: true, parkSiblingsMs: 1_000 };
 };
+const resultsIn = (body) => (JSON.parse(body).messages ?? []).flatMap(({ content }) => (Array.isArray(content) ? content : [])).filter(({ type }) => type === "tool_result").map(({ content }) => (typeof content === "string" ? content : content.map(({ text }) => text).join("")));
 const asks = async (run) => (await run.recordOf()).filter((one) => one.kind === "agentrun.ask").length;
 describe("pi: a call whose turn was stopped before it began", { concurrency: 4 }, () => {
   const open_ = (t, { round, ...given }, more = {}) => open(t, "pi", round, { ...given, ...more });
@@ -1070,6 +1094,54 @@ describe("pi: a call whose turn was stopped before it began", { concurrency: 4 }
     const after = await run.look("after the next message");
     assert.deepEqual([after.state, after.words, run.ran, await asks(run)], ["ended", [0, 1], [], 1]);
     assert.ok(after.calls.length === 2 && after.calls.every((one) => one.endsWith(":failed")), `shown as not done: ${after.calls}`);
+    assert.equal(told(run, STOPPED_NOT_RUN), 2, "both calls of the stopped turn");
+  });
+  for (const waiting of [false, true]) test(`a run claimed twice${waiting ? ", a message waiting" : ""}: both calls are answered as not run with the next message`, { timeout: 120_000 }, async (t) => {
+    const run = await open_(t, behindThePark(["write-1", "write-2"]), { lose: true });
+    await run.look("asked");
+    await run.loseRunner(undefined, async () => {
+      if (waiting) await run.answer();
+      await run.command("stop", {});
+      await run.claimAndLose();
+    });
+    // A message that waited opens the run again by itself.
+    if (!waiting) {
+      await run.look("stopped");
+      await run.reopen();
+    }
+    await until(() => run.llm.seen.length === 2, "the model asked with the next message", 30_000);
+    const after = await run.look("after the next message");
+    assert.deepEqual([after.state, after.words, run.ran, await asks(run)], ["ended", [0, 1], [], 1]);
+    assert.equal(told(run, STOPPED_NOT_RUN), 2, "both calls of the stopped turn");
+  });
+  for (const twice of [false, true]) test(`one that needs approval beside one that runs${twice ? ", the run claimed twice" : ""}: neither runs again, and the next message is asked once`, { timeout: 120_000 }, async (t) => {
+    let run;
+    run = await open(t, "pi", ["read-1", "write-1"], { approval: true, stopped: true, lose: true, held: { write: () => until(() => run?.ran.length === 1, "the other call running") } });
+    await run.untilSeen(async () => run.ran.length === 1 && (await asks(run)) === 1, "asked, the other call running");
+    await run.loseRunner(undefined, async () => {
+      await run.command("stop", {});
+      if (twice) await run.claimAndLose();
+    });
+    await run.look("stopped");
+    await run.reopen();
+    await until(() => run.llm.seen.length === 2, "the model asked with the next message", 30_000);
+    const after = await run.look("after the next message");
+    t.diagnostic(`the results the model was sent: ${JSON.stringify(resultsIn(run.llm.seen.at(-1)))}`);
+    assert.deepEqual([after.state, after.words, run.ran, await asks(run)], ["ended", [0, 1], ["read-1.md"], 1]);
+    assert.deepEqual(after.calls, ["read:failed", "write:failed"]);
+    bookedOnce(await run.recordOf());
+  });
+  test("stopped by an earlier version, both calls are answered as not run with the next message", { timeout: 120_000 }, async (t) => {
+    const run = await open_(t, behindThePark(["write-1", "write-2"]), { lose: true, oldEnd: true });
+    await run.look("asked");
+    await run.stop();
+    await run.look("stopped");
+    const { data } = (await run.recordOf()).findLast((one) => one.kind === "agentrun.end");
+    assert.deepEqual([data.outcome, data.byPerson, data.atWork], ["stopped", undefined, undefined]);
+    await run.loseRunner();
+    await run.reopen();
+    const after = await run.look("after the next message");
+    assert.deepEqual([after.state, after.words, run.ran, await asks(run)], ["ended", [0, 1], [], 1]);
     assert.equal(told(run, STOPPED_NOT_RUN), 2, "both calls of the stopped turn");
   });
   test("a call of the turn after it is asked about, and runs once approved", { timeout: 120_000 }, async (t) => {

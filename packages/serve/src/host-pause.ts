@@ -8,6 +8,11 @@ export type PausedFor = (typeof PAUSES)[number];
 export const isPause = (value: unknown): value is PausedFor => (PAUSES as readonly unknown[]).includes(value);
 
 export type StopRow = { readonly id: number; readonly kind: string; readonly body: unknown; readonly refused?: string | null };
+/** Whether a stop with `body` is the run's host's alone (`by_host`): no person's, no team's, and no pause. */
+export const byHostAlone = (body: unknown): boolean => {
+  const { by_host, by_team, pause } = (body ?? {}) as { by_host?: unknown; by_team?: unknown; pause?: unknown };
+  return by_host === true && by_team !== true && pause === undefined;
+};
 /** A message goes on after any stop. A raise goes past an ordinary stop but cannot answer a paused question. */
 export function stopsStanding(commands: readonly StopRow[]): readonly StopRow[] {
   const opened = commands.findLast(({ kind, refused }) => kind === "steer" && !refused)?.id ?? 0;

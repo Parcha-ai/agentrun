@@ -5562,8 +5562,9 @@ can wake itself too.
 A wake that came due and opened no turn stands on the run as `wake_missed: {at, reason}`, until the run goes on or a
 newer wake comes due. `reason` is a sentence, or the code the launch hook's host refused it with. One a person removed
 or turned off is not missed. A wake on a pull request whose `until` passes with no news of it is missed too, with that
-time as `at`. A lead's, which brings its workers' news, names those workers as `workers`. When a run's agent is archived
-while it sleeps, the run says so at once: its wakes are turned off, and stay off when the agent is unarchived.
+time as `at`. On a lead, `workers` names every worker whose news no turn of it heard since the last message to it,
+whichever wake was missed. When a run's agent is archived while it sleeps, the run says so at once: its wakes are turned
+off, and stay off when the agent is unarchived.
 
 **Other wakes.** `at` for a date-time, `every_s` or `cron` for again and again, `pull_request` for a review, a failed
 check, the merge or the close of a pull request, `connection` for an event at a connection, up to a last day. A wake is 60 s away or more. One that repeats goes on until `until`, when

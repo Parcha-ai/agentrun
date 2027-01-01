@@ -2098,7 +2098,7 @@ const RUN_WAKE_MISSED: Json = {
     at: { type: "string", format: "date-time", description: "When the wake was due; for one turned off with its agent's archive that had no one time, when that was." },
     reason: { type: "string", description: "Why it did not wake the run: a sentence, or the `code` the launch hook's host refused it with. Cut of every secret." },
   }, {
-    workers: { type: "array", items: { type: "string" }, minItems: 1, description: "Of the wake that brings a lead its workers' news: the names of the workers whose news it held." },
+    workers: { type: "array", items: { type: "string" }, minItems: 1, description: "Of a lead: the names of the workers whose news no turn of it heard since the last message to it, whichever wake was missed." },
   }),
   description: "On a completed run, or one its launch hook's host paused or whose model key is spent, whose newest wake came due and opened no turn, and on one whose turn broke off by itself where that wake waited longer than it is kept. Also on one whose newest wake waited for a pull request until its `until` and heard nothing of it: `at` is that time. And, from the archive on, on one whose agent was archived while it slept. Gone once the run goes on, with a person's message or another wake. It may stand beside `wake`, when another one is still to come. Absent when none was missed: one a person removed, turned off, or ended with the run is not. Absent too on a server without AGENTRUN_RUN_WAKES=1.",
   "x-agentrun-serve": "runwake/1",

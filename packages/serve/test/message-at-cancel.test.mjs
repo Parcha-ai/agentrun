@@ -5,12 +5,14 @@
 import assert from "node:assert/strict";
 import { join } from "node:path";
 import { test } from "node:test";
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { boundary } from "./fixtures/codex-send-table.mjs";
 import { RunStorage } from "../dist/store/journal/storage.js";
+import { runEntries } from "../dist/store-reads/journal.js";
 import { entriesOf } from "./learn-support.mjs";
 import { startFauxGateway } from "./fixtures/faux-gateway.mjs";
 import { onPostgres, raw, serverStoreOnTarget } from "./store-target.mjs";
-import { agent, serve, withEnv } from "./support.mjs";
+import { agent, serve, startInProcessRunner, withEnv } from "./support.mjs";
 import { until } from "./trigger-support.mjs";
 
 const MODEL_ENV = ["AGENT_MODEL_BASE_URL", "AGENT_MODEL", "AGENT_MODEL_API_KEY", "AGENT_MODEL_PRICE", "AGENT_MODEL_FAST", "AGENT_MODEL_STRONG", "AGENT_MODEL_GATEWAY_IDS", "ANTHROPIC_API_KEY", "ANTHROPIC_BASE_URL", "OPENAI_API_KEY", "OPENROUTER_API_KEY"];
@@ -38,7 +40,7 @@ const all = (name, body, programs = PROGRAMS) => { for (const harness of program
  *  ("words"), or a tool call whose own request then gets nothing ("call"). `first`: request 1 waits for `letGo(1)`, and
  *  is then "refused" for the key, as every later one is, or "answered", as every later one is at once; request `reads`
  *  is then given the read tool's call instead. */
-async function running(t, harness, { lost = false, second = "answer", rounds = 1, unlisted = false, output, opened, first, harnessTable, stopBeforeInput, reads, text = "Answered." } = {}) {
+async function running(t, harness, { lost = false, second = "answer", rounds = 1, unlisted = false, output, opened, first, harnessTable, stopBeforeInput, reads, text = "Answered.", cap = 5, drainMs } = {}) {
   await serverStoreOnTarget();
   withEnv(t, { AGENTRUN_SERVE_HARNESSES: PROGRAMS.join() });
   const gates = Array.from({ length: rounds }, () => Promise.withResolvers());
@@ -62,7 +64,7 @@ async function running(t, harness, { lost = false, second = "answer", rounds = 1
   t.after(() => gw.close());
   // Codex runs the bigger models in code mode, where the read tool is not one of the request's own tools.
   withEnv(t, { AGENT_MODEL_BASE_URL: gw.url, AGENT_MODEL: harness === "claude-agent" ? "claude-sonnet-5-5" : harness === "codex" ? "gpt-5.4-mini" : "gpt-6.1-terra", AGENT_MODEL_PRICE: output ? "1,50" : "1,2", ...(opened ? { AGENT_MODEL_API_KEY: KEY_ONE } : {}) }, MODEL_ENV);
-  const at = await serve(t, { faux: undefined, harnesses: INSTALLED[harness] ?? false, harnessTable, runnerTiming: lost || first ? LOST_TIMING : TIMING });
+  const at = await serve(t, { faux: undefined, harnesses: INSTALLED[harness] ?? false, harnessTable, runnerTiming: { ...(lost || first ? LOST_TIMING : TIMING), ...(drainMs === undefined ? {} : { drainMs }) } });
   // The row each run's commands were last read from past. The runner moves past a message only once the run's loop has
   // answered for it: a program that takes one into its working turn holds it by then, another has left it to the next.
   const past = new Map();
@@ -110,7 +112,7 @@ async function running(t, harness, { lost = false, second = "answer", rounds = 1
       return claim.apply(this, args);
     }, { times: 1 });
   }
-  const made = await at.api("POST", "/agents", agent("worker", { harness, max_cost_usd: 5, tools: ["read"] }));
+  const made = await at.api("POST", "/agents", agent("worker", { harness, max_cost_usd: cap, tools: ["read"] }));
   assert.equal(made.status, 201, JSON.stringify(made.body));
   const started = await at.api("POST", "/agents/worker/runs", { input: { content: "Remember the word heron." }, ...(opened ? {} : { model_key: KEY_ONE, on_model_key_spent: "wait" }) });
   assert.equal(started.status, 202, JSON.stringify(started.body));
@@ -188,6 +190,124 @@ async function running(t, harness, { lost = false, second = "answer", rounds = 1
       await settled(count, before);
     },
   };
+}
+
+/** What the model answers a request with: the last word it was asked to say. */
+const named = ({ body }) => `Answer to ${(JSON.stringify(body.messages).match(/the word \w+/g) ?? ["none"]).at(-1).replace("the word ", "")}.`;
+const BY = { origin: { kind: "trigger", source: "run", owner: true, trigger_id: "trg_1" }, answers: false };
+const [NEWS, WAKE] = [{ ...BY, mid_turn: true }, BY];
+
+/** Claude Code at work on "crane", a run's second message, whose answer the test lets out (`second`), and what `behind`
+ *  sends it meanwhile. */
+async function answering(t, options) {
+  const at = await running(t, "claude-agent", { first: "answered", output: 1_000, rounds: 5, text: named, drainMs: 500, ...options });
+  const all = async () => runEntries(at.store, at.id, BACKGROUND_CONTEXT, {});
+  const texts = async () => (await at.api("GET", `/runs/${at.id}/timeline`)).body.rows.filter((row) => /the word|Answer to/.test(row.text ?? "")).map((row) => row.text);
+  const rested = (status) => until(async () => (await at.read()).status === status && (await at.store.runs.get(at.id)).runner === null, 60_000, `the run at rest, ${status}`);
+  await at.request(1);
+  at.letGo(1);
+  await rested("completed");
+  await at.say("Say the word crane.", KEY_ONE);
+  await at.request(2);
+  return {
+    ...at,
+    rested,
+    /** What the run's page has, past the first answer. */
+    page: async () => (await texts()).slice(2),
+    /** A message that asks for `word`; `more`: its row's own fields, where no person sent it. One a turn takes is with the
+     *  program when this returns; a wake waits for the turn's end. */
+    async behind(word, more) {
+      const handed = async () => (await all()).filter((one) => one.kind === "kernel.submission" && one.data.text.includes(`the word ${word}`)).length > 0;
+      if (more) await at.store.command(at.id, { kind: "steer", body: { text: `Say the word ${word}.`, message_id: `message:${word}`, ...more } });
+      else await at.say(`Say the word ${word}.`, KEY_ONE);
+      if (more !== WAKE) await until(handed, 60_000, `"${word}" handed over`);
+    },
+    /** The answer to "crane" is out and saved, and the model has the `count` messages behind it, which the run's record says. */
+    async second(count = 1) {
+      at.letGo(2);
+      await at.request(3);
+      const saved = (entries) => entries.filter((one) => one.kind === "kernel.start" && one.data.name === "journal" && entries.some((end) => end.kind === "kernel.end" && end.data.stepId === one.data.stepId)).flatMap((one) => JSON.stringify(one.data.input).match(/"type":"turn"/g) ?? []).length;
+      const told = (one) => (one.kind === "agentrun.message" && one.data.role === "steer") || (one.kind === "agentrun.input" && one.data.origin?.kind === "trigger");
+      await until(async () => { const entries = await all(); return saved(entries) >= 2 && entries.filter(told).length >= count; }, 60_000, "the second answer's end saved, and what is behind it on the record");
+    },
+    /** The runner goes, and another one has the run until it rests, `status`. */
+    async goes(how, status = "completed") {
+      if (how === "is lost") {
+        await at.crashRunner();
+        await at.lapse();
+      } else {
+        await at.closeRunner();
+        const next = await startInProcessRunner(at.data, { runnerTiming: LOST_TIMING });
+        t.after(() => next().catch(() => {}));
+      }
+      for (const n of [1, 2, 3, 4, 5]) at.letGo(n);
+      await rested(status);
+    },
+    /** The word each request asked for last. */
+    asked: () => at.posts().map((post) => named(post).slice("Answer to ".length, -1)),
+  };
+}
+
+const CRANE = ["Say the word crane.", "Answer to crane."];
+for (const how of ["closes", "is lost"]) {
+  for (const [what, more] of [["a message", undefined], ["a worker's news", NEWS], ["a wake", WAKE]]) test(`claude-agent: its runner ${how} with ${what} not answered: the next runner asks for that answer once, and for no other`, { timeout: 120_000 }, async (t) => {
+    const at = await answering(t);
+    await at.behind("stork", more);
+    await at.second();
+    await at.goes(how);
+    assert.deepEqual(at.asked(), ["heron", "crane", "stork", "stork"], "the cut request alone is made again");
+    assert.deepEqual(await at.page(), [...CRANE, "Say the word stork.", "Answer to stork."]);
+    await at.settled(4);
+  });
+
+  test(`claude-agent: its runner ${how} with two messages not answered: the model has each once more, and answers them`, { timeout: 120_000 }, async (t) => {
+    const at = await answering(t);
+    await at.behind("stork");
+    await at.behind("finch");
+    await at.second(2);
+    await at.goes(how);
+    assert.deepEqual(at.asked(), ["heron", "crane", "finch", "finch"]);
+    const last = JSON.stringify(at.posts().at(-1).body.messages);
+    for (const word of ["stork", "finch"]) assert.equal(last.split(`Say the word ${word}.`).length - 1, 1, `the model has "${word}" once`);
+    assert.deepEqual(await at.page(), [...CRANE, "Say the word stork.", "Say the word finch.", "Answer to finch."]);
+    await at.settled(4);
+  });
+
+  test(`claude-agent: its runner ${how} with each message answered: the next runner asks for nothing`, { timeout: 120_000 }, async (t) => {
+    const at = await answering(t);
+    await at.behind("stork");
+    const commit = RunStorage.prototype.commit;
+    const gone = Promise.withResolvers();
+    let ends = false;
+    t.mock.method(RunStorage.prototype, "commit", async function (batches, ...rest) {
+      if (ends || !JSON.stringify(batches).includes('"agentrun.end"')) return commit.call(this, batches, ...rest);
+      ends = true;
+      return gone.promise;
+    });
+    for (const n of [2, 3]) at.letGo(n);
+    await until(() => ends, 60_000, "the run's end on its way");
+    await at.goes(how);
+    gone.reject(new Error("the runner is gone"));
+    assert.deepEqual(at.asked(), ["heron", "crane", "stork"]);
+    assert.deepEqual(await at.page(), [...CRANE, "Say the word stork.", "Answer to stork."]);
+    await at.settled(3);
+  });
+
+  test(`claude-agent: its runner ${how} with a message not answered and nothing left under the cap: the run rests at its cap, and the message is answered once it is raised`, { timeout: 120_000 }, async (t) => {
+    const at = await answering(t, { cap: 0.19 });
+    await at.behind("stork");
+    await at.second();
+    await at.goes(how, "input_required");
+    assert.equal((await at.read()).pending?.kind, "budget");
+    assert.deepEqual(at.asked(), ["heron", "crane", "stork"], "nothing is asked over the cap");
+    await at.settled(3);
+    const raised = await at.api("PATCH", `/runs/${at.id}`, { max_cost_usd: 5 });
+    assert.equal(raised.status, 200, JSON.stringify(raised.body));
+    await at.rested("completed");
+    assert.deepEqual(at.asked(), ["heron", "crane", "stork", "stork"]);
+    assert.deepEqual(await at.page(), [...CRANE, "Say the word stork.", "Answer to stork."]);
+    await at.settled(4);
+  });
 }
 
 /** A first answer that calls a tool, a message sent meanwhile, and the key refused at every request after it. */
