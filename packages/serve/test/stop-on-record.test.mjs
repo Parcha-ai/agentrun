@@ -302,7 +302,7 @@ export default function reply({ messages }, faux) {
   });
 }
 `);
-  return { faux: model, answers: () => writeFile(join(dir, "answers"), ""), bodies: async () => (await readFile(asked, "utf8")).split("\n").filter(Boolean).map((line) => JSON.parse(line)) };
+  return { faux: model, answers: () => writeFile(join(dir, "answers"), ""), bodies: async () => (await readFile(asked, "utf8")).split("\n").slice(0, -1).map((line) => JSON.parse(line)) };
 }
 
 /** pi at work on "drop 2", on runners of the test's own; its first turn set a wake. A command of it ends once it is told to

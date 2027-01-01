@@ -56,7 +56,7 @@ export default async function reply({ messages }, faux) {
 `);
   lets.told = async () => { for (const words of ["say 2", "say 9"]) await (lets[words] ? rm(join(dir, `holds ${words}`), { force: true }) : writeFile(join(dir, `holds ${words}`), "")); };
   await lets.told();
-  const all = () => readFileSync(asked, "utf8").split("\n").filter(Boolean).map((line) => JSON.parse(line));
+  const all = () => readFileSync(asked, "utf8").split("\n").slice(0, -1).map((line) => JSON.parse(line));
   return { faux, all, bodies: async () => all() };
 }
 

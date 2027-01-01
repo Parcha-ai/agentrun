@@ -60,7 +60,8 @@ export async function modelFor(t, usage, more = {}) {
   return { url: gateway.url, bodies: async () => gateway.requests.filter(({ method }) => method === "POST").map(({ body }) => body) };
 }
 
-/** The same model in the process, for pi, whose sandbox stand-in runs beside one alone: each request is a line in a file. */
+/** The same model in the process, for pi, whose sandbox stand-in runs beside one alone: each request is a line in a file,
+ *  read once it is whole. */
 export async function fauxFor(t) {
   const dir = await scratch(t);
   const [model, asked] = [join(dir, "model.mjs"), join(dir, "asked.jsonl")];
@@ -77,7 +78,7 @@ export default function reply({ messages }, faux) {
   });
 }
 `);
-  return { faux: model, bodies: async () => (await readFile(asked, "utf8")).split("\n").filter(Boolean).map((line) => JSON.parse(line)) };
+  return { faux: model, bodies: async () => (await readFile(asked, "utf8")).split("\n").slice(0, -1).map((line) => JSON.parse(line)) };
 }
 
 /** A client on the attach route of the run, once the run's front is handed over. */
