@@ -165,7 +165,10 @@ for (const [dialect, expected] of [
     // A run that ends before any runner has it forgets who sent what waits for it (store/live-place-keys.ts), in that
     // commit: one keyed write, asserted apart, too where no sender is kept.
     const forgets = calls.flatMap((call, i) => (typeof call[1] === "string" && call[1].startsWith("DELETE FROM settings") ? [i] : []));
-    assert.deepEqual(forgets.map((i) => calls[i].slice(1)), [forgetsRead(runId)]);
+    // Each successful reopen clears both the stopped_at_once mark and the previous turn's wait.
+    // The stale reopen removes neither. The last delete belongs to the unclaimed failure.
+    const previousTurn = ["DELETE FROM settings WHERE key IN (?, ?)", `computer_unsaved_beside:${runId}:now`, `older_computer_wait:${runId}`];
+    assert.deepEqual(forgets.map((i) => calls[i].slice(1)), [...Array(4).fill(previousTurn), forgetsRead(runId)]);
     // Each reopen by a person's message that lands reads whether its run is a worker (store/sqlite/team-start.ts): one keyed
     // read, asserted apart too.
     const workers = calls.flatMap((call, i) => (call[1] === WORKER_READ ? [i] : []));

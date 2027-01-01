@@ -277,7 +277,7 @@ export type ComputeMeterOptions = {
   /** Claim custody is continuous across ledger ticks and ends before any park gap. */
   readonly custody?: (provider: string, providerId: string, from: number, to?: number, prices?: readonly OwedPrice[]) => Promise<boolean | void>;
   /** Told each booked stretch of a computer's time, in ms (its interval's booked time, computer-intervals.ts). */
-  readonly booked?: (provider: string, providerId: string, ms: number) => Promise<void>;
+  readonly booked?: (provider: string, providerId: string, ms: number, to: number) => Promise<void>;
   /** Told each stretch the ledger refused, from `from` to `to`, with its resources as they were priced (owed on its
    *  computer, for the run's next claim to book at those prices). */
   readonly owed?: (provider: string, providerId: string, from: number, to: number, priced: readonly OwedPrice[]) => Promise<void>;
@@ -365,7 +365,7 @@ export function computeMeter(options: ComputeMeterOptions): ComputeMeter {
       await options.owed?.(one.provider, one.providerId, from, from + ms, one.priced.map(owedPriceOf)).catch(() => undefined);
       return;
     }
-    await options.booked?.(one.provider, one.providerId, ms).catch(() => undefined);
+    await options.booked?.(one.provider, one.providerId, ms, from + ms).catch(() => undefined);
   };
 
   /** Each stretch: what ran booked, the next stretch held (a refusal pauses the run, once until a hold is taken again). */
