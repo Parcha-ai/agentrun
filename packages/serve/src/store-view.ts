@@ -842,7 +842,8 @@ async function storeRunIn(store: Store, runId: string, deps: ViewDeps, cut: Awai
   // The budget card the run shows while it stands parked at its cap, from its journal's agentrun.budget park (none once a
   // raise clears it). Read over the same meta cap and rows the card's figures and time come from.
   const capEntries = figuresFor(await commandsNow())(records.entries);
-  const budget = budgetOf(capEntries, { meta, rows, updatedAt: iso(updatedAtMs) });
+  const budget = budgetOf(capEntries, { meta, rows, updatedAt: iso(updatedAtMs) },
+    () => launch?.features?.turn_budget_v1 ? turnRate(launch.turnRates, runId) : rateOfLimits(launch?.limits));
   const stoppedAtCap = runRow.state === "stopped" && !lookingBack ? stoppedAtCapOf(capEntries, { meta }) : undefined;
   // How it wound down for its cap (run-view.ts windDownOf), under the cap it has now; its end-of-run turns' entries are
   // learning's, never the job's.

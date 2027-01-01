@@ -10,7 +10,7 @@ import { Compile } from "typebox/compile";
 import { submitParameters } from "@parcha/agentrun-dsl";
 import { HarnessRunError, SessionFenced, TurnParked } from "./errors.js";
 import { amendment, overHold } from "./kernel/cap/ledger.js";
-import { evidenceOf, limitsOf, pricedReceipt, priceParts, reportedTurns, wasAmended, type AmendCharge, type AwaitingCharge } from "./reported-charge.js";
+import { evidenceOf, limitsOf, pricedReceipt, priceParts, reportedTurns, modelCorrection, type ModelReport, wasAmended, type AmendCharge, type AwaitingCharge } from "./reported-charge.js";
 import { bookRequest, type Ended, type InputRead, inputReadOf, type InputSize, stoppedInputOf } from "./booking.js";
 import { OFFERED_TOTAL_MAX, offeredKey, offeredOf } from "./host/offered.js";
 import { CACHE_WARM_MS, type InputMark, type RecordedRequest, type RecordedSealed } from "./host/overhead.js";
@@ -252,6 +252,14 @@ const holdShortOf = (usage: ModelUsage, flight: InFlight | undefined, hold: numb
 };
 
 export interface ModelPortOptions {
+  /** Bound by the host to this session and the claim that opened it. */
+  modelReports?: {
+    /** False rejects the figures for the in-process handoff too. */
+    refused(data: ModelReport): Promise<void | false>;
+    pending(): Promise<readonly { data: ModelReport; ended: boolean }[]>;
+    remove(turn: number): Promise<void>;
+    above(): void;
+  };
   /** Apply the first price or a lower correction only after the matching receipt is durable. */
   amendReservation?: (id: string, usd: number, unpriced?: boolean) => Promise<void>;
   /** Settle a handed-off answer under the claim that recorded it, with the original reservation id. */
@@ -1270,11 +1278,6 @@ function bookingFor(writer: SessionWriter, options: ModelPortOptions & { records
         }
       } catch (error) {
         unwritten.set(turn, { flight, stoppedUsd, note, plan, free: freeAdmitted, counted: figure ?? undefined, capCounted: capFigure });
-        // Refused (its claim lost as it answered, say): the booking is handed to the session's next booking in this
-        // process, which writes it at its bookCut, never cutting a request that answered (handoffs).
-        if (scope !== undefined) handoffOf(scope).refused.set(turn, { data, usage: told,
-          ...(reservations.has(turn) && { finish: recover => settleReservation(turn, reservationUsd, servedAs, recover) }), ...(ended ? { ended } : {}), ...(holdShort ? { holdShort } : {}) });
-        settle?.();
         // A paid request whose cost can't be kept: the attempt stops, saying so, rather than spend on uncounted. Asked
         // with the request's own host label, as its admission was: a stop that holds only the harness's own requests (a
         // parked turn's) never hides the failure from the host's. A turn parked on a call (TurnParked) is no stop of the
@@ -1286,6 +1289,24 @@ function bookingFor(writer: SessionWriter, options: ModelPortOptions & { records
           failed = end("model_error", `harness node stopped: the cost of a paid request could not be recorded: ${String((error as Error)?.message ?? error).slice(0, 200)}`);
           failedByGiveBack = givenBackAtZero(usage);
         } else if (!givenBackAtZero(usage)) keptStopped = true;
+        let keep = true;
+        try {
+          // Keep only the booking figures. The answer, notes and diagnostic text never cross this port.
+          if (options.modelReports && !paidTurns.has(turn) && !plan && !freeAdmitted && usage.usd !== null && (!ended || ended.end === "answered")) {
+            keep = await options.modelReports.refused({
+              turn, usd: usage.usd, usage: { input: usage.input, output: usage.output, cacheRead: usage.cacheRead ?? 0, cacheWrite: usage.cacheWrite ?? 0 }, ...(booking?.usd != null && { bookedUsd: booking.usd, rule: booking.rule }),
+              ...(usage.estimated && { estimated: true }), ...(usage.tableUsd !== undefined && { tableUsd: usage.tableUsd }),
+              ...(usage.providerIds && { providerIds: usage.providerIds }), ...(usage.servedHost && { servedHost: usage.servedHost }),
+              at: data.at as string,
+            }) !== false;
+          }
+        } finally {
+          // Refused (its claim lost as it answered, say): the booking is handed to the session's next booking in this
+          // process, which writes it at its bookCut, never cutting a request that answered (handoffs).
+          if (keep && scope !== undefined) handoffOf(scope).refused.set(turn, { data, usage: told,
+            ...(reservations.has(turn) && { finish: recover => settleReservation(turn, reservationUsd, servedAs, recover) }), ...(ended ? { ended } : {}), ...(holdShort ? { holdShort } : {}) });
+          settle?.();
+        }
         throw error;
       }
       answered.add(turn);
@@ -1313,7 +1334,10 @@ function bookingFor(writer: SessionWriter, options: ModelPortOptions & { records
       await Promise.race([Promise.all(flying), new Promise<void>((resolve) => (timer = setTimeout(resolve, HANDOFF_WAIT_MS)))]);
       clearTimeout(timer);
     }
-    const now = await writer.read().catch(() => options.records);
+    const reports = options.modelReports;
+    const pendingReports = await reports?.pending() ?? [];
+    // A stale fallback read cannot prove that a report has already been booked.
+    let now = pendingReports.length ? await writer.read() : await writer.read().catch(() => options.records);
     // Every record this pass appends after that read (a handed-on answer, a given-back hold, an owed step, a free cut), in
     // order: a spend rebuilt from the session's records reads `now` and these, so a request booked earlier in the pass
     // counts at what it was booked at, never at the hold `now` still has it open at.
@@ -1329,6 +1353,44 @@ function bookingFor(writer: SessionWriter, options: ModelPortOptions & { records
     // booking would have written it, and told as it would have told it, at what it reported. One the session booked since
     // is dropped: a request is booked once.
     const handed = scope === undefined ? undefined : handoffs.get(scope);
+    if (reports && pendingReports.length) {
+      for (const { data, ended } of pendingReports) {
+        const { turn } = data;
+        if (!inherited.includes(turn) || paidTurns.has(turn)) continue;
+        const previous = handed?.refused.get(turn);
+        const original = now.find(r => r.kind === RUNNER_RECORDS.turn && (r.data as { turn?: number })?.turn === turn);
+        const action = ended ? "ignore" : original ? modelCorrection(original.data, data) : "accept";
+        if (action === "above") reports.above();
+        if (action === "accept") {
+          // The budget card may still show the cut it recorded before this correction.
+          const cutUsd = (original?.data as { bookedUsd?: number } | undefined)?.bookedUsd;
+          const record = original
+            ? { kind: "runner.modelReport", data: { turn, report: data, ...(cutUsd !== undefined && { cutUsd }) } }
+            : { kind: RUNNER_RECORDS.turn, data };
+          await append([record]);
+          await writer.sync();
+          now = reportedTurns([...now, record]);
+          bases.learn([{ kind: RUNNER_RECORDS.turn, data }]);
+          answered.add(turn);
+          const request = options.records.find(r => r.kind === RUNNER_RECORDS.request && (r.data as { turn?: number })?.turn === turn);
+          const id = (request?.data as { ledgerId?: string })?.ledgerId;
+          if (previous?.finish) await previous.finish(options.recoverReservation);
+          else if (id) await options.recoverReservation?.(id, data.bookedUsd ?? data.usd, data.servedHost && options.servedBy?.(data.servedHost, chargers.get(turn)));
+          if (!original) {
+            const host = hosts.get(turn);
+            const { usage, ...figures } = data;
+            await emit({ type: "request_end", turn, usage: previous?.usage ?? { input: 0, output: 0, ...usage, ...figures },
+              ...(host !== undefined && { host }), ...(previous?.holdShort && { holdShort: previous.holdShort }),
+              ended: previous?.ended ?? { end: "answered", usd: data.usd } });
+          }
+        }
+        if (ended || action === "accept") handed?.refused.delete(turn);
+        await reports.remove(turn);
+      }
+      spentUsd = sessionSpendOf(now).spentUsd;
+      spentAtMost = countsAtMost(now);
+      capSpentUsd = capRead(now);
+    }
     if (scope !== undefined && handed) {
       let recovered = false;
       for (const t of inherited) if (answered.has(t)) {
