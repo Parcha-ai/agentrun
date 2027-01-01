@@ -136,7 +136,7 @@ export async function unsavedRun(t, { programs, shared, releaseCopy, commandSeco
       providers[nextProvider] = () => account.provider;
     }
     if (!(await store.agents.get(agentId))) await store.agents.create({ id: agentId, name: agentId }, { id: `${agentId}-rev`, kind: "agentic", body: { instructions: "Answer.", computer: { kind: "sandbox", provider } } });
-    if (!(await store.runs.get(runId))) await store.runs.create({ id: runId, agentId, revisionId: `${agentId}-rev`, ...worker }, { body: launchBody({ input: { content: "Answer." }, title: "Answer", place: { mode: "runner" }, ...(copies && { oneFileSystem: "agent" }), ...(liveUsage ? { hostScope: { source: "fixture", kind: "run", id: runId, version: "1" }, features: { live_usage_v1: true } } : {}) }), ...(key ? { sealed: sealRunLaunch(sealKey, runId, { keys: { TOOL_KEY: key } }) } : {}) });
+    if (!(await store.runs.get(runId))) await store.runs.create({ id: runId, agentId, revisionId: `${agentId}-rev`, ...worker }, { body: launchBody({ input: { content: "Answer." }, title: "Answer", place: { mode: "runner" }, ...(copies && { oneFileSystem: "agent" }), ...(commandSeconds ? { commandSeconds } : {}), ...(liveUsage ? { hostScope: { source: "fixture", kind: "run", id: runId, version: "1" }, features: { live_usage_v1: true } } : {}) }), ...(key ? { sealed: sealRunLaunch(sealKey, runId, { keys: { TOOL_KEY: key } }) } : {}) });
     const claim = await store.claim(runId, runner, { leaseMs: LEASE_MS });
     const { startedAt } = await store.runs.get(runId);
     const got = await computerForClaim({ runId, agentId, claim, epoch: claim.epoch, server, startedAt, commandSeconds, computer: { kind: "sandbox", provider: nextProvider }, holder: { runner, incarnation: `${runner}-1` } }, store, {

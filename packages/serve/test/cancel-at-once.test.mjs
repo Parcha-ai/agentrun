@@ -174,3 +174,230 @@ test("on an ended run only an immediate cancel refuses an older message with eit
   }
   assert.deepEqual(results, Array(2).fill([200, false, 202, false, true, 412, "new", undefined]));
 });
+
+test("an immediate cancel of an ended run needs no keep and expires on reopen", async t => {
+  const one = await apiRun(t);
+  await failSave(one);
+  const { atOnceKey, KEEP_FOR } = await import("../dist/store/store.js");
+  const key = atOnceKey("run-1");
+  await one.store.settings.remove(KEEP_FOR + "run-1");
+  const cancel = query => one.api("POST", "/runs/run-1/cancel" + query);
+  assert.equal((await cancel("")).status, 202);
+  assert.equal((await one.store.settings.get(key))?.asked, undefined);
+  assert.equal((await cancel("?at_once=true")).status, 202);
+  assert.equal((await one.store.settings.get(key)).asked, true);
+  await one.store.runs.reopen("run-1", { kind: "steer", body: { text: "Continue." } });
+  assert.equal(await one.store.settings.get(key), undefined);
+});
+
+for (const state of ["running", "parked", "ended"]) test(`stopping at once preempts an unanswered release while ${state}`, { timeout: 30_000 }, async t => {
+  const { store, entries, turn } = await unsavedRun(t);
+  const { withFolderRelease } = await import("../dist/workspace/release-folder.js");
+  const { askAtOnce } = await import("../dist/workspace/computer-kept.js");
+  const { commitWrites } = await import("@earendil-works/pi-durable/testing");
+  const { BACKGROUND_CONTEXT } = await import("@earendil-works/chord/context");
+  const { claim, startedAt } = await turn("runner-a");
+  await commitWrites(store.journal(claim), [{ type: "conversation", value: { id: 1 } }], BACKGROUND_CONTEXT);
+  if (state === "ended") await store.runs.update(claim, { state, outcome: "completed" });
+  if (state === "parked") await store.release(claim, { state });
+  const runId = claim.runId;
+  const waiting = Promise.withResolvers(), save = Promise.withResolvers();
+  t.after(() => save.resolve());
+  let deleted = false;
+  const provider = withFolderRelease({
+    async release(ref, how, context) {
+      if (context.withoutSave) {
+        context.onUnsaved({ code: "stopped_at_once", left: false });
+        deleted = true;
+      } else {
+        waiting.resolve();
+        await save.promise;
+        context.onSaved();
+      }
+      return { ok: true };
+    },
+  }, "fake", store, { runId, startedAt });
+  const release = () => provider.release({ id: "box", name: "box" }, "delete");
+  const earlier = release();
+  await waiting.promise;
+  const row = await store.runs.get(runId);
+  if (state === "ended") await store.runs.endKeepReasons(row, "cancel", true);
+  else for (const [key, value] of Object.entries(askAtOnce(row))) await store.settings.put(key, value);
+  await release();
+  assert.equal(deleted, true);
+  save.resolve();
+  await earlier;
+  assert.equal(await store.settings.get("folder_unsaved:" + runId), "stopped_at_once");
+  assert.deepEqual((await entries()).map(e => [e.kind, e.data.code, e.data.computer]), [["agentrun.folder_sync_failed", "stopped_at_once", "box"]]);
+});
+
+for (const [how, get] of [["throws", () => { throw new Error("offline"); }], ["rejects", async () => { throw new Error("offline"); }], ["is missing", undefined]])
+  test(`a computer is released with its save when its run's read ${how}`, async () => {
+    const { withFolderRelease } = await import("../dist/workspace/release-folder.js");
+    const asked = [], logs = [];
+    const provider = withFolderRelease({
+      async release(ref, how, context) {
+        asked.push([ref.id, how, "withoutSave" in context]);
+        return { ok: true };
+      },
+    }, "fake", { runs: { get } }, { runId: "run-1", startedAt: 1 }, { log: line => logs.push(line) });
+    assert.deepEqual(await provider.release({ id: "box", name: "box" }, "delete"), { ok: true });
+    assert.deepEqual(asked, [["box", "delete", false]]);
+    assert.deepEqual(logs, ["run run-1: it could not be read before its computer was released"]);
+  });
+
+test("a replacement runner honors the explicit cancel and a plain cancel still saves", async t => {
+  const { store, turn } = await unsavedRun(t);
+  const { releaseMode } = await import("../dist/workspace/release-folder.js");
+  const { askAtOnce } = await import("../dist/workspace/computer-kept.js");
+  const { claim } = await turn("runner-a");
+  const first = await store.runs.get(claim.runId);
+  await store.release(claim, { state: "running" });
+  const next = await store.claim(claim.runId, "runner-b", { leaseMs: 60_000 });
+  const row = await store.runs.get(claim.runId);
+  assert.ok(next.epoch > first.epoch);
+  for (const asked of [false, true]) {
+    for (const [key, value] of Object.entries(askAtOnce(first, asked))) await store.settings.put(key, value);
+    assert.equal(await releaseMode(store, row), asked ? "stopped_at_once" : undefined);
+  }
+});
+
+test("stopping at once leaves the next message and the file list warned until a real loss is counted", async t => {
+  const one = await apiRun(t);
+  const { api, store, account } = one;
+  const { commitWrites } = await import("@earendil-works/pi-durable/testing");
+  const { BACKGROUND_CONTEXT } = await import("@earendil-works/chord/context");
+  const { claim, got } = await one.turn("runner-a");
+  await commitWrites(store.journal(claim), [{ type: "conversation", value: { id: 1 } }], BACKGROUND_CONTEXT);
+  account.plant.file("/workspace/new.txt", "after the last save");
+  await store.runs.update(claim, { state: "ended", outcome: "completed" });
+  const count = async () => (await store.settings.all({ prefix: "folder_unsaved:" })).filter(row => row.value === true).length;
+  assert.equal(await count(), 0);
+  const remove = account.provider.release;
+  account.provider.release = async (ref, how, context) => {
+    if (ref.id === "c1") {
+      assert.equal(context.withoutSave, true);
+      context.onUnsaved({ code: "stopped_at_once", left: false });
+    } else {
+      assert.equal(context.withoutSave, undefined);
+      context.onUnsaved({ code: "refused", left: false });
+    }
+    return remove(ref, how, context);
+  };
+  assert.equal((await api("POST", "/runs/run-1/cancel?at_once=true")).status, 202);
+  await got.release("ended");
+  await store.release(claim);
+  assert.equal((await api("POST", "/runs/run-1/messages", { content: "Continue." })).status, 202);
+  assert.equal(await store.settings.get("folder_unsaved:run-1"), "stopped_at_once");
+  assert.equal(await count(), 0);
+  const warning = (await api("GET", "/runs/run-1")).body.folder_sync_failed;
+  assert.match(warning.message, /stopped at once/);
+  const files = (await api("GET", "/runs/run-1/files")).body;
+  assert.deepEqual([files.complete, files.folder_sync_failed], [false, warning]);
+  assert.equal((await api("GET", "/runs/run-1/files/new.txt")).status, 404);
+  await one.end(await one.turn("runner-b"));
+  assert.equal(await count(), 1);
+});
+
+test("cancel at once reaches an ended run through the local janitor while its release is still saving", { timeout: 30_000 }, async t => {
+  const { startJanitor } = await import("../dist/workspace/computer-janitor.js");
+  const { KINDS } = await import("./workspace-kinds-fixture.mjs");
+  const { until } = await import("./runner-support.mjs");
+  const { commitWrites } = await import("@earendil-works/pi-durable/testing");
+  const { BACKGROUND_CONTEXT } = await import("@earendil-works/chord/context");
+  const one = await apiRun(t);
+  const { store, account, sealKey } = one;
+  const { claim, got } = await one.turn("runner-a");
+  await commitWrites(store.journal(claim), [{ type: "conversation", value: { id: 1 } }], BACKGROUND_CONTEXT);
+  const janitor = startJanitor({
+    store, sealKey, env: {}, log: line => one.log.push(line), everyMs: 60_000,
+    computers: { providers: { daytona: () => account.provider }, kinds: KINDS, keyOf: async () => "fake-test-key", launch() {}, launches: () => false },
+  });
+  t.after(() => janitor.close());
+  await janitor.first;
+  const saving = Promise.withResolvers(), done = Promise.withResolvers();
+  const remove = account.provider.release;
+  account.provider.release = async (ref, how, context) => {
+    if (!context.withoutSave) {
+      saving.resolve();
+      await done.promise;
+      context.onSaved();
+    } else context.onUnsaved({ code: "stopped_at_once", left: false });
+    return remove(ref, how, context);
+  };
+  await store.runs.update(claim, { state: "ended", outcome: "completed" });
+  const earlier = got.release("ended");
+  try {
+    await saving.promise;
+    assert.equal((await one.api("POST", "/runs/run-1/cancel?at_once=true")).status, 202);
+    await until(async () => await store.settings.get("folder_unsaved:run-1") === "stopped_at_once", "the run to stop at once", 5000, () => one.log);
+    assert.deepEqual(account.calls, [["create", "c1"], ["delete", "c1"]]);
+  } finally {
+    done.resolve();
+    await earlier;
+  }
+  assert.deepEqual((await one.entries()).map(e => [e.kind, e.data.code]), [["agentrun.folder_sync_failed", "stopped_at_once"]]);
+});
+
+for (const copy of [true, false]) test(`a sweep during a DELETE ${copy ? "refused for copies leaves the unsaved computer standing" : "ends the computer only after purge"}`, async t => {
+  const { PACK_PREFIX } = await import("../dist/store/store.js");
+  const { until } = await import("./runner-support.mjs");
+  const { openCopyPage } = await import("../dist/workspace/run-copies.js");
+  const { folderGoingKey } = await import("../dist/workspace/earlier-folder-row.js");
+  const { standingKey, sweepStanding } = await import("../dist/workspace/release-folder.js");
+  const { serverIdOf } = await import("../dist/workspace/agent-computer.js");
+  const { store, api } = await apiRun(t, { agentDeleteAt: async (step, id) => {
+    if (copy && step === "run_made_from_gone") await (await openCopyPage(store.settings, id, { diskId: "dsk-1234567890abcdef", region: "aws-us-east-1", agentId: "agent-1" }, Date.now())).over();
+  } });
+  const runId = "run-1";
+  await store.agents.create({ id: "agent-1", name: "Box" }, { id: "rev-1", kind: "agentic", body: { instructions: "Work." } });
+  await store.runs.create({ id: runId, agentId: "agent-1", revisionId: "rev-1" });
+  const claim = await store.claim(runId, "runner", { leaseMs: 60_000 });
+  await sayLost(store, claim);
+  await store.runs.update(claim, { state: "ended", outcome: "completed" });
+  const owner = { runId, startedAt: (await store.runs.get(runId)).startedAt };
+  const key = standingKey(owner, "fake", "c1");
+  await store.settings.put(key, { ...owner, provider: "fake", id: "c1", since: Date.now(), deadline: Date.now() + 60_000 });
+  const writes = t.mock.method(store.runs, "releaseNote");
+  const files = new Set(["last.txt"]);
+  const releases = [];
+  const provider = {
+    list: async labels => ({ ok: true, value: [{ ref: { id: "c1", name: "box" }, labels }] }),
+    async release(ref, how, context) {
+      releases.push([ref.id, how, context.withoutSave]);
+      if (!context.withoutSave) return { ok: false, error: { code: "refused", left: true } };
+      context.onUnsaved({ code: "stopped_at_once", left: false });
+      files.clear();
+      return { ok: true };
+    },
+  };
+  // Hold the DELETE at the writer barrier, after the folder closes to imports
+  // and before the last check for copies.
+  await store.settings.put(PACK_PREFIX + runId, { open: "c1" });
+  const writer = "pack_writing:" + runId;
+  await store.settings.put(writer, { name: "pending", until: Date.now() + 30_000 });
+  const sweep = () => sweepStanding(store, provider, "fake", () => serverIdOf(store), Date.now(), new AbortController().signal);
+  const deleting = api("DELETE", "/runs/" + runId);
+  try {
+    await until(() => store.settings.get(folderGoingKey(runId)), "the folder closed to imports");
+    await sweep();
+  } finally {
+    await store.settings.remove(writer);
+  }
+  const reply = await deleting;
+  if (copy) {
+    assert.deepEqual([reply.status, reply.body.error?.code], [409, "run_has_copies"]);
+    assert.equal((await store.runs.get(runId)).purgedAt, null);
+  } else {
+    assert.ok(reply.status < 300, reply.text);
+    assert.notEqual((await store.runs.get(runId)).purgedAt, null);
+  }
+  assert.deepEqual([...files], ["last.txt"]);
+  assert.ok(await store.settings.get(key));
+  await sweep();
+  assert.deepEqual(releases, copy ? [] : [["c1", "delete", true]]);
+  assert.deepEqual([...files], copy ? ["last.txt"] : []);
+  assert.equal(await store.settings.get("folder_unsaved:" + runId), copy ? true : undefined);
+  assert.equal(!!await store.settings.get(key), copy);
+  assert.equal(writes.mock.callCount(), 0);
+});

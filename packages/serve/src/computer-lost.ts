@@ -115,7 +115,8 @@ export const lostEnd = (recreates: number, why: string): string =>
  *  waits for it, so this is never a run's end. */
 export const OLDER_WAITS_WORDS = "The computer from before has not ended yet. The run goes on as soon as it has.";
 /** What a start fails with where files in that computer are not saved, so that it was not ended. */
-export const OLDER_UNSAVED_WORDS = "files in the computer from before are not saved yet, so it was left running until its time is up, and no new one was started. The next message tries again";
+export const OLDER_UNSAVED_WORDS = "Files in the computer from before are not saved yet. The next message or wake tries again.";
+export const olderUnsavedEnd = `${COMPUTER_UNAVAILABLE_CODE}: ${OLDER_UNSAVED_WORDS}`;
 export const olderWaitsEnd = `${COMPUTER_UNAVAILABLE_CODE}: ${OLDER_WAITS_WORDS}`;
 export const olderWaits = (summary: string | null | undefined): boolean => summary === olderWaitsEnd;
 /** The run's end once that computer is still there after its time. */

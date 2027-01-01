@@ -1390,10 +1390,15 @@ for (const mode of ["answered", "cut", "writer", "admission", "early end"]) {
       const prior = bookingOf(got.closedEntries).find(({ request }) => request?.turn === 4);
       assert.ok(prior.request.heldUsd > 0);
       assert.equal(await oldWriteFinished.promise, "refused");
-      assert.equal(got.row.costUsd, null);
-      assert.equal(got.view.cost.usd, null);
-      assert.equal(got.view.cost.unpriced, 1);
-      assert.deepEqual(prior.turns, [], "the sealed writer has no settlement");
+      // The refused writer's answer is kept as a report, and the end books the request from it.
+      const known = (got.requests.length + got.summaries.length) * REQUEST_USD;
+      assert.equal(got.row.costUsd, known);
+      assert.equal(got.view.cost.usd, known);
+      assert.equal(got.view.cost.unpriced, undefined);
+      assert.equal(got.view.cost.upper_bound, undefined);
+      assert.equal(prior.turns.length, 1, "the request settled once");
+      assert.equal(prior.turns[0].usd, REQUEST_USD);
+      assert.equal(prior.turns[0].cut, undefined);
       assert.ok(order.includes("end waited for the previous booking"), JSON.stringify({ order, turns: prior.turns, cost: got.view.cost, warned: got.warned }));
       assert.ok(got.warned.some((line) => line.includes("requests still out at the run's end could not be booked cut")), "the end attempted the previous pass's cut");
       return;
@@ -1406,7 +1411,18 @@ for (const mode of ["answered", "cut", "writer", "admission", "early end"]) {
     assert.ok(parts.every(({ turns }) => turns.length === 1), "every request booked once across both passes");
     const inherited = parts.find(({ request }) => request?.turn === 4);
     assert.equal(inherited.turns[0].bookedUsd, inherited.request.heldUsd, "retry recovery still books the old request at its hold");
-    assert.equal(got.row.costUsd, null, "the inherited cut leaves the stored cost unknown");
+    if (mode === "writer") {
+      // The old writer's answer is kept as a report over the cut, so the cost is known.
+      const known = (got.requests.length + got.summaries.length) * REQUEST_USD + sideUsd;
+      assert.ok(Math.abs(got.row.costUsd - known) < 1e-9, `stored ${got.row.costUsd} against ${known}`);
+      assert.ok(Math.abs(got.view.cost.usd - known) < 1e-9, JSON.stringify(got.view.cost));
+      assert.equal(got.view.cost.upper_bound, undefined);
+      assert.equal(inherited.turns[0].cut, true);
+      const reports = got.closedEntries.filter(({ kind }) => kind === "runner.modelReport");
+      assert.deepEqual(reports.map(({ data }) => [data.turn, data.report.usd]), [[4, REQUEST_USD]], "one report stands over the cut");
+    } else {
+      assert.equal(got.row.costUsd, null, "the inherited cut leaves the stored cost unknown");
+    }
     if (oldAdmission) {
       assert.deepEqual(order, [], "the new end did not wait for the abandoned admission");
       assert.equal(await held.result, "refused");
@@ -1440,7 +1456,7 @@ for (const mode of ["answered", "cut", "writer", "admission", "early end"]) {
         ? ["side sent", "old writer finished", "end waited", "side booking stored", "end checkout"]
         : ["side sent", "old booking finished", "end waited"]);
     }
-    assert.equal(got.view.cost.unpriced, mode === "cut" ? 2 : 1, "the old request is still unpriced");
+    assert.equal(got.view.cost.unpriced, { writer: undefined, cut: 2, answered: 1 }[mode], "an old request without a report is still unpriced");
     assert.equal(got.view.cost.cut_at_end, mode === "cut" ? 1 : undefined);
   });
 }

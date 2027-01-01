@@ -1423,3 +1423,18 @@ for (const [whose, kind] of [["a client's", "pi.user"], ["a trigger's", "agentru
     assert.deepEqual([next.status, next.state, next.result], ["working", "idle", null]);
   });
 }
+
+test("stopping at once still warns on a reopened run without counting a failed save", async t => {
+  const { store } = await storeOn(t);
+  await agent(store);
+  await store.runs.create({ id: "run-1", agentId: "agent-1", revisionId: "rev-1" }, { body: { input: { message: "Write." }, title: "Write", place: { mode: "runner" } } });
+  const claim = await store.claim("run-1", "runner-a", { leaseMs: 60_000 });
+  await conversation(store, claim, { ask: "Write.", answer: "Done.", usd: 0 });
+  await store.runs.update(claim, { state: "ended", outcome: "completed", endedAt: T0 + 1_000 });
+  const { lostNote } = await import("../dist/runner/final-sync.js");
+  const note = lostNote({ code: "stopped_at_once" }, "fake", 0, String, "box");
+  assert.ok(await store.runs.copyLostAfterEnd(claim, note));
+  await store.runs.reopen("run-1", { kind: "steer", body: { text: "Read." } });
+  assert.equal((await viewOverStore(store, "run-1", deps)).folder_sync_failed.message, "This run was stopped at once, so files written since its last save may be missing from the run's folder.");
+  assert.equal(await store.settings.get("folder_unsaved:run-1"), "stopped_at_once");
+});

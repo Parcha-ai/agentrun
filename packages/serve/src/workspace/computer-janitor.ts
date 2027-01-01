@@ -46,6 +46,8 @@
 // An agent's own computer (a persistent setting, agent-computer.ts) is this server's when its owner names this server's
 // id, never by its run: it goes only when its agent no longer wants it (ownerGoneOf: gone, archived, or no longer
 // persistent on that provider), never by a deadline. Without the store's settings and agents, none is this server's.
+import { watchCommandsAt } from "../store/command-wake.js";
+import { withFolderRelease, releaseMode, sweepStanding } from "./release-folder.js";
 import timers from "node:timers/promises";
 import { createHash } from "node:crypto";
 // Without the store's settings this server has no id, so no run's computer is this server's either, and none is ended.
@@ -104,7 +106,7 @@ const UNUSED_DISK_TTL_MS = 7 * 24 * 60 * 60_000;
 export interface JanitorDeps {
   /** The store: whose runs a computer's run label names, and the phone provider's ledger; with `settings` and `agents`,
    *  this server's id and its agents, whose own computers it then sweeps by their owner. */
-  readonly store: Pick<Store, "runs" | "computerLedger"> & Partial<Pick<Store, "settings" | "agents" | "computerIntervals" | "runners" | "sealedSecrets">> & {
+  readonly store: Pick<Store, "runs" | "computerLedger"> & Partial<Pick<Store, "where" | "settings" | "agents" | "computerIntervals" | "runners" | "sealedSecrets">> & {
     /** The store's sealed keys: the saved Archil account key the kept pass removes a mount credential with
      *  (archil-key.ts), and the store's clock (Store.sealedKeys.clock), by which the kept pass judges each kept row's
      *  `until`, the clock it was stamped on (computer-kept.ts Kept.until), never this process's. */
@@ -223,7 +225,7 @@ async function sweepable(store: JanitorDeps["store"], info: ComputerInfo, ours: 
   // A claim holds its own epoch's computer; one of an older epoch is a lost claim's (releaseOlder's too).
   const epoch = epochOf(labels);
   if (held !== undefined && !(epoch.ok && epoch.value < held)) return false;
-  return FINAL_STATES.includes(run.state) ? "over" : true;
+  return FINAL_STATES.includes(run.state) || await releaseMode(store, run) ? "over" : true;
 }
 
 const terminalRun = (run: RunRow): boolean => run.purgedAt === null && run.importedFrom === null && FINAL_STATES.includes(run.state);
@@ -241,8 +243,10 @@ const releasedBy = (at: number): number => at - releaseBoundMs();
 async function stillTerminal(store: JanitorDeps["store"], { runId, epoch, startedAt, endedBefore, endedAfter }: TerminalComputer): Promise<boolean> {
   if ((await store.runs.heldAt(runId)) !== undefined) return false;
   const run = await store.runs.get(runId);
-  return run !== undefined && run.startedAt === startedAt && terminalRun(run) && Number.isSafeInteger(run.epoch) && epoch <= run.epoch &&
-    (run.endedAt === null || (run.endedAt <= endedBefore && (endedAfter === undefined || run.endedAt >= endedAfter)));
+  if (!run || run.startedAt !== startedAt || !Number.isSafeInteger(run.epoch) || epoch > run.epoch || run.importedFrom != null) return false;
+  if (run.purgedAt != null) return false;
+  if (await releaseMode(store, run)) return true;
+  return terminalRun(run) && (run.endedAt === null || (run.endedAt <= endedBefore && (endedAfter === undefined || run.endedAt >= endedAfter)));
 }
 
 type ScopedCursor = { state: number; before: Partial<Record<RunState, { startedAt: number; id: string }>> };
@@ -264,7 +268,7 @@ async function scopedRuns(store: JanitorDeps["store"], cursor: ScopedCursor, end
       cursor.before[state] = { startedAt: row.startedAt, id: row.id };
       // A row with no end time is a candidate whatever the horizon (stillTerminal); one with an end no number reads is not.
       if (row.endedAt !== null && !Number.isFinite(row.endedAt)) continue;
-      if (row.endedAt !== null && row.endedAt < endedAfter) {
+      if (row.endedAt !== null && row.endedAt < endedAfter && !await releaseMode(store, row)) {
         passedHorizon = true;
         continue;
       }
@@ -354,10 +358,11 @@ function sayLeft(id: string, region: string | undefined, left: readonly Left[], 
  *  now: a server that stopped before its run's end let go of an earlier claim's computer (run-end-computers.ts) leaves
  *  it for this sweep, never for its day-long deadline. Each call goes to the provider itself, so its own state is used
  *  as it is. */
-function thisServers(provider: ComputerProvider, store: JanitorDeps["store"], ours: Ours, ownerServer: string | undefined, at: number, ended: (id: string) => Promise<void>, keeps: KeptMarks | undefined, terminalRecovery: boolean, scopedList?: RecoveryList, bulkList?: RecoveryList, sayListed?: (listed: readonly ComputerInfo[]) => void, tellLeft?: (left: readonly Left[]) => void) {
+function thisServers(provider: ComputerProvider, store: JanitorDeps["store"], ours: Ours, ownerServer: string | undefined, at: number, ended: (id: string) => Promise<void>, keeps: KeptMarks | undefined, terminalRecovery: boolean, scopedList?: RecoveryList, bulkList?: RecoveryList, sayListed?: (listed: readonly ComputerInfo[]) => void, tellLeft?: (left: readonly Left[]) => void, log?: (line: string) => void) {
   // The agents' own computers the list kept, by id: their delete goes under the agent's hold (deleteUnderHold), which
   // also clears the agent's record of it, so its view no longer shows it deleting.
   const ownedBy = new Map<string, string>();
+  const owners = new Map<string, RunRow>();
   // The machines the list kept that their run's park row keeps, by id: the row is marked ending before
   // the delete (endingKeptMachine), and a row a claim has is left with its machine. A machine whose run's row could not
   // be read is left too, in the store's words: it may be kept, and a delete unmarked could go under a claim's attach.
@@ -367,6 +372,7 @@ function thisServers(provider: ComputerProvider, store: JanitorDeps["store"], ou
   const leftovers = provider.sweepLeftovers?.bind(provider);
   const candidates = new Map<string, TerminalComputer>();
   const rememberKept = async (info: ComputerInfo, run: RunRow) => {
+    owners.set(info.ref.id, run);
     if (!keeps) return;
     const runId = run.id;
     try {
@@ -447,7 +453,10 @@ function thisServers(provider: ComputerProvider, store: JanitorDeps["store"], ou
           if (!(await stillTerminal(store, candidate))) return fail("refused", "its run could no longer be confirmed terminal and unheld, so it was left");
           if (context?.signal?.aborted) return fail("aborted", "the sweep was cut before the delete");
         }
-        const released = await provider.release(ref, how, scopedList ? { ...context, oneAttempt: true } : context);
+        const owner = owners.get(ref.id);
+        const releasing = owner ? withFolderRelease(provider, keeps?.entry ?? provider.id, store,
+          { runId: owner.id, startedAt: owner.startedAt }, { now: () => at, log }) : provider;
+        const released = await releasing.release(ref, how, scopedList ? { ...context, oneAttempt: true } : context);
         // A run's computer the sweep deleted: its interval ends (computer-intervals.ts), on the provider's ok alone.
         if (released.ok && how === "delete") {
           await ended(ref.id);
@@ -474,7 +483,7 @@ function thisServers(provider: ComputerProvider, store: JanitorDeps["store"], ou
         if (isLeft(mine)) left.push(mine);
         if (!mine || isLeft(mine)) continue;
         // Its run's kept row, read before any delete: whether it keeps this machine.
-        const run = (keeps || mine === "over") && await runOf(store, info.labels, ours);
+        const run = !info.owned && await runOf(store, info.labels, ours);
         if (run && (await forRaise(info, run))) continue;
         if (run) await rememberKept(info, run);
         const label = ownerOf(info.labels);
@@ -586,7 +595,7 @@ export async function sweepServerComputers(deps: Pick<JanitorDeps, "store" | "co
     const { log } = deps;
     const region = account && !account.byDefault ? account.region : undefined;
     const sayListed = log && ((listed: readonly ComputerInfo[]) => sayNoServer(id, region, listed, at, log));
-    const { scoped, recoverTerminal } = thisServers(provider, store, ours, ownerServer, at, (machine) => writes.ended(id, machine), keeps, terminalRecovery, scopedList, bulkList, sayListed, log && ((left) => sayLeft(id, region, left, log)));
+    const { scoped, recoverTerminal } = thisServers(provider, store, ours, ownerServer, at, (machine) => writes.ended(id, machine), keeps, terminalRecovery, scopedList, bulkList, sayListed, log && ((left) => sayLeft(id, region, left, log)), log);
     const ms = scopedList ? Math.min(deps.providerMs ?? SCOPED_PROVIDER_MS, SCOPED_PROVIDER_MS) : deps.providerMs ?? JANITOR_PROVIDER_MS;
     const swept = await bounded(ms, signal, (cut) => sweep(scoped, { now: new Date(at), signal: cut, ...(ownerGone ? { ownerGone } : {}), ...(recoverTerminal ? { recoverTerminal } : {}) }));
     out.push({ provider: id, ...(region ? { region } : {}), swept, ...(terminalRecovery ? { terminalRecovery: true } : {}) });
@@ -620,6 +629,13 @@ export async function sweepServerComputers(deps: Pick<JanitorDeps, "store" | "co
         const boxRegion = regional ? region ?? archilBoxRegion(providerSettings) : undefined;
         const account = boxRegion ? { region: boxRegion, byDefault: !region } : undefined;
         if (lifetime === "janitor" || (eligible && listing === "bulk")) await sweepProvider(entry.id, provider, lifetime === "vendor", undefined, account);
+        if (settings?.all && !signal?.aborted) {
+          const standing = await bounded(deps.providerMs ?? JANITOR_PROVIDER_MS, signal, async cut => {
+            await sweepStanding(store, provider, entry.id, readServerId, at, cut, deps.log);
+            return ok(undefined);
+          }).catch(() => fail("unreachable", "could not check standing computers"));
+          if (!standing.ok) deps.log?.(`the computer janitor could not check standing computers on ${entry.id}`);
+        }
         if (deps.log) await sayCredit(entry.id, provider, deps.log, signal);
       } catch (error) {
         failed(entry.id, error, region);
@@ -959,11 +975,29 @@ export function startJanitor(deps: JanitorDeps): { readonly first: Promise<void>
   const saving = deps.computers.keepsUnsaved ? keptSaveDeps(deps) : undefined;
   const saves = saving && startKeptSaves({ ...saving, sweep: (runId) => sweepKeptComputers({ ...deps, leftStart, only: runId }, new Set()) });
   void saves?.look();
+  // The server can share its store notifications with this runner. Do not queue
+  // a request to stop at once behind a sweep already waiting for the very same save.
+  const notified = async (runId: string) => {
+    const { store, computers, env, sealKey, log } = deps;
+    if (!store.agents || !store.settings) return;
+    const row = await store.runs.get(runId);
+    if (!row || !await releaseMode(store, row)) return;
+    // While the runner still holds the claim, leave its own machine to its release.
+    // The previous claim may already be blocked in a save.
+    if (!FINAL_STATES.includes(row.state) && row.epoch < 2) return;
+    const { runEndComputers } = await import("./run-end-computers.js");
+    const end = runEndComputers({ store: { ...store, agents: store.agents, settings: store.settings }, computers, env, sealKey, log });
+    await end({ runId, startedAt: row.startedAt, epoch: row.epoch - 1 });
+  };
+  const unsubscribe = deps.store.where && watchCommandsAt(deps.store.where, ({ runId, what }) => {
+    if (what === "written") void notified(runId).catch(() => deps.log(`run ${runId}: immediate cleanup left for the next sweep`));
+  });
   const timer = setInterval(() => void (cut.signal.aborted || running || once()), deps.everyMs ?? JANITOR_EVERY_MS);
   timer.unref();
   return {
     first,
     async close() {
+      if (unsubscribe) unsubscribe();
       cut.abort();
       clearInterval(timer);
       clearTimeout(wake);

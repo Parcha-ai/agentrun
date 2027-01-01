@@ -1067,13 +1067,14 @@ const CHECKED_IN = /'checkin' operation failed .*Unexpected error \(30\)/;
  * deletes the computer whatever this answers. For shared disks a caller parking the computer passes onNote to hear
  * when programs ended, and leaves the computer awake if the helper failed.
  */
-export async function archilRelease({ root, client, shared, programsEnded, timeoutMs, signal, onNote }: { shared?: true; onNote?: (note: string) => void; root: ArchilRoot; client: ComputerClient | undefined; programsEnded?: true; timeoutMs: number; signal?: AbortSignal }): Promise<Result<void>> {
+export async function archilRelease({ root, client, shared, programsEnded, timeoutMs, signal, onNote, onSync }: { onSync?: (failure?: ComputerErrorCode) => void; shared?: true; onNote?: (note: string) => void; root: ArchilRoot; client: ComputerClient | undefined; programsEnded?: true; timeoutMs: number; signal?: AbortSignal }): Promise<Result<void>> {
 	// Shared disks must let programs finish writing before the helper's final sync.
 	if (shared) {
 		const ended = await root.run([...helper("checkin"), "end"], { timeoutMs, ...(signal ? { signal } : {}) });
 		if (!ended.ok) return failAs(ended.error, withoutTokens(ended.error.message));
 		const { exitCode } = ended.value;
 		const output = reportEnded(ended.value.output, onNote);
+		if (exitCode === 0) onSync?.();
 		return exitCode === 0 || exitCode === 3 ? ok(undefined) : fail("refused", `shared disk release failed (exit ${exitCode}): ${withoutTokens(output)}`);
 	}
 	let syncWords: string | undefined;
@@ -1083,6 +1084,7 @@ export async function archilRelease({ root, client, shared, programsEnded, timeo
 	if (synced !== undefined) {
 		if (!synced.ok) syncWords = withoutTokens(synced.error.message);
 		else if (synced.value.exitCode !== 0) syncWords = `archil sync exited ${synced.value.exitCode}`;
+		onSync?.(!synced.ok ? synced.error.code : syncWords ? "refused" : undefined);
 	}
 	const checkin = await root.run(helper("checkin"), { timeoutMs, ...(signal ? { signal } : {}) });
 	const checkinWords = !checkin.ok

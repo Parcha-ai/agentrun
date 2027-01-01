@@ -36,6 +36,7 @@ async function scenario(t, row) {
     const events = [];
     const mark = (event) => events.push([event, now() - T0]);
     const deleting = gate(), creating = gate(), ending = gate();
+    const releasing = Promise.withResolvers();
     const logs = [];
     const booking = row === "owed" ? {
       ...paid,
@@ -52,6 +53,11 @@ async function scenario(t, row) {
         if (row === "write failed" && id === "c1" && at === T0 + 1000) throw new Error("offline");
         if (row === "end pending" && id === "c1" && at === T0 + 1000) await ending.wait();
         await intervals.ended(provider, id, at);
+        // The claim lets go as the delete has answered and its interval's end is written: no second delete.
+        if (row === "answered" && id === "c1") {
+          clock.now += 1000;
+          releasing.resolve(answer.release());
+        }
       },
     };
     const machine = fakeComputer(dir);
@@ -119,7 +125,9 @@ async function scenario(t, row) {
       await answer.release();
     } else {
       const waiting = call();
-      if (row === "overlap" || row === "end pending") {
+      if (row === "answered") {
+        await releasing.promise;
+      } else if (row === "overlap" || row === "end pending") {
         // A later successful delete can win while the first is still in flight.
         const held = row === "overlap" ? deleting : ending;
         await held.entered;
@@ -128,8 +136,8 @@ async function scenario(t, row) {
         clock.now += 1000;
         held.resume();
       }
-      await creating.entered;
-      if (row === "overlap" || row === "end pending") {
+      if (row !== "answered") await creating.entered;
+      if (row === "overlap" || row === "end pending" || row === "answered") {
         creating.resume();
         assert.equal((await waiting).error.code, "gone");
       } else if (row === "failed remake" || row === "id reused" || row === "published") {
@@ -205,6 +213,7 @@ const snapshots = {
   "never attempted": bytes([first], one, 0.002),
   confirmed: bytes([first, second], [...one, ...late(4)], 0.002),
   overlap: bytes([repair, delayed], [...one, ...late(4)], 0.002),
+  answered: bytes([first, second], [...one, ...late(4)], 0.002),
   "write failed": bytes([repair, second], [...one, ...late(4)], 0.002),
   "not ok": bytes([repair, second], [...one, ...late(4)], 0.002),
   rejected: bytes([repair, second], [...one, ...late(4)], 0.002),
@@ -233,6 +242,7 @@ const traces = {
   "never attempted": done,
   confirmed: [...done, ...during(2000, "revoke", ...freshLate)],
   overlap: [...during(1000, "cancel", ...old), ...during(2000, ...old, "end c1", "revoke"), ...during(3000, "end c1", "revoke", ...freshLate)],
+  answered: [...during(1000, "cancel", ...old, "end c1"), ...during(2000, "revoke", "revoke", ...freshLate)],
   "write failed": [...done, ...during(2000, ...old, "end c1", "revoke", ...freshLate)],
   "not ok": retry,
   rejected: retry,

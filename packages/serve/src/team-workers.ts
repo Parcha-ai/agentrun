@@ -1,3 +1,4 @@
+import { commandState } from "./workspace/command-watch.js";
 // The workers of a lead and how each stands, and the wake that brings the lead their news. The tool, the wake tool's
 // reading of a sleeping run and the engine all ask here.
 import { createHash } from "node:crypto";
@@ -24,7 +25,7 @@ import { ANY_RUN, RUN, runSource, STARTED_BY } from "./wake-run.js";
 
 const iso = (ms: number) => new Date(ms).toISOString();
 /** What is read to tell a lead's workers and how each stands. */
-export type Workers = Pick<Store, "runs" | "triggers" | "runOfOrigin" | "commands">;
+export type Workers = Partial<Pick<Store, "settings">> & Pick<Store, "runs" | "triggers" | "runOfOrigin" | "commands">;
 
 /** Run `runId`'s money as it stands now, its raises counted; a purged run's launch is gone, and names no cap. */
 export async function moneyNow(store: Pick<Store, "runs" | "commands">, runId: string): Promise<RunMoney> {
@@ -86,6 +87,7 @@ export async function standing(store: Workers, { row, run, incoming }: Worker, n
     // Its host paused it at its question: it asks, as while its turn is open.
     if (run.state === "stopped" && pausedRun(run, await store.commands(run.id, 0)) === "question") return { state: "asks", open: true };
     // Asleep on a wake of its own, one whose time came and is not told yet too, or on the server's: not ended.
+    if (store.settings && await commandState(store.settings, run.id)) return { state: "working", open: true };
     if (await sleeps(store, run, now)) {
       const next = (await store.triggers.list(run.agentId)).filter((one) => one.enabled && wakeOf(one.target) && (one.target as { run_id?: unknown }).run_id === run.id && one.nextAt !== null).map((one) => one.nextAt!);
       return { state: next.length ? `sleeps until ${iso(Math.min(...next))}` : "sleeps", open: true };

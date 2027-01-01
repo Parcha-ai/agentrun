@@ -88,6 +88,7 @@ import { allowancesUsedOf, type BookedSpend, bookedDecisionsOf, bookedSpend, cli
 import { journalEmpty, journalRecords, recordOf, sessionEntriesOf } from "./runner/journal-reader.js";
 import { capNowOf, type EndData, HELD_FOR_CLIENTS, HOLD_TURN, KINDS, loweringOf, figuresFor, TURN_FIGURE_FIELD, paneBudgetNowOf, PANE_TURN, planLimitNowOf, toolCalls } from "./runner/journal-kinds.js";
 import { type FailureCause, isFailureCause } from "./runner/failure-cause.js";
+import { olderComputerKeyOf } from "./store/older-computer-key.js";
 import { computerWaitOf } from "./runner/computer-journal.js";
 import { agentEntriesOf } from "./runner/loop.js";
 import { builtinHarness } from "./harness-table.js";
@@ -519,10 +520,12 @@ export function standsOnPerson(approvals: ReadonlyMap<string, { readonly resolve
 
 
 /** Read the row anew for each cut. A store deadline must reach the caller, not look like a missing sign-in. */
-async function viewCut(store: Store, runId: string, deps: ViewDeps) {
+async function viewCut(store: Store, runId: string, deps: ViewDeps, seen?: (launch: RunLaunch | undefined) => void) {
   const runRow = await store.runs.get(runId);
   if (!runRow) return "unreadable" as const;
-  return runCutValues(deps, store, runId, { runRow, launch: await launchOf(store, runId) });
+  const launch = await launchOf(store, runId);
+  seen?.(launch);
+  return runCutValues(deps, store, runId, { runRow, launch });
 }
 
 /** Reads the run from the store and builds the RunView the view functions read. Every read of the run (its row, launch,
@@ -842,7 +845,8 @@ async function storeRunIn(store: Store, runId: string, deps: ViewDeps, cut: Awai
   // The budget card the run shows while it stands parked at its cap, from its journal's agentrun.budget park (none once a
   // raise clears it). Read over the same meta cap and rows the card's figures and time come from.
   const capEntries = figuresFor(await commandsNow())(records.entries);
-  const budget = budgetOf(capEntries, { meta, rows, updatedAt: iso(updatedAtMs) });
+  const budget = budgetOf(capEntries, { meta, rows, updatedAt: iso(updatedAtMs) },
+    () => launch?.features?.turn_budget_v1 ? turnRate(launch.turnRates, runId) : rateOfLimits(launch?.limits));
   const stoppedAtCap = runRow.state === "stopped" && !lookingBack ? stoppedAtCapOf(capEntries, { meta }) : undefined;
   // How it wound down for its cap (run-view.ts windDownOf), under the cap it has now; its end-of-run turns' entries are
   // learning's, never the job's.
@@ -1560,7 +1564,11 @@ async function viewOfRun(store: Store, runId: string, deps: ViewDeps, run: Store
 
   // A run no runner may take yet: its journal says whether it waits for a computer.
   const waits = served && runRow.state === "running" && runRow.runner === null && runRow.backoffUntil !== null && runRow.backoffUntil > (deps.now ?? Date.now)()
-    ? await computerWaitOf(store.readJournal(runId, SERVED_JOURNAL), runRow.backoffUntil, BACKGROUND_CONTEXT) : undefined;
+    ? await (async next => {
+      const older = await store.settings.get(olderComputerKeyOf(runId)) as { unsaved?: boolean; since?: number } | undefined;
+      if (older?.unsaved && typeof older.since === "number") return { reason: "unsaved", since: iso(older.since), next_try_at: iso(next) };
+      return computerWaitOf(store.readJournal(runId, SERVED_JOURNAL), next, BACKGROUND_CONTEXT);
+    })(runRow.backoffUntil) : undefined;
   const holds = await showsPlace(store, runId, runRow.labels, STAYING.some((kind) => launch?.deviceAnswers?.includes(kind) || launch?.toldAnswers?.includes(kind))) ?? ((await filesUnfinished(store, runId, launch)) ? FILES_INCOMPLETE : undefined);
   return {
     ...(run.cli_learning && !unshown ? {cli_learning:redactedOutput(run.cli_learning,values)}:{}),
@@ -1979,11 +1987,11 @@ export async function timelineOverStore(store: Store, runId: string, deps: ViewD
  *  run with no such mark, or no such run, is not withheld. Reads anew on each call: a run withheld while its key was missing
  *  is shown once it opens, as the view is. A cut not read in time throws CutNotReadYet (503, retryable), as the run's
  *  other reads answer it, never read as withheld here: a guard that said withheld would refuse it as a sign-in's 403. */
-export async function withheldOverStore(store: Store, runId: string, deps: ViewDeps): Promise<boolean> {
+export async function withheldOverStore(store: Store, runId: string, deps: ViewDeps, seen?: (launch: RunLaunch | undefined) => void): Promise<boolean> {
   if (!(await store.runs.get(runId))) return false;
   // The view's unshown bit depends only on the cut. Keep its stability check and propagate CutNotReadYet
   // without building the timeline, spend and turns. Imported runs still need their journal for person text.
-  return underCut(() => viewCut(store, runId, deps), async (cut) => cut === "unreadable");
+  return underCut(() => viewCut(store, runId, deps, seen), async (cut) => cut === "unreadable");
 }
 
 /** Re-export so a caller need not reach into run-view for the type. */

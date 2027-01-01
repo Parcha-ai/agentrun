@@ -13,7 +13,7 @@ import { createRegistry, Harness } from "@earendil-works/pi-durable";
 import { modelPortFor, type Refusal, type Wire } from "@parcha/agentrun-kernel";
 import { runCap, type RunCapOptions } from "@parcha/agentrun-kernel/kernel/cap";
 import { LOCAL_MODEL_STALL_MS, startModelProxy } from "@parcha/agentrun-kernel/host";
-import type { Journal } from "./loop-contract.js";
+import type { Journal, LoopDeps } from "./loop-contract.js";
 import { FAUX_ENV } from "../model.js";
 import { sessionProvider } from "../port-models.js";
 import { anthropicModelId, openRouterOnly, providerFor } from "../provider.js";
@@ -90,7 +90,7 @@ type Answer = { content: { type: string; text?: string }[]; stopReason?: string;
 
 /** One booked ask on `route`, held to the run's `cap`: its text, and what it spent (null: unknown). Its request is cut
  *  of every secret the run's redactor (`run.redact`) holds before it leaves (requestCut). */
-export function bookedAsk(route: AskRoute, cap: AskCap): (request: { prompt: string; maxTokens: number }, signal: AbortSignal, run: { journal(): Journal; flush(): Promise<void>; redact?: Redact; trace?: RunTrace }) => Promise<{ text: string; usd: number | null }> {
+export function bookedAsk(route: AskRoute, cap: AskCap): (request: { prompt: string; maxTokens: number }, signal: AbortSignal, run: { journal(): Journal; flush(): Promise<void>; modelReports?: LoopDeps["modelReports"]; redact?: Redact; trace?: RunTrace }) => Promise<{ text: string; usd: number | null }> {
   const { model } = route;
   const capModel = capModelOf(route);
   return async (request, signal, run) => {
@@ -111,7 +111,9 @@ export function bookedAsk(route: AskRoute, cap: AskCap): (request: { prompt: str
       });
       let refused: Refusal | undefined;
       let booked: (() => void) | undefined;
+      const modelReports = run.modelReports?.(SDK_ASK_SESSION);
       const booking = await modelPortFor(writer, {
+        ...(modelReports && { modelReports }),
         key: SDK_ASK_SESSION,
         label: "learning",
         ...(run.redact ? { cutRequest: requestCut(run.redact) } : {}),

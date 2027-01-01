@@ -1,4 +1,4 @@
-import { commandWake, stopCommands } from "./workspace/command-watch.js";
+import { commandWake, commandState, stopCommands } from "./workspace/command-watch.js";
 // Triggers: what starts a run with no caller. A trigger is a source (one of the registry's adapters,
 // trigger-adapters.ts: a schedule on a clock, a signed webhook pushed to the server) and a target (a run of an agent,
 // under its own or its agent's cap when it has one, or a message to one run). They live in the store (store.triggers):
@@ -75,7 +75,7 @@ import type { EmbeddedGrants } from "./workspace/embedded-grant.js";
 import { outsideWorkspace, workspaceNow } from "./workspace-scope.js";
 import { DiskBusy } from "./store/server-files.js";
 import type { StoreTurn } from "./store-turn.js";
-import { BODY_FIELDS } from "./body-fields.js";
+import { BODY_FIELDS, commandConflict } from "./body-fields.js";
 
 export { MAX_EVERY_S, MIN_EVERY_S } from "./trigger-schedule.js";
 
@@ -411,6 +411,8 @@ function targetOf(value: unknown, issues: InputIssue[], known: KnownProviders): 
   const bad = (field: string, reason: string, message: string) => void issues.push({ field: `target${field ? `.${field}` : ""}`, reason, message });
   if (!isObject(value)) return bad("", value === undefined ? "missing" : "wrong_type", "target is an object: {kind: \"start_run\", agent_id, input, max_cost_usd?, limits?, effort?} or {kind: \"message_run\", run_id, input}"), undefined;
   const before = issues.length;
+  const conflict = commandConflict(value);
+  if (conflict) bad(conflict.field, conflict.reason, conflict.message);
   if (value.kind === "message_run") {
     issues.push(...unknownFields(value, ["kind", "run_id", "input"]).map((i) => ({ ...i, field: `target.${i.field}` })));
     if (typeof value.run_id !== "string" || !ID.test(value.run_id)) bad("run_id", value.run_id === undefined ? "missing" : "wrong_type", "run_id is a run's id");
@@ -1014,6 +1016,7 @@ export class Triggers {
       // An end from before the lead's wake is no news of its workers.
       if (Date.parse(marker) < wake.createdAt) return;
       // A run that only sleeps on a wake of its own has not ended.
+      if (news.status === "completed" && this.store.settings && await commandState(this.store.settings, news.run_id)) return;
       if (news.status === "completed" && (await wakeStands(this.store, { runId: news.run_id, agentId: news.agent_id }, this.clock.now()))) return;
     }
     // An end of a run its cap stopped says so, so it is not read as a new failure.
