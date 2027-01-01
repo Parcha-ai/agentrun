@@ -584,7 +584,7 @@ const overWords = `larger than ${FAL_ANSWER_MAX_BYTES / (1024 * 1024)} MiB, more
  *  it): its status and text, read only to FAL_ANSWER_MAX_BYTES (`over` past that). A redirect is an error, never followed
  *  with the key. `body` is JSON text already written (falJob writes a submit's before its hold), sent as it is.
  *  `readsAgain`: a job's result read on the gateway, which says what this server would read again (FAL_READS_AGAIN_HEADER). */
-async function ask(deps: FalJobDeps, key: string, method: "GET" | "POST", url: string, body?: string, ms = FAL_REQUEST_MS, readsAgain = false): Promise<{ status: number; text: string; over?: true; callId?: string; cost?: number; billableUnits: number | null; unitsSaid?: true; wholeUnits?: number; retryAfterS?: number; countUpTo?: typeof FAL_COUNT_AT_HOLD | number; costsNow?: number; capRefused?: true }> {
+async function ask(deps: Pick<FalJobDeps, "route" | "fetch" | "signal" | "now">, key: string, method: "GET" | "POST", url: string, body?: string, ms = FAL_REQUEST_MS, readsAgain = false): Promise<{ status: number; text: string; over?: true; callId?: string; cost?: number; billableUnits: number | null; unitsSaid?: true; wholeUnits?: number; retryAfterS?: number; countUpTo?: typeof FAL_COUNT_AT_HOLD | number; costsNow?: number; capRefused?: true }> {
   const signal = AbortSignal.any([AbortSignal.timeout(ms), ...(deps.signal ? [deps.signal] : [])]);
   const response = await (deps.fetch ?? fetch)(url, {
     method,
@@ -701,16 +701,12 @@ export const forgetGatewayPrices = (): void => {
   priceReads.clear();
 };
 
-/** A job's price at fal's list price for `input` (fal-price.ts falMeter, as the MCP route prices a fal job), its unit
- *  price read from fal's pricing API: direct, on the server's own fal key; on the gateway, through its pricing route
- *  (FAL_PRICING_PATH, fal's API's answer) on the run's own model key, kept PRICE_TTL_MS. Its units are read from the input
- *  (and the length of its input media, read through the job's download guard, where fal bills by that). A missing
- *  price leaves the caller to try the model's default size, a bound where enabled, then unpriced admission. */
-async function liveQuote(deps: FalJobDeps, key: string, model: string, input: Record<string, unknown>, estimate = false): Promise<{ holdUsd: number; basis: string; estimateOnly: boolean; estimatedLength?: EstimatedLimits; unitUsd?: number; quotedUnits?: number; listedUsd?: number; listedUnit?: string } | { why: string; gap?: FalUnpriced; unitUsd?: number }> {
-  const signal = AbortSignal.any([AbortSignal.timeout(FAL_REQUEST_MS), ...(deps.signal ? [deps.signal] : [])]);
+/** One reader for the built-in tool and the MCP meter. A gateway's kept prices, in-flight reads and
+ *  Retry-After windows are shared across both routes. */
+export function falPriceReader(deps: Pick<FalJobDeps, "base" | "route" | "fetch" | "now" | "signal" | "wait">, key: string, signal: AbortSignal) {
   const gateway = deps.route !== "direct";
   const now = deps.now ?? Date.now;
-  const answered = (price: { unitPrice: number; unit: string }) => ({ structuredContent: { prices: [{ endpoint_id: model, unit_price: price.unitPrice, unit: price.unit, currency: "USD" }] } });
+  const answered = (model: string, price: { unitPrice: number; unit: string }) => ({ structuredContent: { prices: [{ endpoint_id: model, unit_price: price.unitPrice, unit: price.unit, currency: "USD" }] } });
   // The meter's get_pricing, answered by fal's pricing API (through the gateway, or fal's own): the same body fal's MCP
   // server answers it with. None (an error, a lost or unreadable answer) is no price, asked once more by the meter and
   // never kept; a 429 is the exception (priceLimits): waited out once where short, else kept for its Retry-After.
@@ -720,7 +716,7 @@ async function liveQuote(deps: FalJobDeps, key: string, model: string, input: Re
     const endpoint = String(args.endpoint_id);
     const slot = `${gateway ? deps.base : "direct"} ${endpoint}`;
     const kept = gateway ? gatewayPrices.get(`${deps.base} ${endpoint}`) : undefined;
-    if (kept && now() - kept.at < PRICE_TTL_MS) return answered(kept);
+    if (kept && now() - kept.at < PRICE_TTL_MS) return answered(endpoint, kept);
     const until = priceLimits.get(slot);
     if (until !== undefined && now() < until) return limited(Math.ceil((until - now()) / 1000));
     if (until !== undefined) priceLimits.delete(slot);
@@ -780,6 +776,18 @@ async function liveQuote(deps: FalJobDeps, key: string, model: string, input: Re
       return undefined;
     }
   };
+  return pricing;
+}
+
+/** A job's price at fal's list price for `input` (fal-price.ts falMeter, as the MCP route prices a fal job), its unit
+ *  price read from fal's pricing API: direct, on the server's own fal key; on the gateway, through its pricing route
+ *  (FAL_PRICING_PATH, fal's API's answer) on the run's own model key, kept PRICE_TTL_MS. Its units are read from the input
+ *  (and the length of its input media, read through the job's download guard, where fal bills by that). A missing
+ *  price leaves the caller to try the model's default size, a bound where enabled, then unpriced admission. */
+async function liveQuote(deps: FalJobDeps, key: string, model: string, input: Record<string, unknown>, estimate = false): Promise<{ holdUsd: number; basis: string; estimateOnly: boolean; estimatedLength?: EstimatedLimits; unitUsd?: number; quotedUnits?: number; listedUsd?: number; listedUnit?: string } | { why: string; gap?: FalUnpriced; unitUsd?: number }> {
+  const signal = AbortSignal.any([AbortSignal.timeout(FAL_REQUEST_MS), ...(deps.signal ? [deps.signal] : [])]);
+  const gateway = deps.route !== "direct";
+  const pricing = falPriceReader(deps, key, signal);
   // A job fal bills by the length of its input media (a voice, a clip) has that media read first, through the same public
   // guard and save slots its outputs are fetched with (publicMedia, as the MCP route reads it). Only media on fal's own
   // storage is priced, at the length it plays (onlyFalMedia): a file elsewhere could be read short and fetched long by

@@ -38,8 +38,9 @@ import { until } from "./until.js";
 import { dispatchMcp, type McpApproval, type McpTools } from "./mcp-admission.js";
 import { flushToolOutcomes } from "./tool-admission.js";
 import { type FalProjection, sendFalBatch } from "./fal-batch.js";
+import { falPriceReader } from "./fal-gateway.js";
 import type { FalBatchItem } from "./fal-price.js";
-import { estimatedEntryCost, type EstimatedLimits, pricedEntryCost, refusedOnInput, reportedJobCost, falAdmission, falReplyBody, falReceiptEndpoints, FAL_FRACTION_ENDPOINT, falFractionSaid, type FalFractionKept, type FalMeterName, type FalUnpriced, logEstimateKept, logFalFractionKept, logUnpricedFal, logUnpricedFalEnd, type MediaReader, type MediaUploader, meterFor, meterNamed, receiptRates } from "./fal-price.js";
+import { falFailed, gatewayEstimateCost, estimatedEntryCost, type EstimatedLimits, pricedEntryCost, reportedJobCost, falAdmission, falReplyBody, falReceiptEndpoints, FAL_FRACTION_ENDPOINT, falFractionSaid, type FalFractionKept, type FalMeterName, type FalUnpriced, logEstimateKept, logFalFractionKept, logUnpricedFal, logUnpricedFalEnd, type MediaReader, type MediaUploader, meterFor, meterNamed, receiptRates } from "./fal-price.js";
 import type { FalLengthRules } from "./fal-length-rule.js";
 import { filedAnswer } from "./filed-answer.js";
 import { type ErrorFacts, type FileSetting, filedSummary, retryAfterHeader, UNREADABLE, unfiledSummary } from "./filed-tool.js";
@@ -96,6 +97,8 @@ export interface McpServerSource {
  *  (none: no reply came back). Null: unknown. */
 export type McpQuote = {
   batch?: readonly FalBatchItem[];
+  /** A single job priced by the model gateway after the MCP server gave no price. */
+  gatewayPrice?: true;
   holdUsd: number;
   basis: string;
   unpriceable?: string;
@@ -113,7 +116,7 @@ export type McpQuote = {
    *  quote alone): the evidence a receipt keeps of the quote it was charged at. */
   listedUsd?: number;
   listedUnit?: string;
-  /** Holds based on estimated settings. A final charge still needs a report. */
+  /** Holds that require a report, including gateway estimates. */
   estimates?: number;
   /** Jobs held at a length no one read (an unread audio, a video's length, or one the model picks): each is charged its
    *  hold, its estimate, lowered to a cost reported, a length stated (one the model picked), or units fal billed priced
@@ -412,6 +415,8 @@ const isJson = (text: string): boolean => {
 const unreadableFile = (server: string, tool: string): string => `${mcpToolName(server, tool)} can't be called: its file setting in the agent's tool settings does not read, so no call is let through until the owner sets it again or removes it (Settings → Tools). Nothing was sent.`;
 
 export interface McpGatewayOptions {
+  /** The runner's own model gateway and the run's current key for it. */
+  modelGateway?: { readonly base: string; key(): string | undefined };
   falEvidence?: FalEvidence;
   /** Absent on legacy runs. A pinned run lacking the adapter stays closed. */
   readonly mcpTools?: McpTools | null | (() => Promise<McpTools | null>);
@@ -553,8 +558,19 @@ export function mcpGateway(options: McpGatewayOptions): McpGateway {
   const clients = new Map<string, { query: string; upstream: Promise<Upstream> }>();
   const pins = new Map(Object.entries(options.pin));
   const receiptEndpoints = falReceiptEndpoints();
-  const meters = new Map([...pins].map(([server, pinned]) => [server, meterFor(pinned, { media: options.media, upload: options.upload, now: options.now, run: options.run, ...(options.falLengths ? { lengths: options.falLengths } : {}), ...(options.falVerifiedUnits ? { verifiedUnits: options.falVerifiedUnits } : {}) })] as const));
   const credentials: Pick<Map<string, McpCredentials[string]>, "get"> = { get: (server) => (Object.hasOwn(options.credentials, server) ? options.credentials[server] : undefined) };
+  const meters = new Map([...pins].map(([server, pinned]) => [server, meterFor(pinned, {
+    media: options.media, upload: options.upload, now: options.now, run: options.run,
+    lengths: options.falLengths, verifiedUnits: options.falVerifiedUnits,
+    gatewayPrice: async (endpoint, signal) => {
+      const gateway = options.modelGateway;
+      if (!gateway?.base || !credentials.get(server)?.gateway || signal.aborted) return;
+      const key = gateway.key();
+      if (!key) return;
+      const read = falPriceReader({ base: gateway.base, fetch: options.fetch, now: options.now, signal }, key, signal);
+      return read("get_pricing", { endpoint_id: endpoint });
+    },
+  })] as const));
   /** Each server's last HTTP status, which tells a refused credential from another failure: what a call reads that failed
    *  before it sent its own request (its connect). (An address refusal is never kept here: it is read from each call's
    *  own error, since calls to one server run at once.) */
@@ -1042,8 +1058,11 @@ export function mcpGateway(options: McpGatewayOptions): McpGateway {
    *  settled once every job has a charge (an answer that says it ended, or its hold at settleOpen). */
   const receiptKey = (server: string, id: string) => falReceiptKey(options.run, server, id);
   /** The receipt of the job `request` names, by its own quote. */
-  const receiptOf = (server: string, request: string, quote: Pick<McpQuote, "limits" | "unitUsd" | "units" | "listedUsd" | "listedUnit">): AwaitingCharge => ({
+  const receiptOf = (server: string, request: string, quote: Pick<McpQuote, "gatewayPrice" | "limits" | "unitUsd" | "units" | "listedUsd" | "listedUnit"> & { holdUsd: number | null }): AwaitingCharge => ({
     key: receiptKey(server, request), ...receiptRates(quote.limits, quote.unitUsd),
+    // Only a gateway price carries a count limit on an MCP receipt. A later claim can still
+    // recognize it even if the server now lists a price or the run no longer has a key.
+    ...(quote.gatewayPrice && quote.holdUsd !== null && { countUpToUsd: quote.holdUsd }),
     ...(!quote.limits && quote.units !== undefined && quote.listedUsd !== undefined && quote.listedUnit !== undefined
       ? { listedUsd: quote.listedUsd, listedUnit: quote.listedUnit, quotedUnits: quote.units } : {}),
   });
@@ -1097,8 +1116,8 @@ export function mcpGateway(options: McpGatewayOptions): McpGateway {
     for (const { requestId, entry } of ended) {
       const held = open.get(openKey(name, requestId));
       if (!held || held.step.settled) {
-        // A job refused on its input is read too: an estimated job's receipt lowers to $0 by it (estimatedEntryCost).
-        if ((entry.status === "completed" || refusedOnInput(entry)) && entry.submission_replayed !== true) {
+        // Any failure can lower a gateway quote. Other quotes keep their own refusal rules.
+        if ((entry.status === "completed" || falFailed(entry)) && entry.submission_replayed !== true) {
           // Fractional units are judged by the evidence the job's receipt kept. One with no such receipt stays at its
           // charge, and the gap is counted, once a job.
           const stated = entry.billable_units ?? (typeof entry.result === "object" && entry.result !== null ? (entry.result as Record<string, unknown>).billable_units : undefined);
@@ -1113,6 +1132,10 @@ export function mcpGateway(options: McpGatewayOptions): McpGateway {
           // them, or none. One with a ceiling is else a job charged at its price, lowered to what its own claim would have
           // booked. A report but an estimate's counts at most what its receipt lets it count (countUpToUsd).
           await paidLedger()?.amend?.(receiptKey(name, requestId), (unit, _receipt, ceiling, evidence, limits) => {
+            if (limits?.countUpToUsd !== undefined) {
+              if (falFailed(entry)) return 0;
+              if (limits.limitUsd !== undefined) return gatewayEstimateCost(entry, { ...limits, unitUsd: unit });
+            }
             if (limits?.limitUsd !== undefined || limits?.unitLimit !== undefined) return estimatedEntryCost(entry, unit, limits, (why) => logEstimateKept(options.run, "mcp", why));
             judged = ceiling !== undefined;
             const usd = ceiling !== undefined ? pricedEntryCost(entry, ceiling, evidence, countKept) : entry.status === "completed" ? reportedJobCost(entry, unit) : undefined;
@@ -1320,7 +1343,7 @@ export function mcpGateway(options: McpGatewayOptions): McpGateway {
       await readEndings();
       return "refused" in stepped ? said(stepped.refused, true) : stepped.result;
     }
-    // The meter reads its prices from the server itself: the run's credential, no record, no booking.
+    // The meter asks the server first, with the run's credential and no booking.
     const ask = async (asked: string, input: Record<string, unknown>) => {
       const outcome: { raw?: Record<string, unknown>; quiet: true } = { quiet: true };
       await forward(server, url, credentials.get(server)?.headers ?? {}, { name: asked, inputSchema: { type: "object" } }, input, signal, undefined, outcome);

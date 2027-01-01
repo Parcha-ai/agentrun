@@ -76,7 +76,7 @@ const reply = (args, { status = "completed", result, replayed = false } = {}) =>
  *  `settleRefusals`: how many of the first settles of each step the ledger refuses (a number or a function of the settle options), the later ones
  *  booked. `turnWriteFailures`: how many of the ledger's first writes of a settled step (its runner.turn) its store
  *  refuses, inside the run's own ledger, the later ones written. */
-async function setup(t, { gatewayOptions, server = "fal", booking, omitCallId, resultGuard, redact = keepText, store = memorySessionStore(), capUsd = 1, entry = { meter: "fal" }, runId, run, pricing, gate, media, upload, put, now = () => T0, url, worstFor, ledger = true, ends, settleRefusals = 0, turnWriteFailures = 0, verifiedUnits, stopped, waitStallMs, receiptAs = (receipt) => receipt } = {}) {
+async function setup(t, { gatewayOptions, priceGateway, gateway: onGateway, server = "fal", booking, omitCallId, resultGuard, redact = keepText, store = memorySessionStore(), capUsd = 1, entry = { meter: "fal" }, runId, run, pricing, gate, media, upload, put, now = () => T0, url, worstFor, ledger = true, ends, settleRefusals = 0, turnWriteFailures = 0, verifiedUnits, stopped, waitStallMs, receiptAs = (receipt) => receipt } = {}) {
   const fake = await startFakeMcp({ token: TOKEN, ...(gate ? { gate } : {}) });
   t.after(() => fake.close());
   const asked = { pricing: [], jobs: [], media: [], reads: [], uploads: [], puts: [] };
@@ -144,7 +144,7 @@ async function setup(t, { gatewayOptions, server = "fal", booking, omitCallId, r
     ...gatewayOptions,
     redact,
     pin: { [server]: { url: pinned, tools: ["run_model", "submit_job", "submit_jobs", "get_model_schema", "wait_for_jobs", "get_submission"].map((name) => ({ name, inputSchema: { type: "object" } })), ...entry } },
-    credentials: { [server]: { url: pinned, headers: { authorization: `Bearer ${TOKEN}` } } },
+    credentials: { [server]: { url: pinned, ...(onGateway && { gateway: true, at: fake.url }), headers: { authorization: `Bearer ${TOKEN}` } } },
     work: () => work,
     commit: () => async (change) => change({ appendEntry: async (_conversation, value) => void root.push(value) }),
     capped: capUsd !== null,
@@ -154,6 +154,7 @@ async function setup(t, { gatewayOptions, server = "fal", booking, omitCallId, r
     falLengths: worstFor ? { worstFor, ruleFor: async () => ({ why: "no rule" }) } : falLengthRules({ read: async (endpoint) => { if (!Object.hasOwn(OPENAPI, endpoint)) throw new Error("fal's OpenAPI answered 404"); return OPENAPI[endpoint]; } }),
     // A pin at fal's own address is sent to the fake.
     ...(url ? { fetch: (input, init) => fetch(String(input instanceof Request ? input.url : input).replace(url, fake.url), init) } : {}),
+    ...priceGateway?.(fake),
     media: async (at, _signal, read) => {
       asked.media.push(at);
       asked.reads.push(read ?? null);
@@ -3066,6 +3067,161 @@ const twoNano = { requests: [{ ...NANO_JOB, index: 0 }, { ...NANO_JOB, index: 1 
 const batchReply = (...ids) => asText({ status: "submitted", jobs: ids.map(([request_id, endpoint_id = NANO], index) => ({ index, endpoint_id, request_id, status: "submitted" })) });
 const chargesOf = async (run) => (await run.records()).filter((r) => r.kind === "runner.charge").map((r) => r.data.usd);
 const wait = (run) => run.call("wait_for_jobs", { request_ids: ["req-1"] });
+
+const editJob = { endpoint_id: "fal-ai/nano-banana-2/edit", input: { num_images: 2, resolution: "2K" } };
+const museJob = { endpoint_id: "meta/muse-video-2/image-to-video", input: { duration: 5 } };
+const seedJob = { endpoint_id: "bytedance/seedance-2.5/image-to-video", input: { duration: 10, resolution: "720p" } };
+
+async function gatewayMeter(t, { gateway = true, key = true, rate, unit, status = 200, ...options } = {}) {
+  const own = "example-model-key";
+  const reads = [];
+  const leaked = [];
+  const run = await setup(t, {
+    runId: "jobs", capUsd: 10, gateway,
+    pricing: () => ({ isError: true, content: [{ type: "text", text: "pricing unavailable" }] }),
+    ...options,
+    priceGateway: (fake) => {
+      const base = new URL(fake.url).origin;
+      return {
+        modelGateway: { base, key: () => key ? own : undefined },
+        falLengths: { ruleFor: async () => ({ rule: { field: "duration", type: "integer" } }) },
+        fetch: async (input, init) => {
+          const url = new URL(input instanceof Request ? input.url : input);
+          const headers = new Headers(init.headers);
+          if (url.origin === base && url.pathname === "/fal-pricing") {
+            const endpoint_id = url.searchParams.get("endpoint_id");
+            reads.push({ endpoint_id, method: init.method, redirect: init.redirect, own: headers.get("authorization") === `Bearer ${own}` });
+            if (status !== 200) return Response.json({ detail: own }, { status });
+            const [price, measure] = endpoint_id === editJob.endpoint_id ? [0.08, "images"]
+              : endpoint_id === seedJob.endpoint_id ? [0.0214, "1000 tokens"] : [0.08, "seconds"];
+            return Response.json({ prices: [{ endpoint_id, currency: "USD", unit_price: rate ?? price, unit: unit ?? measure }], detail: own });
+          }
+          if (JSON.stringify([url.href, [...headers], init.body]).includes(own)) leaked.push(url.pathname);
+          return fetch(input, init);
+        },
+      };
+    },
+  });
+  t.after(() => assert.deepEqual(leaked, []));
+  return { ...run, reads, own };
+}
+
+for (const [job, usd] of [[editJob, 0.24], [museJob, 0.4], [{ ...museJob, endpoint_id: "meta/muse-video-2/reference-to-video" }, 0.4]]) {
+  test(`gateway price after get_pricing fails for ${job.endpoint_id}`, async t => {
+    const run = await gatewayMeter(t);
+    for (let i = 0; i < 2; i++) {
+      const result = await run.call("run_model", job);
+      assert.equal(result.isError, undefined, textOf(result));
+      assert.equal(JSON.stringify(result).includes(run.own), false);
+      assert.equal(run.admits.at(-1).holdUsd, usd);
+    }
+    assert.deepEqual(await run.turns(), [usd, usd]);
+    near(run.capSpent(), usd * 2);
+    assert.deepEqual(run.reads, [{ endpoint_id: job.endpoint_id, method: "GET", redirect: "error", own: true }]);
+    const primary = await gatewayMeter(t, { pricing: ({ endpoint_id }) => asText({ prices: [
+      { endpoint_id, unit_price: 0.08, unit: job === editJob ? "images" : "seconds", currency: "USD" },
+    ] }) });
+    await primary.call("run_model", job);
+    assert.deepEqual(primary.reads, []);
+    assert.equal(primary.admits[0].holdUsd, usd);
+    assert.deepEqual(await primary.turns(), [usd]);
+  });
+}
+
+for (const [what, job, options, count] of [
+  ["happy-wan", { ...museJob, endpoint_id: "alibaba/happy-wan/image-to-video" }, {}, 0],
+  ["unknown sibling", { ...museJob, endpoint_id: museJob.endpoint_id + "/fast" }, {}, 0],
+  ["other server", editJob, { gateway: false }, 0],
+  ["missing key", editJob, { key: false }, 0],
+  ["different Muse rate", museJob, { rate: 0.09 }, 1],
+  ["different Muse unit", museJob, { unit: "images" }, 1],
+  ["missing duration", { ...museJob, input: {} }, {}, 1],
+  ["unknown count", { ...editJob, input: { limit_generations: false } }, {}, 1],
+  ["video input", { ...seedJob, input: { video_urls: ["https://media.example/clip.mp4"] } }, {}, 1],
+]) test(`gateway price leaves ${what} unpriced`, async t => {
+  const run = await gatewayMeter(t, options);
+  await sentUnpriced(run, "run_model", job, what);
+  assert.equal(run.reads.length, count);
+});
+
+test("gateway price asks once on error and keeps a 429 across jobs", async t => {
+  for (const status of [503, 429]) {
+    const run = await gatewayMeter(t, { status });
+    for (let i = 0; i < 2; i++) {
+      const answer = await run.call("run_model", editJob);
+      assert.equal(JSON.stringify([answer, run.admits]).includes(run.own), false);
+    }
+    assert.equal(run.reads.length, status === 429 ? 1 : 2);
+    assert.deepEqual(await run.turns(), [null, null]);
+  }
+});
+
+test("gateway price refuses an unaffordable bound before sending the job", async t => {
+  const run = await gatewayMeter(t, { capUsd: 4 });
+  await run.call("run_model", seedJob);
+  assert.equal(run.admits[0].holdUsd, 6.0669);
+  assert.deepEqual(run.asked.jobs, []);
+  assert.deepEqual(await run.turns(), []);
+});
+
+test("gateway price leaves the omitted price in place", async t => {
+  const run = await gatewayMeter(t);
+  await run.call("run_model", { endpoint_id: "fal-ai/vidu/image-to-video", input: {} });
+  assert.deepEqual(run.reads, []);
+  assert.deepEqual(await run.turns(), [0.2]);
+});
+
+for (const [what, extra, usd] of [
+  ["units", { billable_units: 100 }, 2.14],
+  ["cost", { result: { usage: { cost: 1.25 } } }, 1.25],
+  ["cost over the hold", { result: { usage: { cost: 9 } } }, 6.0669],
+  ["units over the bound", { billable_units: 300 }, null],
+  ["no report", {}, null],
+  ["failure", failedEntry("req-1"), 0],
+]) test(`gateway price holds Seedance at its bound and settles from ${what}`, async t => {
+  const entry = { ...seedanceEntry(seedJob.endpoint_id, "req-1"), ...extra, endpoint_id: seedJob.endpoint_id };
+  const run = await gatewayMeter(t, { run: () => asText(entry) });
+  await run.call("run_model", seedJob);
+  assert.equal(run.admits[0].holdUsd, 6.0669);
+  assert.deepEqual(await run.turns(), [usd]);
+  if (usd !== null) near(run.capSpent(), usd);
+  if (what === "no report") near(run.capSpent(), 0);
+});
+
+test("gateway price books only the exact job after a lost reply", async t => {
+  const run = await gatewayMeter(t, { gate: (_, message) => message?.params?.name === "run_model" ? { status: 502, body: {} } : undefined });
+  for (const job of [editJob, seedJob]) await run.call("run_model", job);
+  assert.deepEqual(await run.turns(), [0.24, null]);
+});
+
+for (const [job, ending, usd] of [
+  [editJob, contentPolicyEntry("req-1"), 0],
+  [seedJob, failedEntry("req-1"), 0],
+  [seedJob, { status: "completed", billable_units: 100 }, 2.14],
+]) test(`gateway price settles ${job.endpoint_id} at $${usd} once across claims`, async t => {
+  const entry = { ...ending, request_id: "req-1", endpoint_id: job.endpoint_id };
+  const first = await gatewayMeter(t, { run: () => submittedReply("req-1", job.endpoint_id) });
+  await first.call("submit_job", job);
+  const next = await reclaim(t, first, () => waitedReply(entry));
+  assert.deepEqual(await next.turns(), [job === editJob ? 0.24 : null]);
+  await wait(next);
+  await wait(next);
+  assert.deepEqual(await chargesOf(next), [usd]);
+  near(next.capSpent(), usd);
+  const immediate = await gatewayMeter(t, { run: () => asText(entry) });
+  await immediate.call("run_model", job);
+  assert.deepEqual(await immediate.turns(), [usd]);
+});
+
+test("gateway price keeps a mixed batch's holds and charges separate", async t => {
+  const run = await gatewayMeter(t, { run: () => asText({ jobs: [
+    { index: 1, status: "completed" }, { index: 0, status: "completed" },
+  ] }) });
+  await run.call("submit_jobs", { requests: [editJob, unknownJob] });
+  assert.deepEqual(run.admits.map(row => row.holdUsd), [3.24, 0.24, 3]);
+  assert.deepEqual(await run.turns(), [0.24, null]);
+  assert.deepEqual(run.reads.map(row => row.endpoint_id), [editJob.endpoint_id]);
+});
 
 for (const [said, entry, usd] of LATE) {
   test(`a priced job answered on its own claim with ${said}: the figure a later claim is held to`, async (t) => {
