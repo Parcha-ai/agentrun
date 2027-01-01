@@ -457,7 +457,7 @@ test('Could offer reports a failed read alongside a changed table price', async 
     batches.push(ids);
     return batches.length === 1 ? json({ prices: ids.map(samplePrice) }) : json({}, 503);
   });
-  assert.deepEqual(batches[0], TABLE.endpoints.map((entry) => entry.endpoint));
+  assert.deepEqual(batches[0], ['fal-ai/veo3.1', 'fal-ai/veo3.1/fast', 'fal-ai/ace-step']);
   assert.deepEqual(batches.slice(1), Array(4).fill(['fal-ai/flux/schnell', 'fal-ai/flux-3/pro', 'fal-ai/flux-3/old', 'fal-ai/veo3.1/ultra', 'ideogram/v4']));
   assert.equal(result.failed, true);
   assert.match(result.text, /## Price shape[^#]*\$0.2 a unit, its tiers decided against \$0.4/);
@@ -491,7 +491,7 @@ test('table and offer requests share 25 minutes including retries', async () => 
 
 test('offer counts and fresh model length rules use the second price read', async () => {
   const offer = ['image', 'video', 'other', 'missing', 'unknown'].map((name) => ({ id: `fal-ai/${name}` }));
-  const diff = { offer, fresh: ['fal-ai/video', 'fal-ai/family/new', 'fal-ai/missing'] };
+  const diff = { retired: [], offer, fresh: ['fal-ai/video', 'fal-ai/family/new', 'fal-ai/missing'] };
   const documents = [];
   const checks = await pricingChecks(TABLE, diff, 'k', {
     priceIn, derivesLength: () => true, falRateDecided: () => true,
@@ -514,4 +514,51 @@ test('offer counts and fresh model length rules use the second price read', asyn
   assert.deepEqual(documents, ['fal-ai/video', 'fal-ai/family/new']);
   assert.deepEqual(checks.lengths, { perSecond: 1, derived: 1, refused: 0, unread: 0, freshDerived: 2 });
   assert.deepEqual(checks.diff.fresh, ['fal-ai/missing']);
+});
+
+test('table batches exclude only endpoints missing from a complete catalog', async () => {
+  const endpoints = Array.from({ length: 101 }, (_, i) => ({ endpoint: `fal-ai/m${i}`, units: ['seconds'], base: 0.2 }));
+  const table = { ...TABLE, endpoints };
+  const ids = endpoints.map((entry) => entry.endpoint);
+  const listed = ids.slice(1, 100);
+  const models = listed.map((id) => ({ id }));
+  models[0].retires_at = day(-1);
+  const diff = diffTable(table, models, NOW);
+  const batches = [];
+  const fetch = async (url) => {
+    const batch = new URL(url).searchParams.getAll('endpoint_id');
+    batches.push(batch);
+    return json({ prices: batch.map(samplePrice) });
+  };
+  const readers = { priceIn, readFalOpenApi: () => async () => assert.fail('no offers') };
+  const checks = await pricingChecks(table, diff, 'k', readers, { ...clock(), fetch });
+  assert.deepEqual(batches, [listed.slice(0, 50), listed.slice(50)]);
+  const { text, failed } = report({ table, readAt: day(0), ...checks });
+  assert.equal(failed, false);
+  assert.match(text, /### Retired[^#]*`fal-ai\/m0`[^#]*`fal-ai\/m100`/);
+  const shape = text.split('## Price shape')[1].split('##')[0];
+  assert.match(shape, /2 endpoints.*catalog no longer lists/);
+  assert.match(shape, /99 .*endpoints.*priced/);
+  assert.doesNotMatch(shape, /101 endpoints|fal-ai\/m/);
+
+  batches.length = 0;
+  const fallback = await pricingChecks(table, undefined, 'k', readers, { ...clock(), fetch });
+  assert.deepEqual(batches, [ids.slice(0, 50), ids.slice(50, 100), ids.slice(100)]);
+  assert.match(report({ table, catalogFailed: 'unavailable', ...fallback }).text, /Each of the table's 101 endpoints/);
+});
+
+test('a failure starting the length read preserves the table result and fails the report', async () => {
+  const diff = diffTable(TABLE, MODELS, NOW);
+  const checks = await pricingChecks(TABLE, diff, 'k', {
+    priceIn, derivesLength: () => true, falRateDecided: () => true,
+    readFalOpenApi: () => { throw new Error('length reader unavailable'); },
+  }, {
+    ...clock(),
+    fetch: async (url) => json({ prices: new URL(url).searchParams.getAll('endpoint_id').map(samplePrice) }),
+  });
+  const result = report({ table: TABLE, readAt: day(0), ...checks });
+  assert.equal(result.failed, true);
+  assert.match(result.text, /## Price shape[^#]*\$0.2 a unit, its tiers decided against \$0.4/);
+  assert.match(result.text, /## Could offer[^#]*length reader unavailable/);
+  assert.deepEqual(checks.diff.fresh, diff.fresh);
 });

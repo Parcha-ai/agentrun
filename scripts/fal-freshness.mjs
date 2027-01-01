@@ -7,7 +7,8 @@
 // - undecided: an endpoint fal's catalog lists in a family fal bills by its settings, where the table decides some of the
 //   family's endpoints and not this one, so a job on it is refused under a cap until its rate is decided;
 // - new on fal: the image, video and audio models fal's catalog dates in the last NEW_DAYS days;
-// - price shape, with FAL_KEY in the environment: each named endpoint whose unit or base rate on fal's pricing API is not
+// - price shape, with FAL_KEY in the environment: skip endpoints missing from a complete catalog. List each other
+//   named endpoint whose unit or base rate on fal's pricing API is not
 //   the one the table decided, or that has no price there;
 // - token rates: each token-billed endpoint whose public model page no longer states the per-token rates the table
 //   decided (fal's pricing API states such a model in "units" at $1).
@@ -353,38 +354,41 @@ export function withLengths(diff, perSecond, readings) {
 export async function pricingChecks(table, diff, falKey, { priceIn, derivesLength, falRateDecided, readFalOpenApi, falLengthRuleOf }, options = {}) {
   if (!falKey) return { diff };
   const deadline = (options.now ?? Date.now)() + (options.deadlineMs ?? READ_DEADLINE_MS);
+  // A retirement date alone does not mean the endpoint is gone. Without a catalog, check the whole table.
+  const gone = new Set(diff?.retired.filter((entry) => entry.gone).map((entry) => entry.endpoint));
+  const endpoints = table.endpoints.filter((entry) => !gone.has(entry.endpoint));
   let shape;
   try {
     const unpriced = new Set();
-    const prices = await readPrices(table.endpoints.map((entry) => entry.endpoint), falKey, priceIn, { ...options, deadline, unpriced });
-    shape = priceShape(table, prices, unpriced);
+    const prices = await readPrices(endpoints.map((entry) => entry.endpoint), falKey, priceIn, { ...options, deadline, unpriced });
+    shape = priceShape({ endpoints }, prices, unpriced);
   } catch (error) {
     shape = { failed: error.message };
   }
-  if (!diff) return { diff, shape };
+  const result = { diff, shape, omitted: gone.size };
+  if (!diff) return result;
 
   const ids = [...new Set([...diff.offer.map((model) => model.id), ...diff.fresh])];
   const unpriced = new Set();
-  let prices;
   try {
-    prices = await readPrices(ids, falKey, priceIn, { ...options, deadline, unpriced });
+    const prices = await readPrices(ids, falKey, priceIn, { ...options, deadline, unpriced });
+    const priced = pricedOffers(diff.offer, prices, table.countedBefore);
+    const unpricedOffers = diff.offer.filter((model) => unpriced.has(model.id)).length;
+    const uncounted = uncountedOffers(diff.offer, prices, table.countedBefore);
+    const noPrice = noPriceOffers(diff.offer, prices, unpriced);
+    // Read each eligible per-second model's OpenAPI once, including fresh models outside the offers.
+    const perSecondOf = (list) => list.filter((id) => prices.get(id)?.unit === 'seconds' && derivesLength(id, 'seconds') && falRateDecided(id));
+    const perSecond = perSecondOf(diff.offer.map((model) => model.id));
+    const readings = await lengthRules([...new Set([...perSecond, ...perSecondOf(diff.fresh)])], { read: readFalOpenApi(), ruleOf: falLengthRuleOf });
+    return { ...result, priced, unpricedOffers, uncounted, noPrice, ...withLengths(diff, perSecond, readings) };
   } catch (error) {
-    return { diff, shape, offersFailed: error.message };
+    return { ...result, offersFailed: error.message };
   }
-  const priced = pricedOffers(diff.offer, prices, table.countedBefore);
-  const unpricedOffers = diff.offer.filter((model) => unpriced.has(model.id)).length;
-  const uncounted = uncountedOffers(diff.offer, prices, table.countedBefore);
-  const noPrice = noPriceOffers(diff.offer, prices, unpriced);
-  // Read each eligible per-second model's OpenAPI once, including fresh models outside the offers.
-  const perSecondOf = (list) => list.filter((id) => prices.get(id)?.unit === 'seconds' && derivesLength(id, 'seconds') && falRateDecided(id));
-  const perSecond = perSecondOf(diff.offer.map((model) => model.id));
-  const readings = await lengthRules([...new Set([...perSecond, ...perSecondOf(diff.fresh)])], { read: readFalOpenApi(), ruleOf: falLengthRuleOf });
-  return { shape, priced, unpricedOffers, uncounted, noPrice, ...withLengths(diff, perSecond, readings) };
 }
 
 /** The report: `{ behind, failed, text, offerable }`. `catalogFailed`, why the catalog could not be read; `shape`, the
  *  price check's result (priceShape's list), `{ skipped }` or `{ failed }`; `priced`, pricedOffers where it ran. */
-export function report({ table, catalogFailed, diff, readAt, offersFailed, shape = { skipped: 'no FAL_KEY' }, priced, unpricedOffers, lengths, uncounted = [], noPrice = 0, tokens = [] }) {
+export function report({ table, catalogFailed, diff, readAt, offersFailed, omitted = 0, shape = { skipped: 'no FAL_KEY' }, priced, unpricedOffers, lengths, uncounted = [], noPrice = 0, tokens = [] }) {
   const lines = [];
   let behind = false, failed = false;
   lines.push('## fal\'s catalog');
@@ -416,10 +420,14 @@ export function report({ table, catalogFailed, diff, readAt, offersFailed, shape
     if (lengths?.freshDerived) lines.push(`${lengths.freshDerived} more, priced per second, are not listed: fal's OpenAPI gives each a length rule serve prices it by.`);
   }
   lines.push('', '## Price shape (fal\'s pricing API)');
+  if (omitted) lines.push(`No price was requested for ${omitted} ${omitted === 1 ? 'endpoint' : 'endpoints'} because the catalog no longer lists ${omitted === 1 ? 'it' : 'them'}.`);
   if (shape.skipped) lines.push(`Skipped (${shape.skipped}).`);
   else if (shape.failed) { failed = true; lines.push(`The check failed (${shape.failed}).`); }
-  else if (!shape.length) lines.push(`Each of the table's ${table.endpoints.length} endpoints is priced in the unit, and at the base rate, the table decided.`);
-  else {
+  else if (!shape.length) {
+    const checked = table.endpoints.length - omitted;
+    const subject = checked === 1 ? "The checked endpoint" : omitted ? `Each of the ${checked} checked endpoints` : `Each of the table's ${checked} endpoints`;
+    if (checked) lines.push(`${subject} is priced in the unit, and at the base rate, the table decided.`);
+  } else {
     behind = true;
     for (const one of shape) lines.push(one.unpriced ? `- \`${one.endpoint}\`: unpriced: fal's pricing API does not know it (404 for it alone).` : one.missing ? `- \`${one.endpoint}\`: fal's pricing API answers no price serve can hold a job at (none in USD, or $0).` : `- \`${one.endpoint}\`: ${one.changes.join('; ')}.`);
   }
