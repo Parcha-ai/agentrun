@@ -1,6 +1,7 @@
 import { type TeamBounds, TEAM_USUAL } from "./env-switch.js";
 import { createHash } from "node:crypto";
 import type { Mounts } from "./workspace/run-places.js";
+import { openToOutsiders } from "./workspace/outsiders.js";
 import { deviceKindsOf } from "./device-answers.js";
 import { forOneFolder, LIVE, type Offer, stays } from "./device-kinds/index.js";
 import { namesPaired } from "./workspace/attached-computers.js";
@@ -77,7 +78,7 @@ import { refuseRunKeyWaitWhileEarlierRunner, type BesideRunner, PRESENCE_RENEW_M
 import { type RunLaunchInput, RevisionMoved, PaneLimit, PaneLive, PaneStopping, FINAL_STATES, AgentDeleting, AgentPurged, AgentArchived, AnswerTaken, CapFenced, RunKeyNeeded, lastMessageId as newestMessageId, CommandRaced, ExternalBodyConflict, ExternalWorkspaceConflict, FiringMoved, type LaunchSealed, type MessageFiring, type NewRevision, type RevisionRow, RunFinal, type RunOrigin, type Relaunch, type RunRow, type Store, StoreConstraint, StoreLaunchMissing } from "./store/index.js";
 import { canonical } from "./store/agent-body.js";
 import type { CommandReceipt } from "./store/mutation-receipt.js";
-import type { FiringStart } from "./store/store.js";
+import type { FiringStart, TriggerRow } from "./store/store.js";
 import { sourceSyncOf } from "./source-sync/types.js";
 import { toolingOf } from "./tools.js";
 import { defaultTools, runRevision, runTools } from "./default-tools.js";
@@ -998,7 +999,7 @@ export interface StartDeps {
   readonly subagentsOffered?: (harness: string) => boolean;
   /** The one file system: `gives`, what a run started here is given of it (env-switch.ts oneFileSystemOn), written on its
    *  launch; `takes`, whether agent `agentId`'s runs can have it at all, asked for a worker's agent too. */
-  readonly oneFileSystem?: { readonly gives?: Mounts; takes(agentId: string): Promise<boolean> };
+  readonly oneFileSystem?: { readonly gives?: Mounts; takes(agentId: string): Promise<boolean>; triggers(agentId: string): Promise<readonly TriggerRow[]> };
   /** The server's team numbers (env-switch.ts teamBoundsFrom), written on the launch of a run whose agent leads a team. */
   readonly teamBounds?: TeamBounds;
   /** A new run id; defaults to a UUIDv7. */
@@ -2142,7 +2143,9 @@ export async function prepareLaunch(deps: StartDeps, entry: AgentEntry, body: Js
   // agent's workspace, which this server can't tell, so such a run keeps to its own folder. A synced project's run has
   // copies of its project beside its folder, which no computer is to be given.
   const folderGiven = oneFileSystem ?? deps.oneFileSystem?.gives;
-  const oneFolder = folderGiven && revision.kind === "agentic" && !native && !internal && !agentless && !mediaProgram && !existing && pane === undefined && !hostScope && !sourceSyncOf(revision.body) && (await deps.oneFileSystem?.takes(entry.agent.id)) ? folderGiven : undefined;
+  const asked = folderGiven && revision.kind === "agentic" && !native && !internal && !agentless && !mediaProgram && !existing && pane === undefined && !hostScope && !sourceSyncOf(revision.body) && (await deps.oneFileSystem?.takes(entry.agent.id)) ? folderGiven : undefined;
+  // The whole disk holds every agent's folder: a run somebody outside can reach has its agent's alone.
+  const oneFolder = asked === "workspace" && openToOutsiders({ ...(trigger ? { trigger } : {}), ...(hostScope ? { hostScope } : {}) }, await deps.oneFileSystem!.triggers(entry.agent.id)) ? "agent" : asked;
   // Where a person is, a contact, when they are free: where what the run writes may outlast it, for others to read, the
   // question says so first. On a computer that is a person's own, or that was there before the run, none is asked for, nor on its agent's one
   // folder, where the agent's other runs read what it is given. A run with no computer works in a folder of its own.

@@ -2851,6 +2851,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     subagentsOffered: (harness) => harnessSubagents(env, harness, factsOf(env, harness)),
     oneFileSystem: {
       ...(oneFileSystemOn(env) ? { gives: "agent" as const } : {}),
+      triggers: (agentId) => store.triggers.list(agentId),
       // Not where each run has a uid of its own and its folder is on this machine: the agent's folder is no slot's to
       // write. Nor where the folder may still hold the copies of a project it was synced with: only one that is not there does not.
       takes: async (agentId) => !(isolation === "uid" && !(await loadArchilSettings(store, env))) && (await lstat(sourceSnapshotsFolder(data, agentId)).then(() => false, (error: NodeJS.ErrnoException) => error.code === "ENOENT")),
