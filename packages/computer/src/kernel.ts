@@ -61,7 +61,7 @@ import {
 	vendorFailure,
 	withoutCreateLabel,
 } from "./browser.js";
-import { CreateRequests, endedWords, labelsDiffer, otherSpecWords } from "./create-requests.js";
+import { CreateRequests, endedWords, labelsDiffer, MadeBrowsers, otherSpecWords } from "./create-requests.js";
 import { httpsBase } from "./hosted/rest.js";
 import type { KindCapabilities } from "./kinds.js";
 import { RUN_LABEL } from "./labels.js";
@@ -186,11 +186,7 @@ export class KernelProvider implements ComputerProvider, BrowserComputerProvider
 	readonly #requests = new CreateRequests();
 	/** The request's name of each browser this provider made or found for a create, by id: its release ends the request. */
 	readonly #requestOf = new Map<string, string>();
-	/**
-	 * The browser each request's create answered, by the request's name, kept past its release: a request whose browser
-	 * ended on its own (its timeout, the vendor) is refused exists, as one released here is, never made again.
-	 */
-	readonly #madeFor = new Map<string, string>();
+	readonly #madeFor = new MadeBrowsers();
 
 	constructor({ apiKey, apiUrl, env = {}, fetch: fetcher, confirm = DEFAULT_CONFIRM, sleep = defaultSleep, cleanupMs = RECOVER_MS }: KernelProviderOptions) {
 		if (typeof apiKey !== "string" || apiKey === "") throw new Error("set options.apiKey to a Kernel API key: the provider reads no environment");

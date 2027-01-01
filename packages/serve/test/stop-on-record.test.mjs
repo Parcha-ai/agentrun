@@ -13,12 +13,13 @@ import { dueWake, hasWoken } from "./goes-on-support.mjs";
 import { quickClock } from "./trigger-support.mjs";
 import { launchBody } from "../dist/run-launch.js";
 import { HELD_FOR_CLIENTS, KINDS } from "../dist/runner/journal-kinds.js";
+import { LoopStop } from "../dist/runner/loop/loop-stop.js";
 import { Gate } from "../dist/runner/loop.js";
 import { runFolder } from "../dist/workspace/index.js";
 // Named so the Postgres job runs this file too (scripts/test-pg-files.mjs).
 import {} from "./store-target.mjs";
 import { scratch, wholeLines } from "./support.mjs";
-import { AS_CODEX, claude, heldIn, HELPED, lost, lostAt, modelFor, onRunners, onWrite, pause, settledOnce, storeOf, SUBJECTS, talking, TURN_OVER, until, wordsIn } from "./stop-after-message-support.mjs";
+import { AS_CODEX, claude, heldIn, HELPED, lost, lostAt, modelFor, onRunners, onWrite, pause, queuedPiTurn, settledOnce, storeOf, SUBJECTS, talking, TURN_OVER, until, wordsIn } from "./stop-after-message-support.mjs";
 
 /** The run's runner closes while the row of `words` is being written; the close ends once the row is in. Fulfilled as the row
  *  waits. */
@@ -586,3 +587,113 @@ for (const [name, subject] of Object.entries(HELPED)) for (const [when, sent] of
     assert.equal((await talk.texts("user_message")).filter((text) => text.includes("say 3")).length, 1, "on the timeline once");
   });
 }
+
+for (const [kind, name] of [
+  ["stop", "pi: a stop from the run's page ends a turn that a queued message began"],
+  ["cancel", "pi: a cancel ends a turn that a queued message began"],
+]) test(name, { timeout: 90_000 }, async (t) => {
+  const pi = await queuedPiTurn(t);
+  assert.equal((await pi.api(`/${kind}`)).status, kind === "stop" ? 200 : 202);
+  await until(async () => (await pi.row()).state === "stopped", `the ${kind} ends the run while the second answer is held`, 10_000);
+  const { submissions, entries, tasks } = await pi.journal();
+  assert.deepEqual(tasks.filter(({ kind }) => kind === "pi.generation").map(({ state }) => state.outcome.status), ["completed", "aborted"]);
+  assert.equal(entries.find(({ id }) => id === submissions[0].answer).model[0].content[0].text, "On say 1: done.");
+  const notes = entries.filter(({ kind, data }) => kind === "agentrun.computer_note" && data.answer !== undefined);
+  assert.deepEqual(notes.map(({ data }) => data.answer), kind === "stop" ? [submissions[1].entry] : []);
+  const requests = entries.filter(({ kind }) => kind === "runner.request").map(({ data }) => data);
+  assert.deepEqual(requests.map(({ turn }) => turn), [1, 2]);
+  assert.deepEqual(pi.asked(), ["say 1", "say 2"]);
+  assert.equal((await pi.row()).summary, kind === "stop" ? "stopped by a person" : "cancelled");
+  const commands = (await pi.server.store.commands(pi.id, 0)).filter((row) => row.kind === kind);
+  assert.deepEqual(commands.map(({ takenAt, refused }) => [takenAt !== null, refused]), [[true, null]]);
+  assert.deepEqual(submissions.map(({ status, reason }) => [status, reason]), [["done", undefined], ["unanswered", "aborted"]]);
+  assert.deepEqual(answers(entries), ["On say 1: done."]);
+  const spent = entries.filter(({ kind }) => kind === "runner.turn").map(({ data }) => data);
+  assert.deepEqual(spent.map(({ turn, rule }) => [turn, rule]), [[1, "answered"], [2, "stopped"]]);
+  assert.equal(spent[0].bookedUsd, 0.002);
+  // The model prices input at $1 and output at $10 per million. Only the stop allowance counts as output.
+  assert.ok(Math.abs(spent[1].bookedUsd - (requests[1].inputTokensMax + 1_024 * 10) / 1e6) < 1e-9);
+  const cost = (await pi.row()).costUsd;
+  assert.ok(Math.abs(cost - spent[0].bookedUsd - spent[1].bookedUsd) < 1e-9);
+  await pi.release();
+  await until(async () => (await pi.row()).runner === null, "the stopped run released");
+  assert.equal((await pi.row()).costUsd, cost);
+  assert.deepEqual(pi.asked(), ["say 1", "say 2"]);
+  const next = await pi.api("/messages", { content: "say 3" });
+  assert.equal(next.status, kind === "stop" ? 202 : 409);
+  const run = kind === "stop" ? pi.id : await pi.start("say 3");
+  await pi.done(run);
+  assert.deepEqual(pi.asked(), ["say 1", "say 2", "say 3"]);
+  if (kind === "stop") assert.equal(JSON.stringify(pi.last()).split(BEFORE_WORK).length - 1, 1);
+  assert.equal(answers((await pi.journal(run)).entries).at(-1), "On say 3: done.");
+  assert.deepEqual((await pi.journal()).entries.filter(({ kind, data }) => kind === "runner.turn" && data.turn <= 2).map(({ data }) => data), spent);
+});
+
+const answers = (entries) => entries.filter(({ kind, model }) => kind === "pi.assistant" && model[0].stopReason === "stop").map(({ model }) => model[0].content[0].text);
+
+test("pi: two messages in a row are each answered once", { timeout: 90_000 }, async (t) => {
+  const pi = await queuedPiTurn(t);
+  await pi.release();
+  await pi.done();
+  const { submissions, entries, tasks } = await pi.journal();
+  assert.deepEqual(tasks.filter(({ kind }) => kind === "pi.generation").map(({ state }) => state.outcome.status), ["completed", "completed"]);
+  assert.deepEqual(pi.asked(), ["say 1", "say 2"]);
+  assert.deepEqual(submissions.map(({ status }) => status), ["done", "done"]);
+  assert.deepEqual(answers(entries), ["On say 1: done.", "On say 2: done."]);
+});
+
+const stopAtIdle = async (t, pi) => {
+  const { move } = LoopStop.prototype;
+  t.mock.method(LoopStop.prototype, "move", function (event) {
+    move.call(this, event);
+    if (event.type === "stop" && event.reason.kind === "command") pi.letGo();
+  });
+  assert.equal((await pi.api("/stop")).status, 200);
+  await until(async () => (await pi.row()).state === "stopped", "the run stopped");
+};
+
+test("pi: a stop leaves a message queued behind a failed turn unanswered", { timeout: 90_000 }, async (t) => {
+  const pi = await queuedPiTurn(t, { failed: true });
+  assert.deepEqual((await pi.journal()).submissions.map(({ status, reason }) => [status, reason]), [["unanswered", "model_error"], ["queued", undefined]]);
+  await stopAtIdle(t, pi);
+  assert.equal((await pi.row()).summary, "stopped by a person");
+  assert.deepEqual(pi.asked(), ["say 1"]);
+  const view = (await pi.server.api("GET", `/runs/${pi.id}`)).body;
+  assert.deepEqual(view.refused_messages.map(({ message_id, reason }) => [message_id, reason]), [
+    [pi.queued, "the run was stopped before this message was taken, so it did not run: send it again"],
+  ]);
+  assert.deepEqual((await pi.journal()).submissions.map(({ status, reason }) => [status, reason]), [["unanswered", "model_error"], ["unanswered", "aborted"]]);
+  assert.equal((await pi.api("/messages", { content: "say 3" })).status, 202);
+  await pi.done();
+  assert.deepEqual(pi.asked(), ["say 1", "say 3"]);
+  assert.deepEqual(pi.last().filter(({ role }) => role !== "system").map(({ role, content }) => [role, content]), [
+    ["user", [{ type: "text", text: "say 1" }]],
+    ["user", [{ type: "text", text: "(The message above was stopped before any work on it began.)" }]],
+    ["user", [{ type: "text", text: "say 3" }]],
+  ]);
+});
+
+test("pi: a stop keeps an answer that is already given", { timeout: 90_000 }, async (t) => {
+  const pi = await queuedPiTurn(t, { idle: true });
+  await stopAtIdle(t, pi);
+  assert.deepEqual(pi.asked(), ["say 1"]);
+  assert.equal(pi.waits(), 1, "there was no turn to interrupt and settle");
+  const { entries, submissions } = await pi.journal();
+  assert.deepEqual(submissions.map(({ status }) => status), ["done"]);
+  assert.deepEqual(answers(entries), ["On say 1: done."]);
+  assert.equal((await pi.row()).costUsd, 0.002);
+});
+
+test("pi: a turn that a queued message began goes on under the next runner", { timeout: 90_000 }, async (t) => {
+  const pi = await queuedPiTurn(t);
+  await pi.server.closeRunner();
+  await pi.next();
+  await until(() => pi.asked().length === 3, "the second request under the next runner");
+  await pi.release();
+  await pi.done();
+  assert.deepEqual(pi.asked(), ["say 1", "say 2", "say 2"]);
+  const { submissions, entries } = await pi.journal();
+  assert.equal(entries.filter(({ kind, data }) => kind === KINDS.end && data.state === "stopped").length, 0);
+  assert.deepEqual(submissions.map(({ status }) => status), ["done", "done"]);
+  assert.deepEqual(answers(entries), ["On say 1: done.", "On say 2: done."]);
+});

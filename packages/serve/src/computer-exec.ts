@@ -49,7 +49,7 @@ const STARTS = new Set(["exec.run", "process.start"]);
 /** POST /computers/held/{id}/call's body, on a computer sized `env` (computers-held.ts sizeEnv): an exec.run or a
  *  process.start gets that env under its own params.env, which wins a name both set, as execRoute's command does. Any
  *  other method, no size, params not an object, or an env not an object goes as sent, the computer refusing what it
- *  refused before. */
+ *  refused before. The runner puts a computer's DISPLAY under a call's env by it too (runner/computer-channel.ts). */
 export function sizedCall(body: unknown, env: Readonly<Record<string, string>>): unknown {
   if (!Object.keys(env).length || !isObject(body) || !STARTS.has(String(body.method)) || !isObject(body.params)) return body;
   const own = body.params.env;

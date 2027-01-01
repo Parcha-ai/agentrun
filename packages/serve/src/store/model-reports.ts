@@ -8,11 +8,31 @@ import type { SqliteExecutor, StoreConnection, Tx } from "./sqlite/connection.js
 import { readableJson } from "./sqlite/run-launch.js";
 
 const hash = (text: string) => createHash("sha256").update(text).digest("hex");
-function range(runId: string) {
-  const prefix = "model-report." + hash(runId) + ".";
-  return [prefix, prefix + "g"] as const;
+const prefix = "model-report.";
+const digest = /^[0-9a-f]{64}$/;
+function reportKeysOf(runId: string, key: string, turn: number) {
+  const suffix = hash(JSON.stringify([key, turn]));
+  return [prefix + runId + "." + suffix, prefix + hash(runId) + "." + suffix] as const;
 }
-const keyOf = (runId: string, key: string, turn: number) => range(runId)[0] + hash(JSON.stringify([key, turn]));
+
+function reportRunId(key: string) {
+  const dot = key.lastIndexOf(".");
+  if (!key.startsWith(prefix) || dot <= prefix.length || !digest.test(key.slice(dot + 1))) return;
+  const id = key.slice(prefix.length, dot);
+  // A legacy digest cannot be traced to its run. Only a lookup with the run id can remove it.
+  if (!digest.test(id)) return id;
+}
+
+// The range alone also includes longer ids such as "run.abc". Require exactly one digest after the prefix.
+const inRange = "(key > ? AND key < ? AND length(key) = length(?) + 64)";
+const forEitherName = `${inRange} OR ${inRange}`;
+function ranges(runId: string) {
+  return [runId, hash(runId)].flatMap(id => {
+    const start = prefix + id + ".";
+    return [start, start + "g", start];
+  });
+}
+
 type Row = { key: string; entry: number; data: ModelReport };
 type Owner = Pick<Claim, "runId" | "epoch" | "runner">;
 export interface ModelReports {
@@ -76,7 +96,7 @@ async function admission(tx: Tx, { runId, epoch, runner }: Owner, session: strin
 
 export function modelReports(db: StoreConnection, now: () => number): ModelReports {
   const forRun = async (runId: string): Promise<Row[]> => {
-    const rows = await db.all<{ value: string }>("SELECT value FROM settings WHERE key > ? AND key < ?", ...range(runId));
+    const rows = await db.all<{ value: string }>(`SELECT value FROM settings WHERE ${forEitherName}`, ...ranges(runId));
     return rows.map(row => JSON.parse(row.value));
   };
   const keep = async (claim: Owner, session: string | number, given: ModelReport, log: (line: string) => void) => {
@@ -92,8 +112,10 @@ export function modelReports(db: StoreConnection, now: () => number): ModelRepor
       if (!await tx.get("SELECT 1 FROM runs WHERE id = ? AND purged_at IS NULL", runId)) return reject("missing");
       const admitted = await admission(tx, claim, session, data.turn);
       if (!admitted) return reject("unadmitted");
-      await tx.run("INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?) ON CONFLICT (key) DO NOTHING",
-        keyOf(runId, admitted.key, data.turn), JSON.stringify({ ...admitted, data }), now());
+      const [name, legacy] = reportKeysOf(runId, admitted.key, data.turn);
+      await tx.run(`INSERT INTO settings (key, value, updated_at) SELECT ?, ?, ?
+        WHERE NOT EXISTS (SELECT 1 FROM settings WHERE key = ?) ON CONFLICT (key) DO NOTHING`,
+        name, JSON.stringify({ ...admitted, data }), now(), legacy);
     }, { full: true });
   };
   return {
@@ -124,9 +146,9 @@ export function modelReports(db: StoreConnection, now: () => number): ModelRepor
             await tx.dialect.lockRow(tx, "runs", "id", runId, "update");
             if (gone?.aborted) return;
             const fence = claimFence(claim, storeNow(tx.dialect, now));
-            await tx.run(`DELETE FROM settings WHERE key = ? AND EXISTS
+            await tx.run(`DELETE FROM settings WHERE key IN (?, ?) AND EXISTS
               (SELECT 1 FROM runs WHERE ${fence.where} AND runner = ?)`,
-              keyOf(runId, key, turn), ...fence.params, claim.runner);
+              ...reportKeysOf(runId, key, turn), ...fence.params, claim.runner);
           }, { full: true });
         },
         above: () => log(`model_report_above_cut run=${runId}`),
@@ -136,5 +158,43 @@ export function modelReports(db: StoreConnection, now: () => number): ModelRepor
 }
 
 export async function dropModelReports(tx: Pick<SqliteExecutor, "run">, runId: string) {
-  await tx.run("DELETE FROM settings WHERE key > ? AND key < ?", ...range(runId));
+  await tx.run(`DELETE FROM settings WHERE ${forEitherName}`, ...ranges(runId));
+}
+
+/** Server open only. Read keys alone and recheck ownership under the same lock as keep. */
+export async function sweepModelReports(db: StoreConnection) {
+  try {
+    const rows = await db.all<{ key: string }>("SELECT key FROM settings WHERE key > ? AND key < ?", prefix, "model-report/");
+    const candidates = new Map<string, string[]>();
+    for (const { key } of rows) {
+      const id = reportRunId(key);
+      if (id === undefined) continue;
+      const keys = candidates.get(id);
+      if (keys) keys.push(key);
+      else candidates.set(id, [key]);
+    }
+
+    // Exclude live owners without taking their locks. Bound the number of SQL parameters per read.
+    const ids = [...candidates.keys()];
+    const batch = 500;
+    for (let i = 0; i < ids.length; i += batch) {
+      const page = ids.slice(i, i + batch);
+      const live = await db.all<{ id: string }>(
+        `SELECT id FROM runs WHERE purged_at IS NULL AND id IN (${page.map(() => "?").join(", ")})`, ...page);
+      for (const { id } of live) candidates.delete(id);
+    }
+
+    for (const [id, keys] of candidates) {
+      for (const key of keys) {
+        await db.transaction(async tx => {
+          await tx.dialect.lockRow(tx, "runs", "id", id, "update");
+          await tx.run(`DELETE FROM settings WHERE key = ? AND NOT EXISTS
+            (SELECT 1 FROM runs WHERE id = ? AND purged_at IS NULL)`, key, id);
+        });
+      }
+    }
+  } catch {
+    // Leave cleanup for the next server open. Database errors may include report contents.
+    console.warn("model_report_sweep_failed");
+  }
 }

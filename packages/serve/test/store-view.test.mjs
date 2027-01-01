@@ -128,6 +128,38 @@ test("a completed run whose last copy of its files did not land says so in folde
   assert.equal(view.error, null);
 });
 
+for (const lands of [false, true]) test(`a later turn's failed save ${lands ? "lands and reveals the original mount loss again" : "shows its own warning and time over an earlier mount loss"}`, async t => {
+  const { store } = await storeOn(t);
+  await agent(store);
+  const id = "run-1";
+  await store.runs.create({ id, agentId: "agent-1", revisionId: "rev-1" }, { body: { input: { message: "Write." }, title: "Write", place: { mode: "runner" } } });
+  const first = await store.claim(id, "runner-a", { leaseMs: 60_000 });
+  const loss = { code: "mount_lost", computer: "c1", words: "Files written since the last save may be missing.", at: T0 + 1_000 };
+  await writeRoot(store, first, [request("Write."), reply("Done."), { kind: "agentrun.folder_sync_failed", data: loss }, endEntry({ state: "ended" })]);
+  await store.runs.update(first, { state: "ended", outcome: "completed", endedAt: T0 + 2_000 });
+  const warning = async () => (await viewOverStore(store, id, deps)).folder_sync_failed;
+  const original = { reason: "computer_gone", message: loss.words, at: iso(loss.at) };
+  assert.deepEqual(await warning(), original);
+
+  const message = await store.runs.reopen(id, { kind: "steer", body: { text: "Write more." } });
+  const second = await store.claim(id, "runner-b", { leaseMs: 60_000 });
+  const journal = store.journal(second);
+  const failure = { code: "left_out", computer: "c2", words: "Two files were left out.", at: T0 + 4_000, left_out: 2 };
+  const entries = [request("Write more."), reply("Done again."), { kind: "agentrun.folder_sync_failed", data: failure }, endEntry({ state: "ended" })];
+  const writes = [];
+  for (const entry of entries) writes.push({ type: "entry", value: { id: await journal.mintId(), conversationId: ROOT, ...entry } });
+  await commitWrites(journal, writes, context);
+  await store.runs.update(second, { state: "ended", outcome: "completed", endedAt: T0 + 5_000 }, { take: [message.id] });
+  const later = { reason: "failed", message: failure.words, at: iso(failure.at), left_out: 2 };
+  assert.deepEqual(await warning(), later);
+  assert.deepEqual((await factsOverStore(store, id, deps)).folderSyncFailed, later);
+  if (lands) {
+    assert.equal(await store.runs.releaseNote(second, { computer: "c2", words: "Saved.", at: T0 + 6_000 }, false), true);
+    assert.deepEqual(await warning(), original);
+    assert.deepEqual((await factsOverStore(store, id, deps)).folderSyncFailed, original);
+  }
+});
+
 test("a run paused before its copy answered reads paused with no folder_sync_failed yet, and names the failure once the copy did not land", async (t) => {
   const { store } = await storeOn(t);
   await agent(store);
@@ -1126,6 +1158,36 @@ async function writeRoot(store, claim, entries) {
   }
   await commitWrites(journal, writes, context);
 }
+
+const { HOLD_TURN, KINDS } = await import("../dist/runner/journal-kinds.js");
+const { STALE_USAGE } = await import("../dist/runner/loop/turn-messages.js");
+const question = { kind: KINDS.personAsked, data: { callId: "question", inClaim: true, at: T0 + 2_000 } };
+const answered = { kind: KINDS.personAsked, data: { ...question.data, answered: true } };
+const capStop = { kind: KINDS.budget, data: budgetEntry(1).data };
+const lossEntry = { kind: "agentrun.folder_sync_failed", data: { code: "mount_lost", computer: "c1", words: "Files may be missing.", at: T0 + 1_000 } };
+for (const [name, sequence, later] of [
+  ["a reply to a question", [lossEntry, question, request("Yes."), answered, request("Also check the title.")], true],
+  ["a further message during the reply's turn", [question, request("Yes."), lossEntry, answered, request("Also check the title.")], false],
+  ["a message resuming a capped run", [lossEntry, capStop, request("Go on.")], true],
+  ["a raise alone", [lossEntry, capStop, { kind: KINDS.raise, data: { capUsd: 2, takes: [1] } }], false],
+  ["a message resuming a usage pause", [lossEntry, { kind: "agentrun.phase", data: { summary: STALE_USAGE } }, request("Go on.")], true],
+  ["an approval answer", [lossEntry, { kind: KINDS.ask, data: { callId: "call", tool: "bash", args: {} } }, { kind: KINDS.answer, data: { callId: "call", approved: true } }], false],
+  ["a held run looks back", [lossEntry, { kind: HOLD_TURN, data: { at: T0 + 2_000 } }, { kind: KINDS.jobEnd, data: { end: { state: "ended" }, endedAt: T0 + 3_000 } }, request("Review the work.")], false],
+]) test(`folder warning after ${name} belongs to the ${later ? "later turn" : "turn that lost the mount"}`, async t => {
+  const { store } = await storeOn(t);
+  await agent(store);
+  const id = "run-1";
+  await store.runs.create({ id, agentId: "agent-1", revisionId: "rev-1" }, { body: { input: { message: "Write." }, title: "Write", place: { mode: "runner" } } });
+  const claim = await store.claim(id, "runner-a", { leaseMs: 60_000 });
+  const failure = { code: "refused", computer: "c2", words: "Save failed.", at: T0 + 4_000 };
+  await writeRoot(store, claim, [request("Write."), ...sequence, { kind: "agentrun.folder_sync_failed", data: failure }, endEntry({ state: "ended" })]);
+  await store.runs.update(claim, { state: "ended", outcome: "completed", endedAt: T0 + 5_000 });
+  const warning = async () => (await viewOverStore(store, id, deps)).folder_sync_failed;
+  const original = { reason: "computer_gone", message: lossEntry.data.words, at: iso(lossEntry.data.at) };
+  assert.deepEqual(await warning(), later ? { reason: "failed", message: failure.words, at: iso(failure.at) } : original);
+  assert.equal(await store.runs.releaseNote(claim, { computer: "c2", words: "Saved.", at: T0 + 6_000 }, false), true);
+  assert.deepEqual(await warning(), original);
+});
 
 async function expectEnd(t, { entries, summary, reopen = false }, { error, result, refused = 0 }) {
   const { store, file } = await storeOn(t);

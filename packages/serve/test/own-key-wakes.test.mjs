@@ -38,7 +38,7 @@ async function ranOnce(t, { harness = "pi", key = KEYS.one, hook, up, commands }
   const paid = () => gateway.requests.filter(({ method }) => method === "POST").map(({ headers }) => Object.keys(KEYS).find((name) => [headers["x-api-key"], headers.authorization?.slice("Bearer ".length)].includes(KEYS[name])));
   const view = async () => (await api("GET", `/runs/${run}`)).body;
   const turns = async (n) => {
-    await until(async () => (await store.runs.get(run)).endedAt !== null && (await store.commands(run, 0)).length >= n, 60_000, `message ${n} and its turn's end`);
+    await until(async () => (await store.commands(run, 0)).length >= n && (await store.runs.get(run)).endedAt !== null, 60_000, `message ${n} and its turn's end`);
     const now = await view();
     assert.equal(now.status, "completed", `${JSON.stringify(now.error)}\n${lines.slice(-12).join("\n")}`);
   };

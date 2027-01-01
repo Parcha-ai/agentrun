@@ -52,11 +52,21 @@ test("an earlier runner disables the feature and refuses only opted-in starts be
   const { api, store, start } = await world(t);
   const feature = async () => (await api("GET", "/capabilities")).body.features.command_seconds;
   assert.equal(await feature(), true);
-  await store.runners.put({ runner: "old", incarnation: "old-1", refused: null, host: null, port: null, seenAt: Date.now(), version: "0.1.0-beta.1000", slots: 1 });
+  const runner = (name, version) => store.runners.put({ runner: name, incarnation: name, refused: null, host: null, port: null, seenAt: Date.now(), version, slots: 1 });
+  await runner("old", "0.1.0-beta.1000");
   assert.equal(await feature(), false);
   assert.equal((await start(90)).status, 503);
   assert.equal((await api("GET", "/runs")).body.runs.length, 0);
   assert.equal((await start()).status, 202);
+
+  await store.runners.remove("old", "old");
+  await runner("current", "0.1.0-beta.1880");
+  await runner("earlier", "0.1.0-beta.1879");
+  assert.equal(await feature(), false);
+  assert.equal((await start(90)).status, 503);
+  await store.runners.remove("earlier", "earlier");
+  assert.equal(await feature(), true);
+  assert.equal((await start(90)).status, 202);
 });
 
 async function handedFiring(t) {

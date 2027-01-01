@@ -32,7 +32,9 @@ import type { CostParts, RateOf } from "@parcha/agentrun-kernel";
 /** The sign-in read surface a run's served view needs: a run's handed-pointer cut reads only `peek` (the agent's saved
  *  pointer) and `forgotten` (its tombstoned ones), over the store (sign-ins-store.ts signInReads). */
 export type SignInReader = ReturnType<typeof signInReads>;
-import { KINDS, type ChildData } from "./runner/journal-kinds.js";
+import { startsTurn } from "./going-on.js";
+import { isUsagePause } from "./runner/loop/turn-messages.js";
+import { HOLD_TURN, KINDS, type ChildData } from "./runner/journal-kinds.js";
 import { ENDED_WHILE_WAITING, STOPPED_WHILE_WAITING } from "./refusal-words.js";
 import { micro } from "./micro.js";
 import type { PausedFor } from "./host-pause.js";
@@ -68,17 +70,42 @@ export function paidCallsRefusedOf(entries: readonly { readonly kind?: string; r
 /** A final copy of the run's folder that did not land (FOLDER_SYNC_FAILED), as the run's view serves it. */
 export type FolderSyncFailed = { readonly reason: "timeout" | "computer_gone" | "failed"; readonly message: string; readonly at: string | null; readonly left_out?: number };
 
-/** The newest final copy of the run's folder that did not land (FOLDER_SYNC_FAILED root entries), why and in the words
+/** The newest turn with a failed copy still outstanding, preferring a lost mount within that turn, in the words
  *  its root says; undefined when every one landed. A later copy that lands takes none back, since the computer that held
  *  the rest is gone, but for one: the same computer, kept at its runner's stop, taken back and saved whole (unlandedOf).
  *  An entry in the end-of-run turn's range counts too: that range runs to the run's end, where the last copy is made, and
  *  the folder is the run's. A copy is made before that turn too, so a run read as ended while it looks back names one that
  *  failed (final-sync.ts registerComputerRelease). `at`: when, so a host whose follow-up reopened the run can tell this turn's from an earlier one's; null on a note written before
  *  notes said it. `left_out`: how many entries that copy left out, where it saved every other one. The view's `folder_sync_failed`; the run's own outcome is unchanged by it. */
-export function folderSyncFailedOf(entries: readonly { readonly kind?: string; readonly data?: unknown }[]): FolderSyncFailed | undefined {
-  const data = unlandedOf(entries).at(-1) as { code?: unknown; timed_out?: unknown; words?: unknown; at?: unknown; left_out?: unknown } | undefined;
+export function folderSyncFailedOf(entries: readonly { readonly kind?: string; readonly data?: unknown; readonly conversationId?: number }[]): FolderSyncFailed | undefined {
+  const standing = unlandedOf(entries);
+  let data = standing.at(-1);
+  const loss = standing.findLast(note => note.code === "mount_lost");
+  if (loss && loss !== data) {
+    // The next input after an end, hold, question, cap stop or usage pause starts
+    // a new turn. A release may record the loss after that stop, so track it
+    // from before the loss too. The job's look back stays in the same turn.
+    const at = entries.findLastIndex(entry => entry.data === loss);
+    let ended = false;
+    for (let i = 0; i < entries.length; i++) {
+      const entry = entries[i]!;
+      if (entry.data === data) {
+        data = loss;
+        break;
+      }
+      if (entry.conversationId !== entries[at]?.conversationId || !entry.kind) continue;
+      const { kind } = entry;
+      const question = kind === KINDS.personAsked && (entry.data as { answered?: boolean } | undefined)?.answered !== true;
+      if (kind === KINDS.jobEnd) ended = false;
+      else if (kind === KINDS.end || kind === HOLD_TURN || question || kind === KINDS.budget || isUsagePause({ kind, data: entry.data })) ended = true;
+      else if (ended && (kind === KINDS.turnStart || startsTurn({ kind, data: entry.data }))) {
+        if (i > at) break;
+        ended = false;
+      }
+    }
+  }
   if (typeof data?.words !== "string") return undefined;
-  return { reason: data.code === "timeout" && data.timed_out !== false ? "timeout" : data.code === "gone" ? "computer_gone" : "failed", message: data.words, at: typeof data.at === "number" ? new Date(data.at).toISOString() : null, ...(typeof data.left_out === "number" ? { left_out: data.left_out } : {}) };
+  return { reason: data.code === "timeout" && data.timed_out !== false ? "timeout" : data.code === "gone" || data.code === "mount_lost" ? "computer_gone" : "failed", message: data.words, at: typeof data.at === "number" ? new Date(data.at).toISOString() : null, ...(typeof data.left_out === "number" ? { left_out: data.left_out } : {}) };
 }
 
 /** The run's newest usage row, which carries its cost. */
