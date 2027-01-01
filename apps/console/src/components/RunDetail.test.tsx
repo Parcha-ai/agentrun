@@ -3,6 +3,8 @@ import { createRoot } from "react-dom/client";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 import { turnPause } from "@/fixtures/turnPause";
+import { CAPS, madeClient, madeTeam } from "@/lib/team.fixture";
+import { TeamWall } from "./TeamWall";
 import { RunDetail } from "./RunDetail";
 import { messageFeatures, runFixture } from "@/fixtures";
 import type { Run } from "@/lib/v2";
@@ -398,7 +400,11 @@ describe("RunDetail, a run that spends only its caller's model keys", () => {
 
     it.each([true, false])("explains the lead's question once with worker open %s", (opened) => {
       const run = { ...asking.run, agent_id: "new", ...archive, pending: { kind: "question" as const, question: "Which year?", asked_at: asking.run.created_at } };
-      const shown = html(run, { team: { workers: 1, open: true, opened, view: null } });
+      const { working } = madeTeam();
+      const workers = [working];
+      const view = <TeamWall lead={run} team={{ workers, starts: [], tasks: new Map(), failed: false, reload: () => {} }}
+        v2={madeClient(run, workers)} caps={CAPS} agentName={(id) => id} open={opened ? working.run_id : null} onOpen={() => {}} onChanged={() => {}} />;
+      const shown = html(run, { team: { workers: 1, open: true, opened, view } });
       const answer = agent ? "Its agent is archived. Unarchive the agent to answer." : "It is archived. Unarchive it to answer.";
       expect(times(words(shown), answer)).toBe(opened ? 1 : 0);
       expect(times(words(shown), agent ? AGENT : ARCHIVED)).toBe(opened ? 0 : 1);
