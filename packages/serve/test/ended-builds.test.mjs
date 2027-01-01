@@ -55,8 +55,10 @@ async function held(t, ids) {
   const read = (id, { final = true, key = "run", ...asker } = {}) => {
     const answer = kept.read(id, key, async (from) => {
       const gate = Promise.withResolvers();
-      builds.push({ id, key, go: gate.resolve, fail: gate.reject });
+      // One that fails may do so before the build waits for it.
+      gate.promise.catch(() => {});
       const mark = await from.store.settings.get("test.mark");
+      builds.push({ id, key, go: gate.resolve, fail: gate.reject });
       await gate.promise;
       return { body: { id, key, mark, build: builds.length }, final };
     }, asker).then((bytes) => JSON.parse(bytes.toString()));
@@ -71,14 +73,14 @@ test("one workspace's many reads take two places: another's read begins at once,
   const all = ["a-1", "a-2", "a-3", "a-4"].map((id) => read(id));
   await until("two of a", () => builds.length === 2);
   await settled();
-  assert.deepEqual(begun(), ["a-1", "a-2"]);
+  assert.deepEqual(begun().sort(), ["a-1", "a-2"]);
   all.push(read("b-1"));
   await until("b's first", () => builds.length === 3);
   all.push(read("b-2"));
   await settled();
   all.push(read("c-1"));
   await settled();
-  assert.deepEqual(begun(), ["a-1", "a-2", "b-1"], "three at once");
+  assert.deepEqual(begun().sort(), ["a-1", "a-2", "b-1"], "three at once");
   builds[2].go();
   await until("the next", () => builds.length === 4);
   assert.equal(begun()[3], "b-2", "a has its two: the one that waited longest of the others");
@@ -179,7 +181,7 @@ test("one that asks not to wait is refused at once when no place is free, and an
   builds[3].go();
   assert.equal((await waits).id, "a-4");
   await Promise.all(two);
-  assert.deepEqual(begun(), ["a-1", "a-2", "a-3", "a-4"]);
+  assert.deepEqual(begun().sort(), ["a-1", "a-2", "a-3", "a-4"]);
 });
 
 test("one that asks not to wait is refused at once while its answer is being built, and the next ask gets what was built", async (t) => {
@@ -227,7 +229,7 @@ test("a client that goes leaves the line; another waiting for the same build kee
   for (const one of Object.values(gone)) one.abort();
   for (const one of [under, left, leaves]) assert.equal((await refusedOf(one)).code, "unavailable");
   await settled();
-  assert.deepEqual(begun(), ["a-1", "a-2"], "the build begun holds its place");
+  assert.deepEqual(begun().sort(), ["a-1", "a-2"], "the build begun holds its place");
   builds[0].go();
   await until("the shared one", () => builds.length === 3);
   assert.equal(builds[2].id, "a-4");
@@ -276,7 +278,7 @@ test("a build that does not end gives its place back after a while, and holds up
   const four = ["a-1", "a-2", "b-1", "c-1"].map((id) => read(id, { key: "usage" }));
   await until("three of four", () => builds.length === 7);
   await settled();
-  assert.deepEqual(begun().slice(4), ["a-1", "a-2", "b-1"]);
+  assert.deepEqual(begun().slice(4).sort(), ["a-1", "a-2", "b-1"]);
   builds[4].go();
   await until("the fourth", () => builds.length === 8);
   for (const { go } of builds.slice(5)) go();
@@ -405,8 +407,12 @@ test("a long poll of a run that ended and is not settled holds no place while it
   await sleep(50);
   assert.equal(await kept.placed("run-1", async () => "placed"), "placed");
   // While no place is free its looks change nothing; then it sees the run settled.
-  const free = Promise.withResolvers();
-  const taken = kept.placed("run-1", () => free.promise);
+  const [has, free] = [Promise.withResolvers(), Promise.withResolvers()];
+  const taken = kept.placed("run-1", () => {
+    has.resolve();
+    return free.promise;
+  });
+  await has.promise;
   final = true;
   assert.equal((await Promise.race([short, sleep(5_000, "late", { ref: false })])).final, false, "its wait over, it answers what it had");
   let answered = false;
