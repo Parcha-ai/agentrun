@@ -5171,6 +5171,30 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           }
           return sendQueued(...args);
         };
+        const [turnHarness, turnRoot, turnGate] = [harness, root, gate];
+        const stopRunningTurn = async (stopReason: StopReason): Promise<LoopEnd> => {
+          if (stopReason.kind !== "command") return interrupted(stopReason.kind);
+          // Bounded, the interrupt included: a tool call that ignores its abort keeps the turn from settling, and the claim
+          // is renewed meanwhile. Past the bound the run is failed in words, the stop row taken in that end's commit.
+          const settleMs = spec.stopSettleMs ?? STOP_SETTLE_MS;
+          const settling = (async () => {
+            const interrupting = session!.interrupt().catch(() => {});
+            // A request held after a question to the person (TurnCut) is refused once the stop is under way.
+            askCut.done();
+            await interrupting;
+            await turnHarness.waitForIdle(context).catch(() => {});
+            return true as const;
+          })();
+          const { race, timer } = settleRace(settling, settleMs);
+          const settled = await race;
+          clearTimeout(timer);
+          // A cancel ends the same way, in its own words (main's "cancelled") and its own outcome; the bound is the same.
+          const stopped = stopEnd(stopReason.cancel);
+          const cut = await cutRows(claim, spec, "stopped");
+          if (!settled) return await writeEnd(turnHarness, turnRoot, turnGate, { state: "failed", summary: `${stopped.summary}, but the turn did not settle within ${settleMs / 1000} s: a tool call ignored its abort`, cause: "internal" }, [stopReason.commandId], cut);
+          if (!record) await tellPiStopped(turnRoot);
+          return await writeEnd(turnHarness, turnRoot, turnGate, stopped, [stopReason.commandId], cut);
+        };
         let turn: Promise<TurnEnd | "lapsed"> = alone ? new Promise<never>(() => {}) : firstFromClient ? firstClientTurn(gate) : fromRecord ?? (placed ? session!.turnEnd() : usagePaused ? Promise.resolve({ status: "failed" }) : idleTurnOf(harness, root));
         const firstTurn = takenUp ? turn : undefined;
         tookOver = recorded === undefined ? firstTurn : undefined;
@@ -5242,29 +5266,8 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
             continue passes;
           }
           const { reason: stopReason } = loopStop.snapshot;
-          if (end === "closed" || (stopReason && stopReason.kind !== "command")) return await interrupted(stopReason?.kind ?? "the Session closed");
-          if (end === "stop" && stopReason?.kind === "command") {
-            // Bounded, the interrupt included: a tool call that ignores its abort keeps the turn from settling, and the claim
-            // is renewed meanwhile. Past the bound the run is failed in words, the stop row taken in that end's commit.
-            const settleMs = spec.stopSettleMs ?? STOP_SETTLE_MS;
-            const settling = (async () => {
-              const interrupting = session!.interrupt().catch(() => {});
-              // A request held after a question to the person (TurnCut) is refused once the stop is under way.
-              askCut.done();
-              await interrupting;
-              await harness!.waitForIdle(context).catch(() => {});
-              return true as const;
-            })();
-            const { race, timer } = settleRace(settling, settleMs);
-            const settled = await race;
-            clearTimeout(timer);
-            // A cancel ends the same way, in its own words (main's "cancelled") and its own outcome; the bound is the same.
-            const stopped = stopEnd(stopReason.cancel);
-            const cut = await cutRows(claim, spec, "stopped");
-            if (!settled) return await writeEnd(harness, root, gate, { state: "failed", summary: `${stopped.summary}, but the turn did not settle within ${settleMs / 1000} s: a tool call ignored its abort`, cause: "internal" }, [stopReason.commandId], cut);
-            if (!record) await tellPiStopped(root);
-            return await writeEnd(harness, root, gate, stopped, [stopReason.commandId], cut);
-          }
+          if (end === "closed") return await interrupted(stopReason?.kind ?? "the Session closed");
+          if (stopReason && (end === "stop" || stopReason.kind !== "command")) return await stopRunningTurn(stopReason);
           // The wait in the claim lapsed before the person answered (the cap had no room for more of their time, or the browser
           // it kept went): the run parks on its question, as it does with nothing open.
           // No client sent a first message while the run held for one: it ends stopped before its first input, as a stop
@@ -5367,7 +5370,15 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           computerNotes = computerNotes.filter(({ stopped }) => stopped === undefined || !readNow.has(stopped));
           // Before anything asks what waits for its turn.
           for (let i = afterTurn.length - 1; i >= 0; i -= 1) if (afterTurn[i]!.origin === BACKGROUND_ORIGIN && allRead(backgroundKeys(afterTurn[i]!.requestId))) afterTurn.splice(i, 1);
-          await harness.waitForIdle(context);
+          // A stop ends the turn Pi is running, whichever message began it.
+          const idle = harness.waitForIdle(context);
+          const cutAtIdle = record ? await idle : await Promise.race([idle, stopping.then(() => loopStop.snapshot.reason)]);
+          // With no message left to settle, the completed turn keeps its answer and the run takes the stop below.
+          if (cutAtIdle && (cutAtIdle.kind !== "command" || (await harness.inspect(context)).submissions.some(
+            (one) => one.conversationId === turnRoot.id && (one.status === "placed" || one.status === "queued"),
+          ))) {
+            return await stopRunningTurn(cutAtIdle);
+          }
           // pi's turn a client's stop ended: what was queued behind it is the run's next turns, never lost with it.
           if (!record && clientStopped) {
             await settlePlacing();
