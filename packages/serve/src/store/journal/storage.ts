@@ -54,8 +54,8 @@ import type { StoreConnection, Tx } from "../sqlite/connection.js";
 import { claimFence, storeNow } from "../fence.js";
 import { folderUnsavedKey, markFolderUnsaved } from "../folder-unsaved-mark.js";
 import { readableJson } from "../sqlite/run-launch.js";
-import { applyRunPatch, nameUnanswered, refuseLeftovers, refuseTurnOnly } from "../sqlite/run-patch.js";
-import { type Claim, CommandTaken, EndCommandChanged, Fenced, type Journal, type Staged } from "../store.js";
+import { applyRunPatch, missWake, nameUnanswered, refuseLeftovers, refuseTurnOnly } from "../sqlite/run-patch.js";
+import { type Claim, CommandTaken, EndCommandChanged, Fenced, NEVER_DELIVERED, type Journal, type Staged } from "../store.js";
 
 /** A run's claim, as the journal is opened under it: the run and the epoch its claim holds. */
 export type JournalClaim = Pick<Claim, "runId" | "epoch">;
@@ -689,6 +689,11 @@ export class RunStorage implements Journal {
               "SELECT id FROM commands WHERE run_id = ? AND taken_at IS NULL AND kind IN ('cancel', 'stop') ORDER BY kind, id LIMIT 1", this.#runId);
             if ((stop && Number(stop.id)) !== staged.lostTurn.stop) throw new EndCommandChanged();
             for (const id of staged.lostTurn.unread) {
+              // An unread opener is taken with this end. Only later steers go back in the queue.
+              if (taking.includes(id)) {
+                await missWake(tx, this.#dialect, this.#runId, id, now, NEVER_DELIVERED);
+                continue;
+              }
               const row = await tx.get<{ body: string }>("SELECT body FROM commands WHERE run_id = ? AND id = ? AND kind = 'steer' AND refused IS NULL", this.#runId, id);
               if (!row) continue;
               // Keep the public id. Each return needs a fresh session request,
