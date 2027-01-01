@@ -10,6 +10,7 @@ import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { archilControlFetch } from "./archil-control-fake.mjs";
 import { FakeArchilDisk } from "./fixtures/archil-fake.mjs";
+import { serverStoreOnTarget } from "./store-target.mjs";
 import { agent, client, flowAgent, follow, serve, withEnv } from "./support.mjs";
 
 const { earlierRuns } = await import("../dist/earlier-run.js");
@@ -209,10 +210,9 @@ test("another workspace's run is not found, whoever asks", async (t) => {
 
 for (const when of ["start", "claim", "unpacked"]) test(when === "unpacked"
   ? "files_from_run copies an ordinary folder" : "files_from_run refuses a packed run at " + when, async t => {
-  await (await import("./store-target.mjs")).serverStoreOnTarget();
+  await serverStoreOnTarget();
   const { api, start, ended, store, claimed, textOf, data } = await world(t, { runner: false });
-  const first = await ended({ report: "ordinary" });
-  const publish = () => store.settings.put("run_pack:" + first, when === "start" ? { open: 1 } : { pack: { name: "saved.tar" } });
+  const first = await ended({ report: "ordinary" }), publish = () => store.settings.put("run_pack:" + first, when === "start" ? { open: 1 } : { pack: { name: "saved.tar" } });
   if (when === "start") await publish();
   const made = await start({ files_from_run: first });
   if (when === "start") {
