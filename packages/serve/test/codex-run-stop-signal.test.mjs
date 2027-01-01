@@ -13,6 +13,7 @@ import { verifyCodexBinary } from "../../run-adapters-codex/dist/verify.js";
 import { startFauxGateway } from "./fixtures/faux-gateway.mjs";
 import { streamingSandbox } from "./fixtures/streaming-sandbox.mjs";
 import { scratch, serve, startInProcessRunner, withEnv } from "./support.mjs";
+import { serverStoreOnTarget } from "./store-target.mjs";
 
 const { runFolder } = await import("../dist/workspace/index.js");
 
@@ -36,6 +37,19 @@ function descendants() {
 const APP_SERVER = /codex app-server --stdio/;
 const CODE_MODE_HOST = /codex-code-mode-host/;
 
+/** A Codex run on `content` with a computer of its own, `bash` in it and its model at `gw`; `runner` starts another runner. */
+async function commanded(t, gw, dir, content) {
+  await serverStoreOnTarget();
+  withEnv(t, { AGENTRUN_SEAL_KEY: randomBytes(32).toString("base64"), AGENT_MODEL_BASE_URL: `${gw.url}/v1`, AGENT_MODEL: "gpt-6.1-terra", AGENT_MODEL_API_KEY: randomBytes(8).toString("hex"), AGENT_MODEL_PRICE: "1,2,0.5" }, ["AGENTRUN_EXPERIMENTAL_CODEX_TUI", "AGENTRUN_CODEX_STANDIN", "AGENTRUN_SERVE_CODEX_STANDIN"]);
+  const data = join(dir, "agents");
+  const server = await serve(t, { faux: undefined, data, runner: false });
+  const runner = () => startInProcessRunner(data, { faux: undefined, childRuns: {}, computerForClaim: async (launch) => streamingSandbox(runFolder(data, launch.agentId, launch.runId)), mcpOwn: server.own, serverFacts: server.serverFacts, runnerTiming: { drainMs: 90_000 } });
+  const close = await runner();
+  await server.store.agents.create({ id: "coder", name: "coder" }, { id: "rev-stop", kind: "agentic", body: { instructions: "Answer.", harness: "codex", tools: ["bash"] } });
+  await server.store.runs.create({ id: "run-stop-1", agentId: "coder", revisionId: "rev-stop" }, { body: { input: { content }, title: "t", place: { mode: "runner" }, harness: "codex", model: { provider: "agent-model", modelId: "gpt-6.1-terra" }, caller: "token:default" } });
+  return { server, close, runner };
+}
+
 test("a command under way when a stop signals every process of the runner's still gives the model its output", { skip, timeout: 240_000 }, async (t) => {
   const dir = await scratch(t);
   const started = join(dir, "started");
@@ -55,14 +69,10 @@ test("a command under way when a stop signals every process of the runner's stil
     },
   });
   t.after(() => gw.close());
-  withEnv(t, { AGENTRUN_SEAL_KEY: randomBytes(32).toString("base64"), AGENT_MODEL_BASE_URL: `${gw.url}/v1`, AGENT_MODEL: "gpt-6.1-terra", AGENT_MODEL_API_KEY: randomBytes(8).toString("hex"), AGENT_MODEL_PRICE: "1,2,0.5" }, ["AGENTRUN_EXPERIMENTAL_CODEX_TUI", "AGENTRUN_CODEX_STANDIN", "AGENTRUN_SERVE_CODEX_STANDIN"]);
-  const data = join(dir, "agents");
-  const server = await serve(t, { faux: undefined, data, runner: false });
-  const close = await startInProcessRunner(data, { faux: undefined, childRuns: {}, computerForClaim: async (launch) => streamingSandbox(runFolder(data, launch.agentId, launch.runId)), mcpOwn: server.own, serverFacts: server.serverFacts, runnerTiming: { drainMs: 90_000 } });
+  const { server, close: closeRunner } = await commanded(t, gw, dir, "Run the command.");
   let closed = false;
+  const close = () => ((closed = true), closeRunner());
   t.after(() => (closed ? undefined : close()));
-  await server.store.agents.create({ id: "coder", name: "coder" }, { id: "rev-stop", kind: "agentic", body: { instructions: "Answer.", harness: "codex", tools: ["bash"] } });
-  await server.store.runs.create({ id: "run-stop-1", agentId: "coder", revisionId: "rev-stop" }, { body: { input: { content: "Run the command." }, title: "t", place: { mode: "runner" }, harness: "codex", model: { provider: "agent-model", modelId: "gpt-6.1-terra" }, caller: "token:default" } });
   // The wait's own id is in a request only once the command has ended, so what is waited for is the gateway's answer.
   await until(() => existsSync(started) && waiting, "the model waits on the command");
 
@@ -70,7 +80,6 @@ test("a command under way when a stop signals every process of the runner's stil
   assert.ok(hit.some((row) => APP_SERVER.test(row.args)) && hit.some((row) => CODE_MODE_HOST.test(row.args)), hit.map((row) => row.args).join("\n"));
   assert.ok(!gw.requests.some((request) => JSON.stringify(request.body).includes("call_wait_1")), "the command is still under way");
   for (const row of hit) for (const signal of ["SIGTERM", "SIGINT", "SIGHUP"]) process.kill(row.pid, signal);
-  closed = true;
   await close();
 
   const run = (await server.api("GET", "/runs/run-stop-1")).body;
@@ -79,4 +88,52 @@ test("a command under way when a stop signals every process of the runner's stil
   assert.equal(readFileSync(started, "utf8"), "once\n", "run once");
   // Held stops and all, the run's end took both.
   await until(() => !descendants().some((row) => APP_SERVER.test(row.args) || CODE_MODE_HOST.test(row.args)), "the app-server and its code-mode host are gone", 10_000);
+});
+
+const WORK = "(The person stopped the work above here.)";
+for (const [where, command, half, lost, said, body = {}] of [
+  ["between two steps", "echo one", false, false, 1],
+  ["not between two steps by its host", "echo one", false, false, 0, { by_host: true }],
+  ["not between two steps by its host's pause", "echo one", false, false, 0, { pause: "question" }],
+  ["between two steps, and the next runner has the run", "echo one", false, true, 1],
+  ["while a command runs, by the command's own result alone", "echo one; sleep 20", false, false, 0],
+  ["half way through an answer after a step, by the answer's own note alone", "echo one", true, false, 0],
+]) test(`Codex is told where a person stopped its work: ${where}`, { skip, timeout: 240_000 }, async (t) => {
+  const items = (body) => body.input ?? [];
+  const words = (item) => (item.content ?? []).map((part) => part.text).join("");
+  const asks = (body, content) => items(body).some((item) => item.role === "user" && words(item) === content);
+  const first = (body) => asks(body, "Take a step.") && !asks(body, "And now?");
+  const stepped = (body) => items(body).at(-1)?.type === "custom_tool_call_output";
+  const script = `const r = await tools.bash({ command: ${JSON.stringify(command)} }); text(JSON.stringify(r));`;
+  const gw = await startFauxGateway({
+    text: ({ body }) => (first(body) ? "Half of an answer. ".repeat(20) : "Answered."),
+    call: ({ body }) => (first(body) && !stepped(body) ? { custom: true, name: "exec", input: script, id: "call_exec_1" } : undefined),
+    begin: ({ body }) => half && first(body) && stepped(body),
+    hang: ({ body }) => !half && first(body) && stepped(body),
+  });
+  t.after(() => gw.close());
+  const asked = () => gw.requests.map(({ body }) => body).filter((body) => body && items(body).length > 0);
+  const { server, close, runner } = await commanded(t, gw, await scratch(t), "Take a step.");
+  const closing = [close];
+  t.after(() => Promise.all(closing.map((end) => end())));
+  await until(() => asked().some((body) => first(body) && (command.includes("sleep") || stepped(body))), "at the place to stop");
+  await new Promise((r) => setTimeout(r, half || command.includes("sleep") ? 4_000 : 500));
+  await server.store.command("run-stop-1", { kind: "stop", body });
+  await until(async () => (await server.store.runs.get("run-stop-1")).state === "stopped", "stopped");
+  if (lost) {
+    await closing.pop()();
+    closing.push(await runner());
+  }
+  const told = async (content) => {
+    assert.equal((await server.api("POST", "/runs/run-stop-1/messages", { content })).status, 202);
+    await until(() => asked().some((body) => asks(body, content)), `asked ${content}`);
+    return items(asked().find((body) => asks(body, content)));
+  };
+  for (const content of ["And now?", "And then?"]) {
+    const thread = await told(content);
+    const places = thread.flatMap((item, at) => (words(item).includes(WORK) ? [at] : []));
+    assert.equal(places.length, said, JSON.stringify(thread.slice(-6)));
+    if (said) assert.deepEqual([thread[places[0] - 1].type, words(thread[places[0] + 1])], ["custom_tool_call_output", "And now?"]);
+    await until(async () => (await server.api("GET", "/runs/run-stop-1")).body.state !== "working", "answered");
+  }
 });

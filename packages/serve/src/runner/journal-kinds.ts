@@ -643,8 +643,7 @@ export interface EndData {
   /** A stop or a cancel of the run made this end, so the calls an abort cut since the end before were cut by it. pi's
    *  results say only that they were aborted. */
   readonly stopped?: true;
-  /** On pi's stopped end, and one written with no loop at work (runner.ts endStopped): a person sent the stop, not the
-   *  run's host or its lead. Absent: not known. */
+  /** On a stopped end: a person sent the stop, not the run's host or its lead. Absent: not known. */
   readonly byPerson?: true;
   /** On the same ends, a cancel's never: the run was at work when it was stopped, so its open turn is over. Absent: it rested, by its
    *  record (turn-messages.ts restsAtPause), or it is not known; what stood in its conversation then stays as it was. */

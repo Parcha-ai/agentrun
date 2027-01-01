@@ -4598,7 +4598,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           }
           // A person's stop reaches the calls that turn left unstarted too: read from the end itself, so a claim lost here
           // leaves the next one to answer them the same way.
-          if (endBeforeReopen && !inFlight && session!.state === "open_turn") await session!.settleOpenTurn(stoppedByPerson(endBeforeReopen) ? { stopped: true } : {});
+          if (endBeforeReopen && !inFlight && session!.state === "open_turn") await session!.settleOpenTurn(stoppedByPerson(endBeforeReopen) ? { stopped: true, ...(endBeforeReopen.byPerson ? {} : { notByPerson: true }) } : {});
           // A session still new (a person stopped the run before its first input was sent): the follow-up is its first
           // input, and the input the person stopped is never sent.
           firstInputPlaced = undefined;
@@ -6637,7 +6637,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
     /** A stop or a cancel of the run ends it here, so what this end cuts, it cut. */
     const { reason: endedOn } = loopStop.snapshot;
     const cutByAsk = data.state === "stopped" && endedOn?.kind === "command";
-    if (cutByAsk) data = { ...data, stopped: true, ...(!cliRecord && stoppedByPerson(data) && !endedOn.notByPerson ? { byPerson: true } : {}) };
+    if (cutByAsk) data = { ...data, stopped: true, ...(stoppedByPerson(data) && !endedOn.notByPerson ? { byPerson: true } : {}) };
     if ((data.brokeOff || data.byItself) && (late?.kind === "command" || pressedNow())) data = { ...data, brokeOff: undefined, byItself: undefined };
     if (deferred) {
       let kept = false;

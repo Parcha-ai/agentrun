@@ -28,6 +28,13 @@ import { AS_CODEX, claude, heldIn, inJson, KEY, lost, lostAt, modelFor, onRunner
 
 const NOTE = "stopped before any work on it began";
 const once1 = (text, words) => text.split(words).length - 1;
+/** A request's conversation alone: its tools' own texts say "stopped" too. */
+const conversation = (request) => {
+  const { messages, input } = JSON.parse(request);
+  return JSON.stringify(messages ?? input);
+};
+/** What stands behind a stopped message: the host's note, or Claude Code's own line once its model was asked with it. */
+const TOLD = { Codex: /\(The messages? above (was|were) stopped before any work on (it|them) began\.\)/, "Claude Code": /\(The messages? above (was|were) stopped before any work on (it|them) began\.\)|No response requested\./ };
 
 for (const [name, subject] of Object.entries(SUBJECTS)) {
   for (const [where, more] of [["in the runner", {}], ["in a run's own process", { childRuns: {} }]]) test(`${name}, ${where}: a stop right after a message stops it before the model is asked, and the next message says so, once`, { timeout: 300_000, skip: subject.skip }, async (t) => {
@@ -1073,9 +1080,9 @@ for (const name of ["Claude Code", "Codex"]) {
       await talk.over(`say ${n + 1}`);
       t.diagnostic(`${ms} ms: ${before - posted} requests before the stop, ${(await talk.posted()) - before} after`);
       await once2(talk, `say ${n + 1}`);
-      const after = await talk.last();
+      const after = conversation(await talk.last());
       assert.equal(once1(after, `drop ${n}`), 1, "the stopped words stand once");
-      assert.match(after.slice(after.indexOf(`drop ${n}`)), /stopped/, "and are told as stopped");
+      assert.match(after.slice(after.indexOf(`drop ${n}`)), TOLD[name], "and are told as stopped");
       t.diagnostic(after.slice(after.indexOf(`drop ${n}`)).slice(0, 1_500));
     }
   });
@@ -1106,7 +1113,8 @@ for (const name of ["Claude Code", "Codex"]) {
   });
 
   for (const [slow, ms] of name === "Claude Code" ? [[], ["flush", 1_000], ["append", 1_500], ["append", 12_000]] : [[]]) test(`${name}: a stop once the model was asked with a message ends the turn with it${slow ? `, its log slow to be written (${slow}, ${ms} ms)` : ""}: it is not asked again`, { timeout: 300_000, skip: subject.skip }, async (t) => {
-    const talk = await talking(t, subject);
+    // Codex's stand-in asks with its whole conversation only as "responses".
+    const talk = await talking(t, name === "Codex" ? { ...subject, env: (model, t) => subject.env(model, t, { FAKE_CODEX_MODEL: "responses" }) } : subject);
     if (slow) {
       const write = JournalSessionStore.prototype[slow];
       t.mock.method(JournalSessionStore.prototype, slow, async function (...args) {
@@ -1127,6 +1135,9 @@ for (const name of ["Claude Code", "Codex"]) {
     assert.equal((await talk.api("POST", "/messages", { content: "say 4" })).status, 202);
     await talk.answered("say 4");
     assert.equal(await talk.posted(), posted + 1);
+    const after = conversation(await talk.last());
+    assert.equal(once1(after, "drop 3"), 1, "the stopped words stand once");
+    assert.match(after.slice(after.indexOf("drop 3")), TOLD[name], "and are told as stopped");
   });
 
   test(`${name}: a stop while the request with a message waits in the run's line, and never leaves, makes the message the next turn, asked once`, { timeout: 300_000, skip: (HELPED[name] ?? subject).skip }, async (t) => {

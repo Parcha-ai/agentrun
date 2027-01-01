@@ -14,8 +14,8 @@ import {
   contextNote,
   hostNoteEntry,
   hostNoteText,
+  lastStop,
   failureText,
-  heldAtStop,
   gatewayCredential,
   gatewayHandler,
   gatewayUrl,
@@ -575,6 +575,9 @@ export interface CodexHarness extends Harness {
 /** Marks the abort listener a session's start at open puts on its drive's signal, so a test can tell it from others
  *  without reading stacks (which a bundle renames): it goes once the drive takes the start, or once the session lets it go. */
 const EARLY_START_LISTENER: unique symbol = Symbol.for('agentrun.codex.early-start-listener');
+
+/** What the model is told of a person's stop between two steps. */
+const STOPPED_WORK = '(The person stopped the work above here.)';
 
 export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
   const builtinsOn = options.builtins ?? false;
@@ -2005,8 +2008,8 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
         approvalPolicy: 'untrusted',
         ...(options.effort ? { effort: options.effort } : {}),
       });
-      /** The messages above that a person stopped before any work on them began, until the next turn says so. */
-      let stoppedAbove = 0;
+      /** What the next turn says first of the person's last stop. */
+      let stopSaid: string | undefined;
       /** Whether the last Codex turn failed with a steer on the thread that no request held. */
       let unasked = false;
       /** One Codex turn, to its end line. The session's turn ends in `turn`. */
@@ -2031,8 +2034,8 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
         // keeps a user's items. In the log before they count as told: a crash between the two says one again, never none.
         const due = options.hostNotes?.due() ?? [];
         // A half-written answer has the host's own note of the stop.
-        const words = stoppedAbove && !due.some((said) => said.includes(STOPPED_ANSWER)) ? [stoppedLine(stoppedAbove), ...due] : due;
-        stoppedAbove = 0;
+        const words = stopSaid && !due.some((said) => said.includes(STOPPED_ANSWER)) ? [stopSaid, ...due] : due;
+        stopSaid = undefined;
         if (words.length) {
           for (const said of words) journal.message(hostNoteEntry(said));
           await guard(rpc.request('thread/inject_items', { threadId, items: words.map((said) => ({ type: 'message', role: 'user', content: [{ type: 'input_text', text: hostNoteText(said) }] })) }));
@@ -2289,7 +2292,12 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
         await code.tellCutOff(lines);
         await notice?.tell(lines, synced);
       }
-      if (!note && resume) stoppedAbove = unworkedAtEnd(lines, heldAtStop(ctx.state()));
+      if (!note && resume) {
+        const { stopped = 0, inCall } = lastStop(ctx.state());
+        const left = unworkedAtEnd(lines, stopped);
+        if (left === 'work') stopSaid = inCall ? undefined : STOPPED_WORK;
+        else if (left) stopSaid = stoppedLine(left);
+      }
       if (note) {
         const summary = summarizeRollout(lines);
         const owed = owedSubmissions(ctx.state(), note.turn.placed, summary);
