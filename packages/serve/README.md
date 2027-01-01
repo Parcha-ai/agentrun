@@ -5844,6 +5844,8 @@ as they do for any run. The agent is told both paths, and its commands have the 
   (20,000 entries, 2 GB) count for the agent's folder and the run's together.
 - **What it leaves out.** Workflows, terminals, media programs, runs on a computer that is there already, runs of an agent
   with a synced project, and runs a host starts for a caller of its own (`host_scope`).
+- **Skills.** To the run's file tools, `.agents/` in the agent's folder is the run's own: they read the skills of the run's
+  revision there, never what lies in the folder, and write none. The shell is not held by this.
 - **What it asks a person's device for.** An entry for their calendar and a yes, and nothing else: what the run writes stays
   in the folder its agent's other runs read.
 - **Who may share it.** A run started with it can read all of its agent's folder, and the folders of the agent's other
