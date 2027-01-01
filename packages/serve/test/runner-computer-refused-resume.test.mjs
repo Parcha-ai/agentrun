@@ -19,14 +19,14 @@ import { fakeComputer } from "./workspace-fake-computer.mjs";
 import { KINDS } from "./workspace-kinds-fixture.mjs";
 
 const { openStore } = await import("../dist/store/index.js");
-const { endedReason, NEVER_DELIVERED, TOLD_AT_NEXT_OPENING } = await import("../dist/store/store.js");
+const { endedReason, NEVER_DELIVERED, TOLD_AT_NEXT_OPENING, WITHDRAWN_BY_STOP } = await import("../dist/store/store.js");
 const { startRunner } = await import("../dist/runner/runner.js");
 const { createAdapterLoop } = await import("../dist/runner/adapter-loop.js");
 const { adapterRunSpecFromLaunch } = await import("../dist/runner/adapter-run-spec.js");
 const { RUN_COMPUTER_REFUSED_RESUMES } = await import("../dist/runner/run-death.js");
 const { claimComputer } = await import("../dist/workspace/index.js");
 const { momentOverStore, refusedMessagesOf, viewOverStore } = await import("../dist/store-view.js");
-const { cancel, message, stop } = await import("../dist/runs-over-store.js");
+const { approve, cancel, message, stop } = await import("../dist/runs-over-store.js");
 const { setHeld } = await import("../dist/runner/held.js");
 const { launchBody } = await import("../dist/run-launch.js");
 const { wakeTarget } = await import("../dist/run-wakes.js");
@@ -62,7 +62,7 @@ const until = async (done, what, ms = 60_000) => {
 function sandboxes() {
   const held = new Map();
   const made = [];
-  const docker = { held, made, folders: [], asked: [], refuse: 0, refused: 0, deletes: [], stuck: () => false };
+  const docker = { held, made, starts: [], folders: [], asked: [], refuse: 0, refused: 0, deletes: [], stuck: () => false };
   docker.provider = {
     id: "fake",
     version: "0",
@@ -83,7 +83,10 @@ function sandboxes() {
       const ref = { id: `c${made.length + 1}`, name: `c${made.length + 1}` };
       made.push(ref.id);
       const computer = fakeComputer(spec.mount.path);
-      computer.overrides["process.start"] = () => ({ id: "p1", pid: 42 });
+      computer.overrides["process.start"] = () => {
+        docker.starts.push(ref.id);
+        return { id: "p1", pid: 42 };
+      };
       computer.overrides["process.read"] = ({ offset }) => ({ data: "", nextOffset: offset, dropped: 0, exited: true });
       held.set(ref.id, { ref, labels: spec.labels, computer });
       return { ok: true, value: { ...ref, resources: { cpus: 2, memoryMb: 2048 } } };
@@ -95,10 +98,12 @@ function sandboxes() {
       const read = await held.get(ref.id).computer.readBack();
       return { ok: true, value: { ...ref, spec: { image: "i", user: "1000:1000", network: "none", ...(read.ok ? { mount: read.value } : {}) } } };
     },
-    async release(ref) {
+    async release(ref, how, context) {
       docker.deletes.push(Date.now());
-      if (docker.unsaved) return { ok: false, error: { code: "vendor", vendor: "fake", message: "shared disk save failed", left: true } };
+      if (docker.expired && ref.id === "c1") context?.onUnsaved?.({ code: "refused", left: false });
+      else if (docker.unsaved && ref.id === "c1") return { ok: false, error: { code: "vendor", vendor: "fake", message: "shared disk save failed", left: true } };
       if (docker.stuck()) return { ok: false, error: { code: "vendor", vendor: "fake", message: "Sandbox request timed out" } };
+      if (docker.saves) context?.onSaved?.();
       held.delete(ref.id);
       return { ok: true, value: undefined };
     },
@@ -108,7 +113,7 @@ function sandboxes() {
 
 /** A sandbox run that no runner has claimed yet, its computer's settings `computer`, its runners' times TIMING with `timing`. `stuck`: whether a
  *  delete of its computers gets no answer now. */
-async function sandboxRun(t, computer = {}, timing = {}, tools = ["bash"], { provider = "docker", stuck, maxCostUsd } = {}) {
+async function sandboxRun(t, computer = {}, timing = {}, tools = ["bash"], { provider = "docker", stuck, maxCostUsd, toolSettings } = {}) {
   const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "runner-computer-refused-resume-"));
   await serverStoreOnTarget();
   const server = await openStore({ dataDir: dir, role: "server" });
@@ -119,7 +124,7 @@ async function sandboxRun(t, computer = {}, timing = {}, tools = ["bash"], { pro
     for (const store of stores.reverse()) await store.close().catch(() => {});
     rmSync(dir, { recursive: true, force: true });
   });
-  await server.agents.create({ id: "agent-1", name: "Box" }, { id: "rev-1", kind: "agentic", body: { instructions: "Work.", computer: { kind: "sandbox", provider, ...computer }, tools } });
+  await server.agents.create({ id: "agent-1", name: "Box" }, { id: "rev-1", kind: "agentic", body: { instructions: "Work.", computer: { kind: "sandbox", provider, ...computer }, tools, toolSettings } });
   const launch = { maxCostUsd, input: { content: "Work." }, title: "t", place: { mode: "runner" }, harness: "pi", model: { provider: "anthropic", modelId: "claude-sonnet-5.5" } };
   await server.runs.create({ id: RUN, agentId: "agent-1", revisionId: "rev-1" }, { body: maxCostUsd === undefined ? launch : launchBody(launch) });
   await server.flush?.();
@@ -128,8 +133,8 @@ async function sandboxRun(t, computer = {}, timing = {}, tools = ["bash"], { pro
   // Archil's computers with Docker's own setup (no key, image or disk to have): the kind is what a run's wait reads.
   const docked = KINDS.PROVIDERS.find((one) => one.id === "docker");
   const kinds = provider === "docker" ? KINDS : { ...KINDS, PROVIDERS: KINDS.PROVIDERS.map((one) => (one.id === provider ? { ...docked, id: provider } : one)) };
-  const computerDeps = { kinds, ...(provider === "docker" ? {} : { keyTable: { keys: { [provider]: [] }, labels: {} } }), providers: { [provider]: () => docker.provider }, spec: () => ({ image: "agentrun/computer:test", lifetimeMs: 60_000, network: "none" }), check: { readBackOf }, log: () => {} };
-  const events = [];
+  const computerDeps = { kinds, ...(provider === "docker" ? {} : { keyTable: { keys: { [provider]: [] }, labels: {} } }), providers: { [provider]: () => docker.provider }, spec: () => ({ image: "agentrun/computer:test", lifetimeMs: 60_000, network: "none" }), check: { readBackOf }, log: line => log.push(line) };
+  const log = [], events = [];
   const hooks = {};
   const start = async (name, fetch, times = {}, claimed = {}) => {
     const store = await openStore({ dataDir: dir, role: "runner" });
@@ -153,7 +158,7 @@ async function sandboxRun(t, computer = {}, timing = {}, tools = ["bash"], { pro
       const row = await server.runs.get(RUN);
       return row.state === state && row.runner === null && released(name).at(-1) === state && row;
     }, `the run is released ${state}`);
-  return { dir, server, docker, start, events, released, settled, hooks };
+  return { dir, server, docker, start, events, released, settled, hooks, launch, log };
 }
 
 /** A sandbox run whose first claim, on runner-a, made its sandbox at a bash and was stopped cleanly mid-request: the run
@@ -480,18 +485,23 @@ for (const [what, refusal, why, asks] of [
 test("a run that has already worked rests where files in its last computer are not saved yet, with nothing started beside it, and its next message goes on in the same folder", { timeout: 120_000 }, async (t) => {
   const run = await sandboxRun(t);
   run.docker.unsaved = true;
-  await run.start("runner-b", scriptedOrigin([BASH, { say: "first" }, BASH, { say: "third" }], []));
+  const asked = [];
+  await run.start("runner-b", scriptedOrigin([BASH, { say: "first" }, BASH, { say: "third" }], asked));
   await run.settled("ended");
   await run.server.runs.reopen(RUN, { kind: "steer", body: { text: "The second.", message_id: "person-2" } });
+  const key = olderComputerKeyOf(RUN);
+  const kept = await until(() => run.server.settings.get(key), "waiting for a save", 4000);
+  await run.server.settings.put(key, { ...kept, since: kept.since - OLDER_WAIT_MS });
   await run.settled("stopped");
   const { status, pending } = await served(run);
   assert.deepEqual([status, pending], ["input_required", RESTS({ reason: "start_refused" }, pending.message)]);
-  assert.match(pending.message, /files in the computer from before are not saved yet, so it was left running until its time is up/);
+  assert.equal(pending.message, "Files in the computer from before are not saved yet. The next message or wake tries again.");
   assert.deepEqual(run.docker.made, ["c1"], "nothing is started beside it");
   run.docker.unsaved = false;
   await run.server.runs.reopen(RUN, { kind: "steer", body: { text: "The third.", message_id: "person-3" } });
   await run.settled("ended");
   assert.deepEqual([run.docker.made, run.docker.folders[1]], [["c1", "c2"], run.docker.folders[0]]);
+  for (const text of ["The second.", "The third."]) assert.equal(JSON.stringify(asked.at(-1).messages).split(text).length - 1, 1, text);
 });
 
 for (const [which, first, waits] of [["its first turn", [], false], ["a later turn", [BASH, { say: "before" }], false], ["its first turn", [], true]])
@@ -853,4 +863,213 @@ test("a message to a run at rest waits for its last computer too, and is answere
   run.docker.stuck = () => false;
   await until(async () => run.docker.made.length === 3 && (await run.server.runs.get(RUN)).state === "ended", "the second turn's end");
   assert.deepEqual(run.docker.made, ["c1", "c2", "c3"]);
+});
+
+test("an unsaved computer waits across claims on any provider, then delivers the message once", { timeout: 120_000 }, async t => {
+  const run = await sandboxRun(t, {}, { computerBackoffMs: 80 });
+  const requests = [];
+  run.docker.unsaved = true;
+  await run.start("runner-b", scriptedOrigin([BASH, { say: "first" }, BASH, { say: "second" }], requests));
+  await run.settled("ended");
+  const before = requests.length;
+  await run.server.runs.reopen(RUN, { kind: "steer", body: { text: "The second.", message_id: "person-2" } });
+  await until(() => run.docker.deletes.length >= TRIES, "waiting for the save", 6000);
+  const wait = await until(async () => (await served(run)).computer_wait, "wait on read", 3000);
+  assert.equal(wait.reason, "unsaved");
+  assert.ok(Date.parse(wait.since) < Date.parse(wait.next_try_at));
+  assert.deepEqual([requests.length, run.docker.made], [before, ["c1"]]);
+  assert.equal(run.events.filter(e => e.step === "computer refused").length, 0);
+  assert.equal(await run.server.settings.get("folder_unsaved:" + RUN), true);
+  const interval = (await run.server.computerIntervals.forRun(RUN))[0];
+  assert.ok(interval.endedAt && interval.endedAt <= Date.parse(wait.since));
+  run.docker.saves = true;
+  run.docker.unsaved = false;
+  await run.settled("ended");
+  const notes = (await journalEntries(run.server.readJournal(RUN), BACKGROUND_CONTEXT)).filter(e => e.kind.startsWith("agentrun.folder_sync_"));
+  assert.deepEqual(notes.map(e => [e.kind, e.data.computer]), [["agentrun.folder_sync_failed", "c1"], ["agentrun.folder_sync_landed", "c1"]]);
+  assert.equal((await run.server.computerIntervals.forRun(RUN))[0].endedAt, interval.endedAt);
+  assert.deepEqual(run.docker.made, ["c1", "c2"]);
+  assert.equal(JSON.stringify(requests.at(-1).messages).split("The second.").length - 1, 1);
+});
+
+for (const over of [false, true]) test(`a wake waits for an unsaved computer ${over ? "until the run rests for a person" : "that ends by itself"}`, { timeout: 120_000 }, async t => {
+  withEnv(t, { AGENTRUN_RUN_WAKES: "1" });
+  const run = await sandboxRun(t, {}, { computerBackoffMs: 100 });
+  const asked = [];
+  run.docker.unsaved = true;
+  await run.start("runner-b", scriptedOrigin([BASH, { say: "ready" }, BASH, { say: "resumed" }], asked));
+  await run.settled("ended");
+  const before = asked.length;
+  await wake(run, 1);
+  const key = olderComputerKeyOf(RUN);
+  const wait = await until(() => run.server.settings.get(key), "wake waits");
+  assert.equal((await until(async () => (await served(run)).computer_wait, "read the wait")).reason, "unsaved");
+  assert.deepEqual([run.docker.made, asked.length], [["c1"], before]);
+  if (over) {
+    await run.server.settings.put(key, { ...wait, since: wait.since - OLDER_WAIT_MS });
+    await run.settled("stopped");
+    const view = await served(run);
+    assert.equal(view.status, "input_required");
+    assert.equal(view.pending.kind, "stopped");
+    assert.equal(view.pending.computer_unavailable.reason, "start_refused");
+    assert.deepEqual(await firingOf(run, 1), ["skipped", TOLD_AT_NEXT_OPENING]);
+  }
+  run.docker.held.clear();
+  run.docker.unsaved = false;
+  if (over) await wake(run, 2);
+  await run.settled("ended");
+  const told = JSON.stringify(asked.at(-1).messages);
+  assert.equal(told.split("Wake 1.").length - 1, 1);
+  assert.deepEqual(await firingOf(run, 1), ["sent", null]);
+  if (over) assert.equal(told.split("Wake 2.").length - 1, 1);
+  assert.equal((await served(run)).folder_sync_failed.reason, "failed");
+});
+
+const waitingOnSave = async (t, more = [], backoff = 100, maxCostUsd) => {
+  const run = await sandboxRun(t, {}, { computerBackoffMs: backoff }, ["bash"], { maxCostUsd });
+  const requests = [];
+  run.docker.unsaved = true;
+  await run.start("runner-b", scriptedOrigin([BASH, { say: "ready" }, ...more], requests));
+  await run.settled("ended");
+  return { run, requests, before: requests.length };
+};
+
+for (const kind of ["stop", "cancel"]) test(`a ${kind} while a message waits on a save releases the turn with no new usage`, { timeout: 120_000 }, async t => {
+  const { run, requests, before } = await waitingOnSave(t, [], 60_000);
+  const held = await heldTime(run);
+  const { runUsageOverStore } = await import("../dist/run-usage.js");
+  const compute = async () => (await runUsageOverStore(run.server, RUN)).lines.filter(line => line.meter === "compute_time");
+  const first = await compute();
+  assert.ok(first.length && first.every(line => line.open_computers === 0));
+  await run.server.runs.reopen(RUN, { kind: "steer", body: { text: "Wait for it.", message_id: "later" } });
+  await until(async () => (await served(run)).computer_wait, "a pause between saves");
+  assert.deepEqual(await heldTime(run), held);
+  await sendCommand(run.server, RUN, { kind, body: {} });
+  await run.settled("stopped");
+  const waiting = (await run.server.commands(RUN, 0)).find(c => c.kind === "steer");
+  assert.ok(waiting.refused && waiting.takenAt);
+  assert.deepEqual([run.docker.made, requests.length, await heldTime(run), await compute()], [["c1"], before, held, first]);
+  assert.equal((await served(run)).computer_wait, undefined);
+});
+
+test("a second run of the same agent works while the first waits, then the deadline frees the first", { timeout: 120_000 }, async t => {
+  const { run, requests, before } = await waitingOnSave(t, [BASH, { say: "other" }, BASH, { say: "resumed" }]);
+  const [initial] = await run.server.computerIntervals.forRun(RUN);
+  await run.server.runs.reopen(RUN, { kind: "steer", body: { text: "After the deadline." } });
+  await until(async () => (await served(run)).computer_wait, "the first run waits");
+  await run.server.runs.create({ id: "run-2", agentId: "agent-1", revisionId: "rev-1" }, { body: run.launch });
+  await until(async () => (await run.server.runs.get("run-2")).state === "ended", "the other run ends", 12_000);
+  assert.deepEqual([run.docker.made, requests.length], [["c1", "c2"], before + 2]);
+  run.docker.expired = true;
+  await run.settled("ended");
+  assert.deepEqual(run.docker.made, ["c1", "c2", "c3"]);
+  assert.equal(JSON.stringify(requests.at(-1).messages).split("After the deadline.").length - 1, 1);
+  assert.deepEqual((await run.server.computerIntervals.forRun(RUN))[0], initial);
+  assert.equal((await served(run)).folder_sync_failed.reason, "failed");
+  assert.equal(run.log.filter(line => line.includes("unsaved_computer_ended")).length, 1);
+});
+
+test("the team's news resumes once after a save", { timeout: 120_000 }, async t => {
+  const { teamWakeId } = await import("../dist/team-workers.js");
+  const { run, requests, before } = await waitingOnSave(t, [{ say: "read" }]);
+  const id = teamWakeId(RUN), key = "worker-finished", at = Date.now();
+  await run.server.triggers.create({ id, agentId: "agent-1", name: id, enabled: true, source: { kind: "schedule", at: new Date(at).toISOString() }, target: wakeTarget(RUN, { by: "run", reason: "Team news." }), nextAt: at, catchupWindowS: 3_600 });
+  await run.server.triggers.record(id, [{ key, by: "schedule", nominalAt: at, status: "due", attrs: { workers: ["worker-1"] } }]);
+  const body = { text: "Run worker-1 ended.", message_id: key, origin: { kind: "trigger", trigger_id: id, source: "schedule", owner: false } };
+  await run.server.runs.reopen(RUN, { kind: "steer", body }, { firing: { triggerId: id, key, completedOnly: true } });
+  await until(async () => (await served(run)).computer_wait, "the news waits", 6000);
+  assert.equal(requests.length, before);
+  run.docker.saves = true;
+  run.docker.unsaved = false;
+  await run.settled("ended");
+  assert.equal((await run.server.triggers.firing(id, key)).status, "sent");
+  assert.equal(JSON.stringify(requests.at(-1).messages).split(body.text).length - 1, 1);
+  assert.equal(requests.length, before + 1);
+});
+
+test("a raise stays with the waiting message and is taken once after the save", { timeout: 120_000 }, async t => {
+  const { run, requests, before } = await waitingOnSave(t, [{ say: "done" }], 100, 5);
+  await run.server.runs.reopen(RUN, { kind: "steer", body: { text: "Go on." } });
+  await until(async () => (await served(run)).computer_wait, "a turn waiting on a save");
+  await sendCommand(run.server, RUN, { kind: "raise", body: { capUsd: 100 } });
+  const raises = async () => (await run.server.commands(RUN, 0)).filter(c => c.kind === "raise");
+  await until(() => run.docker.deletes.length >= TRIES, "tries after the raise");
+  assert.equal(requests.length, before);
+  assert.equal((await raises())[0].takenAt, null);
+  run.docker.saves = true;
+  run.docker.unsaved = false;
+  await run.settled("ended");
+  assert.deepEqual((await raises()).map(c => [c.takenAt !== null, c.refused]), [[true, null]]);
+  assert.equal(requests.length, before + 1);
+});
+
+async function restAfterWait(run) {
+  const key = olderComputerKeyOf(RUN);
+  const wait = await until(async () => (await served(run)).computer_wait, "the unsaved wait", 10_000);
+  assert.equal(wait.reason, "unsaved");
+  const row = await run.server.settings.get(key);
+  await run.server.settings.put(key, { ...row, since: row.since - OLDER_WAIT_MS });
+  await run.settled("stopped");
+  assert.equal((await served(run)).pending.computer_unavailable.reason, "start_refused");
+}
+
+for (const approval of [true, false]) test(`a person's ${approval ? "approval" : "answer"} waits through a rest for unsaved files`, { timeout: 120_000 }, async t => {
+  const run = await sandboxRun(t, {}, { computerBackoffMs: 200 }, ["read", approval ? "bash" : "ask_person"],
+    approval ? { toolSettings: { bash: { permission: "ask" } } } : {});
+  const { server, docker } = run;
+  const capabilities = docker.provider.capabilities;
+  docker.provider.capabilities = () => ({ ...capabilities(), parks: "pause" });
+  docker.unsaved = true;
+  const requests = [];
+  const ask = approval ? BASH : { call: "ask_person", args: { question: "Which color?" } };
+  await run.start("runner-b", scriptedOrigin([{ call: "read", args: { path: "notes.md" } }, ask, { say: "Done." }, { say: "Finished." }], requests));
+  await run.settled("parked");
+  assert.equal(await server.settings.get("folder_unsaved:" + RUN), true);
+  const moment = await momentOverStore(server, RUN);
+  if (approval) {
+    assert.equal(moment.approvalIds.size, 1);
+    await approve(server, moment, [...moment.approvalIds][0], "allow");
+  } else await message(server, moment, "Violet.");
+  await restAfterWait(run);
+  assert.deepEqual([docker.made, docker.starts, requests.length], [["c1"], [], 2]);
+  docker.unsaved = false;
+  docker.saves = true;
+  await message(server, await momentOverStore(server, RUN), "Continue now.");
+  await until(async () => ["parked", "ended", "failed"].includes((await server.runs.get(RUN)).state), "the next opening", 10_000);
+  const entries = await journalEntries(server.readJournal(RUN), BACKGROUND_CONTEXT);
+  assert.equal((await server.runs.get(RUN)).state, "ended");
+  const told = JSON.stringify(requests.at(-1).messages);
+  assert.equal(told.split("Continue now.").length - 1, 1);
+  const blocks = requests.at(-1).messages.flatMap(m => m.content);
+  const calls = blocks.filter(b => b.type === "tool_use" && b.name === ask.call);
+  assert.equal(calls.length, 1);
+  if (approval) {
+    const id = calls[0].id;
+    assert.deepEqual(entries.filter(e => e.kind === "agentrun.ask").map(e => e.data.callId), [id]);
+    assert.deepEqual(entries.filter(e => e.kind === "agentrun.answer").map(e => [e.data.callId, e.data.decision]), [[id, "withdrawn"]]);
+    assert.deepEqual(blocks.filter(b => b.type === "tool_result" && b.tool_use_id === id).map(b => [b.is_error, b.content]),
+      [[true, "Not run: the run was stopped while it waited"]]);
+    assert.deepEqual(docker.starts, []);
+    const approvals = (await server.commands(RUN, 0)).filter(c => c.kind === "approve");
+    assert.equal(approvals.length, 1);
+    assert.ok(approvals[0].refused && approvals[0].takenAt);
+  } else assert.equal(told.split("Violet.").length - 1, 1);
+});
+
+test("a stop at the unsaved rest withdraws the message held for the next opening", { timeout: 120_000 }, async t => {
+  const { run, requests } = await waitingOnSave(t, [{ say: "Done." }], 200);
+  const store = run.server;
+  await message(store, await momentOverStore(store, RUN), "Withdraw this.");
+  await restAfterWait(run);
+  const held = async () => (await store.commands(RUN, 0)).find(c => c.kind === "steer");
+  assert.equal((await held()).refused, TOLD_AT_NEXT_OPENING);
+  assert.equal((await stop(store, await momentOverStore(store, RUN))).stopped, true);
+  run.docker.unsaved = false;
+  run.docker.held.clear();
+  await message(store, await momentOverStore(store, RUN), "Only this.");
+  await run.settled("ended");
+  const told = JSON.stringify(requests.at(-1).messages);
+  assert.equal(told.split("Only this.").length - 1, 1);
+  assert.doesNotMatch(told, /Withdraw this/);
+  assert.equal((await held()).refused, WITHDRAWN_BY_STOP);
 });

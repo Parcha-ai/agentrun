@@ -282,6 +282,12 @@ for (const harness of Object.keys(PROGRAMS)) describe(`${harness}: a parked run 
     assert.ok(still.wakes <= 2, `each message wakes once at most: ${JSON.stringify(still)}`);
     assert.deepEqual([then.end, then.ran, then.words, then.second, then.order, then.booked, then.held], ["ended", 1, 1, 1, true, then.sent, 0]);
   });
+  // The second message is sent once the run has rested on the first again, and the answer after it: at once, or when the
+  // run has rested once more.
+  for (const answer of ["approve", "deny", "stop"]) for (const atOnce of [false, true]) if (answer !== "approve" || atOnce) test(`approval, a second message once the run rests with the first, then ${answer}${atOnce ? " right behind it" : ""}: both are asked once, in order`, { timeout: 120_000 }, async (t) => {
+    const { then } = await restPlay(t, harness, { rest: "approval", when: "after", second: "rested", atOnce, answer });
+    assert.deepEqual([then.end, then.ran, then.words, then.second, then.order, then.booked, then.held, then.rows], ["ended", answer === "approve" ? 1 : 0, 1, 1, true, then.sent, 0, ["taken", "taken"]]);
+  });
   test("approval, given right behind a message: the call runs once and the message is asked once", { timeout: 120_000 }, async (t) => {
     const { then } = await restPlay(t, harness, { rest: "approval", when: "after", atOnce: true });
     assert.deepEqual([then.end, then.ran, then.words, then.booked, then.held, then.rows], ["ended", 1, 1, then.sent, 0, ["taken"]]);

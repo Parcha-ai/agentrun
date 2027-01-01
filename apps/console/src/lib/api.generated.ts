@@ -1508,7 +1508,7 @@ export interface components {
     input?: Record<string, unknown> | null;
     file_ids?: string[];
     computer_wait?: {
-      reason: "capacity" | "unreached" | "rate_limited";
+      reason: "capacity" | "unreached" | "rate_limited" | "unsaved";
       since: string;
       next_try_at: string;
     };

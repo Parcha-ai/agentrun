@@ -1456,3 +1456,276 @@ for (const kind of ["complete", "incomplete", "corrupt", "copied to another disk
   assert.equal(readlinkSync(join(folder, "latest")), "added");
   for (const name of [...alone, ".learning", "deleted", "oversized"]) assert.equal(existsSync(join(folder, name)), false, name);
 });
+
+// Hide the entry from both the walk and the pull, as on a computer that cannot stat it.
+function hide(w, computer, path, dir = false) {
+  rmSync(computer.plant.at(root + "/" + path), { recursive: true });
+  w.how.missed = { entries: [{ path: root + "/" + path, dir, why: "denied" }] };
+}
+
+const keptWords = "The pack keeps the previous copy of";
+for (const when of ["listing", "pull", "second listing"]) test("a file unreadable at the " + when + " keeps its saved bytes", async t => {
+  const w = await withPack(t, "report", "saved"), b = await w.start();
+  b.put("report", "unreadable");
+  if (when === "listing") hide(w, b, "report");
+  if (when === "pull") w.how.inject = [];
+  if (when === "second listing") w.how.before = () => {
+    delete w.how.before;
+    hide(w, b, "report");
+  };
+  await b.rest();
+  const notice = w.order.at(-2).data;
+  assert.equal(notice.left_out, 1);
+  assert.ok(notice.words.includes(keptWords + ' "report".'), notice.words);
+  assert.equal((await w.view()).packIncomplete, true);
+  assert.equal((await routes(w, "report").list()).complete, false);
+  assert.equal(text(await (await w.view()).read("report")), "saved");
+  delete w.how.inject;
+  delete w.how.missed;
+  const c = await w.start();
+  assert.equal(text(readFileSync(c.plant.at(root + "/report"))), "saved");
+  await c.rest();
+});
+
+test("three closed rests keep the folder, modes and link, then an open rest replaces them", async t => {
+  const w = await world(t), a = await w.start();
+  a.put("notes/sub/report", "saved");
+  a.put("gone", "deleted");
+  chmodSync(a.plant.at(root + "/notes/sub/report"), 0o751);
+  a.plant.link(root + "/notes/latest", "sub/report");
+  await a.rest();
+  for (let i = 0; i < 3; i++) {
+    const b = await w.start();
+    assert.equal(text(readFileSync(b.plant.at(root + "/notes/latest"))), "saved");
+    assert.equal(readlinkSync(b.plant.at(root + "/notes/latest")), "sub/report");
+    assert.equal(lstatSync(b.plant.at(root + "/notes/sub/report")).mode & 0o777, 0o751);
+    if (!i) rmSync(b.plant.at(root + "/gone"));
+    if (i === 1) {
+      // The directory itself can be listed, but none of its children can.
+      rmSync(b.plant.at(root + "/notes/sub"), { recursive: true });
+      rmSync(b.plant.at(root + "/notes/latest"));
+      w.how.missed = { entries: [{ path: root + "/notes", dir: true, why: "denied" }] };
+    } else hide(w, b, "notes", true);
+    await b.rest();
+    delete w.how.missed;
+    assert.deepEqual(files(w), ["notes/sub/report"]);
+    assert.equal(w.packs().length, 1);
+    assert.match(w.order.at(-2).data.words, /keeps the previous copy of .*notes/);
+    assert.equal((await w.view()).packIncomplete, true);
+    assert.equal((await routes(w, "notes/sub/report").list()).complete, false);
+  }
+  const c = await w.start();
+  c.put("notes/sub/report", "changed");
+  assert.ok((await c.got.finalSync.sync()).ok);
+  await w.store.runs.update(c.claim, ended);
+  await c.got.release();
+  await w.store.release(c.claim);
+  assert.equal(text(await (await w.view()).read("notes/sub/report")), "changed");
+  assert.equal((await routes(w, "notes/sub/report").list()).complete, true);
+});
+
+test("unnamed misses keep absent names and take readable changes from the computer", async t => {
+  const w = await world(t), a = await w.start();
+  a.put("closed/report", "saved");
+  a.put("readable", "before");
+  await a.rest();
+  const b = await w.start();
+  rmSync(b.plant.at(root + "/closed/report"));
+  b.put("readable", "now");
+  w.how.missed = { entries: [], more: 1 };
+  await b.rest();
+  assert.deepEqual(files(w).sort(), ["closed/report", "readable"]);
+  assert.equal(text(await (await w.view()).read("readable")), "now");
+  assert.equal(w.order.at(-2).data.left_out, 1);
+  assert.match(w.order.at(-2).data.words, /closed\/report/);
+});
+
+test("a previous copy passes current text, binary and link checks without reviving a refused live file", async t => {
+  const w = await world(t), a = await w.start(), held = "example-newly-held-value";
+  a.put("dir/text", "before " + held);
+  a.put("dir/binary", Buffer.from("\0" + held));
+  a.plant.link(root + "/dir/link", held);
+  a.put("live", "previous");
+  await a.rest();
+  const b = await w.start();
+  w.redact.hold([held]);
+  hide(w, b, "dir", true);
+  b.put("live", Buffer.from("\0" + held));
+  await b.rest();
+  assert.deepEqual(files(w), ["dir/text"]);
+  assert.equal(text(await (await w.view()).read("dir/text")), "before [redacted]");
+  assert.equal(w.disk.files.get(w.packs()[0]).includes(held), false);
+  assert.equal(w.order.at(-2).data.words.includes(held), false);
+});
+
+test("a carried file above the sync window streams its indexed range in pieces", async t => {
+  const data = Buffer.alloc(SYNC_WINDOW_BYTES + 1, 65);
+  data[data.length - 1] = 66;
+  const w = await withPack(t, "large", data), b = await w.start(), [old] = w.packs();
+  hide(w, b, "large");
+  const read = w.disk.getRangeStream.bind(w.disk);
+  let pieces = 0, bytes = 0;
+  w.disk.getRangeStream = async function* (key, ...args) {
+    for await (const part of read(key, ...args)) {
+      if (key === old) { pieces++; bytes += part.length; }
+      yield part;
+    }
+  };
+  await b.rest();
+  assert.ok(pieces > 1);
+  assert.equal(bytes, data.length);
+  assert.ok(data.equals(untar(w.disk.files.get(w.packs()[0]))[0].body));
+});
+
+test("previous copies take priority and count against the limit", async t => {
+  const w = await world(t), a = await w.start();
+  a.put("dir/saved", "123456789");
+  a.put("dir/large", "12345678901");
+  await a.rest();
+  await small(t);
+  const b = await w.start();
+  hide(w, b, "dir", true);
+  b.put("extra", "12");
+  await b.rest();
+  assert.deepEqual(files(w), ["dir/saved"]);
+  const { words } = w.order.at(-2).data;
+  assert.match(words, /dir\/large/);
+  assert.match(words, /extra/);
+  assert.doesNotMatch(words, /keeps the previous copy of [^.]*large/);
+});
+
+for (const status of [undefined, 503]) test("a transient old range failure retries and leaves the record intact (" + status + ")", async t => {
+  const w = await withPack(t, "locked", "saved"), b = await w.start(), [old] = w.packs();
+  hide(w, b, "locked");
+  let tries = 0;
+  const read = w.disk.getRangeStream.bind(w.disk);
+  w.disk.getRangeStream = async function* (key, ...args) {
+    if (key === old) { tries++; throw Object.assign(new Error("interrupted"), { status }); }
+    yield* read(key, ...args);
+  };
+  await b.rest();
+  assert.equal(tries, 2);
+  assert.equal(w.order.at(-2).data.code, "refused");
+  assert.deepEqual(w.packs(), [old]);
+  assert.equal((await w.store.settings.get(settings.PACK_PREFIX + id)).pack.name, basename(old));
+});
+
+for (const damage of ["missing", "short", "long", "index"]) test("new files survive damage to the previous pack (" + damage + ")", async t => {
+  const w = await withPack(t, "locked", "saved"), b = await w.start(), [old] = w.packs();
+  hide(w, b, "locked");
+  b.put("new", "fresh");
+  let reads = 0;
+  const stream = w.disk.getRangeStream.bind(w.disk);
+  w.disk.getRangeStream = async function* (key, ...args) {
+    if (key === old) {
+      reads++;
+      if (damage === "short" || damage === "long") {
+        yield Buffer.from(damage === "short" ? "s" : "too long");
+        return;
+      }
+    }
+    yield* stream(key, ...args);
+  };
+  if (damage === "index") w.disk.files.get(old + ".json")[0] ^= 1;
+  else if (damage === "missing") w.disk.files.delete(old);
+  await b.rest();
+  assert.equal(reads, damage === "index" ? 0 : 1);
+  assert.deepEqual(files(w), ["new"]);
+  const { words } = w.order.at(-2).data;
+  assert.match(words, /locked/);
+  assert.ok(!words.includes(keptWords));
+  if (damage === "index") assert.match(words, /The previous folder pack could not be read\./);
+  assert.equal(text(await (await w.view()).read("new")), "fresh");
+});
+
+for (const [first, last, expected] of [
+  ["named", "complete", undefined],
+  ["unnamed", "complete", undefined],
+  ["named", "named", "saved"],
+  ["complete", "unnamed", "saved"],
+  ["named", "readable", "changed"],
+  ["named", "other miss", "saved"],
+]) test("the last listing decides what survives (" + first + " then " + last + ")", async t => {
+  const w = await withPack(t, "report", "saved"), b = await w.start();
+  const misses = {
+    named: { entries: [{ path: root + "/report", dir: false, why: "denied" }] },
+    unnamed: { entries: [], more: 1 },
+    "other miss": { entries: [{ path: root + "/temporary", dir: false, why: "denied" }] },
+  };
+  if (first !== "complete") rmSync(b.plant.at(root + "/report"));
+  w.how.missed = misses[first];
+  // Losing an unrelated file during the pull forces a second walk even
+  // when the first walk never selected report for the pull.
+  b.put("temporary", "gone during pull");
+  let listings = 0;
+  w.how.listed = () => listings++;
+  w.how.before = () => {
+    delete w.how.before;
+    rmSync(b.plant.at(root + "/temporary"));
+    if (first === "complete") rmSync(b.plant.at(root + "/report"));
+    if (last === "readable") b.put("report", "changed");
+    w.how.missed = misses[last];
+  };
+  await b.rest();
+  assert.equal(listings, 2);
+  assert.deepEqual(files(w), expected === undefined ? [] : ["report"]);
+  assert.equal((await w.view()).packIncomplete, expected === "saved");
+  delete w.how.missed;
+  const c = await w.start();
+  const path = c.plant.at(root + "/report");
+  assert.equal(existsSync(path) ? text(readFileSync(path)) : undefined, expected);
+  await c.rest();
+});
+
+test("the last listing frees space for a live file without spending the disk retry", async t => {
+  await small(t);
+  const w = await withPack(t, "report", "1234567890"), b = await w.start();
+  hide(w, b, "report");
+  b.put("temporary", "");
+  b.put("new", "fresh");
+  w.how.before = () => {
+    delete w.how.before;
+    delete w.how.missed;
+    rmSync(b.plant.at(root + "/temporary"));
+  };
+  const put = w.disk.putObject.bind(w.disk);
+  const attempts = [];
+  w.disk.putObject = async (key, body) => {
+    if (key.endsWith(".tar")) {
+      attempts.push(untar(body).map(entry => entry.name));
+      if (attempts.length === 1) throw Error("disk unavailable");
+    }
+    return put(key, body);
+  };
+  await b.rest();
+  assert.deepEqual(attempts, [["new"], ["new"]]);
+  assert.deepEqual(files(w), ["new"]);
+  assert.equal((await w.view()).packIncomplete, false);
+});
+
+test("a second listing can reveal a hidden old folder while confirming a deletion elsewhere", async t => {
+  const w = await withPack(t, "dir/report", "saved"), b = await w.start();
+  rmSync(b.plant.at(root + "/dir"), { recursive: true });
+  b.put("temporary", "gone during pull");
+  w.how.before = () => {
+    delete w.how.before;
+    rmSync(b.plant.at(root + "/temporary"));
+    w.how.missed = { entries: [{ path: root + "/dir", dir: true, why: "denied" }] };
+  };
+  await b.rest();
+  assert.deepEqual(files(w), ["dir/report"]);
+  assert.doesNotMatch(w.order.at(-2).data.words, /temporary/);
+});
+
+for (const type of ["link", "file"]) test("a previous copy never passes through a replacement " + type, async t => {
+  const w = await withPack(t, "dir/report", "saved"), b = await w.start();
+  rmSync(b.plant.at(root + "/dir"), { recursive: true });
+  if (type === "link") b.plant.link(root + "/dir", "other");
+  else b.put("dir", "replacement");
+  w.how.missed = { entries: [], more: 1 };
+  await b.rest();
+  const entries = untar(w.disk.files.get(w.packs()[0]));
+  assert.deepEqual(entries.map(e => e.name), ["dir"]);
+  assert.equal(entries[0].type, type === "link" ? "symlink" : "file");
+  assert.match(w.order.at(-2).data.words, /dir\/report/);
+});

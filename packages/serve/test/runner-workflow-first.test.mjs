@@ -884,12 +884,22 @@ test("learned_workflow set to ask: the step parks before any node runs; approved
 });
 
 for (const approve of [true, "deny", "stop"]) test(`learned_workflow set to ask: a message while the step waits wakes the run once at most, and ${approve === true ? "an approval" : `a ${approve}`} is still carried out`, async (t) => {
-  const { row, parked, gateway, server } = await piRun(t, { toolSettings: { [LEARNED_WORKFLOW_TOOL]: { permission: "ask" } }, approve, waiting: "Also show your work." });
+  const { row, parked, gateway, server, entries, timeline } = await piRun(t, { toolSettings: { [LEARNED_WORKFLOW_TOOL]: { permission: "ask" } }, approve, waiting: "Also show your work." });
   t.diagnostic(JSON.stringify([approve, row.state, row.summary, row.metrics?.path, parked.claimsWhileParked, gateway.requests.length, (await server.commands(RUN, 0)).map((one) => [one.kind, one.takenAt !== null, one.refused])]));
   assert.ok(parked.claimsWhileParked <= 2, `the run woke again and again: ${parked.claimsWhileParked} claims`);
   assert.equal(parked.requestsWhileParked, 0, "nothing was asked before the approval");
   assert.equal(row.state, "ended", JSON.stringify(row));
   assert.equal(gateway.requests.some(isNode), approve === true, "the step ran only where it was approved");
+  if (approve === "stop") {
+    const firstEnd = entries.find((entry) => entry.kind === "agentrun.end");
+    assert.equal(firstEnd?.data?.state, "stopped", "the stop ends the waiting turn before the message starts the next");
+    const rows = await rowsOf(server);
+    for (const kind of ["stop", "steer"]) {
+      assert.ok(rows[kind]?.takenAt != null && rows[kind].refused === null, `the run took the ${kind} command`);
+    }
+    assert.equal(row.metrics?.path, "agent");
+    assert.equal(timeline.findLast((one) => ["assistant", "final_answer"].includes(one.kind))?.text, AGENT_SAYS);
+  }
   const carrying = gateway.requests.filter((request) => JSON.stringify(request.body).includes("Also show your work."));
   assert.deepEqual(carrying, gateway.requests.slice(-1), "the message is in one request, the last");
 });

@@ -7,5 +7,9 @@ import type { SqliteExecutor } from "./sqlite/connection.js";
 export const folderUnsavedKey = (runId: string): string => `folder_unsaved:${runId}`;
 
 /** Writes run `runId`'s mark through `tx`, the note's own transaction. */
-export const markFolderUnsaved = (tx: Pick<SqliteExecutor, "run">, runId: string, now: number) =>
-  tx.run("INSERT INTO settings (key, value, connector_id, updated_at) VALUES (?, 'true', NULL, ?) ON CONFLICT (key) DO NOTHING", folderUnsavedKey(runId), now);
+export const markFolderUnsaved = (tx: Pick<SqliteExecutor, "run">, runId: string, now: number, code?: unknown) => {
+  const stoppedAtOnce = code === "stopped_at_once";
+  const conflict = stoppedAtOnce ? "NOTHING" : "UPDATE SET value = excluded.value, updated_at = excluded.updated_at";
+  return tx.run(`INSERT INTO settings (key, value, connector_id, updated_at) VALUES (?, ?, NULL, ?) ON CONFLICT (key) DO ${conflict}`,
+    folderUnsavedKey(runId), JSON.stringify(stoppedAtOnce ? "stopped_at_once" : true), now);
+};

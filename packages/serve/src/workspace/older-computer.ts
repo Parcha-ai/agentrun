@@ -6,7 +6,7 @@
 import type { ComputerErrorCode, Undeleted } from "@parcha/agentrun-computer";
 import type { Settings } from "../store/index.js";
 import { olderComputerKeyOf } from "../store/older-computer-key.js";
-import { olderStaysEnd, olderWaitsEnd } from "../computer-lost.js";
+import { olderUnsavedEnd, olderStaysEnd, olderWaitsEnd } from "../computer-lost.js";
 
 /** How long a turn waits in all for one computer, counted from its first try. A host that watches its runs may take one that no runner
  *  holds for lost after a quarter of an hour, so the run ends in its own words before that. */
@@ -20,7 +20,7 @@ const PASSES: ReadonlySet<ComputerErrorCode> = new Set(["timeout", "unreachable"
 const WAITED: ReadonlySet<string> = new Set(["archil"]);
 
 /** Whether a run waits for `left`, computers of `provider` that were not deleted: every one's failure may pass. */
-export const waitsFor = (left: readonly Undeleted[], provider: string): boolean => WAITED.has(provider) && left.length > 0 && left.every((one) => PASSES.has(one.code));
+export const waitsFor = (left: readonly Undeleted[], provider: string): boolean => left.some(one => one.left) || (WAITED.has(provider) && left.length > 0 && left.every((one) => PASSES.has(one.code)));
 
 /** Since when turn `turn` of the run waits, by its settings row; undefined where another turn wrote it, or none. */
 const sinceOf = (kept: unknown, turn: number | undefined): number | undefined => {
@@ -32,12 +32,15 @@ type Waiting = { readonly runId: string; readonly turn: number | undefined; read
 
 /** What a run fails its start with while its last computer stands: the words of a wait, or of the run's end once the turn
  *  has waited its time. `first`: this try began the wait. */
-export async function olderWait(settings: Pick<Settings, "get" | "put">, { runId, turn, now }: Waiting): Promise<{ readonly words: string; readonly first: boolean }> {
+export async function olderWait(settings: Pick<Settings, "get" | "put">, { runId, turn, now, unsaved }: Waiting & { unsaved?: boolean }): Promise<{ readonly words: string; readonly first: boolean }> {
   const key = olderComputerKeyOf(runId);
-  const since = sinceOf(await settings.get(key), turn);
-  if (since !== undefined) return { words: now - since >= OLDER_WAIT_MS ? olderStaysEnd : olderWaitsEnd, first: false };
-  await settings.put(key, { since: now, ...(turn === undefined ? {} : { turn }) });
-  return { words: olderWaitsEnd, first: true };
+  const row = await settings.get(key) as { unsaved?: boolean } | undefined;
+  const since = sinceOf(row, turn);
+  if (since === undefined || !!row?.unsaved !== !!unsaved) {
+    await settings.put(key, { since: since ?? now, ...(turn === undefined ? {} : { turn }), ...(unsaved ? { unsaved } : {}) });
+  }
+  const over = since !== undefined && now - since >= OLDER_WAIT_MS;
+  return { words: over ? (unsaved ? olderUnsavedEnd : olderStaysEnd) : olderWaitsEnd, first: since === undefined };
 }
 
 /** How long the run waits before its next try: half as long as it has waited already, `leastMs` at least, and never past
