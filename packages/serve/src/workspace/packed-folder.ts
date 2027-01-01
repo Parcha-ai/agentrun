@@ -538,7 +538,7 @@ export function packedFolder({ disk, store, agent, claim, redact, note, moved, w
     }
     return fail("refused", "The folder pack failed.");
   }
-  return { hold, save, observe, missing: () => missing, stop: () => cut.abort() };
+  return { hold, save, observe, allowed, missing: () => missing, stop: () => cut.abort() };
 }
 export type PackedFolder = ReturnType<typeof packedFolder>;
 

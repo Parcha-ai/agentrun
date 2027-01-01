@@ -4,7 +4,9 @@ import { randomBytes } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, lstatSync, mkdtempSync, readFileSync, readlinkSync, rmSync, utimesSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
-import { readBackOf, SYNC_WINDOW_BYTES, tarOf, untar } from "@parcha/agentrun-computer";
+import { duplexPair } from "node:stream";
+import { createInterface } from "node:readline";
+import { DaemonClient, readBackOf, SYNC_WINDOW_BYTES, tarOf, untar } from "@parcha/agentrun-computer";
 import { serve } from "./support.mjs";
 import { servedOpenapi } from "./served-openapi.mjs";
 import { schemaProblems } from "./schema-support.mjs";
@@ -14,6 +16,7 @@ import { openCopyPage, runCopies } from "../dist/workspace/run-copies.js";
 import { stores, until } from "./runner-support.mjs";
 import { SERVER_FILES_FLOOR } from "../dist/runner/presence.js";
 import { FakeArchilDisk } from "./fixtures/archil-fake.mjs";
+import { realProcesses } from "./workspace-fake-processes.mjs";
 import { fakeComputer } from "./workspace-fake-computer.mjs";
 import { KINDS } from "./workspace-kinds-fixture.mjs";
 import { launchBody, readLaunchBody } from "../dist/run-launch.js";
@@ -124,6 +127,21 @@ function box(t, epoch, how) {
   return box;
 }
 
+// Only the daemon is a fixture. The claim and the pack use the real client on the other end.
+function daemonClient(t, machine) {
+  const [stream, daemon] = duplexPair();
+  const client = new DaemonClient({ readable: stream, writable: stream });
+  t.after(() => { client.close(); daemon.destroy(); });
+  createInterface({ input: daemon }).on("line", async line => {
+    const { id, method, params } = JSON.parse(line);
+    if (id === undefined) return;
+    const answer = await machine.client.call(method, params);
+    const reply = answer.ok ? { result: answer.value } : { error: { message: answer.error.message, data: { kind: answer.error.code } } };
+    daemon.write(JSON.stringify({ jsonrpc: "2.0", id, ...reply }) + "\n");
+  });
+  return client;
+}
+
 async function world(t, harness = "pi", switched = true, target) {
   const { server: store, clock } = target ?? await stores({ t });
   const disk = new FakeArchilDisk(), sealKey = randomBytes(32);
@@ -152,7 +170,7 @@ async function world(t, harness = "pi", switched = true, target) {
       launch: async (_, spec) => {
         how.launches++;
         assert.deepEqual(spec.mount, { kind: "sync" });
-        return { id: "box", client: machine.client, groups, readBack: machine.readBack,
+        return { id: "box", client: how.daemon ? daemonClient(t, machine) : machine.client, groups, readBack: machine.readBack,
           hello: { protocol: "0.2", version: "0", os: "linux", kind: "linux", arch: "amd64", groups },
           release: async () => void order.push("deleted") };
       },
@@ -712,6 +730,80 @@ for (const why of ["person", "host", "wake", "limit", "balance"]) test("resume a
   assert.equal(c.got.packed.missing, false);
   assert.equal(text(readFileSync(c.plant.at(root + "/file"))), "later");
 });
+async function releasePack(w, a, room) {
+  const hooks = [], lines = [], order = [];
+  const after = registerComputerRelease({ beforeRelease: hook => hooks.push(hook), beforeJobEnd() {}, releaseCut() {}, settle() {} },
+    a.got, { runId: id, log: line => lines.push(line), redact: w.redact }, async () => { order.push("background"); });
+  const harness = { commit: f => f({ appendEntry: async (_, row) => w.order.push(row) }) };
+  for (const hook of hooks) await hook(harness, { extend() {}, ...room });
+  if (room.ending) await after?.(harness);
+  return { lines, order };
+}
+
+for (const cancelled of [true, false]) test((cancelled ? "cancel ends" : "rest keeps") + " an independent writer before the pack listing", async t => {
+  const w = await world(t);
+  w.how.daemon = true;
+  const a = await w.start();
+  realProcesses(a, a.plant.at(root));
+  const argv = ["sh", "-c", "while :; do echo x >> progress; sleep 0.02; done"];
+  const started = await a.client.call("process.start", { argv, orphans: "keep" });
+  assert.ok(started.ok);
+  const { id: pid } = started.value;
+  const wait = timeoutMs => a.overrides["process.wait"]({ id: pid, timeoutMs });
+  t.after(async () => {
+    a.overrides["process.signal"]({ id: pid, signal: "KILL" });
+    await wait(2000);
+  });
+  let lists = 0, ended = false, endedAtList;
+  a.overrides["process.list"] = async () => {
+    lists++;
+    return { processes: [{ id: pid, argv, ...await wait(0) }], truncated: false, next: 0 };
+  };
+  const waiting = a.overrides["process.wait"];
+  a.overrides["process.wait"] = async args => {
+    const result = await waiting(args);
+    ended = !result.running;
+    return result;
+  };
+  const path = a.plant.at(root + "/progress");
+  await until(() => existsSync(path) && lstatSync(path).size >= 4, "two writes");
+  if (cancelled) await cancel(w.store, { id, terminal: false });
+  w.how.listed = () => { endedAtList ??= ended; };
+  const { lines, order } = await releasePack(w, a, { ending: cancelled, cancelled });
+  assert.equal(endedAtList, cancelled);
+  assert.equal((await wait(0)).running, !cancelled);
+  assert.equal(lists, cancelled ? 1 : 0);
+  if (cancelled) {
+    assert.deepEqual(lines, []);
+    assert.deepEqual(order, ["background"]);
+    assert.equal((await command(a)).ok, false);
+    assert.equal(w.packs().length, 1);
+    assert.equal((await routes(w, "progress").get("?download=1")).body, readFileSync(path, "utf8"));
+  }
+  await a.got.release();
+  await w.store.release(a.claim);
+});
+
+for (const deleting of [true, false]) test(deleting ? "deletion skips quiet and the cancel pack" : "an unconfirmed program end still leaves a readable cancel pack", async t => {
+  const w = await world(t), a = await w.start();
+  a.put("report", "saved");
+  await cancel(w.store, { id, terminal: false });
+  if (deleting) await w.store.settings.put(folderGoingKey(id), true);
+  let lists = 0;
+  a.overrides["process.list"] = () => { lists++; throw Error("private-program"); };
+  const { lines } = await releasePack(w, a, { ending: true, cancelled: true });
+  assert.equal(lists, deleting ? 0 : 1);
+  assert.equal(w.packs().length, deleting ? 0 : 1);
+  assert.equal(lines.length, deleting ? 0 : 1);
+  if (!deleting) {
+    assert.match(lines[0], /run run-a/);
+    assert.doesNotMatch(lines[0], /private-program/);
+    assert.equal((await routes(w, "report").get("?download=1")).body, "saved");
+  }
+  await a.got.release();
+  await w.store.release(a.claim);
+});
+
 for (const asked of [false, true]) test("the cancel route " + (asked ? "at once leaves the list incomplete" : "saves the last turn"), async t => {
   const w = await world(t), a = await w.start(), { store } = w;
   a.put("last", "written");
@@ -721,7 +813,11 @@ for (const asked of [false, true]) test("the cancel route " + (asked ? "at once 
     idempotent: (_req, _path, _body, work) => work(), send: (_, status) => assert.equal(status, 202),
   });
   await routesOf.cancelRun({}, {}, new URL("https://example.test/cancel" + (asked ? "?at_once=true" : "")), id);
-  assert.ok((await a.got.finalSync.sync()).ok);
+  let lists = 0;
+  a.overrides["process.list"] = () => { lists++; return { processes: [], truncated: false, next: 0 }; };
+  const { lines } = await releasePack(w, a, { ending: true, cancelled: true });
+  assert.deepEqual(lines, []);
+  assert.equal(lists, asked ? 0 : 1);
   await store.runs.update(a.claim, { state: "stopped", outcome: "cancelled" }, { take: (await store.commands(id, 0)).map(row => row.id) });
   await a.got.release();
   await store.release(a.claim);

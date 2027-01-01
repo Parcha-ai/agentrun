@@ -438,6 +438,8 @@ export interface ComputerForClaimDeps {
  *  owner's view let go, then the computer. */
 export interface ClaimComputer {
   readonly packed?: { missing: boolean };
+  /** End every writer before a cancellation pack, unless this claim has no pack to make. */
+  quietBeforePack?(): Promise<boolean>;
   copyAfterCommands?(): Promise<boolean | "abandoned" | { recovered: string }>;
   keepCommands?(told: readonly string[]): Promise<boolean>;
   readonly carriedCommands?: () => Promise<{ expired: string[]; told: string[] }>;
@@ -4529,7 +4531,13 @@ export async function computerForClaim(
     ...(hold ? { hold } : {}),
     ...(held ? { held } : {}),
     ...launchFields(outcome, runComputer),
-    ...(packed ? { packed: { missing: packed.missing() } } : {}),
+    ...(packed ? {
+      packed: { missing: packed.missing() },
+      quietBeforePack: async () => {
+        if (!await packed.allowed() || deps.close?.closing()) return true;
+        return await started.quiet?.() ?? false;
+      },
+    } : {}),
     ...(paired.some((row) => row.id === resolved.provider) ? { paired: true as const } : {}),
     ...(keepsKind ? { keeps: keepsKind } : {}),
     ...(takenBack === undefined ? {} : beside || (takenUnsaved && resolved.folder === "archil") ? { savedBeside: takenBack } : folderHeld.whole ? { savedWhole: takenBack } : {}),
