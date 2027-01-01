@@ -741,7 +741,9 @@ for (const kind of ["docker", "modal"]) {
     let opens = 0;
     provider.port = async () => { opens++; throw Error(); };
     provider.create = async (...args) => {
-      const result = await create(...args);
+      let result = await create(...args);
+      // A changed recipe has no published image until its release: a published one stands in.
+      if (result.error?.noImage) result = await create({ ...args[0], image: "ghcr.io/parcha-ai/agentrun-box-dev:v0.1.0-beta.1850" }, args[1]);
       if (result.ok) made.push(result.value);
       return result;
     };
