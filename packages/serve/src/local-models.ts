@@ -32,12 +32,9 @@ const GEMINI_HELIUM_VERTEX_PRICE = { input: 1.65, output: 8.25, cacheRead: 0.082
 /** Google list prices (https://ai.google.dev/gemini-api/docs/pricing and
  *  https://cloud.google.com/vertex-ai/generative-ai/pricing, read 2027-01-01). pi-ai 1.12.0 lists Flash at Google's
  *  global price and Robotics ER 2 at its only price on both providers. Vertex Flash takes the non-global price.
- *  Google prices Gemini 2.5 Pro separately from Flash, with a higher rate above 200,000 input tokens. */
+ *  Gemini 2.5 Pro has no row here: the Gemini API answers it with Gemini 3.8 Flash at that model's rates, as pi-ai lists
+ *  it (https://ai.google.dev/gemini-api/docs/deprecations, read 2027-01-01). */
 const GEMINI_FLASH_VERTEX_PRICE = { input: 1.65, output: 8.25, cacheRead: 0.165, cacheWrite: 0 };
-const GEMINI_2_5_PRO_PRICE = {
-  input: 1.25, output: 10, cacheRead: 0.125, cacheWrite: 0,
-  tiers: [{ inputTokensAbove: 200_000, input: 2.5, output: 15, cacheRead: 0.25, cacheWrite: 0 }],
-};
 
 /** Vertex's cache-write price of the Gemini models it lists one for, USD per million tokens, on its non-global endpoints
  *  (the dearer, as serve's google-vertex rows carry): 1.25x the non-global input price. Vertex's Gemini pricing page marks
@@ -146,7 +143,6 @@ export const PRICE_OVERRIDES: readonly { readonly provider: string; readonly id:
   { provider: "azure", id: "gpt-5.6-sol", cost: GPT_5_6_SOL_PRICE },
   { provider: "openrouter", id: "openai/gpt-5.6-sol", cost: GPT_5_6_SOL_PRICE },
   ...["gemini-3.6-flash", "gemini-3.7-flash", "gemini-3.8-flash"].map((id) => ({ provider: "google-vertex", id, cost: GEMINI_FLASH_VERTEX_PRICE })),
-  { provider: "google", id: "gemini-2.5-pro", cost: GEMINI_2_5_PRO_PRICE },
   // Qwen4 Max on Fireworks: see FIREWORKS_QWEN4_MAX_PRICE. Its window stays at the 262,144 tokens a run on it is
   // summarised within: pi-ai 1.12.0 and Fireworks' page (read 2026-12-26) say about a million, four times as much
   // conversation for each request to pay for, which is a decision of its own (model.ts RAISED_WINDOWS).

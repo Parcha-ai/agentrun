@@ -11,7 +11,8 @@ const price = (input, output, cacheRead, cacheWrite, tier) => ({ input, output, 
 const above = (inputTokensAbove, input, output, cacheRead, cacheWrite) => ({ inputTokensAbove, input, output, cacheRead, cacheWrite });
 const VERTEX_FLASH = price(1.65, 8.25, 0.165, 0);
 const ROBOTICS_ER_2 = price(2, 10, 0.2, 0);
-const GEMINI_PRO = price(1.25, 10, 0.125, 0, above(200_000, 2.5, 15, 0.25, 0));
+// The Gemini API answers 2.5 Pro with 3.8 Flash, at its rates.
+const GEMINI_PRO = price(1.5, 7.5, 0.15, 0);
 const DEEPSEEK_FLASH = price(0.3, 1.2, 0.006, 0);
 const DEEPSEEK_PRO = price(1.925, 3.828, 0.165, 0);
 const INKLING = price(1, 4.05, 0.17, 0);
