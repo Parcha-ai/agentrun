@@ -338,7 +338,8 @@ for (const what of ["files", "list", "bytes", "write"]) {
     const at = new Promise((resolve) => (reached = resolve));
     const old = copied({ [what]: () => (reached(), held) });
     const stop = new AbortController();
-    const refused = assert.rejects(old.place(stop.signal), /the run was stopped/);
+    const placing = old.place(stop.signal);
+    const refused = assert.rejects(placing, /the run was stopped/);
     await at;
     stop.abort();
     await refused;
@@ -347,7 +348,14 @@ for (const what of ["files", "list", "bytes", "write"]) {
     const next = copied({ workspace: old.plain });
     await next.place();
     go();
-    await soon();
+    if (what === "write") {
+      // clear checks whether to remove the files only after the outstanding copy settles.
+      const error = await placing.catch((error) => error);
+      await new Promise((resolve) => error.clear(() => {
+        resolve();
+        return false;
+      }));
+    } else await soon();
     assert.deepEqual(old.calls, before, "nothing more");
     assert.deepEqual(await next.names(), ["a.txt", "b.txt"]);
   });
