@@ -118,18 +118,23 @@ export function falAdmission(priced: number, basis: string, jobs = 0) {
  *  - `unit_unknown`: fal states a unit that can't be counted before the job, or another than the model's rule counts;
  *  - `input_not_countable`: anything else, so the model is priced here and this job's input is not. */
 export type FalGap = "no_price_read" | "no_table" | "unit_unknown" | "input_not_countable";
-export type FalUnpriced = { model: string; reason: FalGap };
+type PriceMiss = "no_answer" | "error" | "unreadable" | "other_shape" | "not_listed" | "zero";
+export type FalUnpriced = { model: string; reason: FalGap; read?: PriceMiss };
 
-/** A missing local quote at admission, one line for each model and reason. A gateway can still return a charge.
+const loggedModel = (id: string) => falModelIdIssue(id) ? "unknown" : id;
+
+/** A missing local quote at admission, one line for each model, reason and price read. A gateway can still return a charge.
  *  Never log input or upstream text: a model that is no fal model id is logged as "unknown". */
 export function logUnpricedFal(run: string | undefined, route: "gateway" | "direct" | "mcp", unpriced: readonly FalUnpriced[]): void {
   const lines = new Map<string, FalUnpriced & { jobs: number }>();
-  for (const { model: id, reason } of unpriced) {
-    const model = falModelIdIssue(id) ? "unknown" : id;
-    const key = `${reason} ${model}`;
-    lines.set(key, { model, reason, jobs: (lines.get(key)?.jobs ?? 0) + 1 });
+  for (const { model: id, reason, read } of unpriced) {
+    const model = loggedModel(id);
+    const key = `${reason} ${read ?? ""} ${model}`;
+    lines.set(key, { model, reason, ...(read && { read }), jobs: (lines.get(key)?.jobs ?? 0) + 1 });
   }
-  for (const { jobs, model, reason } of lines.values()) errLine(logLine("fal_unpriced", { run: run ?? "unknown", route, jobs, model, reason }), "info", run);
+  for (const { jobs, model, reason, read } of lines.values()) {
+    errLine(logLine("fal_unpriced", { run: run ?? "unknown", route, jobs, model, reason, ...(reason === "no_price_read" && read && { read }) }), "info", run);
+  }
 }
 
 /** The endpoints, by their exact fal ids, whose billed units (fal's `billable_units`, x-fal-billable-units) are verified
@@ -2943,9 +2948,15 @@ export function unitsAfter(unit: string, output: unknown): number | undefined {
 
 /** fal's unit price for `endpoint` in get_pricing's answer: its own entry of `prices`, in USD. */
 export function priceIn(answer: unknown, endpoint: string): { unitPrice: number; unit: string } | undefined {
-  const prices = isObject(answer) && Array.isArray(answer.prices) ? answer.prices : [];
-  const own = prices.find((price) => isObject(price) && price.endpoint_id === endpoint);
-  if (!isObject(own) || own.currency !== "USD" || typeof own.unit !== "string" || !unitOf(own.unit) || typeof own.unit_price !== "number" || !Number.isFinite(own.unit_price) || own.unit_price < 0) return undefined;
+  const found = priceEntry(answer, endpoint);
+  return typeof found === "string" ? undefined : found;
+}
+
+function priceEntry(answer: unknown, endpoint: string): { unitPrice: number; unit: string } | "other_shape" | "not_listed" {
+  if (!isObject(answer) || !Array.isArray(answer.prices)) return "other_shape";
+  const own = answer.prices.find((price) => isObject(price) && price.endpoint_id === endpoint);
+  if (!isObject(own)) return "not_listed";
+  if (own.currency !== "USD" || typeof own.unit !== "string" || !unitOf(own.unit) || typeof own.unit_price !== "number" || !Number.isFinite(own.unit_price) || own.unit_price < 0) return "other_shape";
   return { unitPrice: own.unit_price, unit: unitOf(own.unit) };
 }
 
@@ -3027,11 +3038,15 @@ const BILLING_STEP: ReadonlyMap<string, number> = new Map([
  *  the cost fal reports ($0 included), else, for "auto", to the length its output states (book), else to the units fal
  *  billed priced within `limits` (estimatedUnitsUsd); never raised past it (estimatedJobCharge). */
 type Priced = { job: FalJob; unitUsd?: number; admissionOnly?: "units" | "reported"; holdUsd: number; unitPrice: number; listedUsd?: number; units: number; unit: string; words: string; at: number; step?: number; copies?: ReadonlyMap<string, string>; bounded?: true; book?: (output: unknown) => number | undefined; estimated?: true; limits?: EstimatedLimits };
-type Unpriced = { job: FalJob; why: string; gap?: FalGap; unitUsd?: number };
+type Unpriced = { job: FalJob; why: string; read?: PriceMiss; gap?: FalGap; unitUsd?: number };
 
 /** What a job with no exact quote is logged as, one held at an estimate of its settings (admissionOnly) included. */
 const unpricedOf = (quote: Priced | Unpriced): FalUnpriced | undefined =>
-  "why" in quote || quote.admissionOnly ? { model: quote.job.endpoint ?? "", reason: ("gap" in quote ? quote.gap : undefined) ?? "input_not_countable" } : undefined;
+  "why" in quote || quote.admissionOnly ? {
+    model: quote.job.endpoint ?? "",
+    reason: ("gap" in quote ? quote.gap : undefined) ?? "input_not_countable",
+    ...("read" in quote && { read: quote.read }),
+  } : undefined;
 
 /** The units a job's own input pins it at, in the unit fal's price states (an exact quote: no estimate, bound, token
  *  figure or output-sized booking), what a report of the units fal billed it is matched against; else none. */
@@ -3086,6 +3101,19 @@ export function reportedFalCost(result: unknown, units: unknown, unitUsd?: numbe
     const usd = micro(units * unitUsd);
     if (Number.isFinite(usd)) return usd;
   }
+}
+
+/** Only a completed job states a cost or units. No entry means its reply was lost or its claim ended first. */
+export function logUnpricedFalEnd(run: string | undefined, job: FalUnpriced, entry: unknown): void {
+  let stated = "unread";
+  if (isObject(entry)) {
+    if (entry.submission_replayed === true || refusedInput(entry) || contentPolicy(entry)) return;
+    if (entry.status === "completed" && ended(entry)) {
+      const units = positive(entry.billable_units) || (isObject(entry.result) && positive(entry.result.billable_units));
+      stated = reportedFalCost(entry.result, undefined) !== undefined ? "cost" : units ? "units" : "none";
+    } else if (ended(entry)) return;
+  }
+  errLine(logLine("fal_unpriced_end", { run: run ?? "unknown", route: "mcp", model: loggedModel(job.model), stated }), "info", run);
 }
 
 /** What a job charged `ceilingUsd` at its quote costs at the units fal billed it (`units`: a whole number, 1 or more, as
@@ -4027,7 +4055,7 @@ export function falMeter({ media, upload, now = Date.now, onlyFalMedia = false, 
   const unpricedUnits = (why: EstimateKept) => logEstimateKept(run, "mcp", why);
   /** `omitted`: the price FAL_OMITTED_PRICES names, fal's pricing API naming none; never kept, so each job asks fal again
    *  and a price fal comes to state is used from then on. */
-  type Read = { unitPrice: number; unit: string; at: number; omitted?: true } | { why: string };
+  type Read = { unitPrice: number; unit: string; at: number; omitted?: true } | { why: string; read: PriceMiss };
   const prices = new Map<string, { unitPrice: number; unit: string; at: number }>();
   /** The reads under way, by endpoint: calls sent together share one get_pricing call rather than each sending its own.
    *  `signal` is the signal of the call that sent it. */
@@ -4035,26 +4063,27 @@ export function falMeter({ media, upload, now = Date.now, onlyFalMedia = false, 
   const readPrice = async (endpoint: string, ask: Parameters<McpMeter["quote"]>[2]): Promise<Read> => {
     // No usable price from fal's pricing API (no answer, an error, no entry, $0): the price fal's model page states, where
     // FAL_OMITTED_PRICES names one for the endpoint; else the job is unpriceable.
-    const unread = (why: string): Read => {
+    const unread = (read: PriceMiss, why: string): Read => {
       const omitted = FAL_OMITTED_PRICES.get(endpoint);
-      return omitted ? { ...omitted, at: now(), omitted: true } : { why: `fal's price for ${endpoint} could not be read (its get_pricing ${why})` };
+      return omitted ? { ...omitted, at: now(), omitted: true } : { read, why: `fal's price for ${endpoint} could not be read (its get_pricing ${why})` };
     };
     // get_pricing reads a price and runs no job: an error or no answer is asked once more, never kept as the price.
     // An error its asker marks `final` (a 429 it already waited out or keeps for its Retry-After, fal-gateway.ts) is not
     // asked again.
     let answer = await ask("get_pricing", { endpoint_id: endpoint });
     if (!answer || (answer.isError === true && answer.final !== true)) answer = await ask("get_pricing", { endpoint_id: endpoint });
-    if (!answer) return unread("did not answer");
+    if (!answer) return unread("no_answer", "did not answer");
     // An error that says what it was (the gateway's status and words, fal-gateway.ts liveQuote) is named, so a refusal
     // says why the price could not be read; one that says nothing is "an error".
     if (answer.isError === true) {
       const said = errorWordsOf(answer);
-      return unread(said ? `answered ${said}` : "answered an error");
+      return unread("error", said ? `answered ${said}` : "answered an error");
     }
-    const price = priceIn(falReplyBody(answer), endpoint);
-    if (!price) return unread("lists no USD price for it");
+    const body = falReplyBody(answer);
+    const price = body === undefined ? "unreadable" : priceEntry(body, endpoint);
+    if (typeof price === "string") return unread(price, "lists no USD price for it");
     // fal bills its jobs: a rate of $0 is no price, so the job is unpriceable (booked as unknown).
-    if (price.unitPrice === 0) return unread(`states $0 per ${oneOf(price.unit)} for it, which is no price`);
+    if (price.unitPrice === 0) return unread("zero", `states $0 per ${oneOf(price.unit)} for it, which is no price`);
     const read = { ...price, at: now() };
     prices.set(endpoint, read);
     return read;
@@ -4093,7 +4122,7 @@ export function falMeter({ media, upload, now = Date.now, onlyFalMedia = false, 
   const quoteJob = async (job: FalJob, ask: Parameters<McpMeter["quote"]>[2], signal: AbortSignal): Promise<Priced | Unpriced> => {
     if (!job.endpoint) return { job, why: "this job names no endpoint_id to price" };
     const price = await unitPrice(job.endpoint, ask, signal);
-    if ("why" in price) return { job, why: price.why, gap: "no_price_read" };
+    if ("why" in price) return { job, why: price.why, gap: "no_price_read", read: price.read };
     const quoted = await pricedJob(job, job.endpoint, price, {
       played: (urls, m4a) => played(urls, { media, upload, copied, ask }, signal, m4a),
       seen: (urls) => seenImages(urls, { media, upload, copied, ask }, signal),
@@ -4186,9 +4215,11 @@ export function falMeter({ media, upload, now = Date.now, onlyFalMedia = false, 
         const items = lists[0];
         return items ? quotes.map((quote, at) => items.find((item) => item.index === (quote.job.index ?? at)) ?? "missing") : undefined;
       };
-      const jobResult = (quote: Priced | Unpriced, item: unknown): McpOpenJob => {
+      const jobResult = (at: number, item: unknown): McpOpenJob => {
+        const quote = quotes[at]!;
         if (!isObject(item) || !running(item)) return { charge: chargeOfJob(quote, item, kept, unpricedUnits) };
         return {
+          ...(unquoted[at] && { unpriced: unquoted[at] }),
           requestId: item.request_id as string,
           atHoldUsd: atHoldOf(quote),
           chargeOf: (entry) => chargeOfJob(quote, entry, kept, unpricedUnits),
@@ -4205,11 +4236,12 @@ export function falMeter({ media, upload, now = Date.now, onlyFalMedia = false, 
             ...("limits" in quote && quote.limits ? { limits: quote.limits } : {}),
             ...pinnedQuote(quote),
             estimate: "admissionOnly" in quote && !!quote.admissionOnly,
-            result: (item) => jobResult(quote, item),
+            result: (item) => jobResult(at, item),
           })),
         } : {}),
         holdUsd,
         basis: unpriced && priced.length ? `${basis}; not counting what could not be priced` : basis,
+        ...(unquoted[0] && quotes.length === 1 ? { unpricedEntry: (reply: Record<string, unknown>) => itemsOf(reply)?.[0] } : {}),
         // A multi-job booking cannot be replaced by one item's charge.
         requestOf(reply) {
           if (quotes.length !== 1 || !reply) return;
@@ -4248,7 +4280,7 @@ export function falMeter({ media, upload, now = Date.now, onlyFalMedia = false, 
               openOf(reply): McpOpenJob[] | undefined {
                 const items = reply ? itemsOf(reply) : undefined;
                 if (!items || !items.some((item) => isObject(item) && running(item))) return undefined;
-                return quotes.map((quote, at) => jobResult(quote, items[at]));
+                return quotes.map((_, at) => jobResult(at, items[at]));
               },
             }
           : {}),
