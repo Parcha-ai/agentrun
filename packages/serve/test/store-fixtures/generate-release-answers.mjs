@@ -57,6 +57,14 @@ async function record(version, data, backup) {
       const graph = await get(server, `${path}/graph`);
       const timeline = await get(server, `${path}/timeline`);
       assert.equal(run.status, purgedAt === null ? 200 : 410, `${path}: ${run.body}`);
+      // These stores predate loss records. Require the exact new field on
+      // every readable run, then compare all the original bytes as before.
+      if (run.status === 200) {
+        assert.deepEqual(JSON.parse(run.body).lost_turns, [], path);
+        const added = '"lost_turns":[],"refused_messages":';
+        assert.ok(run.body.includes(added), path);
+        run.body = run.body.replace(added, '"refused_messages":');
+      }
       assert.equal(timeline.status, run.status, `${path}/timeline: ${timeline.body}`);
       assert.ok((purgedAt === null ? [200, 404] : [410]).includes(graph.status), `${path}/graph: ${graph.body}`);
       answers.push({ id, run, listItem: items.get(id) ?? null, graph, timeline: { ...timeline, body: withChanges(timeline.body, Number(fixtureTime)) } });

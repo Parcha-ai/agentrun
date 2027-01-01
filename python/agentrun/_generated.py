@@ -1363,6 +1363,7 @@ __all__ = [
     "RunClaimHistoryItem",
     "RunCliLearning",
     "RunCliLearningUsage",
+    "RunCommandRunning",
     "RunComputer",
     "RunComputerGpu",
     "RunComputerHeld",
@@ -1446,6 +1447,7 @@ __all__ = [
     "RunListWorkingItemSpendTimeLinesItem",
     "RunListWorkingItemSpendTools",
     "RunListWorkingItemSpendToolsLinesItem",
+    "RunLostTurnsItem",
     "RunModelPayer",
     "RunModelPayerMoved",
     "RunModelPayerMovesItem",
@@ -8627,6 +8629,8 @@ class Run(_RunRequired, total=False):
     on_model_key_spent: Literal["wait"]
     raises: Literal["never"]
     idle_paused: Literal[True]
+    files_writing: Literal[True]
+    command_running: RunCommandRunning
     takes_wakes: Literal[True]
     wake: RunWake
     wake_missed: RunWakeMissed
@@ -8637,6 +8641,7 @@ class Run(_RunRequired, total=False):
     after_message_id: str | None
     saving: RunSaving
     folder_sync_failed: RunFolderSyncFailed
+    lost_turns: list[RunLostTurnsItem]
     refused_messages: list[RunRefusedMessagesItem]
     computer_silent: RunComputerSilent
     approvals: Literal["ask", "never"]
@@ -8900,6 +8905,10 @@ class RunPlanLimit(_RunPlanLimitRequired, total=False):
     resets_at: str
 
 
+class RunCommandRunning(TypedDict):
+    until: str
+
+
 class _RunWakeRequired(TypedDict):
     trigger_id: str
     why: str
@@ -8955,6 +8964,12 @@ class RunFolderSyncFailed(_RunFolderSyncFailedRequired, total=False):
     left_out: int
 
 
+class RunLostTurnsItem(TypedDict):
+    id: str
+    turn_message_id: str | None
+    at: str
+
+
 class _RunRefusedMessagesItemRequired(TypedDict):
     message_id: str
     reason: str
@@ -8978,7 +8993,7 @@ class RunRecordingsItem(TypedDict):
 
 
 class RunComputerWait(TypedDict):
-    reason: Literal["capacity", "unreached", "rate_limited"]
+    reason: Literal["capacity", "unreached", "rate_limited", "unsaved"]
     since: str
     next_try_at: str
 
@@ -11204,6 +11219,7 @@ class RunCreateInline(_RunCreateInlineRequired, total=False):
     github: Literal["operator"]
     egress: Literal["open"]
     computer: RunCreateInlineComputer
+    command_seconds: int
     files_from_run: str
     model_access: RunCreateInlineModelAccess
     cap_pricing: Literal["expected"]
@@ -11429,6 +11445,7 @@ class _RunFileListRequired(TypedDict):
 
 
 class RunFileList(_RunFileListRequired, total=False):
+    note: str
     folder_sync_failed: RunFileListFolderSyncFailed
 
 
@@ -12055,6 +12072,7 @@ class RunCreate(_RunCreateRequired, total=False):
     github: Literal["operator"]
     egress: Literal["open"]
     computer: RunCreateComputer
+    command_seconds: int
     files_from_run: str
     model_access: RunCreateModelAccess
     cap_pricing: Literal["expected"]
@@ -12289,7 +12307,7 @@ class TimelineRow(_TimelineRowRequired, total=False):
     stopped: Literal[True]
     reason: Literal["model_error", "harness_error", "harness_install", "harness_signin", "child_exit", "refused", "setup", "protocol", "platform", "limit", "no_answer", "model_not_answering", "workflow_failed", "internal"]
     turn_error: Literal[True]
-    phase: Literal["runner_claimed", "model_note", "computer_starting", "computer_ready", "computer_kept", "computer_replaced", "computer_replaced_folder_kept", "computer_held", "computer_replaced_note", "cap_near", "free_limit_near", "browsers_released", "browsers_unreleased", "folder_sync_failed", "folder_sync_landed", "cap_raised", "approval", "handed_back", "output_retry", "continue", "output_continue", "background_ended", "approval_declined"]
+    phase: Literal["runner_claimed", "turn_lost", "model_note", "computer_starting", "computer_ready", "computer_kept", "computer_replaced", "computer_replaced_folder_kept", "computer_held", "computer_replaced_note", "cap_near", "free_limit_near", "browsers_released", "browsers_unreleased", "folder_sync_failed", "folder_sync_landed", "cap_raised", "approval", "handed_back", "output_retry", "continue", "output_continue", "background_ended", "approval_declined"]
     origin: Literal["server", "trigger"]
     source: Literal["user_shell"]
     trigger: TimelineRowTrigger
@@ -12933,9 +12951,11 @@ class Features(_FeaturesRequired, total=False):
     model_login_store: bool
     operator_system: bool
     egress_open: bool
+    command_seconds: bool
     files_from_run: bool
     existing_computer: bool
     run_files_incomplete: bool
+    default_sandbox: bool
     computer_rest: bool
     computer_wait: bool
     run_mcp_grants: bool
@@ -12943,6 +12963,7 @@ class Features(_FeaturesRequired, total=False):
     inline_media_program: bool
     subagents: FeaturesSubagents
     caller_run_id: bool
+    lost_turns: bool
     workspace_disk_learns: bool
     run_learning: bool
     browser_live: FeaturesBrowserLive
@@ -12996,6 +13017,7 @@ class _FeaturesMessagesRequired(TypedDict):
 class FeaturesMessages(_FeaturesMessagesRequired, total=False):
     time_zone: bool
     turn_cost: bool
+    turn_cost_kept: bool
     revision: bool
     files: bool
     durable_after_message: bool
@@ -13787,6 +13809,7 @@ class ApplyTemplateBody(TypedDict, total=False):
     overrides: ApplyTemplateBodyOverrides
     revision: str
     sha: str
+    default_sandbox: str
 
 
 class ApplyTemplateBodyOverrides(TypedDict, total=False):

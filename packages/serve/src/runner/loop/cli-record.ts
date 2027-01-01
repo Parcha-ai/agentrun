@@ -1,7 +1,8 @@
 import type { Context } from "@earendil-works/chord/context";
 import type { JsonValue } from "@earendil-works/chord/json";
-import type { ConversationId, EntryId, Harness } from "@earendil-works/pi-durable";
+import { ROOT_CONVERSATION_ID, type ConversationId, type EntryId, type EntryRecord, type Harness } from "@earendil-works/pi-durable";
 import type { CapCut, PlanLimit } from "@parcha/agentrun-kernel";
+import { startsTurn as kindStartsTurn } from "../../store-view.js";
 import { HOST_PHASE, type MessageOrigin } from "../../timeline/index.js";
 import type { PiSessionIO } from "../adapters/pi.js";
 import { type CallEndData, type CallStartData, type CallStatus, type ChildData, HELD_FOR_CLIENTS, KINDS, MESSAGE_SENT_AGAIN, type MessageData, type TurnRecordData, type TurnStop } from "../journal-kinds.js";
@@ -15,6 +16,22 @@ import { replayCliAsk } from "./look-back.js";
  *  the row it takes the place of. */
 export const heldRow = (givenBack: readonly string[], at: number, over: readonly string[] = []) => ({ kind: HOST_PHASE, data: { summary: HELD_FOR_CLIENTS, at, ...(givenBack.length || over.length ? { givenBack: [...givenBack] } : {}) } });
 export const isHeldRow = ({ kind, data }: { readonly kind: string; readonly data?: unknown }): boolean => kind === HOST_PHASE && (data as { summary?: unknown } | undefined)?.summary === HELD_FOR_CLIENTS;
+
+/** Whether a person stopped the run's newest turn, by its record: its end says so, or, that end not written yet, the hold
+ *  for its clients does. Nothing was sent since: a later turn, or a message on its way to one, is no stopped turn's. */
+export const turnStoppedByPerson = (entries: readonly EntryRecord[]): boolean => {
+  const root = entries.filter(({ conversationId }) => conversationId === ROOT_CONVERSATION_ID);
+  const at = root.findLastIndex(({ kind, data }) =>
+    kind === KINDS.turnEnd || kind === KINDS.messageSending || kind === KINDS.end || kindStartsTurn(kind) ||
+    (kind === HOST_PHASE && [HELD_FOR_CLIENTS, MESSAGE_SENT_AGAIN].includes(String((data as { summary?: unknown } | undefined)?.summary))));
+  const said = root[at];
+  // A turn whose answer came first is no stopped one, wherever the stop's row stands.
+  const ended = said?.kind === KINDS.turnEnd ? said : root.slice(0, Math.max(at, 0)).findLast(({ kind }) => kind === KINDS.turnEnd || kindStartsTurn(kind));
+  if (ended?.kind === KINDS.turnEnd && (ended.data as unknown as TurnRecordData).status === "completed") return false;
+  if (said?.kind !== KINDS.turnEnd) return said !== undefined && isHeldRow(said);
+  // The hold stands before the end of the turn it stopped.
+  return (said.data as unknown as TurnRecordData).byPerson === true || root.slice(root.slice(0, at).findLastIndex(({ kind }) => kind === KINDS.turnEnd || kindStartsTurn(kind)) + 1, at).some(isHeldRow);
+};
 
 /** The run's visible record, as the loop keeps it for a harness whose own records are resume log only (record: "loop"):
  *  the KINDS entries the one reader reads, on the run's root conversation, each its own commit through the run's Harness
@@ -48,7 +65,7 @@ export interface CliRecord {
   /** The turn in flight is over (KINDS.turnEnd): written once its last text is on the record. `unread`: it may have ended
    *  before its model was sent an answer, so no background read of its is kept. `held`: what the run's end goes by beside
    *  the status and the error. */
-  turnEnded(status: "completed" | "failed" | "interrupted", error?: string, unread?: boolean, held?: Pick<TurnRecordData, "keySpent" | "usageStale" | "byPerson" | "givenBack">): Promise<readonly string[]>;
+  turnEnded(status: "completed" | "failed" | "interrupted", error?: string, unread?: boolean, held?: Pick<TurnRecordData, "keySpent" | "usageStale" | "byPerson" | "byOthers" | "givenBack">): Promise<readonly string[]>;
   /** SessionIO.answerLost. */
   answerLost(callId?: string): void;
   /** SessionIO.cutWords, as the root's entries said it when this record opened (cut-commands.ts). */

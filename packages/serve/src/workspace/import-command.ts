@@ -95,16 +95,49 @@ mounts = [src] if args["sourceOnly"] else [dst] if clean else [src, dst]${roots.
 if os.geteuid() not in (0, uid) or any(not info(root) or kind(info(root)) != "folder" for root in mounts):
     sys.exit(1)
 
+# Set the mode in mkdir itself. A cut before chown or the final pass must
+# never leave a private folder with the default permissions.
+def make_folder(full, mode):
+    mask = os.umask(0)
+    try:
+        os.mkdir(full, mode)
+    finally:
+        os.umask(mask)
+    os.chown(full, uid, uid, follow_symlinks=False)
+
+def make_source_folder(path, s):
+    mode = stat.S_IMODE(s.st_mode) & 0o1777
+    # Without root, keep our own new folder writable for its children.
+    # Only this page may restore the requested mode.
+    writable = mode | 0o700 if os.geteuid() != 0 and not (mode & stat.S_IWUSR) else mode
+    make_folder(dst + "/" + path, writable)
+    if writable != mode:
+        temporary_modes[path] = writable
+    folders[path] = s
+
 # No lookup below a non-directory, including the fixed components of a run part.
 def parents(root, path, create=False):
-    for name in path.split("/")[:-1]:
+    parts = path.split("/")
+    for depth, name in enumerate(parts[:-1]):
         root += "/" + name
         s = info(root)
         if s is None:
             if not create:
                 return True
-            os.mkdir(root, 0o755)
-            os.chown(root, uid, uid)
+            if depth < part.count("/"):
+                os.mkdir(root, 0o755)
+                os.chown(root, uid, uid)
+                continue
+            parent = "/".join(parts[:depth + 1])
+            if parent in refused:
+                # Keep the private fallback for an entry refused on this page.
+                make_folder(root, 0o700)
+                continue
+            # A continuation skips every ancestor of its cursor.
+            source = info(src + "/" + parent)
+            if not source or kind(source) != "folder":
+                return False
+            make_source_folder(parent, source)
         elif kind(s) != "folder":
             return False
     return True
@@ -194,7 +227,8 @@ def fingerprint(full, s, source=False, body=None):
     if not s:
         return None
     k = kind(s)
-    mode = stat.S_IMODE(s.st_mode) & (0o1777 if source else 0o7777)
+    # A folder can inherit setgid from its destination parent.
+    mode = stat.S_IMODE(s.st_mode) & (0o1777 if source or k == "folder" else 0o7777)
     h = hashlib.sha256()
     if k == "link":
         h.update(os.fsencode(os.readlink(full)))
@@ -222,9 +256,9 @@ def target(path):
 def identity(f):
     return "%s:%o:%s" % (f[0], f[1], f[3]) if f else None
 
-def metadata(path, s):
+def metadata(path, s, set_mode=True):
     os.chown(path, uid, uid, follow_symlinks=False)
-    if not stat.S_ISLNK(s.st_mode):
+    if set_mode and not stat.S_ISLNK(s.st_mode):
         os.chmod(path, stat.S_IMODE(s.st_mode) & 0o1777)
     os.utime(path, ns=(s.st_atime_ns, s.st_mtime_ns), follow_symlinks=False)
 
@@ -380,6 +414,7 @@ if not apply:
     answer(plan=plan, last=last, more=more, failed=failed, omitted=left)
 
 refused, different, written, installed, folders = {}, {}, [], [], {}
+temporary_modes = {}
 programs, extra = 0, 0
 overlap = dict(count=0, same=True)
 limit = decode(args["last"]).split("/") if args["last"] else []
@@ -405,13 +440,17 @@ def copy(path, s):
         if old and old[0] != "folder":
             refuse(path)
             return
+        if old and old[1] != wanted[1]:
+            different[path] = True
+            return
         if write:
-            if not parents(dst, path, True):
-                refuse(path)
-                return
             if not old:
-                os.mkdir(dst + "/" + path)
-            folders[path] = s
+                if not parents(dst, path, True):
+                    refuse(path)
+                    return
+                make_source_folder(path, s)
+            else:
+                folders[path] = s
             return
     elif identity(old) != identity(wanted):
         permit = args["allow"].get(path)
@@ -488,7 +527,14 @@ for path in sorted(folders, key=lambda p: p.count("/"), reverse=True):
         if not actual or actual[0] != "folder":
             refuse(path)
             continue
-        metadata(dst + "/" + path, folders[path])
+        # A continuation also visits parents it did not create. Leave a
+        # different mode, owner and timestamps alone, including after a cut.
+        s = folders[path]
+        restore = temporary_modes.get(path) == actual[1]
+        if not restore and actual[1] != (stat.S_IMODE(s.st_mode) & 0o1777):
+            different[path] = True
+            continue
+        metadata(dst + "/" + path, s, set_mode=restore)
         if fingerprint(src + "/" + path, info(src + "/" + path), True) != target(path):
             different[path] = True
     except OSError:

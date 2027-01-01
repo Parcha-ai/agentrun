@@ -248,8 +248,15 @@ func TestAServingPaneIsReachedByItsCallerAlone(t *testing.T) {
 	if _, err := syscall.Write(door, []byte("not a message\n")); err != nil {
 		t.Fatal(err)
 	}
-	if n, err := syscall.Read(door, make([]byte, 1)); n != 0 || err != nil {
-		t.Errorf("after what is no message: %d, %v; want its end closed", n, err)
+	for {
+		n, err := syscall.Read(door, make([]byte, 1))
+		if err == syscall.EINTR {
+			continue
+		}
+		if n != 0 || err != nil {
+			t.Errorf("after what is no message: %d, %v; want its end closed", n, err)
+		}
+		break
 	}
 	echoed(t, conns[0], "still here")
 	if err := cmd.Process.Signal(syscall.Signal(0)); err != nil {

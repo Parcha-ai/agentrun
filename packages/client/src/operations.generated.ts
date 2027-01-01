@@ -1181,6 +1181,10 @@ export type Run = {
   on_model_key_spent?: "wait";
   raises?: "never";
   idle_paused?: true;
+  files_writing?: true;
+  command_running?: {
+    until: string;
+  };
   takes_wakes?: true;
   wake?: {
     trigger_id: string;
@@ -1224,6 +1228,11 @@ export type Run = {
     at: string | null;
     left_out?: number;
   };
+  lost_turns?: Array<{
+    id: string;
+    turn_message_id: string | null;
+    at: string;
+  }>;
   refused_messages?: Array<{
     message_id: string;
     reason: string;
@@ -1245,7 +1254,7 @@ export type Run = {
   input?: Record<string, unknown> | null;
   file_ids?: Array<string>;
   computer_wait?: {
-    reason: "capacity" | "unreached" | "rate_limited";
+    reason: "capacity" | "unreached" | "rate_limited" | "unsaved";
     since: string;
     next_try_at: string;
   };
@@ -1642,6 +1651,7 @@ export type RunCreateInline = {
     existing: string;
     folder: string;
   };
+  command_seconds?: number;
   files_from_run?: string;
   model_access?: {
     kind: "host_login";
@@ -1701,6 +1711,7 @@ export type RunFileList = {
   files: Array<RunFile>;
   complete: boolean;
   truncated: boolean;
+  note?: string;
   folder_sync_failed?: {
     reason: "timeout" | "computer_gone" | "failed";
     message?: string;
@@ -1853,6 +1864,7 @@ export type RunCreate = {
     existing: string;
     folder: string;
   };
+  command_seconds?: number;
   files_from_run?: string;
   model_access?: {
     kind: "host_login";
@@ -2023,7 +2035,7 @@ export type TimelineRow = {
   stopped?: true;
   reason?: "model_error" | "harness_error" | "harness_install" | "harness_signin" | "child_exit" | "refused" | "setup" | "protocol" | "platform" | "limit" | "no_answer" | "model_not_answering" | "workflow_failed" | "internal";
   turn_error?: true;
-  phase?: "runner_claimed" | "model_note" | "computer_starting" | "computer_ready" | "computer_kept" | "computer_replaced" | "computer_replaced_folder_kept" | "computer_held" | "computer_replaced_note" | "cap_near" | "free_limit_near" | "browsers_released" | "browsers_unreleased" | "folder_sync_failed" | "folder_sync_landed" | "cap_raised" | "approval" | "handed_back" | "output_retry" | "continue" | "output_continue" | "background_ended" | "approval_declined";
+  phase?: "runner_claimed" | "turn_lost" | "model_note" | "computer_starting" | "computer_ready" | "computer_kept" | "computer_replaced" | "computer_replaced_folder_kept" | "computer_held" | "computer_replaced_note" | "cap_near" | "free_limit_near" | "browsers_released" | "browsers_unreleased" | "folder_sync_failed" | "folder_sync_landed" | "cap_raised" | "approval" | "handed_back" | "output_retry" | "continue" | "output_continue" | "background_ended" | "approval_declined";
   origin?: "server" | "trigger";
   source?: "user_shell";
   trigger?: {
@@ -2366,6 +2378,7 @@ export type Features = {
     steer_workflow_runs: boolean;
     time_zone?: boolean;
     turn_cost?: boolean;
+    turn_cost_kept?: boolean;
     revision?: boolean;
     files?: boolean;
     durable_after_message?: boolean;
@@ -2432,9 +2445,11 @@ export type Features = {
   model_login_store?: boolean;
   operator_system?: boolean;
   egress_open?: boolean;
+  command_seconds?: boolean;
   files_from_run?: boolean;
   existing_computer?: boolean;
   run_files_incomplete?: boolean;
+  default_sandbox?: boolean;
   computer_rest?: boolean;
   computer_wait?: boolean;
   run_mcp_grants?: boolean;
@@ -2452,6 +2467,7 @@ export type Features = {
     harnesses: Array<string>;
   };
   caller_run_id?: boolean;
+  lost_turns?: boolean;
   workspace_disk_learns?: boolean;
   run_learning?: boolean;
   browser_live?: {
@@ -8443,6 +8459,7 @@ export type ApplyTemplateBody = {
   };
   revision?: string;
   sha?: string;
+  default_sandbox?: string;
 };
 export interface ApplyTemplateParams {
   "Idempotency-Key"?: string;

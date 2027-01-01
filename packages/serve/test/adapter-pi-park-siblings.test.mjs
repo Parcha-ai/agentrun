@@ -271,7 +271,8 @@ for (const twice of [false, true]) test(`pi: a stop while a script waits on its 
   }, `the run ${state}, its claim let go`, 20_000);
   const first = start(0);
   await rests("parked");
-  first.kill();
+  // Its last poll is over before the stop makes the run claimable again.
+  await first.close();
   await sendCommand(server, "run-1", { kind: "stop", body: {} });
   if (twice) {
     const claim = await server.claim("run-1", "runner-gone", { leaseMs: 30_000 });

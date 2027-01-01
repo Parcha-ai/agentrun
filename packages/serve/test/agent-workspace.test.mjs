@@ -137,6 +137,42 @@ test("by default one live pane per agent: a second pane start answers the live o
   assert.notEqual(third.body.run_id, first.body.run_id, "a new pane once the old one ended");
 });
 
+for (const live of [false, true]) {
+  test(live ? "command_seconds is refused before joining a live pane" : "command_seconds is refused before creating a pane", { timeout: 120_000 }, async (t) => {
+    await fakeDocker(t);
+    const { api } = await serve(t, { runner: false });
+    assert.equal((await api("POST", "/agents", boxed("coder"))).status, 201);
+    const path = "/agents/coder/runs";
+    const pane = { input: { content: "" }, pane: "codex" };
+    const runs = [];
+    if (live) {
+      const first = await api("POST", path, pane);
+      assert.equal(first.status, 202, JSON.stringify(first.body));
+      runs.push(first.body.run_id);
+    }
+    const refused = await api("POST", path, { ...pane, command_seconds: 90 });
+    assert.equal(refused.status, 400);
+    assert.deepEqual(refused.body.error.fields, [{ field: "command_seconds", reason: "not_allowed", message: "command_seconds can't be used with pane." }]);
+    assert.equal(refused.body.run_id, undefined);
+    assert.equal(refused.body.pane, undefined);
+    assert.equal(refused.body.existing, undefined);
+    assert.deepEqual((await api("GET", "/runs")).body.runs.map(run => run.run_id), runs);
+  });
+}
+
+test("a run without a pane keeps command_seconds while a pane is live", { timeout: 120_000 }, async (t) => {
+  await fakeDocker(t);
+  const { api, store } = await serve(t, { runner: false });
+  assert.equal((await api("POST", "/agents", boxed("coder"))).status, 201);
+  const path = "/agents/coder/runs";
+  const pane = await api("POST", path, { input: { content: "" }, pane: "codex" });
+  assert.equal(pane.status, 202, JSON.stringify(pane.body));
+  const run = await api("POST", path, { input: { content: "Fix the build." }, command_seconds: 90 });
+  assert.equal(run.status, 202, JSON.stringify(run.body));
+  assert.notEqual(run.body.run_id, pane.body.run_id);
+  assert.equal(readLaunchBody((await store.runs.launch(run.body.run_id)).body).commandSeconds, 90);
+});
+
 test("a retired pane kind cannot start a run or join a live Codex pane", { timeout: 120_000 }, async (t) => {
   await fakeDocker(t);
   const server = await serve(t, { runner: false });

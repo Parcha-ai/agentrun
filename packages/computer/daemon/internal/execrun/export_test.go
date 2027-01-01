@@ -44,6 +44,13 @@ func SetImageEnvPath(t *testing.T, path string) {
 	t.Cleanup(func() { imageEnvPath = was })
 }
 
+// SetLocaleDir points the locale lookup at the test's installed locales.
+func SetLocaleDir(t *testing.T, dir string) {
+	was := localeDir
+	localeDir = dir
+	t.Cleanup(func() { localeDir = was })
+}
+
 // SetGuardArgs has Start add what args returns for p to the guard's argv, after GuardCommand, for the test's duration.
 func SetGuardArgs(t *testing.T, args func(p Program) []string) {
 	guardArgs = args

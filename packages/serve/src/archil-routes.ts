@@ -56,8 +56,9 @@ import type { SignInReader } from "./run-view.js";
 import { folderGone, filesUnfinished, notAtRest } from "./earlier-run.js";
 import { holdsPlace } from "./given-place.js";
 import { previewImport } from "./workspace/import-preview.js";
-import { importSources } from "./workspace/import-sources.js";
-import { withImportPage, copyAgentSources, copyAgentFolder, importedAgentId, importAgentKey, reserveImportAgent, type RunReason } from "./workspace/disk-import.js";
+import { packRecorded } from "./workspace/packed-folder.js";
+import { importRunDisk, importSources } from "./workspace/import-sources.js";
+import { emptyImportPage, importTargetKey, refuseImportTarget, withImportPage, copyAgentSources, copyAgentFolder, importedAgentId, importAgentKey, reserveImportAgent, type RunReason } from "./workspace/disk-import.js";
 import { ArchilClaimRefused } from "./workspace/archil-claim.js";
 import { type ArchilDisk, type ArchilDiskOptions, archilDisk } from "./workspace/archil-disk.js";
 import { deleteDisk, diskNamed, getDisk, listOneDisk } from "./workspace/archil-disks.js";
@@ -461,6 +462,9 @@ export function createArchilRoutes(options: ArchilRoutesOptions) {
    *  (deletesAgentFolders): else nothing asks the disk, the folder stays and the log names it. Answers whether the server
    *  is set to. */
   async function removeAgentFolder(agentId: string, named?: Pick<LaunchDisk, "diskId" | "region">): Promise<boolean> {
+    // The delete has archived the agent now. A page admitted after the
+    // delete's first check is either visible here or will see the archive.
+    await refuseImportTarget(store.settings, agentId);
     const deletes = deletesAgentFolders(env);
     const settings = await loadArchilSettings(store, env);
     const disk = named ?? await workspaceDiskOf(store, (await store.agents.workspace(agentId)) ?? null, settings?.region, archilRegionsEnabled(env));
@@ -696,22 +700,27 @@ export function createArchilRoutes(options: ArchilRoutesOptions) {
 
   /** With no from_disk, resolve sources from the run records and check ownership before discovery.
    *  With from_disk, copy that disk's selected part onto the workspace's own disk, into the folder
-   *  of the workspace's agent with external reference `external` (workspace/disk-import.ts). Only a request in a
+   *  of the workspace's agent named by `external` or `to_agent_id` (workspace/disk-import.ts). Only a request in a
    *  workspace, and only from a disk that is no workspace's own, no other workspace's agent's own and no other workspace's
    *  launch disk, of an agent in no workspace or this one none of whose runs is another workspace's. `runs` are the runs
    *  the caller attests are this workspace's: each must be a run of the agent, in this workspace or none, that named the
-   *  disk. Only the selected part is imported. */
+   *  disk. For the same agent, listed runs already on the workspace disk are counted and left out. */
   async function importAgentFolder(workspace: string | null, body: unknown) {
     if (workspace === null) throw new ApiError("forbidden", "An import copies into a workspace's disk: send it in a workspace (AgentRun-Workspace).");
     const given = (typeof body === "object" && body !== null && !Array.isArray(body) ? body : {}) as Record<string, unknown>;
     const issues: InputIssue[] = unknownFields(given, BODY_FIELDS.importWorkspaceDiskFolder);
-    const { from_disk: fromDisk, from_agent_id: fromAgent, from_region: fromRegion, external, runs } = given;
+    const { from_disk: fromDisk, from_agent_id: fromAgent, from_region: fromRegion, to_agent_id: toAgent, external, runs } = given;
     const ref = external as Record<string, unknown> | undefined;
     if (fromDisk === undefined && fromRegion !== undefined) issues.push({ field: "from_region", reason: "invalid", message: "Only an explicit disk takes a region." });
     if (fromDisk !== undefined && (typeof fromDisk !== "string" || !ARCHIL_DISK_ID.test(fromDisk))) issues.push({ field: "from_disk", reason: "invalid", message: "an Archil disk id, dsk-<16 hex digits>" });
     if (fromRegion !== undefined && (typeof fromRegion !== "string" || !Object.hasOwn(ARCHIL_S3_URLS, fromRegion))) issues.push({ field: "from_region", reason: "invalid", message: `one of ${Object.keys(ARCHIL_S3_URLS).join(", ")}` });
     if (typeof fromAgent !== "string" || !ID.test(fromAgent)) issues.push({ field: "from_agent_id", reason: "invalid", message: "an agent id of this server" });
-    if (typeof ref !== "object" || ref === null || !["source", "kind", "id"].every((field) => typeof ref[field] === "string" && ref[field] !== "") || /:/.test(`${ref.source}${ref.kind}`)) {
+    if ((toAgent === undefined && external === undefined) ||
+        (toAgent !== undefined && (external !== undefined || typeof toAgent !== "string" || !ID.test(toAgent)))) {
+      const message = "Supply exactly one of external or a valid to_agent_id.";
+      throw new ApiError("bad_request", message, { fields: [{ field: "to_agent_id", reason: "invalid", message }] });
+    }
+    if (toAgent === undefined && (typeof ref !== "object" || ref === null || !["source", "kind", "id"].every((field) => typeof ref[field] === "string" && ref[field] !== "") || /:/.test(`${ref.source}${ref.kind}`))) {
       issues.push({ field: "external", reason: "invalid", message: "{ source, kind, id }: the reference of the workspace's agent the folder is copied to" });
     }
     if (!Array.isArray(runs) || runs.length === 0 || runs.length > IMPORT_RUNS_MAX || !runs.every((run) => typeof run === "string" && ID.test(run))) {
@@ -720,14 +729,23 @@ export function createArchilRoutes(options: ArchilRoutesOptions) {
     if (issues.length) throw invalid(issues);
     const listed = new Set(runs as string[]);
     const fromAgentId = fromAgent as string;
-    const refKey = externalKey(ref as { source: string; kind: string; id: string });
+    const missing = () => new ApiError("not_found", "no agent for this external reference");
+    const checkTarget = async () => {
+      if (toAgent === undefined) return;
+      const agent = await store.agents.get(toAgent);
+      if (!agent || agent.archivedAt !== null || agent.purgedAt !== null || await store.agents.workspace(toAgent) !== workspace) throw missing();
+    };
+    await checkTarget();
+    const refKey = toAgent === undefined ? externalKey(ref as { source: string; kind: string; id: string }) : undefined;
     const settings = await loadArchilSettings(store, env);
     if (settings === undefined) throw new ApiError("precondition_failed", `An import is onto a workspace's Archil disk, and ${OFF}`);
     const target = await workspaceDiskOf(store, workspace, settings.region, archilPlacementEnabled(env));
     if (target?.removing) throw new ApiError("precondition_failed", workspaceDiskDeletingWords(target.diskId));
     if (target?.pending || (!target && given.dry !== true)) throw new ApiError("not_found", "This workspace has no disk yet: make it with POST /v2/workspace/disk.");
+    const skipDisk = toAgent === fromAgentId ? target?.diskId : undefined;
+    const workspaceRuns = new Set<string>();
     const sources = fromDisk === undefined
-      ? await importSources(store, workspace, fromAgentId, listed, settings.region, given.dry === true ? undefined : target?.region, archilPlacementEnabled(env))
+      ? await importSources(store, workspace, fromAgentId, listed, settings.region, given.dry === true ? undefined : target?.region, archilPlacementEnabled(env), skipDisk)
       : undefined;
     if (typeof fromDisk === "string") {
       const fromDiskId = fromDisk;
@@ -755,13 +773,33 @@ export function createArchilRoutes(options: ArchilRoutesOptions) {
       for (const id of listed) {
         if (!ofAgent.has(id)) refuse(`listed run ${id} is not a run of the agent`);
         if (ranIn.get(id) !== null && ranIn.get(id) !== workspace) refuse(`listed run ${id} is another workspace's`);
+        if (skipDisk && (await importRunDisk(store, id, true))?.diskId === skipDisk) {
+          workspaceRuns.add(id);
+          continue;
+        }
         if (ofAgent.get(id)!.disk !== fromDiskId) refuse(`listed run ${id} never named the disk`);
       }
       for (const ran of ranIn.values()) if (ran !== null && ran !== workspace) refuse("a run of the agent is another workspace's");
     }
-    const mapped = await store.agents.byExternal(refKey);
-    if (mapped && (await store.agents.workspace(mapped.id)) !== workspace) throw new ApiError("not_found", "no agent for this external reference");
-    const { part, run_id: run, move_id: move, dry = false, close = false, cursor = "" } = given;
+    const selected = [...listed].filter(id => !workspaceRuns.has(id));
+    const mapped = refKey === undefined ? undefined : await store.agents.byExternal(refKey);
+    if (mapped && (await store.agents.workspace(mapped.id)) !== workspace) throw missing();
+    const { part, run_id: run, move_id: move, dry = false, close = false, cursor: supplied = "" } = given;
+    // External imports keep their path cursors. Qualify every continuation
+    // returned for an id, including those inside individual source parts.
+    const prefix = toAgent === undefined ? "" : `agent:${toAgent}:`;
+    if (typeof supplied === "string" && supplied &&
+        (prefix ? !supplied.startsWith(prefix) || supplied === prefix : supplied.startsWith("agent:"))) {
+      throw new ApiError("bad_request", "Supply the last path returned for this import.");
+    }
+    const cursor = typeof supplied === "string" ? supplied.slice(prefix.length) : supplied;
+    function qualify(result: { next: string | null; sources?: { parts: { next: string | null }[] }[] }) {
+      if (!prefix) return;
+      if (result.next) result.next = prefix + result.next;
+      for (const source of result.sources ?? []) for (const part of source.parts) {
+        if (part.next) part.next = prefix + part.next;
+      }
+    }
     if (part !== "home" && part !== "workspace" && part !== "run" && !((close === true || sources) && part === undefined)) {
       issues.push({ field: "part", reason: "invalid", message: "Choose home, workspace or run." });
     }
@@ -806,6 +844,7 @@ export function createArchilRoutes(options: ArchilRoutesOptions) {
         if (await holdsPlace(store, run)) return { kind: "for_good", reason: "holds_place" };
         const rest = await notAtRest(store, row);
         if (rest) return { kind: "for_now", reason: rest === "earlier_run_busy" ? "working" : "saving" };
+        if (await packRecorded(store.settings, run)) return unreadable;
         const launch = readLaunchBody((await store.runs.launch(run)).body);
         if (!launch) return unreadable;
         if (await filesUnfinished(store, run, launch)) return { kind: "for_now", reason: "saving" };
@@ -829,11 +868,15 @@ export function createArchilRoutes(options: ArchilRoutesOptions) {
     }
     const disks = sources ? sources.groups.map(group => group.diskId) : [fromDisk as string];
     if (target) disks.push(target.diskId);
-    return inTurn(importAgentKey(refKey), () => withImportPage(store, disks, dry === true, id => openDisk(id, destination), async page => {
-      const missing = () => new ApiError("not_found", "no agent for this external reference");
-      const reserved = await importedAgentId(store.settings, refKey, workspace);
-      if (!mapped && !reserved && await store.settings.get(importAgentKey(refKey)) !== undefined) throw missing();
-      const existing = mapped?.id ?? reserved;
+    const targetId = toAgent ?? mapped?.id;
+    const turn = targetId === undefined ? importAgentKey(refKey!) : importTargetKey(targetId);
+    return inTurn(turn, () => withImportPage(store, disks, dry === true, id => openDisk(id, destination), async page => {
+      await checkTarget();
+      let existing = targetId;
+      if (existing === undefined && refKey !== undefined) {
+        existing = await importedAgentId(store.settings, refKey, workspace);
+        if (!existing && await store.settings.get(importAgentKey(refKey)) !== undefined) throw missing();
+      }
       const hasWake = !close && (!sources || sources.groups.length > 0) && await wakeSet();
       if (!target || !disk) {
         if (existing === fromAgentId && sources?.groups.some(group => group.diskId === target?.diskId)) {
@@ -844,26 +887,32 @@ export function createArchilRoutes(options: ArchilRoutesOptions) {
           why: [...(!target ? ["no_workspace_disk"] : []), ...(crossRegion ? ["other_region"] : [])],
           openDisk: async (id, region) => ({ disk: await openDisk(id, region, true), serverFiles: page.switched.has(id) }),
           part: part as string | undefined, run: run as string | undefined,
-          sources: sources ?? { groups: [{ diskId: fromDisk as string, region, runs: [...listed], inferred: new Set() }], omitted: {} },
+          sources: sources ?? { groups: [{ diskId: fromDisk as string, region, runs: selected, inferred: new Set() }], omitted: {} },
           automatic: !!sources,
         });
+        if (workspaceRuns.size && !cursor) result.left_out.workspace_disk = workspaceRuns.size;
         if (hasWake && !cursor) result.left_out.wake_set = 1;
+        qualify(result);
         return { agent_id: existing ?? null, disk_id: target?.diskId ?? null, ...result };
       }
       const agentId = existing ?? uuidv7();
       const job = {
         page, disk, region: target.region, fromAgent: fromAgentId, agentId, workspace, settings: store.settings,
         move: move as string, dry: dry === true, close: close === true, cursor: cursor as string,
+        checkTarget,
         reserve: async () => {
-          if (!mapped && await reserveImportAgent(store.settings, refKey, workspace, agentId) !== agentId) throw missing();
+          if (refKey !== undefined && !mapped && await reserveImportAgent(store.settings, refKey, workspace, agentId) !== agentId) throw missing();
         },
       };
       const result = sources
         ? await copyAgentSources(job, sources, part as string | undefined, run as string | undefined, runReason)
-        : await copyAgentFolder({ ...job, fromDisk: fromDisk as string, part: root as string, runs: [...listed], runReason: () => runReason(run) });
+        : !close && typeof run === "string" && workspaceRuns.has(run) ? emptyImportPage()
+        : await copyAgentFolder({ ...job, fromDisk: fromDisk as string, part: root as string, runs: selected, runReason: () => runReason(run) });
+      if (workspaceRuns.size && !close) result.left_out.workspace_disk = workspaceRuns.size;
       if (hasWake) result.left_out.wake_set = 1;
+      qualify(result);
       return { agent_id: agentId, disk_id: target.diskId, ...result };
-    }));
+    }, targetId));
   }
 
   return { view, save, off, test, agentView, removeAgentDisk, launchDiskRegion, checkLaunchDisk, removeRunFolder, removeRunCopy, removeAgentFolder, workspaceDiskView,

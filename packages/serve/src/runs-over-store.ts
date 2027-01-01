@@ -75,7 +75,7 @@ import { type ApprovalDecision, raiseFollowUpId, type RunMoment } from "./run-vi
 import { TURN_FIGURE_FIELD, turnFigureDue } from "./runner/journal-kinds.js";
 import { sendCommand } from "./runner/commands.js";
 import { refuseRunKeyWaitWhileEarlierRunner, type BesideRunner, PRESENCE_RENEW_MS, refuseExpectModeWhileEarlierRunner, refuseHarnessSharingUser, refuseHarnessWhileEarlierRunner, refuseLearnWhileEarlierRunner, refuseTurnWhileEarlierRunner, refuseLowerCapWhileEarlierRunner, refuseMessageFilesWhileEarlierRunner, refuseSaidWhileEarlierRunner, refuseTurnCostWhileEarlierRunner, refuseWhileNoRunner } from "./runner/presence.js";
-import { type RunLaunchInput, RevisionMoved, PaneLimit, PaneLive, PaneStopping, FINAL_STATES, AgentDeleting, AgentPurged, AgentArchived, AnswerTaken, CapFenced, RunKeyNeeded, lastMessageId as newestMessageId, CommandRaced, ExternalBodyConflict, ExternalWorkspaceConflict, FiringMoved, type LaunchSealed, type MessageFiring, type NewRevision, type RevisionRow, RunFinal, type RunOrigin, type Relaunch, type RunRow, type Store, StoreConstraint, StoreLaunchMissing } from "./store/index.js";
+import { type RunLaunchInput, RevisionMoved, PaneLimit, PaneLive, PaneStopping, FINAL_STATES, stoppedByPerson, AgentDeleting, AgentPurged, AgentArchived, AnswerTaken, CapFenced, RunKeyNeeded, lastMessageId as newestMessageId, CommandRaced, ExternalBodyConflict, ExternalWorkspaceConflict, FiringMoved, type LaunchSealed, type MessageFiring, type NewRevision, type RevisionRow, RunFinal, type RunOrigin, type Relaunch, type RunRow, type Store, StoreConstraint, StoreLaunchMissing } from "./store/index.js";
 import { canonical } from "./store/agent-body.js";
 import type { CommandReceipt } from "./store/mutation-receipt.js";
 import type { FiringStart, TriggerRow } from "./store/store.js";
@@ -222,7 +222,7 @@ async function sendEnd(store: RunsStore, moment: RunMoment, kind: "stop" | "canc
       }
     }
     if (terminal) {
-      if (row && FINAL_STATES.includes(row.state)) await store.runs.endKeepReasons(row, kind);
+      if (row && FINAL_STATES.includes(row.state)) await store.runs.endKeepReasons(row, kind, request.atOnce === "asked");
       return "ended";
     }
     const after = [...(key !== undefined ? [{ kind, id: newest(kind) }] : []), ...(lastMessageId !== undefined ? ["steer", "deny"].map(kind => ({ kind, id: newest(kind) })) : [])];
@@ -249,7 +249,7 @@ export async function stop(store: RunsStore, moment: RunMoment, request: EndRequ
     // The newest message before the stop's condition is checked (sendEnd): a later one makes the write below write nothing.
     const after = (await store.commands(moment.id, 0)).findLast((command) => command.kind === "steer")?.id ?? 0;
     const sent = await sendEnd(store, moment, "stop", request);
-    if (sent === "stale" && moment.commandSeconds) return { stopped: false, stale: true };
+    if (sent === "stale") return { stopped: false, stale: true };
     // A run that waits on its spent key, whose turn broke off or that its host paused is final, so no command reaches it: the store keeps the
     // stop on it (stopKeyWait), which judges that itself, since the end may have come after `moment` was read.
     if (sent === "final") {
@@ -276,9 +276,9 @@ export async function cancel(store: RunsStore & Pick<Store, "settings">, moment:
   if (moment.importedSource !== undefined) return { requested: false };
   await refuseSdkStop(store, moment.id);
   const was = request.atOnce && await store.runs.get(moment.id);
-  const marker = was && !FINAL_STATES.includes(was.state) ? askAtOnce(was) : undefined;
+  const marker = was && !FINAL_STATES.includes(was.state) ? askAtOnce(was, request.atOnce === "asked") : undefined;
   const sent = await sendEnd(store, moment, "cancel", request, marker);
-  if (sent === "stale") return moment.commandSeconds ? { requested: false, stale: true } : { requested: false };
+  if (sent === "stale") return { requested: false, stale: true };
   if (typeof sent === "object") return { requested: true, replayed: sent };
   // A person's stop that still stands reads idle, not ended, yet its row is final: no command can be written for it, so
   // the cancel ends it in the store itself (cancelStopped). Any other final run was already ended: false.
@@ -287,6 +287,9 @@ export async function cancel(store: RunsStore & Pick<Store, "settings">, moment:
     throw newerMessage("cancel", newestMessageId(await store.commands(moment.id, 0)) ?? NO_MESSAGE);
   }) : sent !== "ended";
   const run = was && await store.runs.get(moment.id);
+  if (sent === "final" && request.atOnce === "asked" && run && run.startedAt === was?.startedAt) {
+    await store.runs.endKeepReasons(run, "cancel", true);
+  }
   if (was && run && run.startedAt === was.startedAt) {
     const stands = FINAL_STATES.includes(run.state) && (FINAL_STATES.includes(was.state) ? run.epoch === was.epoch : !moment.terminal && run.epoch === was.epoch + 1);
     if (stands || (sent === "written" && run.epoch === was.epoch)) await endUnsavedNow(store.settings, run);
@@ -476,6 +479,8 @@ export async function message(
   // outside, opens a turn without one. Absent: the figure stays as it is.
   const plain = turnCost === undefined && !own;
   const figure = turnCost ?? (plain && !moment.working && (await heldToFigure(store, moment.id)) ? null : undefined);
+  const expectSteer = steerOnly && !anyMode && !moment.awaitingAnswer;
+  if (expectSteer && figure === null) throw modeNotExpected("follow_up");
   const costs = figure === undefined ? {} : { [TURN_FIGURE_FIELD]: figure };
   // A successful reopen opens its own turn atomically. On every other path the store checks the pause
   // at the write, even for a message that saw the run at work and brought no clear.
@@ -614,7 +619,7 @@ export async function message(
       throw error;
     }
   }
-  const command: SteerCommand = { kind: "steer", body, ...clear, ...(steerOnly && !anyMode && !moment.awaitingAnswer ? { expectSteer: true } : {}) };
+  const command: SteerCommand = { kind: "steer", body, ...clear, ...(expectSteer ? { expectSteer: true } : {}) };
   if (queue && !firing) {
     const queued = await queue(command);
     return { mode, messageId, ...(queued ? { skipped: queued.skipped } : {}) };
@@ -718,8 +723,8 @@ async function steerOrReopen(store: RunsStore, moment: RunMoment, command: Steer
   const named = afterMessageId === undefined ? {} : { afterMessageId };
   const sealedAs = (mode?: MessageMode) => (receipt ? { receipt: receipt(mode), ...(launchSealed ? { launchSealed } : {}), ...named } : launchSealed || afterMessageId !== undefined ? { ...(launchSealed ? { launchSealed } : {}), ...named } : undefined);
   const sealed = receipt && anyMode ? { ...sealedAs(), wakesParked: true as const } : sealedAs();
+  const fence = questionMark ?? turnMark;
   const sent = async (): Promise<{ skipped?: string }> => {
-    const fence = questionMark ?? turnMark;
     const { plainMessage, clearTurnAfter, expectSteer } = command;
     const options = { ...sealed, by, plainMessage, clearTurnAfter, expectSteer };
     const skipped = queue ? (await queue(command))?.skipped : void (await sendCommand(store, moment.id, command, fence === undefined ? options : { ...options, questionMark: fence, ...(settings ? { settings, unshared } : {}) }));
@@ -731,19 +736,25 @@ async function steerOrReopen(store: RunsStore, moment: RunMoment, command: Steer
     if (!(error instanceof RunFinal)) throw error;
     // The answer to the question its host paused the run at opens its next turn, while the run is as it was read.
     const paused = moment.pausedFor !== undefined;
-    if (turnMark !== undefined || (questionMark !== undefined && !paused)) throw new CommandRaced(moment.id, command.kind);
+    if (questionMark !== undefined && !paused) throw new CommandRaced(moment.id, command.kind);
+    // A person's stop reads as idle but is final in the store. Keep the same mark through reopen
+    // so another message opening the turn first sends this caller back to read the run again.
+    if (turnMark !== undefined) {
+      const row = await store.runs.get(moment.id);
+      if (!row || !stoppedByPerson(row, moment.kind)) throw new CommandRaced(moment.id, command.kind);
+    }
     // A message sent as a steer alone (expect_mode steer) never opens again a run that ended since it was read.
     if (steerOnly && !paused) throw modeNotExpected("follow_up");
     await refuseNeverFits(store, moment, env);
     await refuseReopen?.();
     try {
-      await store.runs.reopen(moment.id, command, { ...sealedAs(paused ? "answer" : "follow_up"), ...(firing ? { firing } : {}), ...(questionMark === undefined ? {} : { questionMark, by, ...(settings ? { settings, unshared } : {}) }) });
+      await store.runs.reopen(moment.id, command, { ...sealedAs(paused ? "answer" : "follow_up"), ...(firing ? { firing } : {}), ...(fence === undefined ? {} : { questionMark: fence, by, ...(settings ? { settings, unshared } : {}) }) });
       return { reopened: true };
     } catch (again) {
       if (again instanceof TurnConflict) throw staleTurn();
       if (again instanceof RunKeyNeeded) throw keyNeeded(again);
       if (!(again instanceof RunFinal)) throw again;
-      if (questionMark !== undefined) throw new CommandRaced(moment.id, command.kind);
+      if (fence !== undefined) throw new CommandRaced(moment.id, command.kind);
       // Another message opened it meanwhile: a figure for a turn never joins that one.
       const opened = (await store.runs.get(moment.id))?.state;
       if (typeof command.body[TURN_FIGURE_FIELD] === "number" && opened !== undefined && !(FINAL_STATES as readonly string[]).includes(opened)) throw new CommandRaced(moment.id, command.kind);
@@ -2209,6 +2220,7 @@ export async function prepareLaunch(deps: StartDeps, entry: AgentEntry, body: Js
     // route's check), and a trigger's run only when the launch hook's host sent it on the firing's start.
     ...(runEgressOf(body.egress) ? { egress: RUN_EGRESS_OPEN } : {}),
     ...(existing ? { existingComputer: existing } : {}),
+    ...(typeof body.command_seconds === "number" ? { commandSeconds: body.command_seconds } : {}),
     ...(filesFromRun ? { filesFromRun } : {}),
     ...(fileIds.length ? { files: fileIds } : {}),
     ...(learning ? { learning } : {}),

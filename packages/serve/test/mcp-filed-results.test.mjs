@@ -497,7 +497,8 @@ for (const [tool, before] of [["link", ""], ["short_mixed", "Two files.\n"]]) te
   assert.equal(filed, json.slice(0, READ - before.length));
   assert.equal(before + filed, asked[0], "what was read, all of it, and nothing past it");
   assert.match(textOf(result), new RegExp(`^${tool} answered ${count(json.length)} characters, and only its first part was read: ${count(filed.length)} characters are filed at `));
-  assert.ok(!textOf(result).includes("dddd"));
+  // The random part of the filed name has eight hex digits.
+  assert.ok(!textOf(result).includes("d".repeat(9)));
 });
 
 test("a withheld long answer of a filed tool stays withheld: nothing filed, nothing summed up", async (t) => {

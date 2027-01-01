@@ -908,6 +908,9 @@ export interface StagedTake {
  *  beside it, landing with the record `effect` names (required with either: a park's ask, an end's entry), and the
  *  commands it takes (each with its own effect). Each is written only by the commit that stores its effect. */
 export interface Staged {
+  /** A later turn ended by the loss guard. Recheck its stop under the run lock
+   *  and return just the steers this turn took without delivering. */
+  readonly lostTurn?: { readonly stop?: number; readonly unread: readonly number[] };
   readonly run?: RunPatch;
   readonly also?: readonly AlsoRow[];
   readonly effect?: number;
@@ -1824,12 +1827,14 @@ export interface Runs {
    *  only while the run stands at that claim's own end; it changes no figure of the run (journal/storage.ts
    *  writeCopyLostAfterEnd). False: the run was reopened, claimed again or purged since, and nothing is written. */
   copyLostAfterEnd(claim: Pick<Claim, "runId" | "epoch">, note: CopyLostNote): Promise<boolean>;
+  /** A release under a claim, or after its end or park, serialized with the final sync. */
+  releaseNote(claim: Pick<Claim, "runId" | "epoch">, note: CopyLostNote | FolderSavedNote, held: boolean): Promise<boolean>;
   /** Takes that back on ended run `claim.runId`'s root, its folder saved since out of the same computer,
    *  by the same rule. `left`: what no save can take of it stays said. False: nothing is written. */
   folderSavedAfterEnd(claim: Pick<Claim, "runId" | "epoch">, note: FolderSavedNote, left?: CopyLostNote): Promise<boolean>;
   /** End the save's exact take only if no message or new claim has opened the run since. */
   endKeptSave(run: RunRow, was: unknown, ending: unknown, waiting: unknown, wake: boolean): Promise<"ended" | "waiting" | false>;
-  endKeepReasons(run: RunRow, why: KeepEnd): Promise<void>;
+  endKeepReasons(run: RunRow, why: KeepEnd, askedAtOnce?: boolean): Promise<void>;
   /** Ended runs, not imported, whose stored cost is unknown (null, no bound), by id after `after`, at most `limit`: what
    *  the server's start sweep reads to heal (cost-heal.ts). Left out are those the heal's rule refuses by what the store
    *  holds alone: a person's stop of an agentic run, a native run, a run with no booked answer (sqlite/store.ts says
@@ -1882,7 +1887,8 @@ export interface Runs {
    *  the run's launch body is its answer to the body and the end the run had, written with the rest; one that throws
    *  writes nothing. With `revision`, the run is on version `to` from this write on: only a run that completed (any other
    *  is RunFinal) and is still on `from` (else RevisionMovedOn), and `to` a version of its own agent. An answer to the
-   *  question its host paused the run at has its `questionMark` and `settings` (CommandWrite), as at an open question. */
+   *  question its host paused the run at has its `questionMark` and `settings` (CommandWrite), as at an open question. So
+   *  has a message that says what its turn may cost, to a run a person stopped. */
   reopen(runId: string, command: { kind: string; body?: unknown }, options?: LaunchSealedWrite & { readonly relaunch?: Relaunch; readonly revision?: RevisionChange; readonly endedAt?: number; readonly epoch?: number; readonly receipt?: CommandReceipt; readonly firing?: MessageFiring; readonly feedbackEpoch?: number; readonly turn?: TurnReopen; readonly afterMessageId?: string | null } & Pick<CommandWrite, "questionMark" | "settings" | "unshared" | "by">): Promise<Command & { readonly acknowledgement?: CommandReceipt["answer"] }>;
   /** A cancel of a run a person stopped that still stands (an agentic run, not imported, not purged, its row stopped with
    *  outcome 'stopped': it reads input_required and idle, and a message continues it). Its row is already final, so no
@@ -2634,6 +2640,7 @@ export const DRAIN_HAND_BACK_HELD_MS = 120_000;
  *  The claim rule (sqlite/store.ts keptElsewhere) alone asks one thing more, that it is claiming (`refused` null): a
  *  refusing runner would make the answer wait the whole keep for nothing, and its row is given back marked ending, so it
  *  still ends its machine. */
+export const PACK_PREFIX = "run_pack:";
 export const KEPT_PREFIX = "computer_kept:";
 export const KEEP_FOR = "computer_keep_for:", KEEP_END = "computer_keep_end:", SAVE_TIME = "computer_save_time:";
 export type KeepReasons = { id: string; epoch: number; for: Record<string, number> };
@@ -2941,6 +2948,7 @@ export interface Store {
   /** Each computer a run made, from its create to its proven delete. */
   readonly computerIntervals: ComputerIntervals;
   /** Each claim of a run: the turn it works and its attempt at it, and why it let the run go unfinished. */
+  readonly modelReports?: import("./model-reports.js").ModelReports;
   readonly runAttempts: RunAttempts;
   /** The people's own machines paired with this server, and the codes that pair them (spec/computer/attach.md). */
   readonly pairedComputers: PairedComputers;
@@ -3126,6 +3134,9 @@ export class Fenced extends Error {
     this.epoch = epoch;
   }
 }
+
+/** A stop or cancel arrived while the runner prepared the lost turn's end. */
+export class EndCommandChanged extends Error {}
 
 /**
  * A journal commit that takes a command which is not the run's untaken command (already taken, or another run's): the

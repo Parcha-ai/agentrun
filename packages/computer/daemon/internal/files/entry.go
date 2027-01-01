@@ -34,14 +34,15 @@ import (
 
 // Entry is what files.stat answers, and each row of files.list (with the path).
 type Entry struct {
-	Path    string `json:"path,omitempty"`
-	Type    string `json:"type"`
-	Size    int64  `json:"size"`
-	Mode    uint32 `json:"mode"`
-	MtimeMs int64  `json:"mtimeMs"`
-	UID     uint32 `json:"uid"`
-	GID     uint32 `json:"gid"`
-	Target  string `json:"target,omitempty"`
+	Path    string  `json:"path,omitempty"`
+	Type    string  `json:"type"`
+	Size    int64   `json:"size"`
+	Mode    uint32  `json:"mode"`
+	MtimeMs int64   `json:"mtimeMs"`
+	CtimeMs float64 `json:"ctimeMs,omitempty"`
+	UID     uint32  `json:"uid"`
+	GID     uint32  `json:"gid"`
+	Target  string  `json:"target,omitempty"`
 }
 
 type StatParams struct {
@@ -121,6 +122,7 @@ func entryOf(path string, info fs.FileInfo) Entry {
 	if st, ok := info.Sys().(*syscall.Stat_t); ok {
 		entry.Mode = st.Mode & 0o7777
 		entry.UID = st.Uid
+		entry.CtimeMs = float64(st.Ctim.Sec)*1000 + float64(st.Ctim.Nsec)/1e6
 		entry.GID = st.Gid
 	}
 	if entry.Type == "symlink" {

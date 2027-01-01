@@ -25,6 +25,7 @@ import { type FolderSource, localFolderStore } from "./copy-folder.js";
 import { localWorkspace } from "./local.js";
 import { serverFilesOn } from "../store/server-files.js";
 import { agentKey, recordingsKey, runFolder, runKey, serverKey } from "./paths.js";
+import { packedRead, packedSource, packState } from "./packed-folder.js";
 import { copiedPlaces } from "./run-places.js";
 import type { FolderStore } from "./synced-folder.js";
 import type { ProviderTell } from "./provider-error-words.js";
@@ -57,10 +58,11 @@ const refusedProcesses: Processes = { start: refuse, read: refuse, write: refuse
 
 /** `workspace` with its reads only: read, list, listDeep (where it has one), stat and grep pass through; everything else
  *  is refused. */
-export function readOnlyWorkspace(workspace: Pick<Workspace, "read" | "list" | "stat" | "grep" | "listDeep" | "fileEntry">): Workspace {
+export function readOnlyWorkspace(workspace: Pick<Workspace, "read" | "list" | "stat" | "grep" | "readStream" | "listDeep" | "fileEntry">): Workspace {
   const { listDeep, fileEntry } = workspace;
   return {
     read: (path, range) => workspace.read(path, range),
+    ...(workspace.readStream ? { readStream: workspace.readStream.bind(workspace) } : {}),
     list: (dir) => workspace.list(dir),
     ...(listDeep === undefined ? {} : { listDeep: (dir: string, options?: { readonly after?: string; readonly shallow?: boolean }) => listDeep.call(workspace, dir, options) }),
     stat: (path) => workspace.stat(path),
@@ -88,6 +90,12 @@ async function diskForRead(store: Pick<Store, "runs" | "settings">, runId: strin
   return agentDiskOf(store, agentId, defaults.region, archilPlacementEnabled(env));
 }
 
+// The root itself always stats as a folder. Its parent must list it.
+async function folderOnDisk(disk: ArchilDisk, key: string, tell: ProviderTell): Promise<boolean> {
+  const cut = key.lastIndexOf("/");
+  return (await archilWorkspace(disk, key.slice(0, cut), { tell }).stat(key.slice(cut + 1)))?.kind === "dir";
+}
+
 /**
  * Run `runId`'s folder as the server reads it, read-only; null when there is no such run, or its folder is not there yet.
  * In Mode 2, an Archil account key that is not saved, or a server with no seal key, is UNAVAILABLE in words that name
@@ -112,25 +120,36 @@ export async function serverRunWorkspace(store: Pick<Store, "runs" | "settings" 
     workspace = localWorkspace(folder, { under: options.data });
   } else {
     const { disk, tell } = await serverDiskOf(store, runId, location!, settings, options);
-    // A folder of the file API is there when its parent lists it (the root itself always stats as a folder).
+    const packed = await packedRead(store.settings, disk, run);
+    if (packed) {
+      const source = packed.view ?? archilWorkspace(disk, runKey(run.agentId, runId), { tell });
+      return { ...readOnlyWorkspace(source), packIncomplete: packed.incomplete, ...(run.state === "running" ? { lastPack: true } : {}) };
+    }
     const key = runKey(run.agentId, runId);
-    const cut = key.lastIndexOf("/");
-    if ((await archilWorkspace(disk, key.slice(0, cut), { tell }).stat(key.slice(cut + 1)))?.kind !== "dir") return null;
+    if (!await folderOnDisk(disk, key, tell)) return null;
     workspace = archilWorkspace(disk, key, { tell });
   }
   return readOnlyWorkspace(workspace);
 }
 
 /** Run `runId`'s folder as a copy reads it (copy-folder.ts), found as serverRunWorkspace finds it; null where that is. */
-export async function runFolderSource(store: Pick<Store, "runs" | "settings" | "sealedKeys">, runId: string, options: ServerRunWorkspaceOptions): Promise<FolderSource | null> {
+export async function runFolderSource(store: Pick<Store, "runs" | "settings" | "sealedKeys">, runId: string, options: ServerRunWorkspaceOptions, signal?: AbortSignal): Promise<FolderSource | null> {
   const run = await store.runs.get(runId);
-  if (run === undefined || (await serverRunWorkspace(store, runId, options)) === null) return null;
+  if (run === undefined) return null;
   const settings = await loadArchilSettings(store, options.env);
-  if (settings === undefined) return localFolderStore(runFolder(options.data, run.agentId, runId), options.data);
+  if (settings === undefined) {
+    if (!await serverRunWorkspace(store, runId, options) || (await packState(store.settings, run))?.pack) return null;
+    return localFolderStore(runFolder(options.data, run.agentId, runId), options.data);
+  }
   const location = await diskForRead(store, runId, run.agentId, settings, options.env);
   if (location === undefined) return null;
   const { disk, tell } = await serverDiskOf(store, runId, location, settings, options);
-  const { entries, read, readMeta } = archilWorkspace(disk, runKey(run.agentId, runId), { tell, serverFiles: await serverFilesOn(store, location.diskId) }).syncStore();
+  const saved = await packState(store.settings, run);
+  if (saved && saved.disk !== disk.id) return null;
+  if (saved?.pack) return packedSource(disk, run, saved.pack, signal);
+  const key = runKey(run.agentId, runId);
+  if (!saved && !await folderOnDisk(disk, key, tell)) return null;
+  const { entries, read, readMeta } = archilWorkspace(disk, key, { tell, serverFiles: await serverFilesOn(store, location.diskId) }).syncStore();
   return { entries, read, readMeta };
 }
 

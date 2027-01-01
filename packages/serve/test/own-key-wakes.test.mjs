@@ -19,19 +19,19 @@ const ERASED = "This run has a model key of its own, which its last turn's end e
 const noSetpriv = !existsSync("/usr/bin/setpriv") && "no setpriv here";
 
 /** A server with a model key of its own and a run of `harness`, started with `key` (null: none), its first turn over. */
-async function ranOnce(t, { harness = "pi", key = KEYS.one, hook, up } = {}) {
+async function ranOnce(t, { harness = "pi", key = KEYS.one, hook, up, commands } = {}) {
   await serverStoreOnTarget();
   const gateway = await startFauxGateway({ text: "Answered." });
   t.after(() => gateway.close());
   const model = harness === "claude-agent" ? "claude-sonnet-5-5" : harness === "codex" ? "gpt-5.4-mini" : "openai/gpt-6.3-astra";
-  withEnv(t, { AGENT_MODEL_BASE_URL: gateway.url, AGENT_MODEL: model, AGENT_MODEL_API_KEY: KEYS.server, AGENT_MODEL_PRICE: "1,2", AGENTRUN_RUN_WAKES: "1", AGENTRUN_SERVE_HARNESSES: "pi,claude-agent,codex" }, NAMES);
+  withEnv(t, { AGENT_MODEL_BASE_URL: gateway.url, AGENT_MODEL: model, AGENT_MODEL_API_KEY: KEYS.server, AGENT_MODEL_PRICE: "1,2", AGENTRUN_RUN_WAKES: commands ? "0" : "1", AGENTRUN_SERVE_HARNESSES: "pi,claude-agent,codex" }, NAMES);
   const lines = [];
   const server = await serve(t, { faux: undefined, triggerClock: quickClock, childRuns: { log: (line) => void lines.push(line) }, ...(hook ? { launchHook: { url: hook.url, secret: mintSecret() } } : {}) });
   const { api, store } = server;
   up?.(api);
   const made = await api("POST", "/agents", agent("keeper", { harness, max_cost_usd: 5, tools: ["wake"] }));
   assert.equal(made.status, 201, JSON.stringify(made.body));
-  const began = await api("POST", "/agents/keeper/runs", { input: { content: "Keep the price list current." }, ...(key ? { model_key: key } : {}) });
+  const began = await api("POST", "/agents/keeper/runs", { input: { content: "Keep the price list current." }, ...(commands ? { command_seconds: 60 } : {}), ...(key ? { model_key: key } : {}) });
   assert.equal(began.status, 202, JSON.stringify(began.body));
   const run = began.body.run_id;
   /** Whose key each request so far came with. */
@@ -56,7 +56,7 @@ async function ranOnce(t, { harness = "pi", key = KEYS.one, hook, up } = {}) {
     /** A wake the run set, due in a moment; with `every_s`, again and again. */
     wake: async (id, every_s) => {
       const at = Date.now() + 500, start = new Date(at).toISOString();
-      await store.triggers.create({ id, agentId: "keeper", name: id, enabled: true, source: { kind: "schedule", ...(every_s ? { every_s, start_at: start } : { at: start }) }, target: wakeTarget(run, { by: "run", reason: "Look again." }), nextAt: at, catchupWindowS: 3_600 });
+      await store.triggers.create({ id, agentId: "keeper", name: id, enabled: true, source: { kind: "schedule", ...(every_s ? { every_s, start_at: start } : { at: start }) }, target: wakeTarget(run, { by: "run", reason: "Look again.", ...(commands ? { commands } : {}) }), nextAt: at, catchupWindowS: 3_600 });
     },
     /** Its first `n` firings, none of them due any more, oldest first. */
     fired: (id, n = 1) => until(async () => {
@@ -202,4 +202,27 @@ test("codex: a run back on its host's model login is opened by a wake that bring
   assert.equal(sent.status, 202);
   await until(() => at.openai.tokens().length > before, 60_000, "the wake's request");
   assert.deepEqual([...new Set(at.openai.tokens().slice(before))].filter((token) => !["a", "b"].includes(token)), [], "on the login alone");
+});
+
+for (const hand of [false, true]) test("a command wake on a run with its own key " + (hand ? "opens on the key brought" : "waits for the next message"), async t => {
+  const host = hand && await keyHost(t);
+  if (host) host.bring.model_key = KEYS.two;
+  const at = await ranOnce(t, { ...(host || {}), commands: ["1@100"] });
+  await at.wake("ended");
+  if (hand) {
+    await at.turns(1);
+    assert.equal(host.sent.length, 1);
+  } else {
+    assert.equal((await at.fired("ended"))[0].reason, ERASED);
+    assert.equal((await at.store.commands(at.run, 0)).length, 0);
+    assert.equal((await at.say({ model_key: KEYS.two })).status, 202);
+    await at.turns(1);
+    assert.equal((await at.say({ model_key: KEYS.two })).status, 202);
+    await at.turns(2);
+    const { journalEntries } = await import("../dist/runner/journal-reader.js");
+    const { BACKGROUND_CONTEXT } = await import("@earendil-works/chord/context");
+    const rows = await journalEntries(at.store.readJournal(at.run), BACKGROUND_CONTEXT);
+    assert.equal(rows.filter(r => r.data?.commands?.includes("1@100") && r.data.words.includes("Look again.")).length, 1);
+  }
+  assert.deepEqual([...new Set(at.paid())], ["one", "two"]);
 });

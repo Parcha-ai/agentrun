@@ -25,7 +25,7 @@
 // - Every write of a claim's goes through fencedStore: once a later claim has taken the run (the run's epoch and runner
 //   say so, held or not), it is refused, never sent.
 import { logLine } from "../print.js";
-import { ByteBudget, type ComputerClient, fail, type FolderMeta, folderPathProblem, FolderSync, ok, type Release, type Result, SYNC_MAX_BYTES, SYNC_MAX_ENTRIES, SYNC_WINDOW_BYTES, type SyncAsked, syncBudget, type SyncSink, type TarEntry, type Unkept, WORKSPACE } from "@parcha/agentrun-computer";
+import { ByteBudget, type ComputerClient, type ComputerError, fail, type FolderMeta, folderPathProblem, FolderSync, ok, type Release, type Result, SYNC_MAX_BYTES, SYNC_MAX_ENTRIES, SYNC_WINDOW_BYTES, type SyncAsked, syncBudget, type SyncSink, type TarEntry, type Unkept, WORKSPACE } from "@parcha/agentrun-computer";
 import { WRITE_TRIES_MS } from "./archil-disk.js";
 import { outsideCall } from "../paid-calls.js";
 import { fetchTallied, PING_AFTER_MS, SyncTally, syncTally } from "./sync-tally.js";
@@ -407,11 +407,16 @@ export async function emptyMeta(on: FolderStore): Promise<void> {
  * A write of sync.json that failed is a failure whatever its code: kind limit there is the disk's account out of quota
  * (archil.ts syncStore), never the folder's cap, which the listing finds before anything is written.
  */
-export async function recordMeta(store: FolderStore, client: ComputerClient): Promise<Result<void>> {
+export async function recordMeta(store: FolderStore, client: ComputerClient, cut?: AbortSignal): Promise<Result<void>> {
   try {
     let wroteFailed = false;
     const writing = notingStore(store.shared?.own ?? store, () => { wroteFailed = true; });
-    const recorded = await new FolderSync(client, writing).recordMeta({ signal: AbortSignal.timeout(RECORD_MS) });
+    // A shutdown supplies its own shorter bound. A listing that answers after cancellation must never publish metadata.
+    const sink = cut ? { ...writing, meta: async (meta: FolderMeta) => {
+      cut.throwIfAborted();
+      return writing.meta(meta);
+    } } : writing;
+    const recorded = await new FolderSync(client, sink).recordMeta({ signal: cut ?? AbortSignal.timeout(RECORD_MS) });
     return recorded.ok || recorded.error.code !== "limit" || wroteFailed ? recorded : ok(undefined);
   } catch (error) {
     return fail("refused", message(error));
@@ -847,20 +852,23 @@ export const folderSaveFailedLine = (failed: { readonly run: string; readonly pr
 export const finalSyncFailedLine = (lost: { readonly run: string; readonly provider: string; readonly code: string; readonly deadlineMs?: number; readonly leftOut?: number; readonly changing?: true }): string =>
   logLine("final_sync_failed", { run: lost.run, provider: lost.provider, level: "error", code: lost.code, ...(lost.deadlineMs === undefined ? {} : { deadline_ms: lost.deadlineMs }), ...(lost.leftOut === undefined ? {} : { left_out: lost.leftOut }), ...(lost.changing ? { changing: 1 } : {}) });
 
+type PackNotice = Pick<NonNullable<ComputerError["unsaved"]>, "packedNames" | "packedPrevious">;
+
 /** A copy of the run's folder that did not land: the code of why, and `late` where it had not answered in time. A copy
  *  that answered with a `timeout` of its own (one call in it ran out of time) failed: it is not `late`. `left`: a folder over
  *  a cap, all of it that fits saved: how many of its entries are not. `unkept`: the entries no save can keep, by their name
  *  or their mode (ComputerError.unsaved): a program's own names, so only through unkeptWords to anyone, and never on a log
  *  line. `leftOut`: how many entries both come to, only where every other one is saved. `changing`: a folder was still changing
  *  at the last save (ComputerError.changing), for the log line alone. */
-export type LostCopy = { readonly code: string; readonly late?: true; readonly left?: number; readonly unkept?: Unkept; readonly leftOut?: number; readonly changing?: true };
+export type LostCopy = PackNotice & { readonly code: string; readonly late?: true; readonly left?: number; readonly unkept?: Unkept; readonly leftOut?: number; readonly changing?: true };
 
 /** Why `failed`, a copy's answer, did not land (LostCopy). */
-export const lostOf = ({ code, unsaved, changing }: { readonly code: string; readonly changing?: true; readonly unsaved?: { readonly paths?: readonly string[]; readonly leftEntries?: number; readonly unkept?: Unkept } }): LostCopy => {
+export const lostOf = ({ code, unsaved, changing }: { readonly code: string; readonly changing?: true; readonly unsaved?: PackNotice & { readonly paths?: readonly string[]; readonly leftEntries?: number; readonly unkept?: Unkept } }): LostCopy => {
   const left = code === "limit" ? unsaved?.leftEntries : undefined;
   const unkept = unsaved?.unkept;
   const rest = (left !== undefined || unkept !== undefined) && !unsaved?.paths?.length;
-  return { code: String(code), ...(left === undefined ? {} : { left }), ...(unkept === undefined ? {} : { unkept }), ...(rest ? { leftOut: (left ?? 0) + (unkept?.entries ?? 0) } : {}), ...(changing ? { changing } : {}) };
+  return { code: String(code), ...(unsaved?.packedNames ? { packedNames: unsaved.packedNames } : {}),
+    ...(unsaved?.packedPrevious ? { packedPrevious: unsaved.packedPrevious } : {}), ...(left === undefined ? {} : { left }), ...(unkept === undefined ? {} : { unkept }), ...(rest ? { leftOut: (left ?? 0) + (unkept?.entries ?? 0) } : {}), ...(changing ? { changing } : {}) };
 };
 
 /** How many characters of an entry's name unkeptWords shows: a longer one is cut in its middle. */
@@ -903,17 +911,19 @@ export type CopyLost = (lost: LostCopy, provider: string, deadlineMs: number) =>
 /** A copy that had not answered in time. */
 export const LATE: LostCopy = { code: "timeout", late: true };
 
-/** `sync`, waited for `ms` at most: undefined when it landed, else why not (one that throws answers `failed`). A sync
- *  still running then is left; its caller goes on without it (a park's keep keeps nothing, and the release lets the
- *  computer go). */
-export async function lostWithin(sync: () => Promise<Result<void>>, ms: number): Promise<LostCopy | undefined> {
-  let timer: NodeJS.Timeout | undefined;
-  const late = new Promise<LostCopy>((resolve) => {
-    timer = setTimeout(() => resolve(LATE), ms);
-    timer.unref?.();
-  });
+/** Wait at most `ms` and only until the close's cut. A mount uses this same bound to cancel the listing.
+ *  A synced folder has its own claim-wide cancellation at handoff. */
+export async function lostWithin(sync: (signal: AbortSignal) => Promise<Result<void>>, ms: number, cut?: AbortSignal): Promise<LostCopy | undefined> {
+  if (cut?.aborted) return LATE;
+  const bound = new AbortController();
+  const signal = cut ? AbortSignal.any([cut, bound.signal]) : bound.signal;
+  const timer = setTimeout(() => bound.abort(), ms);
+  timer.unref?.();
   try {
-    return await Promise.race([sync().then((synced) => (synced.ok ? undefined : lostOf(synced.error)), () => ({ code: "failed" })), late]);
+    const synced = await within(sync(signal), [signal]);
+    return !synced ? LATE : synced.ok ? undefined : lostOf(synced.error);
+  } catch {
+    return signal.aborted ? LATE : { code: "failed" };
   } finally {
     clearTimeout(timer);
   }

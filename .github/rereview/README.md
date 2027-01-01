@@ -5,12 +5,17 @@
 - A thread resolved by a person with write access counts as settled. The review says how many there were and which.
 - An answer in the thread goes to the reviewer at the next re-review, as a claim to check in the code. The reviewer may take
   the finding back, with its reason in the review. It never takes back a P0: that needs a mend or a person.
+- A P2 may be left as it is for a reason, given in its thread. The reviewer takes it back when the code bears the reason out and
+  leaving the fault can lose or leak nothing, charge nobody wrongly and let nothing past a check or a permission. Otherwise the finding stays open and the review says what the reason leaves out.
 - When the reviewer finds its own finding fixed, the review says so and it no longer counts. Its thread stays open on GitHub,
   which doesn't let the bot close it with the few rights it has: a person may close it.
 - A thread resolved by an App settles nothing. An agent must not resolve one under a person's account.
 
 Ask for a re-review with a comment that begins with `@agentrun-reviewer`. The check is green only when no finding is open. "Not
 reviewed" is red and means that nobody has looked at this commit; ask again. The check is never an approval.
+
+The score follows the gravest finding open, new or old: 1 for a P0, 2 for a P1, 4 for a P2, 5 for none, and 4 at most while an earlier finding is missing.
+An ask for a commit that is already read gets one comment that says so, once for each commit, and starts no run and changes no check.
 
 ## What it reads first
 

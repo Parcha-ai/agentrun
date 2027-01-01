@@ -18,7 +18,7 @@ import { runFolder } from "../dist/workspace/index.js";
 // Named so the Postgres job runs this file too (scripts/test-pg-files.mjs).
 import {} from "./store-target.mjs";
 import { scratch } from "./support.mjs";
-import { AS_CODEX, claude, heldIn, lost, lostAt, modelFor, onRunners, onWrite, pause, settledOnce, storeOf, SUBJECTS, talking, TURN_OVER, until, wordsIn } from "./stop-after-message-support.mjs";
+import { AS_CODEX, claude, heldIn, HELPED, lost, lostAt, modelFor, onRunners, onWrite, pause, settledOnce, storeOf, SUBJECTS, talking, TURN_OVER, until, wordsIn } from "./stop-after-message-support.mjs";
 
 /** The run's runner closes while the row of `words` is being written; the close ends once the row is in. Fulfilled as the row
  *  waits. */
@@ -233,6 +233,10 @@ for (const name of ["Claude Code", "Codex"]) {
       }
       await talk.over("say 3");
       assert.deepEqual([await talk.posted(), (await talk.asked()).at(-1), await command.writes(), await command.begun(), await stops()], [posted + 1, "say 3", false, 1, 1]);
+      const { messages, input } = JSON.parse(await talk.last());
+      const told = (messages ?? input).map((item) => JSON.stringify(item.content ?? item.output ?? ""));
+      const from = told.findIndex((text) => text.includes("say 3"));
+      assert.deepEqual([told.slice(0, from).some((text) => /stopped/.test(text)), told.slice(from + 1).some((text) => /stopped/.test(text)), /stopped[^"]*say 3|say 3[^"]*stopped/.test(told[from])], [true, false, false], "the command is told as stopped, the message sent after the stop is not");
       await settledOnce(talk);
     });
   }
@@ -302,7 +306,7 @@ export default function reply({ messages }, faux) {
   });
 }
 `);
-  return { faux: model, answers: () => writeFile(join(dir, "answers"), ""), bodies: async () => (await readFile(asked, "utf8")).split("\n").filter(Boolean).map((line) => JSON.parse(line)) };
+  return { faux: model, answers: () => writeFile(join(dir, "answers"), ""), bodies: async () => (await readFile(asked, "utf8")).split("\n").slice(0, -1).map((line) => JSON.parse(line)) };
 }
 
 /** pi at work on "drop 2", on runners of the test's own; its first turn set a wake. A command of it ends once it is told to
@@ -556,3 +560,29 @@ test("pi: the message after a person's stop at work, its runner lost: that turn 
   await talk.answered("say 5");
   assert.deepEqual([(await talk.asked()).filter((words) => words === "drop 2").length, await stops()], [1, 1]);
 });
+
+for (const [name, subject] of Object.entries(HELPED)) for (const [when, sent] of [["in a turn at work", true], ["as a turn of its own", false]]) {
+  test(`${name}: a message sent ${when} whose first request the cap refuses, then a stop, then a raise: the model has it, once`, { timeout: 300_000, skip: subject.skip }, async (t) => {
+    const usage = { input: 10, output: 2 };
+    const env = async (at) => ({ ...(await subject.env(at, t)), ...(name === "Codex" ? { AGENT_MODEL_PRICE: "1,10,0.5" } : {}) });
+    const talk = await talking(t, { ...subject, env, model: (test) => modelFor(test, usage) }, { run: { max_cost_usd: 0.6, raises: "never" } });
+    usage.output = 59_500;
+    const [ends, before] = [talk.ends(), talk.turn?.()];
+    assert.equal(await talk.say("say 2"), undefined);
+    if (sent && talk.steer) await until(() => talk.turn() !== before, "its terminal knows the turn");
+    if (!sent) for (const end = Date.now() + 30_000; talk.ends() === ends; await pause(1)) assert.ok(Date.now() < end, "the end of say 2 is sent");
+    // Codex's terminal steers the turn at work, by its name, and begins one where that is over.
+    if (!sent || !talk.steer || (await talk.steer("say 3", talk.turn())) !== undefined) assert.equal(await talk.say("say 3"), undefined);
+    await until(async () => (await talk.api("GET", "")).body.pending?.kind === "budget", "parked for a raise", 60_000);
+    usage.output = 2;
+    await talk.api("POST", "/stop", {});
+    await until(async () => (await talk.api("GET", "")).body.pending?.kind === "stopped", "the run stopped", 60_000);
+    // Until the stop's end is written the run is still at its cap, and refuses the message.
+    await until(async () => (await talk.api("POST", "/messages", { content: "say 4" })).status === 202, "the message after the stop is taken");
+    assert.equal((await talk.api("PATCH", "", { max_cost_usd: 5 })).status, 200);
+    await talk.answered("say 4");
+    await talk.rested("say 4");
+    assert.equal((await talk.last()).split("say 3").length - 1, 1, "the model has it, once");
+    assert.equal((await talk.texts("user_message")).filter((text) => text.includes("say 3")).length, 1, "on the timeline once");
+  });
+}

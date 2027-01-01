@@ -83,16 +83,18 @@ export interface TranscriptToolCall {
  *   such as a recovery note;
  * - `turn`: a turn boundary. A turn is open from the first placement after
  *   the last `turn` entry until the next one. `stopped`: a person stopped it,
- *   and how many messages it held (`heldAtStop`). `waiting`: the messages the
- *   program has and this turn did not take, by submission id: the turn open
- *   from this entry on holds them;
+ *   and how many messages it held (`heldAtStop`); `inCall`: with a call that had
+ *   no result yet (`lastStop`). `waiting`: the messages the program has and this
+ *   turn did not take, by submission id: the turn open from this entry on holds
+ *   them;
  * - `stopped`: a person stopped the open turn, which stays open for their next
  *   message to go on in (`stoppedOpen`).
  */
+export type LastStop = { stopped?: number; inCall?: true };
 export type TranscriptEntry =
   | { type: 'message'; role: 'assistant'; text: string; toolCalls?: TranscriptToolCall[] }
   | { type: 'message'; role: 'user'; text: string; synthetic: string }
-  | { type: 'turn'; status: 'completed' | 'failed' | 'interrupted'; error?: string; stopped?: number; waiting?: string[] }
+  | ({ type: 'turn'; status: 'completed' | 'failed' | 'interrupted'; error?: string; waiting?: string[] } & LastStop)
   | { type: 'stopped' };
 
 export interface BatchRef {
@@ -277,10 +279,10 @@ export function openTurn(state: SessionState): OpenTurn | undefined {
   return { since, placed, calls, entries };
 }
 
-/** How many messages the last turn held, when a person stopped it; 0 when it ended any other way. */
-export function heldAtStop(state: SessionState): number {
+/** What the last turn's end says of a person's stop; nothing when it ended any other way. */
+export function lastStop(state: SessionState): LastStop {
   const end = transcriptIndex(state).end?.data;
-  return end?.type === 'turn' ? (end.stopped ?? 0) : 0;
+  return end?.type === 'turn' && end.stopped ? { stopped: end.stopped, ...(end.inCall ? { inCall: true } : {}) } : {};
 }
 
 /** Where a person stopped the open turn, when nothing of it ran since: no process was lost, so no recovery note is due.

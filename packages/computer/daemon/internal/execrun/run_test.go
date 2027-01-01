@@ -147,6 +147,51 @@ func TestEnvAddsToAMinimalDefault(t *testing.T) {
 	}
 }
 
+func TestProgramLocale(t *testing.T) {
+	execrun.SetImageEnvPath(t, filepath.Join(t.TempDir(), "none"))
+	dir := t.TempDir()
+	if err := os.Mkdir(filepath.Join(dir, "C.utf8"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "C.utf8", "LC_CTYPE"), []byte("locale"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("LANG", "C")
+	t.Setenv("LC_ALL", "C")
+	for _, tc := range []struct {
+		name string
+		dir  string
+		env  map[string]string
+		want string
+	}{
+		{"default", dir, nil, "LANG=C.UTF-8"},
+		{"LANG", dir, map[string]string{"LANG": "C"}, "LANG=C"},
+		{"LC_ALL", dir, map[string]string{"LC_ALL": "C"}, "LC_ALL=C"},
+		{"LC_CTYPE", dir, map[string]string{"LC_CTYPE": "C"}, "LC_CTYPE=C"},
+		{"empty", dir, map[string]string{"LANG": ""}, "LANG="},
+		{"unavailable", t.TempDir(), nil, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			execrun.SetLocaleDir(t, tc.dir)
+			res := run(t, execrun.Spec{Argv: []string{"env"}, Env: tc.env})
+			if res.ExitCode == nil || *res.ExitCode != 0 || !strings.Contains(string(res.Stdout), "PATH=") {
+				t.Fatal("program did not print its environment")
+			}
+			var locale []string
+			for line := range strings.Lines(string(res.Stdout)) {
+				key, _, _ := strings.Cut(line, "=")
+				switch key {
+				case "LANG", "LC_ALL", "LC_CTYPE":
+					locale = append(locale, strings.TrimSuffix(line, "\n"))
+				}
+			}
+			if got := strings.Join(locale, ", "); got != tc.want {
+				t.Fatalf("program locale %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
 // An image built from a caller's spec declares its env in a file (image-spec.ts): every program gets it, its PATH over
 // the daemon's, under the account's HOME and the request's own; a line that is no NAME=value is skipped; no file, none.
 func TestTheImagesDeclaredEnvIsEveryPrograms(t *testing.T) {

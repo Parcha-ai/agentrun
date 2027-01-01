@@ -450,6 +450,9 @@ export interface TurnRecordData {
   /** On an `interrupted` turn: a person's stop ended it (a client's Esc, or a stop or cancel of the run), never the
    *  harness on its own. What it had written is told the model with its next message (loop/computer-notes.ts). */
   readonly byPerson?: true;
+  /** Beside `byPerson`: no person sent that stop, the run's host or its lead did, or the host paused the run. The first mark
+   *  then says only that a stop ended the turn, as a runner of an earlier build reads it. */
+  readonly byOthers?: true;
   /** The messages in the conversation, by the ids their session holds them under, that no request had carried as a stop
    *  ended this turn: each is a turn of its own, for a claim that comes after the one that saw the stop too. */
   readonly givenBack?: readonly string[];
@@ -643,8 +646,7 @@ export interface EndData {
   /** A stop or a cancel of the run made this end, so the calls an abort cut since the end before were cut by it. pi's
    *  results say only that they were aborted. */
   readonly stopped?: true;
-  /** On pi's stopped end, and one written with no loop at work (runner.ts endStopped): a person sent the stop, not the
-   *  run's host or its lead. Absent: not known. */
+  /** On a stopped end: a person sent the stop, not the run's host or its lead. Absent: not known. */
   readonly byPerson?: true;
   /** On the same ends, a cancel's never: the run was at work when it was stopped, so its open turn is over. Absent: it rested, by its
    *  record (turn-messages.ts restsAtPause), or it is not known; what stood in its conversation then stays as it was. */
@@ -667,10 +669,10 @@ export interface EndData {
    *  Served as the run's error's details.reason, said on the runner's run_ended line as `cause`. Absent on an end of a run that did
    *  not fail, and on one written before it was kept. */
   readonly cause?: FailureCause;
-  /** On the failed end of a turn that lost its runner too many times in a row, with no stop of a person's waiting
-   *  (runner.ts lostEnded), and on no other end:
-   *  served as the run's error's details.runner_lost, which tells it from the other `platform` ends. */
+  /** The runner loss guard ended this turn. On a failed run this also supplies error.details.runner_lost. */
   readonly runnerLost?: true;
+  /** Session request that opened the lost turn. Settle it without carrying it into the next prompt. */
+  readonly lostInput?: string;
   /** `output_limit` (loop-contract's OUTPUT_LIMIT): the answer the run ended on was cut at the model's output limit
    *  (loop.ts cutOf), an ended end's (a failed one's, written before such a run ended on its answer). `cap_cut`
    *  (CAP_CUT): the answer the run would end on was cut at the output its cap left it (cutOf `cap`), a failed end's, in
