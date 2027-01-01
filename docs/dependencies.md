@@ -650,6 +650,7 @@ What the dev box image adds to the box image, unmodified, with the license each 
 | bun | 1.4.5 | MIT | https://github.com/oven-sh/bun/releases (release zip, sha256) | /usr/local/bin/bun | the binary statically links JavaScriptCore (WebKit), LGPL-2.1, whose source bun's repository names |
 | uv | 0.13.17 | MIT OR Apache-2.0 | https://github.com/astral-sh/uv/releases (release tarball, sha256) | /usr/local/bin/uv, uvx |  |
 | pnpm | 12.22.0 | MIT | https://registry.npmjs.org/pnpm (npm tarball, sha512) | /usr/local/lib/node_modules/pnpm |  |
+| GitHub CLI (gh) | 2.108.0 | MIT | https://github.com/cli/cli/releases (release tarball, sha256) | /usr/local/bin/gh |  |
 | PostgreSQL | 17 (Debian 13 postgresql-17) | PostgreSQL | Debian 13 main | /usr/lib/postgresql/17 |  |
 | pgvector | 0.8 (Debian 13 postgresql-17-pgvector) | PostgreSQL | Debian 13 main | /usr/lib/postgresql/17/lib/vector.so |  |
 | Valkey | 8.1 (Debian 13 valkey-server) | BSD-3-Clause | Debian 13 main | /usr/bin/valkey-server, valkey-cli (also redis-server, redis-cli) |  |

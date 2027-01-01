@@ -5,11 +5,13 @@
 #   sh install-dev.sh            the whole build
 #   sh install-dev.sh checked    the checks alone
 #   sh install-dev.sh tool_uid   the tool user's ids alone
+#   sh install-dev.sh image_env  the env the image declares for a run's commands alone
+#   sh install-dev.sh tool_gh    the tool user's gh, and its usage data off, alone
 #
-# It reads the network through apt (the base's Debian mirrors), and for Go, Node 22, bun, uv and pnpm through their
+# It reads the network through apt (the base's Debian mirrors), and for Go, Node 22, bun, uv, pnpm and gh through their
 # release downloads over https alone, each checked against the sum pinned here before it is unpacked. A sum is the
-# vendor's own published one: go.dev/dl's JSON, Node's SHASUMS256.txt, bun's SHASUMS256.txt, uv's .sha256 files, and the
-# npm registry's integrity for pnpm. Run twice on one machine it ends the same: each step looks for what it makes first.
+# vendor's own published one: go.dev/dl's JSON, Node's SHASUMS256.txt, bun's SHASUMS256.txt, uv's .sha256 files, the
+# npm registry's integrity for pnpm, and the gh_<version>_checksums.txt of GitHub CLI's release. Run twice on one machine it ends the same: each step looks for what it makes first.
 set -eu
 
 # Go: the current stable release, newer than the go.mod files of this repository need.
@@ -33,8 +35,14 @@ UV_SHA256_ARM64=2eefc2d3869caf3d37b709ac7c06b5edf41fedae286a0c0d98f62ee20f8980b4
 # project's packageManager version when one names another.
 PNPM_VERSION=12.22.0
 PNPM_SHA512=894940a3d9a57dfa6fd373990fb4e41e09c2f2d76d982ed1d75275d39267f988fb4e2d40900cbe9921c68d97c67aa1a1096d276633db248f7b34927ac9ddb7a4
+# GitHub CLI, ahead of the box image's Debian gh on PATH (that one stays at /usr/bin/gh). Its `gh pr edit` needs 2.82.1
+# or newer: older releases ask GitHub for classic projects, which it no longer serves.
+GH_VERSION=2.108.0
+GH_SHA256_AMD64=09e70fd99387e52be0194131aafbac111d3404970ccc0a936f77654bba5f691e
+GH_SHA256_ARM64=46bb1b078dc84ce817b6a14dc1eeb3e1d7c7e6c16f61a84b73ed8a2f4466df02
 PG_MAJOR=17
 SERVICES=/usr/local/bin/agentrun-dev-services
+IMAGE_ENV=/etc/agentrun/image.env
 # The 1Password CLI's shim, installed by the box image this one is built FROM (../install.sh): checked here alone.
 OP_SHIM=/usr/local/bin/op
 # The setuid and setgid files the box image had before this build: the dev image adds none (openssh-client's
@@ -54,8 +62,8 @@ setid() { find / -xdev -type f -perm /6000 2>/dev/null | LC_ALL=C sort; }
 
 arch="$(dpkg --print-architecture)"
 case "$arch" in
-amd64) go_arch=amd64; go_sum=$GO_SHA256_AMD64; node_arch=x64; node_sum=$NODE22_SHA256_AMD64; bun_arch=x64-baseline; bun_sum=$BUN_SHA256_AMD64; uv_arch=x86_64; uv_sum=$UV_SHA256_AMD64 ;;
-arm64) go_arch=arm64; go_sum=$GO_SHA256_ARM64; node_arch=arm64; node_sum=$NODE22_SHA256_ARM64; bun_arch=aarch64; bun_sum=$BUN_SHA256_ARM64; uv_arch=aarch64; uv_sum=$UV_SHA256_ARM64 ;;
+amd64) go_arch=amd64; go_sum=$GO_SHA256_AMD64; node_arch=x64; node_sum=$NODE22_SHA256_AMD64; bun_arch=x64-baseline; bun_sum=$BUN_SHA256_AMD64; uv_arch=x86_64; uv_sum=$UV_SHA256_AMD64; gh_sum=$GH_SHA256_AMD64 ;;
+arm64) go_arch=arm64; go_sum=$GO_SHA256_ARM64; node_arch=arm64; node_sum=$NODE22_SHA256_ARM64; bun_arch=aarch64; bun_sum=$BUN_SHA256_ARM64; uv_arch=aarch64; uv_sum=$UV_SHA256_ARM64; gh_sum=$GH_SHA256_ARM64 ;;
 *) echo "no dev image for $arch" >&2; exit 1 ;;
 esac
 
@@ -134,6 +142,47 @@ pnpm_release() {
 	fi
 }
 
+# A run's command gets none of the image's ENV: computerd starts it in a clean environment, with PATH and the lines of
+# IMAGE_ENV (computer package: image-spec.ts IMAGE_ENV_FILE, daemon execrun imageEnvPath). So what the image sets for
+# tools is written there: GitHub CLI's usage data off. The Dockerfile's ENV says the same to what starts from the image.
+image_env() {
+	mkdir -p "${IMAGE_ENV%/*}"
+	grep -qx 'GH_TELEMETRY=false' "$IMAGE_ENV" 2>/dev/null || echo 'GH_TELEMETRY=false' >>"$IMAGE_ENV"
+	chmod 0644 "$IMAGE_ENV"
+}
+
+# as_tool COMMAND...: COMMAND as computerd starts a run's: the tool user, a clean environment of PATH, then IMAGE_ENV's
+# lines, and a HOME made for the call and removed, so the image keeps nothing the command wrote there.
+as_tool() (
+	tool_home=$(mktemp -d)
+	chown 2510:2510 "$tool_home"
+	declared=$(cat "$IMAGE_ENV" 2>/dev/null) || declared=
+	IFS='
+'
+	set -f
+	status=0
+	# shellcheck disable=SC2086 # one word for each of IMAGE_ENV's lines
+	setpriv --reuid=2510 --regid=2510 --clear-groups env -i PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin $declared HOME="$tool_home" "$@" || status=$?
+	rm -rf "$tool_home"
+	exit "$status"
+)
+
+# tool_gh_version GH: the version GH says when a run's command asks it.
+tool_gh_version() {
+	as_tool "$1" --version | sed -n '1s/^gh version \([^ ]*\) .*/\1/p'
+}
+
+gh_release() {
+	if [ "$(tool_gh_version /usr/local/bin/gh 2>/dev/null)" != "$GH_VERSION" ]; then
+		fetch "https://github.com/cli/cli/releases/download/v${GH_VERSION}/gh_${GH_VERSION}_linux_${arch}.tar.gz" /tmp/gh.tar.gz "$gh_sum" sha256sum
+		rm -rf /tmp/gh
+		mkdir -p /tmp/gh
+		tar -xzf /tmp/gh.tar.gz -C /tmp/gh --strip-components=1 --no-same-owner
+		install -m 0755 -o root -g root /tmp/gh/bin/gh /usr/local/bin/gh
+		rm -rf /tmp/gh /tmp/gh.tar.gz
+	fi
+}
+
 # What this build brought with a setuid or setgid bit loses it.
 setid_stripped() {
 	setid | LC_ALL=C comm -13 "$SETID_BASE" - | while IFS= read -r file; do chmod ug-s "$file"; done
@@ -150,10 +199,18 @@ tool_uid() {
 	[ "$(id -u agentrun-tool):$(id -g agentrun-tool)" = "2510:2510" ] || { echo "agentrun-tool is not 2510:2510" >&2; exit 1; }
 }
 
+# The gh on the tool user's PATH is the pinned one, not the box image's Debian gh behind it, and a run's command gets
+# GH_TELEMETRY=false.
+tool_gh() {
+	[ "$(tool_gh_version gh)" = "$GH_VERSION" ] || { echo "the tool user's gh is not $GH_VERSION" >&2; exit 1; }
+	[ "$(as_tool sh -c 'printf %s "${GH_TELEMETRY-}"')" = false ] || { echo "the tool user's commands do not get GH_TELEMETRY=false" >&2; exit 1; }
+}
+
 checked() {
 	! command -v sudo >/dev/null 2>&1 || { echo "the image has sudo" >&2; exit 1; }
 	[ ! -e /etc/sudoers ] && [ ! -e /etc/sudoers.d ] || { echo "the image has a sudoers file" >&2; exit 1; }
 	tool_uid
+	tool_gh
 	added=$(setid | LC_ALL=C comm -13 "$SETID_BASE" -)
 	[ -z "$added" ] || { echo "the dev image adds setuid or setgid files: $added" >&2; exit 1; }
 	for x in gcc g++ make pkg-config jq zip unzip gpgv tmux ip strace ssh ps lsof less flock timeout psql pg_isready initdb pg_ctl postgres valkey-server valkey-cli redis-server redis-cli "$SERVICES" "$OP_SHIM"; do
@@ -172,7 +229,7 @@ checked() {
 }
 
 case "$*" in
-"") packages; go_release; node22_release; bun_release; uv_release; pnpm_release; services; setid_stripped; checked ;;
-checked | tool_uid) "$1" ;;
-*) echo "usage: sh install-dev.sh [checked|tool_uid]" >&2; exit 2 ;;
+"") packages; go_release; node22_release; bun_release; uv_release; pnpm_release; image_env; gh_release; services; setid_stripped; checked ;;
+checked | tool_uid | image_env | tool_gh) "$1" ;;
+*) echo "usage: sh install-dev.sh [checked|tool_uid|image_env|tool_gh]" >&2; exit 2 ;;
 esac
