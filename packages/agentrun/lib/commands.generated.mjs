@@ -4029,7 +4029,7 @@ export const COMMANDS = [
         "name": "last_message_id",
         "type": "string",
         "required": false,
-        "description": "The id of the newest message you know the run holds, or `none` when it has taken no message since its start. When the run holds a newer one, nothing is sent to it: `412 precondition_failed` with `details.reason` `newer_message` and `details.last_message_id`. So a request that arrives late never ends a turn you have not seen."
+        "description": "The id of the newest message you know the run holds, or `none` when it has taken no message since its start. A newer message leaves the run, its wakes, workers and commands untouched. During a turn or with `at_once=true`, the response is `412 precondition_failed` with `details.reason` `newer_message` and `details.last_message_id`. When the run is at rest, `200` with `stopped: false` for stop or `202` with `cancel_requested: false` for cancel can mean the run holds a newer message. If only the run's own wakes wrote since, including worker news, the request still ends the resting run's wakes and workers."
       },
       {
         "name": "at_once",
@@ -5482,7 +5482,7 @@ export const COMMANDS = [
         "name": "last_message_id",
         "type": "string",
         "required": false,
-        "description": "The id of the newest message you know the run holds, or `none` when it has taken no message since its start. When the run holds a newer one, nothing is sent to it: `412 precondition_failed` with `details.reason` `newer_message` and `details.last_message_id`. So a request that arrives late never ends a turn you have not seen."
+        "description": "The id of the newest message you know the run holds, or `none` when it has taken no message since its start. A newer message leaves the run, its wakes, workers and commands untouched. During a turn or with `at_once=true`, the response is `412 precondition_failed` with `details.reason` `newer_message` and `details.last_message_id`. When the run is at rest, `200` with `stopped: false` for stop or `202` with `cancel_requested: false` for cancel can mean the run holds a newer message. If only the run's own wakes wrote since, including worker news, the request still ends the resting run's wakes and workers."
       },
       {
         "name": "by_host",
