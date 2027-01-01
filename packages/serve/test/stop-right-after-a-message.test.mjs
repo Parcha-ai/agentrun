@@ -21,7 +21,7 @@ import { scratch } from "./support.mjs";
 import { hookServer } from "./trigger-support.mjs";
 import { attachMessage, startRunFront, STOP_NOT_KEPT, STOP_NOT_SURE } from "../dist/runner/codex-run-front.js";
 import { mintSecret } from "../dist/standard-webhooks.js";
-import { AS_CODEX, claude, heldIn, inJson, KEY, lost, modelFor, onRunners, onWrite, pause, settledOnce, stopped, storeOf, SUBJECTS, talking, until, wordsIn } from "./stop-after-message-support.mjs";
+import { AS_CODEX, claude, heldIn, inJson, KEY, lost, lostAt, modelFor, onRunners, onWrite, pause, settledOnce, stopped, storeOf, SUBJECTS, talking, until, wordsIn } from "./stop-after-message-support.mjs";
 
 const NOTE = "stopped before any work on it began";
 const once1 = (text, words) => text.split(words).length - 1;
@@ -697,16 +697,6 @@ for (const [name, subject] of Object.entries(SUBJECTS)) {
     await once2(talk, "say 3");
   });
 }
-
-/** The run lost to its runner as an entry like `words` is written to its journal. The claim it had. */
-const lostAt = async (talk, words) => {
-  const { epoch } = await talk.server.store.runs.get(talk.id);
-  const db = await storeOf(talk.server.data);
-  await onWrite(db, "lose_claim", "INSERT ON pi_entries", `NEW.run_id = '${talk.id}' AND NEW.record LIKE '${words}'`,
-    `UPDATE runs SET runner = NULL, claimed_until = 0, epoch = epoch + 1 WHERE id = NEW.run_id AND epoch = ${epoch}`);
-  await db.close();
-  return epoch;
-};
 /** How many turns' ends the run's journal holds. */
 const turnsEnded = async (talk) => {
   const db = await storeOf(talk.server.data);
@@ -949,7 +939,8 @@ for (const name of ["Claude Code", "Codex"]) {
   });
 
   test(`${name}: two messages at once, and a stop before the session has either: the first is not taken up again with the second`, { timeout: 300_000, skip: subject.skip }, async (t) => {
-    const env = (model, t) => subject.env(model, t, AS_CODEX);
+    // Codex makes no second request in a turn here, so the stop always comes before the model is asked with the second message.
+    const env = (model, t) => subject.env(model, t, { ...AS_CODEX, FAKE_CODEX_ASKS: "/nonexistent/never" });
     const talk = await talking(t, { ...subject, env });
     for (const [n, ms] of [[2, 0], [5, 0], [8, 350], [11, 350]]) {
       const posted = await talk.posted();

@@ -17,7 +17,7 @@ import { Gate } from "../dist/runner/loop.js";
 import { runFolder } from "../dist/workspace/index.js";
 // Named so the Postgres job runs this file too (scripts/test-pg-files.mjs).
 import {} from "./store-target.mjs";
-import { AS_CODEX, claude, heldIn, lost, modelFor, onRunners, pause, settledOnce, SUBJECTS, talking, until, wordsIn } from "./stop-after-message-support.mjs";
+import { AS_CODEX, claude, heldIn, lost, lostAt, modelFor, onRunners, pause, settledOnce, storeOf, SUBJECTS, talking, until, wordsIn } from "./stop-after-message-support.mjs";
 
 /** The run's runner closes while the row of `words` is being written; the close ends once the row is in. Fulfilled as the row
  *  waits. */
@@ -237,3 +237,33 @@ for (const name of ["Claude Code", "Codex"]) {
     assert.deepEqual([(await talk.asked()).at(-1), await stops()], ["drop 2", 0]);
   });
 }
+
+test("Claude Code: a message the model has is stopped, and its runner loses the run: it stays stopped, and the next message is answered once", { timeout: 200_000, skip: SUBJECTS["Claude Code"].skip }, async (t) => {
+  const write = Promise.withResolvers();
+  const talk = await talking(t, { ...SUBJECTS["Claude Code"], model: (t) => modelFor(t, undefined, { wait: ({ body }) => (wordsIn(body).at(-1) === "say 2" ? write.promise : undefined) }) });
+  const has = async (...words) => {
+    const db = await storeOf(talk.server.data);
+    const rows = await db.all("SELECT record FROM pi_entries WHERE run_id = ?", talk.id);
+    await db.close();
+    return rows.some(({ record }) => words.every((one) => (typeof record === "string" ? record : JSON.stringify(record)).includes(one)));
+  };
+  assert.equal((await talk.api("POST", "/messages", { content: "say 2" })).status, 202);
+  await until(async () => (await talk.asked()).at(-1) === "say 2", "the model asked for say 2");
+  assert.equal((await talk.api("POST", "/messages", { content: "drop 3" })).status, 202);
+  await until(() => has("kernel.submission", "drop 3"), "drop 3 handed over");
+  write.resolve();
+  await until(async () => (await talk.asked()).at(-1) === "drop 3", "drop 3 asked");
+  await until(() => has('"role":"steer"', "drop 3"), "drop 3 on the record");
+  const posted = await talk.posted();
+  const epoch = await lostAt(talk, `%${HELD_FOR_CLIENTS}%`);
+  void talk.stop().catch(() => {});
+  await until(async () => (await talk.server.store.runs.get(talk.id)).epoch > epoch + 1, "the next runner has the run", 90_000);
+  await pause(3_000);
+  assert.equal((await talk.posted()) - posted, 0, "the next runner asks for nothing");
+  assert.equal((await talk.api("POST", "/messages", { content: "say 4" })).status, 202);
+  await talk.over("say 4");
+  await pause(1_500);
+  assert.deepEqual([(await talk.posted()) - posted, (await talk.asked()).at(-1)], [1, "say 4"]);
+  assert.equal(await heldIn(talk, HELD_FOR_CLIENTS), 1, "one row for the stop");
+  await settledOnce(talk);
+});
