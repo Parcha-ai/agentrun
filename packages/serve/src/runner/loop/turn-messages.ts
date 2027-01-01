@@ -191,8 +191,8 @@ export function writesCliMessage(origin: MessageOrigin | undefined, requestId: s
   return writesEntry(origin ? KINDS.input : KINDS.message, (data) => data.requestId === requestId);
 }
 
-/** A message sent as a turn of its own once the turn in flight ends (afterTurn). `heldBack`: a client's
- *  stop took it out of pi's queue unread, and what comes after it waits behind it. `answersNothing`: a trigger's, never a
+/** A message sent as a turn of its own once the turn in flight ends (afterTurn). `heldBack`: a person's,
+ *  or one a client's stop took out of pi's queue unread: what comes after it waits behind it. `answersNothing`: a trigger's, never a
  *  person's answer. No `commandId`: the runner's own text, with no row. `client`: the id its client sent it under.
  *  `textNow`: its words as they are handed over, where that hangs on when (sayPersonDay). */
 type QueuedMessage = { commandId?: number; text: string; textNow?: () => string; requestId: string; sendId?: string; client?: string; origin?: MessageOrigin; heldBack?: true; answersNothing?: true; takeExpected?: true };

@@ -2195,7 +2195,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
       return { taken: true };
     }
     const nextTurn = (more: { takeExpected?: true } = {}): CommandOutcome => {
-      afterTurn.push({ commandId: command.id, text, textNow, requestId, ...(clientId ? { sendId: clientId } : {}), ...(given ? { client: given } : {}), ...(origin ? { origin } : {}), ...(answersNothing ? { answersNothing: true } : {}), ...more });
+      afterTurn.push({ commandId: command.id, text, textNow, requestId, ...(clientId ? { sendId: clientId } : {}), ...(given ? { client: given } : {}), ...(origin ? { origin } : {}), ...(answersNothing ? { answersNothing: true } : origin === undefined ? { heldBack: true } : {}), ...more });
       return { taken: true };
     };
     // A harness that takes no message mid-turn, a trigger's message (it answers nothing) while a turn is open, or a CLI's
@@ -2206,12 +2206,12 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
     // its turn would end, before this loop reads that end, so one that met a turn ending on ask_person ran in place of the
     // person's answer and the run ended with its question unasked. Held here, that turn's end parks on the question first,
     // and the row, untaken, runs as a turn of its own after the answer. So is any message while the run holds for its
-    // clients, or is still sending its next turn (isNext): no turn is in flight to steer. And so is one sent while messages
-    // a client's stop held back wait their turn (takeWithdrawn): it runs after them, in the order they were sent. And so is a
-    // client's message its stop came before: that stop is its own turn's, stopped as it begins (sendAfterTurn). And so is
-    // one that comes when the clients have the turn's end already: for them no turn runs, and a stop after it is its own.
-    // Not behind one the session still holds unread, which goes first. And so is one behind a message stopped before its
-    // turn: it carries that message's words, which one that joins the ending turn would not.
+    // clients, or is still sending its next turn (isNext): no turn is in flight to steer. And so is one sent while a
+    // person's message waits for its turn, one that a client's stop held back too (heldBack): it runs after them, in the
+    // order they were sent. And so is a client's message its stop came before: that stop is its own turn's, stopped as it
+    // begins (sendAfterTurn). And so is one that comes when the clients have the turn's end already: for them no turn runs,
+    // and a stop after it is its own. Not behind one the session still holds unread, which goes first. And so is one behind
+    // a message stopped before its turn: it carries that message's words, which one that joins the ending turn would not.
     if (!session.steer || isNext() || (session.ending && unreadSteers().length === 0) || (given !== undefined && !askedLast && stopKept(given)) || behindStopped(given) || (followUp && session.state === "open_turn") || (cliRecord && (followUp || askedLast || (origin === undefined && leftByStop(clientId ?? requestId))))) {
       if (turnsOver) return deferUntilRunEnd();
       return nextTurn();
