@@ -25,6 +25,8 @@ final class SchemaTests: XCTestCase {
 		// A desktop under X11, init's network fence and the window manager init starts on that X11 display: Linux
 		// computers only.
 		"hello.result": ["display", "fence", "windowManager"],
+		// What a listing could not read: the Linux daemon names it.
+		"files.list.result": ["missed"],
 	]
 
 	/// Whether `path` is a field notSent names, or a field inside one (hello.result.windowManager.state).

@@ -193,7 +193,7 @@ async function running(t, harness, { lost = false, second = "answer", rounds = 1
 }
 
 /** What the model answers a request with: the last word it was asked to say. */
-const named = ({ body }) => `Answer to ${(JSON.stringify(body.messages).match(/the word \w+/g) ?? ["none"]).at(-1).replace("the word ", "")}.`;
+const named = ({ body }) => `Answer to ${(JSON.stringify(body.messages ?? body.input).match(/the word \w+/g) ?? ["none"]).at(-1).replace("the word ", "")}.`;
 const BY = { origin: { kind: "trigger", source: "run", owner: true, trigger_id: "trg_1" }, answers: false };
 const [NEWS, WAKE] = [{ ...BY, mid_turn: true }, BY];
 
@@ -690,9 +690,32 @@ for (const when of ["before", "after"]) test(`codex: a second runner lost ${when
   assert.deepEqual(await answers(), ["Answered."]);
 });
 
-for (const [turn, text] of [["first"], ["next"], ["joined"], ["first", `Answered. ${KEY_ONE}`]]) for (const [point, last] of [["first", "log"], ["second", "before"], ["third", "after"]]) test(`codex: a finished ${turn} turn${text ? ", a held value in its answer," : ""} that a second runner takes over at the ${point} point has its answer once`, { timeout: 120_000 }, async (t) => {
+/** The programs whose saved session has a finished turn's answer, by what marks that turn's end in it. */
+const TURN_OVER = { codex: "task_complete", "claude-agent": '"type":"turn"' };
+/** Whether a write ends the save of the program's session that has its turn's end. */
+const savesTurnOver = (harness) => {
+  let step;
+  return ({ value }) => {
+    if (value?.kind === "kernel.start" && value.data.name === "journal" && JSON.stringify(value.data.input.streams).includes(TURN_OVER[harness])) step = value.data.stepId;
+    return value?.kind === "kernel.end" && value.data.stepId === step;
+  };
+};
+
+/** Where the runner is lost: with the turn's end saved, before or after the answer is on the run's record, and `twice`, the second one too. */
+const LOST_AT = { log: "first", before: "second", after: "third", twice: "first and third" };
+
+for (const harness of Object.keys(TURN_OVER)) for (const [turn, points, text, of = ""] of [
+  ["first", ["log", "before", "after", "twice"]],
+  ["next", ["log", "before", "after", "twice"]],
+  ["joined", ["log", "before", "after"]],
+  // Claude Code answers a message that came while it answered in a turn of its own, right behind that one.
+  ...(harness === "claude-agent" ? [["second message's", ["log", "before", "after", "twice"]]] : []),
+  ["wake", ["log"]],
+  ["first", ["log", "before", "after"], `Answered. ${KEY_ONE}`, ", a held value in its answer,"],
+  ...(harness === "claude-agent" ? [["first", ["after"], ["Answered. ", "All done."], ", its answer in two texts,"]] : []),
+]) for (const last of points) test(`${harness}: a finished ${turn} turn${of} that a second runner takes over at the ${LOST_AT[last]} point has its answer once`, { timeout: 120_000 }, async (t) => {
   const commit = RunStorage.prototype.commit;
-  const at = await running(t, "codex", { first: "answered", output: 1_000, ...(text ? { text } : {}), ...(turn === "joined" ? { reads: 1, rounds: 2 } : {}) });
+  const at = await running(t, harness, { first: "answered", output: 1_000, text: text ?? named, ...(turn === "joined" ? { reads: 1, rounds: 2 } : turn === "second message's" ? { rounds: 2 } : {}) });
   const completed = () => until(async () => (await at.read()).status === "completed" && (await at.store.runs.get(at.id)).runner === null, 60_000, "the answer");
   const requests = turn === "first" ? 1 : 2;
   await at.request(1);
@@ -700,42 +723,59 @@ for (const [turn, text] of [["first"], ["next"], ["joined"], ["first", `Answered
     at.letGo();
     await completed();
   }
+  if (turn === "wake") {
+    const origin = { kind: "trigger", source: "schedule", owner: false, trigger_id: "trg_1" };
+    await at.store.command(at.id, { kind: "steer", body: { text: "Also say the word crane.", message_id: "firing:1", origin, answers: false } });
+    await at.taken("firing:1");
+  }
+  if (turn === "second message's") {
+    await at.say("Also say the word crane.", KEY_ONE);
+    await until(async () => (await entriesOf(at, at.id, ["kernel.submission"])).some((one) => one.kind === "steer"), 60_000, "the second message handed over");
+    at.letGo(1);
+    await at.request(2);
+    // The first answer's end is saved: the next one is this turn's.
+    await until(async () => {
+      const entries = await runEntries(at.store, at.id, BACKGROUND_CONTEXT, {});
+      return entries.some((one) => one.kind === "kernel.start" && one.data.name === "journal" && JSON.stringify(one.data.input).includes('"type":"turn"') && entries.some((end) => end.kind === "kernel.end" && end.data.stepId === one.data.stepId));
+    }, 60_000, "the first answer's end saved");
+  }
   if (turn === "joined") {
     await at.taken(await at.say("Also say the word crane."));
     at.letGo(1);
     await at.request(2);
   }
-  let lost = false;
-  let step;
-  const isLast = ({ value }) => {
-    if (last !== "log") return value?.kind === "agentrun.message" && value.data.role === "model";
-    if (value?.kind === "kernel.start" && value.data.name === "journal" && JSON.stringify(value.data.input.streams).includes("task_complete")) step = value.data.stepId;
-    return value?.kind === "kernel.end" && value.data.stepId === step;
-  };
+  const said = ({ value }) => value?.kind === "agentrun.message" && value.data.role === "model";
+  const losses = { log: [savesTurnOver(harness)], before: [said], after: [said], twice: [savesTurnOver(harness), said] }[last];
   t.mock.method(RunStorage.prototype, "commit", async function (batches, ...rest) {
-    if (lost || !batches.flat().some(isLast)) return commit.call(this, batches, ...rest);
-    lost = true;
+    // In the turn of the last request alone.
+    if (!losses.length || at.posts().length < requests || !batches.flat().filter(losses[0]).length) return commit.call(this, batches, ...rest);
+    losses.shift();
     if (last !== "before") await commit.call(this, batches, ...rest);
     await at.crashRunner();
     throw new Error("the runner died");
   });
   if (turn === "next") await at.say("Also say the word crane.", KEY_ONE);
-  else at.letGo(requests);
-  await until(() => lost, 60_000, "the runner lost");
-  await at.lapse();
+  else at.letGo(turn === "wake" ? 1 : requests);
+  for (let left = losses.length - 1; left >= 0; left--) {
+    await until(() => losses.length <= left, 60_000, "the runner lost");
+    await at.lapse();
+  }
   await completed();
   const { rows } = (await at.api("GET", `/runs/${at.id}/timeline`)).body;
-  const answers = rows.filter((row) => row.text?.startsWith("Answered."));
-  const answer = text ? "Answered. [redacted]" : "Answered.";
-  assert.deepEqual(answers.map((row) => [row.kind, row.text]), Array(turn === "next" ? 2 : 1).fill(["final_answer", answer]));
-  assert.equal((await at.read()).result?.final_answer, answer, "the run's own read has it");
+  const answers = rows.filter((row) => /^Answer(ed| to)/.test(row.text ?? ""));
+  // Each answer names its message.
+  const wanted = text ? [[text].flat().join("").replace(KEY_ONE, "[redacted]")] : { first: ["Answer to heron."], joined: ["Answer to crane."] }[turn] ?? ["Answer to heron.", "Answer to crane."];
+  assert.deepEqual(answers.map((row) => [row.kind, row.text]), wanted.map((answer) => ["final_answer", answer]));
+  if (turn === "wake") assert.equal(rows.filter((row) => row.text === "Also say the word crane.").length, 1, "the wake told once");
+  assert.equal((await at.read()).result?.final_answer, wanted.at(-1), "the run's own read has it");
   assert.equal(at.posts().length, requests, "nothing asked again");
   assert.equal((await at.store.runs.get(at.id)).costUsd.toFixed(3), (requests * 0.05).toFixed(3), "each answer paid for once");
+  await at.settled(requests);
 });
 
-for (const turn of ["first", "next"]) test(`codex: a person's stop as a ${turn} turn finishes, its runner lost: the turn is stopped with no answer, paid for once, and the next message is asked once`, { timeout: 120_000 }, async (t) => {
+for (const harness of Object.keys(TURN_OVER)) for (const turn of ["first", "next"]) test(`${harness}: a person's stop as a ${turn} turn finishes, its runner lost: the turn is stopped with no answer, paid for once, and the next message is asked once`, { timeout: 120_000 }, async (t) => {
   const commit = RunStorage.prototype.commit;
-  const at = await running(t, "codex", { first: "answered", output: 1_000 });
+  const at = await running(t, harness, { first: "answered", output: 1_000 });
   const rests = (state) => until(async () => { const run = await at.store.runs.get(at.id); return run.state === state && run.runner === null; }, 60_000, `the run at rest as ${state}`);
   const requests = turn === "first" ? 1 : 2;
   await at.request(1);
@@ -744,13 +784,9 @@ for (const turn of ["first", "next"]) test(`codex: a person's stop as a ${turn} 
     await until(async () => (await at.read()).status === "completed" && (await at.store.runs.get(at.id)).runner === null, 60_000, "the answer");
   }
   let lost = false;
-  let step;
-  const isLast = ({ value }) => {
-    if (value?.kind === "kernel.start" && value.data.name === "journal" && JSON.stringify(value.data.input.streams).includes("task_complete")) step = value.data.stepId;
-    return value?.kind === "kernel.end" && value.data.stepId === step;
-  };
+  const isLast = savesTurnOver(harness);
   t.mock.method(RunStorage.prototype, "commit", async function (batches, ...rest) {
-    if (lost || !batches.flat().some(isLast)) return commit.call(this, batches, ...rest);
+    if (lost || at.posts().length < requests || !batches.flat().filter(isLast).length) return commit.call(this, batches, ...rest);
     lost = true;
     await commit.call(this, batches, ...rest);
     await at.crashRunner();
