@@ -91,7 +91,8 @@ test("after a move, any other name is refused as before, and neither it nor the 
   const api = await call(server.port, { path: "/v2/capabilities", headers: { host: "evil.example", accept: "application/json" } });
   assert.equal(api.status, 403);
   assert.doesNotMatch(api.json.error.message, /evil\.example|b\.example\.com/);
-  assert.equal((await call(server.port, { path: "/", headers: { host: "b.example.com", accept: HTML } })).status, 200, "the new address serves the console");
+  const consolePage = await call(server.port, { path: "/", headers: { host: "b.example.com", accept: HTML } });
+  assert.equal(consolePage.status, 200, `the new address serves the console\n${consolePage.text.trimEnd()}`);
 });
 
 test("an earlier address with no public address now is refused as any other name: there is nowhere to send it", async (t) => {
