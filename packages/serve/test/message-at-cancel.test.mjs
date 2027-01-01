@@ -704,15 +704,16 @@ const savesTurnOver = (harness) => {
 /** Where the runner is lost: with the turn's end saved, before or after the answer is on the run's record, and `twice`, the second one too. */
 const LOST_AT = { log: "first", before: "second", after: "third", twice: "first and third" };
 
-for (const harness of Object.keys(TURN_OVER)) for (const [turn, points, text] of [
+for (const harness of Object.keys(TURN_OVER)) for (const [turn, points, text, of = ""] of [
   ["first", ["log", "before", "after", "twice"]],
   ["next", ["log", "before", "after", "twice"]],
   ["joined", ["log", "before", "after"]],
   // Claude Code answers a message that came while it answered in a turn of its own, right behind that one.
   ...(harness === "claude-agent" ? [["second message's", ["log", "before", "after", "twice"]]] : []),
   ["wake", ["log"]],
-  ["first", ["log", "before", "after"], `Answered. ${KEY_ONE}`],
-]) for (const last of points) test(`${harness}: a finished ${turn} turn${text ? ", a held value in its answer," : ""} that a second runner takes over at the ${LOST_AT[last]} point has its answer once`, { timeout: 120_000 }, async (t) => {
+  ["first", ["log", "before", "after"], `Answered. ${KEY_ONE}`, ", a held value in its answer,"],
+  ...(harness === "claude-agent" ? [["first", ["after"], ["Answered. ", "All done."], ", its answer in two texts,"]] : []),
+]) for (const last of points) test(`${harness}: a finished ${turn} turn${of} that a second runner takes over at the ${LOST_AT[last]} point has its answer once`, { timeout: 120_000 }, async (t) => {
   const commit = RunStorage.prototype.commit;
   const at = await running(t, harness, { first: "answered", output: 1_000, text: text ?? named, ...(turn === "joined" ? { reads: 1, rounds: 2 } : turn === "second message's" ? { rounds: 2 } : {}) });
   const completed = () => until(async () => (await at.read()).status === "completed" && (await at.store.runs.get(at.id)).runner === null, 60_000, "the answer");
@@ -763,7 +764,7 @@ for (const harness of Object.keys(TURN_OVER)) for (const [turn, points, text] of
   const { rows } = (await at.api("GET", `/runs/${at.id}/timeline`)).body;
   const answers = rows.filter((row) => /^Answer(ed| to)/.test(row.text ?? ""));
   // Each answer names its message.
-  const wanted = text ? ["Answered. [redacted]"] : { first: ["Answer to heron."], joined: ["Answer to crane."] }[turn] ?? ["Answer to heron.", "Answer to crane."];
+  const wanted = text ? [[text].flat().join("").replace(KEY_ONE, "[redacted]")] : { first: ["Answer to heron."], joined: ["Answer to crane."] }[turn] ?? ["Answer to heron.", "Answer to crane."];
   assert.deepEqual(answers.map((row) => [row.kind, row.text]), wanted.map((answer) => ["final_answer", answer]));
   if (turn === "wake") assert.equal(rows.filter((row) => row.text === "Also say the word crane.").length, 1, "the wake told once");
   assert.equal((await at.read()).result?.final_answer, wanted.at(-1), "the run's own read has it");
