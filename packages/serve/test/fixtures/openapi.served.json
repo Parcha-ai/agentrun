@@ -553,6 +553,7 @@
         "TimelineRow.tool_result_text",
         "TimelineRow.learning",
         "ErrorBody.problems",
+        "RunFileList.note",
         "RunFileList.folder_sync_failed",
         "RunFile.unreadable",
         "RunFile.name",
@@ -82407,11 +82408,16 @@
           "complete": {
             "type": "boolean",
             "description": "False while the backend still syncs the run's files.",
-            "x-agentrun-serve-note": "Here false where the last save of the run's folder did not land (`folder_sync_failed`): the list is what reached storage, and nothing more is on its way unless the run's next runner takes the same computer back. With `folder_sync_failed`, don't wait."
+            "x-agentrun-serve-note": "With `note`, the list shows the last folder pack and `complete` is false until the running turn rests. Read the list again after that. Also false when the last save did not land (`folder_sync_failed`). In that case the list shows what reached storage. Without `note`, don't wait for more files unless a later turn takes the same computer back."
           },
           "truncated": {
             "type": "boolean",
             "description": "The list stopped at the server's cap."
+          },
+          "note": {
+            "type": "string",
+            "description": "Present while a turn is running and the list shows the last folder pack. With `note`, `complete` is false until the turn rests. Read the list again after that.",
+            "x-agentrun-serve": "folderpack/1"
           },
           "folder_sync_failed": {
             "type": "object",

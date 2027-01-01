@@ -11445,6 +11445,7 @@ class _RunFileListRequired(TypedDict):
 
 
 class RunFileList(_RunFileListRequired, total=False):
+    note: str
     folder_sync_failed: RunFileListFolderSyncFailed
 
 

@@ -208,22 +208,33 @@ test("another workspace's run is not found, whoever asks", async (t) => {
   for (const [ofRun, ofAgent, out] of [["w1", "w2"], ["w1", null], [null, "w1"], ["w1", "w1", true]]) await assert.rejects(named(ofRun, ofAgent, out), (error) => error.extra.fields[0].reason === "not_found");
 });
 
-for (const when of ["start", "claim", "unpacked"]) test(when === "unpacked"
-  ? "files_from_run copies an ordinary folder" : "files_from_run refuses a packed run at " + when, async t => {
+for (const files of [{ report: "seed" }, {}]) test(files.report
+  ? "files_from_run warns before the first pack and copies the starting files" : "files_from_run warns before the first pack where no file was there at the start", async t => {
   await serverStoreOnTarget();
-  const { api, start, ended, store, claimed, textOf, data } = await world(t, { runner: false });
-  const first = await ended({ report: "ordinary" }), publish = () => store.settings.put("run_pack:" + first, when === "start" ? { open: 1 } : { pack: { name: "saved.tar" } });
-  if (when === "start") await publish();
+  const { start, ended, store, claimed, textOf } = await world(t, { runner: false });
+  const first = await ended(files);
+  await store.settings.put("run_pack:" + first, { disk: "dsk-00000000000fa4e0" });
   const made = await start({ files_from_run: first });
-  if (when === "start") {
-    assert.deepEqual(refusal(made), [409, "agent_not_runnable", "earlier_run_no_folder"]);
-    assert.match(made.body.error.message, /packed/);
-    return assert.equal((await api("GET", "/runs")).body.runs.length, 1);
-  }
+  assert.equal(made.status, 202, made.text);
+  assert.deepEqual((made.body.warnings ?? []).map(w => [w.field, w.reason]), [["files_from_run", "files_may_be_missing"]]);
+  const id = made.body.run_id, { launch, take } = await claimed(id);
+  assert.equal(launch.filesFromRun.missing, true);
+  if (!files.report) return void await take().catch(error => assert.match(error.message, /its folder is not there/));
+  await take();
+  assert.equal(await textOf(id, "report"), "seed");
+  assert.equal(folderFinished(await store.settings.get(earlierFolderKey(id))), true);
+});
+
+for (const when of ["claim", "unpacked"]) test(when === "unpacked"
+  ? "files_from_run copies an ordinary folder" : "files_from_run refuses a pack without its disk at claim", async t => {
+  await serverStoreOnTarget();
+  const { start, ended, store, claimed, textOf, data } = await world(t, { runner: false });
+  const first = await ended({ report: "ordinary" });
+  const made = await start({ files_from_run: first });
   const id = made.body.run_id, { take } = await claimed(id);
   if (when === "claim") {
-    await publish();
-    await assert.rejects(take(), /packed.*Its agent was not started/);
+    await store.settings.put("run_pack:" + first, { pack: { name: "saved.tar" } });
+    await assert.rejects(take(), /its folder is not there.*Its agent was not started/);
     assert.equal(await (await import("../dist/workspace/server-run-workspace.js")).runFolderSource(store, first, { data }), null);
   } else await take();
   assert.equal(await textOf(id, "report"), when === "claim" ? "" : "ordinary");
