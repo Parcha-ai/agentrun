@@ -1040,7 +1040,8 @@ const browserTool: ToolEntry = {
         if (refused) return;
         const held = await harness.snapshot(browser.docs.Inventory as never, context) as { rows?: Record<string, { conversationId: number; state: string; resourceId: string | null }> } | undefined;
         for (const row of Object.values(held?.rows ?? {})) if (row.resourceId !== null) custodyIds.add(row.resourceId);
-        for (const id of new Set(Object.values(held?.rows ?? {}).filter((row) => row.state !== "released").map((row) => row.conversationId))) {
+        // A release already in flight belongs to its task. Drain it alongside any releases requested here.
+        for (const id of new Set(Object.values(held?.rows ?? {}).filter((row) => row.state !== "released" && row.state !== "releasing").map((row) => row.conversationId))) {
           const conversation = await harness.conversation(id as never, context);
           if (conversation) await browser.release(conversation as never, "close", context);
         }
