@@ -738,6 +738,109 @@ test("an answer to a question carries its own figure, counted from the answer, n
   assert.equal(done.status, "completed", `$0.10 spent before the answer counts on no figure: ${JSON.stringify(done)}`);
 });
 
+// The next runner takes over with the message's figure on record.
+async function loseAtFigure(t, harness, { usagePause = false } = {}) {
+  let lost = false, stale = usagePause;
+  const at = await behindGateway(t, {
+    harness, price: "0,20", // Free input and $20 per million output tokens.
+    runnerTiming: { leaseMs: 3_000, renewEveryMs: 500, stopMarginMs: 500 },
+    watchRunnerStore(store) {
+      if (stale) {
+        // Only the first claim sees an unavailable usage read. The server still takes an ordinary capped message.
+        const launch = store.runs.launch.bind(store.runs);
+        store.runs.launch = async (id) => {
+          const row = await launch(id);
+          if (!stale) return row;
+          return { ...row, body: { ...row.body, features: { turn_budget_v1: true }, turn_rates: { "*": 1 },
+            host_scope: { source: "sample", kind: "session", id: "one", version: "1" } } };
+        };
+        store.runs.turnBudget = async () => { throw Object.assign(new Error("no fresh cut"), { name: "UsageCutUnavailable" }); };
+      }
+      const journal = store.journal.bind(store);
+      store.journal = (...args) => {
+        const opened = journal(...args);
+        const commit = opened.commit.bind(opened);
+        opened.commit = async (batches, ...rest) => {
+          const result = await commit(batches, ...rest);
+          if (!lost && batches.flat().some((w) => w.type === "entry" && w.value.kind === KINDS.turnFigure && w.value.data.usd === ONE)) {
+            lost = true;
+            await at.crashRunner();
+            throw new Error("the runner was lost");
+          }
+          return result;
+        };
+        return opened;
+      };
+    },
+  });
+  at.state.usage.input = 10;
+  const begin = async () => {
+    const start = await at.api("POST", "/agents/spender/runs", { input: { content: "Remember the word heron." } });
+    assert.equal(start.status, 202, JSON.stringify(start.body));
+    return start.body.run_id;
+  };
+  const followUp = async (id, before) => {
+    assert.equal(at.posts(), before);
+    stale = false;
+    const content = "Count the silver forks.";
+    await message(at.store, await momentOverStore(at.store, id), content, { turnCost: ONE, beside: at.beside });
+    const done = await at.settle(id);
+    assert.ok(lost, "the runner was lost");
+    if (harness === "pi") {
+      const entries = await runEntries(at.store, id);
+      const figure = entries.findIndex((e) => e.kind === KINDS.turnFigure && e.data.usd === ONE);
+      assert.ok(figure >= 0);
+      const after = entries.slice(figure + 1);
+      assert.equal(after.find((e) => e.kind === KINDS.end || e.kind === "pi.user")?.kind, "pi.user", "no end before the message");
+    }
+    const requests = at.gw.requests.filter((r) => r.method === "POST");
+    assert.equal(requests.length, before + 1, "only the message's request follows");
+    assert.equal(requests.at(-1).raw.split(content).length - 1, 1);
+    assert.deepEqual([done.status, done.result?.final_answer], ["completed", "Answered."]);
+    const { max_output_tokens, max_tokens } = requests.at(-1).body;
+    const asked = max_output_tokens ?? max_tokens;
+    assert.ok(asked > 0 && asked <= 5_000, `the figure buys 5,000 output tokens, asked for ${asked}`);
+  };
+  return { ...at, begin, followUp };
+}
+
+for (const [name, harness] of [["Codex", "codex"], ["Claude Code", "claude-agent"], ["Pi", "pi"]]) {
+  test(`${name} asks nothing more of a stopped turn and answers the next message once under another runner`, { timeout: 300_000, skip: harness !== "pi" && noSetpriv }, async (t) => {
+    const at = await loseAtFigure(t, harness);
+    at.state.hang = true;
+    const id = await at.begin();
+    await until(() => at.posts() > 0, 60_000, "the first request is out");
+    const stop = await at.api("POST", `/runs/${id}/stop`, {});
+    assert.ok([200, 202].includes(stop.status), JSON.stringify(stop.body));
+    await until(async () => {
+      const row = await at.store.runs.get(id);
+      return row.state === "stopped" && row.runner === null;
+    }, 60_000, "the stop is on record");
+    assert.equal((await runEntries(at.store, id)).filter((e) => e.kind === KINDS.end).length, 1);
+    at.state.hang = false;
+    await at.followUp(id, 1);
+  });
+}
+
+test("Pi answers the message once after a usage pause, under another runner", { timeout: 300_000 }, async (t) => {
+  const at = await loseAtFigure(t, "pi", { usagePause: true });
+  const id = await at.begin();
+  const parked = await until(async () => {
+    const row = await at.store.runs.get(id);
+    return row.state === "parked" && row.runner === null && row;
+  }, 60_000, "the run pauses for fresh usage");
+  assert.match(parked.summary, /usage.*stale/i);
+  await at.followUp(id, 0);
+});
+
+test("Pi answers only the new message after a turn waits at its figure, under another runner", { timeout: 300_000 }, async (t) => {
+  const at = await loseAtFigure(t, "pi");
+  const id = await at.start();
+  assert.equal((await at.send(id, { max_turn_cost_usd: NONE })).status, 202);
+  waitsAtTurn(await at.settle(id), NONE);
+  await at.followUp(id, 1);
+});
+
 test("a server started again in the middle of the turn holds it to the same figure, with the same spend counted", { timeout: 300_000 }, async (t) => {
   await serverStoreOnTarget();
   const gateway = await gatewayFor(t);
