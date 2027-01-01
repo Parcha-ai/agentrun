@@ -1228,6 +1228,43 @@ List a saved MCP server's tools again, keep them, and say what changed.
 
 Route: `POST /settings/mcp-servers/{name}/refresh`.
 
+## missions
+
+### `agentrun missions create`
+
+Start a mission.
+
+Route: `POST /missions`.
+
+- `--goal STRING` (string, required): The mission goal for the team lead and specialist agents.
+- `--title STRING` (string): Optional short title; derived from goal when omitted.
+- `--project-id STRING` (string): Optional project slug whose shared folder is mounted into the mission lead and its workers.
+- `--agent-id STRING` (string): An id safe in a URL path segment. UUIDs, UUIDv7s and slugs like `site-reporter` all match.
+- `--effort low|medium|high|xhigh|max` (string, one of these): Native reasoning level. See harnesses[].model_effort_levels in capabilities. Agentic runs accept low, medium and high with native provider mapping or the harness default if the harness lacks the level. Unsupported explicit xhigh or max returns 422. Omit effort to use the revision's thinking, then AGENT_THINKING, then the harness default. Effort adds no prompt instructions.
+- `--max-cost-usd NUMBER` (number)
+- `--body JSON|@FILE|-` (application/json, required): The whole body: inline, from a file or from stdin. The flags above win over a JSON body's fields.
+- `--body-type TYPE` (string): The body's type, one of application/json.
+
+### `agentrun missions get MISSION_ID`
+
+Get one mission.
+
+Route: `GET /missions/{mission_id}`.
+
+### `agentrun missions list`
+
+List missions.
+
+Route: `GET /missions`.
+
+- `--project-id STRING` (string): Filter missions to one project slug.
+
+### `agentrun missions stop MISSION_ID`
+
+Stop a mission.
+
+Route: `POST /missions/{mission_id}/stop`.
+
 ## muse
 
 ### `agentrun muse`
@@ -1295,6 +1332,47 @@ Route: `POST /agents/{agent_id}/runs, GET /runs/{run_id}/attach/pi`.
 - `--continue` (boolean, this CLI's own): attach to the run last open in this folder, as --run does
 - `--task TEXT` (string, this CLI's own): the run's first message, its first turn (default: none: the run waits for the TUI's first message); with --run or --continue, its next one
 - `--max-cost-usd USD` (string, this CLI's own): the run's cap
+
+## projects
+
+### `agentrun projects create`
+
+Create a named local project.
+
+Route: `POST /projects`.
+
+- `--name STRING` (string, required): Human-readable project name.
+- `--slug STRING` (string): Optional explicit slug; generated from name when omitted.
+- `--description STRING` (string): Optional project summary shown to runs and missions.
+- `--body JSON|@FILE|-` (application/json, required): The whole body: inline, from a file or from stdin. The flags above win over a JSON body's fields.
+- `--body-type TYPE` (string): The body's type, one of application/json.
+
+### `agentrun projects files PROJECT_ID`
+
+List files in a project folder.
+
+Route: `GET /projects/{project_id}/files`.
+
+### `agentrun projects get PROJECT_ID`
+
+Read one named project.
+
+Route: `GET /projects/{project_id}`.
+
+### `agentrun projects list`
+
+List named local projects.
+
+Route: `GET /projects`.
+
+### `agentrun projects read-file PROJECT_ID PATH`
+
+Read one file in a project folder.
+
+Route: `GET /projects/{project_id}/files/{path}`. It prints the answer's bytes as they are. PATH keeps its slashes.
+
+- `--download INTEGER` (integer): `1` forces a download.
+- `--cut server|run` (string, one of these): `server` or `run` returns text redacted of server secrets.
 
 ## race
 
@@ -1437,6 +1515,7 @@ Route: `POST /runs`.
 - `--workflow-first` (boolean): Whether a run of an agent that learns may start on one of its learned workflows. On (absent or true), a run whose input fits exactly one active learned workflow (its input schema has a required field, and the run's input passes it) runs that workflow first, with no turn of the agent's model: its answer is the run's answer, and if it hands the job back (it escalates, a step fails), the same run goes on with the agent, given what the workflow found. The run keeps which path it took: `workflow`, `handed_back` or `agent`. false: the agent takes the run from its first turn.
 - `--learning use` (string, one of these): `use`: the run starts from what its agent learned (its corrections and learned workflows, as a run that learns is given them), whatever its agent's `learning` says, and keeps nothing: no compile turn, no correction and no merge, at its end or after a follow-up. Its `learning` reads `seeded` while it runs, then `dropped` with reason `use`. So many runs of one agent read one learned state, frozen (a held-out evaluation). On a server whose learning is off it is given nothing, as every run there. Absent: the agent's own (`learning: true` learns). 422 not_an_option for anything else.
 - `--repo STRING` (string): The GitHub repository (`owner/name`) this run reaches: the one its GitHub App token is made for, so its github MCP calls are scoped to it. It must be one the agent is bound to (a repository its GitHub triggers' `accept` names on `/repository/full_name`); another is 422 at `repo` in words naming the repositories it is bound to. Absent: the agent's repository when it is bound to exactly one and the first message names none; otherwise the repository a `https://github.com/<owner>/<repo>` URL in the first message names. A run a trigger starts takes its repository from its event, and `repo` there is 422.
+- `--project-id STRING` (string): Optional local project slug whose shared folder is seeded into `project/` for this run and any team workers it starts, and synced back when turns finish.
 - `--hold` (boolean): true: the run claims its computer and holds it for its owner. Its agent waits until POST /runs/{run_id}/start; meanwhile POST /runs/{run_id}/computer/call sends the computer protocol calls, to set a task up. After the agent's end the run keeps the computer, for the owner's calls (to check what the agent left), until POST /runs/{run_id}/computer/release; then it ends as its agent did. A stop (POST /runs/{run_id}/stop) ends the agent and keeps the computer the same way, and the run ends stopped at the release; a cancel ends the run at once and lets the computer go. Each wait lets the computer go after `hold_minutes` with no call from the owner, once no process the owner started with process.start still runs on it, nor ended within those minutes (each runs no longer than the computer's lifetime): before the start, the run then ends cancelled. The run read's `computer.held` says where the hold is. Only for an agent whose computer is a sandbox, a desktop or a phone, never a workflow (422 `hold` not_an_option otherwise). A run that loses its runner, or whose harness restarts after a fault, loses the computer it held: it fails, and `computer.held.why` is `lost`.
 - `--hold-minutes INTEGER` (integer): With `hold: true`: how long the held computer waits with no call from its owner, and no process the owner started with process.start running, before the start and after the agent's end. Absent: 30. Above 120, or without hold, is 422.
 - `--run-id STRING` (string): The id the run is made under, the caller's own: a UUIDv7 in lowercase hex, so a host that queues runs names the id before the launch and reads the run by it after. Its time may be any time in the past and at most 5 minutes after this server's clock; anything else is 422 `input_invalid` at `run_id`, nothing made. An id a run already has is 409 `run_exists`, nothing made, unless the same `Idempotency-Key` and body ask again, which replays the first create; the same key with another `run_id` is 409 `idempotency_mismatch`. The id is reserved before anything is prepared under it: a create asking for it while another is still making its run is 409 `idempotency_in_progress` (retryable) under that create's key and body, else as above. Run ids are the server's, not a workspace's: `run_exists` tells a tenant that some workspace has the id. Never on a run for a trigger firing (`trigger_firing`). Absent: the server mints one. `capabilities.features.caller_run_id` says a server takes it.
@@ -1670,6 +1749,7 @@ Route: `POST /agents/{agent_id}/runs`.
 - `--workflow-first` (boolean): Whether a run of an agent that learns may start on one of its learned workflows. On (absent or true), a run whose input fits exactly one active learned workflow (its input schema has a required field, and the run's input passes it) runs that workflow first, with no turn of the agent's model: its answer is the run's answer, and if it hands the job back (it escalates, a step fails), the same run goes on with the agent, given what the workflow found. The run keeps which path it took: `workflow`, `handed_back` or `agent`. false: the agent takes the run from its first turn.
 - `--learning use` (string, one of these): `use`: the run starts from what its agent learned (its corrections and learned workflows, as a run that learns is given them), whatever its agent's `learning` says, and keeps nothing: no compile turn, no correction and no merge, at its end or after a follow-up. Its `learning` reads `seeded` while it runs, then `dropped` with reason `use`. So many runs of one agent read one learned state, frozen (a held-out evaluation). On a server whose learning is off it is given nothing, as every run there. Absent: the agent's own (`learning: true` learns). An object `{settings?}` (`capabilities.features.run_learning`): the run learns for its agent with those loop numbers, whatever its revision's `learning` says (one that says none included), its corrections and learned workflows its agent's as for any run that learns. All of its learning work spends the run's own `model_key`: its compile turn inside its claim, a check's replay runs each on its share of what learning's safety bound for the run leaves, an audit's shadow on what is left after. Its `max_cost_usd` bounds its job, never its learning: that bound is the cap and max($2, 2x the cap) past it, what learning spends past the cap is `cost.learning_spend.absorbed_usd`, never billed, and a piece the bound leaves too little for is dropped, nothing spent (`learning_bound`: `learning_work.dropped` says so). Without both `model_key` and `max_cost_usd` it is `400 learning_needs_cap` and nothing starts or is stored; settings a definition's `learning` would refuse are 422 at `learning.settings.<field>`. On a server whose learning is off it is `400 learning_off` ("Learning is off on this server.") and nothing starts or is stored. The agent's own learning reads (its view's `learning.pending`, its learning loop and promotions, an owner's replay, an audit's hold) take the newer of its newest run that asked (from its start) and its current revision (from its save): a revision saved after that run wins, one that says no learning reading as not learning, until another run asks. A start whose ask can't be recorded for its agent is refused (5xx) and nothing is made. Its follow-ups spend its own key alone: a message (POST /runs/{run_id}/messages) to it once its turn's end erased its key must bring `model_key` (its `max_cost_usd` still caps it), else `400 learning_needs_cap` and nothing is written, whatever key the server holds; a grade's words open no feedback round on it. The object on a start a trigger makes (`trigger_firing`) or on a workflow revision's is 422 not_an_option at `learning`, nothing stored: a run a trigger starts keeps its revision's learning, and a workflow's run learns nothing. 422 not_an_option for anything else.
 - `--repo STRING` (string): The GitHub repository (`owner/name`) this run reaches: the one its GitHub App token is made for, so its github MCP calls are scoped to it. It must be one the agent is bound to (a repository its GitHub triggers' `accept` names on `/repository/full_name`); another is 422 at `repo` in words naming the repositories it is bound to. Absent: the agent's repository when it is bound to exactly one and the first message names none; otherwise the repository a `https://github.com/<owner>/<repo>` URL in the first message names. A run a trigger starts takes its repository from its event, and `repo` there is 422.
+- `--project-id STRING` (string): Optional local project slug whose shared folder is seeded into `project/` for this run and any team workers it starts, and synced back when turns finish.
 - `--hold` (boolean): true: the run claims its computer and holds it for its owner. Its agent waits until POST /runs/{run_id}/start; meanwhile POST /runs/{run_id}/computer/call sends the computer protocol calls, to set a task up. After the agent's end the run keeps the computer, for the owner's calls (to check what the agent left), until POST /runs/{run_id}/computer/release; then it ends as its agent did. A stop (POST /runs/{run_id}/stop) ends the agent and keeps the computer the same way, and the run ends stopped at the release; a cancel ends the run at once and lets the computer go. Each wait lets the computer go after `hold_minutes` with no call from the owner, once no process the owner started with process.start still runs on it, nor ended within those minutes (each runs no longer than the computer's lifetime): before the start, the run then ends cancelled. The run read's `computer.held` says where the hold is. Only for an agent whose computer is a sandbox, a desktop or a phone, never a workflow (422 `hold` not_an_option otherwise). A run that loses its runner, or whose harness restarts after a fault, loses the computer it held: it fails, and `computer.held.why` is `lost`.
 - `--hold-minutes INTEGER` (integer): With `hold: true`: how long the held computer waits with no call from its owner, and no process the owner started with process.start running, before the start and after the agent's end. Absent: 30. Above 120, or without hold, is 422.
 - `--run-id STRING` (string): The id the run is made under, the caller's own: a UUIDv7 in lowercase hex, so a host that queues runs names the id before the launch and reads the run by it after. Its time may be any time in the past and at most 5 minutes after this server's clock; anything else is 422 `input_invalid` at `run_id`, nothing made. An id a run already has is 409 `run_exists`, nothing made, unless the same `Idempotency-Key` and body ask again, which replays the first create; the same key with another `run_id` is 409 `idempotency_mismatch`. The id is reserved before anything is prepared under it: a create asking for it while another is still making its run is 409 `idempotency_in_progress` (retryable) under that create's key and body, else as above. Run ids are the server's, not a workspace's: `run_exists` tells a tenant that some workspace has the id. Never on a run for a trigger firing (`trigger_firing`). Absent: the server mints one. `capabilities.features.caller_run_id` says a server takes it.

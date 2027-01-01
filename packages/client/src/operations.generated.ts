@@ -578,6 +578,14 @@ export type RunSummary = {
     lead?: string;
     name?: string;
   };
+  project_id?: string;
+  mission?: {
+    title: string;
+    goal: string;
+    project_id: string | null;
+    lead_agent_id: Id;
+    created_at: Timestamp;
+  };
   computer?: {
     kind: "sandbox" | "desktop" | "phone" | "browser" | "embedded";
     provider: string;
@@ -1191,6 +1199,14 @@ export type Run = {
     lead?: string;
     name?: string;
   };
+  project_id?: string;
+  mission?: {
+    title: string;
+    goal: string;
+    project_id: string | null;
+    lead_agent_id: Id;
+    created_at: Timestamp;
+  };
   waiting?: {
     for: "runner";
     ahead: number;
@@ -1567,6 +1583,126 @@ export type RunResult = {
   };
 };
 
+export type MissionCreate = {
+  goal: string;
+  title?: string;
+  project_id?: string;
+  agent_id?: Id;
+  effort?: Effort;
+  max_cost_usd?: number;
+  file_ids?: Array<Id>;
+  labels?: Record<string, string>;
+};
+
+export type MissionDetail = {
+  id: Id;
+  run_id: Id;
+  title: string;
+  goal: string;
+  project_id: string | null;
+  project_name: string | null;
+  lead_agent_id: Id;
+  status: RunStatus;
+  state: RunState;
+  created_at: Timestamp;
+  updated_at: Timestamp;
+  ended_at: Timestamp | null;
+  team: {
+    workers: number;
+    waiting?: number;
+  };
+  cost: Cost;
+  run: Run;
+  workers: Array<RunSummary>;
+  project: Project | null;
+  wake?: {
+    trigger_id: string;
+    why: string;
+    at: string | null;
+    pull_requests?: Array<{
+      repository: string;
+      number: number;
+    }>;
+  };
+};
+
+export type Project = {
+  id: string;
+  slug: string;
+  name: string;
+  description: string | null;
+  folder: string;
+  created_at: Timestamp;
+  updated_at: Timestamp;
+};
+
+export type MissionList = {
+  missions: Array<MissionSummary>;
+  teams_enabled: boolean;
+};
+
+export type MissionSummary = {
+  id: Id;
+  run_id: Id;
+  title: string;
+  goal: string;
+  project_id: string | null;
+  project_name: string | null;
+  lead_agent_id: Id;
+  status: RunStatus;
+  state: RunState;
+  created_at: Timestamp;
+  updated_at: Timestamp;
+  ended_at: Timestamp | null;
+  team: {
+    workers: number;
+    waiting?: number;
+  };
+  cost: Cost;
+  run: RunSummary;
+  wake?: {
+    trigger_id: string;
+    why: string;
+    at: string | null;
+    pull_requests?: Array<{
+      repository: string;
+      number: number;
+    }>;
+  };
+};
+
+export type MissionStopResult = {
+  id: Id;
+  run_id: Id;
+  stopped: boolean;
+  status: RunStatus;
+  state: RunState;
+  wakes_ended?: number;
+};
+
+export type ProjectCreate = {
+  name: string;
+  slug?: string;
+  description?: string | null;
+};
+
+export type ProjectFileList = {
+  project_id: string;
+  files: Array<{
+    path: string;
+    size_bytes: number;
+    modified_at: Timestamp;
+    content_type?: string | null;
+    unreadable?: true;
+  }>;
+  complete: boolean;
+  truncated: boolean;
+};
+
+export type ProjectList = {
+  projects: Array<Project>;
+};
+
 export type CancelResult = {
   run_id: Id;
   cancel_requested: boolean;
@@ -1645,6 +1781,7 @@ export type RunCreateInline = {
   workflow_first?: boolean;
   learning?: "use";
   repo?: string;
+  project_id?: string;
   archil_disk?: {
     disk_id: string;
   };
@@ -1874,6 +2011,7 @@ export type RunCreate = {
     };
   };
   repo?: string;
+  project_id?: string;
   archil_disk?: {
     disk_id: string;
   };
@@ -7149,6 +7287,22 @@ export type SaveMcpServerResponse = {
   };
 };
 
+/** Start a mission (POST /missions). */
+export type CreateMissionBody = MissionCreate;
+export type CreateMissionResponse = MissionDetail;
+
+/** Get one mission (GET /missions/{mission_id}). */
+export type GetMissionResponse = MissionDetail;
+
+/** List missions (GET /missions). */
+export interface ListMissionsParams {
+  project_id?: string;
+}
+export type ListMissionsResponse = MissionList;
+
+/** Stop a mission (POST /missions/{mission_id}/stop). */
+export type StopMissionResponse = MissionStopResult;
+
 /** Read activity and token usage reported by externally running agents (GET /observations). */
 export interface GetObservationsParams {
   days?: number;
@@ -7238,6 +7392,25 @@ export type GetObservationsResponse = {
     usage_retention_days: number;
   };
 };
+
+/** Create a named local project (POST /projects). */
+export type CreateProjectBody = ProjectCreate;
+export type CreateProjectResponse = Project;
+
+/** List files in a project folder (GET /projects/{project_id}/files). */
+export type ListProjectFilesResponse = ProjectFileList;
+
+/** Read one named project (GET /projects/{project_id}). */
+export type GetProjectResponse = Project;
+
+/** List named local projects (GET /projects). */
+export type ListProjectsResponse = ProjectList;
+
+/** Read one file in a project folder (GET /projects/{project_id}/files/{path}). */
+export interface ReadProjectFileParams {
+  download?: 0 | 1;
+  cut?: "server" | "run";
+}
 
 /** The agent's revisions, newest first (GET /agents/{agent_id}/revisions). */
 export interface ListRevisionsParams {
@@ -10788,7 +10961,16 @@ export const OPERATIONS: Readonly<Record<string, Operation>> = {
   getMcpPrivateHosts: {"method":"GET","path":"/settings/mcp-servers/oauth/private-hosts","pathParams":[],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   refreshMcpServer: {"method":"POST","path":"/settings/mcp-servers/{name}/refresh","pathParams":["name"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   saveMcpServer: {"method":"PUT","path":"/settings/mcp-servers/{name}","pathParams":["name"],"multiSegment":[],"query":[],"headers":[],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":true,"publicFields":["url","auth.type"],"tagged":false},
+  createMission: {"method":"POST","path":"/missions","pathParams":[],"multiSegment":[],"query":[],"headers":[],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
+  getMission: {"method":"GET","path":"/missions/{mission_id}","pathParams":["mission_id"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
+  listMissions: {"method":"GET","path":"/missions","pathParams":[],"multiSegment":[],"query":["project_id"],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
+  stopMission: {"method":"POST","path":"/missions/{mission_id}/stop","pathParams":["mission_id"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   getObservations: {"method":"GET","path":"/observations","pathParams":[],"multiSegment":[],"query":["days","session_id"],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
+  createProject: {"method":"POST","path":"/projects","pathParams":[],"multiSegment":[],"query":[],"headers":[],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
+  listProjectFiles: {"method":"GET","path":"/projects/{project_id}/files","pathParams":["project_id"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
+  getProject: {"method":"GET","path":"/projects/{project_id}","pathParams":["project_id"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
+  listProjects: {"method":"GET","path":"/projects","pathParams":[],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
+  readProjectFile: {"method":"GET","path":"/projects/{project_id}/files/{path}","pathParams":["project_id","path"],"multiSegment":["path"],"query":["download","cut"],"headers":[],"body":null,"answer":"bytes","secret":false,"publicFields":[],"tagged":false},
   listRevisions: {"method":"GET","path":"/agents/{agent_id}/revisions","pathParams":["agent_id"],"multiSegment":[],"query":["limit","cursor"],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   setCurrent: {"method":"POST","path":"/agents/{agent_id}/current","pathParams":["agent_id"],"multiSegment":[],"query":[],"headers":[],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
   getRevisionSkills: {"method":"GET","path":"/agents/{agent_id}/revisions/{revision}/skills","pathParams":["agent_id","revision"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
@@ -11239,9 +11421,31 @@ export function resources(call: Call) {
       /** Preview a remote MCP server, then save it with the tools listed and its credential sealed (PUT /settings/mcp-servers/{name}). */
       save: (name: string, body: SaveMcpServerBody, options?: RequestOptions): Promise<SaveMcpServerResponse> => call("saveMcpServer", [name], body, undefined, options),
     },
+    missions: {
+      /** Start a mission (POST /missions). */
+      create: (body: CreateMissionBody, options?: RequestOptions): Promise<CreateMissionResponse> => call("createMission", [], body, undefined, options),
+      /** Get one mission (GET /missions/{mission_id}). */
+      get: (missionId: string, options?: RequestOptions): Promise<GetMissionResponse> => call("getMission", [missionId], undefined, undefined, options),
+      /** List missions (GET /missions). */
+      list: (params?: ListMissionsParams, options?: RequestOptions): Promise<ListMissionsResponse> => call("listMissions", [], undefined, params, options),
+      /** Stop a mission (POST /missions/{mission_id}/stop). */
+      stop: (missionId: string, options?: RequestOptions): Promise<StopMissionResponse> => call("stopMission", [missionId], undefined, undefined, options),
+    },
     Observations: {
       /** Read activity and token usage reported by externally running agents (GET /observations). */
       getObservations: (params?: GetObservationsParams, options?: RequestOptions): Promise<GetObservationsResponse> => call("getObservations", [], undefined, params, options),
+    },
+    projects: {
+      /** Create a named local project (POST /projects). */
+      create: (body: CreateProjectBody, options?: RequestOptions): Promise<CreateProjectResponse> => call("createProject", [], body, undefined, options),
+      /** List files in a project folder (GET /projects/{project_id}/files). */
+      files: (projectId: string, options?: RequestOptions): Promise<ListProjectFilesResponse> => call("listProjectFiles", [projectId], undefined, undefined, options),
+      /** Read one named project (GET /projects/{project_id}). */
+      get: (projectId: string, options?: RequestOptions): Promise<GetProjectResponse> => call("getProject", [projectId], undefined, undefined, options),
+      /** List named local projects (GET /projects). */
+      list: (options?: RequestOptions): Promise<ListProjectsResponse> => call("listProjects", [], undefined, undefined, options),
+      /** Read one file in a project folder (GET /projects/{project_id}/files/{path}). */
+      readFile: <S extends boolean = false>(projectId: string, path: string, params?: ReadProjectFileParams, options?: DownloadOptions<S>): Promise<S extends true ? Response : Uint8Array> => call("readProjectFile", [projectId, path], undefined, params, options),
     },
     revisions: {
       /** The agent's revisions, newest first (GET /agents/{agent_id}/revisions). */

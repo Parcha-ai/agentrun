@@ -67,6 +67,7 @@ import { readsSkills, systemOf } from "../skills.js";
 import { DATA_ENV } from "../server-fs.js";
 import { takeEarlierFolder } from "./earlier-folder.js";
 import { filesToCopy, placeRunInputs } from "../uploads.js";
+import { combinePromptNotes, prepareRunProject, projectPromptSection } from "./project-folder.js";
 import { COMPUTER_ROOT, recordingsFolder, runFolder, scratchAsideFolder, scratchLeftFolder, scratchFolder } from "../workspace/paths.js";
 import { mountsOf } from "../workspace/run-places.js";
 import { diskRecordings } from "../recordings-disk.js";
@@ -858,6 +859,12 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
   const kept = await keptBefore(deps.store.settings, claim, runRow.startedAt);
   if (!agentless && !(deps.sealKey === undefined && runnerSeam())) await takeEarlierFolder({ ...deps, log }, claim, runRow.agentId, launch, archil, letGo ? { signal: letGo } : {});
   if (!agentless && !kept && !(deps.sealKey === undefined && runnerSeam())) await placeRunInputs(deps.data, claim.runId, ws.workspace, filesToCopy(launch), messageText(launch.input), false, letGo ? { signal: letGo } : {});
+  const projectSession = !agentless && launch.project && !(deps.sealKey === undefined && runnerSeam())
+    ? await prepareRunProject(deps.store, deps.data, claim.runId, launch.project.id, ws.workspace, log)
+    : undefined;
+  if (projectSession) {
+    holds.hold({ ws: { end: async () => { await projectSession.syncBack(cut); await ws.end(); } } });
+  }
   // A later claim's folder may still be mounted by a computer the last one kept: a lay (an eval case's file too) that
   // has to write lets that computer go first (kept-folder.ts), its mount credential with it, as a claim whose computer
   // was turned off does (turnedOff).
@@ -1486,10 +1493,11 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
   // The browser's section, pi's own text, where the session's tools hold the browser's: no CLI harness renders an
   // extension's section, so the system prompt carries it, once.
   const browserSection = browserText(sessionTools.map((tool) => tool.name));
+  const projectNote = launch.project ? projectPromptSection(launch.project) : undefined;
   const session: SessionSpec = {
     key: `run:${claim.runId}`,
     label: runRow.agentId,
-    system: systemPrompt({ operatorSystem: launch.operatorSystem, environment: environmentLine(now, zone, toldFolder, undefined, tools.places), note: checkout?.note, instructions, web: webOn.filter((tool) => webGranted.includes(tool)), reachesWeb: webOn.length > 0, ...(browserSection ? { browser: { section: browserSection } } : {}), outputSchema: body.outputSchema, changed: conversationOf(launch) !== undefined, learned: seeded(served) }),
+    system: systemPrompt({ operatorSystem: launch.operatorSystem, environment: environmentLine(now, zone, toldFolder, undefined, tools.places), note: combinePromptNotes(checkout?.note, projectNote), instructions, web: webOn.filter((tool) => webGranted.includes(tool)), reachesWeb: webOn.length > 0, ...(browserSection ? { browser: { section: browserSection } } : {}), outputSchema: body.outputSchema, changed: conversationOf(launch) !== undefined, learned: seeded(served) }),
     tools: sessionTools,
     context: "fresh",
     // A run whose start holds learned text: the host's verdict on that text, and so this prompt, may change at each claim.
@@ -1622,6 +1630,7 @@ async function cliSpec(launch: RunLaunch, run: AdapterRun, deps: CliSpecDeps, cl
       return endCostOf(runCostOf(all, { unbooked: cliModelWorked((await entriesOf(deps.journal(claim), ROOT_CONVERSATION_ID, context)) as never) }));
     },
     endPatch: async (_end, after) => {
+      if (!after && projectSession) await projectSession.syncBack(cut);
       // Read through the claim at the end; read again after it (end-repair.ts), its claim let go, apart from it.
       const journal = after ? (deps.store.readJournal(claim.runId) as unknown as ReturnType<typeof deps.journal>) : deps.journal(claim);
       const entries = await entriesOf(journal, ROOT_CONVERSATION_ID, context);

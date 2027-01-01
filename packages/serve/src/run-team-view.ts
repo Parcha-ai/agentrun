@@ -16,8 +16,9 @@ export async function teamsOf(store: Workers, runs: readonly Record<string, unkn
     return lead === undefined || name === undefined ? [] : [startRowId(lead, name)];
   });
   const [led, leads] = await Promise.all([store.triggers.workersOf(ids), store.triggers.leadsOf(ids, starts)]);
+  const missionLeads = new Set(runs.filter((run) => run.mission != null).map((run) => String(run.run_id)));
   // A lead at work goes on by itself. Of the others only one with a worker that may wait is read, by the rule that wakes it.
   const resting = runs.filter((run) => led.has(String(run.run_id)) && run.status !== "working" && run.status !== "queued").map((run) => String(run.run_id));
   const waiting = new Map(await Promise.all([...(await store.triggers.mayWait(resting))].map(async (id) => [id, await onlyWaiting(store, id, Date.now()).then((all) => all.length, () => 0)] as const)));
-  return new Map([...new Set([...led.keys(), ...leads.keys()])].map((id) => [id, { team: { ...(led.has(id) ? { workers: led.get(id)! } : {}), ...(waiting.get(id) ? { waiting: waiting.get(id)! } : {}), ...leads.get(id) } }]));
+  return new Map([...new Set([...led.keys(), ...leads.keys(), ...missionLeads])].map((id) => [id, { team: { ...(led.has(id) ? { workers: led.get(id)! } : missionLeads.has(id) ? { workers: 0 } : {}), ...(waiting.get(id) ? { waiting: waiting.get(id)! } : {}), ...leads.get(id) } }]));
 }

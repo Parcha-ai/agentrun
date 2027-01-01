@@ -360,6 +360,17 @@ export const ROUTES: readonly Route[] = [
   { method: "GET", pattern: /^\/agents\/([^/]+)\/learning\/workflows\/([^/]+)\/revisions\/([^/]+)\/replays\/([^/]+)$/, name: "getLearnedWorkflowReplay" },
   { method: "GET", pattern: /^\/runs\/([^/]+)\/learning$/, name: "getRunLearning" },
   { method: "GET", pattern: /^\/runs\/([^/]+)\/learning\/diff$/, name: "getRunLearningDiff" },
+  // Named local projects under <data>/projects/<slug>/ (routes/projects.ts).
+  { method: "GET", pattern: /^\/projects$/, name: "listProjects" },
+  { method: "POST", pattern: /^\/projects$/, name: "createProject" },
+  { method: "GET", pattern: /^\/projects\/([^/]+)$/, name: "getProject" },
+  { method: "GET", pattern: /^\/projects\/([^/]+)\/files$/, name: "listProjectFiles" },
+  { method: "GET", pattern: /^\/projects\/([^/]+)\/files\/(.+)$/, name: "readProjectFile" },
+  // Missions: thin product layer over native team + wake lead runs (routes/missions.ts).
+  { method: "GET", pattern: /^\/missions$/, name: "listMissions" },
+  { method: "POST", pattern: /^\/missions$/, name: "createMission" },
+  { method: "GET", pattern: /^\/missions\/([^/]+)$/, name: "getMission" },
+  { method: "POST", pattern: /^\/missions\/([^/]+)\/stop$/, name: "stopMission" },
 ];
 
 /** Whether the request to `path` (under /v2) is a PUT of a route marked `raw`. */

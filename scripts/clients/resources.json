@@ -19,7 +19,8 @@
     "deleteHomeFile": "path",
     "readWorkspaceDiskFile": "path",
     "writeWorkspaceDiskFile": "path",
-    "deleteWorkspaceDiskFile": "path"
+    "deleteWorkspaceDiskFile": "path",
+    "readProjectFile": "path"
   },
   "rawBody": ["writeWorkspaceDiskFile"],
   "emit": ["customer", "owner"],
@@ -175,6 +176,15 @@
     "createQuote": ["quotes", "create"],
     "getUsage": ["usage"],
     "getStats": ["stats"],
-    "getWrapped": ["wrapped"]
+    "getWrapped": ["wrapped"],
+    "listProjects": ["projects", "list"],
+    "createProject": ["projects", "create"],
+    "getProject": ["projects", "get"],
+    "listProjectFiles": ["projects", "files"],
+    "readProjectFile": ["projects", "read-file"],
+    "listMissions": ["missions", "list"],
+    "createMission": ["missions", "create"],
+    "getMission": ["missions", "get"],
+    "stopMission": ["missions", "stop"]
   }
 }

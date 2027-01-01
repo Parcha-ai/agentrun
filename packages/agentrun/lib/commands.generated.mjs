@@ -3825,6 +3825,143 @@ export const COMMANDS = [
   },
   {
     "command": [
+      "missions",
+      "create"
+    ],
+    "operationId": "createMission",
+    "method": "POST",
+    "path": "/missions",
+    "pathParams": [],
+    "multiSegment": [],
+    "query": [],
+    "headers": [],
+    "bodyFlags": [
+      {
+        "name": "goal",
+        "type": "string",
+        "required": true,
+        "description": "The mission goal for the team lead and specialist agents."
+      },
+      {
+        "name": "title",
+        "type": "string",
+        "required": false,
+        "description": "Optional short title; derived from goal when omitted."
+      },
+      {
+        "name": "project_id",
+        "type": "string",
+        "required": false,
+        "description": "Optional project slug whose shared folder is mounted into the mission lead and its workers."
+      },
+      {
+        "name": "agent_id",
+        "type": "string",
+        "required": false,
+        "description": "An id safe in a URL path segment. UUIDs, UUIDv7s and slugs like `site-reporter` all match."
+      },
+      {
+        "name": "effort",
+        "type": "string",
+        "enum": [
+          "low",
+          "medium",
+          "high",
+          "xhigh",
+          "max"
+        ],
+        "required": false,
+        "description": "Native reasoning level. See harnesses[].model_effort_levels in capabilities. Agentic runs accept low, medium and high with native provider mapping or the harness default if the harness lacks the level. Unsupported explicit xhigh or max returns 422. Omit effort to use the revision's thinking, then AGENT_THINKING, then the harness default. Effort adds no prompt instructions."
+      },
+      {
+        "name": "max_cost_usd",
+        "type": "number",
+        "required": false,
+        "description": ""
+      }
+    ],
+    "hasBody": true,
+    "bodyRequired": true,
+    "bodyTypes": [
+      "application/json"
+    ],
+    "secretBody": false,
+    "raw": false,
+    "summary": "Start a mission"
+  },
+  {
+    "command": [
+      "missions",
+      "get"
+    ],
+    "operationId": "getMission",
+    "method": "GET",
+    "path": "/missions/{mission_id}",
+    "pathParams": [
+      "mission_id"
+    ],
+    "multiSegment": [],
+    "query": [],
+    "headers": [],
+    "bodyFlags": [],
+    "hasBody": false,
+    "bodyRequired": false,
+    "bodyTypes": [],
+    "secretBody": false,
+    "raw": false,
+    "summary": "Get one mission"
+  },
+  {
+    "command": [
+      "missions",
+      "list"
+    ],
+    "operationId": "listMissions",
+    "method": "GET",
+    "path": "/missions",
+    "pathParams": [],
+    "multiSegment": [],
+    "query": [
+      {
+        "name": "project_id",
+        "type": "string",
+        "required": false,
+        "description": "Filter missions to one project slug."
+      }
+    ],
+    "headers": [],
+    "bodyFlags": [],
+    "hasBody": false,
+    "bodyRequired": false,
+    "bodyTypes": [],
+    "secretBody": false,
+    "raw": false,
+    "summary": "List missions"
+  },
+  {
+    "command": [
+      "missions",
+      "stop"
+    ],
+    "operationId": "stopMission",
+    "method": "POST",
+    "path": "/missions/{mission_id}/stop",
+    "pathParams": [
+      "mission_id"
+    ],
+    "multiSegment": [],
+    "query": [],
+    "headers": [],
+    "bodyFlags": [],
+    "hasBody": false,
+    "bodyRequired": false,
+    "bodyTypes": [],
+    "secretBody": false,
+    "raw": false,
+    "summary": "Stop a mission"
+  },
+  {
+    "command": [
       "Observations",
       "get-observations"
     ],
@@ -3855,6 +3992,153 @@ export const COMMANDS = [
     "secretBody": false,
     "raw": false,
     "summary": "Read activity and token usage reported by externally running agents"
+  },
+  {
+    "command": [
+      "projects",
+      "create"
+    ],
+    "operationId": "createProject",
+    "method": "POST",
+    "path": "/projects",
+    "pathParams": [],
+    "multiSegment": [],
+    "query": [],
+    "headers": [],
+    "bodyFlags": [
+      {
+        "name": "name",
+        "type": "string",
+        "required": true,
+        "description": "Human-readable project name."
+      },
+      {
+        "name": "slug",
+        "type": "string",
+        "required": false,
+        "description": "Optional explicit slug; generated from name when omitted."
+      },
+      {
+        "name": "description",
+        "type": "string",
+        "required": false,
+        "description": "Optional project summary shown to runs and missions."
+      }
+    ],
+    "hasBody": true,
+    "bodyRequired": true,
+    "bodyTypes": [
+      "application/json"
+    ],
+    "secretBody": false,
+    "raw": false,
+    "summary": "Create a named local project"
+  },
+  {
+    "command": [
+      "projects",
+      "files"
+    ],
+    "operationId": "listProjectFiles",
+    "method": "GET",
+    "path": "/projects/{project_id}/files",
+    "pathParams": [
+      "project_id"
+    ],
+    "multiSegment": [],
+    "query": [],
+    "headers": [],
+    "bodyFlags": [],
+    "hasBody": false,
+    "bodyRequired": false,
+    "bodyTypes": [],
+    "secretBody": false,
+    "raw": false,
+    "summary": "List files in a project folder"
+  },
+  {
+    "command": [
+      "projects",
+      "get"
+    ],
+    "operationId": "getProject",
+    "method": "GET",
+    "path": "/projects/{project_id}",
+    "pathParams": [
+      "project_id"
+    ],
+    "multiSegment": [],
+    "query": [],
+    "headers": [],
+    "bodyFlags": [],
+    "hasBody": false,
+    "bodyRequired": false,
+    "bodyTypes": [],
+    "secretBody": false,
+    "raw": false,
+    "summary": "Read one named project"
+  },
+  {
+    "command": [
+      "projects",
+      "list"
+    ],
+    "operationId": "listProjects",
+    "method": "GET",
+    "path": "/projects",
+    "pathParams": [],
+    "multiSegment": [],
+    "query": [],
+    "headers": [],
+    "bodyFlags": [],
+    "hasBody": false,
+    "bodyRequired": false,
+    "bodyTypes": [],
+    "secretBody": false,
+    "raw": false,
+    "summary": "List named local projects"
+  },
+  {
+    "command": [
+      "projects",
+      "read-file"
+    ],
+    "operationId": "readProjectFile",
+    "method": "GET",
+    "path": "/projects/{project_id}/files/{path}",
+    "pathParams": [
+      "project_id",
+      "path"
+    ],
+    "multiSegment": [
+      "path"
+    ],
+    "query": [
+      {
+        "name": "download",
+        "type": "integer",
+        "required": false,
+        "description": "`1` forces a download."
+      },
+      {
+        "name": "cut",
+        "type": "string",
+        "enum": [
+          "server",
+          "run"
+        ],
+        "required": false,
+        "description": "`server` or `run` returns text redacted of server secrets."
+      }
+    ],
+    "headers": [],
+    "bodyFlags": [],
+    "hasBody": false,
+    "bodyRequired": false,
+    "bodyTypes": [],
+    "secretBody": false,
+    "raw": true,
+    "summary": "Read one file in a project folder"
   },
   {
     "command": [
@@ -4354,6 +4638,12 @@ export const COMMANDS = [
         "type": "string",
         "required": false,
         "description": "The GitHub repository (`owner/name`) this run reaches: the one its GitHub App token is made for, so its github MCP calls are scoped to it. It must be one the agent is bound to (a repository its GitHub triggers' `accept` names on `/repository/full_name`); another is 422 at `repo` in words naming the repositories it is bound to. Absent: the agent's repository when it is bound to exactly one and the first message names none; otherwise the repository a `https://github.com/<owner>/<repo>` URL in the first message names. A run a trigger starts takes its repository from its event, and `repo` there is 422."
+      },
+      {
+        "name": "project_id",
+        "type": "string",
+        "required": false,
+        "description": "Optional local project slug whose shared folder is seeded into `project/` for this run and any team workers it starts, and synced back when turns finish."
       },
       {
         "name": "hold",
@@ -5392,6 +5682,12 @@ export const COMMANDS = [
         "type": "string",
         "required": false,
         "description": "The GitHub repository (`owner/name`) this run reaches: the one its GitHub App token is made for, so its github MCP calls are scoped to it. It must be one the agent is bound to (a repository its GitHub triggers' `accept` names on `/repository/full_name`); another is 422 at `repo` in words naming the repositories it is bound to. Absent: the agent's repository when it is bound to exactly one and the first message names none; otherwise the repository a `https://github.com/<owner>/<repo>` URL in the first message names. A run a trigger starts takes its repository from its event, and `repo` there is 422."
+      },
+      {
+        "name": "project_id",
+        "type": "string",
+        "required": false,
+        "description": "Optional local project slug whose shared folder is seeded into `project/` for this run and any team workers it starts, and synced back when turns finish."
       },
       {
         "name": "hold",

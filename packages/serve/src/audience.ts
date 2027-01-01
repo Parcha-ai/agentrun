@@ -37,6 +37,9 @@ const CUSTOMER = [
   "callHeldComputer", "deleteComputerVolume", "execHeldComputer", "getHeldComputer", "getHeldComputerExec",
   "listComputerProviders", "listComputerVolumes", "listHeldComputers", "openHeldComputerPort", "pushHeldComputer",
   "releaseHeldComputer", "startHeldComputer",
+  // Named projects and Missions over native teams + wakes.
+  "listProjects", "createProject", "getProject", "listProjectFiles", "readProjectFile",
+  "listMissions", "createMission", "getMission", "stopMission",
 ];
 
 const OWNER = [

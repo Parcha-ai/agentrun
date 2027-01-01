@@ -10,7 +10,7 @@ import type { RunGraph } from "@/workflow-ui/lib/runGraph";
 import { allAsAsking, asAsking } from "./pausedQuestion";
 import { applyPage } from "./timeline";
 import { isServerRestart, RESTART_BUDGET_MS, restartDelayMs } from "./restart-policy";
-import type { ApiError, ApiKeyMade, ApiKeys, Wrapped, Capabilities, HarnessKeys, HarnessOfferView, ChatGPTSignOut, ChatGPTStart, ChatGPTView, ClaudeLoginSignOut, ClaudeLoginView, LocalModel, ModelGateway, ModelGatewayBody, ModelGatewayTest, EmailAccount, EmailAccountBody, EmailTest, EmailTestBody, FalModelsPage, FalModelsQuery, Firing, GitHubConnectStart, GitHubDisconnected, GitHubRepositories, GitHubStatus, ScanStarted, Suggestion, SuggestionCreated, SuggestionDetail, SuggestionsList, InputIssue, McpPrivateHosts, SecretGrant, SecretGrants, MarketplaceList, TemplateApplied, TemplateApply, TemplateImported, TemplateView, RaiseAnswer, GradeAnswer, GradeBody, Run, RunComputer, RunningComputers, RunLearningRead, LearningAudits, LearningCost, LearningLoop, Promotions, WorkflowRevisions, ReplayStarted, ReplayRead, ComputerHoldAnswer, HandBackOutcome, RunFiles, RunStatus, RunTrace, RunUsage, TimelinePage, TimelineRow, SessionSecrets, SignInForgotten, ToolKeys, ToolSettings, Trigger, TriggerCreate, TriggerDeleted, TriggerInput, TriggerMade, TriggerSecret, TriggerSecretSet, TriggerUpdated, ComposioEvents, ComposioTriggers, Slack, SlackAttempt, SlackBody, Webhook, WebhookAttempt, WebhookRotated, WebhookSaved, Archil, ArchilBody, ArchilTest, WorkspaceDisk, WorkspaceDiskFiles, WorkspaceDiskMade, WorkspaceDiskFile, Computers, ComputerChoices, ComputerKeysBody, ComputerProvider, ComputerTest, Pairing } from "./v2";
+import type { ApiError, ApiKeyMade, ApiKeys, Wrapped, Capabilities, HarnessKeys, HarnessOfferView, ChatGPTSignOut, ChatGPTStart, ChatGPTView, ClaudeLoginSignOut, ClaudeLoginView, LocalModel, ModelGateway, ModelGatewayBody, ModelGatewayTest, EmailAccount, EmailAccountBody, EmailTest, EmailTestBody, FalModelsPage, FalModelsQuery, Firing, GitHubConnectStart, GitHubDisconnected, GitHubRepositories, GitHubStatus, ScanStarted, Suggestion, SuggestionCreated, SuggestionDetail, SuggestionsList, InputIssue, McpPrivateHosts, SecretGrant, SecretGrants, MarketplaceList, TemplateApplied, TemplateApply, TemplateImported, TemplateView, RaiseAnswer, GradeAnswer, GradeBody, Run, RunComputer, RunningComputers, RunLearningRead, LearningAudits, LearningCost, LearningLoop, Promotions, WorkflowRevisions, ReplayStarted, ReplayRead, ComputerHoldAnswer, HandBackOutcome, RunFiles, RunStatus, RunTrace, RunUsage, TimelinePage, TimelineRow, SessionSecrets, SignInForgotten, ToolKeys, ToolSettings, Trigger, TriggerCreate, TriggerDeleted, TriggerInput, TriggerMade, TriggerSecret, TriggerSecretSet, TriggerUpdated, ComposioEvents, ComposioTriggers, Slack, SlackAttempt, SlackBody, Webhook, WebhookAttempt, WebhookRotated, WebhookSaved, Archil, ArchilBody, ArchilTest, WorkspaceDisk, WorkspaceDiskFiles, WorkspaceDiskMade, WorkspaceDiskFile, Computers, ComputerChoices, ComputerKeysBody, ComputerProvider, ComputerTest, Pairing, Project, ProjectCreate, ProjectFileList, ProjectList, MissionCreate, MissionDetail, MissionList, MissionStopResult } from "./v2";
 
 // The refusal type lives in its own module (clientError.ts), so a page that only reads a refusal (the share page, through
 // the Timeline) loads none of the client's routes.
@@ -163,6 +163,17 @@ export function createClient({ fetch: f = globalThis.fetch.bind(globalThis), bas
     if (route === undefined) throw new Error(`Not a run file's path: ${path}`);
     return route;
   };
+  const project = (id: string) => `/projects/${encodeURIComponent(id)}`;
+  const projectFileRoute = (id: string, path: string): string | undefined => {
+    const segments = path.split("/");
+    return segments.some((s) => s === "" || s === "." || s === "..") ? undefined : `${project(id)}/files/${segments.map(encodeURIComponent).join("/")}`;
+  };
+  const projectFile = (id: string, path: string): string => {
+    const route = projectFileRoute(id, path);
+    if (route === undefined) throw new Error(`Not a project file's path: ${path}`);
+    return route;
+  };
+  const mission = (id: string) => `/missions/${encodeURIComponent(id)}`;
   const replays = (id: string, name: string, digest: string) => `${agent(id)}/learning/workflows/${encodeURIComponent(name)}/revisions/${encodeURIComponent(digest)}/replays`;
   const mcpServer = (name: string) => `/settings/mcp-servers/${encodeURIComponent(name)}`;
   const trigger = (id: string) => `/triggers/${encodeURIComponent(id)}`;
@@ -362,7 +373,7 @@ export function createClient({ fetch: f = globalThis.fetch.bind(globalThis), bas
     gradeRun: (id: string, body: GradeBody) => call<GradeAnswer>("PUT", `${run(id)}/grade`, { body }),
     /** Starts a run. The server answers 202 with the run; the same key with the same body answers with that same run.
      *  `labels`: the caller's own, set once here (a race's lane carries its race's). */
-    startRun: async (agentId: string, body: { input: unknown; revision?: string; effort?: string; max_cost_usd?: number; file_ids?: string[]; labels?: Record<string, string> }, idempotencyKey: string, writer?: "person" | "generated") => {
+    startRun: async (agentId: string, body: { input: unknown; revision?: string; effort?: string; max_cost_usd?: number; file_ids?: string[]; labels?: Record<string, string>; project_id?: string }, idempotencyKey: string, writer?: "person" | "generated") => {
       const r = await postWords<Run>(`${agent(agentId)}/runs`, body, idempotencyKey, writer);
       return { run: r.body, status: r.status };
     },
@@ -637,6 +648,23 @@ export function createClient({ fetch: f = globalThis.fetch.bind(globalThis), bas
     /** `confirmed`: the second confirm an allow of a destructive call needs (`confirm_destructive`). */
     answerApproval: (id: string, approvalId: string, decision: "allow" | "deny", note?: string, confirmed?: true) =>
       call<unknown>("POST", `${run(id)}/approvals/${encodeURIComponent(approvalId)}`, { body: { decision, ...(note ? { note } : {}), ...(confirmed ? { confirm_destructive: true } : {}) } }),
+    /** Named projects under `<data>/projects/<slug>/` (projects/1). */
+    listProjects: () => call<ProjectList>("GET", "/projects"),
+    createProject: (body: ProjectCreate) => call<Project>("POST", "/projects", { body }),
+    getProject: (id: string) => call<Project>("GET", project(id)),
+    listProjectFiles: (id: string) => call<ProjectFileList>("GET", `${project(id)}/files`),
+    readProjectFile: async (id: string, path: string) => call<string>("GET", `${projectFile(id, path)}?cut=run`, { text: true }),
+    projectFileUrl: (id: string, path: string): string | undefined => {
+      const route = projectFileRoute(id, path);
+      return route === undefined ? undefined : `${base}${route}`;
+    },
+    readProjectFileBlob: async (id: string, path: string, signal?: AbortSignal) => call<Blob>("GET", projectFile(id, path), { blob: true, signal, headers: { accept: "*/*" } }),
+    /** Missions over native team + wake lead runs (missions/1). */
+    listMissions: (projectId?: string) => call<MissionList>("GET", `/missions${projectId ? `?project_id=${encodeURIComponent(projectId)}` : ""}`),
+    createMission: (body: MissionCreate, idempotencyKey?: string) =>
+      call<MissionDetail>("POST", "/missions", { body, ...(idempotencyKey ? { headers: { "idempotency-key": idempotencyKey } } : {}) }),
+    getMission: (id: string) => call<MissionDetail>("GET", mission(id)),
+    stopMission: (id: string) => call<MissionStopResult>("POST", `${mission(id)}/stop`),
     cancel: (id: string) => call<unknown>("POST", `${run(id)}/cancel`, { body: {} }),
   };
 }

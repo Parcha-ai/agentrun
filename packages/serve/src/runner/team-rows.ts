@@ -25,7 +25,7 @@ import { isFinalRunState } from "../store/run-states.js";
 import { knownWorkerLimits, LEAD, startRowId, TEAM_DIR, TEAM_STOPPED, TEAM_TOOL, teamMessagesMax } from "../team.js";
 import { type TeamBounds, TEAM_USUAL } from "../env-switch.js";
 import { runRevision } from "../default-tools.js";
-import { teamListOf } from "../team-list.js";
+import { hasWildcardTeamAgents, isLeadBody, TEAM_AGENTS_MAX, TEAM_AGENTS_WILDCARD, teamListOf } from "../team-list.js";
 import { moreThan } from "../team-rights.js";
 import { loadToolSettings } from "../tool-plane.js";
 import { permissionOf, type PermissionSettings } from "../tool-gate.js";
@@ -287,11 +287,15 @@ async function start(deps: TeamDeps, run: TeamRun, args: Record<string, unknown>
   if (permissionOf("wake", settings, (mine.body as { toolSettings?: PermissionSettings }).toolSettings) === "deny") return refuse("your run may not wake again, so it would not hear when a worker ends: it starts none.");
   // Nor does one with a model key of its own, where no host can bring that key with the wake.
   if (needsOwnKey((await store.runs.launch(run.runId))?.body, await store.commands(run.runId, 0)) && !(await hooked(store.settings))) return refuse("your run has a model key of its own, and nothing here brings it again when a worker ends: it starts none.");
-  // The list's agents alone, and in the lead's own workspace: in the same words whether the agent is there or not.
-  if (typeof agentId !== "string" || agentId === run.agentId || !startable.includes(agentId)) return refuse(NOT_STARTABLE);
+  // The list's agents (or any non-self, non-lead agent in the same workspace when "*" is listed):
+  // in the same words whether the agent is there or not.
+  const explicit = typeof agentId === "string" && agentId !== TEAM_AGENTS_WILDCARD && startable.includes(agentId);
+  const wildcard = hasWildcardTeamAgents(startable);
+  if (typeof agentId !== "string" || agentId === run.agentId || (!explicit && !wildcard)) return refuse(NOT_STARTABLE);
   const agent = await startableAgent(store, agentId, await store.runs.workspace(run.runId));
   const theirs = agent?.currentRevision ? await store.agents.revision(agent.currentRevision) : undefined;
   if (!theirs) return refuse(NOT_STARTABLE);
+  if (!explicit && wildcard && isLeadBody(theirs.body)) return refuse("not started: that agent leads teams of its own, and wildcard team access starts non-lead agents alone.");
   const more = moreThan({
     lead: { kind: mine.kind, body: mine.body, mcpPin: mine.mcpPin, monidPin: mine.monidPin, leftOut: launch.toolsLeftOut?.map((one) => one.tool) ?? [], launch },
     worker: { kind: theirs.kind, body: theirs.body, mcpPin: theirs.mcpPin, monidPin: theirs.monidPin, signIns: (await store.signIns.list(agentId)).map((one) => one.provider), githubServers: await githubServersOf(store, theirs) },
@@ -353,8 +357,46 @@ async function list(deps: TeamDeps, run: TeamRun, lead: string | undefined, args
   }));
   // Who it may start: it has their ids from nowhere else.
   const workspace = await store.runs.workspace(run.runId);
-  const agents = await Promise.all(((await leadOf(store, run.runId))?.startable ?? []).map((id) => startableAgent(store, id, workspace)));
-  return checked(deps, listAnswer(rows, agents.flatMap((one) => (one ? [{ ...one, refused: refusedLast(one.id, workers, rows) }] : [])), run.money.host && !capped(run.money) ? NO_CAP : undefined), args);
+  const own = await leadOf(store, run.runId);
+  const startable = own?.startable ?? [];
+  const agents = await resolvedStartableAgents(store, own, run, workspace, startable);
+  return checked(deps, listAnswer(rows, agents.map((one) => ({ ...one, refused: refusedLast(one.id, workers, rows) })), run.money.host && !capped(run.money) ? NO_CAP : undefined), args);
+}
+
+/** Resolves the agents a lead's `list` shows under `you_may_start`: explicit lists keep their exact order and membership;
+ *  a list containing "*" expands to non-self, non-lead workspace agents passing team-rights comparison (bounded at TEAM_AGENTS_MAX). */
+async function resolvedStartableAgents(
+  store: Store,
+  own: Awaited<ReturnType<typeof leadOf>>,
+  run: TeamRun,
+  workspace: string | null | undefined,
+  startable: readonly string[],
+): Promise<AgentRow[]> {
+  if (!hasWildcardTeamAgents(startable)) {
+    const listed = await Promise.all(startable.map((id) => startableAgent(store, id, workspace)));
+    return listed.filter((one): one is AgentRow => one !== undefined);
+  }
+  const explicitIds = startable.filter((id) => id !== TEAM_AGENTS_WILDCARD && id !== run.agentId);
+  const explicit = (await Promise.all(explicitIds.map((id) => startableAgent(store, id, workspace)))).filter((one): one is AgentRow => one !== undefined);
+  if (!own) return explicit;
+  const seen = new Set(explicit.map((a) => a.id));
+  const { settings } = await loadToolSettings(store);
+  const all = await store.agents.list({ archived: false, ...(workspace ? { workspace } : {}) });
+  const candidates: AgentRow[] = [];
+  for (const agent of all) {
+    if (agent.id === run.agentId || seen.has(agent.id) || agent.archivedAt !== null || agent.purgedAt !== null || !agent.currentRevision) continue;
+    if (!workspace && ((await store.agents.workspace(agent.id)) ?? null) !== null) continue;
+    const theirs = await store.agents.revision(agent.currentRevision);
+    if (!theirs || isLeadBody(theirs.body)) continue;
+    const more = moreThan({
+      lead: { kind: own.mine.kind, body: own.mine.body, mcpPin: own.mine.mcpPin, monidPin: own.mine.monidPin, leftOut: own.launch.toolsLeftOut?.map((one) => one.tool) ?? [], launch: own.launch },
+      worker: { kind: theirs.kind, body: theirs.body, mcpPin: theirs.mcpPin, monidPin: theirs.monidPin, signIns: (await store.signIns.list(agent.id)).map((one) => one.provider), githubServers: await githubServersOf(store, theirs) },
+      settings,
+    });
+    if (more.length === 0) candidates.push(agent);
+  }
+  candidates.sort((a, b) => (a.id === "specialist" ? -1 : b.id === "specialist" ? 1 : a.id.localeCompare(b.id)));
+  return [...explicit, ...candidates].slice(0, TEAM_AGENTS_MAX);
 }
 
 /** Why the newest start of agent `agentId` came to nothing, where it did: the lead then picks another agent, or mends it. */

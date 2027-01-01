@@ -1185,11 +1185,129 @@ export interface components {
     max_cost_usd?: number;
   };
   Meter: "tokens" | "agent_time" | "browser_time" | "disk" | "tools" | "learning" | "compute_time";
+  MissionCreate: {
+    goal: string;
+    title?: string;
+    project_id?: string;
+    agent_id?: components["Id"];
+    effort?: components["Effort"];
+    max_cost_usd?: number;
+    file_ids?: components["Id"][];
+    labels?: Record<string, string>;
+  };
+  MissionDetail: {
+    id: components["Id"];
+    run_id: components["Id"];
+    title: string;
+    goal: string;
+    project_id: string | null;
+    project_name: string | null;
+    lead_agent_id: components["Id"];
+    status: components["RunStatus"];
+    state: components["RunState"];
+    created_at: components["Timestamp"];
+    updated_at: components["Timestamp"];
+    ended_at: components["Timestamp"] | null;
+    team: {
+      workers: number;
+      waiting?: number;
+    };
+    cost: components["Cost"];
+    run: components["Run"];
+    workers: components["RunSummary"][];
+    project: components["Project"] | null;
+    wake?: {
+      trigger_id: string;
+      why: string;
+      at: string | null;
+      pull_requests?: {
+        repository: string;
+        number: number;
+      }[];
+    };
+  };
+  MissionList: {
+    missions: components["MissionSummary"][];
+    teams_enabled: boolean;
+  };
+  MissionMeta: {
+    title: string;
+    goal: string;
+    project_id: string | null;
+    lead_agent_id: components["Id"];
+    created_at: components["Timestamp"];
+  };
+  MissionStopResult: {
+    id: components["Id"];
+    run_id: components["Id"];
+    stopped: boolean;
+    status: components["RunStatus"];
+    state: components["RunState"];
+    wakes_ended?: number;
+  };
+  MissionSummary: {
+    id: components["Id"];
+    run_id: components["Id"];
+    title: string;
+    goal: string;
+    project_id: string | null;
+    project_name: string | null;
+    lead_agent_id: components["Id"];
+    status: components["RunStatus"];
+    state: components["RunState"];
+    created_at: components["Timestamp"];
+    updated_at: components["Timestamp"];
+    ended_at: components["Timestamp"] | null;
+    team: {
+      workers: number;
+      waiting?: number;
+    };
+    cost: components["Cost"];
+    run: components["RunSummary"];
+    wake?: {
+      trigger_id: string;
+      why: string;
+      at: string | null;
+      pull_requests?: {
+        repository: string;
+        number: number;
+      }[];
+    };
+  };
   NextAction: components["RequestAction"] | components["PersonAction"];
   PersonAction: {
     type: "person";
     url: string;
     description: string;
+  };
+  Project: {
+    id: string;
+    slug: string;
+    name: string;
+    description: string | null;
+    folder: string;
+    created_at: components["Timestamp"];
+    updated_at: components["Timestamp"];
+  };
+  ProjectCreate: {
+    name: string;
+    slug?: string;
+    description?: string | null;
+  };
+  ProjectFileList: {
+    project_id: string;
+    files: {
+      path: string;
+      size_bytes: number;
+      modified_at: components["Timestamp"];
+      content_type?: string | null;
+      unreadable?: true;
+    }[];
+    complete: boolean;
+    truncated: boolean;
+  };
+  ProjectList: {
+    projects: components["Project"][];
   };
   Quote: {
     quote_id: string;
@@ -1444,6 +1562,14 @@ export interface components {
       waiting?: number;
       lead?: string;
       name?: string;
+    };
+    project_id?: string;
+    mission?: {
+      title: string;
+      goal: string;
+      project_id: string | null;
+      lead_agent_id: components["Id"];
+      created_at: components["Timestamp"];
     };
     waiting?: {
       for: "runner";
@@ -1879,6 +2005,7 @@ export interface components {
       };
     };
     repo?: string;
+    project_id?: string;
     archil_disk?: {
       disk_id: string;
     };
@@ -1978,6 +2105,7 @@ export interface components {
     workflow_first?: boolean;
     learning?: "use";
     repo?: string;
+    project_id?: string;
     archil_disk?: {
       disk_id: string;
     };
@@ -2169,6 +2297,14 @@ export interface components {
       waiting?: number;
       lead?: string;
       name?: string;
+    };
+    project_id?: string;
+    mission?: {
+      title: string;
+      goal: string;
+      project_id: string | null;
+      lead_agent_id: components["Id"];
+      created_at: components["Timestamp"];
     };
     computer?: {
       kind: "sandbox" | "desktop" | "phone" | "browser" | "embedded";
@@ -3113,6 +3249,10 @@ export interface operations {
     body: components["RunCreateMedia"];
     answer: components["Run"];
   };
+  createMission: {
+    body: components["MissionCreate"];
+    answer: components["MissionDetail"];
+  };
   createOwnedPairing: {
     body: {
       account: string;
@@ -3131,6 +3271,10 @@ export interface operations {
       expires_at: string;
       runs_refused: string | null;
     };
+  };
+  createProject: {
+    body: components["ProjectCreate"];
+    answer: components["Project"];
   };
   createQuote: {
     body: components["QuoteCreate"];
@@ -4850,6 +4994,10 @@ export interface operations {
       composio_server_id: string | null;
     };
   };
+  getMission: {
+    body: never;
+    answer: components["MissionDetail"];
+  };
   getModelGateway: {
     body: never;
     answer: {
@@ -5045,6 +5193,10 @@ export interface operations {
         source: "setting" | "list" | "unpriced";
       }[];
     };
+  };
+  getProject: {
+    body: never;
+    answer: components["Project"];
   };
   getRevisionSkills: {
     body: never;
@@ -7896,6 +8048,10 @@ export interface operations {
       }[];
     };
   };
+  listMissions: {
+    body: never;
+    answer: components["MissionList"];
+  };
   listOwnedComputers: {
     body: never;
     answer: {
@@ -7923,6 +8079,14 @@ export interface operations {
         seen_at: string | null;
       }[];
     };
+  };
+  listProjectFiles: {
+    body: never;
+    answer: components["ProjectFileList"];
+  };
+  listProjects: {
+    body: never;
+    answer: components["ProjectList"];
   };
   listRemoteConnectors: {
     body: never;
@@ -9152,6 +9316,10 @@ export interface operations {
       account: string;
       place: string;
     };
+  };
+  readProjectFile: {
+    body: never;
+    answer: never;
   };
   readRunFile: {
     body: never;
@@ -10714,6 +10882,10 @@ export interface operations {
         };
       };
     };
+  };
+  stopMission: {
+    body: never;
+    answer: components["MissionStopResult"];
   };
   stopRun: {
     body: never;

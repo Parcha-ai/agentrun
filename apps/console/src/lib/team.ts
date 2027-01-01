@@ -27,11 +27,16 @@ export function workersCount(run: Run): number {
   const n = teamOf(run).workers;
   return typeof n === "number" && Number.isInteger(n) && n > 0 ? n : 0;
 }
+/** Whether the server explicitly identifies this run as a team lead (including 0 workers before the first specialist spawns). */
+export function leadsTeam(run: Run): boolean {
+  const n = teamOf(run).workers;
+  return typeof n === "number" && Number.isInteger(n) && n >= 0;
+}
 export const workersWords = (n: number) => `${n} ${n === 1 ? "worker" : "workers"}`;
 
-/** Whether a run may lead a team: the server counts its workers, or it has used the tool. Only then is its team read. */
+/** Whether a run may lead a team: the server marks it as a lead, or it has used the tool. Only then is its team read. */
 export const mayLead = (run: Run, rows: readonly TimelineRow[]): boolean =>
-  workersCount(run) > 0 || (!workerOf(run) && rows.some((r) => r.tool_name != null && /(^|__)team$/.test(r.tool_name)));
+  leadsTeam(run) || (!workerOf(run) && rows.some((r) => r.tool_name != null && /(^|__)team$/.test(r.tool_name)));
 
 export function teamState(run: Run): TeamState {
   if (asksPerson(run) || (run.status === "completed" && run.review)) return "needs_you";

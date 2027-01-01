@@ -51,6 +51,8 @@ import { TraceCompare } from "@/components/TraceCompare";
 import { comparedIds } from "@/lib/traceCompare";
 import { ROLE_KEY } from "@/lib/race";
 import { MissionControl } from "@/components/MissionControl";
+import { MissionsPage } from "@/components/MissionsPage";
+import { ProjectsPage } from "@/components/ProjectsPage";
 import { CodingAgentAction } from "@/components/CodingAgentAction";
 import { queryObservedSessionPrompt, queryRunsPrompt } from "@/lib/codingAgentPrompts";
 import { AgentFactoryPage } from "@/components/AgentFactoryPage";
@@ -101,7 +103,7 @@ const MODEL_CHECK_MS = 10_000;
  *  `archived` (for runs): the runs list's filters. `race`: a race's label (lib/race.ts); `newRace`: the form that starts
  *  one. `compare`: the runs a comparison names (lib/traceCompare.ts). `settings`: a settings page. `templateModel`: the
  *  model a template's Apply screen sets (`?model=`, the Free shelf's Use free), apart from the runs list's `model`. */
-type Where = { workflow?: string | null; learned?: LearnedCopy; factory?: FactoryPlace; year?: number; repo?: string; observation?: string; nativeConnect?: boolean; connectionSource?: "server" | "remote" | "observe"; section: Section; template?: string; templateModel?: string; install?: string; playgroundAgent?: string; operation?: AgentOperation | "list-runs" | "apply-template"; draft?: string; run?: string; race?: string; newRace?: boolean; compare?: string[]; trigger?: string | null; kind?: "schedule" | "webhook" | "github" | "composio" | "feed" | "email"; agent?: string | null; edit?: boolean; tool?: string; tab?: string; runsOf?: string; archived?: boolean; status?: RunStatus; source?: string; from?: string; to?: string; model?: string; settings?: SettingsPage; signIn?: ReturnType<typeof signInOf>; add?: ReturnType<typeof addOf>; github?: ReturnType<typeof githubReturnOf> };
+type Where = { workflow?: string | null; learned?: LearnedCopy; factory?: FactoryPlace; year?: number; repo?: string; observation?: string; nativeConnect?: boolean; connectionSource?: "server" | "remote" | "observe"; section: Section; missionId?: string; missionProject?: string; projectId?: string; template?: string; templateModel?: string; install?: string; playgroundAgent?: string; operation?: AgentOperation | "list-runs" | "apply-template"; draft?: string; run?: string; race?: string; newRace?: boolean; compare?: string[]; trigger?: string | null; kind?: "schedule" | "webhook" | "github" | "composio" | "feed" | "email"; agent?: string | null; edit?: boolean; tool?: string; tab?: string; runsOf?: string; archived?: boolean; status?: RunStatus; source?: string; from?: string; to?: string; model?: string; settings?: SettingsPage; signIn?: ReturnType<typeof signInOf>; add?: ReturnType<typeof addOf>; github?: ReturnType<typeof githubReturnOf> };
 /** The one runs list that holds all of the runs that wait, for the Needs input tile: null where no one list does, and
  *  undefined for the tile's own (the runs that ask). */
 function waitingList(waiting: readonly Run[]): string | null | undefined {
@@ -220,6 +222,17 @@ function routeOf(h: string): Where & AgentEditorLocation {
   if (m) { const github = githubReturnOf(m[1]); return { section: "settings", settings: "github", ...(github ? { github } : {}) }; }
   m = h.match(/^#\/settings(?:\/(keys|harness-keys|api-keys|tools|email|computers|workspace|webhook|slack|demo))?$/);
   if (m) return { section: "settings", settings: (m[1] ?? "keys") as SettingsPage };
+  // Missions and Projects: matched before #/mission (the home dashboard).
+  m = h.match(/^#\/missions\/([^/?]+)$/);
+  if (m) return { section: "missions", missionId: decodeURIComponent(m[1]) };
+  m = h.match(/^#\/missions(?:\?(.*))?$/);
+  if (m) {
+    const project = new URLSearchParams(m[1] ?? "").get("project");
+    return { section: "missions", ...(project ? { missionProject: project } : {}) };
+  }
+  m = h.match(/^#\/projects\/([^/?]+)$/);
+  if (m) return { section: "projects", projectId: decodeURIComponent(m[1]) };
+  if (h === "#/projects" || h === "#/projects/" || h.startsWith("#/projects?")) return { section: "projects" };
   // Mission Control is the first page: the bare address, and the old start page's, land there.
   if (h === "" || h === "#" || h === "#/" || h.startsWith("#/start") || h.startsWith("#/mission")) return { section: "mission" };
   if (!h.startsWith("#/runs?")) return { section: "runs" };
@@ -621,7 +634,7 @@ function ConsolePage({ v2, onSignedOut, demo = false }: ConsoleProps) {
   // since, here or elsewhere (a template's apply makes one with its triggers), is named at once, and again when an import
   // at setup ends while this page watches (`refreshed`). Only the newest read lands.
   useEffect(() => {
-    if (namesAsked.current && where.section !== "runs" && where.section !== "mission" && where.section !== "factory" && where.section !== "triggers" && namesAfter.current === refreshed) return;
+    if (namesAsked.current && where.section !== "runs" && where.section !== "mission" && where.section !== "missions" && where.section !== "projects" && where.section !== "factory" && where.section !== "triggers" && namesAfter.current === refreshed) return;
     namesAfter.current = refreshed;
     const n = ++namesAsked.current;
     setNamesRead(false);
@@ -664,7 +677,7 @@ function ConsolePage({ v2, onSignedOut, demo = false }: ConsoleProps) {
   // kept out of what a demo shows.
   const settingsShown: SettingsPage[] = demo ? ["demo"] : settingsOffered;
   const settingsPage: SettingsPage = demo ? "demo" : where.settings ?? "keys";
-  const nav = (s: Section) => go({ runs: "#/runs", agents: "#/agents", workflows: "#/workflows", playground: "#/playground", dojo: "#/dojo", mission: "#/", factory: "#/factory", triggers: "#/triggers", templates: "#/templates", suggestions: "#/suggestions", free: "#/free", wrapped: "#/wrapped", settings: `#/settings/${settingsShown[0] ?? "keys"}` }[s]);
+  const nav = (s: Section) => go({ runs: "#/runs", agents: "#/agents", workflows: "#/workflows", playground: "#/playground", dojo: "#/dojo", mission: "#/", missions: "#/missions", projects: "#/projects", factory: "#/factory", triggers: "#/triggers", templates: "#/templates", suggestions: "#/suggestions", free: "#/free", wrapped: "#/wrapped", settings: `#/settings/${settingsShown[0] ?? "keys"}` }[s]);
   // One click on a template makes its agent (once) on the first harness with a model, runs it, and opens the run.
   // Try it keeps its start's key until a start lands: a click after a lost answer is the same start, not a second run.
   const templateKeys = useRef(keeper()).current;
@@ -1078,6 +1091,12 @@ function ConsolePage({ v2, onSignedOut, demo = false }: ConsoleProps) {
                   </> : undefined} /> : undefined} />
             </div>
           </div>
+        : where.section === "missions"
+        ? where.missionId
+          ? <LiveRun key={where.missionId} v2={v2} runId={where.missionId} caps={caps} agentName={agentName} />
+          : <MissionsPage v2={v2} initialProject={where.missionProject} go={go} />
+        : where.section === "projects"
+        ? <ProjectsPage key={where.projectId ?? "list"} v2={v2} projectId={where.projectId} agentName={agentName} go={go} />
         : where.section === "wrapped"
         ? <WrappedPage v2={v2} year={where.year} go={go} />
         : where.section === "suggestions"

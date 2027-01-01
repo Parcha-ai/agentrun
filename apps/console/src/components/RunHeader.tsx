@@ -1,5 +1,5 @@
 import { cliRunOf, cliRunLabel } from "@/lib/cliLearning";
-import { Archive, ArchiveRestore, ArrowLeft, Ban, CircleDollarSign, Square } from "lucide-react";
+import { Archive, ArchiveRestore, ArrowLeft, Ban, CircleDollarSign, FolderKanban, Square } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { agentHash } from "@/components/AgentPage";
 import { LearningChips } from "@/components/LearningChips";
@@ -93,14 +93,18 @@ export function RunHeader({ run, agentName, embedded = false, actions = {}, cost
       {/* The breadcrumb is the page's top bar, so its edge is level with the one under the navigation's logo. Beside
           another page (`embedded`) that page's panel has the way back and names the run, so there is none here. */}
       {!embedded && <nav className={cn(pageToolbarClass, "caps min-w-0 gap-2 px-5 text-label text-muted-foreground md:px-8")} aria-label="Breadcrumb">
-        {/* Back where the person came from in the console (the runs list, the agent's page), else to the run's agent. */}
-        <button type="button" aria-label="Back" title="Back" onClick={() => goBack(agentHash(run.agent_id))} className="-m-1.5 shrink-0 p-1.5 hover:text-foreground">
+        {/* Back where the person came from in the console (the runs list, the agent's page), else to the run's agent or missions. */}
+        <button type="button" aria-label="Back" title="Back" onClick={() => goBack(run.mission ? "#/missions" : agentHash(run.agent_id))} className="-m-1.5 shrink-0 p-1.5 hover:text-foreground">
           <ArrowLeft className="size-3.5" aria-hidden />
         </button>
         {ledBy ? <>
           <a href={`#/runs/${encodeURIComponent(ledBy.run_id)}`} title={ledBy.title} className="-my-1 min-w-24 truncate py-1 hover:text-foreground hover:underline">Team: {ledBy.title}</a>
           <span aria-hidden>/</span>
           <span title={ledBy.name} className="min-w-12 truncate normal-case">{ledBy.name}</span>
+        </> : run.mission ? <>
+          <a href="#/missions" className="-my-1 truncate py-1 hover:text-foreground hover:underline">Missions</a>
+          <span aria-hidden>/</span>
+          <span className="truncate">{run.mission.title || `Run ${runLabel(run.run_id)}`}</span>
         </> : <>
           <a href={agentHash(run.agent_id)} className="-my-1 truncate py-1 hover:text-foreground hover:underline">{agentName}</a>
           <span aria-hidden>/</span>
@@ -137,6 +141,11 @@ export function RunHeader({ run, agentName, embedded = false, actions = {}, cost
             {tokensWords(run.cost) && <span className={fact} data-run-tokens title={TOKENS_TITLE}>{tokensWords(run.cost)}</span>}
             <LearningChips run={run} link />
             <ScheduleChip run={run} />
+            {run.project_id && (
+              <a href={`#/projects/${encodeURIComponent(run.project_id)}`} className="inline-flex max-w-full" title={`Project: ${run.project_id}`}>
+                <Chip className="max-w-full"><FolderKanban className="size-3 shrink-0" aria-hidden /><span className="truncate">Project: {run.project_id}</span></Chip>
+              </a>
+            )}
           </div>
           {team?.said && <p className={cn("mt-2 line-clamp-2 max-w-prose break-words text-lead max-sm:mt-0 max-sm:basis-full", team.asks && "max-sm:hidden")} title={team.said}>{team.said}</p>}
           {why && <p data-why className={cn("mt-2 line-clamp-3 break-words text-body max-sm:mt-0 max-sm:basis-full", view.tone === "error" ? "text-destructive-text" : view.tone === "warning" ? "text-warning-text" : "text-muted-foreground")} title={why}>{why}</p>}

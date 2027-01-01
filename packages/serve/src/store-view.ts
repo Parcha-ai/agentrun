@@ -1632,6 +1632,8 @@ async function viewOfRun(store: Store, runId: string, deps: ViewDeps, run: Store
     trigger: launch?.trigger ? { id: launch.trigger.id, firing_key: launch.trigger.firing_key } : null,
     // The caller's labels, as given at the start ({} when none): its own strings, never cut.
     labels: runRow.labels,
+    ...(launch?.project ? { project_id: launch.project.id } : {}),
+    ...(launch?.mission ? { mission: launch.mission } : {}),
     // Its tool quotas, as its start gave them, each with how many covered calls have run (toolQuotasRead); absent for none.
     ...(launch?.toolQuotas?.length ? { tool_quotas: await toolQuotasRead(store, runId, launch, runRow.revisionId) } : {}),
     // Its own denies, as its start gave them (RunCreate tool_settings); absent for none.
@@ -1732,6 +1734,8 @@ export function summaryOfView(view: Record<string, unknown>): Record<string, unk
     ...(effort ? { effort } : {}),
     ...(view.idle_paused ? { idle_paused: true } : {}),
     created_at, ended_at, error, review, pending: listedPending(pending as Pending), cost, stopped_for, budget_refused_calls, archived_at, imported_from, trigger, labels,
+    ...(typeof view.project_id === "string" ? { project_id: view.project_id } : {}),
+    ...(view.mission ? { mission: view.mission } : {}),
     learning: learning ? shortOf(learning as Parameters<typeof shortOf>[0]) : null,
     // Read off the run's record, so a list carries it with no read of the run's journal.
     path: view.path, workflow: view.workflow,

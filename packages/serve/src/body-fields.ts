@@ -8,7 +8,7 @@
 export const HANDED_SECRET_FIELDS = ["model_key", "keys", "mcp_auth", "onepassword_token"] as const;
 
 /** A run's start (server.ts runBodyIssues). An inline run takes neither a pinned revision nor pane MCP grants. */
-export const RUN_FIELDS = ["input", "host_scope", "turn_rates", "operator_system", "revision", "file_ids", "effort", "max_cost_usd", "host_cap", "limits", "quote_id", "learning", "archil_disk", "computer", "files_from_run", "repo", "workflow_first", "hold", "hold_minutes", "pane", "pane_name", "mcp_grants", "labels", "run_id", "tool_quotas", "tool_settings", "raises", "on_model_key_spent", "cap_pricing", "ceiling_usd", "media_program", "github", "egress", "subagents", "model_access"] as const;
+export const RUN_FIELDS = ["input", "host_scope", "turn_rates", "operator_system", "revision", "file_ids", "effort", "max_cost_usd", "host_cap", "limits", "quote_id", "learning", "archil_disk", "computer", "files_from_run", "repo", "project_id", "workflow_first", "hold", "hold_minutes", "pane", "pane_name", "mcp_grants", "labels", "run_id", "tool_quotas", "tool_settings", "raises", "on_model_key_spent", "cap_pricing", "ceiling_usd", "media_program", "github", "egress", "subagents", "model_access"] as const;
 
 /** What an earlier version took on a start and a message: read over and never refused, for a host that still sends it or
  *  repeats a request that had it. */
@@ -128,6 +128,8 @@ export const BODY_FIELDS = {
   // A backend's script and a call's answer (remote-script.ts).
   startScript: ["code", "language", "ms", "binding", "calls"],
   answerScript: ["n", "ok", "value", "message", "images"],
+  createProject: ["name", "slug", "description"],
+  createMission: ["goal", "title", "project_id", "agent_id", "effort", "max_cost_usd", "file_ids", "labels"],
 } as const satisfies Record<string, readonly string[]>;
 
 /** The routes with a closed JSON body whose handler takes its fields by no one list here, each with the reader its

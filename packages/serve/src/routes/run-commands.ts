@@ -552,5 +552,5 @@ export function runCommandRoutes<Handed extends Parameters<typeof handedSecretVa
     return empty(res);
   }
 
-  return { stop, stopAtComputer, pauseOrResume, archive, deleteRun, cancelRun, sendMessage, answerApproval };
+  return { stop, stopRun, stopAtComputer, pauseOrResume, archive, deleteRun, cancelRun, sendMessage, answerApproval };
 }

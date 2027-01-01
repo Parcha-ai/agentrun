@@ -65,7 +65,7 @@ import { heldAccess } from "./runner/login-egress.js";
 import { type Place, resolvePlace } from "./place.js";
 import { githubTargetOf } from "./github.js";
 import { type RepoBinding, repoOf } from "./run-repo.js";
-import { type LaunchDisk, hostScopeOf, launchBody, mediaLaunch, readLaunchBody, RUN_TITLE_CHARS, sourceProjectOf, type RunLaunch, type StartCheck } from "./run-launch.js";
+import { type LaunchDisk, hostScopeOf, launchBody, mediaLaunch, type MissionLaunch, type ProjectLaunch, readLaunchBody, RUN_TITLE_CHARS, sourceProjectOf, type RunLaunch, type StartCheck } from "./run-launch.js";
 import { learningDiskOf } from "./learn/learning-of.js";
 import { type LearningLoop, RUN_LEARNING_NEEDS_CAP, runLearningSettingsOf, triggerLearningIssue, workflowLearningIssue } from "./learning-setting.js";
 import { noteRunLearning } from "./agent-run-learning.js";
@@ -1125,6 +1125,8 @@ export interface StartDeps {
    *  (run-repo.ts bindingOf), read when a person's start names or defaults a repository. Absent: the agent is bound to
    *  none. */
   boundRepos?(agentId: string, own?: string): Promise<RepoBinding>;
+  /** Named local project lookup for `project_id` on run start; undefined when absent. */
+  projectOf?(projectId: string): Promise<ProjectLaunch | undefined>;
   /** The host's secrets as they are shown now (learning-run.ts shown), for cutting the corrections a run is given. */
   shown?(): Shown;
 }
@@ -1178,6 +1180,10 @@ export interface StartOptions {
    *  has open egress (RunCreate `egress`), as only it can open one. Absent: any other caller, and every start of the
    *  server's own. */
   readonly serverToken?: true;
+  /** The named local project this run works in, resolved ahead of launch (missions or worker inheritance). */
+  readonly project?: ProjectLaunch;
+  /** Mission metadata attached to a native team-lead run started through /v2/missions. */
+  readonly mission?: MissionLaunch;
   /** Why the start's request may start no run any more, or undefined: read while the run's files are copied and before
    *  its run is written, since the copy can take a minute (copyingWith). */
   readonly still?: () => ApiError | undefined;
@@ -1503,7 +1509,7 @@ async function liveOfCli(store: Store, runId: string, cli: string): Promise<Star
   return { ...live, existing: true };
 }
 
-export async function startRun(store: Store, deps: StartDeps, entry: AgentEntry, body: Json, { trigger, origin, from, title, sealed, keys, firing, ownModelKey, learningNeedsCap, fetchGroup, browserSends, person, serverToken, still, labels: own, ownRepo, oneFileSystem }: StartOptions = {}): Promise<StartedRun> {
+export async function startRun(store: Store, deps: StartDeps, entry: AgentEntry, body: Json, { trigger, origin, from, title, sealed, keys, firing, ownModelKey, learningNeedsCap, fetchGroup, browserSends, person, serverToken, still, labels: own, ownRepo, oneFileSystem, project, mission }: StartOptions = {}): Promise<StartedRun> {
   if (sourceSyncOf(entry.revision?.body)) {
     // Re-delivery of a firing that already admitted a run is not a new start and needs no new project preparation.
     if (origin) {
@@ -1541,7 +1547,7 @@ export async function startRun(store: Store, deps: StartDeps, entry: AgentEntry,
       return joined;
     }
   }
-  const { launch: prepared, revision } = await prepareLaunch(deps, entry, body, { ...(trigger ? { trigger } : {}), ...(from ? { from } : {}), ...(title !== undefined ? { title } : {}), ...(keys ? { keys } : {}), ...(ownModelKey ? { ownModelKey } : {}), ...(learningNeedsCap ? { learningNeedsCap } : {}), ...(ownRepo ? { ownRepo } : {}), ...(oneFileSystem !== undefined ? { oneFileSystem } : {}) });
+  const { launch: prepared, revision } = await prepareLaunch(deps, entry, body, { ...(trigger ? { trigger } : {}), ...(from ? { from } : {}), ...(title !== undefined ? { title } : {}), ...(keys ? { keys } : {}), ...(ownModelKey ? { ownModelKey } : {}), ...(learningNeedsCap ? { learningNeedsCap } : {}), ...(ownRepo ? { ownRepo } : {}), ...(oneFileSystem !== undefined ? { oneFileSystem } : {}), ...(project ? { project } : {}), ...(mission ? { mission } : {}) });
   const launch: RunLaunch = { ...prepared, ...(browserSends ? { browserSends } : {}), ...(ownRepo && prepared.deviceAnswers ? await asLeadIs(store, own?.[STARTED_BY], prepared) : {}), ...dayAtStart(prepared, revision.kind, person) };
   const target = keyTargetOf(launch, revision);
   keyedOrRefused(deps, target, sealed);
@@ -1565,7 +1571,9 @@ export async function startRun(store: Store, deps: StartDeps, entry: AgentEntry,
   // the agent's one folder.
   const paneMax = paneMaxOf(deps.planeEnv());
   try {
-    const labels = own ? { ...labelsOf(body.labels), ...own } : labelsOf(body.labels);
+    const projectLabels = launch.project ? { project_id: launch.project.id } : undefined;
+    const baseLabels = labelsOf(body.labels);
+    const labels = own || projectLabels ? { ...baseLabels, ...projectLabels, ...own } : baseLabels;
     return await withHeldFiles(store, copyingWith(deps, reserved, still), runId, entry.agent.id, revision, launch, async (launch) => store.runs.create({ id: runId, agentId: entry.agent.id, revisionId: revision.id, expectedCurrent: entry.agent.currentRevision, ...(origin ? { origin } : {}), ...(labels ? { labels } : {}), ...(firing ? { firing } : {}), ...(launch.pane ? { pane: { ...(launch.paneName ? { name: launch.paneName } : {}), max: paneMax } } : {}), ...(fetchGroup !== undefined ? { fetchGroup } : {}) }, await launchRowFor(deps, runId, launch, sealed ? { sealed: sealed(runId, launch, target) } : {})));
   } catch (error) {
     // A used origin key never makes a second run: the store refuses it (StoreConstraint) and writes nothing, so an
@@ -1826,7 +1834,8 @@ async function startInlineOnce(store: Pick<Store, "runs" | "runOfOrigin" | "agen
   const runId = (deps.newRunId ?? uuidv7)();
   const reserved = deps.callerRunId ? await reserveRunId(store, runId, entry.agent.id, origin) : undefined;
   if (reserved && "row" in reserved) return reserved.row;
-  const labels = labelsOf(body.labels);
+  const baseLabels = labelsOf(body.labels);
+  const labels = launch.project ? { ...baseLabels, project_id: launch.project.id } : baseLabels;
   try {
     return await withHeldFiles(store, copyingWith(deps, reserved, still), runId, entry.agent.id, revision, launch, async (launch) => store.runs.createInline({
       agent: { id: entry.agent.id, name: inline.name, description: inline.description, ref, ...(agentWorkspace !== undefined ? { workspace: agentWorkspace } : {}) },
@@ -1871,7 +1880,7 @@ const leadsOtherThanUsual = (revision: Revision, { open, starts }: TeamBounds): 
  *  caller INSERTs the run with it (startRun; an inline agent's run, which writes its agent and revision in the same
  *  transaction). `revision`: the revision the run starts on, given (an inline agent's, not yet stored), in place of the
  *  one the body pins or the agent's current (deps.pinnedOf). */
-export async function prepareLaunch(deps: StartDeps, entry: AgentEntry, body: Json, { trigger, from, title: given, revision: onRevision, keys, ownModelKey, learningNeedsCap, ownRepo, oneFileSystem, agentless: internal }: Omit<StartOptions, "origin"> & { readonly revision?: Revision } = {}): Promise<{ launch: RunLaunch; revision: Revision }> {
+export async function prepareLaunch(deps: StartDeps, entry: AgentEntry, body: Json, { trigger, from, title: given, revision: onRevision, keys, ownModelKey, learningNeedsCap, ownRepo, oneFileSystem, agentless: internal, project: givenProject, mission }: Omit<StartOptions, "origin"> & { readonly revision?: Revision } = {}): Promise<{ launch: RunLaunch; revision: Revision }> {
   const pinnedOf = onRevision ? async () => ({ revision: onRevision, version: entry.version }) : () => deps.pinnedOf(entry, body);
   const issues = deps.runBodyIssues(body);
   if (issues.length) {
@@ -1919,6 +1928,9 @@ export async function prepareLaunch(deps: StartDeps, entry: AgentEntry, body: Js
   // Nor its own denies: they would be kept by nothing.
   if (native && runToolSettingsOf(body.tool_settings) !== undefined) throw invalid([{ field: "tool_settings", reason: "not_allowed", message: "A native job's tool calls are made by its source, which this server's gate does not hold, so it takes no tool_settings.", fix: "Remove tool_settings." }]);
   if (fileIds.length) await deps.readyFiles(fileIds);
+  const projectId = givenProject?.id ?? (typeof body.project_id === "string" ? body.project_id : undefined);
+  const resolvedProject = givenProject ?? (projectId !== undefined ? await deps.projectOf?.(projectId) : undefined);
+  if (projectId !== undefined && !resolvedProject) throw new ApiError("not_found", `no project ${projectId}`);
   const rbody = revision.body as StartBody;
   const input = body.input as Json;
   const wrong = inlineMedia
@@ -2225,6 +2237,8 @@ export async function prepareLaunch(deps: StartDeps, entry: AgentEntry, body: Js
     ...runToolsGiven,
     ...(pane ? { pane } : {}),
     ...(pane && typeof body.pane_name === "string" ? { paneName: body.pane_name } : {}),
+    ...(resolvedProject ? { project: resolvedProject } : {}),
+    ...(mission ? { mission } : {}),
   };
   // By the rules its claim holds it to, over what its run will be: its agent's own repository and default tools too.
   if (existing) refuseForExisting(runRevision(revision, launch), launch, body);
