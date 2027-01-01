@@ -8,11 +8,12 @@
 // sandbox is a loopback stand-in for Docker's (the kind registry is workspace-kinds-fixture.mjs), and the model a script. The store is
 // the test run's (store-target.mjs).
 import assert from "node:assert/strict";
-import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
-import { readBackOf } from "@parcha/agentrun-computer";
+import { archilSync, readBackOf, syncingClient } from "@parcha/agentrun-computer";
+import { backgroundWatched } from "@parcha/agentrun-kernel/kernel";
 import { archilControlFetch } from "./archil-control-fake.mjs";
 import { closeOpenSessions, scriptedOrigin } from "./conformance-pi-adapter.mjs";
 import { FakeArchilDisk } from "./fixtures/archil-fake.mjs";
@@ -29,8 +30,10 @@ const { ARCHIL_API_KEY_ROW, claimComputer } = await import("../dist/workspace/in
 const { putSealedKey } = await import("../dist/server-keys.js");
 const { saveArchilSettings, storeAgentDisk } = await import("../dist/archil-settings.js");
 const { sealColumn, sealedAt } = await import("../dist/store/seal.js");
+const { viewOverStore } = await import("../dist/store-view.js");
+const { RECONNECT } = await import("../dist/workspace/computer-reconnect.js");
 const { runTimeline } = await import("../dist/store-reads/journal.js");
-const { journalRecords } = await import("../dist/runner/journal-reader.js");
+const { journalEntries, journalRecords } = await import("../dist/runner/journal-reader.js");
 const { BACKGROUND_CONTEXT: ctx } = await import("@earendil-works/chord/context");
 
 const RUN = "run-1";
@@ -72,7 +75,7 @@ const until = async (done, what, ms = 60_000) => {
 /** Docker's stand-in: each claim's sandbox made over the run's folder it binds, and deleted at its release; it lists only
  *  the sandboxes it holds now, so a claim after a release finds none to let go of. `beforeRelease` is awaited at each
  *  release before the sandbox goes: a test holds a release with it. */
-function sandboxes() {
+function sandboxes(mount) {
   const held = new Map();
   const made = [];
   const docker = { held, made, beforeRelease: async () => {}, roots: new Map() };
@@ -93,9 +96,9 @@ function sandboxes() {
       const tmp = new Map();
       // A synced folder's sandbox has a folder of its own, which the runner fills and reads; a bound one's is the run's.
       const synced = spec.mount.kind === "sync";
-      const root = synced ? mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "replaced-box-")) : spec.mount.path;
+      const root = mount || synced ? mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "replaced-box-")) : spec.mount.path;
       docker.roots.set(ref.id, root);
-      const computer = fakeComputer(root, synced ? { readBack: { kind: "sync", epoch: Number(spec.labels["agentrun.epoch"]) } } : {});
+      const computer = fakeComputer(root, mount || synced ? { readBack: readBackOf(spec.mount, Number(spec.labels["agentrun.epoch"])) } : {});
       let argv = [];
       computer.overrides["process.start"] = (params) => ((argv = params.argv), { id: "p1", pid: 42 });
       computer.overrides["process.read"] = ({ stream, offset }) => {
@@ -103,18 +106,30 @@ function sandboxes() {
         const text = stream === "stdout" && offset === 0 && file && tmp.has(file) ? tmp.get(file) : "";
         return { data: Buffer.from(text).toString("base64"), nextOffset: offset + Buffer.byteLength(text), dropped: 0, exited: true };
       };
+      if (mount) mount.start(computer, ref.id, root);
       held.set(ref.id, { ref, labels: spec.labels, computer, tmp });
       return { ok: true, value: ref };
     },
-    async connect(ref) {
-      return { ok: true, value: { client: { call: (...call) => held.get(ref.id).computer.client.call(...call), close() {} }, hello: { version: "0", os: "linux", kind: "linux", arch: "amd64", groups: ["exec", "files", "processes"] }, close: async () => {} } };
+    async connect(ref, context) {
+      const client = { call: (...call) => held.get(ref.id).computer.client.call(...call), close() {} };
+      const connection = { client, hello: { version: "0", os: "linux", kind: "linux", arch: "amd64", groups: ["exec", "files", "processes"] }, close: async () => {} };
+      if (mount) {
+        let watch;
+        connection.watchMount = listen => { watch = listen; };
+        connection.client = syncingClient(client, archilSync(client, context?.onSaveFailed, look => watch?.(look)));
+      }
+      return { ok: true, value: connection };
     },
     async attach(ref) {
       const read = await held.get(ref.id).computer.readBack();
       return { ok: true, value: { ...ref, spec: { image: "i", user: "1000:1000", network: "none", ...(read.ok ? { mount: read.value } : {}) } } };
     },
-    async release(ref) {
+    async release(ref, how, context) {
       await docker.beforeRelease(ref);
+      const blocked = mount?.release?.(ref.id, context);
+      if (blocked) return blocked;
+      if (mount?.blockDelete) return { ok: false, error: { code: "vendor", message: "delete failed" } };
+      mount?.events.push("delete " + ref.id);
       held.delete(ref.id);
       return { ok: true, value: undefined };
     },
@@ -123,7 +138,7 @@ function sandboxes() {
 }
 
 /** `synced`: the run's folder is on a (fake) Archil disk and copied into each sandbox, in place of Docker's bind. */
-async function opened(t, body = {}, { synced = false } = {}) {
+async function opened(t, body = {}, { synced = false, mount } = {}) {
   const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "runner-replaced-sandbox-"));
   // The keep's end is stamped and judged on the store's clock, so the test moves the stores' clock and the runner's together.
   const clock = { offset: 0 };
@@ -139,27 +154,33 @@ async function opened(t, body = {}, { synced = false } = {}) {
     for (const store of stores.reverse()) await store.close().catch(() => {});
     if (schema) await dropSchema(schema);
     rmSync(dir, { recursive: true, force: true });
-    if (synced) for (const root of docker.roots.values()) rmSync(root, { recursive: true, force: true });
+    if (synced || mount) for (const root of docker.roots.values()) rmSync(root, { recursive: true, force: true });
   });
-  await server.agents.create({ id: "agent-1", name: "Box" }, { id: "rev-1", kind: "agentic", body: { instructions: "Work.", computer: { kind: "sandbox", provider: synced ? "daytona" : "docker" }, ...body } });
+  const provider = mount ? "e2b" : synced ? "daytona" : "docker";
+  await server.agents.create({ id: "agent-1", name: "Box" }, { id: "rev-1", kind: "agentic", body: { instructions: "Work.", computer: { kind: "sandbox", provider }, ...body } });
   const launch = { input: { content: "Work." }, title: "t", place: { mode: "runner" }, harness: "pi", model: { provider: "anthropic", modelId: "claude-sonnet-5.5" } };
   await server.runs.create({ id: RUN, agentId: "agent-1", revisionId: "rev-1" }, { body: launch });
   // Someone can answer an ask (server-approvers.ts APPROVERS_KEY), so a tool's ask parks.
   await server.settings.put("approvers", { approvers: true });
   await server.flush?.();
-  const docker = sandboxes();
+  const docker = sandboxes(mount);
   let onDisk = {};
-  if (synced) {
+  if (synced || mount) {
     const settings = { diskId: "dsk-0000000000000005", region: "aws-us-east-1", s3Url: "https://s3.green.us-east-1.aws.prod.archil.com" };
-    await putSealedKey(server, SEAL_KEY, "DAYTONA_API_KEY", "fake-test-key");
+    await putSealedKey(server, SEAL_KEY, `${provider.toUpperCase()}_API_KEY`, "fake-test-key");
     await saveArchilSettings(server, settings);
     await storeAgentDisk(server, "agent-1", { diskId: settings.diskId });
     await server.sealedKeys.put(ARCHIL_API_KEY_ROW, sealColumn(SEAL_KEY, sealedAt.sealedKey(ARCHIL_API_KEY_ROW), "fake-test-key"));
     const disk = Object.assign(new FakeArchilDisk(), { id: settings.diskId });
+    if (mount) mount.disk(disk);
     const control = archilControlFetch();
     onDisk = { makeArchilDisk: () => disk, mountControl: { baseUrl: control.baseUrl, fetch: control.fetch } };
   }
-  const computerDeps = { kinds: KINDS, providers: { [synced ? "daytona" : "docker"]: () => docker.provider }, spec: () => ({ image: "agentrun/computer:test", lifetimeMs: 60_000, network: "none" }), check: { readBackOf }, now };
+  const computerDeps = {
+    kinds: KINDS, providers: { [provider]: () => docker.provider },
+    spec: () => ({ image: "agentrun/computer:test", lifetimeMs: 60_000, network: "none" }), check: { readBackOf }, now,
+    ...(mount ? { now: () => mount.now, reconnect: { ...RECONNECT, pingMs: 500, stays: { answerMs: 500, pausesMs: [1], longMs: 60_000 } } } : {}),
+  };
   /** A runner named `name` on its own store connection, its model `fetch`. `data`: its own data directory (another
    *  machine's), in place of the one the runners share. */
   const start = async (name, fetch, data = dir) => {
@@ -168,7 +189,12 @@ async function opened(t, body = {}, { synced = false } = {}) {
     const route = { model: "claude-sonnet-5.5", provider: { api: "anthropic-messages", origin: "https://route.invalid", credential: () => "not-a-secret" }, fetch };
     const deps = { ...onDisk, env: {}, data, journal: (claim) => store.journal(claim), store, sealKey: SEAL_KEY, routeOf: async () => route, computerForClaim: claimComputer, computerDeps };
     const onEvent = (event) => event.type === "released" && ends.push(event.end);
-    const runner = startRunner({ store, name, ...TIMING, onEvent, createLoop: createAdapterLoop((claim, run) => adapterRunSpecFromLaunch(launch, run, deps, claim)) });
+    const createLoop = createAdapterLoop(async (claim, run) => {
+      const spec = await adapterRunSpecFromLaunch(launch, run, deps, claim);
+      if (mount) mount.hands = spec.hands;
+      return spec;
+    });
+    const runner = startRunner({ store, name, ...TIMING, onEvent, createLoop });
     runners.push(runner);
     return runner;
   };
@@ -446,4 +472,219 @@ test("a run taken up by a runner on another machine, which doesn't have its fold
   assert.deepEqual(readyRows(said), [READY, NEW]);
   assert.deepEqual(await readySteps(run), ["computer_ready", "computer_replaced"]);
   assert.deepEqual(serverRows(said), [rowOf("unknown")]);
+});
+
+// Each box starts from the last successful save. A refused save may follow a failed write
+// or a successful one. Only the runner's own file API can see the disk independently.
+async function mountedRun(t, steps, options = {}) {
+  const requests = [];
+  const mount = {
+    now: Date.now(), events: [], looks: [], saved: undefined, diskReads: [], ...options,
+    disk(disk) {
+      const list = disk.listPage.bind(disk);
+      disk.listPage = async (prefix, ...args) => {
+        if (mount.failing && prefix.endsWith("/work/")) {
+          mount.diskReads.push(prefix);
+          if (mount.away) return new Promise(() => {});
+        }
+        return list(prefix, ...args);
+      };
+    },
+    start(box, id, root) {
+      mount.events.push("start " + id);
+      if (mount.saved) writeFileSync(join(root, "notes.md"), mount.saved);
+      mount.failing = false;
+      const call = box.client.call.bind(box.client);
+      box.client.call = async (method, params, opts) => {
+        if (method === "mount.sync") {
+          const file = join(root, "notes.md");
+          if (!mount.failing && existsSync(file)) mount.saved = readFileSync(file, "utf8");
+          const later = join(root, "later");
+          if (!mount.failing && existsSync(later)) mount.later = readFileSync(later, "utf8");
+          return { ok: true, value: { exitCode: mount.failing ? 1 : 0 } };
+        }
+        if (method === "files.read" && params.path === "/proc/self/mounts") {
+          mount.looks.push(mount.now);
+          if (mount.silent) return new Promise(() => {});
+          if (mount.running) mount.watched = backgroundWatched(mount.hands);
+          const table = "rootfs / rootfs rw 0 0\n" + (mount.absent ? "" : "disk:/work /workspace fuse.archil rw 0 0\n");
+          return { ok: true, value: { data: Buffer.from(table).toString("base64"), eof: true } };
+        }
+        if (mount.failing && !mount.busy && (method === "files.write" || (method === "files.stat" && params.path === "/workspace"))) {
+          return { ok: false, error: { code: "invalid", message: "transport endpoint is not connected" } };
+        }
+        if (mount.busy && method === "files.move" && params.to === "/workspace/later") mount.failing = true;
+        if (method === "process.start") {
+          mount.running = id;
+          mount.argv = params.argv;
+          return { ok: true, value: { id: "1", pid: 42 } };
+        }
+        if (mount.running === id && method === "process.list") return { ok: true, value: { processes: [{ id: "1", pid: 42, argv: mount.argv, running: true, startedAt: mount.now }], truncated: false, next: 0 } };
+        return call(method, params, opts);
+      };
+    },
+  };
+  const run = await opened(t, { tools: [...TOOLS.tools, "bash_background", "ask_person"] }, { mount });
+  const script = steps.map(step => step.fail ? { call: "write", args: { path: "later", content: "later" } } : step);
+  const origin = scriptedOrigin(script, requests);
+  const runner = await run.start("runner-a", (...args) => {
+    const step = steps[requests.length];
+    if (step?.say) mount.atAnswer = mount.events.at(-1);
+    if (step && !step.say) {
+      mount.now += step.after ?? 15000;
+      if (!mount.busy || !step.fail) mount.failing = !!step.fail;
+    }
+    return origin(...args);
+  });
+  if (options.park) {
+    await run.settled(["parked"]);
+    await sendCommand(run.server, RUN, { kind: "steer", body: { text: "Carry on." } });
+  }
+  const row = await run.settled(["ended", "failed"]);
+  const view = await viewOverStore(run.server, RUN, { origin: "https://run.test", serverSecrets: () => [] });
+  return { ...run, row, view, mount, requests, runner, script };
+}
+
+const FAIL = { fail: true };
+const DONE = { say: "done" };
+const missingFiles = /since .*last saved may be missing/;
+
+for (const absent of [true, false]) test(`a live sandbox loses its folder (${absent ? "unmounted" : "disconnected"}), then another takes the next call`, async t => {
+  const run = await mountedRun(t, [WRITE, FAIL, { ...FAIL, after: 14999 }, { ...FAIL, after: 1 }, READ, DONE], { absent });
+  assert.deepEqual(run.mount.events, ["start c1", "delete c1", "start c2", "delete c2"]);
+  assert.equal(run.mount.looks.length, 2);
+  assert.equal(run.mount.looks[1] - run.mount.looks[0], 15000);
+  assert.equal(run.mount.diskReads.length, 1);
+  assert.match(answersOf(run.requests), missingFiles);
+  assert.match(answersOf(run.requests), /written before the change/);
+  const timeline = await run.summaries();
+  assert.ok(timeline.some(row => row?.includes("Its computer was lost") && row.includes("c2")));
+  assert.ok(timeline.some(row => missingFiles.test(row)));
+  assert.equal(run.view.folder_sync_failed.reason, "computer_gone");
+  assert.equal(run.mount.atAnswer, "start c2");
+  assert.match(run.view.folder_sync_failed.message, missingFiles);
+  assert.equal(run.row.state, "ended");
+  await run.runner.close();
+  await run.server.runs.reopen(RUN, { kind: "steer", body: { text: "Go on." } });
+  const after = [];
+  await run.start("runner-b", scriptedOrigin([...run.script, READ, DONE], after));
+  await until(async () => after.length >= 2 && await run.isSettled(["ended"]), "the next message finishes");
+  assert.match(answersOf(after), /written before the change/);
+});
+
+for (const count of [1, 5]) test(`a readable mount keeps its files for a later save after ${count} refused writes`, async t => {
+  const run = await mountedRun(t, [WRITE, ...Array(count).fill(FAIL), READ, DONE], { busy: true });
+  assert.equal(run.mount.looks.length, count);
+  assert.deepEqual(run.docker.made, ["c1"]);
+  assert.equal(run.view.folder_sync_failed, undefined);
+  assert.equal(run.mount.later, "later", "a later successful sync saved the file");
+  assert.equal(run.mount.diskReads.length, 0);
+});
+
+for (const condition of ["silent", "away", "gone"]) test(`a refused last save with no further tool call (${condition})`, async t => {
+  const run = await mountedRun(t, [WRITE, FAIL, FAIL, ...(condition === "gone" ? [] : [FAIL]), DONE], { [condition]: true });
+  assert.deepEqual(run.docker.made, ["c1"]);
+  assert.equal(run.mount.looks.length, condition === "gone" ? 2 : 3);
+  assert.equal(run.mount.diskReads.length, condition === "silent" ? 0 : condition === "away" ? 2 : 1);
+  assert.equal(run.row.state, "ended");
+  assert.equal(run.view.result.final_answer, "done");
+  assert.match(run.view.folder_sync_failed.message, condition === "gone" ? missingFiles : /final sync failed/);
+});
+
+test("a successful save between disconnected reads clears the first observation", async t => {
+  const run = await mountedRun(t, [WRITE, FAIL, WRITE, FAIL, READ, DONE]);
+  assert.equal(run.mount.looks.length, 2);
+  assert.deepEqual(run.mount.diskReads, []);
+  assert.deepEqual(run.docker.made, ["c1"]);
+  assert.equal(run.view.folder_sync_failed, undefined);
+});
+
+test("a failed delete never puts two computers on the mounted folder", async t => {
+  const run = await mountedRun(t, [WRITE, FAIL, FAIL, READ, DONE], { blockDelete: true });
+  assert.deepEqual(run.docker.made, ["c1"]);
+  assert.match(answersOf(run.requests), /has not ended yet/);
+});
+
+test("repeated mount loss spends the same two replacements", async t => {
+  const run = await mountedRun(t, [WRITE, FAIL, FAIL, READ, FAIL, FAIL, READ, FAIL, FAIL, DONE]);
+  assert.deepEqual(run.docker.made, ["c1", "c2", "c3"]);
+  assert.equal(run.view.error.code, "computer_unavailable");
+  assert.match(run.view.error.message, /sandbox was lost 3 times.*at most 2/);
+});
+
+test("the background command ends with the sandbox whose mount disappeared", { timeout: 20000 }, async t => {
+  const run = await mountedRun(t, [{ call: "bash_background", args: { command: "sleep 60" } }, FAIL, FAIL, DONE]);
+  assert.equal(run.mount.watched, true);
+  assert.match(JSON.stringify(run.requests.flatMap(request => request.messages)), /Background process 1 ended: its computer was lost\./);
+  assert.equal(backgroundWatched(run.mount.hands, Date.now() + 30_000), false);
+  assert.equal(run.row.state, "ended");
+});
+
+test("a sandbox given up for a lost mount never holds the next call or message for a save", { timeout: 60_000 }, async t => {
+  for (const next of ["tool", "message at a park", "message after the turn"]) {
+    const park = next === "message at a park";
+    const after = next === "message after the turn";
+    const releases = [];
+    const steps = [WRITE, FAIL, FAIL, ...(park ? [{ call: "ask_person", args: { question: "Continue?" } }] : []), ...(after ? [] : [READ]), DONE];
+    // The release reports a missed save before the end hook for a replacement,
+    // after it for a park or end. A failed delete must carry the decision to
+    // the next claim, which still has to confirm deletion before starting c2.
+    const run = await mountedRun(t, steps, {
+      park,
+      release(id, context) {
+        if (id !== "c1") {
+          assert.equal(context.mountLost, undefined);
+          context.onSaved();
+          return;
+        }
+        releases.push(context.mountLost);
+        if (!context.mountLost) {
+          context.onUnsaved({ code: "refused", left: true });
+          return { ok: false, error: { code: "refused", left: true, message: "still waiting for a save" } };
+        }
+        context.onUnsaved({ code: "gone", left: false });
+        if (next !== "tool" && releases.length === 1) return { ok: false, error: { code: "vendor", message: "delete failed" } };
+      },
+    });
+    assert.equal(run.row.state, "ended", next);
+    assert.equal(run.view.result.final_answer, "done", next);
+    if (after) {
+      await run.runner.close();
+      await run.server.runs.reopen(RUN, { kind: "steer", body: { text: "Once more." } });
+      await run.start("runner-b", scriptedOrigin([...run.script, READ, DONE], run.requests));
+      await until(async () => run.requests.length > steps.length && await run.isSettled(["ended"]), next);
+    }
+    assert.deepEqual(releases, next === "tool" ? [true] : [true, true], next);
+    assert.deepEqual(run.mount.events, ["start c1", "delete c1", "start c2", "delete c2"], next);
+    assert.match(answersOf(run.requests), /written before the change/, next);
+    const { server } = run;
+    assert.equal(await server.settings.get("older_computer_wait:" + RUN), undefined, next);
+    const notes = async () => (await journalEntries(server.readJournal(RUN), ctx)).filter(e => e.kind.startsWith("agentrun.folder_sync_"));
+    assert.deepEqual(await server.settings.all({ prefix: "standing_computer:" + RUN + ":" }), [], next);
+    const losses = (await notes()).filter(e => e.data.computer === "c1");
+    assert.equal(losses.at(-1)?.data.code, "mount_lost", next);
+    if (next === "tool") assert.equal(losses[0].data.code, "gone", "the release reported its own loss first");
+    const warning = async () => {
+      const view = await viewOverStore(server, RUN, { origin: "https://run.test", serverSecrets: () => [] });
+      assert.equal(view.folder_sync_failed?.reason, "computer_gone", next);
+      assert.match(view.folder_sync_failed.message, missingFiles, next);
+      assert.equal(view.folder_sync_failed.at, new Date(losses.at(-1).data.at).toISOString(), next);
+      assert.ok((await notes()).some(e => e.data.computer === "c1" && e.data.words === view.folder_sync_failed.message), next);
+    };
+    await warning();
+    // The replacement's own release can report a failure, then save on a retry.
+    const claim = { runId: RUN, epoch: (await server.runs.get(RUN)).epoch - 1 };
+    const saved = { computer: "c2", at: Date.now(), words: "Saved." };
+    assert.equal(await server.runs.releaseNote(claim, { ...saved, words: "Save failed.", code: "refused", provider: "e2b", timed_out: false, deadline_ms: 0 }, false), true);
+    assert.equal((await notes()).at(-1).data.computer, "c2");
+    if (park || after) {
+      const view = await viewOverStore(server, RUN, { origin: "https://run.test", serverSecrets: () => [] });
+      assert.deepEqual(view.folder_sync_failed, { reason: "failed", message: "Save failed.", at: new Date(saved.at).toISOString() });
+      assert.deepEqual((await notes()).filter(e => e.data.computer === "c1"), losses, "the earlier loss still stands");
+    } else await warning();
+    assert.equal(await server.runs.releaseNote(claim, saved, false), true);
+    assert.equal((await notes()).at(-1).kind, "agentrun.folder_sync_landed");
+    await warning();
+    t.diagnostic(next + " continued on c2 after confirmed deletion of c1. The warning still names c1.");
+  }
 });

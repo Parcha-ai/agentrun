@@ -16,8 +16,8 @@ import { WORK } from "./drift.js";
 import { bounded, untilAborted } from "./hosted/process.js";
 import { EPOCH_LABEL, epochOf, RUN_LABEL, runProblem } from "./labels.js";
 import { type MountReadBack, type MountSpec, readBackOf, type SharedDisk, checkMount, WORKSPACE } from "./mount.js";
-import type { ComputerClient, DaemonMethod, DaemonMethods } from "./protocol.js";
-import type { ComputerRef, ComputerSpec, Refusal } from "./provider.js";
+import { type ComputerClient, type DaemonMethod, type DaemonMethods, MAX_CHUNK_BYTES } from "./protocol.js";
+import type { ComputerRef, ComputerSpec, MountWatch, Refusal } from "./provider.js";
 import { type ComputerError, type ComputerErrorCode, fail, failAs, noteOf, ok, type Result } from "./result.js";
 
 /** EXPERIMENTAL. Where an Archil mount with `view` (an agent's workspace on its workspace's disk) also has the disk's
@@ -701,9 +701,24 @@ export async function archilMount({ root, mount, remount, onNote, self: computer
 	}
 }
 
+/** Read through the same daemon that tried to save. Only a complete table showing
+ *  no mount, or ENOTCONN from the directory itself, establishes a lost mount. */
+async function missingMount(client: ComputerClient, signal: AbortSignal): Promise<boolean> {
+	const table = await client.call("files.read", { path: "/proc/self/mounts" }, { signal });
+	if (signal.aborted || !table.ok || !table.value.eof) return false;
+	// proc files advertise size zero, so even a full chunk can say eof.
+	const bytes = Buffer.from(table.value.data, "base64");
+	if (bytes.length >= MAX_CHUNK_BYTES) return false;
+	const mounts = bytes.toString("utf8");
+	const absent = !archilReadBack({ mounts, epoch: undefined, served: false }) && mounts.split("\n").some(row => row.split(" ")[1] === "/");
+	const folder = await client.call("files.stat", { path: WORKSPACE }, { signal });
+	if (signal.aborted) return false;
+	return absent || (!folder.ok && folder.error.code === "invalid" && /transport endpoint is not connected$/i.test(folder.error.message));
+}
+
 /** An Archil computer's sync, for syncingClient: computerd's mount.sync, which asks the resident serve to sync. `failed`: told
  *  the code of each one that failed. */
-export function archilSync(client: ComputerClient, failed?: (code: ComputerErrorCode) => void): () => Promise<Result<void>> {
+export function archilSync(client: ComputerClient, failed?: (code: ComputerErrorCode) => void, watch?: MountWatch): () => Promise<Result<void>> {
 	const once = async (): Promise<Result<void>> => {
 		try {
 			const synced = await client.call("mount.sync", {});
@@ -721,6 +736,14 @@ export function archilSync(client: ComputerClient, failed?: (code: ComputerError
 			try {
 				failed?.(synced.error.code);
 			} catch {}
+		}
+		// The changing call may have failed too, masking this refusal in its own answer.
+		if (watch && (synced.ok || synced.error.code === "refused")) {
+			try {
+				await watch(synced.ok ? undefined : signal => missingMount(client, signal));
+			} catch {
+				// An unanswered check says nothing about the mount.
+			}
 		}
 		return synced;
 	};

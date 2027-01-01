@@ -665,6 +665,8 @@ export type ReleaseHow = "stop" | "delete" | "detach";
 export interface ReleaseContext extends CallContext {
 	/** A shared mount only: delete without waiting for the disk or waking the machine. */
 	withoutSave?: true;
+	/** The claim confirmed loss of this sandbox's exclusive mount. Check in and delete without another sync. */
+	mountLost?: true;
 	/** Once for a missed save, even where deletion succeeds. */
 	onUnsaved?: (failure: { code: ComputerErrorCode | "stopped_at_once"; left: boolean }, deadline?: Date) => void;
 	/** Only a confirmed save can take back an earlier failure. An absent machine cannot. */
@@ -691,8 +693,14 @@ export interface CdpTarget {
 	maxMessageBytes?: number;
 }
 
+/** An exclusive mount's refused save offers a check on that same connection. A save
+ *  that lands clears earlier evidence of a lost mount. */
+export type MountWatch = (missing?: (signal: AbortSignal) => Promise<boolean>) => Promise<void>;
+
 /** A live connection to a computer's daemon. */
 export interface ComputerConnection {
+	/** Only on a connection that saves an exclusive mounted folder. */
+	watchMount?(watch: MountWatch): void;
 	client: ComputerClient;
 	hello: HelloResult;
 	close(): Promise<void>;
