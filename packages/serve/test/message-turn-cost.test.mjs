@@ -738,7 +738,7 @@ test("an answer to a question carries its own figure, counted from the answer, n
   assert.equal(done.status, "completed", `$0.10 spent before the answer counts on no figure: ${JSON.stringify(done)}`);
 });
 
-// Lose the claim after the message's figure is durable, before takeFigure can return to place the message.
+// The next runner takes over with the message's figure on record.
 async function loseAtFigure(t, harness, { usagePause = false } = {}) {
   let lost = false, stale = usagePause;
   const at = await behindGateway(t, {
@@ -765,7 +765,7 @@ async function loseAtFigure(t, harness, { usagePause = false } = {}) {
           if (!lost && batches.flat().some((w) => w.type === "entry" && w.value.kind === KINDS.turnFigure && w.value.data.usd === ONE)) {
             lost = true;
             await at.crashRunner();
-            throw new Error("the runner was lost after the figure");
+            throw new Error("the runner was lost");
           }
           return result;
         };
@@ -785,7 +785,7 @@ async function loseAtFigure(t, harness, { usagePause = false } = {}) {
     const content = "Count the silver forks.";
     await message(at.store, await momentOverStore(at.store, id), content, { turnCost: ONE, beside: at.beside });
     const done = await at.settle(id);
-    assert.ok(lost, "the runner was lost at the figure");
+    assert.ok(lost, "the runner was lost");
     if (harness === "pi") {
       const entries = await runEntries(at.store, id);
       const figure = entries.findIndex((e) => e.kind === KINDS.turnFigure && e.data.usd === ONE);
@@ -805,7 +805,7 @@ async function loseAtFigure(t, harness, { usagePause = false } = {}) {
 }
 
 for (const [name, harness] of [["Codex", "codex"], ["Claude Code", "claude-agent"], ["Pi", "pi"]]) {
-  test(`${name} asks nothing more of a stopped turn and answers the message once after losing the runner at its figure`, { timeout: 300_000, skip: harness !== "pi" && noSetpriv }, async (t) => {
+  test(`${name} asks nothing more of a stopped turn and answers the next message once under another runner`, { timeout: 300_000, skip: harness !== "pi" && noSetpriv }, async (t) => {
     const at = await loseAtFigure(t, harness);
     at.state.hang = true;
     const id = await at.begin();
@@ -822,7 +822,7 @@ for (const [name, harness] of [["Codex", "codex"], ["Claude Code", "claude-agent
   });
 }
 
-test("Pi answers the message once after a usage pause and a runner lost at its figure", { timeout: 300_000 }, async (t) => {
+test("Pi answers the message once after a usage pause, under another runner", { timeout: 300_000 }, async (t) => {
   const at = await loseAtFigure(t, "pi", { usagePause: true });
   const id = await at.begin();
   const parked = await until(async () => {
@@ -833,7 +833,7 @@ test("Pi answers the message once after a usage pause and a runner lost at its f
   await at.followUp(id, 0);
 });
 
-test("Pi answers only the new message after a turn waits at its figure and the runner is lost at the new figure", { timeout: 300_000 }, async (t) => {
+test("Pi answers only the new message after a turn waits at its figure, under another runner", { timeout: 300_000 }, async (t) => {
   const at = await loseAtFigure(t, "pi");
   const id = await at.start();
   assert.equal((await at.send(id, { max_turn_cost_usd: NONE })).status, 202);
