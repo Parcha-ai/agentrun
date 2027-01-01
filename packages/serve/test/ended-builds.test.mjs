@@ -10,6 +10,7 @@ import { call, cookieOf, serve, withEnv } from "./support.mjs";
 
 const { endedBuilds } = await import("../dist/ended-builds.js");
 const { KeptAnswers } = await import("../dist/kept-answers.js");
+const { streamOpens } = await import("../dist/routes/run-timeline.js");
 const { forgetServed } = await import("../dist/store-view.js");
 
 /** The last lookup of a run's row or workspace (held): they end in the order they were asked, so the reads come in theirs. */
@@ -164,7 +165,8 @@ test("a wait past its bound is refused 503 with when to ask again, says so in th
 });
 
 test("one that asks not to wait is refused at once when no place is free, and answered as any other when one is, or from what is kept", async (t) => {
-  const { builds, read, begun } = await held(t, ["a-1", "a-2", "a-3", "a-4"]);
+  const { builds, read, begun, lines } = await held(t, ["a-1", "a-2", "a-3", "a-4"]);
+  const said = () => lines.filter((one) => one.includes("event=ended_build_refused")).length;
   const first = read("a-1", { now: true });
   await until("a free place", () => builds.length === 1);
   builds[0].go();
@@ -172,6 +174,7 @@ test("one that asks not to wait is refused at once when no place is free, and an
   const two = [read("a-2"), read("a-3")];
   await until("two", () => builds.length === 3);
   assert.deepEqual((await refusedOf(read("a-4", { now: true }))).extra.details, { reason: "reads_full" });
+  assert.equal(said(), 1, "said in the log");
   assert.deepEqual(await read("a-1", { now: true }), made);
   const waits = read("a-4");
   await settled();
@@ -389,7 +392,8 @@ test("a long poll of a run that ended and is not settled holds no place while it
   const { runTimelineRoute } = await import("../dist/routes/run-timeline.js");
   const { store } = await storeOn(t);
   await seedRun(store, "run-1", { pairs: 0 });
-  const kept = new KeptAnswers({ store, serverSecrets: () => [] }, (sources) => sources);
+  const lines = [];
+  const kept = new KeptAnswers({ store, serverSecrets: () => [] }, (sources) => sources, (line) => lines.push(line));
   let final = false;
   const timeline = runTimelineRoute({
     store, servedTimelineDeps: {}, keptAnswers: kept, context: {}, pollMs: 10,
@@ -422,6 +426,7 @@ test("a long poll of a run that ended and is not settled holds no place while it
   free.resolve();
   await taken;
   assert.equal((await polls).final, true);
+  assert.deepEqual(lines.filter((one) => one.includes("event=ended_build_refused")), [], "its looks refuse nobody");
 });
 
 test("a long poll whose look meets a build of its page under way ends within its wait", { timeout: 60_000 }, async (t) => {
@@ -464,10 +469,10 @@ test("a long poll whose look meets a build of its page under way ends within its
   await other;
 });
 
-/** The events of run `id`'s timeline stream, read until it ends or `enough` of them came. */
-async function stream(url, token, id, enough = Infinity) {
+/** The events of run `id`'s timeline stream, read until it ends or `enough` of them came. `last`: the id it goes on from. */
+async function stream(url, token, id, enough = Infinity, { query = "", last } = {}) {
   const gone = new AbortController();
-  const res = await fetch(`${url}/v2/runs/${id}/timeline`, { headers: { accept: "text/event-stream", authorization: `Bearer ${token}` }, signal: gone.signal });
+  const res = await fetch(`${url}/v2/runs/${id}/timeline${query}`, { headers: { accept: "text/event-stream", authorization: `Bearer ${token}`, ...(last ? { "last-event-id": last } : {}) }, signal: gone.signal });
   if (res.status !== 200) return { status: res.status, body: await res.json() };
   const reader = res.body.pipeThrough(new TextDecoderStream()).getReader();
   let text = "";
@@ -497,6 +502,41 @@ test("the event stream of an old run has its pages built in their places; a live
   await seedRun(store, "run-4");
   const refused = await stream(url, token, "run-4");
   assert.deepEqual([refused.status, refused.body.error.details], [503, { reason: "reads_full" }]);
+});
+
+const ASKED_BACK = /retry: 5000\nevent: end\ndata: \{"reason":"reconnect"\}\n\n$/;
+
+test("a stream that opened before its first page, and gets no place for it, asks its client back", { timeout: 60_000 }, async (t) => {
+  const { url, token, store } = await server(t);
+  await seedRun(store, "run-1");
+  const { ms } = streamOpens;
+  t.after(() => { streamOpens.ms = ms; });
+  streamOpens.ms = 20;
+  bounds(t, { places: 0, waitMs: 300 });
+  const { status, events, text } = await stream(url, token, "run-1");
+  assert.deepEqual([status, events], [200, ["end"]]);
+  assert.match(text, ASKED_BACK);
+});
+
+test("a stream whose later page gets no place asks its client back, which goes on where it was", { timeout: 60_000 }, async (t) => {
+  const { url, token, store, state, go } = await server(t);
+  await seedRun(store, "run-1", { pairs: 90 });
+  const first = stream(url, token, "run-1", Infinity, { query: "?limit=1" });
+  await until("its first build", () => state.begun.length === 1);
+  // The build under way makes the pages ahead too; the one after those finds no place.
+  bounds(t, { places: 0, waitMs: 100 });
+  go();
+  const cut = await first;
+  assert.match(cut.text, ASKED_BACK);
+  assert.equal(cut.events.at(-2), "rows", "it had pages before");
+  Object.assign(endedBuilds, { places: 3, waitMs: 15_000 });
+  const last = [...cut.text.matchAll(/^id: (\d+)$/gm)].at(-1)[1];
+  const rest = await stream(url, token, "run-1", Infinity, { query: "?limit=1", last });
+  assert.match(rest.text, /data: \{"reason":"terminal"\}\n\n$/);
+  const seqs = (text) => [...text.matchAll(/^data: (.*)$/gm)].flatMap(([, data]) => JSON.parse(data).rows ?? []).map(({ seq }) => seq);
+  const whole = await stream(url, token, "run-1");
+  assert.ok(seqs(whole.text).length > 65, "more rows than one build's pages");
+  assert.deepEqual([...seqs(cut.text), ...seqs(rest.text)], seqs(whole.text));
 });
 
 test("an old run's graph, export and changes take a place too", { timeout: 60_000 }, async (t) => {

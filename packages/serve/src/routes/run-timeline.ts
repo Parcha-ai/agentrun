@@ -6,7 +6,7 @@ import { abortOnClose, send, sendJson } from "../http-reply.js";
 import { ApiError } from "../errors.js";
 import { driverPin } from "../graph-view.js";
 import { decidingNow, decisionPlaces, modelsInFlight, placesShown } from "../in-flight.js";
-import { placesFull } from "../ended-builds.js";
+import { placesFull, RETRY_MS } from "../ended-builds.js";
 import type { Asker, KeptAnswers } from "../kept-answers.js";
 import { timelineWake } from "../live/timeline-wake.js";
 import { runCutValues } from "../run-cut.js";
@@ -103,7 +103,7 @@ export function runTimelineRoute({
       };
       while (Date.now() < deadline && !asker.signal?.aborted && waits(page)) {
         await sleep(Math.min(pollMs ?? 1_000, deadline - Date.now()));
-        page = await endedPage(after, { ...asker, now: true }).catch((error: unknown) => {
+        page = await endedPage(after, { ...asker, now: true, quiet: true }).catch((error: unknown) => {
           if (placesFull(error)) return page;
           throw error;
         });
@@ -121,8 +121,8 @@ export function runTimelineRoute({
       beat = setInterval(() => res.write(": keepalive\n\n"), 15_000);
     };
     // The stream opens with its first page made, so a run that can't be read now is answered its refusal (503) and not an
-    // empty stream; or, that page slow, before it (streamOpens). A page refused after that ends the stream, and the client
-    // reads on from its last event.
+    // empty stream; or, that page slow, before it (streamOpens). A page that gets no place after that ends the stream with
+    // `reconnect` and when to ask again, and the client reads on from its last event.
     const slow = setTimeout(() => {
       open();
       if (beat) res.write(": keepalive\n\n");
@@ -152,6 +152,9 @@ export function runTimelineRoute({
           over = row !== undefined && FINAL_STATES.includes(row.state);
         }
       }
+    } catch (error) {
+      if (!beat || !placesFull(error)) throw error;
+      res.write(`retry: ${RETRY_MS}\nevent: end\ndata: ${JSON.stringify({ reason: "reconnect" })}\n\n`);
     } finally {
       const gone = signal.aborted;
       clearTimeout(slow);
