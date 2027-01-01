@@ -904,7 +904,8 @@ for (const behind of [false, true]) test(`Codex: a person's stop, and its runner
   // The message's own turn may be at work as the runner closes: the next runner then goes on with it, and asks for it again.
   const again = behind && asked.length > 3 ? 1 : 0;
   assert.deepEqual([asked, await talk.posted()], [["say 1", "drop 2", ...Array(1 + again).fill("say 3")], posted + 1 + again], "each request more is the message's");
-  assert.equal((await talk.texts("final_answer")).filter((text) => text === "On say 3: done.").length, 1, "answered once");
+  const [answers, messages] = [await talk.texts("final_answer"), await talk.texts("user_message")];
+  assert.deepEqual([answers.filter((text) => text === "On say 3: done.").length, messages.filter((text) => text.includes("say 3")).length], [1, 1], "answered once, and on the record once");
   await settledOnce(talk);
 });
 
