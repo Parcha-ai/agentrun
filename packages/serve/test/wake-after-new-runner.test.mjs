@@ -236,13 +236,17 @@ for (const [name, { skip }] of Object.entries(SUBJECTS)) {
     });
   });
 
-  test(`${name}: a wake that comes due while another runner holds the run for its terminal is one turn`, { timeout: 300_000, skip }, async (t) => {
-    const at = await atRest(t, name, { ms: 60_000 });
+  test(`${name}: a wake that comes due while another runner holds the run for its terminal waits for the pause, and is one turn`, { timeout: 300_000, skip }, async (t) => {
+    const at = await atRest(t, name, { ms: 30_000 });
     const { talk, posted } = at;
     const { runs } = talk.server.store;
-    await until(async () => (await runs.get(talk.id)).runner !== null, "the next runner has the run", 60_000);
+    const held = async () => { const { state, runner } = await runs.get(talk.id); return state === "running" && runner !== null; };
+    await until(held, "the next runner has the run", 60_000);
     const became = await dueWake(talk.server, "one", talk.id);
-    await until(async () => (await became())[0] !== "due", "what became of the wake", 60_000);
+    await pause(3_000);
+    assert.deepEqual([await held(), (await became())[0], at.asked()], [true, "due", posted], "it waits while the run is held");
+    // The run pauses 30 s after its turn: the limit is well past that.
+    await until(async () => (await became())[0] !== "due", "what became of the wake", 120_000);
     assert.deepEqual(await became(), ["sent", null]);
     await until(async () => at.asked() > posted, "the wake's turn", 60_000);
     await pause(3_000);
