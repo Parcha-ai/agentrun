@@ -1,3 +1,6 @@
+import { AdmissionClosed } from "@parcha/agentrun-kernel";
+import { sendCommand } from "../dist/runner/commands.js";
+import { runMetricsOf, timelineOf } from "../dist/timeline/index.js";
 import assert from "node:assert/strict";
 import { channel } from "node:diagnostics_channel";
 import { after, test } from "node:test";
@@ -109,4 +112,47 @@ test("the proxy ignores the outcome header on an upstream HTTP refusal whose bod
   assert.deepEqual({ replies, outcome: error.agentrunRequestOutcome }, {
     replies: [{ status: 400, outcome: null }], outcome: { kind: "answer" },
   });
+});
+
+test("Stop holds back Pi's next request without a timeline error or an extra request", { timeout: 30_000 }, async (t) => {
+  const waiting = Promise.withResolvers();
+  const stopped = Promise.withResolvers();
+  const script = [{ call: "read" }, { say: "done" }];
+  const specOf = (sent) => (claim, run) => {
+    const spec = piAdapterSpec({ script, tools: { read: { name: "read", run: () => "ok" } }, hooks: quiet }, { requests: sent })(claim, run);
+    const open = spec.adapter.open;
+    spec.adapter.open = async (session, io) => {
+      const models = { ...io.models, async beforeRequest(request) {
+        if (!sent.length) return io.models.beforeRequest(request);
+        waiting.resolve();
+        await stopped.promise;
+        throw new AdmissionClosed("the run ended before the request could be sent");
+      } };
+      const pi = await open(session, { ...io, models });
+      const interrupt = pi.interrupt.bind(pi);
+      pi.interrupt = async () => {
+        // Let Pi persist the proxy's refusal before the interrupt can abort its stream.
+        stopped.resolve();
+        await pi.turnEnd();
+        await interrupt();
+      };
+      return pi;
+    };
+    return spec;
+  };
+  const { entries, row, sent } = await runAndReopen(t, {
+    specOf, runCap: { capUsd: () => 1, modelOf: () => SONNET },
+    async during(server) {
+      await waiting.promise;
+      await sendCommand(server, "run-1", { kind: "stop", body: {} });
+    },
+  });
+  assert.equal(row.state, "stopped");
+  assert.equal(sent.length, 1);
+  const rows = timelineOf(entries, { settled: true });
+  assert.deepEqual({
+    errors: rows.filter((row) => row.kind === "error").map((row) => row.summary),
+    requests: rows.find((row) => row.kind === "usage")?.usage.requests,
+    metrics: runMetricsOf(entries).requests,
+  }, { errors: [], requests: 1, metrics: 1 });
 });
