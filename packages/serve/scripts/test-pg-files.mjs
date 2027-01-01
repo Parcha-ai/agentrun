@@ -105,8 +105,8 @@ const named = (seconds) => Object.fromEntries(Object.entries(seconds).map(([name
 
 /** A stopgap: each of these has many stores open at once (most of them over 30 connections, by the line "most connections at once"),
  *  and a share's four files at a time then take the database over its limit of 100. scripts/test-pg.mjs runs them one at a time.
- *  Their seconds on Postgres, each measured by itself in the merge queue. */
-export const ALONE = named({ "answer-at-question": 66, "message-at-stop": 110, "message-at-approval": 191, "question-beside-a-tool": 205, "run-child-pinned-key": 8 });
+ *  Their seconds on Postgres, measured in the merge queue. */
+export const ALONE = named({ "answer-at-question": 66, "message-at-stop": 110, "message-at-approval": 191, "question-beside-a-tool": 205, "otel-genai": 16, "run-child-pinned-key": 8 });
 
 /** The other slow files, those of 60 s and more: the seconds their tests took together on Postgres in the merge queue, four
  *  files at a time (the tests' own times in the job's log, by name). */
