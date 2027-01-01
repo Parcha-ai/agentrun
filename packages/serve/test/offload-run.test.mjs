@@ -743,8 +743,8 @@ for (const kind of ["docker", "modal"]) {
     provider.create = async (...args) => {
       let result = await create(...args);
       // A changed recipe has no published image until its release: a published one stands in.
-      if (!result.ok) {
-        t.diagnostic(result.error.message);
+      if (!result.ok) t.diagnostic(result.error.message);
+      if (!result.ok && result.error.message.includes("manifest unknown")) {
         result = await create({ ...args[0], image: "ghcr.io/parcha-ai/agentrun-box-dev:v0.1.0-beta.1850" }, args[1]);
       }
       if (result.ok) made.push(result.value);
