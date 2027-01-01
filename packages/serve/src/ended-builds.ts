@@ -7,12 +7,12 @@
 // begun after all of them asked. So no request takes an answer read before it asked.
 //
 // At most `waiting` requests of one workspace wait at once, for a place or for another's build to end; one more is refused.
-// A request waits at most `waitMs` for a build it takes to begin, then is refused 503 `unavailable` with Retry-After. One
-// that asked not to wait (`Prefer: wait=0`) is refused the same at once when no place is free or another's build of its answer
-// is under way; a place, or a kept answer, it gets as any other does. One whose client has gone waits no longer, and a
-// build nobody waits for any more never begins. One that has begun holds its place until it ends, whoever has gone, or for
-// `holdMs`: one still under way then goes on without a place, for those who took it alone, and a request that comes later
-// begins another.
+// A request waits at most `waitMs` in all, for another's build of its answer to end and for its own to begin, then is
+// refused 503 `unavailable` with Retry-After; one whose build can begin at once is never refused. One that asked not to
+// wait (`Prefer: wait=0`) is refused the same at once when no place is free or another's build of its answer is under way;
+// a place, or a kept answer, it gets as any other does. One whose client has gone waits no longer, and a build nobody waits
+// for any more never begins. One that has begun holds its place until it ends, whoever has gone, or for `holdMs`: one still
+// under way then goes on without a place, for those who took it alone, and a request that comes later begins another.
 import { ApiError } from "./errors.js";
 import { logLine } from "./log-line.js";
 
@@ -40,6 +40,8 @@ type Flight = {
 /** One request for a build. `signal`: aborted when its client has gone. `now`: it waits for no place and no other's build.
  *  `quiet`: it has an answer without this build, so its refusal is not said in the log. */
 export type Waiter = { readonly signal?: AbortSignal; readonly now?: boolean; readonly quiet?: boolean };
+/** When a request asked: by the tick builds are counted with, and by the clock its wait is counted on. */
+export type Asked = { readonly tick: number; readonly at: number };
 
 /** What a request got: what its build made, or that one under way ended and the kept answer is to be looked for again.
  *  `waited`: time passed for another's build, so what the request may read is to be checked anew. */
@@ -79,18 +81,18 @@ export class EndedBuilds {
   constructor(private readonly log: (line: string) => void = () => {}) {}
 
   /** The moment a request asks, for `join`. */
-  ask(): number {
-    return ++this.#ticks;
+  ask(): Asked {
+    return { tick: ++this.#ticks, at: performance.now() };
   }
 
   /** What `build` makes for answer `key`, shared with the other requests for it. `asked`: when this one did (ask).
    *  `workspace`: whose place the build takes, or undefined for none. */
-  async join<T>(key: string, asked: number, workspace: string | undefined, build: () => Promise<T>, waiter: Waiter = {}): Promise<Joined<T>> {
+  async join<T>(key: string, asked: Asked, workspace: string | undefined, build: () => Promise<T>, waiter: Waiter = {}): Promise<Joined<T>> {
     const { signal } = waiter;
     let flight = this.#flights.get(key);
-    if (waiter.now && flight?.begun !== undefined) throw this.#refused(performance.now(), waiter);
-    if (flight?.begun !== undefined && flight.begun < asked) {
-      await this.#waits(workspace, waiter, () => within(flight!.over, signal));
+    if (waiter.now && flight?.begun !== undefined) throw this.#refused(asked.at, waiter);
+    if (flight?.begun !== undefined && flight.begun < asked.tick) {
+      await this.#waits(workspace, asked, waiter, () => this.#inTime(flight!.over, asked, waiter));
       return { again: true, waited: true };
     }
     const shared = flight !== undefined;
@@ -98,7 +100,7 @@ export class EndedBuilds {
     flight.askers++;
     try {
       const waited = flight.begun === undefined;
-      if (waited) await this.#waits(workspace, waiter, () => this.#begun(flight!, waiter));
+      if (waited) await this.#waits(workspace, asked, waiter, () => this.#begun(flight!, asked, waiter));
       return { made: (await within(flight.done, signal)) as T, waited: waited || shared };
     } finally {
       if (--flight.askers === 0 && flight.begun === undefined) {
@@ -109,10 +111,10 @@ export class EndedBuilds {
   }
 
   /** `wait`, counted among `workspace`'s, or refused past `waiting` of them. */
-  async #waits(workspace: string | undefined, waiter: Waiter, wait: () => Promise<void>): Promise<void> {
+  async #waits(workspace: string | undefined, asked: Asked, waiter: Waiter, wait: () => Promise<void>): Promise<void> {
     if (workspace === undefined) return wait();
     const waiting = this.#waiting.get(workspace) ?? 0;
-    if (waiting >= endedBuilds.waiting) throw this.#refused(performance.now(), waiter);
+    if (waiting >= endedBuilds.waiting) throw this.#refused(asked.at, waiter);
     this.#waiting.set(workspace, waiting + 1);
     try {
       await wait();
@@ -133,12 +135,16 @@ export class EndedBuilds {
     return new ApiError("unavailable", `This server builds the answers of ended runs a few at a time, and this one still waits for its turn: try again in ${RETRY_MS / 1000} s.`, { retry_after_ms: RETRY_MS, details: { reason: READS_FULL } }, { "retry-after": String(RETRY_MS / 1000) });
   }
 
+  /** `promise`, or the refusal once `waitMs` have passed since the request asked. */
+  #inTime(promise: Promise<void>, { at }: Asked, waiter: Waiter): Promise<void> {
+    return within(promise, waiter.signal, Math.max(0, at + endedBuilds.waitMs - performance.now()), () => this.#refused(at, waiter));
+  }
+
   /** Waits for `flight` to begin, and says in the log a long wait or the refusal after it. */
-  async #begun(flight: Flight, waiter: Waiter): Promise<void> {
-    const since = performance.now();
-    if (waiter.now) throw this.#refused(since, waiter);
-    await within(flight.started, waiter.signal, endedBuilds.waitMs, () => this.#refused(since, waiter));
-    if (performance.now() - since > SAID_MS) this.#say("ended_build_waited", since);
+  async #begun(flight: Flight, asked: Asked, waiter: Waiter): Promise<void> {
+    if (waiter.now) throw this.#refused(asked.at, waiter);
+    await this.#inTime(flight.started, asked, waiter);
+    if (performance.now() - asked.at > SAID_MS) this.#say("ended_build_waited", asked.at);
   }
 
   #start<T>(key: string, workspace: string | undefined, build: () => Promise<T>): Flight {

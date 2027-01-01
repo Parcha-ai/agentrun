@@ -288,6 +288,52 @@ test("a build that does not end gives its place back after a while, and holds up
   await Promise.all(four);
 });
 
+test("one that waits for another's build of its answer to end is refused past the bound; the build goes on and is kept", async (t) => {
+  bounds(t, { waitMs: 100, waiting: 1 });
+  const { builds, read, lines } = await held(t, ["a-1"]);
+  const first = read("a-1");
+  await until("its build", () => builds.length === 1);
+  for (const time of ["first", "second"]) {
+    const refused = await Promise.race([refusedOf(read("a-1")), sleep(5_000, "late", { ref: false })]);
+    assert.deepEqual([refused.status, refused.extra?.details], [503, { reason: "reads_full" }], `the ${time}: one that was refused waits no more`);
+    assert.match(lines.at(-1), /event=ended_build_refused waited_ms=\d{2,} /);
+  }
+  builds[0].go();
+  const made = await first;
+  assert.deepEqual(await read("a-1"), made);
+  assert.equal(builds.length, 1);
+});
+
+test("the wait for another's build and the wait for a place share one bound; where a place is free the build begins, however long it waited", async (t) => {
+  bounds(t, { places: 1, waitMs: 2_000 });
+  const { builds, read, lines } = await held(t, ["a-1", "b-1"]);
+  const first = read("a-1", { final: false });
+  await until("its build", () => builds.length === 1);
+  const asked = performance.now();
+  const late = read("a-1", { final: false });
+  await settled();
+  const other = read("b-1", { final: false });
+  await sleep(1_200);
+  // The place goes to b's, which waited in the line; nothing of a's was kept.
+  builds[0].go();
+  await first;
+  await until("b's", () => builds.length === 2);
+  assert.equal((await refusedOf(late)).status, 503);
+  const waited = performance.now() - asked;
+  assert.ok(waited >= 1_990 && waited < 3_000, `refused after ${waited} ms in all`);
+  assert.ok(Number(/event=ended_build_refused waited_ms=(\d+) /.exec(lines.at(-1))[1]) >= 1_990, lines.at(-1));
+  const joins = read("b-1", { final: false });
+  await sleep(1_200);
+  // Its bound is passed by the time the place is free, and there is no wait left to refuse.
+  const at = performance.now.bind(performance);
+  t.mock.method(performance, "now", () => at() + 2_000);
+  builds[1].go();
+  await other;
+  await until("its own", () => builds.length === 3);
+  builds[2].go();
+  assert.equal((await joins).id, "b-1");
+});
+
 test("a build of its own (placed) takes a place", async (t) => {
   const { kept, builds, read } = await held(t, ["a-1", "a-2", "a-3"]);
   const two = [read("a-1"), read("a-2")];
@@ -516,6 +562,23 @@ test("a stream that opened before its first page, and gets no place for it, asks
   const { status, events, text } = await stream(url, token, "run-1");
   assert.deepEqual([status, events], [200, ["end"]]);
   assert.match(text, ASKED_BACK);
+});
+
+test("an open stream that waits for another's build of its page past the bound asks its client back", { timeout: 60_000 }, async (t) => {
+  const { api, url, token, store, state, go } = await server(t);
+  await seedRun(store, "run-1");
+  const { ms } = streamOpens;
+  t.after(() => { streamOpens.ms = ms; });
+  streamOpens.ms = 20;
+  bounds(t, { waitMs: 300 });
+  const first = api("GET", "/runs/run-1/timeline");
+  await until("its build", () => state.begun.length === 1);
+  const { status, events, text } = await stream(url, token, "run-1");
+  assert.deepEqual([status, events], [200, ["end"]]);
+  assert.match(text, ASKED_BACK);
+  go();
+  assert.equal((await first).status, 200);
+  assert.deepEqual((await stream(url, token, "run-1")).events, ["rows", "end"]);
 });
 
 test("a stream whose later page gets no place asks its client back, which goes on where it was", { timeout: 60_000 }, async (t) => {
