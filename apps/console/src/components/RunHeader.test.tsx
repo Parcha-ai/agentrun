@@ -74,3 +74,18 @@ it.each(["codex-cli", "claude-code-cli"] as const)("keeps %s execution in the or
   expect(html).toContain("source-model");
   expect(html).not.toMatch(/>Stop<|Cancel run/);
 });
+
+it.each([
+  [null, "Archive"],
+  [undefined, "Unarchive"],
+  ["run", "Unarchive"],
+  ["agent", null],
+  ["both", null],
+] as const)("offers the applicable archive action for %s", (source, action) => {
+  const base = runWith({ usd: null, basis: "estimate", charge_state: null, cap_usd: null });
+  const run = { ...base, archived_at: source === null ? null : base.created_at, ...(source && { archived_with: source }) };
+  const host = document.createElement("div");
+  host.innerHTML = renderToStaticMarkup(<RunHeader run={run} agentName="Calc" actions={{ onArchive: () => {} }} />);
+  const buttons = [...host.querySelectorAll("button")].map((b) => b.textContent?.trim()).filter((t) => t === "Archive" || t === "Unarchive");
+  expect(buttons).toEqual(action ? [action] : []);
+});

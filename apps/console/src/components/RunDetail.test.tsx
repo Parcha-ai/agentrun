@@ -363,24 +363,60 @@ describe("RunDetail, a run that spends only its caller's model keys", () => {
   });
 
   const ARCHIVED = "It is archived and takes no message.";
-  it.each([
+  const AGENT = "Its agent is archived. Unarchive the agent to write to it.";
+  const states = [
     ["it has completed", completed],
     ["it was stopped", stopped.run],
     ["it is between turns", { ...stopped.run, status: "working", state: "idle", pending: null } as Run],
     ["a turn is going", { ...stopped.run, status: "working", state: "working", pending: null } as Run],
     ["a question is open", asking.run],
     ["its turn broke off", { ...stopped.run, pending: { kind: "stopped", broke_off: true, message: "The model stopped answering." } } as unknown as Run],
-  ])("says in place of the box that an archived run takes no message: %s", (_, run) => {
-    for (const one of [run, keyed(run)]) {
-      const shown = html({ ...one, archived_at: "2026-11-05T09:00:00Z" });
-      expect(boxed(shown)).toBe(false);
-      expect(times(words(shown), ARCHIVED)).toBe(1);
-      expect(words(shown)).not.toContain(ONLY_BY_KEY);
-      expect(words(shown)).not.toMatch(/Write to it|Send a (message|follow-up)|when you reply below/);
-      expect(words(html(one))).not.toContain(ARCHIVED);
-    }
-    // Unarchived again, its box is back.
-    expect(boxed(html({ ...run, archived_at: null }))).toBe(true);
+  ] as const;
+  describe.each([undefined, "run", "agent", "both"] as const)("archived with %s", (source) => {
+    const agent = source === "agent" || source === "both";
+    const archive = { archived_at: "2026-11-05T09:00:00Z", ...(source && { archived_with: source }) };
+    const link = (markup: string) => {
+      const host = document.createElement("div");
+      host.innerHTML = markup;
+      const links = [...host.querySelectorAll("a")].filter((a) => a.textContent === "Unarchive the agent");
+      expect(links.map((a) => a.getAttribute("href"))).toEqual(agent ? ["#/agents/new/runs"] : []);
+    };
+
+    it.each(states)("explains why the box is closed when %s", (_, run) => {
+      for (const one of [run, keyed(run)]) {
+        const shown = html({ ...one, agent_id: "new", ...archive });
+        expect(boxed(shown)).toBe(false);
+        expect(times(words(shown), agent ? AGENT : ARCHIVED)).toBe(1);
+        expect(words(shown)).not.toContain(agent ? ARCHIVED : AGENT);
+        link(shown);
+        expect(words(shown)).not.toContain(ONLY_BY_KEY);
+        expect(words(shown)).not.toMatch(/Write to it|Send a (message|follow-up)|when you reply below/);
+        expect(words(html(one))).not.toContain(ARCHIVED);
+      }
+      expect(boxed(html({ ...run, archived_at: null }))).toBe(true);
+    });
+
+    it.each([true, false])("explains the lead's question once with worker open %s", (opened) => {
+      const run = { ...asking.run, agent_id: "new", ...archive, pending: { kind: "question" as const, question: "Which year?", asked_at: asking.run.created_at } };
+      const shown = html(run, { team: { workers: 1, open: true, opened, view: null } });
+      const answer = agent ? "Its agent is archived. Unarchive the agent to answer." : "It is archived. Unarchive it to answer.";
+      expect(times(words(shown), answer)).toBe(opened ? 1 : 0);
+      expect(times(words(shown), agent ? AGENT : ARCHIVED)).toBe(opened ? 0 : 1);
+      link(shown);
+    });
+  });
+
+  it.each([false, true])("keeps the question and highlights it only when actionable (archived %s)", (archived) => {
+    const host = document.createElement("div");
+    host.innerHTML = html({ ...asking.run, archived_at: archived ? asking.run.created_at : null,
+      pending: { kind: "question", question: "Which year?", asked_at: asking.run.created_at } });
+    const card = host.querySelector('section[aria-label="The agent asks"]')!;
+    expect(card.textContent).toContain("Needs you");
+    expect(card.textContent).toContain("Which year?");
+    expect(card.classList.contains("border")).toBe(true);
+    expect(card.classList.contains("bg-warning/5")).toBe(!archived);
+    expect(card.classList.contains("border-warning/50")).toBe(!archived);
+    expect(!!card.querySelector(".text-warning-text")).toBe(!archived);
   });
 
   it("says it on the lead's page, also beside its question, but not beside an open worker", () => {
@@ -467,6 +503,19 @@ describe("RunDetail, a run that spends only its caller's model keys", () => {
   const failed = { ...completed, status: "failed", error: runFixture("run.failed.idle.3").run.error } as Run;
   const cancelled = { ...completed, status: "cancelled" } as Run;
   const atCap = { ...atWork, status: "input_required", state: "idle", pending: { kind: "budget", cap_usd: 1, spent_usd: 1, at: "2026-11-04T20:08:05Z" } } as Run;
+
+  it.each([atWork, failed])("keeps a $status run's draft read-only while its agent is archived", (run) => {
+    writing(({ show, box, send, write, enter, said, sent }) => {
+      show(atWork);
+      write(WRITTEN);
+      show({ ...run, agent_id: "new", archived_at: run.created_at, archived_with: "agent" });
+      expect([box()?.value, box()?.readOnly, send()]).toEqual([WRITTEN, true, undefined]);
+      enter();
+      expect(sent).toEqual([]);
+      expect(times(said(), AGENT)).toBe(1);
+      expect(box()?.closest("form")?.querySelector("a")?.getAttribute("href")).toBe("#/agents/new/runs");
+    });
+  });
 
   it.each([["fails", failed], ["is cancelled", cancelled]])("keeps what was written when the run %s, to read and not to send", (_, ended) => {
     writing(({ show, box, send, write, enter, said, sent }) => {
