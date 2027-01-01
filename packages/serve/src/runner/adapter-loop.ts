@@ -4386,10 +4386,12 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         // so does what stood in a run that was not at work when it was stopped.
         if (restarts === 0 && spec.record !== "loop" && rootFound && rootEntries) {
           const end = lastRootStep(rootEntries);
-          if (end?.kind === KINDS.end && stoppedByPerson(end.data as unknown as EndData) && (end.data as unknown as EndData).atWork
-            && (await harness.inspect(context)).submissions.some((one) => one.conversationId === rootFound.id && one.status === "placed")) {
-            const uncut = await cutOpenTurn(rootFound);
-            if (uncut) return uncut;
+          if (end?.kind === KINDS.end && stoppedByPerson(end.data as unknown as EndData) && (end.data as unknown as EndData).atWork) {
+            if ((await harness.inspect(context)).submissions.some((one) => one.conversationId === rootFound.id && one.status === "placed")) {
+              const uncut = await cutOpenTurn(rootFound);
+              if (uncut) return uncut;
+            }
+            // Cut by then or not, its model reads that it was stopped: said here unless its record has it (piStoppedAnswer).
             await tellPiStopped(rootFound, end);
           }
         }
