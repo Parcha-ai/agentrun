@@ -323,13 +323,18 @@ export const settledOnce = async (talk) => {
 // Claude Code's request waits until the log's write of the message it holds is over.
 export const claude = SUBJECTS["Claude Code"];
 
+/** For `lostAt`: as pi's own record says that a turn is over. */
+export const TURN_OVER = Symbol("a turn is over in pi's record");
 /** The run lost to its runner as an entry like `words` is written to its journal; with none, as pi's own record says that a
- *  task of its turn is to end. The claim it had. */
-export const lostAt = async (talk, words) => {
+ *  task of its turn is to end. The claim it had. `next`: lost by the claim after the one it has now. */
+export const lostAt = async (talk, words, { next = false } = {}) => {
   const { epoch } = await talk.server.store.runs.get(talk.id);
   const db = await storeOf(talk.server.data);
-  await onWrite(db, "lose_claim", words === undefined ? "UPDATE ON pi_tasks" : "INSERT ON pi_entries", `NEW.run_id = '${talk.id}' AND ${words === undefined ? "NEW.abort_requested = 1" : `NEW.record LIKE '${words}'`}`,
-    `UPDATE runs SET runner = NULL, claimed_until = 0, epoch = epoch + 1 WHERE id = NEW.run_id AND epoch = ${epoch}`);
+  const [event, when] = words === undefined ? ["UPDATE ON pi_tasks", "NEW.abort_requested = 1"]
+    : words === TURN_OVER ? ["UPDATE ON pi_submissions", "NEW.status IN ('done', 'unanswered')"]
+    : ["INSERT ON pi_entries", `NEW.record LIKE '${words}'`];
+  await onWrite(db, "lose_claim", event, `NEW.run_id = '${talk.id}' AND ${when}`,
+    `UPDATE runs SET runner = NULL, claimed_until = 0, epoch = epoch + 1 WHERE id = NEW.run_id AND epoch = ${epoch + (next ? 1 : 0)}`);
   await db.close();
-  return epoch;
+  return epoch + (next ? 1 : 0);
 };
