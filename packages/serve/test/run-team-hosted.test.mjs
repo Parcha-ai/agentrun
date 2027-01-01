@@ -1029,7 +1029,7 @@ test("a lead's message after a trigger reopened a stopped lead leaves its worker
   assert.deepEqual([await endsTold(at, a.run), endsHanded(at, a.run)], [0, 0]);
 });
 
-test("a lead whose host refused its wake for good hears of its workers again once its person writes, of each end once; a cause that stands is refused once more", { timeout: 280_000 }, async (t) => {
+test("after two refused wakes and two personal messages the next wake tells the lead all three ends once each", { timeout: 280_000 }, async (t) => {
   const at = await leading(t, ["a", "b", "c"]);
   at.host.news = REST;
   await at.end("a");
@@ -1044,13 +1044,15 @@ test("a lead whose host refused its wake for good hears of its workers again onc
   assert.deepEqual([await at.stands(), await at.missed()], [[true, null], undefined]);
   await at.end("b");
   await at.rests();
-  assert.deepEqual([at.handed("a"), at.handed("b"), await at.missed()], [1, 1, ["b"]]);
+  assert.deepEqual([at.handed("a"), at.handed("b"), await at.missed()], [2, 1, ["b"]]);
+  assertEnds(wakeHands(at).at(-1), [at.runs.a, at.runs.b]);
   // They write once more and the host brings wakes again.
   at.host.news = undefined;
   assert.equal(await at.write(), 202);
   await at.end("c");
   await until(async () => (await at.tick(), at.handed("c") > 0), 60_000, "the lead hears of the last");
-  assert.deepEqual([at.handed("a"), at.handed("b"), at.handed("c")], [1, 1, 1]);
+  assert.deepEqual([at.handed("a"), at.handed("b"), at.handed("c")], [3, 2, 1]);
+  assertEnds(wakeHands(at).at(-1), Object.values(at.runs));
   assert.doesNotMatch(at.news(), /wrote to you/, "what was skipped is not told later");
 });
 
@@ -1546,14 +1548,31 @@ test("five ends a lead's host took no try of leave its wake on, and the next one
   assert.equal(times(next.input.content, " ended: "), 1, next.input.content);
 });
 
-test("a person's message after five lost ends: the lead hears of the next end", { timeout: 400_000 }, async (t) => {
+function assertEnds(sent, runs) {
+  assert.equal(times(sent.input.content, " ended: "), runs.length, sent.input.content);
+  for (const run of runs) assert.equal(times(sent.input.content, `Run ${run} ended`), 1, sent.input.content);
+  assert.deepEqual(sent.news.map((one) => one.run_id).sort(), [...runs].sort());
+}
+
+test("after a person's message the next wake tells the lead all five lost ends and the new end once each", { timeout: 400_000 }, async (t) => {
   const at = await leading(t, ["k"]);
   await loseFive(at);
   assert.equal(await at.write(), 202);
+  assert.equal(await missedOf(at), undefined);
   at.host.news = undefined;
   await at.end("k");
-  const sent = await brought(at, at.runs.k);
-  assert.equal(times(sent.input.content, " ended: "), 1, sent.input.content);
+  assertEnds(await brought(at, at.runs.k), Object.values(at.runs));
+  const next = await at.worker("g");
+  assertEnds(await brought(at, next), [next]);
+});
+
+test("after the lead lists its workers in a person's turn the next wake tells only the new end of six", { timeout: 400_000 }, async (t) => {
+  const at = await leading(t, ["k"]);
+  await loseFive(at);
+  assert.equal(await at.write({ content: `Calls ${JSON.stringify([["team", { action: "list" }]])}` }), 202);
+  at.host.news = undefined;
+  await at.end("k");
+  assertEnds(await brought(at, at.runs.k), [at.runs.k]);
 });
 
 test("an end given up after the person wrote during its tries is told with the next worker's end", { timeout: 300_000 }, async (t) => {
@@ -1574,9 +1593,11 @@ test("an end given up after the person wrote during its tries is told with the n
 });
 
 /** A wake the lead set itself, for the clock's next look; `hand`: what its host was handed of it, once there is one. */
-async function ownWake(at) {
+async function ownWake(at, { repeat = false } = {}) {
   const next = Math.max(at.clock.now(), Date.now()) + 1_000;
-  await at.store.triggers.create({ id: "own", agentId: "lead", name: "own", enabled: true, source: { kind: "schedule", at: new Date(next).toISOString() }, target: wakeTarget(at.lead, { by: "run", reason: "Look again." }), nextAt: next, catchupWindowS: 3_600 });
+  const start = new Date(next).toISOString();
+  const source = repeat ? { kind: "schedule", every_s: 3_600, start_at: start } : { kind: "schedule", at: start };
+  await at.store.triggers.create({ id: "own", agentId: "lead", name: "own", enabled: true, source, target: wakeTarget(at.lead, { by: "run", reason: "Look again." }), nextAt: next, catchupWindowS: 3_600 });
   const hands = () => wakeHands(at).filter((one) => one.trigger_id === "own");
   return { hands, hand: (n = 1) => until(async () => (await at.tick(), hands()[n - 1]), 60_000, "the lead's own wake is handed") };
 }
@@ -1586,6 +1607,44 @@ async function bring(at, { trigger_id, firing_id, input }) {
   assert.equal(answer.status, 202, JSON.stringify(answer.body));
   await follow(at.api, at.lead, ["completed"], { deadlineMs: 60_000 });
 }
+
+test("deleting a webhook after it messages the lead leaves a lost worker end for the next wake", { timeout: 300_000 }, async (t) => {
+  const at = await leading(t, ["a", "b"], { workspace: false, leadCap: 10 });
+  const made = await at.api("POST", "/triggers", { name: "ping", source: { kind: "webhook" }, target: { kind: "message_run", run_id: at.lead, input: { content: "A ping came." } } });
+  assert.equal(made.status, 201);
+  const { id } = made.body;
+  at.host.news = DOWN;
+  await at.end("a");
+  await lost(at, 1);
+  // A webhook can steer a working lead. Keep it at work without reading its workers.
+  const turn = gate(t, at, "turn");
+  await write(at, at.lead, `Calls ${JSON.stringify([["wake", { action: "list" }]])}\nHold until ${turn.file}.`);
+  await follow(at.api, at.lead, ["working"], { deadlineMs: 60_000 });
+  assert.ok((await at.api("POST", `/triggers/${id}/fire`, undefined, { "idempotency-key": "ping" })).status < 300);
+  await Promise.all(at.host.asks);
+  assert.ok(at.host.taken.some(([kind, status]) => kind === "message" && status === 202));
+  await turn.open();
+  await follow(at.api, at.lead, ["completed"], { deadlineMs: 60_000 });
+  assert.ok((await at.api("DELETE", `/triggers/${id}`)).status < 300);
+  assert.equal(await at.store.triggers.get(id), undefined);
+  at.host.news = undefined;
+  await at.end("b");
+  assertEnds(await brought(at, at.runs.b), Object.values(at.runs));
+});
+
+test("removing the lead's repeating wake leaves the five lost ends it told out of the next worker's news", { timeout: 400_000 }, async (t) => {
+  const at = await leading(t, ["k"]);
+  await loseFive(at);
+  assert.equal(await at.write(), 202);
+  at.host.news = undefined;
+  const sent = await (await ownWake(at, { repeat: true })).hand();
+  assertEnds(sent, ["a", "b", "c", "d", "e"].map((name) => at.runs[name]));
+  await bring(at, sent);
+  assert.equal(await at.write({ content: `Calls ${JSON.stringify([["wake", { action: "remove", id: sent.trigger_id }]])}` }), 202);
+  assert.equal(await at.store.triggers.get(sent.trigger_id), undefined);
+  await at.end("k");
+  assertEnds(await brought(at, at.runs.k), [at.runs.k]);
+});
 
 test("a lost end is told with the lead's own wake, in its text and its news, and not again with the next worker's end", { timeout: 300_000 }, async (t) => {
   const at = await leading(t, ["a", "b"]);

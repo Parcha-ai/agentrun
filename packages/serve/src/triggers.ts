@@ -49,7 +49,7 @@ import { RUN_DELETED } from "./store/trigger-firings.js";
 import { type Handed, handToHost, HookFailed, type HookFiring, type HookMessage, LAUNCH_HOOK_LATE_START_MS, LAUNCH_HOOK_SECRET_ENV, LAUNCH_HOOK_URL_ENV, type LaunchHook, RUN_ASKS } from "./trigger-launch-hook.js";
 import { API_ONLY_ENV } from "./env-switch.js";
 import { MAX_EVERY_S } from "./trigger-schedule.js";
-import { endedByPerson, overAt, saidAt, shownReason, stands, untold } from "./run-wake-view.js";
+import { endedByPerson, lastWakeAt, overAt, shownReason, stands, untold } from "./run-wake-view.js";
 import type { RunCut } from "./run-cut.js";
 import { earlierFirings, hostKeptUntil, spentBefore, WAKE_AT_HOST, WAKE_HOST_KEPT_MS, WAKE_HOST_WAITS, WAKE_MAYBE_MISSED, WAKE_SPENT, WAKE_SPENT_GOES_ON, WAKE_SPENT_RESTS, WAKE_UNDELIVERED, wakeEnds } from "./run-wakes-host.js";
 import { CONNECTION_GATHER_MS, connection, type ConnectionEvent, connectionOf, connectionTold, gatherMs, heard } from "./wake-connection.js";
@@ -1378,11 +1378,11 @@ export class Triggers {
     }
   }
 
-  /** The ends of the workers of run `lead` that no turn of it heard of since its last message, told as its
+  /** The ends of the workers of run `lead` that no turn of it heard of since its last wake message, told as its
    *  next wake does: each once, without those its model has read since, oldest end first. */
-  private async endsLost(lead: string): Promise<{ readonly at: number; readonly line: string; readonly attrs: Record<string, string> }[]> {
+  private async endsLost(lead: string, wakes: ReadonlyMap<string, Trigger>): Promise<{ readonly at: number; readonly line: string; readonly attrs: Record<string, string> }[]> {
     const all = await this.store.triggers.firings(teamWakeId(lead));
-    const said = await saidAt(this.store, lead);
+    const said = await lastWakeAt(this.store, lead, wakes);
     const lost = all.filter((firing) => untold(firing) && overAt(firing) > said);
     if (!lost.length) return [];
     const runs = await lostEnds(this.store, lead, all, lost);
@@ -2269,9 +2269,9 @@ export class Triggers {
     let waitsTold: readonly Waiting[] | undefined; // the workers its text says wait for their person, where it says so as they stand now
     let waitsOver = false; // its text says of workers alone that they wait no longer
     // Ends the lead was to hear of and did not, told as news of its team with whichever wake opens this turn: no later one
-    // finds an end given up before the run's last message. A person who took the team's wake away wants none told.
+    // finds an end given up before the run's last wake message. A person who took the team's wake away wants none told.
     const team = rows.get(teamWakeId(runId));
-    const lost = team && !endedByPerson(team) ? await this.endsLost(runId) : [];
+    const lost = team && !endedByPerson(team) ? await this.endsLost(runId, rows) : [];
     const told = (await Promise.all([...rows.values()].map(async (row) => {
       const mine = [lead, ...others].filter((f) => f.triggerId === row.id).sort((a, b) => a.nominalAt - b.nominalAt);
       const late = row === team ? lost : [];
