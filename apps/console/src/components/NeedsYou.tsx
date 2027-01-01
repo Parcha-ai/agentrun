@@ -119,13 +119,14 @@ export function RaiseCap({ cap, suggested, least = null, paused, onRaise }: { ca
 
 /** What a run shows above the composer while no turn is under way: the agent's question, or why it needs somebody or
  *  rests (`why`: lib/runState stateWords). `unwritable`: the page offers no box to write to it in. */
-export function NeedsYou({ waiting, state, why, unwritable = false }: { waiting: Pick<TimelineRow, "text" | "summary"> | null; state: Pick<RunView, "label" | "tone" | "cause">; why: string | null; unwritable?: boolean }) {
+export function NeedsYou({ waiting, state, why, unwritable = false, archived = false, answerNotice }: { archived?: boolean; answerNotice?: React.ReactNode; waiting: Pick<TimelineRow, "text" | "summary"> | null; state: Pick<RunView, "label" | "tone" | "cause">; why: string | null; unwritable?: boolean }) {
   if (waiting) {
     const question = (waiting.text ?? waiting.summary ?? "").replace(/^Waiting for you:\s*/, "");
     return (
-      <section className="border border-warning/50 bg-warning/5 p-4" aria-label="The agent asks">
-        <p className="caps flex items-center gap-2 text-label text-warning-text"><MessageCircleQuestion className="size-3.5" aria-hidden /> Needs you</p>
+      <section className={cn("border p-4", !archived && "border-warning/50 bg-warning/5")} aria-label="The agent asks">
+        <p className={cn("caps flex items-center gap-2 text-label", archived ? "text-muted-foreground" : "text-warning-text")}><MessageCircleQuestion className="size-3.5" aria-hidden /> Needs you</p>
         <p className="mt-2 whitespace-pre-line text-prose leading-relaxed">{question}</p>
+        {answerNotice && <p className="mt-2 text-small text-muted-foreground">{answerNotice}</p>}
       </section>
     );
   }

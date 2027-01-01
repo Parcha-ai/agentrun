@@ -3,6 +3,7 @@ import { CliLearningRun } from "@/components/CliLearningRun";
 import { cliRunOf, cliRunLabel } from "@/lib/cliLearning";
 import { useEffect, useId, useMemo, useRef, useState } from "react";
 import { ApprovalCard } from "@/components/ApprovalCard";
+import { agentHash } from "@/components/AgentPage";
 import { Composer } from "@/components/Composer";
 import { BudgetPaused, capWords, leastCap, NeedsYou, RaiseCap, suggestedCap, atTurnFigure } from "@/components/NeedsYou";
 import { type LeadsTeam, type LedBy, type RunActions, RunHeader } from "@/components/RunHeader";
@@ -30,7 +31,7 @@ import { stepCall, videoSteps } from "@/lib/runVideo";
 import { callSpanIds } from "@/lib/trace";
 import { BY_THE_MINUTE, providerOf } from "@/lib/computers";
 import { type LearningDiff, type RunLearningResultData, learningSteps } from "@/lib/learning";
-import { ARCHIVED, isEscalated, keyOnlyWords, type MessageFeatures, type MessageMode, type RunView, runState, stateWords } from "@/lib/runState";
+import { agentArchived, isEscalated, keyOnlyWords, type MessageFeatures, type MessageMode, type RunView, runState, stateWords } from "@/lib/runState";
 import { useStill } from "@/lib/still";
 import { cn } from "@/lib/utils";
 import { backendSdkLabel, backendSdkOf } from "@/lib/backendSdk";
@@ -132,14 +133,19 @@ const TO_THE_LEAD = {
   follow_up: toTheLead("It goes on with your message; the same spend cap applies."),
 };
 
+function archiveWords(run: Run, purpose: "write" | "answer") {
+  if (!agentArchived(run)) return purpose === "answer" ? "It is archived. Unarchive it to answer." : "It is archived and takes no message.";
+  return <>Its agent is archived. <a className="underline underline-offset-2" href={agentHash(run.agent_id)}>Unarchive the agent</a>{purpose === "answer" ? " to answer." : " to write to it."}</>;
+}
+
 const NO_MORE = "This run takes no more messages.", NOT_NOW = "It takes no message now.";
 /** Why a box that has words in it sends none, for a run no message reaches now. A failed run that goes on by itself (`cause`)
  *  isn't over. */
-function closedWords(run: Run, cause: RunView["cause"]): string {
+function closedWords(run: Run, cause: RunView["cause"]) {
   const goesOn = run.status === "failed" && cause === "goes_on";
   if (run.status === "cancelled") return NO_MORE;
   // An archived run shows no wake, so whether a failed one would go on is not known here.
-  if (run.archived_at) return ARCHIVED;
+  if (run.archived_at) return archiveWords(run, "write");
   if (run.status === "failed" && !goesOn) return NO_MORE;
   if (run.pending?.kind === "budget") return atTurnFigure(run.pending) ? NOT_NOW : "It takes a message again once its cap is raised.";
   return runEnded(run.status) && !goesOn ? NO_MORE : NOT_NOW;
@@ -224,7 +230,7 @@ export function RunDetail({ run, agentName, inFlight = [], decisionAt, messages,
   const turnFollowUp = atTurnFigure(budget) && messages.follow_up ? "follow_up" as const : null;
   const offered = sdk || cli || native || run.pane ? { ...state, canMessage: false, messageMode: null } : budget ? { ...state, canMessage: turnFollowUp !== null, messageMode: turnFollowUp } : ask ? { ...state, canMessage: askMode !== null, messageMode: askMode } : state;
   // Archived, or resting on its caller's keys alone, it takes no message from here: a sentence stands where its box would.
-  const noBox = !offered.canMessage ? null : run.archived_at ? ARCHIVED : keyOnlyWords(run);
+  const noBox = !offered.canMessage ? null : run.archived_at ? archiveWords(run, "write") : keyOnlyWords(run);
   const view = noBox ? { ...offered, canMessage: false, messageMode: null } : offered;
   const defaultTab: Tab = team ? "team" : graphView ? "graph" : view.final && run.status === "completed" ? "report" : "timeline";
   const [picked, setPicked] = useState<Tab>(initial ?? defaultTab);
@@ -458,7 +464,8 @@ export function RunDetail({ run, agentName, inFlight = [], decisionAt, messages,
           {approval ? <div key={approval.id} data-still={approval.id}><ApprovalCard pending={approval} onAnswer={(decision, note, confirmed) => (confirmed ? approve(approval.id, decision, note, confirmed) : approve(approval.id, decision, note))} /></div>
             : ask ? <div key={askKey} data-still={askKey!}><ComputerAskCard ask={ask} onAnswer={onHandBack ? answerAsk : undefined}
                 open={tab !== "screen" ? <Button size="sm" variant="primary" onClick={() => setTab("screen")}>Open the screen</Button> : null} /></div>
-            : !native && view.needsYou && (budget ? <BudgetPaused pending={budget} unwritable={!view.canMessage} /> : <NeedsYou waiting={waiting} state={state} why={stateWords(run)} unwritable={!!noBox} />)}
+            : !native && view.needsYou && (budget ? <BudgetPaused pending={budget} unwritable={!view.canMessage} /> : <NeedsYou waiting={waiting} state={state} why={stateWords(run)} unwritable={!!noBox}
+                archived={!!run.archived_at} answerNotice={run.archived_at && !boxHere && team?.opened ? archiveWords(run, "answer") : undefined} />)}
           {/* With no served cap the banner names none to raise above; the run header's raise reads the run's own cap. */}
           {bannerRaise && <div ref={bannerRaiseRef} data-still={`${run.run_id} ${budget!.at}`}><RaiseCap key={`${run.run_id}:${budget!.at}`} cap={budget!.cap_usd!} suggested={suggestedCap(budget)} least={leastCap(budget)} paused onRaise={actions!.onRaiseCap!} /></div>}
           {tab === "report" && <RunResult run={run} rows={rows} files={files} onOpen={show} schema={outputSchema} readFile={readFile} fileUrl={fileUrl} />}

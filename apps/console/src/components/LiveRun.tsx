@@ -196,7 +196,7 @@ export function LiveRun({ v2, runId, caps, agentName, embedded, onChanged }: { v
     setBusy("archive");
     try {
       const r = await (run.archived_at ? v2.unarchiveRun(runId) : v2.archiveRun(runId));
-      setRun((cur) => (cur ? { ...cur, archived_at: r.archived_at } : r)); setError(null);
+      setRun((cur) => (cur ? { ...cur, archived_at: r.archived_at, archived_with: r.archived_with } : r)); setError(null);
     } catch (e) { setError(refusal(e)); }
     setBusy(null); void completeReadback("read-and-notify");
   };

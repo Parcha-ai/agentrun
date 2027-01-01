@@ -16,7 +16,7 @@ import { cn } from "@/lib/utils";
 import { goBack } from "@/lib/back";
 import { ManageUsage } from "@/components/ChatGPTSignIn";
 import { basisNote, costOfCap, planNoDollars, planOf, runEnded, runLabel, soFar, soFarNote, tokensWords, when, runTitle } from "@/lib/format";
-import { NO_MESSAGES, runState, setbackWords, stateWords } from "@/lib/runState";
+import { agentArchived, NO_MESSAGES, runState, setbackWords, stateWords } from "@/lib/runState";
 import type { RaiseAnswer, Run, RunUsage } from "@/lib/v2";
 import { modelLabel, runModel } from "@/lib/models";
 import { runPlaceWords } from "@/lib/place";
@@ -182,7 +182,7 @@ export function RunHeader({ run, agentName, embedded = false, actions = {}, cost
                 <Button size="sm" variant="ghost" onClick={() => setConfirming(false)}>Keep</Button>
               </span>
             )}
-            {actions.onArchive && (
+            {actions.onArchive && !agentArchived(run) && (
               <Button size="sm" onClick={actions.onArchive} disabled={!!actions.busy} title={archived ? "Show it in the runs list again." : "Hide it from the runs list. Its history is kept."}>
                 {archived ? <ArchiveRestore aria-hidden /> : <Archive aria-hidden />} {actions.busy === "archive" ? (archived ? "Unarchiving" : "Archiving") : archived ? "Unarchive" : "Archive"}
               </Button>
