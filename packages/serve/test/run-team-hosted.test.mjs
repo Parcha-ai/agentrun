@@ -1397,7 +1397,8 @@ for (const [when, made] of [["before", true], ["across", true], ["after", false]
     const waits = when === "before" ? standing(runners, "get", "stoppedOnItsWay") : when === "across" ? standing(served, "firing", "handedStart") : undefined;
     const ended = at.api("POST", `/runs/${at.lead}/cancel`);
     await team.reached;
-    await until(async () => (await at.tick(), starts(at, "b").length === 1), 60_000, "b's start is handed out");
+    // Its host's answer is written too: the team's end skips a start that is still due.
+    await until(async () => (await at.tick(), (await at.store.triggers.firings(startRowId(at.lead, "b"))).some((one) => one.state.kind === "awaiting_host_start")), 60_000, "b's start is handed out");
     const start = () => at.take(starts(at, "b")[0]);
     const early = waits && start();
     await waits?.reached;
