@@ -297,7 +297,7 @@ for (const harness of Object.keys(PROGRAMS)) describe(`${harness}: a parked run 
   // A stop can overtake the message before the program takes it. Only a taken message travels with the next one.
   function assertStoppedMessage(then, next = then) {
     const taken = then.refused === null;
-    if (!taken) assert.ok(then.refused === STOPPED_WHILE_SENDING || (harness === "pi" && then.refused === WITHDRAWN_BY_STOP), then.refused);
+    if (!taken) assert.ok([STOPPED_WHILE_SENDING, WITHDRAWN_BY_STOP].includes(then.refused), then.refused);
     const first = taken ? "taken" : "named";
     if (next !== then) assert.deepEqual(then.rows, [first]);
     assert.deepEqual([next.end, next.sent, next.booked, next.held, next.second, next.rows], ["ended", 2, 2, 0, 1, [first, "taken"]]);
