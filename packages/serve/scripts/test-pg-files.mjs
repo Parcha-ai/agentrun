@@ -30,7 +30,7 @@ export const NONE_OPENED = new Set([
   "runner-promote-replay", "runner-revoke-every-outcome", "runner-steer-before-ask", "runner-stop-supersede-paid",
   "runner-support-within", "runner-wf-pause", "script-jail", "sdk-inbox-terminal", "sdk-usage", "sentry-dsn", "server-close-background",
   "server-reads-contract", "sign-ins-reads", "spend-cap", "sqlite-guard", "stats", "stop-ends-while-copying",
-  "stop-signal-run", "stop-store-closed", "stopped-answer-told", "stopped-command-ends", "stopped-copy-run",
+  "stop-signal-run", "stop-store-closed", "stopped-command-ends", "stopped-copy-run",
   "store-busy", "store-connection", "store-earlier-version", "store-flush", "store-gpu-deadlines",
   "store-holder-named", "store-learning-upgrade", "store-open-place", "store-pool-size", "store-release-api",
   "store-release-upgrade", "store-roles", "store-schema-warning", "store-target-raw", "store-upgrade-snapshot",
