@@ -428,6 +428,7 @@ function shotServer(bytes, chunk) {
 test("computers_call shows common input.actions shapes in the listing and docs", () => {
   const { description, docs } = tool("computers_call");
   for (const words of [description, docs]) {
+    assert.match(words, /desktop input\.actions .*scroll.*dy:1,unit:"clicks".*phone.*tap.*swipe/i);
     assert.match(words, /input\.actions .*click.*at: \[x, y\].*type.*text.*key.*keys.*scroll.*dy.*unit.*drag.*path/);
   }
 });
@@ -448,6 +449,22 @@ for (const index of [0, 1]) {
     assert.match(result.content[0].text, new RegExp(`index ${index}.*invalid input.*done: ${index}`));
   });
 }
+
+test("computers_call cuts an oversized input.actions key error at 64 KiB", async () => {
+  const keys = ["x".repeat(80 << 10)];
+  const failed = { index: 1, kind: "invalid", message: `action 1: "${keys[0]}" is not a key` };
+  const body = { ok: true, value: { done: 0, failed } };
+  const result = await tool("computers_call").run(
+    { id: "run-1", method: "input.actions", params: { actions: [actions[0], { type: "key", keys }] } },
+    recording(() => answered(body)).context,
+  );
+  assert.equal(result.isError, true);
+  const text = result.content[0].text;
+  assert.equal(result.structuredContent.truncated, true);
+  assert.deepEqual(result.structuredContent, { truncated: true, text });
+  assert.equal(Buffer.byteLength(text.split("\n\n[cut at 64 KiB")[0]), 64 << 10);
+  assert.match(text, /"done":0.*"index":1.*"invalid"/);
+});
 
 test("computers_call returns a completed input.actions batch as JSON", async () => {
   const body = { ok: true, value: { done: actions.length } };
