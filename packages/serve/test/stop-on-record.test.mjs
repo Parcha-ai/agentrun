@@ -65,7 +65,8 @@ for (const [name, more] of [["Codex", AS_CODEX], ["Claude Code", {}]]) test(`${n
   // Codex's model is asked with "say 3" on the next runner alone: a stop takes along a message that its turn was asked with.
   const asks = join(await scratch(t), "asks");
   const [subject, runner] = [SUBJECTS[name], { childRuns: undefined, runnerTiming: { drainMs: 0 } }];
-  // The kept message's turn sets a wake, on the next runner. A run here pauses soon after its turn.
+  // The kept message's turn sets a wake, on the next runner. A run pauses soon after its turn there; here it has its time for
+  // its terminal's first words.
   const sets = (body) => (wordsIn(body).at(-1) === "say 3" && !/"(tool_result|function_call_output)"/.test(JSON.stringify((body.messages ?? body.input).at(-1))) ? body.tools?.map((tool) => tool.name).find((tool) => /(^|__)wake$/.test(tool ?? "")) : undefined);
   const on = onRunners(t, {
     ...subject,
@@ -73,7 +74,7 @@ for (const [name, more] of [["Codex", AS_CODEX], ["Claude Code", {}]]) test(`${n
     model: (t) => modelFor(t, undefined, { call: ({ body }) => (sets(body) ? { name: sets(body), id: "call_wake", input: { action: "set", reason: "Look again.", in_s: 36_000 } } : undefined) }),
     env: async (...given) => {
       const env = await subject.env(...given);
-      return { ...env, AGENTRUN_RUN_WAKES: "1", AGENTRUN_SERVE_CODEX_STANDIN: JSON.stringify({ command: process.execPath, ...JSON.parse(env.AGENTRUN_SERVE_CODEX_STANDIN ?? "{}"), attachGraceMs: 5_000, attachIdleMs: 500 }) };
+      return { ...env, AGENTRUN_RUN_WAKES: "1", AGENTRUN_SERVE_CODEX_STANDIN: JSON.stringify({ command: process.execPath, ...JSON.parse(env.AGENTRUN_SERVE_CODEX_STANDIN ?? "{}"), attachGraceMs: 5_000, attachIdleMs: 60_000 }) };
     },
   }, { ...more, FAKE_CODEX_ASKS: asks }, runner);
   const talk = await talking(t, on.subject, { runner: false, triggerClock: quickClock });
@@ -91,6 +92,7 @@ for (const [name, more] of [["Codex", AS_CODEX], ["Claude Code", {}]]) test(`${n
   assert.deepEqual([takenAt !== null, (await talk.texts("user_message")).filter((text) => text.includes("say 3")).length, await talk.posted()], [true, 1, posted], "on the record, taken, and the model not asked");
   delete runner.childRuns;
   await writeFile(asks, "");
+  process.env.AGENTRUN_SERVE_CODEX_STANDIN = JSON.stringify({ ...JSON.parse(process.env.AGENTRUN_SERVE_CODEX_STANDIN), attachIdleMs: 500 });
   await on.next();
   await talk.over("say 3");
   // Its turn is two requests: the wake it sets, and the answer.
@@ -192,12 +194,12 @@ for (const name of ["Claude Code", "Codex"]) {
   });
 
   test(`${name}: a stopped turn whose command still runs: the run does not pause, and a wake that comes due waits, until the next message has its turn`, { timeout: 300_000, skip }, async (t) => {
-    const { talk, command, obeys, posted, stops, onRecord } = await inCommand(t, name, { idleMs: 500, wakes: true });
+    const { talk, command, obeys, posted, stops, onRecord } = await inCommand(t, name, { idleMs: 3_000, wakes: true });
     void talk.stop().catch(() => {});
     await onRecord();
     const became = await dueWake(talk.server, "one", talk.id);
     const { runs } = talk.server.store;
-    await pause(2_000);
+    await pause(4_500);
     assert.deepEqual([(await became())[0], (await runs.get(talk.id)).state, await talk.posted(), await command.writes()], ["due", "running", posted, true]);
     obeys();
     await until(async () => (await runs.get(talk.id)).state === "parked", "the run paused");
