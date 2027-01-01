@@ -1,10 +1,10 @@
-import { AdmissionClosed } from "@parcha/agentrun-kernel";
-import { sendCommand } from "../dist/runner/commands.js";
-import { runMetricsOf, timelineOf } from "../dist/timeline/index.js";
 import assert from "node:assert/strict";
 import { channel } from "node:diagnostics_channel";
 import { after, test } from "node:test";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import { AdmissionClosed } from "@parcha/agentrun-kernel";
+import { sendCommand } from "../dist/runner/commands.js";
+import { runMetricsOf, timelineOf } from "../dist/timeline/index.js";
 import { bookedSpend } from "../dist/runner/metrics.js";
 import { runEntries } from "../dist/store-reads/journal.js";
 import { capRun, quiet, SONNET } from "./adapter-pi-cap-support.mjs";

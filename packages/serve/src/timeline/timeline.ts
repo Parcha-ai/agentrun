@@ -1,3 +1,4 @@
+import { ADAPTER_API, IMPORTED_API } from "../message-api.js";
 import { withoutPersonDay } from "../person-day.js";
 import { USER_DENIED_OPENING } from "../refusal-words.js";
 import { LIVE_TOOL } from "../device-kinds/index.js";
@@ -641,6 +642,7 @@ function createMeter() {
     if (entry.kind === "pi.assistant" && message) {
       if (entry.recordedCall || data?.mirrors !== undefined) return { kind: "recorded_call" };
       const error = message.stopReason === "error";
+      const usd = costFigure(obj(obj(message.usage)?.cost)?.total);
       if (error && refused > 0) return { kind: "refusal_answer", category: "unsent" };
       if (error && proxyUnsent.length > 0) {
         const said = str(message.errorMessage) ?? "";
@@ -654,13 +656,22 @@ function createMeter() {
         if (outcome === "cap" || (outcome === "legacy" && legacyCapRefusal(message.errorMessage) === "proxy_cap")) {
           return { kind: "refusal_answer", category: "proxy_cap" };
         }
+        // Pi records a closed admission as an ordinary error answer. A request that reached a provider has a
+        // start mark, even if that provider copies the proxy's entire reply. A withdrawn start counts as none.
+        if (marked <= answered && !usd && message.api !== ADAPTER_API && message.api !== IMPORTED_API) {
+          const proxy = proxyAnswerOf(message.errorMessage);
+          if (proxy?.code === undefined && (
+            proxy?.message === "refused before it was sent: the run ended before the request could be sent" ||
+            proxy?.message === "refused before it was sent: the run parked before the request could be sent"
+          )) return { kind: "refusal_answer", category: "closed" };
+        }
       }
       const aborted = message.stopReason === "aborted";
       const name = str(message.model);
       const provider = str(message.provider);
       return {
         kind: "assistant_answer", aborted,
-        usd: costFigure(obj(obj(message.usage)?.cost)?.total),
+        usd,
         tokens: aborted ? undefined : tokensOf(message.usage, error),
         model: name ? metricName(provider ? `${provider}/${name}` : name) : undefined,
       };
@@ -702,6 +713,7 @@ function createMeter() {
         else refused += 1;
         break;
       case "refusal_answer":
+        if (event.category === "closed") return "mark";
         if (event.category === "unsent") refused -= 1;
         else {
           refusedAny = true;
