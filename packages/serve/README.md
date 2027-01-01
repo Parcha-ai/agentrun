@@ -2354,8 +2354,13 @@ box region. If that key is missing, cleanup stays pending for a later sweep. A c
 
 **Previewing a workspace disk import (experimental).** A preview of an import lists the source where nothing
 can be compared yet. Send `POST /v2/workspace/disk/import` with the server's token and `AgentRun-Workspace`.
-Include `dry: true`, `from_agent_id`, the `runs` you vouch for, the destination agent's `external` reference and
-a `move_id`. Omit `from_disk` to discover the disks and preview home, workspace and the listed runs' work folders.
+Include `dry: true`, `from_agent_id`, the `runs` you vouch for and a `move_id`. Name the destination with exactly
+one of `external` or `to_agent_id`. The latter copies to an existing, unarchived agent in this workspace and
+reserves no id. To keep the same agent, set `to_agent_id` to `from_agent_id`. Discovery then excludes the
+workspace disk and counts listed runs already there in `left_out.workspace_disk`. With no other source disk
+the request returns 400. Keep the same destination when continuing a page.
+
+Omit `from_disk` to discover the disks and preview home, workspace and the listed runs' work folders.
 With `from_disk`, choose a `part` (`home`, `workspace` or `run` with a listed `run_id`) and give `from_region`
 if the source is outside the default region. Follow `next` as `cursor` until `done`.
 

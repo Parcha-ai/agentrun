@@ -11,6 +11,8 @@ import type { signInsOverStore } from "../sign-ins-store.js";
 import { sourceSyncOf } from "../source-sync/types.js";
 import { cliLearningOf } from "../store/agent-body.js";
 import type { MutationKey } from "../store/mutation-receipt.js";
+import type { Settings } from "../store/index.js";
+import { refuseImportTarget } from "../workspace/disk-import.js";
 import type { Triggers } from "../triggers.js";
 import { ID, isObject, type Json, stable, unknownFields } from "../validate.js";
 
@@ -18,7 +20,7 @@ type Answer = { status: number; body: unknown; headers?: Record<string, string> 
 type Saved = { entry: AgentEntry; warnings: InputIssue[] };
 
 interface AgentWriteDeps {
-  readonly store: AgentsStore;
+  readonly store: AgentsStore & { settings: Settings };
   readonly triggers: Pick<Triggers, "agentArchived" | "agentUnarchived">;
   revisionOf(id: string, revision: string): ReturnType<typeof agentRevision>;
   restoreTriggers(): boolean;
@@ -127,6 +129,7 @@ export function agentWriteRoutes({
     // Another system's agent deleted whole; one made here purged once archived (agent-delete.ts). One delete of an agent
     // at a time, the agent read in its turn, so a DELETE after one that finished is 404 (deleted) or 204 (purged).
     try {
+      await refuseImportTarget(store.settings, id);
       await deleteAgentInTurn(id, copies);
     } finally {
       // An upload its purge took with it is no longer served: also after a purge that committed and then failed, and on
