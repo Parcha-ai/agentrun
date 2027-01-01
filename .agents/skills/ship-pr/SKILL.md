@@ -156,7 +156,12 @@ with a comment that is only `@agentrun-reviewer`; its answer is the check `Re-re
 instead (`@greptile-apps please review again`) at most twice per pull request when nobody has
 reviewed the pull request yet after 15 minutes, when it comes from a fork, when its base branch
 changed since the last review, or when the check says `Not reviewed`, which is never a pass. The
-reviewer closes no threads: close one yourself once its finding is fixed or declined with a reason.
+reviewer closes no threads. Before you ask, answer each one with the commit that fixed it or the
+reason for declining it: the reviewer checks that answer in the code and says whether the finding is
+fixed or taken back. Closing a thread yourself does not settle its finding for the reviewer, so do
+it only once the finding is fixed or declined with a reason. A finding the reviewer still calls open
+keeps `Re-review` red until it is fixed, taken back, or its thread is resolved by a person with
+write access; it never takes back a P0.
 
 An owner can set a higher approval bar for their App author's pull requests in `local.md`: a minimum
 Greptile confidence score for the latest finished review, and findings fixed rather than declined.
