@@ -39,7 +39,7 @@ import { dispatchMcp, type McpApproval, type McpTools } from "./mcp-admission.js
 import { flushToolOutcomes } from "./tool-admission.js";
 import { type FalProjection, sendFalBatch } from "./fal-batch.js";
 import type { FalBatchItem } from "./fal-price.js";
-import { estimatedEntryCost, type EstimatedLimits, pricedEntryCost, refusedOnInput, reportedJobCost, falAdmission, falReceiptEndpoints, FAL_FRACTION_ENDPOINT, falFractionSaid, type FalFractionKept, type FalMeterName, type FalUnpriced, logEstimateKept, logFalFractionKept, logUnpricedFal, type MediaReader, type MediaUploader, meterFor, meterNamed, receiptRates } from "./fal-price.js";
+import { estimatedEntryCost, type EstimatedLimits, pricedEntryCost, refusedOnInput, reportedJobCost, falAdmission, falReceiptEndpoints, FAL_FRACTION_ENDPOINT, falFractionSaid, type FalFractionKept, type FalMeterName, type FalUnpriced, logEstimateKept, logFalFractionKept, logUnpricedFal, logUnpricedFalEnd, type MediaReader, type MediaUploader, meterFor, meterNamed, receiptRates } from "./fal-price.js";
 import type { FalLengthRules } from "./fal-length-rule.js";
 import { filedAnswer } from "./filed-answer.js";
 import { type ErrorFacts, type FileSetting, filedSummary, retryAfterHeader, UNREADABLE, unfiledSummary } from "./filed-tool.js";
@@ -102,6 +102,8 @@ export type McpQuote = {
   unpricedJobs?: number;
   /** Each job with no exact quote: its model and why, for the log. */
   unquoted?: readonly FalUnpriced[];
+  /** A single unpriced job's own entry, including a one-item submit_jobs. */
+  unpricedEntry?(reply: Record<string, unknown>): unknown;
   requestOf?(reply: Record<string, unknown> | undefined): string | undefined;
   /** Per-unit price for a single job when its result states billable units. */
   unitUsd?: number;
@@ -134,7 +136,7 @@ export type McpQuote = {
 /** What a job charged: null, unknown, counted at its hold; UNSTATED, unknown, finished with no price stated: at $0. */
 export type JobCharge = number | null | typeof UNSTATED;
 /** One job of a call whose step is left open (McpQuote.openOf). */
-export type McpOpenJob = { charge: JobCharge } | { requestId: string; atHoldUsd: number | null; chargeOf(entry: Record<string, unknown>): JobCharge };
+export type McpOpenJob = { charge: JobCharge } | { unpriced?: FalUnpriced; requestId: string; atHoldUsd: number | null; chargeOf(entry: Record<string, unknown>): JobCharge };
 /** A job a server's answer says has ended, by its request id, with the entry that says how (McpMeter.ended). */
 export type McpEnded = { requestId: string; entry: Record<string, unknown> };
 /** A server's keys scoped to the run (fal's submission keys, fal-price.ts falKeys): `refused`, why a call's keys can't
@@ -1110,7 +1112,10 @@ export function mcpGateway(options: McpGatewayOptions): McpGateway {
         continue;
       }
       const job = held.step.jobs[held.at]!;
-      if ("requestId" in job && held.step.charges[held.at] === undefined) held.step.charges[held.at] = job.chargeOf(entry);
+      if ("requestId" in job && held.step.charges[held.at] === undefined) {
+        held.step.charges[held.at] = job.chargeOf(entry);
+        if (job.unpriced) logUnpricedFalEnd(options.run, job.unpriced, entry);
+      }
       touched.add(held.step);
     }
     for (const step of touched) await settleStep(step);
@@ -1334,7 +1339,9 @@ export function mcpGateway(options: McpGatewayOptions): McpGateway {
           const awaiting = typeof request === "string" && request && reply?.submission_replayed !== true
             ? receiptOf(server, request, item)
             : undefined;
-          await keepOpen(server, id, metered, [item.result(reply)], awaiting, confirmed);
+          const job = item.result(reply);
+          if (item.unpriced && "charge" in job && raw?.isError !== true) logUnpricedFalEnd(options.run, item.unpriced, reply);
+          await keepOpen(server, id, metered, [job], awaiting, confirmed);
         },
       });
       return "refused" in result ? said(result.refused, true) : result;
@@ -1349,6 +1356,9 @@ export function mcpGateway(options: McpGatewayOptions): McpGateway {
       const request = quote.requestOf?.(raw);
       if (request) receipt = receiptOf(server, request, quote);
       jobs = quote.openOf?.(raw);
+      if (!jobs && quote.unquoted?.[0] && raw?.isError !== true) {
+        logUnpricedFalEnd(options.run, quote.unquoted[0], raw && quote.unpricedEntry?.(raw));
+      }
       return jobs ? LEFT_OPEN : quote.chargeOf(raw);
     });
     if ("refused" in stepped) return said(stepped.refused, true);
@@ -1424,6 +1434,7 @@ export function mcpGateway(options: McpGatewayOptions): McpGateway {
         for (const [at, job] of step.jobs.entries()) {
           if (step.charges[at] !== undefined || !("requestId" in job)) continue;
           step.charges[at] = job.atHoldUsd;
+          if (job.unpriced) logUnpricedFalEnd(options.run, job.unpriced, undefined);
           step.unsaid = true;
         }
         // A settle the ledger refuses is asked once more. One refused again stays open and unbooked here; a later claim

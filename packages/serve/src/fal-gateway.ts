@@ -51,7 +51,7 @@ import { FAL_PRICES_ENV, FAL_TOOL, falModelIdIssue, falModelsOf, falModelsPriced
 import { ApiError, type InputIssue } from "./errors.js";
 import { createHash } from "node:crypto";
 import { FAL_LENGTH_RULES, type FalInputFields, type FalLengthRules } from "./fal-length-rule.js";
-import { deliveredFalCost, estimatedEntryCost, type EstimatedLimits, unitsAfter, FAL_FRACTION_ENDPOINT, falFractionSaid, fractionalFalCost, logFalFractionKept, FAL_UNPRICED_HOLD_USD, falAdmission, falEstimating, type FalGap, falHidden, falMeter, falSafeInput, onFalMedia, falVideoRouter, finishedResult, logEstimateKept, logUnpricedFal, PRICE_TTL_MS, priceIn, publicMedia, receiptRates, reportedFalCost, statesNoPrice } from "./fal-price.js";
+import { deliveredFalCost, estimatedEntryCost, type EstimatedLimits, unitsAfter, FAL_FRACTION_ENDPOINT, falFractionSaid, fractionalFalCost, logFalFractionKept, FAL_UNPRICED_HOLD_USD, falAdmission, falEstimating, type FalUnpriced, falHidden, falMeter, falSafeInput, onFalMedia, falVideoRouter, finishedResult, logEstimateKept, logUnpricedFal, PRICE_TTL_MS, priceIn, publicMedia, receiptRates, reportedFalCost, statesNoPrice } from "./fal-price.js";
 import { FAL_INPUT_TOO_DEEP } from "./fal-shown.js";
 import { sendableJson } from "./json-sendable.js";
 import { type GatewayRunKeyReader, gatewayRunKeyOf } from "./gateway-run-key.js";
@@ -706,7 +706,7 @@ export const forgetGatewayPrices = (): void => {
  *  (FAL_PRICING_PATH, fal's API's answer) on the run's own model key, kept PRICE_TTL_MS. Its units are read from the input
  *  (and the length of its input media, read through the job's download guard, where fal bills by that). A missing
  *  price leaves the caller to try the model's default size, a bound where enabled, then unpriced admission. */
-async function liveQuote(deps: FalJobDeps, key: string, model: string, input: Record<string, unknown>, estimate = false): Promise<{ holdUsd: number; basis: string; estimateOnly: boolean; estimatedLength?: EstimatedLimits; unitUsd?: number; quotedUnits?: number; listedUsd?: number; listedUnit?: string } | { why: string; gap?: FalGap; unitUsd?: number }> {
+async function liveQuote(deps: FalJobDeps, key: string, model: string, input: Record<string, unknown>, estimate = false): Promise<{ holdUsd: number; basis: string; estimateOnly: boolean; estimatedLength?: EstimatedLimits; unitUsd?: number; quotedUnits?: number; listedUsd?: number; listedUnit?: string } | { why: string; gap?: FalUnpriced; unitUsd?: number }> {
   const signal = AbortSignal.any([AbortSignal.timeout(FAL_REQUEST_MS), ...(deps.signal ? [deps.signal] : [])]);
   const gateway = deps.route !== "direct";
   const now = deps.now ?? Date.now;
@@ -788,7 +788,7 @@ async function liveQuote(deps: FalJobDeps, key: string, model: string, input: Re
   const media = guard ? publicMedia(async () => guard, deps.slots) : undefined;
   const quote = await falMeter({ ...(media ? { media } : {}), ...(deps.lengths ? { lengths: deps.lengths } : {}), ...(deps.verifiedUnits ? { verifiedUnits: deps.verifiedUnits } : {}), onlyFalMedia: true, estimate }).quote("run_model", { endpoint_id: model, input }, pricing, signal);
   const rate = quote.unitUsd === undefined ? {} : { unitUsd: quote.unitUsd };
-  if (quote.unpriceable !== undefined) return { why: scrub(quote.unpriceable, key), ...(quote.unquoted?.[0] ? { gap: quote.unquoted[0].reason } : {}), ...rate };
+  if (quote.unpriceable !== undefined) return { why: scrub(quote.unpriceable, key), ...(quote.unquoted?.[0] ? { gap: quote.unquoted[0] } : {}), ...rate };
   return { ...rate, holdUsd: quote.holdUsd, estimateOnly: !!quote.estimates, ...(quote.estimatedLengths && quote.limits ? { estimatedLength: quote.limits } : {}), ...(quote.units === undefined || quote.estimates ? {} : { quotedUnits: quote.units }), ...(quote.units === undefined || quote.estimates || quote.listedUsd === undefined || quote.listedUnit === undefined ? {} : { listedUsd: quote.listedUsd, listedUnit: quote.listedUnit }), basis: gateway ? `${quote.basis} (fal's pricing API, read through the model gateway), on the run's own model key` : `${quote.basis} (fal's pricing API), on this server's own fal key` };
 }
 
@@ -830,7 +830,7 @@ async function unitsQuoted(deps: FalJobDeps, key: string, model: string, input: 
  *  - Else fal's list price for the input (liveQuote), at fal's default size where the input names none and can't be
  *    priced without one, at its worst case where estimates are on, else unpriced (held at 0, counted by its job). A job
  *    held at a length no one read carries what its billed units are priced within (`estimatedLength`). */
-async function admissionOf(deps: FalJobDeps, key: string, model: string, input: Record<string, unknown>, operator: number | undefined): Promise<{ hold: number; basis: string; settleUsd: number; sent: Record<string, unknown>; sized?: string; unpriced: boolean; gap?: FalGap; unitUsd?: number; quotedUnits?: number; listing?: { listedUsd: number; listedUnit: string }; estimatedLength?: EstimatedLimits }> {
+async function admissionOf(deps: FalJobDeps, key: string, model: string, input: Record<string, unknown>, operator: number | undefined): Promise<{ hold: number; basis: string; settleUsd: number; sent: Record<string, unknown>; sized?: string; unpriced: boolean; gap?: FalUnpriced; unitUsd?: number; quotedUnits?: number; listing?: { listedUsd: number; listedUnit: string }; estimatedLength?: EstimatedLimits }> {
   if (typeof operator === "number") {
     const quoted = await unitsQuoted(deps, key, model, input);
     const flat = `the operator's price for one ${model} job (${FAL_PRICES_ENV}), the model gateway's price for its route`;
@@ -1019,7 +1019,7 @@ export async function falJob(args: unknown, deps: FalJobDeps): Promise<FalAnswer
       // A 404 makes no job and charges nothing, so the one paid step covers both.
       async (heldUsd: number) => {
         heldAtUsd = heldUsd;
-        if (unpriced) logUnpricedFal(deps.runId, deps.route ?? "gateway", [{ model, reason: gap ?? "input_not_countable" }]);
+        if (unpriced) logUnpricedFal(deps.runId, deps.route ?? "gateway", [gap ?? { model, reason: "input_not_countable" }]);
         const suffix = step === undefined ? "" : `?media_step=${step}`;
         const answer = await ask(deps, key, "POST", `${submitOf(deps, "current")}/${model}${suffix}`, body, FAL_SUBMIT_MS);
         const legacy = step === undefined && deps.route !== "direct" && answer.status === 404;

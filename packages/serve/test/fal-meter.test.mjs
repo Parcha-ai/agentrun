@@ -791,7 +791,9 @@ test("submit_jobs is held at the sum of its jobs; a mixed batch holds the priced
   const short = await setup(t, { capUsd: 0.02 });
   await short.call("submit_jobs", { requests: mixed });
   assert.deepEqual(short.asked.jobs[0].args.requests, [mixed[1]]);
-  assert.deepEqual(lines, Array(2).fill("event=fal_unpriced run=unknown route=mcp jobs=1 model=fal-ai/whisper reason=unit_unknown"));
+  const admission = "event=fal_unpriced run=unknown route=mcp jobs=1 model=fal-ai/whisper reason=unit_unknown";
+  assert.deepEqual(lines, [admission, "event=fal_unpriced_end run=unknown route=mcp model=fal-ai/whisper stated=unread",
+    admission, "event=fal_unpriced_end run=unknown route=mcp model=fal-ai/whisper stated=unread"]);
 });
 
 test("an unpriced MCP job logs after approval and before the server answers", async (t) => {
@@ -807,13 +809,13 @@ test("an unpriced MCP job logs after approval and before the server answers", as
   assert.deepEqual(lines, []);
   await run.call("run_model", job);
   assert.deepEqual(atServer, ["event=fal_unpriced run=kite-run route=mcp jobs=1 model=fal-ai/whisper reason=unit_unknown"]);
-  assert.deepEqual(lines, atServer);
+  assert.deepEqual(lines, [...atServer, "event=fal_unpriced_end run=kite-run route=mcp model=fal-ai/whisper stated=none"]);
 });
 
 const NB3 = "google/nano-banana-3";
 for (const [name, endpoint_id, price, input, model, reason] of [
-  ["a price fal does not answer", "fal-ai/unlisted", undefined, {}, "fal-ai/unlisted", "no_price_read"],
-  ["an id that is no model id", "a prompt, by mistake", undefined, {}, "unknown", "no_price_read"],
+  ["a price fal does not answer", "fal-ai/unlisted", undefined, {}, "fal-ai/unlisted", "no_price_read read=not_listed"],
+  ["an id that is no model id", "a prompt, by mistake", undefined, {}, "unknown", "no_price_read read=not_listed"],
   ["a family's undecided variant", `${NB3}/video-to-image`, [1, "units"], {}, `${NB3}/video-to-image`, "no_table"],
   ["fal's generic unit with no table", "fal-ai/unlisted", [1, "units"], {}, "fal-ai/unlisted", "no_table"],
   ["characters with no counted field", "fal-ai/unlisted", [0.1, "1000 characters"], {}, "fal-ai/unlisted", "no_table"],
@@ -829,7 +831,8 @@ for (const [name, endpoint_id, price, input, model, reason] of [
     const run = await setup(t, { capUsd: 10, pricing });
     await run.call("run_model", { endpoint_id, input: { prompt: "private words", ...input } });
     assert.equal(run.received("run_model"), 1);
-    assert.deepEqual(lines, [`event=fal_unpriced run=unknown route=mcp jobs=1 model=${model} reason=${reason}`]);
+    assert.deepEqual(lines, [`event=fal_unpriced run=unknown route=mcp jobs=1 model=${model} reason=${reason}`,
+      `event=fal_unpriced_end run=unknown route=mcp model=${model} stated=none`]);
   });
 }
 
@@ -840,8 +843,93 @@ test("a batch logs one line for each model and reason, for the unpriced jobs it 
   await run.call("submit_jobs", { requests: [whisper, imageJob, { endpoint_id: "fal-ai/unlisted", input: {} }, whisper] });
   assert.deepEqual(lines, [
     "event=fal_unpriced run=unknown route=mcp jobs=2 model=fal-ai/whisper reason=unit_unknown",
-    "event=fal_unpriced run=unknown route=mcp jobs=1 model=fal-ai/unlisted reason=no_price_read",
+    "event=fal_unpriced run=unknown route=mcp jobs=1 model=fal-ai/unlisted reason=no_price_read read=other_shape",
   ]);
+});
+
+const unlistedJob = { endpoint_id: "fal-ai/unlisted", input: { prompt: "private input" } };
+const unlistedLine = "event=fal_unpriced run=unknown route=mcp jobs=1 model=fal-ai/unlisted reason=no_price_read";
+const endLine = "event=fal_unpriced_end run=unknown route=mcp model=fal-ai/unlisted stated=";
+const loseReply = (tool) => (_url, message) => message?.params?.name === tool ? { status: 502, body: {} } : undefined;
+const zeroPrice = { endpoint_id: unlistedJob.endpoint_id, unit_price: 0, currency: "USD", unit: "images" };
+
+for (const [read, pricing] of [
+  ["no_answer", undefined],
+  ["error", () => ({ isError: true, content: [{ type: "text", text: "private error https://example.org" }] })],
+  ["unreadable", () => ({ content: [{ type: "text", text: "private text" }] })],
+  ["other_shape", () => asText({ prices: [{ ...zeroPrice, currency: "EUR" }] })],
+  ["not_listed", () => asText({ prices: [{ ...zeroPrice, endpoint_id: "fal-ai/other" }] })],
+  ["zero", () => asText({ prices: [zeroPrice] })],
+]) test(`MCP unpriced admission and booking with read=${read}`, async (t) => {
+  const lines = safetyLog(t);
+  const run = await setup(t, { capUsd: 10, pricing, gate: pricing ? undefined : loseReply("get_pricing") });
+  await run.call("run_model", unlistedJob);
+  assert.equal(run.admits[0].holdUsd, 3);
+  assert.deepEqual(await run.turns(), [null]);
+  assert.deepEqual(lines, [`${unlistedLine} read=${read}`, endLine + "none"]);
+});
+
+for (const [name, entry, stated, booked] of [
+  ["cost before units", { result: { usage: { cost: 0.25 } }, billable_units: 3 }, "cost", 0.25],
+  ["zero cost", { result: { usage: { cost: 0 } } }, "cost", 0],
+  ["units beside result", { billable_units: 0.5 }, "units", null],
+  ["units in result", { result: { billable_units: 4 } }, "units", null],
+  ["zero units", { billable_units: 0 }, "none", null],
+  ["text units", { billable_units: "3" }, "none", null],
+  ["lost reply", undefined, "unread", null],
+  ["failed", { status: "failed" }, undefined, null],
+  ["rejected", { status: "rejected" }, undefined, 0],
+  ["replayed", { submission_replayed: true }, undefined, 0],
+]) test(`MCP unpriced ending and booking with ${name}`, async (t) => {
+  const lines = safetyLog(t);
+  const run = await setup(t, { capUsd: 10, gate: entry ? undefined : loseReply("run_model"),
+    run: () => asText({ status: "completed", request_id: "job", result: {}, ...entry }) });
+  await run.call("run_model", unlistedJob);
+  assert.equal(run.admits[0].holdUsd, 3);
+  assert.deepEqual(await run.turns(), [booked]);
+  assert.deepEqual(lines, [unlistedLine + " read=other_shape", ...(stated ? [endLine + stated] : [])]);
+});
+
+test("MCP counts two unpriced submissions together and logs each ending once", async (t) => {
+  const lines = safetyLog(t);
+  const run = await setup(t, { capUsd: 10, run: () => batchReply(["one", unlistedJob.endpoint_id], ["two", unlistedJob.endpoint_id]),
+    ends: () => waitedReply({ request_id: "one", status: "completed", result: { billable_units: 2 } }) });
+  await run.call("submit_jobs", { requests: [unlistedJob, unlistedJob] });
+  for (let i = 0; i < 2; i++) await run.call("wait_for_jobs", { request_ids: ["one"] });
+  await run.settleOpen();
+  await run.settleOpen();
+  assert.deepEqual(lines, [
+    "event=fal_unpriced run=unknown route=mcp jobs=2 model=fal-ai/unlisted reason=no_price_read read=other_shape",
+    endLine + "units", endLine + "unread",
+  ]);
+});
+
+test("MCP separates different price reads for the same model and matches immediate endings by index", async (t) => {
+  const lines = safetyLog(t);
+  const prices = [[], [zeroPrice]];
+  const run = await setup(t, { capUsd: 10, pricing: () => asText({ prices: prices.shift() }),
+    run: () => asText({ results: [
+      { index: 1, status: "completed", result: { usage: { cost: 0 } } },
+      { index: 0, status: "completed", result: {} },
+    ] }) });
+  await run.call("submit_jobs", { requests: [unlistedJob, unlistedJob] });
+  assert.deepEqual(lines, [unlistedLine + " read=not_listed", unlistedLine + " read=zero", endLine + "none", endLine + "cost"]);
+});
+
+test("MCP logs neither line when a fallback price covers an omitted model", async (t) => {
+  const lines = safetyLog(t);
+  const run = await setup(t, { pricing: () => asText({ prices: [] }) });
+  await run.call("run_model", { ...imageJob, endpoint_id: "fal-ai/flux-pro" });
+  assert.equal(run.received("run_model"), 1);
+  assert.deepEqual(lines, []);
+});
+
+test("MCP logs neither line for a priced job", async (t) => {
+  const lines = safetyLog(t);
+  const run = await setup(t);
+  await run.call("run_model", imageJob);
+  assert.equal(run.received("run_model"), 1);
+  assert.deepEqual(lines, []);
 });
 
 test("estimates for settings reserve room without changing the request or billing the estimate", async (t) => {

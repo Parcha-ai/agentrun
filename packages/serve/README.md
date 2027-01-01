@@ -3593,6 +3593,12 @@ is used in its place.
   still state a charge. With no quoted or reported price, usage shows an unknown cost and the cap counts
   the hold. On a server using its own key, fal bills the server separately. The runner logs `fal_unpriced`
   with the model id and why: `no_price_read`, `no_table`, `unit_unknown` or `input_not_countable`.
+  Only `no_price_read` adds `read`: `no_answer` (no reply), `error`, `unreadable` (no JSON body),
+  `other_shape` (no prices list or an unusable entry), `not_listed` (no matching entry) or `zero` (a zero price).
+  The line counts jobs by model, reason and read. On MCP, `fal_unpriced_end` logs each such job once with
+  `stated=cost` (including zero), `units` (positive numeric billable units without a cost), `none` (neither)
+  or `unread` (reply lost or job still open at claim settlement). Failed, refused, replayed and unsent jobs
+  have no end line.
   Session endpoints and the two OpenRouter
   video routers remain excluded from unpriced submission. A model fal bills by its token usage (its pricing API
   states it in "units" at $1, a dollar of usage known only after the job; Nano Banana 3) is quoted before it is sent
