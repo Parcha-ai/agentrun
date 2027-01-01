@@ -316,6 +316,30 @@ export function withLengths(diff, perSecond, readings) {
   return { diff: { ...diff, fresh }, lengths: { perSecond: perSecond.length, derived: count('derived'), refused: count('refused'), unread: count('unread'), freshDerived: diff.fresh.length - fresh.length } };
 }
 
+export async function pricingChecks(table, diff, falKey, { priceIn, derivesLength, falRateDecided, readFalOpenApi, falLengthRuleOf }, options = {}) {
+  let shape, priced, unpricedOffers, noPrice, lengths, uncounted;
+  if (falKey) {
+    try {
+      const ids = [...new Set([...table.endpoints.map((entry) => entry.endpoint), ...(diff?.offer ?? []).map((model) => model.id), ...(diff?.fresh ?? [])])];
+      const unpriced = new Set();
+      const prices = await readPrices(ids, falKey, priceIn, { ...options, unpriced });
+      shape = priceShape(table, prices, unpriced);
+      if (diff) {
+        priced = pricedOffers(diff.offer, prices, table.countedBefore);
+        unpricedOffers = diff.offer.filter((model) => unpriced.has(model.id)).length;
+        uncounted = uncountedOffers(diff.offer, prices, table.countedBefore);
+        noPrice = noPriceOffers(diff.offer, prices, unpriced);
+        // The models fal prices per second whose length serve reads from fal's OpenAPI (derivesLength), each read once.
+        const perSecondOf = (list) => list.filter((id) => prices.get(id)?.unit === 'seconds' && derivesLength(id, 'seconds') && falRateDecided(id));
+        const perSecond = perSecondOf(diff.offer.map((model) => model.id));
+        const readings = await lengthRules([...new Set([...perSecond, ...perSecondOf(diff.fresh)])], { read: readFalOpenApi(), ruleOf: falLengthRuleOf });
+        ({ diff, lengths } = withLengths(diff, perSecond, readings));
+      }
+    } catch (error) { shape = { failed: error.message }; }
+  }
+  return { diff, shape, priced, unpricedOffers, lengths, uncounted, noPrice };
+}
+
 /** The report: `{ behind, failed, text, offerable }`. `catalogFailed`, why the catalog could not be read; `shape`, the
  *  price check's result (priceShape's list), `{ skipped }` or `{ failed }`; `priced`, pricedOffers where it ran. */
 export function report({ table, catalogFailed, diff, readAt, shape = { skipped: 'no FAL_KEY' }, priced, unpricedOffers, lengths, uncounted = [], noPrice = 0, tokens = [] }) {
@@ -425,30 +449,11 @@ if (isMain(import.meta)) {
   } catch (error) {
     catalogFailed = error.code === 'ENOENT' ? 'the step that reads it wrote nothing' : error.message;
   }
-  let diff = catalog && diffTable(table, catalog.models, Date.now());
-  let shape, priced, unpricedOffers, noPrice, lengths, uncounted;
-  if (falKey) {
-    try {
-      const ids = [...new Set([...table.endpoints.map((entry) => entry.endpoint), ...(diff?.offer ?? []).map((model) => model.id), ...(diff?.fresh ?? [])])];
-      const unpriced = new Set();
-      const prices = await readPrices(ids, falKey, priceIn, { unpriced });
-      shape = priceShape(table, prices, unpriced);
-      if (diff) {
-        priced = pricedOffers(diff.offer, prices, table.countedBefore);
-        unpricedOffers = diff.offer.filter((model) => unpriced.has(model.id)).length;
-        uncounted = uncountedOffers(diff.offer, prices, table.countedBefore);
-        noPrice = noPriceOffers(diff.offer, prices, unpriced);
-        // The models fal prices per second whose length serve reads from fal's OpenAPI (derivesLength), each read once.
-        const perSecondOf = (list) => list.filter((id) => prices.get(id)?.unit === 'seconds' && derivesLength(id, 'seconds') && falRateDecided(id));
-        const perSecond = perSecondOf(diff.offer.map((model) => model.id));
-        const readings = await lengthRules([...new Set([...perSecond, ...perSecondOf(diff.fresh)])], { read: readFalOpenApi(), ruleOf: falLengthRuleOf });
-        ({ diff, lengths } = withLengths(diff, perSecond, readings));
-      }
-    } catch (error) { shape = { failed: error.message }; }
-  }
+  const diff = catalog && diffTable(table, catalog.models, Date.now());
+  const checks = await pricingChecks(table, diff, falKey, { priceIn, derivesLength, falRateDecided, readFalOpenApi, falLengthRuleOf });
   let tokens;
   try { tokens = await tokenRatesShape(table, readModelPage()); } catch (error) { tokens = { failed: error.message }; }
-  const { behind, failed, text } = report({ table, catalogFailed, diff, readAt: catalog?.read_at, shape, priced, unpricedOffers, lengths, uncounted, noPrice, tokens });
+  const { behind, failed, text } = report({ table, catalogFailed, readAt: catalog?.read_at, ...checks, tokens });
   console.log(text);
   if (args.includes('--issue')) {
     const runUrl = argOf(args, '--run-url') ?? '';
