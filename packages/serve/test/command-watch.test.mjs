@@ -936,9 +936,14 @@ for (const via of ["local", "remote"]) for (const [first, second] of [["stop", "
     let during, later;
     one.disk.putObject = async (...args) => {
       one.disk.putObject = put;
-      // A local request waits on this copy itself.
-      if (via === "local") later = stopCommands(one.store, id, second);
-      else await remote.stopCommands(one.store, id, second);
+      if (via === "local") {
+        // The local stop waits for this copy. Let its read finish and its continuation record the stop first.
+        const get = t.mock.method(one.store.settings, "get");
+        later = stopCommands(one.store, id, second);
+        get.mock.restore();
+        await get.mock.calls[0].result;
+        await new Promise(setImmediate);
+      } else await remote.stopCommands(one.store, id, second);
       during = (await one.row()).commands.stop;
       return put(...args);
     };
