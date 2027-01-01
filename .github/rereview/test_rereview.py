@@ -632,6 +632,7 @@ class T(unittest.TestCase):
     def test_a_reason_for_leaving_a_small_one(self):
         """A P2 is decided on by its answer: the message asks for that, and a reason that doesn't hold is answered. Higher ones, and one without an answer, are not."""
         ours = (("it errs on the safe side", 33, "Bot", "our-app[bot]"),); asked = "An author may leave a P2"
+        m = self.back("**P2** **Bug one**", ours).runs[0]["input"]["content"]; self.assertIn("beside the one your instructions name (never a fault): a fault that is real and may stay", m)  # the agent's own instructions know only the first use
         for grade, answers, there in (("P2", ours, True), ("P1", ours, False), ("P2", (), False)):
             with self.subTest(grade, answers=answers): self.assertEqual(asked in self.back(f"**{grade}** **Bug one**", answers).runs[0]["input"]["content"], there)
         for answers, there in ((ours, True), ((), False)):
