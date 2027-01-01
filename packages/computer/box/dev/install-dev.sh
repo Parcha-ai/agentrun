@@ -5,7 +5,8 @@
 #   sh install-dev.sh            the whole build
 #   sh install-dev.sh checked    the checks alone
 #   sh install-dev.sh tool_uid   the tool user's ids alone
-#   sh install-dev.sh tool_gh    the tool user's gh alone
+#   sh install-dev.sh image_env  the env the image declares for a run's commands alone
+#   sh install-dev.sh tool_gh    the tool user's gh, and its usage data off, alone
 #
 # It reads the network through apt (the base's Debian mirrors), and for Go, Node 22, bun, uv, pnpm and gh through their
 # release downloads over https alone, each checked against the sum pinned here before it is unpacked. A sum is the
@@ -41,6 +42,7 @@ GH_SHA256_AMD64=09e70fd99387e52be0194131aafbac111d3404970ccc0a936f77654bba5f691e
 GH_SHA256_ARM64=46bb1b078dc84ce817b6a14dc1eeb3e1d7c7e6c16f61a84b73ed8a2f4466df02
 PG_MAJOR=17
 SERVICES=/usr/local/bin/agentrun-dev-services
+IMAGE_ENV=/etc/agentrun/image.env
 # The 1Password CLI's shim, installed by the box image this one is built FROM (../install.sh): checked here alone.
 OP_SHIM=/usr/local/bin/op
 # The setuid and setgid files the box image had before this build: the dev image adds none (openssh-client's
@@ -140,14 +142,34 @@ pnpm_release() {
 	fi
 }
 
-# tool_gh_version GH: the version GH says when the tool user runs it with their PATH. Its home is one made for the call
-# and removed, and telemetry is off, so the image keeps nothing of gh's.
+# A run's command gets none of the image's ENV: computerd starts it in a clean environment, with PATH and the lines of
+# IMAGE_ENV (computer package: image-spec.ts IMAGE_ENV_FILE, daemon execrun imageEnvPath). So what the image sets for
+# tools is written there: GitHub CLI's usage data off. The Dockerfile's ENV says the same to what starts from the image.
+image_env() {
+	mkdir -p "${IMAGE_ENV%/*}"
+	grep -qx 'GH_TELEMETRY=false' "$IMAGE_ENV" 2>/dev/null || echo 'GH_TELEMETRY=false' >>"$IMAGE_ENV"
+	chmod 0644 "$IMAGE_ENV"
+}
+
+# as_tool COMMAND...: COMMAND as computerd starts a run's: the tool user, a clean environment of PATH, then IMAGE_ENV's
+# lines, and a HOME made for the call and removed, so the image keeps nothing the command wrote there.
+as_tool() (
+	tool_home=$(mktemp -d)
+	chown 2510:2510 "$tool_home"
+	declared=$(cat "$IMAGE_ENV" 2>/dev/null) || declared=
+	IFS='
+'
+	set -f
+	status=0
+	# shellcheck disable=SC2086 # one word for each of IMAGE_ENV's lines
+	setpriv --reuid=2510 --regid=2510 --clear-groups env -i PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin $declared HOME="$tool_home" "$@" || status=$?
+	rm -rf "$tool_home"
+	exit "$status"
+)
+
+# tool_gh_version GH: the version GH says when a run's command asks it.
 tool_gh_version() {
-	gh_home=$(mktemp -d)
-	chown 2510:2510 "$gh_home"
-	setpriv --reuid=2510 --regid=2510 --clear-groups env -i PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin HOME="$gh_home" GH_TELEMETRY=false "$1" --version |
-		sed -n '1s/^gh version \([^ ]*\) .*/\1/p'
-	rm -rf "$gh_home"
+	as_tool "$1" --version | sed -n '1s/^gh version \([^ ]*\) .*/\1/p'
 }
 
 gh_release() {
@@ -177,9 +199,11 @@ tool_uid() {
 	[ "$(id -u agentrun-tool):$(id -g agentrun-tool)" = "2510:2510" ] || { echo "agentrun-tool is not 2510:2510" >&2; exit 1; }
 }
 
-# The gh on the tool user's PATH is the pinned one, not the box image's Debian gh behind it.
+# The gh on the tool user's PATH is the pinned one, not the box image's Debian gh behind it, and a run's command gets
+# GH_TELEMETRY=false.
 tool_gh() {
 	[ "$(tool_gh_version gh)" = "$GH_VERSION" ] || { echo "the tool user's gh is not $GH_VERSION" >&2; exit 1; }
+	[ "$(as_tool sh -c 'printf %s "${GH_TELEMETRY-}"')" = false ] || { echo "the tool user's commands do not get GH_TELEMETRY=false" >&2; exit 1; }
 }
 
 checked() {
@@ -205,7 +229,7 @@ checked() {
 }
 
 case "$*" in
-"") packages; go_release; node22_release; bun_release; uv_release; pnpm_release; gh_release; services; setid_stripped; checked ;;
-checked | tool_uid | tool_gh) "$1" ;;
-*) echo "usage: sh install-dev.sh [checked|tool_uid|tool_gh]" >&2; exit 2 ;;
+"") packages; go_release; node22_release; bun_release; uv_release; pnpm_release; image_env; gh_release; services; setid_stripped; checked ;;
+checked | tool_uid | image_env | tool_gh) "$1" ;;
+*) echo "usage: sh install-dev.sh [checked|tool_uid|image_env|tool_gh]" >&2; exit 2 ;;
 esac
