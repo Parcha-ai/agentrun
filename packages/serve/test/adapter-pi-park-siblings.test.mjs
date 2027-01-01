@@ -246,3 +246,47 @@ test("pi: a call nested in a running script parks the run, and the claim lets go
   const asked = (await entriesOf(opened.server)).filter((entry) => entry.kind === "agentrun.ask").map((entry) => entry.data.tool);
   assert.deepEqual(asked, ["note"], "parked on the script's nested call");
 });
+
+for (const twice of [false, true]) test(`pi: a stop while a script waits on its nested call's approval${twice ? ", the run claimed twice" : ""}: the script is not started again, the call never runs, the model is told of both, and the next message is asked once`, { timeout: 90_000 }, async (t) => {
+  const opened = await stores({ runners: 2 });
+  const { server, runners } = opened;
+  await queue(server, "run-1");
+  const ran = { count: 0, note: 0 };
+  const tools = {
+    count: { name: "count", replaySafe: false, ask: false, run: async () => `count ${(ran.count += 1)}` },
+    note: { name: "note", replaySafe: false, ask: true, run: async () => `noted ${(ran.note += 1)}` },
+    ...fillerTools(),
+  };
+  const script = [{ call: CODEMODE, args: { script: "await tools.count({}); return await tools.note({});" } }, { say: "done" }];
+  const requests = [];
+  const createLoop = createAdapterLoop(piAdapterSpec({ script, tools, hooks: quiet }, { requests }));
+  const start = (n) => {
+    const runner = startRunner({ store: runners[n], createLoop, name: `runner-${n}`, ...TIMING });
+    t.after(() => runner.close());
+    return runner;
+  };
+  const rests = (state) => until(async () => {
+    const now = await server.runs.get("run-1");
+    return now.state === state && now.runner === null;
+  }, `the run ${state}, its claim let go`, 20_000);
+  const first = start(0);
+  await rests("parked");
+  first.kill();
+  await sendCommand(server, "run-1", { kind: "stop", body: {} });
+  if (twice) {
+    const claim = await server.claim("run-1", "runner-gone", { leaseMs: 30_000 });
+    assert.equal(claim?.from, "parked");
+    await server.renew(claim, { leaseMs: 0 });
+  }
+  start(1);
+  await rests("stopped");
+  await server.runs.reopen("run-1", { kind: "steer", body: { text: "the next message", message_id: "m-1" } });
+  await rests("ended");
+  assert.deepEqual([ran, requests.length], [{ count: 1, note: 0 }, 2]);
+  assert.equal(JSON.stringify(requests[1]).split("the next message").length - 1, 1, "asked once");
+  const [told] = Object.values(resultsOf(requests[1]));
+  assert.match(told, /Not run: the run was stopped while it waited/);
+  assert.match(told, /count completed: "count 1"/, "the model reads what the script had done");
+  const turns = (await entriesOf(server)).filter(({ kind }) => kind === "runner.turn").map(({ data }) => data.turn);
+  assert.deepEqual([turns.length, new Set(turns).size], [2, 2], "each request booked once");
+});

@@ -25,6 +25,7 @@ import { type EndData, KINDS, withdrawnAnswers } from "./journal-kinds.js";
 import { unansweredMessages } from "./loop/unanswered.js";
 import { TOOL_SESSION } from "@parcha/agentrun-kernel/kernel/cap";
 import { journalEntries, newestRootEntryOf } from "./journal-reader.js";
+import { restsAtPause } from "./loop/turn-messages.js";
 import { keptValuesSettled } from "./kept-values.js";
 import { cliModelWorked, type EndCost, endCostOf, runCostOf } from "./metrics.js";
 import { inLogOrder, isCliRecord } from "../store-reads/journal.js";
@@ -32,7 +33,7 @@ import { bookCutRequests, bookOwedComputers, bookToolReceipts } from "./book-cut
 import { drainReportsFor, readToolReports } from "./end-reports.js";
 import { readLaunchBody } from "../run-launch.js";
 import { type BoundTimer, END_PATCH_MS, REAL_TIMER } from "./loop.js";
-import { type Claim, ClaimRefused, closeMayHandBack, endTraceAfter, PlatformEnded, RunProcessDied, RunProcessGone, type Command, type Journal, type Loop, type LoopEnd, type LoopFactory, RELEASE_MARGIN_MS, recoveriesDone, releaseBoundMs, stopEnd, type StopReason } from "./loop-contract.js";
+import { type Claim, ClaimRefused, closeMayHandBack, endTraceAfter, PlatformEnded, RunProcessDied, RunProcessGone, type Command, type Journal, type Loop, type LoopEnd, type LoopFactory, RELEASE_MARGIN_MS, recoveriesDone, releaseBoundMs, stopEnd, stoppedByPerson, type StopReason } from "./loop-contract.js";
 import { monotonicAt, ProcessClose, runnerReserveMs, runnerStopBy } from "./process-close.js";
 import { type ClaimEvent, type ClaimState, initialClaim, move, renewalDue } from "./claim-state.js";
 import { ReadsBusy } from "./big-reads.js";
@@ -1565,7 +1566,7 @@ export function startRunner(options: RunnerOptions): Runner {
    * in its journal, a reopen would find no turn to follow (its next claim would read the run as never started), so it
    * reads as a stop that is over (cancelled), as it read before a stop and a cancel were told apart.
    */
-  const endRun = async (claim: Claim, given: { state: "stopped" | "failed"; summary: string; outcome?: "stopped" | "cancelled"; cause?: FailureCause; runnerLost?: true }, take: readonly number[], withdrawnAs: "withdrawn" | "canceled" = "withdrawn", landed: () => void = () => {}, cost?: EndCost) => {
+  const endRun = async (claim: Claim, given: { state: "stopped" | "failed"; summary: string; outcome?: "stopped" | "cancelled"; byPerson?: true; cause?: FailureCause; runnerLost?: true }, take: readonly number[], withdrawnAs: "withdrawn" | "canceled" = "withdrawn", landed: () => void = () => {}, cost?: EndCost) => {
     // Why the run ended, as its end and its row say it: cut of every secret the runner holds (an error's text may echo one).
     // A failed end always keeps a class: the one given, else internal, the class its run_ended line says for it
     // (announceEnd), so its served error names one (details.reason) as that line does.
@@ -1587,9 +1588,11 @@ export function startRunner(options: RunnerOptions): Runner {
       // A stopped end withdraws every call still waiting for its answer (an ask with no answer), in this commit: the
       // approval card of a run whose loop could not start reads answered, never waiting for good.
       let unanswered: EndData["unanswered"];
+      let atWork = false;
       if (data.state === "stopped" && root) {
         const entries = await journalEntries(journal, BACKGROUND_CONTEXT);
         unanswered = await unansweredMessages(journal, conversationId, entries, BACKGROUND_CONTEXT);
+        atWork = stoppedByPerson(data) && !(await restsAtPause(journal, BACKGROUND_CONTEXT));
         const withdrawn = withdrawnAnswers(entries, new Date(now()).toISOString(), withdrawnAs);
         mayWithdraw = withdrawn.length > 0;
         for (const answer of withdrawn) {
@@ -1598,7 +1601,7 @@ export function startRunner(options: RunnerOptions): Runner {
         }
       }
       const id = (await journal.mintId()) as unknown as EntryId;
-      writes.push({ type: "entry", value: { id, conversationId, kind: KINDS.end, data: { ...data, ...(unanswered?.length ? { unanswered } : {}) } as unknown as JsonValue } } as StorageWrite);
+      writes.push({ type: "entry", value: { id, conversationId, kind: KINDS.end, data: { ...data, ...(unanswered?.length ? { unanswered } : {}), ...(atWork ? { atWork: true } : {}) } as unknown as JsonValue } } as StorageWrite);
       journal.stage({ run: { state: data.state, summary: data.summary, ...(data.outcome ? { outcome: data.outcome } : {}), ...(cost ?? (neverSent ? { costUsd: 0 } : {})), ...counted }, effect: id as unknown as number, ...(take.length ? { take: take.map((command) => ({ command, effect: id as unknown as number })) } : {}) });
       const result = await journal.commit([writes], () => {}, BACKGROUND_CONTEXT);
       if (result.stored !== 1) throw (result.kind === "refused" ? result.refused : undefined) ?? new Error("the run's end was not stored");
@@ -1619,7 +1622,8 @@ export function startRunner(options: RunnerOptions): Runner {
    *  call and the journal would not take it or could not be read: the refusal is then the run's (endRefused). */
   const endStopped = async (claim: Claim, stop: Command, landed: () => void, cost: EndCost): Promise<boolean> => {
     try {
-      await endRun(claim, stopEnd(stop.kind === "cancel"), [stop.id], stop.kind === "cancel" ? "canceled" : "withdrawn", landed, cost);
+      const { cancel, notByPerson } = stopOf(stop) as Extract<StopReason, { kind: "command" }>;
+      await endRun(claim, { ...stopEnd(cancel), ...(cancel || notByPerson ? {} : { byPerson: true }) }, [stop.id], stop.kind === "cancel" ? "canceled" : "withdrawn", landed, cost);
       return true;
     } catch (error) {
       if (!(error instanceof EndNotWithdrawn)) throw error;
