@@ -2417,11 +2417,11 @@ owner's.
 
 **A Daytona computer's snapshot.** `AGENTRUN_DAYTONA_SNAPSHOT` names the snapshot (its id or name) every Daytona
 computer is made from, as `AGENTRUN_DOCKER_IMAGE` names Docker's image; unset, it is Daytona's default snapshot. One of
-the computer package's `box/Dockerfile` is built in the organization of `DAYTONA_API_KEY` with Daytona's Python SDK
-(`pip install daytona`), which prints its name, a hash of the recipe:
+the computer package's `box/Dockerfile` is built in the organization of `DAYTONA_API_KEY` with Daytona's Python SDK 0.x
+(`pip install 'daytona<1'`; the script does not run on SDK 2.x), which prints its name, a hash of the recipe:
 
 ```sh
-DAYTONA_API_KEY=... python3 packages/computer/box/build-daytona.py   # prints snapshot=agentrun-archil-<12 hex>
+DAYTONA_API_KEY=... python3 packages/computer/box/build-daytona.py   # prints snapshot=agentrun-box-<12 hex>
 ```
 
 A Daytona computer mounts the run's folder only where `DAYTONA_ARCHIL_EGRESS` names a self-hosted target's Archil
@@ -5562,8 +5562,9 @@ can wake itself too.
 A wake that came due and opened no turn stands on the run as `wake_missed: {at, reason}`, until the run goes on or a
 newer wake comes due. `reason` is a sentence, or the code the launch hook's host refused it with. One a person removed
 or turned off is not missed. A wake on a pull request whose `until` passes with no news of it is missed too, with that
-time as `at`. A lead's, which brings its workers' news, names those workers as `workers`. When a run's agent is archived
-while it sleeps, the run says so at once: its wakes are turned off, and stay off when the agent is unarchived.
+time as `at`. On a lead, `workers` names every worker whose news no turn of it heard since the last message to it,
+whichever wake was missed. When a run's agent is archived while it sleeps, the run says so at once: its wakes are turned
+off, and stay off when the agent is unarchived.
 
 **Other wakes.** `at` for a date-time, `every_s` or `cron` for again and again, `pull_request` for a review, a failed
 check, the merge or the close of a pull request, `connection` for an event at a connection, up to a last day. A wake is 60 s away or more. One that repeats goes on until `until`, when
@@ -10270,8 +10271,9 @@ ending `:note`, so it is no message) marked `paused` (never an `error` row; it s
 run's history), then a waiting row: "Waiting for you to raise the
 cap", and no more: the words are `pending.said`'s, which a client shows once. The
 webhook's `run.needs_input` says `pending.kind: "budget"`. The run is parked while it waits: no runner holds it,
-so a paused run holds no place, and a server started again reads it paused from its store. A message to a
-paused run is `409 budget_reached` (a run waiting at [what one turn may cost](#what-one-turn-may-cost) takes it); a stop does nothing more, and a cancel ends it `cancelled`. Only a refusal for room
+so a paused run holds no place, and a server started again reads it paused from its store. An ordinary message to a
+run paused at its cap is `409 budget_reached`. A run waiting at [what one turn may cost](#what-one-turn-may-cost)
+takes it. A stop does nothing more, and a cancel ends it `cancelled`. Only a refusal for room
 pauses a run: one no cap fixes (above) ends it `failed`, as does a cost found past the cap after a response.
 
 A paid tool call (monid's run, a search or a fetch through Parallel, browser time) that the cap refuses for room pauses
@@ -10326,19 +10328,25 @@ At the figure the run waits as at its cap, never `failed`. `pending` is `{kind: 
 `cap_usd`, `spent_usd`, `needs_usd`, `least_cap_usd` and `suggested_cap_usd` are the turn's. On a turn that had a figure,
 a wait at the run's cap says `limit: "run"`.
 A raise without `max_turn_cost_usd` keeps the turn's figure and spend. It resumes a wait at the run's cap alone.
-At the turn limit, including a tie, the run waits for a message or a raise with a new figure (`PATCH /runs/{run_id}`).
+A tie is a wait at the turn limit.
+
+A wait at the figure is opened by any of these:
+
+- a message, with a figure of its own or without one (the cap alone then holds);
+- a raise of the cap (`PATCH /runs/{run_id}`), that carries a new `max_turn_cost_usd`;
+- a firing's delivery (`trigger_firing`) that carries a figure. A delivery without a figure returns `409 not_continuable`.
+  At the run's cap, a delivery with or without a figure returns `409 not_continuable`.
 
 The figure is kept with the message, so a restarted server and a new process hold the turn to the same figure, with the
 same spend counted. A turn the run opens by itself (a wake the run set, a background command that ended, a worker's
 news) counts to the last figure given, with everything spent since. A message that opens a turn
 without a figure ends it, including a plain answer from a person or host while the browser stays open.
-A firing delivered without a figure ends it too, including a conversation event that answers a question.
+A firing that opens a turn without a figure clears the previous figure too, including a conversation event that answers a question.
 
 `422`, nothing written: on a run whose turn is at work (send the figure with the message that opens a turn), on a
 workflow run, on a pane, on a run with no cap, and on a run whose spend a budget of its own holds. The run's own tools
-can neither set a figure nor clear one. The server keeps `features.messages.turn_cost`
-false while a delivery with `trigger_firing` cannot take a figure. Such a delivery with a figure returns 422.
-While a runner of an earlier release is there, a message with the field is `503 unavailable`.
+can neither set a figure nor clear one. Send the field where `GET /capabilities` answers `features.messages.turn_cost`
+true: it is false, and such a message `503 unavailable`, while a runner of an earlier release is there.
 
 ### A workflow run under its cap
 

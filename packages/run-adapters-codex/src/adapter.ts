@@ -241,6 +241,13 @@ export async function resumedRollout(journal: NativeJournal, now: Pick<SessionSp
   return thread && isSessionMeta(restored[0]) && isRolloutPath(thread.path, thread.threadId) && !startsOver(thread, now) ? restored : [];
 }
 
+// Codex children inherit developer instructions even without the lead's history. Scope only the
+// standalone section emitted by serve's outputContract, while system sections are still separate.
+function scopeAnswerForm(section: string): string {
+  if (!section.startsWith("End your final answer with exactly one ```json block that matches this JSON Schema:\n\n```json\n{") || !section.endsWith("}\n```")) return section;
+  return "Only the lead must use the following format for the run's final answer. If you are a sub-agent, answer your lead in plain words.\n\n" + section;
+}
+
 export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
   if (options.webSearch !== undefined && options.webSearch !== "live") throw new TypeError("agentrun-harness-codex: webSearch is \"live\" or absent");
   const headersWrong = hostHeaderProblems(options.provider?.headers);
@@ -424,7 +431,7 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
         // A host tool's result within the host's bound reaches the model whole (CODEX_TOOL_OUTPUT_TOKENS).
         config: { skills: { bundled: { enabled: false } }, include_permissions_instructions: false, tool_output_token_limit: CODEX_TOOL_OUTPUT_TOKENS },
         model: modelFor(spec),
-        ...(spec.system.length ? { instructions: spec.system.join("\n\n") } : {}),
+        ...(spec.system.length ? { instructions: (options.subagents ? spec.system.map(scopeAnswerForm) : spec.system).join("\n\n") } : {}),
         ...(spec.withdrawable ? { withdrawable: spec.withdrawable } : {}),
         ...(spec.conversation !== undefined ? { conversation: spec.conversation } : {}),
         ...(effort ? { effort } : {}),

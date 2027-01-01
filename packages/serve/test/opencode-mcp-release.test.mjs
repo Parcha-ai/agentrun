@@ -5,6 +5,7 @@
 import assert from "node:assert/strict";
 import { request, ServerResponse } from "node:http";
 import { test } from "node:test";
+import { CLIENT_GONE } from "@parcha/agentrun-kernel/kernel";
 import { CLOSE_SETTLE_MS, startMcpServer } from "../dist/harness-opencode/host/mcp.js";
 
 const KEY = "session-key-not-a-secret";
@@ -53,6 +54,19 @@ for (const [how, settleWith] of [["completes", (resolve) => resolve({ text: "don
     assert.equal(timers(), baseline, "no timer left");
   });
 }
+
+test("a call whose client goes away is aborted with the reason the run's loop words for its row (CLIENT_GONE)", async (t) => {
+  const started = Promise.withResolvers();
+  const aborted = Promise.withResolvers();
+  const mcp = await startMcpServer({ tools: TOOLS, key: KEY, call: (_name, _args, signal) => new Promise((resolve) => (signal.addEventListener("abort", () => (aborted.resolve(signal.reason.message), resolve({ text: "cut", isError: true })), { once: true }), started.resolve())) });
+  t.after(() => mcp.close());
+  const client = new AbortController();
+  const asked = call(mcp.url, client);
+  await started.promise;
+  client.abort();
+  await asked;
+  assert.equal(await aborted.promise, CLIENT_GONE);
+});
 
 test("a call whose client goes away is still running, so the drive's settle waits for it; its progress stops at once", async (t) => {
   const seen = writes(t);

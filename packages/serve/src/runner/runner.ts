@@ -1,3 +1,4 @@
+import { closeCommands } from "../workspace/command-watch.js";
 // A runner: one long-lived process that carries many loops (design: "Runners carry many loops and hold the whole
 // kernel"). It polls the store for claimable runs (and claims a run queued in this process at once, on the store's wake)
 // and claims up to `loops` of them, renews its claims on one timer,
@@ -2319,6 +2320,7 @@ export function startRunner(options: RunnerOptions): Runner {
       // A loop whose CLI ended with nobody stopping it (a pane's) asks whether this runner's close is why, as a run whose
       // process is gone does (closesUnder): handed back cut drain if so, else it ends failed as before.
       closesUnder: async () => (heldNow ? closesUnder(heldNow) : false),
+      closing: () => closingWithin(RUN_GONE_CLOSE_WAIT_MS),
       // At rest with a client attached (Loop.heldForClients): a runner that drains hands the run on now (Runner.close).
       heldForClients: (on) => {
         if (on && heldNow) cameToRest(heldNow);
@@ -3259,7 +3261,7 @@ export function startRunner(options: RunnerOptions): Runner {
       // Claims are renewed while the loops stop; a loop that never stops is given up at the end of the window the read
       // above began (runnerStopBy). A claim still in flight is waited for up to claimBy, inside that window.
       // One the drain began has the stop's own window: its time began later than the close's.
-      await stopWithin(Promise.all([marking, ...live.map((held) => held.done), ...endings, drainClaimsUntil > closedAt ? claiming : until(claimBy, claiming)]));
+      await stopWithin(Promise.all([closeCommands(store.settings, stopBy), marking, ...live.map((held) => held.done), ...endings, drainClaimsUntil > closedAt ? claiming : until(claimBy, claiming)]));
       // Nothing of a run outlives its runner: every run's processes still alive at the window's end are killed now, at once.
       // So are those of an earlier hold of a run claimed again, kept beside its new hold until it settles (`replaced`: a
       // lost claim's loop still cleaning up), which leaves that set once it has.

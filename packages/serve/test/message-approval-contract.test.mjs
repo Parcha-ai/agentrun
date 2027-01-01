@@ -274,8 +274,10 @@ async function park(store, question) {
   ];
   const writes = [{ type: "conversation", value: { id: 1 } }];
   for (const entry of entries) writes.push({ type: "entry", value: { ...entry, id: await journal.mintId(), conversationId: 1 } });
-  await commitWrites(journal, writes, BACKGROUND_CONTEXT);
+  const seq = await commitWrites(journal, writes, BACKGROUND_CONTEXT);
   await store.release(claim);
+  // No runner advances the journal before the answer records its next commit.
+  return Number(seq) + 1;
 }
 
 test("a held answer makes a second answer stale inside its write turn", { timeout: 30_000 }, async (t) => {
@@ -290,7 +292,7 @@ test("a held answer makes a second answer stale inside its write turn", { timeou
     },
   });
   await seed();
-  await park(store, true);
+  const journalAt = await park(store, true);
   const first = post(messages, { content: "east", question_asked_at: asked });
   let second;
   try {
@@ -315,7 +317,7 @@ test("a held answer makes a second answer stale inside its write turn", { timeou
     details: { reason: "question_not_pending", question_asked_at: null },
   }));
   assert.deepEqual(seen, [["sample", "east"]]);
-  assert.deepEqual(await rows(), [{ kind: "steer", body: { text: "east", message_id: winner.json.message_id, reopens: false } }]);
+  assert.deepEqual(await rows(), [{ kind: "steer", body: { text: "east", message_id: winner.json.message_id, reopens: false, journal_at: journalAt } }]);
 });
 
 test("a firing needs the host and replays its own message id", async (t) => {
@@ -396,7 +398,7 @@ test("approval with a withheld note is refused before writing, blank notes still
 test("a keyed answer replays its receipt after the question closes and a different answer cannot reuse it", async (t) => {
   const { store, seed, post, token, rows } = await fixture(t);
   await seed();
-  await park(store, true);
+  const journalAt = await park(store, true);
   const headers = { ...token, "idempotency-key": "answer-a" };
   const body = { content: "east", question_asked_at: asked, expect_mode: "answer" };
   const first = await post(messages, body, headers);
@@ -408,7 +410,7 @@ test("a keyed answer replays its receipt after the question closes and a differe
   }
   const other = await post(messages, { ...body, content: "west" }, headers);
   assert.equal(other.json.error.code, "idempotency_mismatch");
-  assert.deepEqual(await rows(), [{ kind: "steer", body: { text: "east", message_id: first.json.message_id, reopens: false } }]);
+  assert.deepEqual(await rows(), [{ kind: "steer", body: { text: "east", message_id: first.json.message_id, reopens: false, journal_at: journalAt } }]);
 });
 
 for (const race of ["answer", "cancel", "fence"]) {

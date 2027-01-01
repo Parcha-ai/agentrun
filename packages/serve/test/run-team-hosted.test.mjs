@@ -1385,6 +1385,7 @@ test("a stop of a lead without its host's word ends its workers, with a server t
 });
 
 const UNTOLD_END = "A worker has finished, but this run could not be told. Open the worker to see its result, or send this run a message.";
+const UNTOLD_OWN = "This run was due to wake up, but it could not be started. Send it a message to go on.";
 const UNTOLD_NEWS = "A worker has news, but this run could not be told. Open the worker, or send this run a message.";
 const DOWN = answers(500, {});
 const wakeFailed = async (at) => (await at.store.triggers.firings(teamWakeId(at.lead))).filter((one) => one.status === "failed");
@@ -1518,6 +1519,20 @@ test("a lost end is told with the lead's own wake, in its text and its news, and
   const line = `Run ${at.runs.a} ended: completed.`;
   assert.deepEqual([own.hands()[0], sent, next].map((one) => [times(one.input.content, line), (one.news ?? []).filter((news) => news.run_id === at.runs.a)]), [[1, [{ run_id: at.runs.a, ended: "completed" }]], [1, [{ run_id: at.runs.a, ended: "completed" }]], [0, []]]);
   assert.ok(sent.input.content.includes("Look again.") && sent.input.content === own.hands()[0].input.content, sent.input.content);
+});
+
+test("a lead whose own wake is missed after a worker's end was given up still names that worker, until it is written to", { timeout: 300_000 }, async (t) => {
+  const at = await leading(t, ["a", "b"]);
+  at.host.news = DOWN;
+  await at.end("a");
+  await lost(at, 1);
+  at.host.wakes = DOWN;
+  await ownWake(at);
+  await until(async () => (await at.tick(), (await at.store.triggers.firings("own")).some((one) => one.status === "failed")), 90_000, "the lead's own wake failed");
+  const { reason, workers } = await missedOf(at);
+  assert.deepEqual([reason, workers], [UNTOLD_OWN, ["a"]]);
+  assert.equal(await at.write(), 202);
+  assert.equal(await missedOf(at), undefined);
 });
 
 test("a lost end is not told with the lead's own wake once a person turned the team's wake off", { timeout: 300_000 }, async (t) => {
