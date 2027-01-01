@@ -22,7 +22,7 @@ test("runs started in one millisecond list newest first and are claimed oldest f
   const rows = await Promise.all(started.map((id) => store.runs.get(id)));
   assert.equal(new Set(rows.map((row) => row.startedAt)).size, 1, "every run started in one millisecond");
 
-  const listed = (await api("GET", `/runs?agent_id=tied&limit=${RUNS}`)).body.runs.map((item) => item.run_id);
+  const listed = (await api("GET", `/runs?agent=tied&limit=${RUNS}`)).body.runs.map((item) => item.run_id);
   assert.deepEqual(listed, [...started].reverse(), "the list shows the newest first");
   const claimed = (await store.runs.claimMany("runner-test", RUNS)).map((claim) => claim.runId);
   assert.deepEqual(claimed, started, "a runner claims them in the order they were started");
