@@ -15,7 +15,7 @@
 // The server never runs a tool itself: `call` does, through the kernel's tool bridge, so each call is an effect whose
 // intent is durable before it runs. A client that goes away before the answer aborts the call's signal.
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
-import { sameKey } from "@parcha/agentrun-kernel/host";
+import { sameKey, wellFormedJson } from "@parcha/agentrun-kernel/host";
 import { CLIENT_GONE } from "@parcha/agentrun-kernel/kernel";
 
 /** A tool as the MCP server lists it. */
@@ -70,7 +70,7 @@ const isPlain = (value: unknown): value is Record<string, unknown> => typeof val
 
 function json(res: ServerResponse, status: number, body?: unknown): void {
   if (body === undefined) return void res.writeHead(status).end();
-  const text = JSON.stringify(body);
+  const text = wellFormedJson(JSON.stringify(body));
   res.writeHead(status, { "content-type": "application/json", "content-length": Buffer.byteLength(text) }).end(text);
 }
 
@@ -185,7 +185,7 @@ export async function startMcpServer(options: McpServerOptions): Promise<McpServ
       if (!answered) controller.abort(new Error(CLIENT_GONE));
     });
     res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache", connection: "keep-alive" });
-    const send = (body: unknown) => void (gone || res.write(`event: message\ndata: ${JSON.stringify(body)}\n\n`));
+    const send = (body: unknown) => void (gone || res.write(`event: message\ndata: ${wellFormedJson(JSON.stringify(body))}\n\n`));
     let progress = 0;
     if (token !== undefined) timer = setInterval(() => {
       progress += 1;
