@@ -541,40 +541,42 @@ test("computers_call: a screen shot whose data is not the PNG it says it is (a r
   }
 });
 
-test("a held desktop's programs open on the screen its hello names: exec.run and process.start, over HTTP and the MCP tools, get that DISPLAY under the caller's own env", { timeout: 240_000 }, async (t) => {
-  const seam = claimSeam(await scratch(t), { hello: { ...DESKTOP_HELLO, display: ":99" } });
-  const { server, mcp } = await onServer(t, { seam });
-  const { id } = (await mcp.tool("computers_start", { kind: "desktop" })).structuredContent;
-  const argv = ["xdg-open", "https://example.com"];
-  const own = { DISPLAY: ":7", A: "x" };
-  /** The env the computer was sent with the one start `send` makes. */
-  const sent = async (send) => {
-    const [box] = seam.boxes;
-    box.clear();
-    await send();
-    const starts = box.calls.filter(([method]) => method === "exec.run" || method === "process.start");
-    assert.equal(starts.length, 1, JSON.stringify(box.calls));
-    return starts[0][1].env;
-  };
-  const http = (path, body) => async () => {
-    const answer = await server.api("POST", `/computers/held/${id}/${path}`, body);
-    assert.equal(answer.status, 200, JSON.stringify(answer.body));
-  };
-  const doors = {
-    "/call exec.run": (env) => http("call", { method: "exec.run", params: { argv, timeoutMs: 5_000, ...env } }),
-    "/call process.start": (env) => http("call", { method: "process.start", params: { argv, ...env } }),
-    "/exec": (env) => http("exec", { argv, ...env }),
-    "computers_call exec.run": (env) => () => mcp.tool("computers_call", { id, method: "exec.run", params: { argv, ...env } }),
-    "computers_call process.start": (env) => () => mcp.tool("computers_call", { id, method: "process.start", params: { argv, ...env } }),
-    computers_exec: (env) => () => mcp.tool("computers_exec", { id, argv, ...env }),
-  };
-  for (const [door, send] of Object.entries(doors)) {
-    assert.equal((await sent(send({})))?.DISPLAY, ":99", door);
-    const kept = await sent(send({ env: own }));
-    assert.deepEqual([kept.DISPLAY, kept.A], [":7", "x"], `${door}: the caller's env wins`);
-  }
-  await mcp.tool("computers_release", { id });
-});
+for (const [where, childRuns] of [["in the runner", undefined], ["in a process of its own", {}]]) {
+  test(`a held desktop's programs open on the screen its hello names, its run ${where}: exec.run and process.start, over HTTP and the MCP tools, get that DISPLAY under the caller's own env`, { timeout: 240_000 }, async (t) => {
+    const seam = claimSeam(await scratch(t), { hello: { ...DESKTOP_HELLO, display: ":99" } });
+    const { server, mcp } = await onServer(t, { seam, childRuns });
+    const { id } = (await mcp.tool("computers_start", { kind: "desktop" })).structuredContent;
+    const argv = ["xdg-open", "https://example.com"];
+    const own = { DISPLAY: ":7", A: "x" };
+    /** The env the computer was sent with the one start `send` makes. */
+    const sent = async (send) => {
+      const [box] = seam.boxes;
+      box.clear();
+      await send();
+      const starts = box.calls.filter(([method]) => method === "exec.run" || method === "process.start");
+      assert.equal(starts.length, 1, JSON.stringify(box.calls));
+      return starts[0][1].env;
+    };
+    const http = (path, body) => async () => {
+      const answer = await server.api("POST", `/computers/held/${id}/${path}`, body);
+      assert.equal(answer.status, 200, JSON.stringify(answer.body));
+    };
+    const doors = {
+      "/call exec.run": (env) => http("call", { method: "exec.run", params: { argv, timeoutMs: 5_000, ...env } }),
+      "/call process.start": (env) => http("call", { method: "process.start", params: { argv, ...env } }),
+      "/exec": (env) => http("exec", { argv, ...env }),
+      "computers_call exec.run": (env) => () => mcp.tool("computers_call", { id, method: "exec.run", params: { argv, ...env } }),
+      "computers_call process.start": (env) => () => mcp.tool("computers_call", { id, method: "process.start", params: { argv, ...env } }),
+      computers_exec: (env) => () => mcp.tool("computers_exec", { id, argv, ...env }),
+    };
+    for (const [door, send] of Object.entries(doors)) {
+      assert.equal((await sent(send({})))?.DISPLAY, ":99", door);
+      const kept = await sent(send({ env: own }));
+      assert.deepEqual([kept.DISPLAY, kept.A], [":7", "x"], `${door}: the caller's env wins`);
+    }
+    await mcp.tool("computers_release", { id });
+  });
+}
 
 test("a computer whose hello names no display gets no DISPLAY: a sandbox's and a screenless computer's exec.run and process.start go as sent", async () => {
   for (const method of ["exec.run", "process.start"]) {

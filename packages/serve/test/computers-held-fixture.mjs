@@ -68,10 +68,11 @@ export function claimSeam(root, { full = [], port, hold, hello = DESKTOP_HELLO }
   return seam;
 }
 
-/** A --faux server ranking by `table`, its claims through `seam` (a fresh claimSeam by default). */
-export async function heldServer(t, { seam, table = tableNow() } = {}) {
+/** A --faux server ranking by `table`, its claims through `seam` (a fresh claimSeam by default). `childRuns`: each run
+ *  a process of its own (support.mjs serve). */
+export async function heldServer(t, { seam, table = tableNow(), childRuns } = {}) {
   const claims = seam ?? claimSeam(await scratch(t));
-  const server = await serve(t, { mcpRouteTable: table, computerForClaim: claims.computerForClaim });
+  const server = await serve(t, { mcpRouteTable: table, computerForClaim: claims.computerForClaim, childRuns });
   return { server, seam: claims };
 }
 
