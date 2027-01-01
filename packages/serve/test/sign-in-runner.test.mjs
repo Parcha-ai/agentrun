@@ -11,6 +11,8 @@ import { randomBytes } from "node:crypto";
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
+import { browserToolsFor } from "@parcha/pi-browser";
+import { calls as vendorCalls } from "./fixtures/faux-vendor-api.mjs";
 import { storeOn } from "./store-helpers.mjs";
 import { withEnv } from "./support.mjs";
 
@@ -57,11 +59,11 @@ async function runner(t) {
     return { lines: lines.slice(from).filter((line) => line.op === "sign-in"), count: lines.length };
   };
   /** Binds the browser tool for `run` as the runner's host does: its store, its claim, the seal key, on `vendor`. */
-  const bind = async (run, vendor, claim = claims[run]) => {
+  const bind = async (run, vendor, claim = claims[run], { more = {}, install = () => {} } = {}) => {
     const root = join(s.dir, "runs", run);
     mkdirSync(join(root, "work"), { recursive: true });
-    const env = { [FAUX_ENV]: "faux", [FAUX_BROWSER_ENV]: FAUX_BROWSER, [TOOL_PLANE_ENV]: JSON.stringify({ browser: vendor }) };
-    const host = { where: { root, work: join(root, "work"), ref: { id: run } }, env, redact: heldRedactor(secretRedactor(runnerSecrets(env))), install() {}, onConversation() {}, beforeResume() {}, beforeRelease() {}, store: s.store, claim, sealKey: KEY };
+    const env = { [FAUX_ENV]: "faux", [FAUX_BROWSER_ENV]: FAUX_BROWSER, [TOOL_PLANE_ENV]: JSON.stringify({ browser: vendor }), ...more };
+    const host = { where: { root, work: join(root, "work"), ref: { id: run } }, env, redact: heldRedactor(secretRedactor(runnerSecrets(env))), install, onConversation() {}, beforeResume() {}, beforeRelease() {}, store: s.store, claim, sealKey: KEY };
     const before = signInLines().count;
     await TOOLS.browser.bind(host);
     return { env, lines: signInLines(before).lines };
@@ -232,3 +234,71 @@ test("an owner who saves the sign-in afresh between the run's pointer check and 
   assert.equal((await viewOf(r.store, "agent-a", "browserbase")).verified_at, null, "the new sign-in is not marked verified by the old one's save");
 });
 
+
+/** What a server needs to make a first sign-in at the faux vendor. */
+const VENDOR = { [tools.FAUX_VENDOR_API_ENV]: new URL("./fixtures/faux-vendor-api.mjs", import.meta.url).pathname, BROWSERBASE_API_KEY: "fake-test-key", BROWSERBASE_PROJECT_ID: "test-project" };
+
+/** A run of `agent` that run `lead` started, claimed. */
+async function startedByLead(r, run, agent, lead) {
+  await r.store.runs.create({ id: run, agentId: `agent-${agent}`, revisionId: `rev-${agent}`, labels: { started_by: lead, worker: run } });
+  r.claims[run] = await r.store.claim(run, "runner-1", { leaseMs: LEASE });
+  assert.ok(r.claims[run], `${run} claimed`);
+}
+
+test("a run a lead started begins with its browser signed out: its agent's saved sign-in is neither handed nor changed, and its person's run gets it", async (t) => {
+  const r = await runner(t);
+  await startedByLead(r, "run-w", "a", "run-b");
+  const before = await r.store.signIns.get("agent-a", "browserbase");
+  const made = vendorCalls.length;
+  assert.deepEqual((await r.bind("run-w", "browserbase", r.claims["run-w"], { more: VENDOR })).lines, []);
+  assert.deepEqual(await r.store.signIns.get("agent-a", "browserbase"), before);
+  assert.ok(!(await r.store.runs.get("run-w")).signInHanded?.length);
+  assert.equal(vendorCalls.length, made);
+  assert.deepEqual((await r.bind("run-a", "browserbase", r.claims["run-a"], { more: VENDOR })).lines, [{ op: "sign-in", provider: "browserbase", ref: r.refs.a, save: true, ref_in_env: false }]);
+});
+
+test("a run a lead started makes no first sign-in, and its agent's next run by its person has one made", async (t) => {
+  const r = await runner(t);
+  await startedByLead(r, "run-w", "c", "run-a");
+  const made = vendorCalls.length;
+  assert.deepEqual((await r.bind("run-w", "browserbase", r.claims["run-w"], { more: VENDOR })).lines, []);
+  assert.equal(vendorCalls.length, made);
+  assert.equal(await r.store.signIns.get("agent-c", "browserbase"), undefined);
+  const [line] = (await r.bind("run-c", "browserbase", r.claims["run-c"], { more: VENDOR })).lines;
+  assert.match(line.ref, /^ctx-made-/);
+  assert.equal(line.save, true);
+  assert.equal(vendorCalls.length, made + 1);
+});
+
+test("a worker that is itself a lead has its browser signed out, as does the run it started", async (t) => {
+  const r = await runner(t);
+  await startedByLead(r, "run-w", "a", "run-b");
+  await startedByLead(r, "run-ww", "a", "run-w");
+  for (const run of ["run-w", "run-ww"]) assert.equal(await signIns.runSignIn(r.store, KEY, r.claims[run], "browserbase"), undefined, run);
+});
+
+test("a run a lead started whose row holds a handed mark is given no sign-in, and the mark stays as it is", async (t) => {
+  const r = await runner(t);
+  await startedByLead(r, "run-w", "a", "run-b");
+  const mark = [pointerHash(r.refs.a), pointerHash("ctx-an-earlier-one")];
+  await r.store.runs.update(r.claims["run-w"], { signInHanded: mark });
+  assert.equal(await signIns.runSignIn(r.store, KEY, r.claims["run-w"], "browserbase"), undefined);
+  assert.deepEqual((await r.bind("run-w", "browserbase")).lines, []);
+  assert.deepEqual((await r.store.runs.get("run-w")).signInHanded, mark);
+});
+
+test("the browser tools of a run a lead started carry the text without a saved profile", async (t) => {
+  const r = await runner(t);
+  await startedByLead(r, "run-w", "a", "run-b");
+  const described = async (run) => {
+    let words;
+    await r.bind(run, "browserbase", r.claims[run], { install: (extension) => (words = extension.tools.map((tool) => tool.description).join("\n")) });
+    return words;
+  };
+  const text = browserToolsFor(true).find((tool) => tool.name === "run").description;
+  const without = browserToolsFor(false).find((tool) => tool.name === "run").description;
+  assert.notEqual(text, without);
+  assert.ok((await described("run-a")).includes(text), "its person's run: with a saved profile");
+  const words = await described("run-w");
+  assert.ok(words.includes(without) && !words.includes(text), "a lead's: without one");
+});

@@ -14,6 +14,7 @@ import { PROVIDERS } from "@parcha/agentrun-computer";
 import { ApiError } from "./errors.js";
 import { type SecretMeta, signInSecretMeta } from "./sign-ins-secrets.js";
 import { type Claim, sealColumn, sealedAt, SignInHandedTo, SignInMissing, type SignInRow, type Store, unsealColumn } from "./store/index.js";
+import { STARTED_BY } from "./team-start.js";
 
 /** The one saved sign-in an agent keeps per provider is named this; the owner's label, never the model's. */
 export const SIGN_IN_NAME = "default";
@@ -101,6 +102,9 @@ export async function openSavedPointer(store: SignInsStore, sealKey: Buffer, age
 export type RunSignIn = { provider: Vendor; ref: string; save: boolean };
 
 /**
+ * A run that a lead started (its row's label started_by) begins with its browser signed out: at every claim it is handed
+ * none, none is made for it, and its row's sign_in_handed and its agent's saved sign-in are left as they are.
+ *
  * The sign-in run `claim.runId`'s browser starts from on the runner, read from the store under that run's own claim: its
  * agent's saved pointer for `resolution`'s vendor, opened under `sealKey`. The runner is one process holding many claims,
  * so this is the only way a run gets its pointer there (never the process's environment or secrets' pipe, which the old
@@ -118,7 +122,7 @@ export async function runSignIn(store: Pick<Store, "runs" | "signIns">, sealKey:
   if (!vendor) return undefined;
   try {
     const run = await store.runs.get(claim.runId);
-    if (!run) return undefined;
+    if (!run || run.labels[STARTED_BY] !== undefined) return undefined;
     let opened = await openSavedPointer(store, sealKey, run.agentId, vendor);
     // None saved for the vendor: the agent's first one is made now, at the run's launch, as main's forRun makes it.
     if (opened === undefined && options.vendors) opened = await firstSignIn(store, sealKey, run.agentId, vendor, options.vendors, options.log);

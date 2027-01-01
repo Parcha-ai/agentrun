@@ -9,7 +9,9 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { test } from "node:test";
 import { givePlace, holdsPlace } from "../dist/given-place.js";
 import { givenUntold } from "../dist/given-untold.js";
-import { pointerHash, saveSignIn } from "../dist/sign-ins-store.js";
+import { offlineBrowserbase } from "./fixtures/offline-browserbase.mjs";
+import { calls as vendorCalls } from "./fixtures/faux-vendor-api.mjs";
+import { pointerHash, savedSignIns, saveSignIn } from "../dist/sign-ins-store.js";
 import { saidIn, teamCall } from "../dist/runner/team-rows.js";
 import { sendCommand } from "../dist/runner/commands.js";
 import { WAKE_KEPT_PAST_MS, WAKE_KEPT_TOO_LONG, WAKE_RESTS, wakeTarget } from "../dist/run-wakes.js";
@@ -1845,4 +1847,41 @@ test("model downloads let a lead read a worker's OBJ under the worker's cut", { 
   one.end();
   await one.ended();
   assert.equal(await one.read("mesh.obj"), "# [redacted]\nv 1 2 3\n");
+});
+
+test("a worker's browser starts signed out at every turn: nothing is saved for its agent, and a second lead starts that agent", { timeout: 300_000 }, async (t) => {
+  offlineBrowserbase();
+  vendorCalls.length = 0;
+  const fixture = (name) => new URL(`./fixtures/${name}`, import.meta.url).pathname;
+  const one = await teamed(t, { env: { BROWSERBASE_API_KEY: "fake-test-key", BROWSERBASE_PROJECT_ID: "test-project" }, options: { fauxBrowser: fixture("faux-browser.mjs"), fauxVendorApi: fixture("faux-vendor-api.mjs") } });
+  const saved = () => savedSignIns(one.store(), one.sealKey, "w1");
+  const handed = async (run) => (await one.store().runs.get(run)).signInHanded ?? [];
+  const made = vendorCalls.length;
+  assert.ok(made > 0, "the lead, started by its person, had its agent's first one made");
+
+  const first = await one.worker("a");
+  await one.is(first);
+  assert.ok((await one.store().runs.launch(first)).body.default_tools.includes("browser"), "the worker has the browser");
+  assert.deepEqual(await saved(), []);
+  assert.equal(vendorCalls.length, made, "the vendor is asked for none");
+  assert.deepEqual(await handed(first), []);
+  const second = await one.start("lead");
+  await one.is(second);
+  const again = await one.worker("b", "Hello.", { run: second });
+  await one.is(again);
+  assert.deepEqual(await saved(), []);
+
+  // A sign-in saved for the agent since, a message from the worker's person, and another runner.
+  await saveSignIn(one.store(), one.sealKey, { agentId: "w1", provider: "browserbase", pointer: "ctx-of-w1" });
+  await one.restart();
+  const was = (await one.store().runs.get(first)).epoch;
+  await one.say("Go on.", first);
+  await until(async () => {
+    const row = await one.store().runs.get(first);
+    return row.epoch > was && row.state === "ended";
+  }, 60_000, "its second turn");
+  assert.deepEqual(await handed(first), []);
+  const own = await one.start("w1");
+  await one.is(own);
+  assert.deepEqual(await handed(own), [pointerHash("ctx-of-w1")], "its person's run is handed it");
 });
