@@ -36,8 +36,8 @@ A new comment or answer in one of these threads lets the same commit be asked fo
 
 ## Folders read only where they changed
 
-`ONLY_IF_CHANGED` names folders, one a line. It is empty by default, and then everything is sent. It is read from the
-`SETTINGS` secret or from the environment, like the other settings:
+`ONLY_IF_CHANGED` names folders, one a line. It is empty by default, and then everything is sent. It is set under `env` in
+`rereview.yml`, like the other settings there:
 
 ```yaml
   ONLY_IF_CHANGED: |
