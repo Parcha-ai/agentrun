@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { test } from "node:test";
@@ -11,6 +12,9 @@ import { message, raiseCap } from "../dist/runs-over-store.js";
 import { momentOverStore, viewOverStore } from "../dist/store-view.js";
 import { runTimeline } from "../dist/store-reads/journal.js";
 import { assistant, user } from "./timeline-lib-support.mjs";
+import { Connection } from "../dist/store/sqlite/connection.js";
+import { PgConnection } from "../dist/store/postgres/connection.js";
+import { onPostgres } from "./store-target.mjs";
 import { agentWithRevision, queued, storeOn } from "./store-helpers.mjs";
 import { closeOpenSessions, piAdapterSpec } from "./conformance-pi-adapter.mjs";
 import { STEADY_LEASE, until } from "./runner-support.mjs";
@@ -75,6 +79,138 @@ async function setup(t, same = false, admission = {}) {
   const read = () => journalEntries(other.readJournal(runId), ctx);
   return { store, other, file, clock, runId, first, next, open, answer, rows, read, logs, log };
 }
+
+const digest = text => createHash("sha256").update(text).digest("hex");
+const reportKey = id => `model-report.${id}.${digest(JSON.stringify([key, report.turn]))}`;
+const waiting = { key, entry: 1, data: report };
+
+test("a kept report names its run and the next runner takes it once", async t => {
+  const s = await setup(t);
+  await s.answer();
+  assert.equal((await s.store.settings.get(reportKey(s.runId)))?.data.usd, amount.usd);
+  assert.equal(await s.store.settings.get(reportKey(digest(s.runId))), undefined);
+  const resumed = await s.open(s.other, s.next);
+  await resumed.booking.bookCut();
+  await resumed.booking.bookCut();
+  assert.equal((await s.read()).filter(e => e.kind === "runner.turn").length, 1);
+  assert.deepEqual(await s.rows(), []);
+});
+
+test("the next runner takes a hashed report once and removal drops a later one", async t => {
+  const s = await setup(t);
+  const legacy = reportKey(digest(s.runId));
+  await s.store.settings.put(legacy, waiting);
+  const resumed = await s.open(s.other, s.next);
+  await resumed.booking.bookCut();
+  await resumed.booking.bookCut();
+  assert.equal(runCostOf(await s.read()).usd, amount.usd);
+  assert.equal(await s.store.settings.get(legacy), undefined);
+  await s.other.runs.update(s.next, { state: "ended", summary: "done" });
+  await s.store.settings.put(legacy, waiting);
+  await s.store.runs.remove(s.runId);
+  assert.equal(await s.store.settings.get(legacy), undefined);
+});
+
+test("server open drops reports only for removed and purged runs", async t => {
+  const { store, file, clock } = await storeOn(t);
+  for (const id of ["running", "parked", "ended", "gone.remove", "gone.purge"]) {
+    await queued(store, id);
+    const claim = await store.claim(id, "one");
+    if (id === "parked") await store.release(claim, { state: "parked" });
+    else if (id !== "running") await store.runs.update(claim, { state: "ended", summary: "done" });
+    if (id === "gone.remove") await store.runs.remove(id);
+    if (id === "gone.purge") await store.runs.purge(id, { meters: null, spend: { usd: 0 } });
+    await store.settings.put(reportKey(id), waiting);
+  }
+  await store.settings.put(reportKey(digest("running")), waiting);
+  await store.close();
+  const { store: reopened } = await storeOn(t, { file, clock });
+  try {
+    for (const id of ["gone.remove", "gone.purge"]) assert.equal(await reopened.settings.get(reportKey(id)), undefined);
+    for (const id of ["running", "parked", "ended", digest("running")]) {
+      assert.deepEqual(await reopened.settings.get(reportKey(id)), waiting);
+    }
+  } finally {
+    await reopened.close();
+  }
+});
+
+const connection = onPostgres ? PgConnection.prototype : Connection.prototype;
+
+test("server open batches live report owners without adding transactions", async t => {
+  const { store, file, clock } = await storeOn(t);
+  const ids = ["working.one", "working.two", "working.three"];
+  for (const id of ids) {
+    await queued(store, id);
+    await store.claim(id, "one");
+  }
+  await store.close();
+
+  // Measure the same server open without reports first. Other startup work has transactions of its own.
+  const transaction = t.mock.method(connection, "transaction");
+  const { store: empty } = await storeOn(t, { file, clock });
+  const baseline = transaction.mock.callCount();
+  for (const id of ids) await empty.settings.put(reportKey(id), waiting);
+  await empty.close();
+
+  transaction.mock.resetCalls();
+  const all = t.mock.method(connection, "all");
+  const { store: reopened } = await storeOn(t, { file, clock });
+  try {
+    assert.equal(transaction.mock.callCount(), baseline);
+    const reads = all.mock.calls.filter(({ arguments: [, ...params] }) => ids.some(id => params.includes(id)));
+    assert.equal(reads.length, 1);
+    assert.deepEqual(reads[0].arguments.slice(1).sort(), ids.slice().sort());
+    for (const id of ids) assert.deepEqual(await reopened.settings.get(reportKey(id)), waiting);
+  } finally {
+    await reopened.close();
+  }
+});
+
+test("server open survives a failed report sweep and retries on the next open", async t => {
+  const { store, file, clock } = await storeOn(t);
+  const orphan = reportKey("missing.run");
+  await store.settings.put(orphan, waiting);
+  await store.close();
+
+  const original = connection.all;
+  const read = t.mock.method(connection, "all", async function (sql, ...params) {
+    if (params.includes("model-report.")) throw new Error(orphan + "\n" + JSON.stringify(waiting));
+    return original.call(this, sql, ...params);
+  });
+  const warn = t.mock.method(console, "warn", () => {});
+  const { store: reopened } = await storeOn(t, { file, clock });
+  try {
+    assert.deepEqual(warn.mock.calls.map(call => call.arguments), [["model_report_sweep_failed"]]);
+    assert.deepEqual(await reopened.settings.get(orphan), waiting);
+  } finally {
+    read.mock.restore();
+    warn.mock.restore();
+    await reopened.close();
+  }
+  const { store: retried } = await storeOn(t, { file, clock });
+  try {
+    assert.equal(await retried.settings.get(orphan), undefined);
+  } finally {
+    await retried.close();
+  }
+});
+
+test("reading, taking and dropping a report leave a longer run id alone", async t => {
+  const s = await setup(t);
+  const longer = s.runId + ".abc";
+  await queued(s.store, longer);
+  for (const id of [s.runId, longer]) await s.store.settings.put(reportKey(id), waiting);
+  assert.deepEqual(await s.rows(), [waiting]);
+  await (await s.open(s.other, s.next)).booking.bookCut();
+  assert.deepEqual(await s.rows(), []);
+  assert.deepEqual(await s.store.modelReports.forRun(longer), [waiting]);
+  await s.other.runs.update(s.next, { state: "ended", summary: "done" });
+  await s.store.settings.put(reportKey(s.runId), waiting);
+  await s.store.runs.remove(s.runId);
+  assert.equal(await s.store.settings.get(reportKey(s.runId)), undefined);
+  assert.deepEqual(await s.store.settings.get(reportKey(longer)), waiting);
+});
 
 for (const same of [false, true]) test(same ? "local and stored answers book once" : "another runner books the reported answer before cutting", async t => {
   const s = await setup(t, same);

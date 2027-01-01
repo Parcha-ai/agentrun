@@ -4,6 +4,7 @@
 // run on one ahead of them while its runner floor is at most what they know (migrate.ts runnerFloorOf).
 import { SchemaVersionUnknown, StoreAwaitsServer, type Store, type StoreOwned, type StoreRole } from "../store.js";
 import { backfillNativeCommandOwners } from '../native-command-owner.js';
+import { sweepModelReports } from "../model-reports.js";
 import { ledgerPasses } from "../sqlite/run-patch.js";
 import { storeOver } from "../sqlite/store.js";
 import { migrationLimits } from "./migration-limits.js";
@@ -188,6 +189,7 @@ export async function openPostgresStore(options: PostgresStoreOptions): Promise<
     // runner below the floor was there at its start and no run was held by a claim taken before this open and
     // RUNNER_STALE_MS, else tried again on the server's timer (Store.rerecordReopened).
     if (role === "server") {
+      await sweepModelReports(connection);
       rerecord = await ledgerPasses(connection, now, floor);
       await rerecord();
     }
