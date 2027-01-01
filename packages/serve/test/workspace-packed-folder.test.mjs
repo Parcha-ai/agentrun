@@ -27,7 +27,7 @@ import { lostNote, registerComputerRelease } from "../dist/runner/final-sync.js"
 import { claimComputer } from "../dist/workspace/computer-deps.js";
 import { copiedPlaces } from "../dist/workspace/run-places.js";
 import { archilMount } from "../dist/workspace/archil-claim.js";
-import { archilWorkspace, runKey } from "../dist/workspace/index.js";
+import { archilWorkspace, localWorkspace, runKey } from "../dist/workspace/index.js";
 import { serverRunWorkspace } from "../dist/workspace/server-run-workspace.js";
 import { listRunFiles, readRunFile } from "../dist/run-reads-over-store.js";
 import { BACKGROUND_CONTEXT as ctx } from "@earendil-works/chord/context";
@@ -52,7 +52,6 @@ import { teamCall } from "../dist/runner/team-rows.js";
 import { saved } from "../dist/team-tool.js";
 import { startRowId, WORKER_LABEL } from "../dist/team.js";
 import { STARTED_BY } from "../dist/wake-run.js";
-import { localWorkspace } from "../dist/workspace/index.js";
 
 const place = { mode: "sandbox", box: "daytona" };
 const agentId = "agent-1", id = "run-a", root = "/workspace";
@@ -169,6 +168,13 @@ async function world(t, harness = "pi", switched = true, target) {
   return { start, store, env, sealKey, clock, disk, order, packs, how, view, create, redact };
 }
 
+async function withPack(t, name, body) {
+  const w = await world(t), a = await w.start();
+  a.put(name, body);
+  await a.rest();
+  return w;
+}
+
 for (const harness of ["claude-agent", "codex", "pi"]) test(harness + " claims pack only at rest and restore files, modes and links on another computer", async t => {
   const w = await world(t, harness);
   const a = await w.start();
@@ -227,10 +233,7 @@ test("a failed pack retries once, two failures are reported before release and l
 });
 
 test("corrupt bytes stop the next start", async t => {
-  const w = await world(t);
-  const a = await w.start();
-  a.put("out", "first");
-  await a.rest();
+  const w = await withPack(t, "out", "first");
   assert.equal(w.packs().length, 1);
   w.disk.files.get(w.packs()[0])[512] ^= 1;
   await assert.rejects(w.start(), /packed folder/i);
@@ -267,9 +270,7 @@ test("at the limit, then one byte over, with a command warning and a counted omi
 
 test("old files come before new units, then the smallest new ones fit", async t => {
   await small(t);
-  const w = await world(t), a = await w.start();
-  a.put("report", "1234567");
-  await a.rest();
+  const w = await withPack(t, "report", "1234567");
   const b = await w.start();
   b.put("big/a", "1234");
   b.put("big/b", "1234");
@@ -307,6 +308,16 @@ async function sameComputer(w, a) {
   return folder;
 }
 
+test("an immediate same-size edit after unpack survives every rest", async t => {
+  const w = await withPack(t, "one", "0");
+  w.how.extra = ([row]) => { row.ctimeMs = Math.floor(row.ctimeMs / 10) * 10; };
+  for (let i = 1; i <= 200; i++) {
+    const a = await w.start(), body = String(i % 2);
+    a.put("one", body);
+    await a.rest();
+    assert.equal(text(await (await w.view()).read("one")), body);
+  }
+});
 test("the pre-pull listing counts a racing write at the next save, and missing change times force a save", async t => {
   const w = await world(t), a = await w.start();
   a.put("race", "old");
@@ -342,9 +353,7 @@ test("a newly held value forces a new pack even after a fresh unpack", async t =
 });
 
 test("loss between read-back and publication fences the old writer and the next save sweeps its orphan", async t => {
-  const w = await world(t), a = await w.start();
-  a.put("file", "first");
-  await a.rest();
+  const w = await withPack(t, "file", "first");
   const first = w.packs()[0], b = await w.start();
   b.put("file", "later");
   const replace = w.store.settings.replaceIf.bind(w.store.settings);
@@ -497,9 +506,7 @@ test("a starting file is listed and downloadable during the first turn and after
 });
 
 for (const change of ["noPackDisk", "noComputer", "turnedOff", "denied"]) test("a packed run stops before the first step with " + change, async t => {
-  const w = await world(t), a = await w.start();
-  a.put("file", "kept");
-  await a.rest();
+  const w = await withPack(t, "file", "kept");
   assert.equal(w.packs().length, 1);
   w.how[change] = true;
   if (w.how.denied) w.store.agents.revision = async () => ({ kind: "agentic", body: { tools: ["bash"], toolSettings: { bash: { permission: "deny" } } } });
@@ -629,9 +636,7 @@ for (const harness of Object.keys(HARNESSES)) test(harness + " resumes its sessi
 const ended = { state: "ended", outcome: "completed" };
 for (const agent of [false, true]) for (const writing of [false, true]) {
   test("deleting a " + (agent ? "whole agent" : "run") + (writing ? " during publication" : " at rest") + " removes every pack", async t => {
-    const w = await world(t), a = await w.start();
-    a.put("file", "one");
-    await a.rest();
+    const w = await withPack(t, "file", "one");
     assert.equal(w.packs().length, 1);
     const { disk, store } = w, b = await w.start();
     const gate = Promise.withResolvers(), entered = Promise.withResolvers();
@@ -673,9 +678,7 @@ for (const agent of [false, true]) for (const writing of [false, true]) {
 }
 
 for (const why of ["person", "host", "wake", "limit", "balance"]) test("resume after " + why + " uses the last turn's pack", async t => {
-  const w = await world(t), a = await w.start();
-  a.put("file", "first");
-  await a.rest();
+  const w = await withPack(t, "file", "first");
   const b = await w.start(), { store } = w;
   b.put("file", "later");
   const data = { turn_id: "one", pause_id: "pause" };
@@ -881,9 +884,7 @@ test("a large download is streamed in one range", async t => {
 
 test("a file from the last pack that no longer fits is absent, including its old bytes", async t => {
   await small(t);
-  const w = await world(t), a = await w.start();
-  a.put("report", "small");
-  await a.rest();
+  const w = await withPack(t, "report", "small");
   const b = await w.start();
   b.put("report", "01234567890");
   b.put("next", "new");
@@ -905,9 +906,7 @@ test("multiple refused files are named and excluded without losing the rest", as
 });
 
 test("a wrong size or checksum on read-back is never published", async t => {
-  const w = await world(t), a = await w.start();
-  a.put("out", "old");
-  await a.rest();
+  const w = await withPack(t, "out", "old");
   const b = await w.start();
   b.put("out", "new");
   const read = w.disk.getRangeStream.bind(w.disk);
@@ -948,9 +947,7 @@ test("a tar that claims more bytes than the listing cannot bypass the limit", as
 });
 
 test("missing tar bytes stop a start before the first agent step", async t => {
-  const w = await world(t), a = await w.start();
-  a.put("f", "one");
-  await a.rest();
+  const w = await withPack(t, "f", "one");
   w.disk.files.delete(w.packs()[0]);
   await assert.rejects(w.start(), /packed folder could not be read or verified/);
 });
@@ -967,9 +964,7 @@ test("the agent sees the limit and a warning on recovery alone", async () => {
 const indexes = w => [...w.disk.files.keys()].filter(k => k.endsWith(".json") && k.startsWith(paths.packsKey(agentId, id) + "/"));
 
 for (const problem of ["missing", "wrong"]) test("a " + problem + " index stops a claim and refuses the file list", async t => {
-  const w = await world(t), a = await w.start();
-  a.put("report", "a");
-  await a.rest();
+  const w = await withPack(t, "report", "a");
   const b = await w.start();
   b.put("report", "another");
   await b.rest();

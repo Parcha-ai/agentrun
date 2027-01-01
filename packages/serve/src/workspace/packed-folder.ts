@@ -16,6 +16,7 @@ import { packsKey, relativePath } from "./paths.js";
 import { FINAL_SYNC_MAX_MS, holdSynced, quotedName, storedFolder, type FolderStore } from "./synced-folder.js";
 import { READ_MAX, WorkspaceError, type Entry, type Workspace } from "./workspace.js";
 
+const CTIME_TICK_MS = 20; // past a filesystem clock tick, so a later same-size write has another ctime
 export const packLimit = { bytes: 200 * 1024 * 1024 };
 export const packSize = () => `${packLimit.bytes / (1024 * 1024)} MB`;
 export const PACK_MISSING = "The computer was replaced. Work since the last folder pack may be missing. Check the files before continuing.";
@@ -374,6 +375,7 @@ export function packedFolder({ disk, store, agent, claim, redact, note, moved, w
       for await (const _ of verified(disk, dir, was.pack, stop)) { /* verify */ }
       const sent = await pushTar(own, WORKSPACE, verified(disk, dir, was.pack, stop), stop ? { signal: stop } : {});
       check(sent.ok);
+      await delay(CTIME_TICK_MS, undefined, { signal: stop ?? signal });
       baseline = await listing(own, stop ?? signal).then(tree => stamp(tree, redact), () => undefined);
       // A value added between generations requires another pass through the held-file checks.
       if (was.same === undefined || was.values !== sum(redact.heldValues?.() ?? [])) baseline = undefined;

@@ -19,6 +19,7 @@ public actor TarSessions {
 	}
 
 	public func pullBegin(_ p: TarPathParams) throws -> TarIDResult {
+		guard p.only == nil, p.skipUnreadable == nil else { throw RPCError.invalid("a pull here is whole: it takes neither only nor skipUnreadable") }
 		guard pulls.count < Self.maxOpen else { throw RPCError.limit("at most \(Self.maxOpen) pulls are open on a connection: end one first") }
 		let path = try Files.clean("path", p.path)
 		let info = try Files.describe(path, follow: true)
