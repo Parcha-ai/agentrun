@@ -334,7 +334,8 @@ export function codexGaps({ dialSession, post, over, atEnd = () => undefined, ke
         await sleep(redialMs(n, random), undefined, { signal: stop.signal });
         const found = await dialSession(stop.signal);
         if (stop.signal.aborted) return;
-        if (picker && found.takes?.at !== picker.takes.at) resolvePicker();
+        // A read that failed says nothing of the question: the picker stays, with what is typed in it.
+        if (picker && found !== "away" && found.takes?.at !== picker.takes.at) resolvePicker();
         if (found === "over") return;
         lost = found === "away";
         // Its wait may have run out before this read.

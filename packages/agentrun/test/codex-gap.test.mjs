@@ -991,6 +991,16 @@ for (const [name, next] of [
   if (name === "asks again") assert.notEqual(pickers(got)[1].id, picker.id);
 });
 
+test("a read that fails leaves the picker open, and the pick made in it is posted", async (t) => {
+  const { got, reply, posts, again, gaps } = await atQuestion(t, { next: "away" });
+  await again();
+  await sleep(50);
+  assert.equal(got.some((message) => message.method === "serverRequest/resolved"), false);
+  reply({ 0: { answers: ["Red"] } });
+  await gaps.left();
+  assert.deepEqual(posts.map(({ answers }) => answers), [[{ question: 0, picked: ["Red"] }]]);
+});
+
 test("a refused pick shows the reason and accepts a typed answer", async (t) => {
   const take = ({ answers }) => answers ? { status: 422, body: { error: { message: "Choose again." } } } : TOOK;
   const { got, reply, type, gaps, posts } = await atQuestion(t, { take });
