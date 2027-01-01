@@ -474,7 +474,7 @@ export function packedFolder({ disk, store, agent, claim, redact, note, moved, w
     for (const path of old) await disk.deleteObject(path).catch(() => {});
   }
 
-  async function commit(next: RecordOfPack) {
+  async function commit(next: RecordOfPack, signal: AbortSignal) {
     check(await allowed() && await holds());
     // A program outliving its claim saves under its command watch's reservation. Its
     // exact owner and saving state must still stand when the pointer moves.
@@ -488,7 +488,9 @@ export function packedFolder({ disk, store, agent, claim, redact, note, moved, w
     row = next;
   }
 
-  async function save(withoutScratch = false): Promise<Result<void>> {
+  async function save(withoutScratch = false, stop?: AbortSignal): Promise<Result<void>> {
+    // A cut of this sync must leave the claim able to make its final pack.
+    const signal = stop ? AbortSignal.any([cut.signal, stop]) : cut.signal;
     saving++;
     const skip = new Skipped();
     let pending: Tree | undefined;
@@ -501,7 +503,7 @@ export function packedFolder({ disk, store, agent, claim, redact, note, moved, w
         const before = skip.unreadable ? undefined : stamp(tree, redact);
         const { open: _open, ...closed } = row;
         if (row.pack && before && before === baseline) {
-          await commit({ ...closed, same: before });
+          await commit({ ...closed, same: before }, signal);
           await clean();
           return answer(closed.left);
         }
@@ -532,7 +534,7 @@ export function packedFolder({ disk, store, agent, claim, redact, note, moved, w
         const pack = await write(disk, dir, name, checkedEntries(client, tree, kept, cuts, skip, signal, withoutScratch), signal, moved, publish);
         check(values === sum(redact.heldValues?.() ?? []));
         const omitted = count ? { count, names: names(left, redact) || "entries the computer could not list" } : undefined;
-        await commit({ disk: disk.id, pack, values, ...(before ? { same: before } : {}), ...(omitted ? { left: omitted } : {}) });
+        await commit({ disk: disk.id, pack, values, ...(before ? { same: before } : {}), ...(omitted ? { left: omitted } : {}) }, signal);
         baseline = before;
         await clean();
         return answer(omitted);

@@ -32,7 +32,7 @@ import { lostNote, registerComputerRelease } from "../dist/runner/final-sync.js"
 import { claimComputer } from "../dist/workspace/computer-deps.js";
 import { copiedPlaces } from "../dist/workspace/run-places.js";
 import { archilMount } from "../dist/workspace/archil-claim.js";
-import { archilWorkspace, localWorkspace, runKey } from "../dist/workspace/index.js";
+import { archilWorkspace, localWorkspace, resolveComputer, runKey } from "../dist/workspace/index.js";
 import { serverRunWorkspace } from "../dist/workspace/server-run-workspace.js";
 import { takeEarlierFolder } from "../dist/runner/earlier-folder.js";
 import { listRunFiles, readRunFile } from "../dist/run-reads-over-store.js";
@@ -115,7 +115,7 @@ function box(t, epoch, how) {
       return ok({ data, eof: !archive.length });
     }
     if (method === "tar.pull.end") return ok({});
-    if (method === "files.list" && !args.offset) how.listed?.();
+    if (method === "files.list" && !args.offset) how.listed?.(options?.signal);
     const answer = await call(method, args, options);
     if (method === "files.list" && how.missed && answer.ok) answer.value.missed = how.missed;
     if (method === "files.list" && answer.ok && !how.legacy) {
@@ -739,6 +739,43 @@ async function releasePack(w, a, room) {
   if (room.ending) await after?.(harness);
   return { lines, order };
 }
+
+test("cutting a packed sync leaves the same computer able to save a cancellation pack", async t => {
+  const { packedFolder } = await import("../dist/workspace/packed-folder.js");
+  const w = await world(t);
+  const claim = await w.store.claim(id, "runner", { leaseMs: 60000 });
+  const machine = box(t, claim.epoch, w.how);
+  const workspace = archilWorkspace(w.disk, runKey(agentId, id), { serverFiles: true });
+  const packed = packedFolder({ disk: w.disk, store: w.store, agent: agentId, claim,
+    redact: w.redact, moved() {}, watching() {}, holds: async () => true });
+  const resolved = await resolveComputer({ kind: "sandbox", provider: place.box }, 2, KINDS, {
+    keysOf: async () => ({ DAYTONA_API_KEY: "fake-test-key" }),
+    launch: async () => ({ id: "box", client: machine.client, groups, readBack: machine.readBack,
+      hello: { protocol: "0.2", version: "0", os: "linux", kind: "linux", arch: "amd64", groups },
+      release: async () => {} }),
+  });
+  const run = await resolved.start({ workspace, check: { readBackOf, epoch: claim.epoch }, packed, store: workspace.syncStore(), held: {} });
+  t.after(async () => { await run.release(); await w.store.release(claim); });
+  machine.plant.file(root + "/report", "first");
+  const cut = new AbortController();
+  let listingSignal;
+  w.how.listed = signal => { listingSignal = signal; cut.abort(); };
+  const synced = await run.sync(cut.signal);
+  assert.ok(cut.signal.aborted);
+  assert.equal(synced.ok, false, "a cut during listing must stop the save");
+  assert.ok(listingSignal.aborted);
+  assert.equal(w.how.pulls, 0);
+  assert.deepEqual(w.packs(), []);
+
+  delete w.how.listed;
+  machine.plant.file(root + "/report", "last");
+  machine.plant.file(root + "/.agentrun/tmp/job", "scratch");
+  await cancel(w.store, { id, terminal: false });
+  assert.ok((await run.final({ last: true, cancelled: true })).ok);
+  assert.equal(w.how.pulls, 1);
+  assert.deepEqual(files(w), ["report"]);
+  assert.equal(text(await (await w.view()).read("report")), "last");
+});
 
 test("a single cancellation pack matches the folder after shell scratch cleanup", async t => {
   const w = await world(t), a = await w.start();
