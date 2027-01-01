@@ -6,7 +6,8 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { Harness } from "@earendil-works/pi-durable";
+import { createRegistry as recordRegistry, Harness } from "@earendil-works/pi-durable";
+import { createModels } from "@earendil-works/pi-ai/models";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { armBackground, backgroundLost, backgroundWatched, createRegistry, lookBackground, stopBackground } from "@parcha/agentrun-kernel/kernel";
 import { acpAdapter } from "@parcha/agentrun-harness-acp";
@@ -18,7 +19,7 @@ import { startRunFront } from "../dist/runner/codex-run-front.js";
 import { heldRedactor } from "../dist/runner/redact.js";
 import { journalRecords } from "../dist/runner/journal-reader.js";
 import { timelineOf } from "../dist/timeline/index.js";
-import { HOLD_TURN, KINDS } from "../dist/runner/journal-kinds.js";
+import { HELD_FOR_CLIENTS, HOLD_TURN, KINDS } from "../dist/runner/journal-kinds.js";
 import { findCodex } from "../../run-adapters-codex/dist/binary.js";
 import { verifyCodexBinary } from "../../run-adapters-codex/dist/verify.js";
 import { bindTools } from "../dist/workspace/run-tools.js";
@@ -101,7 +102,7 @@ const PLACED_AFTER = { "being placed": 200, "landing in the hold": 600 };
 /** A CLI session that is idle between turns (or has its first turns open, `open` of them; true is one), and the run's loop over it, a client
  *  attached until `state.release()`. `cap`: the run's cap as it is read, each turn then one priced request. `real`: a
  *  harness's own adapter in place of the session in the test's hand (`state.session`, once it is open). */
-async function scenario(t, { box, open = false, steers = false, withdraws = false, cap, redact = (text) => text, on, nobody = false, real, later = false, tools = [], resumes, delivered = Promise.resolve(), rests = false, endPatch = async () => ({ costUsd: 0, metrics: {} }), deliverNow, priced = PRICED }) {
+async function scenario(t, { box, open = false, steers = false, withdraws = false, stopped = false, settleMs, cap, redact = (text) => text, on, nobody = false, real, later = false, tools = [], resumes, delivered = Promise.resolve(), rests = false, endPatch = async () => ({ costUsd: 0, metrics: {} }), deliverNow, priced = PRICED }) {
   const clock = on?.clock ?? { now: T0 };
   const { store } = on ?? (await storeOn(t, { clock }));
   if (!on) await queued(store);
@@ -111,7 +112,7 @@ async function scenario(t, { box, open = false, steers = false, withdraws = fals
   // `state.readMs`: how long the record takes to be read, each time.
   const scan = journal.scanEntries.bind(journal);
   journal.scanEntries = async (...given) => (state.readMs && (await quiet(state.readMs)), scan(...given));
-  const state = { lists: [], sends: [], steers: [], notes: [], held: true, io: undefined, finish: undefined, ended: undefined, journal, store, claim, clock, lost };
+  const state = { lists: [], logs: [], sends: [], steers: [], notes: [], held: true, io: undefined, finish: undefined, ended: undefined, journal, store, claim, clock, lost };
   const adapter = real ? { ...real, open: async (...given) => (state.session = await real.open(...given)) } : {
     id: "held-cli", check: () => [],
     // As Codex says of a call its script made: the answer goes to the script.
@@ -163,20 +164,24 @@ async function scenario(t, { box, open = false, steers = false, withdraws = fals
         },
         async settleOpenTurn() { phase = "idle"; },
         ...(withdraws ? { async stopUnread() {} } : {}),
+        // Its own record says that its open turn was stopped: to its stop's reader, or as the turn's end ("on record").
+        ...(stopped === "on record" ? { get stoppedOnRecord() { return phase === "open_turn"; } } : stopped === true ? { stoppedUnread: () => true } : {}),
+        // As Codex: a message on its way is looked for in the session (loop/codex-prompt.ts). Here its turn was stopped by the run's record alone.
+        ...(stopped === "by its message" ? { holds: () => true } : {}),
         async interrupt() {}, async close() {},
       };
     },
   };
   const loop = createAdapterLoop((_claim, { escape }) => (state.escape = escape, {
-    adapter, record: "loop", hooks, input: "Job", agentId: "agent-1",
+    adapter, record: "loop", hooks, input: "Job", agentId: "agent-1", ...(stopped === "by its message" ? { facts: { promptFromSession: true } } : {}),
     session: { key: "root", label: "root", system: [], tools, context: "fresh" },
     runCap: { capUsd: () => cap?.(), modelOf: () => (cap ? priced : undefined) },
     // `nobody`: no terminal is attached, and only a background command still running (the front's `alive`) holds the run;
     // in a `later` claim, whose front no terminal has joined, only one whose end was promised.
     attached: { tasks: (list) => state.lists.push(list), held: () => (nobody ? state.held && (!later || state.promised === true) && backgroundWatched(box.hands) : state.held), used: () => {}, promised: () => (state.promised = true) },
-    hands: box.hands, computerNote: box.replaced ? "The computer was replaced." : undefined, backgroundLookMs: LOOK_MS, ...(steers === "landing in the hold" ? { stopSettleMs: 50 } : {}),
+    hands: box.hands, computerNote: box.replaced ? "The computer was replaced." : undefined, backgroundLookMs: LOOK_MS, ...(steers === "landing in the hold" ? { stopSettleMs: 50 } : settleMs ? { stopSettleMs: settleMs } : {}),
     endPatch,
-  }), { now: () => clock.now })({
+  }), { now: () => clock.now, log: (line) => state.logs.push(line) })({
     journal: () => journal, signal: lost.signal, delivered,
     flush: () => store.flush(), redact: heldRedactor(redact), ...(deliverNow ? { deliverNow } : {}),
   });
@@ -407,6 +412,62 @@ for (const stops of [false, true]) test(`a later claim takes a lost runner's tur
   handed.resolve();
   await until(() => second.sends.length >= 1, "the turn taken up").then(() => quiet(300));
   assert.deepEqual(second.sends, [{ text: "And this.", again: true }], "answered once, the answer below the message");
+  await second.release();
+});
+
+test("a later claim waits a bounded time for a turn's messages, then takes the turn up, and the log says so", { timeout: 30_000 }, async (t) => {
+  const box = computer();
+  const first = await scenario(t, { box, open: true });
+  await until(() => first.sends.length === 1, "the job's turn");
+  await lose(first);
+  first.clock.now += 120_000;
+  const second = await scenario(t, { box, on: first, resumes: true, steers: true, settleMs: 200, delivered: new Promise(() => {}) });
+  await until(() => second.sends.length === 1, "the turn taken up");
+  assert.equal(second.logs.filter((line) => line.includes("taken up after 200 ms")).length, 1, JSON.stringify(second.logs));
+  second.lost.abort();
+});
+
+test("a turn whose session says that a person stopped it: its end says so, and a later claim does not take it up", { timeout: 30_000 }, async (t) => {
+  const box = computer();
+  const first = await scenario(t, { box, open: true });
+  await until(() => first.sends.length === 1, "the job's turn");
+  await lose(first);
+  first.clock.now += 120_000;
+  const second = await scenario(t, { box, on: first, resumes: true, stopped: true });
+  const ends = async () => (await second.entries()).filter(({ kind }) => kind === KINDS.turnEnd).map(({ data }) => [data.status, data.byPerson]);
+  await until(async () => (await ends()).length === 1, "the turn's end");
+  assert.deepEqual([await ends(), second.sends], [[["interrupted", true]], []]);
+  await second.release();
+});
+
+/** What the run's record holds of a turn that was stopped, how a later claim knows of the stop, and the turn's ends after it. */
+const interrupted = (more = {}) => [KINDS.turnEnd, { status: "interrupted", ...more }];
+const ENDS = {
+  "no end": ["on record", [], [["interrupted", true]]],
+  "an end that names a person's stop": ["on record", [interrupted({ byPerson: true })], [["interrupted", true]]],
+  "an end that names nobody": ["on record", [interrupted()], [["interrupted", undefined]]],
+  "a message's end that names nobody": ["by its message", [[KINDS.turnEnd, { status: "completed" }], [KINDS.messageSending, { commandId: 7, at: T0 }], interrupted()], [["completed", undefined], ["interrupted", undefined]]],
+};
+for (const [name, [stopped, written, after]] of Object.entries(ENDS)) test(`a stopped turn a later claim finds with ${name}: ${written.length ? "its end stays as it is" : "its end names a person's stop"}, and it is not taken up`, { timeout: 30_000 }, async (t) => {
+  const box = computer();
+  const first = await scenario(t, { box, open: true });
+  await until(() => first.sends.length === 1, "the job's turn");
+  await lose(first);
+  const harness = await Harness.open(first.store.journal(first.claim), { models: createModels(), registry: recordRegistry(), onReport() {} }, BACKGROUND_CONTEXT);
+  const { id: ROOT } = await harness.root(BACKGROUND_CONTEXT);
+  const session = (await first.entries()).findLast(({ kind }) => kind === KINDS.sessionKey).data.conversation;
+  await harness.commit(async (tx) => {
+    for (const [kind, data] of written) {
+      await tx.appendEntry(ROOT, { kind, data });
+      if (kind === KINDS.messageSending) await tx.appendEntry(session, { kind: "kernel.submission", data: { kind: "prompt", id: "message-7" } });
+    }
+  }, BACKGROUND_CONTEXT);
+  first.clock.now += 120_000;
+  const second = await scenario(t, { box, on: first, resumes: true, stopped });
+  const ends = async () => (await second.entries()).filter(({ kind }) => kind === KINDS.turnEnd).map(({ data }) => [data.status, data.byPerson]);
+  await until(async () => (await ends()).length >= after.length && (await second.entries()).some(({ data }) => data?.summary === HELD_FOR_CLIENTS), "the turn's end and the run's hold");
+  await quiet();
+  assert.deepEqual([await ends(), second.sends], [after, []]);
   await second.release();
 });
 

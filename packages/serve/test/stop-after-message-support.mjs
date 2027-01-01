@@ -8,6 +8,8 @@ import { existsSync } from "node:fs";
 import { readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { WebSocket } from "ws";
+import { findCodex } from "../../run-adapters-codex/dist/binary.js";
+import { verifyCodexBinary } from "../../run-adapters-codex/dist/verify.js";
 import { copyStandIn } from "../../run-adapters-codex/test/stand-in.mjs";
 import { startFauxGateway } from "./fixtures/faux-gateway.mjs";
 import { streamingSandbox } from "./fixtures/streaming-sandbox.mjs";
@@ -186,6 +188,24 @@ export const SUBJECTS = {
     },
     stopped: undefined,
     ends: ({ message }) => message?.type === "agent_settled",
+  },
+};
+
+/** The sessions with sub-agents of their own, on their real programs: how the model starts one, given `task`. Codex's
+ *  terminal stops its main thread alone while they work, as Codex's own does (docs/codex-attach.md): there the stop is the
+ *  run's own, `byRun`, which ends them all. */
+const pinned = verifyCodexBinary(findCodex());
+/** A shared server runs Codex's own code mode in a jail alone, and this suite's on Postgres has none: there, a model without it. */
+const HELPED_MODEL = onPostgres ? "gpt-6-classic-test" : "gpt-6.1-sol";
+export const HELPED = {
+  "Claude Code": {
+    ...SUBJECTS["Claude Code"], id: "claude-agent",
+    spawn: (task) => ({ name: "Agent", input: { description: "helper", prompt: task, subagent_type: "general-purpose" } }),
+  },
+  Codex: {
+    ...SUBJECTS.Codex, id: "codex", byRun: true, skip: pinned instanceof Error && process.env.AGENTRUN_CODEX_REQUIRE_BINARY !== "1" && pinned.message,
+    env: ({ url }) => ({ AGENT_MODEL_BASE_URL: url, AGENT_MODEL: HELPED_MODEL, AGENT_MODEL_API_KEY: KEY, AGENT_MODEL_PRICE: "1,2,0.5" }),
+    spawn: (task) => ({ namespace: "collaboration", name: "spawn_agent", input: { task_name: "helper", message: task, fork_turns: "none" } }),
   },
 };
 

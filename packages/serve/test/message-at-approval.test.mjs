@@ -139,7 +139,8 @@ async function restPlay(t, harness, { rest, when, lost = false, atOnce = false, 
   const decide = async () => {
     if (answer === "cancel" || answer === "stop") return void (await sendCommand(server, RUN, { kind: answer, body: {} }));
     const ask = (await recordOf()).find((one) => one.kind === "agentrun.ask");
-    await sendCommand(server, RUN, { kind: answer, body: { approval: ask.data.callId } });
+    await sendCommand(server, RUN, { kind: answer === "approve, stop" ? "approve" : answer, body: { approval: ask.data.callId } });
+    if (answer === "approve, stop") await sendCommand(server, RUN, { kind: "stop", body: {} });
   };
   const look = async () => {
     const entries = await recordOf();
@@ -325,6 +326,11 @@ for (const harness of Object.keys(PROGRAMS)) describe(`${harness}: a parked run 
   for (const atOnce of [false, true]) test(`approval, the runner the message woke is lost, another message comes and a stop ${atOnce ? "right behind them" : "while both wait"}: the call never runs and each message is asked once`, { timeout: 120_000 }, async (t) => {
     const { then } = await restPlay(t, harness, { rest: "approval", when: "after", lost: true, atOnce, answer: "stop" });
     assert.deepEqual([then.end, then.ran, then.words, then.second, then.marked, then.booked, then.held, then.rows], ["ended", 0, 1, 1, 0, then.sent, 0, ["taken", "taken"]]);
+  });
+  test("approval, given and then a stop, both right behind two messages whose runner is lost: the call runs once at most, and each message is asked once", { timeout: 120_000 }, async (t) => {
+    const { then } = await restPlay(t, harness, { rest: "approval", when: "after", lost: true, atOnce: true, answer: "approve, stop" });
+    assert.ok(then.ran <= 1, `the call runs once at most: ${JSON.stringify(then)}`);
+    assert.deepEqual([then.end, then.words, then.second, then.booked, then.held, then.rows], ["ended", 1, 1, then.sent, 0, ["taken", "taken"]]);
   });
   for (const atOnce of [false, true]) test(`approval, the run cancelled ${atOnce ? "right behind the message" : "while a message waits"}: nothing is sent and the message is named`, { timeout: 120_000 }, async (t) => {
     const { then } = await restPlay(t, harness, { rest: "approval", when: "after", atOnce, answer: "cancel" });
