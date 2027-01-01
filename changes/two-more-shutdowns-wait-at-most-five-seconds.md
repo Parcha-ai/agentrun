@@ -1,5 +1,0 @@
----
-packages: @parcha/agentrun-serve
-kind: fix
----
-At a runner's shutdown, a park or a lost claim, a run's tools' end and its checkout's removal are now waited for at most 5 seconds, and less where a closing runner has less time left, before the folder is saved and the computer let go, whenever the run has a computer that is not kept: one no park keeps, one that was turned off, or one a shutdown lets go for the run's pull request checkout. A run's own end waits as before. Once that wait is given up, nothing more is sent to the computer to end the run's tools, so a background command is not signalled while the folder is saved. The checkout's removal is tried once more after the computer is gone, only while the claim still holds the run, and waited for at most 5 seconds (1 second in a closing runner); one line in the log says so where the folder stayed. With `AGENTRUN_KEEP_UNSAVED_FILES=1`, a sandbox whose call from the end of the run's tools got no answer is not kept for the files the last save left: it is let go like any other that does not answer, and the run still says that files may be missing.
