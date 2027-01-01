@@ -558,7 +558,7 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
             const toolEnv = await claimSecrets({ webResult: host.webResult, store: host.store, sealKey: host.sealKey, env: host.env, redact: deps.redact, handBack: deps.handBack, signal: deps.signal }, webRevision as never, launch, claim.runId);
             const runKey = await claimModelKey({ store: host.store, sealKey: host.sealKey, env: host.env }, claim.runId);
             if (keyedAtClaim(runKey)) withoutModelKeys(toolEnv);
-            if (runKey) holdRunKey(deps.redact, runKey);
+            if (runKey) holdRunKey(deps.redact, runKey, claim.runId);
             holdClaimed(deps.redact, toolEnv);
             const modelEnv = claimModelEnv(host.env, [toolEnv], runKey, claim);
             // The run's resolved tool plane (its web tools' providers, kept in its launch), as a headless claim hands it
@@ -761,7 +761,7 @@ export function createPaneLoop(launch: RunLaunch, host: PaneHost): LoopFactory {
                   githubAppAccess: (store, key, input) => githubAppAccess(store, key, input, { run: claim.runId, ...(host.githubApi ? { api: host.githubApi } : {}), hold: (values) => deps.redact.hold(values), ...(launch.repo !== undefined ? { repo: launch.repo } : {}) }),
                   ...mcpOriginsOf(host),
                   ...(await mcpReachOf(host)),
-                  ...(await claimMcpGateway({ store: host.store, sealKey: host.sealKey, env: host.env }, claim.runId, grants)),
+                  ...(await claimMcpGateway({ store: host.store, sealKey: host.sealKey, env: host.env, redact: deps.redact }, claim.runId, grants)),
                   say: (words) => host.log?.(`pane ${claim.runId}: ${words}`),
                   ...claimMetering(host, undefined, launch),
                 })
