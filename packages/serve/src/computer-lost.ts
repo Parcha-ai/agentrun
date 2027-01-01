@@ -97,6 +97,10 @@ export const backLookAgainWords = (name: string): string =>
 /** What follows a loss where the run's folder was copied from the computer. */
 export const FILES_MAY_MISS = "Files written in it since the run's folder was last saved may be missing.";
 
+/** A live computer lost its exclusive mount. The replacement can only see saved files. */
+export const MOUNT_LOST_WORDS = "it lost access to the run's mounted folder.";
+export const MOUNT_LOST_NOTE = `The computer lost access to the run's mounted folder. ${FILES_MAY_MISS}`;
+
 /** The Timeline's rows for a connection that died: while the claim waits (up to `withinMs`), once it is back, and once the
  *  computer was given up. */
 export const connectionCutWords = (withinMs: number): string => `The connection to its computer was cut; waiting up to ${Math.round(withinMs / 1000)} s for it to come back.`;

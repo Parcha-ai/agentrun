@@ -13,7 +13,7 @@ type ReleaseStore = {
   computerIntervals?: Store["computerIntervals"];
 };
 type Owner = { runId: string; startedAt: number; epoch?: number };
-type Options = { log?: ((line: string) => void) | undefined; now?: (() => number) | undefined; deleting?: boolean; bookedUntil?: (provider: string, id: string) => number | undefined };
+type Options = { mountLost?: (id: string) => boolean; log?: ((line: string) => void) | undefined; now?: (() => number) | undefined; deleting?: boolean; bookedUntil?: (provider: string, id: string) => number | undefined };
 
 /** The mark lasts through replacement claims. Reopening clears it in the same transaction. */
 export async function releaseMode(store: { settings?: Pick<Settings, "get"> }, run: RunRow): Promise<"delete" | "stopped_at_once" | undefined> {
@@ -24,13 +24,13 @@ export async function releaseMode(store: { settings?: Pick<Settings, "get"> }, r
 
 const prefix = (owner: Owner, provider: string) => `standing_computer:${owner.runId}:${owner.startedAt}:${provider}:`;
 export const standingKey = (owner: Owner, provider: string, id: string) => prefix(owner, provider) + id;
-type Standing = Owner & { provider: string; since: number; id: string; deadline?: number };
+type Standing = Owner & { provider: string; since: number; id: string; deadline?: number; mountLost?: true };
 
 /** Only the observer that removes the row logs the duration, across claims and sweeps. */
 async function finished(store: ReleaseStore, owner: Owner, provider: string, id: string, at: number, log: (line: string) => void) {
   const key = standingKey(owner, provider, id);
   const row = await store.settings?.get(key) as Standing | undefined;
-  if (row && await store.settings?.removeIf(key, row)) {
+  if (row && await store.settings?.removeIf(key, row) && !row.mountLost) {
     const until = Math.min(at, row.deadline ?? at);
     log(logLine("unsaved_computer_ended", { run: owner.runId, provider, computer: id, seconds: Math.max(0, Math.round((until - row.since) / 1000)) }));
   }
@@ -68,10 +68,23 @@ export function withFolderRelease(provider: ComputerProvider, entry: string, sto
     const current = run && run.startedAt === startedAt ? run : undefined;
     const mode = options.deleting ? "delete" : current && await releaseMode(store, current).catch(() => undefined);
     const withoutSave = !!mode || !!context?.withoutSave;
+    // Keep the decision with this exact machine until deletion is confirmed.
+    // A park or end can hand a failed delete to another runner.
+    let mountLost = how === "delete" && options.mountLost?.(ref.id);
+    if (how === "delete" && store.settings) {
+      const key = standingKey(owner, entry, ref.id);
+      try {
+        if (mountLost) {
+          await store.settings.putIfAbsent(key, { runId, startedAt, provider: entry, id: ref.id, since: now(), mountLost: true });
+        } else {
+          mountLost = (await store.settings.get(key) as Standing | undefined)?.mountLost;
+        }
+      } catch { failed(); }
+    }
     let missed: Missing | undefined;
     let saved = false;
     const result = await provider.release(ref, how, {
-      ...context, ...(withoutSave ? { withoutSave: true } : {}),
+      ...context, ...(withoutSave ? { withoutSave: true } : {}), ...(mountLost ? { mountLost: true } : {}),
       onUnsaved(note, deadline) {
         missed = note;
         if (deadline) deadlines.set(ref.id, deadline.getTime());
@@ -83,7 +96,7 @@ export function withFolderRelease(provider: ComputerProvider, entry: string, sto
     const at = now();
     const id = ref.id;
     try {
-      if (!result.ok && result.error.left && current && !mode) {
+      if (!result.ok && result.error.left && current && !mode && !mountLost) {
         const latest = await store.runs?.get(runId);
         if (!latest || latest.startedAt !== startedAt || await releaseMode(store, latest)) return result;
         const row = (await store.computerIntervals?.forRun(runId))?.find(one => one.provider === entry && one.providerId === id);
@@ -131,7 +144,7 @@ export async function sweepStanding(store: ReleaseStore, provider: ComputerProvi
     const current = await store.runs?.get(runId);
     const deleting = !current || current.startedAt !== startedAt || current.purgedAt != null;
     const immediate = deleting || await releaseMode(store, current);
-    if (!immediate && (row.deadline === undefined || row.deadline > at)) continue;
+    if (!immediate && !row.mountLost && (row.deadline === undefined || row.deadline > at)) continue;
     const server = await readServer();
     if (!server) return;
     const labels = { [RUN_SERVER_LABEL]: server, [RUN_LABEL]: runId, [RUN_START_LABEL]: String(startedAt) };
@@ -140,7 +153,7 @@ export async function sweepStanding(store: ReleaseStore, provider: ComputerProvi
     if (!listed.ok || signal.aborted) continue;
     const found = listed.value.find(one => one.ref.id === id);
     if (!found) {
-      if (row.deadline !== undefined && row.deadline <= at) await finished(store, row, entry, id, at, log);
+      if (row.mountLost || (row.deadline !== undefined && row.deadline <= at)) await finished(store, row, entry, id, at, log);
       continue;
     }
     if (found.owned || found.labels[OWNER_LABEL] || found.labels[RUN_ROLE_LABEL] ||

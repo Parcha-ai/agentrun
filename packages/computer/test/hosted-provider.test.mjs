@@ -3103,6 +3103,22 @@ test("Archil: connect gives a client that syncs after each call that may change 
 	assert.ok(fake.syncs.length > before);
 });
 
+test("exclusive connections observe refused saves even when the changing call itself failed", async () => {
+	const { provider, fake } = setup({}, { box: { reached: [] } });
+	const ref = made(await create(provider, ARCHIL_SPEC));
+	for (let i = 0; i < 2; i++) {
+		const connection = made(await provider.connect(ref));
+		const saves = [];
+		connection.watchMount(async look => saves.push(look ? "refused" : "saved"));
+		only(fake).box.syncExit = 17;
+		await connection.client.call("files.remove", { path: "/workspace/missing" });
+		only(fake).box.syncExit = 0;
+		await connection.client.call("exec.run", { argv: ["true"] });
+		assert.deepEqual(saves, ["refused", "saved"]);
+		await connection.close();
+	}
+});
+
 // --- pid1 ---
 
 test("pid1: the machine's command is the entrypoint; the daemon goes in beside its path and is moved into place, and init starts with no start step", async () => {
@@ -3683,6 +3699,7 @@ test("shared commands on both first and fresh connections check the disk, start 
 	m.box.mounted = original;
 	for (const method of ["exec.run", "process.start"]) {
 		const conn = made(await provider.connect(ref));
+		assert.equal(conn.watchMount, undefined);
 		const call = () => conn.client.call(method, { argv: ["pwd"] });
 		const before = fake.syncs.length;
 		made(await call());
@@ -3950,4 +3967,17 @@ test("stop withoutSave parks an agent's own computer", async () => {
 	made(await provider.release(ref, "stop", { withoutSave: true, onUnsaved: assert.fail }));
 	assert.deepEqual(paused, [ref.id]);
 	assert.deepEqual(fake.live().map(m => m.id), [ref.id]);
+});
+
+test("a confirmed lost exclusive mount checks in and deletes without waiting for another save", async () => {
+	const { provider, fake } = setup({}, { box: { reached: [] }, archil: { checkin: { exitCode: 1, output: "disconnected" } } });
+	const ref = made(await create(provider, ARCHIL_SPEC));
+	only(fake).box.syncExit = 7;
+	const before = fake.syncs.length;
+	const missed = [];
+	made(await provider.release(ref, "delete", { mountLost: true, onUnsaved: note => missed.push(note), onSaved: assert.fail }));
+	assert.equal(fake.syncs.length, before);
+	assert.equal(fake.rootRuns.filter(r => r.verb === "checkin").length, 1);
+	assert.deepEqual(missed, [{ code: "gone", left: false }]);
+	await nothingLeft(fake, "lost mount");
 });

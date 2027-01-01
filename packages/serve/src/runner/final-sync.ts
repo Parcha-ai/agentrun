@@ -8,6 +8,7 @@ import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import type { Result } from "@parcha/agentrun-computer";
 import { type Harness, ROOT_CONVERSATION_ID } from "@earendil-works/pi-durable";
 import { FOLDER_SYNC_FAILED, FOLDER_SYNC_LANDED, unlandedOf } from "../timeline/index.js";
+import { MOUNT_LOST_NOTE } from "../computer-lost.js";
 import type { CopyLostNote } from "../store/journal/storage.js";
 import type { ClaimComputer } from "../workspace/computer-for-claim.js";
 import { type StepMarks, stepNow } from "../step-marks.js";
@@ -218,9 +219,10 @@ export const finalSyncRelease = (final: Pick<FinalSync, "provider" | "sync" | "m
  *  cut says it, as a copy given up at the time it had: once, under the claim, before the journal seals. What the copy
  *  answers after that is not said, and its wait ends. One that landed, or was said, before the cut is not said again; a
  *  note being written at the cut is waited for, within the cut's margin. */
-function finalSyncHooks(final: Pick<FinalSync, "provider" | "mounted" | "sync" | "moves" | "copyLeft" | "computer" | "keepUnsaved">, told: Told, spare: Spare, beside: string | undefined, beforeSave: (saveMs: number, room: ReleaseRoom) => Promise<void>): { release: ReleaseHook; cut(harness: Pick<Harness, "commit">): Promise<void> } {
+function finalSyncHooks(final: Pick<FinalSync, "provider" | "mounted" | "lostMount" | "sync" | "moves" | "copyLeft" | "computer" | "keepUnsaved">, told: Told, spare: Spare, beside: string | undefined, beforeSave: (saveMs: number, room: ReleaseRoom) => Promise<void>): { release: ReleaseHook; cut(harness: Pick<Harness, "commit">): Promise<void> } {
   let waiting: { began: number; cut: boolean; saying?: Promise<void> } | undefined;
   let standing = beside;
+  let reported: string | undefined;
   return {
     async release(harness, room) {
       const how = room?.ending ? { last: true as const, ...(room.cancelled ? { cancelled: true as const } : {}) } : undefined;
@@ -237,6 +239,19 @@ function finalSyncHooks(final: Pick<FinalSync, "provider" | "mounted" | "sync" |
       };
       const under = room && { ...room, extend: (ms: number) => room.extend(ms), leaving: () => mine.cut || room.leaving?.() === true, left: () => room.left?.() ?? Infinity };
       try {
+        // A replacement can only save its own changes. Record the earlier loss
+        // under the old computer's id, even if the replacement's save lands.
+        if (final.lostMount) {
+          const lost = await final.lostMount();
+          if (mine.cut) return;
+          if (lost && lost.id !== reported) {
+            const data = { ...lostNote({ code: "mount_lost" }, final.provider, told.deadlineMs ?? FINAL_SYNC_MS, told.redact, lost.id), words: MOUNT_LOST_NOTE };
+            await (mine.saying = harness.commit(async tx => void (await tx.appendEntry(ROOT_CONVERSATION_ID, { kind: FOLDER_SYNC_FAILED, data })), BACKGROUND_CONTEXT));
+            reported = lost.id;
+            delete mine.saying;
+          }
+          if (lost && !lost.replaced) return;
+        }
         if (under?.ending && !final.mounted) {
           await beforeSave((told.deadlineMs ?? FINAL_SYNC_MS) + spare.ms, under);
           // The save's own time starts now, as its cut says it.
