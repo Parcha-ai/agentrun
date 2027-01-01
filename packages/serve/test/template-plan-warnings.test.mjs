@@ -68,10 +68,11 @@ function readerFlowTemplate(root, version = "0.1.0") {
     },
     input: { schemaId: "In" },
     output: { schemaId: "Page", path: "home" },
-    root: { node: "chain", steps: [{ node: "call", label: "Read the home page", via: "tool", tool: "web_fetch", args: { url: "{website}" }, out: "Page", as: "home", deadline_s: 60 }] },
+    root: { node: "chain", steps: [{ node: "call", label: "Read the home page", via: "${parameters.transport}", tool: "web_fetch", args: { url: "{website}" }, out: "Page", as: "home", deadline_s: 60 }] },
   };
   writeFileSync(join(dir, "reader-flow.workflow.json"), JSON.stringify(flow, null, 2));
-  writeFileSync(join(dir, "agent.md"), ["---", "name: reader-flow", `version: ${version}`, "description: Reads a site's home page.", "workflow: reader-flow.workflow.json", "---", ""].join("\n"));
+  writeFileSync(join(dir, "agent.md"), ["---", "name: reader-flow", `version: ${version}`, "description: Reads a site's home page.", "workflow: reader-flow.workflow.json",
+    "parameters:", "  transport: { type: string, required: false, default: tool, description: Call transport. }", "---", ""].join("\n"));
   return join(root, "templates");
 }
 
@@ -127,4 +128,19 @@ test("a workflow template grants its run exactly the tools its workflow grants",
   const expected = await grantedTools({ kind: "workflow", workflow });
   assert.deepEqual(expected, ["web_fetch"]);
   assert.deepEqual(await grantedTools({ kind: "workflow", workflow, tools }), expected);
+});
+
+test("a workflow plan and apply report the call field for an invalid transport and save only a valid workflow", async (t) => {
+  const { api } = await serve(t, { templates: readerFlowTemplate(await scratch(t)), runner: false });
+  const apply = (transport, dry_run) => api("POST", "/templates/reader-flow/apply", { parameters: { transport }, dry_run });
+  const plan = await apply("invalid", true);
+  const refused = await apply("invalid", false);
+  assert.deepEqual([plan.status, refused.status], [422, 422]);
+  for (const { body } of [plan, refused]) {
+    assert.ok(body.error.fields.some(({ field, code }) => field === "definition.workflow/root/steps/0" && code === "NODE_FIELD_INVALID"), JSON.stringify(body.error));
+  }
+  assert.deepEqual((await api("GET", "/agents")).body.agents, []);
+  const made = await apply("tool", false);
+  assert.equal(made.status, 201, JSON.stringify(made.body));
+  assert.deepEqual((await api("GET", `/agents/${made.body.agent_id}`)).body.definition.tools, ["web_fetch"]);
 });

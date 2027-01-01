@@ -291,8 +291,9 @@ export function templatePreparation({
     if (pkg.workflow) {
       // Inspect the filled workflow on its mapped servers. Only the owner's ticks put MCP tools on the agent.
       const definition = made.agent.definition as Json;
-      const tools = await grantedTools({ kind: "workflow", workflow: definition.workflow, tools: pkg.tools ?? [] });
-      definition.tools = tools.filter((tool) => !isMcpName(tool) || grants.includes(tool));
+      // If a parameter makes the workflow unreadable, leave tools unset for saveRefusals to report the field.
+      const tools = await grantedTools({ kind: "workflow", workflow: definition.workflow, tools: pkg.tools ?? [] }).catch(() => undefined);
+      if (tools) definition.tools = tools.filter((tool) => !isMcpName(tool) || grants.includes(tool));
     }
     // Every trigger is checked as POST /triggers checks it, its parameters filled, before anything is made: a schedule
     // from a parameter that does not read, or a date that has passed, refuses the apply (422 under triggers.<i>). "Passed"

@@ -1725,11 +1725,8 @@ export function compiled(p: Package, parameters: Json, chosen: { harness?: strin
   // A tool's file setting, written as the package states it, ticked or not (it holds once the tool is granted later), as
   // a pin is: the tool's result is a summary of each answer, never the answer.
   for (const { server, file } of chosen.mcp) for (const [tool, setting] of Object.entries(file ?? {})) settings[mcpToolName(server, tool)] = { ...settings[mcpToolName(server, tool)], file: { folder: setting.folder, show: [...setting.show] } };
-  // A workflow package's agent is its workflow, each placeholder in its text filled as the instructions' are: a workflow
-  // revision keeps no instructions, model, skills or tools of its own (its nodes carry theirs, and its run binds the tools
-  // they name: tools.ts grantedTools), so its definition is the workflow, the settings of the MCP tools its steps name, the
-  // budget and the approvals alone. A step's tool is bound whether the owner ticked it or not, so one left unticked is
-  // denied: its run is refused naming it, under approvals `never` too, until the owner allows it.
+  // template-prepare.ts lists the tools of the filled workflow on the agent. A step binds its MCP tool
+  // even when the owner leaves it unticked, so deny each unticked tool under approvals `never` too.
   if (p.workflow) {
     for (const name of chosen.mcp.flatMap(({ server, tools }) => tools.map((tool) => mcpToolName(server, tool)))) if (!granted.includes(name)) settings[name] = { ...settings[name], permission: "deny" };
     const definition = {
