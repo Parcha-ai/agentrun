@@ -9,8 +9,25 @@
   which doesn't let the bot close it with the few rights it has: a person may close it.
 - A thread resolved by an App settles nothing. An agent must not resolve one under a person's account.
 
-Ask for a re-review with a comment that begins with `@agentrun-reviewer`. The check is green only when nothing is open. "Not
+Ask for a re-review with a comment that begins with `@agentrun-reviewer`. The check is green only when no finding is open. "Not
 reviewed" is red and means that nobody has looked at this commit; ask again. The check is never an approval.
+
+## What it reads first
+
+A re-review settles what was open, then looks at what the push changed.
+
+- The findings still open, its own and the other reviewer's.
+- Open threads that others began: a person who can write here, as GitHub says when asked about that person, or an App whose
+  account number is in `SPEAKING_APPS` in `rereview.py`. That list is empty.
+  Answers in such a thread are held to the same rule. A comment that somebody other than its author has edited, or of which
+  GitHub does not say, is not read. The review says how many comments were not read. It takes the newest 20 threads, fewer when
+  more than 10 findings are open (30 together, the findings first), and says how many more there are. It lists each as addressed or not, with the place. They change no score, cannot be taken back, and
+  the reviewer never resolves them: a person does, and a resolved one is not read again. The check can be green with one not
+  addressed.
+- The other reviewer's summary, the last version that reviewer wrote itself, at most 6,000 characters, without links,
+  pictures and prompts. A fault that stands only there becomes a finding if the code still has it.
+
+A new comment or answer in one of these threads lets the same commit be asked for again.
 
 ## How it runs
 
