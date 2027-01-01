@@ -212,6 +212,25 @@ async function paused(t, bookBeforeRelease) {
   return { ...s, moment, sessions: claimed.sessions };
 }
 
+test("a corrected run cost leaves the turn limit at its recorded figures", async t => {
+  const s = await setup(t);
+  const claimed = await s.open(s.other, s.next);
+  await claimed.booking.bookCut();
+  await claimed.append({ kind: "pi.user", model: user("Go").model });
+  const pending = { kind: "budget", limit: "turn", cap_usd: 0.5, spent_usd: 0.5, needs_usd: 0.2 };
+  await claimed.append({ kind: KINDS.budget, data: { words: "Paused.", pending } });
+  await s.answer();
+  await bookCutRequests(s.other.journal(s.next), ctx, () => s.other.flush(),
+    { reports: s.other.modelReports, claim: s.next, reportsOnly: true });
+  await s.other.release(s.next, { state: "parked" });
+  assert.equal(runCostOf(await s.read()).usd, amount.usd);
+  const view = await viewOverStore(s.store, s.runId, { origin: "", serverSecrets: () => [] });
+  assert.equal(view.pending.limit, "turn");
+  assert.equal(view.pending.cap_usd, 0.5);
+  assert.equal(view.pending.spent_usd, 0.5);
+  assert.equal(view.pending.suggested_cap_usd, undefined);
+});
+
 test("a paused run offers the least sufficient raise from the corrected spend", async t => {
   const s = await paused(t, true);
   const { pending, status, state } = await viewOverStore(s.store, s.runId, { origin: "", serverSecrets: () => [] });

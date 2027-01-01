@@ -392,9 +392,9 @@ export function waitsFor(answer, stays) {
   if (answer?.status === "completed") return { words: "The run is finished. Your next message here goes on with it.", takes: { ended: "completed" } };
   if (stays && endOf(answer) === "stopped") return { words: "The run was stopped. Your next message here goes on with it.", takes: { ended: "stopped" } };
   if (answer?.status !== "input_required") return undefined;
-  const { question, id, asked_at: at } = questionOf(answer) ?? {};
+  const { question, questions, id, asked_at: at } = questionOf(answer) ?? {};
   // The run read gives the words (including choices) and asked_at, currently no Codex item id.
-  if (at) return { question: { id, text: question }, words: `The run asks: ${printable(question ?? "")} Your next message here is the answer.`, short: "Your next message here is the answer.", takes: { at } };
+  if (at) return { question: { id, text: question }, words: `The run asks: ${printable(question ?? "")} Your next message here is the answer.`, short: "Your next message here is the answer.", takes: { at, ...(questions ? { questions } : {}) } };
   const words = waitingOn(answer.pending, (tool) => printable(tool ?? "").slice(0, 100));
   return words && { words: `The run ${words}.` };
 }
@@ -409,7 +409,7 @@ const UNSURE = "Not confirmed: no answer came, and the run may have it. Look bef
  *  first send under its key still at work. */
 const unsaid = (refused) => refused.status >= 500 || refused.status === 408 || refused.code === "idempotency_in_progress";
 
-/** Hands a message typed in the TUI to a run with no session (codex-gap.mjs `post`; `takes`, waitsFor's). While no answer
+/** Hands text or picker answers from the TUI to a run with no session (codex-gap.mjs `post`; `takes`, waitsFor's). While no answer
  *  says whether the run has it, it is sent again under the same key, so the run has it once. Once Codex is left (`left`),
  *  the send under way has POST_LEFT_MS more, and there is no other.
  *
@@ -420,7 +420,8 @@ const unsaid = (refused) => refused.status >= 500 || refused.status === 408 || r
  *  caller sends the message again under another. */
 export function messagePost({ cli, target, io, runId, againMs = POST_AGAIN_MS }) {
   const unconfirmed = new Map(); // the keys of messages left not confirmed, each with the mode it was sent with last
-  return async (content, { at, next }, key, left) => {
+  return async (message, { at, next }, key, left) => {
+    const body = Array.isArray(message) ? { answers: message } : { content: message };
     // Sent again under its key, it is the same request: another body under one key is refused.
     let as = unconfirmed.has(key) ? unconfirmed.get(key) : next ? "follow_up" : undefined;
     const late = new AbortController();
@@ -428,7 +429,7 @@ export function messagePost({ cli, target, io, runId, againMs = POST_AGAIN_MS })
     const onLeave = () => {
       timer = setTimeout(() => late.abort(), POST_LEFT_MS).unref();
     };
-    const send = () => call(cli, target, io, "POST", `/runs/${encodeURIComponent(runId)}/messages`, { content, ...(at ? { question_asked_at: at } : {}), ...(as ? { expect_mode: as } : {}) }, { headers: { "idempotency-key": key }, signal: AbortSignal.any([late.signal, AbortSignal.timeout(POST_MS)]) }).catch(() => ({}));
+    const send = () => call(cli, target, io, "POST", `/runs/${encodeURIComponent(runId)}/messages`, { ...body, ...(at ? { question_asked_at: at } : {}), ...(as ? { expect_mode: as } : {}) }, { headers: { "idempotency-key": key }, signal: AbortSignal.any([late.signal, AbortSignal.timeout(POST_MS)]) }).catch(() => ({}));
     left?.addEventListener("abort", onLeave, { once: true });
     try {
       for (let n = 1; ; n++) {

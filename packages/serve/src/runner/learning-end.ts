@@ -34,7 +34,7 @@ import type { AgentLearning } from "../learn/rows.js";
 import { type CorrectionJudge, correctionRefused, learningCommit, type LearningChange, type LearningCommitResult, purgedSinceRead } from "../learn/commit.js";
 import { type LearningJudge, learningJudgeOf, type LearningQuestion, type ServedCheck, servedCheckOf } from "../learning-judge.js";
 import { CAPS, type Change, checkDraft, correctionLine, problemWords, type Problem, unstorable } from "../learn/index.js";
-import { repickSiteOf } from "../learn/check.js";
+import { missingDraftFiles, repickSiteOf } from "../learn/check.js";
 import { repickLabelOf, repickRewrite } from "../learn/repick.js";
 import { holdsSave, learningOf, type LearningRead, readAt, readLearning, readOf, runMergeOf } from "../learn/rows.js";
 import { completedRun, learnedRuns, type CompileAsk, compileStoppedOf, CORRECTED_SAVES, lastOwnRuns, STOP_RESTARTS, stoppedRecord, stopsOf, sinceReset, type CompileTrace, compileDue, compilePrompt, compileReference, COMPILE_TRACES, DRAFT_FAILED, draftFailedOf, type DraftChecked, type DraftRepick, type HeldAsk, heldNamesOf, newCompileAttempt } from "../learn/compile.js";
@@ -573,7 +573,11 @@ export async function capSpendOf(store: Pick<Store, "runs" | "settings">, runId:
  * merges). Any failure is logged by its reason alone.
  */
 export async function commitDirect(deps: { readonly learning: AgentLearning; readonly log: (line: string) => void; readonly judge?: CorrectionJudge }, change: LearningChange): Promise<LearningCommitResult> {
-  const done = await learningCommit(deps.learning, change, deps.judge ? { judge: deps.judge } : {});
+  // A save replaces the whole workflow folder. It cannot inherit a missing file from the previous revision.
+  const missing = missingDraftFiles(change.files, change.refuseValues);
+  const done: LearningCommitResult = missing.length
+    ? { ok: false, reason: "refused", problems: missing }
+    : await learningCommit(deps.learning, change, deps.judge ? { judge: deps.judge } : {});
   if (!done.ok) deps.log(`learning: run ${change.runId}: its merge could not be written (${done.reason})`);
   return done;
 }

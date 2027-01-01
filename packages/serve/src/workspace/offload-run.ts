@@ -11,6 +11,7 @@ import { pipeline, type Transform } from "node:stream";
 import { createGunzip, createGzip, gzipSync } from "node:zlib";
 import { type ComputerClient, type ComputerError, MAX_CHUNK_BYTES, PROCESS_LOG_BYTES, pullTarStream, pushTar, type Result, type TarEntry, tarStream, untarPieces, WORK, writeFile } from "@parcha/agentrun-computer";
 import { splitAt, tailOf } from "../computer-exec.js";
+import { sizeEnv } from "../computer-size.js";
 import type { OffloadCheck } from "../offload-check.js";
 import { OFFLOAD_DIR, OFFLOAD_FILES, type Keep, type OffloadAsk } from "../offload-names.js";
 import type { Redact } from "../runner/redact.js";
@@ -658,6 +659,7 @@ export async function offloadRun(given: OffloadRunDeps, ask: OffloadAsk): Promis
     // waiting for a line can outlive that reply, for at most thirty seconds.
     const shell = keptCall ? ["bash", "-c", 'read -t 30 -r && exec "$@" </dev/null 2>&1'] : ["sh", "-c", 'exec "$@" 2>&1'];
     const run = value(await client.call("process.start", { argv: [...shell, "sh", "bash", "-lc", ask.command], cwd: there, log: logFile,
+      env: sizeEnv(ask.keep ? { cpus: 2, memory_gb: 4 } : { cpus: ask.size, memory_gb: ask.size * 4 }),
       ...(keptCall ? { stdin: true, orphans: "keep" as const } : {}) }, { signal: until }), "the command could not be started");
     if (keptCall) {
       if (!await keptCall.started(run.id) || !await keptCall.before()) refuse("the claim or the kept computer ended");

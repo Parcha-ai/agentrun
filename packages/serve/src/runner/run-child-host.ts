@@ -1661,7 +1661,7 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
       // The run's own process asks for no bound of its own: it is read here, from the facts of the revision's harness.
       const ran = launch.harness ?? (revision.body as { harness?: string }).harness;
       const resultMaxBytes = ran === undefined ? undefined : harnessOf(deps.env, ran)?.facts?.resultMaxBytes;
-      const made = await mcpForClaim({ claim, store, sealKey, grants, resultMaxBytes, harness: harness as never, toolSettings: revision.body.toolSettings, work: filed, launchInput: launch.input, hold, redact: cut, githubAppAccess: () => github(), ...(deps.githubMcpOrigin ? { githubMcpOrigin: deps.githubMcpOrigin } : {}), ...(deps.composioMcpOrigin ? { composioMcpOrigin: deps.composioMcpOrigin } : {}), ...reach, ...(await claimMcpGateway(keys, claim.runId, grants)), ...claimMetering({ ...deps, env: bindJev(copyEnv(deps.env), jev.host) }, undefined, launch) });
+      const made = await mcpForClaim({ claim, store, sealKey, grants, resultMaxBytes, harness: harness as never, toolSettings: revision.body.toolSettings, work: filed, launchInput: launch.input, hold, redact: cut, githubAppAccess: () => github(), ...(deps.githubMcpOrigin ? { githubMcpOrigin: deps.githubMcpOrigin } : {}), ...(deps.composioMcpOrigin ? { composioMcpOrigin: deps.composioMcpOrigin } : {}), ...reach, ...(await claimMcpGateway({ ...keys, redact: cut }, claim.runId, grants)), ...claimMetering({ ...deps, env: bindJev(copyEnv(deps.env), jev.host) }, undefined, launch) });
       if (!made) return undefined;
       releases.push(() => made.release());
       // Each call the run's process makes is held to the run's tool settings here too (held-mcp-gate.ts): a deny or a pin
@@ -1791,8 +1791,13 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
       const asked = new Set((providers as readonly unknown[]).filter((one): one is string => typeof one === "string"));
       return learnsWorkflows(revision.kind, learnedFlows) ? learnedDecisionKeys(keys, learnedFlows, (provider) => asked.has(provider)) : {};
     },
-    // The claim's own run's key alone (its launch, as the runner reads it), whatever run the process would name.
-    runModelKey: () => openRunModelKey(keys, claim.runId),
+    // The claim's own run's key alone (its launch, as the runner reads it), whatever run the process would name, carried by
+    // the runner's redactor before the process gets it: what the process writes to the run's record is cut of it here.
+    runModelKey: async () => {
+      const model = await openRunModelKey(keys, claim.runId);
+      if (model) cut.carry(claim.runId, [model.key]);
+      return model;
+    },
     // The claim's own run's 1Password token alone, held in the runner's redactor for the run before the process gets it.
     runOnePassword: async () => {
       const token = await (reads.onepassword ?? claimRunToken(claim, { runs: store.runs, sealKey }));
@@ -2007,7 +2012,7 @@ export function heldFor(deps: AdapterSpecDeps & { readonly sealKey: Buffer }, re
           ...(ask.signal instanceof AbortSignal ? { signal: ask.signal } : {}),
           // The runner's own read of its close: the signal above is the run's process's, its reason words by now.
           close: runnerCloseOf(reads.signal, reads.claimGone),
-          ...(made ? { revokeMount: () => made.revoke(), inheritMount: () => made.inherit(), ...archilMount(made) } : {}),
+          ...(made ? { revokeMount: () => made.revoke(), inheritMount: () => made.inherit(), ...archilMount(made), ...(made.serverFiles ? { packDisk: made.disk } : {}) } : {}),
           ...(typeof ask.onImageWait === "function" ? { onImageWait: ask.onImageWait } : {}),
           ...(typeof ask.onStarting === "function" ? { onStarting: ask.onStarting } : {}),
           ...(typeof ask.onConnected === "function" ? { onConnected: ask.onConnected } : {}),
@@ -3164,6 +3169,8 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
                 return loopDeps.deliverNow?.();
               case "closesUnder":
                 return (await loopDeps.closesUnder?.()) === true;
+              case "closing":
+                return (await loopDeps.closing?.()) === true;
               case "closeToMessages":
                 return loopDeps.closeToMessages?.() ?? true;
               case "refuse":

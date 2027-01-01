@@ -338,6 +338,7 @@
         "MessageCreate.time_zone",
         "MessageCreate.file_ids",
         "MessageCreate.max_cost_usd",
+        "MessageCreate.max_turn_cost_usd",
         "MessageCreate.after_message_id",
         "MessageCreate.question_asked_at",
         "MessageCreate.follow_up_after",
@@ -436,6 +437,7 @@
         "Run.labels",
         "Run.stopped_for",
         "Run.budget_refused_calls",
+        "Run.archived_with",
         "Run.tool_quotas",
         "Run.tool_settings",
         "Run.web_ranking",
@@ -458,6 +460,7 @@
         "Run.after_message_id",
         "Run.saving",
         "Run.folder_sync_failed",
+        "Run.lost_turns",
         "Run.refused_messages",
         "Run.computer_silent",
         "Run.approvals",
@@ -648,12 +651,15 @@
         "Features.files_from_run",
         "Features.existing_computer",
         "Features.run_files_incomplete",
+        "Features.default_sandbox",
+        "Features.computer_rest",
         "Features.computer_wait",
         "Features.run_mcp_grants",
         "Features.media_program",
         "Features.inline_media_program",
         "Features.subagents",
         "Features.caller_run_id",
+        "Features.lost_turns",
         "Features.workspace_disk_learns",
         "Features.run_learning",
         "Features.browser_live",
@@ -683,6 +689,7 @@
         "Features.runs.list",
         "Features.runs.kinds",
         "Features.messages.time_zone",
+        "Features.messages.turn_cost",
         "Features.messages.revision",
         "Features.messages.files",
         "Features.messages.durable_after_message",
@@ -1899,6 +1906,12 @@
                     ],
                     "description": "What the caller last read as the run's `after_message_id`. A run that has taken a message since: 409 `raise_superseded`, nothing written. Once a message lowered the run's cap (MessageCreate `max_cost_usd`), a raise must send it.",
                     "x-agentrun-serve": "lowercap/1"
+                  },
+                  "max_turn_cost_usd": {
+                    "type": "number",
+                    "exclusiveMinimum": 0,
+                    "description": "Only on a run that waits at its cap or at a turn's figure (422 otherwise): the turn the raise opens may cost this at most, as MessageCreate's `max_turn_cost_usd`. End-of-turn learning does not pause the turn at its limit, but its cost counts against that limit if the run later opens a turn on its own. A raise without a new figure keeps the turn limit and its spend. At that limit, including a tie with the cap, the run waits for a message or a raise with a new figure. Beside a raise of the cap, never in its place.",
+                    "x-agentrun-serve": "turncost/1"
                   },
                   "ceiling_usd": {
                     "type": "number",
@@ -21161,7 +21174,7 @@
           "agents"
         ],
         "summary": "EXPERIMENTAL: write one file under desk/ or an agent's folder",
-        "description": "The raw body becomes the file, whole (or, as `application/json`, `{content}`, its text as UTF-8); of two writes at once the last wins. Only under `desk/` (such as `desk/AGENTS.md`) and an agent's folder `agents/<agent>/` (such as its `AGENTS.md`): `wt/` (each pane writes its own folder alone), `repos/` (the server's mirrors) and the disk's root are `403 system_file_forbidden` with `details.reason` `not_written_here`. A path with an empty, `.` or `..` segment, a backslash, a NUL or a leading `/`, a segment that is not plain text (not its own NFC form, or holding a default-ignorable code point), or over 1024 characters, is `400 invalid_file_path`; a segment that starts with `.` is `403 system_file_forbidden`. A path more than 16 directories deep is `400 invalid_file_path`. 404 when the workspace has no disk yet; 424 when the disk does not take the write.",
+        "description": "The raw body becomes the file, whole (or, as `application/json`, `{content}`, its text as UTF-8); of two writes at once the last wins. A raw body may have as many bytes as an upload (`capabilities.limits.max_upload_bytes`), and a JSON body `limits.max_body_bytes`: over it, 413 `payload_too_large` with `details.limit` naming which, and a file already there stays as it was. Only under `desk/` (such as `desk/AGENTS.md`) and an agent's folder `agents/<agent>/` (such as its `AGENTS.md`): `wt/` (each pane writes its own folder alone), `repos/` (the server's mirrors) and the disk's root are `403 system_file_forbidden` with `details.reason` `not_written_here`. A path with an empty, `.` or `..` segment, a backslash, a NUL or a leading `/`, a segment that is not plain text (not its own NFC form, or holding a default-ignorable code point), or over 1024 characters, is `400 invalid_file_path`; a segment that starts with `.` is `403 system_file_forbidden`. A path more than 16 directories deep is `400 invalid_file_path`. 404 when the workspace has no disk yet; 424 when the disk does not take the write.",
         "parameters": [
           {
             "name": "path",
@@ -42502,7 +42515,7 @@
           "local"
         ],
         "summary": "Set the webhook's URL",
-        "description": "Messages follow the Standard Webhooks spec (standardwebhooks.com), so a receiver verifies them with any of its libraries. Each is POSTed to `url` as JSON `{type, timestamp, data}`: `run.needs_input` when a run comes to need its person (status input_required; `data.pending.kind` `question` for an ask_person question, `approval` for a tool call that waits for a person's approval, `stopped` for a turn a person stopped (with `data.pending.at_computer` and `data.pending.at` where they pressed Stop at the run's paired computer) or, with `data.pending.reason`, the run's model login did, `model_key_spent` for a run waiting on its own model key, `budget` for a run paused at its spend cap, `browser` or `computer` for an agent's ask for the person in its browser or on its desktop or phone: always the run read's own `pending.kind`; no `pending` when the run waits on nothing named, as when its harness ended its turn on its own) and `run.ended` when its turn is over (completed, failed or cancelled; the run may go on afterwards, with a message or a wake of its own, and its next end sends another), with `data: {run_id, agent_id, agent_name, status, title, url}`, `url` the run on the page; and `trigger.failed` when a trigger's firing could not start its run (/triggers), with `data: {trigger_id, name, agent_id, agent_name, firing_key, nominal_at, error: {code, message}, auto_paused}`, `agent_id` the agent the trigger runs as (a start_run target's agent, or the agent of the run a message_run target names, so always present), `auto_paused` true when it was the 5th in a row and turned the trigger off, its `webhook-id` the same for the same firing, after a restart too. A firing its host was too busy to take is not counted. `agent_name` in each is the agent's name as the message is built, or its `agent_id` when it has none. For a computer started by `POST /computers/held`, `computer.process_exited` reports a background command's `{id, process_id, exit_code, signal, ended_by}` and `computer.released` reports `{id, provider, ended_by}` plus `gpu_seconds` and `compute_seconds` when known. Both use the computer's `id`. Never a tool's arguments, an output or an input, which the API reads. Headers: `webhook-id` (the same on every try, the receiver's idempotency key), `webhook-timestamp` (Unix seconds) and `webhook-signature: v1,<base64 HMAC-SHA256 of \"{id}.{timestamp}.{body}\">` under the secret's 32 bytes; a receiver refuses a timestamp more than 5 minutes from its clock. A try not answered 2xx in 15 s (no redirect followed) is tried again after about 5 s, 5 min, 30 min, 2 h, 5 h and 10 h, with jitter, then logged as failed; pending messages go on after a restart. A 410 turns the webhook off until it is set again. The first PUT makes the secret and answers 201 with it, once; a later PUT of the same URL keeps it, turns the webhook on again and answers 200, and one of a new URL makes a new secret. POST /settings/webhook/secret makes a new secret for the same URL. 422 for a URL that is not http or https, holds a user or password, or is over 2048 characters. On a server started with AGENTRUN_WEBHOOK_URL and AGENTRUN_WEBHOOK_SECRET (features.webhooks.env), that URL and secret are the webhook, every message signed with that secret, and this PUT is 409 key_set_by_server, to the token and the owner's session alike, with `details.fields` naming the two variables: the webhook is changed where the server starts. A webhook saved before is kept, unread, and is the webhook again once the server starts without them.",
+        "description": "Messages follow the Standard Webhooks spec (standardwebhooks.com), so a receiver verifies them with any of its libraries. Each is POSTed to `url` as JSON `{type, timestamp, data}`: `run.needs_input` when a run comes to need its person (status input_required; `data.pending.kind` `question` for an ask_person question, `approval` for a tool call that waits for a person's approval, `stopped` for a turn a person stopped (with `data.pending.at_computer` and `data.pending.at` where they pressed Stop at the run's paired computer) or, with `data.pending.reason`, the run's model login did, or, with `data.pending.broke_off`, one that broke off by itself (with `data.pending.computer_unavailable` where its computer could not be started: the run read's own), `model_key_spent` for a run waiting on its own model key, `budget` for a run paused at its spend cap, `browser` or `computer` for an agent's ask for the person in its browser or on its desktop or phone: always the run read's own `pending.kind`; no `pending` when the run waits on nothing named, as when its harness ended its turn on its own) and `run.ended` when its turn is over (completed, failed or cancelled; the run may go on afterwards, with a message or a wake of its own, and its next end sends another), with `data: {run_id, agent_id, agent_name, status, title, url}`, `url` the run on the page; and `trigger.failed` when a trigger's firing could not start its run (/triggers), with `data: {trigger_id, name, agent_id, agent_name, firing_key, nominal_at, error: {code, message}, auto_paused}`, `agent_id` the agent the trigger runs as (a start_run target's agent, or the agent of the run a message_run target names, so always present), `auto_paused` true when it was the 5th in a row and turned the trigger off, its `webhook-id` the same for the same firing, after a restart too. A firing its host was too busy to take is not counted. `agent_name` in each is the agent's name as the message is built, or its `agent_id` when it has none. For a computer started by `POST /computers/held`, `computer.process_exited` reports a background command's `{id, process_id, exit_code, signal, ended_by}` and `computer.released` reports `{id, provider, ended_by}` plus `gpu_seconds` and `compute_seconds` when known. Both use the computer's `id`. Never a tool's arguments, an output or an input, which the API reads. Headers: `webhook-id` (the same on every try, the receiver's idempotency key), `webhook-timestamp` (Unix seconds) and `webhook-signature: v1,<base64 HMAC-SHA256 of \"{id}.{timestamp}.{body}\">` under the secret's 32 bytes; a receiver refuses a timestamp more than 5 minutes from its clock. A try not answered 2xx in 15 s (no redirect followed) is tried again after about 5 s, 5 min, 30 min, 2 h, 5 h and 10 h, with jitter, then logged as failed; pending messages go on after a restart. A 410 turns the webhook off until it is set again. The first PUT makes the secret and answers 201 with it, once; a later PUT of the same URL keeps it, turns the webhook on again and answers 200, and one of a new URL makes a new secret. POST /settings/webhook/secret makes a new secret for the same URL. 422 for a URL that is not http or https, holds a user or password, or is over 2048 characters. On a server started with AGENTRUN_WEBHOOK_URL and AGENTRUN_WEBHOOK_SECRET (features.webhooks.env), that URL and secret are the webhook, every message signed with that secret, and this PUT is 409 key_set_by_server, to the token and the owner's session alike, with `details.fields` naming the two variables: the webhook is changed where the server starts. A webhook saved before is kept, unread, and is the webhook again once the server starts without them.",
         "requestBody": {
           "required": true,
           "content": {
@@ -44985,7 +44998,7 @@
                           "failures_in_a_row": {
                             "type": "integer",
                             "minimum": 0,
-                            "description": "Failed firings since the last that started a run; at 5 the trigger turns itself off (`disabled`). A firing its host was too busy to take is not counted. Turned on again, it counts from 0."
+                            "description": "Failed firings since the last that started a run; at 5 the trigger turns itself off (`disabled`), but a wake a run set for itself, which stays on. A firing its host was too busy to take is not counted. Turned on again, it counts from 0."
                           },
                           "disabled": {
                             "oneOf": [
@@ -47559,7 +47572,7 @@
                     "failures_in_a_row": {
                       "type": "integer",
                       "minimum": 0,
-                      "description": "Failed firings since the last that started a run; at 5 the trigger turns itself off (`disabled`). A firing its host was too busy to take is not counted. Turned on again, it counts from 0."
+                      "description": "Failed firings since the last that started a run; at 5 the trigger turns itself off (`disabled`), but a wake a run set for itself, which stays on. A firing its host was too busy to take is not counted. Turned on again, it counts from 0."
                     },
                     "disabled": {
                       "oneOf": [
@@ -49108,7 +49121,7 @@
                     "failures_in_a_row": {
                       "type": "integer",
                       "minimum": 0,
-                      "description": "Failed firings since the last that started a run; at 5 the trigger turns itself off (`disabled`). A firing its host was too busy to take is not counted. Turned on again, it counts from 0."
+                      "description": "Failed firings since the last that started a run; at 5 the trigger turns itself off (`disabled`), but a wake a run set for itself, which stays on. A firing its host was too busy to take is not counted. Turned on again, it counts from 0."
                     },
                     "disabled": {
                       "oneOf": [
@@ -51664,7 +51677,7 @@
                     "failures_in_a_row": {
                       "type": "integer",
                       "minimum": 0,
-                      "description": "Failed firings since the last that started a run; at 5 the trigger turns itself off (`disabled`). A firing its host was too busy to take is not counted. Turned on again, it counts from 0."
+                      "description": "Failed firings since the last that started a run; at 5 the trigger turns itself off (`disabled`), but a wake a run set for itself, which stays on. A firing its host was too busy to take is not counted. Turned on again, it counts from 0."
                     },
                     "disabled": {
                       "oneOf": [
@@ -57672,6 +57685,11 @@
                     "pattern": "^(?:[0-9a-f]{40}|[0-9a-f]{64})$",
                     "description": "The package's sha as you read it (GET /templates `sha`, or an import's answer): the apply, or its plan, is 412 precondition_failed when the package stored under this id is another (an upload of the same name replaced it), nothing changed.",
                     "x-agentrun-serve": "template-plan/1"
+                  },
+                  "default_sandbox": {
+                    "type": "string",
+                    "description": "The sandbox provider the agent gets, by its id (GET /computers), where the package asks for a shell or a sandbox: its `computer` list holds `shell`, or it has no list and its tools need a shell. In place of the one this server picks. The plan shows it as `computer.provider`, and the apply writes it as the agent's `definition.computer`, which each run reads. With `agent_id`, the agent moves to it, a warning under `computer` saying from what; a computer an edit of the agent set stays where the package has no `computer` list, and a warning says so. A provider this server does not offer, or that is not ready, is 409 `agent_not_runnable` with a field `default_sandbox` saying why, for the plan and the apply alike, and nothing is written: no other provider, nor the list's next choice, is taken for it. A package that asks for no shell is applied as without it. Only a server token may send it, naming a caller or not; any other credential is 403 `forbidden` with `details.reason` `server_token_only`. Absent: this server's own pick. Check `capabilities.features.default_sandbox` before sending it.",
+                    "x-agentrun-serve": "defaultsandbox/1"
                   }
                 }
               }
@@ -57970,7 +57988,7 @@
                                   "type": "null"
                                 }
                               ],
-                              "description": "The computer the apply picks from the package's list; null when the package names none."
+                              "description": "The computer the apply picks from the package's list, or the sandbox `default_sandbox` names for a package that asks for a shell; null when the package names none."
                             },
                             "mcp_tools": {
                               "type": "array",
@@ -58171,6 +58189,9 @@
           },
           "401": {
             "$ref": "#/components/responses/Unauthenticated"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
           },
           "404": {
             "$ref": "#/components/responses/NotFound"
@@ -69043,6 +69064,11 @@
                 "description": "Whether a start and a message take `time_zone`, the zone of the person who writes.",
                 "x-agentrun-serve": "timezone/1"
               },
+              "turn_cost": {
+                "type": "boolean",
+                "description": "Whether `POST /runs/{run_id}/messages` and `PATCH /runs/{run_id}` take `max_turn_cost_usd`: what the turn they open may cost beside the run's cap. The runner holds the turn to it, not the server: true only while every runner seen in the last 30 seconds runs a release of 0.1.0-beta.1870 or later or is this server's own, or while none is there.",
+                "x-agentrun-serve": "turncost/1"
+              },
               "revision": {
                 "type": "boolean",
                 "description": "Whether `POST /runs/{run_id}/messages` takes `revision`, from the launch hook's host, with `trigger_firing` and without it: the run goes on with another version of its agent. True only while every runner seen in the last 30 seconds takes it too, or while none is there.",
@@ -69403,6 +69429,16 @@
             "description": "Whether a run read's `not_exportable` says `files_incomplete` (Run `not_exportable`). Absent on an earlier server, whose run read says nothing of it.",
             "x-agentrun-serve": "filesfromrun/1"
           },
+          "default_sandbox": {
+            "type": "boolean",
+            "description": "Whether POST /templates/{template}/apply, its dry run too, takes `default_sandbox` from a server token: the sandbox provider the agent gets where its package asks for a shell or a sandbox. Earlier servers omit this feature and refuse the field (422).",
+            "x-agentrun-serve": "defaultsandbox/1"
+          },
+          "computer_rest": {
+            "type": "boolean",
+            "description": "Whether a run that has already worked rests where its computer could not be started: it reads `pending` kind `stopped` with `computer_unavailable`, and its next message goes on in the same folder. Absent on an earlier server, where such a run fails.",
+            "x-agentrun-serve": "computerrest/1"
+          },
           "computer_wait": {
             "type": "boolean",
             "description": "Whether a run read says while its turn waits for a computer that was refused (Run `computer_wait`). Absent on an earlier server, whose run fails then.",
@@ -69485,6 +69521,11 @@
             "type": "boolean",
             "description": "Whether POST /agents/{agent_id}/runs and POST /runs take `run_id` (RunCreate `run_id`): the run is made under the caller's UUIDv7, so a host that queues runs names the id before the launch. Absent on an earlier server, which refuses the field (422).",
             "x-agentrun-serve": "runid/1"
+          },
+          "lost_turns": {
+            "type": "boolean",
+            "description": "Whether the run read always includes lost_turns and the timeline identifies each loss with a matching turn_lost phase row.",
+            "x-agentrun-serve": "turnlost/1"
           },
           "workspace_disk_learns": {
             "type": "boolean",
@@ -72068,14 +72109,17 @@
                               },
                               "limit": {
                                 "enum": [
+                                  "turn",
+                                  "run",
                                   "user",
                                   "guard"
-                                ]
+                                ],
+                                "description": "Which limit the refused step met. `turn` or `run` on a run whose turn had a `max_turn_cost_usd`: the turn's figure, or the run's cap. With `turn`, `cap_usd`, `spent_usd`, `needs_usd`, `least_cap_usd` and `suggested_cap_usd` are the turn's, the least and the suggested ones being figures for the next message. `user` or `guard` on a run whose host holds budgets of its own. Absent otherwise."
                               },
                               "cap_usd": {
                                 "type": "number",
                                 "exclusiveMinimum": 0,
-                                "description": "The run's cap (`max_cost_usd`)."
+                                "description": "The run's cap (`max_cost_usd`); with `limit` turn, the turn's figure."
                               },
                               "spent_usd": {
                                 "type": "number",
@@ -72162,7 +72206,7 @@
                                 "x-agentrun-serve": "workflowcap/1"
                               }
                             },
-                            "description": "A run paused at its spend cap (status input_required, state waiting): what is left of the cap cannot buy its next request's least, which was not sent. A message is 409 budget_reached until the cap is raised. Only a refusal for room pauses a run, a paid tool call's as a model request's (its hold is needs_usd); one no cap fixes (an unknown spend, a model with no price or no output ceiling, an input not measured) still ends it failed, spend_cap_reached. A workflow run pauses the same way, each paid step held before it is sent (a model node's request, a call node's paid tool call or `llm` call, a decision at its provider's price): the step waits where it stands, unsent, and the run goes on from it once raised.",
+                            "description": "A run paused at its spend cap (status input_required, state waiting): what is left of the cap cannot buy its next request's least, which was not sent. A message is 409 budget_reached until the cap is raised. With `limit` turn it is the turn's figure that was met: a message goes on (with a figure of its own, or under the cap alone without one), as does a raise or a firing delivered with a new figure. A cap-only raise leaves the turn paused. Only a refusal for room pauses a run, a paid tool call's as a model request's (its hold is needs_usd); one no cap fixes (an unknown spend, a model with no price or no output ceiling, an input not measured) still ends it failed, spend_cap_reached. A workflow run pauses the same way, each paid step held before it is sent (a model node's request, a call node's paid tool call or `llm` call, a decision at its provider's price): the step waits where it stands, unsent, and the run goes on from it once raised.",
                             "x-agentrun-serve": "cappause/1"
                           },
                           {
@@ -72259,7 +72303,7 @@
                               },
                               "message": {
                                 "type": "string",
-                                "description": "With `reason`: what happened, in words that start with it. Absent on a run whose words are withheld."
+                                "description": "With `reason`: what happened, in words that start with it. With `computer_unavailable`: what happened. Absent on a run whose words are withheld."
                               },
                               "plan_limit": {
                                 "type": "object",
@@ -72401,6 +72445,32 @@
                               "broke_off": {
                                 "const": true,
                                 "description": "The run's turn broke off by itself, and nobody stopped it. Absent when a person or the run's team stopped it, with `reason`, and where the server doesn't know: a turn that another runner took up."
+                              },
+                              "computer_unavailable": {
+                                "type": "object",
+                                "required": [
+                                  "reason"
+                                ],
+                                "properties": {
+                                  "reason": {
+                                    "type": "string",
+                                    "description": "`capacity`, `unreached`, `rate_limited`, `start_refused` or `start_failed`. An open set."
+                                  },
+                                  "provider": {
+                                    "type": "string",
+                                    "description": "With `rate_limited`: the provider whose rate limit it was."
+                                  },
+                                  "status": {
+                                    "type": "integer",
+                                    "description": "With `rate_limited`: 429."
+                                  },
+                                  "spec": {
+                                    "const": true,
+                                    "description": "With `start_refused`: the provider refused the size or the image asked for."
+                                  }
+                                },
+                                "description": "With `broke_off`: the turn's computer could not be started, and why, as a failed run's `error.details` says it.",
+                                "x-agentrun-serve": "computerrest/1"
                               }
                             },
                             "description": "The run's turn was stopped, by a person (POST /runs/{run_id}/stop) or, with `reason`, by its model login, or broke off by itself, with `broke_off` (status input_required, state idle): it waits for a message, which starts its next turn. The run.needs_input webhook names the same kind.",
@@ -75631,6 +75701,16 @@
             "description": "How many of the run's tool calls its spend cap's wrap-up refused, each call once: once what the run keeps back to answer no longer fits under `max_cost_usd`, every tool call its model makes is refused, unrun, and the model answers. 0 for a run with no cap or never near it. Its end-of-run learning turn's calls are not counted. Sent with `stopped_for`.",
             "x-agentrun-serve": "stoppedfor/1"
           },
+          "archived_with": {
+            "type": "string",
+            "enum": [
+              "run",
+              "agent",
+              "both"
+            ],
+            "description": "On the run read alone, never a list's: whose archive holds the run while `archived_at` is set (`run`, the run alone; `agent`, its agent alone; `both`, the run and its agent). Unarchive the run when `run`, the agent when `agent`, and both when `both`. Absent when neither is archived.",
+            "x-agentrun-serve": "archivedwith/1"
+          },
           "tool_quotas": {
             "type": "array",
             "items": {
@@ -76016,7 +76096,7 @@
                   "type": "string"
                 },
                 "minItems": 1,
-                "description": "Of the wake that brings a lead its workers' news: the names of the workers whose news it held."
+                "description": "Of a lead: the names of the workers whose news no turn of it heard since the last message to it, whichever wake was missed."
               }
             },
             "description": "On a completed run, or one its launch hook's host paused or whose model key is spent, whose newest wake came due and opened no turn, and on one whose turn broke off by itself where that wake waited longer than it is kept. Also on one whose newest wake waited for a pull request until its `until` and heard nothing of it: `at` is that time. And, from the archive on, on one whose agent was archived while it slept. Gone once the run goes on, with a person's message or another wake. It may stand beside `wake`, when another one is still to come. Absent when none was missed: one a person removed, turned off, or ended with the run is not. Absent too on a server without AGENTRUN_RUN_WAKES=1.",
@@ -76190,9 +76270,42 @@
             "description": "The last copy of the run's files out of its computer, made when the run ends or pauses, did not land, so files written there since the copy before it may be missing from the run's folder. The newest one, when it happened more than once. It changes nothing else: the run's status, result and error are its own, and nothing is run again. Absent when no such copy failed, or when the run's next runner took the same computer back and saved what that copy left. Trust its absence once `ended_at` is set: a copy is made before then. On a run that works on a sandbox that exists already (RunCreate `computer`) it is the copy of `outputs/` after a turn, and `message` names the files that were left out and why. A cancelled run reads `cancelled` before its copy is made, so go by `ended_at`, never by `status` alone. While the run is paused or waits on someone it says nothing yet, as that copy may still be under way (30 seconds at most). A run with learning on makes one more copy after it reads as ended, once its learning is done, so what a background program wrote in between may still be named later; `completed_turn` is there once that is done too.",
             "x-agentrun-serve": "foldersync/1"
           },
+          "lost_turns": {
+            "type": "array",
+            "maxItems": 50,
+            "description": "On the run read alone, the last 50 turns ended after losing their runners, newest last. Empty when none were lost. Only earlier servers omit this field on the run read. If the list is full and a turn is missing, whether it was lost is unknown. Each entry names only its own turn.",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "id",
+                "turn_message_id",
+                "at"
+              ],
+              "properties": {
+                "id": {
+                  "type": "string",
+                  "description": "The id of the corresponding turn_lost phase row in the timeline."
+                },
+                "turn_message_id": {
+                  "type": [
+                    "string",
+                    "null"
+                  ],
+                  "description": "The message_id that began this turn, including a wake or trigger message. Null when the server started the turn itself."
+                },
+                "at": {
+                  "type": "string",
+                  "format": "date-time",
+                  "description": "When this turn ended."
+                }
+              }
+            },
+            "x-agentrun-serve": "turnlost/1"
+          },
           "refused_messages": {
             "type": "array",
-            "description": "On the run read alone, never a list's or any other answer's: the messages the run refused after the 202 that said each was written, in the order they were written, so a host that read one delivered tells its person it was not taken and to send it again. A steer the run had not taken when it ended, which that end refuses rather than open the run again for it (a message sent with `expect_mode` `steer` or `answer`); a steer its runner could not place while the run went on; and a message that declined an approval the run waited on, or a steer, that a cancel which won the run refused; and a message a stop came for before its turn began, which did not run, or may have started when it was being sent as the stop came. A message that opened its run again was taken, and is never listed. Empty when none was refused; a message written before this server kept each message's id is not listed.",
+            "description": "On the run read alone, never a list's or any other answer's: the messages the run refused after the 202 that said each was written, in the order they were written, so a host that read one delivered tells its person it was not taken and to send it again. A steer the run had not taken when it ended, which that end refuses rather than open the run again for it (a message sent with `expect_mode` `steer` or `answer`); a steer its runner could not place while the run went on; and a message that declined an approval the run waited on, or a steer, that a cancel which won the run refused; and a message a stop came for before its turn began, or an answer to the question the stopped turn stood at, which did not run, or may have started when it was being sent as the stop came. A message that opened its run again was taken, and is never listed. Empty when none was refused; a message written before this server kept each message's id is not listed.",
             "items": {
               "type": "object",
               "additionalProperties": false,
@@ -76209,6 +76322,10 @@
                 "reason": {
                   "type": "string",
                   "description": "Why it was refused, in words, cut of every secret as the run's other words are. A run whose words are withheld (a sign-in it was handed can't be read back) says fixed words instead."
+                },
+                "content": {
+                  "type": "string",
+                  "description": "The person's own words, on a message their stop withdrew before the run used it, an answer to the run's question among them, so they can be sent again. Cut of every secret as the run's other words are. Absent on any other refused message, and on a run whose words are withheld. Absent also where the message gave something from the person's device."
                 },
                 "refused_at": {
                   "type": "string",
@@ -76339,7 +76456,7 @@
                 "description": "When it is asked for again, at the earliest."
               }
             },
-            "description": "On the run read alone, never a list's: the run's turn waits for a computer its provider would not start just now. The run reads `working` and nobody has anything to do: it goes on where it was once it has one. It is asked for three times more, after about 30, 60 and 120 seconds. Then the run fails, or, where it has set a wake on itself, rests until that wake or a message. Absent at any other time.",
+            "description": "On the run read alone, never a list's: the run's turn waits for a computer its provider would not start just now. The run reads `working` and nobody has anything to do: it goes on where it was once it has one. It is asked for three times more, after about 30, 60 and 120 seconds. Then the run fails, or, where it has worked in its folder before or has set a wake on itself, rests until a message or that wake. Absent at any other time.",
             "x-agentrun-serve": "computerwait/1"
           },
           "one_file_system": {
@@ -76987,14 +77104,17 @@
                   },
                   "limit": {
                     "enum": [
+                      "turn",
+                      "run",
                       "user",
                       "guard"
-                    ]
+                    ],
+                    "description": "Which limit the refused step met. `turn` or `run` on a run whose turn had a `max_turn_cost_usd`: the turn's figure, or the run's cap. With `turn`, `cap_usd`, `spent_usd`, `needs_usd`, `least_cap_usd` and `suggested_cap_usd` are the turn's, the least and the suggested ones being figures for the next message. `user` or `guard` on a run whose host holds budgets of its own. Absent otherwise."
                   },
                   "cap_usd": {
                     "type": "number",
                     "exclusiveMinimum": 0,
-                    "description": "The run's cap (`max_cost_usd`)."
+                    "description": "The run's cap (`max_cost_usd`); with `limit` turn, the turn's figure."
                   },
                   "spent_usd": {
                     "type": "number",
@@ -77081,7 +77201,7 @@
                     "x-agentrun-serve": "workflowcap/1"
                   }
                 },
-                "description": "A run paused at its spend cap (status input_required, state waiting): what is left of the cap cannot buy its next request's least, which was not sent. A message is 409 budget_reached until the cap is raised. Only a refusal for room pauses a run, a paid tool call's as a model request's (its hold is needs_usd); one no cap fixes (an unknown spend, a model with no price or no output ceiling, an input not measured) still ends it failed, spend_cap_reached. A workflow run pauses the same way, each paid step held before it is sent (a model node's request, a call node's paid tool call or `llm` call, a decision at its provider's price): the step waits where it stands, unsent, and the run goes on from it once raised.",
+                "description": "A run paused at its spend cap (status input_required, state waiting): what is left of the cap cannot buy its next request's least, which was not sent. A message is 409 budget_reached until the cap is raised. With `limit` turn it is the turn's figure that was met: a message goes on (with a figure of its own, or under the cap alone without one), as does a raise or a firing delivered with a new figure. A cap-only raise leaves the turn paused. Only a refusal for room pauses a run, a paid tool call's as a model request's (its hold is needs_usd); one no cap fixes (an unknown spend, a model with no price or no output ceiling, an input not measured) still ends it failed, spend_cap_reached. A workflow run pauses the same way, each paid step held before it is sent (a model node's request, a call node's paid tool call or `llm` call, a decision at its provider's price): the step waits where it stands, unsent, and the run goes on from it once raised.",
                 "x-agentrun-serve": "cappause/1"
               },
               {
@@ -77178,7 +77298,7 @@
                   },
                   "message": {
                     "type": "string",
-                    "description": "With `reason`: what happened, in words that start with it. Absent on a run whose words are withheld."
+                    "description": "With `reason`: what happened, in words that start with it. With `computer_unavailable`: what happened. Absent on a run whose words are withheld."
                   },
                   "plan_limit": {
                     "type": "object",
@@ -77308,6 +77428,32 @@
                   "broke_off": {
                     "const": true,
                     "description": "The run's turn broke off by itself, and nobody stopped it. Absent when a person or the run's team stopped it, with `reason`, and where the server doesn't know: a turn that another runner took up."
+                  },
+                  "computer_unavailable": {
+                    "type": "object",
+                    "required": [
+                      "reason"
+                    ],
+                    "properties": {
+                      "reason": {
+                        "type": "string",
+                        "description": "`capacity`, `unreached`, `rate_limited`, `start_refused` or `start_failed`. An open set."
+                      },
+                      "provider": {
+                        "type": "string",
+                        "description": "With `rate_limited`: the provider whose rate limit it was."
+                      },
+                      "status": {
+                        "type": "integer",
+                        "description": "With `rate_limited`: 429."
+                      },
+                      "spec": {
+                        "const": true,
+                        "description": "With `start_refused`: the provider refused the size or the image asked for."
+                      }
+                    },
+                    "description": "With `broke_off`: the turn's computer could not be started, and why, as a failed run's `error.details` says it.",
+                    "x-agentrun-serve": "computerrest/1"
                   }
                 },
                 "description": "The run's turn was stopped, by a person (POST /runs/{run_id}/stop) or, with `reason`, by its model login, or broke off by itself, with `broke_off` (status input_required, state idle): it waits for a message, which starts its next turn. The run.needs_input webhook names the same kind.",
@@ -78722,7 +78868,7 @@
                   "type": "string"
                 },
                 "minItems": 1,
-                "description": "Of the wake that brings a lead its workers' news: the names of the workers whose news it held."
+                "description": "Of a lead: the names of the workers whose news no turn of it heard since the last message to it, whichever wake was missed."
               }
             },
             "description": "On a completed run, or one its launch hook's host paused or whose model key is spent, whose newest wake came due and opened no turn, and on one whose turn broke off by itself where that wake waited longer than it is kept. Also on one whose newest wake waited for a pull request until its `until` and heard nothing of it: `at` is that time. And, from the archive on, on one whose agent was archived while it slept. Gone once the run goes on, with a person's message or another wake. It may stand beside `wake`, when another one is still to come. Absent when none was missed: one a person removed, turned off, or ended with the run is not. Absent too on a server without AGENTRUN_RUN_WAKES=1.",
@@ -79996,14 +80142,17 @@
                   },
                   "limit": {
                     "enum": [
+                      "turn",
+                      "run",
                       "user",
                       "guard"
-                    ]
+                    ],
+                    "description": "Which limit the refused step met. `turn` or `run` on a run whose turn had a `max_turn_cost_usd`: the turn's figure, or the run's cap. With `turn`, `cap_usd`, `spent_usd`, `needs_usd`, `least_cap_usd` and `suggested_cap_usd` are the turn's, the least and the suggested ones being figures for the next message. `user` or `guard` on a run whose host holds budgets of its own. Absent otherwise."
                   },
                   "cap_usd": {
                     "type": "number",
                     "exclusiveMinimum": 0,
-                    "description": "The run's cap (`max_cost_usd`)."
+                    "description": "The run's cap (`max_cost_usd`); with `limit` turn, the turn's figure."
                   },
                   "spent_usd": {
                     "type": "number",
@@ -80090,7 +80239,7 @@
                     "x-agentrun-serve": "workflowcap/1"
                   }
                 },
-                "description": "A run paused at its spend cap (status input_required, state waiting): what is left of the cap cannot buy its next request's least, which was not sent. A message is 409 budget_reached until the cap is raised. Only a refusal for room pauses a run, a paid tool call's as a model request's (its hold is needs_usd); one no cap fixes (an unknown spend, a model with no price or no output ceiling, an input not measured) still ends it failed, spend_cap_reached. A workflow run pauses the same way, each paid step held before it is sent (a model node's request, a call node's paid tool call or `llm` call, a decision at its provider's price): the step waits where it stands, unsent, and the run goes on from it once raised.",
+                "description": "A run paused at its spend cap (status input_required, state waiting): what is left of the cap cannot buy its next request's least, which was not sent. A message is 409 budget_reached until the cap is raised. With `limit` turn it is the turn's figure that was met: a message goes on (with a figure of its own, or under the cap alone without one), as does a raise or a firing delivered with a new figure. A cap-only raise leaves the turn paused. Only a refusal for room pauses a run, a paid tool call's as a model request's (its hold is needs_usd); one no cap fixes (an unknown spend, a model with no price or no output ceiling, an input not measured) still ends it failed, spend_cap_reached. A workflow run pauses the same way, each paid step held before it is sent (a model node's request, a call node's paid tool call or `llm` call, a decision at its provider's price): the step waits where it stands, unsent, and the run goes on from it once raised.",
                 "x-agentrun-serve": "cappause/1"
               },
               {
@@ -80187,7 +80336,7 @@
                   },
                   "message": {
                     "type": "string",
-                    "description": "With `reason`: what happened, in words that start with it. Absent on a run whose words are withheld."
+                    "description": "With `reason`: what happened, in words that start with it. With `computer_unavailable`: what happened. Absent on a run whose words are withheld."
                   },
                   "plan_limit": {
                     "type": "object",
@@ -80329,6 +80478,32 @@
                   "broke_off": {
                     "const": true,
                     "description": "The run's turn broke off by itself, and nobody stopped it. Absent when a person or the run's team stopped it, with `reason`, and where the server doesn't know: a turn that another runner took up."
+                  },
+                  "computer_unavailable": {
+                    "type": "object",
+                    "required": [
+                      "reason"
+                    ],
+                    "properties": {
+                      "reason": {
+                        "type": "string",
+                        "description": "`capacity`, `unreached`, `rate_limited`, `start_refused` or `start_failed`. An open set."
+                      },
+                      "provider": {
+                        "type": "string",
+                        "description": "With `rate_limited`: the provider whose rate limit it was."
+                      },
+                      "status": {
+                        "type": "integer",
+                        "description": "With `rate_limited`: 429."
+                      },
+                      "spec": {
+                        "const": true,
+                        "description": "With `start_refused`: the provider refused the size or the image asked for."
+                      }
+                    },
+                    "description": "With `broke_off`: the turn's computer could not be started, and why, as a failed run's `error.details` says it.",
+                    "x-agentrun-serve": "computerrest/1"
                   }
                 },
                 "description": "The run's turn was stopped, by a person (POST /runs/{run_id}/stop) or, with `reason`, by its model login, or broke off by itself, with `broke_off` (status input_required, state idle): it waits for a message, which starts its next turn. The run.needs_input webhook names the same kind.",
@@ -81053,6 +81228,7 @@
           "phase": {
             "enum": [
               "runner_claimed",
+              "turn_lost",
               "model_note",
               "computer_starting",
               "computer_ready",
@@ -81076,7 +81252,7 @@
               "background_ended",
               "approval_declined"
             ],
-            "description": "On a `phase` row, what it tells, so a client can place it or leave it out without reading its summary: `runner_claimed`, a runner took the run up, at its start or when it went on later (it never says which runner); `model_note`, the server told the run's model where its computer reaches or where the run's files are, or that a person stopped a background command there, which asks nothing of a person; `computer_starting`, the run's computer is being made or connected to; `computer_ready`, it is there, on a row that says nothing was lost with an earlier one; `computer_kept`, it is there, the one kept while the run waited; `computer_replaced`, it is there in place of an earlier one, and nothing that was on that one is on it, or `computer_replaced_folder_kept`, the same with the run's folder kept; `computer_held`, the run pauses and its computer is kept for it. On the server's notes (`origin` `server`): `computer_replaced_note`, the model was told that its computer was replaced, which the computer's own row says too; `cap_near`, the model was told to finish near the run's spend cap, and `free_limit_near`, near its limit of free requests; `browsers_released`, browsers left running were let go, and `browsers_unreleased`, not all of them were; `folder_sync_failed`, the last copy of the run's files did not land (the run's `folder_sync_failed` says why); `folder_sync_landed`, the files such a copy left are saved now. On a message the server wrote to the agent, why: `cap_raised`, the spend cap was raised; `approval` or `approval_declined`, a person decided a call; `handed_back`, a learned workflow gave the job back; `output_retry`, `continue` or `output_continue`, an answer did not fit its schema, was empty or was cut; `background_ended`, a background process ended. Absent on every other row, and on rows written before their value was added. Values may be added: show a row whose value you don't know.",
+            "description": "On a `phase` row, `turn_lost` names the matching entry in `lost_turns` (turnlost/1). The other values say what the row tells, so a client can place it or leave it out without reading its summary: `runner_claimed`, a runner took the run up, at its start or when it went on later (it never says which runner); `model_note`, the server told the run's model where its computer reaches or where the run's files are, or that a person stopped a background command there, which asks nothing of a person; `computer_starting`, the run's computer is being made or connected to; `computer_ready`, it is there, on a row that says nothing was lost with an earlier one; `computer_kept`, it is there, the one kept while the run waited; `computer_replaced`, it is there in place of an earlier one, and nothing that was on that one is on it, or `computer_replaced_folder_kept`, the same with the run's folder kept; `computer_held`, the run pauses and its computer is kept for it. On the server's notes (`origin` `server`): `computer_replaced_note`, the model was told that its computer was replaced, which the computer's own row says too; `cap_near`, the model was told to finish near the run's spend cap, and `free_limit_near`, near its limit of free requests; `browsers_released`, browsers left running were let go, and `browsers_unreleased`, not all of them were; `folder_sync_failed`, the last copy of the run's files did not land (the run's `folder_sync_failed` says why); `folder_sync_landed`, the files such a copy left are saved now. On a message the server wrote to the agent, why: `cap_raised`, the spend cap was raised; `approval` or `approval_declined`, a person decided a call; `handed_back`, a learned workflow gave the job back; `output_retry`, `continue` or `output_continue`, an answer did not fit its schema, was empty or was cut; `background_ended`, a background process ended. Absent on every other row, and on rows written before their value was added. Values may be added: show a row whose value you don't know.",
             "x-agentrun-serve": "rowphase/1"
           },
           "origin": {
@@ -81730,6 +81906,12 @@
             "exclusiveMinimum": 0,
             "description": "The cap of the turn the message opens, for the whole run, written with the message and in force before that turn's first request. Today only a lower one is accepted. Only on a message to a run that is input_required, idle, with `pending.kind` stopped or model_key_spent (409 `not_continuable` otherwise, or when the run moved on meanwhile). 422, nothing written, the message included: not below the run's cap (raise it with PATCH), below what it spent, a spend that is not final yet (a bound, an unknown or unpriced cost, a call still held), a run started with `limits` or with no cap. From then on every PATCH of the run's cap sends `after_message_id`.",
             "x-agentrun-serve": "lowercap/1"
+          },
+          "max_turn_cost_usd": {
+            "type": "number",
+            "exclusiveMinimum": 0,
+            "description": "What the turn this message opens may cost at most, in USD, beside the run's cap (`max_cost_usd`): each step goes out only if it fits both. It counts what the run's cost counts, from this message on: model requests, decisions, priced tool calls, computer time and sub-agents. End-of-turn learning does not pause the turn at its limit, but its cost counts against that limit if the run later opens a turn on its own. Runs this run started as workers have caps of their own and are not counted. At the figure the run waits (`pending.kind` budget, `limit` turn), and the next message goes on. With `answers` it counts from the answer. Turns the run opens by itself (a wake of its own, an ended background command, a worker's news) count to the last figure given. A message without one clears it: the run's cap alone holds. It never raises the cap: a figure above what the cap leaves changes nothing. 422, nothing written: on a run whose turn is at work, a workflow run, a run with no cap, and a run whose spend a budget of its own holds. 503 `unavailable`, retryable, while a runner of an earlier release is there (`features.messages.turn_cost` false).",
+            "x-agentrun-serve": "turncost/1"
           },
           "after_message_id": {
             "type": [

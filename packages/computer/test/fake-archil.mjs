@@ -51,7 +51,10 @@ export function fakeObjects() {
 	};
 }
 
-/** The mount table a sandbox's daemon reads at /proc/self/mounts. */
+/** The shared client’s initial flags, before the helper remounts the disk. */
+export const SHARED_CLIENT_OPTIONS = "rw,relatime,user_id=0,group_id=0,allow_other";
+
+/** The mount table a sandbox's daemon reads after the helper has finished. */
 export function mountsOf(box) {
 	const lines = ["proc /proc proc rw,nosuid,nodev,noexec,relatime 0 0", "overlay / overlay rw,relatime 0 0"];
 	if (box.mounted) {

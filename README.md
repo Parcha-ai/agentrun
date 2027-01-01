@@ -701,6 +701,9 @@ The server counts itself anonymously (a random id, its version, its platform): n
 - [Get started](docs/getting-started.md): AgentRun Cloud, local setup or self-hosting
 - [Quickstart on agentrun.ai](https://agentrun.ai/docs/quickstart) and the [docs](https://agentrun.ai/docs)
 - [The CLI's skill](packages/agentrun/skills/agentrun-cli/SKILL.md) and [every command](packages/agentrun/skills/agentrun-cli/references/commands.md)
+- [Tech leads and agent teams](docs/tech-leads-and-teams.md): an agent that starts other agents, checks their work and
+  puts it together
+- [Wakes](docs/wakes.md): a run that sleeps until a time or an event, and goes on by itself
 - [Connect existing agents and import history](docs/native-agents.md), locally or from another machine
 - [Deploying](deploy/README.md), [computers](packages/computer/README.md), [templates](packages/serve/templates/README.md)
 - [Give an agent tools](docs/connect-tools.md): Sentry, GitHub, Slack and other services as MCP servers, with no token in the box

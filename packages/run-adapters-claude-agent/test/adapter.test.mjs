@@ -9,7 +9,7 @@ import { after, test as nodeTest } from 'node:test';
 import { runWorkflow } from '@parcha/agentrun-dsl';
 import { createHarnessRunner, HOST_CALL_STOP_MS, LET_GO_TEXT, RUNNER_RECORDS } from '@parcha/agentrun-kernel';
 import { foldSession, INTERRUPTED_TEXT, openDrive, pendingSubmissions } from '@parcha/agentrun-kernel/kernel';
-import { STOPPED_BEGUN_CALL, transcriptOf } from '@parcha/agentrun-kernel/process';
+import { NativeJournal, STOPPED_BEGUN_CALL, transcriptOf } from '@parcha/agentrun-kernel/process';
 import { memorySessionStore } from '@parcha/agentrun-kernel/testing';
 import { ClaudeAgentThinkingOff, claudeAgentAdapter, thinkingOf } from '@parcha/agentrun-harness-claude';
 import { fakeAnthropic, fakeSdk } from '@parcha/agentrun-harness-claude/testing';
@@ -853,6 +853,64 @@ const marking = (r) => r.kind === 'kernel.start' && String(r.data?.key ?? '').st
 
 /** QA's walk of F1 on claude-agent: the person's message, stopped the instant it is sent, then "Go on.". */
 const CODE_ASK = 'Reply with exactly this code and nothing else: CARRY-CLAUDE-7';
+
+test("the answer of the session's last turn, for its own message alone, and only of a turn that ended whole", async (t) => {
+  const held = Promise.withResolvers();
+  const reached = Promise.withResolvers();
+  const tool = (name, call) => ({ name, description: name, inputSchema: { type: 'object' }, replay: 'safe', call });
+  const tools = [tool('look', async () => { reached.resolve(); await held.promise; return { text: 'a heron' }; }), tool('wait', (_args, { signal }) => new Promise((_, reject) => signal.addEventListener('abort', () => reject(new Error('cut')), { once: true })))];
+  const spec = { key: 'claude:finished', label: 'finished', system: [], tools, context: 'fresh' };
+  const commands = { one: 'whole {"text":"One."}', two: 'call look {}', three: `cut ${JSON.stringify(Array(4).fill({ text: 'Three', cut: true }))}`, four: 'refuse-local Prompt is too long', five: 'call wait {}' };
+  const store = memorySessionStore();
+  const models = { beforeRequest: async () => {}, afterRequest: async () => {} };
+  const dir = scratch();
+  const { adapter } = await claude(t, { sessionsDir: dir, script: (text) => commands[text], sdk: { reply: ({ result, steers }) => [result, ...steers].join(', ') } });
+  const open = async () => adapter.open(spec, { store, writer: await store.open(spec.key), models, signal: new AbortController().signal, onEvent: () => {} });
+  /** What the next process has as the answer of the last turn: for the message `text`, and for it with others joined. */
+  const found = async (text) => {
+    const next = await open();
+    const id = foldSession(spec.key, await store.read(spec.key)).submissions.find((one) => one.text === text)?.id ?? text;
+    const answers = [await next.finished(id), await next.finished(id, { joined: true })];
+    await next.close();
+    return answers;
+  };
+  const turn = async (text, during) => {
+    const session = await open();
+    await session.send(text);
+    await during?.(session);
+    const { status } = await session.turnEnd();
+    await session.close();
+    return status;
+  };
+
+  assert.equal(await turn('one'), 'completed');
+  assert.deepEqual(await found('one'), ['One.', 'One.']);
+  assert.deepEqual(await found('another'), [undefined, undefined]);
+  // A turn that Claude Code began itself.
+  const drive = await openDrive({ writer: await store.open(spec.key), signal: new AbortController().signal });
+  const journal = new NativeJournal(drive);
+  journal.message({ type: 'message', role: 'assistant', text: 'By itself.' });
+  journal.message({ type: 'turn', status: 'completed' });
+  await journal.flush();
+  assert.deepEqual(await found('one'), [undefined, undefined], "a turn of Claude Code's own came after");
+
+  assert.equal(await turn('two', async (session) => {
+    await reached.promise;
+    const joined = session.steer('and a crane', 'joined');
+    await until(() => session.holds('joined'), 'the second message');
+    held.resolve();
+    await joined;
+  }), 'completed');
+  assert.deepEqual(await found('two'), [undefined, 'a heron, and a crane'], 'its words after the call, once the turn took another message');
+  assert.deepEqual(await found('one'), [undefined, undefined], 'an earlier turn');
+
+  await turn('three');
+  assert.deepEqual(await found('three'), [undefined, undefined], 'cut at the output limit');
+  assert.equal(await turn('four'), 'failed');
+  assert.deepEqual(await found('four'), [undefined, undefined], 'failed');
+  assert.equal(await turn('five', async (session) => { await until(() => session.state === 'open_turn' || session.turning !== false, 'the turn'); await session.interrupt(); }), 'interrupted');
+  assert.deepEqual(await found('five'), [undefined, undefined], 'stopped');
+});
 
 test("F1, the walk on claude-agent: \"Reply with exactly this code and nothing else: CARRY-CLAUDE-7\", stopped the instant it is sent (placed, before the CLI was handed it), then \"Go on.\": the session reads open_turn, its settle withdraws the placed prompt with its carry, and Go on.'s turn has the code's ask first", async (t) => {
   const spec = { key: 'claude:placed-unsent', label: 'placed', system: [], tools: [], context: 'fresh' };

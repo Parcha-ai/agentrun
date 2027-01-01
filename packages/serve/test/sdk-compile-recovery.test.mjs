@@ -78,8 +78,8 @@ for (const runtime of ["claude-agent-sdk", "codex-sdk"]) {
         const check = started.body.learning.check;
         assert.equal(check.workflow.name, "release-status");
         assert.equal((await client(server.baseUrl, started.body.token)("POST", `/sdk-runs/${id}/events`, { sequence: 1, events: [
-          { type: "tool", id: "native", name: tool.name, status: "started", input: {} },
-          { type: "tool", id: "native", name: tool.name, status: "completed", output: { ready: true } },
+          { type: "tool", id: "native", name: "web_fetch", status: "started", input: {} },
+          { type: "tool", id: "native", name: "web_fetch", status: "completed", output: { ready: true } },
           { type: "workflow_check", id: check.id, digest: check.digest, outcome: "answered", answer: '{"ready":true}' },
         ] })).status, 200);
       }

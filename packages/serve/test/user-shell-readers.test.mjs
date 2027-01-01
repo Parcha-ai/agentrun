@@ -56,3 +56,17 @@ test("a reopen reads past a person's command written after the run's end: the ro
   const follow = { kind: "pi.user" };
   assert.equal(lastRootStep([end, shell, follow]), follow, "a follow-up already under way is no fresh reopen");
 });
+
+test("a reopen reads past what pi writes as its open turn is cut behind the run's end, and past nothing of a turn that went on", async () => {
+  const { lastRootStep } = await import("../dist/runner/adapter-loop.js");
+  const { KINDS } = await import("../dist/runner/journal-kinds.js");
+  const [asked, end] = [{ kind: "pi.user" }, { kind: KINDS.end, data: { state: "stopped", outcome: "stopped" } }];
+  const result = (...codes) => ({ kind: "pi.tool-result", data: { diagnostics: codes.map((code) => ({ code })) } });
+  const answer = (stopReason) => ({ kind: "pi.assistant", model: [{ role: "assistant", stopReason }] });
+  assert.equal(lastRootStep([asked, end, result("aborted"), result("aborted")]), end, "the calls it cut");
+  assert.equal(lastRootStep([asked, end, answer("aborted")]), end, "the answer it cut");
+  const [ran, said, cut] = [result(), answer("stop"), result("aborted")];
+  assert.equal(lastRootStep([asked, end, ran]), ran, "a call that ran");
+  assert.equal(lastRootStep([asked, end, said]), said, "an answer");
+  assert.equal(lastRootStep([end, asked, cut]), cut, "a turn after the end, cut in its turn");
+});

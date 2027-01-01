@@ -220,9 +220,19 @@ export function monidCaller(pin: MonidPinBody | undefined, env: NodeJS.ProcessEn
     const faux = await fauxFetch(env, FAUX_MONID_ENV);
     return monidClient({ key: env[MONID_KEY_ENV] ?? "", ...(faux ? { fetch: faux } : {}) });
   };
-  /** A run sent to monid, its answer noted in SENT. */
-  const run = async (args: Parameters<ReturnType<typeof monidClient>["run"]>[0], signal: AbortSignal): Promise<MonidAnswer> =>
-    noted(await (await clientOf()).run(args, signal));
+  /** Log only the final status and request categories, never the endpoint, run id or response text. */
+  const unknownCost = (request: "estimate" | "call", answer: MonidAnswer, status: number, asks: number, receipt: "not-asked" | "not-ended" | "ended-without-cost" = "not-asked") => {
+    const loggedStatus = status >= 500 && status < 600 ? status : status ? `${Math.floor(status / 100)}xx` : "none";
+    const id = typeof answer.runId === "string" && answer.runId ? "yes" : "no";
+    console.error(`[runner] monid unknown cost request=${request} status=${loggedStatus} runId=${id} receipt=${receipt} asks=${asks}`);
+  };
+  /** A paid call, sent once even if its price is zero. */
+  const run = async (args: Parameters<ReturnType<typeof monidClient>["run"]>[0], signal: AbortSignal): Promise<MonidAnswer> => {
+    let status = 0;
+    const answer = noted(await (await clientOf()).run(args, signal, { replied: code => { status = code; } }));
+    if (chargeOf(answer) === null) unknownCost("call", answer, status, 1);
+    return answer;
+  };
   /** Logs a charge monid made for `name`'s call above the `heldUsd` it was held at: maxCost checks only monid's estimate,
    *  so such a charge is booked as charged (by its paid step), and the run's cap decides whether the run goes on
    *  (adapter-loop.ts paidUnder: it stops once its charges pass the cap). */
@@ -234,33 +244,49 @@ export function monidCaller(pin: MonidPinBody | undefined, env: NodeJS.ProcessEn
   // the call sent with maxCost 0, which monid refuses unrun and uncharged, naming the estimate, or runs when it estimates
   // the call at $0 (a free run). So the read is a paid step of the call, marked at $0 before it is sent (a crash while
   // monid holds it leaves its possible charge on record, unknown), given back when monid refused it unrun, else settled
-  // at what monid charged, a charge above $0 left to the run's cap as any charge above its hold is. One whose charge is unknown (no answer, FAILED with no
+  // at what monid charged. After a retry a positive charge stops a capped run. An unknown charge (no answer, FAILED with no
   // cost) stops a capped run too: its $0 hold bounds nothing, so the cap can't be kept. One its call's signal cut off is
   // left as a crash leaves it: the run is stopping or its claim is going.
   const estimated = async (ledger: PaidBooking, callId: string | undefined, name: string, at: Endpoint, input: Json, signal: AbortSignal, going: () => Promise<string | undefined>): Promise<Estimated> => {
     const client = await clientOf();
+    let asks = 0, status = 0;
+    // A later refusal clears only its own attempt. Only a quote or a reported cost settles the earlier uncertainty.
+    const laterRefusal = () => asks > 1 && status >= 400 && status < 500;
+    const charge = (answer: MonidAnswer) => {
+      if (asks <= 1) return chargeOf(answer);
+      if (estimateOf(answer) !== undefined) return undefined;
+      return laterRefusal() ? null : chargeOf(answer) ?? null;
+    };
     const step = await paidStep<MonidAnswer>(ledger, callId, { name, holdUsd: 0, basis: READ_BASIS, by: MONID_PROVIDER, reported: true }, async () => {
+      if (signal.aborted) return uncharged({ error: "stopped by the caller" });
       const refused = await going();
       if (refused !== undefined) return uncharged({ error: refused });
-      const answer = await run({ provider: at.provider, endpoint: `/${at.endpoint}`, input, maxCost: 0 }, signal);
-      if (signal.aborted || estimateOf(answer) !== undefined || chargeOf(answer) !== null || !capped() ||
-          typeof answer.runId !== "string" || !answer.runId) return answer;
-      // Still inside the original step. Keep its answer (including any error) and settle once.
-      const cost = await client.receiptCost(answer.runId, signal);
-      return cost ? noted({ ...answer, cost }) : answer;
+      if (signal.aborted) return uncharged({ error: "stopped by the caller" });
+      const answer = noted(await client.run({ provider: at.provider, endpoint: `/${at.endpoint}`, input, maxCost: 0 }, signal, {
+        retryEstimate: capped(),
+        replied: (code, count) => { status = code; asks = count; },
+      }));
+      if (estimateOf(answer) !== undefined || charge(answer) !== null) return answer;
+      if (!laterRefusal() && !signal.aborted && capped() && chargeOf(answer) === null && typeof answer.runId === "string" && answer.runId) {
+        const { cost, ended } = await client.receiptCost(answer.runId, signal);
+        if (cost) return noted({ ...answer, cost });
+        unknownCost("estimate", answer, status, asks, ended ? "ended-without-cost" : "not-ended");
+      } else unknownCost("estimate", answer, status, asks);
+      return answer;
     }, (outcome) => {
       if (!("result" in outcome)) return null;
-      const usd = chargeOf(outcome.result);
+      const usd = charge(outcome.result);
       return usd === undefined ? GIVEN_BACK : usd;
     });
     if ("refused" in step) return { answer: uncharged({ error: step.refused }) };
     const usd = estimateOf(step.result);
     if (usd !== undefined) return { usd };
-    const charged = chargeOf(step.result);
+    const charged = charge(step.result);
     if (charged === null && !signal.aborted && capped()) {
       const words = `monid may have charged for ${name} and did not say how much, so this run's cap can't be kept; the run stopped`;
-      console.error(`[runner] run ${runId ?? "(unnamed)"}: ${name}: ${words}`);
       await stopRun(words);
+    } else if (asks > 1 && typeof charged === "number" && charged > 0 && !signal.aborted && capped()) {
+      await stopRun(`monid charged for ${name} while estimating its price, so the run stopped`);
     }
     overHold(name, charged, 0);
     return { answer: step.result };

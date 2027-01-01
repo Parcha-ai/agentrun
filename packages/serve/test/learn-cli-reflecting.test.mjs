@@ -1,6 +1,7 @@
 // A run on a CLI harness reads `reflecting` while its end-of-run turn (the compile turn) runs, as a pi run does (#2349):
 // the CLI record writes the turn's prompt as the turn is asked, not only once it is answered, so the run's view and
 // Timeline say it is keeping what it learned from the moment the turn starts, between the job's answer and its commit.
+import { compileTools, withAction } from "./fixtures/compile-action.mjs";
 import assert from "node:assert/strict";
 import { existsSync } from "node:fs";
 import { test } from "node:test";
@@ -28,7 +29,7 @@ test("on claude-agent, a run reads reflecting while its compile turn runs: after
   let release;
   const held = new Promise((resolve) => (release = resolve));
   const fake = await fakeAnthropic({
-    reply: async (r) => {
+    reply: withAction(async (r) => {
       // The compile turn: held open until the test has read the run while it runs.
       if (r.messages.some((m) => m.role === "user" && askedForCompile(textOf(m)))) {
         turnStarted();
@@ -37,7 +38,7 @@ test("on claude-agent, a run reads reflecting while its compile turn runs: after
       }
       await answerMayFinish;
       return { text: "Claude answered." };
-    },
+    }),
   });
   t.after(async () => {
     releaseAnswer();
@@ -47,7 +48,7 @@ test("on claude-agent, a run reads reflecting while its compile turn runs: after
   withEnv(t, { ANTHROPIC_API_KEY: "fake-test-key", ANTHROPIC_BASE_URL: fake.url, AGENT_MODEL: `anthropic/${MODEL}` }, ["AGENT_MODEL_BASE_URL", "AGENT_MODEL_STRONG"]);
   const server = await serve(t, { learning: "on", faux: undefined });
   const { api } = server;
-  await made(api, learner("cli-reflect", { harness: "claude-agent", model: `anthropic/${MODEL}`, learning: { compile_after: 1 } }));
+  await made(api, learner("cli-reflect", { harness: "claude-agent", tools: await compileTools(t, api), model: `anthropic/${MODEL}`, learning: { compile_after: 1 } }));
   const runId = await started(api, "cli-reflect", "Answer.");
 
   const abort = new AbortController();

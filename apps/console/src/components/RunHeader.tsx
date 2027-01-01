@@ -4,7 +4,7 @@ import { useEffect, useRef, useState } from "react";
 import { agentHash } from "@/components/AgentPage";
 import { LearningChips } from "@/components/LearningChips";
 import { RunKind } from "@/components/RunKind";
-import { capWords, leastCap, RaiseCap, suggestedCap } from "@/components/NeedsYou";
+import { atTurnFigure, capWords, leastCap, RaiseCap, suggestedCap } from "@/components/NeedsYou";
 import { ScheduleChip } from "@/components/ScheduleChip";
 import { Face } from "@/components/Face";
 import { StatusBadge } from "@/components/StatusBadge";
@@ -16,7 +16,7 @@ import { cn } from "@/lib/utils";
 import { goBack } from "@/lib/back";
 import { ManageUsage } from "@/components/ChatGPTSignIn";
 import { basisNote, costOfCap, planNoDollars, planOf, runEnded, runLabel, soFar, soFarNote, tokensWords, when, runTitle } from "@/lib/format";
-import { NO_MESSAGES, runState, setbackWords, stateWords } from "@/lib/runState";
+import { agentArchived, NO_MESSAGES, runState, setbackWords, stateWords } from "@/lib/runState";
 import type { RaiseAnswer, Run, RunUsage } from "@/lib/v2";
 import { modelLabel, runModel } from "@/lib/models";
 import { runPlaceWords } from "@/lib/place";
@@ -72,6 +72,7 @@ export function RunHeader({ run, agentName, embedded = false, actions = {}, cost
   // The wake the question is about: one that woke the run meanwhile, or gave way to the next, takes the question with it.
   const [toRemove, setToRemove] = useState<string | null>(null);
   const archived = !!run.archived_at;
+  const archivedAgent = agentArchived(run);
   const stopsTeam = !!team && (view.canStop || team.open);
   const [stopping, setStopping] = useState(false);
   // A capped run that has not ended, agentic or workflow, takes a raise here too, so a working one is raised before it pauses.
@@ -120,7 +121,11 @@ export function RunHeader({ run, agentName, embedded = false, actions = {}, cost
           <Title className="line-clamp-2 break-words text-2xl font-semibold leading-tight max-sm:basis-full max-sm:text-lg" title={runTitle(run)}>{run.kind === "workflow" && /^[[{]/.test(run.title.trim()) ? agentName : runTitle(run)}</Title>
           <div className="mt-2 flex flex-wrap items-center gap-x-4 gap-y-2 text-small text-muted-foreground max-sm:contents">
             <StatusBadge run={run} />
-            {archived && <Chip tone="muted">Archived</Chip>}
+            {archivedAgent ? (
+              <a href={agentHash(run.agent_id)} title="Opens the agent, where it can be unarchived." className="group inline-flex">
+                <Chip tone="muted" className="group-hover:underline">Agent archived</Chip>
+              </a>
+            ) : archived && <Chip tone="muted">Archived</Chip>}
             {run.approvals === "never" && <Chip tone="warning" title="This run's agent never asks: no call of it waits for you.">Unattended</Chip>}
             <span className={fact}><RunKind run={run} named /> · rev {run.agent_version}{ranIn && ` · ${ranIn}`}</span>
             {model && <span className={fact} data-run-model title={modelLabel(model, null).title}>{modelLabel(model, null).text}</span>}
@@ -182,7 +187,7 @@ export function RunHeader({ run, agentName, embedded = false, actions = {}, cost
                 <Button size="sm" variant="ghost" onClick={() => setConfirming(false)}>Keep</Button>
               </span>
             )}
-            {actions.onArchive && (
+            {actions.onArchive && !archivedAgent && (
               <Button size="sm" onClick={actions.onArchive} disabled={!!actions.busy} title={archived ? "Show it in the runs list again." : "Hide it from the runs list. Its history is kept."}>
                 {archived ? <ArchiveRestore aria-hidden /> : <Archive aria-hidden />} {actions.busy === "archive" ? (archived ? "Unarchiving" : "Archiving") : archived ? "Unarchive" : "Archive"}
               </Button>
@@ -193,7 +198,7 @@ export function RunHeader({ run, agentName, embedded = false, actions = {}, cost
       {raisable && raising && !raiseBelow && (
         <div className="mt-3 max-w-xl">
           {/* Keyed on the pause, as the banner's form is: a new pause (or the first, on a working run) brings its suggestion. */}
-          <RaiseCap key={budget ? `${run.run_id}:${budget.at}` : `${run.run_id}:working`} cap={cap!} suggested={suggestedCap(budget)} least={leastCap(budget)} paused={!!budget} onRaise={actions.onRaiseCap!} />
+          <RaiseCap key={budget ? `${run.run_id}:${budget.at}` : `${run.run_id}:working`} cap={cap!} suggested={suggestedCap(budget)} least={leastCap(budget)} paused={!!budget && !atTurnFigure(budget)} onRaise={actions.onRaiseCap!} />
         </div>
       )}
       </div>

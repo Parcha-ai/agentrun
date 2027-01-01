@@ -13,20 +13,22 @@ import { after, test } from "node:test";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { readBackOf } from "@parcha/agentrun-computer";
 import { closeOpenSessions, scriptedOrigin } from "./conformance-pi-adapter.mjs";
+import { serverStoreOnTarget } from "./store-target.mjs";
 import { serve, withEnv } from "./support.mjs";
 import { fakeComputer } from "./workspace-fake-computer.mjs";
 import { KINDS } from "./workspace-kinds-fixture.mjs";
 
-const { openSqliteStore } = await import("../dist/store/index.js");
+const { openStore } = await import("../dist/store/index.js");
 const { endedReason, NEVER_DELIVERED, TOLD_AT_NEXT_OPENING } = await import("../dist/store/store.js");
 const { startRunner } = await import("../dist/runner/runner.js");
 const { createAdapterLoop } = await import("../dist/runner/adapter-loop.js");
 const { adapterRunSpecFromLaunch } = await import("../dist/runner/adapter-run-spec.js");
 const { RUN_COMPUTER_REFUSED_RESUMES } = await import("../dist/runner/run-death.js");
 const { claimComputer } = await import("../dist/workspace/index.js");
-const { refusedMessagesOf, viewOverStore } = await import("../dist/store-view.js");
-const { cancel, stop } = await import("../dist/runs-over-store.js");
+const { momentOverStore, refusedMessagesOf, viewOverStore } = await import("../dist/store-view.js");
+const { cancel, message, stop } = await import("../dist/runs-over-store.js");
 const { setHeld } = await import("../dist/runner/held.js");
+const { launchBody } = await import("../dist/run-launch.js");
 const { wakeTarget } = await import("../dist/run-wakes.js");
 const { sendCommand } = await import("../dist/runner/commands.js");
 const { journalEntries } = await import("../dist/runner/journal-reader.js");
@@ -60,7 +62,7 @@ const until = async (done, what, ms = 60_000) => {
 function sandboxes() {
   const held = new Map();
   const made = [];
-  const docker = { held, made, asked: [], refuse: 0, refused: 0, deletes: [], stuck: () => false };
+  const docker = { held, made, folders: [], asked: [], refuse: 0, refused: 0, deletes: [], stuck: () => false };
   docker.provider = {
     id: "fake",
     version: "0",
@@ -73,6 +75,7 @@ function sandboxes() {
     },
     async create(spec) {
       docker.asked.push(Date.now());
+      docker.folders.push(spec.mount.path);
       if (docker.refused < docker.refuse) {
         docker.refused += 1;
         return { ok: false, error: docker.refusal ?? { code: "limit", message: VENDOR } };
@@ -94,6 +97,7 @@ function sandboxes() {
     },
     async release(ref) {
       docker.deletes.push(Date.now());
+      if (docker.unsaved) return { ok: false, error: { code: "vendor", vendor: "fake", message: "shared disk save failed", left: true } };
       if (docker.stuck()) return { ok: false, error: { code: "vendor", vendor: "fake", message: "Sandbox request timed out" } };
       held.delete(ref.id);
       return { ok: true, value: undefined };
@@ -104,9 +108,10 @@ function sandboxes() {
 
 /** A sandbox run that no runner has claimed yet, its computer's settings `computer`, its runners' times TIMING with `timing`. `stuck`: whether a
  *  delete of its computers gets no answer now. */
-async function sandboxRun(t, computer = {}, timing = {}, tools = ["bash"], { provider = "docker", stuck } = {}) {
+async function sandboxRun(t, computer = {}, timing = {}, tools = ["bash"], { provider = "docker", stuck, maxCostUsd } = {}) {
   const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "runner-computer-refused-resume-"));
-  const server = await openSqliteStore({ dataDir: dir, role: "server" });
+  await serverStoreOnTarget();
+  const server = await openStore({ dataDir: dir, role: "server" });
   const stores = [server];
   const runners = [];
   t.after(async () => {
@@ -115,8 +120,8 @@ async function sandboxRun(t, computer = {}, timing = {}, tools = ["bash"], { pro
     rmSync(dir, { recursive: true, force: true });
   });
   await server.agents.create({ id: "agent-1", name: "Box" }, { id: "rev-1", kind: "agentic", body: { instructions: "Work.", computer: { kind: "sandbox", provider, ...computer }, tools } });
-  const launch = { input: { content: "Work." }, title: "t", place: { mode: "runner" }, harness: "pi", model: { provider: "anthropic", modelId: "claude-sonnet-5.5" } };
-  await server.runs.create({ id: RUN, agentId: "agent-1", revisionId: "rev-1" }, { body: launch });
+  const launch = { maxCostUsd, input: { content: "Work." }, title: "t", place: { mode: "runner" }, harness: "pi", model: { provider: "anthropic", modelId: "claude-sonnet-5.5" } };
+  await server.runs.create({ id: RUN, agentId: "agent-1", revisionId: "rev-1" }, { body: maxCostUsd === undefined ? launch : launchBody(launch) });
   await server.flush?.();
   const docker = sandboxes();
   if (stuck) docker.stuck = stuck;
@@ -127,14 +132,18 @@ async function sandboxRun(t, computer = {}, timing = {}, tools = ["bash"], { pro
   const events = [];
   const hooks = {};
   const start = async (name, fetch, times = {}, claimed = {}) => {
-    const store = await openSqliteStore({ dataDir: dir, role: "runner" });
+    const store = await openStore({ dataDir: dir, role: "runner" });
     stores.push(store);
     const release = store.release.bind(store);
     store.release = async (...args) => { await hooks.beforeRelease?.(); return await release(...args); };
     const route = { model: "claude-sonnet-5.5", provider: { api: "anthropic-messages", origin: "https://route.invalid", credential: () => "not-a-secret" }, fetch };
+    if (maxCostUsd !== undefined) {
+      route.outputCeiling = 4096;
+      route.cost = { input: 1, output: 1, cacheRead: 1, cacheWrite: 1 };
+    }
     const deps = { env: { ...(tools.includes("wake") ? { AGENTRUN_RUN_WAKES: "1" } : {}) }, data: dir, journal: (claim) => store.journal(claim), store, sealKey: SEAL_KEY, routeOf: async () => route, computerForClaim: (of, over, given) => claimComputer(of, over, { ...given, ...claimed }), computerDeps };
     const onEvent = (event) => events.push({ ...event, runner: name });
-    const runner = startRunner({ store, name, ...TIMING, ...timing, ...times, onEvent, createLoop: createAdapterLoop((claim, run) => adapterRunSpecFromLaunch(launch, run, deps, claim)) });
+    const runner = startRunner({ store, name, ...TIMING, ...timing, ...times, onEvent, createLoop: createAdapterLoop(async (claim, run) => ({ ...(await adapterRunSpecFromLaunch(launch, run, deps, claim)), ...(hooks.endOfRun ? { agentId: "agent-1", endOfRun: hooks.endOfRun } : {}) })) });
     runners.push(runner);
     return runner;
   };
@@ -310,14 +319,17 @@ test("that a turn waits for a computer is said in the run's own read alone: in n
   assert.doesNotMatch(JSON.stringify(tool), said);
 });
 
-test("a first computer refused for its key ends the run at once", { timeout: 120_000 }, async (t) => {
-  const run = await sandboxRun(t);
+for (const [when, needs, asked] of [["at its first call", {}, 1], ["at the claim, before any model was asked", { needs: ["git"] }, 0]])
+test(`a first computer refused for its key ${when} ends the run at once, and its error says so`, { timeout: 120_000 }, async (t) => {
+  const run = await sandboxRun(t, needs);
   run.docker.refuse = 1_000;
   run.docker.refusal = { code: "denied", message: "bad key" };
   const requests = [];
   await run.start("runner-b", scriptedOrigin([BASH, { say: "done" }], requests));
   await run.settled("failed");
-  assert.deepEqual([run.docker.refused, requests.length, run.released("runner-b")], [1, 1, ["failed"]]);
+  assert.deepEqual([run.docker.refused, requests.length, run.released("runner-b")], [1, asked, ["failed"]]);
+  const { error } = await served(run);
+  assert.deepEqual([error.code, error.details], ["computer_unavailable", { reason: "start_refused" }]);
 });
 
 /** The run as the routes hand it to a stop or a cancel. */
@@ -372,11 +384,11 @@ const firingOf = async (run, n, id = `own-${n}`) => {
 };
 
 /** Wake `n` of the run's own opens it: a one-time wake, or one more time of the wake `id`. */
-const wake = async (run, n, id = `own-${n}`) => {
+const wake = async (run, n, id = `own-${n}`, max_turn_cost_usd) => {
   const key = `own-${n}`, at = Date.now();
   if (!(await run.server.triggers.get(id))) await run.server.triggers.create({ id, agentId: "agent-1", name: id, enabled: true, source: { kind: "schedule", at: new Date(at).toISOString() }, target: wakeTarget(RUN, { by: "run", reason: "Look again." }), nextAt: at, catchupWindowS: 3_600 });
   await run.server.triggers.record(id, [{ key, by: "schedule", nominalAt: at, status: "due", attrs: {} }], { patch: { enabled: false, nextAt: null } });
-  await run.server.runs.reopen(RUN, { kind: "steer", body: { text: `Wake ${n}.`, message_id: key, origin: { kind: "trigger", trigger_id: id, source: "schedule", owner: false } } }, { firing: { triggerId: id, key, completedOnly: true } });
+  await run.server.runs.reopen(RUN, { kind: "steer", body: { text: `Wake ${n}.`, max_turn_cost_usd, message_id: key, origin: { kind: "trigger", trigger_id: id, source: "schedule", owner: false } } }, { firing: { triggerId: id, key, completedOnly: true } });
 };
 
 test("a wake whose turn is refused its computer twice is told once and answered once", { timeout: 120_000 }, async (t) => {
@@ -426,12 +438,140 @@ test("a message sent while the turn waits for a computer is answered once, after
   assert.deepEqual([run.docker.refused, run.docker.made], [1, ["c1"]]);
 });
 
+/** What the read of a run that rests without a computer says it waits for. */
+const RESTS = (why, message) => ({ kind: "stopped", broke_off: true, computer_unavailable: why, message });
+
+/** A run on `script` whose first turn has ended, its next computers refused as `refusal` says, and a second message sent. */
+async function workedBefore(t, script, refusal, computerBackoffMs = 5) {
+  const run = await sandboxRun(t, {}, { computerBackoffMs });
+  const requests = [];
+  await run.start("runner-b", scriptedOrigin(script, requests));
+  await run.settled("ended");
+  Object.assign(run.docker, { refuse: 1_000, refusal });
+  await run.server.runs.reopen(RUN, { kind: "steer", body: { text: "The second.", message_id: "person-2" } });
+  return { run, requests };
+}
+
+for (const [what, refusal, why, asks] of [
+  ["for capacity", undefined, { reason: "capacity" }, RUN_COMPUTER_REFUSED_RESUMES + 1],
+  ["by its provider's rate limit", { code: "limit", message: "Too many requests", status: 429, rateLimited: true }, { reason: "rate_limited", provider: "docker", status: 429 }, RUN_COMPUTER_REFUSED_RESUMES + 1],
+  ["for its key", { code: "denied", message: "bad key" }, { reason: "start_refused" }, 1],
+  ["as one that is not attached", { code: "refused", message: "Laptop is not attached now: open its driver on that computer, which dials this server" }, { reason: "start_refused" }, 1],
+]) test(`a run that has already worked rests where its next computer is refused ${what}, and its next message goes on in the same folder`, { timeout: 120_000 }, async (t) => {
+  const { run, requests } = await workedBefore(t, [BASH, { say: "first" }, BASH, BASH, { say: "third" }], refusal);
+  await run.settled("stopped");
+  assert.equal(run.docker.asked.length - 1, asks);
+  assert.equal(requests.length, 3, "one request of the second turn");
+  const rests = await served(run);
+  const { message } = rests.pending;
+  assert.deepEqual([rests.status, rests.error ?? null, rests.pending], ["input_required", null, RESTS(why, message)]);
+  assert.match(message, /^Docker could not start a sandbox computer: /);
+  assert.doesNotMatch(JSON.stringify(rests), /Total memory|bad key|Too many requests/, "nothing of the provider's own words");
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  assert.equal(run.docker.asked.length - 1, asks, "nothing asks for one while it rests");
+  run.docker.refuse = 0;
+  await run.server.runs.reopen(RUN, { kind: "steer", body: { text: "The third.", message_id: "person-3" } });
+  await run.settled("ended");
+  assert.deepEqual([(await served(run)).status, run.docker.made, run.docker.folders.at(-1)], ["completed", ["c1", "c2"], run.docker.folders[0]]);
+  const told = JSON.stringify(requests.at(-1).messages);
+  assert.deepEqual(["The second.", "The third."].map((text) => told.split(text).length - 1), [1, 1]);
+});
+
+test("a run that has already worked rests where files in its last computer are not saved yet, with nothing started beside it, and its next message goes on in the same folder", { timeout: 120_000 }, async (t) => {
+  const run = await sandboxRun(t);
+  run.docker.unsaved = true;
+  await run.start("runner-b", scriptedOrigin([BASH, { say: "first" }, BASH, { say: "third" }], []));
+  await run.settled("ended");
+  await run.server.runs.reopen(RUN, { kind: "steer", body: { text: "The second.", message_id: "person-2" } });
+  await run.settled("stopped");
+  const { status, pending } = await served(run);
+  assert.deepEqual([status, pending], ["input_required", RESTS({ reason: "start_refused" }, pending.message)]);
+  assert.match(pending.message, /files in the computer from before are not saved yet, so it was left running until its time is up/);
+  assert.deepEqual(run.docker.made, ["c1"], "nothing is started beside it");
+  run.docker.unsaved = false;
+  await run.server.runs.reopen(RUN, { kind: "steer", body: { text: "The third.", message_id: "person-3" } });
+  await run.settled("ended");
+  assert.deepEqual([run.docker.made, run.docker.folders[1]], [["c1", "c2"], run.docker.folders[0]]);
+});
+
+for (const [which, first, waits] of [["its first turn", [], false], ["a later turn", [BASH, { say: "before" }], false], ["its first turn", [], true]])
+  test(`a run whose runner is lost while it learns from ${which}, its computer refused from then on, stays completed with its answer, and ${waits ? "a message that waits meanwhile is its next turn, once" : "its next message goes on"}`, { timeout: 120_000 }, async (t) => {
+    const run = await sandboxRun(t, {}, { computerBackoffMs: 5 });
+    const learns = async (step) => void (await step.ask("What did you learn?", { origin: "reflect", deadlineMs: 60_000 }));
+    const requests = [];
+    const script = scriptedOrigin([...first, BASH, { say: "the answer" }, { say: "went on" }], requests);
+    let cut;
+    const fetch = async (url, init = {}) => {
+      if (cut || !String(init.body).includes("What did you learn?")) return await script(url, init);
+      return await new Promise((_resolve, reject) => {
+        cut = () => reject(Object.assign(new Error("the server stopped"), { name: "AbortError" }));
+        init.signal?.addEventListener("abort", cut, { once: true });
+      });
+    };
+    if (first.length === 0) run.hooks.endOfRun = learns;
+    const runner = await run.start("runner-a", fetch);
+    if (first.length > 0) {
+      await run.settled("ended", "runner-a");
+      run.hooks.endOfRun = learns;
+      await run.server.runs.reopen(RUN, { kind: "steer", body: { text: "The second.", message_id: "person-2" } });
+    }
+    await until(() => cut, "it learns");
+    const answered = await served(run);
+    assert.equal(answered.status, "completed");
+    run.docker.refuse = 1_000;
+    const closing = runner.close();
+    cut();
+    await closing;
+    assert.equal((await run.server.runs.get(RUN)).state, "running", "its learning is left for the next claim");
+    const goOn = { kind: "steer", body: { text: "Go on.", message_id: "person-3" } };
+    if (waits) {
+      run.docker.refuse = RUN_COMPUTER_REFUSED_RESUMES + 1;
+      run.hooks.endOfRun = undefined;
+      await run.server.command(RUN, goOn);
+    }
+    const [before, read] = [requests.length, new Set()];
+    await run.start("runner-b", fetch);
+    await until(async () => (read.add((await served(run)).status), run.released("runner-b").includes("ended") || run.released("runner-b").some((end) => end === "failed" || end === "stopped")), "the run's end is written");
+    if (!waits) {
+      const { state } = await run.server.runs.get(RUN);
+      const after = await served(run);
+      assert.deepEqual([state, [...read], after.ended_at, after.output, after.error ?? null], ["ended", ["completed"], answered.ended_at, answered.output, null]);
+    }
+    assert.equal(run.docker.refused, RUN_COMPUTER_REFUSED_RESUMES + 1);
+    run.docker.refuse = 0;
+    run.hooks.endOfRun = undefined;
+    if (!waits) await run.server.runs.reopen(RUN, goOn);
+    await until(async () => { const row = await run.server.runs.get(RUN); return row.state === "ended" && row.runner === null && run.released("runner-b").at(-1) === "ended" && (await run.server.commands(RUN, 0)).every(({ takenAt }) => takenAt !== null); }, "the next message is answered");
+    assert.equal(requests.length - before, 1, "the message's request alone");
+    assert.equal(JSON.stringify(requests.at(-1).messages).split("Go on.").length - 1, 1);
+    const last = await served(run);
+    assert.equal(last.status, "completed");
+    assert.match(JSON.stringify(last), /went on/);
+    const ends = (await journalEntries(run.server.readJournal(RUN), BACKGROUND_CONTEXT)).filter(({ kind }) => kind === "agentrun.end");
+    assert.deepEqual(ends.map(({ data }) => data.state), Array(first.length > 0 ? 3 : 2).fill("ended"), "each turn ended once");
+    assert.deepEqual((await run.server.commands(RUN, 0)).map(({ refused }) => refused).filter(Boolean), [], "no message is refused");
+  });
+
+test("a run that has already worked, stopped by a person while it waits for its computer, reads as a person's stop", { timeout: 120_000 }, async (t) => {
+  const { run } = await workedBefore(t, [BASH, { say: "first" }, BASH], undefined, 60_000);
+  await until(async () => run.docker.refused === 1 && (await run.server.runs.get(RUN)).runner === null, "it waits for its computer");
+  await run.server.command(RUN, { kind: "stop", body: {} });
+  await run.settled("stopped");
+  assert.deepEqual((await served(run)).pending, { kind: "stopped" });
+});
+
+test("a run whose earlier turn had no computer fails where its first one is refused", { timeout: 120_000 }, async (t) => {
+  const { run } = await workedBefore(t, [{ say: "first" }, BASH]);
+  await run.settled("failed");
+  assert.equal((await served(run)).error.code, "computer_unavailable");
+});
+
 /** A run that set a wake on itself and rests, its computer refused past the turn's tries. Its model says `script` from there. */
-async function restingRun(t, script) {
+async function restingRun(t, script, maxCostUsd) {
   // The wake tool asks the runner that holds the run, which is no process of its own here: this one answers its call.
   withEnv(t, { AGENTRUN_RUN_WAKES: "1" });
   t.after(() => setHeld(undefined));
-  const run = await sandboxRun(t, {}, { computerBackoffMs: 5 }, ["bash", "wake"]);
+  const run = await sandboxRun(t, {}, { computerBackoffMs: 5 }, ["bash", "wake"], { maxCostUsd });
   run.docker.refuse = 1_000;
   const requests = [];
   const WAKE = { call: "wake", args: { action: "set", reason: "Look again.", in_s: 3_600 } };
@@ -443,7 +583,7 @@ async function restingRun(t, script) {
   await run.settled("stopped");
   assert.equal(requests.length, 2, "the wake's call and the computer's");
   const rests = await served(run);
-  assert.deepEqual([rests.status, rests.pending], ["input_required", { kind: "stopped", broke_off: true }], JSON.stringify(rests.error));
+  assert.deepEqual([rests.status, rests.pending], ["input_required", RESTS({ reason: "capacity" }, OURS)], JSON.stringify(rests.error));
   return { run, requests };
 }
 
@@ -474,6 +614,32 @@ test("a run that wakes itself rests once its computer stays refused; its wakes i
   assert.doesNotMatch(told, /And now/, "a message that was refused is not told later");
   assert.deepEqual(await firingOf(run, 1), ["sent", null]);
 });
+
+for (const turnCost of [undefined, 2]) {
+  test(`a kept wake loses its figure when a person opens the run ${turnCost === undefined ? "without a figure" : "with a new figure"}`, { timeout: 120_000 }, async (t) => {
+    const { run, requests } = await restingRun(t, [{ say: "Looked." }, { say: "Done." }], 10);
+    const store = run.server;
+    await wake(run, 1, "own-1", 1);
+    await run.settled("stopped");
+    assert.deepEqual(await firingOf(run, 1), ["skipped", TOLD_AT_NEXT_OPENING]);
+    const steers = async () => (await store.commands(RUN, 0)).filter((row) => row.kind === "steer");
+    assert.equal((await steers())[0].body.max_turn_cost_usd, 1);
+    run.docker.refuse = 0;
+    const [beside] = await store.runners.live(60_000);
+    await message(store, await momentOverStore(store, RUN), "And now?", { turnCost, beside });
+    await run.settled("ended");
+    const [kept, opener] = await steers();
+    assert.equal("max_turn_cost_usd" in kept.body, false);
+    assert.equal(opener.body.max_turn_cost_usd, turnCost);
+    assert.deepEqual(await firingOf(run, 1), ["sent", null]);
+    const told = JSON.stringify(requests.at(-1).messages);
+    assert.equal(told.split("Wake 1.").length - 1, 1);
+    assert.match(told, /And now\?/);
+    const entries = await journalEntries(store.readJournal(RUN), BACKGROUND_CONTEXT);
+    const figures = entries.filter((entry) => entry.kind === "agentrun.turn.figure");
+    assert.deepEqual(figures.map(({ data }) => [data.command, data.usd]), turnCost === undefined ? [] : [[opener.id, turnCost]]);
+  });
+}
 
 test("of a wake by the clock only the newest waits for the run's next opening, and one put to rest meanwhile is told no more", { timeout: 120_000 }, async (t) => {
   const { run, requests } = await restingRun(t, [{ say: "looked" }, { say: "looked again" }]);
@@ -612,7 +778,7 @@ test("a run that wakes itself rests once its last computer is still there after 
   await run.server.settings.put(key, { ...kept, since: kept.since - OLDER_WAIT_MS });
   await run.settled("stopped");
   const rests = await served(run);
-  assert.deepEqual([rests.status, rests.pending], ["input_required", { kind: "stopped", broke_off: true }], JSON.stringify(rests.error));
+  assert.deepEqual([rests.status, rests.pending], ["input_required", RESTS({ reason: "unreached" }, STAYS)], JSON.stringify(rests.error));
   assert.deepEqual([run.docker.made, requests.length], [["c1"], sent], "nothing is started beside it, and no model is asked");
   run.docker.stuck = () => false;
   await wake(run, 2);

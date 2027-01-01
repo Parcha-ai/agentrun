@@ -853,14 +853,14 @@ export const finalSyncFailedLine = (lost: { readonly run: string; readonly provi
  *  or their mode (ComputerError.unsaved): a program's own names, so only through unkeptWords to anyone, and never on a log
  *  line. `leftOut`: how many entries both come to, only where every other one is saved. `changing`: a folder was still changing
  *  at the last save (ComputerError.changing), for the log line alone. */
-export type LostCopy = { readonly code: string; readonly late?: true; readonly left?: number; readonly unkept?: Unkept; readonly leftOut?: number; readonly changing?: true };
+export type LostCopy = { readonly packedNames?: string; readonly code: string; readonly late?: true; readonly left?: number; readonly unkept?: Unkept; readonly leftOut?: number; readonly changing?: true };
 
 /** Why `failed`, a copy's answer, did not land (LostCopy). */
-export const lostOf = ({ code, unsaved, changing }: { readonly code: string; readonly changing?: true; readonly unsaved?: { readonly paths?: readonly string[]; readonly leftEntries?: number; readonly unkept?: Unkept } }): LostCopy => {
+export const lostOf = ({ code, unsaved, changing }: { readonly code: string; readonly changing?: true; readonly unsaved?: { readonly paths?: readonly string[]; readonly leftEntries?: number; readonly packedNames?: string; readonly unkept?: Unkept } }): LostCopy => {
   const left = code === "limit" ? unsaved?.leftEntries : undefined;
   const unkept = unsaved?.unkept;
   const rest = (left !== undefined || unkept !== undefined) && !unsaved?.paths?.length;
-  return { code: String(code), ...(left === undefined ? {} : { left }), ...(unkept === undefined ? {} : { unkept }), ...(rest ? { leftOut: (left ?? 0) + (unkept?.entries ?? 0) } : {}), ...(changing ? { changing } : {}) };
+  return { code: String(code), ...(unsaved?.packedNames ? { packedNames: unsaved.packedNames } : {}), ...(left === undefined ? {} : { left }), ...(unkept === undefined ? {} : { unkept }), ...(rest ? { leftOut: (left ?? 0) + (unkept?.entries ?? 0) } : {}), ...(changing ? { changing } : {}) };
 };
 
 /** How many characters of an entry's name unkeptWords shows: a longer one is cut in its middle. */
@@ -888,6 +888,8 @@ export function unkeptWords({ named, count }: Unkept, redact: (text: string) => 
   const why = ({ path, reason }: Unkept["named"][number]) => {
     if (reason === "name") return `its name ${folderPathProblem(path)}: rename or remove it`;
     if (reason === "unreadable") return "the computer's user can't read it, so what was saved of it is kept as it is: chmod u+rx it";
+    if (reason === "too_long") return "its path is longer than the computer can read: move it nearer the top of the folder";
+    if (reason === "unlisted") return "it could not be listed, so what is in it is not in this save: move it out of the folder";
     return `the saved copy holds a ${reason} of that name, which is kept until the others are mended`;
   };
   const shown = named.map((one) => `${quotedName(one.path, one.dir ? "/" : "", redact)} (${why(one)})`);

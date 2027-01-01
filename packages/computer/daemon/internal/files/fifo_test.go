@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"syscall"
@@ -184,5 +185,73 @@ func TestReadAndWriteOfAFileReplacedByAFIFOReturn(t *testing.T) {
 			})
 			wantKind(t, err, rpc.KindInvalid, path)
 		})
+	}
+}
+
+func TestPullUnreadable(t *testing.T) {
+	if os.Geteuid() == 0 {
+		// Mode 000 must really deny the open, even when the suite runs as root.
+		cmd := exec.Command("/proc/self/exe", "-test.run=^TestPullUnreadable$")
+		cmd.SysProcAttr = &syscall.SysProcAttr{Credential: &syscall.Credential{Uid: 65534, Gid: 65534}}
+		cmd.Env = append(os.Environ(), "TMPDIR=/tmp")
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("%v: %s", err, out)
+		}
+		return
+	}
+	for _, kind := range []string{"file", "directory", "mode000"} {
+		for _, only := range [][]string{nil, {"a", "b", "report"}} {
+			for _, skip := range []bool{false, true} {
+				t.Run(kind, func(t *testing.T) {
+					dir := t.TempDir()
+					writeFile(t, filepath.Join(dir, "a"), "first")
+					writeFile(t, filepath.Join(dir, "report"), "good")
+					b := filepath.Join(dir, "b")
+					if kind == "directory" {
+						if err := os.Mkdir(b, 0o755); err != nil {
+							t.Fatal(err)
+						}
+					} else if err := os.WriteFile(b, []byte("hidden"), 0); err != nil {
+						t.Fatal(err)
+					}
+					p := NewPulls()
+					start, err := p.Begin(PullBeginParams{Path: dir, Only: only, SkipUnreadable: skip})
+					if err != nil {
+						t.Fatal(err)
+					}
+					defer p.End(PullEndParams{ID: start.ID})
+					// The walk has the names and is blocked writing a's header.
+					one := 1
+					first, err := p.Read(PullReadParams{ID: start.ID, MaxBytes: &one})
+					if err != nil {
+						t.Fatal(err)
+					}
+					if kind != "mode000" {
+						if err := os.Remove(b); err != nil {
+							t.Fatal(err)
+						}
+					}
+					rest, err := p.Read(PullReadParams{ID: start.ID})
+					if !skip {
+						if err == nil {
+							t.Fatal("strict pull succeeded")
+						}
+						return
+					}
+					if err != nil || !rest.EOF {
+						t.Fatalf("unfinished pull: %v", err)
+					}
+					r := tar.NewReader(bytes.NewReader(append(first.Data, rest.Data...)))
+					for _, name := range []string{"a", "report"} {
+						if h, err := r.Next(); err != nil || h.Name != name {
+							t.Fatalf("want %s, got %v, %v", name, h, err)
+						}
+					}
+					if body, err := io.ReadAll(r); err != nil || string(body) != "good" {
+						t.Fatalf("report: %q, %v", body, err)
+					}
+				})
+			}
+		}
 	}
 }

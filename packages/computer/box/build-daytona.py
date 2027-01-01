@@ -1,5 +1,6 @@
-# Build the Archil image (this folder's Dockerfile) as a Daytona snapshot, with Daytona's Python SDK (`pip install
-# daytona`) and its key in DAYTONA_API_KEY, and print the snapshot's name, which a Daytona computer's spec names as its
+# Build the Archil image (this folder's Dockerfile) as a Daytona snapshot, with Daytona's Python SDK 0.x (`pip install
+# 'daytona<1'`: the names imported here are not at the root of SDK 2.x, which cannot reach a self-hosted Daytona either)
+# and its key in DAYTONA_API_KEY, and print the snapshot's name, which a Daytona computer's spec names as its
 # image: a Daytona computer with an Archil mount, on a self-hosted target with an Archil egress relay (archilEgress),
 # starts from it. The name is
 # the recipe's hash (the Dockerfile and the files it copies, install.sh among them), so a changed recipe is

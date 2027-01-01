@@ -101,7 +101,7 @@ test("the documented minimums are what the run needs, to the cent above: $0.09 t
   for (const route of [gateway, direct]) assert.ok(JSON.stringify(route.sent[0]).includes(route.filesNote), "the first request carries the files note, as a real desktop run's does");
   assert.ok(gateway.asked[0].request.inputTokensMax > 9_000, `through a gateway the first request is read by its bytes: ${gateway.asked[0].request.inputTokensMax}`);
   assert.equal(direct.asked[0].request.inputTokensMax, 3_146 + NOTE_TOKENS + 675, "straight to Anthropic, by its count, the files note in it, and the tool-use prompt");
-  assert.deepEqual([gateway.first, direct.first].map((usd) => Math.round(usd * 1000) / 1000), [0.058, 0.03], "the first request's least");
+  for (const [at, usd] of [[gateway.first, 0.0575], [direct.first, 0.03]]) assert.ok(Math.abs(at - usd) < 0.0001, `the first request's least: ${at}, not ${usd}`);
   assert.deepEqual([Math.ceil(gateway.whole * 100) / 100, Math.ceil(direct.whole * 100) / 100], [GATEWAY_MINIMUM, DIRECT_MINIMUM], JSON.stringify({ gateway: gateway.whole, direct: direct.whole }));
 });
 

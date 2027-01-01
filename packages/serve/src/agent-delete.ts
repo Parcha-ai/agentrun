@@ -1,3 +1,4 @@
+import { stopCommands } from "./workspace/command-watch.js";
 // DELETE /v2/agents/{agent_id} deletes an agent another system owns whole (deleteExternalAgent), for a host that must
 // delete what it sent, and purges an archived agent made here (purgeAgent). DELETE /v2/runs/{run_id} purges one run with
 // the runs made from it (purgeRun). An owner must be able to delete what a run read, and what it cost stays in every
@@ -31,6 +32,7 @@ import { learningChildrenOf } from "./learning-work.js";
 import { sendCommand } from "./runner/commands.js";
 import { FINAL_STATES, type PurgeKept, RunFinal, type RunState, RunsMadeFromLeft, type Store, StoreConstraint, TriggersLeft } from "./store/index.js";
 import { forgetServed } from "./store-view.js";
+import { drainPack } from "./workspace/packed-folder.js";
 import { folderGoingKey } from "./workspace/earlier-folder-row.js";
 import { requireSourceIOIdle } from "./source-sync/io.js";
 
@@ -117,6 +119,10 @@ export async function deleteExternalAgent(host: AgentDeleteHost, agentId: string
   await host.refuseCopied?.((await host.store.runs.every(agentId)).map((run) => run.id));
   // 1. No new run, then none in flight.
   await host.refuse(agentId);
+  for (const run of await host.store.runs.every(agentId)) {
+    await drainPack(host.store.settings, run.id);
+    await stopCommands(host.store, run.id, "cancel");
+  }
   await stopRuns(host, agentId);
   await host.at?.("after_step_1", agentId);
   await requireSourceIOIdle(host.store, agentId);
@@ -293,8 +299,13 @@ async function checkUsage(host: AgentDeleteHost, runs: string[]): Promise<void> 
  *  it) is 409 run_not_final, as a run read live is (`purged`: the run or agent the DELETE names; `alone`: its agent's disk
  *  stays, AgentDeleteHost.forgetRun). */
 async function purgeOneOrRefuse(host: AgentDeleteHost, agentId: string, runId: string, purged: string, alone: boolean): Promise<void> {
+  const marked = await drainPack(host.store.settings, runId);
+  await stopCommands(host.store, runId, "cancel");
   const kept = await host.kept(runId);
-  await host.forgetRun(agentId, runId, alone);
+  await host.forgetRun(agentId, runId, alone).catch(async error => {
+    if (marked && error instanceof ApiError && error.code === "run_has_copies") await host.store.settings.removeIf(folderGoingKey(runId), true);
+    throw error;
+  });
   await host.at?.("run_forgotten", runId);
   try {
     await host.store.runs.purge(runId, kept, host.apiOnly);
@@ -385,6 +396,7 @@ async function thingsGone(host: AgentDeleteHost, agentId: string): Promise<void>
   }
   await host.forgetSignIns(agentId);
   await host.removeOwnComputer(agentId);
+  for (const run of await host.store.runs.every(agentId)) await drainPack(host.store.settings, run.id);
   await host.removeDisk(agentId);
 }
 

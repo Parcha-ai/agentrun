@@ -51,7 +51,7 @@ export type Agent = {
         destructive?: true;
       } | {
         kind: "budget";
-        limit?: "user" | "guard";
+        limit?: "turn" | "run" | "user" | "guard";
         cap_usd: number;
         spent_usd?: number;
         held_usd?: number;
@@ -111,6 +111,12 @@ export type Agent = {
         question_count?: number;
         asked_at?: string;
         broke_off?: true;
+        computer_unavailable?: {
+          reason: string;
+          provider?: string;
+          status?: number;
+          spec?: true;
+        };
       } | {
         kind: "model_key_spent";
         said: string;
@@ -767,7 +773,7 @@ export type RunSummary = {
     destructive?: true;
   } | {
     kind: "budget";
-    limit?: "user" | "guard";
+    limit?: "turn" | "run" | "user" | "guard";
     cap_usd: number;
     spent_usd?: number;
     held_usd?: number;
@@ -827,6 +833,12 @@ export type RunSummary = {
     question_count?: number;
     asked_at?: string;
     broke_off?: true;
+    computer_unavailable?: {
+      reason: string;
+      provider?: string;
+      status?: number;
+      spec?: true;
+    };
   } | {
     kind: "model_key_spent";
     said: string;
@@ -1118,6 +1130,7 @@ export type Run = {
   labels?: Record<string, string>;
   stopped_for?: "budget" | null;
   budget_refused_calls?: number;
+  archived_with?: "run" | "agent" | "both";
   tool_quotas?: Array<{
     tools: Array<string>;
     writes?: boolean;
@@ -1211,9 +1224,15 @@ export type Run = {
     at: string | null;
     left_out?: number;
   };
+  lost_turns?: Array<{
+    id: string;
+    turn_message_id: string | null;
+    at: string;
+  }>;
   refused_messages?: Array<{
     message_id: string;
     reason: string;
+    content?: string;
     refused_at: string;
   }>;
   computer_silent?: {
@@ -1330,7 +1349,7 @@ export type Run = {
     destructive?: true;
   } | {
     kind: "budget";
-    limit?: "user" | "guard";
+    limit?: "turn" | "run" | "user" | "guard";
     cap_usd: number;
     spent_usd?: number;
     held_usd?: number;
@@ -1388,6 +1407,12 @@ export type Run = {
     }>;
     asked_at?: string;
     broke_off?: true;
+    computer_unavailable?: {
+      reason: string;
+      provider?: string;
+      status?: number;
+      spec?: true;
+    };
   } | {
     kind: "model_key_spent";
     said: string;
@@ -1703,6 +1728,7 @@ export type MessageCreate = {
   time_zone?: string;
   file_ids?: Array<Id>;
   max_cost_usd?: number;
+  max_turn_cost_usd?: number;
   after_message_id?: string | null;
   question_asked_at?: string;
   follow_up_after?: string;
@@ -1743,6 +1769,7 @@ export type QuestionAnswerCreate = {
   time_zone?: string;
   file_ids?: Array<Id>;
   max_cost_usd?: number;
+  max_turn_cost_usd?: number;
   after_message_id?: string | null;
   question_asked_at: string;
   follow_up_after?: string;
@@ -2001,7 +2028,7 @@ export type TimelineRow = {
   stopped?: true;
   reason?: "model_error" | "harness_error" | "harness_install" | "harness_signin" | "child_exit" | "refused" | "setup" | "protocol" | "platform" | "limit" | "no_answer" | "model_not_answering" | "workflow_failed" | "internal";
   turn_error?: true;
-  phase?: "runner_claimed" | "model_note" | "computer_starting" | "computer_ready" | "computer_kept" | "computer_replaced" | "computer_replaced_folder_kept" | "computer_held" | "computer_replaced_note" | "cap_near" | "free_limit_near" | "browsers_released" | "browsers_unreleased" | "folder_sync_failed" | "folder_sync_landed" | "cap_raised" | "approval" | "handed_back" | "output_retry" | "continue" | "output_continue" | "background_ended" | "approval_declined";
+  phase?: "runner_claimed" | "turn_lost" | "model_note" | "computer_starting" | "computer_ready" | "computer_kept" | "computer_replaced" | "computer_replaced_folder_kept" | "computer_held" | "computer_replaced_note" | "cap_near" | "free_limit_near" | "browsers_released" | "browsers_unreleased" | "folder_sync_failed" | "folder_sync_landed" | "cap_raised" | "approval" | "handed_back" | "output_retry" | "continue" | "output_continue" | "background_ended" | "approval_declined";
   origin?: "server" | "trigger";
   source?: "user_shell";
   trigger?: {
@@ -2343,6 +2370,7 @@ export type Features = {
     follow_up: boolean;
     steer_workflow_runs: boolean;
     time_zone?: boolean;
+    turn_cost?: boolean;
     revision?: boolean;
     files?: boolean;
     durable_after_message?: boolean;
@@ -2412,6 +2440,8 @@ export type Features = {
   files_from_run?: boolean;
   existing_computer?: boolean;
   run_files_incomplete?: boolean;
+  default_sandbox?: boolean;
+  computer_rest?: boolean;
   computer_wait?: boolean;
   run_mcp_grants?: boolean;
   media_program?: boolean;
@@ -2428,6 +2458,7 @@ export type Features = {
     harnesses: Array<string>;
   };
   caller_run_id?: boolean;
+  lost_turns?: boolean;
   workspace_disk_learns?: boolean;
   run_learning?: boolean;
   browser_live?: {
@@ -7751,6 +7782,7 @@ export type PauseRunResponse = {
 /** Raise a run's spend cap (PATCH /runs/{run_id}). */
 export type RaiseRunCapBody = {
   after_message_id?: string | null;
+  max_turn_cost_usd?: number;
   ceiling_usd?: number;
   host_cap?: {
     usd: number | "none";
@@ -8418,6 +8450,7 @@ export type ApplyTemplateBody = {
   };
   revision?: string;
   sha?: string;
+  default_sandbox?: string;
 };
 export interface ApplyTemplateParams {
   "Idempotency-Key"?: string;

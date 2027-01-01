@@ -50,6 +50,7 @@ import { openCommands, type OpenCommands, type RunnerClose } from "./open-comman
 import { stderrLog } from "./computer-intervals.js";
 import { isOwnWords, providerFailed, type ProviderTell } from "./provider-error-words.js";
 import { openStep } from "../open-steps.js";
+import { PACK_UNREADABLE, type PackedFolder } from "./packed-folder.js";
 import { stepMarks, stepNow } from "../step-marks.js";
 import { logLine } from "../print.js";
 
@@ -442,6 +443,7 @@ export type StartedComputer = {
   readonly lookAtLeft?: OpenCommands["look"];
   /** Ends every program in it and says whether each has ended (open-commands.ts OpenCommands.quiet). Absent as `endCommands`. */
   readonly quiet?: OpenCommands["quiet"];
+  readonly untouched?: OpenCommands["untouched"];
 };
 
 /** A setting resolved: its kind and provider, the run's folder in it where it mounts one, the ports, and how to start it. */
@@ -465,7 +467,7 @@ export type ResolvedComputer = {
    *  `copyBounds`: how long the release waits for a last copy it makes itself (default releaseCopy's), and how long
    *  the syncs behind an early answer may stand still (`openStillMs`, default earlyAnswers'). `copyLost`: told of
    *  one that did not land. `redact`: the run's redactor, for the names a save's answer says (syncOf). `close`: the runner's close, as the claim's commands are ended by it. */
-  start(run: { readonly workspace: Workspace; readonly check: MountCheck; readonly store?: FolderStore; readonly held: HeldFolder; readonly tell?: ProviderTell; readonly lazy?: true; readonly metaOnDisk?: true; readonly signal?: AbortSignal; readonly copyBounds?: ReleaseCopyBounds; readonly copyLost?: CopyLost; readonly redact?: (text: string) => string; readonly close?: RunnerClose; /** The folder holds links and modes in sync.json alone (earlier-folder-row.ts folderUnmade): a computer that mounts it makes them before anything else runs there, then this is told. */ readonly unmade?: () => Promise<void>; /** Told once a new computer has the run's folder mounted (an Archil mount). */ readonly mounted?: () => void }): Promise<StartedComputer>;
+  start(run: { readonly packed?: PackedFolder; readonly workspace: Workspace; readonly check: MountCheck; readonly store?: FolderStore; readonly held: HeldFolder; readonly tell?: ProviderTell; readonly lazy?: true; readonly metaOnDisk?: true; readonly signal?: AbortSignal; readonly copyBounds?: ReleaseCopyBounds; readonly copyLost?: CopyLost; readonly redact?: (text: string) => string; readonly close?: RunnerClose; /** The folder holds links and modes in sync.json alone (earlier-folder-row.ts folderUnmade): a computer that mounts it makes them before anything else runs there, then this is told. */ readonly unmade?: () => Promise<void>; /** Told once a new computer has the run's folder mounted (an Archil mount). */ readonly mounted?: () => void }): Promise<StartedComputer>;
 };
 
 const SETTINGS = "Settings → Computers";
@@ -734,7 +736,7 @@ export async function resolveComputer(given: ComputerSetting | undefined, mode: 
     provider: entry.id,
     ...(folder ? { folder } : {}),
     ports,
-    async start({ workspace, check, store: disk, held, tell, lazy, metaOnDisk, signal, copyBounds, copyLost, redact, close, unmade: metaUnmade, mounted: folderMounted }) {
+    async start({ workspace, check, packed, store: disk, held, tell, lazy, metaOnDisk, signal, copyBounds, copyLost, redact, close, unmade: metaUnmade, mounted: folderMounted }) {
       // A failure at the start, after `lead`: serve's own words as they are; a provider's (the computer's, or the run's
       // disk's, Archil) in serve's sentence for its class, the provider's own words on one log line with the run's id and
       // `site`, the provider's keys cut from it.
@@ -783,7 +785,7 @@ export async function resolveComputer(given: ComputerSetting | undefined, mode: 
       // anything is rented), and its mount (an Archil mount's credential minted).
       const readied = async (): Promise<MountSpec | undefined> => {
         await emptied();
-        if (store) {
+        if (store && !packed) {
           try {
             const storedAt = stepNow();
             stored = await storedFolder(store, (listing) => mark("computer.stored", storedAt, listing), signal);
@@ -845,6 +847,11 @@ export async function resolveComputer(given: ComputerSetting | undefined, mode: 
       const holds = async (store: FolderStore, own: ComputerClient): Promise<void> => {
         // A failure on the disk's side (a write, a read, the listing a kept computer's pull starts with) is said already,
         // in serve's words (notingStore); the computer's is sorted here.
+        if (packed) {
+          try { await packed.hold(own, store, !!again, signal); }
+          catch { throw unavailable(PACK_UNREADABLE); }
+          return;
+        }
         let diskSaid: string | undefined;
         const noted = notingStore(store, (words) => { diskSaid ??= words; });
         // Open while it runs, for a runner's stall profile.
@@ -929,7 +936,7 @@ export async function resolveComputer(given: ComputerSetting | undefined, mode: 
           }
         }
         // Each sync a step mark (computer.sync), with the call that asked it.
-        const synced = syncOf(held, mark, told.runId, (code) => told.log(folderSaveFailedLine({ run: told.runId, provider: entry.id, code })), undefined, redact);
+        const synced = packed ? packed.observe : syncOf(held, mark, told.runId, (code) => told.log(folderSaveFailedLine({ run: told.runId, provider: entry.id, code })), undefined, redact);
         // Its first save is made beside the turn: one that fails is said on the log as any sync's is, and made again. The
         // computer's row is over with the first, whatever came of it: from there on it is this claim's as any other.
         besideTurn = again?.beside ? savedBeside(synced, held, async () => {
@@ -946,15 +953,15 @@ export async function resolveComputer(given: ComputerSetting | undefined, mode: 
       }
       // The final delta and every sync after it (synced-folder.ts finalGuarded): a sync asked while the final one has not
       // answered, or a copy before a look-back is past its deadline, fails at once, never queued behind one its hook left.
-      const guarded = sync ? finalGuarded(sync) : undefined;
+      const guarded = sync && !packed ? finalGuarded(sync) : undefined;
       const early = guarded && folder === "sync" ? earlyAnswers(guarded.sync, held, copyBounds?.openStillMs) : undefined;
-      sync = early?.sync ?? guarded?.sync;
+      sync = packed?.observe ?? early?.sync ?? guarded?.sync;
       // The run's end and park wait for it as for the files of a command answered early.
       if (besideTurn) early!.behind(besideTurn.save);
-      const checked = mounts ? { ...check, ...(again ? { epoch: again.epoch } : {}), ...(folder === "sync" ? { sync: true as const } : {}) } : undefined;
+      const checked = mounts ? { ...check, ...(packed ? { packed: true as const } : {}), ...(again ? { epoch: again.epoch } : {}), ...(folder === "sync" ? { sync: true as const } : {}) } : undefined;
       // The commands the run's calls start in it, noted under the folder's sync: ending them waits for no copy.
       const commands = launched.client && close ? openCommands(launched.client, () => launched.id, close) : undefined;
-      const endCommands = commands ? { endCommands: commands.end, lookAtLeft: commands.look, quiet: commands.quiet } : {};
+      const endCommands = commands ? { endCommands: commands.end, lookAtLeft: commands.look, quiet: commands.quiet, untouched: commands.untouched } : {};
       const computer = runComputerOf(kind, launched, checked, { ...(setting.surface ? { surface: setting.surface } : {}), ...(noPrograms(setting) ? { exec: false as const } : {}) }, sync, signal, early, commands?.client);
       if (typeof computer === "string") {
         await launched.release();
@@ -1005,6 +1012,25 @@ export async function resolveComputer(given: ComputerSetting | undefined, mode: 
             await launched.release();
             if (!recorded.ok) throw new Error(recordWords(recorded.error.message));
           },
+        };
+      }
+      if (packed) {
+        let made: Promise<Result<void>> | undefined;
+        let began: number | undefined;
+        const finish = () => {
+          if (began !== undefined) mark("computer.sync", began, { why: "claim" });
+          began = undefined;
+        };
+        const save = () => {
+          began = stepNow();
+          return packed.save().finally(finish);
+        };
+        return {
+          computer, ...endCommands, sync: save,
+          final: () => made ??= close?.closing() ? Promise.resolve({ ok: true, value: undefined }) : save(),
+          copyLeft: () => { packed.stop(); finish(); },
+          moves: () => held.moves ?? 0,
+          release: () => launched.release(),
         };
       }
       if (!guarded) return { computer, ...endCommands, release: () => launched.release() };

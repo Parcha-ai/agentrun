@@ -241,8 +241,8 @@ test("the SDK compiler's request carries the owner's standing corrections, a rul
   assert.equal(result.status, 201, JSON.stringify(result.body));
   const sdk = client(server.baseUrl, result.body.token), path = `/sdk-runs/${result.body.run_id}`;
   assert.equal((await sdk("POST", `${path}/events`, { sequence: 1, events: [
-    { type: "tool", id: "status", name: tool.name, status: "started", input: { release: "current" } },
-    { type: "tool", id: "status", name: tool.name, status: "completed", output: { ready: true } },
+    { type: "tool", id: "status", name: "web_search", status: "started", input: { release: "current" } },
+    { type: "tool", id: "status", name: "web_search", status: "completed", output: { ready: true } },
   ] })).status, 200);
   assert.equal((await sdk("POST", `${path}/complete`, { status: "completed", answer: '{"ready":true}' })).status, 200);
   await follow(api, result.body.run_id, ["completed"]);
@@ -269,8 +269,8 @@ for (const [runtime, priced] of [["claude-agent-sdk", true], ["codex-sdk", true]
     assert.deepEqual(result.body.learning.workflows, [], "no workflow is learned yet");
     const sdk = client(server.baseUrl, result.body.token), path = `/sdk-runs/${result.body.run_id}`;
     assert.equal((await sdk("POST", `${path}/events`, { sequence: 1, events: [
-      { type: "tool", id: "status", name: tool.name, status: "started", input: { release: "current" } },
-      { type: "tool", id: "status", name: tool.name, status: "completed", output: { ready: true } },
+      { type: "tool", id: "status", name: "web_search", status: "started", input: { release: "current" } },
+      { type: "tool", id: "status", name: "web_search", status: "completed", output: { ready: true } },
     ] })).status, 200);
     assert.equal((await sdk("POST", `${path}/complete`, { status: "completed", answer: '{"ready":true}' })).status, 200);
     await follow(api, result.body.run_id, ["completed"]);
@@ -299,8 +299,8 @@ for (const [runtime, priced] of [["claude-agent-sdk", true], ["codex-sdk", true]
     assert.equal(checking.body.learning.check?.workflow.name, "release-status", `turn ${turn} checks the draft`);
     const shadowSdk = client(server.baseUrl, checking.body.token), shadowPath = `/sdk-runs/${checking.body.run_id}`;
     assert.equal((await shadowSdk("POST", `${shadowPath}/events`, { sequence: 1, events: [
-      { type: "tool", id: "fresh-status", name: tool.name, status: "started", input: { release: "current" } },
-      { type: "tool", id: "fresh-status", name: tool.name, status: "completed", output: { ready: true } },
+      { type: "tool", id: "fresh-status", name: "web_fetch", status: "started", input: { release: "current" } },
+      { type: "tool", id: "fresh-status", name: "web_fetch", status: "completed", output: { ready: true } },
       { type: "workflow_check", id: checking.body.learning.check.id, digest: checking.body.learning.check.digest, outcome: "answered", answer: '{"ready":true}' },
     ] })).status, 200);
     assert.equal((await shadowSdk("POST", `${shadowPath}/complete`, { status: "completed", answer: '{"ready":true}' })).status, 200);

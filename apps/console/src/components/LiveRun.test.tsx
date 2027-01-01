@@ -1,13 +1,14 @@
 import { act, createElement } from "react";
 import { createRoot } from "react-dom/client";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { messageFeatures } from "@/fixtures";
 import { LiveRun } from "./LiveRun";
 import { ClientError } from "@/lib/client";
 import { cost } from "@/lib/format";
 import type { Run, TimelinePage } from "@/lib/v2";
 
 // Archive's answer can describe the run as it was before a newer read landed: the page keeps the newer state and takes
-// only archived_at from the answer, then reads the run again.
+// only the archive fields from the answer, then reads the run again.
 import escalated from "@/fixtures/run.escalated.graph.json";
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 let root: ReturnType<typeof createRoot> | undefined;
@@ -38,7 +39,8 @@ describe("LiveRun readback and timeline lifetime", () => {
     return { promise, give, refuse };
   }
 
-  async function mount({ run = working, initialRows = [], getRun, actions = {} }: {
+  async function mount({ messaging = false, run = working, initialRows = [], getRun, actions = {} }: {
+    messaging?: boolean;
     run?: Run;
     initialRows?: TimelinePage["rows"];
     getRun?: () => Promise<Run>;
@@ -50,7 +52,7 @@ describe("LiveRun readback and timeline lifetime", () => {
     const v2 = {
       getRun: () => { seen.push("run"); return getRun?.() ?? Promise.resolve(run); },
       listFiles: async () => { seen.push("files"); return files; },
-      listRevisions: async () => ({ revisions: [], next_cursor: null }),
+      listRevisions: async () => ({ revisions: messaging ? [{ revision: "rv1", definition: { harness: "pi" } }] : [], next_cursor: null }),
       getTimeline: (_id: string, { after, signal }: { after?: number; signal: AbortSignal }) => {
         if (after === undefined) {
           seen.push("follow");
@@ -67,7 +69,7 @@ describe("LiveRun readback and timeline lifetime", () => {
     const host = document.body.appendChild(document.createElement("div"));
     root = createRoot(host);
     await act(async () => {
-      root!.render(createElement(LiveRun, { v2: v2 as never, runId: "r1", caps: null, agentName: () => "Calc", onChanged: () => seen.push("notify") }));
+      root!.render(createElement(LiveRun, { v2: v2 as never, runId: "r1", caps: messaging ? { features: { messages: messageFeatures }, harnesses: [{ id: "pi", steer: true }] } : null, agentName: () => "Calc", onChanged: () => seen.push("notify") }));
     });
     await act(async () => { await vi.advanceTimersByTimeAsync(250); });
     seen.length = 0;
@@ -120,6 +122,31 @@ describe("LiveRun readback and timeline lifetime", () => {
     if (refused) expect(view.host.textContent).toContain("Already ended");
     await act(async () => { read.give(working); });
     expect(view.seen).toEqual(["run", "files", "notify", "abort", "follow"]);
+  });
+
+  it("offers Unarchive after a run-only read and restores the box on unarchive", async () => {
+    const both: Run = { ...at("working", true), archived_with: "both" };
+    let current = both;
+    const view = await mount({ messaging: true, getRun: async () => current, actions: {
+      unarchiveRun: async () => (current = working),
+    } });
+    expect(view.host.textContent).toContain("Its agent is archived.");
+    expect(view.host.querySelector("#composer")).toBeNull();
+    current = { ...both, archived_with: "run" };
+    await view.publish([result]);
+    await view.click("Unarchive");
+    expect(view.host.querySelector("#composer")).not.toBeNull();
+  });
+
+  it("shows the agent archive from Archive while the read is pending", async () => {
+    const read = held<Run>();
+    let archived = false;
+    const both = { ...at("working", true), archived_with: "both" as const };
+    const view = await mount({ messaging: true, getRun: () => archived ? read.promise : Promise.resolve(working),
+      actions: { archiveRun: async () => { archived = true; return both; } } });
+    await view.click("Archive");
+    expect(view.host.textContent).toContain("Its agent is archived.");
+    await act(async () => { read.give(both); });
   });
 
   it("archive notifies after the snapshot without restarting the timeline", async () => {

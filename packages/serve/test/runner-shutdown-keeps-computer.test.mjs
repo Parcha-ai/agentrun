@@ -223,6 +223,8 @@ test("a CLI signalled as its runner closes hands the same desktop and its runnin
   await resumeCli(server, runner);
   assert.deepEqual(creates(vendor), ["d1"]);
   assert.deepEqual(vendor.calls.filter(([verb]) => verb === "attach"), [["attach", "d1", "dev-server"]]);
+  // The run reads ended before its end lets the computer go.
+  await until(async () => releases(vendor).length > 0 && (await readKept(server.settings, RUN)) === undefined, "the ended run lets the desktop go", 10_000);
   assert.deepEqual(releases(vendor), [["release", "d1", "delete", "dev-server"]]);
   assert.equal(await readKept(server.settings, RUN), undefined);
 });

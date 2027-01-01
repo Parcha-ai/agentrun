@@ -1037,6 +1037,11 @@
           "type": "number",
           "title": "mtimeMs"
         },
+        "ctimeMs": {
+          "description": "Inode change time, including fractional milliseconds where available.",
+          "type": "number",
+          "title": "ctimeMs"
+        },
         "uid": {
           "type": "number",
           "title": "uid"
@@ -1081,6 +1086,11 @@
         "mtimeMs": {
           "type": "number",
           "title": "mtimeMs"
+        },
+        "ctimeMs": {
+          "description": "Inode change time, including fractional milliseconds where available.",
+          "type": "number",
+          "title": "ctimeMs"
         },
         "uid": {
           "type": "number",
@@ -1161,11 +1171,68 @@
           "description": "More entries follow: list again after the last one, or with offset + entries.length.",
           "type": "boolean",
           "title": "truncated"
+        },
+        "missed": {
+          "description": "What could not be read between this page's entries; absent where all was. A daemon from before it says nothing.",
+          "$ref": "#/definitions/FilesMissed",
+          "title": "missed"
         }
       },
       "required": [
         "entries",
         "truncated"
+      ]
+    },
+    "FilesMissed": {
+      "title": "FilesMissed",
+      "type": "object",
+      "properties": {
+        "entries": {
+          "description": "The first of them, in walk order.",
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/FilesMissedEntry"
+          },
+          "title": "entries"
+        },
+        "more": {
+          "description": "How many there are after those.",
+          "type": "number",
+          "title": "more"
+        }
+      },
+      "required": [
+        "entries"
+      ]
+    },
+    "FilesMissedEntry": {
+      "description": "An entry that could not be read, so it is not listed; or a directory whose names could not all be read, listed or not.",
+      "title": "FilesMissedEntry",
+      "type": "object",
+      "properties": {
+        "path": {
+          "type": "string",
+          "title": "path"
+        },
+        "dir": {
+          "type": "boolean",
+          "title": "dir"
+        },
+        "why": {
+          "description": "The computer's user may not read it; its path is longer than the system takes; or any other fault, such as an input\nor output error.",
+          "enum": [
+            "denied",
+            "fault",
+            "too_long"
+          ],
+          "type": "string",
+          "title": "why"
+        }
+      },
+      "required": [
+        "dir",
+        "path",
+        "why"
       ]
     },
     "FilesMkdirParams": {
@@ -2840,6 +2907,19 @@
       "title": "TarPullBeginParams",
       "type": "object",
       "properties": {
+        "only": {
+          "description": "When nonempty, select these relative names from a directory walk.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "title": "only"
+        },
+        "skipUnreadable": {
+          "description": "During a directory walk, omit vanished or inaccessible entries before writing their headers.",
+          "type": "boolean",
+          "title": "skipUnreadable"
+        },
         "path": {
           "description": "A file (one entry, its name) or a directory (entries relative to it).",
           "type": "string",

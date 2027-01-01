@@ -49,3 +49,30 @@ test("facts that could not read the agent's learning ask nothing and say errored
   assert.equal(ask, undefined);
   assert.deepEqual(said, [{ outcome: "errored", reason: "the agent's learning could not be read: the folder is gone" }]);
 });
+
+const { KINDS } = await import("../dist/runner/journal-kinds.js");
+const opened = (tool, callId = tool, parent) => ({ kind: KINDS.callStart, data: { callId, tool, parent } });
+const ended = (callId, status = "done") => ({ kind: KINDS.callEnd, data: { callId, status, output: "Done." } });
+const change = "mcp__desk__change";
+const action = [opened(change), ended(change)];
+
+function checkInputs(harness) {
+  const store = storeOf(5);
+  store.triggers = { all: async () => [] };
+  store.commands = async () => [];
+  store.learning.newest = store.learning.saveOf = async () => undefined;
+  const listing = { name: "change", inputSchema: {} };
+  const lookup = { name: "lookup", inputSchema: {}, annotations: { readOnlyHint: true } };
+  store.agents.revision = async () => ({ kind: "agentic", mcpPin: { desk: { tools: [listing, lookup] } }, body: {
+    instructions: "Answer.", harness, learning: { serve_after: 2 }, approvals: "never", tools: ["mcp:desk/*"],
+  } });
+  store.runs.launch = async id => ({ body: { input: {}, title: "Task", place: { mode: "runner" }, caller: CALLER,
+    ...(id === "own-4" ? { harness: "pi" } : {}) } });
+  const calls = new Map([["own-4", action], ["own-2", action]]);
+  store.readJournal = id => ({
+    scanConversations: async () => ({ items: [{ id: "root" }] }),
+    scanEntries: async () => ({ items: calls.get(id) ?? [] }),
+  });
+  const ask = () => compileAskOf({ store }, { runId: "now", agentId: "agent-1", outcome: "completed", refuse: [], caller: CALLER });
+  return { ask, calls, listing };
+}
