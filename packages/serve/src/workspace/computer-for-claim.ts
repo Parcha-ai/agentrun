@@ -2473,11 +2473,12 @@ function lostAware(first: ProviderComputer | undefined, renewal: Renewal): Provi
       await waiting?.done;
       // A first start still under way lets its computer go and ends its interval before release returns.
       await starting?.catch(() => undefined);
-      // Let an overlapping delete whose answer is already in finish its bookkeeping.
+      // Let an overlapping delete whose answer is already in finish its bookkeeping: with its interval's end written it is
+      // not asked for again. Without that end it is, as the release writes it.
       // Never wait on the provider here. Stopping at once can overtake a pending save.
       if (held && lettingGo.has(held)) await new Promise<void>(resolve => setImmediate(resolve));
       const others = [...unfreed].filter((one) => one !== held).map(async (one) => ((await leftToOthers(one)) ? undefined : one.release().catch(() => undefined)));
-      await (held === undefined || (state.loss && state.loss.ended === held) || (await leftToOthers(held)) || deleted.has(held) ? undefined : held.release());
+      await (held === undefined || (state.loss && state.loss.ended === held) || (await leftToOthers(held)) || (deleted.has(held) && !unfreed.has(held)) ? undefined : held.release());
       await Promise.all(others);
     },
     ...(first === undefined

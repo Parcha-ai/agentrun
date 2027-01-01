@@ -231,6 +231,21 @@ for (const state of ["running", "parked", "ended"]) test(`stopping at once preem
   assert.deepEqual((await entries()).map(e => [e.kind, e.data.code, e.data.computer]), [["agentrun.folder_sync_failed", "stopped_at_once", "box"]]);
 });
 
+for (const [how, get] of [["throws", () => { throw new Error("offline"); }], ["rejects", async () => { throw new Error("offline"); }], ["is missing", undefined]])
+  test(`a computer is released with its save when its run's read ${how}`, async () => {
+    const { withFolderRelease } = await import("../dist/workspace/release-folder.js");
+    const asked = [], logs = [];
+    const provider = withFolderRelease({
+      async release(ref, how, context) {
+        asked.push([ref.id, how, "withoutSave" in context]);
+        return { ok: true };
+      },
+    }, "fake", { runs: { get } }, { runId: "run-1", startedAt: 1 }, { log: line => logs.push(line) });
+    assert.deepEqual(await provider.release({ id: "box", name: "box" }, "delete"), { ok: true });
+    assert.deepEqual(asked, [["box", "delete", false]]);
+    assert.deepEqual(logs, ["run run-1: it could not be read before its computer was released"]);
+  });
+
 test("a replacement runner honors the explicit cancel and a plain cancel still saves", async t => {
   const { store, turn } = await unsavedRun(t);
   const { releaseMode } = await import("../dist/workspace/release-folder.js");

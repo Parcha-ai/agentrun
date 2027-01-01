@@ -58,7 +58,13 @@ export function withFolderRelease(provider: ComputerProvider, entry: string, sto
   };
   const release: ComputerProvider["release"] = async (ref, how, context) => {
     if (how === "detach") return provider.release(ref, how, context);
-    const run = await store.runs?.get(runId).catch(() => undefined);
+    // Bookkeeping never stands in the way of the delete: whatever fails here leaves the run unknown.
+    let run: RunRow | undefined;
+    try {
+      run = await store.runs?.get(runId);
+    } catch {
+      log(`run ${runId}: it could not be read before its computer was released`);
+    }
     const current = run && run.startedAt === startedAt ? run : undefined;
     const mode = options.deleting ? "delete" : current && await releaseMode(store, current).catch(() => undefined);
     const withoutSave = !!mode || !!context?.withoutSave;
