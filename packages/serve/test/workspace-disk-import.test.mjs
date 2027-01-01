@@ -408,6 +408,151 @@ test("links, executable modes, times, empty folders and unusual names survive an
   writeFileSync(join(dest, "home/empty/new"), "ok");
 });
 
+for (const [source, destination] of [["755", "700"], ["700", "755"]]) {
+  test(`folder mode: an import by id keeps ${destination} when the source is ${source}`, async t => {
+    const { disk, path, put, source: oldDisk, copy } = await byId(t);
+    const folder = "home/docs";
+    const dest = join(disk.root, path, folder);
+    await put(folder + "/note", "copy");
+    chmodSync(join(oldDisk().root, path, folder), parseInt(source, 8));
+    mkdirSync(dest, { recursive: true });
+    chmodSync(dest, parseInt(destination, 8));
+    const result = await copy();
+    assert.equal(result.status, 200, result.text);
+    assert.equal(readFileSync(join(dest, "note"), "utf8"), "copy");
+    assert.deepEqual([modeOf(dest), result.body.different], [destination, ['"home/docs"']]);
+    utimesSync(dest, 100000, 100000);
+    for (const options of [{ dry: true }, { move_id: "compare" }]) {
+      const page = await copy(options);
+      assert.equal(page.status, 200, page.text);
+      assert.equal(page.body.same, false);
+      assert.deepEqual(page.body.different, ['"home/docs"']);
+      assert.equal(page.body.written, 0);
+      assert.equal(modeOf(dest), destination);
+      assert.equal(statSync(dest).mtimeMs, 100000000);
+    }
+  });
+}
+
+test("folder mode: a later page keeps an existing private parent of a copied file", async t => {
+  await serverStoreOnTarget();
+  const { src, dest, put, send, reserve, to } = await folders(t);
+  await reserve();
+  const folder = join(dest, "home/docs");
+  for (const name of ["a", "b"]) put(src, "home/docs/" + name, name);
+  chmodSync(join(src, "home/docs"), 0o755);
+  mkdirSync(folder, { recursive: true });
+  chmodSync(folder, 0o700);
+  to.beforeRun = command => command.replace("import base64,", `import subprocess
+run = subprocess.run
+def stop_at_b(argv, **kw):
+    if argv[-2].endswith("/docs/b"):
+        raise subprocess.TimeoutExpired("cp", kw["timeout"])
+    return run(argv, **kw)
+subprocess.run = stop_at_b
+import base64,`);
+  const first = await send({});
+  assert.equal(first.body.next, "home/docs/a", first.text);
+  const afterFirst = modeOf(folder);
+  to.beforeRun = undefined;
+  const second = await send({ cursor: first.body.next });
+  assert.equal(second.body.done, true, second.text);
+  assert.deepEqual(readdirSync(folder).sort(), ["a", "b"]);
+  assert.deepEqual([afterFirst, modeOf(folder)], ["700", "700"]);
+  assert.deepEqual(second.body.different, ['"home/docs"']);
+});
+
+for (const mode of ["700", "555"]) {
+  test(`folder mode: a new ${mode} folder receives its files and exact permissions`, async t => {
+    await serverStoreOnTarget();
+    const { src, dest, put, send, reserve } = await folders(t);
+    await reserve();
+    const folder = "home/docs";
+    put(src, folder + "/file", "data");
+    chmodSync(join(src, folder), parseInt(mode, 8));
+    try {
+      const reply = await send({});
+      assert.equal(reply.body.same, true, reply.text);
+      assert.equal(readFileSync(join(dest, folder, "file"), "utf8"), "data");
+      assert.equal(modeOf(join(dest, folder)), mode);
+      assert.equal(statSync(join(dest, folder)).uid, localOwner);
+    } finally {
+      for (const root of [src, dest]) if (existsSync(join(root, folder))) chmodSync(join(root, folder), 0o700);
+    }
+  });
+}
+
+for (const mode of ["700", "755", "555"]) {
+  test(`folder mode: a cut immediately after mkdir of a ${mode} folder and a retry`, async t => {
+    await serverStoreOnTarget();
+    const { src, dest, put, send, reserve, to } = await folders(t);
+    await reserve();
+    const folder = "home/docs";
+    put(src, folder + "/file", "data");
+    chmodSync(join(src, folder), parseInt(mode, 8));
+    to.beforeRun = command => command.replace("import base64,", `import os
+os.umask(${mode === "755" ? "0o077" : "0o022"})
+mkdir = os.mkdir
+def cut(path, *args, **kw):
+    mkdir(path, *args, **kw)
+    if path.endswith("/home/docs"):
+        os._exit(1)
+os.mkdir = cut
+import base64,`);
+    try {
+      assert.equal((await send({})).status, 424);
+      const temporary = mode === "555" && process.getuid() !== 0;
+      const made = temporary ? "755" : mode;
+      assert.equal(modeOf(join(dest, folder)), made, "permissions at mkdir");
+      to.beforeRun = undefined;
+      const retry = await send({});
+      assert.equal(retry.status, 200, retry.text);
+      assert.deepEqual(retry.body.different, temporary ? ['"home/docs"'] : []);
+      assert.equal(modeOf(join(dest, folder)), made);
+      assert.equal(statSync(join(dest, folder)).uid, localOwner);
+      assert.equal(readFileSync(join(dest, folder, "file"), "utf8"), "data");
+    } finally {
+      for (const root of [src, dest]) if (existsSync(join(root, folder))) chmodSync(join(root, folder), 0o700);
+    }
+  });
+}
+
+test("folder mode: matching permissions give a clean second pass", async t => {
+  await serverStoreOnTarget();
+  const { src, dest, put, send, reserve } = await folders(t);
+  await reserve();
+  put(src, "home/docs/item", "copy");
+  mkdirSync(join(dest, "home/docs"), { recursive: true });
+  for (const root of [src, dest]) chmodSync(join(root, "home/docs"), 0o700);
+  for (const written of [1, 0]) {
+    const page = await send({});
+    assert.equal(page.body.same, true, page.text);
+    assert.deepEqual(page.body.different, []);
+    assert.equal(page.body.written, written);
+    assert.equal(modeOf(join(dest, "home/docs")), "700");
+  }
+});
+
+test("folder mode: a refused parent is made private when its child is copied", async t => {
+  await serverStoreOnTarget();
+  const { src, dest, put, send, reserve, to } = await folders(t);
+  await reserve();
+  put(src, "home/docs/item", "copy");
+  to.beforeRun = command => command.replace("import base64,", `import os
+mkdir = os.mkdir
+def refuse_once(path, *args, **kw):
+    if path.endswith("/home/docs"):
+        os.mkdir = mkdir
+        raise OSError()
+    mkdir(path, *args, **kw)
+os.mkdir = refuse_once
+import base64,`);
+  const page = await send({});
+  assert.deepEqual(page.body.refused.paths, ['"home/docs"'], page.text);
+  assert.equal(readFileSync(join(dest, "home/docs/item"), "utf8"), "copy");
+  assert.equal(modeOf(join(dest, "home/docs")), "700");
+});
+
 test("dry checks SHA-256 and conflicts without reserving or writing, same bytes stay in place", async (t) => {
   const { store, ref, src, dest, put, send, reserve } = await folders(t);
   put(src, "home/a", "aaa");
@@ -1594,7 +1739,7 @@ async function splitAgent(t) {
 }
 
 test("the import command keeps its exact text", () => {
-  assert.equal(createHash("sha256").update(importCommand({})).digest("hex"), "c6b570f14c0ea33c49975005fa987d64d18703d5ac49d0ef94b291fdfbd23feb");
+  assert.equal(createHash("sha256").update(importCommand({})).digest("hex"), "1359448cbf8d540984dbb898e83eab623bd49496a503bd4ecc176da7cde7e936");
 });
 
 async function preview(t) {
