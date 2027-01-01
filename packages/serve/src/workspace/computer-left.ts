@@ -37,6 +37,7 @@ export type Left = {
   readonly folder?: MountKind;
   /** The Archil disk of the mount credential it carries, where it was one a park kept that the lost claim took back. */
   readonly disk?: string;
+  readonly sharedMount?: true;
   readonly region?: string;
   /** The daemon version this process had recorded for it (computer-kept.ts Kept.daemon). */
   readonly daemon?: string;

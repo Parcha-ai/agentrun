@@ -1,3 +1,4 @@
+import { withFolderRelease, releaseMode } from "./release-folder.js";
 import type { ComputerClient, ComputerProvider } from "@parcha/agentrun-computer";
 import { wakeOf } from "../run-wakes.js";
 import { logLine } from "../print.js";
@@ -87,7 +88,7 @@ async function saveOut(deps: KeptSaveDeps, run: RunRow, kept: Kept, withinMs: nu
   if (kept.runner !== undefined && !keptBy(kept, deps.self)) return why("another_runner"), "not_saved";
   const made = await deps.providerOf(kept.provider, kept.region);
   if (!made) return why("no_provider"), "not_saved";
-  const provider = recordedDaemon(made, kept.id, kept.methods === KEPT_METHODS ? kept.daemon : undefined);
+  const provider = withFolderRelease(recordedDaemon(made, kept.id, kept.methods === KEPT_METHODS ? kept.daemon : undefined), kept.provider, deps.store, { runId, startedAt: run.startedAt }, { log: deps.log });
   const until = ownUntil(kept), row = await takeForSave(settings, runId, kept, deps.self);
   if (!row) return saveKept(deps, runId, bounds, () => {}, why);
   const cut = new AbortController(), stopped = (): void => cut.abort(new Error("the save was given up"));
@@ -123,6 +124,7 @@ async function saveOut(deps: KeptSaveDeps, run: RunRow, kept: Kept, withinMs: nu
     if (!disk && kept.folder !== "archil") return await back("no_disk");
     const out = await copied(deps, run, row, provider, disk, { signal: cut.signal, moved, deleted }, (rest) => (open = rest));
     if (typeof out === "string") return await back(bounds.signal?.aborted ? "handed_on" : out);
+    if (kept.sharedMount && await releaseMode(deps.store, run)) return await back("told_to");
     const noted = await runs.folderSavedAfterEnd({ runId, epoch: epoch - 1 }, { words: "The run's folder is saved.", computer: kept.id, at: Date.now(), parked: run.state === "parked" }, out);
     if (!noted) return await back("run_moved_on");
     const ending = endingSave(row);
