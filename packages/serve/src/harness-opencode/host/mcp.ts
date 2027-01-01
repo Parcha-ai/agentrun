@@ -15,6 +15,7 @@
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { HOST_CALL_STOP_MS } from "@parcha/agentrun-kernel";
 import { sameKey } from "@parcha/agentrun-kernel/host";
+import { CLIENT_GONE } from "@parcha/agentrun-kernel/kernel";
 
 /** A tool as the MCP server lists it. */
 export interface McpTool {
@@ -176,7 +177,7 @@ export async function startMcpServer(options: McpServerOptions): Promise<McpServ
     let answered = false;
     res.on("close", () => {
       release();
-      if (!answered) controller.abort(new Error("the MCP client went away before the answer"));
+      if (!answered) controller.abort(new Error(CLIENT_GONE));
     });
     res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache", connection: "keep-alive" });
     const send = (body: unknown) => void (gone || res.write(`event: message\ndata: ${JSON.stringify(body)}\n\n`));

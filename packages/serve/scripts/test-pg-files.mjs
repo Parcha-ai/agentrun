@@ -37,7 +37,7 @@ const SLOW = named({
   "stopped-answer-told": 135, "stop-ends-while-copying": 129, "run-wake-restart": 121, "sign-ins": 113, "server-postgres": 108,
   "decisions-operator-child": 104, "background-end-tells-agent": 101, "runner-close-releases": 100,
   "taken-over-cli-run": 100, "run-wake-connection-gather": 97, "message-lower-cap": 96, "workflow-cap": 92, "store-postgres": 86,
-  "stop-right-after-a-message": 837, "server-shared-pg": 76, "webhooks-outbox": 76, "run-news": 74, "pi-message-row-late": 73,
+  "stop-right-after-a-message": 670, "stop-on-record": 230, "server-shared-pg": 76, "webhooks-outbox": 76, "run-news": 74, "pi-message-row-late": 73,
   "stop-before-recovery": 73, "workflow-read-restart": 67, "runner-ask-browser-wait": 65, "media-chain": 63, "run-stop-wake-store": 63,
   "direct-tools": 62, "runner-computer-note-kept": 62, "chatgpt-plan": 61, "trigger-servers": 61, "harness-recipe-runs": 60,
 });

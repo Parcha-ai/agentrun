@@ -344,9 +344,9 @@ export async function refuseLowerCapWhileEarlierRunner(runners: Pick<Runners, "l
 }
 
 /** The first release whose runner holds a turn to what a message says it may cost (turncost/1): one before it would run
- *  the turn under the run's cap alone. Set past the newest release as the change was written (v0.1.0-beta.1789), by
+ *  the turn under the run's cap alone. Set past the newest release as the change was written (v0.1.0-beta.1830), by
  *  LOWER_CAP_FLOOR's rule. */
-export const TURN_COST_FLOOR = "0.1.0-beta.1850";
+export const TURN_COST_FLOOR = "0.1.0-beta.1870";
 const knowsTurnCost = (beside: BesideRunner | undefined) => (version: string | null, server: string, row: RunnerRow): boolean =>
   knowsSince(TURN_COST_FLOOR, version, server) || (beside !== undefined && version === server && row.runner === beside.runner && row.incarnation === beside.incarnation);
 

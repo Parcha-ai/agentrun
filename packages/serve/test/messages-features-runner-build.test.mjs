@@ -37,7 +37,7 @@ const want = (said, learn, expectMode = false, files = false, revision = false, 
 
 test("a server with runners of their own (--no-runner): said and learn are true with no runner there; false while any live runner's build is below the field's floor (a refusing one too); true once every live runner's build knows it", { timeout: 120_000 }, async (t) => {
   const { api, store } = await serve(t, { runner: false, messageFiles: true });
-  assert.deepEqual(await messages(api), want(true, true, true, true, true, false), "no runner there yet: nothing runs until one comes");
+  assert.deepEqual(await messages(api), want(true, true, true, true, true, true), "no runner there yet: nothing runs until one comes");
   // A release before said (0.1.0-beta.63): it knows neither.
   await store.runners.put({ ...OLD, version: "0.1.0-beta.63" });
   assert.deepEqual(await messages(api), want(false, false), "a runner of 0.1.0-beta.63 knows neither");
@@ -82,7 +82,7 @@ test("a server with runners of their own (--no-runner): said and learn are true 
   // The first release whose runner holds a turn to what its message says it may cost.
   const { TURN_COST_FLOOR } = await import("../dist/runner/presence.js");
   await store.runners.put({ ...NEW, version: TURN_COST_FLOOR });
-  assert.deepEqual(await messages(api), want(true, true, true, true, true, false), "turn cost stays off even with a compatible runner");
+  assert.deepEqual(await messages(api), want(true, true, true, true, true, true), "that release knows all six");
 });
 
 test("a server with its runner beside it (no --no-runner): said and learn are true, that runner's row saying this build", { timeout: 120_000 }, async (t) => {
@@ -94,7 +94,7 @@ test("a server with its runner beside it (no --no-runner): said and learn are tr
   assert.deepEqual((await store.runners.live(RUNNER_STALE_MS)).map((row) => row.version), [VERSION], "the one runner there says this build");
   // Its own build: expect_mode is offered once this build's version reaches expect_mode's floor (or it is a canary of it).
   const { knowsExpectMode } = await import("../dist/runner/presence.js");
-  assert.deepEqual(await messages(api), want(true, true, knowsExpectMode(VERSION, VERSION), true, true, false));
+  assert.deepEqual(await messages(api), want(true, true, knowsExpectMode(VERSION, VERSION), true, true, true));
 });
 
 test("messageFieldsKnown: every runner seen within RUNNER_STALE_MS on the store's clock counts, and a row gone stale (a runner that died without its close) does not; a canary knows both only as the server's own build", async (t) => {
