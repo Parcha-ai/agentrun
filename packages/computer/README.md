@@ -76,7 +76,9 @@ extension](#the-protocol-extension-kind-daemon-modes-screen-input-apps-lifetime)
   both, in base64, fit one 1 MiB line. The rest is read and dropped, and `truncated` is true.
 - The environment is PATH (the daemon's), HOME, USER and LOGNAME for the user, then, when init relays to an egress
   proxy (`init --egress`, [below](#open-and-an-allowlist-the-egress-proxy)), `HTTP_PROXY`, `HTTPS_PROXY`, their lowercase forms
-  and `NO_PROXY`, then `env` over them. Nothing else of the daemon's environment is passed on.
+  and `NO_PROXY`, then `env` over them. Programs default to `LANG=C.UTF-8` when the locale is installed and neither
+  the image's declared environment nor `env` sets `LANG`, `LC_ALL` or `LC_CTYPE`. Nothing else of the daemon's environment
+  is passed on.
 - `user` is a name or `uid[:gid]`. A daemon without CAP_SETUID and CAP_SETGID cannot switch users and answers `denied`.
   Init leaves itself no capability (below), so a command runs as the daemon's own user.
 - Requests run at once; replies may come in any order. A line over 1 MiB gets an error reply and the connection goes
@@ -4418,16 +4420,20 @@ by both labels, so two processes given one `--run` never delete each other's com
 computer conformance · docker · linux, daemon pid1 · computerd 0.1.0-beta.30 linux/amd64
 core health    hello ping unknown-method kind-consistent    ✓ 5
                kind-served
-core exec      argv streams exit-code cwd env timeout abort ✓ 11
-               truncation setsid-escapee unprivileged user
+core exec      argv streams exit-code cwd env lc-all timeout ✓ 12
+               abort truncation setsid-escapee unprivileged
+               user
 ...
 full lifetime  extend                                       - 1
   - lifetime.extend: the provider has no extend()
 optional screen screenshot-size                              - 1
   - screen.screenshot-size: the provider does not declare screen
 ...
-core PASS 55/55 · 10 optional cases skipped, not declared · full 10/13 · mount:archil screen input.pointer input.keys input.touch apps.install apps ui extend not declared
+core PASS 56/56 · 10 optional cases skipped, not declared · full 10/13 · mount:archil screen input.pointer input.keys input.touch apps.install apps ui extend not declared
 ```
+
+A Linux provider may set `LANG` to a locale ending in `.UTF-8` or `.utf8` (case insensitive), or leave it unset.
+When the caller sets `LC_ALL`, the program gets that value without a default `LANG`.
 
 A hosted vendor runs the exec pre-check first, with `--exec-stream --machine <id> [--quick]`: the module's
 `createHost(options)` and `host.exec` alone, on a machine made by hand, checked for a live, two-way stream that keeps text intact,
@@ -4463,7 +4469,7 @@ naming the computer and its role, in the order they came; the text report prints
 
 `--only` that leaves any Core case out is a partial run: `core` is `"partial"` when every case that ran passed (a
 skipped Core case is not a pass) and nothing was left behind, else `"fail"`; `coreNotRun` names the Core cases that did
-not run, the text report lists them on a `core not run` line, and the verdict reads `core PARTIAL 11/11 · 52 Core cases
+not run, the text report lists them on a `core not run` line, and the verdict reads `core PARTIAL 11/11 · 53 Core cases
 not run` (on Docker, `--only health,provider`), never PASS. A partial run exits 3, so a script that checks for 0 never takes a subset for a Core pass. An
 `--only` that names every Core case is a whole run, and can pass.
 
