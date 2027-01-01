@@ -100,7 +100,8 @@ import { expiryResult, keeperResult, type KeptResult, noKeptReason, provesReplac
 import { type ProviderLedger, storeLedger } from "./computer-ledger.js";
 import { type Left, leaveComputer, takeLeft } from "./computer-left.js";
 import { NetworkRefused } from "../computer-network.js";
-import { type BrowserHolds, type ClaimBrowser, type ClaimSide, type ComputerSetting, type ComputerSettingKind, type ComputerSize, type KindCapabilities, type KindRegistry, type LaunchedComputer, type LazyStart, type ProviderEntry, providerKeys, pushUnanswered, registryHere, resolveComputer, runShellOf, vendorNetworkOnly, type ShellPlace, type UnheldOptions, type UnheldSession } from "./resolve-computer.js";
+import { harnessOfBody } from "../harness.js";
+import { type BrowserHolds, type ClaimBrowser, type ClaimSide, type ComputerSetting, type ComputerSettingKind, type ComputerSize, type KindCapabilities, type KindRegistry, type LaunchedComputer, type LazyStart, type ProviderEntry, providerKeys, pushUnanswered, registryHere, resolveComputer, runShellOf, shellPlaceOf, vendorNetworkOnly, type ShellPlace, type UnheldOptions, type UnheldSession } from "./resolve-computer.js";
 import { computerDenied } from "../tool-gate.js";
 import { type RunToolSettings, withRunToolSettings } from "../run-tool-settings.js";
 import { ClaimRelease, type Reservation } from "./claim-release.js";
@@ -127,7 +128,7 @@ import type { Workspace } from "./workspace.js";
 import { BOX_ALLOW_ENV } from "../box-settings.js";
 import { ownerTag, ownedVolumes, type VolumeOwner } from "../volume-owner.js";
 import { initialRenewal, move, type RenewalEvent, superseded } from "./computer-renewal.js";
-import type { RunEgress } from "../run-egress.js";
+import { noNetworkRefusal, RUN_EGRESS_NONE, type RunEgress } from "../run-egress.js";
 import type { ComputerAsk } from "../learning-judge.js";
 import type { ExistingBounds } from "./existing-for-claim.js";
 
@@ -165,9 +166,11 @@ export interface ClaimLaunch extends ClaimIdentity {
   readonly boxAllow?: readonly string[] | "none";
   /** The operator set that (run-launch.ts boxAllowSet), not the default. */
   readonly boxAllowSet?: true;
-  /** "open": the run's start opened its computer's egress (run-launch.ts egress, a server token's alone). The spec takes
-   *  an open network in place of `boxAllow` where the provider makes one. */
+  /** The run's egress (run-launch.ts egress). "none": no computer but one with no network is made. "open" (a server
+   *  token's start alone): the spec takes an open network in place of `boxAllow` where the provider makes one. */
   readonly egress?: RunEgress;
+  /** The harness the run's launch names, where it says one and has an egress; absent, its revision's. */
+  readonly harness?: string;
   /** The runner this claim runs in: its name and its process's presence incarnation (runner/presence.ts). A park that
    *  keeps a computer only this runner can reach again (computer-kept.ts pinnedOf) names both on its row, so the claim
    *  rule gives the run back to this runner while it is there. Absent: nothing kept is pinned. */
@@ -243,6 +246,9 @@ export interface ComputerForClaimDeps {
    *  `image`: the one the setting's configuration names, over the kind's default. No image: a provider that prepares
    *  its own (prepareImage), which the claim starts from. */
   readonly spec: (entry: ProviderEntry, kind: Exclude<ComputerSettingKind, "none">, run: ComputerRun, image?: string) => Omit<ComputerSpec, "labels" | "mount" | "image"> & { readonly image?: string };
+  /** Whether a harness runs programs of its own on this server (harness-table.ts runsOwnPrograms), which a run with no
+   *  network may not. Absent: every harness is taken to. */
+  readonly ownPrograms?: (harness: string | undefined) => boolean;
   /** A provider key's value by its name, as the server reads it (key-meta.ts keyReader: the environment's, else the
    *  saved one). Absent: the saved one alone, opened with `sealKey`. */
   readonly keyOf?: (name: string) => Promise<string | undefined>;
@@ -411,6 +417,9 @@ export interface ComputerForClaimDeps {
    *  computerTurnedOff): this claim starts none, says so, and ends at once the one a park kept, its mount with it.
    *  Absent: the computer is on. */
   readonly turnedOff?: string;
+  /** The caller runs nothing where this claim gives it no computer (a pane's box, pane-loop.ts): no shell of its run
+   *  goes elsewhere, so a deny turns its computer off under egress "none" too. */
+  readonly commandsHereOnly?: true;
   /** Asks the server's host for a machine it made that a run needs and that does not run (existing-for-claim.ts). Absent:
    *  there is no host to ask. */
   readonly askComputer?: ComputerAsk;
@@ -3035,7 +3044,7 @@ export async function computerForClaim(
     const provider = personal ? "paired" : PROVIDERS.find(one => one.id === entry.id)?.id ?? "unknown";
     policy = {
       surface: "computer", phase: "claim", provider, layer: "computer", evidence: "spec",
-      requested: run.egress === "open" ? "open" : run.boxAllow === "none" ? "none" : run.boxAllow ? "allow" : "unknown",
+      requested: run.egress ?? (run.boxAllow === "none" ? "none" : run.boxAllow ? "allow" : "unknown"),
       selected: personal || !network ? "unknown" : networkMode(network), enforced: "unknown", expires_at: null,
       managed_by: personal || !network || !run.networks?.length ? "unknown" : vendorNetworkOnly(run.networks) ? "vendor" : "server",
     };
@@ -4010,18 +4019,32 @@ export async function computerForClaim(
       (deps.log ?? stderrLog)(`the ${record.kind} kept for run ${launch.runId} was left for the janitor's next pass: ${why}`);
     }
   };
-  if (kept?.region !== undefined && kept.region !== regionOf(kept.provider, kept.folder)) await endKeptNow(kept.region);
-  // The run's computer turned off by an earlier claim's deny: none is started, and the one a park kept goes now.
+  // "computer" is the release-only claim (lettingKeptGo), never a denied kind. It runs no tools.
+  const checkNetwork = launch.egress === RUN_EGRESS_NONE && deps.turnedOff !== "computer";
+  const setting = deps.turnedOff && !checkNetwork ? undefined : await settingOf(launch, store);
+  const asked: ComputerSetting = setting ?? { kind: "none" };
+  const configured = runShellOf(asked, deps.mode, kinds, deps.noExec);
+  // A pane and an agentless hold have no shell elsewhere. Otherwise dropping the computer can move bash
+  // to serverless exec. Keep the offline computer in that case, with the tool denials still enforced by the gate.
+  const without: ShellPlace = deps.commandsHereOnly || deps.noFolder ? "none" : shellPlaceOf(false, deps.mode, deps.noExec);
+  const denied = deps.turnedOff ?? (setting && (await deniedKind(launch, setting, store, configured)));
+  const off = checkNetwork && without === "local" ? undefined : denied;
+  if (checkNetwork) {
+    const harness = launch.harness ?? harnessOfBody((launch.revisionId ? (await store.agents.revision(launch.revisionId))?.body : undefined) ?? {});
+    const why = noNetworkRefusal({ harness, ownPrograms: deps.ownPrograms?.(harness) ?? true, setting: asked, entry: kinds.PROVIDERS.find((one) => one.id === asked.provider), shell: off ? without : configured });
+    if (why !== undefined) throw new NetworkRefused(why);
+  }
+  // A denial can leave the offline computer running. Check the pack before releasing any kept computer.
   const recorded = launch.packedFolder && store.settings && await packRecorded(store.settings, launch.runId);
   const packedOff = "This run's computer is turned off. Its files are kept, but the run can't go on without it.";
-  if (recorded && deps.turnedOff) throw unavailable(packedOff);
+  if (recorded && off) throw unavailable(packedOff);
   if (recorded && !deps.packDisk) throw unavailable(PACK_UNREADABLE);
-  if (deps.turnedOff) {
+  if (kept?.region !== undefined && kept.region !== regionOf(kept.provider, kept.folder)) await endKeptNow(kept.region);
+  if (deps.turnedOff && off) {
     deps.onComputerNote?.(computerStillOffWords(deps.turnedOff));
     await endKeptNow();
     return { computer: undefined, off: true, release: noop };
   }
-  const setting = await settingOf(launch, store);
   // The run row is authoritative even when all tenants share the same inline agent. Never send its raw workspace
   // name to a vendor. The claim's existing unique identity still controls recovery and release on every adapter.
   const owner = deps.noFolder && store.runs ? await store.runs.workspace(launch.runId) : null;
@@ -4046,11 +4069,9 @@ export async function computerForClaim(
   }
   // A computer every tool of which is set to deny (tool-gate.ts computerDenied) serves the run nothing: none is started,
   // nothing is rented or checked, and the run goes on without it, its timeline saying why.
-  const denied = setting && (await deniedKind(launch, setting, store, runShellOf(setting, deps.mode, kinds, deps.noExec)));
-  if (denied) {
-    if (recorded) throw unavailable(packedOff);
+  if (off) {
     deps.onSandbox?.(denial("computer_denied"));
-    deps.onComputerNote?.(computerDeniedWords(denied));
+    deps.onComputerNote?.(computerDeniedWords(off));
     await endKeptNow();
     return { computer: undefined, off: true, release: noop };
   }

@@ -29,7 +29,7 @@ import { cancel } from "../dist/runs-over-store.js";
 import { folderSyncFailedOf } from "../dist/run-view.js";
 import { lostOf } from "../dist/workspace/synced-folder.js";
 import { lostNote, registerComputerRelease } from "../dist/runner/final-sync.js";
-import { claimComputer } from "../dist/workspace/computer-deps.js";
+import { claimComputer, computerSpecOf } from "../dist/workspace/computer-deps.js";
 import { copiedPlaces } from "../dist/workspace/run-places.js";
 import { archilMount } from "../dist/workspace/archil-claim.js";
 import { archilWorkspace, localWorkspace, resolveComputer, runKey } from "../dist/workspace/index.js";
@@ -152,8 +152,8 @@ async function world(t, harness = "pi", switched = true, target) {
   await putSealedKey(store, sealKey, "DAYTONA_API_KEY", "test-computer");
   await store.settings.put(agentDiskKey(agentId), { diskId: disk.id });
   if (switched) await store.settings.put(serverFilesKey(disk.id), { switched, owned: true });
-  const create = runId => store.runs.create({ id: runId, agentId, revisionId: "rev-1" },
-    { body: { place, harness, title: "", input: {}, packed_folder: true, command_seconds: 90, one_file_system: "agent" } });
+  const create = (runId, network = {}) => store.runs.create({ id: runId, agentId, revisionId: "rev-1" },
+    { body: { place, harness, title: "", input: {}, packed_folder: true, command_seconds: 90, one_file_system: "agent", ...network } });
   await create(id);
   const packs = () => [...disk.files.keys()].filter(k => k.endsWith(".tar"));
   const view = (runId = id) => serverRunWorkspace(store, runId, { data: "", makeDisk: () => disk, env, sealKey });
@@ -527,6 +527,57 @@ for (const change of ["noPackDisk", "noComputer", "turnedOff", "denied"]) test("
     ? /This run's computer is turned off\. Its files are kept, but the run can't go on without it\./
     : /The run's packed folder could not be read or verified. The run cannot continue./);
   assert.equal(w.how.launches, 1);
+});
+
+for (const offline of [true, false]) test(offline
+  ? "a packed run with no network restores files on its offline computer despite tool denials"
+  : "a packed run without egress refuses to drop its computer and keeps its pack after tool denials", async t => {
+  for (const earlier of [true, false]) {
+    const w = await world(t), { store, disk, sealKey, redact } = w;
+    const runId = "packed";
+    await w.create(runId, { box_allow: ["allowed.example"], ...(offline ? { egress: "none" } : {}) });
+    const networks = [];
+    const start = async (resume) => {
+      const claim = await store.claim(runId, "runner", { leaseMs: 60000 });
+      const machine = box(t, claim.epoch, w.how);
+      const { provider } = vendor(machine.plant.at(root), {}, true);
+      const create = provider.create.bind(provider), connect = provider.connect.bind(provider);
+      provider.create = spec => { networks.push(spec.network); return create(spec); };
+      provider.connect = async ref => {
+        const answer = await connect(ref);
+        if (answer.ok) answer.value.client = machine.client;
+        return answer;
+      };
+      const got = await claimComputer({ runId, epoch: claim.epoch, claim, agentId, revisionId: "rev-1",
+        computer: { kind: "sandbox", provider: place.box } }, store, {
+        mode: 2, kinds: KINDS, sealKey, providers: { daytona: () => provider }, redact, packDisk: disk, log: line => w.how.log.push(line),
+        spec: computerSpecOf({}), ownPrograms: () => false, ...(resume && earlier ? { turnedOff: "sandbox" } : {}),
+        workspace: archilWorkspace(disk, runKey(agentId, runId), { serverFiles: true }), check: { readBackOf, epoch: claim.epoch },
+      });
+      return { got, machine, claim };
+    };
+    const first = await start(false);
+    first.machine.plant.file(root + "/saved", "before");
+    assert.equal((await first.got.finalSync.sync({ last: true })).ok, true);
+    await first.got.release();
+    await store.release(first.claim);
+    assert.equal(w.packs().length, 1);
+    const pack = w.packs()[0], bytes = Buffer.from(disk.files.get(pack));
+    if (!earlier) store.agents.revision = async () => ({ kind: "agentic", body: { tools: ["bash"], toolSettings: { bash: { permission: "deny" } } } });
+    if (offline) {
+      const next = await start(true);
+      assert.deepEqual(networks, ["none", "none"]);
+      assert.equal(readFileSync(next.machine.plant.at(root + "/saved"), "utf8"), "before");
+      await next.got.release();
+      await store.release(next.claim);
+    } else {
+      await assert.rejects(start(true), /This run's computer is turned off\. Its files are kept, but the run can't go on without it\./);
+      assert.equal(networks.length, 1);
+      assert.deepEqual(w.packs(), [pack]);
+      assert.deepEqual(Buffer.from(disk.files.get(pack)), bytes);
+      assert.equal(text(await (await w.view(runId)).read("saved")), "before");
+    }
+  }
 });
 
 test("the served file list schema accepts the last pack during a running turn", async t => {

@@ -8624,7 +8624,7 @@ class Run(_RunRequired, total=False):
     model_payer: RunModelPayer
     plan_limit: RunPlanLimit
     github: Literal["operator"]
-    egress: Literal["open"]
+    egress: Literal["none", "open"]
     cap_pricing: Literal["expected"]
     on_model_key_spent: Literal["wait"]
     raises: Literal["never"]
@@ -11217,7 +11217,7 @@ class RunCreateInline(_RunCreateInlineRequired, total=False):
     limits: RunCreateInlineLimits
     subagents: RunCreateInlineSubagents
     github: Literal["operator"]
-    egress: Literal["open"]
+    egress: Literal["none", "open"]
     computer: RunCreateInlineComputer
     command_seconds: int
     files_from_run: str
@@ -12070,7 +12070,7 @@ class RunCreate(_RunCreateRequired, total=False):
     limits: RunCreateLimits
     subagents: RunCreateSubagents
     github: Literal["operator"]
-    egress: Literal["open"]
+    egress: Literal["none", "open"]
     computer: RunCreateComputer
     command_seconds: int
     files_from_run: str
@@ -12951,6 +12951,7 @@ class Features(_FeaturesRequired, total=False):
     model_login_store: bool
     operator_system: bool
     egress_open: bool
+    egress_none: bool
     command_seconds: bool
     files_from_run: bool
     existing_computer: bool

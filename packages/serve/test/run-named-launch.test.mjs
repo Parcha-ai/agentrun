@@ -6,6 +6,7 @@ import { existsSync } from "node:fs";
 import { rm } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
+import { launchBody } from "../dist/run-launch.js";
 import { openRunLaunch, openStore } from "../dist/store/index.js";
 import { unsealColumn } from "../dist/store/seal.js";
 import { agent, call, serve, withEnv } from "./support.mjs";
@@ -161,9 +162,12 @@ test("named start joins an existing pane without inserting the caller's input", 
   withEnv(t, { AGENTRUN_EXPERIMENTAL_CODEX_TUI: "1" });
   const server = await start();
   const revisionId = (await server.store.agents.get("calc")).currentRevision;
-  await server.store.runs.create({ id: runId, agentId: "calc", revisionId, pane: true }, { body: { pane: "codex" } });
-  const answer = await post(server, { input: { content: "A different input." }, pane: "codex", max_cost_usd: 0.125 }, 200, "997563c5cf0ef9dfa6a8ccfce9d9beb1a22ac3e1cf1cc07799ee250c84b2f0e9");
+  await server.store.runs.create({ id: runId, agentId: "calc", revisionId, pane: true }, { body: launchBody({ input: {}, title: "Codex session", place: { mode: "runner" }, pane: "codex" }) });
+  const answer = await post(server, { input: { content: "A different input." }, pane: "codex", max_cost_usd: 0.125 }, 200, "448bc27ad728ae1bc05010cdf1b3a95a147e0e696e716a95f0ca0f984d307ad7");
   assert.equal(answer.existing, true);
+  assert.equal(answer.pane, "codex");
+  assert.equal(answer.title, "Codex session");
+  assert.deepEqual(answer.input, {}, "the live pane keeps its own input");
   assert.equal(answer.run_id, runId);
   // The test seeded the pane on a separate handle. The server inserts nothing.
   assert.equal(writes.length, 0);

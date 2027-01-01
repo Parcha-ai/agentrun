@@ -455,6 +455,16 @@ test("a lead starts a worker, is told of its end and its message by id alone, an
   assert.equal(typeof listed.cost_usd, "number");
 });
 
+// A worker's computer is its own agent's, on the server's list: a lead with no network (egress "none", run-egress.ts)
+// starts none, so nothing it was handed reaches one with network.
+test("a lead whose computer has no network starts no worker", { timeout: 240_000 }, async (t) => {
+  const one = await teamed(t);
+  const lead = await one.start("lead", "Hello.", { egress: "none" });
+  await one.is(lead);
+  assert.equal(await one.call({ action: "start", agent_id: "w1", name: "a", content: "x" }, { run: lead }), "team: your run's computer has no network and a worker's would, so it starts none.");
+  assert.deepEqual(await one.workers(lead), []);
+});
+
 test("a read of a worker says its state in list's words: at work, ended, stopped by its lead; a file's part says none", { timeout: 240_000 }, async (t) => {
   const one = await teamed(t);
   const done = await one.worker("done", calls([["write", { path: "out/notes.txt", content: "notes" }]]), { agentId: "w3" });

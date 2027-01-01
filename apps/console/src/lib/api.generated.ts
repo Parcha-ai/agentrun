@@ -919,6 +919,7 @@ export interface components {
     model_login_store?: boolean;
     operator_system?: boolean;
     egress_open?: boolean;
+    egress_none?: boolean;
     command_seconds?: boolean;
     files_from_run?: boolean;
     existing_computer?: boolean;
@@ -1429,7 +1430,7 @@ export interface components {
       resets_at?: string;
     };
     github?: "operator";
-    egress?: "open";
+    egress?: "none" | "open";
     cap_pricing?: "expected";
     on_model_key_spent?: "wait";
     raises?: "never";
@@ -1859,7 +1860,7 @@ export interface components {
       max_threads?: number;
     };
     github?: "operator";
-    egress?: "open";
+    egress?: "none" | "open";
     computer?: {
       kind: "sandbox";
       provider: "archil";
@@ -1977,7 +1978,7 @@ export interface components {
       max_threads?: number;
     };
     github?: "operator";
-    egress?: "open";
+    egress?: "none" | "open";
     computer?: {
       kind: "sandbox";
       provider: "archil";

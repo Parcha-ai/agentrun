@@ -75,7 +75,7 @@ import type { McpPin } from "../mcp-gateway.js";
 import { pinAnnotations, type Recorded, recordedCalls, type ReplayCalls, replayCalls, type Skipped, SKIPPED_WRITE, toolClassOf, toolWord, unmarkedWords } from "../learn/replay-calls.js";
 import { listed } from "../learning-words.js";
 import { isObject, type Json } from "../validate.js";
-import { egressUnread } from "../run-egress.js";
+import { egressUnread, RUN_EGRESS_NONE } from "../run-egress.js";
 import { holdsPlace } from "../given-place.js";
 import { agentRun, deniedInLaunch, lastOwnRuns, newCompileAttempt, sinceReset, STOP_RESTARTS, stoppedRecord, stopsOf } from "../learn/compile.js";
 import { answerAt, answerValue, type CheckBar, type CheckDisagreement, type CheckKnown, type CheckRecord, type CheckTurns, checkShares, CHECK_TEXT_MAX, championOf, compareAnswers, type Compared, comparedGrade, comparedOf, correctionCounts, gradesOf, knownAnswerText, type PromotionRecord, promotionOf, promotionStartOf, promotionsOf, recordPromotion, servedLastOf, type ReplayLaunch, type ReplayOutcomes, type ReplayScore, replayingOf, sameAnswer, type SkippedTool, skippedToolsOf, valueAtPath } from "../learn/promote.js";
@@ -1488,14 +1488,14 @@ function replayLaunchOf(deps: PromotionDeps, keyed?: { readonly capUsd: number |
     ...(launch.documents !== undefined ? { documents: launch.documents } : {}),
     ...(launch.boxAllow !== undefined ? { boxAllow: launch.boxAllow } : {}),
     ...(launch.boxAllowSet ? { boxAllowSet: true as const } : {}),
-    // The claimed run's egress, which only a server token's start set (run-egress.ts); a person's ask makes a launch with none.
+    // The claimed run's egress, as its start set it (run-egress.ts); a person's ask makes a launch with none.
     ...(launch.egress ? { egress: launch.egress } : {}),
     ...(launch.unreadEgress !== undefined ? { unreadEgress: launch.unreadEgress } : {}),
     ...(launch.learning ? { learning: launch.learning } : {}),
     ...(launch.archilDisk ? { archilDisk: launch.archilDisk } : {}),
   };
   // Who started it, so a relaunch knows (startReplay): a claim's check the server's, a person's ask (askReplay, which
-  // claims no run) the owner's, whose replays take no open egress.
+  // claims no run) the owner's, whose replays take no open egress (egress "none" they keep).
   return { revision: deps.revisionId, body: launchBody(base), ...((deps.sealKey || held()) && deps.runId ? { handed_from: deps.runId } : {}), ...(keyed ? { keyed: true as const } : {}), initiator: deps.runId === undefined ? "owner" : "server" };
 }
 
@@ -1566,14 +1566,17 @@ async function startReplay(deps: PromotionDeps, workflow: LearnedWorkflow, diges
   // Its network is the replayed run's own, never the shared launch's (the claimed run's, read later): its list as its start
   // stamped it (box_allow, with whether the operator set it) and its egress, so a run that was open under none replays open
   // under none, and a listed run's input on its list. A launch from before box_allow was stamped keeps the shared list.
-  // Open egress is a server token's grant alone (run-egress.ts), so only a replay the server started (`launch.initiator`
-  // "server", a claim's check) carries it. One its owner asked for (askReplay) runs without it, on the run's list: the
-  // owner's session could not have asked for it. So does one reserved before replays named who started them (no
-  // `initiator`): whose it was is unknown, and it fails closed. One this server does not read is
+  // No network (egress "none") only narrows, so every replay of a run that had it has it, whoever asked, and so does a
+  // replay a claim of such a run makes of another. Open egress is a server token's grant alone (run-egress.ts), so only a
+  // replay the server started (`launch.initiator` "server", a claim's check) carries it. One its owner asked for
+  // (askReplay) runs without it, on the run's list: the owner's session could not have asked for it. So does one reserved before
+  // replays named who started them (no `initiator`): whose it was is unknown, and it fails closed. One this server does not read is
   // carried as it was kept (run-launch.ts unreadEgress), whoever asked, so the replay's claim refuses it.
   const { egress: _claimed, unreadEgress: _claimedUnread, boxAllow: claimedList, boxAllowSet: claimedSet, existingComputer: _theirs, filesFromRun: _files, ...shared } = base;
   const list = from.boxAllow !== undefined ? { boxAllow: from.boxAllow, ...(from.boxAllowSet ? { boxAllowSet: true as const } : {}) } : { ...(claimedList !== undefined ? { boxAllow: claimedList } : {}), ...(claimedSet ? { boxAllowSet: true as const } : {}) };
-  const network = { ...list, ...(from.egress && launch.initiator === "server" ? { egress: from.egress } : {}), ...(from.unreadEgress !== undefined ? { unreadEgress: from.unreadEgress } : {}) };
+  const offline = from.egress === RUN_EGRESS_NONE || base.egress === RUN_EGRESS_NONE;
+  const egress: RunLaunch["egress"] = offline ? RUN_EGRESS_NONE : launch.initiator === "server" ? from.egress : undefined;
+  const network = { ...list, ...(egress ? { egress } : {}), ...(from.unreadEgress !== undefined ? { unreadEgress: from.unreadEgress } : {}) };
   const replay: RunLaunch = { ...shared, ...network, input: from.input, title: `Replay of ${workflow.name}: ${from.title}`.slice(0, 200), replay: { of, workflow: workflow.name, digest, ...paidBy, deadlineAt: at + LEARNING_CHILD_MS } };
   const sealed = await handedTo(deps, launch, id);
   // The reserving claim's run names it as its learning work before it exists (learning-work.ts), so no replay runs that
