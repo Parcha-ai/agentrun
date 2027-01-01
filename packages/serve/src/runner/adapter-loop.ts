@@ -2781,9 +2781,9 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
             await spec.recoverDirectCuts?.(steps, paid);
           }
         }
-        // A tool host's beforeResume: the Harness is open and nothing in it has resumed (pi schedules a task only once a
-        // submit, a wait or the session's open asks for progress, all below).
+        // Finish recovery before any task runs, then let this claim's tasks run.
         for (const settle of spec.lifecycle?.beforeResume ?? []) await settle(harness);
+        if (spec.record === "loop") harness.resume();
         const hooks = spec.hooks ?? quiet;
         const writer = await sessions.open(spec.session.key);
         // Every paid request of the run is asked of its one cap (theCap: one rule, one admission queue, the run's totals
