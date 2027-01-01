@@ -6,6 +6,7 @@
 import type { ComputerClient, HelloResult, PortOpen, Result } from "@parcha/agentrun-computer";
 import { type ComputerCallRecord, callRecordOf, unrecorded } from "../computer-calls.js";
 import { type ComputerAnswer, type ComputerCall, PORT_OPEN, CHANNEL_METHODS } from "../computer-channel.js";
+import { sizedCall } from "../computer-exec.js";
 import type { ComputerHold, HeldComputer } from "../workspace/computer-hold.js";
 import { within } from "../workspace/computer-reconnect.js";
 import type { OwnersOptions } from "../workspace/open-commands.js";
@@ -93,7 +94,9 @@ const cutAnswer = (signal: AbortSignal, ended: AbortSignal | undefined): Compute
  * run's end, cuts it too, answering `aborted`. A call whose client failed answers `gone`. A phone's call that its
  * connection cut, or that came while it is made again, answers `timeout` in the same words: `gone` is for a phone that
  * is lost, which a caller may then let go. The call is no tool call's, so it is recorded on none, and it is the owner's
- * (OwnersOptions): a program it starts outlives this runner's stop in a computer that is kept.
+ * (OwnersOptions): a program it starts outlives this runner's stop in a computer that is kept. On a computer whose hello
+ * names a display, an exec.run or a process.start gets it as DISPLAY under the call's own env, so what it starts opens
+ * on that screen.
  */
 export async function runChannelCall(computer: LoopComputer, call: ComputerCall, timed: AbortSignal, now: () => number = Date.now, ended?: AbortSignal): Promise<ChannelAnswer> {
   const signal = ended ? AbortSignal.any([timed, ended]) : timed;
@@ -102,9 +105,11 @@ export async function runChannelCall(computer: LoopComputer, call: ComputerCall,
   let answer: ComputerAnswer;
   const asOwner: OwnersOptions = { signal, owners: true };
   let leave: (() => void) | undefined;
+  const display = computer.hello?.display;
+  const sent = display ? (sizedCall(call, { DISPLAY: display }) as ComputerCall) : call;
   try {
     leave = computer.hold ? await computer.hold.enter(signal) : undefined;
-    answer = call.method === PORT_OPEN ? await portAnswer(computer, call.params.port, signal) : ((await unrecorded(() => computer.client.call(call.method as never, call.params as never, asOwner))) as ComputerAnswer);
+    answer = call.method === PORT_OPEN ? await portAnswer(computer, call.params.port, signal) : ((await unrecorded(() => computer.client.call(sent.method as never, sent.params as never, asOwner))) as ComputerAnswer);
     // A client answers its signal's abort with an error answer of its own (the daemon client's), never a throw: the same
     // `timeout` as a wait the signal cut.
     if (!answer.ok && signal.aborted) answer = cutAnswer(signal, ended) ?? { ok: false, error: { code: "timeout", message: `the call did not end in time: ${words(signal.reason)}` } };

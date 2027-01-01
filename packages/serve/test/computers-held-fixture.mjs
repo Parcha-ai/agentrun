@@ -49,8 +49,9 @@ export function tableNow() {
 
 /** The runner's claim-time computer: a capacity refusal for each provider in `full` (nothing made), else a fake desktop
  *  over a scratch folder, counted, its release seen. `opened` counts the computers made, by provider. `port`, when
- *  given, is the claim's port (ClaimComputer.port: its provider's tunnel), as a provider's computer has it. */
-export function claimSeam(root, { full = [], port, hold } = {}) {
+ *  given, is the claim's port (ClaimComputer.port: its provider's tunnel), as a provider's computer has it. `hello` is each
+ *  computer's. */
+export function claimSeam(root, { full = [], port, hold, hello = DESKTOP_HELLO } = {}) {
   const seam = { opened: {}, released: [], boxes: [], holds: [] };
   seam.computerForClaim = async (launch, store) => {
     const revision = await store.agents.revision(launch.revisionId);
@@ -62,15 +63,16 @@ export function claimSeam(root, { full = [], port, hold } = {}) {
     // `hold`: makes each desktop or phone a hold the test drives as the person (seam.holds, in claim order).
     const held = hold && (setting.kind === "desktop" || setting.kind === "phone") ? { kind: setting.kind, hold: hold() } : undefined;
     if (held) seam.holds.push(held.hold);
-    return { computer: { kind: setting.kind, computer: box, hello: DESKTOP_HELLO }, ...(held ? { held } : {}), ...(port ? { port } : {}), release: async () => void seam.released.push(launch.runId) };
+    return { computer: { kind: setting.kind, computer: box, hello }, ...(held ? { held } : {}), ...(port ? { port } : {}), release: async () => void seam.released.push(launch.runId) };
   };
   return seam;
 }
 
-/** A --faux server ranking by `table`, its claims through `seam` (a fresh claimSeam by default). */
-export async function heldServer(t, { seam, table = tableNow() } = {}) {
+/** A --faux server ranking by `table`, its claims through `seam` (a fresh claimSeam by default). `childRuns`: each run
+ *  a process of its own (support.mjs serve). */
+export async function heldServer(t, { seam, table = tableNow(), childRuns } = {}) {
   const claims = seam ?? claimSeam(await scratch(t));
-  const server = await serve(t, { mcpRouteTable: table, computerForClaim: claims.computerForClaim });
+  const server = await serve(t, { mcpRouteTable: table, computerForClaim: claims.computerForClaim, childRuns });
   return { server, seam: claims };
 }
 
