@@ -215,12 +215,11 @@ async function answering(t, options) {
     /** What the run's page has, past the first answer. */
     page: async () => (await texts()).slice(2),
     /** A message that asks for `word`; `more`: its row's own fields, where no person sent it. One a turn takes is with the
-     *  program when this returns; a wake waits for the turn's end. */
+     *  program, in its saved queue, when this returns; a wake waits for the turn's end. */
     async behind(word, more) {
-      const handed = async () => (await all()).filter((one) => one.kind === "kernel.submission" && one.data.text.includes(`the word ${word}`)).length > 0;
       if (more) await at.store.command(at.id, { kind: "steer", body: { text: `Say the word ${word}.`, message_id: `message:${word}`, ...more } });
       else await at.say(`Say the word ${word}.`, KEY_ONE);
-      if (more !== WAKE) await until(handed, 60_000, `"${word}" handed over`);
+      if (more !== WAKE) await at.saved(`the word ${word}`);
     },
     /** The answer to "crane" is out and saved, and the model has the `count` messages behind it, which the run's record says. */
     async second(count = 1) {
