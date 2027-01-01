@@ -519,10 +519,12 @@ export function standsOnPerson(approvals: ReadonlyMap<string, { readonly resolve
 
 
 /** Read the row anew for each cut. A store deadline must reach the caller, not look like a missing sign-in. */
-async function viewCut(store: Store, runId: string, deps: ViewDeps) {
+async function viewCut(store: Store, runId: string, deps: ViewDeps, seen?: (launch: RunLaunch | undefined) => void) {
   const runRow = await store.runs.get(runId);
   if (!runRow) return "unreadable" as const;
-  return runCutValues(deps, store, runId, { runRow, launch: await launchOf(store, runId) });
+  const launch = await launchOf(store, runId);
+  seen?.(launch);
+  return runCutValues(deps, store, runId, { runRow, launch });
 }
 
 /** Reads the run from the store and builds the RunView the view functions read. Every read of the run (its row, launch,
@@ -1980,11 +1982,11 @@ export async function timelineOverStore(store: Store, runId: string, deps: ViewD
  *  run with no such mark, or no such run, is not withheld. Reads anew on each call: a run withheld while its key was missing
  *  is shown once it opens, as the view is. A cut not read in time throws CutNotReadYet (503, retryable), as the run's
  *  other reads answer it, never read as withheld here: a guard that said withheld would refuse it as a sign-in's 403. */
-export async function withheldOverStore(store: Store, runId: string, deps: ViewDeps): Promise<boolean> {
+export async function withheldOverStore(store: Store, runId: string, deps: ViewDeps, seen?: (launch: RunLaunch | undefined) => void): Promise<boolean> {
   if (!(await store.runs.get(runId))) return false;
   // The view's unshown bit depends only on the cut. Keep its stability check and propagate CutNotReadYet
   // without building the timeline, spend and turns. Imported runs still need their journal for person text.
-  return underCut(() => viewCut(store, runId, deps), async (cut) => cut === "unreadable");
+  return underCut(() => viewCut(store, runId, deps, seen), async (cut) => cut === "unreadable");
 }
 
 /** Re-export so a caller need not reach into run-view for the type. */

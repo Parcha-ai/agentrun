@@ -2217,6 +2217,7 @@ export async function prepareLaunch(deps: StartDeps, entry: AgentEntry, body: Js
     // route's check), and a trigger's run only when the launch hook's host sent it on the firing's start.
     ...(runEgressOf(body.egress) ? { egress: RUN_EGRESS_OPEN } : {}),
     ...(existing ? { existingComputer: existing } : {}),
+    ...(typeof body.command_seconds === "number" ? { commandSeconds: body.command_seconds } : {}),
     ...(filesFromRun ? { filesFromRun } : {}),
     ...(fileIds.length ? { files: fileIds } : {}),
     ...(learning ? { learning } : {}),

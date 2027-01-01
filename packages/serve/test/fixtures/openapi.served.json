@@ -389,6 +389,7 @@
         "RunCreate.github",
         "RunCreate.egress",
         "RunCreate.computer",
+        "RunCreate.command_seconds",
         "RunCreate.files_from_run",
         "RunCreate.model_access",
         "RunCreate.cap_pricing",
@@ -450,6 +451,8 @@
         "Run.on_model_key_spent",
         "Run.raises",
         "Run.idle_paused",
+        "Run.files_writing",
+        "Run.command_running",
         "Run.takes_wakes",
         "Run.wake",
         "Run.wake_missed",
@@ -649,6 +652,7 @@
         "Features.model_login_store",
         "Features.operator_system",
         "Features.egress_open",
+        "Features.command_seconds",
         "Features.files_from_run",
         "Features.existing_computer",
         "Features.run_files_incomplete",
@@ -69421,6 +69425,11 @@
             "description": "Whether POST /agents/{agent_id}/runs and POST /runs take `egress: \"open\"` from a server token (RunCreate `egress`) and it opens anything here: true only where this server's list (AGENTRUN_BOX_ALLOW) is not `none` and a computer provider set up here, with no run refused it (`runs_refused`), makes an open network through its egress proxy for a computer the list would not leave open already: a sandbox under any list, a desktop or Local Chrome only under a list the operator set. Where it is false a start that sends it is still taken, and its computer keeps the list or no network. A runner from before it ignores the field and holds the run to the list, which reaches less. Earlier servers omit this feature and refuse the field (422).",
             "x-agentrun-serve": "runegress/1"
           },
+          "command_seconds": {
+            "type": "boolean",
+            "description": "Whether every runner knows command_seconds.",
+            "x-agentrun-serve": "commandseconds/1"
+          },
           "files_from_run": {
             "type": "boolean",
             "description": "Whether POST /agents/{agent_id}/runs and POST /runs take `files_from_run` (RunCreate `files_from_run`: an earlier run's whole folder to start with) from a server token: true while every runner seen in the last 30 seconds runs release 0.1.0-beta.1700 or later. Earlier servers omit this feature and refuse the field (422).",
@@ -73669,8 +73678,15 @@
                 "description": "The folder on the sandbox's own disk that the agent works in: absolute, there already, and writable by the user the agent's commands run as (2510)."
               }
             },
-            "description": "A sandbox that exists already, for this run to work on in place of one this server makes. Whoever made it keeps it, pays for it, and starts, pauses and deletes it; this server does none of those. The agent's shell and file tools work in `folder` on its own disk, and the run's own files are in `/tmp/agentrun-<run id>` there. Kept for the run: every turn works there, and no other run has the sandbox until this one ends.\n\nOnly a server token that the operator lists in AGENTRUN_EXISTING_COMPUTER_TOKENS may send it: any other credential is 403 `forbidden` with `details.reason` `listed_token_only`. After the start, only a server token drives the run (messages, resume, a raise of its cap), listed or not. It needs a launch hook, whose host is asked for a sandbox that does not run (`computer_needed`); without one it is 422 `not_allowed`. So is what such a run can't have, on the field that asks for it: a workflow, a harness other than `pi`, an agent whose own computer is a desktop, a phone, a browser or an embedded one, a tool that works on files this server holds (`browser`, `codemode` and others), `repo`, `github`, `egress`, `learning`, `hold`, `pane` and `onepassword_token`. A run made by a trigger, `message_run` included, never has one.\n\nThe sandbox is not opened at the start. A run whose turn can't have it, because it is held by another run, its network is not closed or it did not come back in time, fails with `computer_unavailable`, and a message goes on from there. Check `capabilities.features.existing_computer` before sending it.",
+            "description": "A sandbox that exists already, for this run to work on in place of one this server makes. It cannot be used with command_seconds. Whoever made it keeps it, pays for it, and starts, pauses and deletes it; this server does none of those. The agent's shell and file tools work in `folder` on its own disk, and the run's own files are in `/tmp/agentrun-<run id>` there. Kept for the run: every turn works there, and no other run has the sandbox until this one ends.\n\nOnly a server token that the operator lists in AGENTRUN_EXISTING_COMPUTER_TOKENS may send it: any other credential is 403 `forbidden` with `details.reason` `listed_token_only`. After the start, only a server token drives the run (messages, resume, a raise of its cap), listed or not. It needs a launch hook, whose host is asked for a sandbox that does not run (`computer_needed`); without one it is 422 `not_allowed`. So is what such a run can't have, on the field that asks for it: a workflow, a harness other than `pi`, an agent whose own computer is a desktop, a phone, a browser or an embedded one, a tool that works on files this server holds (`browser`, `codemode` and others), `repo`, `github`, `egress`, `learning`, `hold`, `pane` and `onepassword_token`. A run made by a trigger, `message_run` included, never has one.\n\nThe sandbox is not opened at the start. A run whose turn can't have it, because it is held by another run, its network is not closed or it did not come back in time, fails with `computer_unavailable`, and a message goes on from there. Check `capabilities.features.existing_computer` before sending it.",
             "x-agentrun-serve": "existingcomputer/1"
+          },
+          "command_seconds": {
+            "type": "integer",
+            "minimum": 60,
+            "maximum": 3600,
+            "description": "Seconds a bash_background command may run after its turn completes. This cannot be used with computer.existing or a model sign-in supplied by the host. A start with both command_seconds and pane returns 400 before creating or joining a pane. Its end wakes the run under the same rules as a wake. A command that may outlive its turn starts without the run's own sign-ins. Only a server token can set this. An earlier runner makes the start unavailable.",
+            "x-agentrun-serve": "commandseconds/1"
           },
           "files_from_run": {
             "type": "string",
@@ -76017,6 +76033,29 @@
             ],
             "description": "`true` while the run is paused with nothing to do: no runner holds it (`claim` null), it reads `working`/`idle`, and a message wakes it (`expect_mode` `steer` is taken). Absent otherwise. A host that ends a run no runner holds must read `idle_paused` first.",
             "x-agentrun-serve": "idlepause/1"
+          },
+          "files_writing": {
+            "type": "boolean",
+            "enum": [
+              true
+            ],
+            "description": "The computer can still write files or its final save is in progress.",
+            "x-agentrun-serve": "commandseconds/1"
+          },
+          "command_running": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "until"
+            ],
+            "properties": {
+              "until": {
+                "type": "string",
+                "format": "date-time"
+              }
+            },
+            "description": "While a background command continues after the turn, its deadline. It can end sooner.",
+            "x-agentrun-serve": "commandseconds/1"
           },
           "takes_wakes": {
             "type": "boolean",
@@ -82369,7 +82408,7 @@
           "complete": {
             "type": "boolean",
             "description": "False while the backend still syncs the run's files.",
-            "x-agentrun-serve-note": "With `note`, the list shows the last folder pack and `complete` is false until the running turn rests. Read the list again after that. Also false when the last save did not land (`folder_sync_failed`). In that case the list shows what reached storage. Without `note`, don't wait for more files unless a later turn takes the same computer back."
+            "x-agentrun-serve-note": "With `note`, the list shows the last folder pack and `complete` is false until the running turn rests. Read the list again after that. Also false when the last save did not land (`folder_sync_failed`). In that case the list shows what reached storage. While the run has `files_writing`, a command can still write files: read the list again once it is gone. Without `note` and `files_writing`, don't wait for more files unless a later turn takes the same computer back."
           },
           "truncated": {
             "type": "boolean",
@@ -83497,8 +83536,15 @@
                 "description": "The folder on the sandbox's own disk that the agent works in: absolute, there already, and writable by the user the agent's commands run as (2510)."
               }
             },
-            "description": "A sandbox that exists already, for this run to work on in place of one this server makes. Whoever made it keeps it, pays for it, and starts, pauses and deletes it; this server does none of those. The agent's shell and file tools work in `folder` on its own disk, and the run's own files are in `/tmp/agentrun-<run id>` there. Kept for the run: every turn works there, and no other run has the sandbox until this one ends.\n\nOnly a server token that the operator lists in AGENTRUN_EXISTING_COMPUTER_TOKENS may send it: any other credential is 403 `forbidden` with `details.reason` `listed_token_only`. After the start, only a server token drives the run (messages, resume, a raise of its cap), listed or not. It needs a launch hook, whose host is asked for a sandbox that does not run (`computer_needed`); without one it is 422 `not_allowed`. So is what such a run can't have, on the field that asks for it: a workflow, a harness other than `pi`, an agent whose own computer is a desktop, a phone, a browser or an embedded one, a tool that works on files this server holds (`browser`, `codemode` and others), `repo`, `github`, `egress`, `learning`, `hold`, `pane` and `onepassword_token`. A run made by a trigger, `message_run` included, never has one.\n\nThe sandbox is not opened at the start. A run whose turn can't have it, because it is held by another run, its network is not closed or it did not come back in time, fails with `computer_unavailable`, and a message goes on from there. Check `capabilities.features.existing_computer` before sending it.",
+            "description": "A sandbox that exists already, for this run to work on in place of one this server makes. It cannot be used with command_seconds. Whoever made it keeps it, pays for it, and starts, pauses and deletes it; this server does none of those. The agent's shell and file tools work in `folder` on its own disk, and the run's own files are in `/tmp/agentrun-<run id>` there. Kept for the run: every turn works there, and no other run has the sandbox until this one ends.\n\nOnly a server token that the operator lists in AGENTRUN_EXISTING_COMPUTER_TOKENS may send it: any other credential is 403 `forbidden` with `details.reason` `listed_token_only`. After the start, only a server token drives the run (messages, resume, a raise of its cap), listed or not. It needs a launch hook, whose host is asked for a sandbox that does not run (`computer_needed`); without one it is 422 `not_allowed`. So is what such a run can't have, on the field that asks for it: a workflow, a harness other than `pi`, an agent whose own computer is a desktop, a phone, a browser or an embedded one, a tool that works on files this server holds (`browser`, `codemode` and others), `repo`, `github`, `egress`, `learning`, `hold`, `pane` and `onepassword_token`. A run made by a trigger, `message_run` included, never has one.\n\nThe sandbox is not opened at the start. A run whose turn can't have it, because it is held by another run, its network is not closed or it did not come back in time, fails with `computer_unavailable`, and a message goes on from there. Check `capabilities.features.existing_computer` before sending it.",
             "x-agentrun-serve": "existingcomputer/1"
+          },
+          "command_seconds": {
+            "type": "integer",
+            "minimum": 60,
+            "maximum": 3600,
+            "description": "Seconds a bash_background command may run after its turn completes. This cannot be used with computer.existing or a model sign-in supplied by the host. A start with both command_seconds and pane returns 400 before creating or joining a pane. Its end wakes the run under the same rules as a wake. A command that may outlive its turn starts without the run's own sign-ins. Only a server token can set this. An earlier runner makes the start unavailable.",
+            "x-agentrun-serve": "commandseconds/1"
           },
           "files_from_run": {
             "type": "string",
