@@ -77,7 +77,10 @@ function dial() {
       if (resumes === 1 && process.env.SEND) send({ id: "first", method: "turn/start", params: {} });
       if (log.some((event) => event.closed) || file !== process.env.LOG) setTimeout(done, 2_500);
     }
-    if (message.method === "item/tool/requestUserInput") asked = message.id;
+    if (message.method === "item/tool/requestUserInput") {
+      asked = message.id;
+      if (process.env.EMPTY_PICKER) send({ id: asked, result: { answers: {} } });
+    }
     if (message.method === "modelProvider/authRecoveryStarted" && message.params.threadId === "t1") {
       if (process.env.ANSWER && asked !== undefined) send({ id: asked, result: { answers: {} } });
       if (process.env.AT && message.params.message.startsWith(process.env.AT) && !log.some((event) => event.typed)) {
@@ -381,7 +384,7 @@ for (const [name, tells, line] of [
     assert.deepEqual(notices.filter((notice) => notice !== SAY_AWAY && notice !== SAY_BACK), [line]);
   });
 
-test("question after disconnect: askedWords and pendingOf use questionText for choices, so only the reminder is said", { timeout: 60_000 }, async (t) => {
+test("leaving the picker empty for a question already on screen gives just the reminder", { timeout: 60_000 }, async (t) => {
   const { askedWords, questionsOf } = await import("../../serve/dist/questions.js");
   const { pendingOf } = await import("../../serve/dist/run-view.js");
   const args = { questions: [{ question: "Which size?", options: [{ label: "Small" }, { label: "Large" }] }] };
@@ -390,7 +393,10 @@ test("question after disconnect: askedWords and pendingOf use questionText for c
   assert.match(pending.question, /Small.*Large/);
   const tells = [{ ...QUESTION_TOLD, params: { ...QUESTION_TOLD.params, item } }];
   const readAway = { ...ASKS, body: { ...ASKS.body, pending } };
-  const { notices } = await attach(t, "shown-choices", { tells, awayMs: AWAY_BRIEFLY_MS, readAway }, { STAY_MS: "4000" });
+  const { notices, got, seen } = await attach(t, "shown-choices", { tells, awayMs: AWAY_BRIEFLY_MS, readAway }, { STAY_MS: "4000", EMPTY_PICKER: "1" });
+  assert.equal(got.filter((message) => message.method === "item/tool/requestUserInput").length, 1);
+  assert.deepEqual(seen.answers, []);
+  assert.deepEqual(seen.posts, []);
   assert.deepEqual(notices.filter((notice) => notice !== SAY_AWAY && notice !== SAY_BACK), ["Your next message here is the answer."]);
 });
 
@@ -865,11 +871,12 @@ function terminal(options) {
   const gaps = codexGaps({ over: () => false, random: () => 0, ...options });
   const local = new PassThrough();
   const got = [];
-  const link = gaps.link(local, new PassThrough());
+  const remote = new PassThrough();
+  const link = gaps.link(local, remote);
   // The handshake's answer comes first, in a chunk of its own.
   local.once("data", () => local.on("data", wholeFrames({ pass: () => {}, close: () => {}, frame: ({ payload }) => got.push(JSON.parse(payload)) })));
-  const tui = (id, method, params) => {
-    const body = Buffer.from(JSON.stringify({ id, method, params }));
+  const tui = (id, method, params, result) => {
+    const body = Buffer.from(JSON.stringify({ id, method, params, result }));
     link.fromClient(Buffer.concat([Buffer.from([0x81, ...(body.length < 126 ? [0x80 | body.length] : [0x80 | 126, body.length >> 8, body.length & 0xff]), 0, 0, 0, 0]), body]));
   };
   const session = (message) => link.fromServer(serverFrame(1, Buffer.from(JSON.stringify(message))));
@@ -877,7 +884,7 @@ function terminal(options) {
   link.fromServer(Buffer.from("HTTP/1.1 101 Switching Protocols\r\n\r\n"));
   session({ id: "resume", result: { thread: { id: "t1" } } });
   const type = (id, text, { method = "turn/start", threadId = "t1" } = {}) => tui(id, method, { threadId, clientUserMessageId: `mine-${id}`, input: words(text), ...(method === "turn/steer" ? { expectedTurnId: "turn-1" } : {}) });
-  return { gaps, link, local, got, session, type, answer: (id) => got.find((message) => message.id === id), refuse: (id) => session({ id, error: RUN_OVER }) };
+  return { gaps, link, local, remote, got, session, tui, type, answer: (id) => got.find((message) => message.id === id), refuse: (id) => session({ id, error: RUN_OVER }) };
 }
 const settled = async (done) => {
   for (let n = 0; n < 400 && !done(); n++) await sleep(10);
@@ -887,6 +894,124 @@ const settled = async (done) => {
 const until = async (done, missing) => {
   for (const end = Date.now() + 20_000; !done(); await sleep(10)) assert.ok(Date.now() < end, `not within 20 s: ${missing}`);
 };
+
+const colour = { question: "Which colour?", options: [{ label: "Red", description: "Warm\ncolour" }, { label: "Blue" }] };
+const size = { header: "Size", question: "Which size?", options: [{ label: "Small" }, { label: "Extra  large" }] };
+const choiceWait = (questions, asked_at = ASKED_AT) => waitsFor({ ...ASKS.body, pending: { ...ASKS.body.pending, questions, asked_at } });
+const pickers = (got) => got.filter((message) => message.method === "item/tool/requestUserInput");
+
+async function atQuestion(t, { found = choiceWait([colour]), next = found, take = () => TOOK, lost } = {}) {
+  const { post, posts } = posting({ take }, lost);
+  let dials = 0;
+  const one = terminal({ post, dialSession: async () => (++dials === 1 ? found : next) });
+  t.after(() => one.link.gone());
+  one.link.dropped();
+  await until(() => dials, "the first dial");
+  const reply = (answers, id = pickers(one.got)[0].id) => one.tui(id, undefined, undefined, { answers });
+  return { ...one, posts, reply, again: () => until(() => dials >= 2, "the next dial") };
+}
+
+for (const [name, found, line = SAY_ASKS] of [
+  ["a question without options", choiceWait([{ question: "Why?" }])],
+  ["a mix of choices and free text", choiceWait([colour, { question: "Why?" }])],
+  ["a multiple selection", choiceWait([{ ...colour, multiSelect: true }])],
+  ["a label reserved for the picker's last row", choiceWait([{ ...colour, options: [{ label: "Red" }, { label: "None of the above" }] }])],
+  ["a server that sends only the question's words", waitsFor(ASKS.body)],
+  ["a finished run", waitsFor(DONE.body), SAY_DONE],
+]) test(`${name} gives the prompt for typing`, async (t) => {
+  const { got } = await atQuestion(t, { found });
+  assert.deepEqual(pickers(got), []);
+  assert.equal(got.at(-1).params.message, line);
+});
+
+test("successive reads of one question open one blocking picker with descriptions", async (t) => {
+  const { got, again } = await atQuestion(t);
+  await again();
+  assert.equal(pickers(got).length, 1);
+  const [{ id, params }] = pickers(got);
+  assert.ok(id && params.itemId && params.turnId);
+  assert.equal(params.threadId, "t1");
+  assert.equal(params.isBlocking, true);
+  assert.deepEqual(params.questions, [{
+    id: "0", header: "", question: "Which colour?", isOther: true, isSecret: false,
+    options: [{ label: "Red", description: "Warm colour" }, { label: "Blue", description: "" }],
+  }]);
+  assert.equal(got.some((message) => message.params?.message === SAY_ASKS), false);
+});
+
+for (const [name, answers, expected] of [
+  ["a pick", ["Red"], { picked: ["Red"] }],
+  ["a pick with a note", ["Blue", "user_note: sky"], { picked: ["Blue"], note: "sky" }],
+  ["words of your own", ["None of the above", "user_note: Green"], { text: "Green" }],
+]) test(`the picker posts ${name} to the run and keeps it off the session socket`, async (t) => {
+  const { got, remote, reply, posts, gaps } = await atQuestion(t);
+  assert.equal(pickers(got).length, 1);
+  const before = remote.readableLength;
+  reply({ 0: { answers } });
+  await gaps.left();
+  assert.equal(remote.readableLength, before);
+  assert.ok(posts[0].key);
+  assert.deepEqual(posts, [{ key: posts[0].key, question_asked_at: ASKED_AT, answers: [{ question: 0, ...expected }] }]);
+});
+
+test("leaving out the first question keeps the second question's place and original label", async (t) => {
+  const { got, reply, gaps, posts } = await atQuestion(t, { found: choiceWait([colour, size]) });
+  const second = pickers(got)[0].params.questions[1];
+  assert.deepEqual([second.id, second.header, second.options[1].label], ["1", "Size", "Extra large"]);
+  reply({ 0: { answers: [] }, 1: { answers: ["Extra large"] } });
+  await gaps.left();
+  assert.deepEqual(posts[0].answers, [{ question: 1, picked: ["Extra  large"] }]);
+});
+
+for (const how of ["Esc", "an empty list", "None of the above"]) test(`${how} leaves the question open for a typed answer`, async (t) => {
+  const { got, tui, answer, type, reply, posts, gaps } = await atQuestion(t);
+  assert.equal(pickers(got).length, 1);
+  if (how === "Esc") {
+    tui("esc", "turn/interrupt", { threadId: "t1", turnId: "" });
+    assert.deepEqual(answer("esc"), { id: "esc", result: {} });
+  } else reply({ 0: { answers: how === "an empty list" ? [] : [how] } });
+  assert.equal(got.at(-1).params.message, SAY_ASKS);
+  assert.deepEqual(posts, []);
+  type("words", "Green");
+  await gaps.left();
+  assert.deepEqual(posts, [{ key: posts[0].key, question_asked_at: ASKED_AT, content: "Green" }]);
+});
+
+for (const [name, next] of [
+  ["goes on", "up"], ["finishes", waitsFor(DONE.body)], ["pauses", "over"],
+  ["asks again", choiceWait([colour], "2026-12-24T05:01:00.000Z")],
+]) test(`when the run ${name} the picker closes first and a late answer goes nowhere`, async (t) => {
+  const { got, reply, posts, again } = await atQuestion(t, { next });
+  const [picker] = pickers(got);
+  assert.ok(picker);
+  await again();
+  assert.deepEqual(got[got.indexOf(picker) + 1], { method: "serverRequest/resolved", params: { threadId: "t1", requestId: picker.id } });
+  reply({ 0: { answers: ["Red"] } }, picker.id);
+  assert.deepEqual(posts, []);
+  if (name === "asks again") assert.notEqual(pickers(got)[1].id, picker.id);
+});
+
+test("a refused pick shows the reason and accepts a typed answer", async (t) => {
+  const take = ({ answers }) => answers ? { status: 422, body: { error: { message: "Choose again." } } } : TOOK;
+  const { got, reply, type, gaps, posts } = await atQuestion(t, { take });
+  reply({ 0: { answers: ["Red"] } });
+  await gaps.left();
+  assert.ok(got.some((message) => message.params?.message === "Not sent: Choose again."));
+  type("retry", "Blue");
+  await gaps.left();
+  assert.equal(posts[1].content, "Blue");
+});
+
+test("a pick with a lost reply goes again under the same key, one message at a time", async (t) => {
+  const { reply, type, answer, posts, gaps } = await atQuestion(t, { lost: (n) => n === 1 });
+  reply({ 0: { answers: ["Red"] } });
+  type("second", "Blue");
+  assert.equal(answer("second").error.message, NOT_SENT);
+  await gaps.left();
+  assert.equal(posts.length, 2);
+  assert.ok(posts[0].key);
+  assert.deepEqual(posts[1], posts[0]);
+});
 
 test("two terminals on a run that ended: only the one whose message was refused sends it", async () => {
   let up = false;
