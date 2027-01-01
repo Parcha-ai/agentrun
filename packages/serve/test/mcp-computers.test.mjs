@@ -425,6 +425,38 @@ function shotServer(bytes, chunk) {
   return { reads, context: { call, origin: "http://serve.test", version: "0", requestId: "req_test" } };
 }
 
+test("computers_call shows common input.actions shapes in the listing and docs", () => {
+  const { description, docs } = tool("computers_call");
+  for (const words of [description, docs]) {
+    assert.match(words, /input\.actions .*click.*at: \[x, y\].*type.*text.*key.*keys.*scroll.*dy.*unit.*drag.*path/);
+  }
+});
+
+const actions = [{ type: "click", at: [10, 20] }, { type: "type", text: "hello" }];
+const inputBatch = (body) => tool("computers_call").run(
+  { id: "run-1", method: "input.actions", params: { actions } },
+  recording(() => answered(body)).context,
+);
+
+for (const index of [0, 1]) {
+  test(`computers_call reports an input.actions error at index ${index} with the completed count`, async () => {
+    const failed = { index, kind: "invalid", message: "invalid input" };
+    const body = { ok: true, value: { done: index, failed, note: "Check the screen" } };
+    const result = await inputBatch(body);
+    assert.equal(result.isError, true);
+    assert.deepEqual(result.structuredContent, body);
+    assert.match(result.content[0].text, new RegExp(`index ${index}.*invalid input.*done: ${index}`));
+  });
+}
+
+test("computers_call returns a completed input.actions batch as JSON", async () => {
+  const body = { ok: true, value: { done: actions.length } };
+  const result = await inputBatch(body);
+  assert.ok(!result.isError);
+  assert.deepEqual(result.structuredContent, body);
+  assert.deepEqual(JSON.parse(result.content[0].text), body);
+});
+
 test("computers_call lists screen examples that pass the protocol checks", () => {
   const { description, docs } = tool("computers_call");
   for (const words of [description, docs]) {
