@@ -2302,8 +2302,10 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
    *  is on the record. */
   let escapedFirst = false;
   const escapedNow = (): boolean => (turnNow === undefined ? escapedFirst : escapedIn === turnNow);
-  /** The turn that completed last, but for one the claim took up. */
+  /** The turn that completed last, but for one that read over as the claim took it up. */
   let endedWell: unknown;
+  /** The turn that was still at work as this claim took it up: what was pressed in it before is on the run's record. */
+  let tookOver: unknown;
   /** How many entries the root held as this pass opened it: with no turn's start after them, a turn that reads completed is an
    *  old one read back (idleTurnOf), and what was pressed in it is not known here. */
   let rootAtOpen = 0;
@@ -5015,7 +5017,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           if (answer !== undefined) record.onEvent({ type: "text", delta: answer, found: true });
         }
         holding = fromRecord !== undefined;
-        /** The claim takes up a turn an earlier one began: what was pressed in it is not known here. */
+        /** The claim takes up a turn an earlier one began: what was pressed in it is read from the run's record. */
         const takenUp = recorded !== undefined || (!followedUp && session!.state === "open_turn");
         const placed = served !== undefined || followedUp || (session!.state !== "idle" && !firstUnplaced);
         // A run started with no input whose session takes clients: nothing is sent until a client's first message.
@@ -5143,6 +5145,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         };
         let turn: Promise<TurnEnd | "lapsed"> = alone ? new Promise<never>(() => {}) : firstFromClient ? firstClientTurn(gate) : fromRecord ?? (placed ? session!.turnEnd() : usagePaused ? Promise.resolve({ status: "failed" }) : idleTurnOf(harness, root));
         const firstTurn = takenUp ? turn : undefined;
+        tookOver = recorded === undefined ? firstTurn : undefined;
         if (piStopFound) piStop = { turn, givenBack: piStopFound };
         // Set on every way out of the loop below but parkOn's, which returns before it is read.
         let data!: EndData;
@@ -5259,7 +5262,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
             turn = session!.turnEnd();
             continue;
           }
-          if (outcome.status === "completed" && turn !== firstTurn) endedWell = turn;
+          if (outcome.status === "completed" && (turn !== firstTurn || turn === tookOver)) endedWell = turn;
           // Ended at a question to the person: cut at the next request, or its CLI asked nothing more after it.
           const atQuestion = (end === "cut" && outcome.status !== "interrupted") || askCut.armed;
           const clientStopped = outcome.status === "interrupted" && !outcome.error?.trim() && specNow?.attached !== undefined;
@@ -6190,7 +6193,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
     // The run's own wakes, its workers' news too, may open the pause after a turn that completed and that no client
     // stopped, a stop that came late too. One with no turn since the pause before is as that one was.
     const entries = await entriesOf(theGate.journal, conversation.id, context);
-    const takesWakes = !pressedNow() && ((endedWell !== undefined && endedWell === turnNow && entries.slice(rootAtOpen).some(startsTurn) && (everWoke(entries) || everLed(entries))) || pauseTakesWakes(entries));
+    const takesWakes = !pressedNow() && ((endedWell !== undefined && endedWell === turnNow && (endedWell === tookOver ? !heldForClients(entries) : entries.slice(rootAtOpen).some(startsTurn)) && (everWoke(entries) || everLed(entries))) || pauseTakesWakes(entries));
     const parked = theGate.expect(writesEntry(HOST_PHASE, (data) => data.summary === summary), { run: { state: "parked", summary } });
     parked.catch(() => undefined);
     await on.commit((tx) => tx.appendEntry(ROOT_CONVERSATION_ID, { kind: HOST_PHASE, data: { summary, at: now(), ...(takesWakes ? { takesWakes } : {}) } }), context);
