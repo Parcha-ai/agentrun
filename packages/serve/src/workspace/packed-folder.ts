@@ -257,7 +257,9 @@ const names = (units: Unit[], redact: Redact) => units.sort((a, b) => b.size - a
   .map(u => quotedName(u.name, "", redact)).join(", ");
 
 // An excluded file changes the selection. Restart the stream without spending the disk retry.
-class Reselect extends Error { constructor(readonly tree: Tree) { super(); } }
+class Reselect extends Error {
+  constructor(readonly tree: Tree, readonly clearedMisses = false) { super(); }
+}
 async function* safeBody(chunks: AsyncIterable<Uint8Array>, cuts: HeldChecks, reject: () => never) {
   let tail: Uint8Array = Buffer.alloc(0);
   for await (const chunk of chunks) {
@@ -356,10 +358,17 @@ async function* checkedEntries(client: ComputerClient, tree: Tree, { kept, carry
   }
   if (seen.size !== kept.size) {
     const current = await listing(client, signal);
-    // A second walk can miss a different part of the tree. Preserve both
-    // reports, but let a readable deletion stand.
-    for (const path of tree.missed) if (!current.has(path)) current.missed.add(path);
-    current.more = Math.max(current.more, tree.more);
+    // A complete walk settles earlier misses, even when the vanished pull
+    // entry that prompted it is unrelated to the copies we selected.
+    const partial = current.missed.size || current.more || current.excess;
+    let clearedMisses = !partial && !!(tree.missed.size || tree.more);
+    if (!partial) {
+      for (const path of skip.unreadable) {
+        if (current.has(path)) continue;
+        skip.unreadable.delete(path);
+        clearedMisses = true;
+      }
+    }
     const prior = skip.unreadable.size;
     for (const path of kept) {
       if (seen.has(path)) continue;
@@ -370,13 +379,17 @@ async function* checkedEntries(client: ComputerClient, tree: Tree, { kept, carry
     // A confirmed deletion may have prompted the recheck, while a different
     // folder missing from the first walk is now known to be unreadable.
     for (const { path } of previous?.members ?? []) {
-      if (carry.has(path) && current.blocked(path)) skip.unreadable.add(path);
-      else if (!seen.has(path) && !tree.has(path) && !tree.hidden(path) && current.hidden(path)) skip.unreadable.add(path);
+      if (carry.has(path)) {
+        // A partial walk can recover a name, but cannot confirm its deletion.
+        if (partial && !current.has(path) && !current.hidden(path)) current.missed.add(path);
+        if (tree.hidden(path) && current.has(path) && !current.hidden(path)) clearedMisses = true;
+        if (current.blocked(path)) skip.unreadable.add(path);
+      } else if (!seen.has(path) && !tree.has(path) && !tree.hidden(path) && current.hidden(path)) skip.unreadable.add(path);
     }
-    if (skip.unreadable.size > prior) {
+    if (clearedMisses || skip.unreadable.size > prior) {
       // Without an earlier pack, keep known sizes and names on a partial
       // recheck. The first walk may have seen more than this one.
-      throw new Reselect(!previous && (current.missed.size || current.more) ? tree : current);
+      throw new Reselect(!previous && (current.missed.size || current.more) ? tree : current, clearedMisses);
     }
   }
   if (previous) for (const [name, e] of carry) {
@@ -640,7 +653,7 @@ export function packedFolder({ disk, store, agent, claim, redact, note, moved, w
         await clean();
         return answer(omitted);
       } catch (error) {
-        if (error instanceof Reselect && skip.count > skipped) pending = error.tree;
+        if (error instanceof Reselect && (error.clearedMisses || skip.count > skipped)) pending = error.tree;
         else failures++;
       }
     }

@@ -1587,6 +1587,71 @@ for (const damage of ["missing", "short", "long", "index"]) test("new files surv
   assert.equal(text(await (await w.view()).read("new")), "fresh");
 });
 
+for (const [first, last, expected] of [
+  ["named", "complete", undefined],
+  ["unnamed", "complete", undefined],
+  ["named", "named", "saved"],
+  ["complete", "unnamed", "saved"],
+  ["named", "readable", "changed"],
+  ["named", "other miss", "saved"],
+]) test("the last listing decides what survives (" + first + " then " + last + ")", async t => {
+  const w = await withPack(t, "report", "saved"), b = await w.start();
+  const misses = {
+    named: { entries: [{ path: root + "/report", dir: false, why: "denied" }] },
+    unnamed: { entries: [], more: 1 },
+    "other miss": { entries: [{ path: root + "/temporary", dir: false, why: "denied" }] },
+  };
+  if (first !== "complete") rmSync(b.plant.at(root + "/report"));
+  w.how.missed = misses[first];
+  // Losing an unrelated file during the pull forces a second walk even
+  // when the first walk never selected report for the pull.
+  b.put("temporary", "gone during pull");
+  let listings = 0;
+  w.how.listed = () => listings++;
+  w.how.before = () => {
+    delete w.how.before;
+    rmSync(b.plant.at(root + "/temporary"));
+    if (first === "complete") rmSync(b.plant.at(root + "/report"));
+    if (last === "readable") b.put("report", "changed");
+    w.how.missed = misses[last];
+  };
+  await b.rest();
+  assert.equal(listings, 2);
+  assert.deepEqual(files(w), expected === undefined ? [] : ["report"]);
+  assert.equal((await w.view()).packIncomplete, expected === "saved");
+  delete w.how.missed;
+  const c = await w.start();
+  const path = c.plant.at(root + "/report");
+  assert.equal(existsSync(path) ? text(readFileSync(path)) : undefined, expected);
+  await c.rest();
+});
+
+test("the last listing frees space for a live file without spending the disk retry", async t => {
+  await small(t);
+  const w = await withPack(t, "report", "1234567890"), b = await w.start();
+  hide(w, b, "report");
+  b.put("temporary", "");
+  b.put("new", "fresh");
+  w.how.before = () => {
+    delete w.how.before;
+    delete w.how.missed;
+    rmSync(b.plant.at(root + "/temporary"));
+  };
+  const put = w.disk.putObject.bind(w.disk);
+  const attempts = [];
+  w.disk.putObject = async (key, body) => {
+    if (key.endsWith(".tar")) {
+      attempts.push(untar(body).map(entry => entry.name));
+      if (attempts.length === 1) throw Error("disk unavailable");
+    }
+    return put(key, body);
+  };
+  await b.rest();
+  assert.deepEqual(attempts, [["new"], ["new"]]);
+  assert.deepEqual(files(w), ["new"]);
+  assert.equal((await w.view()).packIncomplete, false);
+});
+
 test("a second listing can reveal a hidden old folder while confirming a deletion elsewhere", async t => {
   const w = await withPack(t, "dir/report", "saved"), b = await w.start();
   rmSync(b.plant.at(root + "/dir"), { recursive: true });
