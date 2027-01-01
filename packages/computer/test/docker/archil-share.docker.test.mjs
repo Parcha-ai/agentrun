@@ -34,7 +34,7 @@ CLIENT
 chmod 755 /opt/archil-shared/client
 cp /opt/archil-shared/client /opt/archil-shared/usr/bin/archil
 disk=dsk-0000000000000001
-mount -t tmpfs -o nosuid,nodev,mode=0755 "$disk" /disk
+mount -t tmpfs -o mode=0755 "$disk" /disk
 mkdir -p /disk/.private /disk/agents/a2 /disk/agents/a3
 chown 2510:2510 /disk/agents/a2
 chown 1999:1999 /disk/agents/a3

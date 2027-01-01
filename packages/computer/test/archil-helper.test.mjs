@@ -10,6 +10,7 @@ import { tmpdir, userInfo } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
+import { SHARED_CLIENT_OPTIONS } from "./fake-archil.mjs";
 
 /** A fresh scratch directory, removed when the test ends. */
 async function scratch(t) {
@@ -565,7 +566,7 @@ async function sharedBox(t, { tree = "", version = "1.2.0-1797639690", home = "/
       mount)
         [ "$ARCHIL_MOUNT_TOKEN" = '${TOKEN}' ] || exit 9
         chmod 755 '${mp}'
-        echo "$2[${REGION}] ${mp} fuse.archil rw,nosuid,nodev 0 0" >> '${mounts}'
+        echo "$2[${REGION}] ${mp} fuse.archil ${SHARED_CLIENT_OPTIONS} 0 0" >> '${mounts}'
         ${tree}
         [ ! -e '${dir}/mount-fails' ] || { echo "$ARCHIL_MOUNT_TOKEN" >&2; exit 1; } ;;
       unmount) [ ! -e '${dir}/busy-fails' ] || exit 1
@@ -576,6 +577,10 @@ async function sharedBox(t, { tree = "", version = "1.2.0-1797639690", home = "/
   cmd("mount", `echo "mount $*" >> '${dir}/calls'
     for last do :; done
     [ "$last" != /proc ] || exit 0
+    if [ "$*" = "-o remount,bind,rw,nosuid,nodev ${mp}" ]; then
+      [ ! -e '${dir}/remount-fails' ] || exit 1
+      exec sed -i 's| ${mp} fuse.archil rw,| ${mp} fuse.archil rw,nosuid,nodev,|' '${mounts}'
+    fi
     [ ! -e '${dir}/bind-fails' ] || exit 1
     case "$*" in
       *tmpfs*) echo "agentrun-hidden $last tmpfs ro,nosuid,nodev,mode=700 0 0" >> '${mounts}' ;;
@@ -587,6 +592,29 @@ async function sharedBox(t, { tree = "", version = "1.2.0-1797639690", home = "/
   t.after(() => { if (existsSync(mp)) chmodSync(mp, 0o755); });
   return b;
 }
+
+test("share sets nosuid and nodev on the disk's writable root", async t => {
+  const b = await sharedBox(t);
+  const r = b.run(SHARE);
+  assert.equal(r.status, 0, r.stderr);
+  assert.ok(r.calls.includes(`mount -o remount,bind,rw,nosuid,nodev ${b.mp}`));
+  assert.ok(readFileSync(b.mounts, "utf8").includes(` ${b.mp} fuse.archil rw,nosuid,nodev,relatime,user_id=0,group_id=0,allow_other 0 0\n`));
+});
+
+test("share keeps init stopped until rollback removes a disk whose remount failed", async t => {
+  const b = await sharedBox(t);
+  const init = await program(t, b, { daemon: true });
+  b.fail("remount");
+  const client = join(b.dir, "bin/shared");
+  writeFileSync(client, readFileSync(client, "utf8").replace("unmount)", `unmount)
+        grep -q ') T ' '${init.proc}/stat' && echo 'init stopped' >> '${b.dir}/calls'\n`));
+  const r = b.run(SHARE);
+  assert.equal(r.status, 4);
+  assert.equal(r.stderr, `agentrun-archil: could not set nosuid and nodev on ${b.mp}\n`);
+  assert.deepEqual(r.calls.slice(-2), [`shared unmount ${b.mp}`, "init stopped"]);
+  assert.equal(readFileSync(b.mounts, "utf8"), PROC);
+  assert.doesNotMatch(readFileSync(join(init.proc, "stat"), "utf8"), /\) T /);
+});
 
 test("share mounts the root with the second client and locks down each top-level name before giving away only the new cwd", async t => {
   const b = await sharedBox(t, { tree: `mkdir -p "$3/agents/a2" "$3/secret" "$3/.git/hooks"
@@ -693,7 +721,7 @@ test("two shared roots see one disk, enforce read-only binds and restore covers 
       esac\n`);
   }
   const result = spawnSync("unshare", ["-rm", "sh", "-ec", `
-    mount -t tmpfs -o nosuid,nodev,mode=0755 "$SOURCE" "$DISK"
+    mount -t tmpfs -o mode=0755 "$SOURCE" "$DISK"
     mkdir "$DISK/secret"
     touch "$DISK/secret/private"
     for d in "$A" "$B"; do
