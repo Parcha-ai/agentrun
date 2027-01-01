@@ -1,8 +1,8 @@
 // Moving pi from 1.8.0 to 1.11.0 changes no price a model gateway's run is held or booked at. pi-ai 1.11.0 lists another
 // price for some of these models and drops others, so serve keeps 1.8.0's (local-models.ts PRICE_OVERRIDES,
 // EARLIER_PRICES, GATEWAY_PRICE_IDS, GATEWAY_KEPT). The figures here are what serve gave each one on pi-ai 1.8.0, USD per
-// million tokens; Kimi K2.6's is the one it had through 1.11.0, which 1.12.0 moved. The bare Gemini Flash,
-// Robotics ER 2 and 2.5 Pro ids use Google's January 2027 prices. Update figures here for deliberate changes. No network.
+// million tokens; Kimi K2.6's is the one it had through 1.11.0, which 1.12.0 moved. The Gemini Flash,
+// Robotics ER 2 and 2.5 Pro ids use the January 2027 prices. Update figures here for deliberate changes. No network.
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { catalogPrice, catalogPrices, catalogThinking, gatewayOutputCeiling, MODEL_PROVIDER, runModels } from "../dist/model.js";
@@ -21,8 +21,8 @@ const SONNET_4_5 = price(3, 15, 0.3, 3.75, above(200_000, 6, 22.5, 0.6, 7.5));
 const BEDROCK_SOL = price(4.4, 22, 0.44, 5.5, above(272_000, 8.8, 33, 0.88, 11));
 
 const GATEWAY = {
-  "gemini-3.6-flash": VERTEX_FLASH, "google/gemini-3.6-flash": price(0.75, 3.75, 0.075, 0.041667), "gemini-3.7-flash": VERTEX_FLASH, "google/gemini-3.7-flash": price(0.75, 3.75, 0.075, 0.041667),
-  "gemini-3.8-flash": VERTEX_FLASH, "google/gemini-3.8-flash": price(0.825, 4.125, 0.0825, 0.041667), "gemini-2.5-pro": GEMINI_PRO, "gemini-robotics-er-2-preview": ROBOTICS_ER_2,
+  "gemini-3.6-flash": VERTEX_FLASH, "google/gemini-3.6-flash": price(1.5, 7.5, 0.15, 0.083333), "gemini-3.7-flash": VERTEX_FLASH, "google/gemini-3.7-flash": price(1.5, 7.5, 0.15, 0.083333),
+  "gemini-3.8-flash": VERTEX_FLASH, "google/gemini-3.8-flash": price(1.65, 8.25, 0.165, 0.083333), "gemini-2.5-pro": GEMINI_PRO, "gemini-robotics-er-2-preview": ROBOTICS_ER_2,
   "google/gemini-4-carbon": price(4, 20, 0.2, 0.375), "google/gemini-4-neon": price(3, 15, 0.15, 0.083333), "google/gemini-4-hydrogen": price(1.5, 7.5, 0.075, 0.083333),
   "deepseek-v4.1-flash": DEEPSEEK_FLASH, "fireworks/deepseek-v4.1-flash": DEEPSEEK_FLASH, "baseten/deepseek-v4.1-flash": DEEPSEEK_FLASH,
   "deepseek-v4-pro": DEEPSEEK_PRO, "fireworks/deepseek-v4-pro": DEEPSEEK_PRO,

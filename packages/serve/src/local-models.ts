@@ -36,6 +36,12 @@ const GEMINI_HELIUM_VERTEX_PRICE = { input: 1.65, output: 8.25, cacheRead: 0.082
  *  it (https://ai.google.dev/gemini-api/docs/deprecations, read 2027-01-01). */
 const GEMINI_FLASH_VERTEX_PRICE = { input: 1.65, output: 8.25, cacheRead: 0.165, cacheWrite: 0 };
 
+/** The same three on OpenRouter, as its model list states them (https://openrouter.ai/api/v1/models, read 2027-01-01);
+ *  pi-ai 1.12.0 lists half. Its list puts 3.8 Flash at the non-global price, above its standard endpoints' $1.50 / $7.50:
+ *  the row keeps the higher, so a hold is never under what can be billed. */
+const GEMINI_FLASH_OPENROUTER_PRICE = { input: 1.5, output: 7.5, cacheRead: 0.15, cacheWrite: 0.083333 };
+const GEMINI_3_8_FLASH_OPENROUTER_PRICE = { input: 1.65, output: 8.25, cacheRead: 0.165, cacheWrite: 0.083333 };
+
 /** Vertex's cache-write price of the Gemini models it lists one for, USD per million tokens, on its non-global endpoints
  *  (the dearer, as serve's google-vertex rows carry): 1.25x the non-global input price. Vertex's Gemini pricing page marks
  *  each "Pricing for cache write effective January 12, 2027" (read 2026-12-18, 12-20 and 12-21): Gemini Helium and Gemini
@@ -143,6 +149,9 @@ export const PRICE_OVERRIDES: readonly { readonly provider: string; readonly id:
   { provider: "azure", id: "gpt-5.6-sol", cost: GPT_5_6_SOL_PRICE },
   { provider: "openrouter", id: "openai/gpt-5.6-sol", cost: GPT_5_6_SOL_PRICE },
   ...["gemini-3.6-flash", "gemini-3.7-flash", "gemini-3.8-flash"].map((id) => ({ provider: "google-vertex", id, cost: GEMINI_FLASH_VERTEX_PRICE })),
+  { provider: "openrouter", id: "google/gemini-3.6-flash", cost: GEMINI_FLASH_OPENROUTER_PRICE },
+  { provider: "openrouter", id: "google/gemini-3.7-flash", cost: GEMINI_FLASH_OPENROUTER_PRICE },
+  { provider: "openrouter", id: "google/gemini-3.8-flash", cost: GEMINI_3_8_FLASH_OPENROUTER_PRICE },
   // Qwen4 Max on Fireworks: see FIREWORKS_QWEN4_MAX_PRICE. Its window stays at the 262,144 tokens a run on it is
   // summarised within: pi-ai 1.12.0 and Fireworks' page (read 2026-12-26) say about a million, four times as much
   // conversation for each request to pay for, which is a decision of its own (model.ts RAISED_WINDOWS).
