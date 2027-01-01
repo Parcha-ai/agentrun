@@ -869,7 +869,9 @@ test("bash asks first on a server whose people can approve (accounts on): a !com
 });
 
 test("bash granted with no setting: a person's !command runs in the computer", { timeout: 240_000 }, async (t) => {
-  const { folder, shell } = await servedShell(t);
+  const { dir, folder, shell } = await servedShell(t);
+  const home = await shell('printf "%s" "$HOME"');
+  assert.equal(home.aggregatedOutput, join(dir, "shell-home"));
   const item = await shell("touch gate-ran && echo wrote");
   assert.deepEqual([item.status, item.aggregatedOutput], ["completed", "wrote\n"]);
   assert.equal(existsSync(join(folder, "gate-ran")), true);
