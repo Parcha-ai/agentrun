@@ -221,7 +221,7 @@ async function sendEnd(store: RunsStore, moment: RunMoment, kind: "stop" | "canc
       }
     }
     if (terminal) {
-      if (row && FINAL_STATES.includes(row.state)) await store.runs.endKeepReasons(row, kind);
+      if (row && FINAL_STATES.includes(row.state)) await store.runs.endKeepReasons(row, kind, request.atOnce === "asked");
       return "ended";
     }
     const after = [...(key !== undefined ? [{ kind, id: newest(kind) }] : []), ...(lastMessageId !== undefined ? ["steer", "deny"].map(kind => ({ kind, id: newest(kind) })) : [])];
@@ -275,7 +275,7 @@ export async function cancel(store: RunsStore & Pick<Store, "settings">, moment:
   if (moment.importedSource !== undefined) return { requested: false };
   await refuseSdkStop(store, moment.id);
   const was = request.atOnce && await store.runs.get(moment.id);
-  const marker = was && !FINAL_STATES.includes(was.state) ? askAtOnce(was) : undefined;
+  const marker = was && !FINAL_STATES.includes(was.state) ? askAtOnce(was, request.atOnce === "asked") : undefined;
   const sent = await sendEnd(store, moment, "cancel", request, marker);
   if (sent === "stale") return moment.commandSeconds ? { requested: false, stale: true } : { requested: false };
   if (typeof sent === "object") return { requested: true, replayed: sent };

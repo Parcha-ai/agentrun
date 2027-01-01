@@ -88,7 +88,8 @@ const restWords = (lost: LostCopy): string => (lost.leftOut !== undefined ? "The
 export function lostNote(lost: LostCopy, provider: string, deadlineMs: number, redact: (text: string) => string, computer?: string): CopyLostNote {
   const timedOut = lost.late === true;
   const out = [
-    ...(lost.left === undefined ? [] : [leftOutWords(lost.left)]),
+    ...(lost.packedNames ? [`The folder pack left out ${lost.left} ${lost.left === 1 ? "entry" : "entries"}, including ${redact(lost.packedNames)}.`]
+      : lost.left === undefined ? [] : [leftOutWords(lost.left)]),
     ...(lost.unkept === undefined ? [] : [`Not saved in the run's folder: ${unkeptWords(lost.unkept, redact)}.`]),
   ];
   const words = out.length === 0 ? finalSyncFailedWords(timedOut ? deadlineMs : undefined) : [...out, restWords(lost)].join(" ");

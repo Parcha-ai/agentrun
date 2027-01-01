@@ -1829,7 +1829,7 @@ export interface Runs {
   folderSavedAfterEnd(claim: Pick<Claim, "runId" | "epoch">, note: FolderSavedNote, left?: CopyLostNote): Promise<boolean>;
   /** End the save's exact take only if no message or new claim has opened the run since. */
   endKeptSave(run: RunRow, was: unknown, ending: unknown, waiting: unknown, wake: boolean): Promise<"ended" | "waiting" | false>;
-  endKeepReasons(run: RunRow, why: KeepEnd): Promise<void>;
+  endKeepReasons(run: RunRow, why: KeepEnd, askedAtOnce?: boolean): Promise<void>;
   /** Ended runs, not imported, whose stored cost is unknown (null, no bound), by id after `after`, at most `limit`: what
    *  the server's start sweep reads to heal (cost-heal.ts). Left out are those the heal's rule refuses by what the store
    *  holds alone: a person's stop of an agentic run, a native run, a run with no booked answer (sqlite/store.ts says
@@ -2634,6 +2634,7 @@ export const DRAIN_HAND_BACK_HELD_MS = 120_000;
  *  The claim rule (sqlite/store.ts keptElsewhere) alone asks one thing more, that it is claiming (`refused` null): a
  *  refusing runner would make the answer wait the whole keep for nothing, and its row is given back marked ending, so it
  *  still ends its machine. */
+export const PACK_PREFIX = "run_pack:";
 export const KEPT_PREFIX = "computer_kept:";
 export const KEEP_FOR = "computer_keep_for:", KEEP_END = "computer_keep_end:", SAVE_TIME = "computer_save_time:";
 export type KeepReasons = { id: string; epoch: number; for: Record<string, number> };

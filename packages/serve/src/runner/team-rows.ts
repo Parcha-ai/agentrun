@@ -7,7 +7,7 @@ import { type ToolExecutionResult, ROOT_CONVERSATION_ID } from "@earendil-works/
 import { fileUnderCut } from "../file-under-cut.js";
 import { cutFileText } from "../run-file-cut.js";
 import { type RunCut, runCutValues } from "../run-cut.js";
-import { cutsAsText, fileEntry, FILE_LIST_CAP, listFiles, RUN_FILE_CUT_MAX } from "../run-files.js";
+import { cutsAsText, fileEntry, FILE_LIST_CAP, PACK_VIEW, listFiles, RUN_FILE_CUT_MAX } from "../run-files.js";
 import { typeOf } from "../file-types.js";
 import { checkedPath, checkPathLength, checkPlainSegments, checkWriteDepth } from "../home-path.js";
 import { forModel, forModelBlocks } from "../result.js";
@@ -64,6 +64,7 @@ const MORE_SHOWN = 10;
 const FIELDS: Readonly<Record<string, readonly string[]>> = { start: ["action", "agent_id", "name", "content", "max_cost_usd"], list: ["action"], read: ["action", "name", "path", "from", "save"], message: ["action", "name", "to", "content"], stop: ["action", "name"] };
 
 export type TeamDeps = {
+  readonly makeDisk?: import("../workspace/server-run-workspace.js").ServerRunWorkspaceOptions["makeDisk"];
   readonly store: Store;
   readonly env: NodeJS.ProcessEnv;
   readonly data: string;
@@ -387,7 +388,9 @@ async function read(deps: TeamDeps, worker: Worker, args: Record<string, unknown
   const { store, data, sealKey, env } = deps;
   const run = worker.run;
   if (!run) return refuse("it has not started yet.");
-  const workspace = await serverRunWorkspace(store, run.id, { data, sealKey, env });
+  const workspace = await serverRunWorkspace(store, run.id, { data, sealKey, env, ...(deps.makeDisk ? { makeDisk: deps.makeDisk } : {}) });
+  const status = workspace?.lastPack ? { files_note: PACK_VIEW } : {};
+  const shownFiles = (answer: string) => workspace?.lastPack ? JSON.stringify({ ...JSON.parse(answer), ...status }) : answer;
   const { path, from = 0, save } = args;
   if (save != null && (typeof save !== "boolean" || path == null)) return refuse("save is true, with path: the file is copied into your own folder.");
   if (path == null) {
@@ -398,7 +401,7 @@ async function read(deps: TeamDeps, worker: Worker, args: Record<string, unknown
     // The question it waits on now, never one its person has answered.
     const question = (await momentOverStore(store, run.id))?.awaitingAnswer ? asked : undefined;
     const files = workspace ? (await listFiles(workspace, FILE_LIST_CAP, { owned: (name) => name === RECORDINGS })).files.map((file) => cut(file.path)).sort() : [];
-    return checked(deps, readAnswer({ name: worker.name, runId: run.id, state, words: cut(words), ...(question === undefined ? {} : { question: cut(question) }), letters: letters.map(cut), files }), args);
+    return checked(deps, shownFiles(readAnswer({ name: worker.name, runId: run.id, state, words: cut(words), ...(question === undefined ? {} : { question: cut(question) }), letters: letters.map(cut), files })), args);
   }
   if (typeof path !== "string" || typeof from !== "number" || !Number.isSafeInteger(from) || from < 0) return refuse("path is one of its files, and from a place in it, 0 or more.");
   let rel: string;
@@ -428,9 +431,9 @@ async function read(deps: TeamDeps, worker: Worker, args: Record<string, unknown
     }
     // The run's process writes it, as it writes any file of its folder (team-tool.ts). The text goes in a block of its
     // own: what is cut from it on the way there must not break the words around it.
-    return forModelBlocks([{ type: "text", text: JSON.stringify({ name: worker.name, path: rel, save_to: to, chars: text.length, ...(shown.cut ? { cut: true } : {}) }) }, { type: "text", text }]);
+    return forModelBlocks([{ type: "text", text: JSON.stringify({ name: worker.name, path: rel, save_to: to, ...status, chars: text.length, ...(shown.cut ? { cut: true } : {}) }) }, { type: "text", text }]);
   }
-  return checked(deps, filePartAnswer({ name: worker.name, path: rel, from, text }), args);
+  return checked(deps, shownFiles(filePartAnswer({ name: worker.name, path: rel, from, text })), args);
 }
 
 /** How many messages the team `lead` leads has sent: each is a row, one to the lead too (noteLetter). */

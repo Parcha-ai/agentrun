@@ -10,7 +10,7 @@ import type { FolderSyncFailed } from "../run-view.js";
 import type { Redact } from "../runner/redact.js";
 import { backgroundAhead, backgroundWords, BACKGROUND_LOOK_MS } from "../runner/loop/background-ended.js";
 import { processesOf } from "./hands.js";
-import { bounded, dropUnsaved, keptKeyOf, readKept, stillKept, type Kept, type KeptSettings, rowOf, unsavedKeepKeyOf } from "./computer-kept.js";
+import { askedAtOnce, bounded, dropUnsaved, keptKeyOf, readKept, stillKept, type Kept, type KeptSettings, rowOf, unsavedKeepKeyOf } from "./computer-kept.js";
 
 export const LEASE = BACKGROUND_LOOK_MS * 4;
 const FINISH = 5000;
@@ -159,6 +159,7 @@ export function carriedCommands(client: ComputerClient, commands: Commands, at: 
 }
 
 type Watch = {
+  packed?: boolean;
   store: Store; id: string; row: Kept; client: ComputerClient; redact: Redact;
   save(began: number): Promise<boolean | "abandoned">;
   closeBy?: number;
@@ -230,6 +231,14 @@ export async function lookCommands(settings: object, id: string, by?: number): P
   return watch.work;
 }
 
+// An ordinary cancel finishes a pack just like a stop. An explicit immediate cancel
+// must also cut a copy which was already running when the request arrived.
+async function skipCancelled(w: Watch) {
+  if (!w.packed) return true;
+  const run = await w.store.runs.get(w.id);
+  return !!run && w.row.started !== undefined && await askedAtOnce(w.store.settings, w.id, w.row.started, run.epoch);
+}
+
 export async function stopCommands(store: Store, id: string, stop: NonNullable<Commands["stop"]>) {
   const { settings } = store;
   for (;;) {
@@ -238,7 +247,7 @@ export async function stopCommands(store: Store, id: string, stop: NonNullable<C
     const local = owners.get(row.commands.owner);
     if (local) {
       local.stop = stopOf(local.stop, stop);
-      if (stop === "cancel") local.cut?.();
+      if (stop === "cancel" && await skipCancelled(local)) local.cut?.();
       await local.work;
       if (!owners.has(row.commands.owner)) return;
       await lookCommands(local.store.settings, id);
@@ -396,12 +405,12 @@ async function copyCommands(w: Watch, began: number) {
       if (!row?.commands?.saving || row.commands.owner !== w.row.commands!.owner || row.taking !== undefined ||
           row.commands.finishing || row.ending || row.ended || now >= row.until) return;
       w.row = row;
-      if (row.commands.stop === "cancel") return false;
+      if (row.commands.stop === "cancel" && await skipCancelled(w)) return false;
       if (result !== undefined) return result;
       const next = await changeWatch(store, id, row, now, (current, _, at) => ({ ...current, until: at + LEASE }));
       if (!next) return;
       w.row = next;
-      if (next.commands!.stop === "cancel") return false;
+      if (next.commands!.stop === "cancel" && await skipCancelled(w)) return false;
     }
   } finally { w.cut = undefined; }
 }
@@ -498,7 +507,7 @@ async function tick(w: Watch, by?: number) {
       current.taking !== undefined || !current.commands.saving || current.commands.finishing || current.ending || current.ended) return lost();
   w.row = current;
   const began = performance.now();
-  const first = stopOf(w.stop, current.commands.stop) === "cancel" ? false : await copyCommands(w, began);
+  const first = stopOf(w.stop, current.commands.stop) === "cancel" && await skipCancelled(w) ? false : await copyCommands(w, began);
   if (first === undefined) return lost();
   let saved = first === true;
   let at = await store.sealedKeys.clock();
@@ -541,7 +550,7 @@ async function tick(w: Watch, by?: number) {
       ({ ...current, commands: { ...commands, saving: items.map(programKey) } }));
     if (!last) return lost();
     w.row = last;
-    const again = first === "abandoned" || stopOf(w.stop, last.commands?.stop) === "cancel" ? false : await copyCommands(w, began);
+    const again = first === "abandoned" || (stopOf(w.stop, last.commands?.stop) === "cancel" && await skipCancelled(w)) ? false : await copyCommands(w, began);
     at = await store.sealedKeys.clock();
     if (again === undefined || at >= w.row.until) return lost();
     saved = again === true;

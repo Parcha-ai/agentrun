@@ -14,6 +14,8 @@ const { LearningInFlight } = await import("../dist/learn/delete.js");
 function fakeHost({ runs = { r1: "ended", r2: "working" }, cannot = [], busy = false, fails = false, endAfter = 1, waitMs = 2_000, upstreamFails = false, sourceWriting = false } = {}) {
   const calls = [];
   const states = new Map(Object.entries(runs));
+  const ids = [...states.keys()];
+  const reads = ids.flatMap(id => ["run_pack:" + id, "computer_kept:" + id]).concat(ids.map(id => "run_pack:" + id));
   const cancelled = new Map();
   const store = {
     // A store's own origin is itself (Store.origin): the readers' caches key on it (store-view.ts forgetServed).
@@ -22,7 +24,7 @@ function fakeHost({ runs = { r1: "ended", r2: "working" }, cannot = [], busy = f
     },
     settings: { get: async key => {
       assert.equal(calls[0], "refuse:a", "block starts before cancelling kept commands");
-      assert.ok([...states.keys()].some(id => key === "computer_kept:" + id));
+      assert.equal(key, reads.shift(), "check each pack before stopping commands and again before removing the disk");
       return undefined;
     }, all: async ({ prefix }) => {
       assert.match(prefix, /^source-sync\.io\.[a-f0-9]{64}\.$/);
@@ -66,7 +68,7 @@ function fakeHost({ runs = { r1: "ended", r2: "working" }, cannot = [], busy = f
     removeTrigger: async (id) => calls.push(`removeTrigger:${id}`),
     forgetSignIns: async (agentId) => calls.push(`forgetSignIns:${agentId}`),
     removeOwnComputer: async (agentId) => calls.push(`removeOwnComputer:${agentId}`),
-    removeDisk: async (agentId) => calls.push(`removeDisk:${agentId}`),
+    removeDisk: async (agentId) => { assert.deepEqual(reads, []); calls.push(`removeDisk:${agentId}`); },
     forgetRun: async (agentId, runId) => calls.push(`forgetRun:${runId}`), forgetLeftMark: async () => {},
     forgetAgent: async (agentId) => calls.push(`forgetAgent:${agentId}`),
     waitMs,

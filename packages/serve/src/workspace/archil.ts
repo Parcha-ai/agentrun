@@ -77,7 +77,7 @@ const SYNC_PART_BYTES = 8 * 1024 * 1024;
 
 /** `chunks` cut into parts of `size` bytes (the last one shorter), each a buffer of its own, so what is held is one part
  *  and the chunk it is cut from. */
-class Parts {
+export class Parts {
   readonly #iterator: AsyncIterator<Uint8Array>;
   readonly #size: number;
   #carry: Uint8Array | undefined;
@@ -692,16 +692,22 @@ class ArchilWorkspace implements Workspace {
       for await (const page of this.#pages(this.#root, false)) {
         if (page.commonPrefixes.includes(marker) || page.objects.some((o) => o.key === marker)) return false;
       }
-      const cut = this.#root.lastIndexOf("/");
-      if (cut > 0) {
-        const above = `${this.#root.slice(0, cut)}/`;
-        await this.#put(above, () => this.#disk.putObject(above, new Uint8Array(0))).catch(() => undefined);
-      }
-      await this.#put(marker, () => this.#disk.putObject(marker, new Uint8Array(0)));
+      await this.putRoot();
       return true;
     } catch (error) {
       throw this.#failed(error, "", "mkdir");
     }
+  }
+
+  /** A server-only directory has no computer holding it. Its marker can be put without a listing. */
+  async putRoot(): Promise<void> {
+    const marker = this.#root + "/";
+    const cut = this.#root.lastIndexOf("/");
+    if (cut > 0) {
+      const above = `${this.#root.slice(0, cut)}/`;
+      await this.#put(above, () => this.#disk.putObject(above, new Uint8Array(0))).catch(() => undefined);
+    }
+    await this.#put(marker, () => this.#disk.putObject(marker, new Uint8Array(0)));
   }
 
   async grep(pattern: string, options: GrepOptions = {}): Promise<GrepResult> {
@@ -1071,7 +1077,7 @@ class ArchilWorkspace implements Workspace {
     // the delta here before each answers: nothing more to make durable here. A synced folder's run also waits, before its
     // end or park is written, for the sync behind a command answered early (`behind`); a mount's release makes its own.
     const { runId, log } = this.#tell;
-    const around = check.sync ? this.#copies : this.#mounts;
+    const around = check.packed ? undefined : check.sync ? this.#copies : this.#mounts;
     return attachedWorkspace(this, computer, { synced: async () => true, late: { log, ...(this.#tell === NO_TELL ? {} : { runId }) }, ...(around ? { around: { places: around.places, durable: true } } : {}), ...(check.sync ? { copied: { log, ...(this.#tell === NO_TELL ? {} : { runId }), ...(check.behind ? { behind: check.behind } : {}) } } : {}) });
   }
 

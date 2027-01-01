@@ -25,6 +25,8 @@ import { type FolderSource, localFolderStore } from "./copy-folder.js";
 import { localWorkspace } from "./local.js";
 import { serverFilesOn } from "../store/server-files.js";
 import { agentKey, recordingsKey, runFolder, runKey, serverKey } from "./paths.js";
+import { askedAtOnce } from "./computer-kept.js";
+import { packedRead } from "./packed-folder.js";
 import { copiedPlaces } from "./run-places.js";
 import type { FolderStore } from "./synced-folder.js";
 import type { ProviderTell } from "./provider-error-words.js";
@@ -57,10 +59,11 @@ const refusedProcesses: Processes = { start: refuse, read: refuse, write: refuse
 
 /** `workspace` with its reads only: read, list, listDeep (where it has one), stat and grep pass through; everything else
  *  is refused. */
-export function readOnlyWorkspace(workspace: Pick<Workspace, "read" | "list" | "stat" | "grep" | "listDeep" | "fileEntry">): Workspace {
+export function readOnlyWorkspace(workspace: Pick<Workspace, "read" | "list" | "stat" | "grep" | "readStream" | "listDeep" | "fileEntry">): Workspace {
   const { listDeep, fileEntry } = workspace;
   return {
     read: (path, range) => workspace.read(path, range),
+    ...(workspace.readStream ? { readStream: workspace.readStream.bind(workspace) } : {}),
     list: (dir) => workspace.list(dir),
     ...(listDeep === undefined ? {} : { listDeep: (dir: string, options?: { readonly after?: string; readonly shallow?: boolean }) => listDeep.call(workspace, dir, options) }),
     stat: (path) => workspace.stat(path),
@@ -112,6 +115,11 @@ export async function serverRunWorkspace(store: Pick<Store, "runs" | "settings" 
     workspace = localWorkspace(folder, { under: options.data });
   } else {
     const { disk, tell } = await serverDiskOf(store, runId, location!, settings, options);
+    const packed = await packedRead(store.settings, disk, run.agentId, runId);
+    if (packed) {
+      const source = packed.view ?? archilWorkspace(disk, runKey(run.agentId, runId), { tell });
+      return { ...readOnlyWorkspace(source), packIncomplete: packed.incomplete || await askedAtOnce(store.settings, runId, run.startedAt, run.epoch), ...(run.state === "running" ? { lastPack: true } : {}) };
+    }
     // A folder of the file API is there when its parent lists it (the root itself always stats as a folder).
     const key = runKey(run.agentId, runId);
     const cut = key.lastIndexOf("/");

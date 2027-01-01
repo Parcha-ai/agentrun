@@ -333,6 +333,8 @@ export interface FileStat {
 	/** The permission bits, with setuid, setgid and sticky: 0o7777. */
 	mode: number;
 	mtimeMs: number;
+	/** Inode change time, including fractional milliseconds where available. */
+	ctimeMs?: number;
 	uid: number;
 	gid: number;
 	/** A symlink's target, as written. */
@@ -408,6 +410,10 @@ export interface FilesRemoveParams {
 }
 
 export interface TarPullBeginParams {
+	/** When nonempty, select these relative names from a directory walk. */
+	only?: readonly string[];
+	/** During a directory walk, omit vanished or inaccessible entries before writing their headers. */
+	skipUnreadable?: boolean;
 	/** A file (one entry, its name) or a directory (entries relative to it). */
 	path: string;
 }
