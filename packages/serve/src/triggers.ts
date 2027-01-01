@@ -2765,8 +2765,17 @@ export class Triggers {
     if (!trigger) throw firingRefused("not_found", `There is no trigger ${triggerId}.`, "trigger_firing.trigger_id");
     const firing = await this.store.triggers.firing(triggerId, key);
     if (!firing) throw firingRefused("not_found", `Trigger ${triggerId} has no firing ${key}.`, "trigger_firing.firing_id");
-    const delivered = (f: FiringRow | undefined) => f?.state.kind === "delivered" && f.state.runId === runId;
-    if (delivered(firing)) return { key, replayed: true };
+    const delivered = async (f: FiringRow | undefined) => {
+      if (f?.state.kind === "delivered") return f.state.runId === runId;
+      // A wake or a team's message can be skipped after acceptance. A host handoff alone can also leave the run id.
+      if (f?.status !== "skipped" || f.runId !== runId || !(wakeOf(trigger.target) || teamOf(trigger.target))) return false;
+      return (await this.store.commands(runId, 0)).some(({ kind, body }) => {
+        if (kind !== "steer" || !isObject(body) || body.message_id !== key) return false;
+        const origin = originOf(body.origin);
+        return origin?.kind === "trigger" && origin.trigger_id === triggerId;
+      });
+    };
+    if (await delivered(firing)) return { key, replayed: true };
     // A firing the host took (sent) was handed as its conversation's message, so it keeps that conversation even if the
     // owner turned conversations off since; a due one is handed by the source as it is now, as drive hands it.
     const talking = firing.status === "sent" || this.adapter(trigger.source).conversation?.(trigger.source);
@@ -2839,7 +2848,7 @@ export class Triggers {
       throw new ApiError("not_continuable", `The run takes no message from this trigger now: ${skipped}`);
     }
     const now = await this.store.triggers.firing(triggerId, key);
-    if (!delivered(now)) throw notDue("trigger_firing.firing_id", `Firing ${key} moved while its message was written, and is ${now?.status ?? "gone"}: nothing was delivered for it.`);
+    if (!(await delivered(now))) throw notDue("trigger_firing.firing_id", `Firing ${key} moved while its message was written, and is ${now?.status ?? "gone"}: nothing was delivered for it.`);
     return { key, replayed: false };
   }
 
