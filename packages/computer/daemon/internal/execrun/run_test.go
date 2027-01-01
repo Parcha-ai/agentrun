@@ -147,6 +147,38 @@ func TestEnvAddsToAMinimalDefault(t *testing.T) {
 	}
 }
 
+func TestProgramLocale(t *testing.T) {
+	execrun.SetImageEnvPath(t, filepath.Join(t.TempDir(), "none"))
+	t.Setenv("LANG", "C")
+	t.Setenv("LC_ALL", "C")
+	for _, tc := range []struct {
+		name string
+		env  map[string]string
+		want string
+	}{
+		{"default", nil, "LANG=C.UTF-8"},
+		{"LANG", map[string]string{"LANG": "C"}, "LANG=C"},
+		{"LC_ALL", map[string]string{"LC_ALL": "C"}, "LC_ALL=C"},
+		{"LC_CTYPE", map[string]string{"LC_CTYPE": "C"}, "LC_CTYPE=C"},
+		{"empty", map[string]string{"LANG": ""}, "LANG="},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			res := run(t, execrun.Spec{Argv: []string{"env"}, Env: tc.env})
+			var locale []string
+			for line := range strings.Lines(string(res.Stdout)) {
+				key, _, _ := strings.Cut(line, "=")
+				switch key {
+				case "LANG", "LC_ALL", "LC_CTYPE":
+					locale = append(locale, strings.TrimSuffix(line, "\n"))
+				}
+			}
+			if got := strings.Join(locale, ", "); got != tc.want {
+				t.Fatalf("program locale %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
 // An image built from a caller's spec declares its env in a file (image-spec.ts): every program gets it, its PATH over
 // the daemon's, under the account's HOME and the request's own; a line that is no NAME=value is skipped; no file, none.
 func TestTheImagesDeclaredEnvIsEveryPrograms(t *testing.T) {
