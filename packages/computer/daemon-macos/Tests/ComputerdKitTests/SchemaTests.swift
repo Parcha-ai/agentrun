@@ -91,7 +91,7 @@ final class SchemaTests: XCTestCase {
 	static var cases: [Case] {
 		let point = Point(3, 4)
 		let rect = Rect(1, 2, 3, 4)
-		let stat = FileStat(type: .symlink, size: 5, mode: 0o644, mtimeMs: 1, uid: 501, gid: 20, target: "/tmp/x")
+		let stat = FileStat(type: .symlink, size: 5, mode: 0o644, mtimeMs: 1, ctimeMs: 1.5, uid: 501, gid: 20, target: "/tmp/x")
 		return [
 			Case(method: "hello", params: [["client": "computerd 0.2.0"]], results: [
 				HelloResult(os: "macos", osVersion: "26.1", kind: "desktop", arch: "arm64", groups: Driver.groups, screen: ScreenInfo(width: 1512, height: 982, scale: 2), features: ["ui.tree": .on, "ui.image": .on, "ui.nav": .off("no")], device: Device(maker: "Apple", model: "MacBook Pro")),
@@ -121,7 +121,7 @@ final class SchemaTests: XCTestCase {
 			Case(method: "files.mkdir", params: [FilesMkdirParams(path: "/a", parents: true, mode: 0o700), FilesMkdirParams(path: "/a")], results: [Empty()]),
 			Case(method: "files.move", params: [FilesMoveParams(from: "/a", to: "/b", overwrite: true), FilesMoveParams(from: "/a", to: "/b")], results: [Empty()]),
 			Case(method: "files.remove", params: [FilesRemoveParams(path: "/a", recursive: true), FilesRemoveParams(path: "/a")], results: [Empty()]),
-			Case(method: "tar.pull.begin", params: [TarPathParams(path: "/a")], results: [TarIDResult(id: "pull1")]),
+			Case(method: "tar.pull.begin", params: [TarPathParams(path: "/a"), TarPathParams(path: "/a", only: ["b"], skipUnreadable: true)], results: [TarIDResult(id: "pull1")]),
 			Case(method: "tar.pull.read", params: [TarPullReadParams(id: "pull1", maxBytes: 10), TarPullReadParams(id: "pull1")], results: [TarPullReadResult(data: data, eof: false)]),
 			Case(method: "tar.pull.end", params: [TarIDParams(id: "pull1")], results: [Empty()]),
 			Case(method: "tar.push.begin", params: [TarPathParams(path: "/a")], results: [TarIDResult(id: "push1")]),

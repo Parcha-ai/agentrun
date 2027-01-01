@@ -29,7 +29,7 @@
 // - `runner_census_retry_failed runner run cause ms files bytes`, when that one retry made no census either or could not
 //   write it (`cause=moved`: a message or a later census replaced the marker first). Its own event, so the count of
 //   `runner_census_failed` stays one per end.
-// - `runner_run_lost_too_often runner run epoch lost`, one per run ended failed at a claim because its turn had lost
+// - `runner_run_lost_too_often runner run epoch lost`, one per claim ending a turn that lost
 //   its runner `lost` times in a row (runner.ts lostInARow): a turn that takes runners down. Worth an alert too.
 import { monitorEventLoopDelay } from "node:perf_hooks";
 import { type LineLevel, outLine } from "../line-out.js";

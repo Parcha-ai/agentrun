@@ -5844,6 +5844,8 @@ as they do for any run. The agent is told both paths, and its commands have the 
   (20,000 entries, 2 GB) count for the agent's folder and the run's together.
 - **What it leaves out.** Workflows, terminals, media programs, runs on a computer that is there already, runs of an agent
   with a synced project, and runs a host starts for a caller of its own (`host_scope`).
+- **Skills.** To the run's file tools, `.agents/` in the agent's folder is the run's own: they read the skills of the run's
+  revision there, never what lies in the folder, and write none. The shell is not held by this.
 - **What it asks a person's device for.** An entry for their calendar and a yes, and nothing else: what the run writes stays
   in the folder its agent's other runs read.
 - **Who may share it.** A run started with it can read all of its agent's folder, and the folders of the agent's other
@@ -6252,7 +6254,10 @@ to check out and is told so.
 A template package makes a working agent in one call: its definition, its skills and rules, and its triggers, from a
 folder the server ships. `GET /v2/templates` lists them; `GET /v2/templates/{name}` reads one whole (its instructions and
 every skill file, as an import shows them); `POST /v2/templates/{name}/apply` with `{parameters, overrides?: {model}}`
-makes one, or nothing when a check fails (a trigger refused archives the agent it made). A
+makes one, or nothing when a check fails (a trigger refused archives the agent it made). A server token may add
+`default_sandbox`, the id of the sandbox provider the agent gets where the package asks for a shell or a sandbox: the
+plan (`dry_run: true`) shows it, the apply writes it as the agent's `computer`, and a provider this server can't give
+refuses both. Without it the server picks. A
 package's `version` is SemVer and never `definition.version`, the agent's revision number. A package's `composio` trigger names its
 need's toolkit as its `server` (`server: github` for a required `{source: composio, toolkit: github}` need), and apply makes it
 on the saved Composio server that need maps to, its `config` filled from the parameters it names

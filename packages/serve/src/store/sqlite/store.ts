@@ -47,7 +47,7 @@ import {
   RevisionMoved, SignInHandedTo, SignInMissing, type SignIns, type SignInRow, type SignInTombstoneRow, type ViewerKind,
   type AttemptCause, type ComputerIntervalRow, type ComputerIntervals, type ComputerOwedRow, type OwedPrice, type RunAttemptRow, type RunAttempts, type ComputerLedger, type ComputerLedgerRow, type PairedComputerRow, type PairedComputers, type DeviceOwner, type OwnedComputerRow, type OwnedComputers, RUN_CHANGES_PAGE, type RunChangeCursor,
   OBSERVATION_MEASUREMENT_PREFIX, type ImportedTemplates, type MintedTokenRow, type MintedTokens, type SecureRewrite, type SettingsGuard, type McpGuard,
-  DRAIN_HAND_BACK_HELD_MS, KEPT_PREFIX, UNSAVED_PREFIX, atOnceKey, KEEP_FOR, KEEP_END, SAVE_TIME, type KeepReasons, remaining, RUNNER_DRAIN_PREFIX, RUNNER_ROWS_KEPT_MS, RUNNER_STALE_MS, type RunnerRow, type Runners, tombstoneMetrics,
+  DRAIN_HAND_BACK_HELD_MS, PACK_PREFIX, KEPT_PREFIX, UNSAVED_PREFIX, atOnceKey, KEEP_FOR, KEEP_END, SAVE_TIME, type KeepReasons, remaining, RUNNER_DRAIN_PREFIX, RUNNER_ROWS_KEPT_MS, RUNNER_STALE_MS, type RunnerRow, type Runners, tombstoneMetrics,
   type RenewResult, agentComputerHoldKey, agentComputerRecordKey, endedReason, stopHolds,
 } from "../store.js";
 import { dropToolContent, toolAdmissions } from "../tool-admission.js";
@@ -1389,6 +1389,7 @@ async function eraseSaveLaunch(tx: Tx, runId: string): Promise<void> {
 /** A run's content in every table that keeps it by the run's id, gone: what a run's purge (Runs.purge) and its delete
  *  (Runs.remove) both drop. A table added for a run's content goes here, so neither path leaves it behind. */
 async function dropRunContent(tx: Tx, runId: string, at: number, purge = false): Promise<void> {
+  await tx.run("DELETE FROM settings WHERE key = ?", PACK_PREFIX + runId);
   await eraseSaveLaunch(tx, runId);
   await tx.run("DELETE FROM settings WHERE key IN (?, ?, ?, ?)", KEEP_FOR + runId, KEEP_END + runId, SAVE_TIME + runId, atOnceKey(runId));
   await dropToolContent(tx, runId, purge);
@@ -2935,13 +2936,16 @@ class SqliteStore implements Store, LeaseStore {
       },
       copyLostAfterEnd: (claim, note) => db.transaction((tx) => writeCopyLostAfterEnd(tx, claim, note)),
       // Serialize early ends and save completion with a message reopening this turn.
-      endKeepReasons: (run, why) => db.transaction(async tx => {
+      endKeepReasons: (run, why, askedAtOnce) => db.transaction(async tx => {
         await d.lockRow(tx, "runs", "id", run.id, "update");
         if (!await tx.get("SELECT 1 FROM runs WHERE id = ? AND started_at = ? AND epoch = ? AND runner IS NULL AND ended_at IS NOT NULL AND purged_at IS NULL", run.id, run.startedAt, run.epoch)) return;
         const key = KEEP_FOR + run.id;
         const old = await tx.get<{ value: string }>("SELECT value FROM settings WHERE key = ?", key);
         if (!old) return;
         const note: KeepReasons = JSON.parse(old.value);
+        if (askedAtOnce && await tx.get("SELECT 1 FROM settings WHERE key = ?", PACK_PREFIX + run.id)) {
+          await tx.run(PUT_SETTING, atOnceKey(run.id), json({ started: run.startedAt, epoch: run.epoch, asked: true }), null, now());
+        }
         await tx.run(PUT_SETTING, KEEP_END + run.id, json(why), null, now());
         await tx.run("UPDATE settings SET value = ? WHERE key = ? AND value = ?", json({ ...note, for: remaining(note, await keepClock(tx), true) }), key, old.value);
       }),

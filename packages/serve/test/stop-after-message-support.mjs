@@ -7,6 +7,7 @@ import { once } from "node:events";
 import { existsSync } from "node:fs";
 import { readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
+import { Harness } from "@earendil-works/pi-durable";
 import { WebSocket } from "ws";
 import { findCodex } from "../../run-adapters-codex/dist/binary.js";
 import { verifyCodexBinary } from "../../run-adapters-codex/dist/verify.js";
@@ -284,6 +285,32 @@ export async function lost({ server: { store, data }, id }) {
   await db.exec(`UPDATE runs SET runner = NULL, claimed_until = 0, epoch = epoch + 1 WHERE id = '${id}' AND epoch = ${epoch}`);
   await db.close();
   return epoch;
+}
+
+/** The next runner waits until the stop is written. */
+export async function takenOver(t, talk) {
+  const { server: { store }, id } = talk;
+  const { epoch } = await store.runs.get(id);
+  let released = false;
+  let held = false;
+  const release = () => { released = true; };
+  t.after(release);
+  const { open } = Harness;
+  t.mock.method(Harness, "open", async (...args) => {
+    const harness = await open.apply(Harness, args);
+    const { root } = harness;
+    harness.root = async (...asked) => {
+      if ((await store.runs.get(id)).epoch > epoch + 1 && (await store.agentAttaches.of(id)).length > 0) {
+        held = true;
+        await until(() => released, "the next runner released", 90_000);
+      }
+      return root.apply(harness, asked);
+    };
+    return harness;
+  });
+  await lost(talk);
+  await until(() => held, "the next runner opened the session", 90_000);
+  return release;
 }
 
 /** The run's entries by their kind, in order. */

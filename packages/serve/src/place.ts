@@ -120,6 +120,11 @@ const wantsBox = (tools: readonly unknown[], flags: ToolFlags): boolean => {
   return named.some((tool) => tool?.sandboxOnly);
 };
 
+/** Whether an agentic definition naming `tools` (undefined: none named) asks for a shell: it names a tool that runs only in
+ *  a box, or names none where a new agent is given them (Mode 1, `runnerShell` false). */
+export const asksForShell = (tools: readonly unknown[] | undefined, flags: ToolFlags, runnerShell: RunnerShell): boolean =>
+  wantsBox(tools ?? (runnerShell === false ? NEW_AGENT_TOOLS : []), flags);
+
 /** The refusal of an agentic definition that names no place (noPlaceIssue), at its create or at an edit that would
  *  save it, where it would be given the default box (it names no tools, `tools` undefined, so it would get a shell, or a
  *  tool that runs only in a box) and this server does not have Docker's box, and where the runner has no shell
@@ -129,7 +134,7 @@ const wantsBox = (tools: readonly unknown[], flags: ToolFlags): boolean => {
  *  that names no tools is saved on Mode 2's runner with none (server.ts defaultToolsAt), so it has no shell tool to
  *  refuse. Undefined for one that saves. */
 export function noBoxRefusal(tools: readonly unknown[] | undefined, registry: readonly BoxOffer[], flags: ToolFlags, runnerShell: RunnerShell, asker: NoExecAsker = "definition"): InputIssue | undefined {
-  if (runnerShell === true || !wantsBox(tools ?? (runnerShell === false ? NEW_AGENT_TOOLS : []), flags)) return undefined;
+  if (runnerShell === true || !asksForShell(tools, flags, runnerShell)) return undefined;
   if (runnerShell !== false) return noExecIssue(asker);
   const fresh = newAgentPlace(registry);
   return "reason" in fresh ? noPlaceIssue(registry) : undefined;

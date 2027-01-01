@@ -40,6 +40,40 @@ test("a direct commit lands as a merge by the run", async (t) => {
   assert.equal(at.text("workflows/retry-slowly/workflow.json"), "{\"v\":1}");
 });
 
+for (const missing of ["README.md", "workflow.json"]) test(`a direct commit missing ${missing} leaves the previous workflow intact and the round free to retry`, async (t) => {
+  const store = await world(t);
+  const port = portOf(store);
+  const original = draft("answer", '{"v":1}');
+  const first = await commitDirect(port.deps, { runId: "run-8", reason: "Compiled it.", files: original });
+  assert.equal(first.ok, true);
+  const revision = { runId: "run-9", reason: "Revised it.", seed: first.commit, files: draft("answer", '{"v":2}') };
+  const path = `workflows/answer/${missing}`;
+  const done = await commitDirect(port.deps, { ...revision, files: revision.files.filter((file) => file.path !== path) });
+  assert.equal(done.ok, false);
+  assert.equal(done.reason, "refused");
+  assert.deepEqual(done.problems.map((p) => [p.rule, p.path]), [["workflow", path]]);
+  const at = await learningAt(store, "agent-1");
+  assert.equal(at.view.main, first.commit);
+  for (const file of original) assert.equal(at.text(file.path), file.text);
+  assert.deepEqual(await mergesOf(store, "agent-1", revision.runId), []);
+  const retry = await commitDirect(port.deps, revision);
+  assert.equal(retry.ok, true);
+  assert.equal((await learningAt(store, "agent-1")).text("workflows/answer/workflow.json"), '{"v":2}');
+});
+
+test("a README from another workflow cannot complete a draft, and a correction alone can still land", async (t) => {
+  const store = await world(t);
+  const { deps } = portOf(store);
+  const files = [draft("one", "{}")[0], draft("two", "{}")[1]];
+  const change = { runId: "run-9", reason: "Revised it.", correction: "Be brief." };
+  const refused = await commitDirect(deps, { ...change, files });
+  assert.equal(refused.reason, "refused");
+  assert.deepEqual(await mergesOf(store, "agent-1", change.runId), []);
+  const correction = await commitDirect(deps, { ...change, files: [] });
+  assert.equal(correction.ok, true);
+  assert.deepEqual(correction.files, ["corrections.md"]);
+});
+
 test("a file changed since the seed is a conflict: said once, the newest save as it was", async (t) => {
   const store = await world(t);
   const at = (json) => draft("answer", json);

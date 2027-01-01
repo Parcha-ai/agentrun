@@ -7,6 +7,7 @@ type MustHold =
   | "toolsLeftOut" | "toolQuotas" | "toolSettings" | "browserSends";
 // `egress` has one value, "open", which only widens. A narrower value would be a limit, so it would move to MustHold.
 type NoLimit =
+  | "packedFolder"
   | "deviceAnswers" | "toldAnswers" | "heldUsageDigest" | "hostScope" | "turnRates" | "initialTurnId" | "mediaProgram"
   | "sdk" | "cli_learning" | "native" | "input" | "operatorSystem" | "title" | "place" | "harness" | "model"
   | "effort" | "onModelKeySpent" | "ownKey" | "capPricing" | "github" | "modelAccess" | "modelAccessMoved"

@@ -105,8 +105,8 @@ const named = (seconds) => Object.fromEntries(Object.entries(seconds).map(([name
 
 /** A stopgap: each of these has many stores open at once (most of them over 30 connections, by the line "most connections at once"),
  *  and a share's four files at a time then take the database over its limit of 100. scripts/test-pg.mjs runs them one at a time.
- *  Their seconds on Postgres, each measured by itself in the merge queue. */
-export const ALONE = named({ "answer-at-question": 66, "message-at-stop": 110, "message-at-approval": 191, "question-beside-a-tool": 205, "run-child-pinned-key": 8 });
+ *  Their seconds on Postgres, measured in the merge queue. */
+export const ALONE = named({ "answer-at-question": 66, "message-at-stop": 110, "message-at-approval": 191, "question-beside-a-tool": 205, "otel-genai": 16, "run-child-pinned-key": 8 });
 
 /** The other slow files, those of 60 s and more: the seconds their tests took together on Postgres in the merge queue, four
  *  files at a time (the tests' own times in the job's log, by name). */
@@ -118,7 +118,7 @@ const SLOW = named({
   "pi-run-attach": 146, "runner-hand-back-pg": 144, "run-wake-restart": 121, "sign-ins": 113, "server-postgres": 108,
   "decisions-operator-child": 104, "background-end-tells-agent": 101, "runner-close-releases": 100,
   "taken-over-cli-run": 100, "run-wake-connection-gather": 97, "message-lower-cap": 96, "store-postgres": 86,
-  "stop-right-after-a-message": 670, "stop-on-record": 230, "server-shared-pg": 76, "run-news": 74, "pi-message-row-late": 73,
+  "stop-right-after-a-message": 797, "stop-on-record": 279, "server-shared-pg": 76, "run-news": 74, "pi-message-row-late": 73,
   "stop-before-recovery": 73, "background-end-final-sync": 68, "runner-ask-browser-wait": 65, "media-chain": 63, "run-stop-wake-store": 63,
   "direct-tools": 62, "runner-computer-note-kept": 62, "chatgpt-plan": 61, "trigger-servers": 61,
   "harness-recipe-runs": 60,

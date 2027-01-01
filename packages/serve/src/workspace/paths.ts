@@ -233,3 +233,7 @@ const macSpellings = (path: string): string[] => {
  */
 export const piToolPaths = (given: string): string[] =>
   given.startsWith("file://") ? [given] : [...new Set([...macSpellings(given), ...macSpellings(given.replace(UNICODE_SPACES, " "))])];
+
+/** Only the runner and server use this directory, beside the run's other records. */
+export const packsKey = (agentId: string, runId: string): string =>
+  serverKey(`${posix.dirname(runKey(agentId, runId))}/packs`, true);

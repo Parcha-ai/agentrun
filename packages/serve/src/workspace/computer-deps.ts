@@ -44,6 +44,7 @@ import { storeLedger } from "./computer-ledger.js";
 import { PHONE_KEY_PLACEHOLDER, phoneFetchOf, readPhoneCalls } from "../phone-calls.js";
 import { existingForClaim } from "./existing-for-claim.js";
 import { ownWords } from "./provider-error-words.js";
+import { packRecorded, PACK_UNREADABLE } from "./packed-folder.js";
 import { existingComputerIssues } from "../existing-computer-rules.js";
 import { machineEnd, NOT_FOR_RUN } from "../existing-computer-words.js";
 import { computerProviderFactories, computerProviderMakers, type ProviderLoad, providerSecretsOf } from "./computer-providers.js";
@@ -467,7 +468,7 @@ export const claimComputer = async (
   let claimDeps: ComputerForClaimDeps = deps;
   const beside = async (own: ClaimLaunch) => {
     second = offloadComputers(own, store, deps);
-    const got = await computerForClaim({ ...own, commandSeconds: named?.commandSeconds }, store, besideOffload(claimDeps, () => second));
+    const got = await computerForClaim({ ...own, ...(named?.packedFolder ? { packedFolder: true as const } : {}), commandSeconds: named?.commandSeconds }, store, besideOffload(claimDeps, () => second));
     return withOffload(missed?.length ? { ...got, missed: [...got.missed ?? [], ...missed] } : got, second);
   };
   const row = await store.runs.get(launch.runId);
@@ -480,6 +481,7 @@ export const claimComputer = async (
   const missed = named?.commandSeconds && launch.epoch > 1
     ? await missedCommands(store as Store, row.agentId, launch.runId) : undefined;
   if (named?.existingComputer) {
+    if (named.packedFolder && await packRecorded(store.settings, launch.runId)) throw refused(PACK_UNREADABLE);
     const revision = await store.agents.revision(row.revisionId);
     if (!revision) throw new Error(`run ${launch.runId}: its revision is gone from the store, so its computer is not opened`);
     // Its start refuses these first: a launch outlives the server that wrote it. Loaded here, since default-tools reads the

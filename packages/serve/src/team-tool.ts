@@ -20,7 +20,7 @@ const HEAD_CHARS = 4_000;
  *  something else, and through no link. */
 export async function saved(workspace: Workspace, answer: ToolExecutionResult): Promise<ToolExecutionResult> {
   const [head, body] = answer.output as { text: string }[];
-  const { save_to: to, chars, cut } = JSON.parse(head!.text) as { save_to: string; chars: number; cut?: true };
+  const { save_to: to, chars, cut, files_note } = JSON.parse(head!.text) as { save_to: string; files_note?: string; chars: number; cut?: true };
   const text = body!.text;
   const bytes = Buffer.from(text);
   const no = (words: string) => forModel(`${TEAM_TOOL}: not saved: ${words}`, { isError: true });
@@ -51,7 +51,7 @@ export async function saved(workspace: Workspace, answer: ToolExecutionResult): 
   }
   const first = text.split("\n").slice(0, HEAD_LINES).join("\n").slice(0, HEAD_CHARS);
   const changed = cut || text.length !== chars ? { changed: "parts that look like secrets were cut from it: it is not the worker's file byte for byte." } : {};
-  return forModel(JSON.stringify({ saved: place, bytes: bytes.length, sha256: createHash("sha256").update(bytes).digest("hex"), ...changed, first_lines: first }));
+  return forModel(JSON.stringify({ saved: place, bytes: bytes.length, sha256: createHash("sha256").update(bytes).digest("hex"), ...changed, ...(files_note ? { files_note } : {}), first_lines: first }));
 }
 
 export function teamRegistration(workspace: () => Workspace, bounds: TeamBounds = TEAM_USUAL): ToolRegistration {
