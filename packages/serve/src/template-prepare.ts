@@ -18,8 +18,9 @@ import {
 } from "./templates.js";
 import { permissionFrom } from "./tool-gate.js";
 import { TOOL_FIELDS } from "./tool-keys.js";
-import { mcpNameOf as mcpToolOf, mcpToolName } from "./tool-names.js";
+import { isMcpName, mcpNameOf as mcpToolOf, mcpToolName } from "./tool-names.js";
 import type { ToolSettingsOverStore } from "./tool-settings-store.js";
+import { grantedTools } from "./tools.js";
 import type { Source } from "./trigger-adapter.js";
 import type { TriggerClock } from "./triggers.js";
 import { isObject, type Json } from "./validate.js";
@@ -287,6 +288,13 @@ export function templatePreparation({
     // step of a workflow waits for a person either (runnable.ts), so a workflow package's ticks are allowed the same way.
     const allowTicks = chosenApprovals !== "never" && (pkg.workflow || !(await hasApprovers())) ? grants.filter((tool) => !denied.includes(tool)) : [];
     const made = compiled(pkg, parameters, { ...(harness ? { harness } : {}), ...(model ? { model } : {}), ...(tiers.modelTiers ? { modelTiers: tiers.modelTiers } : {}), mcp: saved, defaultTools, grants, allowTicks, ...(chosenApprovals ? { approvals: chosenApprovals } : {}), ...(pick ? { computer: pick } : {}) }, templateDeps);
+    if (pkg.workflow) {
+      // Inspect the filled workflow on its mapped servers. Only the owner's ticks put MCP tools on the agent.
+      const definition = made.agent.definition as Json;
+      // If a parameter makes the workflow unreadable, leave tools unset for saveRefusals to report the field.
+      const tools = await grantedTools({ kind: "workflow", workflow: definition.workflow, tools: pkg.tools ?? [] }).catch(() => undefined);
+      if (tools) definition.tools = tools.filter((tool) => !isMcpName(tool) || grants.includes(tool));
+    }
     // Every trigger is checked as POST /triggers checks it, its parameters filled, before anything is made: a schedule
     // from a parameter that does not read, or a date that has passed, refuses the apply (422 under triggers.<i>). "Passed"
     // by the triggers' own clock, the one POST /triggers checks by and they fire by (a template eval case's `now`).
@@ -333,7 +341,7 @@ export function templatePreparation({
     const origin: TemplatePackage = { id: pkg.id, version: pkg.version, sha: pkg.origin?.sha ?? null, parameters_digest: digest, secrets: declared };
     // A package that names no tools and no computer list makes the agent a create that names no tools makes (createAgentOf),
     // whatever its grants compiled to: it would get Docker's box, and is refused where there is none (noPlaceOf).
-    const toolsUnnamed = pkg.tools === undefined && !pick;
+    const toolsUnnamed = !pkg.workflow && pkg.tools === undefined && !pick;
     return { pkg, onto, workspace, missing, unsaved, saved, mapped, grants, pick, toolsUnnamed, made, emptyFeeds, hostless, unmade, hadByName, remade, resent, removing, digest, origin, mcpTools, grantWarnings, grantFixFor, warned: [...keyWarnings, ...skipped, ...grantWarnings, ...kept, ...modelWarnings, ...computerWarnings] };
   }
 
