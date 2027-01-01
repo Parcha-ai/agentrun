@@ -9,14 +9,14 @@ import { createAdapterLoop } from "../dist/runner/adapter-loop.js";
 import { activePauseOf } from "../dist/run-view.js";
 import { runViewOverStore } from "../dist/store-view.js";
 import { timelineOf } from "../dist/timeline/index.js";
-import { wakesOfRun } from "../dist/run-wake-view.js";
-import { wakeTarget, WAKE_BEHIND_TURN } from "../dist/run-wakes.js";
+import { runWakesOf, wakesOfRun } from "../dist/run-wake-view.js";
+import { wakeToldWith, wakeTarget, WAKE_BEHIND_TURN } from "../dist/run-wakes.js";
 import { queue, queuedInPi, stores, STEADY_LEASE, until, observed, recorder } from "./runner-support.mjs";
 import { endCostOf, openRequestsOf, runCostOf } from "../dist/runner/metrics.js";
 import { stopMarkerOf } from "../dist/webhooks.js";
 import { runCommandRoutes } from "../dist/routes/run-commands.js";
 import { refuseUnlessAllowed } from "../dist/message-check.js";
-import { WITHDRAWN_BY_STOP } from "../dist/store/store.js";
+import { NEVER_DELIVERED, WITHDRAWN_BY_STOP } from "../dist/store/store.js";
 import { stop, cancel, message as submit } from "../dist/runs-over-store.js";
 import { sampleTime } from "../dist/usage-sampler.js";
 import { endingDeletes, intervalWrites } from "../dist/workspace/computer-intervals.js";
@@ -158,7 +158,7 @@ test("a loss just after the next message was taken belongs to its turn alone", a
   assert.equal(await claim(server), null);
 });
 
-async function lostBudgetWake() {
+async function lostBudgetWake(own = false) {
   const start = Date.now();
   const all = await ready(false, { time: () => start });
   const { server } = all;
@@ -170,9 +170,11 @@ async function lostBudgetWake() {
   const pause = activePauseOf((await record(server)).entries);
   assert.ok(pause);
   // Its next claim was woken but lost before the new figure answered the pause.
-  const next = message("new");
+  const next = own ? message("due", trigger) : message("new");
   next.body.max_turn_cost_usd = 2;
-  const queued = await server.command(run, next);
+  if (own) await wake(server);
+  const queued = own ? { id: (await server.triggers.message({ triggerId: "own", key: "due" }, run, next, { max: 1 })).commandId }
+    : await server.command(run, next);
   assert.equal((await claim(server)).from, "parked");
   return { all, server, pause, queued };
 }
@@ -256,6 +258,102 @@ async function wake(store) {
   await store.triggers.record("own", [{ key: "due", by: "schedule", nominalAt: nextAt, status: "due", attrs: {} }], { patch: { enabled: false, nextAt: null } });
   await store.triggers.settle("own", "due", { waitsOn: "turn:" + run, reason: WAKE_BEHIND_TURN });
 }
+
+const missedWake = async server => (await runWakesOf(server, [await view(server)], async () => ({ values: [] }))).get(run)?.wake_missed;
+
+test("a wake refused after its tries reads as missed and leaves the pause in place", async () => {
+  const { all, server, pause, queued } = await lostBudgetWake(true);
+  const options = { now: all.now, resumeBackoffMs: 100, resumeTries: 2 };
+  await guard(all, undefined, 3, options);
+  all.clock.skewMs += 100;
+  assert.equal((await claim(server)).from, "parked");
+  assert.equal((await guard(all, undefined, 3, options)).state, "parked");
+  assert.equal(activePauseOf((await record(server)).entries), pause);
+  const row = (await server.commands(run, 0)).find(c => c.id === queued.id);
+  assert.match(row.refused, /after 2 tries/);
+  assert.equal((await missedWake(server))?.reason, row.refused);
+  const firing = await server.triggers.firing("own", "due");
+  assert.deepEqual([firing.status, firing.reason, firing.attrs.over_at], ["skipped", row.refused, row.takenAt]);
+});
+
+test("a resting run with a failed wake needs no command reads", async () => {
+  const { server } = await ready(true);
+  await wake(server);
+  await server.triggers.settle("own", "due", { status: "failed", error: { code: "unavailable", message: "Unavailable." } });
+  const reads = [];
+  const store = {
+    triggers: server.triggers, runs: server.runs,
+    commands: (id, after) => {
+      reads.push([id, after]);
+      return server.commands(id, after);
+    },
+  };
+  const completed = await view(server);
+  const resting = { ...completed, status: "input_required", pending: { kind: "budget" } };
+  const cut = async () => ({ values: [] });
+  assert.equal((await runWakesOf(store, [resting], cut)).get(run)?.wake_missed, undefined);
+  assert.deepEqual(reads, []);
+  assert.equal((await runWakesOf(store, [completed], cut)).get(run)?.wake_missed.reason, "Unavailable.");
+  assert.deepEqual(reads, [[run, 0]]);
+});
+
+for (const [stage, missed] of [["not placed", true], ["with its send mark alone", true], ["with its send mark and a request", false], ["placed", false]]) {
+  test(`a wake ${stage} reads as ${missed ? "missed" : "sent"}`, async () => {
+    const all = await ready(true);
+    const { server } = all;
+    await wake(server);
+    const firing = { triggerId: "own", key: "due", completedOnly: true };
+    const sent = await server.runs.reopen(run, message("due", trigger), { firing });
+    const by = await claim(server);
+    if (stage === "placed") await write(server, by, [["agentrun.input", { origin: trigger, requestId: "agentrun:command:" + sent.id }, [{ role: "user", content: "Check." }]]], { take: [sent] });
+    if (stage.startsWith("with its send mark")) {
+      const rows = [["agentrun.message.sending", { commandId: sent.id }]];
+      if (!missed) rows.push(["agentrun.request_started", { key: "model", request: 1 }]);
+      await write(server, by, rows);
+    }
+    await guard(all);
+    assert.deepEqual((await lost(server)).map(one => one.turn_message_id), ["due"]);
+    const current = await server.triggers.firing("own", "due");
+    assert.deepEqual(await missedWake(server), missed ? { at: new Date(current.nominalAt).toISOString(), reason: NEVER_DELIVERED } : undefined);
+    const row = (await server.commands(run, 0)).find(c => c.id === sent.id);
+    assert.equal(row.refused, missed ? NEVER_DELIVERED : null);
+    assert.equal(current.status, missed ? "skipped" : "sent");
+    if (!missed) return;
+    assert.equal(current.attrs.over_at, row.takenAt);
+    assert.equal(await server.triggers.opensEnd("own", run), true);
+    await server.triggers.record("own", [{ key: "next", by: "schedule", nominalAt: all.now(), status: "due", attrs: {} }]);
+    await server.runs.reopen(run, message("next", trigger), { firing: { ...firing, key: "next" } });
+    assert.equal((await claim(server)).attempt, 1);
+    assert.deepEqual((await server.commands(run, 0)).filter(c => c.takenAt === null).map(c => c.body.message_id), ["next"]);
+  });
+}
+
+test("another wake told with an unplaced wake reads as missed for the same reason", async () => {
+  const all = await ready(true);
+  const { server } = all;
+  await wake(server);
+  await server.triggers.record("own", [{ key: "other", by: "schedule", nominalAt: all.now(), status: "due", attrs: {} }]);
+  const told = [{ triggerId: "own", key: "other", reason: wakeToldWith("due") }];
+  await server.runs.reopen(run, message("due", trigger), { firing: { triggerId: "own", key: "due", told } });
+  await claim(server);
+  await guard(all);
+  const other = await server.triggers.firing("own", "other");
+  assert.deepEqual([other.status, other.reason], ["skipped", NEVER_DELIVERED]);
+  assert.equal(other.attrs.over_at, (await server.triggers.firing("own", "due")).attrs.over_at);
+});
+
+test("a person's unplaced message leaves wake firings alone", async () => {
+  const all = await ready(true);
+  const { server } = all;
+  await wake(server);
+  await server.triggers.settle("own", "due", { status: "sent", runId: run });
+  const before = await server.triggers.firings("own");
+  assert.equal(before[0].status, "sent");
+  await begin(all, "due", { placed: false });
+  await guard(all);
+  assert.deepEqual(await server.triggers.firings("own"), before);
+  assert.equal((await server.commands(run, 0)).at(-1).refused, null);
+});
 
 async function fireWaitingWake(server) {
   let sent;
@@ -514,14 +612,15 @@ const cases = harnesses.flatMap(harness => ["uncapped", "before placement", "aft
 for (const harness of ["pi", "Codex"]) {
   for (const step of ["steer only", "steer and ordinary", "steer after takeover loss"]) cases.push([harness, step]);
 }
-cases.push(["pi", "turn budget"], ["pi", "cap"]);
+cases.push(["pi", "recorded stop"], ["pi", "turn budget"], ["pi", "cap"]);
 for (const [harness, step] of cases) test(`${harness} answers only the next message (${step})`, async () => {
   const twice = step === "twice unread";
   const restricted = step.startsWith("steer ");
   const mixed = step === "steer and ordinary";
   const retry = step === "steer after takeover loss";
   const steer = twice || step === "queued steer" || mixed;
-  const before = step === "before placement";
+  const stopped = step === "recorded stop";
+  const before = step === "before placement" || stopped;
   const afterResult = step === "after result";
   let answered = false;
   let queued = 0;
@@ -559,8 +658,13 @@ for (const [harness, step] of cases) test(`${harness} answers only the next mess
   try {
     await until(async () => (await server.runs.get(run)).state === "ended", "first answer", 20000);
     if (before) await first.close();
-    await server.runs.reopen(run, message(harness === "Claude Code" ? "Follow the script." : "old"));
-    if (before) assert.ok(await claim(server));
+    const old = await server.runs.reopen(run, message(harness === "Claude Code" ? "Follow the script." : "old"));
+    if (stopped) await write(server, await claim(server), [
+      ["pi.user", { requestId: "agentrun:command:" + old.id }, [{ role: "user", content: "old", timestamp: Date.now() }]],
+      ["agentrun.turn.start", {}],
+      ["agentrun.turn.end", { status: "interrupted", byPerson: true, stop: null }],
+    ], { take: [old] });
+    else if (before) assert.ok(await claim(server));
     else if (afterResult) await until(() => answered, "the answer after the tool result", 20000);
     else await until(() => calls, "the call began", 20000);
     if (twice) {
@@ -592,7 +696,8 @@ for (const [harness, step] of cases) test(`${harness} answers only the next mess
   assert.equal(openRequestsOf((await record(server)).entries), 0);
   const booked = before ? 1 : afterResult ? 3 : 2;
   assert.equal((await ends(server)).at(-1).costUsd, booked * price());
-  assert.equal((await lost(server))[0].turn_message_id, harness === "Claude Code" ? "Follow the script." : "old");
+  if (stopped) assert.deepEqual(await lost(server), []);
+  else assert.equal((await lost(server))[0].turn_message_id, harness === "Claude Code" ? "Follow the script." : "old");
   if (restricted && !mixed) {
     assert.equal(await claim(server), null);
     assert.equal(requests.length, booked);
@@ -641,7 +746,8 @@ for (const [harness, step] of cases) test(`${harness} answers only the next mess
         assert.doesNotMatch(last, /\brestricted\b/);
         assert.deepEqual(await refusedOnce(server), refused);
       }
-      if (!before && !afterResult) assert.match(last, /interrupted|aborted|may have/i);
+      if (stopped) assert.equal(last.match(/was stopped before any work on it began/g)?.length, 1, last);
+      else if (!before && !afterResult) assert.match(last, /interrupted|aborted|may have/i);
     }
     if (twice) {
       const { entries, submissions } = await record(server);

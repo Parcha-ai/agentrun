@@ -68,6 +68,9 @@ export async function lostTurn(journal: Journal, commands: readonly Command[], c
     entry.kind === "runner.request" && entry.conversationId === prompt?.conversationId &&
     (entry.data as { conversation?: unknown })?.conversation === undefined);
   const unread = new Set<number>();
+  // The guard takes the opener even when it never reached the conversation.
+  // A CLI send mark alone proves delivery only once this turn made a request.
+  if (opener?.takenAt === null && !turn.some(startsTurn) && !sent) unread.add(opener.id);
   const handed = new Map<number, number>();
   for (const entry of log) {
     if (entry.kind !== "kernel.submission") continue;

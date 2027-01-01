@@ -118,7 +118,7 @@ async function shownWakes(store: WakesRead, wakes: TriggerRow[], runs: readonly 
   const held = new Set(wakes.filter((row, i) => !open[i] && cutShort.has(runOf(row)) && stands(row, waiting.has(row.id))).map(runOf));
   // A wake dropped while its run was held was missed too.
   const ran = new Set([...completed, ...hostStopped, ...runs.filter(brokeOff).map((run) => String(run.run_id))]);
-  const [next, missed] = await Promise.all([nextWakes(rows.filter((row) => row.disabled === null), due, cut), missedWakes(store, wakes.filter((row) => ran.has(runOf(row))), due, cut)]);
+  const [next, missed] = await Promise.all([nextWakes(rows.filter((row) => row.disabled === null), due, cut), missedWakes(store, wakes, due, cut, ran)]);
   return new Map([...new Set([...next.keys(), ...missed.keys(), ...held])].map((id) => [id, { ...(next.has(id) ? { wake: next.get(id)! } : {}), ...(missed.has(id) ? { wake_missed: missed.get(id)! } : {}), ...(held.has(id) ? { wake_held: true as const } : {}) }]));
 }
 
@@ -250,7 +250,7 @@ function newer(one: Came, other: Came | undefined): boolean {
  *  was given up since the last message, whichever firing of the team's wake held it. One that waited for a pull request
  *  and heard nothing has no firing: its time, and its end, are its last time. One its agent's archive turned off ended with that
  *  archive, unless its wait was over by then. */
-async function missedWakes(store: WakesRead, rows: readonly TriggerRow[], waiting: readonly FiringRow[], cut: (runId: string) => Promise<RunCut>): Promise<Map<string, MissedWake>> {
+async function missedWakes(store: WakesRead, rows: readonly TriggerRow[], waiting: readonly FiringRow[], cut: (runId: string) => Promise<RunCut>, ran: ReadonlySet<string>): Promise<Map<string, MissedWake>> {
   const newest = new Map<string, Came>();
   /** The firings of each run's team wake. */
   const teams = new Map<string, readonly FiringRow[]>();
@@ -267,9 +267,14 @@ async function missedWakes(store: WakesRead, rows: readonly TriggerRow[], waitin
   }));
   const missed = new Map<string, MissedWake>();
   await Promise.all([...newest].map(async ([runId, { row, at, firing, endedAt = at, reason = "" }]) => {
+    // At a pause show only a wake the run accepted and then refused.
+    const paused = !ran.has(runId);
+    if (paused && firing?.status !== "skipped") return;
+    if (firing && !noTurn(firing)) return;
     const commands = await store.commands(runId, 0);
     if (firing) {
-      if (!noTurn(firing)) return;
+      if (paused && !commands.some(one =>
+        one.refused !== null && one.refused === firing.reason && one.takenAt === overAt(firing))) return;
       // News of a team keeps when it was given up. Of any other, its trigger says when it was put to rest, its own bound when
       // it was given up. An agent's archive put none of these to rest.
       const restedAt = agentArchived(row) ? NaN : Date.parse(String((row.disabled as { at?: unknown } | null)?.at));

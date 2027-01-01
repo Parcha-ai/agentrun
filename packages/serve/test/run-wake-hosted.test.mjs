@@ -9,6 +9,8 @@ import { DUE_KEPT, Triggers } from "../dist/triggers.js";
 import { isMessageRow } from "../dist/timeline/index.js";
 import { WAKE_NOT_ITS_OWN, WAKE_REASON_MAX, wakeInput, WAKES_MAX } from "../dist/run-wakes.js";
 import { mintSecret } from "../dist/standard-webhooks.js";
+import { openStore } from "../dist/store/index.js";
+import { NEVER_DELIVERED } from "../dist/store/store.js";
 import { serverStoreOnTarget } from "./store-target.mjs";
 import { notedRequests, REQUESTS_ENV } from "./fixtures/faux-requests.mjs";
 import { agent, follow, scratch, serve, withEnv } from "./support.mjs";
@@ -301,6 +303,45 @@ test("a host's rest ends the wakes its message told of alone: one that came due 
   assert.deepEqual([at.hands()[2].trigger_id, (await at.row("since")).disabled], ["since", null]);
   assert.equal((await at.deliver(at.hands()[2])).status, 202);
   assert.equal((await at.messages(2)).filter((text) => text.includes("Second.")).length, 1);
+});
+
+for (const when of ["before", "after"]) test(`a wake refused ${when} the first response keeps its accepted message id`, { timeout: 120_000 }, async (t) => {
+  let served;
+  const at = await hosted(t, { openStore: async options => (served = await openStore(options)) });
+  await at.server().closeRunner();
+  await at.wake("w");
+  await at.on(T + MINUTE, 1);
+  await atHost(at);
+  const [hand] = at.hands();
+  const store = at.store();
+  const messages = async () => (await store.commands(at.run, 0)).filter(row => row.body?.message_id === hand.firing_id);
+  const refuse = async () => {
+    const claim = await store.claim(at.run, "prior", { leaseMs: 60_000 });
+    const [row] = await messages();
+    await store.take(claim, row.id, "refused", NEVER_DELIVERED);
+    await store.runs.update(claim, { state: "ended", outcome: "completed" });
+  };
+  if (when === "before") {
+    // The command has committed, but the server has yet to read the firing back.
+    const reopen = served.runs.reopen;
+    served.runs.reopen = async (...args) => {
+      const row = await reopen(...args);
+      await refuse();
+      return row;
+    };
+  }
+  const first = await at.deliver(hand);
+  assert.equal(first.status, 202, JSON.stringify(first.body));
+  assert.equal(first.body.message_id, hand.firing_id);
+  assert.equal(first.headers.get("idempotent-replayed"), null);
+  if (when === "after") await refuse();
+  const again = await at.deliver(hand);
+  assert.equal(again.status, 202, JSON.stringify(again.body));
+  assert.equal(again.body.message_id, hand.firing_id);
+  assert.equal(again.headers.get("idempotent-replayed"), "true");
+  assert.deepEqual((await messages()).map(row => row.refused), [NEVER_DELIVERED]);
+  assert.equal((await at.fired("w"))[0].status, "skipped");
+  assert.equal((await missed(at))?.reason, NEVER_DELIVERED);
 });
 
 test("a wake its host took and has not delivered is asked about again by the same key and words, and stays deliverable all the time: one turn, however long the host's queue", { timeout: 120_000 }, async (t) => {

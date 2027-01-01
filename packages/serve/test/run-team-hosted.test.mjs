@@ -19,6 +19,7 @@ import { Triggers } from "../dist/triggers.js";
 import { isMessageRow } from "../dist/timeline/index.js";
 import { mintSecret } from "../dist/standard-webhooks.js";
 import { openStore } from "../dist/store/index.js";
+import { NEVER_DELIVERED } from "../dist/store/store.js";
 import { waitOverLine, workerWaitsLine } from "../dist/wake-run.js";
 import { fakeDesktopProvider } from "./computer-live-support.mjs";
 import { startFauxGateway } from "./fixtures/faux-gateway.mjs";
@@ -516,6 +517,41 @@ for (const stopped of [false, true]) test(`a lead's message to a worker that res
   await write("And again.", 2);
   await follow(at.api, a, ["completed"], { deadlineMs: 90_000 });
   assert.deepEqual([at.host.taken.map(([, status]) => status), await times("Once more."), await times("And again.")], [[202, 202, 202], 1, 1]);
+});
+
+test("a team's message refused after it was accepted keeps its message id", { timeout: 200_000 }, async (t) => {
+  let runner;
+  const at = await hosted(t, { watchRunnerStore: store => { runner = store; } });
+  const a = await at.worker("a");
+  await follow(at.api, a, ["completed"], { deadlineMs: 60_000 });
+  const one = runner.claim, many = runner.runs.claimMany;
+  runner.claim = function (id, name, ...rest) { return id === a && name !== "prior" ? Promise.resolve(null) : one.call(this, id, name, ...rest); };
+  runner.runs.claimMany = (name, count, options) => many(name, count, { ...options, except: [...(options.except ?? []), a] });
+  try {
+    at.host.hold = true;
+    await at.call({ action: "message", name: "a", content: "One more thing." });
+    await until(async () => (await at.tick(), at.sent("message").length === 1), 60_000, "handed");
+    const [sent] = at.sent("message");
+    const first = await at.take(sent);
+    assert.equal(first.status, 202, JSON.stringify(first.body));
+    assert.equal(first.body.message_id, sent.firing_id);
+    const messages = async () => (await at.store.commands(a, 0)).filter(c => c.body?.message_id === sent.firing_id);
+    const [row] = await messages();
+    const claim = await runner.claim(a, "prior", { leaseMs: 60_000 });
+    await runner.take(claim, row.id, "refused", NEVER_DELIVERED);
+    await runner.runs.update(claim, { state: "ended", outcome: "completed" });
+    const again = await at.take(sent);
+    assert.equal(again.status, 202, JSON.stringify(again.body));
+    assert.equal(again.body.message_id, first.body.message_id);
+    assert.equal(again.headers.get("idempotent-replayed"), "true");
+    assert.deepEqual((await messages()).map(c => c.id), [row.id]);
+    const firing = await at.store.triggers.firing(sent.trigger_id, sent.firing_id);
+    assert.deepEqual([firing.status, firing.reason], ["skipped", NEVER_DELIVERED]);
+    assert.deepEqual((await at.listed("a")).messages_not_delivered, [NEVER_DELIVERED]);
+  } finally {
+    runner.claim = one;
+    runner.runs.claimMany = many;
+  }
 });
 
 test("a message to a worker that asks its person is held by the host's word and handed again", { timeout: 200_000 }, async (t) => {
@@ -1553,6 +1589,33 @@ function assertEnds(sent, runs) {
   for (const run of runs) assert.equal(times(sent.input.content, `Run ${run} ended`), 1, sent.input.content);
   assert.deepEqual(sent.news.map((one) => one.run_id).sort(), [...runs].sort());
 }
+
+test("a team wake the model was not given leaves both ends for the next wake, each once", { timeout: 240_000 }, async t => {
+  let runner;
+  const at = await leading(t, ["a", "b", "c"], { watchRunnerStore: store => { runner = store; } });
+  await at.write({ content: `Calls ${JSON.stringify([["wake", { action: "set", reason: "Look again.", in_s: 86_400 }]])}` });
+  await at.end("a");
+  await at.end("b");
+  await until(async () => (await at.store.triggers.pending(teamWakeId(at.lead))).filter(one => one.status === "due").length === 2, 60_000, "both ends due");
+  const sent = await until(async () => (await at.tick(), wakeHands(at)[0]), 60_000, "two ends together");
+  assertEnds(sent, [at.runs.a, at.runs.b]);
+  // The message is not placed.
+  const many = runner.runs.claimMany;
+  const one = runner.claim;
+  runner.claim = function (id, name, ...rest) { return id === at.lead && name !== "prior" ? Promise.resolve(null) : one.call(this, id, name, ...rest); };
+  runner.runs.claimMany = (name, count, options) => many(name, count, { ...options, except: [...(options.except ?? []), at.lead] });
+  assert.equal((await at.take(sent)).status, 202);
+  for (let i = 0; i < 3; i++) {
+    assert.ok(await runner.claim(at.lead, "prior", { leaseMs: 1 }));
+    await sleep(5);
+  }
+  runner.runs.claimMany = many;
+  runner.claim = one;
+  await until(async () => (await at.store.runs.get(at.lead)).state === "stopped", 60_000, "lead lost its turn");
+  await at.end("c");
+  const next = await brought(at, at.runs.c);
+  assertEnds(next, Object.values(at.runs));
+});
 
 test("after a person's message the next wake tells the lead all five lost ends and the new end once each", { timeout: 400_000 }, async (t) => {
   const at = await leading(t, ["k"]);

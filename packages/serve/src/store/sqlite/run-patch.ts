@@ -494,6 +494,19 @@ const readWake = (body: string) => {
   return { message, firing: [message.origin?.trigger_id ?? "", message.message_id ?? ""] as const };
 };
 
+/** A wake taken without reaching the model. The delivery cleared the firings' attrs.
+ *  Keep when the message was given up, including for news gathered into it. */
+export async function missWake(tx: Pick<SqliteExecutor, "get" | "run" | "runCounted">, dialect: Dialect, runId: string, id: number, now: number, reason: string): Promise<void> {
+  const row = await tx.get<{ body: string }>(`SELECT body FROM commands WHERE run_id = ? AND id = ? AND kind = 'steer' AND ${wakeOrTeamMessage(dialect)}`, runId, id, WAKE_OPENS);
+  if (!row) return;
+  const [trigger, key] = readWake(row.body).firing;
+  const attrs = JSON.stringify({ over_at: now });
+  const changed = await tx.runCounted("UPDATE trigger_firings SET status = 'skipped', reason = ?, attrs = ? WHERE trigger_id = ? AND key = ? AND status = 'sent' AND run_id = ?", reason, attrs, trigger, key, runId);
+  await tx.run("UPDATE commands SET refused = ? WHERE id = ? AND run_id = ? AND refused IS NULL", reason, id, runId);
+  if (changed) await tx.run(`UPDATE trigger_firings SET reason = ?, attrs = ? WHERE status = 'skipped' AND reason = ?
+    AND trigger_id IN (SELECT id FROM triggers WHERE ${dialect.jsonText("target", ["run_id"])} = ?)`, reason, attrs, wakeToldWith(key), runId);
+}
+
 /** Whether the message that firing `key` brought tells the run of another of its wakes too; `standing`: of one that is on. */
 const tellsOfAnother = async (tx: Pick<SqliteExecutor, "get">, dialect: Dialect, runId: string, key: string, standing = false): Promise<boolean> =>
   (await tx.get(`SELECT 1 AS there FROM trigger_firings f JOIN triggers t ON t.id = f.trigger_id WHERE ${dialect.jsonText("t.target", ["run_id"])} = ? AND f.status = 'skipped' AND f.reason = ?${standing ? " AND t.disabled IS NULL" : ""} LIMIT 1`, runId, wakeToldWith(key))) !== undefined;
