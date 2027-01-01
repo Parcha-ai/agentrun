@@ -7,7 +7,11 @@
 // The harness starts app-server anew (`Restart`, within APP_SERVER_RESTARTS), resumes the thread and tells the model the
 // script did not finish and which of its calls are on record; none is made again. Once in a turn: a second silence fails it.
 //
-// Without the binary these skip; with AGENTRUN_CODEX_REQUIRE_BINARY=1 (CI) a missing or different binary fails.
+// A drive has a deadline only where its host names one. The adapter names none, so the rows past ten minutes move both
+// clocks there (`late`); the rows of a host that names one drive the harness itself (`hosted`), over the stand-in.
+//
+// Without the binary these skip; with AGENTRUN_CODEX_REQUIRE_BINARY=1 (CI) a missing or different binary fails. The rows
+// on the stand-in app-server need none.
 import assert from 'node:assert/strict';
 import { chmodSync, copyFileSync, existsSync, linkSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -15,8 +19,12 @@ import { dirname, join } from 'node:path';
 import { env } from 'node:process';
 import { fileURLToPath } from 'node:url';
 import { test } from 'node:test';
+import { openDrive } from '@parcha/agentrun-kernel/kernel';
+import { memorySessionStore } from '@parcha/agentrun-kernel/testing';
 import { HOST_SILENCE_MS } from '../dist/code-mode.js';
-import { binary, CODE, skip, until, words, world } from './children-world.mjs';
+import { codexHarness } from '../dist/harness.js';
+import { localMachine } from '../dist/host/machine.js';
+import { binary, CODE, skip, words, world } from './children-world.mjs';
 
 env.AGENTRUN_CODEX_STANDIN = '1';
 const STAND_IN_HOST = fileURLToPath(new URL('./code-mode-stand-in-host.mjs', import.meta.url));
@@ -28,6 +36,11 @@ const exec = (callId, input) => ({ type: 'custom_tool_call', name: 'exec', call_
 const LOOKUP = script('text(await tools.lookup({ q: "x" }));');
 const TOLD = /did not finish: its runtime stopped answering and was started anew/;
 const FAILED = new RegExp(`^codex-code-mode-host did not run the model's script: the host left it unanswered for ${Math.round((YIELD_MS + HOST_SILENCE_MS) / 1000)} s$`);
+
+/** `what` holds within `ms`, timed apart from `Date.now`, which `late` moves. */
+const until = async (what, ms = 20_000) => {
+  for (const end = performance.now() + ms; !(await what()); await new Promise((r) => setTimeout(r, 25))) if (performance.now() > end) assert.fail(`not within ${ms} ms: ${what}`);
+};
 
 /** A clock the test moves: it stands still between `advance`s. `armed()` resolves once a timer waits on it. */
 function manualClock() {
@@ -47,6 +60,8 @@ function manualClock() {
       if (!timers.size) waiting = Promise.withResolvers();
     },
     armed: () => waiting.promise,
+    /** How long each timer that waits on the clock has still to go. */
+    delays: () => [...timers].map((timer) => timer.at - now),
     advance(ms) {
       now += ms;
       for (const timer of [...timers]) {
@@ -83,8 +98,14 @@ function hostDir(t, mode, { always = false } = {}) {
 async function session(t, mode, answers, { always, call, admit, writer, app } = {}) {
   const clock = manualClock();
   const logs = [];
+  /** The word of each silent host that failed its turn: why app-server was not started anew. */
+  const refused = [];
+  const log = (message, fields) => {
+    logs.push(message);
+    if (fields?.refused) refused.push(fields.refused);
+  };
   const host = mode ? hostDir(t, mode, { always }) : undefined;
-  const w = world(t, CODE, async (_who, k, body) => (typeof answers === 'function' ? answers(k, JSON.stringify(body.input)) : answers[k]) ?? [words('done')], { subagents: false, call, admit, more: { ...(host?.options ?? {}), ...(app ?? {}), clock, log: (message) => logs.push(message) } });
+  const w = world(t, CODE, async (_who, k, body) => (typeof answers === 'function' ? answers(k, JSON.stringify(body.input), clock) : answers[k]) ?? [words('done')], { subagents: false, call, admit, more: { ...(host?.options ?? {}), ...(app ?? {}), clock, log } });
   host?.swap();
   if (writer) w.writer = writer(logs);
   const s = await w.open_();
@@ -105,7 +126,16 @@ async function session(t, mode, answers, { always, call, admit, writer, app } = 
     await s.close();
     return got;
   };
-  return { w, s, logs, clock, silence, end, ending };
+  return { w, s, logs, refused, clock, silence, end, ending, over: () => over };
+}
+
+/** Past the ten minutes a drive whose host names no deadline once gave itself. */
+const PAST_MS = 11 * 60_000;
+/** The drive has run that long: the wall clock and the adapter's both moved on. */
+function late(t, clock) {
+  const real = Date.now.bind(Date);
+  t.mock.method(Date, 'now', () => real() + PAST_MS);
+  clock.advance(PAST_MS);
 }
 
 /** What request `k` of the model held, as text. */
@@ -291,3 +321,205 @@ test("Codex's own answer for a silent host twice in one turn fails it", { timeou
   assert.equal(end.status, 'failed', JSON.stringify(end));
   assert.equal(end.error, `codex-code-mode-host did not run the model's script: Codex answered it with no script status: ${SILENT_WORDS}`);
 });
+
+/** The first answer of a turn that has run for more than ten minutes, then `answers`. */
+const pastTenMinutes = (t, ...answers) => (k, _input, clock) => {
+  if (k === 0) late(t, clock);
+  return answers[k];
+};
+
+test('past ten minutes with no deadline: a script that asks for a yield of five minutes and answers after four goes on', { skip, timeout: 120_000 }, async (t) => {
+  const slow = '// @exec: {"yield_time_ms": 300000}\nawait new Promise((r) => setTimeout(r, 5_000));\ntext("slept");';
+  const run = await session(t, undefined, pastTenMinutes(t, [exec('call_slow', slow)]));
+  await until(() => run.over() || run.clock.delays().length > 0, 60_000);
+  assert.ok(!run.over(), 'setup: the script is with the host');
+  run.clock.advance(4 * 60_000);
+  const end = await run.end();
+  assert.equal(end.status, 'completed', JSON.stringify(end));
+  assert.match(output(run.w, 1, 'call_slow'), /slept/);
+  assert.deepEqual(run.refused, []);
+});
+
+test('past ten minutes with no deadline: a silent host starts app-server anew, the model is told, and the turn completes', { skip, timeout: 120_000 }, async (t) => {
+  const run = await session(t, 'started-hang', pastTenMinutes(t, [exec('call_silent', LOOKUP)], [exec('call_again', LOOKUP)]));
+  await run.silence();
+  const end = await run.end();
+  assert.equal(end.status, 'completed', JSON.stringify(end));
+  assert.match(output(run.w, 1, 'call_silent'), TOLD);
+  assert.match(output(run.w, 2, 'call_again'), /found/);
+  bookedOnce(run.w, 3);
+});
+
+test('past ten minutes with no deadline: a second silent host in the turn fails it, and the log says `second`', { skip, timeout: 120_000 }, async (t) => {
+  const run = await session(t, 'started-hang', pastTenMinutes(t, [exec('call_silent', LOOKUP)], [exec('call_again', LOOKUP)]), { always: true });
+  await run.silence();
+  await run.silence();
+  const end = await run.end();
+  assert.equal(end.status, 'failed', JSON.stringify(end));
+  assert.match(end.error, FAILED);
+  assert.ok(run.logs.some((line) => /app-server is started anew/.test(line)), 'the first one started it anew');
+  assert.deepEqual(run.refused, ['second']);
+});
+
+test("past ten minutes with no deadline: a call whose line reaches the log 2 s late runs once and isn't declined", { timeout: 60_000 }, async (t) => {
+  const call = { type: 'function_call', name: 'lookup', call_id: 'call_late', arguments: JSON.stringify({ q: 'x' }) };
+  const lagging = { standIn: { command: process.execPath, args: [FAKE], env: { FAKE_CODEX_MODEL: 'responses', FAKE_CODEX_LAG_MS: '2000' } } };
+  const run = await session(t, undefined, pastTenMinutes(t, [call]), { app: lagging });
+  const end = await run.end();
+  assert.equal(end.status, 'completed', JSON.stringify(end));
+  assert.deepEqual(run.w.ran, ['x']);
+  assert.deepEqual(run.logs.filter((line) => /declined/.test(line)), []);
+});
+
+test('past ten minutes with no deadline: a host call still running as the turn ends is waited for, and let go ten minutes after the wait began', { skip, timeout: 120_000 }, async (t) => {
+  const running = Promise.withResolvers();
+  t.after(() => running.resolve('done late'));
+  const open = script('text(await tools.lookup({ q: "slow" }));');
+  const run = await session(t, undefined, pastTenMinutes(t, [exec('call_open', open)]), { call: () => running.promise });
+  await until(() => run.over() || run.clock.delays().includes(10 * 60_000), 60_000);
+  assert.ok(!run.over(), 'the drive waits for the call');
+  assert.deepEqual(run.w.ran, ['slow'], 'setup: the call runs');
+  run.clock.advance(10 * 60_000 - 1);
+  await new Promise((r) => setTimeout(r, 500));
+  assert.ok(!run.over(), 'still waiting a moment before the ten minutes');
+  run.clock.advance(1);
+  const end = await run.ending;
+  assert.equal(end.status, 'completed', JSON.stringify(end));
+  running.resolve('done late');
+  await run.s.close();
+});
+
+/** One drive of the harness as a host runs it: the adapter names no deadline, so these rows open the drive themselves,
+ *  the deadline named as `ctx.deadline` (`ctx`) or the World's `getRuntimeDeadline` (`world`), each ms from now. The
+ *  model is `answer(k)`'s items over the stand-in app-server. */
+async function hosted(t, answer, { ctx, world: runtime, attempt, builtins, env: standInEnv = { FAKE_CODEX_MODEL: 'responses' } } = {}) {
+  const dir = mkdtempSync(join(tmpdir(), 'agentrun-codex-deadline-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const clock = manualClock();
+  const logs = [];
+  const refused = [];
+  let asked = 0;
+  const harness = codexHarness({
+    model: CODE,
+    test: { command: process.execPath, args: [FAKE] },
+    credential: async () => 'provider-secret',
+    gatewayUrl: 'https://provider.invalid',
+    clock,
+    ...(builtins ? { builtins: true } : {}),
+    log: (message, fields) => {
+      logs.push(message);
+      if (fields?.refused) refused.push(fields.refused);
+    },
+    machine: {
+      env: standInEnv,
+      acquire: localMachine({
+        dir,
+        proxy: {
+          hooks: { beforeRequest: async (request) => ({ turn: 0, of: request.conversation }), afterRequest: async () => {} },
+          tools: [],
+          price: () => 0,
+          fetch: async () => answer(asked++, clock),
+        },
+      }),
+    },
+  });
+  const stop = new AbortController();
+  const signal = stop.signal;
+  const now = clock.now();
+  const drive = await openDrive({ writer: await memorySessionStore().open('s1'), signal, ...(attempt ? { attempt } : {}), ...(ctx === undefined ? {} : { deadline: now + ctx }) });
+  if (runtime !== undefined) Object.assign(drive.world, { getRuntimeDeadline: async () => new Date(now + runtime) });
+  await drive.submit({ id: 'p1', kind: 'prompt', text: 'go' });
+  let over = false;
+  const driven = harness.drive(drive);
+  void driven.then(() => (over = true), () => (over = true));
+  // A row that fails midway leaves no drive, and no stand-in, behind.
+  t.after(async () => {
+    stop.abort();
+    await driven.catch(() => {});
+  });
+  /** How long the silent host is given: the one timer on the adapter's clock. */
+  const given = async () => {
+    await until(() => over || clock.delays().length > 0, 60_000);
+    assert.ok(!over, 'setup: the script is with the host');
+    return clock.delays()[0];
+  };
+  return { drive, driven, clock, logs, refused, given };
+}
+
+/** A Responses stream of `items`. */
+const answerOf = (items) => {
+  const usage = { input_tokens: 10, input_tokens_details: null, output_tokens: 2, output_tokens_details: null, total_tokens: 12 };
+  const events = [
+    { type: 'response.created', response: { id: 'r1' } },
+    ...items.map((item, i) => ({ type: 'response.output_item.done', output_index: i, item: { ...item, id: `c_${i}` } })),
+    { type: 'response.completed', response: { id: 'r1', usage } },
+  ];
+  return new Response(events.map((event) => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join(''), { status: 200, headers: { 'content-type': 'text/event-stream' } });
+};
+/** A model whose first answer is an `exec` that asks for `yieldMs` and that the host never answers. */
+const hanging = (yieldMs) => (k) => answerOf(k === 0 ? [exec('call_hang', `// @exec: {"yield_time_ms": ${yieldMs}}\n${JSON.stringify([{ hang: true }])}`)] : [words('done')]);
+test('a deadline the host names bounds the silence, and the host is started anew while more than the margin is left', { timeout: 60_000 }, async (t) => {
+  const run = await hosted(t, hanging(600_000), { world: 120_000 });
+  const ms = await run.given();
+  assert.equal(ms, 120_000 + HOST_SILENCE_MS);
+  run.clock.advance(ms);
+  await assert.rejects(run.driven, /went silent on a script/);
+});
+
+test('no fresh start is made with less than the margin left before a named deadline', { timeout: 60_000 }, async (t) => {
+  const run = await hosted(t, hanging(600_000), { world: 20_000 });
+  const ms = await run.given();
+  assert.equal(ms, 20_000 + HOST_SILENCE_MS);
+  run.clock.advance(ms);
+  await run.driven;
+  assert.ok(!run.logs.some((line) => /app-server is started anew/.test(line)));
+  assert.ok(run.logs.some((line) => /did not run a script: the turn fails/.test(line)));
+});
+
+for (const [why, named] of [['deadline', { world: 20_000 }], ['restarts', { attempt: 2 }]]) test(`a silent host that fails the turn says in the log what refused the fresh start: \`${why}\``, { timeout: 60_000 }, async (t) => {
+  const run = await hosted(t, hanging(1_000), named);
+  run.clock.advance(await run.given());
+  await run.driven;
+  assert.deepEqual(run.refused, [why]);
+});
+
+for (const [name, named, wanted] of [
+  ["the World's, an hour away", { world: 3_600_000 }, 1_800_000],
+  ["the drive context's", { ctx: 300_000 }, 300_000],
+  ['the earlier of both, the context first', { ctx: 300_000, world: 3_600_000 }, 300_000],
+  ["the earlier of both, the World's first", { ctx: 3_600_000, world: 300_000 }, 300_000],
+]) test(`the deadline a host names holds as it is, past ten minutes too: ${name}`, { timeout: 60_000 }, async (t) => {
+  const run = await hosted(t, hanging(1_800_000), named);
+  const ms = await run.given();
+  assert.equal(ms, wanted + HOST_SILENCE_MS);
+  run.clock.advance(ms);
+  await assert.rejects(run.driven, /went silent on a script/);
+});
+
+test('a yield longer than a timer holds is waited for as long as one holds', { timeout: 60_000 }, async (t) => {
+  const run = await hosted(t, hanging(Number.MAX_SAFE_INTEGER), {});
+  const ms = await run.given();
+  assert.ok(ms <= 2 ** 31 - 1, `${ms} ms: Node fires such a timer at once`);
+  run.clock.advance(ms);
+  await assert.rejects(run.driven, /went silent on a script/);
+});
+
+test('past ten minutes with no deadline: a built-in command is approved and runs', { timeout: 60_000 }, async (t) => {
+  const deltas = () => new Response(`data: ${JSON.stringify({ delta: 'ok' })}\n\ndata: ${JSON.stringify({ delta: '', type: 'response.completed', response: { usage: { input_tokens: 1, output_tokens: 1 } } })}\n\ndata: [DONE]\n\n`, { status: 200, headers: { 'content-type': 'text/event-stream' } });
+  const answer = (k, clock) => {
+    if (k === 0) late(t, clock);
+    return deltas();
+  };
+  const run = await hosted(t, answer, { builtins: true, env: { FAKE_CODEX_MODEL: 'remote', FAKE_CODEX_SCRIPT: writeScript(t, ['shell echo built']) } });
+  await run.driven;
+  const effect = run.drive.state().effectOrder.find((e) => e.name === 'tool.shell');
+  assert.match(JSON.stringify(effect?.output ?? null), /exit code 0.*built/);
+});
+
+/** The stand-in's script file (FAKE_CODEX_SCRIPT): what it does in each turn. */
+function writeScript(t, turns) {
+  const dir = mkdtempSync(join(tmpdir(), 'agentrun-codex-deadline-script-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  writeFileSync(join(dir, 'script.json'), JSON.stringify(turns));
+  return join(dir, 'script.json');
+}

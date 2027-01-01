@@ -139,8 +139,8 @@ export interface CodexAdapterOptions {
   log?: (message: string, fields?: Record<string, unknown>) => void;
   /** For tests: a command that speaks app-server's protocol instead of Codex (needs AGENTRUN_CODEX_STANDIN=1 under a test runner). */
   standIn?: { command: string; args?: string[]; env?: Record<string, string> };
-  /** For tests: the clock a code-mode host's silence (HOST_SILENCE_MS) is timed on, which the test moves instead of waiting
-   *  out the minute. Default the real one. */
+  /** For tests: the clock a code-mode host's silence (HOST_SILENCE_MS) and the wait for host calls that still run are timed
+   *  on, which the test moves instead of waiting them out. Default the real one. */
   clock?: SilenceClock;
   /** For tests: the clock Codex's own quiet in an open turn (CODEX_IDLE_MS) is timed on, apart from `clock`. Default the
    *  real one. */

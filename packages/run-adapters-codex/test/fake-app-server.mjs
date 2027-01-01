@@ -404,7 +404,11 @@ async function modelTurn(turnId) {
     if (calls.length) {
       // Every call the answer made is on the rollout as it streamed in; then each runs, in the model's order, its output
       // written as it ends (a later call that blocks leaves the earlier ones' outputs written).
-      for (const call of calls) write('response_item', { type: 'function_call', name: call.name, arguments: call.arguments ?? '{}', call_id: call.call_id });
+      // `FAKE_CODEX_LAG_MS`: those lines reach the file that many ms late, the drive asked for the calls meanwhile.
+      const late = Number(process.env.FAKE_CODEX_LAG_MS ?? 0);
+      const lines = () => { for (const call of calls) write('response_item', { type: 'function_call', name: call.name, arguments: call.arguments ?? '{}', call_id: call.call_id }); };
+      if (late > 0) setTimeout(lines, late);
+      else lines();
       for (const call of calls) {
         const callId = call.call_id;
         const tool = call.name;
