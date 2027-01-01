@@ -4,7 +4,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { posix } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { fail, folderPathProblem, ok, pullTarStream, pushTar, SYNC_WINDOW_BYTES,
-  syncBudget, tarStream, untarPieces, WORKSPACE, type ComputerClient, type FileEntry, type Result, type TarEntry } from "@parcha/agentrun-computer";
+  syncBudget, tarStream, untarPieces, WORKSPACE, type ComputerClient, type ComputerError, type FileEntry, type Result, type TarEntry } from "@parcha/agentrun-computer";
 import type { Redact } from "../runner/redact.js";
 import { PACK_PREFIX, type Claim, type RunRow, type Settings, type Store } from "../store/store.js";
 import { archilWorkspace, Parts } from "./archil.js";
@@ -27,10 +27,10 @@ const sum = (value: unknown) => createHash("sha256").update(JSON.stringify(value
 type Member = { path: string; type: TarEntry["type"]; mode: number; size: number; offset: number; link?: string };
 type Index = { name: string; size: number; sha: string };
 type Pack = { name: string; size: number; sha: string; index: Index; at: number };
-type Left = { count: number; names: string };
+type Left = { count: number; names: string } & Pick<NonNullable<ComputerError["unsaved"]>, "packedPrevious">;
 function answer(left?: Left): Result<void> {
   return left ? { ok: false, error: { code: "limit", message: left.names, unsaved: {
-    paths: [], leftEntries: left.count, packedNames: left.names } } } : ok(undefined);
+    paths: [], leftEntries: left.count, packedNames: left.names, ...(left.packedPrevious ? { packedPrevious: left.packedPrevious } : {}) } } } : ok(undefined);
 }
 type RecordOfPack = { disk: string; left?: Left; open?: number; pack?: Pack; values?: string; same?: string };
 export async function packState(settings: Settings, run: Pick<RunRow, "id" | "startedAt" | "epoch">) {
@@ -45,10 +45,22 @@ export const packRecorded = async (settings: Settings, id: string) => await sett
 class Tree extends Map<string, FileEntry> {
   readonly missed = new Set<string>();
   more = 0;
+  excess = 0;
+  hidden(path: string) {
+    return this.missed.has(path) || (!this.has(path) && (this.more > 0 || this.underMiss(path)));
+  }
+  underMiss(path: string) {
+    for (let at = parent(path); at; at = parent(at)) if (this.missed.has(at)) return true;
+    return false;
+  }
+  blocked(path: string) {
+    for (let at = parent(path); at; at = parent(at)) if (this.has(at)) return this.get(at)!.type !== "dir";
+    return false;
+  }
   readonly overflow: Unit[] = [];
   readonly splitGit = new Set<string>();
   omit(path: string, size: number) {
-    this.more++;
+    this.excess++;
     const repo = git(path);
     if (repo && this.has(repo)) this.splitGit.add(repo);
     else {
@@ -57,8 +69,9 @@ class Tree extends Map<string, FileEntry> {
     }
   }
 }
-const bytes = (entry: FileEntry) => entry.type === "file" ? entry.size : 0;
-const total = (entries: Iterable<FileEntry>) => Array.from(entries).reduce((n, e) => n + bytes(e), 0);
+type Listed = Pick<FileEntry, "type" | "size" | "target">;
+const bytes = (entry: Listed) => entry.type === "file" ? entry.size : 0;
+const total = (entries: Iterable<Listed>) => Array.from(entries).reduce((n, e) => n + bytes(e), 0);
 const parent = (name: string) => name.includes("/") ? posix.dirname(name) : "";
 const keyOf = (dir: string, pack: Pack) => {
   check(/^[a-f0-9-]{36}\.tar$/.test(pack.name));
@@ -124,7 +137,7 @@ async function listing(client: ComputerClient, signal: AbortSignal): Promise<Tre
 // timestamps describe neither. An unknown clock or unknown redaction set proves nothing.
 function stamp(tree: Tree, redact: Redact): string | undefined {
   const values = redact.heldValues?.();
-  if (!values || tree.missed.size || tree.more) return;
+  if (!values || tree.missed.size || tree.more || tree.excess) return;
   let subsecond = false;
   for (const { ctimeMs } of tree.values()) {
     if (ctimeMs === undefined || !Number.isFinite(ctimeMs)) return;
@@ -136,16 +149,48 @@ function stamp(tree: Tree, redact: Redact): string | undefined {
 
 const git = (p: string) => p.match(/^(?:.*?\/)?\.git(?=\/|$)/)?.[0];
 type Unit = { name: string; size: number; paths: string[]; prior: boolean };
-function fit(tree: Tree, previous: Member[], skip: Set<string>, cuts: HeldChecks) {
-  const old = new Set(previous.map(e => e.path));
+// A pull failure can recover without a change in the listing. A refused body must
+// never fall back to older bytes, even if a later listing misses that path.
+class Skipped extends Set<string> {
+  readonly unreadable = new Set<string>();
+  get count() { return this.size + this.unreadable.size; }
+}
+
+function fit(tree: Tree, previous: Member[], skip: Skipped, cuts: HeldChecks) {
+  const old = new Map(previous.map(e => [e.path, e]));
+  const rows = new Map<string, Listed>(tree);
+  const carry = new Map<string, Member>();
+  const missed = new Set([...tree.missed, ...skip.unreadable]);
+  // Select both sources together. Only the computer's listing can establish that
+  // an ancestor has become a link or file. Never replace it with an old directory.
+  const include = (e: Member): boolean => {
+    const path = e.path, dir = parent(path);
+    if (dir && !rows.has(dir)) {
+      const above = old.get(dir);
+      if (above?.type !== "dir" || !include(above)) return false;
+    }
+    if (dir && rows.get(dir)?.type !== "dir") return false;
+    rows.set(path, { type: e.type, size: e.size, ...(e.link ? { target: e.link } : {}) });
+    carry.set(path, e);
+    return true;
+  };
+  for (const e of previous) {
+    const path = e.path;
+    if (!tree.hidden(path) && !skip.unreadable.has(path)) continue;
+    const live = tree.get(path);
+    if (live && live.type !== e.type) continue;
+    missed.add(path);
+    include(e);
+  }
   const units: Unit[] = [], left: Unit[] = [...tree.overflow];
   const children = new Map<string, string[]>(), sizes = new Map<string, number>();
   const bad = new Set(tree.splitGit);
-  for (const path of tree.missed) {
+  for (const path of missed) {
+    if (carry.has(path)) continue;
     bad.add(git(path) ?? path);
-    if (!tree.has(path) && !git(path)) left.push({ name: path, paths: [], size: 0, prior: false });
+    if (!rows.has(git(path) ?? path)) left.push({ name: path, paths: [], size: 0, prior: false });
   }
-  for (const [path, entry] of tree) {
+  for (const [path, entry] of rows) {
     const dir = parent(path);
     if (!children.has(dir)) children.set(dir, []);
     children.get(dir)!.push(path);
@@ -154,16 +199,16 @@ function fit(tree: Tree, previous: Member[], skip: Set<string>, cuts: HeldChecks
   }
   const below = (path: string): string[] => [path, ...(children.get(path) ?? []).flatMap(below)];
   const add = (name: string, paths: string[], prior = false, excluded = false) => {
-    if (paths.length) (excluded ? left : units).push({ name, paths, prior, size: total(paths.map(p => tree.get(p)!)) });
+    if (paths.length) (excluded ? left : units).push({ name, paths, prior, size: total(paths.map(p => rows.get(p)!)) });
   };
   // As in fitOf, split a directory when a single child accounts for over half of it.
   // Existing paths come first. A .git tree is indivisible even when only one object grew.
   const visit = (dir: string) => {
     const rest = [];
     for (const p of children.get(dir) ?? []) {
-      const row = tree.get(p)!;
+      const row = rows.get(p)!;
       const alone = !dir || sizes.get(p)! > sizes.get(dir)! / 2;
-      if (skip.has(p) && row.type === "dir" && !git(p)) {
+      if ((skip.has(p) || (skip.unreadable.has(p) && !carry.has(p))) && row.type === "dir" && !git(p)) {
         // A closed directory can hide several known files. Name its missing children too.
         for (const path of below(p)) add(path, [path], false, true);
       } else if (bad.has(p) || git(p)) {
@@ -193,14 +238,26 @@ function fit(tree: Tree, previous: Member[], skip: Set<string>, cuts: HeldChecks
       for (const path of u.paths) kept.add(path);
     }
   }
-  const omitted = [...tree.missed].filter(path => !tree.has(path)).length + tree.more;
-  return { kept, left, count: tree.size - kept.size + omitted };
+  // A previous copy in the tar still counts as missing from this save.
+  const saved: Unit[] = [];
+  for (const [path, entry] of carry) {
+    if (kept.delete(path)) saved.push({ name: path, size: bytes(entry), paths: [path], prior: true });
+    else carry.delete(path);
+  }
+  let count = rows.size - kept.size + tree.excess;
+  let unnamed = tree.more;
+  for (const path of missed) {
+    if (!rows.has(path)) count++;
+    // The index or the first walk can supply a name for an unnamed miss.
+    if (unnamed && !tree.has(path) && !tree.missed.has(path) && !tree.underMiss(path)) unnamed--;
+  }
+  return { kept, carry, saved, left, count: count + unnamed };
 }
 const names = (units: Unit[], redact: Redact) => units.sort((a, b) => b.size - a.size).slice(0, 8)
   .map(u => quotedName(u.name, "", redact)).join(", ");
 
 // An excluded file changes the selection. Restart the stream without spending the disk retry.
-class Reselect extends Error { constructor(readonly tree?: Tree) { super(); } }
+class Reselect extends Error { constructor(readonly tree: Tree) { super(); } }
 async function* safeBody(chunks: AsyncIterable<Uint8Array>, cuts: HeldChecks, reject: () => never) {
   let tail: Uint8Array = Buffer.alloc(0);
   for await (const chunk of chunks) {
@@ -213,13 +270,54 @@ async function* safeBody(chunks: AsyncIterable<Uint8Array>, cuts: HeldChecks, re
   }
 }
 
-// A read can recover without any change in the listing. Carry that fact across reselections.
-class Skipped extends Set<string> { unreadable = false; }
+// Only a definitive answer about a missing object or a bad range is local
+// to the entry. Transport failures must reach the normal save retry.
+class Damaged extends Error { constructor() { super(PACK_UNREADABLE); } }
+function damaged(error: unknown) {
+  const status = (error as { status?: number } | null)?.status;
+  return error instanceof Damaged || status === 404 || status === 416;
+}
 
-async function* checkedEntries(client: ComputerClient, tree: Tree, kept: Set<string>, cuts: HeldChecks,
-  skip: Skipped, signal: AbortSignal): AsyncGenerator<TarEntry> {
+async function* carriedBody(disk: ArchilDisk, key: string, e: Member, signal: AbortSignal, reject: () => never) {
+  try {
+    if (e.size) yield* rangeOf(disk, key, e, 0, e.size, signal);
+  } catch (error) {
+    if (damaged(error)) reject();
+    throw error;
+  }
+}
+
+type Previous = { disk: ArchilDisk; key: string; members: Member[] };
+async function* checkedEntries(client: ComputerClient, tree: Tree, { kept, carry }: ReturnType<typeof fit>, cuts: HeldChecks,
+  skip: Skipped, signal: AbortSignal, previous?: Previous): AsyncGenerator<TarEntry> {
   const seen = new Set<string>();
   let room = packLimit.bytes;
+  const reject = (name: string): never => { skip.add(name); throw new Reselect(tree); };
+  async function* checked(name: string, entry: TarEntry): AsyncGenerator<TarEntry> {
+    const mode = entry.mode;
+    if (entry.type !== "file") {
+      check(entry.type === "dir" || (entry.type === "symlink" && !!entry.link && !cuts.path(entry.link)));
+      yield { ...entry, name, mode };
+      return;
+    }
+    const size = entry.size!;
+    check(size <= room && !!entry.chunks);
+    room -= size;
+    if (size > SYNC_WINDOW_BYTES) {
+      yield { name, mode, type: "file", size, chunks: safeBody(entry.chunks!, cuts, () => reject(name)) };
+    } else {
+      const release = await syncBudget.acquire(size, signal);
+      try {
+        const body = Buffer.allocUnsafeSlow(size);
+        let at = 0;
+        for await (const part of entry.chunks!) { body.set(part, at); at += part.length; }
+        check(at === size);
+        const cut = await cuts.data(body);
+        if ("refused" in cut) skip.add(name);
+        else yield { name, mode, type: "file", body: typeof cut.data === "string" ? Buffer.from(cut.data) : cut.data };
+      } finally { release(); }
+    }
+  }
   async function* take(only?: string[]): AsyncGenerator<TarEntry> {
     const source = pullTarStream(client, WORKSPACE, { signal, skipUnreadable: true, ...(only ? { only } : {}) });
     let wire = room + 32768 * (only?.length ?? kept.size) + 1024;
@@ -235,34 +333,11 @@ async function* checkedEntries(client: ComputerClient, tree: Tree, kept: Set<str
       if (!row) continue; // Arrived after listing. untarPieces drains its body.
       check(kept.has(name) && !seen.has(name) && entry.type === row?.type && !folderPathProblem(name));
       seen.add(name);
-      const mode = entry.mode;
-      if (entry.type !== "file") {
-        check(entry.type === "dir" || (entry.type === "symlink" && !!entry.link && !cuts.path(entry.link)));
-        yield { ...entry, name, mode };
-        continue;
-      }
-      const size = entry.size!;
-      check(size <= room && !!entry.chunks);
-      room -= size;
-      const reject = (): never => { skip.add(name); throw new Reselect(); };
-      if (size > SYNC_WINDOW_BYTES) {
-        yield { name, mode, type: "file", size, chunks: safeBody(entry.chunks!, cuts, reject) };
-      } else {
-        const release = await syncBudget.acquire(size, signal);
-        try {
-          const body = Buffer.allocUnsafeSlow(size);
-          let at = 0;
-          for await (const part of entry.chunks!) { body.set(part, at); at += part.length; }
-          check(at === size);
-          const cut = await cuts.data(body);
-          if ("refused" in cut) skip.add(name);
-          else yield { name, mode, type: "file", body: typeof cut.data === "string" ? Buffer.from(cut.data) : cut.data };
-        } finally { release(); }
-      }
+      yield* checked(name, entry);
     }
     check((await source.done).ok);
   }
-  if (!tree.missed.size && !tree.more && kept.size === tree.size) yield* take();
+  if (!tree.missed.size && !tree.more && !tree.excess && kept.size === tree.size && !carry.size) yield* take();
   else {
     // Filter a walk of the root. Pulling an individual path could follow a link
     // substituted since the listing. Bound the selection in each protocol frame.
@@ -279,24 +354,40 @@ async function* checkedEntries(client: ComputerClient, tree: Tree, kept: Set<str
     }
     if (batch.length) yield* take(batch);
   }
-  // A partial recheck can hide names we need to count. Keep the original selection
-  // tree in that case, so each missing entry is excluded at its known name and size.
-  const current = seen.size !== kept.size ? await listing(client, signal) : undefined;
-  let next = current;
-  if (current) {
+  if (seen.size !== kept.size) {
+    const current = await listing(client, signal);
+    // A second walk can miss a different part of the tree. Preserve both
+    // reports, but let a readable deletion stand.
+    for (const path of tree.missed) if (!current.has(path)) current.missed.add(path);
+    current.more = Math.max(current.more, tree.more);
+    const prior = skip.unreadable.size;
     for (const path of kept) {
       if (seen.has(path)) continue;
-      if (!current.has(path)) {
-        let at = path;
-        while (at && !current.missed.has(at)) at = parent(at);
-        if (!at && !current.more) continue; // Confirmed gone.
-        next = tree;
-      }
-      skip.unreadable = true;
-      skip.add(path);
+      if (!current.has(path) && !current.hidden(path)) continue;
+      if (current.has(path) && current.get(path)!.type !== tree.get(path)!.type) continue;
+      skip.unreadable.add(path);
+    }
+    // A confirmed deletion may have prompted the recheck, while a different
+    // folder missing from the first walk is now known to be unreadable.
+    for (const { path } of previous?.members ?? []) {
+      if (carry.has(path) && current.blocked(path)) skip.unreadable.add(path);
+      else if (!seen.has(path) && !tree.has(path) && !tree.hidden(path) && current.hidden(path)) skip.unreadable.add(path);
+    }
+    if (skip.unreadable.size > prior) {
+      // Without an earlier pack, keep known sizes and names on a partial
+      // recheck. The first walk may have seen more than this one.
+      throw new Reselect(!previous && (current.missed.size || current.more) ? tree : current);
     }
   }
-  for (const path of skip) if (kept.has(path)) throw new Reselect(next);
+  if (previous) for (const [name, e] of carry) {
+    const entry: TarEntry = { name, type: e.type, mode: e.mode, ...(e.link ? { link: e.link } : {}) };
+    if (e.type === "file") {
+      entry.size = e.size;
+      entry.chunks = carriedBody(previous.disk, previous.key, e, signal, () => reject(name));
+    }
+    yield* checked(name, entry);
+  }
+  for (const path of skip) if (kept.has(path) || carry.has(path)) throw new Reselect(tree);
 }
 
 // Index the normalized bytes going to the disk. Counting the header blocks actually emitted
@@ -331,7 +422,9 @@ async function readIndex(disk: ArchilDisk, dir: string, pack: Pack, signal?: Abo
   const { index } = pack;
   check(index.name === pack.name + ".json");
   const { status, body } = await disk.getRange(keyOf(dir, pack) + ".json", `bytes=0-${index.size}`, signal);
-  check((status === 206 || status === 200) && body.length === index.size && digest(body) === index.sha);
+  if (status === 404 || status === 416) throw new Damaged();
+  check(status === 206 || status === 200);
+  if (body.length !== index.size || digest(body) !== index.sha) throw new Damaged();
   return JSON.parse(Buffer.from(body).toString("utf8"));
 }
 
@@ -488,12 +581,12 @@ export function packedFolder({ disk, store, agent, claim, redact, note, moved, w
     const skip = new Skipped();
     let pending: Tree | undefined;
     for (let failures = 0; failures < 2 && !signal.aborted;) {
-      const skipped = skip.size;
+      const skipped = skip.count;
       try {
         if (!await allowed()) return ok(undefined);
         const tree = pending ?? await listing(client, signal);
         pending = undefined;
-        const before = skip.unreadable ? undefined : stamp(tree, redact);
+        const before = skip.unreadable.size ? undefined : stamp(tree, redact);
         const { open: _open, ...closed } = row;
         if (row.pack && before && before === baseline) {
           await commit({ ...closed, same: before });
@@ -501,7 +594,16 @@ export function packedFolder({ disk, store, agent, claim, redact, note, moved, w
           return answer(closed.left);
         }
         const cuts = heldChecks(redact);
-        const { kept, left, count } = fit(tree, row.pack ? await readIndex(disk, dir, row.pack, signal) : [], skip, cuts);
+        let previous: Previous | undefined;
+        if (row.pack) {
+          try {
+            previous = { disk, key: keyOf(dir, row.pack), members: await readIndex(disk, dir, row.pack, signal) };
+          } catch (error) {
+            if (!damaged(error)) throw error;
+          }
+        }
+        const unreadableIndex = !!row.pack && !previous;
+        const selection = fit(tree, previous?.members ?? [], skip, cuts);
         const name = randomUUID() + ".tar";
         const values = sum(redact.heldValues?.() ?? []);
         const publish = async (finish: () => Promise<void>) => {
@@ -524,15 +626,21 @@ export function packedFolder({ disk, store, agent, claim, redact, note, moved, w
           } finally { await settings.removeIf(lock, writer); }
         };
         await delay(CTIME_TICK_MS, undefined, { signal });
-        const pack = await write(disk, dir, name, checkedEntries(client, tree, kept, cuts, skip, signal), signal, moved, publish);
+        const entries = checkedEntries(client, tree, selection, cuts, skip, signal, previous);
+        const pack = await write(disk, dir, name, entries, signal, moved, publish);
         check(values === sum(redact.heldValues?.() ?? []));
-        const omitted = count ? { count, names: names(left, redact) || "entries the computer could not list" } : undefined;
-        await commit({ disk: disk.id, pack, values, ...(before ? { same: before } : {}), ...(omitted ? { left: omitted } : {}) });
-        baseline = before;
+        const { count, left, saved } = selection;
+        const omitted: Left | undefined = count || unreadableIndex ? {
+          count, names: names([...left, ...saved], redact) || (count ? "entries the computer could not list" : ""),
+          ...(unreadableIndex ? { packedPrevious: "unreadable" } : saved.length ? { packedPrevious: { kept: names(saved, redact) } } : {}),
+        } : undefined;
+        const same = unreadableIndex ? undefined : before;
+        await commit({ disk: disk.id, pack, values, ...(same ? { same } : {}), ...(omitted ? { left: omitted } : {}) });
+        baseline = same;
         await clean();
         return answer(omitted);
       } catch (error) {
-        if (error instanceof Reselect && skip.size > skipped) pending = error.tree;
+        if (error instanceof Reselect && skip.count > skipped) pending = error.tree;
         else failures++;
       }
     }
@@ -599,10 +707,10 @@ async function* rangeOf(disk: ArchilDisk, key: string, entry: Member, offset: nu
   const start = entry.offset + offset;
   let left = length;
   for await (const bytes of disk.getRangeStream(key, `bytes=${start}-${start + length - 1}`, signal)) {
-    check((left -= bytes.length) >= 0);
+    if ((left -= bytes.length) < 0) throw new Damaged();
     if (bytes.length) yield bytes;
   }
-  check(left === 0);
+  if (left !== 0) throw new Damaged();
 }
 
 /** A copy uses one immutable generation. Check it before the first write, then stream each file by its indexed range. */

@@ -89,7 +89,9 @@ export function lostNote(lost: LostCopy, provider: string, deadlineMs: number, r
   const timedOut = lost.late === true;
   const out = [
     ...(lost.packedNames ? [`The folder pack left out ${lost.left} ${lost.left === 1 ? "entry" : "entries"}, including ${redact(lost.packedNames)}.`]
-      : lost.left === undefined ? [] : [leftOutWords(lost.left)]),
+      : lost.left === undefined || (lost.left === 0 && lost.packedPrevious) ? [] : [leftOutWords(lost.left)]),
+    ...(lost.packedPrevious === "unreadable" ? ["The previous folder pack could not be read."]
+      : lost.packedPrevious ? [`The pack keeps the previous copy of ${redact(lost.packedPrevious.kept)}.`] : []),
     ...(lost.unkept === undefined ? [] : [`Not saved in the run's folder: ${unkeptWords(lost.unkept, redact)}.`]),
   ];
   const words = out.length === 0 ? finalSyncFailedWords(timedOut ? deadlineMs : undefined) : [...out, restWords(lost)].join(" ");
