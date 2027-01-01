@@ -5544,6 +5544,8 @@ with `Retry-After: 30`, recording nothing, and a schedule's time is `skipped`.
 
 #### Runs that wake themselves: `AGENTRUN_RUN_WAKES=1`
 
+New to this? [Wakes](../../docs/wakes.md) has a short example to run. Here is every rule.
+
 Off by default. A run that has to wait sets a wake and ends its turn. When the wake comes, the same run goes on. Give the
 agent the tool `wake`; the run then calls it itself, on every harness:
 
@@ -5714,6 +5716,9 @@ and the host's latest limit. The agent can still end the computer by name.
 The CLI calls are `agentrun computers kept` and `agentrun runs end-kept-computer RUN_ID --id ID`.
 
 #### Runs that lead a team: `AGENTRUN_RUN_TEAMS=1`
+
+New to this? [Tech leads and agent teams](../../docs/tech-leads-and-teams.md) has a short example to run. Here is every
+rule.
 
 Off by default, and it needs `AGENTRUN_RUN_WAKES=1`: a lead hears of its workers by its wake. A run then starts runs of
 other agents (its workers), reads what they did, messages and stops them, through the tool `team`.

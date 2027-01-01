@@ -2,7 +2,8 @@
 import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 
-const HELPERS = /from (["'])\.\/(?:store-helpers|store-support|runner-support|store-target)\.mjs\1/;
+const HELPERS = ["store-helpers.mjs", "store-support.mjs", "runner-support.mjs", "store-target.mjs"];
+const SIBLING = /\b(?:from\s+|import\s*\(\s*)(["'])\.\/([^/"'\s]+\.mjs)\1/g;
 
 /** Files that take something else from those helpers and open no store on Postgres: the job leaves them out. One that comes
  *  to open it leaves this list. A file that opens none and isn't here fails the job (test/store-target.mjs). */
@@ -12,20 +13,22 @@ export const NONE_OPENED = new Set([
   "background-end-final-sync", "cap-note-counted", "cap-unknown", "cap-words-harness", "cap-wrap-up",
   "checks-apart-run", "claude-run-attach", "client-hang-up", "codex-run-attach", "codex-run-wakes",
   "codex-seed-same-user", "composio-config-seal", "computer-held", "computer-janitor", "computer-live-http",
-  "computer-takeover-store", "final-sync-early-answer", "graph-redact", "host-model-login", "journal-big-writes",
+  "computer-takeover-store", "final-sync-early-answer", "graph-redact",
+  "held-computer-routes-contract", "held-live-usage", "host-model-login", "host-scope", "journal-big-writes",
   "learn-follow-up-cli", "learn-replay-api", "learn-reset-learning", "listener-takeover-contract", "mcp-allow-reads",
   "mcp-listing-fan-out", "mcp-meta", "mcp-pin-at-save", "mcp-shared-schema-harness", "native-end-controls",
   "operator-github", "otel-agent-name", "otel-endpoint-refused", "otel-request-spans", "output-limit-answer",
   "owned-computers", "pane-loop-layers", "parse-apart", "person-day", "pi-summary-copy-note", "planted-run-reads",
   "question-record", "remote-script", "replaced-process-cap", "run-allowances-used", "run-child-end-ledger-stop",
-  "run-egress", "run-end-repair", "run-end-teardown", "run-files-during-purge", "run-process-stop-signals",
+  "run-egress", "run-end-cost", "run-end-repair", "run-end-teardown", "run-files-during-purge", "run-process-stop-signals",
   "run-purge", "run-purge-bytes", "run-purge-usage", "run-recordings-read", "run-tools-cost",
   "runner-browser-computer", "runner-call-nodes", "runner-claim-affinity", "runner-close-hung-computer",
   "runner-failed-resume-computers", "runner-floor-hint", "runner-github-app-cli", "runner-keyed-learning",
   "runner-learning-claim-lost", "runner-learning-end-custody", "runner-live-redact", "runner-loop-flush",
-  "runner-loop-listeners", "runner-mcp-cli", "runner-mcp-real-gate", "runner-passes-run-on", "runner-process",
+  "runner-loop-listeners", "runner-mcp-cli", "runner-mcp-real-gate",
+  "runner-mode2-left-mount", "runner-passes-run-on", "runner-process",
   "runner-promote-replay", "runner-revoke-every-outcome", "runner-steer-before-ask", "runner-stop-supersede-paid",
-  "runner-support-within", "script-jail", "sdk-inbox-terminal", "sdk-usage", "sentry-dsn", "server-close-background",
+  "runner-support-within", "runner-wf-pause", "script-jail", "sdk-inbox-terminal", "sdk-usage", "sentry-dsn", "server-close-background",
   "server-reads-contract", "sign-ins-reads", "spend-cap", "sqlite-guard", "stats", "stop-ends-while-copying",
   "stop-signal-run", "stop-store-closed", "stopped-answer-told", "stopped-command-ends", "stopped-copy-run",
   "store-busy", "store-connection", "store-earlier-version", "store-flush", "store-gpu-deadlines",
@@ -35,14 +38,58 @@ export const NONE_OPENED = new Set([
   "timeline-interrupted-answer", "trigger-message-rules", "trigger-webhooks", "triggers", "turn-guard-limits",
   "webhooks-computers", "webhooks-outbox", "webhooks-signing", "workflow-cap", "workflow-money",
   "workflow-read-restart",
+  // Through sibling helpers.
+  "api-keys", "api-only", "caller", "cancel-stopped-turn", "cluster-internal-ranges", "held-waits",
+  "host-chatgpt-login", "host-opencode-login", "known-lines-past-cut", "learn-answer-step-down", "learn-audit-api",
+  "learn-audit-ledger", "learn-check-at-compile", "learn-check-reads", "learn-cli-reflecting",
+  "learn-compile-raised-cap", "learn-corrections-cap", "learn-corrections", "learn-cost", "learn-diff-store",
+  "learn-direct-commit", "learn-follow-up", "learn-front-matter", "learn-grade-archil", "learn-grade-route",
+  "learn-grader-compare", "learn-harness-carry", "learn-impact", "learn-inline-follow-up", "learn-inline-race",
+  "learn-ledger", "learn-loop", "learn-message-runner-build", "learn-message-said", "learn-node-cost",
+  "learn-own-caller", "learn-pending-count", "learn-pending", "learn-promote-once", "learn-reads-contract",
+  "learn-reflect", "learn-refuse-store", "learn-refused-serving-hold", "learn-replay-settle",
+  "learn-restore-keeps-hold", "learn-restore", "learn-routes", "learn-run-learning-agent", "learn-run-learning",
+  "learn-run-receipt", "learn-saved-keys", "learn-seed", "learn-serving-workflow", "learn-unread-retired",
+  "learn-use", "learn-view-status", "learn-words", "learn-workflow-revisions", "learn-workflow-run",
+  "learn-workflow-tiers", "learn-workspace-reads", "learned-first-mcp", "learned-mcp-nodes", "learned-route-real",
+  "learned-route", "learned-stop-cut-booked", "learned-workflow-cap-park", "learning-cuts",
+  "learning-end-commit-direct", "learning-fresh-thread", "learning-get-contract", "learning-pointer-history",
+  "learning-replay-contract", "learning-served", "learning-writes-contract", "live-cli-run", "live-denied-call",
+  "live-group-commit", "live-held", "live-pi-run", "login-egress", "native-search-runner", "openapi",
+  "remote-connector", "run-grade-contract", "run-learning-sign-in-cut", "run-model-key-custody",
+  "runner-cli-booking", "runner-cli-tier-models", "runner-feedback-rounds", "runner-gateway-model-id",
+  "runner-learned-decision-keys", "runner-learned-decisions", "runner-learned-workflow-gate",
+  "runner-learned-workflows-seed", "runner-learning-end", "runner-learning-refuse-all", "runner-live-batch",
+  "runner-look-back-keeps-end", "runner-pi-booking", "runner-pi-native-search", "runner-replay-tools",
+  "runner-run-learning", "runner-tier-saved-keys", "runner-workflow-first", "sdk-compile-base-recovery",
+  "sdk-compile-cost-resume", "sdk-native-shadow", "sdk-shadow-check", "sdk-workflow-path",
+  "sdk-workflow-withheld-name", "sdk-workflows", "server-reads-without-state-acp-no-load",
+  "server-reads-without-state-acp", "server-reads-without-state-claude-agent", "server-reads-without-state-codex",
+  "server-reads-without-state-opencode", "server-reads-without-state-pi", "share-host", "skills-on-demand",
+  "source-project-learning", "spend-cap-clamp", "stop-pending", "wake-denied", "webhook-env",
+  "webhook-names-agent", "webhook-refusal-lock", "webhook-rotate-secret", "webhook-support",
 ].map((name) => `${name}.test.mjs`));
 
 /** Every test file under `root`'s test/ that opens the store on Postgres through the tests' helpers, as `test/<name>`,
  *  sorted by name. */
 export function pgTestFiles(root) {
-  return readdirSync(join(root, "test"))
-    .filter((name) => name.endsWith(".test.mjs") && !NONE_OPENED.has(name))
-    .filter((name) => HELPERS.test(readFileSync(join(root, "test", name), "utf8")))
+  const dir = join(root, "test");
+  const files = readdirSync(dir).filter((name) => name.endsWith(".mjs"));
+  const importers = new Map();
+  for (const name of files) {
+    for (const [, , sibling] of readFileSync(join(dir, name), "utf8").matchAll(SIBLING)) {
+      if (!importers.has(sibling)) importers.set(sibling, []);
+      importers.get(sibling).push(name);
+    }
+  }
+
+  // A Set visits newly added importers too, once each even when helpers import one another.
+  const reachesStore = new Set(HELPERS);
+  for (const name of reachesStore) {
+    for (const importer of importers.get(name) ?? []) reachesStore.add(importer);
+  }
+  return files
+    .filter((name) => name.endsWith(".test.mjs") && reachesStore.has(name) && !NONE_OPENED.has(name))
     .sort()
     .map((name) => join("test", name));
 }

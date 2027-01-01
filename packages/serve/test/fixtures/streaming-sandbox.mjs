@@ -15,9 +15,9 @@ const killGroup = (child) => {
   }
 };
 
-/** The computer at `folder` (the run's folder, which /workspace binds), as a claim's computerForClaim answers it. */
-export function streamingSandbox(folder) {
-  const computer = fakeComputer(folder);
+/** The computer at `folder` (the run's folder, which /workspace binds), as a claim's computerForClaim answers it. `options`: the fake computer's own. */
+export function streamingSandbox(folder, options) {
+  const computer = fakeComputer(folder, options);
   const host = (path) => join(folder, String(path ?? "/workspace").replace(/^\/workspace\/?/, ""));
   const procs = new Map();
   let next = 0;

@@ -82,6 +82,7 @@ test("pi's: the newest answer, only where a stop cut it", () => {
 
 test("pi's: with no answer cut, what a person stopped is read from the stopped turn alone", () => {
   const [asked, held, over] = [[REQUEST_STARTED, {}], [HOLD_TURN, {}], [KINDS.turnEnd, { status: "interrupted" }]];
+  const stop = [HOST_PHASE, { summary: HELD_FOR_CLIENTS }];
   const message = ["pi.user", {}, [{ role: "user", content: "go" }]];
   const said = (stopReason, text) => ["pi.assistant", {}, [{ role: "assistant", stopReason, content: [{ type: "text", text }] }]];
   const result = (code) => ["pi.tool-result", code ? { diagnostics: [{ code }] } : {}, [{ role: "toolResult" }]];
@@ -103,6 +104,19 @@ test("pi's: with no answer cut, what a person stopped is read from the stopped t
     ["a message no person typed", [said("stop", "Done."), held, input("one"), asked, over], UNWORKED],
     ["the job as a learned workflow took it", [input(), asked, over], undefined],
     ["after a turn that ended held", [message, asked, ...step.slice(0, 1), result("aborted"), over, [HOST_PHASE, { summary: HELD_FOR_CLIENTS }], message, asked], UNWORKED],
+    ["no answer yet, the stop's row first", [message, asked, stop, over], UNWORKED],
+    ["two messages in one turn, the stop's row first", [message, message, asked, stop, over], many],
+    ["between two steps, the stop's row first", [message, asked, ...step, asked, stop, over], STOPPED_WORK],
+    ["a cut call, the stop's row first", [message, asked, said("toolUse", ""), stop, result("aborted"), over], undefined],
+    ["a stopped turn before, the stop's row first in both", [message, asked, stop, over, message, asked, stop, over], UNWORKED],
+    ["a stopped command before, the stop's row first in both", [message, asked, said("toolUse", ""), stop, result("aborted"), over, message, asked, stop, over], UNWORKED],
+    ["a stopped turn before, its row behind its end", [message, asked, ...step, over, stop, message, asked, stop, over], UNWORKED],
+    ["a finished answer, the stop's row first", [message, asked, stop, said("stop", "Done."), over], undefined],
+    ["the next message, come after the stop's row", [message, asked, stop, message, over], undefined],
+    ["the same, after a step", [message, asked, ...step, asked, stop, message, over], undefined],
+    ["the same, two of them", [message, asked, stop, message, message, over], undefined],
+    ["the same, after a cut call", [message, asked, said("toolUse", ""), stop, result("aborted"), message, over], undefined],
+    ["a message after a stopped turn, no request made", [message, asked, over, [COMPUTER_NOTE, {}], stop, message, over], UNWORKED],
     ["the next message, come as the turn ended", [message, asked, over, message], undefined],
     ["the same, just before that end", [message, asked, message, over], undefined],
     ["the same, its request sent", [message, asked, over, message, asked], undefined],
@@ -118,7 +132,7 @@ test("pi's: with no answer cut, what a person stopped is read from the stopped t
   }
   // The next message, come as the turn ended, leaves the cut answer to be told.
   const answered = [message, asked, said("aborted", cut)];
-  for (const rows of [[...answered, message, over], [...answered, over, message], [...answered, over, message, asked]]) {
+  for (const rows of [[message, asked, stop, said("aborted", cut), over], [...answered, stop, message, over], [message, asked, stop, said("aborted", cut), message, over], [...answered, message, over], [...answered, over, message], [...answered, over, message, asked]]) {
     assert.equal(quoted(piStoppedAnswer(entriesOfKinds(rows), asItIs, true)), cut);
   }
 });

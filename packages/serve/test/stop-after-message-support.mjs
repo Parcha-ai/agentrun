@@ -85,9 +85,14 @@ export async function dial(t, { url, token, store }, id, cli, headers = {}) {
     const ws = new WebSocket(`${url.replace(/^http/, "ws")}/v2/runs/${id}/attach/${cli}`, { headers: { authorization: `Bearer ${token}`, ...headers }, handshakeTimeout: 60_000 });
     t.after(() => ws.terminate());
     const got = [];
+    let closed;
     ws.on("message", (data) => got.push(JSON.parse(String(data))));
+    ws.on("close", (code, why) => { closed = `its terminal was closed: ${code} ${why}`; });
     if (await new Promise((resolve) => (ws.once("open", () => resolve(true)), ws.once("error", () => resolve(false)), ws.once("unexpected-response", () => resolve(false))))) {
-      return { got, send: (frame) => ws.send(JSON.stringify(frame)), answer: async (find, what) => (await until(() => got.some(find), what, 60_000), got.find(find)), close: async () => (ws.close(), await once(ws, "close")) };
+      return { got, send: (frame) => ws.send(JSON.stringify(frame)), answer: async (find, what) => {
+        await until(() => got.some(find), what, 60_000).catch((error) => { throw closed ? new Error(`${error.message}; ${closed}`) : error; });
+        return got.find(find);
+      }, close: async () => (ws.close(), await once(ws, "close")) };
     }
     if (Date.now() > end) assert.fail("the route never took the client");
   }
@@ -282,16 +287,6 @@ export async function stopped(t, talk, name, posted, path = "/stop") {
  *  recorded, and asked again with it at once, and a stop drops it too. */
 export const AS_CODEX = { FAKE_CODEX_MODEL: "responses", FAKE_CODEX_STEER: "next", FAKE_CODEX_CUT: "drop" };
 
-/** The run lost to its runner as an entry like `words` is written to its journal. The claim it had. */
-export const lostAt = async (talk, words) => {
-  const { epoch } = await talk.server.store.runs.get(talk.id);
-  const db = await storeOf(talk.server.data);
-  await onWrite(db, "lose_claim", "INSERT ON pi_entries", `NEW.run_id = '${talk.id}' AND NEW.record LIKE '${words}'`,
-    `UPDATE runs SET runner = NULL, claimed_until = 0, epoch = epoch + 1 WHERE id = NEW.run_id AND epoch = ${epoch}`);
-  await db.close();
-  return epoch;
-};
-
 /** `subject`, its runs in processes of their own, on runners of the test's own: `closes()` closes the first, `next()` starts
  *  another. While `quiet`, a run's process tells its runner no more that its clients have a turn. `runner`: more of each
  *  runner's own options. */
@@ -327,3 +322,14 @@ export const settledOnce = async (talk) => {
 
 // Claude Code's request waits until the log's write of the message it holds is over.
 export const claude = SUBJECTS["Claude Code"];
+
+/** The run lost to its runner as an entry like `words` is written to its journal; with none, as pi's own record says that a
+ *  task of its turn is to end. The claim it had. */
+export const lostAt = async (talk, words) => {
+  const { epoch } = await talk.server.store.runs.get(talk.id);
+  const db = await storeOf(talk.server.data);
+  await onWrite(db, "lose_claim", words === undefined ? "UPDATE ON pi_tasks" : "INSERT ON pi_entries", `NEW.run_id = '${talk.id}' AND ${words === undefined ? "NEW.abort_requested = 1" : `NEW.record LIKE '${words}'`}`,
+    `UPDATE runs SET runner = NULL, claimed_until = 0, epoch = epoch + 1 WHERE id = NEW.run_id AND epoch = ${epoch}`);
+  await db.close();
+  return epoch;
+};

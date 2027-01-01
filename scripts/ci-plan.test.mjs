@@ -260,6 +260,33 @@ test("the Postgres job's files are those that import a store helper, in double o
   assert.deepEqual(pgTestFiles(dir), ['test/double.test.mjs', 'test/single.test.mjs']);
 });
 
+test("the Postgres job picks store openers imported inside a test and leaves out a listed raw import", async () => {
+  const { pgTestFiles, shareOf } = await import('../packages/serve/scripts/test-pg-files.mjs');
+  const dir = join(scratch, 'pg-inner');
+  write(join(dir, 'test/inner.test.mjs'), 'test("open", async (t) => { const { storeOn } = await import("./store-helpers.mjs"); await storeOn(t); });');
+  write(join(dir, 'test/parallel.test.mjs'), "const [{ stores }] = await Promise.all([import('./runner-support.mjs')]);");
+  write(join(dir, 'test/host-scope.test.mjs'), 'const { raw } = await import("./store-target.mjs");');
+  const files = pgTestFiles(dir);
+  assert.deepEqual(files, ['test/inner.test.mjs', 'test/parallel.test.mjs']);
+  assert.deepEqual([1, 2].flatMap((k) => shareOf(files, { k, n: 2 })).sort(), files);
+});
+
+test("the Postgres job follows one or more sibling helpers to the store", async () => {
+  const { pgTestFiles } = await import('../packages/serve/scripts/test-pg-files.mjs');
+  const dir = join(scratch, 'pg-siblings');
+  const file = (name, body) => write(join(dir, 'test', name), body);
+  file('setup.mjs', 'import { storeOn } from "./store-helpers.mjs"; export const open = (t) => storeOn(t);');
+  file('nested.mjs', "export const start = async (t) => (await import('./setup.mjs')).open(t);");
+  file('one.test.mjs', 'import { open } from "./setup.mjs"; test("one", (t) => open(t));');
+  file('two.test.mjs', 'const { start } = await import("./nested.mjs"); test("two", (t) => start(t));');
+  file('plain.mjs', 'import { other } from "./other.mjs"; export const value = () => other;');
+  file('other.mjs', 'export { value as other } from "./plain.mjs";');
+  file('fixture.mjs', 'import { storeOn } from "./store-helpers.mjs"; export const call = {}; export const open = storeOn;');
+  file('known-lines-past-cut.test.mjs', 'import { call } from "./fixture.mjs";');
+  file('none.test.mjs', 'import { value } from "./plain.mjs";');
+  assert.deepEqual(pgTestFiles(dir), ['test/one.test.mjs', 'test/two.test.mjs']);
+});
+
 test("a file the Postgres job leaves out is one of the tests, and a file it runs that opens no store there fails by its name", async () => {
   const { NONE_OPENED } = await import('../packages/serve/scripts/test-pg-files.mjs');
   const tests = join(root, 'packages/serve/test');
