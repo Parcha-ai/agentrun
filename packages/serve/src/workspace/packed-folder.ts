@@ -86,7 +86,11 @@ export async function drainPack(settings: Settings, id: string) {
   }
 }
 
-async function listing(client: ComputerClient, signal: AbortSignal): Promise<Tree> {
+// RunTools.end sweeps these two roots after the cancellation pack. Match whole segments
+// before sizing the pack, so scratch never displaces a file or counts as a lost entry.
+const scratch = (name: string) => /^\.agentrun\/(?:tmp|output)(?:\/|$)/.test(name);
+
+async function listing(client: ComputerClient, signal: AbortSignal, withoutScratch = false): Promise<Tree> {
   const rows = new Tree();
   const pending = [WORKSPACE as string];
   while (pending.length) {
@@ -97,7 +101,8 @@ async function listing(client: ComputerClient, signal: AbortSignal): Promise<Tre
       if (!answer.ok) throw new Error(PACK_UNREADABLE);
       for (const missed of answer.value.missed?.entries ?? []) {
         check(missed.path.startsWith(path + "/"));
-        rows.missed.add(missed.path.slice(WORKSPACE.length + 1));
+        const name = missed.path.slice(WORKSPACE.length + 1);
+        if (!withoutScratch || !scratch(name)) rows.missed.add(name);
       }
       rows.more += answer.value.missed?.more ?? 0;
       const { entries, truncated } = answer.value;
@@ -106,7 +111,7 @@ async function listing(client: ComputerClient, signal: AbortSignal): Promise<Tre
         const name = entry.path.slice(WORKSPACE.length + 1);
         check(!name.split("/").some(part => !part || part === "." || part === ".."));
         check(!!name && !rows.has(name));
-        if (entry.type === "other") continue;
+        if (entry.type === "other" || (withoutScratch && scratch(name))) continue;
         if (rows.size < 100_000) rows.set(name, entry);
         else rows.omit(name, bytes(entry));
         if (entry.type === "dir" && entry.path.slice(path.length + 1).split("/").length === 16) pending.push(entry.path);
@@ -217,7 +222,7 @@ async function* safeBody(chunks: AsyncIterable<Uint8Array>, cuts: HeldChecks, re
 class Skipped extends Set<string> { unreadable = false; }
 
 async function* checkedEntries(client: ComputerClient, tree: Tree, kept: Set<string>, cuts: HeldChecks,
-  skip: Skipped, signal: AbortSignal): AsyncGenerator<TarEntry> {
+  skip: Skipped, signal: AbortSignal, withoutScratch: boolean): AsyncGenerator<TarEntry> {
   const seen = new Set<string>();
   let room = packLimit.bytes;
   async function* take(only?: string[]): AsyncGenerator<TarEntry> {
@@ -262,7 +267,7 @@ async function* checkedEntries(client: ComputerClient, tree: Tree, kept: Set<str
     }
     check((await source.done).ok);
   }
-  if (!tree.missed.size && !tree.more && kept.size === tree.size) yield* take();
+  if (!withoutScratch && !tree.missed.size && !tree.more && kept.size === tree.size) yield* take();
   else {
     // Filter a walk of the root. Pulling an individual path could follow a link
     // substituted since the listing. Bound the selection in each protocol frame.
@@ -281,7 +286,7 @@ async function* checkedEntries(client: ComputerClient, tree: Tree, kept: Set<str
   }
   // A partial recheck can hide names we need to count. Keep the original selection
   // tree in that case, so each missing entry is excluded at its known name and size.
-  const current = seen.size !== kept.size ? await listing(client, signal) : undefined;
+  const current = seen.size !== kept.size ? await listing(client, signal, withoutScratch) : undefined;
   let next = current;
   if (current) {
     for (const path of kept) {
@@ -483,7 +488,7 @@ export function packedFolder({ disk, store, agent, claim, redact, note, moved, w
     row = next;
   }
 
-  async function save(): Promise<Result<void>> {
+  async function save(withoutScratch = false): Promise<Result<void>> {
     saving++;
     const skip = new Skipped();
     let pending: Tree | undefined;
@@ -491,7 +496,7 @@ export function packedFolder({ disk, store, agent, claim, redact, note, moved, w
       const skipped = skip.size;
       try {
         if (!await allowed()) return ok(undefined);
-        const tree = pending ?? await listing(client, signal);
+        const tree = pending ?? await listing(client, signal, withoutScratch);
         pending = undefined;
         const before = skip.unreadable ? undefined : stamp(tree, redact);
         const { open: _open, ...closed } = row;
@@ -524,7 +529,7 @@ export function packedFolder({ disk, store, agent, claim, redact, note, moved, w
           } finally { await settings.removeIf(lock, writer); }
         };
         await delay(CTIME_TICK_MS, undefined, { signal });
-        const pack = await write(disk, dir, name, checkedEntries(client, tree, kept, cuts, skip, signal), signal, moved, publish);
+        const pack = await write(disk, dir, name, checkedEntries(client, tree, kept, cuts, skip, signal, withoutScratch), signal, moved, publish);
         check(values === sum(redact.heldValues?.() ?? []));
         const omitted = count ? { count, names: names(left, redact) || "entries the computer could not list" } : undefined;
         await commit({ disk: disk.id, pack, values, ...(before ? { same: before } : {}), ...(omitted ? { left: omitted } : {}) });

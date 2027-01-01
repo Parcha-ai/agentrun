@@ -1021,13 +1021,13 @@ export async function resolveComputer(given: ComputerSetting | undefined, mode: 
           if (began !== undefined) mark("computer.sync", began, { why: "claim" });
           began = undefined;
         };
-        const save = () => {
+        const save = (how?: SyncHow) => {
           began = stepNow();
-          return packed.save().finally(finish);
+          return packed.save(how?.cancelled).finally(finish);
         };
         return {
           computer, ...endCommands, sync: save,
-          final: () => made ??= close?.closing() ? Promise.resolve({ ok: true, value: undefined }) : save(),
+          final: how => made ??= close?.closing() ? Promise.resolve({ ok: true, value: undefined }) : save(how),
           copyLeft: () => { packed.stop(); finish(); },
           moves: () => held.moves ?? 0,
           release: () => launched.release(),

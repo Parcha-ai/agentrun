@@ -219,7 +219,7 @@ function finalSyncHooks(final: Pick<FinalSync, "provider" | "mounted" | "sync" |
   let standing = beside;
   return {
     async release(harness, room) {
-      const how = room?.ending ? { last: true as const } : undefined;
+      const how = room?.ending ? { last: true as const, ...(room.cancelled ? { cancelled: true as const } : {}) } : undefined;
       const mine: { began: number; cut: boolean; saying?: Promise<void> } = (waiting = { began: performance.now(), cut: false });
       const say = async (lost: LostCopy, deadlineMs: number): Promise<void> => {
         if (mine.cut) return;

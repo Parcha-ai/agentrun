@@ -537,8 +537,9 @@ export function fencedStore(store: FolderStore, holds: () => Promise<boolean>): 
   };
 }
 
-/** How a sync is made: `last`, the folder's last before its computer is let go for good (FolderSync.sync). */
-export type SyncHow = { readonly last?: true; readonly quiet?: true };
+/** How a sync is made: `last`, the folder's last before its computer is let go for good (FolderSync.sync).
+ *  A cancellation pack leaves out the scratch swept after the save. */
+export type SyncHow = { readonly last?: true; readonly cancelled?: true; readonly quiet?: true };
 /** The longest a large file being written stays out of the saved copy once a sync left it, where no other sync comes. */
 export const MOVING_LEFT_MS = 60_000;
 type FolderSyncs = (asked?: SyncAsked, how?: SyncHow & { readonly own?: true }) => Promise<Result<void>>;

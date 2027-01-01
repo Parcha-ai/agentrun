@@ -740,6 +740,44 @@ async function releasePack(w, a, room) {
   return { lines, order };
 }
 
+test("a single cancellation pack matches the folder after shell scratch cleanup", async t => {
+  const w = await world(t), a = await w.start();
+  assert.ok(a.got.keepCommands);
+  const tools = await runTools(a.workspace, a.got.computer, { mode: 2, context: ctx, commandSeconds: 90 });
+  assert.ok((await command(a)).ok);
+  const scratch = [".agentrun/tmp/job", ".agentrun/output/shell.log"];
+  const keep = ["report", ".agentrun/tmp-data/file", ".agentrun/outputs/log", "sub/.agentrun/tmp/file", "sub/.agentrun/output/log"];
+  for (const name of [...scratch, ...keep]) a.put(name, name);
+  await cancel(w.store, { id, terminal: false });
+  const pulls = w.how.pulls;
+  const { lines } = await releasePack(w, a, { ending: true, cancelled: true });
+  await tools.end({ sweep: () => true });
+  assert.deepEqual(lines, []);
+  assert.equal(w.how.pulls - pulls, 1);
+  for (const name of scratch) assert.equal(existsSync(a.plant.at(root + "/" + name)), false);
+  for (const name of keep) assert.equal(readFileSync(a.plant.at(root + "/" + name), "utf8"), name);
+  assert.deepEqual(files(w).sort(), keep.sort());
+  const names = untar(w.disk.files.get(w.packs()[0])).map(entry => entry.name);
+  assert.ok(!names.includes(".agentrun/tmp") && !names.includes(".agentrun/output"));
+  await a.got.release();
+  await w.store.release(a.claim);
+});
+
+test("a rest keeps shell scratch and a cancellation replaces that pack even without a user edit", async t => {
+  const w = await world(t), first = await w.start();
+  first.put(".agentrun/tmp/session", "temporary");
+  first.put("result", "saved");
+  await first.rest();
+  assert.deepEqual(files(w).sort(), [".agentrun/tmp/session", "result"]);
+  const a = await w.start();
+  await cancel(w.store, { id, terminal: false });
+  const { lines } = await releasePack(w, a, { ending: true, cancelled: true });
+  assert.deepEqual(lines, []);
+  assert.deepEqual(files(w), ["result"]);
+  await a.got.release();
+  await w.store.release(a.claim);
+});
+
 for (const cancelled of [true, false]) test((cancelled ? "cancel ends" : "rest keeps") + " an independent writer before the pack listing", async t => {
   const w = await world(t);
   w.how.daemon = true;
