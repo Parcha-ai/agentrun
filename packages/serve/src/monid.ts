@@ -31,7 +31,7 @@
 // above it, so a fixed-price call is never charged past what it was held at. A call priced by usage can be; its charge
 // is booked as charged, and the run stops at once.
 //
-// A run is sent once and never again: it spends money, and a request that failed after it left may have run. An async
+// A paid call is sent once. Only a capped estimate can repeat, after a server error with no evidence of a run. An async
 // provider answers 202 with a run id, read again every POLL_MS until it ends, for at most WAIT_MS in all; a run the
 // caller stops, one that outlasts the wait, or one monid's reads of have failed for UNREAD_MS, is asked to stop, and
 // read once more when monid does not take the stop (it may have ended). A gateway's web page in place of an answer is
@@ -277,6 +277,12 @@ export function monidReceipt(answer: MonidAnswer): AwaitingCharge | undefined {
   return typeof answer.runId === "string" && answer.runId !== "" && chargeOf(answer) === null ? { key: `monid:run:${answer.runId}` } : undefined;
 }
 
+/** The HTTP reply before outcome translates it. Even an unfamiliar state or an unusable cost rules out another send. */
+function bareServerError({ status, body }: { status: number; body: Json }): boolean {
+  return status >= 500 && status < 600 && !("runId" in body || "status" in body || "state" in body || "cost" in body) &&
+    !(isObject(body.billing) && "reportedCost" in body.billing);
+}
+
 /** monid's calls on `key`, each answering what its caller reads, never throwing. */
 export function monidClient(options: MonidOptions) {
   const { key, requestMs = 30_000, pollMs = 2_000, waitMs = 150_000, unreadMs = UNREAD_MS, stopReadMs = STOP_READ_MS, sleep = pause } = options;
@@ -364,25 +370,44 @@ export function monidClient(options: MonidOptions) {
     /** A usage probe can execute at maxCost zero. Only a terminal receipt for that exact run
      * can supply its missing charge. Retry the read alone, within the caller's deadline. */
     async receiptCost(runId: string, signal: AbortSignal) {
+      let ended = false;
       const path = `/v1/runs/${encodeURIComponent(runId)}`;
       for (let attempt = 0; attempt < 3; attempt++) {
         if (attempt) await sleep(150, signal);
         if (signal.aborted) break;
         const res = await call("GET", path, undefined, signal, Math.min(requestMs, 600));
         if (res.status !== 200 || res.body.runId !== runId || !TERMINAL.includes(String(res.body.status))) continue;
+        ended = true;
         const cost = costOf(res.body);
-        if (cost && cost.currency === "USD" && Number.isFinite(cost.value) && cost.value >= 0) return cost;
+        if (cost && cost.currency === "USD" && Number.isFinite(cost.value) && cost.value >= 0) return { cost, ended };
       }
-      return undefined;
+      return { cost: undefined, ended };
     },
     /** One run, `maxCost` its most in USD when given: monid refuses a run whose estimate is above it, unrun and
      *  uncharged (400 MAX_COST_EXCEEDED), naming the estimate (estimateOf); so maxCost 0 reads the estimate of a run
      *  that is not free, and runs one monid estimates at $0. It is sent in whole micro-dollars (monid takes at most 6
      *  decimals), rounded down, so it never allows more than given. */
-    async run(args: { provider: string; endpoint: string; input?: Json; maxCost?: number }, signal?: AbortSignal): Promise<MonidAnswer> {
-      const deadline = Date.now() + waitMs;
+    async run(args: { provider: string; endpoint: string; input?: Json; maxCost?: number }, signal?: AbortSignal,
+      options?: { retryEstimate?: boolean; replied: (status: number, asks: number) => void }): Promise<MonidAnswer> {
       const maxCost = args.maxCost === undefined ? {} : { maxCost: Math.floor(args.maxCost * 1e6 + 1e-6) / 1e6 };
-      const first = await call("POST", "/v1/run", { provider: args.provider, endpoint: args.endpoint, input: args.input ?? {}, ...maxCost }, signal, waitMs);
+      const body = { provider: args.provider, endpoint: args.endpoint, input: args.input ?? {}, ...maxCost };
+      const started = Date.now();
+      const deadline = started + waitMs;
+      const clock = performance.now();
+      let first = await call("POST", "/v1/run", body, signal, waitMs);
+      let asks = 1;
+      // A fixed-price call can also have maxCost zero. Only the estimate step opts in.
+      if (options?.retryEstimate && args.maxCost === 0) {
+        const elapsed = () => Math.max(Date.now() - started, performance.now() - clock);
+        for (const wait of [1_000, 3_000]) {
+          if (!bareServerError(first) || signal?.aborted || elapsed() + wait > 20_000) break;
+          await sleep(wait, signal);
+          if (signal?.aborted || elapsed() > 20_000) break;
+          asks++;
+          first = await call("POST", "/v1/run", body, signal, 10_000);
+        }
+      }
+      options?.replied(first.status, asks);
       if (first.status === 0) return { error: `${first.body.message}: the run may have gone ahead at monid, and is not sent again` };
       if (first.status !== 202 || typeof first.body.runId !== "string") {
         const answered = outcome(first.status, first.body, key, first.retryAfter);
