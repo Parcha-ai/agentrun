@@ -4632,11 +4632,11 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
             stoppedTurn = true;
             stoppedWithTurn = (id) => !given.has(id) && hadBefore.holds?.(id) === true;
           }
-          // pi's: its own record says the turn was cut, and the run's that a person did it.
-          if (piMarks && !endsRoot && claim.from === "running" && session!.state === "open_turn" && heldForClients(foundEntries)) {
-            stopFound = true;
+          // pi's: its own record says the turn was cut, and the run's that a person did it. A turn that is over in pi's record
+          // (idle, with no message since) may still lack its end on the run's, or the line its model reads.
+          if (piMarks && !endsRoot && claim.from === "running" && (session!.state === "open_turn" || (session!.state === "idle" && !inFlight)) && heldForClients(foundEntries)) {
             piStopFound = givenBackIn(foundEntries);
-            await session!.settleOpenTurn();
+            if (session!.state === "open_turn") await session!.settleOpenTurn();
           }
           // A person's stop reaches the calls that turn left unstarted too: read from the end itself, so a claim lost here
           // leaves the next one to answer them the same way.
@@ -4706,7 +4706,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         // paused, or a raise or anyone's message came after, goes on as any turn.
         const questionCut = !reopen && spec.record === "loop" && session!.state === "open_turn" && endOnRecord() === undefined && continueCut(foundEntries, ((entry: EntryRecord) => isUsagePause(entry) || entry.kind === KINDS.raise) as never) && foldCapRaiseState(capEntries(foundEntries)).budget === undefined && !someoneWrote(foundEntries) && windDownOf(capEntries(foundEntries), capNow()).woundDown;
         // That turn is over: a message handed over from here on is the next turn's, never a steer.
-        holding = questionCut || (!reopen && endOnRecord() !== undefined);
+        holding = questionCut || (!reopen && (piStopFound !== undefined || endOnRecord() !== undefined));
         opened();
         // Record the recovered turn before its first answer can arrive.
         if (takeoverPrompt !== undefined) await deliveredOrStopped();
@@ -5039,7 +5039,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           const answer = await answerAtTakeover(atOpen, spec.session.key, session!, gate.journal, context);
           if (answer !== undefined) record.onEvent({ type: "text", delta: answer, found: true });
         }
-        holding = fromRecord !== undefined;
+        holding = fromRecord !== undefined || (ownTurn && piStopFound !== undefined);
         /** The claim takes up a turn an earlier one began: what was pressed in it is not known here. */
         const takenUp = recorded !== undefined || (!followedUp && session!.state === "open_turn");
         const placed = served !== undefined || followedUp || (session!.state !== "idle" && !firstUnplaced);
@@ -5168,7 +5168,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         };
         let turn: Promise<TurnEnd | "lapsed"> = alone ? new Promise<never>(() => {}) : firstFromClient ? firstClientTurn(gate) : fromRecord ?? (placed ? session!.turnEnd() : usagePaused ? Promise.resolve({ status: "failed" }) : idleTurnOf(harness, root));
         const firstTurn = takenUp ? turn : undefined;
-        if (piStopFound) piStop = { turn, givenBack: piStopFound };
+        if (piStopFound && ownTurn && !alone) [stopFound, piStop] = [true, { turn, givenBack: piStopFound }];
         // Set on every way out of the loop below but parkOn's, which returns before it is read.
         let data!: EndData;
         /** The first client's message, waited for while the run holds for its clients (codex-run-front.ts
@@ -5288,7 +5288,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           // Ended at a question to the person: cut at the next request, or its CLI asked nothing more after it.
           const atQuestion = (end === "cut" && outcome.status !== "interrupted") || askCut.armed;
           const clientStopped = outcome.status === "interrupted" && !outcome.error?.trim() && specNow?.attached !== undefined;
-          if (piMarks && turn !== fromRecord && (spentKey || (clientStopped && session!.stopped))) {
+          if (piMarks && turn !== fromRecord && (spentKey || (clientStopped && (session!.stopped || stopFound)))) {
             holding = true;
             const data = { status: outcome.status, stop: null, ...(spentKey ? { keySpent: spentKey } : {}) } satisfies TurnRecordData;
             const rootId = root.id;
