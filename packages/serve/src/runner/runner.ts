@@ -2320,6 +2320,7 @@ export function startRunner(options: RunnerOptions): Runner {
       // A loop whose CLI ended with nobody stopping it (a pane's) asks whether this runner's close is why, as a run whose
       // process is gone does (closesUnder): handed back cut drain if so, else it ends failed as before.
       closesUnder: async () => (heldNow ? closesUnder(heldNow) : false),
+      closing: () => closingWithin(RUN_GONE_CLOSE_WAIT_MS),
       // At rest with a client attached (Loop.heldForClients): a runner that drains hands the run on now (Runner.close).
       heldForClients: (on) => {
         if (on && heldNow) cameToRest(heldNow);

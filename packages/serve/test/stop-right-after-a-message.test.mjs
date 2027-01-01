@@ -21,7 +21,7 @@ import { scratch } from "./support.mjs";
 import { hookServer } from "./trigger-support.mjs";
 import { attachMessage, startRunFront, STOP_NOT_KEPT, STOP_NOT_SURE } from "../dist/runner/codex-run-front.js";
 import { mintSecret } from "../dist/standard-webhooks.js";
-import { AS_CODEX, claude, heldIn, inJson, KEY, lost, modelFor, onRunners, onWrite, pause, settledOnce, stopped, storeOf, SUBJECTS, talking, until, wordsIn } from "./stop-after-message-support.mjs";
+import { AS_CODEX, claude, heldIn, inJson, KEY, lost, lostAt, modelFor, onRunners, onWrite, pause, settledOnce, stopped, storeOf, SUBJECTS, talking, until, wordsIn } from "./stop-after-message-support.mjs";
 
 const NOTE = "stopped before any work on it began";
 const once1 = (text, words) => text.split(words).length - 1;
@@ -178,7 +178,7 @@ for (const [when, kind, more] of [
 });
 
 for (const [name, subject] of Object.entries(SUBJECTS)) {
-  test(`${name}: a message, its stop and the next message typed at once: the next message is one request, and carries the stopped words`, { timeout: 300_000, skip: subject.skip }, async (t) => {
+  test(`${name}: a message, its stop and the next message typed at once: the next message is one request, and the message after the stopped one on the record carries its words`, { timeout: 300_000, skip: subject.skip }, async (t) => {
     const talk = await talking(t, subject);
     const asked = ["say 1"];
     for (const [n, ms] of [[2, 0], [4, 5], [6, 20]]) {
@@ -190,9 +190,21 @@ for (const [name, subject] of Object.entries(SUBJECTS)) {
       await talk.rested(`say ${n + 1}`);
       asked.push(`say ${n + 1}`);
       assert.deepEqual(await talk.asked(), asked);
-      // What follows its words: earlier messages' notes, where the whole conversation is in the request, stand before them.
-      const [, ...after] = (await talk.last()).split(`drop ${n}`);
-      assert.deepEqual([after.length, once1(after.join(""), NOTE)], [1, 1], "it carries the stopped words and the note, once");
+    }
+    assert.equal(await talk.say("say 8"), undefined);
+    await talk.over("say 8");
+    assert.deepEqual(await talk.asked(), [...asked, "say 8"]);
+    const page = (await talk.texts("user_message")).flatMap((text) => text.match(/\b(?:say|drop) \d/g) ?? []);
+    const sent = ["say 1", "drop 2", "say 3", "drop 4", "say 5", "drop 6", "say 7", "say 8"];
+    // Codex' two messages typed at once stand on the record as their checks come back.
+    assert.deepEqual(name === "Codex" ? [...page].sort() : page, name === "Codex" ? [...sent].sort() : sent, "each message on the timeline once");
+    // The first request with a stopped message's words is that of the message after it on the record. What follows them:
+    // earlier messages' notes, where the whole conversation is in the request, stand before them.
+    for (const words of ["drop 2", "drop 4", "drop 6"]) {
+      const [by, text] = (await talk.requested()).find(([, text]) => text.includes(words)) ?? [];
+      const [, ...after] = (text ?? "").split(words);
+      const next = page.slice(page.indexOf(words)).find((one) => one.startsWith("say"));
+      assert.deepEqual([by, after.length, after.join("").match(/stopped before any work on (?:it|them) began/g)?.length], [next, 1, 1], `${next} carries ${words} and the note, once`);
     }
   });
 }
@@ -685,16 +697,6 @@ for (const [name, subject] of Object.entries(SUBJECTS)) {
     await once2(talk, "say 3");
   });
 }
-
-/** The run lost to its runner as an entry like `words` is written to its journal. The claim it had. */
-const lostAt = async (talk, words) => {
-  const { epoch } = await talk.server.store.runs.get(talk.id);
-  const db = await storeOf(talk.server.data);
-  await onWrite(db, "lose_claim", "INSERT ON pi_entries", `NEW.run_id = '${talk.id}' AND NEW.record LIKE '${words}'`,
-    `UPDATE runs SET runner = NULL, claimed_until = 0, epoch = epoch + 1 WHERE id = NEW.run_id AND epoch = ${epoch}`);
-  await db.close();
-  return epoch;
-};
 /** How many turns' ends the run's journal holds. */
 const turnsEnded = async (talk) => {
   const db = await storeOf(talk.server.data);
@@ -878,7 +880,7 @@ for (const name of ["Claude Code", "Codex"]) {
     assert.equal(await talk.posted(), posted + out, "the model is not asked again");
   });
 
-  test(`${name}: a message right behind another, and one stop before the model is asked: the first is stopped, and the second is answered, once`, { timeout: 300_000, skip: subject.skip }, async (t) => {
+  test(`${name}: a message right behind another, and one stop: the first is stopped, and the second is answered once, or stopped with it where the model had both`, { timeout: 300_000, skip: subject.skip }, async (t) => {
     const env = (model, t) => subject.env(model, t, AS_CODEX);
     const talk = await talking(t, { ...subject, env });
     for (const [n, ms] of [[2, 50], [5, 200], [8, 350], [11, 500], [14, 1_500]]) {
@@ -890,8 +892,12 @@ for (const name of ["Claude Code", "Codex"]) {
       await pause(ms);
       const asked = (await talk.asked()).slice(-1);
       assert.equal(await talk.stop(), subject.stopped);
+      const had = (await talk.asked()).includes(`say ${n + 1}`);
       t.diagnostic(`the stop ${ms} ms after the second; the model asked last for ${asked}`);
-      await talk.over(`say ${n + 1}`);
+      // The model may have had the second one as the stop came, its answer not there yet: then the stop is its too.
+      if (had) await talk.rested(`say ${n + 1}`);
+      if (had && !(await talk.texts("final_answer")).includes(`On say ${n + 1}: done.`)) await pause(1_000);
+      else await talk.over(`say ${n + 1}`);
       await once2(talk, `say ${n + 1}`);
     }
   });
@@ -933,7 +939,8 @@ for (const name of ["Claude Code", "Codex"]) {
   });
 
   test(`${name}: two messages at once, and a stop before the session has either: the first is not taken up again with the second`, { timeout: 300_000, skip: subject.skip }, async (t) => {
-    const env = (model, t) => subject.env(model, t, AS_CODEX);
+    // Codex makes no second request in a turn here, so the stop always comes before the model is asked with the second message.
+    const env = (model, t) => subject.env(model, t, { ...AS_CODEX, FAKE_CODEX_ASKS: "/nonexistent/never" });
     const talk = await talking(t, { ...subject, env });
     for (const [n, ms] of [[2, 0], [5, 0], [8, 350], [11, 350]]) {
       const posted = await talk.posted();

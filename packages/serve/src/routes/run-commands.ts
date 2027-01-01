@@ -372,7 +372,6 @@ export function runCommandRoutes<Handed extends Parameters<typeof handedSecretVa
     if (lowerTo !== undefined && !(typeof lowerTo === "number" && Number.isFinite(lowerTo) && lowerTo > 0)) throw invalid([{ field: "max_cost_usd", reason: "wrong_type", message: "max_cost_usd is a number above 0 when sent" }]);
     if (lowerTo !== undefined && (expected === "steer" || expected === "answer" || asked !== undefined || hostFiring || token !== undefined)) throw invalid([{ field: "max_cost_usd", reason: "not_allowed", message: "max_cost_usd goes with the message that continues a stopped or waiting run: send it without expect_mode steer or answer, question_asked_at, follow_up_after or a firing." }]);
     // `max_turn_cost_usd`: what the turn this message opens may cost beside the run's cap (runs-over-store.ts message).
-    if (hostFiring && body.max_turn_cost_usd !== undefined) throw invalid([{ field: "max_turn_cost_usd", reason: "not_allowed", message: "A trigger firing cannot set max_turn_cost_usd." }]);
     const turnCost = turnCostOf(body.max_turn_cost_usd);
     // What the sender last read as the run's `after_message_id`: an older one is refused, checked again in the write.
     const after = body.after_message_id;
@@ -403,7 +402,7 @@ export function runCommandRoutes<Handed extends Parameters<typeof handedSecretVa
           const now = versioned ? await needRun(run.id) : run;
           const to = versioned ? (now.terminalKind === "completed" ? await toVersion(now) : null) : undefined;
           const sealed = to ? await messageSeal(now, secrets, to.target, to.on) : seal;
-          return targets.message({ kind: "message_run", run_id: run.id, input: {}, ...(firing.team ? { team: firing.team } : {}) }, { content: given }, firing.key, firing.from, firing.bound, { ...(firing.conversation !== undefined ? { conversation: firing.conversation } : {}), ...(firing.wake !== undefined ? { wake: firing.wake } : {}), handed: { admittedAt: firing.admittedAt, ...(sealed ? { sealed } : {}), values: handedSecretValues(secrets), ...(secrets.model !== undefined ? { newKey: { beside } } : {}) }, ...(expected !== undefined ? { expectMode: expected as MessageMode } : {}), ...(to !== undefined ? { move: to } : {}) });
+          return targets.message({ kind: "message_run", run_id: run.id, input: {}, ...(firing.team ? { team: firing.team } : {}) }, { content: given }, firing.key, firing.from, firing.bound, { ...(firing.conversation !== undefined ? { conversation: firing.conversation } : {}), ...(firing.wake !== undefined ? { wake: firing.wake } : {}), handed: { admittedAt: firing.admittedAt, ...(sealed ? { sealed } : {}), ...(turnCost !== undefined ? { turnCost, beside } : {}), values: handedSecretValues(secrets), ...(secrets.model !== undefined ? { newKey: { beside } } : {}) }, ...(expected !== undefined ? { expectMode: expected as MessageMode } : {}), ...(to !== undefined ? { move: to } : {}) });
         });
         const { status, state } = await runStatusState(run.id);
         return { status: 202, body: { ...messageBody(run.id, key, mode, status, state), ...(versioned ? { agent_version: (await readView(req, run.id))?.agent_version } : {}) }, ...(replayed ? { headers: { "idempotent-replayed": "true" } } : {}) };

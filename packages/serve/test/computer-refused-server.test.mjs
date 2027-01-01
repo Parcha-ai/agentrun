@@ -8,11 +8,13 @@ import { fakeDesktopProvider } from "./computer-live-support.mjs";
 import { connected, setConnection } from "./connection-wake-support.mjs";
 import { notedRequests, REQUESTS_ENV } from "./fixtures/faux-requests.mjs";
 import { asleep, messages, PRICED, read, serverOn, setIn, wakesOf } from "./run-wake-tool-support.mjs";
+import { runEntries } from "./goes-on-support.mjs";
+import { mintSecret } from "../dist/standard-webhooks.js";
 import { wakeToldWith } from "../dist/run-wakes.js";
 import { TOLD_AT_NEXT_OPENING } from "../dist/store/store.js";
 import { serverStoreOnTarget } from "./store-target.mjs";
 import { agent, follow, scratch, withEnv } from "./support.mjs";
-import { until } from "./trigger-support.mjs";
+import { hookServer, until } from "./trigger-support.mjs";
 
 const server = serverOn(serverStoreOnTarget);
 const DESKTOP = { kind: "desktop", provider: "e2b" };
@@ -82,6 +84,33 @@ test("a cap used up at the wakes that waited for a computer leaves the person's 
   const said = await messages(api, run, 4);
   assert.deepEqual(["Look at the first.", "Look at the second.", PERSON].map((words) => said.slice(1).filter((text) => text.includes(words)).length), [1, 1, 1], JSON.stringify(said));
   assert.equal(notedRequests(file).length, slept + 3, "answered once, in the same run");
+});
+
+test("a kept wake with a NUL and a lone surrogate is told once without its figure when a person opens the run", { timeout: 300_000 }, async (t) => {
+  const hook = await hookServer(t);
+  const { api, asked, on, store } = await refusing(t, 0, 5, { usd: "0.000001", launchHook: { url: hook.url, secret: mintSecret() } });
+  const run = await asleep(api, "desk", [setIn()], { cap: 10, computer: DESKTOP });
+  const [wake] = await wakesOf(api, run);
+  const firing = async () => (await store.triggers.firings(wake.id))[0];
+  await on(75);
+  await until(async () => (await firing())?.state.kind === "awaiting_host_delivery", 30_000, "the host has the wake");
+  const { trigger_id, firing_id } = hook.got[0].sent;
+  const content = "Look\u0000again\ud800.";
+  asked.refuse = 1_000;
+  const delivered = await api("POST", `/runs/${run}/messages`, { content, max_turn_cost_usd: 1, trigger_firing: { trigger_id, firing_id } });
+  assert.equal(delivered.status, 202, JSON.stringify(delivered.body));
+  const command = async () => (await store.commands(run, 0)).find(({ body }) => body?.message_id === firing_id);
+  await until(async () => (await command())?.refused === TOLD_AT_NEXT_OPENING, 150_000, "the wake waits as the run rests");
+  const kept = (await command()).body;
+  assert.equal(kept.text, content);
+  assert.equal(kept.max_turn_cost_usd, 1);
+  asked.refuse = 0;
+  assert.equal((await api("POST", `/runs/${run}/messages`, { content: "And now?" })).status, 202);
+  assert.deepEqual((await messages(api, run, 3)).slice(1), [content, "And now?"]);
+  const { max_turn_cost_usd, ...withoutFigure } = kept;
+  assert.deepEqual((await command()).body, withoutFigure);
+  assert.equal((await firing()).status, "sent");
+  assert.deepEqual((await runEntries(store, run)).filter((entry) => entry.kind === "agentrun.turn.figure"), []);
 });
 
 test("an event that comes while the computer is refused is told once, at the run's next opening; its firing's key is in nothing the model or a reader is given", { timeout: 300_000 }, async (t) => {

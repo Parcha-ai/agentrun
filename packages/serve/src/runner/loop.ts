@@ -20,7 +20,8 @@ import type { KernelHooks, ToolCall } from "./conformance/subject.js";
 import { type CallStartData, type ChildData, KINDS, type TurnRecordData } from "./journal-kinds.js";
 import { type Command, cutAtLimit, cutByCap, type HeldState, type Journal, type LoopDeps } from "./loop-contract.js";
 import { PI_STOP } from "./pi-stop.js";
-import { STOPPED_BEFORE_FINISHED } from "../refusal-words.js";
+import { CLIENT_GONE, INTERRUPTED_TEXT } from "@parcha/agentrun-kernel/kernel";
+import { AGENT_STOPPED_BEFORE_ANSWER, STOPPED_BEFORE_FINISHED } from "../refusal-words.js";
 import type { Staged } from "../store/store.js";
 
 /** pi's own default restart limit (pi-durable 1.5.0 agent settings). */
@@ -274,6 +275,16 @@ export class Interrupted extends Error {
  *  the next runner's, and its text is left as it is. */
 export function plainStop(text: string, reason: unknown): string {
   return reason instanceof Interrupted && reason.kind === "command" ? text.replaceAll(reason.message, STOPPED_BEFORE_FINISHED) : text;
+}
+/** `text`, the answer of a call whose signal is `cut`, as it is stored and read: after a person's stop or cancel
+ *  (`reason`), plainStop's words. Where the call was cut because its agent's client went away (CLIENT_GONE): that stop's
+ *  words still, else, with the runner `closing`, the kernel's words for an outcome not known, as a call a change of runner
+ *  cut reads, else that the agent stopped. A call not cut keeps a text that holds the sentence (a file it read). */
+export async function plainCut(text: string, reason: unknown, cut: AbortSignal | undefined, closing: (() => Promise<boolean>) | undefined): Promise<string> {
+  const stopped = plainStop(text, reason);
+  if ((cut?.reason as Error | undefined)?.message !== CLIENT_GONE || !stopped.includes(CLIENT_GONE)) return stopped;
+  const byPerson = reason instanceof Interrupted && reason.kind === "command";
+  return stopped.replaceAll(CLIENT_GONE, byPerson ? STOPPED_BEFORE_FINISHED : (await closing?.()) ? INTERRUPTED_TEXT : AGENT_STOPPED_BEFORE_ANSWER);
 }
 /** The kernel's own fault between a call and its result: the Session restarts, the call before its result. */
 export class KernelFault extends Error {

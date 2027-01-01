@@ -16,7 +16,7 @@ import { readableJson, readLaunch, writeLaunch } from "./run-launch.js";
 import { record, runEndOfLaunch } from "../../learn/ledger.js";
 import { logLine } from "../../print.js";
 import { wakeToldWith } from "../../run-wakes.js";
-import { HOLD_TURN, KINDS } from "../../runner/journal-kinds.js";
+import { HOLD_TURN, KINDS, TURN_FIGURE_FIELD } from "../../runner/journal-kinds.js";
 import { endRepairKey, pendingEndRepairMark } from "../end-repair-mark.js";
 import { answersToOpenQuestion } from "./answer-at-stop.js";
 
@@ -470,10 +470,10 @@ export async function refuseLeftovers(tx: Pick<SqliteExecutor, "run" | "get" | "
   await eraseLaunchSecrets(tx, runId, census);
 }
 
-/** The firing that brought a wake's or a team's message, by its row's `body`: its trigger, and its key, the message's id. */
-const broughtBy = (body: string): readonly [trigger: string, key: string] => {
-  const { message_id: key, origin } = JSON.parse(body) as { message_id?: string; origin?: { trigger_id?: string } };
-  return [origin?.trigger_id ?? "", key ?? ""];
+/** A kept message and the firing that brought it, by trigger and key (the message's id). */
+const readWake = (body: string) => {
+  const message = JSON.parse(body) as { message_id?: string; origin?: { trigger_id?: string }; [TURN_FIGURE_FIELD]?: number | null };
+  return { message, firing: [message.origin?.trigger_id ?? "", message.message_id ?? ""] as const };
 };
 
 /** Whether the message that firing `key` brought tells the run of another of its wakes too; `standing`: of one that is on. */
@@ -488,11 +488,11 @@ async function holdWakes(tx: Pick<SqliteExecutor, "run" | "get" | "all">, runId:
   if (!waiting.length) return;
   for (const { id, body } of waiting) {
     await tx.run("UPDATE commands SET taken_at = ?, refused = ? WHERE id = ? AND run_id = ?", now, TOLD_AT_NEXT_OPENING, id, runId);
-    await tx.run("UPDATE trigger_firings SET status = 'skipped', reason = ? WHERE trigger_id = ? AND key = ? AND status = 'sent'", TOLD_AT_NEXT_OPENING, ...broughtBy(body));
+    await tx.run("UPDATE trigger_firings SET status = 'skipped', reason = ? WHERE trigger_id = ? AND key = ? AND status = 'sent'", TOLD_AT_NEXT_OPENING, ...readWake(body).firing);
   }
   const newest = new Set<string>();
   for (const { id, body } of await tx.all<{ id: number; body: string }>("SELECT id, body FROM commands WHERE run_id = ? AND refused = ? ORDER BY id DESC", runId, TOLD_AT_NEXT_OPENING)) {
-    const [trigger, key] = broughtBy(body);
+    const [trigger, key] = readWake(body).firing;
     const source = await tx.get<{ source: string }>("SELECT source FROM triggers WHERE id = ?", trigger);
     if (!source || (JSON.parse(source.source) as { kind?: unknown }).kind !== "schedule") continue;
     if (newest.has(trigger) && !(await tellsOfAnother(tx, dialect, runId, key))) await dropHeld(tx, runId, id, [trigger, key], NEVER_DELIVERED);
@@ -510,12 +510,15 @@ async function dropHeld(tx: Pick<SqliteExecutor, "run">, runId: string, id: numb
  *  put to rest meanwhile (a person's stop) or removed is told no more, unless it tells of another wake that is on. */
 export async function tellHeld(tx: Pick<SqliteExecutor, "run" | "get" | "all"> & { readonly dialect: Dialect }, runId: string): Promise<void> {
   for (const { id, body } of await tx.all<{ id: number; body: string }>("SELECT id, body FROM commands WHERE run_id = ? AND refused = ? ORDER BY id", runId, TOLD_AT_NEXT_OPENING)) {
-    const firing = broughtBy(body);
+    const { message, firing } = readWake(body);
     if (!(await tx.get("SELECT 1 AS there FROM triggers WHERE id = ? AND disabled IS NULL", firing[0])) && !(await tellsOfAnother(tx, tx.dialect, runId, firing[1], true))) {
       await dropHeld(tx, runId, id, firing, endedReason("stopped"));
       continue;
     }
-    await tx.run("UPDATE commands SET taken_at = NULL, refused = NULL, tries = 0 WHERE id = ? AND run_id = ?", id, runId);
+    // The opener sets the figure. Edit the message here since Postgres JSON functions reject escaped NULs and lone surrogates.
+    const hasFigure = TURN_FIGURE_FIELD in message;
+    if (hasFigure) delete message[TURN_FIGURE_FIELD];
+    await tx.run(`UPDATE commands SET taken_at = NULL, refused = NULL, tries = 0${hasFigure ? ", body = ?" : ""} WHERE id = ? AND run_id = ?`, ...(hasFigure ? [JSON.stringify(message)] : []), id, runId);
     await tx.run("UPDATE trigger_firings SET status = 'sent', reason = NULL WHERE trigger_id = ? AND key = ? AND status = 'skipped' AND reason = ?", ...firing, TOLD_AT_NEXT_OPENING);
   }
 }

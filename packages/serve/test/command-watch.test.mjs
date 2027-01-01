@@ -2,6 +2,8 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { PRICES, unsavedRun } from "./workspace-unsaved-run.mjs";
 import { heldRedactorOf } from "../dist/runner/redact.js";
+// Named so the Postgres job runs this file too (scripts/test-pg-files.mjs).
+import {} from "./store-target.mjs";
 
 const id = "run-1", agent = "agent-1", key = "held-in-the-runner-12345";
 async function world(t, { metered, shared, id = "run-1", mount, releaseCopy, seconds = 1200, count = 1, marker = "agentrun-background", result = "ended", crash, worker, extra = [] } = {}) {
@@ -173,6 +175,20 @@ test("a crash before the run end leaves the same computer to its next claim", as
   await next.got.release();
 });
 
+test("a message takes the same computer and never renews the first command's time", async t => {
+  const one = await world(t, { seconds: 60 });
+  assert.ok(one.kept);
+  for (let n = 0; n < 6; n++) await one.look();
+  await one.store.runs.reopen(id, { kind: "steer", body: { text: "go on" } });
+  const next = await one.turn("runner-a");
+  assert.equal(one.account.calls.length, 1);
+  assert.ok(one.list[0].running);
+  assert.ok(await one.finish(next));
+  for (let n = 0; n < 6; n++) await one.look();
+  assert.ok(one.signals.length);
+  assert.equal((await one.wakes()).length, 1);
+});
+
 test("the last save covers a held value in a late file", async t => {
   const one = await world(t);
   one.account.plant.file("/workspace/report.txt", "result " + key);
@@ -207,6 +223,31 @@ test("a crash after taking the row leaves cleanup and a single safe wake to the 
   one.gone();
   assert.equal((await one.wakes()).length, 1);
   assert.match((await one.wakes())[0].target.wake.reason, /cut off/);
+});
+
+test("while a save is in progress the read says so and a newer claim fences the copy", async t => {
+  const one = await world(t);
+  const { commandState } = await import("../dist/workspace/command-watch.js");
+  const { runKey } = await import("../dist/workspace/index.js");
+  one.write();
+  one.end();
+  const get = one.store.settings.get.bind(one.store.settings);
+  let claim;
+  one.store.settings.get = async name => {
+    const row = await get(name);
+    if ((row?.commands?.saving || row?.commands?.finishing) && !claim) {
+      claim = true;
+      assert.deepEqual(await commandState(one.store.settings, id), { files_writing: true });
+      await one.store.runs.reopen(id, { kind: "steer", body: { text: "continue" } });
+      claim = await one.store.claim(id, "runner-b", { leaseMs: 60000 });
+      one.disk.files.set(runKey("acme", id) + "/report.txt", Buffer.from("newer"));
+    }
+    return row;
+  };
+  await one.look();
+  assert.equal(claim.runId, id);
+  assert.equal(one.text("report.txt"), "newer");
+  await one.store.release(claim);
 });
 
 test("another reason keeps the computer until it too expires", async t => {
@@ -597,6 +638,54 @@ for (const fail of [false, true]) test("a mounted command syncs late bytes befor
   assert.equal(wake.target.wake.reason.includes("may be missing"), fail);
 });
 
+test("a mounted command reuses its writer and a new mount waits for checkin, revocation and delete", async t => {
+  const gate = Promise.withResolvers(), began = Promise.withResolvers();
+  const one = await mounted(t, { checkin: () => { began.resolve(); return gate.promise; } });
+  const next = await message(one);
+  assert.deepEqual(one.account.calls, [["create", "c1"]]);
+  assert.equal(one.list[0].running, true);
+  assert.ok(await one.finish(next));
+  one.end();
+  const copy = one.look();
+  try {
+    await began.promise;
+    const turn = message(one);
+    await pause(100);
+    assert.deepEqual(one.account.calls, [["create", "c1"]]);
+    gate.resolve();
+    const last = await turn;
+    await copy;
+    assert.ok(one.steps.indexOf("DELETE") > one.steps.indexOf("checkin"), one.steps.join());
+    assert.ok(one.steps.lastIndexOf("GET") > one.steps.indexOf("DELETE"), one.steps.join());
+    assert.ok(one.steps.indexOf("delete") > one.steps.lastIndexOf("GET"), one.steps.join());
+    assert.ok(one.steps.indexOf("mount") > one.steps.indexOf("delete"), one.steps.join());
+    await last.got.release();
+  } finally { gate.resolve(); }
+});
+test("a message during a mounted save takes the only writer", async t => {
+  const one = await mounted(t);
+  const began = Promise.withResolvers(), gate = Promise.withResolvers();
+  const sync = one.account.overrides["mount.sync"];
+  one.account.overrides["mount.sync"] = async () => {
+    began.resolve();
+    await gate.promise;
+    return sync();
+  };
+  one.end();
+  const copy = one.look();
+  try {
+    await began.promise;
+    const next = await message(one);
+    gate.resolve();
+    await copy;
+    assert.deepEqual(one.account.calls, [["create", "c1"]]);
+    assert.deepEqual(one.revoked, []);
+    assert.deepEqual(await one.wakes(), []);
+    assert.equal(one.steps.includes("mount"), false);
+    await next.got.release();
+  } finally { gate.resolve(); }
+});
+
 test("a successful disk sync with a failed metadata write still warns of missing files", async t => {
   const one = await mounted(t);
   one.account.plant.link("/workspace/latest", "report.txt");
@@ -607,6 +696,19 @@ test("a successful disk sync with a failed metadata write still warns of missing
   assert.equal(one.steps[1], "sync");
   assert.match((await one.wakes())[0].target.wake.reason, /may be missing/);
 });
+test("a mounted command that cannot be attached ends and loses its credential before a new mount", async t => {
+  const one = await mounted(t);
+  const attach = one.account.provider.attach;
+  one.account.provider.attach = ref => ref.id === "c1" ? { ok: false, error: { code: "refused", message: "not reachable" } } : attach(ref);
+  const next = await message(one);
+  assert.deepEqual(one.account.calls, [["create", "c1"], ["delete", "c1"], ["create", "c2"]]);
+  assert.ok(one.steps.indexOf("DELETE") > one.steps.indexOf("checkin"), one.steps.join());
+  assert.ok(one.steps.lastIndexOf("GET") > one.steps.indexOf("DELETE"), one.steps.join());
+  assert.ok(one.steps.indexOf("delete") > one.steps.lastIndexOf("GET"), one.steps.join());
+  assert.ok(one.steps.indexOf("mount") > one.steps.indexOf("delete"), one.steps.join());
+  await next.got.release();
+});
+
 test("a mounted command without a disk id ends with its turn", async t => {
   const one = await mounted(t, { noDisk: true });
   assert.equal(one.kept, false);
@@ -627,6 +729,23 @@ test("a mounted command records its disk on the original and resumed keep", asyn
   await one.look();
   one.gone();
   assert.ok(one.steps.lastIndexOf("GET") > one.steps.indexOf("DELETE"));
+});
+
+test("a provider change during a live command warns the next turn about the uncopied folder", async t => {
+  const one = await world(t);
+  one.write();
+  const kept = await one.row();
+  assert.equal(kept.folder, "sync");
+  assert.equal(kept.commands.saving, undefined);
+  await one.store.runs.reopen(id, { kind: "steer", body: { text: "continue" } });
+  const next = await one.turn("runner-b", id, agent, "morph");
+  try {
+    assert.equal(one.text("report.txt"), undefined);
+    assert.match(next.got.missed?.[0]?.words ?? "", /process 1 was cut off.*Files written since the last save may be missing/s);
+    assert.deepEqual(one.account.calls, [["create", "c1"], ["delete", "c1"], ["create", "c2"]]);
+    await one.look();
+    assert.deepEqual(await one.wakes(), []);
+  } finally { await next.got.release(); }
 });
 
 for (const writer of ["a waiting claim", "another server's stop"]) for (const point of ["pulse", "take"]) {
@@ -804,5 +923,32 @@ for (const second of [false, true]) for (const stalled of [false, true]) {
       if (second) assert.equal(!!await one.store.settings.get("command_copy_missing:" + id), stalled);
       else assert.equal((await one.wakes())[0].target.wake.reason.includes("may be missing"), stalled);
     } finally { gate.resolve(); }
+  });
+}
+
+for (const via of ["local", "remote"]) for (const [first, second] of [["stop", "host"], ["host", "stop"]]) {
+  test(first + " followed by " + via + " " + second + " during the last copy leaves no host notice", async t => {
+    const { stopCommands } = await import("../dist/workspace/command-watch.js");
+    const remote = await import("../dist/workspace/command-watch.js?server");
+    const one = await world(t);
+    one.write();
+    const put = one.disk.putObject.bind(one.disk);
+    let during, later;
+    one.disk.putObject = async (...args) => {
+      one.disk.putObject = put;
+      // A local request waits on this copy itself.
+      if (via === "local") later = stopCommands(one.store, id, second);
+      else await remote.stopCommands(one.store, id, second);
+      during = (await one.row()).commands.stop;
+      return put(...args);
+    };
+    await stopCommands(one.store, id, first);
+    await later;
+    one.gone();
+    assert.equal(one.text("report.txt"), "last report");
+    const next = await message(one);
+    await next.got.release();
+    assert.deepEqual(next.got.missed ?? [], []);
+    assert.equal(during, via === "local" ? first : "stop");
   });
 }

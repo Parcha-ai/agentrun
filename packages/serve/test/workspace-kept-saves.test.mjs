@@ -49,6 +49,7 @@ for (const [how, patch] of [["completed", undefined], ["failed", { state: "faile
 test("a file no save can take doesn't hold the computer: the rest is saved, and the run says what is missing and why", async (t) => {
   const one = await kept(t, { files: { "odd\\name": "made up\n" } });
   await savedAndCleared(t, one);
+  await until(() => one.lines(SAVED).length > 0, `no ${SAVED} log line`);
   assert.deepEqual([one.text("last.txt"), one.lines(SAVED).map((line) => line.outcome)], ["made up, last\n", ["saved"]]);
   assert.deepEqual(unlandedOf(await one.entries()).map(({ words, left_out }) => [words, left_out]), [["Not saved in the run's folder: \"odd\\\\name\" (its name holds a backslash: rename or remove it). The rest is saved.", 1]]);
 });

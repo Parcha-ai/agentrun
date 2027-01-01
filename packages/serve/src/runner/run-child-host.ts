@@ -3139,6 +3139,8 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
                 return loopDeps.deliverNow?.();
               case "closesUnder":
                 return (await loopDeps.closesUnder?.()) === true;
+              case "closing":
+                return (await loopDeps.closing?.()) === true;
               case "closeToMessages":
                 return loopDeps.closeToMessages?.() ?? true;
               case "refuse":

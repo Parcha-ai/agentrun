@@ -8,17 +8,19 @@ export type PausedFor = (typeof PAUSES)[number];
 export const isPause = (value: unknown): value is PausedFor => (PAUSES as readonly unknown[]).includes(value);
 
 export type StopRow = { readonly id: number; readonly kind: string; readonly body: unknown; readonly refused?: string | null };
-/** The stops of a run, of its command rows, that no message or raise went on after. */
+/** A message goes on after any stop. A raise goes past an ordinary stop but cannot answer a paused question. */
 export function stopsStanding(commands: readonly StopRow[]): readonly StopRow[] {
-  const opened = commands.findLast(({ kind, refused }) => (kind === "steer" || kind === "raise") && !refused)?.id ?? 0;
-  return commands.filter(({ id, kind, body }) => kind === "stop" && id > opened && (body as { went_on?: unknown } | null)?.went_on !== true);
+  const opened = commands.findLast(({ kind, refused }) => kind === "steer" && !refused)?.id ?? 0;
+  const raised = commands.findLast(({ kind, refused }) => kind === "raise" && !refused)?.id ?? 0;
+  return commands.filter(({ id, kind, body }) => kind === "stop" && id > opened && (body as { went_on?: unknown } | null)?.went_on !== true
+    && (id > raised || isPause((body as { pause?: unknown } | null)?.pause)));
 }
 
 /** When the run went on after its host's newest pause, of its command rows: no time yet (Infinity) while it is paused,
  *  undefined when it never was. */
 export function heldUntil(commands: readonly (StopRow & { readonly createdAt: number })[]): number | undefined {
   const pause = commands.findLast(({ kind, body, refused }) => kind === "stop" && !refused && isPause((body as { pause?: unknown } | null)?.pause));
-  return pause && (commands.find(({ id, kind, refused }) => id > pause.id && (kind === "steer" || kind === "raise") && !refused)?.createdAt ?? Infinity);
+  return pause && (commands.find(({ id, kind, refused }) => id > pause.id && kind === "steer" && !refused)?.createdAt ?? Infinity);
 }
 
 /** Whether a run's `pending` is a question to its person: an open one, or the one its host paused it at. */

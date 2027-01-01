@@ -2,12 +2,10 @@
 // words each refusal answers with, rewritten over the run write half and the run readers. The run view (a run's moment, its
 // status) and the agent reads are passed in; these tests build them directly, as the switch wires the real ones.
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { after, test } from "node:test";
+import { getTestContext, test } from "node:test";
+import { storeOn } from "./store-helpers.mjs";
 
-const { openSqliteStore, ConversationMoved } = await import("../dist/store/index.js");
+const { ConversationMoved } = await import("../dist/store/index.js");
 const { triggerTargets, previousCarriedWords, previousResultTooLarge, RECIPE_MESSAGE_PERSON_ONLY } = await import("../dist/trigger-targets.js");
 const { readLaunchBody } = await import("../dist/run-launch.js");
 const { ApiError } = await import("../dist/errors.js");
@@ -16,16 +14,8 @@ const { runnersRefused } = await import("../dist/runner/presence.js");
 const { carriesPrevious } = await import("../dist/trigger-adapter.js");
 const { TRIGGER_ADAPTERS } = await import("../dist/trigger-adapters.js");
 
-const dirs = [];
-after(() => {
-  for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
-});
-
 async function freshStore() {
-  const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "agentrun-tt-"));
-  dirs.push(dir);
-  const store = await openSqliteStore({ file: join(dir, "store.sqlite"), role: "server" });
-  after(() => store.close().catch(() => undefined));
+  const { store } = await storeOn(getTestContext(), { clock: { get now() { return Date.now(); } } });
   await store.agents.create({ id: "a1", name: "Agent one" }, { id: "r1", kind: "agentic", body: { instructions: "Answer." } });
   return store;
 }
@@ -476,4 +466,59 @@ test("a run on a person's computer takes no trigger's message, delivered here, b
   await store.ownedComputers.revoke(id, owner);
   assert.equal((await theirs.targetRefusal(target)).code, "agent_not_runnable");
   assert.equal(await triggerTargets(on({ kind: "desktop", provider: "cmp-bbbbbbbbbbbbbbbb" }), deps()).targetRefusal(target), undefined, "the operator's own is refused elsewhere, not here");
+});
+
+for (const conversation of [undefined, "C1"]) test(`a ${conversation ? "conversation" : "plain"} firing sent as a steer cannot open a turn pause reached before its write`, async () => {
+  const { BACKGROUND_CONTEXT: context } = await import("@earendil-works/chord/context");
+  const { commitWrites } = await import("@earendil-works/pi-durable/testing");
+  const { KINDS } = await import("../dist/runner/journal-kinds.js");
+  const store = await freshStore();
+  const run = { id: "run-1", agentId: "a1", revisionId: "r1" };
+  if (conversation) {
+    await store.triggers.create({ id: "t1", agentId: "a1", name: "thread", enabled: true, source: { kind: "webhook", conversation: true }, target: { kind: "start_run", agent_id: "a1", input: { content: "Answer." } }, nextAt: null, catchupWindowS: 3600 });
+    await store.triggers.record("t1", ["open", "f1"].map((key) => ({ key, by: "webhook", nominalAt: 0, status: "due", attrs: { conversation } })));
+    await store.triggers.fire({ triggerId: "t1", key: "open" }, run);
+  } else {
+    await store.runs.create(run);
+    await dueFirings(store);
+  }
+  const claim = await store.claim(run.id, "runner", { leaseMs: 60_000 });
+  const journal = store.journal(claim);
+  const targets = triggerTargets(store, deps({ async beforeSubmit() {
+    await commitWrites(journal, [{ type: "conversation", value: { id: 1 } }], context);
+    const figure = await journal.mintId(), id = await journal.mintId(), words = "At the turn limit.";
+    journal.stage({ run: { state: "parked", summary: words }, effect: id });
+    await commitWrites(journal, [
+      { type: "entry", value: { id: figure, conversationId: 1, kind: KINDS.turnFigure, data: { command: 1, usd: 1, fromUsd: 0 } } },
+      { type: "entry", value: { id, conversationId: 1, kind: KINDS.budget, data: { words, pending: { kind: "budget", limit: "turn", cap_usd: 1 } } } },
+    ], context);
+    await journal.close(context);
+    await store.release(claim);
+  } }));
+  const target = { kind: "message_run", run_id: run.id, input: { content: "hi" } };
+  await assert.rejects(targets.message(target, target.input, "f1", from, BOUND, { conversation, handed: { admittedAt: 0, values: [] }, expectMode: "steer" }),
+    (error) => error.code === "precondition_failed" && error.extra.details?.reason === "mode_not_expected" && error.extra.details.mode === "follow_up");
+  assert.deepEqual(await store.commands(run.id, 0), []);
+  assert.equal((await store.runs.get(run.id)).state, "parked");
+  assert.equal((await store.triggers.firing("t1", "f1")).status, "due");
+});
+
+for (const team of [true, false]) test(`a steer at an idle pause ${team ? "keeps the team's existing figure" : "carries the delivery's new figure"}`, async () => {
+  const { IDLE_PAUSED_WORDS } = await import("../dist/idle-pause.js");
+  const store = await freshStore();
+  const id = "run-1";
+  await store.runs.create({ id, agentId: "a1", revisionId: "r1" });
+  await dueFirings(store);
+  const claim = await store.claim(id, "runner", { leaseMs: 60_000 });
+  const first = await store.command(id, { kind: "steer", body: { text: "First", max_turn_cost_usd: 1 } });
+  await store.take(claim, first.id);
+  await store.runs.update(claim, { state: "parked", summary: IDLE_PAUSED_WORDS });
+  await store.release(claim);
+  const targets = triggerTargets(store, deps({ momentOf: async () => moment({ working: false, heldIdle: true, live: false }) }));
+  const target = { kind: "message_run", run_id: id, input: { content: "hi" }, ...(team ? { team: { lead: "lead", name: "worker" } } : {}) };
+  await targets.message(target, target.input, "f1", from, BOUND, { handed: { admittedAt: 0, values: [], ...(team ? {} : { turnCost: 2 }) }, expectMode: "steer" });
+  assert.equal((await store.triggers.firing("t1", "f1")).status, "sent");
+  const row = (await store.commands(id, 0)).at(-1);
+  assert.equal(row.body.text, "hi");
+  assert.equal(row.body.max_turn_cost_usd, team ? undefined : 2);
 });
