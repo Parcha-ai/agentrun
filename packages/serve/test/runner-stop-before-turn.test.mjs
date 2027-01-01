@@ -32,6 +32,9 @@ const { runTimeline } = await import("../dist/store-reads/journal.js");
 const { endedReason, STOPPED_WHILE_SENDING, UNANSWERED_AT_CANCEL, WITHDRAWN_BY_STOP } = await import("../dist/store/store.js");
 const { Fenced } = await import("../dist/store/index.js");
 const { BACKGROUND_CONTEXT: ctx } = await import("@earendil-works/chord/context");
+const { ROOT_CONVERSATION_ID } = await import("@earendil-works/pi-durable");
+const { journalRecords } = await import("../dist/runner/journal-reader.js");
+const { KINDS } = await import("../dist/runner/journal-kinds.js");
 const { unbegunMessages } = await import("../dist/runner/unbegun-messages.js");
 after(closeOpenSessions);
 
@@ -91,7 +94,8 @@ const SENT_AGAIN = "Your message was sent again after the runner restarted";
 
 /** One tool's run through a runner: its stores and tool, the claim's computer (counted; from `hold` on, its start waits for
  *  the test, and ends only on the claim's signal or `letGo`), and `start(name)` for a runner of its own. `lose`: a hook
- *  that makes the runner's commit of a message entry (the take of a CLI's follow-up) fail once, as a lost runner leaves it.
+ *  that makes the runner's commit of an entry of kind `state.kind` (a message entry, the take of a CLI's follow-up, unless a test
+ *  names another) fail once, as a lost runner leaves it.
  *  `chosen`: while `hold` is on, a message is handed over once the loop is chosen and its computer is starting. `before`:
  *  how many messages are handed over before the loop is chosen, without `chosen`. */
 async function world(t, harness, { lose = false, chosen = false, before = 1 } = {}) {
@@ -113,7 +117,7 @@ async function world(t, harness, { lose = false, chosen = false, before = 1 } = 
   await server.runs.create({ id: RUN, agentId: "agent-1", revisionId: "rev-1" }, { body: { input: { content: "Say hello." }, title: "t", place: { mode: "runner" }, harness, model: tool.model, ...(harness === "pi" ? { max_cost_usd: 5 } : {}) } });
   await server.flush?.();
   const computers = { made: 0, released: 0, starting: 0, cut: 0 };
-  const state = { hold: false, losing: false, lost: 0, startingNow: false, handed: 0 };
+  const state = { hold: false, losing: false, kind: "agentrun.message", lost: 0, startingNow: false, handed: 0 };
   let letGo;
   let gate = new Promise((resolve) => (letGo = resolve));
   const wrap = (claim) => {
@@ -122,7 +126,7 @@ async function world(t, harness, { lose = false, chosen = false, before = 1 } = 
     return new Proxy(journal, { get(target, key) {
       if (key !== "commit") return typeof target[key] === "function" ? target[key].bind(target) : target[key];
       return async (batches, ...rest) => {
-        if (state.losing && batches.some((batch) => batch.some((write) => write.type === "entry" && write.value.kind === "agentrun.message"))) {
+        if (state.losing && batches.some((batch) => batch.some((write) => write.type === "entry" && write.value.kind === state.kind))) {
           state.losing = false;
           state.lost += 1;
           // The runner is gone before its commit: nothing is stored, and its claim is let go to run out.
@@ -632,5 +636,35 @@ for (const harness of ["claude-agent", "codex"]) {
     assert.deepEqual([stopped.state, stopped.outcome], ["stopped", "stopped"], JSON.stringify(stopped));
     assert.equal((await w.rowOf(message.id)).refused, STOPPED_WHILE_SENDING);
     assert.equal(w.tool.requests(), sent, "it was never sent again");
+  });
+}
+
+for (const harness of ["claude-agent", "codex"]) {
+  // The runner is lost with the first turn's end unwritten, and the Stop comes while the next claim's computer starts. Waits
+  // for the lost write, the held start and each end of the run; checks the order and count of the turns' starts and ends.
+  test(`${harness}: a stopped run's open turn ends before the run does, and its next turn ends once`, { timeout: 240_000 }, async (t) => {
+    const w = await world(t, harness, { lose: true, chosen: true });
+    const marks = async () => {
+      const row = await w.server.runs.get(RUN);
+      const { entries } = await journalRecords(w.server.journal({ runId: RUN, runner: "reader", epoch: row.epoch, until: 0, from: row.state }), ctx);
+      return entries.filter((entry) => entry.conversationId === ROOT_CONVERSATION_ID && [KINDS.turnStart, KINDS.turnEnd, KINDS.end].includes(entry.kind));
+    };
+    Object.assign(w.state, { losing: true, kind: KINDS.turnEnd });
+    w.start("runner-a", 2_000);
+    await until(() => w.state.lost === 1, "the turn's end is lost with the runner");
+    w.state.hold = true;
+    await until(() => w.computers.starting === 1, "the next claim's computer start is held");
+    await sendCommand(w.server, RUN, { kind: "stop" });
+    await w.server.flush?.();
+    const stopped = await w.settled("the stopped run settles");
+    assert.equal(w.computers.cut, 1, "the Stop cut the start");
+    assert.deepEqual([stopped.state, stopped.outcome], ["stopped", "stopped"], JSON.stringify(stopped));
+    const ended = await marks();
+    assert.deepEqual(ended.map((entry) => entry.kind), [KINDS.turnStart, KINDS.turnEnd, KINDS.end]);
+    assert.equal(ended[1].data.status, "interrupted");
+    await answeredOnce(w, stopped, w.tool.requests());
+    const kinds = (await marks()).map((entry) => entry.kind);
+    assert.equal(kinds.filter((kind) => kind === KINDS.turnEnd).length, kinds.filter((kind) => kind === KINDS.turnStart).length, JSON.stringify(kinds));
+    assert.ok(kinds.lastIndexOf(KINDS.turnEnd) > kinds.lastIndexOf(KINDS.turnStart), JSON.stringify(kinds));
   });
 }
