@@ -87,10 +87,10 @@ async function world(t, body, launchOf, setup = async () => {}) {
     const createLoop = createAdapterLoop(async (claim, run) => ({ ...(await spec(claim, run)), agentId: "agent-1", ...(price ? { endCost } : {}), ...(endOfRun ? { endOfRun } : {}) }));
     runners.push(startRunner({ store, createLoop, name: "runner-a", ...TIMING }));
   };
-  const ended = () => until(async () => {
-    const row = await server.runs.get("run-1");
+  const ended = (id = "run-1") => until(async () => {
+    const row = await server.runs.get(id);
     return row.state === "ended" && row.runner === null && row;
-  }, "run-1 ended");
+  }, `${id} ended`);
   /** Run-1's end-of-run turn as the store reads it (store-reads/journal.ts runReflect: its learn-reflect- submission), and
    *  the text of each user message in its journal, in order. */
   const turnOf = async (row) => {
@@ -187,6 +187,13 @@ test("the compile ask describes each tool a call node may run, by the server's o
   assert.ok(!prompt.includes("- `read`:"), "read is no call node's tool");
 });
 
+const { wireName } = await import("../dist/catalog.js");
+function scriptedCall(tool, ...answers) {
+  const call = wireName(tool);
+  return { tools: { [call]: { name: call, run: async () => "Done." } },
+    script: [{ call }, { say: "The job's answer." }, ...answers.map(say => ({ say }))] };
+}
+
 test("the compile ask describes each MCP tool a call node may run by its server's listing, the schema it takes and the one it gives, granted by name; one its gate denies is not offered (one set to ask is: its learned_workflow call asks once), and the run is asked its turn (LS-07)", async (t) => {
   const takes = { type: "object", properties: { title: { type: "string" } }, required: ["title"] };
   const gives = { type: "object", properties: { id: { type: "string" } } };
@@ -199,7 +206,7 @@ test("the compile ask describes each MCP tool a call node may run by its server'
     ] });
     await server.mcp.put({ name: "github", url: "https://mcp.github.example/mcp", auth: "none", tools: [{ name: "create_pull_request", description: "Open a pull request", input_schema: { type: "object", properties: { repo: { type: "string" } } } }] });
   });
-  await w.start((deps) => learningEndOfRun(w.launch, deps));
+  await w.start((deps) => learningEndOfRun(w.launch, deps), scriptedCall("mcp:linear/create_issue"));
   const row = await w.ended();
   const prompt = compileAskIn((await w.turnOf(row)).users);
   assert.ok(prompt, "the run was asked its compile turn");
@@ -217,7 +224,7 @@ test("with no one to answer an ask (the store's approvers row: the server's acco
     await server.mcp.put({ name: "linear", url: "https://mcp.linear.example/mcp", auth: "none", tools: [{ name: "create_issue", description: "Create an issue in a team", input_schema: { type: "object" } }] });
     await server.mcp.put({ name: "github", url: "https://mcp.github.example/mcp", auth: "none", tools: [{ name: "create_pull_request", description: "Open a pull request", input_schema: { type: "object" } }] });
   });
-  await w.start((deps) => learningEndOfRun(w.launch, deps));
+  await w.start((deps) => learningEndOfRun(w.launch, deps), scriptedCall("mcp:linear/create_issue"));
   const row = await w.ended();
   const prompt = compileAskIn((await w.turnOf(row)).users);
   assert.ok(prompt, "the run was asked its compile turn");
@@ -249,7 +256,7 @@ test("a run's workflow draft whose ask-set MCP tools would not all fit on its le
   const w = await world(t, { instructions: "Answer.", tools: ["read", ...names.map((name) => `mcp:linear/${name}`)], learning: { compile_after: 1 } }, learnsFrom, async (server) => {
     await server.mcp.put({ name: "linear", url: "https://mcp.linear.example/mcp", auth: "none", tools: names.map((name) => ({ name, description: "Create an issue", input_schema: { type: "object" } })) });
   });
-  await w.start((deps) => learningEndOfRun(w.launch, deps), { script: [{ say: "The job's answer." }, { say: answer }, { say: answer }] });
+  await w.start((deps) => learningEndOfRun(w.launch, deps), scriptedCall(`mcp:linear/${names[0]}`, answer, answer));
   await w.ended();
   const kept = await w.server.learning.proposal("run-1");
   assert.equal(kept?.proposal?.state, "merged", JSON.stringify(kept?.proposal));
@@ -263,7 +270,7 @@ test("a run's workflow draft calling an MCP tool with no declared price is commi
     const w = await world(t, { instructions: "Answer.", tools: ["read", "mcp:linear/create_issue"], toolSettings: { "mcp:linear/create_issue": { permission: "allow" } }, learning: { compile_after: 1 } }, learnsFrom, async (server) => {
       await server.mcp.put({ name: "linear", url: "https://mcp.linear.example/mcp", auth: "none", tools: [{ name: "create_issue", description: "Create an issue", input_schema: { type: "object" } }], ...(prices ? { prices } : {}) });
     });
-    await w.start((deps) => learningEndOfRun(w.launch, deps), { script: [{ say: "The job's answer." }, { say: answer }] });
+    await w.start((deps) => learningEndOfRun(w.launch, deps), scriptedCall("mcp:linear/create_issue", answer));
     await w.ended();
     const kept = await w.server.learning.proposal("run-1");
     assert.equal(kept?.proposal?.state, "merged", JSON.stringify(kept?.proposal));
@@ -282,7 +289,7 @@ test("a draft naming a priced MCP tool with an escaped slash in its address is n
   const w = await world(t, { instructions: "Answer.", tools: ["read", "mcp:linear/create_issue"], toolSettings: { "mcp:linear/create_issue": { permission: "allow" } }, learning: { compile_after: 1 } }, learnsFrom, async (server) => {
     await server.mcp.put({ name: "linear", url: "https://mcp.linear.example/mcp", auth: "none", tools: [{ name: "create_issue", description: "Create an issue", input_schema: { type: "object" } }], prices: { create_issue: 0.01 } });
   });
-  await w.start((deps) => learningEndOfRun(w.launch, deps), { script: [{ say: "The job's answer." }, { say: answer }] });
+  await w.start((deps) => learningEndOfRun(w.launch, deps), scriptedCall("mcp:linear/create_issue", answer));
   await w.ended();
   const kept = await w.server.learning.proposal("run-1");
   assert.equal(kept?.proposal?.state, "merged", JSON.stringify(kept?.proposal));
@@ -330,11 +337,11 @@ test("a run's workflow draft calling an MCP tool set to deny is refused naming w
   const answer = flowBlock("file-ticket", ticketFlow, "Files a ticket; use when asked to file one");
   const DENY = { "mcp:linear/create_issue": { permission: "deny" } };
   for (const [where, place] of [["agent", "for this agent"], ["server", "on this server"]]) {
-    const w = await world(t, { instructions: "Answer.", tools: ["read", "mcp:linear/create_issue"], ...(where === "agent" ? { toolSettings: DENY } : {}), learning: { compile_after: 1 } }, learnsFrom, async (server) => {
-      await server.mcp.put({ name: "linear", url: "https://mcp.linear.example/mcp", auth: "none", tools: [{ name: "create_issue", description: "Create an issue", input_schema: { type: "object" } }], prices: { create_issue: 0.01 } });
+    const w = await world(t, { instructions: "Answer.", tools: ["read", "mcp:linear/create_issue", "mcp:linear/update_issue"], ...(where === "agent" ? { toolSettings: DENY } : {}), learning: { compile_after: 1 } }, learnsFrom, async (server) => {
+      await server.mcp.put({ name: "linear", url: "https://mcp.linear.example/mcp", auth: "none", tools: [{ name: "update_issue", input_schema: { type: "object" } }, { name: "create_issue", description: "Create an issue", input_schema: { type: "object" } }], prices: { create_issue: 0.01 } });
       if (where === "server") await saveToolSettings(server, DENY);
     });
-    await w.start((deps) => learningEndOfRun(w.launch, deps), { script: [{ say: "The job's answer." }, { say: answer }, { say: answer }, { say: answer }, { say: answer }] });
+    await w.start((deps) => learningEndOfRun(w.launch, deps), scriptedCall("mcp:linear/update_issue", answer, answer, answer, answer));
     await w.ended();
     const kept = await w.server.learning.proposal("run-1");
     assert.deepEqual([kept?.proposal?.state, kept?.proposal?.reason, kept?.proposal?.workflows], ["dropped", "checker", undefined], JSON.stringify(kept?.proposal));

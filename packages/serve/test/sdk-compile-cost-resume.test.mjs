@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { serve, client } from "./support.mjs";
-import { readmeOf } from "./learned-workflow-seed-support.mjs";
+import { sdkWriter, readmeOf } from "./learned-workflow-seed-support.mjs";
 import { createSdkLoop } from "../dist/runner/sdk-loop.js";
 import { journalEntries } from "../dist/runner/journal-reader.js";
 import { reflectRequestId } from "../dist/runner/end-of-run.js";
@@ -56,6 +56,7 @@ test("a reclaim with no compile due keeps the durable compile request's cost as 
     id, name: id, instructions: description, sdk: { runtime }, learning: true, tools: [], output_schema: tool.output_schema,
   } })).status, 201);
   const land = async label => {
+    await sdkWriter(s.store, `fixture-${label}`);
     const merged = await learningCommit(learningOf(s.store, id), {
       runId: `fixture-${label}`, reason: `Keep ${label}`,
       files: [

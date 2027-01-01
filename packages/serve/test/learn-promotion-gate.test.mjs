@@ -2,6 +2,7 @@
 // time, only the folder's newest, on the inputs of the agent's last compile_after completed runs; reserved before its
 // runs start.
 import assert from "node:assert/strict";
+import { storeOn } from "./store-helpers.mjs";
 import { test } from "node:test";
 import { BACKGROUND_CONTEXT as ctx } from "@earendil-works/chord/context";
 
@@ -75,9 +76,9 @@ async function replayStoreOf({ graded = 6, rows: given = [], records = [], newes
     settings: memorySettings(),
     runs: {
       // Each row is agent a's unless it names its own agent, as a given row may.
-      get: async (id) => (rows.has(id) ? { agentId: "a", ...rows.get(id) } : undefined),
+      get: async (id) => (rows.has(id) ? { agentId: "a", revisionId: "rev", ...rows.get(id) } : undefined),
       // Newest first, the agent's own, filtered and limited as the store's list is.
-      list: async ({ agentId, state, archived, limit } = {}) => [...rows.values()].reverse().map((row) => ({ agentId: "a", outcome: null, importedFrom: null, ...row }))
+      list: async ({ agentId, state, archived, limit } = {}) => [...rows.values()].reverse().map((row) => ({ agentId: "a", revisionId: "rev", outcome: null, importedFrom: null, ...row }))
         .filter((row) => (agentId === undefined || row.agentId === agentId) && (state === undefined || row.state === state) && (archived === undefined || ((row.archivedAt ?? null) !== null) === archived)).slice(0, limit),
       launch: async (id) => (launches.has(id) ? { runId: id, body: launchBody(launches.get(id)), sealed: null } : Promise.reject(new Error(`no run ${id}`))),
       // A run id is the row's key: a second create under it is refused, as the store's primary key does. `raced`: ids
@@ -100,7 +101,7 @@ async function replayStoreOf({ graded = 6, rows: given = [], records = [], newes
     command: async (runId, command) => (commands.push([runId, command.kind]), { id: `c-${commands.length}`, runId, ...command }),
   };
   const logs = [];
-  const gateOf = (now = Date.now) => promotionGate({ store, shown: async () => secretsShown([]), agentId: "a", runId: "now", revisionId: "rev", launch: { input: { question: "Now" }, title: "", place: { mode: "runner" }, caller: CALLER, learning: LEARNING }, context: ctx, log: (line) => logs.push(line), now, ...(newest ? { newest: typeof newest === "function" ? newest : async () => newest } : {}), ...(champion ? { champion } : {}) });
+  const gateOf = (now = Date.now, revisionId = "rev") => promotionGate({ store, shown: async () => secretsShown([]), agentId: "a", runId: "now", revisionId, launch: { input: { question: "Now" }, title: "", place: { mode: "runner" }, caller: CALLER, learning: LEARNING }, context: ctx, log: (line) => logs.push(line), now, ...(newest ? { newest: typeof newest === "function" ? newest : async () => newest } : {}), ...(champion ? { champion } : {}) });
   return { learning, created, commands, logs, gateOf, rows, launches, store };
 }
 
@@ -413,6 +414,8 @@ test("an interrupted launch is recovered: a later claim creates the reserved run
 // never a digest's own old record. A run queued on revision A (its seed holds A) and claimed after B was promoted is
 // served by B; once B is held (its graded runs), by the agent. A run already executing on A (an earlier claim of it
 // served or handed back with A, its WORKFLOW_FIRST entry) keeps A.
+const revision = { body: { instructions: "Answer." } };
+const agents = { revision: async () => revision };
 async function twoChampionsOf({ held = false, kept } = {}) {
   const learning = learningRowsOf();
   const a = { name: "answer", workflow: flowOf() };
@@ -424,7 +427,7 @@ async function twoChampionsOf({ held = false, kept } = {}) {
   if (held) await recordPromotion(learning, "a", { workflow: "answer", digest: db, at: at(3), decided: "hold", reason: "held on its graded runs" }, () => true);
   const texts = new Map([["commit-a", a], ["commit-b", b]]);
   const logs = [];
-  const gate = promotionGate({ store: { learning, settings: { get: async () => undefined }, runs: { get: async () => undefined } }, agentId: "a", runId: "queued", revisionId: "rev", launch: { input: { question: "Q" }, title: "", place: { mode: "runner" }, caller: CALLER, learning: LEARNING }, context: ctx, log: (line) => logs.push(line),
+  const gate = promotionGate({ store: { learning, agents, settings: { get: async () => undefined }, runs: { get: async () => undefined } }, agentId: "a", runId: "queued", revisionId: "rev", launch: { input: { question: "Q" }, title: "", place: { mode: "runner" }, caller: CALLER, learning: LEARNING }, context: ctx, log: (line) => logs.push(line),
     champion: async (name, commit) => (texts.get(commit)?.name === name ? texts.get(commit) : undefined), ...(kept ? { kept: async () => kept } : {}) });
   return { gate, a, b, da, db, logs };
 }
@@ -506,9 +509,30 @@ test("a correction hold another claim writes between this claim's champion read 
     return records(agentId, kind);
   };
   const logs = [];
-  const gate = promotionGate({ store: { learning, settings: { get: async () => undefined }, runs: { get: async () => undefined } }, shown: async () => secretsShown([]), agentId: "a", runId: "claim-b", revisionId: "rev", launch: { input: { question: "Q" }, title: "", place: { mode: "runner" }, caller: CALLER, learning: LEARNING }, context: ctx, log: (line) => logs.push(line) });
+  const gate = promotionGate({ store: { learning, agents, settings: { get: async () => undefined }, runs: { get: async () => undefined } }, shown: async () => secretsShown([]), agentId: "a", runId: "claim-b", revisionId: "rev", launch: { input: { question: "Q" }, title: "", place: { mode: "runner" }, caller: CALLER, learning: LEARNING }, context: ctx, log: (line) => logs.push(line) });
   const got = await gate(flow, digest);
   assert.ok(reads >= 3, `the gate read the promotions ${reads} times: ${logs.join("\n")}`);
   assert.equal(got, undefined, `claim B is not served once A's hold landed after B read the promotion: ${logs.join("\n")}`);
   assert.deepEqual((await promotionsOf(learning, "a")).map(({ decided }) => decided), ["promote", "hold"], "B writes no second record");
 });
+
+async function recheckOf(t, saves) {
+  const flow = { name: "answer", workflow: flowOf() }, digest = workflowDigest(flow);
+  const w = await replayStoreOf({ graded: 0, records: [{ workflow: flow.name, digest, at: new Date(0).toISOString(), decided: "promote", reason: "Checked." }] });
+  const { store } = await storeOn(t);
+  for (const id of ["first", "second", "third"]) {
+    const revision = { id, kind: "agentic", body: { instructions: `Use the ${id} format.`, learning: { draft_after: 1, serve_after: 2 } } };
+    if (id === "first") await store.agents.create({ id: "a", name: "Agent" }, revision);
+    else await store.agents.addRevision({ ...revision, agentId: "a" });
+  }
+  w.store.agents = store.agents;
+  const add = (revisionId) => {
+    const id = `input-${w.rows.size}`;
+    w.rows.set(id, { id, revisionId, state: "ended", metrics: { path: "agent" }, archivedAt: null });
+    w.launches.set(id, { input: { question: "Ready?" }, title: "Ready", place: { mode: "runner" }, caller: CALLER, learning: LEARNING });
+    return id;
+  };
+  for (const id of saves) add(id);
+  const claim = (id = "first") => w.gateOf(Date.now, id)(flow, digest);
+  return { ...w, claim, add, digest, latest: async () => (await promotionsOf(w.learning, "a")).at(-1) };
+}
