@@ -160,7 +160,7 @@ An agent that leads others hears of them by a wake too, which the server sets fo
 | `"tools": ["wake"]` | Gives the agent the tool. Without the switch it is left out, and the run can set no wake. |
 
 With the switch on, a trigger of yours that sends a message to a run opens a completed run again too. On a server with a
-launch hook it doesn't: there only a run's own wake does.
+launch hook it doesn't.
 
 ## Limits
 
