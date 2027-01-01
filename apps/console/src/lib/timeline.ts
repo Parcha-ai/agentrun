@@ -28,9 +28,11 @@ export const rowDetail = (row: TimelineRow): string | null =>
 /** A call refused before it ran (the server's `refused` mark: a tool set to deny, a person's deny, a call held for an
  *  approval the run ended without): it never ran, so it never failed. */
 export const rowRefused = (row: TimelineRow) => row.refused === true;
-/** A call cut off before it ended (the server's `interrupted` mark: its run was stopped, or the process running it ended):
- *  no failure of its own. */
+/** A call cut off before it ended (the server's `interrupted` mark): no failure of its own. */
 export const rowInterrupted = (row: TimelineRow) => row.interrupted === true;
+/** Of the cut calls, one that a stop or a cancel of the run cut (the server's `stopped` mark, beside `interrupted`). A
+ *  row without it names no cause. */
+export const rowStopped = (row: TimelineRow) => row.stopped === true;
 /** A row that failed: a call that ran and whose result says it did not do its work, or an error. A refused call is not,
  *  nor one cut off. */
 export const rowFailed = (row: TimelineRow) => (row.tool_status === "failed" && !rowRefused(row) && !rowInterrupted(row)) || row.kind === "error";

@@ -1736,8 +1736,8 @@ answer gives them (`agent37`, `archil`, `daytona`, `e2b`, `fly`, `freestyle`, `g
 the agent's size or `AGENTRUN_BOX_CPUS` and `AGENTRUN_BOX_MEMORY`). A figure that isn't recorded is not set. The server
 reads them once for each computer, at the first command that finds them recorded, and anew for a computer that replaces
 it. A sandbox that starts only when the run first uses it has no recorded size until it is up, so a command that starts
-it has none of them. The agent's own persistent computer, a paired computer, a second computer a command is sent to and
-the terminals of a CLI's pane have none either. Node's `os.availableParallelism()` and `node --test` don't read these
+it has none of them. The agent's own persistent computer, a paired computer and the terminals of a CLI's pane
+have none either. Node's `os.availableParallelism()` and `node --test` don't read these
 variables and still count the machine's processors: pass `node --test --test-concurrency="$(nproc)"`.
 
 An agent's computer is not the only way it gets a browser: every agentic run gets the `browser` tool by default,
@@ -5637,6 +5637,10 @@ Where it fits, git's history goes along, with whatever was ever committed. Git's
 `.netrc` and the like), files that hold a value the server keeps secret, and links that lead out of the repository stay
 behind, and the answer names them. The computer has the network the run's launch holds, or none, and none of the run's keys.
 
+The command reads `AGENTRUN_CPUS`, `AGENTRUN_MEMORY_MB` and `OMP_NUM_THREADS` from the size asked for, with one thread
+per processor. On a kept computer these are `2`, `4096` and `2`. A large Node program (a type check, a build) can run out
+of memory there unless you set `NODE_OPTIONS=--max-old-space-size` to a number of MB below `AGENTRUN_MEMORY_MB`.
+
 The answer is the exit code and the end of the output. The whole log (its first 16 MB) and the `files` asked for, at most
 50 MB, are written into a new folder under `offload/` in the run's folder, as plain files. The computer is let go once the command ends, and at the run's rest,
 end, stop or cap; it lives 60 minutes at most. A run has one at a time, and no next one while the last is not known to be gone. Its time, from its create's answer up to when it is first let go, is on the run's cap and in
@@ -5840,6 +5844,8 @@ as they do for any run. The agent is told both paths, and its commands have the 
   (20,000 entries, 2 GB) count for the agent's folder and the run's together.
 - **What it leaves out.** Workflows, terminals, media programs, runs on a computer that is there already, runs of an agent
   with a synced project, and runs a host starts for a caller of its own (`host_scope`).
+- **Skills.** To the run's file tools, `.agents/` in the agent's folder is the run's own: they read the skills of the run's
+  revision there, never what lies in the folder, and write none. The shell is not held by this.
 - **What it asks a person's device for.** An entry for their calendar and a yes, and nothing else: what the run writes stays
   in the folder its agent's other runs read.
 - **Who may share it.** A run started with it can read all of its agent's folder, and the folders of the agent's other
@@ -6248,7 +6254,10 @@ to check out and is told so.
 A template package makes a working agent in one call: its definition, its skills and rules, and its triggers, from a
 folder the server ships. `GET /v2/templates` lists them; `GET /v2/templates/{name}` reads one whole (its instructions and
 every skill file, as an import shows them); `POST /v2/templates/{name}/apply` with `{parameters, overrides?: {model}}`
-makes one, or nothing when a check fails (a trigger refused archives the agent it made). A
+makes one, or nothing when a check fails (a trigger refused archives the agent it made). A server token may add
+`default_sandbox`, the id of the sandbox provider the agent gets where the package asks for a shell or a sandbox: the
+plan (`dry_run: true`) shows it, the apply writes it as the agent's `computer`, and a provider this server can't give
+refuses both. Without it the server picks. A
 package's `version` is SemVer and never `definition.version`, the agent's revision number. A package's `composio` trigger names its
 need's toolkit as its `server` (`server: github` for a required `{source: composio, toolkit: github}` need), and apply makes it
 on the saved Composio server that need maps to, its `config` filled from the parameters it names
@@ -9878,9 +9887,10 @@ chance. The timeline line that says so also records the refusal, so the claims a
 the model: a refusal costs no further model request. The turn then goes on from what is written, and the
 call that waited is told that nothing of it was done.
 
-The fourth refused start in a turn ends it. A run that never set a wake on itself fails, `computer_unavailable` in the
-server's words. One that did rests instead: its turn reads as broken off, its wakes stand, and its next wake or message
-opens it. That end is not one of the three wakes in a row that gave no answer. The messages still waiting at it are
+The fourth refused start in a turn ends it. A run that has not worked on a computer before and never set a wake on itself
+fails, `computer_unavailable` in the server's words. Any other rests instead: its turn reads as broken off, with
+`computer_unavailable` in its `pending`, its wakes stand, and its next wake or message opens it, in the same folder. A run
+that has worked before rests as well where its computer's start is refused for good, or its folder can't be reached for it. That end is not one of the three wakes in a row that gave no answer. The messages still waiting at it are
 refused, so none of them starts the tries again. A wake of the run's own that waits then, and a team's message, are told
 with the message or wake that opens the run next, and until then the wake's own row says that the run was not told. Of a
 wake that comes by the clock only the newest message is kept, besides one that tells of other wakes too. A message is

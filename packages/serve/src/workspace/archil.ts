@@ -77,7 +77,7 @@ const SYNC_PART_BYTES = 8 * 1024 * 1024;
 
 /** `chunks` cut into parts of `size` bytes (the last one shorter), each a buffer of its own, so what is held is one part
  *  and the chunk it is cut from. */
-class Parts {
+export class Parts {
   readonly #iterator: AsyncIterator<Uint8Array>;
   readonly #size: number;
   #carry: Uint8Array | undefined;
@@ -497,6 +497,73 @@ class ArchilWorkspace implements Workspace {
     }
   }
 
+  /** File `path` replaced by `size` bytes that come in pieces (a large one, never held whole), as write replaces it and
+   *  refusing in write's words; its parent folders made. Nothing shows at `path` until all of it is there. What `chunks`
+   *  throws is thrown as it is. */
+  async writeStream(path: string, size: number, chunks: AsyncIterable<Uint8Array>): Promise<void> {
+    const rel = ArchilWorkspace.#below(path, "a file").join("/");
+    const failure = await this.#putPieces(path, size, chunks);
+    if (failure) throw await this.#writeFailed(failure.error, rel, "file", "write");
+  }
+
+  /** A file put in pieces, SYNC_PART_BYTES held at a time: one part alone is one put; more are a multipart upload, which
+   *  puts nothing at the key until it completes, and is aborted where it does not. A try #put makes again (the folders
+   *  above the key made after a 404) goes on from the part it stopped at. A failure of `chunks` (its reader's) is thrown
+   *  as it is, never sorted or logged as the disk's; any other is answered, for the caller to say. Pieces that come to
+   *  more or fewer bytes than `size` are refused before anything is committed, so a stream that ends early never replaces
+   *  a file with its start. */
+  async #putPieces(path: string, size: number, chunks: AsyncIterable<Uint8Array>): Promise<{ readonly error: unknown } | undefined> {
+    const parts = new Parts(chunks, SYNC_PART_BYTES);
+    let got = 0;
+    const counted = (part: Uint8Array | undefined): Uint8Array | undefined => {
+      got += part?.length ?? 0;
+      if (part === undefined ? got !== size : got > size) {
+        throw new WorkspaceError("REFUSED", `put ${show(path)}: its pieces came to ${part === undefined ? got : `more than ${size}`} bytes, not the ${size} it was given as; nothing was put`, { path });
+      }
+      return part;
+    };
+    let broke: { error: unknown } | undefined;
+    const source = async <T>(read: () => Promise<T>): Promise<T> => {
+      try {
+        return await read();
+      } catch (error) {
+        broke = { error };
+        throw error;
+      }
+    };
+    let key: string | undefined;
+    let uploadId: string | undefined;
+    const done: UploadedPart[] = [];
+    let pending: Uint8Array | undefined;
+    try {
+      const rel = relativeSegments(path).join("/");
+      const at = this.#key(rel);
+      key = at;
+      pending = counted(await source(() => parts.next()));
+      if (pending === undefined || !(await source(() => parts.more()))) {
+        if (pending !== undefined) counted(undefined);
+        const whole = pending ?? new Uint8Array(0);
+        await this.#put(at, () => this.#disk.putObject(at, whole));
+        return undefined;
+      }
+      await this.#put(at, async () => {
+        uploadId ??= await this.#disk.createUpload(at);
+        for (;;) {
+          pending ??= counted(await source(() => parts.next()));
+          if (pending === undefined) break;
+          done.push(await this.#disk.uploadPart(at, uploadId, done.length + 1, pending));
+          pending = undefined;
+        }
+        await this.#disk.completeUpload(at, uploadId, done);
+      });
+      return undefined;
+    } catch (error) {
+      if (key !== undefined && uploadId !== undefined) await this.#disk.abortUpload(key, uploadId).catch(() => undefined);
+      if (broke !== undefined) throw broke.error;
+      return { error };
+    }
+  }
+
   /** `data` made at `path` only where nothing is, by the disk's create that never replaces (a conditional PUT,
    *  archil-disk.ts createObject): false, and kept, whatever is there, a file, a link an exec made (the file API lists
    *  one as a file), or a folder. A folder is looked for before the create, since Archil was not seen to refuse a
@@ -692,16 +759,22 @@ class ArchilWorkspace implements Workspace {
       for await (const page of this.#pages(this.#root, false)) {
         if (page.commonPrefixes.includes(marker) || page.objects.some((o) => o.key === marker)) return false;
       }
-      const cut = this.#root.lastIndexOf("/");
-      if (cut > 0) {
-        const above = `${this.#root.slice(0, cut)}/`;
-        await this.#put(above, () => this.#disk.putObject(above, new Uint8Array(0))).catch(() => undefined);
-      }
-      await this.#put(marker, () => this.#disk.putObject(marker, new Uint8Array(0)));
+      await this.putRoot();
       return true;
     } catch (error) {
       throw this.#failed(error, "", "mkdir");
     }
+  }
+
+  /** A server-only directory has no computer holding it. Its marker can be put without a listing. */
+  async putRoot(): Promise<void> {
+    const marker = this.#root + "/";
+    const cut = this.#root.lastIndexOf("/");
+    if (cut > 0) {
+      const above = `${this.#root.slice(0, cut)}/`;
+      await this.#put(above, () => this.#disk.putObject(above, new Uint8Array(0))).catch(() => undefined);
+    }
+    await this.#put(marker, () => this.#disk.putObject(marker, new Uint8Array(0)));
   }
 
   async grep(pattern: string, options: GrepOptions = {}): Promise<GrepResult> {
@@ -1071,7 +1144,7 @@ class ArchilWorkspace implements Workspace {
     // the delta here before each answers: nothing more to make durable here. A synced folder's run also waits, before its
     // end or park is written, for the sync behind a command answered early (`behind`); a mount's release makes its own.
     const { runId, log } = this.#tell;
-    const around = check.sync ? this.#copies : this.#mounts;
+    const around = check.packed ? undefined : check.sync ? this.#copies : this.#mounts;
     return attachedWorkspace(this, computer, { synced: async () => true, late: { log, ...(this.#tell === NO_TELL ? {} : { runId }) }, ...(around ? { around: { places: around.places, durable: true } } : {}), ...(check.sync ? { copied: { log, ...(this.#tell === NO_TELL ? {} : { runId }), ...(check.behind ? { behind: check.behind } : {}) } } : {}) });
   }
 
@@ -1185,62 +1258,9 @@ class ArchilWorkspace implements Workspace {
     };
     return {
       put: (path, body) => wrote(path, "put", (key) => this.#disk.putObject(key, body)),
-      // A file in pieces, SYNC_PART_BYTES held at a time: one part alone is one put; more are a multipart upload, which
-      // puts nothing at the key until it completes, and is aborted where it does not. A try #put makes again (the folders
-      // above the key made after a 404) goes on from the part it stopped at. A failure of `chunks` (the computer's read)
-      // is thrown as it is, never sorted or logged as the disk's. Pieces that come to more or fewer bytes than `size` are
-      // refused before anything is committed, so a stream that ends early never replaces a file with its start.
       putStream: async (path, size, chunks) => {
-        const parts = new Parts(chunks, SYNC_PART_BYTES);
-        let got = 0;
-        const counted = (part: Uint8Array | undefined): Uint8Array | undefined => {
-          got += part?.length ?? 0;
-          if (part === undefined ? got !== size : got > size) {
-            throw new WorkspaceError("REFUSED", `put ${show(path)}: its pieces came to ${part === undefined ? got : `more than ${size}`} bytes, not the ${size} it was given as; nothing was put`, { path });
-          }
-          return part;
-        };
-        let broke: { error: unknown } | undefined;
-        const source = async <T>(read: () => Promise<T>): Promise<T> => {
-          try {
-            return await read();
-          } catch (error) {
-            broke = { error };
-            throw error;
-          }
-        };
-        let key: string | undefined;
-        let uploadId: string | undefined;
-        const done: UploadedPart[] = [];
-        let pending: Uint8Array | undefined;
-        try {
-          const rel = relativeSegments(path).join("/");
-          const at = this.#key(rel);
-          key = at;
-          pending = counted(await source(() => parts.next()));
-          if (pending === undefined || !(await source(() => parts.more()))) {
-            if (pending !== undefined) counted(undefined);
-            const whole = pending ?? new Uint8Array(0);
-            await this.#put(at, () => this.#disk.putObject(at, whole));
-            return { ok: true, value: undefined };
-          }
-          await this.#put(at, async () => {
-            uploadId ??= await this.#disk.createUpload(at);
-            for (;;) {
-              pending ??= counted(await source(() => parts.next()));
-              if (pending === undefined) break;
-              done.push(await this.#disk.uploadPart(at, uploadId, done.length + 1, pending));
-              pending = undefined;
-            }
-            await this.#disk.completeUpload(at, uploadId, done);
-          });
-          uploadId = undefined;
-          return { ok: true, value: undefined };
-        } catch (error) {
-          if (key !== undefined && uploadId !== undefined) await this.#disk.abortUpload(key, uploadId).catch(() => undefined);
-          if (broke !== undefined) throw broke.error;
-          return refusedAs(this.#failed(error, path, "put"));
-        }
+        const failure = await this.#putPieces(path, size, chunks);
+        return failure ? refusedAs(this.#failed(failure.error, path, "put")) : { ok: true, value: undefined };
       },
       mkdir: (path) => wrote(path, "mkdir", (key) => this.#disk.putObject(`${key}/`, new Uint8Array(0))),
       remove: (path, type) => wrote(path, "remove", (key) => this.#disk.deleteObject(type === "dir" ? `${key}/` : key)),

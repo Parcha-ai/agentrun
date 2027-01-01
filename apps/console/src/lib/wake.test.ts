@@ -16,6 +16,11 @@ describe("a missed wake names whose news it held", () => {
   ])("%j", (workers, named) => {
     expect(missedWords({ at, reason, workers })).toBe(`${couldNot} with news of ${named}.`);
   });
+  it("names the workers before the server's advice, given once", () => {
+    const reason = "A worker has news, but this run could not be told. Open the worker, or send this run a message.";
+    expect(missedWords({ at, reason, workers: ["fern", "moss"] }, "Write to it to go on."))
+      .toBe(`${couldNot} with news of fern and moss. ${reason}`);
+  });
   it("also where nobody knows whether the run heard it", () => {
     expect(missedWords({ at, reason: MAYBE, workers: ["ada"] })).toBe(`It may not have been woken at ${when(at)} with news of ada. ${MAYBE}`);
   });

@@ -7,7 +7,7 @@ import { activePauseOf } from "../dist/run-view.js";
 import { foldCapRaiseState } from "../dist/runner/cap-raise-state.js";
 import { sendCommand } from "../dist/runner/commands.js";
 import { KINDS } from "../dist/runner/journal-kinds.js";
-import { journalRecords } from "../dist/runner/journal-reader.js";
+import { callsOf, journalRecords, messagesOf } from "../dist/runner/journal-reader.js";
 import { wakeCall } from "../dist/runner/wake-rows.js";
 import { startFauxGateway } from "./fixtures/faux-gateway.mjs";
 import { atTestEnd, dropSchema, freshSchema, onPostgres, PG_URL } from "./store-target.mjs";
@@ -33,17 +33,20 @@ const until = async (done, what) => {
   assert.fail(`never ${what}`);
 };
 
-/** One run of a $5 cap whose every answered request costs $4.98, so the request after it has no room. No runner is up
+/** One run with $5 for model requests. Each answer costs about $4.98, so the next request has no room. No runner is up
  *  but the one `up` starts: `holdPause` makes it wait before it records a pause; `asItParks` runs as it lets go a claim parked at the cap;
  *  `raiseLate` holds a raise it takes until a pause is recorded, at most a second: "handed" (left out of the claim's first read),
  *  "read" or "written" (held before or after it reads the run's state); `parksAtRaise` parks the run as it has recorded one, its
  *  follow-up unsent, and ends the runner; `diesAt` ends it with its claim held, as its raise entry ("raise") or its
  *  follow-up's submission ("followUp") has landed; `failsPause` fails its first write of a pause, as the error of that name where it is one. */
-async function setup(t, gatewayOptions = {}, harness = "pi") {
+async function setup(t, gatewayOptions = {}, harness = "pi", { limits, tools = [] } = {}) {
   await serverStore();
-  const gateway = await startFauxGateway({ text: "Answered.", usage: { input: 166_000, output: 2 }, ...gatewayOptions });
+  // Keep Codex below its compaction threshold while spending nearly $5 on the first answer.
+  const codex = harness === "codex";
+  const gateway = await startFauxGateway({ text: "Answered.", usage: { input: codex ? 16_600 : 166_000, output: 2 }, ...gatewayOptions });
   t.after(() => gateway.close());
-  withEnv(t, { AGENT_MODEL_BASE_URL: gateway.url, AGENT_MODEL: harness === "pi" ? "gpt-6.1-terra" : "claude-sonnet-5-5", AGENT_MODEL_PRICE: "30,100" },
+  const model = { pi: "gpt-6.1-terra", "claude-agent": "claude-sonnet-5-5", codex: "gpt-5.4-mini" }[harness];
+  withEnv(t, { AGENT_MODEL_BASE_URL: gateway.url, AGENT_MODEL: model, AGENT_MODEL_PRICE: codex ? "300,1000" : "30,100" },
     ["AGENT_MODEL_API_KEY", "ANTHROPIC_API_KEY", "OPENAI_API_KEY", "OPENROUTER_API_KEY"]);
   const server = await serve(t, { faux: undefined, runner: false });
   const { api, store } = server;
@@ -116,8 +119,8 @@ async function setup(t, gatewayOptions = {}, harness = "pi") {
     return runner;
   };
 
-  assert.equal((await api("POST", "/agents", agent("spender", { harness, max_cost_usd: 5 }))).status, 201);
-  const started = await api("POST", "/agents/spender/runs", { input: { content: "Remember heron." }, model_key: KEY });
+  assert.equal((await api("POST", "/agents", agent("spender", { harness, tools, max_cost_usd: 5 }))).status, 201);
+  const started = await api("POST", "/agents/spender/runs", { input: { content: "Remember heron." }, model_key: KEY, limits });
   assert.equal(started.status, 202, JSON.stringify(started.body));
   const runId = started.body.run_id;
 
@@ -176,6 +179,60 @@ async function setup(t, gatewayOptions = {}, harness = "pi") {
 }
 
 const count = (list, text) => list.filter((one) => one === text).length;
+
+for (const harness of ["pi", "claude-agent", "codex"]) {
+  test(`${harness}: a run with limits in parts, paused in the middle of its work, goes on in the same run once its limits are raised`, { timeout: 200_000 }, async (t) => {
+    // The write has room under the whole cap. The next model request cannot draw on Daytona's allowance.
+    const limits = { time_usd: 0, other_usd: 5, allowances: [{ provider: "daytona", usd: 25 }] };
+    const name = harness === "claude-agent" ? "mcp__hands__write" : "write";
+    const at = await setup(t, {
+      call: () => at.posts().length === 1 ? { name, input: { path: "bird.txt", content: "heron" } } : undefined,
+    }, harness, { limits, tools: ["write"] });
+    const checkWork = async (run) => {
+      const records = await journalRecords(at.store.readJournal(at.runId), BACKGROUND_CONTEXT);
+      assert.deepEqual(callsOf(records).map(({ tool, status }) => [tool, status]), [["write", "done"]]);
+
+      const requests = records.entries.filter(({ kind }) => kind === "runner.request");
+      const turns = records.entries.filter(({ kind }) => kind === "runner.turn");
+      const key = ({ conversationId, data }) => `${conversationId}:${data.turn}`;
+      assert.equal(requests.length, at.posts().length);
+      assert.equal(new Set(requests.map(key)).size, requests.length, "distinct requests");
+      assert.deepEqual(turns.map(key), requests.map(key), "each request booked once");
+      assert.ok(turns.every(({ data }) => data.usd > 0));
+      const booked = turns.reduce((sum, { data }) => sum + data.usd, 0);
+      assert.ok(Math.abs(run.cost.usd - booked) < 1e-9, `cost ${run.cost.usd}, booked ${booked}`);
+      assert.ok(booked <= run.cost.limits.other_usd && booked <= run.cost.cap_usd);
+      return records;
+    };
+    await at.up();
+    await at.parked();
+    const paused = await at.read();
+    assert.deepEqual([paused.status, paused.pending?.kind], ["input_required", "budget"]);
+    assert.equal(at.posts().length, 1);
+    assert.deepEqual(paused.cost.limits, limits);
+    assert.equal(paused.cost.cap_usd, 30);
+    await checkWork(paused);
+
+    const raised = { ...limits, other_usd: 15 };
+    const cap = raised.other_usd + raised.allowances[0].usd;
+    const answer = await at.api("PATCH", `/runs/${at.runId}`, { limits: raised, ceiling_usd: cap });
+    assert.equal(answer.status, 200, JSON.stringify(answer.body));
+    assert.deepEqual([answer.body.run_id, answer.body.resumed, answer.body.max_cost_usd], [at.runId, true, cap]);
+    assert.deepEqual(answer.body.limits, raised);
+
+    await at.completed();
+    const run = await at.read();
+    assert.equal(run.run_id, at.runId);
+    assert.equal(run.cost.cap_usd, cap);
+    assert.deepEqual(run.cost.limits, raised);
+    assert.equal(run.cost.limits.other_usd - paused.cost.limits.other_usd, cap - paused.cost.cap_usd);
+    assert.equal(at.posts().length, 2, "one more request after the raise");
+    const records = await checkWork(run);
+    const words = `The cap was raised to $${cap}; continue the task.`;
+    assert.equal(count(messagesOf(records).map(({ text }) => text), words), 1);
+    assert.equal(at.asked().join("\n").split(words).length - 1, 1, "the model saw the raise once");
+  });
+}
 
 test("stopped at its cap and sent a message, a run reads at work until that turn pauses anew, also after its runner dies", { timeout: 200_000 }, async (t) => {
   const at = await setup(t);

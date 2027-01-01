@@ -319,7 +319,11 @@ export async function keptPastEnd(settings: Pick<KeptSettings, "get">, run: RunR
  *  is over, and none took it back. */
 export const savedByRunner = (kept: Kept): boolean => kept.taking === kept.epoch && kept.taker?.saving === true;
 
-export const askAtOnce = (run: Pick<RunRow, "id" | "startedAt">) => ({ [atOnceKey(run.id)]: { started: run.startedAt } });
+export const askAtOnce = (run: Pick<RunRow, "id" | "startedAt" | "epoch">, asked = true) => ({ [atOnceKey(run.id)]: { started: run.startedAt, epoch: run.epoch, asked } });
+export const askedAtOnce = async (settings: Pick<KeptSettings, "get">, id: string, started: number, epoch: number) => {
+  const mark = await settings.get(atOnceKey(id)) as { started: number; epoch?: number; asked?: boolean } | undefined;
+  return mark?.started === started && mark.epoch === epoch && mark.asked === true;
+};
 export const endsAtOnce = async (settings: Pick<KeptSettings, "get">, runId: string, startedAt: number | undefined): Promise<boolean> =>
   ((await settings.get(atOnceKey(runId))) as { started?: unknown } | null | undefined)?.started === startedAt && startedAt !== undefined;
 export const forgetAtOnce = (settings: Pick<KeptSettings, "remove">, runId: string): Promise<unknown> => settings.remove(atOnceKey(runId));

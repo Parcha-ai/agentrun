@@ -126,13 +126,15 @@ async function refusal(server, path, status, code, message, authenticated = true
 }
 
 async function checkRuns(server) {
-  const waiting = await page(server, "/runs/run-1", "a6496f3698516e315d31b6b895fff7ec2412a696c048a54602eb7efe9f8f8a0f");
+  const waiting = await page(server, "/runs/run-1", "b5b52566b4cf1a8081f80f2a9643969f4c52044f73d4a4565e268be6f675e8c5");
+  assert.deepEqual(waiting.lost_turns, []);
   assert.equal(waiting.state, "waiting");
   assert.equal(waiting.pending.kind, "approval");
   assert.equal(waiting.pending.call_id, "c1");
   assert.equal(waiting.console_url, "http://127.0.0.1:7340/#/runs/run-1");
 
-  const working = await page(server, "/runs/run-2", "7ff00b5b4fc95eff90298110286ef0b30a9d1238bfd3df84c0ba70051e64ef80");
+  const working = await page(server, "/runs/run-2", "e9cdf1151772c21077ccf6dc715fd8abdd1a602481004ce71c0f69970af508b1");
+  assert.deepEqual(working.lost_turns, []);
   assert.equal(working.status, "working");
   assert.equal(working.ended_at, null);
   assert.equal(working.kind, "workflow");

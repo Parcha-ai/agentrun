@@ -32,6 +32,7 @@ __all__ = [
     "AgentRunsTopPending4",
     "AgentRunsTopPending5",
     "AgentRunsTopPending6",
+    "AgentRunsTopPending6ComputerUnavailable",
     "AgentRunsTopPending6PlanLimit",
     "AgentRunsTopPending6QuestionsItem",
     "AgentRunsTopPending6QuestionsItemOptionsItem",
@@ -499,6 +500,7 @@ __all__ = [
     "GetAgentResponseRunsTopPending4",
     "GetAgentResponseRunsTopPending5",
     "GetAgentResponseRunsTopPending6",
+    "GetAgentResponseRunsTopPending6ComputerUnavailable",
     "GetAgentResponseRunsTopPending6PlanLimit",
     "GetAgentResponseRunsTopPending6QuestionsItem",
     "GetAgentResponseRunsTopPending6QuestionsItemOptionsItem",
@@ -1444,6 +1446,7 @@ __all__ = [
     "RunListWorkingItemSpendTimeLinesItem",
     "RunListWorkingItemSpendTools",
     "RunListWorkingItemSpendToolsLinesItem",
+    "RunLostTurnsItem",
     "RunModelPayer",
     "RunModelPayerMoved",
     "RunModelPayerMovesItem",
@@ -1462,6 +1465,7 @@ __all__ = [
     "RunPending4",
     "RunPending5",
     "RunPending6",
+    "RunPending6ComputerUnavailable",
     "RunPending6PlanLimit",
     "RunPending6QuestionsItem",
     "RunPending6QuestionsItemOptionsItem",
@@ -1514,6 +1518,7 @@ __all__ = [
     "RunSummaryPending4",
     "RunSummaryPending5",
     "RunSummaryPending6",
+    "RunSummaryPending6ComputerUnavailable",
     "RunSummaryPending6PlanLimit",
     "RunSummaryPending6QuestionsItem",
     "RunSummaryPending6QuestionsItemOptionsItem",
@@ -2518,6 +2523,7 @@ class AgentRunsTopPending6(_AgentRunsTopPending6Required, total=False):
     question_count: int
     asked_at: str
     broke_off: Literal[True]
+    computer_unavailable: AgentRunsTopPending6ComputerUnavailable
 
 
 class _AgentRunsTopPending6PlanLimitRequired(TypedDict):
@@ -2548,6 +2554,16 @@ class AgentRunsTopPending6QuestionsItemOptionsItem(_AgentRunsTopPending6Question
     description: str
     preview: str
     left_out: list[Literal["description", "preview"]]
+
+
+class _AgentRunsTopPending6ComputerUnavailableRequired(TypedDict):
+    reason: str
+
+
+class AgentRunsTopPending6ComputerUnavailable(_AgentRunsTopPending6ComputerUnavailableRequired, total=False):
+    provider: str
+    status: int
+    spec: Literal[True]
 
 
 class AgentRunsTopPending7(TypedDict):
@@ -3379,6 +3395,7 @@ class GetAgentResponseRunsTopPending6(_GetAgentResponseRunsTopPending6Required, 
     question_count: int
     asked_at: str
     broke_off: Literal[True]
+    computer_unavailable: GetAgentResponseRunsTopPending6ComputerUnavailable
 
 
 class _GetAgentResponseRunsTopPending6PlanLimitRequired(TypedDict):
@@ -3409,6 +3426,16 @@ class GetAgentResponseRunsTopPending6QuestionsItemOptionsItem(_GetAgentResponseR
     description: str
     preview: str
     left_out: list[Literal["description", "preview"]]
+
+
+class _GetAgentResponseRunsTopPending6ComputerUnavailableRequired(TypedDict):
+    reason: str
+
+
+class GetAgentResponseRunsTopPending6ComputerUnavailable(_GetAgentResponseRunsTopPending6ComputerUnavailableRequired, total=False):
+    provider: str
+    status: int
+    spec: Literal[True]
 
 
 class GetAgentResponseRunsTopPending7(TypedDict):
@@ -4979,6 +5006,7 @@ class RunSummaryPending6(_RunSummaryPending6Required, total=False):
     question_count: int
     asked_at: str
     broke_off: Literal[True]
+    computer_unavailable: RunSummaryPending6ComputerUnavailable
 
 
 class _RunSummaryPending6PlanLimitRequired(TypedDict):
@@ -5009,6 +5037,16 @@ class RunSummaryPending6QuestionsItemOptionsItem(_RunSummaryPending6QuestionsIte
     description: str
     preview: str
     left_out: list[Literal["description", "preview"]]
+
+
+class _RunSummaryPending6ComputerUnavailableRequired(TypedDict):
+    reason: str
+
+
+class RunSummaryPending6ComputerUnavailable(_RunSummaryPending6ComputerUnavailableRequired, total=False):
+    provider: str
+    status: int
+    spec: Literal[True]
 
 
 class RunSummaryPending7(TypedDict):
@@ -8600,6 +8638,7 @@ class Run(_RunRequired, total=False):
     after_message_id: str | None
     saving: RunSaving
     folder_sync_failed: RunFolderSyncFailed
+    lost_turns: list[RunLostTurnsItem]
     refused_messages: list[RunRefusedMessagesItem]
     computer_silent: RunComputerSilent
     approvals: Literal["ask", "never"]
@@ -8918,6 +8957,12 @@ class RunFolderSyncFailed(_RunFolderSyncFailedRequired, total=False):
     left_out: int
 
 
+class RunLostTurnsItem(TypedDict):
+    id: str
+    turn_message_id: str | None
+    at: str
+
+
 class _RunRefusedMessagesItemRequired(TypedDict):
     message_id: str
     reason: str
@@ -9141,6 +9186,7 @@ class RunPending6(_RunPending6Required, total=False):
     questions: list[RunPending6QuestionsItem]
     asked_at: str
     broke_off: Literal[True]
+    computer_unavailable: RunPending6ComputerUnavailable
 
 
 class _RunPending6PlanLimitRequired(TypedDict):
@@ -9171,6 +9217,16 @@ class RunPending6QuestionsItemOptionsItem(_RunPending6QuestionsItemOptionsItemRe
     description: str
     preview: str
     left_out: list[Literal["description", "preview"]]
+
+
+class _RunPending6ComputerUnavailableRequired(TypedDict):
+    reason: str
+
+
+class RunPending6ComputerUnavailable(_RunPending6ComputerUnavailableRequired, total=False):
+    provider: str
+    status: int
+    spec: Literal[True]
 
 
 class RunPending7(TypedDict):
@@ -12241,7 +12297,7 @@ class TimelineRow(_TimelineRowRequired, total=False):
     stopped: Literal[True]
     reason: Literal["model_error", "harness_error", "harness_install", "harness_signin", "child_exit", "refused", "setup", "protocol", "platform", "limit", "no_answer", "model_not_answering", "workflow_failed", "internal"]
     turn_error: Literal[True]
-    phase: Literal["runner_claimed", "model_note", "computer_starting", "computer_ready", "computer_kept", "computer_replaced", "computer_replaced_folder_kept", "computer_held", "computer_replaced_note", "cap_near", "free_limit_near", "browsers_released", "browsers_unreleased", "folder_sync_failed", "folder_sync_landed", "cap_raised", "approval", "handed_back", "output_retry", "continue", "output_continue", "background_ended", "approval_declined"]
+    phase: Literal["runner_claimed", "turn_lost", "model_note", "computer_starting", "computer_ready", "computer_kept", "computer_replaced", "computer_replaced_folder_kept", "computer_held", "computer_replaced_note", "cap_near", "free_limit_near", "browsers_released", "browsers_unreleased", "folder_sync_failed", "folder_sync_landed", "cap_raised", "approval", "handed_back", "output_retry", "continue", "output_continue", "background_ended", "approval_declined"]
     origin: Literal["server", "trigger"]
     source: Literal["user_shell"]
     trigger: TimelineRowTrigger
@@ -12888,12 +12944,15 @@ class Features(_FeaturesRequired, total=False):
     files_from_run: bool
     existing_computer: bool
     run_files_incomplete: bool
+    default_sandbox: bool
+    computer_rest: bool
     computer_wait: bool
     run_mcp_grants: bool
     media_program: bool
     inline_media_program: bool
     subagents: FeaturesSubagents
     caller_run_id: bool
+    lost_turns: bool
     workspace_disk_learns: bool
     run_learning: bool
     browser_live: FeaturesBrowserLive
@@ -13738,6 +13797,7 @@ class ApplyTemplateBody(TypedDict, total=False):
     overrides: ApplyTemplateBodyOverrides
     revision: str
     sha: str
+    default_sandbox: str
 
 
 class ApplyTemplateBodyOverrides(TypedDict, total=False):

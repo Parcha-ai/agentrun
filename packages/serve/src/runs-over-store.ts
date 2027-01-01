@@ -1,6 +1,7 @@
 import { type TeamBounds, TEAM_USUAL } from "./env-switch.js";
 import { createHash } from "node:crypto";
 import type { Mounts } from "./workspace/run-places.js";
+import { openToOutsiders } from "./workspace/outsiders.js";
 import { deviceKindsOf } from "./device-answers.js";
 import { forOneFolder, LIVE, type Offer, stays } from "./device-kinds/index.js";
 import { namesPaired } from "./workspace/attached-computers.js";
@@ -74,10 +75,10 @@ import { type ApprovalDecision, raiseFollowUpId, type RunMoment } from "./run-vi
 import { TURN_FIGURE_FIELD, turnFigureDue } from "./runner/journal-kinds.js";
 import { sendCommand } from "./runner/commands.js";
 import { refuseRunKeyWaitWhileEarlierRunner, type BesideRunner, PRESENCE_RENEW_MS, refuseExpectModeWhileEarlierRunner, refuseHarnessSharingUser, refuseHarnessWhileEarlierRunner, refuseLearnWhileEarlierRunner, refuseTurnWhileEarlierRunner, refuseLowerCapWhileEarlierRunner, refuseMessageFilesWhileEarlierRunner, refuseSaidWhileEarlierRunner, refuseTurnCostWhileEarlierRunner, refuseWhileNoRunner } from "./runner/presence.js";
-import { type RunLaunchInput, RevisionMoved, PaneLimit, PaneLive, PaneStopping, FINAL_STATES, AgentDeleting, AgentPurged, AgentArchived, AnswerTaken, CapFenced, RunKeyNeeded, lastMessageId as newestMessageId, CommandRaced, ExternalBodyConflict, ExternalWorkspaceConflict, FiringMoved, type LaunchSealed, type MessageFiring, type NewRevision, type RevisionRow, RunFinal, type RunOrigin, type Relaunch, type RunRow, type Store, StoreConstraint, StoreLaunchMissing } from "./store/index.js";
+import { type RunLaunchInput, RevisionMoved, PaneLimit, PaneLive, PaneStopping, FINAL_STATES, stoppedByPerson, AgentDeleting, AgentPurged, AgentArchived, AnswerTaken, CapFenced, RunKeyNeeded, lastMessageId as newestMessageId, CommandRaced, ExternalBodyConflict, ExternalWorkspaceConflict, FiringMoved, type LaunchSealed, type MessageFiring, type NewRevision, type RevisionRow, RunFinal, type RunOrigin, type Relaunch, type RunRow, type Store, StoreConstraint, StoreLaunchMissing } from "./store/index.js";
 import { canonical } from "./store/agent-body.js";
 import type { CommandReceipt } from "./store/mutation-receipt.js";
-import type { FiringStart } from "./store/store.js";
+import type { FiringStart, TriggerRow } from "./store/store.js";
 import { sourceSyncOf } from "./source-sync/types.js";
 import { toolingOf } from "./tools.js";
 import { defaultTools, runRevision, runTools } from "./default-tools.js";
@@ -221,7 +222,7 @@ async function sendEnd(store: RunsStore, moment: RunMoment, kind: "stop" | "canc
       }
     }
     if (terminal) {
-      if (row && FINAL_STATES.includes(row.state)) await store.runs.endKeepReasons(row, kind);
+      if (row && FINAL_STATES.includes(row.state)) await store.runs.endKeepReasons(row, kind, request.atOnce === "asked");
       return "ended";
     }
     const after = [...(key !== undefined ? [{ kind, id: newest(kind) }] : []), ...(lastMessageId !== undefined ? ["steer", "deny"].map(kind => ({ kind, id: newest(kind) })) : [])];
@@ -275,7 +276,7 @@ export async function cancel(store: RunsStore & Pick<Store, "settings">, moment:
   if (moment.importedSource !== undefined) return { requested: false };
   await refuseSdkStop(store, moment.id);
   const was = request.atOnce && await store.runs.get(moment.id);
-  const marker = was && !FINAL_STATES.includes(was.state) ? askAtOnce(was) : undefined;
+  const marker = was && !FINAL_STATES.includes(was.state) ? askAtOnce(was, request.atOnce === "asked") : undefined;
   const sent = await sendEnd(store, moment, "cancel", request, marker);
   if (sent === "stale") return moment.commandSeconds ? { requested: false, stale: true } : { requested: false };
   if (typeof sent === "object") return { requested: true, replayed: sent };
@@ -717,8 +718,8 @@ async function steerOrReopen(store: RunsStore, moment: RunMoment, command: Steer
   const named = afterMessageId === undefined ? {} : { afterMessageId };
   const sealedAs = (mode?: MessageMode) => (receipt ? { receipt: receipt(mode), ...(launchSealed ? { launchSealed } : {}), ...named } : launchSealed || afterMessageId !== undefined ? { ...(launchSealed ? { launchSealed } : {}), ...named } : undefined);
   const sealed = receipt && anyMode ? { ...sealedAs(), wakesParked: true as const } : sealedAs();
+  const fence = questionMark ?? turnMark;
   const sent = async (): Promise<{ skipped?: string }> => {
-    const fence = questionMark ?? turnMark;
     const { plainMessage, clearTurnAfter, expectSteer } = command;
     const options = { ...sealed, by, plainMessage, clearTurnAfter, expectSteer };
     const skipped = queue ? (await queue(command))?.skipped : void (await sendCommand(store, moment.id, command, fence === undefined ? options : { ...options, questionMark: fence, ...(settings ? { settings, unshared } : {}) }));
@@ -730,19 +731,25 @@ async function steerOrReopen(store: RunsStore, moment: RunMoment, command: Steer
     if (!(error instanceof RunFinal)) throw error;
     // The answer to the question its host paused the run at opens its next turn, while the run is as it was read.
     const paused = moment.pausedFor !== undefined;
-    if (turnMark !== undefined || (questionMark !== undefined && !paused)) throw new CommandRaced(moment.id, command.kind);
+    if (questionMark !== undefined && !paused) throw new CommandRaced(moment.id, command.kind);
+    // A person's stop reads as idle but is final in the store. Keep the same mark through reopen
+    // so another message opening the turn first sends this caller back to read the run again.
+    if (turnMark !== undefined) {
+      const row = await store.runs.get(moment.id);
+      if (!row || !stoppedByPerson(row, moment.kind)) throw new CommandRaced(moment.id, command.kind);
+    }
     // A message sent as a steer alone (expect_mode steer) never opens again a run that ended since it was read.
     if (steerOnly && !paused) throw modeNotExpected("follow_up");
     await refuseNeverFits(store, moment, env);
     await refuseReopen?.();
     try {
-      await store.runs.reopen(moment.id, command, { ...sealedAs(paused ? "answer" : "follow_up"), ...(firing ? { firing } : {}), ...(questionMark === undefined ? {} : { questionMark, by, ...(settings ? { settings, unshared } : {}) }) });
+      await store.runs.reopen(moment.id, command, { ...sealedAs(paused ? "answer" : "follow_up"), ...(firing ? { firing } : {}), ...(fence === undefined ? {} : { questionMark: fence, by, ...(settings ? { settings, unshared } : {}) }) });
       return { reopened: true };
     } catch (again) {
       if (again instanceof TurnConflict) throw staleTurn();
       if (again instanceof RunKeyNeeded) throw keyNeeded(again);
       if (!(again instanceof RunFinal)) throw again;
-      if (questionMark !== undefined) throw new CommandRaced(moment.id, command.kind);
+      if (fence !== undefined) throw new CommandRaced(moment.id, command.kind);
       // Another message opened it meanwhile: a figure for a turn never joins that one.
       const opened = (await store.runs.get(moment.id))?.state;
       if (typeof command.body[TURN_FIGURE_FIELD] === "number" && opened !== undefined && !(FINAL_STATES as readonly string[]).includes(opened)) throw new CommandRaced(moment.id, command.kind);
@@ -998,7 +1005,7 @@ export interface StartDeps {
   readonly subagentsOffered?: (harness: string) => boolean;
   /** The one file system: `gives`, what a run started here is given of it (env-switch.ts oneFileSystemOn), written on its
    *  launch; `takes`, whether agent `agentId`'s runs can have it at all, asked for a worker's agent too. */
-  readonly oneFileSystem?: { readonly gives?: Mounts; takes(agentId: string): Promise<boolean> };
+  readonly oneFileSystem?: { readonly gives?: Mounts; takes(agentId: string): Promise<boolean>; triggers(agentId: string): Promise<readonly TriggerRow[]> };
   /** The server's team numbers (env-switch.ts teamBoundsFrom), written on the launch of a run whose agent leads a team. */
   readonly teamBounds?: TeamBounds;
   /** A new run id; defaults to a UUIDv7. */
@@ -2142,7 +2149,9 @@ export async function prepareLaunch(deps: StartDeps, entry: AgentEntry, body: Js
   // agent's workspace, which this server can't tell, so such a run keeps to its own folder. A synced project's run has
   // copies of its project beside its folder, which no computer is to be given.
   const folderGiven = oneFileSystem ?? deps.oneFileSystem?.gives;
-  const oneFolder = folderGiven && revision.kind === "agentic" && !native && !internal && !agentless && !mediaProgram && !existing && pane === undefined && !hostScope && !sourceSyncOf(revision.body) && (await deps.oneFileSystem?.takes(entry.agent.id)) ? folderGiven : undefined;
+  const asked = folderGiven && revision.kind === "agentic" && !native && !internal && !agentless && !mediaProgram && !existing && pane === undefined && !hostScope && !sourceSyncOf(revision.body) && (await deps.oneFileSystem?.takes(entry.agent.id)) ? folderGiven : undefined;
+  // The whole disk holds every agent's folder: a run somebody outside can reach has its agent's alone.
+  const oneFolder = asked === "workspace" && openToOutsiders({ ...(trigger ? { trigger } : {}), ...(hostScope ? { hostScope } : {}) }, await deps.oneFileSystem!.triggers(entry.agent.id)) ? "agent" : asked;
   // Where a person is, a contact, when they are free: where what the run writes may outlast it, for others to read, the
   // question says so first. On a computer that is a person's own, or that was there before the run, none is asked for, nor on its agent's one
   // folder, where the agent's other runs read what it is given. A run with no computer works in a folder of its own.

@@ -36,6 +36,7 @@ import { KINDS, type ChildData } from "./runner/journal-kinds.js";
 import { ENDED_WHILE_WAITING, STOPPED_WHILE_WAITING } from "./refusal-words.js";
 import { micro } from "./micro.js";
 import type { PausedFor } from "./host-pause.js";
+import type { ComputerUnavailable } from "./run-failure.js";
 
 export { windDownOf } from "./end-evidence.js";
 
@@ -495,6 +496,8 @@ export type RunViewMeta = {
   /** Its turn broke off by itself (EndData.byItself), and nobody has stopped the run since. Its host's stop leaves it on
    *  a run no wake of its own may open. */
   broke_off?: true;
+  /** With `broke_off`: that turn's computer could not be started (EndData.noComputer). */
+  no_computer?: true;
   /** Its host paused it, for this (host-pause.ts), and nobody has stopped it since. */
   paused_for?: PausedFor;
 };
@@ -678,7 +681,7 @@ export const pausedAt = (run: RunView, { inFlight = true }: { inFlight?: boolean
 /** What a run waits on, as `pending` says it (one field for every kind; a tool call waiting on approval is another):
  *  the question a waiting run asked, read from its last meaningful row (withAsks' waiting row), the same row its
  *  status reads, never from a scan of its timeline. */
-export type Pending = { kind: "question"; question: string; asked_at: string; questions?: Question[]; question_count?: number } | PendingApproval | { kind: "budget"; limit?: "guard" | "user" | "turn" | "run"; cap_usd: number; spent_usd?: number; held_usd?: number; needs_usd?: number; fresh_needs_usd?: number; work_needs_usd?: number; least_cap_usd?: number; suggested_cap_usd?: number; allowance?: BudgetAllowance; said: string; at: string; node?: string | null } | { kind: "browser"; instruction: string; completion_condition: string; asked_at: string; expires_at: string } | { kind: "computer"; computer: "desktop" | "phone"; instruction: string; completion_condition: string; asked_at: string; expires_at: string } | { kind: "stopped"; reason?: string; message?: string; plan_limit?: object; by_team?: true; at_computer?: true; at?: string; broke_off?: true; pause?: PausedFor; question?: string; asked_at?: string; questions?: Question[]; question_count?: number } | { kind: "model_key_spent"; said: string; at: string } | null;
+export type Pending = { kind: "question"; question: string; asked_at: string; questions?: Question[]; question_count?: number } | PendingApproval | { kind: "budget"; limit?: "guard" | "user" | "turn" | "run"; cap_usd: number; spent_usd?: number; held_usd?: number; needs_usd?: number; fresh_needs_usd?: number; work_needs_usd?: number; least_cap_usd?: number; suggested_cap_usd?: number; allowance?: BudgetAllowance; said: string; at: string; node?: string | null } | { kind: "browser"; instruction: string; completion_condition: string; asked_at: string; expires_at: string } | { kind: "computer"; computer: "desktop" | "phone"; instruction: string; completion_condition: string; asked_at: string; expires_at: string } | { kind: "stopped"; reason?: string; message?: string; plan_limit?: object; by_team?: true; at_computer?: true; at?: string; broke_off?: true; computer_unavailable?: ComputerUnavailable; pause?: PausedFor; question?: string; asked_at?: string; questions?: Question[]; question_count?: number } | { kind: "model_key_spent"; said: string; at: string } | null;
 export const pendingOf = (rows: readonly TimelineEvent[], ofChild?: RunView["ofChild"]): Pending => {
   const last = meaningful(rows, ofChild);
   if (last?.kind !== "waiting") return null;

@@ -195,7 +195,9 @@ export class Waits {
     const reason = kind === "stopped" ? (view.pending as { reason?: string }).reason : undefined;
     // And one stopped at its computer says so from the event on (team.ts stoppedAtComputer).
     const there = kind === "stopped" ? (view.pending as { at_computer?: true; at?: string }) : undefined;
-    const wait = kind === undefined ? undefined : ({ kind, ...(reason === undefined ? {} : { reason }), ...(there?.at_computer ? { at_computer: there.at_computer, at: there.at } : {}), ...(pause === undefined ? {} : { pause }) } as NonNullable<RunNotice["pending"]>);
+    // Nor did a person stop one that broke off by itself, a computer that could not be started included.
+    const { broke_off, computer_unavailable } = (kind === "stopped" ? view.pending : {}) as NonNullable<RunNotice["pending"]>;
+    const wait = kind === undefined ? undefined : ({ kind, ...(reason === undefined ? {} : { reason }), ...(there?.at_computer ? { at_computer: there.at_computer, at: there.at } : {}), ...(pause === undefined ? {} : { pause }), ...(broke_off ? { broke_off } : {}), ...(computer_unavailable ? { computer_unavailable } : {}) } as NonNullable<RunNotice["pending"]>);
     const notice: RunNotice = { run_id: row.id, agent_id: row.agentId, agent_name: await this.deps.agentName(row.agentId), status: "input_required", title: typeof view.title === "string" ? view.title : "", ...(wait ? { pending: wait } : {}) };
     if (!(await this.deps.toldAll(row.id, this.hearing().map((subscriber) => () => subscriber.tell(notice, wait, marker))))) return false;
     // A stop of a paused run moves nothing of its row: a paused one is read again at each change.

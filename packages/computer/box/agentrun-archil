@@ -483,6 +483,7 @@ mount_shared() {
   ARCHIL_MOUNT_TOKEN=$token "$SHARED" mount "$disk" "$MP" --region "$region" </dev/null >/dev/null 2>&1 || failed "the shared Archil mount failed"
   token=
   awk -v m="$MP/" 'index($2,m)==1 {exit 1}' "$MOUNTS" || failed "unexpected mount inside $MP"
+  "$MOUNT" -o remount,bind,rw,nosuid,nodev "$MP" || failed "could not set nosuid and nodev on $MP"
   protected "$MP" root || failed "expected only the requested Archil disk at $MP, nosuid and nodev"
   locked "$MP"
   for name in $readonly_names; do

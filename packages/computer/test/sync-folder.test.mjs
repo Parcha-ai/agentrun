@@ -2140,6 +2140,118 @@ test("a folder its user can't read is left out alone, its saved files and its mo
 	assert.equal(sink.calls.length, 2);
 });
 
+test("a chmod survives a later save that cannot list the folder and changes another mode", async () => {
+	const state = { entries: [dir("d"), file("d/keep"), file("d/run"), file("other")] };
+	const sink = fakeSink();
+	const sync = new FolderSync(scripted(state), sink);
+	assert.equal((await sync.baseline()).ok, true);
+	state.entries[2].mode = 0o755;
+	assert.deepEqual(await sync.sync(), { ok: true, value: { put: 0, mkdir: 0, removed: 0, meta: true } });
+	assert.deepEqual(sink.calls, [["meta", { modes: { "d/run": 0o755 }, links: {} }]]);
+
+	const other = { ...file("other"), mode: 0o600 };
+	state.entries = [dir("d", 0), other];
+	state.unreadable = ["/workspace/d"];
+	assert.deepEqual((await sync.sync()).error.unsaved.unkept, unkeptOf("unreadable", ["d/"]));
+	assert.deepEqual(sink.calls.slice(1), [["meta", { modes: { "d/run": 0o755, other: 0o600 }, links: {} }]]);
+
+	state.unreadable = [];
+	state.entries = [dir("d"), file("d/keep"), other];
+	assert.deepEqual(await sync.sync(), { ok: true, value: { put: 0, mkdir: 0, removed: 1, meta: true } });
+	assert.deepEqual(sink.calls.slice(2), [["remove", "d/run", "file"], ["meta", { modes: { other: 0o600 }, links: {} }]]);
+});
+
+test("a resumed manifest catches up when the record already has the listed modes", async () => {
+	const state = { entries: [dir("d", 0o700), { ...file("d/run"), mode: 0o755 }] };
+	const sink = fakeSink();
+	const sync = new FolderSync(scripted(state), sink);
+	assert.equal((await sync.baseline()).ok, true);
+	const saved = sync.known();
+	sync.resume({ ...saved, entries: saved.entries.map(([path, entry]) => [path, { ...entry, mode: 0o644 }]) });
+	assert.deepEqual(await sync.sync(), { ok: true, value: { put: 0, mkdir: 0, removed: 0, meta: false } });
+	assert.deepEqual(sync.known(), saved);
+	assert.deepEqual(sink.calls, []);
+});
+
+test("a chmod on a skipped file leaves its saved mode intact when its folder later cannot be listed", async () => {
+	const state = { entries: [dir("d"), { ...file("d/run"), mode: 0o700 }] };
+	const sink = slowSink(new Set(["d/run"]));
+	const sync = new FolderSync(scripted(state), sink);
+	assert.equal((await sync.baseline()).ok, true);
+	state.entries[1].mtimeMs++;
+	assert.deepEqual(await sync.sync(), notSaved(["d/run"], { found: true }));
+	state.entries[1].mode = 0o755;
+	state.entries.push(link("latest", "d/run"));
+	assert.deepEqual(await sync.sync(), notSaved(["d/run"], { links: true }));
+	assert.deepEqual(sink.checks, ["d/run"]);
+	assert.deepEqual(sink.calls, [["meta", { modes: { "d/run": 0o700 }, links: { latest: "d/run" } }]]);
+
+	state.entries = [dir("d", 0), link("latest", "d")];
+	state.unreadable = ["/workspace/d"];
+	assert.deepEqual((await sync.sync()).error.unsaved.unkept, unkeptOf("unreadable", ["d/"]));
+	assert.deepEqual(sink.calls.slice(1), [["meta", { modes: { "d/run": 0o700 }, links: { latest: "d" } }]]);
+});
+
+for (const change of ["mode alone", "bytes and mode"]) {
+	test(`a failed modes write leaves the previous mode in the manifest until the retry succeeds (${change})`, async () => {
+		const state = { entries: [file("run")] };
+		const sink = fakeSink();
+		const sync = new FolderSync(scripted(state), sink);
+		assert.equal((await sync.baseline()).ok, true);
+		const before = sync.known();
+		state.entries[0].mode = 0o755;
+		if (change === "bytes and mode") state.entries[0].mtimeMs++;
+		const write = sink.meta;
+		sink.meta = async () => ({ ok: false, error: { code: "unreachable", message: "the store is down" } });
+		assert.equal((await sync.sync()).error.code, "unreachable");
+		assert.equal(sync.known().meta, before.meta);
+		assert.equal(new Map(sync.known().entries).get("run").mode, 0o644);
+		assert.deepEqual(sink.calls, change === "bytes and mode" ? [["put", "run", "A"]] : []);
+		sink.meta = write;
+		assert.deepEqual(await sync.sync(), { ok: true, value: { put: 0, mkdir: 0, removed: 0, meta: true } });
+		assert.deepEqual(sink.calls.at(-1), ["meta", { modes: { run: 0o755 }, links: {} }]);
+		assert.equal(new Map(sync.known().entries).get("run").mode, 0o755);
+	});
+}
+
+test("after adopt without a readable record the modes wait for a complete listing", async () => {
+	const state = { entries: [dir("d", 0)], unreadable: ["/workspace/d"] };
+	const sink = fakeSink();
+	const sync = new FolderSync(scripted(state), sink);
+	sync.adopt([["d", "dir"], ["d/run", "file", 1]]);
+	assert.deepEqual((await sync.sync()).error.unsaved.unkept, unkeptOf("unreadable", ["d/"]));
+	assert.deepEqual(sink.calls, []);
+	state.unreadable = [];
+	state.entries = [dir("d"), { ...file("d/run"), mode: 0o755 }];
+	assert.equal((await sync.sync()).ok, true);
+	assert.deepEqual(sink.calls, [["put", "d/run", "A"], ["meta", { modes: { "d/run": 0o755 }, links: {} }]]);
+});
+
+test("a link replacing a saved folder waits with its program and modes intact while another folder is unreadable", async () => {
+	const state = { entries: [dir("bin", 0o700), { ...file("bin/run"), mode: 0o755 }, dir("d")] };
+	const sink = fakeSink();
+	const sync = new FolderSync(scripted(state), sink);
+	assert.equal((await sync.baseline()).ok, true);
+	const saved = sync.known();
+	state.entries = [link("bin", "d"), dir("d", 0)];
+	state.unreadable = ["/workspace/d"];
+	const { error } = await sync.sync();
+	assert.ok(error.unsaved.left("bin/run"));
+	assert.ok(error.unsaved.left("d"));
+	assert.deepEqual(sync.known(), saved);
+	assert.deepEqual(sink.calls, []);
+});
+
+test("a complete listing drops a deleted program from the modes", async () => {
+	const state = { entries: [file("keep"), { ...file("run"), mode: 0o755 }] };
+	const sink = fakeSink();
+	const sync = new FolderSync(scripted(state), sink);
+	assert.equal((await sync.baseline()).ok, true);
+	state.entries = [file("keep")];
+	assert.equal((await sync.sync()).ok, true);
+	assert.deepEqual(sink.calls, [["remove", "run", "file"], ["meta", { modes: {}, links: {} }]]);
+});
+
 test("over the byte cap: the same, by size; a saved file grown past what is left keeps its saved version", async () => {
 	const { state, sink, sync } = overCap([file("log.txt", 10), file("old.txt", 10)]);
 	assert.equal((await sync.baseline()).ok, true);

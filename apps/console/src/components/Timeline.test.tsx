@@ -68,28 +68,43 @@ describe("Timeline, a tool result", () => {
       expect(h).not.toContain("text-destructive-text");
     }
   });
-  // The four ways a call does not do its work, as the server marks them: only the one that failed by itself is red.
-  it("a call cut off by a stop reads Stopped in a neutral chip, a denied one Refused, and only one that failed the red Error", () => {
-    const chips = (over: Partial<TimelineRow>) => {
-      const h = html(row({ tool_name: "bash", tool_status: "failed", summary: "Ran `make`", ...over }));
-      return { words: ["Error", "Refused", "Stopped"].filter((word) => h.includes(`>${word}<`)), red: /border-destructive|text-destructive/.test(h) };
-    };
-    expect(chips({ interrupted: true })).toEqual({ words: ["Stopped"], red: false });
-    // One the run's end closed has no status.
-    expect(chips({ interrupted: true, tool_status: null })).toEqual({ words: ["Stopped"], red: false });
+  // The ways a call does not do its work, as the server marks them: only the one that failed by itself is red.
+  const chips = (over: Partial<TimelineRow>) => {
+    const h = html(row({ tool_name: "bash", tool_status: "failed", summary: "Ran `make`", ...over }));
+    return { words: ["Error", "Refused", "Stopped", "Interrupted"].filter((word) => h.includes(`>${word}<`)), red: /border-destructive|text-destructive/.test(h) };
+  };
+  // Null is the status of a call the run's end closed.
+  it.each(["failed", null] as const)("a call cut off by a stop or a cancel of the run, status %s, reads Stopped in a neutral chip", (tool_status) => {
+    expect(chips({ interrupted: true, stopped: true, tool_status })).toEqual({ words: ["Stopped"], red: false });
+  });
+  it.each(["failed", null] as const)("a stopped or cancelled call's chip, status %s, says so on hover", (tool_status) => {
+    const over = { interrupted: true, stopped: true, tool_status } as const;
+    expect(html(row({ tool_name: "bash", ...over }))).toContain('title="Cut off before it ended: the run was stopped or cancelled"');
+  });
+  it.each(["failed", null] as const)("a call cut off with no stop mark, status %s, reads Interrupted in a neutral chip that names no cause", (tool_status) => {
+    const over = { interrupted: true, tool_status } as const;
+    expect(chips(over)).toEqual({ words: ["Interrupted"], red: false });
+    expect(html(row({ tool_name: "bash", ...over }))).toContain('title="Cut off before it ended"');
+  });
+  it("a cut answer reads Stopped", () => {
+    expect(chips({ kind: "final_answer", tool_name: null, tool_status: null, interrupted: true, text: "The first half" })).toEqual({ words: ["Stopped"], red: false });
+  });
+  it("a denied call reads Refused, only one that failed reads the red Error, and one held for an approval has no chip", () => {
     // Denied by a person (its status is null once the answer shows below it), and refused by a rule.
     expect(chips({ refused: true, tool_status: null })).toEqual({ words: ["Refused"], red: false });
     expect(chips({ refused: true })).toEqual({ words: ["Refused"], red: false });
     expect(chips({})).toEqual({ words: ["Error"], red: true });
-    // A call held for an approval has no status either, and was not stopped.
+    // A call held for an approval has no status either.
     expect(chips({ tool_status: null })).toEqual({ words: [], red: false });
   });
-  it("a stopped call's result folds into its call's step with the mark", () => {
+  it.each([
+    ["Stopped", true],
+    ["Interrupted", undefined],
+  ] as const)("a cut call's result folds into its call's step and reads %s", (word, stopped) => {
     const call = row({ id: "call", kind: "tool_use", tool_name: "bash", tool_use_id: "b1", summary: "Ran `make`" });
-    const result = row({ id: "result", seq: 2, tool_name: "bash", tool_use_id: "b1", tool_status: "failed", interrupted: true, summary: "Ran `make` interrupted" });
+    const result = row({ id: "result", seq: 2, tool_name: "bash", tool_use_id: "b1", tool_status: "failed", interrupted: true, ...(stopped ? { stopped } : {}), summary: "Ran `make` interrupted" });
     const h = renderToStaticMarkup(<Timeline rows={[call, result]} live={false} />);
-    expect(h).toMatch(/>Stopped</);
-    expect(h).not.toMatch(/>Error</);
+    expect(["Error", "Stopped", "Interrupted"].filter((w) => h.includes(`>${w}<`))).toEqual([word]);
   });
   // QA: a script stopped at a refused call read a red Error while every other refused step read Refused. Its row is
   // refused now. Its chip covers both ways a script is refused (before it starts, as a spend cap does, or at a call inside

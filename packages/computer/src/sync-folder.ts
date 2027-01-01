@@ -1075,7 +1075,8 @@ export class FolderSync {
 		const landed = (path: string, entry: FileEntry, sha256: string) => {
 			const known = manifest.get(path);
 			const same = known?.type === "file" && known.size === entry.size && known.mtimeMs === entry.mtimeMs;
-			manifest.set(path, { ...knownOf(entry, same && due(path)), sha256 });
+			// The bytes have landed, but a change to the saved mode waits for the modes and links below.
+			manifest.set(path, { ...knownOf(entry, same && due(path)), mode: known?.mode ?? entry.mode, sha256 });
 			this.#racy.delete(path);
 			unsaved.delete(path);
 		};
@@ -1255,6 +1256,15 @@ export class FolderSync {
 				this.#meta = json;
 				counts.meta = true;
 			} else failed(wrote.error.code, `the folder's modes and links: ${wrote.error.message}`);
+		}
+
+		// A chmod alone lands here without a put. A later partial listing takes the mode from the manifest,
+		// so keep it in step with the record, including the old mode of a skipped file.
+		if (json === this.#meta) {
+			for (const [path, entry] of kept) {
+				const known = manifest.get(path);
+				if (known && known.type === entry.type) known.mode = entry.mode;
+			}
 		}
 
 		// The racy rule: a file within RACY_MS of the newest listed, not yet read that long after, is pulled again later.

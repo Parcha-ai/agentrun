@@ -58,7 +58,7 @@ export function acpSpec(setup, mode) {
   const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "agentrun-acp-conformance-"));
   dirs.push(dir);
   const config = join(dir, "fake.json");
-  writeFileSync(config, JSON.stringify({ script, load: mode.load, http: mode.http, style: mode.style, askMcp: mode.askMcp }));
+  writeFileSync(config, JSON.stringify({ script, countFile: setup.countFile, load: mode.load, http: mode.http, style: mode.style, askMcp: mode.askMcp }));
   const recipe = {
     id: TEST_ID,
     label: "the fake ACP agent",

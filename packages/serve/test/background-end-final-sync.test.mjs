@@ -22,6 +22,7 @@ import { FakeArchilDisk } from "./fixtures/archil-fake.mjs";
 import { startFauxGateway } from "./fixtures/faux-gateway.mjs";
 import { fauxTable } from "./fixtures/faux-table.mjs";
 import { until } from "./runner-support.mjs";
+import { atTestEnd, dropSchema, freshSchema, onPostgres, PG_URL } from "./store-target.mjs";
 import { fakeComputer } from "./workspace-fake-computer.mjs";
 import { realProcesses } from "./workspace-fake-processes.mjs";
 import { KINDS } from "./workspace-kinds-fixture.mjs";
@@ -29,7 +30,7 @@ import { KINDS } from "./workspace-kinds-fixture.mjs";
 // No host model setting or model key from this process reaches the runs below: their model is the loopback gateway's.
 for (const name of Object.keys(process.env)) if (/^(AGENT_MODEL|ANTHROPIC_|OPENAI_|OPENROUTER_|AWS_)/.test(name)) delete process.env[name];
 
-const { openSqliteStore } = await import("../dist/store/index.js");
+const { openStore } = await import("../dist/store/index.js");
 const { startRunner } = await import("../dist/runner/runner.js");
 const { createDispatchLoop } = await import("../dist/runner/dispatch.js");
 const { createAdapterLoop } = await import("../dist/runner/adapter-loop.js");
@@ -158,8 +159,14 @@ const results = (body) => (body?.messages ?? []).flatMap((message) => (Array.isA
 async function ran(t, { command = WRITES_AT_TERM, park = false, where = "runner", harness = "pi", lost = false, silent = false, refused, shared = false } = {}) {
   const cli = harness === "codex";
   const dir = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "bg-final-sync-"));
-  const server = await openSqliteStore({ dataDir: dir, role: "server" });
-  const store = await openSqliteStore({ dataDir: dir, role: "runner" });
+  // These tests run concurrently. Give both roles this test's schema without changing the process environment.
+  const schema = onPostgres ? await freshSchema(t) : undefined;
+  if (schema) atTestEnd(() => dropSchema(schema), t);
+  const target = { dataDir: dir, url: PG_URL ?? "", env: {} };
+  // A small pool: these rows run side by side, and the files beside this one share the same database.
+  if (onPostgres) target.env = { AGENTRUN_STORE_SCHEMA: schema, AGENTRUN_STORE_POOL_SIZE: "3" };
+  const server = await openStore({ ...target, role: "server" });
+  const store = await openStore({ ...target, role: "runner" });
   let answered = false;
   const box = sandbox(dir);
   const gw = await startFauxGateway({

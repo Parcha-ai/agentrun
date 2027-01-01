@@ -20,6 +20,7 @@ import { realProcesses } from "./workspace-fake-processes.mjs";
 const { startRunner } = await import("../dist/runner/runner.js");
 const { createAdapterLoop } = await import("../dist/runner/adapter-loop.js");
 const { sendCommand } = await import("../dist/runner/commands.js");
+const { journalRecords } = await import("../dist/runner/journal-reader.js");
 const { runTimeline } = await import("../dist/store-reads/journal.js");
 const { localWorkspace, runTools } = await import("../dist/workspace/index.js");
 const { INTERRUPTED_TEXT } = await import("@parcha/agentrun-kernel/kernel");
@@ -44,14 +45,16 @@ const HARNESSES = {
 /** A run of `harness` whose first call is `call`, begun: `tools` gives its session's host tools from the run's folder.
  *  `then` are the calls its model makes after it. With `held`, clients are attached to the session, `interrupt` their
  *  stop of its turn. */
-async function running(t, harness, call, tools, { then = [], held = false, secrets = [] } = {}) {
+async function running(t, harness, call, tools, { then = [], held = false, secrets = [], drainMs = 0, approval = false } = {}) {
   const root = mkdtempSync(join(process.env.TMPDIR ?? tmpdir(), "stopped-call-words-"));
   dirs.push(root);
   const opened = await stores({ runners: 1 });
   await queue(opened.server, "run-1");
   const session = await tools(root);
   const suite = { [call.call]: { name: call.call, replaySafe: false, ask: false, run: async () => "" } };
-  const made = HARNESSES[harness]({ script: [call, ...then, { say: "done" }], tools: suite, hooks: { beforeIntent: async () => {}, beforeResult: async () => {} } });
+  if (approval) suite.bash = { ...suite[call.call], name: "bash", ask: true };
+  const countFile = join(root, "events");
+  const made = HARNESSES[harness]({ ...(harness.startsWith("acp") ? { countFile } : {}), script: [call, ...then, { say: "done" }], tools: suite, hooks: { beforeIntent: async () => {}, beforeResult: async () => {} } });
   let attachedTo;
   let holds = 0;
   const spec = async (claim, run) => {
@@ -64,19 +67,42 @@ async function running(t, harness, call, tools, { then = [], held = false, secre
       ...(held ? { adapter: { ...own.adapter, open }, attached: { held: () => true, used: () => void (holds += 1) } } : {}),
     };
   };
+  const state = async () => (await opened.server.runs.get("run-1")).state;
+  // Hold the reply to the park commit so the agent is still alive when the test cuts it or closes the runner.
+  const release = Promise.withResolvers();
+  const store = opened.runners[0];
+  if (approval) {
+    t.after(() => release.resolve());
+    const journal = store.journal.bind(store);
+    store.journal = (...args) => {
+      const log = journal(...args);
+      const commit = log.commit.bind(log);
+      log.commit = async (...writes) => {
+        const result = await commit(...writes);
+        if (await state() === "parked") await release.promise;
+        return result;
+      };
+      return log;
+    };
+  }
   const start = (name) => {
-    const runner = startRunner({ store: opened.runners[0], createLoop: createAdapterLoop(spec), name, ...STEADY_LEASE, pollMs: 20, commandPollMs: 30 });
+    const runner = startRunner({ store, drainMs, createLoop: createAdapterLoop(spec), name, ...STEADY_LEASE, pollMs: 20, commandPollMs: 30 });
     t.after(() => runner.close().catch(() => {}));
     return runner;
   };
   const runner = start("runner-a");
-  await until(() => session.began(root), "the call at work", 30_000);
+  if (approval) await until(async () => await state() === "parked", "the command waits for approval", 30_000, state);
+  else await until(() => session.began(root), "the call at work", 30_000);
   const rows = async () => (await runTimeline(opened.server, "run-1", ctx)).filter((row) => row.kind === "tool_result");
   const results = async () => (await rows()).map((row) => row.tool_result_preview);
   /** A next runner's claim of the run, to its end. */
   const goOn = async () => {
     start("runner-b");
-    await until(async () => (await opened.server.runs.get("run-1")).state === "ended", "the run ended", 30_000);
+    await until(async () => {
+      const found = await state();
+      assert.notEqual(found, "failed", "expected ended, found failed");
+      return found === "ended";
+    }, "the run ended", 30_000, state);
     return rows();
   };
   const stop = async (kind) => {
@@ -92,7 +118,9 @@ async function running(t, harness, call, tools, { then = [], held = false, secre
   const steer = (text) => sendCommand(opened.server, "run-1", { kind: "steer", body: { text } });
   const outcome = async () => (await opened.server.runs.get("run-1")).outcome;
   const whole = async () => (await runTimeline(opened.server, "run-1", ctx, { calls: { result: 120_000 } })).find((row) => row.kind === "tool_result").tool_result_text;
-  return { runner, start, stop, outcome, whole, results, rows, goOn, interrupt, steer, began: (file) => existsSync(join(root, file)) };
+  const events = () => readFileSync(countFile, "utf8").trim().split("\n").map((line) => JSON.parse(line));
+  const send = (kind, body) => sendCommand(opened.server, "run-1", { kind, body });
+  return { runner, start, stop, store, server: opened.server, release: release.resolve, state, events, send, root, outcome, whole, results, rows, goOn, interrupt, steer, began: (file) => existsSync(join(root, file)) };
 }
 
 /** The run's own bash, on a sandbox whose processes are this machine's. */
@@ -269,7 +297,7 @@ const AGENT_STOPPED = "The agent stopped before this call was answered. It may h
 for (const harness of ["acp", "acp over stdio"]) {
   for (const [what, call] of [["a command", COMMAND], ["a command a script runs", SCRIPT]]) {
     test(`${harness}: ${what} cut as its agent ends with a change of runner reads interrupted in the kernel's words`, { timeout: 90_000, skip: linux }, async (t) => {
-      const run = await running(t, harness, call, bash);
+      const run = await running(t, harness, call, bash, { drainMs: 1000 });
       await endAgent();
       await run.runner.close();
       const rows = await run.goOn();
@@ -280,6 +308,65 @@ for (const harness of ["acp", "acp over stdio"]) {
       else assert.equal(rows.length, 1);
     });
   }
+
+  for (const call of [COMMAND, SCRIPT]) {
+    test(`${harness}: ${call.call} fails with its agent when the runner stays`, { timeout: 90_000, skip: linux }, async (t) => {
+      const run = await running(t, harness, call, bash);
+      await endAgent();
+      await until(async () => await run.state() === "failed", "the run failed", 30_000, run.state);
+      assert.equal((await run.rows()).find((row) => row.tool_name === call.call)?.tool_result_preview, AGENT_STOPPED);
+    });
+  }
+
+  for (const kill of [true, false]) {
+    test(`${harness}: a script waits for approval as its ${kill ? "agent ends" : "runner closes"}`, { timeout: 90_000, skip: linux }, async (t) => {
+      const call = { call: "codemode", args: { script: "text(await tools.bash({ command: 'echo ran >> runs' }))" } };
+      const run = await running(t, harness, call, bash, { approval: true });
+      if (kill) {
+        await endAgent();
+        run.release();
+        await until(async () => (await run.server.runs.get("run-1")).runner === null, "the runner released the run", 30_000, run.state);
+        await run.runner.close();
+      } else {
+        const closed = run.runner.close();
+        run.release();
+        await closed;
+      }
+      const row = await run.server.runs.get("run-1");
+      assert.equal(row.state, "parked");
+      const { entries } = await journalRecords(run.server.journal({ runId: "run-1", runner: "reader", epoch: row.epoch, until: 0, from: row.state }), ctx);
+      const ask = entries.find((entry) => entry.kind === "agentrun.ask")?.data;
+      assert.equal(ask?.tool, "bash");
+      assert.equal(entries.some((entry) => entry.kind === "agentrun.answer" && entry.data.callId === ask.callId), false);
+      assert.deepEqual((await run.rows()).filter((row) => row.tool_name === "bash"), []);
+      assert.equal(run.began("runs"), false);
+      await run.send("approve", { approval: ask.callId });
+      await run.goOn();
+      assert.equal(readFileSync(join(run.root, "runs"), "utf8"), "ran\n");
+    });
+  }
+
+  test(`${harness}: a person's stop before the agent ends survives a change of runner`, { timeout: 90_000, skip: linux }, async (t) => {
+    const call = { call: "codemode", args: { script: "text(await tools.bash({ command: 'echo ran >> began; sleep 30' }))" } };
+    const run = await running(t, harness, call, bash, { drainMs: 1000 });
+    const agent = run.events().find((event) => event.type === "prompt").pid;
+    await run.send("stop", {});
+    process.kill(agent, "SIGKILL");
+    await run.runner.close();
+    let polls = 0;
+    const claim = run.store.runs.claimMany.bind(run.store.runs);
+    run.store.runs.claimMany = async (...args) => {
+      const claims = await claim(...args);
+      polls++;
+      return claims;
+    };
+    const next = run.start("runner-b");
+    await until(async () => polls >= 2 && await run.state() === "stopped", "the run stopped", 30_000, run.state);
+    await next.close();
+    assert.equal(await run.state(), "stopped");
+    assert.equal(readFileSync(join(run.root, "began"), "utf8"), "ran\n");
+    assert.deepEqual(run.events().map(({ type }) => type).filter((type) => type === "prompt" || type === "mcp"), ["prompt", "mcp"]);
+  });
 
   test(`${harness}: a command cut as its agent ends by itself says that the agent stopped, after what it printed`, { timeout: 90_000, skip: linux }, async (t) => {
     const run = await running(t, harness, COMMAND, printed);

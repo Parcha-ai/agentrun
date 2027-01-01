@@ -15,11 +15,30 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { stranger } from "../../serve/test/fixtures/stranger.mjs";
 import { terminalEnds } from "./pane-support.mjs";
 import { cli, longCache, onTerminal, scratch as scratchOf } from "./support.mjs";
-import { messagePost, startingSignals } from "../lib/codex.mjs";
+import { messagePost, startingSignals, waitsFor } from "../lib/codex.mjs";
 import { CLI_USER_AGENT } from "../lib/own.mjs";
 
 function postWith(request) {
   return messagePost({ cli: { clientOf: () => ({}), request }, target: {}, io: {}, runId: "run-7", againMs: 1 });
+}
+
+const askedAt = "2026-12-24T05:00:00.000Z";
+test("the wait carries the questions and the time they were asked", () => {
+  const questions = [{ question: "Which size?", options: [{ label: "Small" }, { label: "Large" }] }];
+  const pending = { kind: "question", asked_at: askedAt, question: "Which size? [Small, Large]", questions };
+  assert.deepEqual(waitsFor({ status: "input_required", pending }).takes, { at: askedAt, questions });
+});
+
+for (const message of [{ answers: [{ question: 0, picked: ["Small"] }] }, { content: "Small" }]) {
+  test(`a question answered with ${Object.keys(message)[0]} names the question in the message body`, async () => {
+    const sent = [];
+    const post = postWith(async (_, { method, path, body }) => {
+      sent.push([method, path, JSON.parse(body)]);
+      return { bytes: Buffer.from("{}") };
+    });
+    await post(message.answers ?? message.content, { at: askedAt }, "key");
+    assert.deepEqual(sent, [["POST", "/runs/run-7/messages", { ...message, question_asked_at: askedAt }]]);
+  });
 }
 
 for (const outcome of ["answered", "refused", "unsure"]) {
