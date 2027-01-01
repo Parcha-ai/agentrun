@@ -550,3 +550,158 @@ test("a computer that can't be kept for the files its last save left changes not
   assert.equal(failed.said.length, 1);
   assert.deepEqual(outcomeOf(failed.row), outcomeOf(clean.row));
 });
+
+for (const state of ["parked", "ended", "running"]) test(`repeated release failures on a ${state} run and a later save are each recorded once`, async t => {
+  const { withFolderRelease } = await import("../dist/workspace/release-folder.js");
+  const { commitWrites } = await import("@earendil-works/pi-durable/testing");
+  const { server } = await stores({ t });
+  const runId = "run-1";
+  await queue(server, runId);
+  const claim = await server.claim(runId, "runner", { leaseMs: 60_000 });
+  const journal = server.journal(claim);
+  await commitWrites(journal, [{ type: "conversation", value: { id: 1 } }], BACKGROUND_CONTEXT);
+  if (state === "parked") await server.release(claim, { state });
+  if (state === "ended") await server.runs.update(claim, { state, outcome: "completed", endedAt: Date.now() });
+  let saved = false;
+  const provider = withFolderRelease({
+    async release(ref, how, context) {
+      if (saved) context.onSaved();
+      else context.onUnsaved({ code: "vendor", left: true });
+      return saved ? { ok: true } : { ok: false, error: { code: "refused", left: true } };
+    },
+  }, "fake", server, { runId, epoch: claim.epoch, startedAt: (await server.runs.get(runId)).startedAt });
+  const release = () => provider.release({ id: "box", name: "name" }, "delete");
+  await release();
+  await release();
+  assert.equal(await server.settings.get("folder_unsaved:" + runId), true);
+  saved = true;
+  await release();
+  await release();
+  const { entries } = await journalRecords(server.readJournal(runId), BACKGROUND_CONTEXT);
+  assert.deepEqual(entries.map(e => [e.kind, e.data.computer]), [[FOLDER_SYNC_FAILED, "box"], [FOLDER_SYNC_LANDED, "box"]]);
+});
+
+for (const expired of [false, true]) test(`only the working stretches count when the last computer ${expired ? "expires" : "is saved"}`, async t => {
+  const { unsavedRun } = await import("./workspace-unsaved-run.mjs");
+  const { runUsageOverStore } = await import("../dist/run-usage.js");
+  const { commitWrites } = await import("@earendil-works/pi-durable/testing");
+  const one = await unsavedRun(t, { keepsUnsaved: false });
+  const turn = await one.turn("runner-a");
+  const { claim, got } = turn;
+  await commitWrites(one.store.journal(claim), [{ type: "conversation", value: { id: 1 } }], BACKGROUND_CONTEXT);
+  const provider = one.account.provider, remove = provider.release;
+  let waiting = true;
+  provider.release = async (ref, how, context) => {
+    if (ref.id === "c1") {
+      if (waiting) return { ok: false, error: { code: "refused", left: true, message: "not saved" } };
+      if (expired) context.onUnsaved({ code: "refused", left: false });
+      else context.onSaved();
+    }
+    return remove(ref, how, context);
+  };
+  one.clock.now += 20_000;
+  await got.settle();
+  await one.store.runs.update(claim, { state: "ended", outcome: "completed" });
+  await assert.rejects(got.release("ended"), /not saved/);
+  await one.store.release(claim);
+  const lines = async () => (await runUsageOverStore(one.store, claim.runId)).lines.filter(line => line.meter === "compute_time");
+  const first = await lines();
+  assert.deepEqual(first.map(l => l.quantity).sort((a, b) => a - b), [40, 80]);
+  assert.ok(first.every(l => !l.open_computers && !l.unheld_quantity));
+  const intervals = () => one.store.computerIntervals.forRun(claim.runId);
+  const prior = await intervals();
+  one.clock.now += 120_000;
+  assert.deepEqual(await lines(), first);
+  await one.store.runs.reopen(claim.runId, { kind: "steer", body: { text: "Continue." } });
+  assert.deepEqual(await intervals(), prior);
+  waiting = false;
+  const next = await one.turn("runner-b");
+  one.clock.now += 30_000;
+  await one.end(next);
+  assert.deepEqual((await lines()).map(l => l.quantity).sort((a, b) => a - b), [100, 200]);
+  assert.deepEqual(one.booked().map(([start, end]) => end - start), [20_000, 30_000]);
+  const ended = one.log.filter(l => l.includes("unsaved_computer_ended"));
+  assert.equal(ended.length, 1);
+  assert.match(ended[0], /seconds=120/);
+  assert.doesNotMatch(ended[0], /usd|amount/i);
+});
+
+for (const writeFails of [false, true]) test(writeFails
+  ? "a failed standing row write keeps the usage interval open"
+  : "an exclusive sync failure with an unanswered delete keeps the usage interval open", async t => {
+  const { withFolderRelease, standingKey } = await import("../dist/workspace/release-folder.js");
+  const { commitWrites } = await import("@earendil-works/pi-durable/testing");
+  const { server } = await stores({ t });
+  const runId = "run-1";
+  await queue(server, runId);
+  const claim = await server.claim(runId, "runner", { leaseMs: 60_000 });
+  await commitWrites(server.journal(claim), [{ type: "conversation", value: { id: 1 } }], BACKGROUND_CONTEXT);
+  const owner = { runId, epoch: claim.epoch, startedAt: (await server.runs.get(runId)).startedAt };
+  const ends = [];
+  const key = standingKey(owner, "fake", "box");
+  const attempts = [];
+  if (writeFails) t.mock.method(server.settings, "putIfAbsent", async name => {
+    attempts.push(name);
+    throw new Error("The setting could not be written.");
+  });
+  const provider = withFolderRelease({
+    async release(ref, how, context) {
+      context.onUnsaved({ code: "refused", left: true });
+      if (writeFails) return { ok: false, error: { code: "refused", left: true, message: "Not saved." } };
+      return { ok: false, error: { code: "timeout", message: "No delete answer." } };
+    },
+  }, "fake", { runs: server.runs, settings: server.settings, computerIntervals: {
+    forRun: async () => [{ provider: "fake", providerId: "box", startedAt: owner.startedAt, bookedMs: 1000 }],
+    ended: async (...args) => ends.push(args),
+  } }, owner);
+  const result = await provider.release({ id: "box", name: "box" }, "delete");
+  assert.equal(result.error.code, writeFails ? "refused" : "timeout");
+  assert.deepEqual(attempts, writeFails ? [key] : []);
+  assert.equal(await server.settings.get("folder_unsaved:" + runId), true);
+  assert.deepEqual(ends, []);
+  assert.equal(await server.settings.get(key), undefined);
+});
+
+test("a kept computer left for a save ends its interval at the end of its second booked stretch", async t => {
+  const { unsavedRun } = await import("./workspace-unsaved-run.mjs");
+  const { runUsageOverStore } = await import("../dist/run-usage.js");
+  const { commitWrites } = await import("@earendil-works/pi-durable/testing");
+  let spent = 0;
+  const paid = { admit: async () => ({}), settle: async (_id, usd) => { spent += usd; return usd; } };
+  const one = await unsavedRun(t, { keepsUnsaved: false, ledger: { paid, pause: async () => {} } });
+  const { store, clock } = one;
+  const first = await one.turn("runner-a");
+  const { runId } = first.claim;
+  await commitWrites(store.journal(first.claim), [{ type: "conversation", value: { id: 1 } }], BACKGROUND_CONTEXT);
+  clock.now += 20_000;
+  await first.got.settle();
+  assert.equal(await first.got.park("answer"), true);
+  await store.release(first.claim, { state: "parked", forMessage: true });
+  clock.now += 90_000;
+  await store.command(runId, { kind: "steer", body: { text: "Go on." } });
+  const second = await one.turn("runner-b");
+  assert.deepEqual(one.account.calls, [["create", "c1"]]);
+  clock.now += 30_000;
+  await second.got.settle();
+  const settled = clock.now;
+  const cost = spent;
+  assert.ok(Math.abs(cost - 50 * 4 * 0.000002) < 1e-10);
+  const usage = async () => (await runUsageOverStore(store, runId)).lines.filter(l => l.meter === "compute_time")
+    .map(({ quantity, unheld_quantity, usd }) => ({ quantity, unheld_quantity, usd }));
+  t.mock.method(Date, "now", () => clock.now);
+  await store.runs.update(second.claim, { state: "ended", outcome: "completed" }, { take: (await store.commands(runId, 0)).map(c => c.id) });
+  const before = await usage();
+  assert.equal(before.length, 2);
+  one.account.provider.release = async () => {
+    clock.now += 5_000;
+    return { ok: false, error: { code: "refused", left: true, message: "not saved" } };
+  };
+  await assert.rejects(second.got.release("ended"), /not saved/);
+  await store.release(second.claim);
+  const [row] = await store.computerIntervals.forRun(runId);
+  assert.equal(row.bookedMs, 50_000);
+  assert.equal(row.endedAt, settled);
+  clock.now += 120_000;
+  assert.deepEqual(await usage(), before);
+  assert.equal(spent, cost);
+});

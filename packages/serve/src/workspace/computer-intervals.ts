@@ -1,9 +1,10 @@
-// Each computer a run made, from its create to its proven delete (store `computer_intervals`): so whoever runs the server
+// Each computer a run made, from its create to its proven delete or handoff for a failed save (store `computer_intervals`): so whoever runs the server
 // can see how long each of a run's computers lived, find one left running after its run, and match the provider's
 // invoice by the provider's own id. Written where the runner already acts: the claim's create (computer-for-claim.ts
 // providerLaunch, and a lost sandbox's new one), the run's park (kept), and every delete whose provider answered ok (the
 // claim's release, an older claim's computers let go, the run's end, a kept computer's end, the janitor's sweeps). A
-// delete that failed, or whose answer is unknown, writes nothing: the row stays open, never a guessed end.
+// delete that failed, or whose answer is unknown, leaves the interval open. When only the final save keeps
+// the machine running, release-folder.ts closes its interval and tracks the remaining time separately.
 //
 // What the computer was made with (figuresOf): the provider's own figures where its answer gave them (CreatedComputer.
 // resources: the CPUs, memory, disk and GPUs its vendor bills by), else what its create asked (spec.gpu, spec.cpus,

@@ -75,3 +75,20 @@ test("Archil, Daytona and Groundbox can opt in to a shared disk, independently o
 		assert.ok(provider.check({ ...spec, mount: { ...fields, folder: "agents/a1/runs/r1/work" } }).some(r => r.field === "mount"));
 	}
 });
+
+test("the next claim passes the release context to each older computer", async () => {
+	const { releaseOlder, runLabels, ok } = await import("../dist/index.js");
+	const ref = { id: "one", name: "one" }, notes = [];
+	const result = await releaseOlder({
+		capabilities: () => ({}),
+		list: async () => ok([{ ref, labels: runLabels("run", 1), state: "running" }]),
+		release: async (_, how, context) => {
+			assert.equal(how, "delete");
+			assert.equal(context?.withoutSave, true);
+			context.onUnsaved({ code: "stopped_at_once", left: false });
+			return ok(undefined);
+		},
+	}, "run", 2, { withoutSave: true, onUnsaved: note => notes.push(note) });
+	assert.deepEqual(result.value.released, [ref]);
+	assert.deepEqual(notes, [{ code: "stopped_at_once", left: false }]);
+});

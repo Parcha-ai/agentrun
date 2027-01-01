@@ -1543,3 +1543,52 @@ test("terminal recovery leaves a kept computer to its row and deletes the run's 
   await sweepServerComputers({ store: { ...store(), settings: settingsFor(HERE) }, computers: computers([account], { MODAL_KEY: "k" }), now: () => NOW });
   assert.deepEqual(account.released.sort(), [["offload", "delete"], ["own", "delete"]]);
 });
+
+for (const mode of ["save", "stopped_at_once", "purged", "agent"]) test(`a sweep observes the folder release for ${mode}`, async () => {
+  const docker = provider("docker", [{ name: "box", labels: labels("run-mine", 1), deadline: PAST }]);
+  const row = { ...RUNS["run-mine"], agentId: "a", epoch: 2, purgedAt: mode === "purged" ? NOW : null };
+  const db = store({ "run-mine": row });
+  const { atOnceKey } = await import("../dist/store/store.js");
+  db.settings = { ...SETTINGS, get: async key => key === atOnceKey(row.id) ? { started: START, epoch: 1, asked: mode === "stopped_at_once" }
+    : key === "agent.purging.a" && mode === "agent" ? true : undefined };
+  const writes = [], calls = [];
+  db.runs.releaseNote = async (claim, note, held) => (writes.push([claim, note.computer, note.code, held]), true);
+  docker.made.release = async (ref, how, context) => {
+    calls.push([ref.id, how, context?.withoutSave]);
+    context.onUnsaved({ code: context.withoutSave ? "stopped_at_once" : "refused", left: false });
+    return { ok: true };
+  };
+  await sweepServerComputers({ store: db, computers: computers([docker], { DOCKER_KEY: "k" }), now: () => NOW });
+  assert.deepEqual(calls, [["box", "delete", mode === "save" ? undefined : true]]);
+  assert.deepEqual(writes, ["agent", "purged"].includes(mode) ? [] : [[{ runId: row.id, epoch: 1 }, "box", mode === "stopped_at_once" ? "stopped_at_once" : "refused", false]]);
+});
+
+for (const which of ["run", "agent", "gone"]) test(`a standing computer is accounted for once after deletion of its ${which === "gone" ? "machine" : which}`, async t => {
+  const { standingKey } = await import("../dist/workspace/release-folder.js");
+  const real = await openSqliteStore({ dataDir: dataDir(t), role: "server" });
+  t.after(() => real.close());
+  const runId = "run-mine";
+  const owner = { runId, startedAt: START };
+  await real.settings.put(SERVER_ID_KEY, { v: 1, id: SERVER });
+  const key = standingKey(owner, "docker", "old");
+  await real.settings.put(key, { ...owner, provider: "docker", id: "old", since: NOW - 90_000, deadline: which === "gone" ? NOW - 30_000 : AHEAD.getTime() });
+  const db = store(which === "agent" ? {} : { [runId]: { ...RUNS[runId], purgedAt: which === "run" ? NOW : null } });
+  db.settings = real.settings;
+  const docker = provider("docker", [
+    { name: "foreign", labels: labels(runId, 1, ANOTHER_SERVER), deadline: AHEAD },
+    ...(which === "gone" ? [] : [{ name: "old", labels: labels(runId, 1), deadline: AHEAD }]),
+  ]);
+  const calls = [], log = [], release = docker.made.release;
+  docker.made.release = (ref, how, context) => {
+    calls.push([ref.id, how, context?.withoutSave]);
+    context.onUnsaved({ code: "stopped_at_once", left: false });
+    return release(ref, how);
+  };
+  for (let i = 0; i < 2; i++) await sweepServerComputers({ store: db, computers: computers([docker], { DOCKER_KEY: "k" }), now: () => NOW, log: line => log.push(line) });
+  assert.deepEqual(calls, which === "gone" ? [] : [["old", "delete", true]]);
+  assert.equal(await real.settings.get(key), undefined);
+  assert.equal(await real.settings.get("folder_unsaved:" + runId), undefined);
+  const ended = log.filter(line => line.includes("unsaved_computer_ended"));
+  assert.equal(ended.length, 1);
+  assert.match(ended[0], which === "gone" ? /seconds=60/ : /seconds=90/);
+});
