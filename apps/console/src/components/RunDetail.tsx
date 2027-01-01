@@ -3,9 +3,8 @@ import { CliLearningRun } from "@/components/CliLearningRun";
 import { cliRunOf, cliRunLabel } from "@/lib/cliLearning";
 import { useEffect, useId, useMemo, useRef, useState } from "react";
 import { ApprovalCard } from "@/components/ApprovalCard";
-import { agentHash } from "@/components/AgentPage";
 import { Composer } from "@/components/Composer";
-import { BudgetPaused, capWords, leastCap, NeedsYou, RaiseCap, suggestedCap, atTurnFigure } from "@/components/NeedsYou";
+import { archiveWords, BudgetPaused, capWords, leastCap, NeedsYou, RaiseCap, suggestedCap, atTurnFigure } from "@/components/NeedsYou";
 import { type LeadsTeam, type LedBy, type RunActions, RunHeader } from "@/components/RunHeader";
 import { RunError } from "@/components/RunError";
 import { ArtifactViewer, listedFiles, RunFiles, unshownFile } from "@/components/RunFiles";
@@ -31,7 +30,7 @@ import { stepCall, videoSteps } from "@/lib/runVideo";
 import { callSpanIds } from "@/lib/trace";
 import { BY_THE_MINUTE, providerOf } from "@/lib/computers";
 import { type LearningDiff, type RunLearningResultData, learningSteps } from "@/lib/learning";
-import { agentArchived, isEscalated, keyOnlyWords, type MessageFeatures, type MessageMode, type RunView, runState, stateWords } from "@/lib/runState";
+import { isEscalated, keyOnlyWords, type MessageFeatures, type MessageMode, type RunView, runState, stateWords } from "@/lib/runState";
 import { useStill } from "@/lib/still";
 import { cn } from "@/lib/utils";
 import { backendSdkLabel, backendSdkOf } from "@/lib/backendSdk";
@@ -132,11 +131,6 @@ const TO_THE_LEAD = {
   answer: toTheLead("Answers what it asked; it goes back to work."),
   follow_up: toTheLead("It goes on with your message; the same spend cap applies."),
 };
-
-function archiveWords(run: Run, purpose: "write" | "answer") {
-  if (!agentArchived(run)) return purpose === "answer" ? "It is archived. Unarchive it to answer." : "It is archived and takes no message.";
-  return <>Its agent is archived. <a className="underline underline-offset-2" href={agentHash(run.agent_id)}>Unarchive the agent</a>{purpose === "answer" ? " to answer." : " to write to it."}</>;
-}
 
 const NO_MORE = "This run takes no more messages.", NOT_NOW = "It takes no message now.";
 /** Why a box that has words in it sends none, for a run no message reaches now. A failed run that goes on by itself (`cause`)
@@ -413,6 +407,10 @@ export function RunDetail({ run, agentName, inFlight = [], decisionAt, messages,
   }, [raiseAsked]);
   // Where the box is the lead's to show: not beside an open worker or the lead's question.
   const boxHere = !(tab === "team" && team && (team.opened || asksPerson(run)));
+  // A lead's question can reach the wall before the message capabilities arrive.
+  const teamNotice = !boxHere && !team?.opened
+    ? noBox ?? (run.archived_at && run.pending?.kind === "question" ? archiveWords(run, "write") : null)
+    : null;
   // Once this run's page had a box, the box stays mounted, so what was written in it isn't lost: where no message can be
   // sent or none is to be shown, it shows only words already written. `mode` is the last one the run took.
   const had = useRef<{ run: string; mode: MessageMode } | null>(null);
@@ -464,8 +462,7 @@ export function RunDetail({ run, agentName, inFlight = [], decisionAt, messages,
           {approval ? <div key={approval.id} data-still={approval.id}><ApprovalCard pending={approval} onAnswer={(decision, note, confirmed) => (confirmed ? approve(approval.id, decision, note, confirmed) : approve(approval.id, decision, note))} /></div>
             : ask ? <div key={askKey} data-still={askKey!}><ComputerAskCard ask={ask} onAnswer={onHandBack ? answerAsk : undefined}
                 open={tab !== "screen" ? <Button size="sm" variant="primary" onClick={() => setTab("screen")}>Open the screen</Button> : null} /></div>
-            : !native && view.needsYou && (budget ? <BudgetPaused pending={budget} unwritable={!view.canMessage} /> : <NeedsYou waiting={waiting} state={state} why={stateWords(run)} unwritable={!!noBox}
-                archived={!!run.archived_at} answerNotice={run.archived_at && !boxHere && team?.opened ? archiveWords(run, "answer") : undefined} />)}
+            : !native && view.needsYou && (budget ? <BudgetPaused pending={budget} unwritable={!view.canMessage} /> : <NeedsYou waiting={waiting} state={state} why={stateWords(run)} unwritable={!!noBox} archived={!!run.archived_at} />)}
           {/* With no served cap the banner names none to raise above; the run header's raise reads the run's own cap. */}
           {bannerRaise && <div ref={bannerRaiseRef} data-still={`${run.run_id} ${budget!.at}`}><RaiseCap key={`${run.run_id}:${budget!.at}`} cap={budget!.cap_usd!} suggested={suggestedCap(budget)} least={leastCap(budget)} paused onRaise={actions!.onRaiseCap!} /></div>}
           {tab === "report" && <RunResult run={run} rows={rows} files={files} onOpen={show} schema={outputSchema} readFile={readFile} fileUrl={fileUrl} />}
@@ -497,11 +494,11 @@ export function RunDetail({ run, agentName, inFlight = [], decisionAt, messages,
       {sdk && <p className="border-t px-5 py-4 text-small text-muted-foreground md:px-8">{backendSdkLabel(sdk)} runs in your backend. Start, stop and follow up through that application's controls. AgentRun records the result and checked learning.</p>}
       {/* While a call waits on an approval, a message declines it, as its reason: the box says so. */}
       {/* It answers nothing, so the lead's page shows it too, beside the lead's question. */}
-      {noBox && !boxHere && !team?.opened && <p className="border-t px-5 py-4 text-small text-muted-foreground md:px-8">{noBox}</p>}
+      {teamNotice && <p className="border-t px-5 py-4 text-small text-muted-foreground md:px-8">{teamNotice}</p>}
       {/* One box whether it takes a message now or not, so a draft outlives the end of the turn or run it was written in,
           and a look at the lead's team. Keyed by the run: a draft never moves to another. */}
       {box && (
-        <div key={box.run} hidden={!boxHere} className="border-t px-5 py-4 empty:hidden md:px-8"><Composer closed={noBox ?? (offered.canMessage ? undefined : closedWords(run, state.cause))} quiet={!boxHere || !offered.canMessage} mode={box.mode} asks={waitsOn} onSend={onMessage && ((text) => onMessage(text, run.pending?.kind === "question" ? run.pending.asked_at : undefined))} purpose={tab === "team" && team ? TO_THE_LEAD[box.mode] : approval ? DECLINES : ask && askMode ? NOT_THE_ASK[askMode] : undefined} /></div>
+        <div key={box.run} hidden={!boxHere} className="border-t px-5 py-4 empty:hidden md:px-8"><Composer closed={noBox ?? (offered.canMessage ? undefined : closedWords(run, state.cause))} hidden={!boxHere} quiet={!offered.canMessage} mode={box.mode} asks={waitsOn} onSend={onMessage && ((text) => onMessage(text, run.pending?.kind === "question" ? run.pending.asked_at : undefined))} purpose={tab === "team" && team ? TO_THE_LEAD[box.mode] : approval ? DECLINES : ask && askMode ? NOT_THE_ASK[askMode] : undefined} /></div>
       )}
       {open && <ArtifactViewer file={open.file} text={open.text} notice={open.notice} onClose={close} files={files} onOpen={show} runId={run.run_id} src={fileUrl?.(open.file.path)} reads={frameReads} />}
     </div>

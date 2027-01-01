@@ -1,11 +1,17 @@
 import { CircleAlert, CircleDollarSign, MessageCircleQuestion, Moon } from "lucide-react";
 import { type FormEvent, useRef, useState } from "react";
+import { agentHash } from "@/components/AgentPage";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/field";
 import { ClientError } from "@/lib/client";
-import type { RunView } from "@/lib/runState";
+import { agentArchived, type RunView } from "@/lib/runState";
 import { cn } from "@/lib/utils";
-import type { BudgetPending, RaiseAnswer, TimelineRow } from "@/lib/v2";
+import type { BudgetPending, RaiseAnswer, Run, TimelineRow } from "@/lib/v2";
+
+export function archiveWords(run: Run, purpose: "write" | "answer") {
+  if (!agentArchived(run)) return purpose === "answer" ? "It is archived. Unarchive it to answer." : "It is archived and takes no message.";
+  return <>Its agent is archived. <a className="underline underline-offset-2" href={agentHash(run.agent_id)}>Unarchive the agent</a>{purpose === "answer" ? " to answer." : " to write to it."}</>;
+}
 
 /** A cap in dollars as the server words it: two decimals, or as many as it takes (up to eight) to show it whole. */
 export function capWords(usd: number): string {
@@ -119,14 +125,13 @@ export function RaiseCap({ cap, suggested, least = null, paused, onRaise }: { ca
 
 /** What a run shows above the composer while no turn is under way: the agent's question, or why it needs somebody or
  *  rests (`why`: lib/runState stateWords). `unwritable`: the page offers no box to write to it in. */
-export function NeedsYou({ waiting, state, why, unwritable = false, archived = false, answerNotice }: { archived?: boolean; answerNotice?: React.ReactNode; waiting: Pick<TimelineRow, "text" | "summary"> | null; state: Pick<RunView, "label" | "tone" | "cause">; why: string | null; unwritable?: boolean }) {
+export function NeedsYou({ waiting, state, why, unwritable = false, archived = false }: { archived?: boolean; waiting: Pick<TimelineRow, "text" | "summary"> | null; state: Pick<RunView, "label" | "tone" | "cause">; why: string | null; unwritable?: boolean }) {
   if (waiting) {
     const question = (waiting.text ?? waiting.summary ?? "").replace(/^Waiting for you:\s*/, "");
     return (
       <section className={cn("border p-4", !archived && "border-warning/50 bg-warning/5")} aria-label="The agent asks">
         <p className={cn("caps flex items-center gap-2 text-label", archived ? "text-muted-foreground" : "text-warning-text")}><MessageCircleQuestion className="size-3.5" aria-hidden /> Needs you</p>
         <p className="mt-2 whitespace-pre-line text-prose leading-relaxed">{question}</p>
-        {answerNotice && <p className="mt-2 text-small text-muted-foreground">{answerNotice}</p>}
       </section>
     );
   }

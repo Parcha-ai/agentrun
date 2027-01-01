@@ -412,6 +412,13 @@ describe("RunDetail, a run that spends only its caller's model keys", () => {
     });
   });
 
+  it("explains an archived lead's question while message capabilities load", () => {
+    const run = { ...asking.run, archived_at: asking.run.created_at,
+      pending: { kind: "question" as const, question: "Which year?", asked_at: asking.run.created_at } };
+    const shown = html(run, { messages: { ...messageFeatures, answer: false }, team: { workers: 1, open: true, opened: false, view: null } });
+    expect(times(words(shown), ARCHIVED)).toBe(1);
+  });
+
   it.each([false, true])("keeps the question and highlights it only when actionable (archived %s)", (archived) => {
     const host = document.createElement("div");
     host.innerHTML = html({ ...asking.run, archived_at: archived ? asking.run.created_at : null,
@@ -509,6 +516,20 @@ describe("RunDetail, a run that spends only its caller's model keys", () => {
   const failed = { ...completed, status: "failed", error: runFixture("run.failed.idle.3").run.error } as Run;
   const cancelled = { ...completed, status: "cancelled" } as Run;
   const atCap = { ...atWork, status: "input_required", state: "idle", pending: { kind: "budget", cap_usd: 1, spent_usd: 1, at: "2026-11-04T20:08:05Z" } } as Run;
+
+  it("keeps a lead's draft without repeating the archive message on the Team tab", () => {
+    writing(({ show, box, write, tab, said }) => {
+      const more = { tab: "timeline", team: { workers: 1, open: true, opened: false, view: null } };
+      show(atWork, more);
+      write(WRITTEN);
+      show({ ...atWork, status: "input_required", state: "waiting", archived_at: atWork.created_at, archived_with: "agent",
+        pending: { kind: "question", question: "Which year?", asked_at: atWork.created_at } }, more);
+      tab("Team");
+      expect(times(said(), AGENT)).toBe(1);
+      tab("Timeline");
+      expect([box()?.value, box()?.readOnly]).toEqual([WRITTEN, true]);
+    });
+  });
 
   it.each([atWork, failed])("keeps a $status run's draft read-only while its agent is archived", (run) => {
     writing(({ show, box, send, write, enter, said, sent }) => {

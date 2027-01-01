@@ -19,7 +19,7 @@ const LONG = 280;
  *  spend cap. Each answer goes the way the run's own page sends it, and names what it answers: a question by when it was
  *  asked, an approval by its id, so an answer never lands on another one. `onAnswered`: the team is read again, after a
  *  refused one too. `mayAnswer`: the server takes answers here; an archived run takes none. */
-export function NeedsAnswer({ v2, run, name, mayAnswer, onAnswered }: { v2: Client; run: Run; name: string; mayAnswer: boolean; onAnswered: () => void }) {
+export function NeedsAnswer({ v2, run, name, mayAnswer, onAnswered, answerNotice }: { answerNotice?: React.ReactNode; v2: Client; run: Run; name: string; mayAnswer: boolean; onAnswered: () => void }) {
   // A refused answer stays said when the run asks its next question meanwhile, and the form it was typed in is gone.
   const [refused, setRefused] = useState<string | null>(null);
   const pending = run.pending;
@@ -37,7 +37,10 @@ export function NeedsAnswer({ v2, run, name, mayAnswer, onAnswered }: { v2: Clie
   };
   return (
     <div className="min-w-0 space-y-3">
-      {pending?.kind === "question" ? <Question key={pending.asked_at} pending={pending} name={name} onAnswer={mayAnswer && !run.archived_at ? answer : undefined} />
+      {pending?.kind === "question" ? <>
+          <Question key={pending.asked_at} pending={pending} name={name} onAnswer={mayAnswer && !run.archived_at ? answer : undefined} />
+          {answerNotice && <p className="text-small text-muted-foreground">{answerNotice}</p>}
+        </>
         : pending?.kind === "approval" ? (
           <div className="bg-background text-foreground"><ApprovalCard key={pending.id} compact pending={pending} onAnswer={async (decision, note, confirmed) => {
             try { await v2.answerApproval(run.run_id, pending.id, decision, note, confirmed); return null; } catch (e) { return approvalRefusal(e); } finally { onAnswered(); }
