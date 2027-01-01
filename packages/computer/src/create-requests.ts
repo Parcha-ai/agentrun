@@ -10,6 +10,24 @@ import type { ComputerErrorCode, Result } from "./result.js";
 /** The most request names one provider remembers as ended, the oldest let go first: a bound, not a ledger. */
 const ENDED_MAX = 4_096;
 
+export class MadeBrowsers {
+	readonly #ids = new Map<string, string>();
+
+	constructor(readonly limit = ENDED_MAX) {}
+
+	set(request: string, id: string): void {
+		this.#ids.set(request, id);
+	}
+
+	get(request: string): string | undefined {
+		return this.#ids.get(request);
+	}
+
+	has(request: string): boolean {
+		return this.#ids.has(request);
+	}
+}
+
 /** How a provider refuses, in its own words and with its own vendor. */
 export type Refuse = (code: ComputerErrorCode, message: string) => Result<never>;
 
