@@ -26,7 +26,7 @@ import { localWorkspace } from "./local.js";
 import { serverFilesOn } from "../store/server-files.js";
 import { agentKey, recordingsKey, runFolder, runKey, serverKey } from "./paths.js";
 import { askedAtOnce } from "./computer-kept.js";
-import { packedRead } from "./packed-folder.js";
+import { hasPack, packedRead } from "./packed-folder.js";
 import { copiedPlaces } from "./run-places.js";
 import type { FolderStore } from "./synced-folder.js";
 import type { ProviderTell } from "./provider-error-words.js";
@@ -132,7 +132,7 @@ export async function serverRunWorkspace(store: Pick<Store, "runs" | "settings" 
 /** Run `runId`'s folder as a copy reads it (copy-folder.ts), found as serverRunWorkspace finds it; null where that is. */
 export async function runFolderSource(store: Pick<Store, "runs" | "settings" | "sealedKeys">, runId: string, options: ServerRunWorkspaceOptions): Promise<FolderSource | null> {
   const run = await store.runs.get(runId);
-  if (run === undefined || (await serverRunWorkspace(store, runId, options)) === null) return null;
+  if (run === undefined || await hasPack(store.settings, runId) || (await serverRunWorkspace(store, runId, options)) === null) return null;
   const settings = await loadArchilSettings(store, options.env);
   if (settings === undefined) return localFolderStore(runFolder(options.data, run.agentId, runId), options.data);
   const location = await diskForRead(store, runId, run.agentId, settings, options.env);

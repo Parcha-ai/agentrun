@@ -192,7 +192,6 @@ for (const harness of ["claude-agent", "codex", "pi"]) test(harness + " claims p
   await b.rest(true);
   assert.equal(w.how.pulls, 1);
 });
-
 test("three rests replace a generation, including a same-size edit with its old mtime", async t => {
   const w = await world(t);
   for (const body of ["one", "two", "end"]) {
@@ -205,7 +204,6 @@ test("three rests replace a generation, including a same-size edit with its old 
     assert.equal(text(untar(w.disk.files.get(w.packs()[0]))[0].body), body);
   }
 });
-
 test("a failed pack retries once, two failures are reported before release and leave the old bytes", async t => {
   const w = await world(t);
   let failures = 1, writes = 0;
@@ -230,7 +228,6 @@ test("a failed pack retries once, two failures are reported before release and l
   assert.equal(w.order.at(-1), "deleted");
   assert.equal(text(await (await w.view()).read("out")), "first");
 });
-
 test("corrupt bytes stop the next start", async t => {
   const w = await withPack(t, "out", "first");
   assert.equal(w.packs().length, 1);
@@ -266,7 +263,6 @@ test("at the limit, then one byte over, with a command warning and a counted omi
   assert.match(w.order.at(-2).data.words, /extra/);
   assert.deepEqual(files(w), ["notes/data"]);
 });
-
 test("old files come before new units, then the smallest new ones fit", async t => {
   await small(t);
   const w = await withPack(t, "report", "1234567");
@@ -279,7 +275,6 @@ test("old files come before new units, then the smallest new ones fit", async t 
   assert.match(w.order.at(-2).data.words, /big/);
   assert.equal(w.order.at(-2).data.left_out, 3);
 });
-
 for (const grown of [false, true]) test((grown ? "grown" : "new") + " .git is omitted as a whole", async t => {
   await small(t);
   const w = await world(t), a = await w.start();
@@ -337,7 +332,6 @@ test("the pre-pull listing counts a racing write at the next save, and missing c
   assert.ok((await folder.save()).ok);
   assert.equal(w.how.pulls, 3);
 });
-
 test("a newly held value forces a new pack even after a fresh unpack", async t => {
   const w = await world(t), a = await w.start();
   const secret = "example-value-kept-private";
@@ -350,7 +344,6 @@ test("a newly held value forces a new pack even after a fresh unpack", async t =
   assert.equal(Buffer.from(w.disk.files.get(w.packs()[0])).includes(secret), false);
   assert.equal(text(await (await w.view()).read("note.txt")), "before [redacted] after");
 });
-
 test("loss between read-back and publication fences the old writer and the next save sweeps its orphan", async t => {
   const w = await withPack(t, "file", "first");
   const first = w.packs()[0], b = await w.start();
@@ -377,7 +370,6 @@ test("loss between read-back and publication fences the old writer and the next 
   await c.rest();
   assert.deepEqual(w.packs(), [first]);
 });
-
 test("a hanging pull ends at the final sync timeout and cannot publish late", async t => {
   const w = await world(t), a = await w.start();
   const gate = Promise.withResolvers();
@@ -391,7 +383,6 @@ test("a hanging pull ends at the final sync timeout and cannot publish late", as
   assert.ok(w.how.log.some(line => /step=computer.sync /.test(line) && Number(/ ms=(\d+)/.exec(line)?.[1]) >= 55));
   assert.deepEqual(w.packs(), []);
 });
-
 test("a shutdown handing off the computer skips packing", async t => {
   const w = await world(t), a = await w.start();
   a.put("out", "one");
@@ -399,7 +390,6 @@ test("a shutdown handing off the computer skips packing", async t => {
   await a.rest();
   assert.equal(w.how.pulls, 0);
 });
-
 test("a disk without a private server directory takes the ordinary path", async t => {
   const w = await world(t, "pi", false), a = await w.start();
   a.put("out", "one");
@@ -408,7 +398,6 @@ test("a disk without a private server directory takes the ordinary path", async 
   await a.rest();
   assert.deepEqual(w.packs(), []);
 });
-
 test("two runs share neither their agent's files nor their own", async t => {
   const w = await world(t);
   w.how.shared = true;
@@ -429,7 +418,6 @@ test("two runs share neither their agent's files nor their own", async t => {
   assert.equal(await (await w.view()).stat("b"), undefined);
   assert.equal(await (await w.view("run-b")).stat("a"), undefined);
 });
-
 test("a link is never followed, and a tar escaping the root cannot replace the pack", async t => {
   const w = await world(t), a = await w.start();
   a.plant.link(root + "/link", "../../outside");
@@ -446,7 +434,6 @@ test("a link is never followed, and a tar escaping the root cannot replace the p
   assert.equal(w.packs().length, 1);
   assert.deepEqual(files(w), []);
 });
-
 function routes(w, path, secret = "example-for-public-cut") {
   const deps = { withheld: async () => false, cutValues: async () => ({ values: [secret] }), runWorkspace: () => w.view() };
   const list = () => listRunFiles(w.store, id, deps, "run");
@@ -474,7 +461,6 @@ test("three held files larger than the sync window leave the good file available
   assert.deepEqual(files(w), ["good"]);
   assert.equal(text(await (await w.view()).read("good")), "ok");
 });
-
 test("a starting file is listed and downloadable during the first turn and after two failed writes", async t => {
   const w = await world(t), { list, get } = routes(w, "seed.txt");
   const folder = archilWorkspace(w.disk, runKey(agentId, id), { serverFiles: true });
@@ -503,7 +489,6 @@ test("a starting file is listed and downloadable during the first turn and after
   assert.equal(w.packs().length, 0);
   await check();
 });
-
 for (const change of ["noPackDisk", "noComputer", "turnedOff", "denied"]) test("a packed run stops before the first step with " + change, async t => {
   const w = await withPack(t, "file", "kept");
   assert.equal(w.packs().length, 1);
@@ -538,7 +523,6 @@ test("one indexed range, a download, and public cuts use the ordinary file route
   await assert.rejects(list(), { code: "forbidden" });
   await assert.rejects(get(""), { code: "forbidden" });
 });
-
 test("a multipart pack is read back and restored", async t => {
   const w = await world(t), a = await w.start();
   const body = Buffer.alloc(17 * 1024 * 1024, 51);
@@ -550,7 +534,6 @@ test("a multipart pack is read back and restored", async t => {
   const b = await w.start();
   assert.ok(readFileSync(b.plant.at(root + "/large")).equals(body));
 });
-
 const FAUX_HARNESS = new URL("./fixtures/faux-harness.mjs", import.meta.url).pathname;
 const QUESTION = "Which region should I pick?";
 const ANSWER = "us-west-2";
@@ -631,7 +614,6 @@ for (const harness of Object.keys(HARNESSES)) test(harness + " resumes its sessi
   const answered = rows.findIndex(row => row.kind === "user_message" && String(row.text ?? row.summary).includes(ANSWER));
   assert.ok(answered > result && result >= 0 && rows.slice(answered + 1).some(row => row.kind === "final_answer"));
 });
-
 const ended = { state: "ended", outcome: "completed" };
 for (const agent of [false, true]) for (const writing of [false, true]) {
   test("deleting a " + (agent ? "whole agent" : "run") + (writing ? " during publication" : " at rest") + " removes every pack", async t => {
@@ -675,7 +657,6 @@ for (const agent of [false, true]) for (const writing of [false, true]) {
     assert.equal(await store.settings.get(settings.PACK_PREFIX + id), undefined);
   });
 }
-
 for (const why of ["person", "host", "wake", "limit", "balance"]) test("resume after " + why + " uses the last turn's pack", async t => {
   const w = await withPack(t, "file", "first");
   const b = await w.start(), { store } = w;
@@ -695,7 +676,6 @@ for (const why of ["person", "host", "wake", "limit", "balance"]) test("resume a
   assert.equal(c.got.packed.missing, false);
   assert.equal(text(readFileSync(c.plant.at(root + "/file"))), "later");
 });
-
 for (const asked of [false, true]) test("the cancel route " + (asked ? "at once leaves the list incomplete" : "saves the last turn"), async t => {
   const w = await world(t), a = await w.start(), { store } = w;
   a.put("last", "written");
@@ -717,7 +697,6 @@ for (const asked of [false, true]) test("the cancel route " + (asked ? "at once 
     assert.equal((await get("?download=1")).body, "written");
   }
 });
-
 for (const mode of ["finished", "failed", "resumed", "cancelled", "immediate", "host", "over"]) test(
   mode === "cancelled" ? "a person cancels a kept command and can list and download its last file"
     : mode === "immediate" ? "an explicit immediate cancel of a kept command leaves the list incomplete"
@@ -840,7 +819,6 @@ for (const mode of ["finished", "failed", "resumed", "cancelled", "immediate", "
   assert.equal(w.how.pulls, 2);
   assert.equal(w.packs().length, 1);
 });
-
 test("a lead reads a worker's last pack and saves its file after the computer goes", async t => {
   const w = await world(t), a = await w.start();
   a.put("report.txt", "all done");
@@ -865,7 +843,6 @@ test("a lead reads a worker's last pack and saves its file after the computer go
   assert.equal(JSON.parse(result.output[0].text).saved, "team/helper/report.txt");
   assert.equal(text(readFileSync(join(data, "team/helper/report.txt"))), "all done");
 });
-
 test("a large download is streamed in one range", async t => {
   const { sendFile } = await import("../dist/run-files.js");
   const w = await world(t), a = await w.start();
@@ -880,7 +857,6 @@ test("a large download is streamed in one range", async t => {
   assert.ok(Buffer.concat(parts).equals(body));
   assert.equal(w.disk.calls.filter(c => c.op === "getRangeStream").length, 1);
 });
-
 test("a file from the last pack that no longer fits is absent, including its old bytes", async t => {
   await small(t);
   const w = await withPack(t, "report", "small");
@@ -891,7 +867,6 @@ test("a file from the last pack that no longer fits is absent, including its old
   assert.deepEqual(files(w), ["next"]);
   assert.equal(await (await w.view()).stat("report"), undefined);
 });
-
 test("multiple refused files are named and excluded without losing the rest", async t => {
   const w = await world(t), a = await w.start(), secret = "secret-kept-outside-the-tar";
   w.redact.hold([secret]);
@@ -903,7 +878,6 @@ test("multiple refused files are named and excluded without losing the rest", as
   assert.match(w.order.at(-2).data.words, /a\.bin.*b\.bin/);
   assert.ok(!Buffer.from(w.disk.files.get(w.packs()[0])).includes(secret));
 });
-
 test("a wrong size or checksum on read-back is never published", async t => {
   const w = await withPack(t, "out", "old");
   const b = await w.start();
@@ -923,7 +897,6 @@ test("a wrong size or checksum on read-back is never published", async t => {
   assert.equal(w.order.at(-2).kind, "agentrun.folder_sync_failed");
   assert.equal(text(await (await w.view()).read("out")), "old");
 });
-
 test("an unreadable entry is named and leaves the rest available", async t => {
   const w = await world(t), a = await w.start();
   a.put("ok", "included");
@@ -933,7 +906,6 @@ test("an unreadable entry is named and leaves the rest available", async t => {
   assert.match(w.order.at(-2).data.words, /closed/);
   assert.equal(w.order.at(-2).data.left_out, 1);
 });
-
 test("a tar that claims more bytes than the listing cannot bypass the limit", async t => {
   await small(t);
   const w = await world(t), a = await w.start();
@@ -944,7 +916,6 @@ test("a tar that claims more bytes than the listing cannot bypass the limit", as
   assert.equal(w.order.at(-2).kind, "agentrun.folder_sync_failed");
   assert.deepEqual(w.packs(), []);
 });
-
 test("missing tar bytes stop a start before the first agent step", async t => {
   const w = await withPack(t, "f", "one");
   w.disk.files.delete(w.packs()[0]);

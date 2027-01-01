@@ -26,6 +26,7 @@ import { clearLocalCopy, copyFolder, FolderNotCopied, type FolderTarget, localFo
 import { localWorkspace } from "../workspace/local.js";
 import { earlierFolderKey, folderFinished } from "../workspace/earlier-folder-row.js";
 import { runFolder, runKey } from "../workspace/paths.js";
+import { hasPack } from "../workspace/packed-folder.js";
 import { runFolderSource, serverRunWorkspace, type ServerRunWorkspaceOptions } from "../workspace/server-run-workspace.js";
 import { claimHolds, fencedStore } from "../workspace/synced-folder.js";
 import type { Workspace } from "../workspace/workspace.js";
@@ -75,6 +76,7 @@ export async function takeEarlierFolder(deps: EarlierFolderDeps, claim: Claim, a
       await holdsToo(store, claim.runId, kind);
       throw not("that run can't be exported, so no run can be started from it");
     }
+    if (await hasPack(store.settings, from.run)) throw not("that run's folder is packed");
     if (run.epoch !== from.epoch || (await notAtRest(store, run)) !== undefined) throw not("that run went on after this one was started");
   };
   await stands();

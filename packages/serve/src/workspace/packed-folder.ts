@@ -32,6 +32,7 @@ function answer(left?: Left): Result<void> {
     paths: [], leftEntries: left.count, packedNames: left.names } } } : ok(undefined);
 }
 type RecordOfPack = { disk: string; left?: Left; open?: number; pack?: Pack; values?: string; same?: string };
+export const hasPack = async (settings: Settings, id: string) => (await settings.get(PACK_PREFIX + id) as RecordOfPack | undefined)?.pack !== undefined;
 export const packRecorded = async (settings: Settings, id: string) => await settings.get(PACK_PREFIX + id) !== undefined;
 
 class Tree extends Map<string, FileEntry> {

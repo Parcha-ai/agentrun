@@ -207,6 +207,29 @@ test("another workspace's run is not found, whoever asks", async (t) => {
   for (const [ofRun, ofAgent, out] of [["w1", "w2"], ["w1", null], [null, "w1"], ["w1", "w1", true]]) await assert.rejects(named(ofRun, ofAgent, out), (error) => error.extra.fields[0].reason === "not_found");
 });
 
+for (const when of ["start", "claim", "unpacked"]) test(when === "unpacked"
+  ? "files_from_run copies an ordinary folder" : "files_from_run refuses a published pack at " + when, async t => {
+  await (await import("./store-target.mjs")).serverStoreOnTarget();
+  const { api, start, ended, store, claimed, textOf, data } = await world(t, { runner: false });
+  const first = await ended({ report: "ordinary" });
+  const publish = () => store.settings.put("run_pack:" + first, { pack: { name: "saved.tar" } });
+  if (when === "start") await publish();
+  const made = await start({ files_from_run: first });
+  if (when === "start") {
+    assert.deepEqual(refusal(made), [409, "agent_not_runnable", "earlier_run_no_folder"]);
+    assert.match(made.body.error.message, /packed/);
+    return assert.equal((await api("GET", "/runs")).body.runs.length, 1);
+  }
+  const id = made.body.run_id, { take } = await claimed(id);
+  if (when === "claim") {
+    await publish();
+    await assert.rejects(take(), /packed.*Its agent was not started/);
+    assert.equal(await (await import("../dist/workspace/server-run-workspace.js")).runFolderSource(store, first, { data }), null);
+  } else await take();
+  assert.equal(await textOf(id, "report"), when === "claim" ? "" : "ordinary");
+  assert.equal(folderFinished(await store.settings.get(earlierFolderKey(id))), when === "unpacked");
+});
+
 test("a run that has not ended, one whose computer is still kept and one that never began are refused in words, and nothing starts", async (t) => {
   const { api, start, ended, store } = await world(t, { runner: false });
   const queued = (await start()).body.run_id;
