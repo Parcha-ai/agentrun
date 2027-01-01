@@ -16,7 +16,7 @@ import { packsKey, relativePath } from "./paths.js";
 import { FINAL_SYNC_MAX_MS, holdSynced, quotedName, storedFolder, type FolderStore } from "./synced-folder.js";
 import { READ_MAX, WorkspaceError, type Entry, type Workspace } from "./workspace.js";
 
-const CTIME_TICK_MS = 20; // past a filesystem clock tick, so a later same-size write has another ctime
+const CTIME_TICK_MS = 20; // A listing and the read after it are at least one filesystem clock tick apart.
 export const packLimit = { bytes: 200 * 1024 * 1024 };
 export const packSize = () => `${packLimit.bytes / (1024 * 1024)} MB`;
 export const PACK_MISSING = "The computer was replaced. Work since the last folder pack may be missing. Check the files before continuing.";
