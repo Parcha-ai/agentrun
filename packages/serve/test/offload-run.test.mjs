@@ -744,7 +744,7 @@ for (const kind of ["docker", "modal"]) {
       let result = await create(...args);
       // A changed recipe has no published image until its release: a published one stands in.
       if (!result.ok) t.diagnostic(result.error.message);
-      if (!result.ok && result.error.message.includes("manifest unknown")) {
+      if (!result.ok && /manifest unknown|manifest for .* not found|not found: manifest|failed to resolve reference .*: not found/i.test(result.error.message)) {
         result = await create({ ...args[0], image: "ghcr.io/parcha-ai/agentrun-box-dev:v0.1.0-beta.1850" }, args[1]);
       }
       if (result.ok) made.push(result.value);
