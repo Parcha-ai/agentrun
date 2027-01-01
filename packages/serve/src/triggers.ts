@@ -316,8 +316,8 @@ export type TriggerDeps = {
   settings(adapterId: string): { mint(scope: string, field: string): Promise<string>; set(scope: string, field: string, value: string, as?: "utf8"): Promise<void>; remove(scope: string): Promise<void>; get(scope: string, field: string): string | undefined; refresh(scope: string): Promise<void>; unopenedAt(scope: string, field: string): boolean } | undefined;
   /** A run's status, or null when there is no such run. */
   statusOf(runId: string): Promise<string | null>;
-  /** Why run `runId` takes nothing more from outside, in the words an event for it is skipped in: it is archived or was
-   *  cancelled, or a person stopped it. Undefined while it may. */
+  /** Why run `runId` takes nothing from outside now, in the words an event for it is skipped in: it waits on its person,
+   *  it is archived or was cancelled, or a person stopped it. Undefined while it may. */
   closedTo(runId: string): Promise<string | undefined>;
   /** Whether the turn that run `runId` waits after was interrupted or broke off (run-wake-view.ts holdsWakes): a wake of its
    *  own that doesn't open it is held. */
@@ -871,7 +871,7 @@ export class Triggers {
   /** `trigger` as its firings are delivered. Nothing from outside is written into a run that has the workspace's whole
    *  disk, and none is dropped for that: a message that comes all the same opens a run of its own, as a firing of a
    *  start_run trigger of the same agent does, which sends no one_file_system. `closed`: the run it names takes nothing
-   *  more (closedTo), so a firing ends skipped in those words and opens nothing (endClosed). */
+   *  now (closedTo), so a firing ends skipped in those words and opens nothing (endClosed). */
   private async delivering(trigger: Trigger | undefined): Promise<(Trigger & { readonly closed?: string }) | undefined> {
     const target = trigger?.target;
     if (!trigger || target?.kind !== "message_run" || wakeOf(target) || !openToOutsiders({}, [trigger]) || !(await hasWholeDisk(this.store, target.run_id))) return trigger;
@@ -879,7 +879,7 @@ export class Triggers {
     return { ...trigger, target: { kind: "start_run", agent_id: trigger.agentId, input: target.input }, ...(closed === undefined ? {} : { closed }) };
   }
 
-  /** A firing of a trigger whose run takes nothing more (delivering `closed`), skipped in `reason`. One its host took
+  /** A firing of a trigger whose run takes nothing now (delivering `closed`), skipped in `reason`. One its host took
    *  and has not started is let go of by the same write. */
   private async endClosed(triggerId: string, { key, state }: FiringRow, reason: string): Promise<void> {
     if (state.kind === "due") await this.store.triggers.settle(triggerId, key, { status: "skipped", reason });

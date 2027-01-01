@@ -88,6 +88,13 @@ export interface TriggerTargetDeps {
   readonly hooked?: boolean;
 }
 
+/** The words a trigger's event is skipped in while its run waits on its person: an answer, an approval, its cap, or the
+ *  question its host paused it at. Not where the delivery's figure lifts a turn's limit (`opensTurnPause`), nor for a
+ *  conversation's answer to a question (`answersQuestion`). */
+function waitingWords(run: RunMoment, opensTurnPause = false, answersQuestion = false): string | undefined {
+  return (run.pausedFor || (run.waitsOnPerson && !opensTurnPause)) && !answersQuestion ? WAITS_ON_A_PERSON : undefined;
+}
+
 /** The most of a trigger's firings, newest first, read for its last completed run. */
 const PREVIOUS_FIRINGS_READ = 20;
 
@@ -536,7 +543,8 @@ export function triggerTargets(store: Store & RunsStore, deps: TriggerTargetDeps
       // A delivery with a figure can lift a turn limit. Only the person's conversation answers a paused question.
       const opensTurnPause = run.turnPaused === true && options?.handed?.turnCost !== undefined;
       const answersQuestion = conversation !== undefined && (run.pausedFor === "question" || (run.awaitingAnswer && run.waitingApprovalId === undefined && !run.paused));
-      if ((run.pausedFor || (run.waitsOnPerson && !opensTurnPause)) && !answersQuestion) return { skipped: WAITS_ON_A_PERSON };
+      const waits = waitingWords(run, opensTurnPause, answersQuestion);
+      if (waits !== undefined) return { skipped: waits };
       // A host's delivery (`handed`) brings its own keys: they are checked in its seal (routes/run-launch-secrets.ts messageSeal), against
       // what it hands and what the run holds, in the message's own write. Only a delivery made here, which brings none,
       // is refused for the keys the run owes.
@@ -595,6 +603,8 @@ export function triggerTargets(store: Store & RunsStore, deps: TriggerTargetDeps
     async closedTo(runId) {
       const moment = await deps.momentOf(runId);
       if (!moment) return undefined;
+      const waits = waitingWords(moment);
+      if (waits !== undefined) return waits;
       const archived = await refuseArchived(store, moment).then(() => undefined, (error: unknown) => (error instanceof ApiError ? error.message : Promise.reject(error)));
       if (archived !== undefined) return archived;
       if (moment.cancelled) return RUN_STOPPED;

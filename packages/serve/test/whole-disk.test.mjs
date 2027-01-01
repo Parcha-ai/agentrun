@@ -9,9 +9,11 @@ import { writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { readLaunchBody } from "../dist/run-launch.js";
+import { WAITS_ON_A_PERSON } from "../dist/runs-over-store.js";
 import { RUN_STOPPED, WAKE_WAITS_OVER, wakeTarget } from "../dist/run-wakes.js";
 import { wakeCall } from "../dist/runner/wake-rows.js";
 import { signatureOf } from "../dist/standard-webhooks.js";
+import { isMessageRow } from "../dist/timeline/index.js";
 import { teamWakeId } from "../dist/team-workers.js";
 import { pullSource } from "../dist/wake-pull-request.js";
 import { WAIT_ATTR, workerWaitsLine } from "../dist/wake-run.js";
@@ -165,8 +167,8 @@ async function outsideWake(at, id, due, source = pullSource(pull)) {
 }
 
 /** A webhook trigger that messages `run`, set while it may be: `event` delivers it one event, `fired` its firings. */
-async function messaging(at, run) {
-  const set = await at.api("POST", "/triggers", { name: "in", source: { kind: "webhook" }, target: { kind: "message_run", run_id: run, input: { content: "A note came." } } });
+async function messaging(at, run, name = "in") {
+  const set = await at.api("POST", "/triggers", { name, source: { kind: "webhook" }, target: { kind: "message_run", run_id: run, input: { content: "A note came." } } });
   assert.equal(set.status, 201, JSON.stringify(set.body));
   const event = async (id) => {
     const body = JSON.stringify({ note: id });
@@ -187,6 +189,32 @@ async function atWork(t, at) {
   return { run: began.body.run_id, release: () => writeFile(gate, "") };
 }
 const runs = async (at) => (await at.api("GET", "/runs")).body.runs.length;
+
+const fixture = (name) => new URL(`./fixtures/${name}.mjs`, import.meta.url).pathname;
+/** A new run of a new agent that has `tools`, once its turn has ended on what it waits for. */
+async function waiting(at, content, tools, cap = 1) {
+  await made(at.server().api, "waits", { tools });
+  const began = await at.api("POST", "/agents/waits/runs", { input: { content }, max_cost_usd: cap });
+  assert.equal(began.status, 202, JSON.stringify(began.body));
+  await follow(at.server().api, began.body.run_id, ["input_required"]);
+  return began.body.run_id;
+}
+/** Each state a run waits on its person in: what its server needs, and how it gets there. */
+const waits = [
+  ["on a person's answer", {}, (at) => waiting(at, "Pick a region.", ["ask_person"])],
+  ["on an approval", { faux: fixture("faux-gate"), fauxWeb: fixture("faux-gate-web"), accounts: true, openSetup: true }, async (at) => {
+    assert.equal((await at.api("PUT", "/settings/tools", { web_fetch: { permission: "ask" } })).status, 200);
+    return waiting(at, "Fetch http://public.example/ once.", ["web_fetch"]);
+  }],
+  // Priced so that the cap cannot pay for one request: the run pauses at once.
+  ["at its spending cap", { faux: fixture("faux-output-priced") }, (at) => waiting(at, "Write one.md", [], 0.05)],
+  ["paused by its host", {}, async (at) => {
+    const run = await waiting(at, "Pick a region.", ["ask_person"]);
+    assert.equal((await at.api("POST", `/runs/${run}/stop?pause=question`)).body.stopped, true);
+    await until(async () => (await at.store().runs.get(run)).state === "stopped", 10_000, "paused");
+    return run;
+  }],
+];
 
 for (const [road, options] of roads) {
   const byHost = !("launchHook" in options);
@@ -279,6 +307,51 @@ for (const [road, options] of roads) {
     assert.deepEqual(await handed(at), []);
   });
 
+  for (const [state, more, reach] of waits) {
+    test(`${road}: an event for a run with the whole disk that waits ${state} is skipped in an ordinary run's words, and opens nothing`, { timeout: 120_000 }, async (t) => {
+      const at = await hosted(t, { ...options, ...more });
+      const run = await reach(at);
+      const { event, fired } = await messaging(at, run);
+      const over = async (n) => until(async () => (await fired()).length === n && (await fired()).every((one) => one.status === "skipped"), 30_000, `${n} skipped`);
+      // The same run without the disk first. Its host is handed that message, and the delivery is refused.
+      await event("evt-ordinary");
+      if (byHost) {
+        await until(async () => at.hands().length === 1 && (await fired())[0]?.status === "sent", 10_000, "handed and taken");
+        await at.deliver(at.hands()[0]);
+      }
+      await over(1);
+      await giveWholeDisk(at.server(), run);
+      const [before, hands] = [await runs(at), at.hands().length];
+      await event("evt-whole");
+      await over(2);
+      assert.deepEqual((await fired()).map((one) => [one.status, one.reason]), [["skipped", WAITS_ON_A_PERSON], ["skipped", WAITS_ON_A_PERSON]]);
+      assert.equal(await runs(at), before);
+      assert.equal(at.hands().length, hands);
+      assert.deepEqual(await handed(at, run), []);
+    });
+  }
+
+  // A deleted run keeps its row and loses its launch, which is what said it had the disk: its events go as any run's do.
+  test(`${road}: an event for a deleted run that had the whole disk ends as one for any deleted run does, and opens nothing`, { timeout: 120_000 }, async (t) => {
+    const at = await hosted(t, options);
+    const other = await at.api("POST", "/agents/chat/runs", { input, max_cost_usd: 1 });
+    await follow(at.server().api, other.body.run_id, ["completed"]);
+    const both = [await messaging(at, other.body.run_id), await messaging(at, at.run, "also")];
+    await giveWholeDisk(at.server(), at.run);
+    for (const run of [other.body.run_id, at.run]) assert.equal((await at.api("DELETE", `/runs/${run}`)).status, 204);
+    const before = await runs(at);
+    const ends = [];
+    for (const [n, { event, fired }] of both.entries()) {
+      await event(`evt-${n}`);
+      await until(async () => (await fired())[0] && (await fired())[0].status !== "due", 30_000, "over");
+      const [one] = await fired();
+      ends.push([one.status, one.reason, one.error?.code]);
+    }
+    assert.deepEqual(ends[1], ends[0]);
+    assert.equal(await runs(at), before);
+    assert.deepEqual(at.hands().map((sent) => sent.kind), byHost ? ["message", "message"] : []);
+  });
+
   for (const [how, what] of [["stop", "a person stopped"], ["cancel", "was cancelled"], ["archive", "is archived"]]) {
     test(`${road}: events for a run with the whole disk that ${what} are skipped, and open nothing`, { timeout: 120_000 }, async (t) => {
       const at = await hosted(t, options);
@@ -301,6 +374,22 @@ for (const [road, options] of roads) {
     });
   }
 }
+
+// Behind a launch hook a trigger's message opens no completed run again: the server's own delivery does.
+test("an idle run, which an ordinary run's event opens again, opens a run of its own for an event once it has the whole disk", { timeout: 120_000 }, async (t) => {
+  const at = await hosted(t, { launchHook: undefined });
+  const { event, fired } = await messaging(at, at.run);
+  await event("evt-ordinary");
+  await until(async () => (await fired())[0]?.status === "sent", 10_000, "sent to the run");
+  await follow(at.server().api, at.run, ["completed"], { done: (rows) => rows.filter(isMessageRow).length >= 2 });
+  await giveWholeDisk(at.server(), at.run);
+  const before = await runs(at);
+  await event("evt-whole");
+  await until(async () => (await fired()).some((one) => one.status === "started"), 30_000, "started");
+  assert.notEqual((await fired()).find((one) => one.status === "started").run_id, at.run);
+  assert.equal(await runs(at), before + 1);
+  assert.equal((await handed(at)).length, 1);
+});
 
 test("a run with the whole disk takes a clock's wake and refuses one from outside as its tool sets it; a run without takes both", { timeout: 120_000 }, async (t) => {
   const at = await hosted(t);

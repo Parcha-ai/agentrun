@@ -5900,7 +5900,8 @@ is never given the whole disk. It starts without it: with its agent's folder alo
 folder of its own where it takes no agent's folder (see what the switch leaves out, above). A run that has the whole disk
 is woken by the clock and by its workers' news alone. A wake or a message trigger on anything else is refused as it is
 set; one on record is put to rest when it comes due, and a message that comes all the same opens a run of its own. An
-event for a run that a person stopped, that was cancelled or that is archived is skipped, and opens nothing.
+event for a run that waits on a person (an answer, an approval, its cap, or the question its host paused it at), that a
+person stopped, that was cancelled or that is archived is skipped, and opens nothing.
 
 #### Conversations: one run per sender thread
 
