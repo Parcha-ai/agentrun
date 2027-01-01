@@ -82408,7 +82408,7 @@
           "complete": {
             "type": "boolean",
             "description": "False while the backend still syncs the run's files.",
-            "x-agentrun-serve-note": "With `note`, the list shows the last folder pack and `complete` is false until the running turn rests. Read the list again after that. Also false when the last save did not land (`folder_sync_failed`). In that case the list shows what reached storage. Without `note`, don't wait for more files unless a later turn takes the same computer back."
+            "x-agentrun-serve-note": "With `note`, the list shows the last folder pack and `complete` is false until the running turn rests. Read the list again after that. Also false when the last save did not land (`folder_sync_failed`). In that case the list shows what reached storage. While the run has `files_writing`, a command can still write files: read the list again once it is gone. Without `note` and `files_writing`, don't wait for more files unless a later turn takes the same computer back."
           },
           "truncated": {
             "type": "boolean",
