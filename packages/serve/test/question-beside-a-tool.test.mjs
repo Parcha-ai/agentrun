@@ -688,29 +688,31 @@ for (const harness of Object.keys(PROGRAMS)) describe(`${harness}: a question be
   });
 
   // The stop comes before the next runner has read any row, so no turn has the answer.
-  for (const first of [undefined, SECOND]) test(`answered, then stopped before the answer reached the turn${first ? ", a message sent while the question is held" : ""}: the answer is not used, ${first ? "the message is the next turn" : "the run stays stopped"}`, { timeout: 120_000 }, async (t) => {
-    const name = first ? `ask-stop-${harness}` : "ask-1";
-    const ask = first && late(name);
-    if (ask) t.after(ask.end);
-    const run = await open(t, harness, [name, "write-1"], { lose: true, hang: true });
-    if (ask) {
-      await until(ask.begun, "the question begun");
-      await run.answerWhileRunning("m-0", { text: first });
-      ask.end();
-    }
-    let questionSeen = false;
-    await run.untilSeen(async () => {
-      questionSeen = (await run.timeline()).some((one) => one.kind === "tool_result" && one.tool_name === "ask_person");
-      return questionSeen && run.hung.length > 0;
-    }, () => `the question asked, the other call running (question result seen: ${questionSeen}, other call begun: ${run.hung.length > 0}, model requests: ${run.llm.seen.length})`);
-    await run.answerWhileRunning();
-    await run.loseRunner(() => run.command("stop", {}));
-    if (first) await until(() => run.llm.seen.length >= 2, "the message's request");
-    const seen = await run.look("stopped");
-    assert.deepEqual([seen.state, seen.sent, seen.words.at(-1)], first ? ["ended", 2, 0] : ["stopped", 1, 0], "no request has the answer");
-    if (first) assert.equal(wordsOf(run, first).at(-1), 1, "the message is asked once");
-    assert.deepEqual((await run.refused()).map((one) => [one.message_id, one.reason, one.content]), [["m-1", WITHDRAWN_BY_STOP, WORDS]], "the answer is named as not used, with its words");
-    assert.equal(run.hung.length, 1, "the call ran once");
+  describe("stop after an answer", { concurrency: 8 }, () => {
+    for (let play = 1; play <= (harness === "codex" ? 50 : 1); play++) for (const first of [undefined, SECOND]) test(`play ${play} answered, then stopped before the answer reached the turn${first ? ", a message sent while the question is held" : ""}: the answer is not used, ${first ? "the message is the next turn" : "the run stays stopped"}`, { timeout: 120_000 }, async (t) => {
+      const name = first ? `ask-stop-${harness}-${play}` : "ask-1";
+      const ask = first && late(name);
+      if (ask) t.after(ask.end);
+      const run = await open(t, harness, [name, "write-1"], { lose: true, hang: true });
+      if (ask) {
+        await until(ask.begun, "the question begun");
+        await run.answerWhileRunning("m-0", { text: first });
+        ask.end();
+      }
+      let questionSeen = false;
+      await run.untilSeen(async () => {
+        questionSeen = (await run.timeline()).some((one) => one.kind === "tool_result" && one.tool_name === "ask_person");
+        return questionSeen && run.hung.length > 0;
+      }, () => `the question asked, the other call running (question result seen: ${questionSeen}, other call begun: ${run.hung.length > 0}, model requests: ${run.llm.seen.length})`);
+      await run.answerWhileRunning();
+      await run.loseRunner(() => run.command("stop", {}));
+      if (first) await until(() => run.llm.seen.length >= 2, "the message's request");
+      const seen = await run.look("stopped");
+      assert.deepEqual([seen.state, seen.sent, seen.words.at(-1)], first ? ["ended", 2, 0] : ["stopped", 1, 0], "no request has the answer");
+      if (first) assert.equal(wordsOf(run, first).at(-1), 1, "the message is asked once");
+      assert.deepEqual((await run.refused()).map((one) => [one.message_id, one.reason, one.content]), [["m-1", WITHDRAWN_BY_STOP, WORDS]], "the answer is named as not used, with its words");
+      assert.equal(run.hung.length, 1, "the call ran once");
+    });
   });
 
   if (harness !== "opencode") test("the request with the answer finds the model busy: it is asked again with the answer, once", { timeout: 120_000 }, async (t) => {
