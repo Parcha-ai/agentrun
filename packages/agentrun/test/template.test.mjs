@@ -32,12 +32,12 @@ test("template validate checks a package folder as the server does", (t) => {
   cpSync(REVIEW, dir, { recursive: true });
   writeFileSync(join(dir, "agent.md"), readFileSync(join(dir, "agent.md"), "utf8").replace(/^version: .*$/m, "version: 1.0").replace("effort: medium", "effort: lots"));
   const bad = validate(dir);
-  assert.equal(bad.status, 1, bad.stdout);
+  assert.equal(bad.status, 1, bad.stderr);
   assert.equal(bad.stdout, "");
   assert.match(bad.stderr, /is not a valid package:\n- agent\.md: version is 1, a number.*\n- agent\.md: effort is one of/);
 
   const gone = validate(join(dir, "nope"));
-  assert.equal(gone.status, 1);
+  assert.equal(gone.status, 1, gone.stderr);
   assert.match(gone.stderr, /nope is not a valid package:\n- it is not a folder/);
 });
 
