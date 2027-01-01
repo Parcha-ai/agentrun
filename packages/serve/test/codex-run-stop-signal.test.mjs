@@ -13,7 +13,6 @@ import { verifyCodexBinary } from "../../run-adapters-codex/dist/verify.js";
 import { startFauxGateway } from "./fixtures/faux-gateway.mjs";
 import { streamingSandbox } from "./fixtures/streaming-sandbox.mjs";
 import { scratch, serve, startInProcessRunner, withEnv } from "./support.mjs";
-import { serverStoreOnTarget } from "./store-target.mjs";
 
 const { runFolder } = await import("../dist/workspace/index.js");
 
@@ -37,9 +36,9 @@ function descendants() {
 const APP_SERVER = /codex app-server --stdio/;
 const CODE_MODE_HOST = /codex-code-mode-host/;
 
-/** A Codex run on `content` with a computer of its own, `bash` in it and its model at `gw`; `runner` starts another runner. */
+/** A Codex run on `content` with a computer of its own, `bash` in it and its model at `gw`; `runner` starts another runner.
+ *  On SQLite alone: a server on Postgres serves others, and runs a code-mode model only with its jail. */
 async function commanded(t, gw, dir, content) {
-  await serverStoreOnTarget();
   withEnv(t, { AGENTRUN_SEAL_KEY: randomBytes(32).toString("base64"), AGENT_MODEL_BASE_URL: `${gw.url}/v1`, AGENT_MODEL: "gpt-6.1-terra", AGENT_MODEL_API_KEY: randomBytes(8).toString("hex"), AGENT_MODEL_PRICE: "1,2,0.5" }, ["AGENTRUN_EXPERIMENTAL_CODEX_TUI", "AGENTRUN_CODEX_STANDIN", "AGENTRUN_SERVE_CODEX_STANDIN"]);
   const data = join(dir, "agents");
   const server = await serve(t, { faux: undefined, data, runner: false });
