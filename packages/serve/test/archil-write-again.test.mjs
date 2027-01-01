@@ -247,13 +247,17 @@ test("a start whose file copy got no answer 3 times copies it again on the backo
 
 test("a copy waiting for its next try holds no copy slot: another start's copy goes on meanwhile", async (t) => {
   runnerLines(t);
-  const { files, failing, launch, inputs, ids } = await mode2(t, { backoff: { baseMs: 150, capMs: 150 } });
-  // Both slots' files (PLACE_CONCURRENCY 2) of run A fail their first 4 tries: about 600 ms of waits each.
+  const { files, uploads, failing, launch, inputs } = await mode2(t, { backoff: { baseMs: 150, capMs: 150 } });
+  // Large files, which alone have no slot to spare: small ones would pass a held slot by.
+  const large = async (name) => (await (await uploads.take(new URLSearchParams({ path: name }), "application/octet-stream", [Buffer.alloc(placing.PLACE_LARGE_OVER_BYTES + 1)])).commit()).file.file_id;
+  const ofA = [await large("a.bin"), await large("b.bin")];
+  const ofB = await large("c.bin");
+  // Both large slots' files (PLACE_LARGE_COPIES_MAX 2) of run A fail their first 4 tries: about 600 ms of waits each.
   failing.fail = (key, tries) => (key.includes("/runs/run-a/") && tries <= 4 ? resetStream() : undefined);
   let aDone = false;
-  const a = files.place("run-a", "agent-a", launch()).then((placed) => { aDone = true; return placed; });
+  const a = files.place("run-a", "agent-a", launch(ofA)).then((placed) => { aDone = true; return placed; });
   await new Promise((resolve) => setTimeout(resolve, 50));
-  await files.place("run-b", "agent-b", launch([ids[0]]));
+  await files.place("run-b", "agent-b", launch([ofB]));
   assert.equal(aDone, false, "run B placed while run A's files were still waiting");
   assert.equal(inputs("run-b").length, 1);
   assert.equal((await a).launch.filesPlaced, true, "and run A then starts");

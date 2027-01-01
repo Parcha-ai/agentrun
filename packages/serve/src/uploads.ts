@@ -625,7 +625,7 @@ export type CopyAgain = { readonly after: (error: unknown, tries: number) => num
  *  suffix (`notes-2.txt`, `docs-2/`), the same for the same files in the same order, every name chosen before the first
  *  byte is written. Each copy is a new file written whole by the Workspace. `read`: a file's bytes. `concurrency`: how
  *  many files are read and written at once (default 1, one after another); `turn`: each file's read and write runs
- *  inside it, as a limit shared with other copies (slots) takes them; `signal`: stops the copy before its next file,
+ *  inside it, told the file, as a limit shared with other copies takes them; `signal`: stops the copy before its next file,
  *  rejecting with the signal's reason; `again`: a file whose copy failed as `again.after` says is copied again, whole,
  *  after that pause, in a turn of its own (the wait holds none), until it lands, fails otherwise, its next try would
  *  start at or after `again.deadlineAt`, or the signal or another file's failure has stopped the copy (a write
@@ -634,7 +634,7 @@ export type CopyAgain = { readonly after: (error: unknown, tries: number) => num
  *  file goes in is made once, from the top down, before the files are written, so no two files make the same one. `dir`:
  *  the folder they go in, `inputs/` by default. `taken`: another folder whose names are taken too (one whose files come
  *  into this one later). Answers where each file went, in `files`' order. */
-export async function copyFilesInto(workspace: Workspace, files: readonly UploadedFile[], read: (file: UploadedFile) => Promise<Uint8Array>, { concurrency = 1, turn = (copy) => copy(), signal, again, ready, dir: root = INPUTS_DIR, taken }: { readonly dir?: string; readonly concurrency?: number; readonly turn?: (copy: () => Promise<void>) => Promise<void>; readonly signal?: AbortSignal; readonly again?: CopyAgain; readonly ready?: Promise<void>; readonly taken?: Pick<Workspace, "list"> } = {}): Promise<string[]> {
+export async function copyFilesInto(workspace: Workspace, files: readonly UploadedFile[], read: (file: UploadedFile) => Promise<Uint8Array>, { concurrency = 1, turn = (copy) => copy(), signal, again, ready, dir: root = INPUTS_DIR, taken }: { readonly dir?: string; readonly concurrency?: number; readonly turn?: (copy: () => Promise<void>, file: UploadedFile) => Promise<void>; readonly signal?: AbortSignal; readonly again?: CopyAgain; readonly ready?: Promise<void>; readonly taken?: Pick<Workspace, "list"> } = {}): Promise<string[]> {
   await uploadTestHooks.beforeCopy?.(workspace);
   const names = takenNames(workspace, taken);
   // inputs/message.md is the run's message's (MESSAGE_FILE), never an upload's.
@@ -687,7 +687,7 @@ export async function copyFilesInto(workspace: Workspace, files: readonly Upload
             await turn(async () => {
               signal?.throwIfAborted();
               await workspace.write(to, await read(file));
-            });
+            }, file);
             break;
           } catch (error) {
             // Not tried again once another file has failed the copy (the run will not start on it), nor when the next
@@ -726,24 +726,6 @@ async function makeFolders(workspace: Workspace, paths: readonly string[], signa
     const made = await Promise.allSettled([...level].map((dir) => workspace.mkdir(dir)));
     if (made.some((one) => one.status === "rejected")) return;
   }
-}
-
-/** At most `size` of the calls given to it running at once, the rest waiting in the order they came: a slot a call
- *  leaves goes straight to the next one waiting. */
-export function slots(size: number): <T>(work: () => Promise<T>) => Promise<T> {
-  let running = 0;
-  const waiting: (() => void)[] = [];
-  return async (work) => {
-    if (running < size) running++;
-    else await new Promise<void>((resolve) => waiting.push(resolve));
-    try {
-      return await work();
-    } finally {
-      const next = waiting.shift();
-      if (next) next();
-      else running--;
-    }
-  };
 }
 
 /** The files a run's claim copies in (placeRunInputs): its launch's, unless the server already placed them in its folder

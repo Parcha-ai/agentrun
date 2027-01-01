@@ -8261,8 +8261,9 @@ in the background, that names every file the index doesn't (those of an older se
 first; until it ends, a list reads its own files' records and those of the files the pass found unnamed, so after a
 restart on a disk whose files are all named it reads only its own. Later lists use the index. When a run is started with `file_ids`, the server copies each file into the run's folder on its disk, at
 `work/inputs/<path>` (the launch's `archil_disk`, else its agent's, made first when the agent has none), before the run
-is queued, for at most 65 s. The server copies 2 files at a time across all the runs it is starting, because Archil
-resets a connection carrying more large writes at once; 20 files of 10 MiB took 11 to 14 s. A copy that fails or takes
+is queued, for at most 65 s. The server copies at most 3 files at a time across all the runs it is starting, at most 2
+of them over 1 MiB, because Archil resets a connection carrying more large writes at once; so a small file does not wait
+for another run's large ones. 20 files of 10 MiB, copied 2 at a time, took 11 to 14 s. A copy that fails or takes
 longer refuses the start with `424 upstream_failed`; one that took too long says how many files and how much it was. No
 run is made and what was copied is removed. While the copy runs, a cancel of the run's id (one the create named in
 `run_id`) stops it: the create is refused with `409 agent_not_runnable`, and the cancel is `404`, since there is no run.
