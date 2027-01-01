@@ -20,6 +20,7 @@ const MODE: Record<MessageMode, { label: string; placeholder: string; does: stri
  *  first send says so and sends nothing.
  *  `closed`: why the run takes no message from here now, said in the box's place. Words already written stay above it,
  *  to read and copy, and can be sent once the run takes messages again.
+ *  `hidden` keeps the draft in memory while the team view shows neither the box nor its notice.
  *  `quiet`: with nothing written it shows nothing, neither the box nor `closed`. */
 export function Composer({ mode, onSend, sending: sendingProp, sent, purpose, asks = "", closed, quiet, hidden }: { hidden?: boolean; asks?: string; closed?: string | React.ReactElement; quiet?: boolean; mode: MessageMode; onSend?: (text: string) => void | boolean | Promise<void | boolean>; sending?: boolean; sent?: boolean; purpose?: { label: string; placeholder: string; does: string } }) {
   const words = purpose ?? MODE[mode];

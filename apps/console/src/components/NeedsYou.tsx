@@ -8,6 +8,7 @@ import { agentArchived, type RunView } from "@/lib/runState";
 import { cn } from "@/lib/utils";
 import type { BudgetPending, RaiseAnswer, Run, TimelineRow } from "@/lib/v2";
 
+/** The server takes no message for an archived run until it is unarchived (409 not_continuable). */
 export function archiveWords(run: Run, purpose: "write" | "answer") {
   if (!agentArchived(run)) return purpose === "answer" ? "It is archived. Unarchive it to answer." : "It is archived and takes no message.";
   return <>Its agent is archived. <a className="underline underline-offset-2" href={agentHash(run.agent_id)}>Unarchive the agent</a>{purpose === "answer" ? " to answer." : " to write to it."}</>;
@@ -124,7 +125,8 @@ export function RaiseCap({ cap, suggested, least = null, paused, onRaise }: { ca
 }
 
 /** What a run shows above the composer while no turn is under way: the agent's question, or why it needs somebody or
- *  rests (`why`: lib/runState stateWords). `unwritable`: the page offers no box to write to it in. */
+ *  rests (`why`: lib/runState stateWords). `unwritable`: the page offers no box to write to it in.
+ *  `archived` keeps the question visible without highlighting it as actionable. */
 export function NeedsYou({ waiting, state, why, unwritable = false, archived = false }: { archived?: boolean; waiting: Pick<TimelineRow, "text" | "summary"> | null; state: Pick<RunView, "label" | "tone" | "cause">; why: string | null; unwritable?: boolean }) {
   if (waiting) {
     const question = (waiting.text ?? waiting.summary ?? "").replace(/^Waiting for you:\s*/, "");

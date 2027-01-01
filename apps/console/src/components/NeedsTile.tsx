@@ -18,7 +18,8 @@ const LONG = 280;
 /** What a run of a team waits on a person for, answered where it stands: its question, the call it wants allowed, or its
  *  spend cap. Each answer goes the way the run's own page sends it, and names what it answers: a question by when it was
  *  asked, an approval by its id, so an answer never lands on another one. `onAnswered`: the team is read again, after a
- *  refused one too. `mayAnswer`: the server takes answers here; an archived run takes none. */
+ *  refused one too. `mayAnswer`: the server takes answers here; an archived run takes none.
+ *  `answerNotice` explains how to answer the lead's archived question when a worker is open. */
 export function NeedsAnswer({ v2, run, name, mayAnswer, onAnswered, answerNotice }: { answerNotice?: React.ReactNode; v2: Client; run: Run; name: string; mayAnswer: boolean; onAnswered: () => void }) {
   // A refused answer stays said when the run asks its next question meanwhile, and the form it was typed in is gone.
   const [refused, setRefused] = useState<string | null>(null);

@@ -75,17 +75,30 @@ it.each(["codex-cli", "claude-code-cli"] as const)("keeps %s execution in the or
   expect(html).not.toMatch(/>Stop<|Cancel run/);
 });
 
-it.each([
-  [null, "Archive"],
-  [undefined, "Unarchive"],
-  ["run", "Unarchive"],
-  ["agent", null],
-  ["both", null],
-] as const)("offers the applicable archive action for %s", (source, action) => {
-  const base = runWith({ usd: null, basis: "estimate", charge_state: null, cap_usd: null });
-  const run = { ...base, archived_at: source === null ? null : base.created_at, ...(source && { archived_with: source }) };
-  const host = document.createElement("div");
-  host.innerHTML = renderToStaticMarkup(<RunHeader run={run} agentName="Calc" actions={{ onArchive: () => {} }} />);
-  const buttons = [...host.querySelectorAll("button")].map((b) => b.textContent?.trim()).filter((t) => t === "Archive" || t === "Unarchive");
-  expect(buttons).toEqual(action ? [action] : []);
+describe.each([false, true])("completed run header, embedded %s", (embedded) => {
+  it.each([
+    [null, "Archive"],
+    [undefined, "Unarchive"],
+    ["run", "Unarchive"],
+    ["agent", null],
+    ["both", null],
+  ] as const)("shows the archive status and available action for %s", (source, action) => {
+    const base = runWith({ usd: null, basis: "estimate", charge_state: null, cap_usd: null });
+    const run = { ...base, kind: "workflow" as const, agent_id: "new", archived_at: source === null ? null : base.created_at, ...(source && { archived_with: source }) };
+    const host = document.createElement("div");
+    host.innerHTML = renderToStaticMarkup(<RunHeader run={run} embedded={embedded} agentName="Calc" actions={{ onArchive: () => {} }} />);
+    const buttons = [...host.querySelectorAll("button")].map((b) => b.textContent?.trim()).filter((t) => t === "Archive" || t === "Unarchive");
+    expect(buttons).toEqual(action ? [action] : []);
+    const agent = source === "agent" || source === "both";
+    const links = [...host.querySelectorAll("a")].filter((a) => a.textContent === "Agent archived");
+    expect(links).toHaveLength(agent ? 1 : 0);
+    if (agent) {
+      expect(links[0]!.getAttribute("href")).toBe("#/agents/new/runs");
+      expect(links[0]!.title).toBe("Opens the agent, where it can be unarchived.");
+    }
+    const chips = [...host.querySelectorAll("span")].filter((el) => el.textContent === "Archived");
+    expect(chips).toHaveLength(source === "run" || source === undefined ? 1 : 0);
+    for (const chip of chips) expect(chip.closest("a")).toBeNull();
+    if (source === null) expect(host.textContent).not.toContain("Agent archived");
+  });
 });
