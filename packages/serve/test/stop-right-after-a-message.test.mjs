@@ -853,6 +853,47 @@ const notAskedWith = async (t, from, waiting) => {
   return { on, talk };
 };
 
+/** What each line of a person's stop on the run's record gives back. */
+const givesBack = async (talk) => {
+  const db = await storeOf(talk.server.data);
+  const rows = await db.all("SELECT record FROM pi_entries WHERE run_id = ? AND CAST(record AS TEXT) LIKE '%the turn was stopped%' ORDER BY id", talk.id);
+  await db.close();
+  return rows.map(({ record }) => (typeof record === "string" ? JSON.parse(record) : record).data.givenBack?.length ?? 0);
+};
+
+for (const name of ["Codex", "Claude Code"]) for (const twice of [false, true]) test(`${name}: a message waits behind a turn that a person stops, and ${twice ? "two more runners take the run up, a second message behind it: each" : "another runner takes the run up: the message"} is answered once`, { timeout: 300_000, skip: SUBJECTS[name].skip }, async (t) => {
+  // Codex asks its model again at once with a message that comes: here once the next runner is there.
+  const asks = join(await scratch(t), "asks");
+  const on = onRunners(t, SUBJECTS[name], name === "Codex" ? { ...AS_CODEX, FAKE_CODEX_ASKS: asks } : {});
+  const talk = await talking(t, on.subject, { runner: false });
+  on.quiet = true;
+  await talk.begins("drop 2");
+  const { had } = on;
+  assert.equal((await talk.api("POST", "/messages", { content: "say 3" })).status, 202);
+  await until(async () => on.had > had && (name !== "Codex" || (await onThread(talk)).has("say 3")), "the session has the message");
+  assert.equal((await talk.asked()).at(-1), "drop 2", "the model was not asked with it yet");
+  const posted = await talk.posted();
+  const ends = on.endsAsItCloses();
+  void talk.stop().catch(() => {});
+  await ends;
+  assert.deepEqual(await givesBack(talk), [1], "the stop is on the record");
+  await on.closes();
+  assert.deepEqual(await givesBack(talk), [1], "it gives the message back still");
+  on.quiet = false;
+  const waiting = twice ? ["say 3", "say 4"] : ["say 3"];
+  if (twice) {
+    assert.equal((await talk.api("POST", "/messages", { content: "say 4" })).status, 202);
+    await lostAt(talk, "%the turn was stopped%", { next: true });
+  }
+  await writeFile(asks, "");
+  await on.next();
+  await talk.over(waiting.at(-1));
+  assert.deepEqual([await talk.asked(), await talk.posted()], [["say 1", "drop 2", ...waiting], posted + waiting.length], "one request more for each message, in order");
+  const [answers, messages] = [await talk.texts("final_answer"), await talk.texts("user_message")];
+  for (const words of waiting) assert.deepEqual([answers.filter((text) => text === `On ${words}: done.`).length, messages.filter((text) => text.includes(words)).length], [1, 1], `${words} is answered once, and on the record once`);
+  await settledOnce(talk);
+});
+
 for (const [from, waiting, when] of [["the page", ["say 3"], "right after"], ["the page", ["say 3", "say 4"], "right after"], ["a terminal", ["say 3"], "right after"], ["a terminal", ["say 3", "say 4"], "right after"], ["the page", ["say 3", "say 4"], "once that turn has ended"]]) {
   test(`Codex: ${waiting.length === 1 ? "a message" : "two messages"} in a turn from ${from}, a stop before the model is asked with them, its runner lost ${when}: each has a turn of its own`, { timeout: 300_000, skip: SUBJECTS["Claude Code"].skip }, async (t) => {
     const { on, talk } = await notAskedWith(t, from, waiting);
