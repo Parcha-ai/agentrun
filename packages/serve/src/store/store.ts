@@ -440,6 +440,15 @@ export type RunLabels = Readonly<Record<string, string>>;
  *  workspace, or the fetch group its start named (fetch-group.ts), which counts its account's runs together. */
 export type RunFetchScope = { readonly name: string; readonly by: "workspace" | "group" };
 
+/** One agent's runs in list order, including purged runs. Only the disk fields of the launch cross the store boundary. */
+export interface ImportRun extends Pick<RunRow, "id" | "purgedAt" | "disk"> {
+  readonly scope: RunFetchScope | null;
+  readonly hasLaunch: boolean;
+  readonly archilDisk: unknown;
+  readonly pane: boolean;
+  readonly kept: unknown;
+}
+
 export interface RunRow {
   readonly id: string;
   readonly agentId: string;
@@ -1661,6 +1670,7 @@ export interface Runs {
    *  group: its account's runs on a backend's own agents); null for neither, or undefined when there is no such run. A
    *  runner reads it at each claim. */
   fetchScope(id: string): Promise<RunFetchScope | null | undefined>;
+  importRuns(agentId: string): Promise<ImportRun[]>;
   /** The run's launch row (the runner reads it at its claim; the server for views). StoreLaunchMissing when the run has
    *  none (it was not started with one), never a default. Its census is not read: a reader that needs its text, or whether
    *  there is one, asks launchWithCensus or launchWithCensusDigest. */
@@ -2211,7 +2221,7 @@ export interface Settings {
   /** The key's row goes; a key with no row is left as it is. */
   remove(key: string): Promise<void>;
   /** Settings by key, optionally selecting a namespace and native connector owner before values are read. */
-  all(filter?: { readonly prefix: string; readonly connectorId?: string }): Promise<SettingRow[]>;
+  all(filter?: { readonly prefix: string; readonly connectorId?: string; readonly diskId?: string }): Promise<SettingRow[]>;
   /** A mark for the rows of each group of `watched` keys, and for each MarkedTable whole, in one read of no value: a mark differs once a row of its group was added, replaced or removed (settings-follow.ts). It is
    *  made of the rows' count and times, so two writes of one row in one millisecond read as one. */
   marks<Group extends string>(watched: Readonly<Record<Group, SettingGroup>>): Promise<Record<Group | MarkedTable, string>>;

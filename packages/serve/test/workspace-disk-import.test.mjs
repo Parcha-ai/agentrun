@@ -3325,3 +3325,36 @@ test("an import by id binds a source listing cursor even without a workspace dis
   assert.equal(next.body.done, true);
   assert.deepEqual(await store.settings.all(), before);
 });
+
+test("automatic import reports an unreadable launch even when its disk is readable", async t => {
+  const { send, old, revision, store } = await splitAgent(t);
+  const id = "unreadable-run";
+  const body = { place: { mode: "runner" }, input: { content: "Hi" }, files_from_run: false,
+    archil_disk: { disk_id: SOURCE, kind: "launch", region: REGION } };
+  assert.equal(readLaunchBody(body), undefined);
+  await store.runs.create({ id, agentId: old, revisionId: revision, workspace: W1 }, { body });
+  const claim = await store.claim(id, "runner", { leaseMs: 60_000 });
+  await store.runs.update(claim, { state: "ended", endedAt: Date.now() });
+  const reply = await send({ ...automatic, part: "run", runs: [id] });
+  assert.equal(reply.status, 200, reply.text);
+  const part = reply.body.sources.flatMap(source => source.parts).find(part => part.run_id === id);
+  assert.deepEqual(part.run_reason, { kind: "for_now", reason: "unreadable" });
+  assert.equal(part.same, false);
+  assert.equal(reply.body.written, 0);
+});
+
+test("automatic import reports a missing launch separately from a diskless launch", async t => {
+  const { send, old, revision, store, runOn } = await splitAgent(t);
+  const id = "missing-launch";
+  await store.runs.create({ id, agentId: old, revisionId: revision, workspace: W1 });
+  const claim = await store.claim(id, "runner", { leaseMs: 60_000 });
+  await store.runs.update(claim, { state: "ended", endedAt: Date.now() });
+  const empty = await runOn(undefined, old, revision, W1);
+  const reply = await send({ ...automatic, part: "run", runs: [id, empty] });
+  assert.equal(reply.status, 200, reply.text);
+  const parts = reply.body.sources.flatMap(source => source.parts);
+  assert.deepEqual(parts.find(part => part.run_id === id).run_reason, { kind: "for_now", reason: "unreadable" });
+  assert.equal(parts.find(part => part.run_id === empty).run_reason, undefined);
+  assert.equal(reply.body.left_out.unexportable, 1);
+  assert.equal(reply.body.left_out.fallback_missing, 1);
+});
