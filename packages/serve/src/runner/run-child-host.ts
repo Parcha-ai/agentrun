@@ -872,8 +872,15 @@ async function journalRead(store: Store, args: readonly unknown[], cap?: PageCap
  *  margin of waiting, measured on `now` (monotonic), so a write that outlasts the first gets no second whole margin. Only
  *  the first wait's own time counts against it. The end's reads between the two take none of it, so a write asked after
  *  the first wait (one an amend that ended let go, with the changes queued behind it) still has what that wait left. An end
- *  commit with no ask before it, or one after the first took the end's share (a retried commit), has the whole margin. */
-export function endLedgerWaits(marginMs: number, flush: (boundMs: number) => Promise<boolean>, now: () => number = () => performance.now()) {
+ *  commit with no ask before it, or one after the first took the end's share (a retried commit), has the whole margin.
+ *
+ *  While the runner closes, neither wait goes past the close's releaseBy: `releaseLeftMs` says what is left before it
+ *  as each wait begins (undefined: not closing), and a wait has no more than that, never below 0. */
+export function endLedgerWaits(marginMs: number, flush: (boundMs: number) => Promise<boolean>, now: () => number = () => performance.now(), releaseLeftMs: () => number | undefined = () => undefined) {
+  const bounded = (ms: number): Promise<boolean> => {
+    const left = releaseLeftMs();
+    return flush(left === undefined ? ms : Math.min(ms, Math.max(0, left)));
+  };
   /** When the ask's wait began, and how long it took once it is over. */
   let asked: { from: number; took?: number } | undefined;
   return {
@@ -881,7 +888,7 @@ export function endLedgerWaits(marginMs: number, flush: (boundMs: number) => Pro
       const at: { from: number; took?: number } = { from: now() };
       asked = at;
       try {
-        return await flush(marginMs);
+        return await bounded(marginMs);
       } finally {
         at.took = now() - at.from;
       }
@@ -891,7 +898,7 @@ export function endLedgerWaits(marginMs: number, flush: (boundMs: number) => Pro
       asked = undefined;
       // An ask still waiting (its answer late on the process's side) has spent what has passed since it began.
       const spent = at === undefined ? 0 : at.took ?? now() - at.from;
-      return flush(Math.max(0, marginMs - spent));
+      return bounded(Math.max(0, marginMs - spent));
     },
   };
 }
@@ -3008,8 +3015,12 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
         const heldSide = isolatedHeldFor({ ...deps, env: claimEnv, resultCheck, claimedPlane: capped.plane }, { claim, run: runRow, launch, revision, claimed: gatewayKey ? withGatewayKey(claimed, gatewayKey) : claimed, signal: loopDeps.signal, ...(loopDeps.claimGone ? { claimGone: loopDeps.claimGone } : {}), stopped: AbortSignal.any([loopDeps.signal, personStop.signal]), mailStop, login, ...(onepasswordRead ? { onepassword: onepasswordRead } : {}), ...(loopDeps.incarnation ? { incarnation: loopDeps.incarnation } : {}), ...(loopDeps.handBack ? { handBack: loopDeps.handBack } : {}), ...(loopDeps.passOn ? { passOn: loopDeps.passOn } : {}), ...(loopDeps.waitForComputer ? { waitForComputer: loopDeps.waitForComputer } : {}), onPauseWait: (waiting) => { waitsForPause = waiting; loopDeps.heldForClients?.(handable()); }, onComputerSilent: (since) => { liveSaid.silent(since); loopDeps.live?.(liveSaid.read); }, ...(viewer ? { viewer: viewer.at } : {}), ...(front ? { front: front.at } : {}), ...(isolation.kind === "uid" && slot !== undefined ? { slotUid: slotId(slot) } : {}), archil: archilBegun, ...claimFlushBounds(loopDeps) }, cut, log, bigs);
         // A run's end asks for this claim's ledger writes before it reads its late stop (LoopDeps.ledgerSettled), and its
         // end commit asks again (journalTarget): the two waits share one release margin (endLedgerWaits), so a write that
-        // outlasted the first gets no second whole margin, and the end's reads between them take none of it.
-        const endWaits = endLedgerWaits(loopDeps.releaseMarginMs ?? RELEASE_MARGIN_MS, (boundMs) => heldSide.ledger.flush(boundMs));
+        // outlasted the first gets no second whole margin, and the end's reads between them take none of it. In a close both
+        // end at releaseBy, which is kept on the runner's monotonic clock and read onto the wall clock as it reads now.
+        const endWaits = endLedgerWaits(loopDeps.releaseMarginMs ?? RELEASE_MARGIN_MS, (boundMs) => heldSide.ledger.flush(boundMs), undefined, () => {
+          const by = loopDeps.releaseBy?.();
+          return by === undefined ? undefined : by - Date.now();
+        });
         // The run's trace: its process posts each call of it (tracer.ts postedTracing), and this runner's tracing makes the
         // spans and exports them in the background. No exporter, flush or OTLP setting is ever the process's, so neither
         // its exit nor this claim's release waits on a collector. Made inside the claim's cleanup, so nothing it waits on
