@@ -68,6 +68,7 @@ const unrecorded = (r: { requests: number; tokens_unknown_requests: number }) =>
 /** A harness's or model's tokens: compact, or not recorded when none of its requests' were. */
 const tokensOf = (r: { requests: number; tokens: number; tokens_unknown_requests: number }) => (unrecorded(r) ? "tokens not recorded" : compact(r.tokens));
 const hours = (ms: number) => `${(ms / 3_600_000).toFixed(1)} h`;
+const plural = (n: number, one: string, many: string) => `${n.toLocaleString("en-US")} ${n === 1 ? one : many}`;
 const monthOf = (day: string) => Number(day.slice(5, 7)) - 1;
 const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
 
@@ -143,7 +144,7 @@ export function WrappedPage({ v2, year, go, cards = wrappedCards }: { v2: Client
           const runs = data.imported.find((i) => i.source === source)?.runs ?? 0;
           return (
             <li key={source} className="flex flex-wrap items-baseline justify-between gap-2 font-mono text-body">
-              <span>{source}: {read ? `${read.sessions.toLocaleString("en-US")} sessions read` : "no session files read in this year"}</span>
+              <span>{source}: {read ? `${plural(read.sessions, "session", "sessions")} read` : "no session files read in this year"}</span>
               {runs > 0
                 ? <a className="underline underline-offset-2 hover:text-foreground" href={`#/runs?source=${encodeURIComponent(source)}`}>{runs.toLocaleString("en-US")} imported as runs</a>
                 : <span className="text-muted-foreground">none imported as runs yet</span>}
@@ -185,32 +186,32 @@ export function WrappedPage({ v2, year, go, cards = wrappedCards }: { v2: Client
                 {silent.length > 0 && <p className="mt-1 font-sans text-body text-muted-foreground">{silent.join(" and ")} {silent.length === 1 ? "doesn't" : "don't"} record tokens, so {silent.length === 1 ? "its" : "their"} requests count here without them.</p>}
                 {none.length > 0 && <p className="mt-1 font-sans text-body text-muted-foreground">No tokens were recorded for {none.join(" and ")} requests this year, so they count here without them.</p>}
                 <p className="mt-1 font-mono text-body text-muted-foreground">
-                  {data.sessions.toLocaleString("en-US")} sessions · {data.turns.toLocaleString("en-US")} prompts · {data.requests.toLocaleString("en-US")} model requests · {data.unpriced_requests >= data.requests && data.requests > 0 ? "no known price" : dollars(data.cost_usd)}
-                  {data.unpriced_requests > 0 && data.unpriced_requests < data.requests ? ` + ${data.unpriced_requests.toLocaleString("en-US")} requests with no known price` : ""}
+                  {plural(data.sessions, "session", "sessions")} · {plural(data.turns, "prompt", "prompts")} · {plural(data.requests, "model request", "model requests")} · {data.unpriced_requests >= data.requests && data.requests > 0 ? "no known price" : dollars(data.cost_usd)}
+                  {data.unpriced_requests > 0 && data.unpriced_requests < data.requests ? ` + ${plural(data.unpriced_requests, "request", "requests")} with no known price` : ""}
                 </p>
                 {!noTokens && (
                   <>
                     <p className="mt-1 font-mono text-body text-muted-foreground">
                       {compact(data.tokens.input)} in · {compact(data.tokens.output)} out · {compact(data.tokens.cache_read)} cache read · {compact(data.tokens.cache_write)} cache write
-                      {data.tokens_unknown_requests > 0 ? ` + ${data.tokens_unknown_requests.toLocaleString("en-US")} requests with no recorded tokens` : ""}
+                      {data.tokens_unknown_requests > 0 ? ` + ${plural(data.tokens_unknown_requests, "request", "requests")} with no recorded tokens` : ""}
                     </p>
                     <div className="mt-4"><Bars values={months} labels={MONTHS} label="Tokens by month" /></div>
                     <div className="mt-1 flex gap-1 font-mono text-micro text-muted-foreground">{MONTHS.map((m) => <span key={m} className="flex-1 text-center">{m}</span>)}</div>
                   </>
                 )}
-                {busiest && <p className="mt-3 font-mono text-body text-muted-foreground">Busiest day: {busiest.day}, {noTokens ? `${busiest.requests.toLocaleString("en-US")} requests` : `${compact(busiest.tokens)} tokens`} across {data.days.length} days at work.</p>}
+                {busiest && <p className="mt-3 font-mono text-body text-muted-foreground">Busiest day: {busiest.day}, {noTokens ? plural(busiest.requests, "request", "requests") : `${compact(busiest.tokens)} tokens`} across {data.days.length} {data.days.length === 1 ? "day" : "days"} at work.</p>}
               </section>
               <section className={card} aria-labelledby="w-who">
                 <h2 id="w-who" className={heading}>Harnesses and models</h2>
                 <div className="mt-3 grid gap-6 md:grid-cols-2">
                   <ul className="grid content-start gap-3" aria-label="Harnesses">
                     {data.harnesses.map((h) => (
-                      <Share key={h.harness} name={harnessLabel(h.harness)} figure={`${tokensOf(h)} · ${h.sessions} sessions`} part={h.tokens} of={harnessTokens}>
+                      <Share key={h.harness} name={harnessLabel(h.harness)} figure={`${tokensOf(h)} · ${h.sessions} ${h.sessions === 1 ? "session" : "sessions"}`} part={h.tokens} of={harnessTokens}>
                         <p className="col-span-2 flex flex-wrap gap-x-3 font-mono text-small text-muted-foreground">
                           {h.sources.map((source) => {
                             const runs = data.imported.find((i) => i.source === source)?.runs ?? 0;
                             return runs > 0
-                              ? <a key={source} className="underline underline-offset-2 hover:text-foreground" href={`#/runs?source=${encodeURIComponent(source)}`}>{source}: {runs.toLocaleString("en-US")} runs</a>
+                              ? <a key={source} className="underline underline-offset-2 hover:text-foreground" href={`#/runs?source=${encodeURIComponent(source)}`}>{source}: {plural(runs, "run", "runs")}</a>
                               : <span key={source}>{source}: not imported yet · <span className="text-foreground">agentrun-serve import</span></span>;
                           })}
                         </p>
@@ -227,7 +228,7 @@ export function WrappedPage({ v2, year, go, cards = wrappedCards }: { v2: Client
                 <p className="mt-2 font-mono text-body text-muted-foreground">
                   {untimed(data)
                     ? "Time at work not recorded: these sessions keep no time for each request."
-                    : `${hours(data.active_ms)} at work${data.time_unknown_requests > 0 ? `, + ${data.time_unknown_requests.toLocaleString("en-US")} requests with no recorded time` : ""}, in this machine's time zone.`}
+                    : `${hours(data.active_ms)} at work${data.time_unknown_requests > 0 ? `, + ${plural(data.time_unknown_requests, "request", "requests")} with no recorded time` : ""}, in this machine's time zone.`}
                 </p>
                 <div className="mt-3 grid gap-6 md:grid-cols-2">
                   <div>
