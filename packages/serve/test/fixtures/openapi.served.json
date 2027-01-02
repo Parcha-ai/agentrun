@@ -504,6 +504,7 @@
         "RunSummary.sdk",
         "RunSummary.cli_learning",
         "RunSummary.native",
+        "RunSummary.pane",
         "RunSummary.factory",
         "RunSummary.console_url",
         "RunSummary.revision",
@@ -79678,6 +79679,11 @@
               "model_requests"
             ],
             "x-agentrun-serve": "native/1"
+          },
+          "pane": {
+            "type": "string",
+            "description": "EXPERIMENTAL: the CLI named at pane start. Saved runs keep the original name even when that CLI is no longer supported. For a live Codex pane, attach with `agentrun codex --run <run id>`. POST /runs/{run_id}/messages refuses pane messages (409 not_continuable). Absent on every other run.",
+            "x-agentrun-serve": "pane/4"
           },
           "factory": {
             "type": "object",

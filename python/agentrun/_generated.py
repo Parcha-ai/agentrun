@@ -4504,6 +4504,7 @@ class RunSummary(_RunSummaryRequired, total=False):
     sdk: RunSummarySdk | RunSummarySdk2
     cli_learning: RunSummaryCliLearning
     native: RunSummaryNative
+    pane: str
     factory: RunSummaryFactory
     console_url: str
     labels: dict[str, str]
