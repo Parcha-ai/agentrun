@@ -786,3 +786,16 @@ test("the operator ceiling is unjudged in warn and shadow and non-retryable in g
     if (lines.length) assert.match(lines[0], /unjudged/);
   }
 });
+
+test("host failure status follows window order even when the last window answers first", async t => {
+  const logs = recording(t);
+  const env = await claimed("gate", async q => {
+    if (q.result_text.startsWith("A")) return allow;
+    if (q.result_text.startsWith("B")) await tick();
+    return { verdict: "unjudged", status: q.result_text.startsWith("B") ? 503 : 502 };
+  });
+  await browserPage(env, { text: "A".repeat(16000) + "B".repeat(16000) + "C" });
+  assert.equal(logs().length, 1);
+  assert.match(logs()[0], / host_status=503\b/);
+  assert.match(logs()[0], / host_tries=1\b/);
+});

@@ -398,3 +398,70 @@ test("the line ends with the call it answers, and an id of another shape is left
   for (const callId of ["call_a/step-1", "call_a|fc_a", "call_a|fc_a/s1"]) assert.ok((await lineOf({ ...ask, callId }, { check: allow })).line.trimEnd().endsWith(` call=${callId}`), callId);
   for (const callId of ["a b", "x".repeat(201), 'a" b=c']) assert.doesNotMatch((await lineOf({ ...ask, callId }, { check: allow })).line, / call=/);
 });
+
+test("a failed page check withholds the result and reports only its status and attempts", async () => {
+  const { DecisionProviderError } = await import("@parcha/agentrun-dsl");
+  const guard = async () => { throw new DecisionProviderError("unavailable", "https://private.example/PLANTED", { status: 529, attempts: 2 }); };
+  const { result, line } = await lineOf(ask, { check: allow, decider: { guard } });
+  assert.equal(result.text, unavailable);
+  assert.equal(result.retryable, true);
+  assert.match(line, / no_answer_from=page\b/);
+  assert.match(line, / page_status=529\b/);
+  assert.match(line, / page_tries=2\b/);
+  assert.doesNotMatch(line, /private|PLANTED|RESULT-A|host_status|host_tries/);
+});
+
+test("both failed checks keep separate numbers in shadow without changing delivery", async () => {
+  const logged = Promise.withResolvers();
+  const check = async () => ({ verdict: "unjudged", status: 503 });
+  const guard = async () => { throw Object.assign(new Error("PLANTED"), { status: 529, attempts: 2 }); };
+  const result = await guardResult(ask, { mode: "shadow", check, decider: { guard }, log: logged.resolve });
+  assert.equal(result.text, ask.text);
+  const line = await logged.promise;
+  for (const field of ["no_answer=error", "no_answer_from=both", "host_status=503", "host_tries=1", "page_status=529", "page_tries=2"]) {
+    assert.ok(line.trim().split(" ").includes(field), field);
+  }
+  assert.doesNotMatch(line, /PLANTED|RESULT-A/);
+});
+
+test("only integer status and attempt counts in range reach the line", async () => {
+  for (const status of [0, 99, 600, 1000, 503.5, "503", "PLANTED", NaN]) {
+    const check = async () => ({ verdict: "unjudged", status });
+    const guard = async () => { throw { status, attempts: status === 0 ? -1 : status === 99 ? 100 : status }; };
+    const { line } = await lineOf(ask, { check, decider: { guard } });
+    assert.doesNotMatch(line, /host_status|page_status|page_tries|PLANTED/);
+  }
+  for (const [status, attempts] of [[100, 0], [599, 99]]) {
+    const guard = async () => { throw { status, attempts }; };
+    const { line } = await lineOf(ask, { decider: { guard } });
+    assert.ok(line.includes(`page_status=${status}`) && line.includes(`page_tries=${attempts}`));
+  }
+});
+
+test("a timeout or a failed connection has no HTTP status", async () => {
+  const stop = new AbortController();
+  const timeout = await lineOf(ask, { signal: stop.signal, check: never }, () => stop.abort(new DOMException("late", "TimeoutError")));
+  const failed = await lineOf(ask, { check: async () => { throw new Error("connection failed"); } });
+  for (const [{ line }, word] of [[timeout, "timeout"], [failed, "error"]]) {
+    assert.ok(line.includes(`no_answer=${word}`));
+    assert.match(line, / no_answer_from=host\b/);
+    assert.match(line, / host_tries=1\b/);
+    assert.doesNotMatch(line, /_status|connection/);
+  }
+});
+
+test("answered checks have exactly the original fields", async () => {
+  for (const [verdict, injection, action, reason] of [["allow", 0, "deliver", "allow"], ["refuse", 0, "withhold", "refuse"], ["allow", 1, "withhold", "refuse"]]) {
+    const { fields } = await lineOf(ask, { check: async () => ({ verdict, status: 200 }), decider: score(injection) });
+    const { "agentrun.latency_ms": latency, ...rest } = fields;
+    assert.ok(latency >= 0);
+    assert.deepEqual(rest, {
+      "agentrun.mode": "gate", "agentrun.surface": "agentrun_mcp", "agentrun.run_id": ask.runId,
+      "agentrun.server": ask.server, "agentrun.tool": ask.tool, "agentrun.route": "host+direct",
+      "agentrun.chars": "8", "agentrun.sent_chars": "8", "agentrun.judged_chars": "8",
+      "agentrun.injection": String(injection), "agentrun.disclosure": "unjudged",
+      ...(injection && { "agentrun.marked_by": "injection" }),
+      "agentrun.harm": verdict, "agentrun.action": action, "agentrun.reason_class": reason,
+    });
+  }
+});

@@ -66,7 +66,7 @@ export const DECIDE_MS = 30_000;
 export type StepOptions = { task?: string | undefined; signal?: AbortSignal | undefined; ms?: number | undefined; pay?: DecisionPay | undefined };
 
 export type Sifted<A> = { answer: A; classifier: DecisionRecord };
-type Failure = { code: string; message: string; cost: Cost; retryable?: true };
+type Failure = { code: string; message: string; status?: number; attempts?: number; cost: Cost; retryable?: true };
 
 /** The line a request answered at `cost` (its provider's figure, reported or estimated) is charged on under `fee`: that
  *  cost, never above the hold, the line saying which; `fee`'s own line (the hold) when it gave none. */
@@ -148,7 +148,12 @@ export async function bounded<T>(ask: (ctx: { signal: AbortSignal; deadlineMs: n
     const message = String(thrown instanceof Error ? thrown.message : thrown).slice(0, 500);
     const cost = code === "aborted" || code === "timeout" ? { usd: null, basis: "unknown" as const } : costOf(thrown);
     const retryable = code === "operator_jev_ceiling" && (thrown as { retryable?: unknown })?.retryable === true;
-    return { got: { code, message, cost, ...(retryable && { retryable: true as const }) }, requests };
+    const { status, attempts } = (thrown ?? {}) as { status?: unknown; attempts?: unknown };
+    return { got: {
+      code, message, cost, ...(retryable && { retryable: true as const }),
+      ...(typeof status === "number" && Number.isInteger(status) && status >= 100 && status <= 599 && { status }),
+      ...(typeof attempts === "number" && Number.isInteger(attempts) && attempts >= 0 && attempts <= 99 && { attempts }),
+    }, requests };
   } finally {
     signal.removeEventListener("abort", onAbort);
   }
