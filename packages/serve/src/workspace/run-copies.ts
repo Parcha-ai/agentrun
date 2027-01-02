@@ -13,11 +13,15 @@ import { ApiError } from "../errors.js";
 /** Where a copy is: `region` of disk `diskId`, the folder of agent `agentId`. */
 export type RunCopyPlace = { readonly diskId: string; readonly region: string; readonly agentId: string };
 /** `until`: when no page can write there any more (0: none is under way). `page`: the last page's own id. */
-type RunCopy = RunCopyPlace & { readonly until: number; readonly page: string };
+export type RunCopy = RunCopyPlace & { readonly until: number; readonly page: string };
 
 /** How long after a page's deadline its row still counts it as writing: what two machines' clocks may differ by. */
 export const CLOCKS_MS = 10_000;
-const prefixOf = (runId: string): string => `run_folder_copy:${runId}:`;
+export const COPY_PREFIX = "run_folder_copy:";
+export const runCopyPrefix = (runId: string): string => COPY_PREFIX + runId + ":";
+
+export const runCopyKey = (runId: string, { diskId, region, agentId }: RunCopyPlace): string =>
+  runCopyPrefix(runId) + createHash("sha256").update(JSON.stringify([diskId, region, agentId])).digest("hex").slice(0, 32);
 
 /** A page's row for its run. */
 export interface CopyPage {
@@ -30,7 +34,7 @@ export interface CopyPage {
 /** Says that a page writes run `runId`'s folder at `place` until `deadline`. Undefined: another page changed the row
  *  meanwhile, and nothing was written. */
 export async function openCopyPage(settings: Settings, runId: string, { diskId, region, agentId }: RunCopyPlace, deadline: number): Promise<CopyPage | undefined> {
-  const key = prefixOf(runId) + createHash("sha256").update(JSON.stringify([diskId, region, agentId])).digest("hex").slice(0, 32);
+  const key = runCopyKey(runId, { diskId, region, agentId });
   const was = await settings.get(key) as RunCopy | undefined;
   const row: RunCopy = { diskId, region, agentId, until: Math.max(deadline + CLOCKS_MS, was?.until ?? 0), page: randomUUID() };
   if (!await settings.replaceManyIf([{ key, was, value: row }])) return undefined;
@@ -48,7 +52,7 @@ const copiesNotSaid = (runId: string): ApiError =>
 
 /** Refuses the delete of the runs `runIds` while one of them has a copy. */
 export async function refuseCopied(settings: Pick<Settings, "all">, runIds: readonly string[]): Promise<void> {
-  for (const runId of runIds) if ((await settings.all({ prefix: prefixOf(runId) })).length) throw copiesNotSaid(runId);
+  for (const runId of runIds) if ((await settings.all({ prefix: runCopyPrefix(runId) })).length) throw copiesNotSaid(runId);
 }
 
 /** Mark the folder before reading its copies for deletion. Refused while a page may still write one. */
@@ -58,7 +62,7 @@ export async function runCopies(settings: Settings, runId: string, copiesToo = t
   const marked = await settings.replaceManyIf([{ key, was: undefined, value: true }]);
   try {
     if (!copiesToo) await refuseCopied(settings, [runId]);
-    const rows = (await settings.all({ prefix: prefixOf(runId) })).map(({ key, value }) => ({ key, place: value as RunCopy }));
+    const rows = (await settings.all({ prefix: runCopyPrefix(runId) })).map(({ key, value }) => ({ key, place: value as RunCopy }));
     if (rows.some(({ place }) => place.until > Date.now())) throw new ApiError("unavailable", `The run ${runId}'s folder is being copied to another disk`);
     // A delete that owned the preparation mark can withdraw it while we check copies.
     // A gap admits new imports and writers, so a fresh DELETE must check again.

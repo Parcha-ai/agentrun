@@ -18,11 +18,11 @@ type Records = { source?: boolean; target?: boolean };
 
 export function importCommand(input: object, records: Records = {}): string {
   const encoded = deflateSync(JSON.stringify(input)).toString("base64");
-  return `env -i PATH=/usr/local/bin:/usr/bin:/bin python3 -I -c ${quote(program(records))} ${ARCHIL_TOOL_UID} ${encoded} 2>/dev/null`;
+  return `env -i PATH=/usr/local/bin:/usr/bin:/bin python3 -I -c ${quote(program(records, "compare" in input && input.compare === true))} ${ARCHIL_TOOL_UID} ${encoded} 2>/dev/null`;
 }
 
 // Select roots here so every layout uses the same validation, fingerprints, rename and read-back.
-function program({ source, target }: Records) {
+function program({ source, target }: Records, compare: boolean) {
   const src = source === undefined ? "src" : "record_src";
   const read = source === undefined ? "src" : "(record_src if path == sync else src)";
   const write = target === undefined ? "dst" : "(record_dst if path == sync else dst)";
@@ -181,7 +181,9 @@ def walk(root, path, source_side):
         if parts > after:
             yield path, "invalid"
         return
-    if source_side and (path in logins or path == "${importNames.privateFolder}"):
+${compare ? `    if not source_side and (path in logins or path == "${importNames.privateFolder}"):
+        return
+` : ""}    if source_side and (path in logins or path == "${importNames.privateFolder}"):
         if parts > after:
             yield path, "sign_in" if path in logins else ".model-logins"
         return
@@ -221,7 +223,10 @@ def inventory():
             a = next(source, None)
 
     # The sidecar is last, outside the tree. A continuation always names a path in the tree.
-    if ${source === undefined ? "" : "record_src and "}parents(${src}, sync):
+${compare ? `    other = ${target === undefined ? "dst" : "record_dst"}
+    if other and parents(other, sync) and info(other + "/" + sync) and not (${src} and parents(${src}, sync) and info(${src} + "/" + sync)):
+        yield sync, "invalid", False
+` : ""}    if ${source === undefined ? "" : "record_src and "}parents(${src}, sync):
         try:
             s = info(${src} + "/" + sync)
             if s:
@@ -462,14 +467,16 @@ def refuse(path, timed_out=False):
 
 # An installed file counts as written once it is read back. The caller keeps both identities of the others.
 def copy(path, s):
-    global not_read
+${compare ? `    # Compare every available file, even when the destination has no entry.
+    old = target(path)
+` : `    global not_read
     if preview:
         old = target(path)
         if old is None and path != sync and small_file(s):
             different[path] = True
             not_read += 1
             return
-    full = ${read} + "/" + path
+`}    full = ${read} + "/" + path
     body = sync_body(s, True) if path == sync else None
     wanted = fingerprint(full, s, True, body)
     if not preview:
@@ -478,7 +485,13 @@ def copy(path, s):
         overlap["count"] += 1
         overlap["same"] &= old == wanted
     if preview:
-        if old and old != wanted:
+${compare ? `        # A server-file move installs the sync record with mode 0600.
+        if path == sync and old and old[0] == "file":
+            old[1] = wanted[1]
+        if old != wanted or (path == part and wanted[0] != "folder"):
+            different[path] = True
+        return
+` : ""}        if old and old != wanted:
             # Replan from the original cursor. Only the server knows which
             # differences belong to this move.
             raise Replan()
@@ -533,7 +546,9 @@ for path, s, both in inventory():
             left[s] += 1
         if both:
             extra += 1
-        continue
+${compare ? `            if s is None:
+                target(path)
+` : ""}        continue
     k = kind(s)
     if apply and path in args["failed"]:
         refuse(path, args["failed"][path] == "timeout")
@@ -554,8 +569,9 @@ for path, s, both in inventory():
             if previous != cursor:
                 last, more, overlap = previous, True, before
                 break
-            refuse(path, True)
-        except (OSError, subprocess.CalledProcessError, ValueError, RecursionError):
+${compare ? `            # No complete comparison on this page. Report an unreadable command result.
+            raise
+` : "            refuse(path, True)\n"}        except (OSError, subprocess.CalledProcessError, ValueError, RecursionError):
             refuse(path)
         finally:
             signal.setitimer(signal.ITIMER_REAL, 0)

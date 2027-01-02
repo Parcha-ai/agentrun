@@ -242,6 +242,7 @@ const TABLE = {
   getWorkspaceDisk: { method: "GET", path: "/v2/workspace/disk", served: true },
   ensureWorkspaceDisk: { apart: "workspace-disk.test.mjs" },
   deleteWorkspaceDisk: { apart: "workspace-disk.test.mjs" },
+  switchWorkspaceDiskRuns: { apart: "run-switch.test.mjs" },
   importWorkspaceDiskFolder: { apart: "workspace-disk-import.test.mjs" },
   ...Object.fromEntries(["listWorkspaceDiskFiles", "readWorkspaceDiskFile", "writeWorkspaceDiskFile", "deleteWorkspaceDiskFile"].map((name) => [name, { apart: "workspace-disk-files.test.mjs" }])),
   // A host's sealed model logins, each on its own workspace's disk alone.

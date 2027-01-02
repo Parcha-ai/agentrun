@@ -10774,6 +10774,22 @@ export interface operations {
     body: never;
     answer: never;
   };
+  switchWorkspaceDiskRuns: {
+    body: {
+      agent_id: string;
+      run_ids: string[];
+      since?: string;
+      back?: true;
+      dry?: true;
+    };
+    answer: {
+      runs: {
+        run_id: string;
+        status: "switched" | "would_switch" | "already" | "busy" | "working" | "queued" | "saving" | "command_waiting" | "computer_open" | "terminal_open" | "files_unsaved" | "packed" | "deleting" | "no_launch" | "own_disk_named" | "importing" | "no_copy" | "copied_to_another_agent" | "difference" | "home_differs" | "worked_since" | "not_found" | "unsupported" | "unreadable";
+        left_out: Record<string, number>;
+      }[];
+    };
+  };
   takeOverRunComputer: {
     body: Record<string, never>;
     answer: {

@@ -200,14 +200,15 @@ export function workspaceRoutes({
     return void res.end();
   }
 
-  async function importFolder(req: IncomingMessage, res: ServerResponse) {
+  async function importFolder(req: IncomingMessage, res: ServerResponse, operation: "importWorkspaceDiskFolder" | "switchWorkspaceDiskRuns") {
     // An agent's folder from another disk onto the workspace's own (archil-routes.ts importAgentFolder): the server's
     // own token in a workspace alone, since the disk read from is named by the request. A key made in the console, a
     // session, or a request for a person or in no workspace is refused before the body is read.
     const workspace = workspaceNow();
     if (!byHost(req) || workspace === undefined) throw new ApiError("forbidden", IMPORT_SCOPED_ONLY);
     const body = await bodyOf(req);
-    return send(res, 200, await archil.importAgentFolder(workspace, body), { "cache-control": "no-store" });
+    const act = operation === "switchWorkspaceDiskRuns" ? archil.switchRuns : archil.importAgentFolder;
+    return send(res, 200, await act(workspace, body), { "cache-control": "no-store" });
   }
 
   return { agentDisk, settings, workspaceDisk, listFilesOnDisk, readFile, writeFile, deleteFile, importFolder };

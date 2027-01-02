@@ -120,6 +120,7 @@
         "PUT /workspace/disk/model-logins/{connection_id}",
         "DELETE /workspace/disk/model-logins/{connection_id}",
         "POST /workspace/disk/import",
+        "POST /workspace/disk/runs/switch",
         "GET /agents/{agent_id}/archil",
         "DELETE /agents/{agent_id}/archil",
         "GET /settings/prices",
@@ -22283,6 +22284,154 @@
                 }
               }
             }
+          },
+          "429": {
+            "$ref": "#/components/responses/RateLimited"
+          },
+          "500": {
+            "$ref": "#/components/responses/Internal"
+          },
+          "503": {
+            "$ref": "#/components/responses/Unavailable"
+          }
+        },
+        "x-agentrun-audience": "operator"
+      }
+    },
+    "/workspace/disk/runs/switch": {
+      "post": {
+        "x-agentrun-serve": "archil/1",
+        "operationId": "switchWorkspaceDiskRuns",
+        "tags": [
+          "agents"
+        ],
+        "summary": "EXPERIMENTAL: continue runs at rest on their workspace's disk",
+        "description": "Only the server token in a workspace without a caller header can switch runs. The next claim uses the imported folder of the same agent. Each run is checked separately. No files change. Supply the import start time to allow a newer workspace home when the old disk has stayed idle. Otherwise both shared folders must match. Use back before the next claim to restore the previous disk. Use dry to check either direction without writing.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "agent_id",
+                  "run_ids"
+                ],
+                "properties": {
+                  "agent_id": {
+                    "type": "string",
+                    "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$"
+                  },
+                  "run_ids": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": 50,
+                    "items": {
+                      "type": "string",
+                      "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$"
+                    }
+                  },
+                  "since": {
+                    "type": "string",
+                    "format": "date-time"
+                  },
+                  "back": {
+                    "const": true
+                  },
+                  "dry": {
+                    "const": true
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "One result per run in request order, with the import's omission counts.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "runs"
+                  ],
+                  "properties": {
+                    "runs": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": [
+                          "run_id",
+                          "status",
+                          "left_out"
+                        ],
+                        "properties": {
+                          "run_id": {
+                            "type": "string"
+                          },
+                          "status": {
+                            "enum": [
+                              "switched",
+                              "would_switch",
+                              "already",
+                              "busy",
+                              "working",
+                              "queued",
+                              "saving",
+                              "command_waiting",
+                              "computer_open",
+                              "terminal_open",
+                              "files_unsaved",
+                              "packed",
+                              "deleting",
+                              "no_launch",
+                              "own_disk_named",
+                              "importing",
+                              "no_copy",
+                              "copied_to_another_agent",
+                              "difference",
+                              "home_differs",
+                              "worked_since",
+                              "not_found",
+                              "unsupported",
+                              "unreadable"
+                            ]
+                          },
+                          "left_out": {
+                            "type": "object",
+                            "additionalProperties": {
+                              "type": "integer"
+                            }
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthenticated"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "412": {
+            "$ref": "#/components/responses/PreconditionFailed"
+          },
+          "422": {
+            "$ref": "#/components/responses/Unprocessable"
           },
           "429": {
             "$ref": "#/components/responses/RateLimited"

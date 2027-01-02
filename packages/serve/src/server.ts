@@ -5439,8 +5439,9 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
       case "deleteWorkspaceDiskFile": {
         return await workspaceDisks.deleteFile(res, first!);
       }
+      case "switchWorkspaceDiskRuns":
       case "importWorkspaceDiskFolder": {
-        return await workspaceDisks.importFolder(req, res);
+        return await workspaceDisks.importFolder(req, res, found.name);
       }
       case "readSealedModelLogin":
       case "writeSealedModelLogin":

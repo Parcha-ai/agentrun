@@ -1604,7 +1604,23 @@ export interface Triggers {
   pruneConversations(triggerId: string, options: { keptMs: number; kept: number; now?: number }): Promise<number>;
 }
 
+export type DiskSwitch = {
+  agentId: string; runId: string; workspace: string; defaultRegion: string; placement?: boolean;
+  since?: number; back?: boolean; dry?: boolean;
+};
+export type DiskComparison = {
+  status: "ready"; source: string; target: string; region: string; started: number;
+  epoch: number; guard: string; peers: string; compareHome: boolean;
+};
+export const SWITCH_STATUSES = ["switched", "would_switch", "already", "busy", "working", "queued", "saving",
+  "command_waiting", "computer_open", "terminal_open", "files_unsaved", "packed", "deleting", "no_launch",
+  "own_disk_named", "importing", "no_copy", "copied_to_another_agent", "difference", "home_differs",
+  "worked_since", "not_found", "unsupported", "unreadable"] as const;
+export type SwitchStatus = typeof SWITCH_STATUSES[number];
+
 export interface Runs {
+  /** First read, then commit against that observation after comparing the folders outside the store. */
+  switchRunDisk(request: DiskSwitch, expected?: DiskComparison): Promise<DiskComparison | { status: SwitchStatus }>;
   /** A server-only step on an Archil disk, fenced by its holder and the database clock. */
   diskStep(disk: string, holder: string, step: import("./server-files.js").DiskStep, budget?: number): Promise<import("./server-files.js").DiskState>;
   /** Check every disk of an import together. A writing page holds them until released or its deadline plus clock skew. */
