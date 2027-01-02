@@ -123,6 +123,10 @@ export interface SessionMachine {
    *  `exec` the answer carries as it passes, both before Codex has them. The harness tells the model's words of one answer
    *  from the next by it. */
   onAnswer?(listener: (exec?: string) => void): void;
+  /** `true`: the model proxy's latest answer broke off before its end event having made no call, told before Codex knows,
+   *  and its request is to be sent again. `false`: Codex's next request is another one, which goes on from that answer's
+   *  words (Announce.askedAgain). */
+  onAskedAgain?(listener: (again: boolean) => void): void;
   /** Told as the model proxy reads a message with words in an answer, before Codex has it: the id Codex's own message item
    *  carries too. */
   onWords?(listener: (id: string) => void): void;

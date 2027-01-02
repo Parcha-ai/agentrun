@@ -334,6 +334,110 @@ test('a request asking for more output than the session allows is clamped to it;
   assert.deepEqual(forwarded.map((f) => f.body.max_output_tokens), [32_000, 32_000, 100]);
 });
 
+// Codex keeps each item of an answer as it completes, so the request it sends again after a stream broke off ends on that
+// answer's own items, which the session's proxy drops. It tells one from the next by what the thread asked before.
+const person = { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'Go on.' }] };
+const developer = { type: 'message', role: 'developer', content: [{ type: 'input_text', text: 'Context.' }] };
+const cutReasoning = { type: 'reasoning', summary: [], encrypted_content: 'enc-cut' };
+const cutMessage = { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'Half an ans' }] };
+const search = { type: 'web_search_call', id: 'ws_cut', status: 'completed', action: { type: 'search', query: 'q' } };
+const lookupTool = [{ type: 'function', name: 'lookup', parameters: { type: 'object', properties: {} } }];
+const asked = (input) => ({ ...RECORDED_REQUEST, tools: lookupTool, input });
+const head = [...RECORDED_REQUEST.input, person];
+const childHeaders = { 'content-type': 'application/json', authorization: `Bearer ${KEY}`, accept: 'text/event-stream', 'thread-id': 'child-tid', 'x-codex-parent-thread-id': 'tid' };
+
+/** A proxy that watches its answers, as a session's does. `ask(input, broke)`: one request, whose answer ends whole, or
+ *  with `broke` breaks off after its message, with no end event. Resolves to the input the provider got. */
+async function watching({ hooks, headers } = {}) {
+  let broke = false;
+  const announce = { response() {}, exec() {}, failed() {}, end() {} };
+  const events = (cut) => sse([{ type: 'response.created', response: { id: 'r' } }, { type: 'response.output_item.done', item: cutMessage }, ...(cut ? [] : [completed({ input_tokens: 10, output_tokens: 2 })])]);
+  const { p, forwarded } = await proxy({ announce, hooks, answer: () => new Response(events(broke), { status: 200, headers: { 'content-type': 'text/event-stream' } }) });
+  const ask = async (input, cut = false, as = headers) => {
+    broke = cut;
+    assert.equal((await send(p.url, { body: asked(input), ...(as ? { headers: as } : {}) })).status, 200);
+    return forwarded.at(-1).body.input;
+  };
+  return { ask };
+}
+
+test("after an answer that broke off, the request sent again reaches the provider as first sent: the model's items at its end go", async () => {
+  const { ask } = await watching();
+  for (const tail of [[cutReasoning, cutMessage], [cutReasoning], [cutMessage], [{ role: 'assistant', content: 'Half' }], [search, cutMessage]]) {
+    await ask(head, true);
+    assert.deepEqual(await ask([...head, ...tail]), head);
+  }
+  // It breaks off again: Codex's history then holds both broken answers, and both go.
+  await ask(head, true);
+  assert.deepEqual(await ask([...head, cutReasoning], true), head);
+  assert.deepEqual(await ask([...head, cutReasoning, cutMessage]), head);
+});
+
+test("the model's items go behind a developer message too, which stays", async () => {
+  const { ask } = await watching();
+  await ask(head, true);
+  assert.deepEqual(await ask([...head, cutReasoning, developer, cutMessage]), [...head, developer]);
+});
+
+test("only the broken answer's items go: a message of an earlier answer that ended whole, and was asked on, stays", async () => {
+  const { ask } = await watching();
+  const earlier = { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'Said before.' }] };
+  await ask([...head, earlier], true);
+  assert.deepEqual(await ask([...head, earlier, cutMessage]), [...head, earlier]);
+});
+
+test('an input with nothing of a person or a tool before the model\'s items stays as it is', async () => {
+  const { ask } = await watching();
+  await ask([developer], true);
+  assert.deepEqual(await ask([developer, cutMessage]), [developer, cutMessage]);
+});
+
+test('after an answer that ended whole, a request ending on it is sent unchanged', async () => {
+  const { ask } = await watching();
+  await ask(head);
+  assert.deepEqual(await ask([...head, cutReasoning, cutMessage]), [...head, cutReasoning, cutMessage]);
+});
+
+test("after an answer that broke off, every other request is sent as it is: one ending on a person's message or a tool's output, and one that shortens the conversation", async () => {
+  const { ask } = await watching();
+  const call = { type: 'function_call', call_id: 'c1', name: 'lookup', arguments: '{}' };
+  const output = { type: 'function_call_output', call_id: 'c1', output: 'found' };
+  const longer = [...head, cutMessage, person, cutMessage, person];
+  for (const input of [
+    [...longer, cutReasoning, cutMessage, person],
+    [...longer, cutMessage, call, output],
+    // Shorter than what was asked, and other than its start.
+    [person, cutMessage],
+    [{ ...person, content: [{ type: 'input_text', text: 'A summary.' }] }, cutReasoning, cutMessage],
+  ]) {
+    await ask(longer, true);
+    assert.deepEqual(await ask(input), input);
+  }
+});
+
+test("a sub-agent's broken answer changes nothing in its parent's request", async () => {
+  const { ask } = await watching();
+  await ask(head);
+  // A forked sub-agent asks with its parent's history.
+  await ask(head, true, childHeaders);
+  assert.deepEqual(await ask([...head, cutMessage]), [...head, cutMessage]);
+});
+
+test("a sub-agent's answers change nothing of what its parent's broken answer drops", async () => {
+  const { ask } = await watching();
+  await ask(head, true);
+  await ask([person], false, childHeaders);
+  assert.deepEqual(await ask([...head, cutMessage]), head);
+});
+
+test("the host's note on a request sent again follows the client's last item, not the broken answer", async () => {
+  let note;
+  const { ask } = await watching({ hooks: { beforeRequest: async () => {}, afterRequest: async () => {}, note: () => note } });
+  await ask(head, true);
+  note = 'Wrap up now.';
+  assert.deepEqual(await ask([...head, cutReasoning, cutMessage]), [...head, { type: 'message', role: 'developer', content: [{ type: 'input_text', text: 'Wrap up now.' }] }]);
+});
+
 test('a paid answer cut at its output limit (response.incomplete) is booked at its usage and priced, not unknown', async () => {
   const usage = { input_tokens: 3000, input_tokens_details: { cached_tokens: 1000, cache_write_tokens: 0 }, output_tokens: 32_000, output_tokens_details: { reasoning_tokens: 9000 }, total_tokens: 35_000 };
   // Valid JSON with spaces after its colons, as a provider may send it: only the event's own parse can read it.
