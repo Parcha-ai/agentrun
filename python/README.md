@@ -159,9 +159,17 @@ URL's own path counted, is a secret body too.
 
 ## Retries and redirects
 
-A GET, or a request that carries an `Idempotency-Key`, is tried again after a 429, a 5xx or a dropped connection (a body
-cut midway included), with backoff and never sooner than the server's `Retry-After`; a `Retry-After` over a minute is no
-retry. Any other request is sent once. A fresh client's first request ends at once only when no connection was made
+A GET, or a request that carries an `Idempotency-Key`, is tried again after a 429, 500, 502, 503, 504 or a dropped
+connection (a body cut midway included). The client backs off for up to `max_retries` retries and respects
+`Retry-After`. A delay over a minute stops ordinary retries. Any other request is sent once.
+
+When a 503 says `error.details.reason` is `server_unavailable`, the server is restarting. The same retryable requests
+and `runs.follow` get up to two minutes from the first such response, even with `max_retries=0`. These retries leave
+the ordinary retry count intact. The delay doubles from half a second to five seconds, or longer if `Retry-After` or
+the event stream asks. If the next retry would fall outside that window, the client raises the last `AgentRunRefused`.
+`runs.wait` still respects its own timeout.
+
+A fresh client's first request ends at once only when no connection was made
 (refused, unknown name, unreachable host); a connection dropped after it was made is tried again even then. A
 certificate the client refuses is never tried again, and neither is a try that ran out of its time, whether it was
 connecting, in its TLS handshake or reading. A redirect is followed only for a
