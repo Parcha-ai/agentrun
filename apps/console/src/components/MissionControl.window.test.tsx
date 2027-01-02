@@ -35,6 +35,32 @@ describe("Mission Control's tiles and Needs you count the same runs", () => {
     expect(t.querySelectorAll("p")[1]?.textContent).toBe("–");
   });
 
+  it("Failed omits See all when there are no failed runs, and keeps the review note and link", () => {
+    const none = tile(host(createElement(MissionControl, { view: view({ failed: 0, needsReview: 0 }), failed: 0 } as never)), /^Failed/)!;
+    expect(none.textContent).not.toContain("See all");
+    expect(none.querySelector("a")?.getAttribute("href")).toBe("#/runs?status=failed");
+
+    const oneReview = tile(host(createElement(MissionControl, { view: view({ failed: 0, needsReview: 1 }), failed: 0 } as never)), /^Failed/)!;
+    expect(oneReview.textContent).not.toContain("See all");
+    expect(oneReview.querySelectorAll("p")[2]?.textContent).toBe("1 needs review");
+    expect(oneReview.querySelector("a")?.getAttribute("href")).toBe("#/runs?status=failed");
+  });
+
+  it("an agent row reads 1 run for one run and N runs for others, with or without an agent list", () => {
+    const perAgent = [{ agentId: "one", name: "Solo", runs: 1 }, { agentId: "two", name: "Pair", runs: 2 }];
+    const withoutAgents = host(createElement(MissionControl, { view: { ...view({}), perAgent } } as never));
+    const rowsWithout = [...withoutAgents.querySelector('section[aria-label="Connected agents"]')!.querySelectorAll("li")].map((li) => li.textContent);
+    expect(rowsWithout).toEqual(["Solo1 run", "Pair2 runs"]);
+
+    const agents = [
+      { agent_id: "one", kind: "agentic", archived_at: null, revision: "r1", revisions: 1, definition: { version: 1, name: "Solo", instructions: "Help", tools: [], skills: [] } },
+      { agent_id: "two", kind: "agentic", archived_at: null, revision: "r1", revisions: 1, definition: { version: 1, name: "Pair", instructions: "Help", tools: [], skills: [] } },
+    ];
+    const withAgents = host(createElement(MissionControl, { view: { ...view({}), perAgent }, agents } as never));
+    const rowsWith = [...withAgents.querySelector('section[aria-label="Connected agents"]')!.querySelectorAll("li")].map((li) => li.textContent);
+    expect(rowsWith).toEqual(["Solo1 run", "Pair2 runs"]);
+  });
+
   it("Active says how many of its runs are running now, as Running now lists them, when that differs", () => {
     const three = tile(host(createElement(MissionControl, { view: view({ active: 3 }), live: 1 } as never)), /^Active/)!;
     expect(three.textContent).toContain("1 running now");
