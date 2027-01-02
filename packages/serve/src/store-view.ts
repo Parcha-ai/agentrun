@@ -102,6 +102,7 @@ import { correctionCount } from "./learn/corrections.js";
 import { FIRST_READ_CHARS, FirstReadUnserved, inputWholeOffLoop } from "./first-read-pool.js";
 import { ScrubFailed, wholeUnder } from "./first-read.js";
 import { answerBudget, childRow, CUT_ENTRY, forgetServedAnswers, isCliRecord, LIGHT_JOURNAL, lightJournalOf, reflectOf, rowCutsOnce, servedSince, runTimeline, wholeAnswerFor, wholeAnswers, wholeOfRecords, withoutFeedbackRounds, paneReadsAhead, SERVED_JOURNAL } from "./store-reads/journal.js";
+import type { EndedBuildSteps } from "./ended-builds.js";
 import { buildsOutside, outsideSnapshot, readAheadSaid } from "./read-ahead.js";
 import { costOfRun, type RunReadState, readRun, readRunReads, runReadState } from "./store-reads/runs.js";
 import { feedbackOf, type KeptEnd, keptEndOf } from "./runner/feedback-round.js";
@@ -139,6 +140,7 @@ import { savesSince } from "./workspace/computer-kept.js";
  *  one rotated is cut at once), and the agents' saved sign-ins (for the handed-pointer cut). The server passes the same it
  *  passes the file path. */
 export interface ViewDeps {
+  readonly steps?: EndedBuildSteps;
   /** Scoped factory lists ask for source/provenance metadata. Ordinary run reads keep their existing shape and cost.
    *  "kept": all of it but who observes the run now, for a listing (KeptFactory): that is read when it is listed. */
   readonly factory?: boolean | "kept";
@@ -627,7 +629,7 @@ async function viewReadsAhead(store: Store, runId: string, deps: ViewDeps, cut: 
   if (!read || !stored) return;
   // The run's journal, read once, light by the build's cut (lightJournalOf): the build reads it again by the same calls,
   // which find it kept.
-  const records = await journalRecords(viewJournal(store, runId, cut), context);
+  const records = await viewJournal(store, runId, cut, deps.steps);
   await paneReadsAhead(store, runId, records.entries);
   // Its command rows: a running run's look back and asks read them, and so do a launch's limits and a hand-over's answers
   // in any state, so they are read for every run (one indexed read).
@@ -659,8 +661,16 @@ async function viewReadsAhead(store: Store, runId: string, deps: ViewDeps, cut: 
 /** Run `runId`'s journal as its view reads it under `cut`: light, each end of a long string of a call's input sized for
  *  the longest value the cut holds (lightJournalOf), so each holds whole every value a whole read would cut there; whole
  *  when the cut can't be read or holds none. The read-ahead and the build read it by the same call. */
-const viewJournal = (store: Store, runId: string, cut: Awaited<ReturnType<typeof runCutValues>>) => {
-  return store.readJournal(runId, lightJournalOf(cut));
+const viewJournal = async (store: Store, runId: string, cut: Awaited<ReturnType<typeof runCutValues>>, steps?: EndedBuildSteps) => {
+  // Time both the snapshot read and its replay, but count the same entries just once.
+  steps?.next("journal_ms");
+  try {
+    const records = await journalRecords(store.readJournal(runId, lightJournalOf(cut)), BACKGROUND_CONTEXT);
+    if (steps) steps.entries = records.entries.length;
+    return records;
+  } finally {
+    steps?.next("view_ms");
+  }
 };
 
 /** `storeRunOf`'s reads, over `store` (a snapshot) and the run's cut, begun at `since` (servedSince). */
@@ -676,7 +686,7 @@ async function storeRunIn(store: Store, runId: string, deps: ViewDeps, cut: Awai
   // the end it keeps while it looks back, a stop or a cancel asked for, a hand-over's answers, the person's messages not
   // yet taken. Read light, each end held long enough for the longest value the cut holds (viewJournal): nothing here
   // shows a call's input whole, and every row is cut of those values.
-  const records = await journalRecords(viewJournal(store, runId, cut), context);
+  const records = await viewJournal(store, runId, cut, deps.steps);
   let commandRows: Awaited<ReturnType<Store["commands"]>> | undefined;
   const commandsNow = async () => (commandRows ??= await store.commands(runId, 0));
   // A run looking back after its job ended is that end, as every reader serves it (lookingBackOf).
@@ -726,7 +736,13 @@ async function storeRunIn(store: Store, runId: string, deps: ViewDeps, cut: Awai
   const timelineOptions = { settled: terminal && !lookingBack, ended: terminal && !lookingBack, ...rowCutsOnce(store, runId, cut, since), ...(offersLive(launch) ? { live: true } : {}), deviceAnswers: offeredTo(deps.deviceAnswers, launch && (await launchNow(store, runId, launch, process.env))) };
   // Rendered from the records read above, so its usage row and the cost's `plan` (bookedSpend over the same entries) are
   // of one read.
-  const timeline = withAsks(await wholeAnswers(store, runId, context, await runTimeline(store, runId, context, timelineOptions, records), timelineOptions, wholeAnswerFor(values, unshown), since, wholeOf));
+  let timeline;
+  deps.steps?.next("rows_ms");
+  try {
+    timeline = withAsks(await wholeAnswers(store, runId, context, await runTimeline(store, runId, context, timelineOptions, records), timelineOptions, wholeAnswerFor(values, unshown), since, wholeOf));
+  } finally {
+    deps.steps?.next("view_ms");
+  }
   const revisions = await store.agents.revisions(row.agent);
   const version = revisions.findIndex((r) => r.id === row.revision) + 1;
   const ended = await runLearningEnd(store, runId);

@@ -5,6 +5,7 @@ import { send, sendJson } from "../http-reply.js";
 import type { Context } from "@earendil-works/chord/context";
 import { waitingForRunner } from "../capacity.js";
 import { runComputerRead } from "../computer-held-routes.js";
+import { EndedBuildSteps } from "../ended-builds.js";
 import { ApiError } from "../errors.js";
 import type { Asker, KeptAnswers, Sources } from "../kept-answers.js";
 import type { LearningMode, Shown } from "../learning.js";
@@ -114,11 +115,17 @@ export function runReadRoutes({
   };
 
   /** A run as GET /v2/runs/{run_id} answers it, its links at `origin`; `readAgain` as runViewOverStore reads it. */
-  const runRead = async (runId: string, origin: string, from: ReadSources = readSources, readAgain = true): Promise<Record<string, unknown> | undefined> => {
-    const read = await runViewOverStore(from.store, runId, runReadDepsFor(origin, from), readAgain);
+  const runRead = async (runId: string, origin: string, from: ReadSources = readSources, readAgain = true, steps?: EndedBuildSteps): Promise<Record<string, unknown> | undefined> => {
+    steps?.next("view_ms");
+    const read = await runViewOverStore(from.store, runId, { ...runReadDepsFor(origin, from), steps }, readAgain);
     if (!read) return undefined;
     const { view, absorbedAtWork, withheld } = read;
-    const whole = { ...view, ...(await runComputerRead(from.store, runId, view, { context: ctx })), ...(await allInViewOf(from.store, runId, view, absorbedAtWork, read.checked)) };
+    steps?.next("computer_ms");
+    const withComputer = { ...view, ...(await runComputerRead(from.store, runId, view, { context: ctx })) };
+    // The cost's own journal belongs entirely to cost. The receipt and keeping the bytes count only in took_ms.
+    steps?.next("cost_ms");
+    const whole = { ...withComputer, ...(await allInViewOf(from.store, runId, view, absorbedAtWork, read.checked)) };
+    steps?.next();
     return { ...whole, learning_receipt: withheld ? null : await learningReceiptOf(runId, whole, from) };
   };
   /** The run read's learning receipt (learning-receipt.ts): what learning did on the run in one line, from the read's own
@@ -162,6 +169,7 @@ export function runReadRoutes({
   const atRest = (run: Record<string, unknown>) => run.poll_after_ms === 0 || ["stopped", "model_key_spent"].includes(String((run.pending as { kind?: unknown } | null | undefined)?.kind));
 
   async function getRun(res: ServerResponse, url: URL, id: string, origin: string, ended: boolean, trusted: boolean, showKeep: boolean, asker: Asker) {
+    const steps = ended ? new EndedBuildSteps() : undefined;
     const kept_computer = showKeep ? await keptRead(readSources.store.settings, id).catch(() => void log?.("Could not read the kept computer.")) ?? undefined : undefined;
     const shape = url.searchParams.get("claims");
     if (shape !== null && shape !== "whole") throw new ApiError("bad_request", "claims is whole, or absent");
@@ -184,7 +192,7 @@ export function runReadRoutes({
       try {
         const head = await usage.head(id);
         if (head?.turnBudgetV1) {
-          const run = await inPlace(id, ended, asker, () => runRead(id, origin));
+          const run = await inPlace(id, ended, { ...asker, steps }, () => runRead(id, origin, readSources, true, steps));
           if (!run) throw new ApiError("not_found", `no run ${id}`);
           const cut = await usage.cut(id, head.sequence);
           const cost = run.cost as { cap_usd: number | null; limits?: unknown };
@@ -206,10 +214,10 @@ export function runReadRoutes({
     }
     if (ended) {
       const kept = await keptAnswers.read(id, `run ${origin}`, async (from) => {
-        const run = await runRead(id, origin, from);
+        const run = await runRead(id, origin, from, true, steps);
         if (!run) throw new ApiError("not_found", `no run ${id}`);
         return { body: run, final: run.poll_after_ms === 0 };
-      }, asker);
+      }, { ...asker, steps });
       // The kept bytes are shared with delegated callers. Add scope only to this response.
       const wake = wakes && (await wakeNow(JSON.parse(kept.toString()) as Record<string, unknown>));
       const team = teams ? await teamNow(JSON.parse(kept.toString()) as Record<string, unknown>) : undefined;
