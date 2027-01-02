@@ -194,6 +194,13 @@ const listingBehind = (now: string) => ({
   sql: `(runs.listing_mark < runs.list_mark OR (runs.listing_live = 1 AND NOT ${heldAt(now)}) OR (runs.listing_until IS NOT NULL AND runs.listing_until <= ${now}))`,
   params: (at: readonly SqliteValue[]): SqliteValue[] => [...at, ...at],
 });
+/** A plain stop stays input_required indefinitely. Mirror interrupted() for needs_person and agent standing. */
+function interruptedStop(d: Dialect): string {
+  const listing = readableJson(d, "runs.listing");
+  const pending = (name: string) => d.jsonText(listing, ["item", "pending", name]);
+  return `(COALESCE(${pending("kind")}, '') = 'stopped'
+    AND ${pending("reason")} IS NULL AND ${pending("broke_off")} IS NULL AND ${pending("pause")} IS NULL)`;
+}
 /** The trigger's patch as columns: name -> [column, value]. */
 const TRIGGER_PATCH: { [K in keyof TriggerPatch]-?: (value: NonNullable<TriggerPatch[K]> | null) => [string, SqliteValue] } = {
   agentId: (v) => ["agent_id", v],
@@ -2633,18 +2640,13 @@ class SqliteStore implements Store, LeaseStore {
               const n = clock();
               const behind = listingBehind(n.sql);
               const targets = `SELECT ${d.jsonText(readableJson(d, "target"), ["run_id"])} FROM triggers WHERE ${ownWake}`;
-              // A plain stop stays input_required indefinitely. Mirror interrupted() on current listings
-              // only. A stale listing may still name a stop the run has since left.
-              const listing = readableJson(d, "runs.listing");
-              const pending = (name: string) => d.jsonText(listing, ["item", "pending", name]);
-              const interrupted = `(COALESCE(${pending("kind")}, '') = 'stopped'
-                AND ${pending("reason")} IS NULL AND ${pending("broke_off")} IS NULL AND ${pending("pause")} IS NULL)`;
+              // A stale listing may still name a stop the run has since left.
               // A failure from before failedSince is left out here, so it takes no place in a page. One whose row holds
               // no end goes by its start, the run's created_at.
               const reviewed = failedSince === undefined ? review : `(${review} AND (state <> 'failed' OR COALESCE(ended_at, started_at) >= ?))`;
               where.push(`(${reviewed} OR (state = 'ended' AND id IN (${targets}))
                 OR (${activeRun} AND (${behind.sql} OR list_status = 'paused'
-                  OR (list_status = 'input_required' AND NOT ${interrupted}))))`);
+                  OR (list_status = 'input_required' AND NOT ${interruptedStop(d)}))))`);
               params.push(...(failedSince === undefined ? [] : [failedSince]), ...behind.params(n.params));
             }
           }
@@ -2866,14 +2868,16 @@ class SqliteStore implements Store, LeaseStore {
         // Each pending kind says when under a name of its own (run-view.ts Pending).
         const since = `COALESCE(${pending("asked_at")}, ${pending("requested_at")}, ${pending("at")})`;
         // Its listing's status. A run that moved since it was listed has none on its row (runs_list_moved) until it is listed
-        // again. What it last waited on still stands, unless a person stopped it; what else it was listed as does not count
-        // against its row: one a message reopened works, whatever its last turn ended as.
+        // again. A listed stop only stands while the row is stopped. A message reopens it, and a stop supersedes
+        // any earlier question or approval.
         const listed = d.jsonText(listing, ["item", "status"]);
-        const status = `COALESCE(runs.list_status, CASE WHEN runs.state = 'stopped' THEN NULL WHEN ${listed} = 'input_required' AND ${pending("kind")} <> 'stopped' THEN 'input_required'
+        const status = `COALESCE(runs.list_status, CASE
+              WHEN runs.state = 'stopped' THEN CASE WHEN ${pending("kind")} = 'stopped' THEN ${listed} END
+              WHEN ${listed} = 'input_required' AND ${pending("kind")} <> 'stopped' THEN 'input_required'
               WHEN runs.state = 'running' THEN 'working' WHEN runs.state = 'queued' THEN 'queued' WHEN ${listed} IN ('working', 'queued') THEN ${listed} END)`;
         // 1 asks, 2 waits for something else, 3 works, 4 is queued. A turn a person stopped waits for nobody, one its host
         // paused at its question asks.
-        const place = `CASE status WHEN 'input_required' THEN CASE kind WHEN 'question' THEN 1 WHEN 'stopped' THEN NULL ELSE CASE WHEN kind IS NOT NULL THEN 2 END END
+        const place = `CASE status WHEN 'input_required' THEN CASE kind WHEN 'question' THEN 1 ELSE CASE WHEN kind IS NOT NULL THEN 2 END END
               WHEN 'working' THEN 3 WHEN 'queued' THEN 4 END`;
         const marks = agentIds.map(() => "?").join(", ");
         const shown = `runs.${NOT_A_LEARNING_RUN} AND ${NOT_A_SHADOW_RUN} AND runs.purged_at IS NULL AND runs.archived_at IS NULL${workspace === undefined ? "" : " AND COALESCE(runs.workspace, agents.workspace) = ?"}`;
@@ -2889,7 +2893,8 @@ class SqliteStore implements Store, LeaseStore {
                       MAX(CASE WHEN turn = 1 THEN id END) AS top
                  FROM (SELECT id, agent_id, place, ROW_NUMBER() OVER (PARTITION BY agent_id ORDER BY place, COALESCE(since, '') DESC, started_at DESC, id DESC) AS turn
                          FROM (SELECT id, agent_id, started_at, ${place} AS place, CASE WHEN status = 'input_required' THEN since END AS since FROM (
-                               SELECT runs.id, runs.agent_id, runs.started_at, ${status} AS status, CASE WHEN ${pending("pause")} = 'question' THEN 'question' ELSE ${pending("kind")} END AS kind, ${since} AS since
+                               SELECT runs.id, runs.agent_id, runs.started_at, ${status} AS status, CASE WHEN ${interruptedStop(d)} THEN NULL
+                                 WHEN ${pending("pause")} = 'question' THEN 'question' ELSE ${pending("kind")} END AS kind, ${since} AS since
                                  FROM (SELECT id FROM runs WHERE list_status IN ('input_required', 'working', 'queued')
                                        UNION ALL SELECT id FROM runs WHERE listing_mark < list_mark AND list_status IS NULL) AS going
                                       CROSS JOIN runs JOIN agents ON agents.id = runs.agent_id

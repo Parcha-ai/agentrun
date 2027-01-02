@@ -7914,7 +7914,7 @@ export function openapiDocument(capabilityOf: (operationId: string) => string | 
   const standing = (description: string, schema: Json = { type: "integer", minimum: 0 }): Json => ({ ...schema, description, readOnly: true, "x-agentrun-serve": "agentstanding/1" });
   Object.assign(agentRuns.properties, {
     asks: standing("Of the runs GET /runs lists for the agent: how many wait for a person's answer to a question (`pending.kind` question, or `stopped` with `pause` `question`). This and the fields after it are as the runs list last showed each run, so one that moved a moment ago may count as before. They are on GET /agents and GET /agents/{agent_id}, not on a write's answer."),
-    waiting: standing("How many wait for something else of a person's: an approval, a higher cap, a hand on the browser or computer. A turn a person stopped waits for nobody and is not counted."),
+    waiting: standing("How many runs need a person for something other than a question, such as approval, a higher cap or help with the browser or computer. Includes turns that broke off by themselves or stopped because of a model login. Excludes turns a person stopped."),
     working: standing("How many are working."),
     queued: standing("How many are queued."),
     last_at: standing("When its newest run started; null when it has none.", { type: ["string", "null"], format: "date-time" }),
