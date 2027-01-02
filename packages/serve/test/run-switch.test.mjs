@@ -38,7 +38,7 @@ test("only the switch joins the two route lists and the operator audience", () =
 
 async function fixture(t) {
   await serverStoreOnTarget();
-  withEnv(t, { ARCHIL_API_KEY: "fake-archil-account-key-0007" }, ["ARCHIL_API_KEY", "AGENTRUN_ARCHIL_REGION", "AGENTRUN_ARCHIL_S3_URL", "AGENTRUN_ARCHIL_PLACEMENT"]);
+  withEnv(t, { ARCHIL_API_KEY: "fake-test-key" }, ["ARCHIL_API_KEY", "AGENTRUN_ARCHIL_REGION", "AGENTRUN_ARCHIL_S3_URL", "AGENTRUN_ARCHIL_PLACEMENT"]);
   const control = archilControlFetch({ region, strict: true, disks: [{ id: old }] });
   const disks = new Map();
   function disk(id) {
