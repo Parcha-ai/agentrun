@@ -1767,6 +1767,7 @@ export function summaryOfView(view: Record<string, unknown>): Record<string, unk
     ...(view.factory ? { factory: view.factory, ...(view.computer ? { computer: view.computer } : {}) } : {}),
     ...(view.sdk ? {sdk:view.sdk} : {}),
     ...(view.native ? {native:view.native} : {}),
+    ...(view.pane ? { pane: view.pane } : {}),
     ...(effort ? { effort } : {}),
     ...(view.idle_paused ? { idle_paused: true } : {}),
     created_at, ended_at, error, review, pending: listedPending(pending as Pending), cost, stopped_for, budget_refused_calls, archived_at, imported_from, trigger, labels,
@@ -1877,20 +1878,25 @@ function cutAtServe(listing: KeptListing, value: unknown, page: PageCut): unknow
 }
 
 /** What listingOverStore stamps its listings with. It tells apart listings whose items alone read alike. 1: a held run that
- *  its host stopped says `broke_off`. */
-const LISTING_VERSION = 1;
+ *  its host stopped says `broke_off`. 2: a session in a CLI carries `pane`. */
+const LISTING_VERSION = 2;
 
 /** Whether `listing` says only that its run was stopped, with no version: a held run that its host stopped may read so,
  *  and the list of runs that need a person leaves such a row out. */
 const unversionedStop = ({ item, version }: KeptListing): boolean =>
   version === undefined && isObject(item.pending) && item.pending.kind === "stopped" && Object.keys(item.pending).length === 1;
 
+/** Whether `listing` may be a resting session in a CLI kept without its `pane`, which is what a client says such a run's
+ *  rest by: one that rests, names no pending, and is not stamped by a build that knows `pane` (version 2). */
+const restUnpaned = ({ item, version }: KeptListing): boolean =>
+  (version ?? 0) < 2 && item.status === "input_required" && item.state === "idle" && item.pending === null;
+
 /** Whether `listing` is cut of the server's secrets as they are now, but for the passing ones (listingDigest), and built
- *  by a server that knew every field its item carries now, and is no plain stop without a version. A list builds any
+ *  by a server that knew every field its item carries now, is no plain stop without a version, and is no rest that may lack its `pane`. A list builds any
  *  other again before it shows it (routes/run-list.ts runsPage): the run's view cuts a value whole where it holds a secret (a note's name reads
  *  [redacted]), which cutting the built item again could not do. */
 export function builtOfNow(listing: KeptListing, page: PageCut): boolean {
-  return listing.cut === page.digest && LISTING_SINCE.every((field) => field in listing.item) && !capEndUnnamed(listing.item) && !unversionedStop(listing);
+  return listing.cut === page.digest && LISTING_SINCE.every((field) => field in listing.item) && !capEndUnnamed(listing.item) && !unversionedStop(listing) && !restUnpaned(listing);
 }
 
 /** Whether a list item is a run a limit ended, listed by an earlier server without the limit that ended it

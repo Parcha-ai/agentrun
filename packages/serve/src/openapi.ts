@@ -2117,6 +2117,8 @@ const RUN_TEAM: Json = {
   description: "On a run that leads a team (the tool `team`) and on its workers: how many workers it started, or whose worker it is. By the server's own record of the start, never by a label: a caller may have written one while the server had teams off. Absent on any other run, on a server without AGENTRUN_RUN_TEAMS=1, and in a shared run.",
   "x-agentrun-serve": "runteam/1",
 };
+/** pane/4: on Run and on RunSummary alike. */
+const RUN_PANE: Json = { type: "string", description: "EXPERIMENTAL: the CLI named at pane start. Saved runs keep the original name even when that CLI is no longer supported. For a live Codex pane, attach with `agentrun codex --run <run id>`. POST /runs/{run_id}/messages refuses pane messages (409 not_continuable). Absent on every other run.", "x-agentrun-serve": "pane/4" };
 /** A run's `trigger`, on Run and on RunSummary alike. */
 const RUN_TRIGGER: Json = {
   oneOf: [closed({ id: { type: "string", description: "The trigger (GET /triggers/{trigger_id}); it may have been deleted since." }, firing_key: { type: "string", pattern: "^fir_[0-9a-f]{32}$", description: "The firing that started it." } }), { type: "null" }],
@@ -6509,7 +6511,7 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
   Run: {
     completed_turn: { type: "string", description: "Opaque identity of this completed turn for follow_up_after. Sent too for a turn the run's model login stopped (`pending.reason`), which a follow-up goes on from.", "x-agentrun-serve": "durablefollowup/1" },
     existing: { const: true, description: "EXPERIMENTAL, on POST /agents/{agent_id}/runs' 200 alone: a pane start found the agent's live pane, and this is it (nothing was started). Absent on every other answer.", "x-agentrun-serve": "pane/2" },
-    pane: { type: "string", description: "EXPERIMENTAL: the CLI named at pane start. Saved runs keep the original name even when that CLI is no longer supported. For a live Codex pane, attach with `agentrun codex --run <run id>`. POST /runs/{run_id}/messages refuses pane messages (409 not_continuable). Absent on every other run.", "x-agentrun-serve": "pane/4" },
+    pane: RUN_PANE,
     sdk: SDK_RUN,
     cli_learning: CLI_LEARNING_RUN,
     native: NATIVE_RUN,
@@ -6758,6 +6760,7 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
     sdk: SDK_RUN,
     cli_learning: CLI_LEARNING_RUN,
     native: NATIVE_RUN,
+    pane: RUN_PANE,
     ...RUN_FIELDS,
     effort: { $ref: "#/components/schemas/Effort", description: "The effort the run was started with, as the run shows it; absent when it was started with none.", "x-agentrun-serve": "effort/1" },
     error: { oneOf: [{ $ref: "#/components/schemas/RunError" }, { type: "null" }], description: "Set when `failed`, as the run's own.", "x-agentrun-serve": "serve/1" },

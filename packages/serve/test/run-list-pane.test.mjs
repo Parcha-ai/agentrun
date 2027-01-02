@@ -3,6 +3,9 @@
 // knows `pane`.
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import { ROOT_CONVERSATION_ID as ROOT } from "@earendil-works/pi-durable";
+import { commitWrites } from "@earendil-works/pi-durable/testing";
 import { agentWithRevision, storeOn, T0 } from "./store-helpers.mjs";
 
 const { createLister } = await import("../dist/run-listing.js");
@@ -12,12 +15,21 @@ const { listingOverStore, viewOverStore } = await import("../dist/store-view.js"
 const ORIGIN = "http://127.0.0.1:7340";
 const DEPS = { origin: ORIGIN, serverSecrets: () => [], sealKey: undefined, keyEnv: () => ({}) };
 
+/** A turn its harness ended on its own: a run that is no pane then rests with no pending. */
+async function interrupted(store, claim) {
+  const journal = store.journal(claim);
+  const entry = async (kind, extra) => ({ type: "entry", value: { id: await journal.mintId(), conversationId: ROOT, kind, ...extra } });
+  await commitWrites(journal, [{ type: "conversation", value: { id: ROOT } }, await entry("pi.user", { model: [{ role: "user", content: "Hi." }] }), await entry("agentrun.turn.start", { data: { at: T0 } }), await entry("agentrun.turn.end", { data: { status: "interrupted", at: T0 } })], BACKGROUND_CONTEXT);
+}
+
 /** One parked run, a session in `pane` when named, and a runs list over it that counts the listings written. */
 async function parked(t, pane) {
   const { store } = await storeOn(t, { clock: { now: T0 } });
   await agentWithRevision(store);
   await store.runs.create({ id: "run-1", agentId: "agent-1", revisionId: "rev-1", startedAt: T0 }, { body: { input: { message: "Hi." }, title: "t", place: { mode: "runner" }, ...(pane ? { pane } : {}) } });
-  await store.runs.update(await store.claim("run-1", "runner-a", { leaseMs: 60_000 }), { state: "parked", summary: "Waiting." });
+  const claim = await store.claim("run-1", "runner-a", { leaseMs: 60_000 });
+  if (!pane) await interrupted(store, claim);
+  await store.runs.update(claim, { state: "parked", summary: "Waiting." });
   let writes = 0;
   const runs = new Proxy(store.runs, {
     get: (target, key) => (key === "putListing" ? (...given) => (writes++, target.putListing(...given)) : typeof target[key] === "function" ? target[key].bind(target) : Reflect.get(target, key)),
