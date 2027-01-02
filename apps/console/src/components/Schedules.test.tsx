@@ -516,6 +516,121 @@ describe("a new schedule", () => {
 });
 
 describe("one schedule", () => {
+  const archiveMessage = "The agent Triage is archived: unarchive it, then turn the trigger on.";
+  const archived = { at: NIGHTLY.updated_at, reason: "agent_archived", detail: archiveMessage } as const;
+  it("allows Pause and disables Run now and Resume while the first agent read is pending", async () => {
+    const s = server({ triggers: [{ ...NIGHTLY }] });
+    vi.spyOn(s.v2, "getAgent").mockImplementation(() => new Promise(() => {}));
+    const t = await open(s.v2, { trigger: NIGHTLY.id });
+    expect(t.button(/^Pause$/)?.disabled).toBe(false);
+    await t.click(/^Pause$/);
+    expect(t.button(/^Resume$/)?.disabled).toBe(true);
+    expect(t.button(/^Run now$/)?.disabled).toBe(true);
+  });
+
+  it("allows Resume and Run now when the first agent read fails", async () => {
+    const triggers = [{ ...NIGHTLY, enabled: false, next_at: null }];
+    const t = await open(server({ agents: [], triggers }).v2, { trigger: NIGHTLY.id });
+    expect(t.button(/^Resume$/)?.disabled).toBe(false);
+    expect(t.button(/^Run now$/)?.disabled).toBe(false);
+  });
+
+  const paused = { ...NIGHTLY, target: { kind: "start_run", agent_id: "triage", input: {} }, enabled: false, next_at: null } as const;
+  const capped = { ...AGENTS[0], definition: { name: "Triage", max_cost_usd: 2 } };
+  const refresh = async () => { await act(async () => { document.dispatchEvent(new Event("visibilitychange")); }); };
+
+  async function slowAgent() {
+    const s = server({ agents: [capped], triggers: [paused] });
+    const getAgent = s.v2.getAgent;
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => { release = resolve; });
+    const reads = vi.spyOn(s.v2, "getAgent").mockImplementation(async (id) => { await held; return getAgent(id); });
+    const t = await open(s.v2, { trigger: NIGHTLY.id });
+    return { t, reads, release: async () => { await act(async () => { release(); }); await t.settle(); } };
+  }
+
+  it("accepts a slow agent read while two trigger refreshes await their agent answers", async () => {
+    const { t, reads, release } = await slowAgent();
+    reads.mockClear().mockImplementation(() => new Promise(() => {}));
+    await refresh();
+    await refresh();
+    expect(reads).toHaveBeenCalledTimes(2);
+    expect(t.button(/^Resume$/)?.disabled).toBe(true);
+    await release();
+    expect(t.button(/^Resume$/)?.disabled).toBe(false);
+    expect(t.button(/^Run now$/)?.disabled).toBe(false);
+    expect(t.text()).toContain("Agent's default ($2.00)");
+  });
+
+  it("keeps a newer archive answer when the earlier active agent read finishes last", async () => {
+    const { t, reads, release } = await slowAgent();
+    reads.mockImplementation(server({ agents: [{ ...capped, archived_at: archived.at }] }).v2.getAgent);
+    await refresh();
+    expect(t.text()).toContain(archiveMessage);
+    await release();
+    expect(t.text()).toContain(archiveMessage);
+    expect(t.button(/^Resume$/)).toBeUndefined();
+    expect(t.button(/^Run now$/)).toBeUndefined();
+  });
+
+  it("accepts an earlier successful agent read after a newer failure", async () => {
+    const { t, reads, release } = await slowAgent();
+    reads.mockRejectedValue(new Error("Agent unavailable"));
+    await refresh();
+    expect(t.button(/^Resume$/)?.disabled).toBe(false);
+    await release();
+    expect(t.text()).toContain("Agent's default ($2.00)");
+  });
+
+  it("keeps the archive notice and default cap on a failed refresh", async () => {
+    const agents = [{ ...capped, archived_at: archived.at }];
+    const t = await open(server({ agents, triggers: [paused] }).v2, { trigger: NIGHTLY.id });
+    expect(t.text()).toContain(archiveMessage);
+    expect(t.text()).toContain("Agent's default ($2.00)");
+
+    agents.pop();
+    await refresh();
+    await t.settle();
+    expect(t.text()).toContain("Agent's default ($2.00)");
+    expect(t.text()).toContain(archiveMessage);
+    expect(t.button(/^Resume$/)).toBeUndefined();
+    expect(t.button(/^Run now$/)).toBeUndefined();
+  });
+
+  it("keeps the connected agent's no-cap explanation on a failed refresh", async () => {
+    const agents = [{ ...AGENTS[0], definition: { name: "Triage", native: { connected: true } } }];
+    const t = await open(server({ agents, triggers: [paused] }).v2, { trigger: NIGHTLY.id });
+    const noCap = () => t.host.querySelector("[data-no-cap]")?.textContent;
+    const explanation = noCap();
+    expect(explanation).toContain("AgentRun cannot cap its runs");
+    agents.pop();
+    await refresh();
+    await t.settle();
+    expect(noCap()).toBe(explanation);
+  });
+
+  it.each([
+    ["turned off with its agent", archived],
+    ["paused without a reason", null],
+  ] as const)("explains the archive once and hides Resume and Run now for a trigger %s", async (_, disabled) => {
+    const agents = [{ ...AGENTS[0], archived_at: archived.at }];
+    const triggers = [{ ...NIGHTLY, enabled: false, next_at: null, disabled }];
+    const t = await open(server({ agents, triggers }).v2, { trigger: NIGHTLY.id });
+    expect(t.button(/^Resume$/)).toBeUndefined();
+    expect(t.button(/^Run now$/)).toBeUndefined();
+    expect(t.host.querySelector("[data-disabled]")?.textContent).toContain(archiveMessage);
+    expect(t.text().split(archiveMessage)).toHaveLength(2);
+    expect(t.button(/^Edit$/)).toBeDefined();
+    expect(t.button(/^Delete$/)).toBeDefined();
+  });
+
+  it("offers Resume and Run now for a restored agent with an archive reason on the trigger", async () => {
+    const triggers = [{ ...NIGHTLY, enabled: false, next_at: null, disabled: archived }];
+    const t = await open(server({ triggers }).v2, { trigger: NIGHTLY.id });
+    expect(t.button(/^Resume$/)).toBeDefined();
+    expect(t.button(/^Run now$/)).toBeDefined();
+  });
+
   it("lists its firings, newest first: what came of each, its time, by hand or not, and its run", async () => {
     const firings = { trg_1: [
       firing({ key: "f3", status: "started", by: "manual", run_id: "01a1a88f-5f5c-7ce4-a912-fb765b62e88b" }),
