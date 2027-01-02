@@ -32,7 +32,6 @@ test('each structural shape Codex drops or retypes is refused, by tool, JSON poi
     if: [P({ type: 'object', if: { properties: { a: { type: 'string' } } }, then: { required: ['b'] } }), '/properties/p/if', 'if/then/else'],
     then: [P({ type: 'object', then: { required: ['b'] } }), '/properties/p/then', 'if/then/else'],
     else: [P({ type: 'object', else: { required: ['b'] } }), '/properties/p/else', 'if/then/else'],
-    not: [P({ not: { type: 'string' } }), '/properties/p/not', 'not'],
     'an object in enum': [P({ enum: ['a', { b: 1 }] }), '/properties/p/enum', 'enum with a non-scalar value'],
     'an array in enum': [P({ enum: [[1]] }), '/properties/p/enum', 'enum with a non-scalar value'],
     'an object const': [P({ const: { a: 1 } }), '/properties/p/const', 'enum with a non-scalar value'],
@@ -50,9 +49,9 @@ test('each structural shape Codex drops or retypes is refused, by tool, JSON poi
  *  hands Exa, is a record of any keys, `propertyNames` beside `additionalProperties` (the pointer staging refused). */
 const EXA = { type: 'object', additionalProperties: false, properties: { body: { type: 'object', properties: { query: { type: 'string', minLength: 1 }, outputSchema: { type: 'object', propertyNames: { type: 'string' }, additionalProperties: {} } }, required: ['query'] } }, required: ['body'] };
 
-test('propertyNames, contains (with minContains, maxContains) and dependentRequired are only dropped by Codex (the codex-probe rows): accepted, described in words, and the node keeps its type', () => {
+test('propertyNames, contains (with minContains, maxContains), dependentRequired and not are only dropped by Codex: accepted, described in words, and the node keeps its type', () => {
   const rows = JSON.parse(readFileSync(new URL('./fixtures/schema-column.json', import.meta.url), 'utf8')).rows;
-  for (const source of ['codex-probe: contains', 'codex-probe: dependentRequired', 'codex-probe: propertyNames']) {
+  for (const source of ['codex-probe: contains', 'codex-probe: dependentRequired', 'codex-probe: propertyNames', 'edge: not']) {
     const row = rows.find((r) => r.source === source);
     assert.deepEqual(codexSchemaProblems('t', row.schema), [], `${source}: accepted`);
     assert.deepEqual(row.forwarded, stripDescribed(row.schema), `${source}: Codex forwarded the original less exactly that keyword`);
@@ -70,22 +69,31 @@ test('propertyNames, contains (with minContains, maxContains) and dependentRequi
     'contains, at most': [P({ type: 'array', items: { type: 'string' }, contains: { const: 'a' }, minContains: 0, maxContains: 1 }), ['p: array, at most 1 item matches {"const":"a"}']],
     'contains, of none': [P({ type: 'array', items: { type: 'string' }, contains: { const: 'a' }, minContains: 0 }), []],
     'dependentRequired': [{ type: 'object', properties: { a: { type: 'string' }, b: { type: 'string' }, c: { type: 'string' } }, dependentRequired: { a: ['b', 'c'], b: ['c'] } }, ['(the whole value): object, when a is given, b and c are required too; when b is given, c is required too']],
+    'not beside a type on a nested field': [{ type: 'object', properties: { user: { type: 'object', properties: { name: { type: 'string', not: { const: 'root' } } }, required: ['name'] } }, required: ['user'] }, ['user.name: string, must not match {"const":"root"}']],
+    'not with no type': [P({ not: { type: 'string' } }), ['p: must not match {"type":"string"}']],
+    'not: false says nothing': [P({ type: 'string', not: false }), []],
   };
   for (const [name, [schema, lines]] of Object.entries(shapes)) {
     assert.deepEqual(codexSchemaProblems('t', schema), [], `${name}: accepted`);
     assert.deepEqual(describeDropped(schema), lines, name);
   }
-  // Their schemas are dropped whole, so nothing inside one is refused or described on its own: a `not` or an untyped
-  // number const in a contains never reaches the model.
-  assert.deepEqual(codexSchemaProblems('t', P({ type: 'array', items: { type: 'number' }, contains: { not: { const: 1 } } })), []);
+  // Their schemas are dropped whole, so nothing inside one is refused or described on its own: an `if` or an untyped
+  // number const in a contains or a not never reaches the model.
+  assert.deepEqual(codexSchemaProblems('t', P({ type: 'array', items: { type: 'number' }, contains: { if: { const: 1 } } })), []);
   assert.deepEqual(codexSchemaProblems('t', P({ type: 'array', items: { type: 'number' }, contains: { const: 1 } })), []);
+  assert.deepEqual(codexSchemaProblems('t', P({ type: 'string', not: { if: { const: 'a' } } })), []);
+  assert.deepEqual(codexSchemaProblems('t', P({ type: 'number', not: { const: 1 } })), []);
   assert.deepEqual(describeDropped(P({ type: 'object', propertyNames: { pattern: '^a', maxLength: 3 } })), ['p: object, property names match {"pattern":"^a","maxLength":3}'], 'one line, at the parent');
+  assert.deepEqual(describeDropped(P({ type: 'string', not: { pattern: '^a', maxLength: 3 } })), ['p: string, must not match {"pattern":"^a","maxLength":3}'], 'one line, at the parent');
   // The node keeps its type: typed, it is forwarded typed; untyped, it is offered every JSON type (codexOffered), which
   // Codex carries.
   assert.deepEqual(stripDescribed(P({ propertyNames: { pattern: '^a' } })), P({ type: ANY_TYPE, items: {}, properties: {} }));
+  assert.deepEqual(stripDescribed(P({ not: { type: 'string' } })), P({ type: ANY_TYPE, items: {}, properties: {} }));
+  assert.deepEqual(stripDescribed(P({ type: 'string', not: { const: 'root' } })), P({ type: 'string' }));
   assert.deepEqual(stripDescribed(EXA).properties.body.properties.outputSchema, { type: 'object', properties: {}, additionalProperties: {} });
   // Inside allOf, as any other constraint in its members.
   assert.match(codexSchemaProblems('t', P({ allOf: [{ type: 'object' }, { propertyNames: { pattern: '^a' } }] }))[0], /allOf with constraints in its members/);
+  assert.match(codexSchemaProblems('t', P({ allOf: [{ type: 'string' }, { not: { const: 'root' } }] }))[0], /allOf with constraints in its members/);
 });
 
 test('an array with no items and a position with no type are offered to Codex in a form of the same meaning it carries (items {}, every JSON type), and the host\'s schema is left as it is', () => {
@@ -155,10 +163,15 @@ test('a call to a tool whose schema Codex drops part of whole is checked against
   const paired = argumentsChecked(tool('paired', { type: 'object', properties: { a: { type: 'string' }, b: { type: 'string' } }, dependentRequired: { a: ['b'] } }));
   assert.match((await paired.call({ a: 'x' }, context)).text, /^paired was not run: .*: must have property b when property a is present/);
   assert.deepEqual(await paired.call({ a: 'x', b: 'y' }, context), { text: 'ran' });
-  assert.deepEqual(ran.map(([name]) => name), ['named', 'counted', 'paired'], 'only the calls that meet the original schema ran');
+  const negated = argumentsChecked(tool('negated', { type: 'object', properties: { user: { type: 'object', properties: { name: { type: 'string', not: { const: 'root' } } }, required: ['name'] } }, required: ['user'] }));
+  const denied = await negated.call({ user: { name: 'root' } }, context);
+  assert.equal(denied.isError, true);
+  assert.match(denied.text, /^negated was not run: its arguments break its schema .*\/user\/name: must NOT be valid/);
+  assert.deepEqual(await negated.call({ user: { name: 'alice' } }, context), { text: 'ran' });
+  assert.deepEqual(ran.map(([name]) => name), ['named', 'counted', 'paired', 'negated'], 'only the calls that meet the original schema ran');
   // A tool whose schema Codex carries (or only strips a bound of), or whose dropped rule says nothing (monid's exa input:
   // an outputSchema of any keys), is handed on as it is: its server checks it, as on any harness.
-  for (const schema of [P({ type: 'string', minLength: 2 }), EXA, P({ type: 'array', items: { type: 'string' }, contains: { const: 'a' }, minContains: 0 })]) {
+  for (const schema of [P({ type: 'string', minLength: 2 }), EXA, P({ type: 'array', items: { type: 'string' }, contains: { const: 'a' }, minContains: 0 }), P({ type: 'string', not: false })]) {
     const plain = tool('plain', schema);
     assert.equal(argumentsChecked(plain), plain, JSON.stringify(schema).slice(0, 80));
   }
@@ -169,18 +182,18 @@ test('a call to a tool whose schema Codex drops part of whole is checked against
 
 test('every schema position is walked: $defs, union branches, items, additionalProperties, and the submit tool', () => {
   const where = {
-    '$defs': { type: 'object', properties: { a: { $ref: '#/$defs/X' } }, $defs: { X: { not: {} } } },
+    '$defs': { type: 'object', properties: { a: { $ref: '#/$defs/X' } }, $defs: { X: { if: {} } } },
     definitions: { definitions: { X: { if: {} } } },
-    'an anyOf branch': P({ anyOf: [{ type: 'null' }, { not: {} }] }),
+    'an anyOf branch': P({ anyOf: [{ type: 'null' }, { if: {} }] }),
     'a oneOf branch': P({ oneOf: [{ type: 'string' }, { type: 'array', prefixItems: [] }] }),
     'an items schema': P({ type: 'array', items: { type: 'object', patternProperties: {} } }),
-    additionalProperties: P({ type: 'object', additionalProperties: { not: {} } }),
+    additionalProperties: P({ type: 'object', additionalProperties: { if: {} } }),
     'a nested property': { type: 'object', properties: { a: { type: 'object', properties: { b: { enum: [{}] } } } } },
   };
   for (const [name, schema] of Object.entries(where)) assert.equal(codexSchemaProblems('t', schema).length, 1, name);
   // The submit tool's schema is a tool's like any other: a DSL output schema arrives through it.
-  const envelope = { type: 'object', properties: { value: { type: 'object', properties: { x: { not: {} } } } }, required: ['value'] };
-  assert.match(codexSchemaProblems('submit', envelope)[0], /^submit: \/properties\/value\/properties\/x\/not: not is not supported by Codex 0\.164\.0/);
+  const envelope = { type: 'object', properties: { value: { type: 'object', properties: { x: { if: {} } } } }, required: ['value'] };
+  assert.match(codexSchemaProblems('submit', envelope)[0], /^submit: \/properties\/value\/properties\/x\/if: if\/then\/else is not supported by Codex 0\.164\.0/);
 });
 
 test('shapes Codex carries are accepted, and a property NAMED like a keyword is not one', () => {
@@ -234,15 +247,15 @@ test('the adapter refuses a session whose tool Codex would mangle, before anythi
   const tool = (name, inputSchema) => ({ name, description: 'd', inputSchema, replay: 'safe', call: async () => ({ text: 'ok' }) });
   const spec = (tools) => ({ key: 'step:schema', label: 'x', system: [], tools, context: 'fresh' });
   assert.deepEqual(codex.check(spec([tool('good', P({ anyOf: [{ type: 'string' }, { type: 'null' }], minLength: 2 }))])), []);
-  const problems = codex.check(spec([tool('bad', P({ not: {} })), tool('worse', P({ enum: [{}] }))]));
+  const problems = codex.check(spec([tool('bad', P({ if: {} })), tool('worse', P({ enum: [{}] }))]));
   assert.equal(problems.length, 2);
-  assert.match(problems[0], /^bad: \/properties\/p\/not: not is not supported by Codex 0\.164\.0/);
+  assert.match(problems[0], /^bad: \/properties\/p\/if: if\/then\/else is not supported by Codex 0\.164\.0/);
   assert.match(problems[1], /^worse: \/properties\/p\/enum: enum with a non-scalar value/);
 });
 
 test('the package gives the shapes check() refuses for Codex (codexSchemaProblems), for a host to refuse a remote MCP tool sooner', () => {
   assert.equal(codexSchemaProblemsOfPackage, codexSchemaProblems);
-  assert.match(codexSchemaProblemsOfPackage('greet', P({ not: {} }))[0], /^greet: \/properties\/p\/not: not is not supported by Codex 0\.164\.0/);
+  assert.match(codexSchemaProblemsOfPackage('greet', P({ if: {} }))[0], /^greet: \/properties\/p\/if: if\/then\/else is not supported by Codex 0\.164\.0/);
   assert.deepEqual(codexSchemaProblemsOfPackage('greet', P({ type: 'string', minLength: 2 })), [], 'a bound Codex only strips is no refusal');
 });
 
@@ -343,6 +356,33 @@ test("on the pinned binary, a tool with propertyNames, contains or dependentRequ
   }
 });
 
+test("on the pinned binary, a tool with not on a nested field is offered without not, its description names the rule, a forbidden call is refused unrun, and an allowed call runs, classic and code mode", { skip, timeout: 120_000 }, async () => {
+  const GREET = { type: 'object', properties: { user: { type: 'object', properties: { name: { type: 'string', not: { const: 'root' } } }, required: ['name'] } }, required: ['user'] };
+  const LINE = '- user.name: string, must not match {"const":"root"}';
+  for (const [mode, model, call] of [
+    ['classic', CLASSIC_MODEL, (id, args) => ({ type: 'function_call', name: 'greet', arguments: JSON.stringify(args), call_id: id })],
+    ['code mode', 'gpt-6-luna', (id, args) => exec(id, `text(await tools.greet(${JSON.stringify(args)}));`)],
+  ]) {
+    const ran = [];
+    const greet = { name: 'greet', description: 'Greet a user.', inputSchema: GREET, replay: 'safe', call: async (args) => { ran.push(args); return { text: `hello ${args.user.name}` }; } };
+    const broken = await turn(model, `not-${mode.length}-bad`, [greet], [call('call_bad', { user: { name: 'root' } })]);
+    const fine = await turn(model, `not-${mode.length}-ok`, [greet], [call('call_ok', { user: { name: 'alice' } })]);
+    assert.deepEqual(ran, [{ user: { name: 'alice' } }], `${mode}: only the allowed call ran`);
+    const answer = JSON.stringify(broken[1].input.filter((item) => /output/.test(item.type)));
+    assert.match(answer, /greet was not run: its arguments break its schema .*\/user\/name: must NOT be valid/, `${mode}: the model is told why: ${answer.slice(0, 400)}`);
+    assert.match(JSON.stringify(fine[1].input.filter((item) => /output/.test(item.type))), /hello alice/, `${mode}: the allowed call's answer`);
+    if (mode === 'classic') {
+      const offered = broken[0].tools.find((t) => t.name === 'greet');
+      assert.deepEqual(offered.parameters, stripDescribed(GREET), 'Codex forwarded the original less not');
+      assert.equal(offered.parameters.properties.user.properties.name.not, undefined, 'not is absent from the offered schema');
+      assert.ok(offered.description.includes(LINE), `${LINE} in ${JSON.stringify(offered.description)}`);
+    } else {
+      const section = codeModeOffer(broken[0]).nested.get('greet');
+      assert.ok(section?.includes(LINE), `${LINE} in ${JSON.stringify(section)}`);
+    }
+  }
+});
+
 test("on the pinned binary, an array with no items and a position with no type reach the model as they mean, classic and code mode, and a call with any values runs with them", { skip, timeout: 120_000 }, async () => {
   const ANYS = { type: 'object', properties: { list: { type: 'array', description: 'Any values.' }, value: { description: 'Any JSON value.' }, top: { maximum: 3, description: 'At most three.' } }, required: ['list'] };
   const args = { list: [1, { a: 2 }, 'x', null], value: { k: [1] }, top: 'high' };
@@ -412,11 +452,11 @@ test('on the pinned binary, a tool with a bad root, a schema that is not valid 2
 test("the shared problems come before Codex's own, and a place both refuse is refused once", () => {
   const codex = codexAdapter({ model: 'luna-test', provider: { origin: 'https://provider.invalid', credential: () => 'k' }, sessionsDir: '/nonexistent', standIn: { command: process.execPath, args: ['-e', ''] } });
   const spec = (schema) => ({ key: 'step:order', label: 'x', system: [], tools: [{ name: 't', description: 'd', inputSchema: schema, replay: 'safe', call: async () => ({ text: 'ok' }) }], context: 'fresh' });
-  // A remote $ref (shared) and a `not` (Codex's) in one tool: the shared one first.
-  const both = codex.check(spec({ type: 'object', properties: { a: { not: {} }, r: { $ref: 'https://example.com/x.json' } } }));
+  // A remote $ref (shared) and an `if` (Codex's) in one tool: the shared one first.
+  const both = codex.check(spec({ type: 'object', properties: { a: { if: {} }, r: { $ref: 'https://example.com/x.json' } } }));
   assert.equal(both.length, 2, JSON.stringify(both));
   assert.match(both[0], /\/properties\/r\/\$ref: a remote \$ref/);
-  assert.match(both[1], /\/properties\/a\/not: not is not supported by Codex/);
+  assert.match(both[1], /\/properties\/a\/if: if\/then\/else is not supported by Codex/);
   // Tuple items: the metaschema refuses the place, and Codex's own row for it is not repeated.
   const tuple = codex.check(spec({ type: 'object', properties: { t: { type: 'array', items: [{ type: 'string' }] } } }));
   assert.equal(tuple.length, 1, JSON.stringify(tuple));
@@ -443,7 +483,7 @@ test('a schema of any depth is walked without a stack overflow: described and re
   assert.equal(lines.length, 1);
   assert.match(lines[0], /: integer, at least 1$/);
   assert.ok(describedDescription('Deep.', schema).endsWith('at least 1'), 'describedDescription on a deep schema does not throw');
-  assert.deepEqual(codexSchemaProblems('t', deep(100_000, { not: {} })).length, 1, 'a refusal at the bottom is found');
+  assert.deepEqual(codexSchemaProblems('t', deep(100_000, { if: {} })).length, 1, 'a refusal at the bottom is found');
   // Through check(): the shared check's problem at "/", not a throw.
   const codex = codexAdapter({ model: 'luna-test', provider: { origin: 'https://provider.invalid', credential: () => 'k' }, sessionsDir: '/nonexistent', standIn: { command: process.execPath, args: ['-e', ''] } });
   const spec = (inputSchema) => ({ key: 'step:deep', label: 'x', system: [], tools: [{ name: 'deep', description: 'd', inputSchema, replay: 'safe', call: async () => ({ text: 'ok' }) }], context: 'fresh' });
@@ -461,14 +501,14 @@ test('a cyclic schema (an object that contains itself, which only code can build
   const script = `
     process.env.AGENTRUN_CODEX_STANDIN = '1';
     const { codexAdapter } = await import('@parcha/agentrun-harness-codex');
-    const cyclic = { type: 'object', properties: {}, not: {} }; cyclic.properties.self = cyclic;
+    const cyclic = { type: 'object', properties: {}, if: {} }; cyclic.properties.self = cyclic;
     const codex = codexAdapter({ model: 'm', provider: { origin: 'https://p.invalid', credential: () => 'k' }, sessionsDir: '/nonexistent', standIn: { command: process.execPath, args: ['-e', ''] } });
     const problems = codex.check({ key: 's', label: 'x', system: [], tools: [{ name: 'cyc', description: 'd', inputSchema: cyclic, replay: 'safe', call: async () => ({ text: 'ok' }) }], context: 'fresh' });
     process.stdout.write(JSON.stringify(problems));`;
   const run = spawnSync(process.execPath, ['--max-old-space-size=200', '--input-type=module', '-e', script], { cwd: new URL('..', import.meta.url).pathname, encoding: 'utf8', timeout: 20_000 });
   assert.equal(run.status, 0, `the check ended: ${String(run.stderr).slice(0, 200)} (signal ${run.signal})`);
   const problems = JSON.parse(run.stdout);
-  // Exactly one problem, the shared check's: the `not` that Codex's rules would add a second for is never reached.
+  // Exactly one problem, the shared check's: the `if` that Codex's rules would add a second for is never reached.
   assert.equal(problems.length, 1, run.stdout);
   assert.match(problems[0], /^cyc: \/: /);
   assert.match(problems[0], /JSON/);
@@ -479,19 +519,19 @@ test("a schema the shared check refuses at the root is refused once, and Codex's
   const codex = codexAdapter({ model: 'luna-test', provider: { origin: 'https://provider.invalid', credential: () => 'k' }, sessionsDir: '/nonexistent', standIn: { command: process.execPath, args: ['-e', ''] } });
   const spec = (inputSchema) => ({ key: 'step:root', label: 'x', system: [], tools: [{ name: 'root', description: 'd', inputSchema, replay: 'safe', call: async () => ({ text: 'ok' }) }], context: 'fresh' });
   // A root that is not an object, with a shape only Codex refuses inside it.
-  const problems = codex.check(spec({ type: 'array', items: { type: 'string' }, not: {} }));
+  const problems = codex.check(spec({ type: 'array', items: { type: 'string' }, if: {} }));
   assert.equal(problems.length, 1, JSON.stringify(problems));
   assert.match(problems[0], /^root: \/: the root must be/);
   assert.ok(!problems.some((p) => /not supported by Codex/.test(p)));
   // The same shape under an object root is Codex's to refuse.
-  assert.match(codex.check(spec({ type: 'object', properties: { p: { not: {} } } })).join('\n'), /not supported by Codex/);
+  assert.match(codex.check(spec({ type: 'object', properties: { p: { if: {} } } })).join('\n'), /not supported by Codex/);
 });
 
 test('the walk itself ends on a cyclic object, without the shared check in front, for every caller', async () => {
   const { spawnSync } = await import('node:child_process');
   const script = `
     const { codexSchemaProblems, describeDropped, describedDescription, stripDescribed } = await import('./dist/schema.js');
-    const cyclic = { type: 'object', properties: { n: { type: 'integer', minimum: 1 } }, not: {} }; cyclic.properties.self = cyclic; cyclic.properties.n.back = cyclic;
+    const cyclic = { type: 'object', properties: { n: { type: 'integer', minimum: 1 } }, if: {} }; cyclic.properties.self = cyclic; cyclic.properties.n.back = cyclic;
     const out = {
       problems: codexSchemaProblems('t', cyclic),
       described: describeDropped(cyclic),
@@ -502,7 +542,7 @@ test('the walk itself ends on a cyclic object, without the shared check in front
   const run = spawnSync(process.execPath, ['--max-old-space-size=200', '--input-type=module', '-e', script], { cwd: new URL('..', import.meta.url).pathname, encoding: 'utf8', timeout: 20_000 });
   assert.equal(run.status, 0, `the walk ended: ${String(run.stderr).slice(0, 200)} (signal ${run.signal})`);
   const out = JSON.parse(run.stdout);
-  assert.deepEqual(out.problems, ['t: /not: not is not supported by Codex 0.164.0 (it drops or retypes it)']);
+  assert.deepEqual(out.problems, ['t: /if: if/then/else is not supported by Codex 0.164.0 (it drops or retypes it)']);
   assert.deepEqual(out.described, ['n: integer, at least 1']);
   assert.equal(out.description, true);
   assert.equal(out.stripped, 'object');

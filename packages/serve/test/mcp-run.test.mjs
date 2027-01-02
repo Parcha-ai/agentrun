@@ -167,17 +167,17 @@ test("a tool whose schema the Claude CLI would drop (a root anyOf) is refused on
   assert.equal((await retried(api)("POST", "/agents",agent("pi-pick", { tools: ["mcp:fake/pick"] }))).status, 201, "pi takes the schema whole");
 });
 
-test("a tool whose schema Codex would drop or retype (a not) is refused on codex at the save, in words; on pi it saves", async (t) => {
+test("a tool whose schema Codex would drop or retype (an if/then/else) is refused on codex at the save, in words; on pi it saves", async (t) => {
   const { api } = await serve(t);
   const fake = await startFakeMcp({ token: TOKEN });
-  const odd = { type: "object", properties: { name: { type: "string", not: { const: "root" } } }, required: ["name"] };
-  fake.tools.greet = { description: "Greets anyone but root.", input: odd, run: ({ name }) => ({ content: [{ type: "text", text: `hello ${name}` }] }) };
+  const odd = { type: "object", properties: { name: { type: "string", if: { const: "root" } } }, required: ["name"] };
+  fake.tools.greet = { description: "Greets anyone.", input: odd, run: ({ name }) => ({ content: [{ type: "text", text: `hello ${name}` }] }) };
   await addFake(t, api, "fake", fake);
   const listed = (await api("GET", "/settings/mcp-servers/fake")).body.tools.find((tool) => tool.name === "greet");
-  assert.ok(listed?.input_schema?.properties?.name?.not, `the server listed the not: ${JSON.stringify(listed)}`);
+  assert.ok(listed?.input_schema?.properties?.name?.if, `the server listed the if: ${JSON.stringify(listed)}`);
   const refused = await retried(api)("POST", "/agents",agent("codex-greet", { harness: "codex", tools: ["mcp:fake/greet"] }));
   assert.equal(refused.status, 422, JSON.stringify(refused.body));
-  assert.match(JSON.stringify(refused.body), /The tool mcp:fake\/greet cannot be offered on codex: \/properties\/name\/not: not is not supported by Codex 0\.164\.0 \(it drops or retypes it\)/);
+  assert.match(JSON.stringify(refused.body), /The tool mcp:fake\/greet cannot be offered on codex: \/properties\/name\/if: if\/then\/else is not supported by Codex 0\.164\.0 \(it drops or retypes it\)/);
   assert.equal((await retried(api)("POST", "/agents",agent("pi-greet", { tools: ["mcp:fake/greet"] }))).status, 201, "pi takes the schema whole");
   // A nearby shape Codex takes: a bound it only strips (minLength) is no refusal; the server still checks it.
   fake.tools.name = { description: "Names anyone.", input: { type: "object", properties: { name: { type: "string", minLength: 2 } }, required: ["name"] }, run: ({ name }) => ({ content: [{ type: "text", text: `named ${name}` }] }) };
@@ -188,14 +188,14 @@ test("a tool whose schema Codex would drop or retype (a not) is refused on codex
 test("a tool whose schema holds two shapes Codex would drop or retype is refused with both named, in one save, and the server's read says both", async (t) => {
   const { api } = await serve(t);
   const fake = await startFakeMcp({ token: TOKEN });
-  const twice = { type: "object", properties: { name: { type: "string", not: { const: "root" } }, tags: { type: "object", patternProperties: { "^[a-z]+$": { type: "string" } } } }, required: ["name"] };
-  fake.tools.tag = { description: "Tags anyone but root.", input: twice, run: () => ({ content: [{ type: "text", text: "tagged" }] }) };
+  const twice = { type: "object", properties: { name: { type: "string", if: { const: "root" } }, tags: { type: "object", patternProperties: { "^[a-z]+$": { type: "string" } } } }, required: ["name"] };
+  fake.tools.tag = { description: "Tags anyone.", input: twice, run: () => ({ content: [{ type: "text", text: "tagged" }] }) };
   await addFake(t, api, "fake", fake);
   const refused = await retried(api)("POST", "/agents", agent("codex-tag", { harness: "codex", tools: ["mcp:fake/tag"] }));
   assert.equal(refused.status, 422, JSON.stringify(refused.body));
   const [issue, ...more] = refused.body.error.fields;
   assert.deepEqual(more, [], "one blocker for the one grant");
-  const both = "The tool mcp:fake/tag cannot be offered on codex: /properties/name/not: not is not supported by Codex 0.164.0 (it drops or retypes it); /properties/tags/patternProperties: patternProperties is not supported by Codex 0.164.0 (it drops or retypes it).";
+  const both = "The tool mcp:fake/tag cannot be offered on codex: /properties/name/if: if/then/else is not supported by Codex 0.164.0 (it drops or retypes it); /properties/tags/patternProperties: patternProperties is not supported by Codex 0.164.0 (it drops or retypes it).";
   assert.equal(issue.message, both);
   const listed = (await api("GET", "/settings/mcp-servers/fake")).body.tools.find((tool) => tool.name === "tag");
   assert.equal(listed.grant_problems.codex, both, "the saved server's read names both, in the save's words");

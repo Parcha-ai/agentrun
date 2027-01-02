@@ -14,7 +14,7 @@ import { startFakeMcp } from "./fixtures/fake-mcp-server.mjs";
 import { agent, call, clientOwnerSession, serve, serverLog, withEnv } from "./support.mjs";
 
 const schema = { type: "object", properties: {} };
-const odd = { type: "object", properties: { name: { type: "string", not: { const: "root" } } }, required: ["name"] };
+const odd = { type: "object", properties: { name: { type: "string", if: { const: "root" } } }, required: ["name"] };
 const tool = (name, input_schema = schema) => ({ name, description: name, input_schema });
 const bound = (name, inputSchema = schema) => ({ name, description: name, inputSchema });
 const url = "https://listing.example.test/mcp";
@@ -128,7 +128,7 @@ test("first start checks the other writer's winning pin, even when the local lis
   const refusal = await start("winner", 409);
   assert.deepEqual(offered, [bound("add")]);
   assert.deepEqual(await pin(older.revision.id), winner);
-  assert.match(refusal.json.error.message, /cannot be offered on codex.*not is not supported/);
+  assert.match(refusal.json.error.message, /cannot be offered on codex.*if\/then\/else is not supported/);
   assert.deepEqual(trace, [["math", null]]);
 });
 
@@ -182,7 +182,7 @@ test("a wildcard excludes retyped inputs, a named grant is refused and no missin
   await request("POST", "/agents", 201, definition("wild", "mcp:math/*"));
   assert.deepEqual((await pin((await read("wild")).revision)).math.tools, [bound("add")]);
   const named = await request("POST", "/agents", 422, definition("named", "mcp:math/greet"));
-  assert.match(named.json.error.message, /not is not supported/);
+  assert.match(named.json.error.message, /if\/then\/else is not supported/);
   const missing = await request("POST", "/agents", 422, definition("missing", "mcp:math/absent"));
   assert.match(missing.json.error.message, /absent/);
 });

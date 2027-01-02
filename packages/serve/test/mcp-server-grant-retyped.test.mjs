@@ -15,9 +15,9 @@ const { blockersOf, harnessDrops } = await import("../dist/runnable.js");
 
 const ALL = "mcp:fake/*";
 const object = (properties) => ({ type: "object", properties, additionalProperties: false });
-// Codex drops or retypes a `not` (mcp-run.test.mjs): a tool with one cannot be offered on codex; pi takes it whole.
-const ODD = { type: "object", properties: { name: { type: "string", not: { const: "root" } } }, required: ["name"] };
-const NOT_ON_CODEX = /The tool mcp:fake\/greet cannot be offered on codex: \/properties\/name\/not: not is not supported by Codex/;
+// Codex drops or retypes an `if` (mcp-run.test.mjs): a tool with one cannot be offered on codex; pi takes it whole.
+const ODD = { type: "object", properties: { name: { type: "string", if: { const: "root" } } }, required: ["name"] };
+const NOT_ON_CODEX = /The tool mcp:fake\/greet cannot be offered on codex: \/properties\/name\/if: if\/then\/else is not supported by Codex/;
 
 test("a wildcard on codex leaves out the tool codex would retype: the save pins the rest, and a grant of it by name is still refused", { timeout: 120_000 }, async (t) => {
   withEnv(t, { AGENTRUN_SEAL_KEY: randomBytes(32).toString("base64") });
