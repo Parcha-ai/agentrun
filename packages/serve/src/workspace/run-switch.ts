@@ -14,7 +14,7 @@ import { compareAgentPart, IMPORT_PAGE_MS, withImportPage, withinImportDeadline 
 import { importNames } from "./import-command.js";
 import { copiedPlaces } from "./run-places.js";
 import { WorkspaceError } from "./workspace.js";
-import { agentKey, agentWorkspaceKey, homeKey, runKey } from "./paths.js";
+import { agentKey, agentWorkspaceKey, homeKey, recordingsKey, runKey, serverKey } from "./paths.js";
 
 const COMPARE_MS = 240_000;
 
@@ -33,6 +33,21 @@ async function sharedMeta(disk: ArchilDisk, serverFiles: boolean, agentId: strin
   return { modes: shared(meta?.modes), links: shared(meta?.links) };
 }
 
+// A directory marker alone is harmless. A partial listing cannot establish that the folder is empty.
+async function checkRecordings(open: () => Promise<ArchilDisk>, root: string, deadline: number) {
+  const disk = await withinImportDeadline(deadline, open);
+  const seen = new Set<string>();
+  let token: string | undefined;
+  for (;;) {
+    const list = await withinImportDeadline(deadline, () => disk.listPage(root + "/", { recursive: true, token }));
+    if (list.objects.some(file => !file.key.endsWith("/"))) return "unsupported" as const;
+    token = list.next;
+    if (token === undefined) return;
+    if (seen.has(token)) return "unreadable" as const;
+    seen.add(token);
+  }
+}
+
 async function compare(store: Records, open: Open, settings: ArchilSettings, { agentId, runId }: DiskSwitch,
     { source, target, region, compareHome }: DiskComparison, omitted: Record<string, number>): Promise<SwitchStatus | undefined> {
   if (noExecRegionOf({ region })) return "unsupported";
@@ -40,7 +55,8 @@ async function compare(store: Records, open: Open, settings: ArchilSettings, { a
   const disk = await open(settings, target, region);
   if (!disk.importExec) return "unsupported";
   const work = runKey(agentId, runId);
-  for (const root of compareHome ? [homeKey(agentId), agentWorkspaceKey(agentId), work] : [work]) {
+  const roots = compareHome ? [homeKey(agentId), agentWorkspaceKey(agentId), work] : [work];
+  for (const root of roots) {
     const part = posix.relative(agentKey(agentId), root);
     const difference = root === work ? "difference" : "home_differs";
     let cursor = "";
@@ -49,6 +65,11 @@ async function compare(store: Records, open: Open, settings: ArchilSettings, { a
       // Each read-only page gets a fresh layout and a full import budget, including continuations.
       if (end - performance.now() < IMPORT_PAGE_MS) return "unreadable";
       const result = await withImportPage(store, [source, target], true, id => open(settings, id, region), async page => {
+        if (root === roots[0] && !cursor) {
+          const recordings = serverKey(recordingsKey(agentId, runId), page.switched.has(source));
+          const reason = await checkRecordings(() => page.openSource(source), recordings, page.deadline).catch(() => "unreadable" as const);
+          if (reason) return reason;
+        }
         const report = await compareAgentPart({ page, disk, fromDisk: source, agentId, fromAgent: agentId, part, cursor });
         if (performance.now() > end || Date.now() >= page.deadline) return "unreadable" as const;
         for (const [name, count] of Object.entries(report.left_out)) omitted[name] = (omitted[name] ?? 0) + count;

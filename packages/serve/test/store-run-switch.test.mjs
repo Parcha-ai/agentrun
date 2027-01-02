@@ -47,6 +47,25 @@ test("switch and back restore launch, pin and copy without changing the run", as
   assert.deepEqual(await records(), before);
 });
 
+for (const [name, fields] of [
+  ["a source project", { source_project: { version: 1, sourceId: "a".repeat(64), digest: "b".repeat(64), receipt: "c".repeat(64), baselineRevision: "rev" } }],
+  ["one agent file system", { one_file_system: "agent" }],
+  ["one workspace file system", { one_file_system: "workspace" }],
+]) test(name + " allows back but prevents a forward switch", async t => {
+  const { records, read, db } = await fixture(t);
+  assert.equal((await read({}, await read())).status, "switched");
+  // An existing switch can be undone even if its launch is no longer eligible.
+  const body = JSON.parse((await records())[0].body);
+  await db.run("UPDATE run_launch SET body = ? WHERE run_id = ?", JSON.stringify({ ...body, ...fields }), runId);
+  const back = { back: true };
+  assert.equal((await read(back, await read(back))).status, "switched");
+  const before = await records();
+  for (const options of [{ dry: true }, {}]) {
+    assert.equal((await read(options)).status, "unsupported");
+    assert.deepEqual(await records(), before);
+  }
+});
+
 import { Connection } from "../dist/store/sqlite/connection.js";
 import { PgConnection } from "../dist/store/postgres/connection.js";
 import { onPostgres } from "./store-target.mjs";

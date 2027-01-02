@@ -72,6 +72,8 @@ export async function switchRunDisk(tx: Tx, request: DiskSwitch, expected: DiskC
   const body = launched && JSON.parse(launched.body);
   const launch = readLaunchBody(body);
   if (!launch) return refuse("no_launch");
+  // A run with a source project, or with one file system, is not switched.
+  if (!back && (launch.sourceProject || launch.oneFileSystem)) return refuse("unsupported");
   if (launch.pane || launch.native || launch.existingComputer || launch.hold?.agent === false || launch.oneFileSystemUnread) return refuse("unsupported");
   const earlier = parsed(settings.get(earlierFolderKey(runId)));
   if ((earlier || launch.filesFromRun) && !folderFinished(earlier)) return refuse("saving");

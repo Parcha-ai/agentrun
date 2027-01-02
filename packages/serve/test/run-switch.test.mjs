@@ -12,8 +12,9 @@ import { takeEarlierFolder } from "../dist/runner/earlier-folder.js";
 import { archilClaim } from "../dist/workspace/archil-claim.js";
 import { openRunWorkspace } from "../dist/workspace/run-workspace.js";
 import { loadArchilSettings, runDiskRegion, agentDiskKey, runDiskKey, saveArchilSettings } from "../dist/archil-settings.js";
-import { runKey, agentKey } from "../dist/workspace/paths.js";
+import { recordingsKey, runKey, agentKey, serverKey } from "../dist/workspace/paths.js";
 import { syncMetaOf } from "../dist/workspace/archil.js";
+import { serverFilesKey } from "../dist/store/server-files.js";
 import { PgConnection } from "../dist/store/postgres/connection.js";
 import { serverStoreOnTarget, postgresOnly } from "./store-target.mjs";
 import { ImportDisk } from "./fixtures/import-disk.mjs";
@@ -95,6 +96,61 @@ test("an equal copy becomes the run folder and back restores every record", asyn
   assert.deepEqual((await snapshot())[0].archil_disk, { disk_id: dst, kind: "workspace", region });
   assert.equal(await change({ back: true }), "switched");
   assert.deepEqual(await snapshot(), before);
+});
+
+const recordings = recordingsKey(agentId, "first");
+for (const [name, switched, status, interrupt] of [
+  ["beside work", false, "unsupported"],
+  ["under server files", true, "unsupported"],
+  ["with a failed listing", false, "unreadable", () => { throw new Error("listing failed"); }],
+  ["with a repeated listing token", false, "unreadable", token => ({ objects: [], commonPrefixes: [], next: token })],
+]) test("recordings " + name + " prevent a switch and its preview", async t => {
+  const { store, add, source, target, change } = await fixture(t);
+  const folder = serverKey(recordings, switched);
+  source.pageSize = 1;
+  await add("first", undefined, async () => {
+    if (switched) await store.settings.put(serverFilesKey(old), { owned: true, switched: true, done: true });
+    await source.putObject(folder + "/empty/", Buffer.alloc(0));
+    await source.putObject(folder + "/video/clip.mp4", Buffer.from("clip"));
+  });
+  assert.equal(existsSync(join(target.root, recordings, "video/clip.mp4")), false);
+  if (interrupt) {
+    const list = source.listPage.bind(source);
+    t.mock.method(source, "listPage", async (prefix, options) => {
+      if (prefix === folder + "/" && options.token) return interrupt(options.token);
+      return list(prefix, options);
+    });
+  }
+  const records = async () => [await store.runs.launch("first"), await store.settings.get(runDiskKey("first")),
+    await store.settings.all({ prefix: "run_folder_copy:first:" })];
+  const before = await records();
+  for (const options of [{ dry: true }, {}]) {
+    assert.equal(await change(options), status);
+    assert.deepEqual(await records(), before);
+  }
+});
+
+test("empty recordings folders allow switching and back ignores recordings", async t => {
+  const { add, source, change } = await fixture(t);
+  await add();
+  await source.putObject(recordings + "/empty/", Buffer.alloc(0));
+  assert.equal(await change({ dry: true }), "would_switch");
+  assert.equal(await change(), "switched");
+  await source.putObject(recordings + "/clip.mp4", Buffer.from("clip"));
+  assert.equal(await change({ back: true }), "switched");
+});
+
+test("a recording made after a new claim leaves back at worked_since", async t => {
+  const { store, add, target, change, dst } = await fixture(t);
+  await add();
+  assert.equal(await change(), "switched");
+  const message = await store.runs.reopen("first", { kind: "steer", body: {} });
+  const claim = await store.claim("first", "worker", { leaseMs: 60000 });
+  await store.take(claim, message.id);
+  await target.putObject(recordings + "/clip.mp4", Buffer.from("clip"));
+  await store.runs.update(claim, { state: "ended", endedAt: Date.now() });
+  assert.equal(await change({ back: true }), "worked_since");
+  assert.equal((await store.runs.launch("first")).body.archil_disk.disk_id, dst);
 });
 
 test("the import and switch refuse the same credentials before parsing a malformed body", async t => {
