@@ -437,6 +437,13 @@ const hostFailedEnd = (said: string, stderr?: string): TurnOutcome => {
   return outcome;
 };
 
+/** Words of the model's, and the answer they came in (`saidAt`). */
+type Words = { text: string; answer: number };
+
+/** `words` as one message. The model sometimes repeats a message verbatim (its commentary, then the same as its answer):
+ *  said once. */
+const asMessage = (words: readonly Words[]): string => words.map((one) => one.text).filter((m, i, all) => !!m && m !== all[i - 1]).join('\n\n');
+
 interface ActiveTurn {
   id?: string;
   /** The provider cut the turn's answer at its output limit (the model proxy read it before Codex had it). */
@@ -463,7 +470,7 @@ interface ActiveTurn {
   saidAt: number[];
   /** Earlier words of the model's that no call took, each kept apart from the next (a script's call came between them):
    *  written as the model's own messages before the next entry that takes words (holdSaid, takeSaid). */
-  held: string[];
+  held: Words[][];
   /** Agent messages still streaming (item id to text so far). */
   partial: Map<string, string>;
   error?: string;
@@ -1380,14 +1387,16 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
       const execAnswer = new Map<string, number>();
       const itemAnswer = new Map<string, number>();
       let lastExecAnswer: number | undefined;
+      /** The last of those answers that broke off, while its request is to be sent again. */
+      let brokenAnswer: number | undefined;
       /** The model's words so far, or with `upTo` only those of that answer and earlier ones (the rest stay said). */
       const saidNow = (t: ActiveTurn, upTo?: number) => {
         const of = (at: number | undefined) => upTo === undefined || (at ?? answers) <= upTo;
-        const taken: string[] = [];
+        const taken: Words[] = [];
         const kept: string[] = [];
         const keptAt: number[] = [];
         t.said.forEach((m, i) => {
-          if (of(t.saidAt[i])) taken.push(m);
+          if (of(t.saidAt[i])) taken.push({ text: m, answer: t.saidAt[i]! });
           else {
             kept.push(m);
             keptAt.push(t.saidAt[i]!);
@@ -1395,26 +1404,38 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
         });
         for (const [id, m] of [...t.partial]) {
           if (!of(itemAnswer.get(id))) continue;
-          taken.push(m);
+          taken.push({ text: m, answer: itemAnswer.get(id) ?? answers });
           t.partial.delete(id);
         }
         t.said = kept;
         t.saidAt = keptAt;
-        // The model sometimes repeats a message verbatim (its commentary, then the same as its answer): say it once.
-        return taken.filter((m, i, all) => !!m && m !== all[i - 1]).join('\n\n');
+        return taken;
+      };
+      /** Takes back the words of the answer that broke off: the request is sent again without them, and what the model then
+       *  answers is said in their place. A retry of a request no answer came to, or of one that goes on from the broken
+       *  words, takes nothing back. */
+      const takeBack = (t: ActiveTurn) => {
+        const stays = t.saidAt.map((at) => at !== brokenAnswer);
+        t.said = t.said.filter((_, i) => stays[i]);
+        t.saidAt = t.saidAt.filter((_, i) => stays[i]);
+        t.held = t.held.map((words) => words.filter((one) => one.answer !== brokenAnswer));
+        for (const id of [...t.partial.keys()]) if (itemAnswer.get(id) === brokenAnswer) t.partial.delete(id);
       };
       /** The model's words for the entry about to be written (with `upTo`, those of that answer and earlier): the words held
        *  apart first go in as its own messages. */
       const takeSaid = (t: ActiveTurn | undefined, upTo?: number) => {
         if (!t) return '';
-        for (const text of t.held.splice(0)) journal.message({ type: 'message', role: 'assistant', text });
-        return saidNow(t, upTo);
+        for (const words of t.held.splice(0)) {
+          const text = asMessage(words);
+          if (text) journal.message({ type: 'message', role: 'assistant', text });
+        }
+        return asMessage(saidNow(t, upTo));
       };
       /** The model's words so far, kept apart from what it says next: a script's call that does not take them came between. */
       const holdSaid = (t: ActiveTurn | undefined) => {
         if (!t) return;
-        const text = saidNow(t);
-        if (text) t.held.push(text);
+        const words = saidNow(t);
+        if (words.length) t.held.push(words);
       };
 
       // The provider cut the turn's answer at its output limit, read by the model proxy before Codex has the stop. Codex
@@ -1429,6 +1450,7 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
           lastExecAnswer = answers;
         }
       });
+      machine.onAskedAgain?.((again) => void (brokenAnswer = again ? answers : undefined));
       machine.onCut?.((stop) => {
         const t = active;
         if (!t?.id || t.cut) return;
@@ -1714,7 +1736,8 @@ export function codexHarness(options: CodexHarnessOptions = {}): CodexHarness {
             t.saidAt.push(itemAnswer.get(p.item.id) ?? answers);
           }
           itemAnswer.delete(p.item.id);
-        } else if (n.method === 'error' && !p.willRetry) t.error = p.error?.message ?? 'Codex reported an error';
+        } else if (n.method === 'error' && p.willRetry) takeBack(t);
+        else if (n.method === 'error') t.error = p.error?.message ?? 'Codex reported an error';
         else if (n.method === 'turn/completed' && (!t.id || p.turn?.id === t.id)) {
           t.ends += 1;
           const end = p.turn ?? {};

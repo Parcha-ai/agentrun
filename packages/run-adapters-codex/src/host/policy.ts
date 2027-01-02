@@ -10,6 +10,8 @@
 // A body may carry only the keys the pinned CLI sends; `client_metadata` (its installation and session ids) is dropped,
 // `store` is always false, `include` may ask only for the encrypted reasoning the CLI replays, `text` only for an output
 // format (plain text, or the JSON schema a node's output schema becomes) and a verbosity, and the model is the session's.
+// A request sent again after its answer's stream broke off goes as it was first sent: Codex keeps each item of an answer as
+// it completes, and the proxy drops the broken answer's own from the input's end (`sentAgain`).
 // `max_output_tokens` is clamped. No tool the provider runs on its own passes: web search, which the CLI
 // adds whatever its config says, is dropped, and any other provider-hosted tool is refused. A session with Codex's own web
 // search on (`webSearch: "live"`) is the one exception: the live search tool the pinned CLI sends then passes, exactly as
@@ -34,6 +36,7 @@
 // one it billed is bounded by that bill and the bytes it appends, when that is lower (`responsesInputAfter`).
 import { withoutOthers } from "../payer.js";
 import type { IncomingHttpHeaders } from "node:http";
+import { isDeepStrictEqual } from "node:util";
 import { catalogParameters } from "../schema.js";
 import { HELD_MOST, heldScript, isHeld, LOST_SCRIPT, lostScript, unclearEnd } from "../scripts.js";
 import { isCatalogWire, PLAN_LIMIT_CODE, PLAN_LIMIT_WORDS, type PlanLimit } from "@parcha/agentrun-kernel";
@@ -120,6 +123,9 @@ export interface Announce {
   exec(callId: string, input?: string): void;
   failed(): void;
   end(): void;
+  /** `true`: the answer broke off before its end event having made no call, so its request is to be sent again. `false`:
+   *  the request Codex sent after it is another one, which goes on from its words (a message that stopped the answer). */
+  askedAgain?(again: boolean): void;
   /** Told, as one of Codex's own requests is shaped, the call ids of the custom tool outputs its input carries: Codex
    *  answered each of those calls before it asked again, so the model's words that follow them are not said yet. */
   answered?(callIds: readonly string[]): void;
@@ -455,6 +461,28 @@ function lostScriptsTold(input: readonly unknown[], lost: ReadonlySet<string>): 
   });
 }
 
+/** Whether an item of an input, or of an answer, is the model's own: its reasoning, a message of its role, or a web search
+ *  its provider ran. */
+const isModelItem = (item: unknown): boolean => isPlain(item) && (item.type === "reasoning" || item.type === "web_search_call" || ((item.type === "message" || item.type === undefined) && item.role === "assistant"));
+/** Whether an input item is read past where a request's end is looked at: a developer or system message, or the code-mode
+ *  carrier. */
+const isAside = (item: unknown): boolean => isPlain(item) && (item.type === "additional_tools" || ((item.type === "message" || item.type === undefined) && (item.role === "developer" || item.role === "system")));
+/** Whether an input item is a person's message or a tool's output. */
+const isGiven = (item: unknown): boolean => isPlain(item) && (item.role === "user" || (typeof item.type === "string" && item.type.endsWith("_output")));
+
+/** `input`, asked after an answer to `asked` broke off, as `asked` sent again: less the broken answer's items at its end,
+ *  the model's own that follow what `asked` held. A provider may refuse a request that ends on the model's turn, and one
+ *  that takes it goes on after the broken words. Undefined when `input` is another request, which goes as it is: one with
+ *  anything else after `asked` or another start than it, or an `asked` with nothing of a person or a tool. */
+function sentAgain(input: readonly unknown[], asked: readonly unknown[]): unknown[] | undefined {
+  const before = asked.filter((item) => !isAside(item));
+  const now = input.filter((item) => !isAside(item));
+  const added = now.slice(before.length);
+  if (!added.every(isModelItem) || !before.some(isGiven) || !before.every((item, i) => isDeepStrictEqual(item, now[i]))) return undefined;
+  const broken = new Set(added);
+  return input.filter((item) => !broken.has(item));
+}
+
 /** The code-mode runtime a request may carry: Codex's `exec` (a custom tool) and `wait` (a function), in the `functions`
  *  namespace of an `additional_tools` item. Every other tool the item lists is dropped, and an item of any other shape is
  *  refused. A namespace left with no tool goes, and an item left with none (undefined): a thread resumed on another Codex
@@ -541,8 +569,10 @@ const EVENT_CAP = 4 * 1024 * 1024;
 /** Reads an answer's server-sent events as they pass (lines end in LF, CRLF or a bare CR; an event is its `data:` lines joined
  *  with LF, ended by a blank line), and tells `announce` of each code-mode `exec` call it holds. One that cannot be read to its
  *  end (an event over the cap) is reported as failed. `end` closes the answer. */
-function watchResponse(announce: NonNullable<CodexPolicyOptions["announce"]>): { chunk(text: string): void; failed(): void; end(): void } {
+function watchResponse(announce: NonNullable<CodexPolicyOptions["announce"]>, over: (askedAgain: boolean) => void): { chunk(text: string): void; failed(): void; end(): void } {
   announce.response();
+  let whole = false; // its end event was read
+  let called = false; // it holds an item that is not the model's own words: Codex goes on from its outcome
   let line = "";
   let held = false; // a CR ended the last piece: an LF that starts the next belongs to it
   let data: string[] = [];
@@ -557,14 +587,16 @@ function watchResponse(announce: NonNullable<CodexPolicyOptions["announce"]>): {
     const text = data.join("\n");
     data = [];
     size = 0;
-    if (!text.includes("response.output_item.done")) return;
+    if (!text.includes("response.output_item.done") && ![...PAID_END].some((type) => text.includes(type))) return;
     let event: unknown;
     try {
       event = JSON.parse(text);
     } catch {
       return;
     }
+    if (isPlain(event) && typeof event.type === "string" && PAID_END.has(event.type)) whole = true;
     const item = isPlain(event) && event.type === "response.output_item.done" && isPlain(event.item) ? event.item : undefined;
+    if (item && !isModelItem(item)) called = true;
     if (item?.type === "message" && typeof item.id === "string" && Array.isArray(item.content) && item.content.some((part) => isPlain(part) && typeof part.text === "string" && part.text !== "")) announce.words?.(item.id);
     // A script held (holdScripts) is none of the model's that runs: no nested call is ever its.
     if (item?.type === "custom_tool_call" && item.name === "exec" && typeof item.call_id === "string" && !isHeld(item.input)) announce.exec(item.call_id, typeof item.input === "string" ? item.input : "");
@@ -582,7 +614,11 @@ function watchResponse(announce: NonNullable<CodexPolicyOptions["announce"]>): {
   };
   return {
     failed: () => fail(),
-    end: () => announce.end(),
+    end: () => {
+      announce.end();
+      // One that could not be read to its end is not known to have broken off.
+      over(!broken && !whole && !called);
+    },
     chunk(text) {
       if (broken) return;
       for (let i = 0; i < text.length; i++) {
@@ -661,6 +697,13 @@ export const responsesStoppedCounter: StoppedInputCounter = {
   tokensOf: (answer) => (isPlain(answer) && answer.litellm_count_source === "provider" && typeof answer.input_tokens === "number" ? answer.input_tokens : undefined),
 };
 
+/** A request a thread of Codex's asked: its input as it went on, and whether an answer to it broke off. */
+interface Asked {
+  readonly thread: string;
+  readonly input: readonly unknown[];
+  broke: boolean;
+}
+
 export function codexPolicy(options: CodexPolicyOptions): ProviderPolicy {
   const allowed = new Set(options.tools);
   const maxOutputTokens = options.maxOutputTokens ?? 32_000;
@@ -675,6 +718,10 @@ export function codexPolicy(options: CodexPolicyOptions): ProviderPolicy {
     if (usage && body && !offered) return { ...usage, webSearches: 0 };
     return usage && { ...usage, webSearches: webSearchesOf(text) ?? null };
   } : usageOf;
+  // What each thread last asked, by the id Codex names it by, until an answer to it ends whole or makes a call: kept by a
+  // policy that watches its answers (a session's).
+  const lastAsked = new Map<string, Asked>();
+  const askedWith = new WeakMap<object, Asked>(); // by the body the client sent, which `watch` is given too
   // Each thread's scripts, by the id Codex names it by, and the cell that ran when a request was asked.
   const scripts = new Map<string, ThreadScripts>();
   const runningAt = new WeakMap<ProxyRequestContext, string>();
@@ -687,7 +734,8 @@ export function codexPolicy(options: CodexPolicyOptions): ProviderPolicy {
       return auth.startsWith("Bearer ") ? auth.slice(7) : "";
     },
     authHeaders: (credential) => ({ authorization: `Bearer ${credential}`, ...(plan ? { originator: "agentrun" } : {}) }),
-    apply(body, _route, context) {
+    apply(sent, _route, context) {
+      const body = options.announce && context !== undefined && context.host === undefined ? asFirstSent(sent, context) : sent;
       // The live search, offered by the request, goes only while the host says web_search may run now: read before this
       // request is shaped, never once for the session. A read that fails offers none.
       const asking = search && options.searchAllowed && isPlain(body) && Array.isArray(body.tools) && body.tools.some((tool) => isPlain(tool) && tool.type === "web_search");
@@ -710,8 +758,16 @@ export function codexPolicy(options: CodexPolicyOptions): ProviderPolicy {
     ...(options.subagents ? { conversationFrom: (_body: Record<string, unknown>, context: ProxyRequestContext) => childThread(context) } : {}),
     watch: options.announce ? (thread?: string, body?: Record<string, unknown>) => {
       const announce = announceTo(thread);
+      const asked = body && askedWith.get(body);
+      const over = (askedAgain: boolean) => {
+        if (asked && lastAsked.get(asked.thread) === asked) {
+          if (askedAgain) asked.broke = true;
+          else lastAsked.delete(asked.thread);
+        }
+        if (askedAgain) announce?.askedAgain?.(true);
+      };
       // A summary's text is no message of the turn's: Codex never tells of it, so nothing may wait for it.
-      return announce && watchResponse(body && isSummary(body) ? { ...announce, words: undefined } : announce);
+      return announce && watchResponse(body && isSummary(body) ? { ...announce, words: undefined } : announce, over);
     } : undefined,
     rewrite(context) {
       const cell = runningAt.get(context);
@@ -759,6 +815,19 @@ export function codexPolicy(options: CodexPolicyOptions): ProviderPolicy {
     } : responsesInputOverhead,
   };
 
+  /** `body`, a request of Codex's, as it goes on: after an answer to its thread's last request broke off, that request as
+   *  it was sent, when `body` asks it again. */
+  function asFirstSent(body: unknown, context: ProxyRequestContext): unknown {
+    if (!isPlain(body) || !Array.isArray(body.input)) return body;
+    const thread = String(context.headers?.["thread-id"] ?? "");
+    const last = lastAsked.get(thread);
+    const again = last?.broke ? sentAgain(body.input, last.input) : undefined;
+    if (last?.broke && !again) announceTo(options.subagents ? childThread(context) : undefined)?.askedAgain?.(false);
+    const asked: Asked = { thread, input: again ?? body.input, broke: again !== undefined };
+    lastAsked.set(thread, asked);
+    askedWith.set(body, asked);
+    return again ? { ...body, input: again } : body;
+  }
   /** The script that runs in the thread a request of Codex's is asked in; a request of the host's own is in none. */
   function runningIn(input: readonly unknown[], context: ProxyRequestContext | undefined): Running | undefined {
     if (context === undefined || context.host !== undefined) return undefined;
