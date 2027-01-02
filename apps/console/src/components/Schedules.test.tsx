@@ -119,6 +119,12 @@ async function open(v2: ReturnType<typeof createClient>, view: ScheduleView, min
 }
 
 describe("the schedules list", () => {
+  it("says a restored agent's trigger was turned off when its agent was archived", async () => {
+    const disabled = { at: NIGHTLY.updated_at, reason: "agent_archived", detail: "The agent Triage is archived: unarchive it, then turn the trigger on." } as const;
+    const t = await open(server({ triggers: [{ ...NIGHTLY, enabled: false, next_at: null, disabled }] }).v2, {});
+    expect(t.text()).toContain("Turned off when its agent was archived.");
+    expect(t.text()).not.toContain("is archived");
+  });
   it("shows the temperature crossing without offering edit or a manual firing", async () => {
     const source = { kind: "device", event: "sensor.reading", computer: "cmp-abcdefghijkmnpqr", metric: "temperature", unit: "F", above: 85 } as const;
     const t = await open(server({ triggers: [{ ...NIGHTLY, source, next_at: null, last_firing: null }] }).v2, { trigger: NIGHTLY.id });
@@ -629,6 +635,34 @@ describe("one schedule", () => {
     const t = await open(server({ triggers }).v2, { trigger: NIGHTLY.id });
     expect(t.button(/^Resume$/)).toBeDefined();
     expect(t.button(/^Run now$/)).toBeDefined();
+  });
+
+  const offWithAgent = "Turned off when its agent was archived.";
+  const off = { ...NIGHTLY, enabled: false, next_at: null, disabled: archived } as const;
+  const notice = (host: Element) => host.querySelector("[data-disabled]")?.textContent?.trim();
+
+  it("says a restored agent's trigger was turned off with the archive and that Resume turns it on", async () => {
+    const t = await open(server({ triggers: [off] }).v2, { trigger: NIGHTLY.id });
+    expect(notice(t.host)).toBe(`${offWithAgent} Resume turns it on again.`);
+    expect(t.text()).not.toContain("is archived");
+  });
+
+  it("does not say Resume turns on a restored agent's one-time schedule whose time has passed", async () => {
+    const source = { kind: "schedule", at: "2026-11-04T09:30:00Z", timezone: "UTC" } as const;
+    const t = await open(server({ triggers: [{ ...off, source, last_firing: null }] }).v2, { trigger: NIGHTLY.id });
+    expect(notice(t.host)).toBe(offWithAgent);
+  });
+
+  it("says only that the archive turned the trigger off while the agent is not read", async () => {
+    const s = server({ triggers: [off] });
+    vi.spyOn(s.v2, "getAgent").mockImplementation(() => new Promise(() => {}));
+    const t = await open(s.v2, { trigger: NIGHTLY.id });
+    expect(notice(t.host)).toBe(offWithAgent);
+  });
+
+  it("says only that the archive turned the trigger off when the agent read fails", async () => {
+    const t = await open(server({ agents: [], triggers: [off] }).v2, { trigger: NIGHTLY.id });
+    expect(notice(t.host)).toBe(offWithAgent);
   });
 
   it("lists its firings, newest first: what came of each, its time, by hand or not, and its run", async () => {
