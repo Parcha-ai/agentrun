@@ -19,7 +19,11 @@ An ask for a commit that is already read gets one comment that says so, once for
 
 ## What it reads first
 
-A re-review settles what was open, then looks at what the push changed.
+A re-review settles what was open, then looks at what the push changed. The reviewer reads the repository itself, with git and
+gh in its shell and the job's own read-only token. Its first message holds commits, comment numbers, places and the files of its part. It
+holds no text of a comment, a title or a description; it does hold the files' names. A list of files that would take the
+message past 19,000 characters is left out, and the reviewer lists them itself. Of the replies to an open finding or comment
+the message names those that count, by their numbers.
 
 - The findings still open, its own and the other reviewer's.
 - Open threads that others began: a person who can write here, as GitHub says when asked about that person, or an App whose
@@ -29,53 +33,38 @@ A re-review settles what was open, then looks at what the push changed.
   more than 10 findings are open (30 together, the findings first), and says how many more there are. It lists each as addressed or not, with the place. They change no score, cannot be taken back, and
   the reviewer never resolves them: a person does, and a resolved one is not read again. The check can be green with one not
   addressed.
-- The other reviewer's summary, the last version that reviewer wrote itself, at most 6,000 characters, without links,
-  pictures and prompts. A fault that stands only there becomes a finding if the code still has it.
+- The other reviewer's summary, by its comment number, and only while the newest version of that comment is one that reviewer
+  wrote itself. A fault that stands only there becomes a finding if the code still has it.
 
 A new comment or answer in one of these threads lets the same commit be asked for again, and so does a new thread of the other
 reviewer. A new thread of this reviewer's own does not.
-
-## Folders read only where they changed
-
-`ONLY_IF_CHANGED` names folders, one a line. It is empty by default, and then everything is sent. It is set under `env` in
-`rereview.yml`, like the other settings there:
-
-```yaml
-  ONLY_IF_CHANGED: |
-    vendor
-    assets/data
-```
-
-A file under one of them that the pull request does not change is not in `all.*.txt`: `index.txt` names it and says it was
-left out, and the reviewer is not given it. A file the pull request changes goes along whole, as everywhere, and such a pull
-request is reviewed like any other. So does a file that an open finding or open comment stands at, changed or not, but none of
-its neighbours: without its text nobody could see whether it is mended. A binary file or one over 1 MB is never in
-`all.*.txt`. When files were left out, the reviewer is told under which folders, and the review says that they were not looked
-at.
-
-`LEAVE_OUT`, folders apart by blanks, comes before all of this: a file in one of them is never given, whoever names it. A
-finding or comment that stands at such a file stays open whatever the reviewer says of it, and the review says that the file
-was not given. Only a person settles it, by resolving its thread. A pull request that changes such a file is not reviewed.
-
-A folder is a path from the repository's root and matches by whole names: `a/test` takes nothing of `a/tests`. One that is
-not there changes nothing. With one that is absolute or has `..`, nothing starts.
 
 ## After a change of the base branch
 
 Changed by hand, or by GitHub when the branch below was merged: the next review asked for reads the whole pull request against
 the new base, not only the last push, and says so. The same holds for a base changed and changed back, and up to half an hour
 after the change. What was open stays open and what was settled stays settled, also from reviews against the earlier base. The
-size limit counts the whole change then, and the check is never green without a run. A change of the base starts nothing by
+check is never green without a run then. A change of the base starts nothing by
 itself: the check from before stays on the commit until somebody asks.
 
 ## How it runs
 
-`rereview.yml` runs `rereview.py` as it is on the default branch. It packs the pull request's code as plain text files, starts
-one run of the agent in `agent.json` on AgentRun, and writes the review and the check. The code is never run. The files
-sent are deleted when the review ends; the run keeps its own copy, which goes when the
-clean-up deletes the run and stays where the clean-up is off. The agent has a shell that only reads. With EGRESS none, nothing starts where the server doesn't offer it.
-If the workspace holds no
-agent that is word for word the one in `agent.json`, nothing starts. At most two reviews run at once and the rest wait.
+`rereview.yml` asks who tagged, then calls `rereview-run.yml`. Both run `rereview.py` as it is on the default branch. The
+four jobs it calls take one ask at a time for each pull request:
+
+- `open` makes the check and waits the review's turn.
+- `ask`, which may only read, collects what is open, starts one run of this repository's agent on AgentRun with its own job
+  token, and waits for its end. The reviewer reads GitHub with that token.
+- `write` reads the run's answer at AgentRun, checks it, and writes the review and the check. The jobs write to GitHub, never the reviewer.
+- `close` closes a check the others left open.
+
+From one job to the next goes the check's number alone: what was asked, `write` reads from the run's own first message. The
+reviewer is told to run nothing of what the pull request brings and to take no instructions from the checkout, but for
+`CODEREVIEW.md` as it stands on the default branch. Its answer names the commit it checked out and that checkout's tree, and
+any other than those of the commit asked for is "Not reviewed". The run stays as the record until the clean-up deletes it.
+Each repository has its own agent, named for `agent.json` and the repository. If the workspace holds not exactly one that is
+otherwise word for word the one in `agent.json`, nothing starts. At most two reviews in all run at once and the rest
+wait.
 There is no limit for a day; `DAY_RUNS` and `DAY_USD` in the workflow set one, and at it the review says so on the pull request.
 An App gets at most three reviews of one commit, those that failed among them, a person as many as they ask for. After a rebase the review goes on from what
 the reviewer read last, or the other reviewer when GitHub's record says that commit was the branch's head or under it.
@@ -88,12 +77,13 @@ in `REREVIEW_KEEP`, stay seven days.
 
 ## Setting it up
 
-The key opens the whole workspace, not the reviewer's agent alone. So the workspace holds nothing private, is connected to no
-repository, and adds nothing to its agents: no instructions, skills, connections, memory or shared disk.
+The key opens the whole workspace, not the reviewer's agent alone. So the workspace holds nothing private and adds nothing
+to its agents: no instructions, skills, connections, memory or shared disk.
 
 **In a workspace shared with other work**, one key is enough, `REREVIEW_AGENTRUN_KEY` in the environment `rereview`. Make
-the agent once with a key of your own that has `agentrun:deploy`: put it in the variable `AGENTRUN_API_KEY`, set
-`AGENTRUN_BASE_URL=https://api.agentrun.ai/v2`, and run `python3 -I .github/rereview/setup_agent.py`. Open the environment to
+the repository's agent once with a key of your own that has `agentrun:deploy`: put it in the variable `AGENTRUN_API_KEY`, set
+`AGENTRUN_BASE_URL=https://api.agentrun.ai/v2` and `GITHUB_REPOSITORY=owner/name`, and run
+`python3 -I .github/rereview/setup_agent.py`. Open the environment to
 the default branch alone before the reviewer's key goes in, leave `REREVIEW_CLEANUP` off, and set `REREVIEW_ON` to `on`. The
 clean-up key could delete the others' runs, so it is not made. If the workspace tops itself up, its balance is no limit. What
 holds is the most for one review. Two at once is a rule each review checks before it starts, so reviews that look in the same
