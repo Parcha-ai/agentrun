@@ -3592,16 +3592,17 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         // run's records at each call: its spend, each request in flight in any of its sessions at the lesser of its hold and
         // the reserve, a step that stays held at its hold (a hold-only step still open, a browser session's reserve, is no
         // spend in its records, but the cap holds it; a pending paid step). One a lost claim left open was given back or
-        // booked cut at this claim's open (bookCut, the paid and decision cuts above). Its answer is the words a call reads once the run wraps up (wrap-up.ts wrapUpText), with the cap it was
-        // judged under (read once, before the spend reads it awaits: a raise landing meanwhile is the next call's),
-        // undefined while it does not.
+        // booked cut at this claim's open (bookCut, the paid and decision cuts above). wrapUpAt's answer is the words a call reads once the run wraps up (wrap-up.ts wrapUpText), with the cap it was
+        // judged under, undefined while it does not. The cap and the ceiling are read once, together, before the spend reads
+        // it awaits: a raise landing meanwhile is the next call's.
         const wrapUpRead = async (callId?: string) => {
           // A run whose spec gives no cap (no runCap) has none to wrap up at, as overCap reads it.
           if (!spec.runCap) return undefined;
           const capUsd = capNow();
           if (capUsd === undefined) return undefined;
-          // Snapshot both the gate and its words before reading spend. Another admission or
-          // booking during those reads belongs to the next call.
+          // Snapshot both the gate and its words before reading spend. Another admission, booking
+          // or raise during those reads belongs to the next call.
+          const ceilingUsd = ceilingNow();
           const bound = figureNow && turnBinds(capUsd, figureNow) ? figureNow : undefined;
           const last = lastRequest;
           const figures = last && lastFigures(last, callId);
@@ -3615,7 +3616,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           const absorbed = runAbsorbed();
           for (const key of await capSessions.keys()) reads.push({ read: sessionSpendOf(withoutAbsorbed(await capSessions.read(key), absorbed)) });
           const takenUsd = wrapUpTaken(reads, beside, reserveUsd);
-          const bill = { last, needUsd, reserveUsd };
+          const bill = { last, needUsd, reserveUsd, ceilingUsd };
           // The turn's figure where it leaves no more room than the cap: the run's tools are held to it.
           if (bound) return { ...bill, capUsd: bound.usd, takenUsd: takenUsd === null ? null : Math.max(0, takenUsd - bound.fromUsd), turn: true };
           return { ...bill, capUsd, takenUsd, turn: false };
@@ -3625,7 +3626,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           if (read === undefined) return undefined;
           const { capUsd } = read;
           // Against how far the cap may reach (capReachOf): a host that may still raise it keeps the run's tools going.
-          const reachUsd = read.turn ? capUsd : capReachOf(capUsd, ceilingNow())!;
+          const reachUsd = read.turn ? capUsd : capReachOf(capUsd, read.ceilingUsd)!;
           if (!wrappingUp(reachUsd, read.takenUsd, read.reserveUsd)) return undefined;
           if (read.turn) return { words: TURN_WRAP_UP_TEXT, capUsd };
           // A cap below what the model needs for one more step and an answer is named in the words, by the same rule.
