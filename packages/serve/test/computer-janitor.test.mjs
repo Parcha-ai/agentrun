@@ -1700,3 +1700,65 @@ test("scoped recovery keeps a refused session's age across skipped runs and the 
   await tick();
   assert.deepEqual(overdue().slice(5), [count(3000), "event=computers_overdue provider=kernel computers=0 oldest_seconds=0"]);
 });
+
+function refusedSession() {
+  const run = RUNS["run-mine"];
+  const rows = { [run.id]: run };
+  const db = store(rows);
+  db.runs.list = async ({ state }) => Object.values(rows).filter(row => row.state === state);
+  const short = provider("browserbase", [{ name: "session", labels: labels(run.id, 1) }], { lifetime: "vendor", listing: "scoped" });
+  short.made.recoveryLookbackMs = 15 * 60_000;
+  // The shared scan still covers the run after it leaves Browserbase's recovery window.
+  const long = provider("kernel", [], { lifetime: "vendor", listing: "scoped" });
+  long.made.listForRecovery = long.made.list;
+  const visits = [], lines = [];
+  short.made.listForRecovery = async id => {
+    visits.push(id);
+    return short.made.list();
+  };
+  short.made.release = async () => ({ ok: false, error: { code: "refused", message: "busy" } });
+  const configured = computers([short, long], { BROWSERBASE_KEY: "one", KERNEL_KEY: "two" });
+  const history = new Map();
+  const cursor = { state: 0, before: {} };
+  return {
+    db, rows, visits, lines,
+    async pass(at) {
+      const results = await sweepServerComputers({
+        store: db, computers: configured, now: () => at,
+        log: line => { if (line.includes("event=computers_overdue")) lines.push(line.replace(/^at=\S+ /, "")); },
+      }, undefined, cursor, undefined, history);
+      return results.find(result => result.provider === "browserbase").swept;
+    },
+  };
+}
+
+for (const [reason, deleted] of [["passes the provider's lookback", false], ["is deleted", true]]) {
+  test(`scoped recovery reports zero once when a refused session's run ${reason}`, async () => {
+    const { pass, rows, visits, lines } = refusedSession();
+    assert.equal((await pass(NOW)).error.code, "refused");
+    if (deleted) delete rows["run-mine"];
+    const later = NOW + (deleted ? 60_000 : 600_000);
+    await pass(later);
+    await pass(later + 60_000);
+    assert.deepEqual(visits, ["run-mine"]);
+    assert.deepEqual(lines, [
+      "event=computers_overdue provider=browserbase computers=1 oldest_seconds=0",
+      "event=computers_overdue provider=browserbase computers=0 oldest_seconds=0",
+    ]);
+  });
+}
+
+test("a failed store read keeps the refused session's age and the scoped sweep's answer", async () => {
+  const { pass, db, visits, lines } = refusedSession();
+  assert.equal((await pass(NOW)).error.code, "refused");
+  const { get, list } = db.runs;
+  db.runs.list = async () => [];
+  let reads = 0;
+  db.runs.get = async () => { reads++; throw new Error("store unavailable"); };
+  assert.deepEqual(await pass(NOW + 60_000), { ok: true, value: { deleted: [], kept: 0 } });
+  assert.equal(reads, 1);
+  assert.deepEqual(visits, ["run-mine"]);
+  Object.assign(db.runs, { get, list });
+  assert.equal((await pass(NOW + 120_000)).error.code, "refused");
+  assert.deepEqual(lines, [0, 60, 120].map(age => `event=computers_overdue provider=browserbase computers=1 oldest_seconds=${age}`));
+});

@@ -250,10 +250,15 @@ async function stillTerminal(store: JanitorDeps["store"], { runId, epoch, starte
 }
 
 type ScopedCursor = { state: number; before: Partial<Record<RunState, { startedAt: number; id: string }>> };
-type ScopedBatch = { visited: Set<string>; listed: Map<string, string> };
+type ScopedBatch = {
+  window: { endedBefore: number; endedAfter: number };
+  visited: Set<string>;
+  listed: Map<string, TerminalComputer>;
+  ineligible: Set<string>;
+};
 type OverdueHistory = {
   firstRefused: Map<string, number>;
-  sessions: Map<string, { runId: string; due: number }>;
+  sessions: Map<string, { run: TerminalComputer; due: number }>;
 };
 type RecoveryList = (signal?: AbortSignal) => Promise<Result<ComputerInfo[]>>;
 
@@ -291,19 +296,19 @@ async function listScopedRuns(
   runs: readonly TerminalComputer[],
   batch: ScopedBatch,
   list: NonNullable<ComputerProvider["listForRecovery"]>,
-  endedAfter: number,
   signal?: AbortSignal,
 ): Promise<Result<ComputerInfo[]>> {
   const infos = new Map<string, ComputerInfo>();
   for (const run of runs) {
-    if (!(await stillTerminal(store, { ...run, endedAfter }))) continue;
+    const current = { ...run, ...batch.window };
+    if (!(await stillTerminal(store, current))) continue;
     if (signal?.aborted) return fail("aborted", "the scoped recovery list was cut");
     const listed = await list(run.runId, signal ? { signal } : undefined);
     if (!listed.ok) return listed;
     batch.visited.add(run.runId);
     for (const info of listed.value) {
       if (info.labels[RUN_LABEL] !== run.runId) continue;
-      batch.listed.set(info.ref.name, run.runId);
+      batch.listed.set(info.ref.name, current);
       const prior = infos.get(info.ref.id);
       if (prior && prior.labels[RUN_LABEL] !== run.runId) return fail("refused", "a session was listed for two runs");
       infos.set(info.ref.id, info);
@@ -312,12 +317,12 @@ async function listScopedRuns(
   return ok([...infos.values()]);
 }
 
-/** Scoped recovery lists only a few runs and attempts one delete. A session is gone only after a successful
- *  delete or a listing of its own run that omits it. A failed list or cut pass never reaches this reconciliation. */
+/** Scoped recovery lists only a few runs and attempts one delete. Keep skipped sessions while their runs
+ *  remain eligible. A failed list or cut pass never reaches this reconciliation. */
 function reconcileScoped(history: OverdueHistory, batch: ScopedBatch, refused: Map<string, number>, swept: ProviderSweep["swept"]) {
   const { firstRefused, sessions } = history;
-  for (const [name, { runId }] of sessions) {
-    if ((batch.visited.has(runId) && !batch.listed.has(name)) || (swept.ok && swept.value.deleted.includes(name))) {
+  for (const [name, { run }] of sessions) {
+    if (batch.ineligible.has(name) || (batch.visited.has(run.runId) && !batch.listed.has(name)) || (swept.ok && swept.value.deleted.includes(name))) {
       sessions.delete(name);
       firstRefused.delete(name);
     }
@@ -325,8 +330,9 @@ function reconcileScoped(history: OverdueHistory, batch: ScopedBatch, refused: M
   if (!swept.ok && swept.error.overdue) {
     // With one attempt, the sweep's oldest time belongs to the single refused session.
     for (const [name, since] of refused) {
+      if (batch.ineligible.has(name)) continue;
       firstRefused.set(name, since);
-      sessions.set(name, { runId: batch.listed.get(name)!, due: swept.error.overdue.oldest });
+      sessions.set(name, { run: batch.listed.get(name)!, due: swept.error.overdue.oldest });
     }
   }
   if (!sessions.size) return undefined;
@@ -636,7 +642,18 @@ export async function sweepServerComputers(deps: Pick<JanitorDeps, "store" | "co
     // sweep replaces its map with this pass's refusals. A partial pass must leave unvisited sessions intact.
     const firstRefused = recovery ? new Map(history.firstRefused) : history.firstRefused;
     const hadRefusals = firstRefused.size > 0;
-    const swept: ProviderSweep["swept"] = await bounded(ms, signal, (cut) => sweep(scoped, { now: new Date(at), signal: cut, runEnded, firstRefused, ...(ownerGone ? { ownerGone } : {}), ...(recoverTerminal ? { recoverTerminal } : {}) }));
+    const swept: ProviderSweep["swept"] = await bounded(ms, signal, async (cut) => {
+      const result = await sweep(scoped, { now: new Date(at), signal: cut, runEnded, firstRefused, ...(ownerGone ? { ownerGone } : {}), ...(recoverTerminal ? { recoverTerminal } : {}) });
+      if (recovery && (result.ok || result.error.overdue)) {
+        // Runs outside this pass's window may never be listed again. Stage removals until the pass finishes.
+        for (const [name, { run }] of history.sessions) {
+          if (cut.aborted) break;
+          const eligible = await stillTerminal(store, { ...run, ...recovery.window }).catch(() => undefined);
+          if (eligible === false) recovery.ineligible.add(name);
+        }
+      }
+      return result;
+    });
     let summary = swept.ok ? swept.value.overdue : swept.error.overdue;
     if (recovery && !signal?.aborted && (swept.ok || summary)) {
       summary = reconcileScoped(history, recovery, firstRefused, swept);
@@ -700,12 +717,15 @@ export async function sweepServerComputers(deps: Pick<JanitorDeps, "store" | "co
   for (const { id, provider, list, lookbackMs } of scopedProviders) {
     if (signal?.aborted) break;
     try {
-      const batch: ScopedBatch = { visited: new Set(), listed: new Map() };
+      const batch: ScopedBatch = {
+        window: { endedBefore: releasedBy(at), endedAfter: at - lookbackMs },
+        visited: new Set(), listed: new Map(), ineligible: new Set(),
+      };
       await sweepProvider(id, provider, true, {
         ...batch,
         list: async (cut) => {
           const runs = await (terminal ??= scopedRuns(store, cursor, at - widestLookback, releasedBy(at)));
-          return listScopedRuns(store, runs, batch, list, at - lookbackMs, cut);
+          return listScopedRuns(store, runs, batch, list, cut);
         },
       });
     } catch (error) {
