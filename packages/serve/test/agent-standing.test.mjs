@@ -6,6 +6,7 @@ import { randomBytes } from "node:crypto";
 import { test } from "node:test";
 import { API_ONLY_ROUTES, WORKSPACE_ROUTES } from "../dist/api-only.js";
 import { audienceOf } from "../dist/audience.js";
+import { wakeTarget } from "../dist/run-wakes.js";
 import { openStore } from "../dist/store/index.js";
 import { schemaProblems } from "./schema-support.mjs";
 import { atTestEnd, dropSchema, freshSchema, PG_URL } from "./store-target.mjs";
@@ -84,11 +85,55 @@ for (const [why, pending] of [["broke off by itself", broken], ["its model login
   });
 }
 
+async function scheduleWake(t, store, opens) {
+  const nextAt = Date.now() + 3_600_000;
+  await store.triggers.create({
+    id: "opening", agentId: "mine", name: "opening", enabled: true, source: { kind: "schedule", at: new Date(nextAt).toISOString() },
+    target: wakeTarget("opens", { by: "run", reason: "Check again." }), nextAt, catchupWindowS: 3600,
+  });
+  t.mock.method(store.triggers, "opensEnd", async (id, runId) => opens && id === "opening" && runId === "opens");
+}
+
+for (const opens of [true, false]) {
+  test(opens ? "a broken turn its own wake opens stays out of waiting and top" : "a broken turn its own wake cannot open counts under waiting and can be top", { timeout: 60_000 }, async (t) => {
+    const { store } = await quiet(t);
+    await agent(store, "mine");
+    await run(store, "mine", "opens", 2, { state: "stopped", status: "input_required", pending: broken });
+    await scheduleWake(t, store, opens);
+    const standing = async () => (await store.runs.standing(["mine"])).get("mine");
+    const { waiting, top } = await standing();
+    assert.deepEqual([waiting, top], opens ? [0, undefined] : [1, "opens"]);
+    await run(store, "mine", "queued", 1, { state: "queued" });
+    assert.equal((await standing()).top, opens ? "queued" : "opens");
+  });
+}
+
+test("only agents with a stopped wait need a wake read, and a due firing can open a model login stop", { timeout: 60_000 }, async (t) => {
+  const { store } = await quiet(t);
+  await agent(store, "mine");
+  await agent(store, "other");
+  await run(store, "other", "question", 1, { status: "input_required", pending: question(1) });
+  await run(store, "mine", "opens", 2, { state: "stopped", status: "input_required", pending: login });
+  await scheduleWake(t, store, true);
+  await store.triggers.update("opening", { enabled: false, nextAt: null });
+  const reads = t.mock.method(store.triggers, "ofAgents");
+  await store.runs.standing(["other"]);
+  assert.equal(reads.mock.callCount(), 0);
+  const both = await store.runs.standing(["other", "mine"]);
+  assert.deepEqual(reads.mock.calls.map((call) => call.arguments[0]), [["mine"]]);
+  assert.equal(both.get("mine").waiting, 1);
+  await store.triggers.record("opening", [{ key: "due", by: "schedule", nominalAt: Date.now(), status: "due", attrs: {} }]);
+  const { waiting, top } = (await store.runs.standing(["mine"])).get("mine");
+  assert.deepEqual([waiting, top], [0, undefined]);
+});
+
 test("asks and waiting together count the waiting and stopped runs listed by needs_person", { timeout: 60_000 }, async (t) => {
-  const { api, store } = await quiet(t);
+  withEnv(t, { AGENTRUN_RUN_WAKES: "1" });
+  let store;
+  const { api } = await quiet(t, { openStore: async (options) => (store = await openStore(options)) });
   await agent(store, "mine");
   const waits = {
-    broken, login, person: { kind: "stopped" },
+    broken, login, opens: broken, person: { kind: "stopped" },
     paused: { ...question(1), kind: "stopped", pause: "question" },
     approval: { kind: "approval", requested_at: asked(2) },
   };
@@ -100,6 +145,7 @@ test("asks and waiting together count the waiting and stopped runs listed by nee
     const [{ listing, listMark }] = await store.runs.listings([id]);
     await store.runs.putListing(id, listMark, { ...listing, item: { ...listing.item, status: "input_required", state: pending.kind === "stopped" ? "idle" : "waiting", pending }, status: "input_required", live: false, until: null, flags: 0 });
   }
+  await scheduleWake(t, store, true);
   const { body: { runs } } = await api("GET", "/runs?scope=needs_person");
   assert.deepEqual(runs.map((row) => row.run_id).sort(), ["approval", "broken", "login", "paused"]);
   const { asks, waiting, top } = (await store.runs.standing(["mine"])).get("mine");

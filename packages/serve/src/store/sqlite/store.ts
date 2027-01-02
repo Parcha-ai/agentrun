@@ -10,6 +10,7 @@ import { DatabaseSync } from "node:sqlite";
 import { setTimeout as wait } from "node:timers/promises";
 import { type BrowserWaitRow, endsBrowserWait } from "../run-life.js";
 import { REFLECT_PREFIX } from "../../runner/end-of-run.js";
+import { wakingStops } from "../../run-wake-standing.js";
 import { WAKE_BEHIND_TURN, wakeOf } from "../../run-wakes.js";
 import { type BudgetData, KINDS, TURN_FIGURE_FIELD } from "../../runner/journal-kinds.js";
 import { modelLoginKeyOf } from "../../model-access.js";
@@ -2884,15 +2885,21 @@ class SqliteStore implements Store, LeaseStore {
         const inWorkspace = workspace === undefined ? [] : [workspace];
         // Two short reads, neither of which grows with the runs that are over: those going, by runs_by_list_status and,
         // moved since they were listed, runs_listing_behind, and each agent's newest from runs_by_agent.
-        const rows = await db.all<{ agent_id: string; asks: number | null; waiting: number | null; working: number | null; queued: number | null; last_at: number | string | null; top: string | null }>(
-          `SELECT agents.id AS agent_id, stand.asks, stand.waiting, stand.working, stand.queued, stand.top,
+        // Keep each stopped wait separate until its wakes are known. The same ordering ranks all runs (turn)
+        // and counts those that need no wake check (fixed), so their first can take over from any sleeping runs.
+        const order = "PARTITION BY agent_id ORDER BY place, COALESCE(since, '') DESC, started_at DESC, id DESC ROWS UNBOUNDED PRECEDING";
+        const rows = await db.all<{ agent_id: string; stopped: string | null; asks: number | null; waiting: number | null; working: number | null; queued: number | null; last_at: number | string | null; top: string | null }>(
+          `SELECT agents.id AS agent_id, stand.stopped, stand.asks, stand.waiting, stand.working, stand.queued, stand.top,
                   (SELECT runs.started_at FROM runs WHERE runs.agent_id = agents.id AND ${shown} ORDER BY runs.started_at DESC LIMIT 1) AS last_at
              FROM agents LEFT JOIN (
-               SELECT agent_id, SUM(CASE WHEN place = 1 THEN 1 ELSE 0 END) AS asks, SUM(CASE WHEN place = 2 THEN 1 ELSE 0 END) AS waiting,
+               SELECT agent_id, stopped, MIN(turn) AS first_turn, SUM(CASE WHEN place = 1 THEN 1 ELSE 0 END) AS asks, SUM(CASE WHEN place = 2 THEN 1 ELSE 0 END) AS waiting,
                       SUM(CASE WHEN place = 3 THEN 1 ELSE 0 END) AS working, SUM(CASE WHEN place = 4 THEN 1 ELSE 0 END) AS queued,
-                      MAX(CASE WHEN turn = 1 THEN id END) AS top
-                 FROM (SELECT id, agent_id, place, ROW_NUMBER() OVER (PARTITION BY agent_id ORDER BY place, COALESCE(since, '') DESC, started_at DESC, id DESC) AS turn
-                         FROM (SELECT id, agent_id, started_at, ${place} AS place, CASE WHEN status = 'input_required' THEN since END AS since FROM (
+                      MAX(CASE WHEN fixed = 1 OR stopped IS NOT NULL THEN id END) AS top
+                 FROM (SELECT id, agent_id, place, stopped, ROW_NUMBER() OVER (${order}) AS turn,
+                              COUNT(CASE WHEN stopped IS NULL THEN 1 END) OVER (${order}) AS fixed
+                         FROM (SELECT id, agent_id, started_at, ${place} AS place,
+                                      CASE WHEN status = 'input_required' AND kind = 'stopped' THEN id END AS stopped,
+                                      CASE WHEN status = 'input_required' THEN since END AS since FROM (
                                SELECT runs.id, runs.agent_id, runs.started_at, ${status} AS status, CASE WHEN ${interruptedStop(d)} THEN NULL
                                  WHEN ${pending("pause")} = 'question' THEN 'question' ELSE ${pending("kind")} END AS kind, ${since} AS since
                                  FROM (SELECT id FROM runs WHERE list_status IN ('input_required', 'working', 'queued')
@@ -2900,13 +2907,24 @@ class SqliteStore implements Store, LeaseStore {
                                       CROSS JOIN runs JOIN agents ON agents.id = runs.agent_id
                                 WHERE runs.id = going.id AND runs.agent_id IN (${marks}) AND ${shown}) AS going_now) AS placed
                         WHERE place IS NOT NULL) AS turned
-                GROUP BY agent_id) AS stand ON stand.agent_id = agents.id
-            WHERE agents.id IN (${marks}) AND agents.archived_at IS NULL`,
+                GROUP BY agent_id, stopped) AS stand ON stand.agent_id = agents.id
+            WHERE agents.id IN (${marks}) AND agents.archived_at IS NULL ORDER BY stand.first_turn`,
           ...inWorkspace, ...agentIds, ...inWorkspace, ...agentIds,
         );
-        for (const row of rows) if (row.last_at !== null) out.set(row.agent_id, {
-          asks: Number(row.asks), waiting: Number(row.waiting), working: Number(row.working), queued: Number(row.queued), lastAt: Number(row.last_at), ...(row.top === null ? {} : { top: row.top }),
-        });
+        const stops = new Map<string, string>();
+        for (const row of rows) if (row.stopped !== null) stops.set(row.stopped, row.agent_id);
+        const waking = await wakingStops(this, stops);
+        for (const row of rows) {
+          if (row.last_at === null) continue;
+          const prior = out.get(row.agent_id);
+          const asleep = row.stopped !== null && waking.has(row.stopped);
+          const top = prior?.top ?? (asleep ? null : row.top);
+          out.set(row.agent_id, {
+            asks: (prior?.asks ?? 0) + Number(row.asks), waiting: (prior?.waiting ?? 0) + (asleep ? 0 : Number(row.waiting)),
+            working: (prior?.working ?? 0) + Number(row.working), queued: (prior?.queued ?? 0) + Number(row.queued),
+            lastAt: Number(row.last_at), ...(top === null ? {} : { top }),
+          });
+        }
         return out;
       },
       // The rows whose listing is behind, by the three ways one falls behind, each over its own partial index.
