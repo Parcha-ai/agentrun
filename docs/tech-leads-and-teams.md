@@ -159,7 +159,8 @@ The tool `team` has five actions:
 
 A worker has half of the same tool: it lists its team, and writes to its lead or to another worker. It starts nobody.
 
-**News.** The server wakes the lead when a worker ends, asks something or could not start. It gathers news for half a
+**News.** The server wakes the lead when a worker ends, asks something or could not start. A worker that waits on a wake
+of its own is news once it waits on none. The server gathers news for half a
 minute, so that ends close together come as one wake. Once the last worker has ended, the wake comes within seconds. It
 names the run and what happened; the lead reads the rest itself. You don't set this wake, and the lead needs no tool for
 it. Give it the tool `wake` as well if it should also wake at a time of its own: see [Wakes](wakes.md).

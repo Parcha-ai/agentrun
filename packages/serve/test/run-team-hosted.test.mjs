@@ -650,6 +650,26 @@ for (const [what, when, said, status, heard] of [
   });
 }
 
+for (const [what, off, window] of [
+  ["a person turns it off", async (at, wake) => assert.equal((await at.api("PATCH", `/triggers/${wake.id}`, { enabled: false })).status, 200)],
+  // A wake of one time is off once its time came: the lead hears once the host may no longer bring it.
+  ["its agent is archived", async (at) => assert.equal((await at.api("POST", "/agents/w1/archive")).status, 200), LAUNCH_HOOK_LATE_START_MS + 60_000],
+]) {
+  test(`a worker asleep on a wake that its host has, and ${what}: its lead is told once that it ended`, { timeout: 200_000 }, async (t) => {
+    const at = await hosted(t, { tools: ["wake"] });
+    const a = await at.worker("a", `Calls ${JSON.stringify([["wake", { action: "set", reason: "Look again.", in_s: 60 }]])}`);
+    await follow(at.api, a, ["completed"], { deadlineMs: 60_000 });
+    const news = async () => (await at.store.triggers.firings(teamWakeId(at.lead))).length;
+    const wake = (await at.store.triggers.list("w1")).find(({ target }) => target.wake && target.run_id === a);
+    await until(async () => (await at.tick(61_000), (await at.store.triggers.wakesAtHost(a)).length > 0), 60_000, "its host has the wake");
+    assert.equal(await news(), 0, "it sleeps");
+    await off(at, wake);
+    await until(async () => (window && (await at.tick(window)), (await news()) > 0), 30_000, "the lead hears of it");
+    for (let n = 0; n < 2; n++) await at.tick();
+    assert.equal(await news(), 1);
+  });
+}
+
 test("a start the host took is no run once its team was stopped", { timeout: 200_000 }, async (t) => {
   const at = await hosted(t);
   at.host.hold = true;
