@@ -999,7 +999,7 @@ test("nothing above reached browserbase.com: its answers to a test key were give
 test("a failed pack lookup before disk removal leaves the disk for the next DELETE", async t => {
   const disk = "dsk-a9de1e7e00000002", region = "aws-us-east-1";
   const control = archilControlFetch({ region, strict: true, disks: [{ id: disk, name: "its-disk" }] });
-  withEnv(t, { ARCHIL_API_KEY: "fake-test-key-archil-a9-0002" }, ["ARCHIL_API_KEY", "AGENTRUN_ARCHIL_REGION", "AGENTRUN_ARCHIL_S3_URL", "AGENTRUN_ARCHIL_IMAGE"]);
+  withEnv(t, { ARCHIL_API_KEY: randomBytes(16).toString("hex") }, ["ARCHIL_API_KEY", "AGENTRUN_ARCHIL_REGION", "AGENTRUN_ARCHIL_S3_URL", "AGENTRUN_ARCHIL_IMAGE"]);
   let fail = true;
   const { api, store } = await serve(t, {
     archilControl: { baseUrl: control.baseUrl, fetch: control.fetch },
