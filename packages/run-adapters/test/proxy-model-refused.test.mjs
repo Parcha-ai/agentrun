@@ -73,3 +73,10 @@ test("a 404 for a route, a page, an agent or any object but the model is not a m
   assert.equal(modelRefusalOf(400, json({ error: { message: 'Model not found, inaccessible, and/or not deployed' } }), ['gpt-x']), false, 'a 400 naming no id');
   assert.equal(modelRefusalOf(400, json({ type: 'error', error: { type: 'not_found_error', message: 'model: claude-x-1' } }), ['claude-x-1']), false, "Anthropic's not_found_error is a 404's");
 });
+
+test('a model refusal with account fields is distinct from a spent key or a plan limit', () => {
+  for (const [code, refused] of [['model_not_found', true], ['budget_exceeded', false], ['plan_limit', false]]) {
+    const body = { user_id: 'sample', error: { code, account_id: 42, metadata: { project_id: 'demo' } } };
+    assert.equal(modelRefusalOf(400, json(body), ['gpt-x']), refused);
+  }
+});

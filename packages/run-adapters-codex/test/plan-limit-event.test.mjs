@@ -139,11 +139,18 @@ for (const [what, stream, options = {}] of [
   ['a JSON answer with another error', JSON.stringify({ error: { code: 'server_error', message: 'Try again' } }), { contentType: 'application/json' }],
   ['one that ends in no blank line', created + said + done.trimEnd()],
   ['one that ends in another error', created + said + rate],
+]) test(`${what} reaches the client byte for byte`, async (t) => {
+  for (const pieces of [[stream], bytes(stream, stream.length > 10_000 ? 65_521 : 5)]) assert.ok((await received(t, pieces, { planRefused: () => WORDS, ...options })).text === stream);
+});
+
+for (const [what, stream, options] of [
   ["a plan's limit with no planRefused", created + said + event(failed), { planRefused: null }],
   ["a plan's limit whose host has no words for it", created + said + event(bare), { planRefused: () => undefined }],
   ["a limit's code off the plan", created + said + event(failed), { plan: false }],
-]) test(`${what} reaches the client byte for byte`, async (t) => {
-  for (const pieces of [[stream], bytes(stream, stream.length > 10_000 ? 65_521 : 5)]) assert.ok((await received(t, pieces, { planRefused: () => WORDS, ...options })).text === stream);
+]) test(`${what} reaches the client with only the account id cut`, async (t) => {
+  const expected = stream.replace(`"account_id":"${LIMIT.account_id}"`, '"account_id":"[redacted]"');
+  assert.notEqual(expected, stream);
+  for (const pieces of [[stream], bytes(stream, 5)]) assert.equal((await received(t, pieces, options)).text, expected);
 });
 
 const files = (dir) => readdirSync(dir, { recursive: true, withFileTypes: true }).filter((one) => one.isFile()).map((one) => readFileSync(join(one.parentPath, one.name), 'latin1')).join('\n');

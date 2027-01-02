@@ -458,9 +458,61 @@ const LINE_END = /\r\n|\r|\n/;
 /** The next line end of a piece, searched from `lastIndex`. */
 const LINE_BREAK = /\r\n|\r|\n/g;
 
+/** Match a JSON account field, including an unfinished string or number. A line end never belongs to a string. */
+const ACCOUNT_FIELD = /("(?:user_id|user|account_id|org_id|organization_id|organization|project_id|api_key_id)"\s*:\s*)(?:"(?:[^"\\\r\n]|\\[^\r\n])*(?:(")|(\\?)(?=[\r\n]|$))|([-\d][\d.eE+-]*))/g;
+
+/** A key can straddle pieces. Keep its possible start for the next match, without delaying the key itself.
+ *  Once a value starts, send the mark once and consume its continuation with the same pattern. Only the
+ *  opening token and a pending escape are needed, even for a value longer than REDACT_WINDOW. */
+function cutAccounts(event: boolean) {
+  let prefix = "";
+  let open = false;
+  const escapedAt = (text: string, at: number): boolean => {
+    let start = at;
+    while (text[start - 1] === "\\") start--;
+    return (at - start) % 2 === 1;
+  };
+  const fields = (piece: string): string => {
+    const text = prefix + piece;
+    const skip = open ? 0 : prefix.length;
+    const continuing = open;
+    open = false;
+    const out = text.replace(ACCOUNT_FIELD, (match, key, closed, escape, number, at) => {
+      if (escapedAt(text, at)) return match;
+      if (!closed && at + match.length === text.length) {
+        open = true;
+        prefix = key.replace(/\s/g, "") + (number ? "0" : '"' + escape);
+      }
+      return continuing && at === 0 ? "" : key + JSON.stringify(REDACTED);
+    });
+    if (!open) {
+      // Keep only the parity of the backslashes before a possible key or a quote in the next piece.
+      const key = /"[a-z_]{0,15}(?:"\s*(?::\s*)?)?$/.exec(out);
+      const slash = escapedAt(out, key?.index ?? out.length) ? "\\" : "";
+      prefix = slash + (key?.[0].replace(/\s/g, "") ?? "");
+    }
+    return out.slice(skip);
+  };
+  if (!event) return fields;
+
+  // Only data lines carry JSON. Keep their field name across chunks and pass every line end intact.
+  let head = "";
+  return (piece: string) => piece.replace(/[^\r\n]+|[\r\n]+/g, (part) => {
+    if (LINE_END.test(part)) {
+      head = "";
+      if (open || prefix === "\\") prefix = "";
+      open = false;
+      return part;
+    }
+    const name = part.slice(0, 5 - head.length);
+    head += name;
+    return head === "data:" ? name + fields(part.slice(name.length)) : part;
+  });
+}
+
 /**
  * What the harness gets of a provider's answer: as it came, but for the provider's own words in an error, where a secret
- * this proxy sent (`forms`, echoForms) is cut out and then the host's `redact` runs.
+ * this proxy sent (`forms`, echoForms) and account fields are cut out and then the host's `redact` runs.
  *   - `error` (an answer with an error status): cut as it comes. What goes out is what can no longer change: the end that
  *     could still begin a form is held, and, with a host redactor, the last REDACT_WINDOW characters too, so a value it
  *     knows is never split between two of its readings. An error body the provider never finishes still reaches the
@@ -520,7 +572,7 @@ export function errorCut(mode: "error" | "events" | "as-is", forms: readonly str
       return text;
     }
   };
-  if (mode === "as-is" || !forms.length && !tokens.length && !redact) return { push: (text) => text, end: () => "" };
+  if (mode === "as-is") return { push: (text) => text, end: () => "" };
   /** The length of the longest end of `text` that is a proper start of one of `of` (default every form). */
   const startOfForm = (text: string, of: readonly string[] = forms): number => {
     let longest = 0;
@@ -531,6 +583,8 @@ export function errorCut(mode: "error" | "events" | "as-is", forms: readonly str
    *  the end that could still change: the start of a form, and with a host redactor the last REDACT_WINDOW characters.
    *  `host` false: a healthy event's, cut of healthyForms alone, holding back only the start of one. */
   const cutter = (host = true) => {
+    const fields = host ? cutAccounts(mode === "events") : undefined;
+    let json = mode === "events" ? true : undefined;
     const of = host ? forms : healthyForms;
     const startOf = (text: string) => startOfForm(text, of);
     /** The longest end of `text` that is a short value's token, or the start of one, not yet told whole (host only). */
@@ -553,6 +607,10 @@ export function errorCut(mode: "error" | "events" | "as-is", forms: readonly str
     };
     return {
       push(text: string): string {
+        if (fields) {
+          if (json === undefined && text.trimStart()) json = /^\s*(?:\{|\[)/.test(text);
+          if (json) text = fields(text);
+        }
         const all = host ? redacted(cutTokens(cut(held + text), before, lineHead, false)) : cutOf(of, held + text);
         let at = all.length - Math.min(all.length, Math.max(startOf(all), tokenEnd(all), host && redact ? REDACT_WINDOW : 0));
         // Never between the two UTF-16 halves of a character: each half written alone is two U+FFFD to the client.
@@ -641,7 +699,7 @@ export function errorCut(mode: "error" | "events" | "as-is", forms: readonly str
     return eventCutter.push(text);
   };
   const eventEnds = (): string => {
-    const out = state === "hold" ? (wholeIsError(held) ? redacted(cutTokens(cut(held), "", "", true)) : cutOf(healthyForms, held)) : eventCutter!.end();
+    const out = state === "hold" ? (wholeIsError(held) ? redacted(cutTokens(cut(cutAccounts(true)(held)), "", "", true)) : cutOf(healthyForms, held)) : eventCutter!.end();
     state = "hold";
     held = "";
     eventCutter = undefined;
