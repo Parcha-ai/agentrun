@@ -70,6 +70,43 @@ test("each run counts once, for what it waits on, and the run that asked last is
   assert.deepEqual([...await store.runs.standing([])], []);
 });
 
+const broken = { kind: "stopped", broke_off: true };
+const login = { kind: "stopped", reason: "model_login_plan_limit" };
+
+for (const [why, pending] of [["broke off by itself", broken], ["its model login stopped", login]]) {
+  test(`a turn that ${why} counts once under waiting and can be top`, { timeout: 60_000 }, async (t) => {
+    const { store } = await quiet(t);
+    await agent(store, "mine");
+    await run(store, "mine", "held", 1, { state: "stopped", status: "input_required", pending });
+    assert.deepEqual((await store.runs.standing(["mine"])).get("mine"), {
+      asks: 0, waiting: 1, working: 0, queued: 0, lastAt: 1, top: "held",
+    });
+  });
+}
+
+test("asks and waiting together count the waiting and stopped runs listed by needs_person", { timeout: 60_000 }, async (t) => {
+  const { api, store } = await quiet(t);
+  await agent(store, "mine");
+  const waits = {
+    broken, login, person: { kind: "stopped" },
+    paused: { ...question(1), kind: "stopped", pause: "question" },
+    approval: { kind: "approval", requested_at: asked(2) },
+  };
+  for (const [id, pending] of Object.entries(waits)) {
+    await run(store, "mine", id, 1, { state: pending.kind === "stopped" ? "stopped" : "parked" });
+  }
+  await api("GET", "/runs");
+  for (const [id, pending] of Object.entries(waits)) {
+    const [{ listing, listMark }] = await store.runs.listings([id]);
+    await store.runs.putListing(id, listMark, { ...listing, item: { ...listing.item, status: "input_required", state: pending.kind === "stopped" ? "idle" : "waiting", pending }, status: "input_required", live: false, until: null, flags: 0 });
+  }
+  const { body: { runs } } = await api("GET", "/runs?scope=needs_person");
+  assert.deepEqual(runs.map((row) => row.run_id).sort(), ["approval", "broken", "login", "paused"]);
+  const { asks, waiting, top } = (await store.runs.standing(["mine"])).get("mine");
+  assert.equal(asks + waiting, runs.length);
+  assert.deepEqual([asks, top], [1, "paused"]);
+});
+
 test("an agent's read and the list say how its runs stand, as the document describes it", { timeout: 60_000 }, async (t) => {
   const { api, store, listingSettled } = await quiet(t);
   await agent(store, "mine");
