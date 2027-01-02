@@ -33,6 +33,7 @@ def keyed(f, key="x"):
     with mock.patch.dict(os.environ, {"AGENTRUN_API_KEY": key}): return f()
 
 
+BEGUN = "begun:" + R.hashlib.sha256(b"[101]").hexdigest()[:16]  # what a check signs of the one thread the made-up pull request has
 def check_id(head, base="main", n=3, voices=""): return f"whole:{head}:{base}:" + keyed(lambda: R.signed("check", REPO, n, head, base, voices))
 
 
@@ -65,7 +66,7 @@ class World:
         subprocess.run(["git", "clone", "-q", up, d], check=True, capture_output=True, env={**os.environ, **ENV})
         self.body, self.kind, self.uid, self.perm, self.fork = "@our-bot review", "User", 5, "write", REPO
         self.move = self.dead = False; self.status = "completed"; self.answer = None; self.checks = []; self.log = []; self.sent = {}; self.fail = None; self.reviews = []; self.leave = "secret"
-        self.threads = [self.thread(101, GR, "src/a.py", 10, "**Bug one** is wrong", True)]; self.reads = 0; self.guest = None; self.set_ = {}; self.busy = self.under_way = 0; self.slept = []; self.files = self.refuse = self.refuse_file = self.code = self.named = None; self.edits = None; self.key = "x"; self.before = []; self.comments = None; self.edited = {}
+        self.threads = [self.thread(101, GR, "src/a.py", 10, "**Bug one** is wrong", True)]; self.offers = {"features": {"egress_none": True}}; self.skips = (); self.reads = 0; self.guest = None; self.set_ = {}; self.busy = self.under_way = 0; self.slept = []; self.files = self.refuse = self.refuse_file = self.code = self.named = None; self.edits = None; self.key = "x"; self.before = []; self.comments = None; self.edited = {}
 
     def thread(self, i, by, path, line, body, resolved=False, closer="claudio-michel[bot]", answers=(), sign=True):
         """As GitHub gives it: whoever resolved it is a "User" there, an App too."""
@@ -116,12 +117,15 @@ class World:
     def ar(self, m, p, body=None, raw=None, **k):
         self.log.append((m, p, body))
         if self.dead: raise RuntimeError("POST /files: 503")
+        if m == "GET" and p == "/capabilities":
+            if isinstance(self.offers, Exception): raise self.offers
+            return self.offers
         if m == "POST" and p.startswith("/files"): self.sent[R.urllib.parse.unquote(p.split("=")[1])] = raw; return {"file": {"file_id": f"f{len(self.sent)}"}}
         if m == "POST" and p.endswith("/runs") and self.busy: self.busy -= 1; raise RuntimeError("POST /runs: 429")
         if m == "POST" and p.endswith("/runs"): return {"run_id": "r1", "status": "queued"}
         if m == "GET" and p == "/runs/r1":
             a = self.answer
-            if isinstance(a, dict) and a.get("read", 0) is None: a = {**a, "read": self.words([b for i, b in enumerate(self.sent.values()) if self.there(i)]) + [p for p in R.git(self.d, "diff", "--name-only", "-z", "--no-renames", self.last, self.head).split("\0") if p]}
+            if isinstance(a, dict) and a.get("read", 0) is None: a = {**a, "read": self.words([b for i, b in enumerate(self.sent.values()) if self.there(i)]) + [p for since in (self.last, self.base) for p in R.git(self.d, "diff", "--name-only", "-z", "--no-renames", since, self.head).split("\0") if p and p not in self.skips]}
             return {"run_id": "r1", "status": self.status, "error": {"code": self.code, "message": "secret words of the server"}, "result": {"output": a if isinstance(a, dict) else None, "final_answer": str(a)} if self.status == "completed" else None}
         if m == "GET" and "&status=" in p:
             if self.under_way: self.under_way -= 1; return {"runs": [{}] * 2}
@@ -167,7 +171,7 @@ class T(unittest.TestCase):
 
     def test_clean(self):
         w = self.world(); w.answer = A(earlier=[FIXED]); w.go(); self.assertIsNone(w.error)
-        c, = w.closed; self.assertEqual((c["conclusion"], c["external_id"], c["output"]["title"]), ("success", check_id(w.head), "5/5"))
+        c, = w.closed; self.assertEqual((c["conclusion"], c["external_id"], c["output"]["title"]), ("success", check_id(w.head, voices=BEGUN), "5/5"))
         p, = w.posted; self.assertEqual((p["commit_id"], p["event"], p["comments"]), (w.head, "COMMENT", [])); self.assertIn("Confidence Score: 5/5", p["body"]); self.assertIn(f"/commit/{w.head}", p["body"]); self.assertEqual(state(p["body"])["settled"], [101])
         self.assertFalse([1 for m, p, b in w.log if b and "resolveReviewThread" in str(b)])  # the other reviewer's thread is left alone
         self.assertTrue([1 for m, p, b in w.log if m == "DELETE" and p == "/files/f1"]); self.assertFalse([1 for m, p, b in w.log if m == "DELETE" and "/runs/" in p])
@@ -276,7 +280,7 @@ class T(unittest.TestCase):
         w = self.world(); w.answer = A(earlier=[FIXED]); w.go(); w.checks = [{"id": 1, "status": "completed", "conclusion": w.closed[0]["conclusion"], "external_id": w.closed[0]["external_id"], "app": {"id": APP}}]
         checked = lambda: [(m, p) for m, p, b in w.log if m != "GET" and "/check-runs" in p]
         again = lambda: (w.log.clear(), w.go(), self.assertIsNone(w.error))
-        no = f'Commit {w.head[:12]} has been read, and the check "Re-review" on it holds the result. A new push, or a new comment or answer in an open thread, lets it be asked for again.'
+        no = f'Commit {w.head[:12]} has been read, and the check "Re-review" on it holds the result. A new push, a changed base branch, a new thread of another reviewer, or a new comment or answer in an open thread, lets it be asked for again.'
         w.comments = [{"user": {"id": GR}, "body": no}]; again(); self.assertEqual((w.told, w.runs, checked()), ([no], [], []))  # the same words by another account are not ours
         for x in ("@our-bot", "<!--", "/5"): self.assertNotIn(x, no)
         w.comments.append({"user": {"id": ME}, "body": w.told[0]}); again(); self.assertEqual((w.told, w.runs, checked()), ([], [], []))
@@ -319,10 +323,10 @@ class T(unittest.TestCase):
         self.assertIn(("POST", "/runs/r/cancel"), calls); self.assertIn(("DELETE", "/files/f"), calls)
 
     def test_once(self):
-        w = self.world(); c = lambda st, con, x: {"id": 1, "status": st, "conclusion": con, "external_id": x, "app": {"id": APP}}; mk = f"{w.head}:main"; whole = check_id(w.head)
+        w = self.world(); c = lambda st, con, x: {"id": 1, "status": st, "conclusion": con, "external_id": x, "app": {"id": APP}}; mk = f"{w.head}:main"; whole = check_id(w.head, voices=BEGUN)
         for checks, again in (([c("completed", "success", whole)], 0), ([c("completed", "failure", whole)], 0), ([c("in_progress", None, whole)], 1), ([c("in_progress", None, f"asked:{mk}")], 1), ([c("completed", "failure", f"asked:{mk}")], 1), ([{**c("completed", "success", whole), "app": {"id": 1}}], 1),
                               # written by another job under our name: unsigned, of an older commit, of another base or pull request, of another kind
-                              ([c("completed", "success", f"whole:{mk}")], 1), ([c("completed", "success", check_id(w.last))], 1), ([c("completed", "success", f"whole:{mk}:{check_id(w.last)[-64:]}")], 1), ([c("completed", "success", f"whole:{mk}:{check_id(w.head, 'other')[-64:]}")], 1), ([c("completed", "success", f"whole:{mk}:{check_id(w.head, n=4)[-64:]}")], 1), ([c("completed", "success", f"whole:{mk}:{own_review(w.head)[-68:-4]}")], 1)):
+                              ([c("completed", "success", f"whole:{mk}")], 1), ([c("completed", "success", check_id(w.last, voices=BEGUN))], 1), ([c("completed", "success", f"whole:{mk}:{check_id(w.last, voices=BEGUN)[-64:]}")], 1), ([c("completed", "success", f"whole:{mk}:{check_id(w.head, 'other', voices=BEGUN)[-64:]}")], 1), ([c("completed", "success", f"whole:{mk}:{check_id(w.head, n=4, voices=BEGUN)[-64:]}")], 1), ([c("completed", "success", f"whole:{mk}:{own_review(w.head)[-68:-4]}")], 1)):
             with self.subTest(checks): w.log = []; w.sent = {}; w.checks = checks; w.answer = A(earlier=[FIXED]); w.go(); self.assertEqual(len(w.runs), again)
 
     def test_earlier(self):
@@ -461,7 +465,7 @@ class T(unittest.TestCase):
     def test_marks_of_another_job(self):
         """Another job of the repository writes as our account. What it says is read as if it stood there not at all."""
         good = lambda w: own_review(w.last, 104); other = lambda w, **k: own_review(w.last, 104, **k); data = lambda b: b.rsplit("review:", 1)[1].split(":")[0]
-        rows = {"unsigned": lambda w: "<!-- settled:104 -->", "another pull request": lambda w: other(w, n=4), "another base": lambda w: other(w, base="other"), "another repository": lambda w: other(w, repo="o/s"), "another key": lambda w: other(w, key="y"), "another kind": lambda w: other(w, kind="finding").replace("rereview:finding", "rereview:review"),
+        rows = {"unsigned": lambda w: "<!-- settled:104 -->", "another pull request": lambda w: other(w, n=4), "another repository": lambda w: other(w, repo="o/s"), "another key": lambda w: other(w, key="y"), "another kind": lambda w: other(w, kind="finding").replace("rereview:finding", "rereview:review"),
                 "another's data": lambda w: own_review(w.last).replace(data(own_review(w.last)), data(good(w))), "no key": lambda w: good(w)[:-68] + "0" * 64 + " -->", "the check's": lambda w: good(w)[:-68] + check_id(w.last)[-64:] + " -->", "not the last line": lambda w: good(w) + "\n\nmore", "in the last line": lambda w: good(w).replace("<!-- rereview", "x <!-- rereview")}
         for name, body in {**rows, "ours": good}.items():
             with self.subTest(name), tempfile.TemporaryDirectory() as t:
@@ -475,7 +479,7 @@ class T(unittest.TestCase):
     def test_our_time_not_the_copy_s(self):
         """An old review of ours, copied after the base was changed and changed back: its own time counts, so the change is seen."""
         w = self.world(); w.named = "e" * 40; w.events = [{"event": "base_ref_changed", "created_at": "2026-02-01T00:00:00Z"}]; w.reviews = [{"user": {"id": ME}, "body": own_review(w.last), "submitted_at": "2026-03-01T00:00:00Z"}]
-        w.go(); self.unread(w); self.assertIn("base branch was changed", w.told[0])
+        w.answer = A(earlier=[{**FIXED, "status": "not_fixed"}]); w.go(); self.assertIsNone(w.error); self.assertEqual(len(w.runs), 1); self.assertIn("The base branch was changed since the last review", w.posted[0]["body"])
 
     def test_our_own_marks_count(self):
         """What one review writes, the next one believes: nothing twice, and after a push it goes on from there. No log shows a mark."""
@@ -524,7 +528,7 @@ class T(unittest.TestCase):
     def test_a_newer_false_check(self):
         """It hides the good one, which costs one review; that one is the newest then, and the next ask starts nothing."""
         w = self.world(); c = lambda i, x: {"id": i, "status": "completed", "conclusion": "success", "external_id": x, "app": {"id": APP}}
-        w.checks = [c(1, check_id(w.head)), c(2, f"whole:{w.head}:main:{'0' * 64}")]; w.answer = A(earlier=[FIXED]); w.go(); self.assertIsNone(w.error); self.assertEqual(len(w.runs), 1)
+        w.checks = [c(1, check_id(w.head, voices=BEGUN)), c(2, f"whole:{w.head}:main:{'0' * 64}")]; w.answer = A(earlier=[FIXED]); w.go(); self.assertIsNone(w.error); self.assertEqual(len(w.runs), 1)
         w.checks.append(c(3, w.closed[0]["external_id"])); w.log = []; w.go(); self.assertEqual((w.runs, w.posted), ([], []))
 
     def test_no_key_no_word(self):
@@ -545,7 +549,7 @@ class T(unittest.TestCase):
     def test_a_line_github_refuses(self):
         """The finished review isn't lost: once more, with every finding on its file. Any other refusal is a failure."""
         w = self.world(); w.answer = A([F(), F(path="nowhere.py", line=1, title="Elsewhere")], [FIXED]); w.refuse = 422; w.go(); self.assertIsNone(w.error); first, second = w.posted
-        self.assertEqual((len(first["comments"]), second["comments"], len(w.at_files)), (1, [], 2)); self.assertIn("New bug", second["body"]); self.assertIn("Elsewhere", second["body"]); self.assertEqual((w.closed[0]["conclusion"], w.closed[0]["external_id"]), ("failure", check_id(w.head)))
+        self.assertEqual((len(first["comments"]), second["comments"], len(w.at_files)), (1, [], 2)); self.assertIn("New bug", second["body"]); self.assertIn("Elsewhere", second["body"]); self.assertEqual((w.closed[0]["conclusion"], w.closed[0]["external_id"]), ("failure", check_id(w.head, voices=BEGUN)))
         with tempfile.TemporaryDirectory() as t: w = World(t); w.answer = A([F()], [FIXED]); w.refuse = 403; w.go(); self.assertEqual(w.at_files, []); self.assertNotIn("external_id", w.closed[0]); self.assertIn("New bug", w.told[0])
 
     def test_refused_altogether(self):
@@ -747,9 +751,115 @@ class T(unittest.TestCase):
         self.assertIsNone(w.error); self.assertEqual(len(w.runs), 1); self.assertIn("mode only", w.runs[0]["input"]["content"])
 
     def test_base_changed(self):
-        at = time.strftime("%Y-%m-%dT%H:%M:%SZ")
-        for e, ok in (([{"event": "base_ref_changed", "created_at": "2026-01-03T00:00:00Z"}], 0), ([{"event": "base_ref_changed", "created_at": "2025-01-03T00:00:00Z"}], 1), ([{"event": "labeled", "created_at": "2026-01-03T00:00:00Z"}], 1)):
-            w = self.none(events=e); self.assertEqual(w.closed[0]["conclusion"], "success" if ok else "failure"); self.assertEqual(len(w.runs), ok)
+        """A change of the base since the last reading, or up to half an hour before it: the whole change is read."""
+        for event, at, whole in (("base_ref_changed", "2026-01-03T00:00:00Z", True), ("automatic_base_change_succeeded", "2026-01-03T00:00:00Z", True), ("base_ref_changed", "2025-12-31T23:31:00Z", True), ("base_ref_changed", "2025-12-31T23:29:00Z", False), ("base_ref_changed", "2025-01-03T00:00:00Z", False), ("labeled", "2026-01-03T00:00:00Z", False)):
+            with self.subTest(event, at=at):
+                w = self.none(events=[{"event": event, "created_at": at}]); self.assertIsNone(w.error); self.assertEqual((len(w.runs), w.closed[0]["conclusion"]), (1, "success"))
+                self.assertEqual(set(self.part(w)), {"src/a.py", "src/b.py", "gone.py"} if whole else {"src/a.py"}); self.assertEqual("The base branch was changed" in w.posted[0]["body"], whole)
+
+    # ---- a changed base
+
+    def part(self, w):
+        """The files the reviewer was told are its part."""
+        return {i["path"]: i for i in json.loads(self.read(w).split("Your part now is", 1)[1].split("```json\n", 1)[1].split("\n```", 1)[0])}
+
+    def moved(self, reviews=lambda w: [own_review(w.head, base="stack")], threads=lambda w: [], event="base_ref_changed", **k):
+        """Nothing pushed since our last review of this commit, which was against another base, and nobody else has read it."""
+        t = tempfile.TemporaryDirectory(); self.addCleanup(t.cleanup); w = World(t.name); w.last = w.head; w.threads = threads(w); w.edits = []; w.events = [{"event": event, "created_at": "2026-01-03T00:00:00Z"}]
+        w.reviews = [{"user": {"id": ME}, "body": b, "submitted_at": WHEN} for b in reviews(w)]; w.answer = A(); vars(w).update(k); return w.go()
+
+    def green(self, w, base): return {"id": 1, "status": "completed", "conclusion": "success", "external_id": check_id(w.head, base), "app": {"id": APP}}
+
+    def test_retargeted_by_hand(self):
+        """The whole change against the new base, with a run; and the review says so."""
+        w = self.moved(); self.assertEqual((len(w.runs), w.closed[0]["conclusion"]), (1, "success")); self.assertEqual(set(self.part(w)), {"src/a.py", "src/b.py", "gone.py"})
+        self.assertEqual(w.sent["code/push.diff"].rsplit(b"end-of-file", 1)[0], w.sent["code/pull.diff"].rsplit(b"end-of-file", 1)[0])
+        m, b = self.read(w), w.posted[0]["body"]; self.assertIn("the base branch of this pull request was changed", m); self.assertIn("`push.diff`: the same as `pull.diff`", m); self.assertNotIn("the author pushed", m); self.assertNotIn("was read when it opened", m)
+        says = "The base branch was changed since the last review, so this reviewer has now read the whole of this pull request against `main`."
+        self.assertIn(says, b); self.assertIn(says, w.closed[0]["output"]["summary"]); self.assertNotIn("has read this pull request from", b)
+        self.assertEqual((state(b)["base"], state(b)["first"], state(b)["read"], state(b)["all"]), ("main", w.head, w.head, True))
+        w = self.moved(skips=("src/b.py",)); self.unread(w); self.assertIn("every changed file", w.told[0])  # the push's files alone are not enough
+        w = self.moved(answer=A([F()])); self.assertEqual((w.closed[0]["conclusion"], w.closed[0]["output"]["title"]), ("failure", "2/5"))
+
+    def test_read_again_never_green_at_once(self):
+        """Our last review was green, the base changes, nothing is pushed: a run, whatever the old check says. Then it is read."""
+        for name, k in (("its check is there", {}), ("GitHub lists no event", {"events": []})):
+            with self.subTest(name):
+                w = self.moved(); w.checks = [self.green(w, "stack")]; vars(w).update(k); w.log = []; w.sent = {}; w.go(); self.assertIsNone(w.error); self.assertEqual(len(w.runs), 1)
+        w = self.moved(answer=A(summary="NOT READ")); self.unread(w); self.assertEqual(len(w.runs), 1)
+        w = self.moved(); w.checks = [{**self.green(w, "main"), "external_id": w.closed[0]["external_id"]}]; w.comments = []; w.log = []; w.go(); self.assertIsNone(w.error); self.assertEqual((w.runs, w.closed), ([], [])); self.assertIn("has been read", w.told[0])
+
+    def test_nothing_left_against_the_new_base(self):
+        """The new base holds all of it already: nothing differs, nothing is open, and still no green without a run."""
+        t = tempfile.TemporaryDirectory(); self.addCleanup(t.cleanup); w = World(t.name); R.git(w.up, "checkout", "-q", "main"); R.git(w.up, "merge", "-q", "--no-ff", "--no-edit", "pr", env=ENV); w.base = R.git(w.up, "rev-parse", "HEAD").strip(); R.git(w.d, "fetch", "-q", "origin")
+        w.threads = []; w.edits = []; w.reviews = [{"user": {"id": ME}, "body": own_review(w.head, base="stack"), "submitted_at": WHEN}]; w.answer = A(); w.go(); m = self.read(w)
+        self.assertEqual(len(w.runs), 1); self.assertIn("it changes nothing against that base", m); self.assertEqual(w.closed[0]["conclusion"], "success")
+
+    def test_base_merged_and_retargeted_by_github(self):
+        """A stacked pull request whose parent was merged: its own change against the new base, not the parent's."""
+        t = tempfile.TemporaryDirectory(); self.addCleanup(t.cleanup); w = World(t.name); parent = w.last; R.git(w.up, "checkout", "-q", "main"); R.git(w.up, "merge", "-q", "--no-ff", "--no-edit", parent, env=ENV); w.base = R.git(w.up, "rev-parse", "HEAD").strip(); R.git(w.d, "fetch", "-q", "origin")
+        w.threads = []; w.events = [{"event": "automatic_base_change_succeeded", "created_at": "2026-01-03T00:00:00Z"}]; w.reviews = [{"user": {"id": ME}, "body": own_review(w.head, base="stack"), "submitted_at": WHEN}]; w.checks = [self.green(w, "stack")]; w.answer = A(); w.go()
+        self.assertEqual(len(w.runs), 1); self.assertEqual(set(self.part(w)), {"src/a.py"}); self.assertIn("10 to", self.part(w)["src/a.py"]["lines"]); self.assertEqual(w.closed[0]["conclusion"], "success")
+
+    def test_an_open_finding_from_before_stays_open(self):
+        """An open P1 of ours from the old base: given to the reviewer, still open and red though it says fixed, with nothing pushed."""
+        ours = lambda w: [w.thread(103, ME, "src/a.py", 10, "**P1** Bug one")]; R1 = lambda w: [own_review(w.head, base="stack", open=["103.0"])]
+        for answer in (A(), A(earlier=[FIXED])):
+            with self.subTest(answer=answer["earlier"]):
+                w = self.moved(R1, ours, answer=answer); self.assertIn("Bug one", self.read(w)); self.assertEqual((w.closed[0]["conclusion"], w.closed[0]["output"]["title"]), ("failure", "2/5"))
+                self.assertIn("1 still open", w.closed[0]["output"]["summary"]); b = w.posted[0]["body"]; self.assertEqual((state(b)["open"], state(b)["settled"]), (["103.0"], []))
+        w = self.moved(R1); self.assertIn("no longer read as it wrote them: 1.", w.posted[0]["body"]); self.assertEqual((w.closed[0]["conclusion"], w.closed[0]["output"]["title"]), ("failure", "4/5")); self.assertEqual(state(w.posted[0]["body"])["open"], ["103.0"])  # its thread is gone: said, not forgotten
+
+    def test_a_settled_finding_stays_settled(self):
+        """What a review against the old base settled, its own finding or the other's, is not raised again."""
+        two = lambda w: [w.thread(103, ME, "src/a.py", 10, "**P1** the old fault"), w.thread(104, GR, "src/a.py", 7, "**P1** the other one")]
+        w = self.moved(lambda w: [own_review(w.head, "103.0", 104, base="stack")], two); m, b = self.read(w), w.posted[0]["body"]
+        self.assertNotIn("the old fault", m); self.assertNotIn("the other one", m); self.assertEqual(w.closed[0]["conclusion"], "success"); self.assertEqual(state(b)["settled"], ["103.0", 104])
+        older = lambda w: [own_review(w.head, base="main", when="2026-01-01T10:00:00Z", open=["103.0"]), own_review(w.head, "103.0", 104, base="stack")]
+        w = self.moved(older, two); self.assertNotIn("the old fault", self.read(w))  # the newest says how things stood, whatever base it was against
+
+    def test_a_base_changed_back(self):
+        """To another base and back: the check of the first reading is still there and does not answer the ask."""
+        two = [{"event": "base_ref_changed", "created_at": f"2026-01-0{d}T00:00:00Z"} for d in (3, 4)]; first = lambda w: [own_review(w.head, base="main")]
+        both = lambda w: first(w) + [own_review(w.head, base="stack", when="2026-01-03T12:00:00Z")]
+        for name, reviews, checks in (("nobody read it in between", first, ["main"]), ("read against the other one", both, ["main", "stack"])):
+            with self.subTest(name):
+                w = self.moved(reviews, events=two); w.checks = [{**self.green(w, b), "id": i} for i, b in enumerate(checks)]; w.log = []; w.sent = {}; w.go()
+                self.assertEqual(len(w.runs), 1); self.assertEqual(set(self.part(w)), {"src/a.py", "src/b.py", "gone.py"}); self.assertEqual(state(w.posted[0]["body"])["base"], "main")
+
+    def test_a_retargeted_change_that_is_too_large(self):
+        """The limit counts the whole change then, not the push, and the words say why. Nothing is sent."""
+        with mock.patch.object(R, "CODE_LINES", 3):
+            self.assertEqual(len(self.none().runs), 1)  # the push alone fits
+            w = self.none(events=[{"event": "base_ref_changed", "created_at": "2026-01-03T00:00:00Z"}]); self.unread(w); self.assertEqual((w.runs, w.sent), ([], {}))
+        self.assertIn("its base branch was changed since the last review, and the whole change is too large for one reviewer", w.told[0])
+
+    def test_after_the_whole_was_read(self):
+        """The next push is read alone again, and the review still says how much this reviewer has read."""
+        w = self.moved(); b = w.posted[0]["body"]; whole = w.head; w.head = put(w.up, {"src/b.py": "b1\nB2\n"}, "three"); w.reviews = [{"user": {"id": ME}, "body": b, "submitted_at": WHEN}]
+        for text in ("b1\nB3\n", "b1\nB4\n"):
+            w.log = []; w.sent = {}; w.answer = A(); w.go(); self.assertIsNone(w.error); self.assertEqual(set(self.part(w)), {"src/b.py"}); b = w.posted[0]["body"]
+            self.assertIn(f"This reviewer has read the whole of this pull request against `main` at `{whole[:12]}`, and what was pushed since", b); self.assertEqual((state(b)["first"], state(b)["all"]), (whole, True))
+            w.reviews = [{"user": {"id": ME}, "body": b, "submitted_at": WHEN}]; w.head = put(w.up, {"src/b.py": text}, "on")
+
+    def test_a_forged_review_and_a_changed_base(self):
+        """Unsigned, or signed with another key or for another pull request: with a changed base too, nobody has read anything."""
+        for name, body in (("unsigned", lambda w: "It does X."), ("another key", lambda w: own_review(w.head, base="stack", key="y")), ("another pull request", lambda w: own_review(w.head, base="stack", n=4))):
+            with self.subTest(name):
+                w = self.moved(lambda w: [body(w)]); self.unread(w); self.assertEqual((w.runs, w.sent), ([], {})); self.assertIn("no earlier review", w.told[0])
+
+    def test_the_base_s_changes_not_listed(self):
+        """Whether the base changed is not known then: nothing is called read, and nothing is read."""
+        w = self.world(); w.comments = []; w.answer = A(earlier=[FIXED]); w.go(); w.checks = [{"id": 1, "status": "completed", "conclusion": "success", "external_id": w.closed[0]["external_id"], "app": {"id": APP}}]
+        w.log = []; w.sent = {}; w.fail = "/issues/3/events"; w.go(); self.assertIsNotNone(w.error); self.assertEqual((w.runs, w.told[-1].split(":")[0]), ([], "Not reviewed")); self.unread(w)
+
+    def test_no_file_for_a_server_that_cannot_keep_the_network_off(self):
+        """With EGRESS none the server is asked first, and only its true will do."""
+        for offers in ({"features": {"egress_none": False}}, {"features": {"egress_none": "true"}}, {"features": {"egress_none": 1}}, {"features": {}}, {"features": None}, {}, None, RuntimeError("GET /capabilities: 503"), ValueError("no JSON")):
+            with self.subTest(offers=offers):
+                w = self.none(offers=offers); self.unread(w); self.assertEqual((w.runs, w.sent), ([], {})); self.assertIn("the server does not say that it can run a review with no network, so nothing was sent", w.told[0])
+        w = self.none(); asked = [p for m, p, b in w.log]; self.assertLess(asked.index("/capabilities"), next(i for i, p in enumerate(asked) if p.startswith("/files"))); self.assertEqual(w.runs[0]["egress"], "none")
+        w = self.none(offers=None, set_={"EGRESS": "server"}); self.assertEqual((len(w.runs), w.closed[0]["conclusion"]), (1, "success")); self.assertNotIn("/capabilities", [p for m, p, b in w.log])
 
     def test_hidden_bytes(self):
         self.unread(self.none(more={"src/c.py": "x = 1\n\0"})); w = self.none(more={"p.png": "\0"}); self.assertIn("p.png", w.posted[0]["body"])
@@ -858,6 +968,79 @@ class T(unittest.TestCase):
     def test_a_review_github_refuses_says_it_too(self):
         w = self.folders("a/test", answer=A([F()]), refuse=403); self.assertIn("New bug", w.told[0]); self.assertIn("Not looked at: the files under `a/test`", w.told[0])
 
+
+    # ---- a file that an open finding or comment names
+
+    def about(self, who, path, settings={"ONLY_IF_CHANGED": "a/test"}, answer=None, answers=(), **k):
+        """A pull request that leaves `path` as it is, with one thread there: our finding, the other reviewer's, or a person's comment."""
+        t = tempfile.TemporaryDirectory(); self.addCleanup(t.cleanup); w = World(t.name, also=self.BIG_ONES); w.set_ = dict(settings)
+        closed = {"resolved": True, "closer": "miguel"} if who.endswith("closed by a person") else {}
+        if who.startswith("a comment"): th = w.other(301, "Look there", answers=answers, **closed); th["path"] = path
+        else: th = w.thread(101 if who.startswith("the other") else 103, GR if who.startswith("the other") else ME, path, 1, "**P1** Bug there", answers=answers, **closed)
+        w.threads = [th]
+        if who.endswith("settled by our review"): w.reviews = [{"user": {"id": ME}, "body": own_review(w.last, "103.0"), "submitted_at": WHEN}]
+        vars(w).update(k); w.answer = answer or A(); return w.go()
+
+    def code(self, w): return {n: b for n, b in self.got(w).items() if n.startswith("code/")}
+
+    def test_a_named_file_is_given_and_its_neighbours_are_not(self):
+        """Unchanged, and under ONLY_IF_CHANGED: given whole while something open names it, and it alone."""
+        KEPT = "a/test/kept.txt"; some = "but for those"
+        for who, given in (("our finding", True), ("the other reviewer's finding", True), ("a comment", True), ("our finding, closed by a person", False), ("our finding, settled by our review", False), ("the other reviewer's finding, closed by a person", False), ("a comment, closed by a person", False)):
+            with self.subTest(who):
+                w = self.about(who, KEPT); self.assertIsNone(w.error); self.assertEqual(len(w.runs), 1); code, whole, index = self.code(w), self.whole(self.code(w)), self.code(w)["code/index.txt"]
+                if given: self.assertIn(f"{KEPT}:1:UNCHANGED WORDS\n", whole); self.assertIn(f"{KEPT}\tall.01.txt\n", index)
+                else: self.assertIn(f"{KEPT}\t{self.OUT}\n", index); self.assertNotIn("UNCHANGED WORDS", "".join(code.values()))
+                self.assertIn(f"a/test/edit.txt\t{self.OUT}\n", index); self.assertNotIn("before edit", whole)
+                m, b = self.read(w), w.posted[0]["body"]
+                self.assertEqual("that the pull request leaves unchanged, but for those a finding or comment below names, so a search" in m, given)
+                self.assertEqual("were not given to the reviewer, but for those an open finding or comment names." in b, given); self.assertEqual("were not given to the reviewer." in b, not given)
+        w = self.about("our finding", "a/tests/near.txt", {"ONLY_IF_CHANGED": "a/tests"}); self.assertIn("a/tests/near.txt:1:NEAR WORDS\n", self.whole(self.code(w)))  # nothing else there, so nothing was left out
+        self.assertNotIn("You were not given", self.read(w)); self.assertNotIn("Not looked at", w.posted[0]["body"])
+
+    def test_a_named_file_that_is_left_out_always(self):
+        """LEAVE_OUT comes first: in none of the files, whoever names it; what names it stays open, and one sentence says why."""
+        fixed, back = A(earlier=[FIXED]), A(earlier=[{"id": 1, "status": "withdrawn", "why": "never a fault"}]); answered = [("it is fine", 5, "User", "miguel")]
+        says = lambda p: f"Not given to the reviewer, so what is open there stays open: `{p}`."
+        for path, words, settings in (("secret/x.md", "OLD PRIVATE", {}), ("a/test/kept.txt", "UNCHANGED WORDS", {"ONLY_IF_CHANGED": "a/test"})):
+            for who, answer, answers in (("our finding", fixed, ()), ("our finding", back, answered), ("the other reviewer's finding", fixed, ()), ("a comment", fixed, ())):
+                with self.subTest(path, who=who, answer=answer["earlier"][0]["status"]):
+                    w = self.about(who, path, settings, answer, answers, leave="secret a/test/kept.txt"); self.assertIsNone(w.error); code = self.code(w)
+                    for n, x in code.items(): self.assertNotIn(words, x, n)
+                    self.assertNotIn(path, code["code/index.txt"]); b = w.posted[0]["body"]; self.assertEqual(b.count(says(path)), 1); self.assertNotIn("To its answer", b)
+                    self.assertIn(f'You were not given ["{path}"] at all', self.read(w)); self.assertEqual(state(b)["settled"], []); self.assertNotIn("resolveReviewThread", str(w.log))
+                    if who == "a comment": self.assertIn("(**not addressed**)", b)
+                    else: self.assertEqual((w.closed[0]["conclusion"], w.closed[0]["output"]["title"]), ("failure", "2/5")); self.assertIn("1 still open", w.closed[0]["output"]["summary"])
+        w = self.about("our finding", "secret/x.md", {}, A([F()]), refuse=403); self.assertIn(says("secret/x.md"), w.told[0])  # the review GitHub refused says it too
+
+    def test_without_the_settings_a_named_file_changes_nothing(self):
+        """Neither setting: whatever is named, the same files, and no word of anything left out."""
+        seen = []
+        for path in ("a/test/kept.txt", "src/a.py"):
+            words = (f"{i:012x}" for i in range(100))
+            with mock.patch.object(R.secrets, "token_hex", lambda n: next(words)): w = self.about("our finding", path, {}, leave="")
+            self.assertIsNone(w.error); seen.append({n: b for n, b in w.sent.items() if n.startswith("code/")}); m, b = self.read(w), w.posted[0]["body"]
+            for x in ("not given", "Not looked at", "Not given", "but for those"): self.assertNotIn(x, m + b)
+        self.assertEqual(seen[0], seen[1]); self.assertIn(b"a/test/kept.txt:1:UNCHANGED WORDS\n", seen[0]["code/all.01.txt"])
+
+    def test_a_new_thread_of_another_reviewer_asks_again(self):
+        """A commit we have read is read once more for a thread the other reviewer began since, not for the same ones or ours."""
+        theirs = lambda w, i=105, **k: w.thread(i, GR, "src/a.py", 7, "**P1** Found since", **k)
+        for name, after, again in (("the same threads", lambda w, L: L, False), ("a new one of the other reviewer", lambda w, L: L + [theirs(w)], True), ("a new one of ours", lambda w, L: L + [w.thread(106, ME, "src/a.py", 40, "**P1** ours")], False),
+                                   ("an App closed one of theirs", lambda w, L: [{**L[0], "isResolved": True, "resolvedBy": {"login": "claudio-michel[bot]"}}], False)):
+            with self.subTest(name), tempfile.TemporaryDirectory() as t:
+                w = World(t); w.comments = []; w.answer = A(earlier=[{**FIXED, "status": "not_fixed"}]); w.go(); self.assertIsNone(w.error); o = w.closed[0]
+                w.checks = [{"id": 1, "status": "completed", "conclusion": o["conclusion"], "external_id": o["external_id"], "app": {"id": APP}}]; w.reviews = [{"user": {"id": ME}, "body": w.posted[0]["body"], "submitted_at": WHEN}]
+                w.threads = after(w, w.threads); w.log = []; w.sent = {}; w.answer = A(); w.go(); self.assertIsNone(w.error); self.assertEqual(len(w.runs), int(again))
+                if again: self.assertIn("Found since", self.read(w))
+                else: self.assertIn("has been read", w.told[0])
+
+    def test_asked_again_where_nothing_was_read_before_it(self):
+        """Our only reading is of this commit, as after a changed base with nothing pushed: it is asked again all the same."""
+        w = self.moved(); b = w.posted[0]["body"]; w.checks = [{**self.green(w, "main"), "external_id": w.closed[0]["external_id"]}]; w.reviews = [{"user": {"id": ME}, "body": b, "submitted_at": WHEN}]
+        w.threads = [w.thread(105, GR, "src/a.py", 7, "**P1** Found since")]; w.log = []; w.sent = {}; w.answer = A(); w.go(); self.assertIsNone(w.error); self.assertEqual(len(w.runs), 1)
+        self.assertIn("Found since", self.read(w)); self.assertIn("This push changed nothing of the pull request itself", self.read(w)); self.assertEqual((w.closed[0]["conclusion"], w.closed[0]["output"]["title"]), ("failure", "2/5"))
+        b = w.posted[0]["body"]; self.assertIn(f"read the whole of this pull request against `main` at `{w.head[:12]}`, and what was pushed since.", b); self.assertEqual((state(b)["first"], state(b)["all"]), (w.head, True))
 
     # ---- a re-review settles what was open first
 
