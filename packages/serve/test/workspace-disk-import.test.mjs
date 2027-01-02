@@ -693,7 +693,7 @@ test("the allow list counts special files, home logins, run siblings and runs wi
   for (const path of [".codex/auth.json", ".claude/.credentials.json", ".claude.json", ".config/cursor/auth.json"]) put(src, "home/" + path, "held");
   const { execFileSync } = await import("node:child_process");
   execFileSync("mkfifo", [join(src, "home/pipe")]);
-  execFileSync("python3", ["-c", "import socket, sys; socket.socket(socket.AF_UNIX).bind(sys.argv[1])", join(src, "home/s")]);
+  execFileSync("python3", ["-c", "import socket, sys; socket.socket(socket.AF_UNIX).bind(sys.argv[1])", "s"], { cwd: join(src, "home") });
   const home = await send({});
   assert.equal(home.body.left_out.sign_in, 4, home.text);
   assert.equal(home.body.left_out.pipe, 1);
