@@ -41,8 +41,8 @@ function MissionFrame({ actions, children }: { actions?: React.ReactNode; childr
 export function MissionControl({ view, error, onRetry, scope, needsYou, asking, askingHref = "#/runs?status=input_required", failed, partial, live, startHere, actions, observed, agents, agentsError }: { view: MissionView | null; error?: Problem | null; onRetry?: () => void; scope?: AnalyticsScope; needsYou?: React.ReactNode; askingHref?: string | null; asking?: number | null; failed?: number | null;
   /** `asking` and `failed` may not be all (lib/needs `Needs.partial`): each is said as at least that many, and unknown at 0. */ partial?: boolean; live?: number | null; startHere?: React.ReactNode; actions?: React.ReactNode; observed?: ObservationRead; agents?: Agent[] | null; agentsError?: string | null }) {
   const inventory = agentInventory(agents ?? [], observed?.data?.sessions ?? []);
-  const managed = agents === undefined ? (view?.perAgent ?? []).map(a => ({ id: a.agentId, name: a.name, href: agentHash(a.agentId, "runs"), detail: `${a.runs} runs` }))
-    : inventory.agents.map(a => ({ id: a.agent_id, name: a.definition.name ?? a.agent_id, href: agentHash(a.agent_id, "runs"), detail: `${view?.perAgent.find(row => row.agentId === a.agent_id)?.runs ?? a.runs?.count ?? 0} runs` }));
+  const managed = agents === undefined ? (view?.perAgent ?? []).map(a => ({ id: a.agentId, name: a.name, href: agentHash(a.agentId, "runs"), detail: runCount(a.runs) }))
+    : inventory.agents.map(a => ({ id: a.agent_id, name: a.definition.name ?? a.agent_id, href: agentHash(a.agent_id, "runs"), detail: runCount(view?.perAgent.find(row => row.agentId === a.agent_id)?.runs ?? a.runs?.count ?? 0) }));
   const rows = [...managed.map(row => ({ ...row, session: undefined })), ...inventory.sessions.map(session => ({
     id: session.id, name: session.display_name, href: observationHash(session.id), detail: observedState(session), session,
   }))];
@@ -90,7 +90,7 @@ export function MissionControl({ view, error, onRetry, scope, needsYou, asking, 
     // count, all of them. Escalated runs waiting for review are counted apart from the failed: said under it, never in it.
     failed === undefined
       ? ["Failed", String(view.runs.failed), "#/runs?status=failed", view.runs.failed ? "text-destructive-text" : undefined, review(view.runs.needsReview)]
-      : ["Failed · last 24 h", counted(failed), "#/runs?status=failed", failed ? "text-destructive-text" : undefined, [`See all ${view.runs.failed}`, review(view.runs.needsReview) ?? ""].filter(Boolean).join(" · ")],
+      : ["Failed · last 24 h", counted(failed), "#/runs?status=failed", failed ? "text-destructive-text" : undefined, [view.runs.failed > 0 ? `See all ${view.runs.failed}` : "", review(view.runs.needsReview) ?? ""].filter(Boolean).join(" · ") || undefined],
   ];
   return (
     <MissionFrame actions={actions}>
@@ -140,6 +140,9 @@ export function MissionControl({ view, error, onRetry, scope, needsYou, asking, 
     </MissionFrame>
   );
 }
+
+/** "1 run" for one, "N runs" for others. */
+const runCount = (n: number) => `${n} ${n === 1 ? "run" : "runs"}`;
 
 /** "2 need review", for the runs escalated to a person; nothing for none. */
 const review = (n: number) => (n ? `${n} ${n === 1 ? "needs" : "need"} review` : undefined);

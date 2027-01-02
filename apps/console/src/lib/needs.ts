@@ -52,13 +52,14 @@ export function hasOwnRun(recent: readonly Run[], bySource: readonly { source: s
   return recent.some((r) => !r.imported_from) || bySource.some((g) => g.source === "live" && g.runs > 0);
 }
 
-/** How long ago `iso` was, as a person says it: "30 s", "9 min", "3 h", "2 days". */
+/** How long ago `iso` was, as a person says it: "30 s", "9 min", "3 h", "1 day", "2 days". */
 export function ago(iso: string, now: number): string {
   const s = Math.max(0, Math.round((now - Date.parse(iso)) / 1000));
   if (s < 60) return `${s} s`;
   if (s < 3600) return `${Math.floor(s / 60)} min`;
   if (s < 86_400) return `${Math.floor(s / 3600)} h`;
-  return `${Math.floor(s / 86_400)} days`;
+  const d = Math.floor(s / 86_400);
+  return `${d} ${d === 1 ? "day" : "days"}`;
 }
 
 /** The start of "Run again", from the run's read (a list's run carries no input): its input as the read serves it, whole,

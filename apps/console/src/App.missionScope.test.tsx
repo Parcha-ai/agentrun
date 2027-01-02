@@ -89,7 +89,7 @@ describe("Mission Control's agent picker scopes every figure below it", () => {
     await wait(() => asked.some((a) => a.startsWith("GET /v2/stats?") && a.includes("agent=notes")), "the stats are read for the agent picked");
     await pickAgent(host, "");
     await wait(() => rows(section(host, "Recent runs")).length === 3 && rows(section(host, "Connected agents")).length === 2, "back to every agent");
-    expect(rows(section(host, "Connected agents")).map((r) => r.replace(/\d+ runs$/, ""))).toEqual(["Calculator", "Notes hand"]);
+    expect(rows(section(host, "Connected agents")).map((r) => r.replace(/\d+ runs?$/, ""))).toEqual(["Calculator", "Notes hand"]);
     expect(rows(section(host, "Recent runs")).some((r) => r.includes("Calc run one"))).toBe(true);
   });
 });
