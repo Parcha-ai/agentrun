@@ -1288,6 +1288,7 @@ export type FiringChange =
   | { readonly status?: undefined; readonly notified: true }
   | ({ readonly status: "sent"; readonly reason?: string | null } & (
     | { readonly runId: string; readonly startBy?: number; /** Its payload stays too, for a wake its host may never deliver. */ readonly keepsPayload?: true; readonly startByWas?: undefined; readonly holdsAt?: undefined }
+    | { readonly runId: string; readonly startBy: number; readonly startByWas: number; readonly holdsAt?: undefined }
     | { readonly runId?: undefined; readonly startBy: number; readonly startByWas?: undefined; readonly holdsAt?: undefined }
     | { readonly runId?: undefined; readonly startBy: number; readonly startByWas: number; readonly holdsAt?: number }
   ))

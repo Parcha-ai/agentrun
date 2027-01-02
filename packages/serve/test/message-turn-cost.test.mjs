@@ -1844,7 +1844,8 @@ for (const when of ["held between turns", "paused idle", "paused idle at the wri
         const rows = await at.rows(runId);
         refusedSteer(await send());
         assert.equal(pauseAtWrite, false);
-        assert.deepEqual(await state(), pending);
+        const recorded = (await at.store.triggers.firing(id, key)).at;
+        assert.deepEqual(await state(), { ...pending, startBy: recorded + 45 * 60_000 });
         assert.deepEqual(await at.rows(runId), rows);
         assert.deepEqual(await turnFigures(at, runId), before);
       }

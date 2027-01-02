@@ -244,6 +244,8 @@ function acceptsSettlement(was: FiringRecord, change: FiringChange): boolean {
       return "notified" in change ? state.kind === "failed" && was.notified !== 1 : state.kind === "due";
     case "sent":
       if (change.startByWas === undefined) return state.kind === "due";
+      if (change.runId !== undefined) return state.kind === "awaiting_host_delivery" && state.runId === change.runId
+        && state.startBy === change.startByWas && change.startBy > state.startBy;
       return state.kind === "awaiting_host_start" && state.startBy === change.startByWas
         && (change.holdsAt === undefined || (state.startBy >= change.holdsAt && change.startBy > state.startBy));
     case "started":
@@ -2008,6 +2010,15 @@ class SqliteStore implements Store, LeaseStore {
           await d.lockRow(tx, "triggers", "id", triggerId);
           const was = await tx.get<FiringRecord>(`SELECT ${FIRING_COLUMNS} FROM trigger_firings WHERE trigger_id = ? AND key = ?`, triggerId, key);
           if (!was || !acceptsSettlement(was, change)) return undefined;
+          // Extending a pending delivery changes only its deadline, even on a conversation's older run.
+          if (change.status === "sent" && change.runId !== undefined && change.startByWas !== undefined) {
+            // Run deletion retires deliveries without taking the trigger lock.
+            const updated = await tx.runCounted(
+              "UPDATE trigger_firings SET retry_at = ? WHERE trigger_id = ? AND key = ? AND status = 'sent' AND run_id = ? AND retry_at = ?",
+              change.startBy, triggerId, key, change.runId, change.startByWas,
+            );
+            return updated ? { firing: firingOf({ ...was, retry_at: change.startBy }), paused: false } : undefined;
+          }
           const status = change.status;
           const runId = "runId" in change ? change.runId : undefined;
           const set: [string, SqliteValue][] = [];
