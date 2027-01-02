@@ -29,11 +29,18 @@ const GEMINI_4_HYDROGEN_VERTEX_PRICE = { input: 1.65, output: 8.25, cacheRead: 0
  *  Hydrogen's exactly. Vertex lists a cache write from 2027-01-12 (VERTEX_GEMINI_WRITES). */
 const GEMINI_HELIUM_VERTEX_PRICE = { input: 1.65, output: 8.25, cacheRead: 0.0825, cacheWrite: 0 };
 
-/** Google's prices through 2026-12-31 of the models pi-ai 1.12.0 already lists at their price from 2027-01-01, twice
- *  these (https://ai.google.dev/gemini-api/docs/pricing, read 2026-12-23): Gemini 3.6, 3.7 and 3.8 Flash, and Gemini
- *  Robotics ER 2. Gemini 2.5 Pro, which pi-ai moved with them and that page does not list, keeps the same price. */
-const GEMINI_FLASH_PRICE = { input: 0.75, output: 3.75, cacheRead: 0.075, cacheWrite: 0 };
-const GEMINI_ROBOTICS_ER_2_PRICE = { input: 1, output: 5, cacheRead: 0.1, cacheWrite: 0 };
+/** Google list prices (https://ai.google.dev/gemini-api/docs/pricing and
+ *  https://cloud.google.com/vertex-ai/generative-ai/pricing, read 2027-01-01). pi-ai 1.12.0 lists Flash at Google's
+ *  global price and Robotics ER 2 at its only price on both providers. Vertex Flash takes the non-global price.
+ *  Gemini 2.5 Pro has no row here: the Gemini API answers it with Gemini 3.8 Flash at that model's rates, as pi-ai lists
+ *  it (https://ai.google.dev/gemini-api/docs/deprecations, read 2027-01-01). */
+const GEMINI_FLASH_VERTEX_PRICE = { input: 1.65, output: 8.25, cacheRead: 0.165, cacheWrite: 0 };
+
+/** The same three on OpenRouter, as its model list states them (https://openrouter.ai/api/v1/models, read 2027-01-01);
+ *  pi-ai 1.12.0 lists half. Its list puts 3.8 Flash at the non-global price, above its standard endpoints' $1.50 / $7.50:
+ *  the row keeps the higher, so a hold is never under what can be billed. */
+const GEMINI_FLASH_OPENROUTER_PRICE = { input: 1.5, output: 7.5, cacheRead: 0.15, cacheWrite: 0.083333 };
+const GEMINI_3_8_FLASH_OPENROUTER_PRICE = { input: 1.65, output: 8.25, cacheRead: 0.165, cacheWrite: 0.083333 };
 
 /** Vertex's cache-write price of the Gemini models it lists one for, USD per million tokens, on its non-global endpoints
  *  (the dearer, as serve's google-vertex rows carry): 1.25x the non-global input price. Vertex's Gemini pricing page marks
@@ -141,12 +148,10 @@ export const PRICE_OVERRIDES: readonly { readonly provider: string; readonly id:
   { provider: "openai", id: "gpt-5.6-sol", cost: GPT_5_6_SOL_PRICE },
   { provider: "azure", id: "gpt-5.6-sol", cost: GPT_5_6_SOL_PRICE },
   { provider: "openrouter", id: "openai/gpt-5.6-sol", cost: GPT_5_6_SOL_PRICE },
-  // Google's models at the price billed through 2026-12-31: see GEMINI_FLASH_PRICE.
-  ...["google", "google-vertex"].flatMap((provider) => [
-    ...["gemini-3.6-flash", "gemini-3.7-flash", "gemini-3.8-flash"].map((id) => ({ provider, id, cost: GEMINI_FLASH_PRICE })),
-    { provider, id: "gemini-robotics-er-2-preview", cost: GEMINI_ROBOTICS_ER_2_PRICE },
-  ]),
-  { provider: "google", id: "gemini-2.5-pro", cost: GEMINI_FLASH_PRICE },
+  ...["gemini-3.6-flash", "gemini-3.7-flash", "gemini-3.8-flash"].map((id) => ({ provider: "google-vertex", id, cost: GEMINI_FLASH_VERTEX_PRICE })),
+  { provider: "openrouter", id: "google/gemini-3.6-flash", cost: GEMINI_FLASH_OPENROUTER_PRICE },
+  { provider: "openrouter", id: "google/gemini-3.7-flash", cost: GEMINI_FLASH_OPENROUTER_PRICE },
+  { provider: "openrouter", id: "google/gemini-3.8-flash", cost: GEMINI_3_8_FLASH_OPENROUTER_PRICE },
   // Qwen4 Max on Fireworks: see FIREWORKS_QWEN4_MAX_PRICE. Its window stays at the 262,144 tokens a run on it is
   // summarised within: pi-ai 1.12.0 and Fireworks' page (read 2026-12-26) say about a million, four times as much
   // conversation for each request to pay for, which is a decision of its own (model.ts RAISED_WINDOWS).
