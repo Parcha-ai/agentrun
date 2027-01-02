@@ -1091,8 +1091,12 @@ export class Triggers {
   private async teamSkipped(trigger: Trigger, key: string, reason: string): Promise<void> {
     if (!(await this.store.triggers.settle(trigger.id, key, { status: "skipped", reason }))) return;
     if (reason !== PERSON_STOPPED) return this.teamNews(trigger, key);
-    // Its sender hears these words themselves.
-    const row = await this.store.triggers.get(trigger.id);
+    await this.shutTold(trigger.id, key);
+  }
+
+  /** Firing `key` of the team's message `triggerId` met a person's stop: its sender hears these words themselves. */
+  private async shutTold(triggerId: string, key: string): Promise<void> {
+    const row = await this.store.triggers.get(triggerId);
     if (row) await tellNotDelivered(this.store, row, key, this.clock.now());
     await this.arm();
   }
@@ -2883,8 +2887,10 @@ export class Triggers {
       await this.store.triggers.settle(triggerId, firing.key, { status: "skipped", reason: detail, ...workersIn([firing, ...due]), receipt });
       return alone ? this.sleptOut(row.agentId, runId) : void (await this.restWakes(row.agentId, runId, detail, undefined, [firing]));
     }
-    if (conversation !== undefined || typeof why === "string") await this.store.triggers.settle(triggerId, firing.key, { status: "skipped", reason: typeof why === "string" ? why : why.message, receipt });
-    else await this.failed(triggerId, firing.key, errorOf(why), { runId, receipt });
+    if (conversation !== undefined || typeof why === "string") {
+      const skipped = await this.store.triggers.settle(triggerId, firing.key, { status: "skipped", reason: typeof why === "string" ? why : why.message, receipt });
+      if (skipped && why === PERSON_STOPPED) await this.shutTold(triggerId, firing.key);
+    } else await this.failed(triggerId, firing.key, errorOf(why), { runId, receipt });
   }
 
   /** Firing `key`'s startBy, which a host start pushed out from `pushed.from` to `pushed.to` and then wrote no run, put
