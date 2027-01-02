@@ -17,8 +17,12 @@ const times = (haystack: string, needle: string) => haystack.split(needle).lengt
 describe("RunDetail, imported history", () => {
   const completed: Run = { ...runFixture("run.with-files").run, status: "completed", imported_from: { source: "codex", session: "example" } };
 
+  const startable = (run: Run) => renderToStaticMarkup(
+    <RunDetail run={run} canStartAgent agentName="invoice-checker" actions={{}} messages={messageFeatures} harnessSteers rows={[]} files={[]} onMessage={() => {}} />
+  );
+
   it("explains why a completed import takes no message and shows no textbox", () => {
-    const shown = renderToStaticMarkup(<RunDetail run={completed} agentName="invoice-checker" actions={{}} messages={messageFeatures} harnessSteers rows={[]} files={[]} onMessage={() => {}} />);
+    const shown = startable(completed);
     expect(shown).not.toContain("<textarea");
     expect(shown).toContain("This run was imported from codex: it is history, not run here, so it takes no message. Start a new run of the agent.");
   });
@@ -30,7 +34,7 @@ describe("RunDetail, imported history", () => {
   });
 
   it("explains why a failed import takes no message", () => {
-    const shown = page({ ...completed, status: "failed", result: null, imported_from: { source: "pi", session: "example" } }, []);
+    const shown = startable({ ...completed, status: "failed", result: null, imported_from: { source: "pi", session: "example" } });
     expect(shown).toContain("This run was imported from pi: it is history, not run here, so it takes no message. Start a new run of the agent.");
   });
 });

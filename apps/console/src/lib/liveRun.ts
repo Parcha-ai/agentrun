@@ -1,7 +1,9 @@
+import { backendSdkOf } from "./backendSdk";
+import { cliLearningOf } from "./cliLearning";
 import { harnessSteers, type MessageFeatures, NO_MESSAGES } from "./runState";
 
 /** Where reading a run's agent (for its harness, and the output schema its Report reads result.output with) stands. */
-export type HarnessRead = { state: "loading" } | { state: "read"; id: string | undefined; outputSchema?: Record<string, unknown> } | { state: "failed" };
+export type HarnessRead = { state: "loading" } | { state: "read"; id: string | undefined; canStartAgent?: boolean; outputSchema?: Record<string, unknown> } | { state: "failed" };
 
 /** What of the server's capabilities a message offer reads: its message features and each harness's `steer`. */
 /** `limits.free_model_requests`: the server's free-model request limit a run, which a free run's receipt says. */
@@ -19,7 +21,7 @@ export function messageOffer(
   return { messages: caps.features.messages, steers: harnessSteers(harness.id, caps.harnesses) };
 }
 
-type RevisionPage = { revisions: { revision: string; definition: { harness?: string; output_schema?: Record<string, unknown> } }[]; next_cursor: string | null };
+type RevisionPage = { revisions: { revision: string; current?: boolean; definition: { native?: unknown; harness?: string; output_schema?: Record<string, unknown> } }[]; next_cursor: string | null };
 
 /** Reads the harness of the revision a run started from (`run.revision`), not the agent's current one: an edit after
  *  the run started never changes how that run takes a message. Read (none named is the default, pi) or failed: a
@@ -31,11 +33,15 @@ export async function readHarness(
 ): Promise<HarnessRead> {
   try {
     let cursor: string | null = null;
+    let canStartAgent = false;
     do {
       const page: RevisionPage = await v2.listRevisions(run.agent_id, cursor);
+      // A new run uses the current revision. A saved native binding cannot establish live connector readiness.
+      const current = page.revisions.find((r) => r.current)?.definition;
+      if (current) canStartAgent = !current.native && !backendSdkOf(current) && !cliLearningOf(current);
       const own = page.revisions.find((r) => r.revision === run.revision);
       const schema = own?.definition.output_schema;
-      if (own) return { state: "read", id: own.definition.harness, ...(schema ? { outputSchema: schema } : {}) };
+      if (own) return { state: "read", id: own.definition.harness, ...(canStartAgent ? { canStartAgent } : {}), ...(schema ? { outputSchema: schema } : {}) };
       cursor = page.next_cursor;
     } while (cursor);
   } catch {

@@ -39,6 +39,7 @@ import { embedKind } from "@/lib/artifact";
 import type { ComputerHoldAnswer, Computers, GradeAnswer, GradeBody, HandBackOutcome, Run, RunComputer, RunFile, RunLearningRead, RunTrace as RunTraceData, RunUsage, TimelineRow } from "@/lib/v2";
 
 export type RunDetailProps = {
+  canStartAgent?: boolean;
   /** What the run waits on now (the timeline page's `in_flight`), shown under its header while it is live. */
   inFlight?: readonly InFlightItem[];
   /** A workflow run's decisions in flight by where it asks them, as its graph names them (InFlight's decisionIn). */
@@ -208,7 +209,7 @@ function endedAtCap(cost: Run["cost"] | undefined, earlier: boolean): string {
 }
 
 /** The run page: Report / Timeline / Files tabs over AgentRun Server's run, timeline and files. */
-export function RunDetail({ run, agentName, inFlight = [], decisionAt, messages, harnessSteers, rows, files, outputSchema, readFile, fileUrl, openFile = null, actions, embedded, onMessage, onApprove, tab: initial, graphView, costText, readLearningDiff, readLearning, readLearningResult, readComputer, computerEvery, onTakeOver, onHandBack, readComputers, readPaneFolder, onGrade, readTrace, readUsage, traceAt, freeRequests, team, ledBy }: RunDetailProps) {
+export function RunDetail({ run, agentName, canStartAgent, inFlight = [], decisionAt, messages, harnessSteers, rows, files, outputSchema, readFile, fileUrl, openFile = null, actions, embedded, onMessage, onApprove, tab: initial, graphView, costText, readLearningDiff, readLearning, readLearningResult, readComputer, computerEvery, onTakeOver, onHandBack, readComputers, readPaneFolder, onGrade, readTrace, readUsage, traceAt, freeRequests, team, ledBy }: RunDetailProps) {
   // A run paused at its spend cap takes no message until its cap is raised (409 budget_reached): no composer for it. One
   // paused at what its turn may cost takes its next message as a follow-up.
   const native = run.native;
@@ -487,7 +488,7 @@ export function RunDetail({ run, agentName, inFlight = [], decisionAt, messages,
             onTake={onTakeOver ? take : undefined} onHand={onHandBack ? () => hand() : undefined} recordings={run.recordings} fileUrl={fileUrl} rows={rows} working={view.live} onOpenCall={openInTrace} seek={seek} />}
         </div>
       </div>}
-      {run.imported_from && <p className="border-t px-5 py-4 text-small text-muted-foreground md:px-8">This run was imported from {run.imported_from.source}: it is history, not run here, so it takes no message. Start a new run of the agent.</p>}
+      {run.imported_from && <p className="border-t px-5 py-4 text-small text-muted-foreground md:px-8">This run was imported from {run.imported_from.source}: it is history, not run here, so it takes no message.{canStartAgent && !run.archived_at ? " Start a new run of the agent." : ""}</p>}
       {native && <p className="border-t px-5 py-4 text-small text-muted-foreground md:px-8">Native sessions cannot receive steering or follow-up messages. <a href={`#/playground?agent=${encodeURIComponent(run.agent_id)}`} className="underline underline-offset-2">Start a new native run</a> for another task.</p>}
       {cli && <p className="border-t px-5 py-4 text-small text-muted-foreground md:px-8">{cliRunLabel(cli.runtime)} runs in your CLI. Continue, interrupt or retry the task in that original session. AgentRun records completed prompt windows and checked learning.</p>}
       {run.pane && !pane && !view.final && <p className="border-t px-5 py-4 text-small text-muted-foreground md:px-8">This pane kind is no longer supported. Stop this run and use a regular run instead.</p>}
