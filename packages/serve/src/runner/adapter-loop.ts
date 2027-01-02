@@ -31,7 +31,7 @@ import { nextContinuation, pendingContinuation, joinedAnswers, OUTPUT_CONTINUE, 
 import { openRound, piShaped, turnEndedOnAsk, turnStandsAtAsk } from "../store-reads/journal.js";
 import { IDLE_PAUSED_WORDS } from "../idle-pause.js";
 import { PARKED_BEFORE_SEND } from "./cap-terminal.js";
-import { createPersonWait, type PersonWait, turnCut } from "./loop/person-wait.js";
+import { createPersonWait, type PersonWait, turnCut, type WaitEnd } from "./loop/person-wait.js";
 import { CLIENT_GONE, armBackground, backgroundAlive, backgroundLossSaid, backgroundLost, type Hands, lookBackground, lostKey, onBackgroundChange, stoppedLine } from "@parcha/agentrun-kernel/kernel";
 import { BACKGROUND_LOOK_MS, BACKGROUND_ORIGIN, backgroundAhead, backgroundIn, backgroundKeys, backgroundRequest, backgroundWords, commandLine, TOLD_AT_END } from "./loop/background-ended.js";
 import { CAP_REFUSED, CAP_WRAPUP, COMPUTER_NOTE, PAID_CALL_REFUSED, endsTurn, type EntryLike, HOST_PHASE, type HostStep, MESSAGE_ORIGIN, type MessageOrigin, originMatcher, originOf, REQUEST_ENDED, REQUEST_STARTED, RUN_RESUMED, USER_SHELL } from "../timeline/index.js";
@@ -342,6 +342,8 @@ export interface AdapterRunSpec {
   /** How long a call beside a question to the person may keep its turn waiting before the turn is cut there (person-wait.ts
    *  BESIDE_QUESTION_MS). */
   readonly besideQuestionMs?: number;
+  /** How long an answer being placed as the run comes to rest on its question is waited for (person-wait.ts PLACING_MS). */
+  readonly placingMs?: number;
   /** How long a park waits for the calls pi started beside the parked one (siblingsSettled) before it seals. Default
    *  PARK_SIBLINGS_MS. */
   readonly parkSiblingsMs?: number;
@@ -1393,6 +1395,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
   const { endWait, waitInClaim, parkOnAsk, cutAtQuestion } = createPersonWait({
     options, now, said, parkingOnAsk, answerHeld, unreadSteers, steersTaken, parkClaim, openEndedBeforePark,
     settlePlacing: (ms, rows) => settlePlacing(ms, rows),
+    stillPlacing: () => (placing.size > 0 ? Promise.allSettled([...placing]) : undefined),
     standsAtAsk: () => standsAtAsk(),
     waitsOnPerson: (on) => rests("answer", on),
     endCut: async (calls) => {
@@ -1769,11 +1772,12 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
   };
   /** `rows`: the claim's first rows too, until the loop has them (deps.delivered): what an earlier claim's turn, resumed
    *  with one of them in it, waits for before it is cut at its question as if none had come. */
-  const settlePlacing = async (ms = specNow?.stopSettleMs ?? STOP_SETTLE_MS, rows = false): Promise<{ more?: Promise<unknown> }> => {
+  const settlePlacing = async (ms = specNow?.stopSettleMs ?? STOP_SETTLE_MS, rows = false): Promise<void> => {
     const onTheirWay = (): Promise<unknown>[] => (rows && !delivered ? [...placing, deps.delivered ?? Promise.resolve()] : [...placing]);
     // A stop or a lost claim (its signal's abort) ends the wait at once: the loop reads either right after, before it
-    // sends anything. Bounded as a stop's settle is (stopSettleMs): a placement that never resolves leaves the run to go
-    // on to its hold and its end, never a claim held for good. The abort's listener goes with the wait.
+    // sends anything. Bounded as a stop's settle is (stopSettleMs): past it the run goes on to its hold or its end,
+    // and one at a question waits on, within that wait's own bound (person-wait.ts PLACING_MS). The abort's listener goes
+    // with the wait.
     const settling = (async () => {
       let lost = (): void => undefined;
       const claimLost = new Promise<void>((resolve) => (lost = () => resolve()));
@@ -1791,7 +1795,6 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
     } finally {
       clearTimeout(timer);
     }
-    return placing.size > 0 ? { more: Promise.allSettled([...placing]) } : {};
   };
   /** Whether the run's record ends on a question to the person. */
   const endsOnAsk = async (): Promise<boolean> => root !== undefined && turnEndedOnAsk((await entriesOf(gate!.journal, root.id, context)) as never) !== undefined;
@@ -5227,7 +5230,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           if (!record) await tellPiStopped(turnRoot);
           return await writeEnd(turnHarness, turnRoot, turnGate, stopped, [stopReason.commandId], cut);
         };
-        let turn: Promise<TurnEnd | "lapsed"> = alone ? new Promise<never>(() => {}) : firstFromClient ? firstClientTurn(gate) : fromRecord ?? (placed ? session!.turnEnd() : usagePaused ? Promise.resolve({ status: "failed" }) : idleTurnOf(harness, root));
+        let turn: Promise<WaitEnd> = alone ? new Promise<never>(() => {}) : firstFromClient ? firstClientTurn(gate) : fromRecord ?? (placed ? session!.turnEnd() : usagePaused ? Promise.resolve({ status: "failed" }) : idleTurnOf(harness, root));
         const firstTurn = takenUp ? turn : undefined;
         tookOver = recorded === undefined ? firstTurn : undefined;
         if (piStopFound && ownTurn && !alone) [stopFound, piStop] = [true, { turn, givenBack: piStopFound }];
@@ -5276,7 +5279,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           if (stoppedUnbegun) pressedIn = turn;
           // A turn sent after the recorded one is in flight: a message may steer it.
           if (fromRecord && turn !== fromRecord) holding = false;
-          let end = await Promise.race([turn.then((ended) => (ended === "lapsed" ? ("lapsed" as const) : ("answered" as const))), parking.then(() => "parked" as const), stopping.then(() => "stop" as const), harness.closed.then(() => "closed" as const), askCut.asked.then(() => "cut" as const)]);
+          let end = await Promise.race([turn.then((ended) => (ended === "lapsed" || ended === "unplaced" ? ended : ("answered" as const))), parking.then(() => "parked" as const), stopping.then(() => "stop" as const), harness.closed.then(() => "closed" as const), askCut.asked.then(() => "cut" as const)]);
           // Parked on a call held at the gate (a CLI's at its tool bridge): the answer that made the call may still be
           // streaming, and its booking lands before the claim goes (parkClaim). pi's calls already running beside it end
           // first (siblingsSettled), so their results are on the journal for the resume. A person's stop or cancel while
@@ -5319,6 +5322,10 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           if (end === "lapsed") {
             parkOn = waitingOn;
             break;
+          }
+          if (end === "unplaced") {
+            options.log?.(`run ${claim.runId}: handed back: the answer to its question was still being placed after the wait for it`);
+            return await interrupted("an answer's placing did not end");
           }
           const outcome = end === "cut" ? await cutAtQuestion(session!, turn, spec.stopSettleMs ?? STOP_SETTLE_MS, spec.besideQuestionMs) : ((await turn) as TurnEnd);
           // A call beside the question still runs: its turn's next request stays held.

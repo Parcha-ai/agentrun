@@ -60,6 +60,14 @@ const SCRIPT_END_MS = 2_000;
  *  all the same, that call stopped with it, and the run waits on its question. */
 const BESIDE_QUESTION_MS = 10 * 60_000;
 
+/** How long an answer that began to be placed as the run comes to rest is waited for (AdapterRunSpec.placingMs): longer than
+ *  a program takes to start and be handed it. */
+const PLACING_MS = 5 * 60_000;
+
+/** What a wait for the person's answer gives: the end of the answer's turn; "lapsed", and the run parks on its question;
+ *  "unplaced", an answer whose placing did not end in time, and the claim ends as a lost one does. */
+export type WaitEnd = TurnEnd | "lapsed" | "unplaced";
+
 function turnCut(): TurnCut {
   let armedAt: string | undefined;
   let heldAt: number | undefined;
@@ -118,7 +126,7 @@ export interface PersonWait {
 
 export function createPersonWait(live: {
   readonly options: { readonly beforePersonWait?: () => Promise<void> };
-  readonly specNow: { readonly lifecycle?: { readonly personWait?: readonly ((harness: Harness, callId: string, since: number) => Promise<PersonWait | undefined>)[] } } | undefined;
+  readonly specNow: { readonly lifecycle?: { readonly personWait?: readonly ((harness: Harness, callId: string, since: number) => Promise<PersonWait | undefined>)[] }; readonly placingMs?: number } | undefined;
   readonly session: AdapterSession | undefined;
   readonly gate: Gate | undefined;
   readonly root: Conversation | undefined;
@@ -136,9 +144,11 @@ export function createPersonWait(live: {
    *  Without it nothing is waited for. */
   openEndedBeforePark?(on: Harness, conversation: Conversation, gate: Gate): Promise<LoopEnd | undefined>;
   parkingOnAsk(): undefined;
-  /** The messages being placed now, waited for, at most `ms` (as a stop's settle by default); `more`: those still being
-   *  placed then, once they are. `rows`: the rows the claim began with too, until the loop has them. */
-  settlePlacing(ms?: number, rows?: boolean): Promise<{ more?: Promise<unknown> }>;
+  /** The messages being placed now, waited for, at most `ms` (as a stop's settle by default). `rows`: the rows the claim
+   *  began with too, until the loop has them. */
+  settlePlacing(ms?: number, rows?: boolean): Promise<unknown>;
+  /** The messages being placed at this moment, once each has ended; undefined when none is. */
+  stillPlacing(): Promise<unknown> | undefined;
   answerHeld(on: Harness, conversation: Conversation): (() => Promise<TurnEnd>) | undefined;
   unreadSteers(): string[];
   steersTaken(ms: number): Promise<void>;
@@ -153,7 +163,7 @@ export function createPersonWait(live: {
   /** Whether a client stopped the turn under way (Esc). */
   readonly escaped: boolean;
 }) {
-  const { options, now, said, parkingOnAsk, settlePlacing, answerHeld, unreadSteers, steersTaken, standsAtAsk, parkClaim, openEndedBeforePark } = live;
+  const { options, now, said, parkingOnAsk, settlePlacing, stillPlacing, answerHeld, unreadSteers, steersTaken, standsAtAsk, parkClaim, openEndedBeforePark } = live;
   /** The tool hosts' holds while the run waits in its claim on the person's answer (HostLifecycle.personWait): dropped
    *  once the wait is over, whichever way it ends. */
   const waitHolds: PersonWait[] = [];
@@ -162,10 +172,17 @@ export function createPersonWait(live: {
    *  only while it is that wait's (a wait that settles late never ends a later one). */
   const endWait = (of?: object): void => {
     if (of !== undefined && of !== live.waitTurn) return;
+    closeWait();
+    dropHolds();
+  };
+  /** No message reaches the wait from here; what its hosts hold stays. */
+  const closeWait = (): void => {
     if (live.reopen === live.waitTurn) live.reopen = undefined;
     live.waitTurn = undefined;
     live.endWaitNow = undefined;
     live.waitsOnPerson?.(false);
+  };
+  const dropHolds = (): void => {
     for (const hold of waitHolds.splice(0)) {
       try {
         hold.drop();
@@ -272,8 +289,9 @@ export function createPersonWait(live: {
    *  from its journal as a parked one does; its claim, its session and its viewer stay. The person's message is sent as the
    *  claim's next turn (steer, through `reopen`), the holds dropped as it is placed: the turn's end is what this gives. It
    *  gives "lapsed" when a hold can no longer stand before the answer is placed (the cap refused more of the person's time,
-   *  or the session went), and the run parks on its question. Undefined when no host holds anything: the run parks. */
-  async function waitInClaim(on: Harness, callId: string): Promise<{ next: Promise<TurnEnd | "lapsed"> } | undefined> {
+   *  or the session went), and the run parks on its question, and "unplaced" when
+   *  placing the answer did not end (WaitEnd). Undefined when no host holds anything: the run parks. */
+  async function waitInClaim(on: Harness, callId: string): Promise<{ next: Promise<WaitEnd> } | undefined> {
     const { specNow } = live;
     const holders = specNow?.lifecycle?.personWait ?? [];
     await options.beforePersonWait?.();
@@ -281,9 +299,42 @@ export function createPersonWait(live: {
     const [theSession, theGate, conversation] = [live.session, live.gate, live.root];
     // The wait as the journal has it: an earlier claim's (its start, so its bound never restarts), or none.
     const wait = questionWait(await entriesOf(theGate.journal, conversation.id, live.context), callId);
-    const { more } = await settlePlacing(holders.length ? ON_ITS_WAY_MS : undefined);
+    await settlePlacing(holders.length ? ON_ITS_WAY_MS : undefined);
     // The row's waiting summary goes with an earlier claim's wait, before the answer is taken.
-    if (wait.state === "open" && answerHeld(on, conversation)) await notWaiting(on, theGate, conversation, callId);
+    let shownWaiting = wait.state === "open";
+    const noneWaiting = async (): Promise<void> => {
+      if (!shownWaiting || !answerHeld(on, conversation)) return;
+      shownWaiting = false;
+      await notWaiting(on, theGate, conversation, callId);
+    };
+    /** The answer being placed as the run would rest: its turn is the next. None of them placed (each refused): the run
+     *  rests. One that has begun takes its row as it lands, so the run never rests beside it: past the bound the claim ends,
+     *  and the next one has the answer. A stop or a lost claim ends the turn loop's wait for this.
+     *  `settled`: told, before either, whether the run rests. */
+    const landing = async (settled: (rests: boolean) => void = () => {}): Promise<WaitEnd> => {
+      for (let more = stillPlacing(); more || (shownWaiting && answerHeld(on, conversation)); more = stillPlacing()) {
+        if (!more) {
+          await noneWaiting();
+          continue;
+        }
+        const { race, timer } = settleRace(more.then(() => true as const), specNow?.placingMs ?? PLACING_MS);
+        // A claim that ended meanwhile is kept by nothing here.
+        timer.unref();
+        const ended = await race;
+        clearTimeout(timer);
+        if (!ended) return "unplaced";
+      }
+      const landed = theGate.sealed ? undefined : answerHeld(on, conversation);
+      if (!theGate.sealed) settled(!landed);
+      if (landed) return landed();
+      parkingOnAsk();
+      return "lapsed";
+    };
+    /** The run rests on its question, unless an answer is there or on its way. Nothing is awaited between the look and the
+     *  park's mark, here and in `landing`: a message is found, or is left for the resume. */
+    const rest = (): { next: Promise<WaitEnd> } | undefined =>
+      !theGate.sealed && (stillPlacing() || answerHeld(on, conversation)) ? { next: landing() } : parkingOnAsk();
+    await noneWaiting();
     if (theGate.sealed) return parkingOnAsk();
     // The answer already came: sent while the asking turn ran or ended, or since. Its turn is the next, at once, with
     // nothing held for the person. Nothing is awaited between this look and the wait's start, or the park's mark: a
@@ -292,7 +343,8 @@ export function createPersonWait(live: {
     if (early) return { next: early() };
     // Nothing to hold open, or a message of this claim is left for the run's next turn (steer), so none, the answer
     // included, would reach the wait: the run parks.
-    if (!holders.length || live.leftForNextTurn) return parkingOnAsk();
+    if (!holders.length || live.leftForNextTurn) return rest();
+    const more = stillPlacing();
     // An answer sent from here is the claim's next turn, never a steer into no turn.
     const mine: Placement = {};
     let placing: Promise<void> = waitForPlacement(mine);
@@ -309,7 +361,7 @@ export function createPersonWait(live: {
     // Nothing held, and no answer placed meanwhile: the run parks.
     if (!waitHolds.length && !mine.sent) {
       endWait(mine);
-      return parkingOnAsk();
+      return rest();
     }
     // No park, so no socket closes: a session with clients tells them the question. `recorded` settles once the wait's start
     // is in the journal, from when a read of the run finds the question (a Claude session's clients are told by that read).
@@ -324,26 +376,42 @@ export function createPersonWait(live: {
       await shown;
     }
     inJournal();
-    const next = new Promise<TurnEnd | "lapsed">((resolve, reject) => {
+    const next = new Promise<WaitEnd>((resolve, reject) => {
       let done = false;
       let lapsed = false;
       /** Ended by a message left for the run's next turn (endWaitNow), no hold having lapsed. */
       let cut = false;
-      const finish = (value: Promise<TurnEnd> | "lapsed") => {
+      /** The run rests because a hold lapsed, when one did. */
+      const confirm = () => {
+        if (lapsed) for (const hold of waitHolds) hold.confirmed?.();
+      };
+      const finish = (value: Promise<WaitEnd> | "lapsed") => {
         if (done) return;
         done = true;
         if (value === "lapsed") {
-          if (lapsed) for (const hold of waitHolds) hold.confirmed?.();
+          confirm();
           // The run parks on its question (the turn loop's "lapsed"): the person's next message is the resume's.
           parkingOnAsk();
         }
         endWait(mine);
         resolve(value);
       };
+      // No wait holds any more: an answer that began to be placed before this wait did is still the next turn.
+      const over = () => {
+        if (done || mine.sent) return;
+        if (!stillPlacing() && !answerHeld(on, conversation)) return finish("lapsed");
+        // What the hosts hold stays until the answer has landed: one that let go writes why once the run rests.
+        done = true;
+        closeWait();
+        resolve(landing((rests) => {
+          if (rests) confirm();
+          dropHolds();
+        }));
+      };
       // A hold that lapses ends the wait, unless the person's answer is being placed: then the answer's turn stands.
       for (const hold of waitHolds) void hold.lapsed.then(() => {
         lapsed = true;
-        if (!mine.sent) finish("lapsed");
+        over();
       }, () => undefined);
       // So does a message left for the run's next turn (steer), the same way; one left while the wait was starting ends it
       // as soon as it holds. One left while an answer is placed (a message that waited for the run's first input is placed
@@ -351,7 +419,7 @@ export function createPersonWait(live: {
       // reaches the wait after it.
       live.endWaitNow = () => {
         cut = true;
-        if (!mine.sent) finish("lapsed");
+        over();
       };
       if (live.leftForNextTurn) live.endWaitNow();
       // A message whose placing outlasted the wait for it above is the answer as it lands.
