@@ -19,7 +19,7 @@ import { Triggers } from "../dist/triggers.js";
 import { isMessageRow } from "../dist/timeline/index.js";
 import { mintSecret } from "../dist/standard-webhooks.js";
 import { openStore } from "../dist/store/index.js";
-import { NEVER_DELIVERED } from "../dist/store/store.js";
+import { endedReason, NEVER_DELIVERED } from "../dist/store/store.js";
 import { waitOverLine, workerWaitsLine } from "../dist/wake-run.js";
 import { fakeDesktopProvider } from "./computer-live-support.mjs";
 import { startFauxGateway } from "./fixtures/faux-gateway.mjs";
@@ -1634,6 +1634,39 @@ test("a team wake the model was not given leaves both ends for the next wake, ea
   await at.end("c");
   const next = await brought(at, at.runs.c);
   assertEnds(next, Object.values(at.runs));
+});
+
+test("a team wake the model was not given reads as missed after the host's stop, and a second stop changes nothing", { timeout: 240_000 }, async t => {
+  let runner;
+  const at = await leading(t, ["a"], { watchRunnerStore: store => { runner = store; } });
+  const many = runner.runs.claimMany;
+  const one = runner.claim;
+  runner.claim = function (id, ...rest) { return id === at.lead ? Promise.resolve(null) : one.call(this, id, ...rest); };
+  runner.runs.claimMany = (name, count, options) => many(name, count, { ...options, except: [...(options.except ?? []), at.lead] });
+  let sent;
+  try {
+    await at.end("a");
+    sent = await until(async () => (await at.tick(), wakeHands(at)[0]), 60_000, "a's end is handed");
+    const { trigger_id, firing_id, input } = sent;
+    assert.equal((await at.api("POST", `/runs/${at.lead}/messages`, { content: input.content, trigger_firing: { trigger_id, firing_id } })).status, 202);
+    const stopped = await at.api("POST", `/runs/${at.lead}/stop?by_host=true`);
+    assert.deepEqual([stopped.status, stopped.body.stopped], [200, true], JSON.stringify(stopped.body));
+  } finally {
+    runner.claim = one;
+    runner.runs.claimMany = many;
+  }
+  await stateIs(at, at.lead, "stopped");
+  const reason = endedReason("stopped");
+  const kept = async () => {
+    const { takenAt, refused } = (await at.store.commands(at.lead, 0)).find((row) => row.body?.message_id === sent.firing_id);
+    const { status, reason: why, attrs } = await at.store.triggers.firing(sent.trigger_id, sent.firing_id);
+    return { takenAt, refused, status, why, attrs, missed: await missedOf(at) };
+  };
+  const first = await kept();
+  assert.deepEqual([first.refused, first.status, first.why, first.attrs?.over_at], [reason, "skipped", reason, first.takenAt]);
+  assert.equal(first.missed?.reason, reason);
+  await at.api("POST", `/runs/${at.lead}/stop?by_host=true`);
+  assert.deepEqual(await kept(), first);
 });
 
 test("after a person's message the next wake tells the lead all five lost ends and the new end once each", { timeout: 400_000 }, async (t) => {
