@@ -46,7 +46,7 @@ async function parked(t, pane) {
     await routes.listAllRuns({}, { writeHead() {}, end: (text) => void (body = String(text)) }, new URL(`${ORIGIN}/v2/runs`));
     return JSON.parse(body).runs[0];
   };
-  /** Keeps the run's listing as a build that knows no `pane` leaves it: without the field, stamped `version` or not at all. */
+  /** Keeps a listing of the run without `pane`, stamped `version` or not at all. */
   const keepEarlier = async (version) => {
     const { pane: _, ...item } = (await listingOverStore(store, "run-1", DEPS)).item;
     const { version: __, ...rest } = await listingOverStore(store, "run-1", DEPS);
