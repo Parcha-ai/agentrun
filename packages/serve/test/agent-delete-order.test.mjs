@@ -22,7 +22,11 @@ function fakeHost({ runs = { r1: "ended", r2: "working" }, cannot = [], busy = f
     get origin() {
       return this;
     },
-    settings: { get: async key => {
+    settings: { runIdsWithSetting: async (agentId, ...prefixes) => {
+      assert.equal(agentId, "a");
+      assert.deepEqual(prefixes, calls.includes("removeOwnComputer:a") ? ["run_pack:"] : ["run_pack:", "computer_kept:"]);
+      return ids;
+    }, get: async key => {
       assert.equal(calls[0], "refuse:a", "block starts before cancelling kept commands");
       assert.equal(key, reads.shift(), "check each pack before stopping commands and again before removing the disk");
       return undefined;

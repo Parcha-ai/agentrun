@@ -1,3 +1,5 @@
+import { KEPT_PREFIX } from "./store/store.js";
+import { runsWithSettings } from "./workspace/run-settings.js";
 import { commandWake, commandState, stopCommands } from "./workspace/command-watch.js";
 import { hasWholeDisk, openToOutsiders } from "./workspace/outsiders.js";
 // Triggers: what starts a run with no caller. A trigger is a source (one of the registry's adapters,
@@ -812,7 +814,9 @@ export class Triggers {
     const name = (await this.store.agents.get(agentId))?.name ?? agentId;
     const off = await this.store.agents.archive(agentId, true, { at: iso(this.clock.now()), reason: "agent_archived", detail: archivedDetail(name) });
     if (this.store.settings) {
-      for (const run of await this.store.runs.every(agentId)) await stopCommands(this.store as Store, run.id, "stop");
+      for await (const id of runsWithSettings(this.store.settings, agentId, KEPT_PREFIX)) {
+        await stopCommands(this.store as Store, id, "stop");
+      }
     }
     for (const t of off) this.deps.say({ condition: "trigger_agent_archived", trigger: t.id, agent: agentId });
     if (off.length) await this.arm();

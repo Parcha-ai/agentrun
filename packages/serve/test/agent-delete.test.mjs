@@ -995,3 +995,31 @@ test("an inline run's answer still being made when a DELETE forgets its run is n
 test("nothing above reached browserbase.com: its answers to a test key were given here", () => {
   assert.deepEqual(browserbase.refused, []);
 });
+
+test("a failed pack lookup before disk removal leaves the disk for the next DELETE", async t => {
+  const disk = "dsk-a9de1e7e00000002", region = "aws-us-east-1";
+  const control = archilControlFetch({ region, strict: true, disks: [{ id: disk, name: "its-disk" }] });
+  withEnv(t, { ARCHIL_API_KEY: randomBytes(16).toString("hex") }, ["ARCHIL_API_KEY", "AGENTRUN_ARCHIL_REGION", "AGENTRUN_ARCHIL_S3_URL", "AGENTRUN_ARCHIL_IMAGE"]);
+  let fail = true;
+  const { api, store } = await serve(t, {
+    archilControl: { baseUrl: control.baseUrl, fetch: control.fetch },
+    deleteLearning: async ({ settings }) => {
+      if (!fail) return;
+      const read = settings.runIdsWithSetting;
+      settings.runIdsWithSetting = async () => {
+        settings.runIdsWithSetting = read;
+        fail = false;
+        throw new Error("pack lookup failed");
+      };
+    },
+  });
+  const { agentId } = await finishedAgent(api);
+  await storeAgentDisk(store, agentId, { diskId: disk, region }, true);
+  await saveArchilSettings(store, { region, s3Url: "https://storage.example.com" });
+  const first = await api("DELETE", "/agents/" + agentId);
+  assert.deepEqual([first.status, first.body?.error?.code], [500, "internal"]);
+  assert.equal(fail, false);
+  assert.ok(control.disks.has(disk));
+  assert.equal((await api("DELETE", "/agents/" + agentId)).status, 204);
+  assert.equal(control.disks.has(disk), false);
+});

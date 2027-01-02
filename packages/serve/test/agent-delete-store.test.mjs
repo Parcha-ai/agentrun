@@ -202,3 +202,60 @@ for (const step of ["after_step_1", "after_step_2", "in_step_3"]) {
     assert.equal(await store.runOfOrigin("key-a"), undefined, "its run's origin");
   });
 }
+
+test("delete reads only runs with packs or kept computers and drains late packs before disk removal", async t => {
+  const { deleteExternalAgent } = await import("../dist/agent-delete.js");
+  const { store } = await storeOn(t);
+  for (const id of ["a", "b", "c", ...Array.from({ length: 50 }, (_, i) => "empty-" + i)]) {
+    await store.runs.createInline(inline(id));
+    await end(store, id);
+  }
+  await agentWithRevision(store, "other", "other-rev");
+  await store.runs.create({ id: "foreign", agentId: "other", revisionId: "other-rev" });
+  const { settings } = store;
+  const { host } = storeHost(store);
+  await settings.put("run_pack:b", {});
+  await settings.put("run_pack:foreign", {});
+  await settings.put("runXpack:empty-1", {});
+  await settings.put("computer_kept:c", {
+    provider: "fake", kind: "sandbox", id: "c", name: "c", epoch: 1, until: 10000, commands: { owner: "c" },
+  });
+  const reads = [], get = settings.get;
+  const lookups = [], find = settings.runIdsWithSetting;
+  settings.runIdsWithSetting = async (...args) => {
+    const ids = await find(...args);
+    lookups.push(ids);
+    return ids;
+  };
+  let final = false;
+  host.removeOwnComputer = async () => { final = true; };
+  settings.get = async key => {
+    if (key.startsWith("run_pack:") || key.startsWith("computer_kept:")) reads.push(key);
+    if (final && key === "run_pack:b") await settings.put("run_pack:a", {});
+    return get(key);
+  };
+  host.removeDisk = async () => {
+    assert.deepEqual(reads, ["run_pack:b", "computer_kept:b", "run_pack:c", "computer_kept:c", "run_pack:b", "run_pack:a"]);
+    assert.deepEqual(lookups, [["b", "c"], ["b", "c"], ["b"], ["a", "b"], ["a", "b"]]);
+    assert.equal((await get("computer_kept:c")).commands.stop, "cancel");
+    for (const id of ["a", "b"]) assert.equal(await get("run_folder_going:" + id), true);
+  };
+  await deleteExternalAgent(host, AGENT);
+  assert.equal(await get("run_folder_going:foreign"), undefined);
+  assert.deepEqual(await get("run_pack:foreign"), {});
+});
+
+test("exact settings keys cover purged and check runs in runs.every order", async t => {
+  const { store } = await storeOn(t);
+  await agentWithRevision(store);
+  const create = (id, launch) => store.runs.create({ id, agentId: "agent-1", revisionId: "rev-1" }, launch);
+  await create("gone");
+  await end(store, "gone");
+  await store.runs.purge("gone", { meters: null, spend: { usd: 0 }, learning: null });
+  await create("check", { body: { replay: { of: "source" } } });
+  const ids = (await store.runs.every("agent-1")).map(row => row.id);
+  assert.deepEqual(ids, ["check", "gone"]);
+  for (const id of ids) await store.settings.put("run_pack:" + id, null);
+  await store.settings.put("computer_kept:check", {});
+  assert.deepEqual(await store.settings.runIdsWithSetting("agent-1", "run_pack:", "computer_kept:"), ids);
+});

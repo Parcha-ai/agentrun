@@ -3794,6 +3794,15 @@ class SqliteStore implements Store, LeaseStore {
     };
 
     this.settings = {
+      runIdsWithSetting: async (agentId, prefix, also) => {
+        // A scalar probe keeps Postgres from hashing the whole settings table for a large agent.
+        const match = "(SELECT 1 FROM settings WHERE key = ? || runs.id) IS NOT NULL";
+        const rows = await db.all<{ id: string }>(
+          `SELECT id FROM runs WHERE agent_id = ? AND (${match}${also === undefined ? "" : " OR " + match}) ORDER BY started_at, id`,
+          agentId, prefix, ...(also === undefined ? [] : [also]),
+        );
+        return rows.map(row => row.id);
+      },
       get: async (key) => {
         const row = await db.get<{ value: string }>("SELECT value FROM settings WHERE key = ?", key);
         return row === undefined ? undefined : JSON.parse(row.value);
