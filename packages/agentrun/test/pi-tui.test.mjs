@@ -793,11 +793,12 @@ test("a web tool's JSON is cut again once parsed: its escapes (\\u001b, \\u0007)
   }
 });
 
-test("a completed run's last answer, read from the run, is drawn as a message of its history is", async () => {
+for (const end of [{ status: "completed" }, { status: "input_required", pending: { kind: "stopped" } }])
+test(`a ${end.pending?.kind ?? end.status} run's last answer, read from the run, is drawn as a message of its history is`, async () => {
   const { parkOf } = await import("../lib/pi-tui.mjs");
   const screen = new PiScreen({ terminal: terminal(), send: async () => ({}), quit: () => undefined, runId: "run-1" });
   screen.frame({ history: [], open: false });
-  const parked = parkOf({ status: "completed", result: { final_answer: "last\x1b]0;made-up\x07 answer" } });
+  const parked = parkOf({ ...end, result: { final_answer: "last\x1b]0;made-up\x07 answer" } });
   screen.pause(parked.park, parked);
   const line = screen.ui.render(110).find((drawn) => drawn.includes("answer"));
   assert.ok(line?.includes("last]0;made-up answer"), JSON.stringify(line));
@@ -1850,11 +1851,14 @@ test("a question the run waits on keeps U+200C and U+200D, as a message does, an
   assert.ok(line?.includes(`the run asks you: ${question} Your next`), JSON.stringify(line));
 });
 
-test("a run its host paused at its question parks the TUI as one that asks; any other stop does not", () => {
+test("a stop with a question parks on the question, and a stop without one invites the next message", () => {
   const asked = { question: "Which env?", asked_at: "t", questions: [{ question: "Which env?", options: [{ label: "prod" }] }] };
   const read = (pending) => parkOf({ status: "input_required", pending });
   assert.deepEqual(read({ kind: "stopped", pause: "question", ...asked }), read({ kind: "question", ...asked }));
-  assert.equal(read({ kind: "stopped" }), undefined);
+  assert.deepEqual(read({ kind: "stopped" }), {
+    park: "stopped",
+    notice: "agentrun: the run was stopped. Its conversation is kept; send a message to go on with it.",
+  });
 });
 
 test("live pieces render in place with AssistantMessageComponent before message_end and each line appears once after message_end, including around tool calls", async (t) => {

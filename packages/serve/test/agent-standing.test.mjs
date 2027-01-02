@@ -6,6 +6,7 @@ import { randomBytes } from "node:crypto";
 import { test } from "node:test";
 import { API_ONLY_ROUTES, WORKSPACE_ROUTES } from "../dist/api-only.js";
 import { audienceOf } from "../dist/audience.js";
+import { wakeTarget } from "../dist/run-wakes.js";
 import { openStore } from "../dist/store/index.js";
 import { schemaProblems } from "./schema-support.mjs";
 import { atTestEnd, dropSchema, freshSchema, PG_URL } from "./store-target.mjs";
@@ -70,6 +71,96 @@ test("each run counts once, for what it waits on, and the run that asked last is
   assert.deepEqual([...await store.runs.standing([])], []);
 });
 
+const broken = { kind: "stopped", broke_off: true };
+const login = { kind: "stopped", reason: "model_login_plan_limit" };
+
+for (const [why, pending] of [["broke off by itself", broken], ["its model login stopped", login]]) {
+  test(`a turn that ${why} counts once under waiting and can be top`, { timeout: 60_000 }, async (t) => {
+    const { store } = await quiet(t);
+    await agent(store, "mine");
+    await run(store, "mine", "held", 1, { state: "stopped", status: "input_required", pending });
+    assert.deepEqual((await store.runs.standing(["mine"])).get("mine"), {
+      asks: 0, waiting: 1, working: 0, queued: 0, lastAt: 1, top: "held",
+    });
+  });
+}
+
+async function scheduleWake(t, store, opens) {
+  const nextAt = Date.now() + 3_600_000;
+  await store.triggers.create({
+    id: "opening", agentId: "mine", name: "opening", enabled: true, source: { kind: "schedule", at: new Date(nextAt).toISOString() },
+    target: wakeTarget("opens", { by: "run", reason: "Check again." }), nextAt, catchupWindowS: 3600,
+  });
+  t.mock.method(store.triggers, "opensEnd", async (id, runId) => opens && id === "opening" && runId === "opens");
+}
+
+for (const opens of [true, false]) {
+  test(opens ? "a broken turn its own wake opens stays out of waiting and top" : "a broken turn its own wake cannot open counts under waiting and can be top", { timeout: 60_000 }, async (t) => {
+    const { store } = await quiet(t);
+    await agent(store, "mine");
+    await run(store, "mine", "opens", 2, { state: "stopped", status: "input_required", pending: broken });
+    await scheduleWake(t, store, opens);
+    const standing = async () => (await store.runs.standing(["mine"])).get("mine");
+    const { waiting, top } = await standing();
+    assert.deepEqual([waiting, top], opens ? [0, undefined] : [1, "opens"]);
+    await run(store, "mine", "queued", 1, { state: "queued" });
+    assert.equal((await standing()).top, opens ? "queued" : "opens");
+  });
+}
+
+test("only agents with a stopped wait need a wake read, and a due firing can open a model login stop", { timeout: 60_000 }, async (t) => {
+  const { store } = await quiet(t);
+  await agent(store, "mine");
+  await agent(store, "other");
+  await run(store, "other", "question", 1, { status: "input_required", pending: question(1) });
+  await run(store, "mine", "opens", 2, { state: "stopped", status: "input_required", pending: login });
+  await scheduleWake(t, store, true);
+  await store.triggers.update("opening", { enabled: false, nextAt: null });
+  const reads = t.mock.method(store.triggers, "ofAgents");
+  await store.runs.standing(["other"]);
+  assert.equal(reads.mock.callCount(), 0);
+  const both = await store.runs.standing(["other", "mine"]);
+  assert.deepEqual(reads.mock.calls.map((call) => call.arguments[0]), [["mine"]]);
+  assert.equal(both.get("mine").waiting, 1);
+  await store.triggers.record("opening", [{ key: "due", by: "schedule", nominalAt: Date.now(), status: "due", attrs: {} }]);
+  const { waiting, top } = (await store.runs.standing(["mine"])).get("mine");
+  assert.deepEqual([waiting, top], [0, undefined]);
+});
+
+test("asks and waiting together count the waiting and stopped runs listed by needs_person", { timeout: 60_000 }, async (t) => {
+  withEnv(t, { AGENTRUN_RUN_WAKES: "1" });
+  let store;
+  const { api } = await quiet(t, { openStore: async (options) => (store = await openStore(options)) });
+  await agent(store, "mine");
+  const waits = {
+    broken, login, opens: broken, person: { kind: "stopped" },
+    paused: { ...question(1), kind: "stopped", pause: "question" },
+    approval: { kind: "approval", requested_at: asked(2) },
+  };
+  for (const [id, pending] of Object.entries(waits)) {
+    await run(store, "mine", id, 1, { state: pending.kind === "stopped" ? "stopped" : "parked" });
+  }
+  await api("GET", "/runs");
+  for (const [id, pending] of Object.entries(waits)) {
+    const [{ listing, listMark }] = await store.runs.listings([id]);
+    await store.runs.putListing(id, listMark, { ...listing, item: { ...listing.item, status: "input_required", state: pending.kind === "stopped" ? "idle" : "waiting", pending }, status: "input_required", live: false, until: null, flags: 0 });
+  }
+  await scheduleWake(t, store, true);
+  const { body: { runs } } = await api("GET", "/runs?scope=needs_person");
+  assert.deepEqual(runs.map((row) => row.run_id).sort(), ["approval", "broken", "login", "paused"]);
+  const { asks, waiting, top } = (await store.runs.standing(["mine"])).get("mine");
+  assert.equal(asks + waiting, runs.length);
+  assert.deepEqual([asks, top], [1, "paused"]);
+});
+
+test("a stopped run keeps its listed wait until a fresh listing shows a person's stop", { timeout: 60_000 }, async (t) => {
+  const { api, store } = await quiet(t);
+  await agent(store, "mine");
+  await run(store, "mine", "held", 1, { state: "stopped", status: "input_required", pending: broken });
+  const { body: { runs } } = await api("GET", "/agents/mine");
+  assert.deepEqual([runs.waiting, runs.top], [0, null]);
+});
+
 test("an agent's read and the list say how its runs stand, as the document describes it", { timeout: 60_000 }, async (t) => {
   const { api, store, listingSettled } = await quiet(t);
   await agent(store, "mine");
@@ -101,13 +192,15 @@ test("the run to show is cut of a secret saved since its listing was built", { t
 
 test("a run that moved since it was listed stands by what it still waits on, else by its row", { timeout: 60_000 }, async (t) => {
   const { store } = await quiet(t);
-  const pending = { question: question(3), approval: { kind: "approval", requested_at: asked(3) }, stopped: { kind: "stopped" } };
+  const pending = { broken, login, question: question(3), approval: { kind: "approval", requested_at: asked(3) }, stopped: { kind: "stopped" } };
   const none = { asks: 0, waiting: 0, working: 0, queued: 0 };
-  // Listed as each of these while its runner held it, then moved: still at work, let go of, stopped by a person, and
+  // Listed as each of these while its runner held it, then moved: still at work, let go of, stopped, and
   // opened again by a message after that.
   for (const [name, status, held, letGo, stopped, reopened] of [
     ["question", "input_required", "asks", "asks", null, "asks"],
     ["approval", "input_required", "waiting", "waiting", null, "waiting"],
+    ["broken", "input_required", "working", null, "waiting", "working"],
+    ["login", "input_required", "working", null, "waiting", "working"],
     ["stopped", "input_required", "working", null, null, "working"],
     ["answered", "input_required", "working", null, null, "working"],
     ["working", "working", "working", "working", null, "working"],

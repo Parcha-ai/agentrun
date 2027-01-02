@@ -20,7 +20,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import * as P from "@earendil-works/pi-coding-agent";
 import * as T from "@earendil-works/pi-tui";
 import { questionOf } from "./follow.mjs";
-import { personMessage, RUN_PAUSED, waitWords, wokenOf, WATCH_MS } from "./pane.mjs";
+import { endOf, GOES_ON, personMessage, RUN_PAUSED, waitWords, wokenOf, WATCH_MS } from "./pane.mjs";
 import { inert, inertPlain } from "./run-line.mjs";
 
 /** The folder the run's tools work in (the sandbox's): paths are drawn relative to it. */
@@ -32,6 +32,7 @@ const TALK_CUT = "agentrun: older parts of this conversation are left out";
 const TALK_UNREAD = "agentrun: the conversation before this question was not read";
 const NOT_SENT = "agentrun: your message was not sent: the run asks you something first. It is back in the editor.";
 const TAKEN_BACK = "Your message was not sent.";
+const STOPPED_NOTICE = "agentrun: the run was stopped. Its conversation is kept; send a message to go on with it.";
 const COMPLETED_NOTICE = "agentrun: the run has ended. Its conversation is kept; send a message to go on with it.";
 
 /** A call can supply both forms. In a pending question the single string is already a summary of the list. */
@@ -80,11 +81,12 @@ function questionNotice(question, questions) {
   return `${prefix} ${lines.join("\n")}\n${hint}`;
 }
 
-/** What parks the TUI instead of dialing or ending: idle pause, a completed run, or a pending question. */
+/** What parks the TUI instead of dialing or ending: idle pause, a completed or stopped run, or a pending question. */
 export function parkOf(answer) {
-  if (answer?.idle_paused === true || answer?.status === "completed") {
+  const status = endOf(answer);
+  if (answer?.idle_paused === true || GOES_ON.has(status)) {
     const text = typeof answer.result?.final_answer === "string" ? inert(answer.result.final_answer) : undefined;
-    const parked = answer.idle_paused === true ? { park: "paused" } : { park: "completed", notice: COMPLETED_NOTICE };
+    const parked = answer.idle_paused === true ? { park: "paused" } : { park: status, notice: status === "stopped" ? STOPPED_NOTICE : COMPLETED_NOTICE };
     return text ? { ...parked, answer: text } : parked;
   }
   if (questionOf(answer)) {
@@ -892,7 +894,7 @@ export class PiScreen {
     this.setLink(why);
   }
 
-  /** The run paused, completed, or asks a question: the chat stays, and a queued message goes back or goes on. */
+  /** The run paused, completed, stopped, or asks a question: the chat stays, and a queued message goes back or goes on. */
   pause(mode = "paused", { id = mode, at, notice, answer, questions } = {}) {
     this.previews.clear();
     if (this.stopRequest) this.retireStop(mode === "question" ? "The stop was not sent: the run waits for your answer." : "The turn had already ended.");
@@ -901,10 +903,10 @@ export class PiScreen {
     const reply = answer?.trim();
     if (reply && reply !== this.lastAnswer) {
       // A local send leaves the park before dialing. Still parked, we missed a whole turn between reads.
-      if (this.park?.mode === "completed" || this.park?.mode === "paused") this.say("agentrun: the run went on meanwhile and answered:");
+      if (GOES_ON.has(this.park?.mode) || this.park?.mode === "paused") this.say("agentrun: the run went on meanwhile and answered:");
       this.addMessage({ role: "assistant", content: [{ type: "text", text: reply }] });
     } else this.clearStreaming(false);
-    if (mode === "completed" && this.queued) {
+    if (GOES_ON.has(mode) && this.queued) {
       const queued = this.queued;
       this.queued = undefined;
       this.parkId = id;
@@ -922,7 +924,7 @@ export class PiScreen {
     if (this.queued) this.restore(this.queued.text);
     this.queued = undefined;
     this.background = 0;
-    this.detached(mode === "paused" ? PAUSED_LINK : mode === "completed" ? "ended, send a message to continue" : "waiting for your answer");
+    this.detached(mode === "paused" ? PAUSED_LINK : GOES_ON.has(mode) ? "ended, send a message to continue" : "waiting for your answer");
     // A question is the run's own words: its joiners stay, as in a message.
     if (!same && notice && questions) {
       // The run read and the attach frames arrive independently. Only fold calls covered by this notice, and where it cut a
@@ -1343,12 +1345,12 @@ export class PiScreen {
  *
  * Resolves how it ended: `{ left }` (the person left with Ctrl+D or /quit, "quit", or the process got SIGTERM or SIGHUP,
  * "signal" with `signal`; the run goes on), `{ ended }` (`ended`'s value), `{ closed: { code, reason } }` (a close it does not redial
- * at: the run's end, a refusal; at one `asks` answers true for, it does), or `{ failed }` (`attach` threw it). A stop not sent yet says `unsentStop`, one sent
+ * at: the run's end, a refusal), or `{ failed }` (`attach` threw it). A stop not sent yet says `unsentStop`, one sent
  * and not answered `unsureStop`. A `left` of a paused run says `paused`, one with a
  * message still waiting for the run `unsent`, one whose message the server has not answered `unsure`, and one of a run that
- * ended or asks a question `parked` ("completed", "question"). The screen is stopped before it resolves.
+ * ended or asks a question `parked` ("completed", "stopped", "question"). The screen is stopped before it resolves.
  */
-export async function runPiTui({ runId, back, attach, post, terminal = new T.ProcessTerminal(), ended, asks, redialMs = 250, pausing, talk, talkMs = WATCH_MS, copyToClipboard }) {
+export async function runPiTui({ runId, back, attach, post, terminal = new T.ProcessTerminal(), ended, parkOnClose, redialMs = 250, pausing, talk, talkMs = WATCH_MS, copyToClipboard }) {
   let socket;
   let finished;
   const done = new Promise((resolve) => (finished = resolve));
@@ -1373,7 +1375,7 @@ export async function runPiTui({ runId, back, attach, post, terminal = new T.Pro
   let drop;
   /** Counts pauses, wakes and connections: a read begun before the latest says nothing. */
   let turn = 0;
-  /** Whether the read before said completed while a connection stood open. */
+  /** Whether the read before said completed or stopped while a connection stood open. */
   let over = false;
   /** The dials in a row made for a history the run could not read; a history that was read sets it back. */
   let tries = 0;
@@ -1442,11 +1444,11 @@ export async function runPiTui({ runId, back, attach, post, terminal = new T.Pro
       return (answer) => {
         if (at !== turn || screen.sending) return;
         const to = parkOf(answer);
-        // The server closes the connection of a run that ends, which ends the TUI. Still open at the next read, it is a
+        // The server closes the connection of a run that ends, with its own frame. Still open at the next read, it is a
         // dead one (a closed laptop, a lost network): let go.
-        const closing = to?.park === "completed" && screen.synced && !over;
-        over = to?.park === "completed" && screen.synced;
-        if (closing) return;
+        const wasOver = over;
+        over = GOES_ON.has(to?.park) && screen.synced;
+        if (over && !wasOver) return;
         if (to?.park === "question") ask(to);
         else if (to) settled(), pause(to.park, to);
         else if (wokenOf(answer)) settled(), wake(false, answer);
@@ -1505,7 +1507,7 @@ export async function runPiTui({ runId, back, attach, post, terminal = new T.Pro
       waking = false;
       // A leave while it dialed: the new socket goes too, and nothing holds the process open.
       if (leaving) return void ws?.close?.(1000);
-      // Parked (paused, completed, or pending question), as the dial found it or a read did meanwhile.
+      // Parked (paused, completed, stopped, or pending question), as the dial found it or a read did meanwhile.
       if (!ws || ws.park || parked) {
         ws?.close?.(1000);
         if (ws?.restore) screen.restore(ws.restore);
@@ -1535,14 +1537,17 @@ export async function runPiTui({ runId, back, attach, post, terminal = new T.Pro
       clearTimeout(unread);
       const drew = screen.synced || read;
       const paused = !leaving && code === RUN_PAUSED.code && reason === RUN_PAUSED.reason;
-      // Closed for its end, a run its host paused at its question (`asks`) is dialed again, which parks on that question.
-      const again = !leaving && (REDIAL.has(code) || Boolean(await asks?.({ code, reason })));
+      // A stopped run has no session to redial. A question may still have one with history to draw.
+      const closed = !leaving && !REDIAL.has(code) && await parkOnClose?.({ code, reason });
+      const again = !leaving && (REDIAL.has(code) || closed?.park === "question");
+      if (closed?.park === "stopped") settled(), pause(closed.park, closed);
       // Detached first, so what the waiting messages are told is said again under the next history.
       if (paused && !parked) pause();
       else if (again && !unread) screen.detached("reconnecting");
       for (const resolve of waiting.values()) resolve({ disconnected: true, lostAck: true, error: { message: LOST } });
       waiting.clear();
       if (leaving) return;
+      if (closed?.park === "stopped") continue;
       if (paused) {
         ws.close(1000);
         delay = redialMs;
