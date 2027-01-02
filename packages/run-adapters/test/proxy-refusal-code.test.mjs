@@ -114,3 +114,116 @@ test("a pane policy knows when the refusal quotes host amounts and still gets th
   const answer = await answeredWith(t, error, { turn: true }, refusal => ({ contentType: 'application/json', body: JSON.stringify(refusal) }));
   assert.deepEqual(JSON.parse(answer.text), { message: WORDS, figures, hostAmounts: true });
 });
+
+async function providerReply(t, status, text, { stream = false, finalError, planRefused, keySpent, redact } = {}) {
+  const reports = [];
+  const records = [];
+  const p = await startModelProxy({
+    policy: { ...policy, finalError }, model: 'session-model', origin: 'https://provider.invalid',
+    credential: () => 'provider-secret', price: () => 0, log: () => {}, planRefused, redact,
+    providerError: report => reports.push(report),
+    hooks: { beforeRequest: async () => {}, afterRequest: async (_, ticket, ended) => records.push(ended), keySpent },
+    fetch: async () => new Response(text, { status, headers: { 'content-type': stream ? 'text/event-stream' : 'application/json' } }),
+  }, KEY);
+  t.after(() => p.close());
+  const reply = await fetch(new URL('/v1/test', p.url), {
+    method: 'POST', headers: { 'content-type': 'application/json', authorization: `Bearer ${KEY}` }, body: '{"model":"session-model"}',
+  });
+  return { status: reply.status, text: await reply.text(), reports, records };
+}
+
+const message = 'Check input "user_id": "abc"';
+const failure = (mark) => ({
+  user_id: mark ?? 'sample-user', user: mark ?? 4567, request_id: 'req_sample',
+  error: {
+    message, type: 'input_error', code: 123, param: 'input', account_id: mark ?? 'sample-account', org_id: mark ?? 7654,
+    metadata: { organization_id: mark ?? 'sample-org', organization: mark ?? 'example', details: [
+      { project_id: mark ?? 'sample-project', api_key_id: mark ?? 9876 }, { user: false, organization: null, account_id: {}, org_id: ['sample'] },
+    ] },
+  },
+});
+
+for (const status of [400, 403, 429]) {
+  test(`a ${status} keeps the provider's diagnostics and cuts account fields from the reply and recorded words`, async t => {
+    const seen = [];
+    const reply = await providerReply(t, status, JSON.stringify(failure()), { redact: text => { seen.push(text); return text; } });
+    assert.equal(reply.status, status);
+    assert.deepEqual(reply.reports, [{ status, words: message, type: 'input_error' }]);
+    assert.deepEqual(JSON.parse(reply.text), failure('[redacted]'));
+    assert.doesNotMatch(seen.join(''), /sample-user|sample-org|9876/);
+  });
+}
+
+test('an error event cuts account fields and records the provider message', async t => {
+  const event = body => `id: {"user_id":"request"}\r\nevent: error\r\ndata: ${JSON.stringify(body)}\r\n\r\n`;
+  const reply = await providerReply(t, 200, event(failure()), { stream: true });
+  assert.equal(reply.status, 200);
+  assert.equal(reply.records[0].reason, message);
+  assert.equal(reply.text, event(failure('[redacted]')));
+});
+
+test('a healthy event keeps account-shaped model text byte for byte', async t => {
+  const event = 'data: {"type":"delta", "user_id": "abc", "text":"hello"}\n\n';
+  assert.equal((await providerReply(t, 200, event, { stream: true })).text, event);
+});
+
+test('a broken JSON reply and its recorded words cut the same account values', async t => {
+  for (const body of ['provider-secret "user_id": "abc"', '{"message":"provider-secret","user_id":', '{"user_id":"abc","message":"provider-secret"']) {
+    const reply = await providerReply(t, 403, body);
+    const expected = body.replace('provider-secret', '[redacted]');
+    assert.equal(reply.text, body.startsWith('{') ? expected.replace('"abc"', '"[redacted]"') : expected);
+    assert.equal(reply.reports[0].words, reply.text);
+  }
+});
+
+test('the proxy reads a spent key and a plan limit from provider errors with account fields', async t => {
+  const spent = [];
+  const key = await providerReply(t, 403, JSON.stringify({ user_id: 'sample', error: { type: 'budget_exceeded', message: 'spent' } }), {
+    keySpent: words => spent.push(words),
+  });
+  assert.deepEqual(spent, ['spent']);
+  assert.equal(JSON.parse(key.text).error.code, 'model_key_spent');
+  const body = JSON.stringify({ error: { type: 'limit', metadata: { user_id: 'sample' } } });
+  const plan = await providerReply(t, 429, body, {
+    finalError: (status, raw) => status === 429 && raw === body ? { message: 'limit', code: 'plan_limit', planLimit: { status: 'rejected' } } : undefined,
+    planRefused: refusal => refusal.why,
+  });
+  assert.equal(JSON.parse(plan.text).error.message, 'plan_limit');
+});
+
+test('a cut-off account value leaves the blank line and the following event intact', async () => {
+  const { errorCut, REDACT_WINDOW } = await import('../dist/host/proxy.js');
+  const next = 'data: {"type":"delta","user_id":"abc"}\n\n';
+  for (const value of ['abc', 'x'.repeat(REDACT_WINDOW + 1)]) {
+    const input = 'event: error\ndata: {"user_id":"' + value + '\n\n' + next;
+    for (const pieces of [[input], [...input]]) {
+      const relay = errorCut('events', [], undefined, assert.fail);
+      assert.equal(pieces.map(piece => relay.push(piece)).join(''), 'event: error\ndata: {"user_id":"[redacted]"\n\n' + next);
+      assert.equal(relay.end(), '');
+    }
+  }
+});
+
+for (const mode of ['error', 'events']) {
+  const wrap = body => mode === 'events' ? 'event: error\ndata: ' + body + '\n\n' : body;
+  async function checkPieces(input, expected) {
+    const { errorCut } = await import('../dist/host/proxy.js');
+    const text = wrap(input);
+    const check = pieces => {
+      const relay = errorCut(mode, [], undefined, assert.fail);
+      assert.equal(pieces.map(piece => relay.push(piece)).join('') + relay.end(), wrap(expected));
+    };
+    check([text]);
+    for (let i = 1; i < text.length; i++) check([text.slice(0, i), text.slice(i)]);
+    check([...text]);
+  }
+
+  test(mode + ' keeps escaped quotes in field names and quoted account text in messages', async () => {
+    const body = JSON.stringify({ 'source"user_id': 'keep', 'source\\"user_id': 42, message: '"user_id":"abc"', user_id: 'cut' });
+    await checkPieces(body, body.replace('"cut"', '"[redacted]"'));
+  });
+
+  test(mode + ' cuts an account field whose opening quote follows two backslashes', async () => {
+    await checkPieces('{\\\\"user_id":"abc"}', '{\\\\"user_id":"[redacted]"}');
+  });
+}
