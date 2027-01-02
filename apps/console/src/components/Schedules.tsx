@@ -300,15 +300,21 @@ function ScheduleDetail({ v2, go, agentName, id, every, now, failuresToPause }: 
   // read or a Run now is out. A read that fails here leaves the page as it was.
   useRereads(() => { if (!reading.current && !firing.current && gone === null) read().catch(() => {}); }, every, [v2, id]);
   // The archive reason can outlast the archive. Read the current agent even for a trigger with its own cap.
-  const [agentRead, setAgentRead] = useState<Agent | null>(null);
+  const [agentRead, setAgentRead] = useState<{ agentId: string; agent: Agent | null; archivedName: string | null } | null>(null);
   const agentId = trigger?.target.kind === "start_run" ? trigger.target.agent_id : null;
   useEffect(() => {
     if (!agentId) return;
     let live = true;
-    v2.getAgent(agentId).then(({ agent }) => { if (live) setAgentRead(agent); }, () => { if (live) setAgentRead(null); });
+    v2.getAgent(agentId).then(({ agent }) => {
+      if (live) setAgentRead({ agentId, agent, archivedName: agent.archived_at != null ? agent.definition.name || agentId : null });
+    }, () => {
+      // A failed refresh loses the cap, but only a successful read can clear a known archive.
+      if (live) setAgentRead((last) => ({ agentId, agent: null, archivedName: last?.agentId === agentId ? last.archivedName : null }));
+    });
     return () => { live = false; };
   }, [v2, agentId, trigger]);
-  const agent = agentRead?.agent_id === agentId ? agentRead : null;
+  const current = agentRead?.agentId === agentId ? agentRead : null;
+  const awaitingAgent = agentId !== null && !current;
   const appServer = trigger?.source.kind === "composio" ? trigger.source.server : null;
   useEffect(() => {
     if (!appServer) return;
@@ -354,13 +360,13 @@ function ScheduleDetail({ v2, go, agentName, id, every, now, failuresToPause }: 
   const device = (trigger.source.kind === "device") && trigger.target.kind === "start_run" ? trigger.source : null;
   if (!device && !hook && !gh && !app && !feed && !mail && !isScheduleTrigger(trigger)) return <NotASchedule />;
   const runs = trigger as Trigger & { target: Extract<Trigger["target"], { kind: "start_run" }> };
-  const archived = agent?.archived_at != null;
+  const archived = current?.archivedName != null;
   const disabled = disabledWords(trigger, failuresToPause);
   const archiveNotice = archived && trigger.disabled?.reason !== "agent_archived"
-    ? `The agent ${agent.definition.name || agent.agent_id} is archived: unarchive it, then turn the trigger on.`
+    ? `The agent ${current.archivedName} is archived: unarchive it, then turn the trigger on.`
     : null;
   // Only a trigger without its own cap inherits the agent's default.
-  const inherited = typeof runs.target.max_cost_usd !== "number" ? agent : null;
+  const inherited = typeof runs.target.max_cost_usd !== "number" ? current?.agent : null;
   const connected = agentCapOf(inherited ?? undefined).connected;
   const shownCap = inherited ? (inherited.definition.max_cost_usd ?? null) : undefined;
   // A one-time schedule whose time has passed: Done with when it ran (a started firing of its own time, the server's word:
@@ -425,7 +431,7 @@ function ScheduleDetail({ v2, go, agentName, id, every, now, failuresToPause }: 
           <p className="mt-2 break-words font-mono text-small text-muted-foreground">{hook ? `Webhook · ${hookWhen(hook.source)}` : gh ? `GitHub · ${githubWhen(gh.source)}` : app ? `App · ${composioWhen(app.source)}` : feed ? `Feed · ${feedWhen(feed.source)}` : mail ? `Email · ${emailWhen(mail.source)}` : device ? `${TRIGGER_KINDS[device.kind].label} · ${deviceWhen(device)}` : <span title={cronOf(trigger)}>{scheduleLine(runs.source as Schedule["source"], trigger.next_at, { instead: onceWords(done), now: now() })}</span>}</p>
         </div>
         <div className="ml-auto flex flex-wrap items-center justify-end gap-2">
-          {(trigger.enabled || !archived) && !(done && "ran" in done) && <Button size="sm" onClick={() => void toggle()} disabled={busy !== null}>{trigger.enabled ? <><Pause aria-hidden /> Pause</> : <><Play aria-hidden /> Resume</>}</Button>}
+          {(trigger.enabled || !archived) && !(done && "ran" in done) && <Button size="sm" onClick={() => void toggle()} disabled={busy !== null || (!trigger.enabled && awaitingAgent)}>{trigger.enabled ? <><Pause aria-hidden /> Pause</> : <><Play aria-hidden /> Resume</>}</Button>}
           {!device && !mail && <Button size="sm" onClick={() => go(`${hashOf(id)}/edit`)}><Pencil aria-hidden /> {hook || gh || app ? "Edit filter" : feed ? "Edit feed" : "Edit"}</Button>}
           {hook && stream && (!settingSecret ? <Button size="sm" onClick={() => setSettingSecret(true)} disabled={busy !== null || renewing}><KeyRound aria-hidden /> Set secret</Button> : (
             <form className="flex flex-wrap items-center gap-2" aria-label="Stream's signing secret" onSubmit={(e) => { e.preventDefault(); void giveSecret(); }}>
@@ -448,7 +454,7 @@ function ScheduleDetail({ v2, go, agentName, id, every, now, failuresToPause }: 
               <Button size="sm" variant="ghost" onClick={() => setConfirming(false)}>Keep</Button>
             </span>
           )}
-          {!device && !archived && <Button size="sm" variant="solid" onClick={() => void runNow()} disabled={busy === "fire"}><Zap aria-hidden /> {busy === "fire" ? "Starting" : "Run now"}</Button>}
+          {!device && !archived && <Button size="sm" variant="solid" onClick={() => void runNow()} disabled={busy === "fire" || awaitingAgent}><Zap aria-hidden /> {busy === "fire" ? "Starting" : "Run now"}</Button>}
         </div>
       </div>
       {(disabled || archiveNotice) && (

@@ -518,6 +518,41 @@ describe("a new schedule", () => {
 describe("one schedule", () => {
   const archiveMessage = "The agent Triage is archived: unarchive it, then turn the trigger on.";
   const archived = { at: NIGHTLY.updated_at, reason: "agent_archived", detail: archiveMessage } as const;
+  it("allows Pause and disables Run now and Resume while the first agent read is pending", async () => {
+    const s = server({ triggers: [{ ...NIGHTLY }] });
+    vi.spyOn(s.v2, "getAgent").mockImplementation(() => new Promise(() => {}));
+    const t = await open(s.v2, { trigger: NIGHTLY.id });
+    expect(t.button(/^Pause$/)?.disabled).toBe(false);
+    await t.click(/^Pause$/);
+    expect(t.button(/^Resume$/)?.disabled).toBe(true);
+    expect(t.button(/^Run now$/)?.disabled).toBe(true);
+  });
+
+  it("allows Resume and Run now when the first agent read fails", async () => {
+    const triggers = [{ ...NIGHTLY, enabled: false, next_at: null }];
+    const t = await open(server({ agents: [], triggers }).v2, { trigger: NIGHTLY.id });
+    expect(t.button(/^Resume$/)?.disabled).toBe(false);
+    expect(t.button(/^Run now$/)?.disabled).toBe(false);
+  });
+
+  it("keeps the archive notice and hides both actions on a failed refresh without retaining the cap", async () => {
+    const agents = [{ ...AGENTS[0], definition: { name: "Triage", max_cost_usd: 2 }, archived_at: archived.at }];
+    const target = { kind: "start_run", agent_id: "triage", input: {} } as const;
+    const triggers = [{ ...NIGHTLY, target, enabled: false, next_at: null }];
+    const t = await open(server({ agents, triggers }).v2, { trigger: NIGHTLY.id });
+    expect(t.text()).toContain(archiveMessage);
+    expect(t.text()).toContain("Agent's default ($2.00)");
+
+    agents.pop();
+    await act(async () => { document.dispatchEvent(new Event("visibilitychange")); });
+    await t.settle();
+    expect(t.text()).toContain("Agent's default");
+    expect(t.text()).not.toContain("$2.00");
+    expect(t.text()).toContain(archiveMessage);
+    expect(t.button(/^Resume$/)).toBeUndefined();
+    expect(t.button(/^Run now$/)).toBeUndefined();
+  });
+
   it.each([
     ["turned off with its agent", archived],
     ["paused without a reason", null],
