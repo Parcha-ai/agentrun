@@ -404,8 +404,8 @@ export const LAUNCH_MISSION: RunStory = {
     { k: "think", text: "I'll read the brief and the checklist before I start anyone, so each specialist agent gets one clear piece of work." },
     { k: "tool", tool: "read", label: "Read project/brief.md", input: "project/brief.md", result: LAUNCH_BRIEF_MD, ms: 300 },
     { k: "tool", tool: "read", label: "Read project/checklist.md", input: "project/checklist.md", result: LAUNCH_CHECKLIST_MD, ms: 300 },
-    { k: "think", text: "Two lines of the checklist are open, and neither waits for the other. The brief also asks for a pricing review, which the checklist leaves out." },
-    { k: "final", text: "Three pieces of work are left, one for each specialist agent: the release notes, the onboarding walkthrough, and the pricing review the brief asks for. Demo mode starts no specialist agents, so this team stays empty. Turn demo mode off in Settings → Demo to run a mission for real." },
+    { k: "think", text: "Two lines of the checklist are open, and neither waits for the other. The brief also asks for a pricing review and support readiness, which the checklist leaves out." },
+    { k: "final", text: "Four pieces of work are left, one for each specialist agent: the release notes, the onboarding walkthrough, the pricing review, and support readiness. Demo mode starts no specialist agents, so this team stays empty. Turn demo mode off in Settings → Demo to run a mission for real." },
   ],
 };
 
