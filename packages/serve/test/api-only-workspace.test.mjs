@@ -135,6 +135,7 @@ const TABLE = {
   extendKeptComputer: { method: "POST", path: "/v2/runs/{run}/kept-computer/until", row: "run", body: { id: "absent", until: 1 } },
   endKeptComputer: { method: "POST", path: "/v2/runs/{run}/kept-computer/end", row: "run", body: { id: "absent" } },
   getRun: { method: "GET", path: "/v2/runs/{run}", row: "run" },
+  getRunsRest: { apart: "run-rest.test.mjs" },
   getTimeline: { method: "GET", path: "/v2/runs/{run}/timeline", row: "run" },
   listRunFiles: { method: "GET", path: "/v2/runs/{run}/files", row: "run" },
   readRunFile: { method: "GET", path: "/v2/runs/{run}/files/out/report.md", row: "run" },

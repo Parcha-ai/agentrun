@@ -63,6 +63,7 @@
     "completeCliLearningRun": ["cli-learning", "complete"],
     "listAllRuns": ["runs", "list"],
     "getRun": ["runs", "get"],
+    "getRunsRest": ["runs", "rest"],
     "getTimeline": ["runs", "timeline"],
     "sendMessage": ["runs", "message"],
     "handPullRequestEvent": ["runs", "hand-pull-request-event"],

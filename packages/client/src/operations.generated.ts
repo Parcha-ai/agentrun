@@ -1818,6 +1818,26 @@ export type MessageResult = {
   max_cost_usd?: number;
 };
 
+export type RunRest = {
+  run_id: string;
+  found: "yes" | "deleted" | "no" | "not_known";
+  status?: RunStatus | null;
+  state?: RunState | null;
+  team?: {
+    lead: string | null;
+    workers: number | null;
+  } | null;
+  computer?: {
+    kind: string;
+    provider: string;
+    state: string;
+    existing: boolean;
+  } | null;
+  not_exportable?: string | null;
+  folder_sync_failed?: boolean | null;
+  not_known?: Array<"status" | "state" | "team" | "computer" | "not_exportable" | "folder_sync_failed">;
+};
+
 export type RunCreate = {
   input: Record<string, unknown>;
   file_ids?: Array<Id>;
@@ -2453,6 +2473,7 @@ export type Features = {
   existing_computer?: boolean;
   run_files_incomplete?: boolean;
   default_sandbox?: boolean;
+  runs_rest?: boolean;
   computer_rest?: boolean;
   computer_wait?: boolean;
   run_mcp_grants?: boolean;
@@ -7852,6 +7873,14 @@ export type ListRunRecordingsResponse = {
   }>;
 };
 
+/** Say for many runs whether they are at rest (GET /runs/rest). */
+export interface GetRunsRestParams {
+  run: Array<unknown>;
+}
+export type GetRunsRestResponse = {
+  runs: Array<RunRest>;
+};
+
 /** Resume a paused workflow run (POST /runs/{run_id}/resume). */
 export interface ResumeRunParams {
   "Idempotency-Key"?: string;
@@ -10860,6 +10889,7 @@ export const OPERATIONS: Readonly<Record<string, Operation>> = {
   raiseRunCap: {"method":"PATCH","path":"/runs/{run_id}","pathParams":["run_id"],"multiSegment":[],"query":[],"headers":[],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
   readRunFile: {"method":"GET","path":"/runs/{run_id}/files/{path}","pathParams":["run_id","path"],"multiSegment":["path"],"query":["download","cut"],"headers":["Range"],"body":null,"answer":"bytes","secret":false,"publicFields":[],"tagged":false},
   listRunRecordings: {"method":"GET","path":"/runs/{run_id}/recordings","pathParams":["run_id"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
+  getRunsRest: {"method":"GET","path":"/runs/rest","pathParams":[],"multiSegment":[],"query":["run"],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   resumeRun: {"method":"POST","path":"/runs/{run_id}/resume","pathParams":["run_id"],"multiSegment":[],"query":[],"headers":["Idempotency-Key"],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   listRunRollouts: {"method":"GET","path":"/runs/{run_id}/rollouts","pathParams":["run_id"],"multiSegment":[],"query":["after","limit"],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   createRun: {"method":"POST","path":"/agents/{agent_id}/runs","pathParams":["agent_id"],"multiSegment":[],"query":[],"headers":["Idempotency-Key","AgentRun-Replay-Only","AgentRun-Fetch-Group","AgentRun-Browser-Sends","AgentRun-Browser-Sends-Note"],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
@@ -11342,6 +11372,8 @@ export function resources(call: Call) {
       readFile: <S extends boolean = false>(runId: string, path: string, params?: ReadRunFileParams, options?: DownloadOptions<S>): Promise<S extends true ? Response : Uint8Array> => call("readRunFile", [runId, path], undefined, params, options),
       /** A run's computer, by kind, and the videos recorded of it (GET /runs/{run_id}/recordings). */
       recordings: (runId: string, options?: RequestOptions): Promise<ListRunRecordingsResponse> => call("listRunRecordings", [runId], undefined, undefined, options),
+      /** Say for many runs whether they are at rest (GET /runs/rest). */
+      rest: (params: GetRunsRestParams, options?: RequestOptions): Promise<GetRunsRestResponse> => call("getRunsRest", [], undefined, params, options),
       /** Resume a paused workflow run (POST /runs/{run_id}/resume). Its second argument may be the options, as it was before it took parameters. */
       resume: (runId: string, params?: ResumeRunParams | RequestOptions, options?: RequestOptions): Promise<ResumeRunResponse> => call("resumeRun", [runId], undefined, ...paramsOrOptions(params, options, ["Idempotency-Key"])),
       /** EXPERIMENTAL: a pane run's session files as its CLI wrote them, piece by piece (GET /runs/{run_id}/rollouts). */

@@ -1626,6 +1626,14 @@ A run's computer, by kind, and the videos recorded of it.
 
 Route: `GET /runs/{run_id}/recordings`.
 
+### `agentrun runs rest`
+
+Say for many runs whether they are at rest.
+
+Route: `GET /runs/rest`.
+
+- `--run STRING` (string, required): A run's id: `run=<id>&run=<id>`, 1 to 50, each once. Anything else in the query is 422.
+
 ### `agentrun runs resume RUN_ID`
 
 Resume a paused workflow run.

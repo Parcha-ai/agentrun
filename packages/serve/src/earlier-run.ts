@@ -37,8 +37,9 @@ export async function notAtRest(store: Pick<Store, "settings">, run: Pick<RunRow
   return kept !== undefined && !kept.ending && !kept.ended ? "earlier_run_saving" : undefined;
 }
 
-/** Whether a last copy of run `id`'s folder did not land (its view's `folder_sync_failed`). */
-async function filesMayBeMissing(store: Pick<Store, "readJournal">, id: string): Promise<boolean> {
+/** Whether a last copy of run `id`'s folder did not land (its view's `folder_sync_failed`). `between`: awaited between two
+ *  pages of the scan. */
+export async function filesMayBeMissing(store: Pick<Store, "readJournal">, id: string, between?: () => Promise<void>): Promise<boolean> {
   const journal = store.readJournal(id, { withoutState: true });
   try {
     if ((await journal.conversation(ROOT_CONVERSATION_ID, BACKGROUND_CONTEXT)) === undefined) return false;
@@ -48,6 +49,7 @@ async function filesMayBeMissing(store: Pick<Store, "readJournal">, id: string):
       const page = await journal.scanEntries({ conversationId: ROOT_CONVERSATION_ID, order: "ascending" }, 500, cursor, BACKGROUND_CONTEXT);
       notes.push(...page.items.filter(({ kind }) => kind === FOLDER_SYNC_FAILED || kind === FOLDER_SYNC_LANDED));
       cursor = page.next;
+      if (cursor !== undefined) await between?.();
     } while (cursor !== undefined);
     return unlandedOf(notes).length > 0;
   } finally {

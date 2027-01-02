@@ -87,6 +87,9 @@ export const placesFull = (error: unknown): boolean => error instanceof ApiError
 
 const gone = () => new ApiError("unavailable", "The client closed this request before it was answered.");
 
+/** The refusal of a request no place served. */
+export const readsFull = (): ApiError => new ApiError("unavailable", `This server builds the answers of ended runs a few at a time, and this one still waits for its turn: try again in ${RETRY_MS / 1000} s.`, { retry_after_ms: RETRY_MS, details: { reason: READS_FULL } }, { "retry-after": String(RETRY_MS / 1000) });
+
 /** `promise`, or a rejection once `signal` aborts or `ms` passed (then `late`'s). */
 function within<T>(promise: Promise<T>, signal: AbortSignal | undefined, ms?: number, late?: () => Error): Promise<T> {
   if (signal?.aborted) return Promise.reject(gone());
@@ -166,7 +169,7 @@ export class EndedBuilds {
   /** The refusal of a request that waited since `since`, said in the log unless it is `quiet`. */
   #refused(since: number, { quiet }: Waiter): ApiError {
     if (!quiet) this.#say("ended_build_refused", since, "warn");
-    return new ApiError("unavailable", `This server builds the answers of ended runs a few at a time, and this one still waits for its turn: try again in ${RETRY_MS / 1000} s.`, { retry_after_ms: RETRY_MS, details: { reason: READS_FULL } }, { "retry-after": String(RETRY_MS / 1000) });
+    return readsFull();
   }
 
   /** `promise`, or the refusal once `waitMs` have passed since the request asked. */

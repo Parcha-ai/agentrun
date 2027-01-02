@@ -681,6 +681,7 @@ __all__ = [
     "GetRunUsageResponseLinesItem",
     "GetRunUsageResponseLinesItemTokens",
     "GetRunUsageResponseTotal",
+    "GetRunsRestResponse",
     "GetSdkRunResponse",
     "GetSecretGrantsResponse",
     "GetSecretGrantsResponseGrantsItem",
@@ -1476,6 +1477,9 @@ __all__ = [
     "RunPlanLimit",
     "RunRecordingsItem",
     "RunRefusedMessagesItem",
+    "RunRest",
+    "RunRestComputer",
+    "RunRestTeam",
     "RunResult",
     "RunResultArtifact",
     "RunResultArtifactMain",
@@ -12029,6 +12033,37 @@ class ListRunRecordingsResponseRecordingsItem(TypedDict):
     finished: bool
 
 
+class GetRunsRestResponse(TypedDict):
+    runs: list[RunRest]
+
+
+class _RunRestRequired(TypedDict):
+    run_id: str
+    found: Literal["yes", "deleted", "no", "not_known"]
+
+
+class RunRest(_RunRestRequired, total=False):
+    status: RunStatus | None
+    state: RunState | None
+    team: RunRestTeam | None
+    computer: RunRestComputer | None
+    not_exportable: str | None
+    folder_sync_failed: bool | None
+    not_known: list[Literal["status", "state", "team", "computer", "not_exportable", "folder_sync_failed"]]
+
+
+class RunRestTeam(TypedDict):
+    lead: str | None
+    workers: int | None
+
+
+class RunRestComputer(TypedDict):
+    kind: str
+    provider: str
+    state: str
+    existing: bool
+
+
 class ResumeRunResponse(TypedDict):
     run_id: str
     paused: bool
@@ -12959,6 +12994,7 @@ class Features(_FeaturesRequired, total=False):
     existing_computer: bool
     run_files_incomplete: bool
     default_sandbox: bool
+    runs_rest: bool
     computer_rest: bool
     computer_wait: bool
     run_mcp_grants: bool
@@ -17378,6 +17414,7 @@ OPERATIONS: dict[str, Operation] = {
     "raiseRunCap": Operation(method="PATCH", path="/runs/{run_id}", path_params=("run_id",), multi_segment=(), query=(), headers=(), body=OperationBody(required=True, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
     "readRunFile": Operation(method="GET", path="/runs/{run_id}/files/{path}", path_params=("run_id", "path"), multi_segment=("path",), query=("download", "cut"), headers=("Range",), body=None, answer="bytes", secret=False, public_fields=(), tagged=False),
     "listRunRecordings": Operation(method="GET", path="/runs/{run_id}/recordings", path_params=("run_id",), multi_segment=(), query=(), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
+    "getRunsRest": Operation(method="GET", path="/runs/rest", path_params=(), multi_segment=(), query=("run",), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "resumeRun": Operation(method="POST", path="/runs/{run_id}/resume", path_params=("run_id",), multi_segment=(), query=(), headers=("Idempotency-Key",), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "listRunRollouts": Operation(method="GET", path="/runs/{run_id}/rollouts", path_params=("run_id",), multi_segment=(), query=("after", "limit"), headers=(), body=None, answer="json", secret=False, public_fields=(), tagged=False),
     "createRun": Operation(method="POST", path="/agents/{agent_id}/runs", path_params=("agent_id",), multi_segment=(), query=(), headers=("Idempotency-Key", "AgentRun-Replay-Only", "AgentRun-Fetch-Group", "AgentRun-Browser-Sends", "AgentRun-Browser-Sends-Note"), body=OperationBody(required=True, types=("application/json",)), answer="json", secret=False, public_fields=(), tagged=False),
@@ -18282,6 +18319,10 @@ class RunsResource(Group):
     def recordings(self, run_id: str, *, timeout: float | None = None) -> ListRunRecordingsResponse:
         """A run's computer, by kind, and the videos recorded of it (GET /runs/{run_id}/recordings)."""
         return self._call("listRunRecordings", (run_id,), None, None, timeout=timeout)
+
+    def rest(self, *, run: str | None = None, timeout: float | None = None) -> GetRunsRestResponse:
+        """Say for many runs whether they are at rest (GET /runs/rest)."""
+        return self._call("getRunsRest", (), None, {"run": run}, timeout=timeout)
 
     def resume(self, run_id: str, *, idempotency_key: str | None = None, timeout: float | None = None) -> ResumeRunResponse:
         """Resume a paused workflow run (POST /runs/{run_id}/resume)."""

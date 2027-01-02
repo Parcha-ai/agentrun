@@ -925,6 +925,7 @@ export interface components {
     existing_computer?: boolean;
     run_files_incomplete?: boolean;
     default_sandbox?: boolean;
+    runs_rest?: boolean;
     computer_rest?: boolean;
     computer_wait?: boolean;
     run_mcp_grants?: boolean;
@@ -2140,6 +2141,25 @@ export interface components {
         };
       };
     }[];
+  };
+  RunRest: {
+    run_id: string;
+    found: "yes" | "deleted" | "no" | "not_known";
+    status?: components["RunStatus"] | null;
+    state?: components["RunState"] | null;
+    team?: {
+      lead: string | null;
+      workers: number | null;
+    } | null;
+    computer?: {
+      kind: string;
+      provider: string;
+      state: string;
+      existing: boolean;
+    } | null;
+    not_exportable?: string | null;
+    folder_sync_failed?: boolean | null;
+    not_known?: ("status" | "state" | "team" | "computer" | "not_exportable" | "folder_sync_failed")[];
   };
   RunResult: {
     output: unknown;
@@ -5380,6 +5400,12 @@ export interface operations {
         patch?: string;
         withheld?: "too_large" | "secret";
       }[];
+    };
+  };
+  getRunsRest: {
+    body: never;
+    answer: {
+      runs: components["RunRest"][];
     };
   };
   getRunTrace: {
