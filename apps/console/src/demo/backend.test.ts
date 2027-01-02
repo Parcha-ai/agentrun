@@ -4,7 +4,7 @@ import { ClientError, createClient, follow } from "@/lib/client";
 import { leadsTeam, workersCount } from "@/lib/team";
 import { createDemo, createDemoFetch, DEMO_REFUSAL, demoCapabilities } from "./backend";
 import { fixturePages } from "./dwf/runs";
-import { AGENTS, heroes, history } from "./tale";
+import { AGENTS, heroes, history, LAUNCH_MISSION, TEAM_LEAD } from "./tale";
 import { demoUpload } from "./mode";
 import { CORRECTION_MS, createWorld } from "./world";
 
@@ -322,7 +322,7 @@ describe("demo mode's backend", () => {
 
 describe("the demo's story", () => {
   // The demo is shown to anyone: it holds no real person's address, no real host, and nothing shaped like a key.
-  const text = JSON.stringify([AGENTS, heroes(), history(OPENED)]);
+  const text = JSON.stringify([AGENTS, heroes(), history(OPENED), TEAM_LEAD, LAUNCH_MISSION]);
   it("uses only invented addresses and hosts", () => {
     const emails = text.match(/[\w.+-]+@[\w-]+(\.[\w-]+)+/g) ?? [];
     expect(emails.length).toBeGreaterThan(0);
@@ -580,7 +580,7 @@ describe("demo mode's writes", () => {
   });
 
   it("serves sample projects, project files, and missions in demo mode without touching the server", async () => {
-    const { v2, asked } = demo();
+    const { v2, asked, now } = demo();
     const { projects } = await v2.listProjects();
     expect(projects.map((p) => p.slug)).toContain("q3-launch");
     const files = await v2.listProjectFiles("q3-launch");
@@ -599,15 +599,24 @@ describe("demo mode's writes", () => {
     expect(createdMission).toMatchObject({ goal: "Audit launch checklist", project_id: "demo-docs" });
     expect((await v2.getMission(createdMission.id)).id).toBe(createdMission.id);
     expect((await v2.listMissions("demo-docs")).missions.map((m) => m.id)).toEqual([createdMission.id]);
-    // Open team reads the mission's run: it leads a team there too, or its page has no Team tab, and with as many workers.
-    for (const mission of [initialMissions.missions[0]!, createdMission]) {
+    // Open team reads the mission's run: under the mission's title, from its goal on, and leading a team of as many workers,
+    // or its page has no Team tab.
+    const titledMission = await v2.createMission({ title: "Launch audit", goal: "Audit launch checklist" }, "mis-demo-2");
+    for (const mission of [...initialMissions.missions, createdMission, titledMission]) {
       const run = await v2.getRun(mission.run_id);
+      expect(run.title).toBe(mission.title);
+      expect((await v2.getTimeline(mission.run_id)).rows[0]?.text, mission.title).toBe(mission.goal);
       expect(leadsTeam(run), mission.title).toBe(true);
       expect(workersCount(run), mission.title).toBe(mission.team.workers);
     }
+    // No other run leads a team, or its page opens on an empty Team tab.
+    for (const story of heroes()) expect(leadsTeam(await v2.getRun(story.id)), story.title).toBe(false);
 
     const stopped = await v2.stopMission(createdMission.id, { idempotencyKey: "stop-demo-1" });
     expect(stopped).toMatchObject({ id: createdMission.id, stopped: true });
+    // A mission started here ends as the demo's stand-in does, never as another agent's sample story.
+    now.ms += 60_000;
+    expect((await v2.getMission(titledMission.id)).run.result?.final_answer).toMatch(/Demo mode calls no model/);
 
     expect(asked).toEqual([]);
   });

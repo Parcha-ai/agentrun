@@ -8,7 +8,7 @@
 // (`/capabilities`, shown as a server with every model and tool ready, without its secrets' names or its switches) and the
 // templates it ships with (`/templates`, the bundled ones only), with the marketplace's list beside them
 // (`/marketplace/templates`), whose entries are marked here only for a bundled one.
-import { DAY } from "./tale";
+import { DAY, LAUNCH_BRIEF_MD, LAUNCH_CHECKLIST_MD, LAUNCH_GOAL, LAUNCH_MISSION, TEAM_LEAD } from "./tale";
 import { dataUrlBytes } from "./dwf/pages";
 import { DEMO_REFUSAL, demoPicked } from "./mode";
 import type { GradeBody, MarketplaceList, MissionDetail, MissionSummary, Project, Run, TemplateApply, TemplateView, TriggerCreate, TriggerInput } from "@/lib/v2";
@@ -88,28 +88,17 @@ function seedDemoProjects(opened: number): Map<string, DemoProjectEntry> {
         updated_at: updatedAt,
       },
       files: {
-        "brief.md": "# Q3 launch brief\n\nCoordinate documentation, pricing review, and support readiness before release.\n",
-        "checklist.md": "- [x] Confirm launch scope\n- [ ] Publish release notes\n- [ ] Verify onboarding walkthrough\n",
+        "brief.md": LAUNCH_BRIEF_MD,
+        "checklist.md": LAUNCH_CHECKLIST_MD,
       },
     },
   ]]);
 }
 
+/** The sample mission, over a run of its own: one borrowed from the story would open on another job's steps. */
 function seedDemoMissions(world: World): Map<string, DemoMissionEntry> {
-  const map = new Map<string, DemoMissionEntry>();
-  const sampleRun = world.runs()[0];
-  if (sampleRun) {
-    map.set(sampleRun.run_id, {
-      id: sampleRun.run_id,
-      run_id: sampleRun.run_id,
-      title: "Prepare Q3 launch deliverables",
-      goal: "Review the Q3 launch brief in project/brief.md and coordinate specialist agents to finish the checklist.",
-      project_id: "q3-launch",
-      lead_agent_id: sampleRun.agent_id,
-      created_at: sampleRun.created_at,
-    });
-  }
-  return map;
+  const { run_id, title, agent_id, created_at } = world.run(LAUNCH_MISSION.id)!;
+  return new Map([[run_id, { id: run_id, run_id, title, goal: LAUNCH_GOAL, project_id: "q3-launch", lead_agent_id: agent_id, created_at }]]);
 }
 
 /** The demo's `fetch`. `real`: the server's, for the three reads the demo leaves to it; `world`: the story's state. */
@@ -429,11 +418,11 @@ export function createDemoFetch({
           if (projectId && !projects.has(projectId)) return notFound(`project ${projectId}`);
           const leadAgentId = typeof body.agent_id === "string" && world.agent(body.agent_id)
             ? body.agent_id
-            : (world.agents()[0]?.agent_id ?? "refund-desk");
-          const run = world.start(leadAgentId, { content: goal }, "person");
-          if (!run) return notFound(`agent ${leadAgentId}`);
+            : TEAM_LEAD.id;
           const rawTitle = typeof body.title === "string" && body.title.trim() ? body.title.trim() : goal;
           const title = rawTitle.length <= 120 ? rawTitle : `${rawTitle.slice(0, 119).trimEnd()}…`;
+          const run = world.start(leadAgentId, { content: goal }, "person", undefined, [], title);
+          if (!run) return notFound(`agent ${leadAgentId}`);
           const entry: DemoMissionEntry = {
             id: run.run_id,
             run_id: run.run_id,

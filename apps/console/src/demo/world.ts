@@ -10,7 +10,7 @@ import type { LearnedItem } from "@/lib/learning";
 import type { Firing, GradeAnswer, GradeBody, LearningAudits, LearningCost, LearningLoop, Promotions, RaiseAnswer, Run, RunLearningRead, TemplateApply, TemplateApplied, TemplateView, RunTrace, RunUsage, TimelineRow, Trigger, TriggerCreate, TriggerInput, TriggerSecret, WorkflowRevisions } from "@/lib/v2";
 import { nextFiring } from "./schedule";
 import { type Beat, type GateAnswer, lengthOf, play, requestsOf, tokensFor, traceOf, usageOf, usageRow } from "./script";
-import { AGENTS, CORRECTIONS_MD, DAY, type DemoAgent, HOUR, heroes, history, LEARNED_README, MIN, MODELS, REFUND_WORKFLOW, type RunStory, TAKEOVER_DAYS_AGO } from "./tale";
+import { AGENTS, CORRECTIONS_MD, DAY, type DemoAgent, HOUR, heroes, history, LAUNCH_MISSION, LEARNED_README, MIN, MODELS, REFUND_WORKFLOW, type RunStory, TAKEOVER_DAYS_AGO, TEAM_LEAD } from "./tale";
 
 const iso = (ms: number) => new Date(ms).toISOString();
 const day = (ms: number) => iso(ms).slice(0, 10);
@@ -101,6 +101,8 @@ export function createWorld({ opened = Date.now(), clock = () => Date.now() }: {
   // A copy of each, nested parts too: what a person changes (a connection, a note) is this world's, never the story's.
   const list: DemoAgent[] = structuredClone(AGENTS);
   const agents = new Map(list.map((a) => [a.id, a]));
+  // Not one of the agents listed: the server keeps it for its missions.
+  agents.set(TEAM_LEAD.id, structuredClone(TEAM_LEAD));
   const skillFiles = new Map<string, Record<string, string>>();
   const held = new Map<string, Held>();
   const hold = (story: RunStory, start = opened - story.startAgo) => {
@@ -118,7 +120,7 @@ export function createWorld({ opened = Date.now(), clock = () => Date.now() }: {
     held.set(story.id, h);
     return h;
   };
-  for (const s of [...history(opened), ...heroes()]) hold(s);
+  for (const s of [...history(opened), ...heroes(), LAUNCH_MISSION]) hold(s);
 
   const versionOf = (a: DemoAgent) => a.current ?? a.notes.length;
   const revisionOf = (a: DemoAgent, version = versionOf(a)) => hex(`${a.id}:rev:${version}`, 64);
@@ -605,8 +607,8 @@ export function createWorld({ opened = Date.now(), clock = () => Date.now() }: {
   };
   let made = 0;
   /** Starts a run of `agentId` now, as a start from the playground or a trigger's Run now would: the agent's sample
-   *  story, played live from this moment, opening with what was asked. */
-  const start = (agentId: string, input: Record<string, unknown>, by: "person" | "trigger" = "person", trigger?: string, files: RunInputFile[] = []): Run | null => {
+   *  story, played live from this moment, opening with what was asked. `title`: a mission's, else what was asked. */
+  const start = (agentId: string, input: Record<string, unknown>, by: "person" | "trigger" = "person", trigger?: string, files: RunInputFile[] = [], title?: string): Run | null => {
     const a = agents.get(agentId);
     if (!a) return null;
     const said = typeof input.content === "string" && input.content.trim() ? input.content.trim() : null;
@@ -614,7 +616,7 @@ export function createWorld({ opened = Date.now(), clock = () => Date.now() }: {
       ?? { id: "", agent: agentId, title: a.name, startAgo: 0, input: {}, beats: standIn(said), usd: 0.004 } satisfies RunStory;
     // What was asked shows at once, as the run's first row.
     const beats = sample.beats?.map((b, i) => (i === 0 && b.k === "user" ? { ...b, wait: 0, text: said ?? b.text } : b));
-    const story: RunStory = { ...sample, id: `demo-run-now-${++made}`, title: said ? said.split("\n")[0].slice(0, 80) : sample.title, startAgo: 0, input: Object.keys(input).length ? input : sample.input, ...(beats ? { beats } : {}), answered: [], hero: undefined, trigger: by === "trigger" ? trigger : undefined };
+    const story: RunStory = { ...sample, id: `demo-run-now-${++made}`, title: title ?? (said ? said.split("\n")[0].slice(0, 80) : sample.title), startAgo: 0, input: Object.keys(input).length ? input : sample.input, ...(beats ? { beats } : {}), answered: [], hero: undefined, trigger: by === "trigger" ? trigger : undefined };
     const h = hold(story, clock());
     if (files.length) h.files = placed(files);
     return viewOf(h);
