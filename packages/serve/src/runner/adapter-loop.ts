@@ -1338,6 +1338,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
     get session() { return session; },
     get specNow() { return specNow; },
     get turnsOver() { return turnsOver; },
+    get stopFound() { return stopFound; },
     get stopped() { return loopStop.snapshot.reason !== undefined || deps.signal.aborted; },
     get escaped() { return escapedNow(); },
     flush: () => deps.flush(),
@@ -5245,10 +5246,13 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           if (!record) await tellPiStopped(turnRoot);
           return await writeEnd(turnHarness, turnRoot, turnGate, stopped, [stopReason.commandId], cut);
         };
+        // Set before the turn's end is read: the stop its record holds says how it ended, with a terminal here or not.
+        const stopThere = ownTurn && !alone ? piStopFound : undefined;
+        if (stopThere) stopFound = true;
         let turn: Promise<WaitEnd> = alone ? new Promise<never>(() => {}) : firstFromClient ? firstClientTurn(gate) : fromRecord ?? (placed ? session!.turnEnd() : usagePaused ? Promise.resolve({ status: "failed" }) : idleTurnOf(harness, root));
         const firstTurn = takenUp ? turn : undefined;
         tookOver = recorded === undefined ? firstTurn : undefined;
-        if (piStopFound && ownTurn && !alone) [stopFound, piStop] = [true, { turn, givenBack: piStopFound }];
+        if (stopThere) piStop = { turn, givenBack: stopThere };
         // Set on every way out of the loop below but parkOn's, which returns before it is read.
         let data!: EndData;
         /** The first client's message, waited for while the run holds for its clients (codex-run-front.ts
