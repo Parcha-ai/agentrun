@@ -144,6 +144,11 @@ def _query_text(value: object) -> str:
     return _SURROGATE.sub("\ufffd", str(value))
 
 
+def _query_values(value: object, is_list: bool) -> list[object]:
+    """What one query parameter sends: each value of a list, else the one value."""
+    return list(cast("list[object]", value)) if is_list and isinstance(value, (list, tuple)) else [value]
+
+
 def _secret_at(method: str, url: str) -> Optional[Operation]:
     """The secret operation `method` on `url` reaches: the route at the end of the path, whatever part of it the base
     URL holds."""
@@ -287,7 +292,7 @@ class AgentRun(Resources):
             _positive(timeout, "timeout")
         path = re.sub(r"\{([^}]+)\}", lambda match: segment_of(args[op.path_params.index(match.group(1))], match.group(1), match.group(1) in op.multi_segment), op.path)
         given: Mapping[str, object] = params or {}
-        query = urlencode([(name, _query_text(given[name])) for name in op.query if given.get(name) is not None])
+        query = urlencode([(name, _query_text(one)) for name in op.query if given.get(name) is not None for one in _query_values(given[name], name in op.lists)])
         headers: Dict[str, str] = {}
         for name in op.headers:
             value = given.get(name)

@@ -299,6 +299,14 @@ export class KeptAnswers<S extends Sources> {
     return (got as { readonly made: T }).made;
   }
 
+  /** What `build` makes for one request that reads many runs (run-rest.ts), holding one of `workspace`'s places all along,
+   *  however lately its runs ended: never kept, and shared with no other request. */
+  async inPlace<T>(workspace: string, build: () => Promise<T>, { allowed, ...waiter }: Asker = {}): Promise<T> {
+    const got = await this.#builds.join(`placed ${++this.#placed}`, this.#builds.ask(), workspace, build, waiter).catch(refusedFirst(allowed));
+    if (got.waited) await allowed?.();
+    return (got as { readonly made: T }).made;
+  }
+
   /** The workspace whose place a build of run `runId` takes ("" for none), or undefined when it takes no place. */
   async #placeOf(runId: string): Promise<string | undefined> {
     const { runs } = this.sources.store;

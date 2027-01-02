@@ -3484,6 +3484,18 @@ const EXTENSIONS: Record<string, Record<string, Json>> = {
       "x-agentrun-serve": "inlineagent/1",
     },
   },
+  "/runs/rest": {
+    get: {
+      operationId: "getRunsRest", tags: ["runs"], summary: "Say for many runs whether they are at rest",
+      description: "Says for up to 50 runs whether they are at rest: one item for each `run`, in the order asked, with fields of GET /runs/{run_id} and their meaning there. Each id is read under the caller's rights and workspace as GET /runs/{run_id} reads it: a run the caller may not read, one of another workspace and an unknown one all read `found: no`. A field this read can't tell for a run is null and named in its `not_known`: read that run whole. It never builds a run's view or list item, so a run that is not over may have no `status` here until the run list holds it as it now stands. One run is read after another, for at most 10 seconds in all, and the runs the time did not reach say so in `not_known`. The call takes the place of one ended run's build: where none is free it waits as that read does, then 503 `unavailable` with `details.reason` `reads_full`. A call whose 10 seconds, counted from its request, are up when its place comes, before it asked after any run, is that 503 too. A server without this read answers 404 at this address, as for an unknown run, so a host goes by the capability `features.runs_rest` alone (GET /capabilities).",
+      parameters: [{ name: "run", in: "query", required: true, style: "form", explode: true, description: "A run's id: `run=<id>&run=<id>`, 1 to 50, each once. Anything else in the query is 422.", schema: { type: "array", minItems: 1, maxItems: 50, uniqueItems: true, items: { type: "string", minLength: 1 } } }],
+      responses: {
+        "200": json({ type: "object", additionalProperties: false, required: ["runs"], properties: { runs: { type: "array", items: ref("schemas/RunRest") } } }, "One item for each id, in the order asked."),
+        ...errors(401, 422, 429, 500, 503),
+      },
+      "x-agentrun-serve": "runsrest/1",
+    },
+  },
   "/agents/{agent_id}/revisions": {
     get: {
       operationId: "listRevisions", tags: ["agents"], summary: "The agent's revisions, newest first",
@@ -7446,6 +7458,7 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
     existing_computer: { type: "boolean", description: `Whether POST /agents/{agent_id}/runs and POST /runs take \`computer\` (RunCreate \`computer\`: a sandbox that exists already) from a server token the operator lists: true only where AGENTRUN_EXISTING_COMPUTER_TOKENS lists one, a launch hook is set, this server has a key for the sandboxes' provider, and every runner seen in the last ${RUNNER_STALE_MS / 1000} seconds runs release ${EXISTING_COMPUTER_FLOOR} or later or a canary of this server's own build. While an earlier runner is present, a start with it, and a message to such a run, is 503 \`unavailable\`, nothing written. Earlier servers omit this feature and refuse the field (422).`, "x-agentrun-serve": "existingcomputer/1" },
     run_files_incomplete: { type: "boolean", description: "Whether a run read's `not_exportable` says `files_incomplete` (Run `not_exportable`). Absent on an earlier server, whose run read says nothing of it.", "x-agentrun-serve": "filesfromrun/1" },
     default_sandbox: { type: "boolean", description: "Whether POST /templates/{template}/apply, its dry run too, takes `default_sandbox` from a server token: the sandbox provider the agent gets where its package asks for a shell or a sandbox. Earlier servers omit this feature and refuse the field (422).", "x-agentrun-serve": "defaultsandbox/1" },
+    runs_rest: { type: "boolean", description: "Whether GET /runs/rest says for many runs whether they are at rest. Absent on an earlier server, which answers that address 404, as for an unknown run.", "x-agentrun-serve": "runsrest/1" },
     computer_rest: { type: "boolean", description: "Whether a run that has already worked rests where its computer could not be started: it reads `pending` kind `stopped` with `computer_unavailable`, and its next message goes on in the same folder. Absent on an earlier server, where such a run fails.", "x-agentrun-serve": "computerrest/1" },
     computer_wait: { type: "boolean", description: "Whether a run read says while its turn waits for a computer that was refused (Run `computer_wait`). Absent on an earlier server, whose run fails then.", "x-agentrun-serve": "computerwait/1" },
     run_mcp_grants: { type: "boolean", description: "Whether a server token can add saved MCP servers to a pane with `mcp_grants` on POST /agents/{agent_id}/runs.", "x-agentrun-serve": "runmcpgrants/1" },
@@ -7849,6 +7862,24 @@ export function openapiDocument(capabilityOf: (operationId: string) => string | 
     type: "object", additionalProperties: false, required: [...MEDIA_REQUIRED],
     properties: Object.fromEntries(BODY_FIELDS.createMediaRun.map((field) => [field, runFields[field]])),
     "x-agentrun-serve": "inlinemedia/1",
+  };
+  const restNull = (schema: Json) => ({ anyOf: [schema, { type: "null" }] });
+  const restFields = ["status", "state", "team", "computer", "not_exportable", "folder_sync_failed"];
+  schemas.RunRest = {
+    type: "object", additionalProperties: false, required: ["run_id", "found"],
+    description: "What GET /runs/rest says of one run. With `found: yes` or `not_known`, every field is there; with `deleted` or `no`, `run_id` and `found` alone.",
+    properties: {
+      run_id: { type: "string", description: "The id as it was asked." },
+      found: { type: "string", enum: ["yes", "deleted", "no", "not_known"], description: "`yes`: GET /runs/{run_id} reads the run; `deleted`: it answers 410; `no`: it answers 404; `not_known`: the read could not tell which, and every field is named in `not_known`." },
+      status: { ...restNull(ref("schemas/RunStatus")), description: "As the run read's `status`." },
+      state: { ...restNull(ref("schemas/RunState")), description: "As the run read's `state`." },
+      team: { ...restNull(closed({ lead: { type: ["string", "null"], description: "On a worker: the run that started it." }, workers: { type: ["integer", "null"], minimum: 1, description: "On a lead: how many workers it has started that have a run." } })), description: "The run read's `team.lead` and `team.workers`; null where it has no `team`." },
+      computer: { ...restNull(closed({ kind: { type: "string", description: "As the run read's `computer.kind`." }, provider: { type: "string", description: "As the run read's `computer.provider`." }, state: { type: "string", description: "As the run read's `computer.state`." }, existing: { type: "boolean", description: "Whether the run works on a sandbox its caller made." } })), description: "The run read's `computer`; null where it has none." },
+      not_exportable: { type: ["string", "null"], description: "The run read's `not_exportable`; null where it has none." },
+      folder_sync_failed: { type: ["boolean", "null"], description: "Whether the run read has `folder_sync_failed`." },
+      not_known: { type: "array", items: { type: "string", enum: restFields }, description: "The fields this read can't tell for this run, each null: read the run whole. Empty when it tells all." },
+    },
+    "x-agentrun-serve": "runsrest/1",
   };
   schemas.RunCreateInline = {
     type: "object", additionalProperties: false, required: ["external", "definition", "input"],

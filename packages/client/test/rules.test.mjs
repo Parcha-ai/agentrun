@@ -249,6 +249,15 @@ test("a GET is tried again after a 503, never under its Retry-After; a POST is n
   assert.deepEqual([limited.status, server.requests.length], [429, 6]);
 });
 
+test("a list parameter is sent once for each value, in the order given; a parameter of one value is sent as it was, a comma in it kept", async (t) => {
+  const server = await listener(t);
+  const client = new AgentRun({ baseUrl: server.base, apiKey: KEY });
+  await client.runs.rest({ run: ["run-2", "run-1"] });
+  await client.runs.rest({ run: ["a,b"] });
+  await client.runs.list({ limit: 2, cursor: "c,d" });
+  assert.deepEqual(server.requests.map((r) => r.url), ["/v2/runs/rest?run=run-2&run=run-1", "/v2/runs/rest?run=a%2Cb", "/v2/runs?limit=2&cursor=c%2Cd"]);
+});
+
 test("a server that cannot be reached is named by its failure's code, after one try; a 501 is unsupported with its capability", async (t) => {
   const port = await refusedPort(t);
   const gone = await thrown(new AgentRun({ baseUrl: `http://127.0.0.1:${port}/v2`, apiKey: KEY }).agents.list());

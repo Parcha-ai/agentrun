@@ -45,6 +45,7 @@ const HAND = { flags: FLAGS, all: ALL, wait: WAIT, local: LOCAL };
 const AUDIENCES = ['customer', 'owner', 'machine', 'operator'];
 const SCALAR = ['string', 'number', 'integer', 'boolean'];
 const GLOBAL_FLAGS = ['base-url', 'data', 'body', 'body-type', 'help'];
+const REPEATED = 'Give the flag once for each value: all are sent, in the order given.';
 // Headers the CLI sets itself.
 const OWN_HEADERS = ['authorization', 'content-type', 'accept'];
 const METHODS = ['get', 'put', 'post', 'patch', 'delete'];
@@ -192,6 +193,13 @@ function answerOf(doc, op) {
   return distinct.length === 0 ? null : distinct.length === 1 ? distinct[0] : { oneOf: distinct };
 }
 
+/** What each item of a list parameter is; undefined for one that is no list. A list is a query parameter whose schema is
+ *  an array, unless it says `explode: false` (one value, comma-separated): every client sends it once for each value. */
+function itemsOf(doc, p) {
+  const schema = deref(doc, p.schema) ?? {};
+  return p.in === 'query' && p.explode !== false && [schema.type].flat().includes('array') ? shapeOf(doc, schema.items) : undefined;
+}
+
 /** What the clients are made of, and all of it: per operation, its route, names, parameters, request body (its types,
  *  top-level fields and its JSON schema's type), success answers' media types and JSON type, and whether the server turns
  *  it off. Every generated file's header holds this projection's hash, so a change elsewhere in the document (a
@@ -205,7 +213,8 @@ export function operationsOf(doc) {
       const params = new Map();
       for (const raw of [...(item.parameters ?? []), ...(op.parameters ?? [])]) {
         const p = deref(doc, raw);
-        params.set(`${p.in} ${p.name}`, { name: p.name, in: p.in, required: p.required === true, ...shapeOf(doc, p.schema), description: firstLine(p.description) });
+        const items = itemsOf(doc, p);
+        params.set(`${p.in} ${p.name}`, { name: p.name, in: p.in, required: p.required === true, ...shapeOf(doc, p.schema), ...(items ? { items } : {}), description: firstLine(p.description) });
       }
       const body = deref(doc, op.requestBody);
       const media = body?.content?.['application/json'];
@@ -354,7 +363,8 @@ export function commandsOf(ops, map) {
   for (const op of ops) {
     // An operation that writes a secret has no command: the CLI holds only the token, which the server refuses on it.
     if (!offered(op, map) || op.browserOnly || op.writesSecret) continue;
-    const flag = (p) => ({ name: p.name, ...(flagType(p) ?? { type: 'string' }), required: p.required, description: p.description });
+    // A list's flag holds one value and is given once for each, which its help says.
+    const flag = (p) => ({ name: p.name, ...(flagType(p.items ?? p) ?? { type: 'string' }), ...(p.items ? { list: true } : {}), required: p.required, description: p.items ? `${p.description} ${REPEATED}` : p.description });
     const query = op.parameters.filter((p) => p.in === 'query').map(flag);
     const taken = new Set([...GLOBAL_FLAGS, ...query.map((q) => flagOf(q.name))]);
     const headers = op.parameters.filter((p) => p.in === 'header' && !OWN_HEADERS.includes(p.name.toLowerCase()) && !taken.has(flagOf(p.name))).map(flag);

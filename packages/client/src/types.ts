@@ -39,6 +39,8 @@ export interface Operation {
   /** The path parameters that are file paths: their slashes are kept. Every other one is encoded whole. */
   readonly multiSegment: readonly string[];
   readonly query: readonly string[];
+  /** The query parameters that are lists: each is sent once for each value, in the order given. */
+  readonly lists?: readonly string[];
   readonly headers: readonly string[];
   readonly body: null | { readonly required: boolean; readonly types: readonly string[] };
   readonly answer: AnswerKind;

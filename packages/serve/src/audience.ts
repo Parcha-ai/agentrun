@@ -20,7 +20,7 @@ const CUSTOMER = [
   "discardSuggestion", "disconnectNative", "discoverNative", "ensureWorkspaceDisk", "fireTrigger", "forgetSignIn", "getAgent",
   "getAgentArchil", "getAgentLearning", "getCaller", "getCapabilities", "getCapacity", "getFile",
   "getLearnedWorkflowReplay", "getLearningCorrections", "getLearningCost", "getLearningLoop", "getNative",
-  "getObservations", "getOpenapi", "getRevisionSkills", "listKeptComputers", "endKeptComputer", "getRun", "getRunExport", "getRunGraph", "getRunLearning",
+  "getObservations", "getOpenapi", "getRevisionSkills", "listKeptComputers", "endKeptComputer", "getRun", "getRunExport", "getRunGraph", "getRunLearning", "getRunsRest",
   "getRunLearningDiff", "getRunChanges", "getRunTrace", "getRunUsage", "listRollouts", "listRunRollouts", "getSdkRun", "getSourceSync", "getStats", "getSuggestion",
   "getTemplate", "getTemplateSample", "getTimeline", "getTrigger", "getTriggerConversation", "getTriggerFiring", "getUsage", "getWorkspaceDisk", "getWrapped",
   "gradeRun", "handBackRunComputer",

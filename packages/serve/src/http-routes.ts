@@ -80,6 +80,8 @@ export const ROUTES: readonly Route[] = [
   { method: "GET", pattern: /^\/runs$/, name: "listAllRuns" },
   { method: "POST", pattern: /^\/runs$/, name: "createInlineRun" },
   { method: "POST", pattern: /^\/runs\/media$/, name: "createMediaRun" },
+  // Before the run's own: `rest` is never taken for a run's id.
+  { method: "GET", pattern: /^\/runs\/rest$/, name: "getRunsRest" },
   { method: "GET", pattern: /^\/runs\/([^/]+)$/, name: "getRun" },
   { method: "GET", pattern: /^\/kept-computers$/, name: "listKeptComputers" },
   { method: "POST", pattern: /^\/runs\/([^/]+)\/kept-computer\/end$/, name: "endKeptComputer" },

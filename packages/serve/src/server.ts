@@ -160,6 +160,7 @@ import { MAX_MESSAGE, runCommandRoutes } from "./routes/run-commands.js";
 import { serverReadRoutes } from "./routes/server-reads.js";
 import { runListRoutes } from "./routes/run-list.js";
 import { type ReadSources, runReadRoutes } from "./routes/run-read.js";
+import { restIdsOf, runRestReads, runsRest } from "./run-rest.js";
 import { templateCatalogRoutes } from "./routes/template-catalog.js";
 import { MAX_WAIT_MS, PAGE_ROWS, runTimelineRoute } from "./routes/run-timeline.js";
 import { workspaceRoutes } from "./routes/workspace.js";
@@ -176,7 +177,7 @@ import { hostCapIssues, hostCapOf } from "./host-cap.js";
 import { PAUSES } from "./host-pause.js";
 import { capOfBody, ceilingIssues, type KnownProviders, limitsBody, limitsIssues } from "./run-limits.js";
 import { warnSchemaUnread } from "./store-schema-warning.js";
-import { factsOverStore, lookingBackEnd, momentOverStore, summaryOverStore, timelineOverStore, type ViewDeps, statusOverStore, viewOverStore, withheldOverStore } from "./store-view.js";
+import { factsOverStore, lookingBackEnd, momentOverStore, summaryOverStore, timelineOverStore, type ViewDeps, statusOverStore, pageCut, viewOverStore, withheldOverStore } from "./store-view.js";
 import { startCostHeal } from "./cost-heal.js";
 import { startLedgerRerecord } from "./jobs/ledger-rerecord.js";
 import { reconcileProjectCheckpoints } from "./source-sync/checkpoints.js";
@@ -1121,6 +1122,8 @@ function capabilitiesWith(env: NodeJS.ProcessEnv, maxRuns: number, harnesses: Ha
       archive: { agents: true, runs: true, list_param: "archived", routes: ["POST /agents/{id}/archive", "POST /agents/{id}/unarchive", "POST /runs/{id}/archive", "POST /runs/{id}/unarchive"] },
       home: { export: false, import: false, check: false },
       runs: { stop: true, cancel: true, kill: false, list: true, kinds: ["agentic", "workflow"], pause_workflow_runs: true, graph: true, recordings: true },
+      /** GET /runs/rest says for up to 50 runs whether they are at rest (run-rest.ts). */
+      runs_rest: true,
       messages: { steer: true, answer: true, follow_up: true, steer_workflow_runs: false, said: true, learn: true, expect_mode: true, files: true, revision: true, time_zone: true, turn_cost: true, turn_cost_kept: true, ...(switched.apiOnly ? { durable_steer: true, durable_follow_up: true, durable_after_message: true } : {}) },
       timeline: { long_poll: true, sse: true, live_rows: true, live_workflow_rows: false },
       /** `content`: a ready upload's bytes are read at GET /v2/files/{file_id}/content with a server token (file-content.ts). */
@@ -4509,6 +4512,7 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
     runCut: (runId) => runCutValues({ serverSecrets, signIns, sealKey }, store, runId),
     wakes: runWakes(env), hooked: options.launchHook !== undefined, teams: runTeams(env),
   });
+  const readRunsRest = runRestReads({ store, context: ctx, page: () => pageCut(serverSecrets(), passingSecrets()), runOutOfScope, teams: runTeams(env), log });
   const { listRuns, listAllRuns, standingOf } = runListRoutes({
     store, ctx, lister, viewDepsFor, serverSecrets, scopeOf, needAgent, linkOrigin, wakes: runWakes(env), hooked: options.launchHook !== undefined, teams: runTeams(env),
     runCut: (runId) => runCutValues({ serverSecrets, signIns, sealKey }, store, runId),
@@ -5038,13 +5042,17 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         if (agent && agent.purgedAt !== null) throw purgedAgent(agent);
       }
     }
+    // A key revoked while a request waited for its build opens nothing.
+    const keyStillTaken = (): void => {
+      const key = keyUsed.get(req);
+      if (key !== undefined && !apiKeys.has(key)) throw new ApiError("unauthenticated", "this route needs Authorization: Bearer <the token in the data directory>", {}, { "www-authenticate": "Bearer" });
+    };
     // What an ended run's read asks of its reader again once it has waited for its build (ended-builds.ts): as above.
     const asker = (): Asker => ({
       signal: abortOnClose(res).signal,
       now: /(^|,)\s*wait=0\s*(,|$)/i.test(String(req.headers.prefer ?? "")),
       allowed: async () => {
-        const key = keyUsed.get(req);
-        if (key !== undefined && !apiKeys.has(key)) throw new ApiError("unauthenticated", "this route needs Authorization: Bearer <the token in the data directory>", {}, { "www-authenticate": "Bearer" });
+        keyStillTaken();
         if (await runOutOfScope(id)) throw new ApiError("not_found", `no run ${id}`);
         const row = await store.runs.get(id);
         if (row && row.purgedAt !== null) throw purgedRun(row);
@@ -5156,6 +5164,20 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         const row = extend ? await extendKept(store.settings, id, body.id, body.until as number) : await keptEnd(store.settings, id, body.id);
         if (!row) throw new ApiError("kept_computer_changed", "This run no longer keeps that computer.");
         return send(res, extend ? 200 : 202, row, { "cache-control": "no-store" });
+      }
+      case "getRunsRest": {
+        const until = runsRest.now() + runsRest.budgetMs;
+        const ids = restIdsOf(url);
+        const { signal, now } = asker();
+        // Each named run's workspace is asked here, by the request, before its place and again after a wait.
+        const sight = readRunsRest.sightOf(ids);
+        await sight.look();
+        const allowed = async () => {
+          keyStillTaken();
+          await sight.look();
+        };
+        const answer = await keptAnswers.inPlace(workspaceNow() ?? "", () => readRunsRest.read(ids, until, signal), { signal, now, allowed });
+        return send(res, 200, sight.cover(answer), { "cache-control": "no-store" });
       }
       case "getRun":
         return getRun(res, url, id, linkOrigin(req), ended, byHost(req), !(MCP_CALL in req) && (env[KEEP_ENV] === "1" || keptRuns?.has(id) !== false), asker());

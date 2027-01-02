@@ -5165,6 +5165,34 @@ export const COMMANDS = [
   {
     "command": [
       "runs",
+      "rest"
+    ],
+    "operationId": "getRunsRest",
+    "method": "GET",
+    "path": "/runs/rest",
+    "pathParams": [],
+    "multiSegment": [],
+    "query": [
+      {
+        "name": "run",
+        "type": "string",
+        "list": true,
+        "required": true,
+        "description": "A run's id: `run=<id>&run=<id>`, 1 to 50, each once. Anything else in the query is 422. Give the flag once for each value: all are sent, in the order given."
+      }
+    ],
+    "headers": [],
+    "bodyFlags": [],
+    "hasBody": false,
+    "bodyRequired": false,
+    "bodyTypes": [],
+    "secretBody": false,
+    "raw": false,
+    "summary": "Say for many runs whether they are at rest"
+  },
+  {
+    "command": [
+      "runs",
       "resume"
     ],
     "operationId": "resumeRun",

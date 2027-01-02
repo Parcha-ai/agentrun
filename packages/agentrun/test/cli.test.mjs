@@ -129,6 +129,19 @@ test("API commands identify the CLI and preserve an explicit User-Agent", async 
   assert.deepEqual(requests.map((request) => request.headers["user-agent"]), [`agentrun-cli/${version}`, "custom-cli/1"]);
 });
 
+test("a list's flag given twice sends both values, in order; another flag given twice sends its last, and a comma stays in its value", async (t) => {
+  const { env } = scratch(t);
+  const { base, requests } = await listener(t);
+  const target = { ...env, AGENTRUN_BASE_URL: base, AGENTRUN_API_KEY: randomBytes(18).toString("hex") };
+
+  const rest = await run(target, ["runs", "rest", "--run", "run-2", "--run", "run-1"]);
+  assert.equal(rest.code, 0, rest.err);
+  assert.equal((await run(target, ["runs", "rest", "--run", "a,b"])).code, 0);
+  assert.equal((await run(target, ["runs", "list", "--limit", "5", "--limit", "2", "--cursor", "c,d"])).code, 0);
+  assert.deepEqual(requests.map((request) => request.url), ["/v2/runs/rest?run=run-2&run=run-1", "/v2/runs/rest?run=a%2Cb", "/v2/runs?limit=2&cursor=c%2Cd"]);
+  assert.match((await run(target, ["runs", "rest", "--help"])).out, /--run STRING .*Give the flag once for each value: all are sent, in the order given\./);
+});
+
 test("computers start --wait is its body's wait field, sent once: never the run wait that runs start --wait adds", async (t) => {
   const { env } = scratch(t);
   const { base, requests } = await listener(t, () => [201, "application/json", JSON.stringify({ id: "computer-1", provider: "faux-desktop", kind: "desktop" })]);

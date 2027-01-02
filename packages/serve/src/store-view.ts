@@ -1479,6 +1479,13 @@ export async function runViewOverStore(store: Store, runId: string, deps: ViewDe
     ...(run.absorbedAtWork === undefined ? {} : { absorbedAtWork: run.absorbedAtWork }) };
 }
 
+/** Why run `runId` can't be exported, as its view says it (`not_exportable`): what a person gave it or a run of its team
+ *  that stays with it, else that it does not have all the files it was started with. Undefined for a run that can. */
+export async function notExportableOf(store: Store, runId: string, labels: RunRow["labels"], launch: RunLaunch | undefined): Promise<string | undefined> {
+  const asks = STAYING.some((kind) => launch?.deviceAnswers?.includes(kind) || launch?.toldAnswers?.includes(kind));
+  return (await showsPlace(store, runId, labels, asks)) ?? ((await filesUnfinished(store, runId, launch)) ? FILES_INCOMPLETE : undefined);
+}
+
 /** GET /runs/{id}'s answer for a run already read (storeRunOf). `read.withheld` is set to whether the answer withholds the
  *  run because this server could not read back the sign-in it was handed (its cut, or its error's words). `part`
  *  "summary": the view only a summary is taken of (summaryOfView: a listing, an end's notice), its `result` and `input`
@@ -1585,7 +1592,7 @@ async function viewOfRun(store: Store, runId: string, deps: ViewDeps, run: Store
       if (older?.unsaved && typeof older.since === "number") return { reason: "unsaved", since: iso(older.since), next_try_at: iso(next) };
       return computerWaitOf(store.readJournal(runId, SERVED_JOURNAL), next, BACKGROUND_CONTEXT);
     })(runRow.backoffUntil) : undefined;
-  const holds = await showsPlace(store, runId, runRow.labels, STAYING.some((kind) => launch?.deviceAnswers?.includes(kind) || launch?.toldAnswers?.includes(kind))) ?? ((await filesUnfinished(store, runId, launch)) ? FILES_INCOMPLETE : undefined);
+  const holds = await notExportableOf(store, runId, runRow.labels, launch);
   return {
     ...(run.cli_learning && !unshown ? {cli_learning:redactedOutput(run.cli_learning,values)}:{}),
     ...(run.factory ? { factory: { ...run.factory, controls: {
@@ -1907,6 +1914,12 @@ const capEndUnnamed = (item: Record<string, unknown>): boolean => isObject(item.
 /** List item fields an earlier server's listing was built without: a listing that lacks one is built again, once, so
  *  every list item carries them (stoppedfor/1). */
 const LISTING_SINCE = ["stopped_for", "budget_refused_calls"] as const;
+
+/** The kept listing of `read` (a row as Runs.listed or Runs.listings gives it) where it is current: built since the
+ *  run's latest write that moved what its view shows, and of what this server shows now (builtOfNow). Else undefined. */
+export function currentListing(read: { readonly listing: KeptListing | null; readonly behind: boolean }, page: PageCut): KeptListing | undefined {
+  return read.listing !== null && !read.behind && builtOfNow(read.listing, page) ? read.listing : undefined;
+}
 
 /** A listing's list item as a list serves it (listingOverStore): its console link at `origin`, its archive time now
  *  (`archivedAt`, ms, the run's or its agent's), and, when the server's secrets moved between its build and this (within

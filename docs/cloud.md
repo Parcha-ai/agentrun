@@ -128,7 +128,7 @@ Read from `https://api.agentrun.ai/v2` on 2026-12-11: its `GET /openapi.json` an
 
 ### Commands
 
-Cloud serves 103 of the CLI's 206 API commands. Signed in to Cloud, `agentrun help` lists only these; `agentrun help --all` lists every one.
+Cloud serves 103 of the CLI's 207 API commands. Signed in to Cloud, `agentrun help` lists only these; `agentrun help --all` lists every one.
 
 #### On Cloud
 
@@ -166,7 +166,7 @@ Cloud answers these 501 `unsupported_here`, saying whether only a server of your
 - `mcp-servers`: oauth-client, private-hosts, refresh
 - `Observations`: get-observations
 - `rollouts`: list
-- `runs`: changes, computer-call, computer-release, create-inline-run, create-run-computer-viewer, end-kept-computer, hand-back-run-computer, learning-diff, recordings, rollouts, start-held, take-over-run-computer
+- `runs`: changes, computer-call, computer-release, create-inline-run, create-run-computer-viewer, end-kept-computer, hand-back-run-computer, learning-diff, recordings, rest, rollouts, start-held, take-over-run-computer
 - `sdk-runs`: complete, events, get, start
 - `slack`: deliveries, get, redeliver, test
 - `stats`

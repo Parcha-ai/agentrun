@@ -347,6 +347,14 @@ class Rules(unittest.TestCase):
         assert isinstance(limited, AgentRunRefused)
         self.assertEqual((limited.status, limited.retry_after, len(server.requests)), (429, 120.0, 6))
 
+    def test_a_list_parameter_is_sent_once_for_each_value_in_the_order_given_and_a_parameter_of_one_value_as_it_was(self) -> None:
+        server = Listener(self)
+        client = AgentRun(base_url=server.base, api_key=KEY)
+        client.runs.rest(run=["run-2", "run-1"])
+        client.runs.rest(run=["a,b"])
+        client.runs.list(limit=2, cursor="c,d")
+        self.assertEqual([request.url for request in server.requests], ["/v2/runs/rest?run=run-2&run=run-1", "/v2/runs/rest?run=a%2Cb", "/v2/runs?limit=2&cursor=c%2Cd"])
+
     def test_a_server_that_cannot_be_reached_is_named_by_its_failure_code_after_one_try_and_a_501_is_unsupported_with_its_capability(self) -> None:
         gone = self.thrown(AgentRun(base_url=f"http://127.0.0.1:{free_port()}/v2", api_key=KEY).agents.list)
         assert isinstance(gone, AgentRunUnreachable)

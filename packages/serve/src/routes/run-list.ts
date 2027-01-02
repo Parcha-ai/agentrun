@@ -8,7 +8,7 @@ import { observationOf } from "../factory-activity.js";
 import { factoryRunsPage } from "../factory-runs.js";
 import type { Lister } from "../run-listing.js";
 import type { KeptListing, ListedFilter, RunRow, Store } from "../store/store.js";
-import { builtOfNow, keptFactory, listedItem, liveOf, pageCut, type ViewDeps } from "../store-view.js";
+import { currentListing, keptFactory, listedItem, liveOf, pageCut, type ViewDeps } from "../store-view.js";
 import { archivedParam, checkRunFilterNames, failedSinceElsewhere, instantParam, nextCursor, pageOf } from "../http-list-params.js";
 import { labelFilter } from "../run-labels.js";
 import { isRunStatus, STATUSES } from "../run-status.js";
@@ -125,7 +125,8 @@ export function runListRoutes({
         const read = kept.get(row.id);
         // A run purged since the page's rows were read has no listing to show (Runs.listings).
         if (!read) continue;
-        const held = read.listing !== null && !read.behind && builtOfNow(read.listing, page) && keptFactory(read.listing, page) ? read.listing : undefined;
+        const current = currentListing(read, page);
+        const held = current && keptFactory(current, page) ? current : undefined;
         if (!held) begin();
         const listing = held ?? (await lister.build(row.id, read.listMark, vd)).listing;
         const factory = listing && keptFactory(listing, page);
@@ -225,8 +226,7 @@ export function runListRoutes({
           scanned++;
           // A row the offset skips is built only when its row may not say its status: an ended or failed run's does.
           if (skipped < offset && listStatus === status && (row.state === "ended" || row.state === "failed")) { skipped++; continue; }
-          const kept = listing === null || behind || !builtOfNow(listing, covering)
-            ? await listNow(row, listMark, runs.length) : listing;
+          const kept = currentListing({ listing, behind }, covering) ?? await listNow(row, listMark, runs.length);
           if (kept === null) return finish(nextCursor(offset + runs.length, Infinity), true);
           if (!kept || kept.item.status !== status) continue;
           if (skipped < offset) { skipped++; continue; }
@@ -246,8 +246,7 @@ export function runListRoutes({
     for (const [i, { row, agentArchivedAt, agentName, listing, listMark, behind }] of page.rows.entries()) {
       // One cut of other secrets (a secret saved since, or the server's own keys at another start) is built again too: at most the page's `limit` builds, and each writes
       // its listing back, so the next list finds it current.
-      const kept = listing === null || behind || !builtOfNow(listing, covering)
-        ? await listNow(row, listMark, i) : listing;
+      const kept = currentListing({ listing, behind }, covering) ?? await listNow(row, listMark, i);
       if (kept === null) return finish(nextCursor(offset + i, Infinity), true);
       if (!kept && runs.length === 0) skippedBeforeFirst++;
       if (kept) runs.push(listedItem(kept, origin, row.archivedAt ?? agentArchivedAt, covering, agentName));
@@ -317,7 +316,7 @@ export function runListRoutes({
       const tops = [...standing.values()].flatMap(({ top }) => (top === undefined || shown.has(top) ? [] : [top]));
       for (const read of await store.runs.listings(tops)) {
         let listing: KeptListing | undefined = read.listing ?? undefined;
-        if (!listing || read.behind || !builtOfNow(listing, page)) {
+        if (!currentListing(read, page)) {
           const row = read.behind ? await store.runs.get(read.id) : undefined;
           listing = row && (await lister.recent(row, vd));
           if (!listing && (began === undefined || clock() - began < LIST_BUILD_MS)) {
