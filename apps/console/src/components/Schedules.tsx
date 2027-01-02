@@ -300,21 +300,25 @@ function ScheduleDetail({ v2, go, agentName, id, every, now, failuresToPause }: 
   // read or a Run now is out. A read that fails here leaves the page as it was.
   useRereads(() => { if (!reading.current && !firing.current && gone === null) read().catch(() => {}); }, every, [v2, id]);
   // The archive reason can outlast the archive. Read the current agent even for a trigger with its own cap.
-  const [agentRead, setAgentRead] = useState<{ agentId: string; agent: Agent | null; archivedName: string | null } | null>(null);
   const agentId = trigger?.target.kind === "start_run" ? trigger.target.agent_id : null;
+  const agentRequest = useRef(0);
+  const [agentRead, setAgentRead] = useState<{ agentId: string; sequence: number; agent?: Agent | null } | null>(null);
+  // Only changing agents resets the read. A slow answer can still arrive during a later trigger refresh.
   useEffect(() => {
-    if (!agentId) return;
-    let live = true;
+    setAgentRead(agentId === null ? null : { agentId, sequence: 0 });
+  }, [agentId]);
+  useEffect(() => {
+    if (agentId === null) return;
+    const sequence = ++agentRequest.current;
     v2.getAgent(agentId).then(({ agent }) => {
-      if (live) setAgentRead({ agentId, agent, archivedName: agent.archived_at != null ? agent.definition.name || agentId : null });
+      setAgentRead((last) => last?.agentId === agentId && sequence > last.sequence ? { agentId, sequence, agent } : last);
     }, () => {
-      // A failed refresh loses the cap, but only a successful read can clear a known archive.
-      if (live) setAgentRead((last) => ({ agentId, agent: null, archivedName: last?.agentId === agentId ? last.archivedName : null }));
+      // A failure ends the initial wait without superseding any successful answer, including one still on its way.
+      setAgentRead((last) => last?.agentId === agentId && last.agent === undefined ? { ...last, agent: null } : last);
     });
-    return () => { live = false; };
   }, [v2, agentId, trigger]);
-  const current = agentRead?.agentId === agentId ? agentRead : null;
-  const awaitingAgent = agentId !== null && !current;
+  const agent = agentRead?.agentId === agentId ? agentRead.agent : undefined;
+  const awaitingAgent = agentId !== null && agent === undefined;
   const appServer = trigger?.source.kind === "composio" ? trigger.source.server : null;
   useEffect(() => {
     if (!appServer) return;
@@ -360,13 +364,13 @@ function ScheduleDetail({ v2, go, agentName, id, every, now, failuresToPause }: 
   const device = (trigger.source.kind === "device") && trigger.target.kind === "start_run" ? trigger.source : null;
   if (!device && !hook && !gh && !app && !feed && !mail && !isScheduleTrigger(trigger)) return <NotASchedule />;
   const runs = trigger as Trigger & { target: Extract<Trigger["target"], { kind: "start_run" }> };
-  const archived = current?.archivedName != null;
+  const archived = agent?.archived_at != null;
   const disabled = disabledWords(trigger, failuresToPause);
   const archiveNotice = archived && trigger.disabled?.reason !== "agent_archived"
-    ? `The agent ${current.archivedName} is archived: unarchive it, then turn the trigger on.`
+    ? `The agent ${agent.definition.name || agent.agent_id} is archived: unarchive it, then turn the trigger on.`
     : null;
   // Only a trigger without its own cap inherits the agent's default.
-  const inherited = typeof runs.target.max_cost_usd !== "number" ? current?.agent : null;
+  const inherited = typeof runs.target.max_cost_usd !== "number" ? agent : null;
   const connected = agentCapOf(inherited ?? undefined).connected;
   const shownCap = inherited ? (inherited.definition.max_cost_usd ?? null) : undefined;
   // A one-time schedule whose time has passed: Done with when it ran (a started firing of its own time, the server's word:

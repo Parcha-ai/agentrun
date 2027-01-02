@@ -535,22 +535,78 @@ describe("one schedule", () => {
     expect(t.button(/^Run now$/)?.disabled).toBe(false);
   });
 
-  it("keeps the archive notice and hides both actions on a failed refresh without retaining the cap", async () => {
-    const agents = [{ ...AGENTS[0], definition: { name: "Triage", max_cost_usd: 2 }, archived_at: archived.at }];
-    const target = { kind: "start_run", agent_id: "triage", input: {} } as const;
-    const triggers = [{ ...NIGHTLY, target, enabled: false, next_at: null }];
-    const t = await open(server({ agents, triggers }).v2, { trigger: NIGHTLY.id });
+  const paused = { ...NIGHTLY, target: { kind: "start_run", agent_id: "triage", input: {} }, enabled: false, next_at: null } as const;
+  const capped = { ...AGENTS[0], definition: { name: "Triage", max_cost_usd: 2 } };
+  const refresh = async () => { await act(async () => { document.dispatchEvent(new Event("visibilitychange")); }); };
+
+  async function slowAgent() {
+    const s = server({ agents: [capped], triggers: [paused] });
+    const getAgent = s.v2.getAgent;
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => { release = resolve; });
+    const reads = vi.spyOn(s.v2, "getAgent").mockImplementation(async (id) => { await held; return getAgent(id); });
+    const t = await open(s.v2, { trigger: NIGHTLY.id });
+    return { t, reads, release: async () => { await act(async () => { release(); }); await t.settle(); } };
+  }
+
+  it("accepts a slow agent read while two trigger refreshes await their agent answers", async () => {
+    const { t, reads, release } = await slowAgent();
+    reads.mockClear().mockImplementation(() => new Promise(() => {}));
+    await refresh();
+    await refresh();
+    expect(reads).toHaveBeenCalledTimes(2);
+    expect(t.button(/^Resume$/)?.disabled).toBe(true);
+    await release();
+    expect(t.button(/^Resume$/)?.disabled).toBe(false);
+    expect(t.button(/^Run now$/)?.disabled).toBe(false);
+    expect(t.text()).toContain("Agent's default ($2.00)");
+  });
+
+  it("keeps a newer archive answer when the earlier active agent read finishes last", async () => {
+    const { t, reads, release } = await slowAgent();
+    reads.mockImplementation(server({ agents: [{ ...capped, archived_at: archived.at }] }).v2.getAgent);
+    await refresh();
+    expect(t.text()).toContain(archiveMessage);
+    await release();
+    expect(t.text()).toContain(archiveMessage);
+    expect(t.button(/^Resume$/)).toBeUndefined();
+    expect(t.button(/^Run now$/)).toBeUndefined();
+  });
+
+  it("accepts an earlier successful agent read after a newer failure", async () => {
+    const { t, reads, release } = await slowAgent();
+    reads.mockRejectedValue(new Error("Agent unavailable"));
+    await refresh();
+    expect(t.button(/^Resume$/)?.disabled).toBe(false);
+    await release();
+    expect(t.text()).toContain("Agent's default ($2.00)");
+  });
+
+  it("keeps the archive notice and default cap on a failed refresh", async () => {
+    const agents = [{ ...capped, archived_at: archived.at }];
+    const t = await open(server({ agents, triggers: [paused] }).v2, { trigger: NIGHTLY.id });
     expect(t.text()).toContain(archiveMessage);
     expect(t.text()).toContain("Agent's default ($2.00)");
 
     agents.pop();
-    await act(async () => { document.dispatchEvent(new Event("visibilitychange")); });
+    await refresh();
     await t.settle();
-    expect(t.text()).toContain("Agent's default");
-    expect(t.text()).not.toContain("$2.00");
+    expect(t.text()).toContain("Agent's default ($2.00)");
     expect(t.text()).toContain(archiveMessage);
     expect(t.button(/^Resume$/)).toBeUndefined();
     expect(t.button(/^Run now$/)).toBeUndefined();
+  });
+
+  it("keeps the connected agent's no-cap explanation on a failed refresh", async () => {
+    const agents = [{ ...AGENTS[0], definition: { name: "Triage", native: { connected: true } } }];
+    const t = await open(server({ agents, triggers: [paused] }).v2, { trigger: NIGHTLY.id });
+    const noCap = () => t.host.querySelector("[data-no-cap]")?.textContent;
+    const explanation = noCap();
+    expect(explanation).toContain("AgentRun cannot cap its runs");
+    agents.pop();
+    await refresh();
+    await t.settle();
+    expect(noCap()).toBe(explanation);
   });
 
   it.each([
