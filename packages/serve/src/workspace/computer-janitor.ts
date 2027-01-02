@@ -250,6 +250,11 @@ async function stillTerminal(store: JanitorDeps["store"], { runId, epoch, starte
 }
 
 type ScopedCursor = { state: number; before: Partial<Record<RunState, { startedAt: number; id: string }>> };
+type ScopedBatch = { visited: Set<string>; listed: Map<string, string> };
+type OverdueHistory = {
+  firstRefused: Map<string, number>;
+  sessions: Map<string, { runId: string; due: number }>;
+};
 type RecoveryList = (signal?: AbortSignal) => Promise<Result<ComputerInfo[]>>;
 
 /** Rotate terminal states and keep each state's position between passes, even when its latest runs keep changing. */
@@ -284,6 +289,7 @@ async function scopedRuns(store: JanitorDeps["store"], cursor: ScopedCursor, end
 async function listScopedRuns(
   store: JanitorDeps["store"],
   runs: readonly TerminalComputer[],
+  batch: ScopedBatch,
   list: NonNullable<ComputerProvider["listForRecovery"]>,
   endedAfter: number,
   signal?: AbortSignal,
@@ -294,14 +300,39 @@ async function listScopedRuns(
     if (signal?.aborted) return fail("aborted", "the scoped recovery list was cut");
     const listed = await list(run.runId, signal ? { signal } : undefined);
     if (!listed.ok) return listed;
+    batch.visited.add(run.runId);
     for (const info of listed.value) {
       if (info.labels[RUN_LABEL] !== run.runId) continue;
+      batch.listed.set(info.ref.name, run.runId);
       const prior = infos.get(info.ref.id);
       if (prior && prior.labels[RUN_LABEL] !== run.runId) return fail("refused", "a session was listed for two runs");
       infos.set(info.ref.id, info);
     }
   }
   return ok([...infos.values()]);
+}
+
+/** Scoped recovery lists only a few runs and attempts one delete. A session is gone only after a successful
+ *  delete or a listing of its own run that omits it. A failed list or cut pass never reaches this reconciliation. */
+function reconcileScoped(history: OverdueHistory, batch: ScopedBatch, refused: Map<string, number>, swept: ProviderSweep["swept"]) {
+  const { firstRefused, sessions } = history;
+  for (const [name, { runId }] of sessions) {
+    if ((batch.visited.has(runId) && !batch.listed.has(name)) || (swept.ok && swept.value.deleted.includes(name))) {
+      sessions.delete(name);
+      firstRefused.delete(name);
+    }
+  }
+  if (!swept.ok && swept.error.overdue) {
+    // With one attempt, the sweep's oldest time belongs to the single refused session.
+    for (const [name, since] of refused) {
+      firstRefused.set(name, since);
+      sessions.set(name, { runId: batch.listed.get(name)!, due: swept.error.overdue.oldest });
+    }
+  }
+  if (!sessions.size) return undefined;
+  let oldest = Infinity;
+  for (const session of sessions.values()) oldest = Math.min(oldest, session.due);
+  return { computers: sessions.size, oldest };
 }
 
 /** What the provider sweep marks a kept machine's row by: the store's settings, the provider's registry id, the one a
@@ -558,7 +589,7 @@ async function sayCredit(id: string, provider: ComputerProvider, log: (line: str
 
 /** One sweep of each configured provider: expiry on janitor providers, terminal-run recovery on supported vendor
  *  providers. A provider that fails is answered in its words. */
-export async function sweepServerComputers(deps: Pick<JanitorDeps, "store" | "computers" | "now" | "providerMs"> & Partial<Pick<JanitorDeps, "env" | "sealKey" | "mountControl">> & { readonly log?: (line: string) => void }, signal?: AbortSignal, cursor: ScopedCursor = { state: 0, before: {} }, secrets?: Set<string>, overdue = new Map<string, Map<string, number>>()): Promise<ProviderSweep[]> {
+export async function sweepServerComputers(deps: Pick<JanitorDeps, "store" | "computers" | "now" | "providerMs"> & Partial<Pick<JanitorDeps, "env" | "sealKey" | "mountControl">> & { readonly log?: (line: string) => void }, signal?: AbortSignal, cursor: ScopedCursor = { state: 0, before: {} }, secrets?: Set<string>, overdue = new Map<string, OverdueHistory>()): Promise<ProviderSweep[]> {
   const { store, computers } = deps;
   const writes = intervalWrites(store, deps.log, deps.now);
   const at = (deps.now ?? Date.now)();
@@ -584,7 +615,8 @@ export async function sweepServerComputers(deps: Pick<JanitorDeps, "store" | "co
   const failed = (id: string, error: unknown, region?: string) => {
     out.push({ provider: id, ...(region ? { region } : {}), swept: fail("refused", error instanceof Error ? error.message : String(error)) });
   };
-  const sweepProvider = async (id: string, provider: ComputerProvider, terminalRecovery: boolean, scopedList?: RecoveryList, account?: KeptMarks["account"]) => {
+  const sweepProvider = async (id: string, provider: ComputerProvider, terminalRecovery: boolean, recovery?: ScopedBatch & { list: RecoveryList }, account?: KeptMarks["account"]) => {
+    const scopedList = recovery?.list;
     const ownerGone = ownerServer !== undefined && settings && agents ? ownerGoneOf({ agents, settings, runs: store.runs }, ownerServer, id) : undefined;
     const keeps = settings ? { settings, entry: id, ...(account ? { account } : {}), ...(revokeMount ? { revokeMount } : {}) } : undefined;
     const filtered = terminalRecovery && !scopedList ? provider.listForBulkRecovery?.bind(provider) : undefined;
@@ -600,13 +632,18 @@ export async function sweepServerComputers(deps: Pick<JanitorDeps, "store" | "co
     const { scoped, recoverTerminal, runEnded } = thisServers(provider, store, ours, ownerServer, at, (machine) => writes.ended(id, machine), keeps, terminalRecovery, scopedList, bulkList, sayListed, log && ((left) => sayLeft(id, region, left, log)), log);
     const ms = scopedList ? Math.min(deps.providerMs ?? SCOPED_PROVIDER_MS, SCOPED_PROVIDER_MS) : deps.providerMs ?? JANITOR_PROVIDER_MS;
     const key = JSON.stringify([id, account?.region]);
-    const firstRefused = overdue.get(key) ?? new Map<string, number>();
+    const history: OverdueHistory = overdue.get(key) ?? { firstRefused: new Map(), sessions: new Map() };
+    // sweep replaces its map with this pass's refusals. A partial pass must leave unvisited sessions intact.
+    const firstRefused = recovery ? new Map(history.firstRefused) : history.firstRefused;
     const hadRefusals = firstRefused.size > 0;
     const swept: ProviderSweep["swept"] = await bounded(ms, signal, (cut) => sweep(scoped, { now: new Date(at), signal: cut, runEnded, firstRefused, ...(ownerGone ? { ownerGone } : {}), ...(recoverTerminal ? { recoverTerminal } : {}) }));
-    const summary = swept.ok ? swept.value.overdue : swept.error.overdue;
+    let summary = swept.ok ? swept.value.overdue : swept.error.overdue;
+    if (recovery && !signal?.aborted && (swept.ok || summary)) {
+      summary = reconcileScoped(history, recovery, firstRefused, swept);
+    }
     // Only a completed listing and delete pass clears firstRefused, even if leftovers fail.
-    if (!signal?.aborted && (summary || (hadRefusals && !firstRefused.size))) {
-      if (summary) overdue.set(key, firstRefused);
+    if (!signal?.aborted && (summary || (hadRefusals && !history.firstRefused.size))) {
+      if (summary) overdue.set(key, history);
       else overdue.delete(key);
       log?.(logLine("computers_overdue", {
         provider: id, ...(account ? { region: account.region } : {}), computers: summary?.computers ?? 0,
@@ -663,9 +700,13 @@ export async function sweepServerComputers(deps: Pick<JanitorDeps, "store" | "co
   for (const { id, provider, list, lookbackMs } of scopedProviders) {
     if (signal?.aborted) break;
     try {
-      await sweepProvider(id, provider, true, async (cut) => {
-        const runs = await (terminal ??= scopedRuns(store, cursor, at - widestLookback, releasedBy(at)));
-        return listScopedRuns(store, runs, list, at - lookbackMs, cut);
+      const batch: ScopedBatch = { visited: new Set(), listed: new Map() };
+      await sweepProvider(id, provider, true, {
+        ...batch,
+        list: async (cut) => {
+          const runs = await (terminal ??= scopedRuns(store, cursor, at - widestLookback, releasedBy(at)));
+          return listScopedRuns(store, runs, batch, list, at - lookbackMs, cut);
+        },
       });
     } catch (error) {
       failed(id, error);
@@ -860,7 +901,7 @@ export function startJanitor(deps: JanitorDeps): { readonly first: Promise<void>
   /** Where the kept pass's next pass over the left removes starts (mount-revoke-left.ts MountRevokeStart). */
   const leftStart: MountRevokeStart = {};
   const unusedCursor: { after?: string } = {};
-  const overdue = new Map<string, Map<string, number>>();
+  const overdue = new Map<string, OverdueHistory>();
   const scopedCursor: ScopedCursor = { state: 0, before: {} };
   const keptPass = async (secrets: Set<string>): Promise<void> => {
     const kept = await sweepKeptComputers({ ...deps, leftStart }, secrets);

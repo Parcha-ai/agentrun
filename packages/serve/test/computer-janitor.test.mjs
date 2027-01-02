@@ -1650,3 +1650,53 @@ test("an unreadable deadline ages from the first refusal across a failed list un
   await job.tick();
   assert.deepEqual(job.overdue(), [0, 1200, null].map(overdueLine));
 });
+
+test("scoped recovery keeps a refused session's age across skipped runs and the one-delete limit", async t => {
+  const rows = ["first", "stuck", "next", "last"].map((id, i) => ({ ...RUNS["run-mine"], id, startedAt: START - i }));
+  const db = store(Object.fromEntries(rows.map(row => [row.id, row])));
+  db.runs.list = async ({ state, before, limit }) =>
+    rows.filter(row => row.state === state && (!before || row.startedAt < before.startedAt)).slice(0, limit);
+  const session = row => ({ name: row.id, labels: labels(row.id, 1, SERVER, row.startedAt) });
+  const account = provider("kernel", [session(rows[1])], { lifetime: "vendor", listing: "scoped" });
+  const visits = [], attempts = [], lines = [];
+  account.made.listForRecovery = async id => {
+    visits.push(id);
+    return account.made.list();
+  };
+  const release = account.made.release;
+  account.made.release = async (ref, how) => {
+    attempts.push(ref.name);
+    if (ref.name === "first") return release(ref, how);
+    return { ok: false, error: { code: "refused", message: "busy" } };
+  };
+  let now = NOW;
+  t.mock.timers.enable({ apis: ["setInterval"] });
+  const job = startJanitor({
+    store: db, computers: computers([account], { KERNEL_KEY: "one" }), env: {},
+    now: () => now, everyMs: 1, log: line => lines.push(line),
+  });
+  t.after(job.close);
+  await job.first;
+  const tick = async () => {
+    now += 600_000;
+    t.mock.timers.tick(1);
+    await new Promise(setImmediate);
+  };
+  const overdue = () => lines.filter(line => line.includes("event=computers_overdue")).map(line => line.replace(/^at=\S+ /, ""));
+  const count = seconds => `event=computers_overdue provider=kernel computers=1 oldest_seconds=${seconds}`;
+  await tick();
+  await tick();
+  assert.deepEqual(visits, ["first", "stuck", "next", "last", "first", "stuck"]);
+  assert.deepEqual(attempts, ["stuck", "stuck"]);
+  assert.deepEqual(overdue(), [0, 600, 1200].map(count));
+
+  account.computers.unshift(session(rows[0]));
+  await tick();
+  await tick();
+  assert.deepEqual(attempts, ["stuck", "stuck", "first"]);
+  assert.deepEqual(overdue(), [0, 600, 1200, 1800, 2400].map(count));
+  account.computers.length = 0;
+  await tick();
+  await tick();
+  assert.deepEqual(overdue().slice(5), [count(3000), "event=computers_overdue provider=kernel computers=0 oldest_seconds=0"]);
+});
