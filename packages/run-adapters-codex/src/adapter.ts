@@ -893,13 +893,13 @@ export function codexAdapter(options: CodexAdapterOptions): AgentAdapter {
           return { turn: open.placed, givenBack: [...new Set([...unasked, ...[...unread, ...pendingSubmissions(state)].map(({ id }) => id)])] };
         },
         stoppedUnread: (id) => stoppedUnread(drive.state(), id),
-        async stopUnread(ids) {
+        async stopUnread(ids, options) {
           return session.inLine(async () => {
             // A turn a message ahead of this one began has what was unread: nothing is left to withdraw, and its end may be far off.
             if (session.phase === "turning") return;
             await ready();
             const rollout = await resumedRollout(new NativeJournal(drive), spec);
-            await withdrawStopped(drive, ids, owedSubmissions(drive.state(), [...ids], summarizeRollout(rollout)).map((s) => s.id));
+            await withdrawStopped(drive, ids, owedSubmissions(drive.state(), [...ids], summarizeRollout(rollout)).map((s) => s.id), options);
           });
         },
         turnEnd: session.turnEnd,

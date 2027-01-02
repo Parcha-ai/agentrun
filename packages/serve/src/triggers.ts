@@ -61,9 +61,10 @@ import { newestRootEntryOf } from "./runner/journal-reader.js";
 import { type EndData, KINDS, TURN_FIGURE_FIELD } from "./runner/journal-kinds.js";
 import { sleeps, wakeStands } from "./runner/wake-rows.js";
 import { type RunNotice, stopMarkerOf } from "./webhooks.js";
-import { teamMessageContent, LEAD, LEAD_PAUSED, startRowId, type Team, TEAM_STOPPED, teamOf, WorkerLimitsRefused, WORKER_STOPPED } from "./team.js";
+import { teamMessageContent, LEAD, LEAD_PAUSED, startRowId, type Team, TEAM_STOPPED, teamOf, WorkerLimitsRefused, WORKER_STOPPED, PERSON_STOPPED } from "./team.js";
 import { workerOf } from "./team-proof.js";
-import { anyOpen, endsShown, lostEnds, onlyWaiting, teamWake, teamWakeGoesOn, teamWakeId, waitingWorkers, type Waiting, waitOf } from "./team-workers.js";
+import { personStopOf } from "./team-person-stop.js";
+import { anyOpen, endsShown, lostEnds, onlyWaiting, teamWake, teamWakeGoesOn, teamWakeId, waitingWorkers, type Waiting, waitOf, escapeEvent, tellNotDelivered, tellPersonStopped } from "./team-workers.js";
 import { WAITS_ON_A_PERSON } from "./runs-over-store.js";
 import { AUTO_PAUSED, firingKey, lastOf, LEAD_SETTLE_MS, OFF_BY_PERSON, offReason, REMOVED_BY_PERSON, removedWake, RUN_STOPPED, START_TURNED_OFF, type Wake, WAKE_ARCHIVED, WAKE_BEHIND_TURN, WAKE_CANCELLED, WAKE_GATHERS, WAKE_KEPT_PAST_MS, WAKE_KEPT_TOO_LONG, WAKE_MOVED, WAKE_NOT_ITS_OWN, WAKE_OUTSIDE, WAKE_OUTSIDE_TOO, WAKE_REMOVED, WAKE_RESTS, WAKE_SETTLE_MS, WAKE_TURNED_OFF, defused, wakeInput, wakeOf, type WakeTold, wakeToldWith, WAKE_WAITS_OVER } from "./run-wakes.js";
 import { isFinalRunState } from "./store/run-states.js";
@@ -1029,6 +1030,8 @@ export class Triggers {
     const told = await this.workerWake(news.run_id);
     if (!told) return;
     const { wake, name } = told;
+    // A team's message the end of a person's stop refused: its sender hears why here, nothing else having said it.
+    await tellPersonStopped(this.store, news.run_id, this.clock.now());
     if (waits !== undefined && !wakesLead(waits, news.pending?.reason ?? news.pending?.pause)) return this.tellTeam(wake);
     // One stopped as it stood at its cap waits for a raise still: told as that wait, and once.
     if (waits === "stopped" && (await waitOf(this.store, news.run_id))?.kind === "budget") return this.tellTeam(wake);
@@ -1053,7 +1056,9 @@ export class Triggers {
     const capped = waits === undefined && overCapMessage((await this.store.runs.get(news.run_id))?.summary ?? null) !== undefined;
     const closed = waits === undefined && !(await anyOpen(this.store, (wake.target as { run_id: string }).run_id, this.clock.now(), news.run_id));
     const said = newsAttrs(waits === undefined ? { run_id: news.run_id, ended: news.status, ...(capped ? { capped } : {}) } : { run_id: news.run_id, waits });
-    await this.tellTeam(wake, `${news.run_id} ${marker}`, runNewsLine(news.run_id, news.status, waits, capped), { worker: name, ...said, ...(closed ? { closed: "true" } : {}) });
+    // One whose person pressed Esc was told at the Esc (tellPersonStopped): the end of that wait is under the same key.
+    const stands = waits === "stopped" ? (await personStopOf(this.store, news.run_id))?.stands : undefined;
+    await this.tellTeam(wake, stands?.escaped ? escapeEvent(news.run_id, stands.mark) : `${news.run_id} ${marker}`, runNewsLine(news.run_id, news.status, waits, capped), { worker: name, ...said, ...(closed ? { closed: "true" } : {}) });
   }
 
   /** News `line` for the lead whose team's wake is `id`, under `key`; and with it, or with none, each worker that waits
@@ -1084,7 +1089,12 @@ export class Triggers {
 
   /** Firing `key` of the team's message `trigger`, not taken by its run in the words of `reason`: skipped, and told. */
   private async teamSkipped(trigger: Trigger, key: string, reason: string): Promise<void> {
-    if (await this.store.triggers.settle(trigger.id, key, { status: "skipped", reason })) await this.teamNews(trigger, key);
+    if (!(await this.store.triggers.settle(trigger.id, key, { status: "skipped", reason }))) return;
+    if (reason !== PERSON_STOPPED) return this.teamNews(trigger, key);
+    // Its sender hears these words themselves.
+    const row = await this.store.triggers.get(trigger.id);
+    if (row) await tellNotDelivered(this.store, row, key, this.clock.now());
+    await this.arm();
   }
 
   /** The firings of `told`, news of run `lead`'s team wake, that say an end its model was shown (endsShown): the end its

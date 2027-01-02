@@ -510,7 +510,7 @@ for (const stopped of [false, true]) test(`a lead's message to a worker that res
   none = undefined;
   const times = async (words) => (await at.told(a)).join("\n").split(words).length - 1;
   if (stopped) {
-    assert.equal(await at.call({ action: "message", name: "a", content: `And again. ${work}` }), "team: a was stopped: only its person opens it again.");
+    assert.equal(await at.call({ action: "message", name: "a", content: `And again. ${work}` }), "team: This worker takes no messages from its team until its person writes to it.");
     await at.tick();
     return assert.deepEqual([at.sent("message").length, (await at.store.runs.get(a)).state, await times("And again.")], [1, "stopped", 0]);
   }
@@ -1495,7 +1495,7 @@ test("a lead's message to a worker that its host stopped is refused", { timeout:
   const at = await leading(t, ["a"]);
   assert.equal((await at.api("POST", `/runs/${at.runs.a}/stop?by_host=true`)).status, 200);
   await stateIs(at, at.runs.a, "stopped");
-  assert.equal(await at.call({ action: "message", name: "a", content: "Go on." }), "team: a was stopped: only its person opens it again.");
+  assert.equal(await at.call({ action: "message", name: "a", content: "Go on." }), "team: This worker takes no messages from its team until its person writes to it.");
 });
 
 test("a stop of a lead without its host's word ends its workers, with a server token too", { timeout: 280_000 }, async (t) => {

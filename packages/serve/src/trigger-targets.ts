@@ -27,7 +27,8 @@ import type { RevisionMove } from "./run-revision-move.js";
 import { idlePaused } from "./idle-pause.js";
 import { offReason, RUN_STOPPED, WAKE_BEHIND_TURN, wakeOf } from "./run-wakes.js";
 import { byHostAlone, pausedFor, pausedRun, stopsStanding } from "./host-pause.js";
-import { knownWorkerLimits, startRowId, TEAM_STOPPED, teamOf, WorkerLimitsRefused, WORKER_LABEL, WORKER_STOPPED } from "./team.js";
+import { knownWorkerLimits, startRowId, TEAM_STOPPED, teamOf, WorkerLimitsRefused, WORKER_LABEL, WORKER_STOPPED, PERSON_STOPPED } from "./team.js";
+import { shutToTeam } from "./team-person-stop.js";
 import { moneyNow } from "./team-workers.js";
 import { STARTED_BY } from "./wake-run.js";
 import type { RunTrigger, Target } from "./triggers.js";
@@ -539,6 +540,11 @@ export function triggerTargets(store: Store & RunsStore, deps: TriggerTargetDeps
       // A run's own wake goes by the run's own rule: under its cap when a person set one, with none when none did. A
       // team's message too: a lead with no cap starts workers with none.
       if (run.maxCostUsd === undefined && options?.wake === undefined && !teamOf(target)) throw new ApiError("not_continuable", NO_CAP);
+      // A team's message to a run its person stopped is refused, ahead of every skip that would bring it again. One its
+      // lead stopped is refused below, in its own words.
+      const shutByPerson = async (): Promise<boolean> => teamOf(target) !== undefined && !(await workerStopped(target)) &&
+        shutToTeam(store, run.id, (await store.triggers.get((from as { trigger_id: string }).trigger_id))?.createdAt ?? 0);
+      if (await shutByPerson()) return { skipped: PERSON_STOPPED };
       const conversation = options?.conversation;
       // A delivery with a figure can lift a turn limit. Only the person's conversation answers a paused question.
       const opensTurnPause = run.turnPaused === true && options?.handed?.turnCost !== undefined;
@@ -559,7 +565,8 @@ export function triggerTargets(store: Store & RunsStore, deps: TriggerTargetDeps
         // A stop that came while it was written may have read the worker as ended: it is asked again, now that it is not.
         const opened = !said && (await workerStopped(target)) ? await deps.momentOf(run.id) : undefined;
         if (opened && !opened.terminal) await stop(store, opened);
-        return said;
+        // A stop that came while it was written refused it in other words.
+        return said && (await shutByPerson()) ? { skipped: PERSON_STOPPED } : said;
       }
       if (options?.move !== undefined) throw modeNotExpected(modeOf(run));
       try {

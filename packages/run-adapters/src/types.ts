@@ -780,8 +780,8 @@ export interface AdapterSession {
   stopCalls?(): Promise<void>;
   /** A client stopped the messages of these ids (steer) before the model read them: none is sent again, and the next
    *  prompt carries their words, told as stopped. The turn stays open. The same id steered again is told as taken. Absent:
-   *  the harness keeps no message a stop left unread. */
-  stopUnread?(ids: readonly string[]): Promise<void>;
+   *  the harness keeps no message a stop left unread. `unquoted`: none of their words is carried. */
+  stopUnread?(ids: readonly string[], options?: { readonly unquoted?: boolean }): Promise<void>;
   /** Whether a client stopped the message of this id so (stopUnread), in this process or one before it: a host whose
    *  runner was lost before it wrote that down sends it to no turn. Without an id: whether nothing came after the last
    *  message stopped so, so the turn still open was stopped before it, and is not to be recovered. Absent as stopUnread is. */

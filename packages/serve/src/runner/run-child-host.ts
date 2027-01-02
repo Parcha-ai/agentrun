@@ -3187,6 +3187,8 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
                 // monotonic clock, so a step of the wall clock between them neither cuts the commit's wait short nor hands
                 // it a second margin.
                 return void (await endWaits.settled());
+              case "escaped":
+                return void loopDeps.turnEscaped?.();
               case "clients":
                 heldByClients = args[0] === true;
                 return void loopDeps.heldForClients?.(handable());

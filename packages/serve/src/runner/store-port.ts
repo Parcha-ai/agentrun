@@ -2,7 +2,7 @@
 // file reaches runner/. A's SqliteStore is one.
 import { Fenced, type Store } from "../store/store.js";
 
-export type RunnerStore = Partial<Pick<Store, "modelReports" | "usageSnapshots" | "snapshot" | "closeToMessages">> & Pick<Store, "leaseClock" | "claim" | "renew" | "renewMany" | "release" | "journal" | "flush" | "commands" | "commandsOf" | "take" | "retry" | "watchCommands"> & {
+export type RunnerStore = Partial<Pick<Store, "modelReports" | "usageSnapshots" | "snapshot" | "closeToMessages" | "readJournal">> & Pick<Store, "leaseClock" | "claim" | "renew" | "renewMany" | "release" | "journal" | "flush" | "commands" | "commandsOf" | "take" | "retry" | "watchCommands"> & {
   /** `repairEnd`: what an end wrote unknown for want of an answer, written after it (end-repair.ts). A store without it (a
    *  test's) repairs none. */
   readonly runs: Pick<Store["runs"], "claimMany" | "claimable" | "claimsOf" | "update"> & Partial<Pick<Store["runs"], "launch" | "get" | "learningDeadlines" | "recensus" | "repairEnd" | "workspace" | "timeSources">>;

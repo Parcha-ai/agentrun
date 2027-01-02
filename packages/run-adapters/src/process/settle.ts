@@ -65,14 +65,14 @@ export async function settleTurn(drive: Drive, options: SettleOptions = {}): Pro
 
 /**
  * Withdraws the messages of `ids`, which a client stopped before the model read them: each is no turn any more, and its
- * words are carried into the next prompt. The turn stays open, for that prompt to go on in. `unsent`: the placed ones
- * its CLI never recorded.
+ * words are carried into the next prompt, unless `unquoted`. The turn stays open, for that prompt to go on in. `unsent`:
+ * the placed ones its CLI never recorded.
  */
-export async function withdrawStopped(drive: Drive, ids: readonly string[], unsent: readonly string[]): Promise<void> {
+export async function withdrawStopped(drive: Drive, ids: readonly string[], unsent: readonly string[], options: { readonly unquoted?: boolean } = {}): Promise<void> {
   for (const id of ids) {
     const placed = drive.state().placed.has(id);
     if (placed && !unsent.includes(id)) continue;
-    await drive.submit({ id: `withdraw:${id}`, kind: "withdraw", target: id, carry: true, ...(placed ? { unsent: true as const } : {}) });
+    await drive.submit({ id: `withdraw:${id}`, kind: "withdraw", target: id, carry: true, ...(placed ? { unsent: true as const } : {}), ...(options.unquoted ? { unquoted: true as const } : {}) });
   }
 }
 

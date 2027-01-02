@@ -137,14 +137,15 @@ const TAIL_PAGE = 50;
 
 /** The newest entry of the run's root (its first conversation, as runner.ts reads it) matching `kinds` and the optional filter, else
  *  undefined (none, or no conversation yet). Read newest first, a page at a time, stopping at the page that holds it:
- *  what it reads grows with the entries after that one, never with the run's whole journal. */
-export async function newestRootEntryOf(journal: JournalReads, kinds: readonly string[], context: Context, matches?: (entry: EntryRecord) => boolean): Promise<EntryRecord | undefined> {
+ *  what it reads grows with the entries after that one, never with the run's whole journal. `since`: none older than the
+ *  entry of this id is wanted, so no page past it is read. */
+export async function newestRootEntryOf(journal: JournalReads, kinds: readonly string[], context: Context, matches?: (entry: EntryRecord) => boolean, since = 0): Promise<EntryRecord | undefined> {
   const [root] = (await journal.scanConversations({ order: "ascending" } as never, 1, undefined, context)).items;
   if (root === undefined) return undefined;
   for (let cursor: unknown = undefined; ; ) {
     const page = await journal.scanEntries({ conversationId: root.id as ConversationId, order: "descending" }, TAIL_PAGE, cursor as never, context);
     const found = page.items.find((entry) => kinds.includes(entry.kind) && (!matches || matches(entry)));
-    if (found !== undefined || page.next === undefined) return found;
+    if (found !== undefined || page.next === undefined || page.items.some((entry) => entryNumber(entry) <= since)) return found;
     cursor = page.next;
   }
 }

@@ -5823,8 +5823,15 @@ restart, and no runner needs the setting. A runner of an earlier version holds a
 
 A lead with a spend cap gives each worker a cap that fits in what is left of it. A worker may list its team and message it,
 and starts nobody. A person's stop of the lead ends its workers. A lead that its host has paused keeps them
-(`features.host_stop_team`). When a person messages a stopped worker, the lead can
-message it again. A stopped lead hears only about workers that finish after a person messages the lead again.
+(`features.host_stop_team`). A stopped lead hears only about workers that finish after a person messages the lead
+again.
+
+A worker that its person stopped (its page's Stop, Esc in its terminal, or the host's stop in their name)
+takes no messages from its team until that person writes to it. The sender's agent is told "This worker takes no
+messages from its team until its person writes to it.", and a message that was still waiting when the person stopped is
+never read by the model. The list says such a worker is `waits` (a cancelled one stays ended), and the lead's wake tells
+it once that the run waits. A worker that only finished its turn, broke off by itself or was paused by its host is as
+before. A cancelled worker takes no more messages.
 The lead's run says how many workers it started, as `team: {workers}`, and a
 worker's whose it is, as `team: {lead, name}`, on its own read and in the runs lists; a shared run says neither. A lead
 at rest says `waiting` beside `workers`: how many of them only their person can move on, once no other is at work.

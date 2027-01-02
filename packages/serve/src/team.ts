@@ -29,6 +29,10 @@ export function knownWorkerLimits(body: unknown): boolean {
   return sends === undefined || (isObject(sends) && Object.keys(sends).every((key) => key === "per_run" || key === "per_day" || key === "note"));
 }
 
+/** Why a team's message does not reach a run its person stopped (team-person-stop.ts), in the tool's answer, the list and
+ *  the news alike. */
+export const PERSON_STOPPED = "This worker takes no messages from its team until its person writes to it.";
+
 /** The lead's own name in its team: no worker takes it. */
 export const LEAD = "lead";
 
