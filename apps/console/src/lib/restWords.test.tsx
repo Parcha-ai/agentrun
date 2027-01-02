@@ -5,7 +5,7 @@ import { StatusBadge } from "@/components/StatusBadge";
 import { messageFeatures } from "@/fixtures";
 import { when } from "@/lib/format";
 import { madeRun } from "./team.fixture";
-import { keyOnlyWords, stateWords } from "./runState";
+import { keyOnlyWords, listedWords, stateWords } from "./runState";
 import type { Run } from "./v2";
 import { sleepWords, TEAM_NEWS } from "./wake";
 import teamWorkers from "../../../../packages/serve/src/team-workers.ts?raw";
@@ -51,6 +51,11 @@ const ROWS: [string, object, string, string | null][] = [
 ];
 
 describe("how a run stands, in a person's words", () => {
+  it("a stopped list row with a model key wait says what its next message brings", () => {
+    const row = run({ status: "input_required", state: "idle", pending: { kind: "stopped" }, on_model_key_spent: "wait" });
+    expect(listedWords(row)).toBe("It was stopped. It goes on once a message brings a new model key.");
+  });
+
   it.each(ROWS)("%s", (_, over, word, why) => {
     const one = run({ pending: null, error: null, review: null, wake: null, ...over });
     expect(renderToStaticMarkup(<StatusBadge run={one} />).replace(/<[^>]+>/g, "")).toBe(word);
