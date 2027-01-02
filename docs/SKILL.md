@@ -559,7 +559,7 @@ models itself, with no key, no gateway and no restart: with no model key saved, 
 is the default, and each pulled model is in the console's model list as local (Ollama). A model without tool calling
 takes its tools as text. Ollama models run on the pi harness alone, at $0, with no free-model request limit. The model
 to suggest pulling on an Apple silicon Mac with 16 GB or more is
-`inkling-2-mini` (it needs Ollama 0.40.17 or later); otherwise suggest `qwen3:8b`, or `qwen3:4b` with about 12 GB.
+`inkling-2-mini` (it needs Ollama 0.40.18 or later); otherwise suggest `qwen3:8b`, or `qwen3:4b` with about 12 GB.
 They pull it themselves. AgentRun looks
 at Ollama's default address (port 11434 on the same computer) by itself only on one person's own server on their own machine (the installer's local start). A server
 with a public address (`--tailscale`, `--public-url`), or more than one API token, lists Ollama only where `OLLAMA_HOST`

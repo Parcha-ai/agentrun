@@ -32,13 +32,13 @@ const json = (res, status, value) => res.writeHead(status, { "content-type": "ap
  * answered (an Ollama whose listing is stuck, or one model's /api/show). `refuseOn(route, body)`: true for a request it
  * answers 500 (one model's /api/show failing, so a listing that is otherwise whole leaves it out).
  * `version`: what GET /api/version says (`got.version` counts them). `pullable`: the models a pull adds, by tag; a pull of
- * any other tag streams Ollama's error line. A pull streams the manifest, one layer of 1,000 bytes at 400, then waits for
+ * any other tag streams Ollama's error line (`pullErrors[tag]` where it names one, else `file does not exist`). A pull streams the manifest, one layer of 1,000 bytes at 400, then waits for
  * `pullHold` (a promise; none, at once), then the layer whole, `success`, and lists the model from then on (`got.pull`:
  * each tag asked).
  * The handler keeps a copy of `models`: a test changes what it lists through its `remove(tag)` (`ollama rm`), never by
  * changing the array it gave.
  */
-export function ollamaHandler({ models: given = SYNTH_MODELS, reply = () => ({ text: "Done." }), hang = false, hangOn = () => false, refuseOn = () => false, version = "0.40.17", pullable = {}, pullHold, got = { tags: 0, show: [], chat: [], version: 0, pull: [] } } = {}) {
+export function ollamaHandler({ models: given = SYNTH_MODELS, reply = () => ({ text: "Done." }), hang = false, hangOn = () => false, refuseOn = () => false, version = "0.40.18", pullable = {}, pullErrors = {}, pullHold, got = { tags: 0, show: [], chat: [], version: 0, pull: [] } } = {}) {
   const models = [...given];
   let tagsDelayMs = 0;
   const handle = (req, res) => {
@@ -121,7 +121,7 @@ export function ollamaHandler({ models: given = SYNTH_MODELS, reply = () => ({ t
     res.writeHead(200, { "content-type": "application/x-ndjson" });
     line({ status: "pulling manifest" });
     const model = pullable[tag];
-    if (!model) return void res.end(`${JSON.stringify({ error: "pull model manifest: file does not exist" })}\n`);
+    if (!model) return void res.end(`${JSON.stringify({ error: pullErrors[tag] ?? "pull model manifest: file does not exist" })}\n`);
     const digest = "sha256:0000000000000000000000000000000000000000000000000000000000000001";
     line({ status: `pulling ${digest.slice(7, 19)}`, digest, total: 1_000, completed: 400 });
     await pullHold;

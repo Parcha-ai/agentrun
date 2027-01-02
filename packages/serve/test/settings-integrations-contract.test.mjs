@@ -287,7 +287,7 @@ async function localHost(t, options = {}) {
 }
 
 const available = {
-  machine, ollama: { asked: true, reachable: true, version: "0.40.17" },
+  machine, ollama: { asked: true, reachable: true, version: "0.40.18" },
   recommended: { tag, why: "qwen3:8b fits this machine's 32.0 GiB of memory (it needs 15 GiB).", pulled: false },
   pull: null, can_pull: true, refused: null,
 };
