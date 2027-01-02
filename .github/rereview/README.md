@@ -32,7 +32,8 @@ A re-review settles what was open, then looks at what the push changed.
 - The other reviewer's summary, the last version that reviewer wrote itself, at most 6,000 characters, without links,
   pictures and prompts. A fault that stands only there becomes a finding if the code still has it.
 
-A new comment or answer in one of these threads lets the same commit be asked for again.
+A new comment or answer in one of these threads lets the same commit be asked for again, and so does a new thread of the other
+reviewer. A new thread of this reviewer's own does not.
 
 ## Folders read only where they changed
 
@@ -47,18 +48,33 @@ A new comment or answer in one of these threads lets the same commit be asked fo
 
 A file under one of them that the pull request does not change is not in `all.*.txt`: `index.txt` names it and says it was
 left out, and the reviewer is not given it. A file the pull request changes goes along whole, as everywhere, and such a pull
-request is reviewed like any other. When files were left out, the reviewer is told under which folders, and the review says
-that they were not looked at.
+request is reviewed like any other. So does a file that an open finding or open comment stands at, changed or not, but none of
+its neighbours: without its text nobody could see whether it is mended. A binary file or one over 1 MB is never in
+`all.*.txt`. When files were left out, the reviewer is told under which folders, and the review says that they were not looked
+at.
+
+`LEAVE_OUT`, folders apart by blanks, comes before all of this: a file in one of them is never given, whoever names it. A
+finding or comment that stands at such a file stays open whatever the reviewer says of it, and the review says that the file
+was not given. Only a person settles it, by resolving its thread. A pull request that changes such a file is not reviewed.
 
 A folder is a path from the repository's root and matches by whole names: `a/test` takes nothing of `a/tests`. One that is
 not there changes nothing. With one that is absolute or has `..`, nothing starts.
+
+## After a change of the base branch
+
+Changed by hand, or by GitHub when the branch below was merged: the next review asked for reads the whole pull request against
+the new base, not only the last push, and says so. The same holds for a base changed and changed back, and up to half an hour
+after the change. What was open stays open and what was settled stays settled, also from reviews against the earlier base. The
+size limit counts the whole change then, and the check is never green without a run. A change of the base starts nothing by
+itself: the check from before stays on the commit until somebody asks.
 
 ## How it runs
 
 `rereview.yml` runs `rereview.py` as it is on the default branch. It packs the pull request's code as plain text files, starts
 one run of the agent in `agent.json` on AgentRun, and writes the review and the check. The code is never run. The files
 sent are deleted when the review ends; the run keeps its own copy, which goes when the
-clean-up deletes the run and stays where the clean-up is off. The agent has a shell that only reads. If the workspace holds no
+clean-up deletes the run and stays where the clean-up is off. The agent has a shell that only reads. With EGRESS none, nothing starts where the server doesn't offer it.
+If the workspace holds no
 agent that is word for word the one in `agent.json`, nothing starts. At most two reviews run at once and the rest wait.
 There is no limit for a day; `DAY_RUNS` and `DAY_USD` in the workflow set one, and at it the review says so on the pull request.
 An App gets at most three reviews of one commit, those that failed among them, a person as many as they ask for. After a rebase the review goes on from what
@@ -102,7 +118,8 @@ the commit it read, when, what is settled and which findings are open. Nothing i
 What the other reviewer has read is taken from the last line of its one summary, in its own form and its own versions, and
 only when that commit is one of this pull request. Without a run the check is green only when the reviewer itself has read
 the pull request before and nothing of it has changed since. Every review says from which commit on the reviewer has read
-the pull request; a 5/5 speaks for that part alone. A thread or a review under this name without a good signature counts for
+the pull request, or that it has read all of it against the present base; a 5/5 speaks for that part alone. A thread or a
+review under this name without a good signature counts for
 nothing, and the review says how many there are. A finding that was open and is now deleted or rewritten is said to be
 missing, and the review is never 5/5 then. With a new key the reviewer no longer knows its earlier findings. The check is no
 approval; before it is ever required, the reviewer needs an App of its own.
