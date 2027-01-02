@@ -459,7 +459,9 @@ export interface TurnRecordData {
    *  ended this turn: each is a turn of its own, for a claim that comes after the one that saw the stop too. */
   readonly givenBack?: readonly string[];
   /** On an `interrupted` turn a client's Esc ended: when it was pressed (team-person-stop.ts). An Esc writes no command
-   *  row, so this is what tells it from a turn the harness cut on its own. */
+   *  row, so this is what tells it from a turn the harness cut on its own. The row the press itself writes
+   *  (HELD_FOR_CLIENTS) has it too, for a turn whose end has no such time: one that a claim which saw no press wrote, or
+   *  pi's with none. */
   readonly escapedAt?: number;
   /** "length" when its adapter's turn_end said the model's output limit cut the turn: kept here as well as on the turn's
    *  last model message, since a turn cut before it said anything has none. Absent otherwise. */

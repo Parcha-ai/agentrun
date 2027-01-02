@@ -376,8 +376,16 @@ export async function loseClaim(data, id) {
 
 /** A test server's runner is this checkout's, its version before `expect_mode`'s floor: its row written as a release's. */
 export const releasedRunners = async ({ data }) => {
-  const db = await raw(join(data, "store.sqlite"));
-  const set = "BEGIN UPDATE runners SET version = '0.1.0-beta.570' WHERE runner = NEW.runner; END";
-  await db.exec(`CREATE TRIGGER released_put AFTER INSERT ON runners ${set}; CREATE TRIGGER released_beat AFTER UPDATE OF version ON runners ${set}; UPDATE runners SET version = '0.1.0-beta.570';`);
+  // The store that test's server opened: Postgres where it asked for one (serverStoreOnTarget), else its data directory's.
+  const schema = onPostgres ? process.env.AGENTRUN_STORE_SCHEMA : undefined;
+  const db = await raw(schema ? `pg:${schema}` : join(data, "store.sqlite"));
+  const version = "UPDATE runners SET version = '0.1.0-beta.570'";
+  const set = `BEGIN ${version} WHERE runner = NEW.runner; END`;
+  await db.exec(schema
+    // Only a row that says another: Postgres runs a trigger on its own write again.
+    ? `CREATE FUNCTION released() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF NEW.version <> '0.1.0-beta.570' THEN ${version} WHERE runner = NEW.runner; END IF; RETURN NEW; END $$;
+       CREATE TRIGGER released_put AFTER INSERT ON runners FOR EACH ROW EXECUTE FUNCTION released();
+       CREATE TRIGGER released_beat AFTER UPDATE OF version ON runners FOR EACH ROW EXECUTE FUNCTION released(); ${version};`
+    : `CREATE TRIGGER released_put AFTER INSERT ON runners ${set}; CREATE TRIGGER released_beat AFTER UPDATE OF version ON runners ${set}; ${version};`);
   await db.close();
 };
