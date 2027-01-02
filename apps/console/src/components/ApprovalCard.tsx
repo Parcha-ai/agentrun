@@ -17,6 +17,8 @@ export type ApprovalCardProps = {
    *  note so they are seen without scrolling, and `heading` (the agent, the run, when it asked) on top. */
   compact?: boolean;
   heading?: ReactNode;
+  /** The page takes a message now: the full card says one may be typed instead. The compact card never says it. */
+  canMessage?: boolean;
 };
 
 /** The note's longest, as the server takes it. */
@@ -28,7 +30,7 @@ const NOTE_MAX = 2000;
  *  A call its MCP server marks destructive says so, and its Allow takes a second click: Allow once asks again in place,
  *  naming the call, the keyboard on Back; only "Allow this destructive call" sends the allow, and Back or Esc puts the
  *  keyboard on Allow once again. Its Deny stays one click. */
-export function ApprovalCard({ pending, onAnswer, compact = false, heading }: ApprovalCardProps) {
+export function ApprovalCard({ pending, onAnswer, compact = false, heading, canMessage = false }: ApprovalCardProps) {
   const [note, setNote] = useState("");
   const [busy, setBusy] = useState(false);
   const [problem, setProblem] = useState<string | null>(null);
@@ -86,7 +88,7 @@ export function ApprovalCard({ pending, onAnswer, compact = false, heading }: Ap
               className="mt-1 block resize-y py-2 font-sans text-lead" />
           </label>
           {!compact && buttons}
-          {!compact && <p className="text-small text-muted-foreground">or type what to do instead; sending it declines this call</p>}
+          {!compact && canMessage && <p className="text-small text-muted-foreground">or type what to do instead; sending it declines this call</p>}
           {problem && <p className="font-mono text-small text-destructive-text" role="alert">{problem}</p>}
         </div>
       )}
