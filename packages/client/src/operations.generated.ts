@@ -686,6 +686,7 @@ export type RunSummary = {
     model_requests: null;
   };
   pane?: string;
+  on_model_key_spent?: "wait";
   factory?: {
     lifecycle_version: string;
     source: "managed" | "native" | "sdk" | "cli";
@@ -1093,6 +1094,7 @@ export type Run = {
     };
     model_requests: null;
   };
+  on_model_key_spent?: "wait";
   factory?: {
     lifecycle_version: string;
     source: "managed" | "native" | "sdk" | "cli";
@@ -1179,7 +1181,6 @@ export type Run = {
   github?: "operator";
   egress?: "none" | "open";
   cap_pricing?: "expected";
-  on_model_key_spent?: "wait";
   raises?: "never";
   idle_paused?: true;
   files_writing?: true;

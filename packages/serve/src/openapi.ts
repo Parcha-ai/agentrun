@@ -5871,6 +5871,7 @@ const FACTORY_ACTIVITY: Json = {
   "x-agentrun-serve": "factory/1",
 };
 const RUN_FIELDS: Record<string, Json> = {
+  on_model_key_spent: { enum: ["wait"], description: "On the run read, the start's answer and runs lists: `wait` when the run waits on a refusal of its own model key (RunCreate `on_model_key_spent`); absent when it ends on one, also where its start asked and the run cannot wait.", "x-agentrun-serve": "keyspent/1" },
   factory: FACTORY_ACTIVITY,
   console_url: CONSOLE_URL("run"),
   revision: { type: "string", description: "The id of the agent revision the run runs.", "x-agentrun-serve": "serve/1" },
@@ -6579,7 +6580,6 @@ const FIELD_EXTENSIONS: Record<string, Record<string, Json>> = {
     github: { type: "string", enum: ["operator"], description: "On the run read alone, never a list's: `operator` when its start asked the launch hook's host for its shell commands' GitHub token (RunCreate `github`); absent when it did not. Never the token.", "x-agentrun-serve": "githuboperator/1" },
     egress: { type: "string", enum: ["none", "open"], description: "On the run read alone, never a list's: the run's `egress` as its start set it (RunCreate `egress`): `none`, its computer's programs have no network; `open`, its computer's egress was opened. Absent: its start set none.", "x-agentrun-serve": "runegress/1" },
     cap_pricing: { enum: ["expected"], description: "On the run read alone, never a list's: `expected` when its start priced its model requests at what their cache is expected to make them cost (RunCreate `cap_pricing`), so its booked spend can pass its cap by what a cache miss cost; absent when every request was priced at its worst case.", "x-agentrun-serve": "cappricing/1" },
-    on_model_key_spent: { enum: ["wait"], description: "On the run read alone, the start's answer included: `wait` when the run waits on a refusal of its own model key (RunCreate `on_model_key_spent`); absent when it ends on one, also where its start asked and the run cannot wait.", "x-agentrun-serve": "keyspent/1" },
     raises: { enum: ["never"], description: "On the run read alone, never a list's: `never` when its start said its host never raises it while it is paused at its cap (RunCreate `raises`), so a paid tool call refused for room was answered to the agent; absent when it did not.", "x-agentrun-serve": "raises/1" },
     idle_paused: IDLE_PAUSED,
     files_writing: { type: "boolean", enum: [true], description: "The computer can still write files or its final save is in progress.", "x-agentrun-serve": "commandseconds/1" },

@@ -431,6 +431,7 @@
         "Run.sdk",
         "Run.cli_learning",
         "Run.native",
+        "Run.on_model_key_spent",
         "Run.factory",
         "Run.console_url",
         "Run.revision",
@@ -449,7 +450,6 @@
         "Run.github",
         "Run.egress",
         "Run.cap_pricing",
-        "Run.on_model_key_spent",
         "Run.raises",
         "Run.idle_paused",
         "Run.files_writing",
@@ -505,6 +505,7 @@
         "RunSummary.cli_learning",
         "RunSummary.native",
         "RunSummary.pane",
+        "RunSummary.on_model_key_spent",
         "RunSummary.factory",
         "RunSummary.console_url",
         "RunSummary.revision",
@@ -75550,6 +75551,13 @@
             ],
             "x-agentrun-serve": "native/1"
           },
+          "on_model_key_spent": {
+            "enum": [
+              "wait"
+            ],
+            "description": "On the run read, the start's answer and runs lists: `wait` when the run waits on a refusal of its own model key (RunCreate `on_model_key_spent`); absent when it ends on one, also where its start asked and the run cannot wait.",
+            "x-agentrun-serve": "keyspent/1"
+          },
           "factory": {
             "type": "object",
             "additionalProperties": false,
@@ -76090,13 +76098,6 @@
             ],
             "description": "On the run read alone, never a list's: `expected` when its start priced its model requests at what their cache is expected to make them cost (RunCreate `cap_pricing`), so its booked spend can pass its cap by what a cache miss cost; absent when every request was priced at its worst case.",
             "x-agentrun-serve": "cappricing/1"
-          },
-          "on_model_key_spent": {
-            "enum": [
-              "wait"
-            ],
-            "description": "On the run read alone, the start's answer included: `wait` when the run waits on a refusal of its own model key (RunCreate `on_model_key_spent`); absent when it ends on one, also where its start asked and the run cannot wait.",
-            "x-agentrun-serve": "keyspent/1"
           },
           "raises": {
             "enum": [
@@ -79684,6 +79685,13 @@
             "type": "string",
             "description": "EXPERIMENTAL: the CLI named at pane start. Saved runs keep the original name even when that CLI is no longer supported. For a live Codex pane, attach with `agentrun codex --run <run id>`. POST /runs/{run_id}/messages refuses pane messages (409 not_continuable). Absent on every other run.",
             "x-agentrun-serve": "pane/4"
+          },
+          "on_model_key_spent": {
+            "enum": [
+              "wait"
+            ],
+            "description": "On the run read, the start's answer and runs lists: `wait` when the run waits on a refusal of its own model key (RunCreate `on_model_key_spent`); absent when it ends on one, also where its start asked and the run cannot wait.",
+            "x-agentrun-serve": "keyspent/1"
           },
           "factory": {
             "type": "object",

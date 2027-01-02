@@ -14,6 +14,7 @@ import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { commitWrites } from "@earendil-works/pi-durable/testing";
 import { createHash, randomBytes } from "node:crypto";
 import { agent, answerFlow, client, FAUX, flowAgent, follow, serve, startServe, withEnv } from "./support.mjs";
+import { startFauxGateway } from "./fixtures/faux-gateway.mjs";
 import { wakeTarget } from "../dist/run-wakes.js";
 import { until } from "./runner-support.mjs";
 import { storeOn } from "./store-helpers.mjs";
@@ -71,6 +72,60 @@ async function filtersMatchViews(api, query = "") {
   const statusOf = new Map();
   for (const { run_id } of all) statusOf.set(run_id, (await api("GET", `/runs/${run_id}`)).body.status);
   for (const status of STATUSES) assert.deepEqual(filtered[status], all.map((item) => item.run_id).filter((id) => statusOf.get(id) === status), `status=${status}${query} lists the runs whose read says ${status}`);
+}
+
+async function stoppedRun(t, waits) {
+  const gateway = await startFauxGateway({ hang: () => true });
+  t.after(() => gateway.close());
+  withEnv(t, { AGENT_MODEL_BASE_URL: gateway.url, AGENT_MODEL: "gpt-5.4-mini", AGENT_MODEL_PRICE: "1,2" });
+  const { api, store } = await serve(t, { faux: undefined, listerIdleMs: Infinity });
+  assert.equal((await api("POST", "/agents", agent("one", { max_cost_usd: 5 }))).status, 201);
+  const started = await api("POST", "/agents/one/runs", {
+    input: { content: "Count the birds." },
+    model_key: "test-model-key",
+    ...(waits ? { on_model_key_spent: "wait" } : {}),
+  });
+  assert.equal(started.status, 202, JSON.stringify(started.body));
+  const id = started.body.run_id;
+  await follow(api, id, ["working"]);
+  assert.equal((await api("POST", `/runs/${id}/stop`)).status, 200);
+  await follow(api, id, ["input_required"]);
+  const view = (await api("GET", `/runs/${id}`)).body;
+  assert.equal(view.pending.kind, "stopped");
+  assert.equal(view.on_model_key_spent, waits ? "wait" : undefined);
+  return { api, store, id, view };
+}
+
+test("a stopped run lists its wait for a model key as its own read does", async (t) => {
+  const { api, view } = await stoppedRun(t, true);
+  for (const path of ["/runs", "/agents/one/runs"]) {
+    const [row] = await everyItem(api, path);
+    assert.equal(row.on_model_key_spent, view.on_model_key_spent);
+  }
+});
+
+for (const waits of [true, false]) {
+  test(waits ? "a version 2 listing of a stopped run is rebuilt with its model key wait" : "two lists build a stopped run without a model key wait once", async (t) => {
+    const { api, store, id, view } = await stoppedRun(t, waits);
+    await everyItem(api, "/runs");
+    const keep = async (version, title) => {
+      const { listing, listMark } = await listedRow(store, id);
+      const { on_model_key_spent, ...item } = listing.item;
+      assert.ok(await store.runs.putListing(id, listMark, {
+        ...listing, version, item: { ...item, title }, status: item.status, live: false, until: null, flags: 0,
+      }));
+    };
+    await keep(2, "Version two");
+    const [row] = await everyItem(api, "/runs?status=input_required");
+    assert.equal(row.on_model_key_spent, view.on_model_key_spent);
+    assert.equal(row.title, view.title);
+    const { listing } = await listedRow(store, id);
+    assert.equal(listing.item.on_model_key_spent, view.on_model_key_spent);
+    if (!waits) {
+      await keep(listing.version, "Kept title");
+      assert.equal((await everyItem(api, "/runs"))[0].title, "Kept title");
+    }
+  });
 }
 
 test("a runs list shows each run as the run's own read does, field by field, in every status, and a status filter finds each where its read says it is", { timeout: 240_000 }, async (t) => {
