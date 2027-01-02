@@ -219,7 +219,8 @@ says so once.
 
 ## An open terminal and a run with no session
 
-A run that waits for a person, was stopped or has ended has no session, so a dial finds none (404). `agentrun claude`
+A run that waits for a person, was stopped or has ended has no session, so a dial finds none (404). A run paused idle
+or paused at its cap says so in the 404's error body. `agentrun claude`
 then reads the run once for why, says it in the TUI and stays open. After an end it draws what was said in the run since
 the last message the terminal has, read from the run's timeline: the messages sent from elsewhere and the answers, in
 order, the last answer whole and one before it up to 2,000 characters. When none of the terminal's messages is there, or

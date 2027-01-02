@@ -1309,6 +1309,18 @@ async function readPaused({ api, store }, id) {
   assert.deepEqual([after.state, after.epoch], ["parked", epoch], "a plain read woke it");
 }
 
+/** What run `id`'s attach route answers a plain dial with: its status and the words in its body, null for none. */
+async function dialRefused(url, token, id, headers = []) {
+  const { port } = new URL(url), socket = connect(Number(port), "127.0.0.1");
+  let text = "";
+  socket.on("data", (chunk) => (text += chunk));
+  const over = once(socket, "close");
+  socket.write([`GET /v2/runs/${id}/attach/claude HTTP/1.1`, `Host: 127.0.0.1:${port}`, `Authorization: Bearer ${token}`, ...headers, "Upgrade: websocket", "Connection: Upgrade", `Sec-WebSocket-Key: ${randomBytes(16).toString("base64")}`, "Sec-WebSocket-Version: 13", "", ""].join("\r\n"));
+  await over;
+  const [head, body] = text.split("\r\n\r\n");
+  return [Number(head.split(" ")[1]), body ? JSON.parse(body).error.message : null];
+}
+
 /** A claude-agent run with bash and background commands, held for a TUI: each of its claims handed a box of its own over
  *  the run's folder. `say` runs a model turn on a message holding the word: a command, else words. */
 async function idleClaude(t, launch = {}, { tools = [], ...more } = {}) {
@@ -1369,6 +1381,10 @@ test("an idle claude-agent run pauses with its TUI open; a message wakes it once
   assert.deepEqual([paused.status, paused.state, paused.idle_paused, paused.claim], ["working", "idle", true, null], JSON.stringify(paused));
   await readPaused(run, id);
   const boxes = run.boxes.length;
+  assert.deepEqual(await dialRefused(url, token, id), [404, "Paused after 10 minutes with nothing to do. A message wakes it."], "the refusal says why");
+  assert.deepEqual(await dialRefused(url, token, "run-none"), [404, null], "no such run: no words");
+  assert.deepEqual(await dialRefused(url, token, id, ["AgentRun-Workspace: another"]), [403, null], "nothing of the run to another workspace");
+  assert.deepEqual(await dialRefused(url, "no-key-of-this-server", id), [401, null], "nor to one with no key");
   assert.equal((await api("POST", `/runs/${id}/messages`, { content: "read them", expect_mode: "steer" })).status, 202);
   await until(() => existsSync(join(run.folder, "read-back.txt")), "the woken turn's command", 120_000);
   assert.equal((await api("GET", `/runs/${id}`)).body.idle_paused, undefined, "gone once woken");
@@ -1666,6 +1682,8 @@ for (const late of [false, true]) {
     const parked = () => until(async () => (await read()).pending?.kind === "budget" && (await store.runs.get(id)).state === "parked", "parked for a raise", 90_000);
     assert.equal((await api("POST", `/runs/${id}/messages`, { content: "no room words" })).status, 202);
     await parked();
+    await until(async () => (await store.agentAttaches.of(id)).length === 0 && (await read()).claim === null, "its session gone", 60_000);
+    assert.deepEqual(await dialRefused(url, token, id), [404, "The run is paused at its cap."], "the refused attach says why");
     const spent = (await read()).cost.usd;
     assert.equal((await api("POST", `/runs/${id}/stop`)).status, 200);
     await until(async () => (await store.runs.get(id)).state === "stopped", "the stop taken", 60_000);

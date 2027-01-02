@@ -1257,6 +1257,13 @@ test("the pinned Codex: a run's question reads as one, its turn told as complete
   assert.ok(!JSON.stringify(tui.got.filter((m) => m.method?.startsWith("item/") && m.params.item?.type === "agentMessage")).includes("Which colour?"), "not said a second time live");
   // Parked on its question, the run closes the terminal's socket itself.
   await until(async () => (await api("GET", `/runs/${id}`)).body.status === "input_required", "the run waits on its question", 60_000);
+  // A terminal is refused meanwhile, with no words: it is neither paused idle nor at its cap.
+  const { port } = new URL(url), dialled = connect(Number(port), "127.0.0.1");
+  let refusal = "";
+  dialled.on("data", (chunk) => (refusal += chunk));
+  dialled.write([`GET /v2/runs/${id}/attach/codex HTTP/1.1`, `Host: 127.0.0.1:${port}`, `Authorization: Bearer ${token}`, "Upgrade: websocket", "Connection: Upgrade", `Sec-WebSocket-Key: ${randomBytes(16).toString("base64")}`, "Sec-WebSocket-Version: 13", "", ""].join("\r\n"));
+  await once(dialled, "close");
+  assert.equal(refusal, "HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
   assert.equal((await api("POST", `/runs/${id}/messages`, { content: "blue, small" })).status, 202);
   const later = await attachWhenUp(t, url, token, id);
   await later.ask("initialize", { clientInfo: { name: "codex-tui", version: "0" } });
