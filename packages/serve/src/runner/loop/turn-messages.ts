@@ -203,6 +203,8 @@ export function createTurnMessages(live: {
   readonly gate: Gate | undefined;
   readonly context: Context;
   readonly turnsOver: boolean;
+  /** A person's stop of pi's open turn was on the record when this claim took the turn up. */
+  readonly stopFound: boolean;
   /** The run was stopped, or its claim is over: no turn starts from here. */
   readonly stopped: boolean;
   /** A client stopped the turn, and none began since. */
@@ -658,6 +660,7 @@ export function createTurnMessages(live: {
 
   const abortedOther = (): TurnEnd["status"] => {
     const attached = live.specNow?.attached;
+    if (attached && live.stopFound) return "interrupted";
     if (!attached || attached.woken) return "completed";
     return typeof attached.held === "function" ? (attached.held() ? "interrupted" : "completed") : "interrupted";
   };

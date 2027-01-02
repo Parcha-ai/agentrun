@@ -216,8 +216,8 @@ export const HELPED = {
 };
 
 /** A run of `subject` started blank with its terminal joined, its first message answered. Without `joins`, no terminal: it is
- *  started with that message. */
-export async function talking(t, subject, { run: asks = {}, joins = true, ...more } = {}) {
+ *  started with that message, or with `first`, which is not waited for. */
+export async function talking(t, subject, { run: asks = {}, joins = true, first, ...more } = {}) {
   await serverStoreOnTarget();
   const model = await (subject.model ?? modelFor)(t);
   withEnv(t, { AGENTRUN_SEAL_KEY: randomBytes(32).toString("base64"), ...(await subject.env(model, t)) }, NAMES);
@@ -231,7 +231,7 @@ export async function talking(t, subject, { run: asks = {}, joins = true, ...mor
   }
   const started = async () => {
     assert.equal((await server.api("POST", "/agents", agent("one", subject.agent))).status, 201);
-    const run = await server.api("POST", "/agents/one/runs", { input: { content: joins ? "" : "say 1" }, ...asks });
+    const run = await server.api("POST", "/agents/one/runs", { input: { content: joins ? "" : (first ?? "say 1") }, ...asks });
     assert.equal(run.status, 202, JSON.stringify(run.body));
     return run.body.run_id;
   };
@@ -276,6 +276,7 @@ export async function talking(t, subject, { run: asks = {}, joins = true, ...mor
   assert.equal(Number((await db.get("SELECT count(*) AS n FROM runs WHERE id = ?", id)).n), 1, "the run is in the store that the test reads");
   t.diagnostic(`store: ${db.kind ?? "sqlite"}`);
   await db.close();
+  if (first) return talk;
   if (client) assert.equal(await talk.say("say 1"), undefined);
   await talk.answered("say 1");
   await talk.rested("say 1");
