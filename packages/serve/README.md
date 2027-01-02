@@ -7305,7 +7305,10 @@ host's key, it waits within the trigger's bound, and a conversation's event stee
 opens a completed run again. The firing is the message's key: a second delivery writes nothing and answers the same
 `message_id` (`idempotent-replayed: true`), the request takes no `Idempotency-Key`, `said` or `learn`, and a firing not
 handed for that run is refused with 422 `not_due`. The host can deliver it before it answers or after: a 2xx records
-the firing `sent` to `run_id` with a `start_by` 10 minutes on, until which it takes that one delivery. A 429, a 5xx or
+the firing `sent` to `run_id` with a `start_by` 10 minutes on, until which it takes that one delivery.
+If the run refuses that delivery for `mode_not_expected` (412) or `max_turn_cost_usd` (422), the host can try again
+until 45 minutes after the firing was recorded (`at`) or the original deadline, whichever is later. Wakes and team
+messages keep their own deadlines. A 429, a 5xx or
 no answer is a failed try, as for a start, and a 503 with a `Retry-After` waits as a start's does. Any other answer is final: the firing is `skipped`, its `reason` the `code`
 of the host's JSON answer (`{"code": "blocked"}`), else `hook_failed` and the status. A host that does not know
 `kind: "message"` answers 4xx (`unknown_kind`, say), so the event is skipped and never delivered past it.
@@ -10617,8 +10620,9 @@ carries no cost at all, as from a provider that does not price the model. The te
 - The AgentRun image defaults to `AGENTRUN_RUN_USER=slot` even when the setting is empty. If the image is missing
   `agentrun-runas`, its runner refuses to claim runs. Restore the helper or reinstall the image.
 - A platform that strips the image's file capabilities, or starts it with `no-new-privileges` (Docker's
-  `security_opt: no-new-privileges:true`, Kubernetes' `allowPrivilegeEscalation: false`), leaves the helper unable to
-  switch, or unable to start (a spawn `EPERM`): the runner then refuses to claim, saying so and naming the setting, and
+  `security_opt: no-new-privileges:true`, Kubernetes' `allowPrivilegeEscalation: false`), or whose seccomp profile or LSM
+  (AppArmor, SELinux) blocks user namespaces, can leave the helper unable to switch, or unable to start (a spawn
+  `EPERM`): the runner then refuses to claim, quoting the helper's reason and listing these usual causes, and
   stays up claiming nothing, with no heartbeat (`runner --check` says it is not alive), until it is stopped, so the
   container keeps running. The server still serves its console and API (`GET /v2/health` reads the store and the disk,
   not a runner, and `GET /v2/capabilities` says `run_isolation: "process"`), and its runs wait queued until the setting

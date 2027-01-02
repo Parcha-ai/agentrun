@@ -63,7 +63,7 @@ import { redactedAnswer, withheldWhole } from "./key-refusal.js";
 import { SIGN_IN_KEY, vendorsOver } from "./sign-ins.js";
 import { answerIn, answerOnce } from "./runner/hand-back.js";
 import { waitingAsk } from "./browser-commands.js";
-import { type Redact, runnerSecrets } from "./runner/redact.js";
+import { bytesHold, type Redact, runnerSecrets, shapesCut } from "./runner/redact.js";
 import { handoverWait, waitingHandoverId } from "./runner/wait-cause.js";
 import { HANDOVER_WAITING, type HandoverAnswered, KINDS } from "./runner/journal-kinds.js";
 import type { ViewerSeam, LiveViewerStore } from "./browser-live.js";
@@ -549,24 +549,26 @@ export const uploadsFrom = (work: Workspace, maxBytes: number, mime: (name: stri
 
 /** An image block's `data` kept whole by the cut: its base64 is an image a model can be sent (attach-images.ts
  *  unattachable: a PNG, JPEG, GIF or WebP whose bytes are the type it names and whose header says its size), and its
- *  decoded bytes, read as text, hold nothing the cut takes out (a held value written after a valid header). */
-const wholeImage = (block: { readonly data?: unknown; readonly mimeType?: unknown }, cut: (text: string) => string): boolean => {
+ *  decoded bytes hold no held value or secret shape. Only a cut without known values needs the text cut here:
+ *  a long run without whitespace in binary data can be ordinary padding. */
+const wholeImage = (block: { readonly data?: unknown; readonly mimeType?: unknown }, cut: Redact): boolean => {
   if (unattachable(block) !== undefined) return false;
   const bytes = Buffer.from(block.data as string, "base64").toString("latin1");
-  return cut(bytes) === bytes;
+  if (!cut.heldValues) return cut(bytes) === bytes;
+  return !bytesHold(cut)(bytes) && shapesCut(bytes) === bytes;
 };
 
 /** Every string in `value` (a tool's answer: its content, its details) passed through `cut`; anything else as it is. An
  *  image block's `data` that is an image (wholeImage) is its pixels' base64, not text, and is kept whole: the cut reads a
  *  run of more than 8,192 characters with no whitespace as "[redacted]" (key-refusal.ts redactedAnswer), which no model
  *  takes as an image. Any other `data`, on a block of any type, is cut like every other string. */
-export function cutAnswer<T>(value: T, cut: (text: string) => string): T {
+export function cutAnswer<T>(value: T, cut: Redact, imageCut: Redact = cut): T {
   if (typeof value === "string") return cut(value) as T;
-  if (Array.isArray(value)) return value.map((item) => cutAnswer(item, cut)) as T;
+  if (Array.isArray(value)) return value.map((item) => cutAnswer(item, cut, imageCut)) as T;
   if (value && typeof value === "object" && Object.getPrototypeOf(value) === Object.prototype) {
     const block = value as { type?: unknown; data?: unknown; mimeType?: unknown };
-    const keep = block.type === "image" && wholeImage(block, cut);
-    return Object.fromEntries(Object.entries(value as Record<string, unknown>).map(([key, item]) => [key, keep && key === "data" ? item : cutAnswer(item, cut)])) as T;
+    const keep = block.type === "image" && wholeImage(block, imageCut);
+    return Object.fromEntries(Object.entries(value as Record<string, unknown>).map(([key, item]) => [key, keep && key === "data" ? item : cutAnswer(item, cut, imageCut)])) as T;
   }
   return value;
 }
@@ -613,7 +615,7 @@ export function answersCutInside(tool: ToolRegistration, cut: Redact): ToolRegis
       try {
         const web = webAnswerCut(cut);
         const textCut = (text: string) => web(tool.name, text) ?? cut(text);
-        return cutAnswer(await (tool.execute as (...a: unknown[]) => Promise<unknown>)(...args), textCut);
+        return cutAnswer(await (tool.execute as (...a: unknown[]) => Promise<unknown>)(...args), textCut, cut.heldValues ? cut : textCut);
       } catch (error) {
         if (error instanceof Error) {
           error.message = cut(error.message);

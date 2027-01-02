@@ -453,14 +453,14 @@ for (const [what, reads, body, expected] of [
 /** Run run-9 of a server, ended, with an answer: a message (`sent`) opens its session again, unless `refuse` is the words
  *  it is refused with. `then`: what the run reads as after its first read. `unread`: the words its reads are refused with.
  *  `harness`: what its agent runs on, when the reads say it. */
-async function endedRun(t, { status = "completed", review, refuse, later = [], after = [], pending, then, unread, harness, computer, pane } = {}) {
+async function endedRun(t, { status = "completed", review, refuse, later = [], after = [], pending, then, unread, harness, computer, place, pane } = {}) {
   const sent = [];
   const keys = [];
   let reads = 0;
   const server = createServer(async (req, res) => {
     const answer = (code, body) => res.writeHead(code, { "content-type": "application/json" }).end(JSON.stringify(body));
     if (req.method === "GET" && req.url === "/v2/runs/run-9" && unread) return answer(500, { error: { code: "internal", message: unread } });
-    if (req.method === "GET" && req.url === "/v2/runs/run-9") return answer(200, { run_id: "run-9", status, review, ended_at: "2026-12-01T09:00:00.000Z", result: { final_answer: "\u001b[2JThe first answer.\n" }, ...(computer ? { computer } : {}), ...(pane ? { pane } : {}), ...(pending ? { pending } : {}), ...(harness ? { agent_id: "helper", revision: "rev-1" } : {}), ...(reads++ ? then : {}), ...(sent.length ? after.shift() : {}) });
+    if (req.method === "GET" && req.url === "/v2/runs/run-9") return answer(200, { run_id: "run-9", status, review, ended_at: "2026-12-01T09:00:00.000Z", result: { final_answer: "\u001b[2JThe first answer.\n" }, ...(computer ? { computer } : {}), place, ...(pane ? { pane } : {}), ...(pending ? { pending } : {}), ...(harness ? { agent_id: "helper", revision: "rev-1" } : {}), ...(reads++ ? then : {}), ...(sent.length ? after.shift() : {}) });
     if (harness && req.url === "/v2/agents/helper") return answer(200, { agent_id: "helper", revision: "rev-1", definition: { harness } });
     if (req.method !== "POST" || req.url !== "/v2/runs/run-9/messages") return res.writeHead(404).end();
     let body = "";
@@ -624,7 +624,7 @@ test("a run no terminal opens gets no message, typed or --task: the command that
   const send = (base) => `No terminal opens this run. Send it with \`agentrun runs message run-9 --content TEXT --base-url ${base}\`.`;
   // A pane takes no message by that command either.
   const old = () => "This pane kind is no longer supported. Start a regular run instead.";
-  for (const [run, words] of [[{ harness: "opencode" }, send], [{ harness: "pi", computer: { kind: "desktop" } }, send], [{ pane: "claude" }, old]]) {
+  for (const [run, words] of [[{ harness: "opencode" }, send], [{ harness: "pi", computer: { kind: "desktop" } }, send], [{ harness: "pi", place: { mode: "runner" } }, send], [{ pane: "claude" }, old]]) {
     const { base, sent } = await endedRun(t, run);
     const why = (what) => `agentrun claude: ${what} was not sent. ${words(base)}\n`;
     const task = await opened(env, base, ["--run", "run-9", "--task", "go on"]);

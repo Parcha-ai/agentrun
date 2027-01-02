@@ -299,20 +299,26 @@ function ScheduleDetail({ v2, go, agentName, id, every, now, failuresToPause }: 
   // Read again while the page is open, so a timed firing, its run and the next time show with no reload; not while a
   // read or a Run now is out. A read that fails here leaves the page as it was.
   useRereads(() => { if (!reading.current && !firing.current && gone === null) read().catch(() => {}); }, every, [v2, id]);
-  // A schedule with no cap of its own runs under its agent's default (definition.max_cost_usd): read it to say so.
-  // A connected agent has neither: its runs are not capped, and the row says so. What was read is kept with the agent it
-  // was read of, so it never describes the agent the trigger starts next.
-  const [capRead, setCapRead] = useState<{ agentId: string; agentCap: number | undefined; connected: boolean } | null>(null);
-  const capAgent = trigger && trigger.target.kind === "start_run" && typeof trigger.target.max_cost_usd !== "number" ? trigger.target.agent_id : null;
+  // The archive reason can outlast the archive. Read the current agent even for a trigger with its own cap.
+  const agentId = trigger?.target.kind === "start_run" ? trigger.target.agent_id : null;
+  const agentRequest = useRef(0);
+  const [agentRead, setAgentRead] = useState<{ agentId: string; sequence: number; agent?: Agent | null } | null>(null);
+  // Only changing agents resets the read. A slow answer can still arrive during a later trigger refresh.
   useEffect(() => {
-    if (!capAgent) return;
-    let live = true;
-    v2.getAgent(capAgent).then((r) => { if (live) setCapRead({ agentId: capAgent, agentCap: typeof r.agent.definition.max_cost_usd === "number" ? r.agent.definition.max_cost_usd : undefined, connected: agentCapOf(r.agent).connected }); }, () => {});
-    return () => { live = false; };
-  }, [v2, capAgent]);
-  const { agentCap, connected } = capRead && capRead.agentId === capAgent ? capRead : { agentCap: undefined, connected: false };
-  // The agent read with no default: a trigger with no cap of its own starts its runs with none. Unread: said as its default.
-  const shownCap = capRead && capRead.agentId === capAgent ? (agentCap ?? null) : undefined;
+    setAgentRead(agentId === null ? null : { agentId, sequence: 0 });
+  }, [agentId]);
+  useEffect(() => {
+    if (agentId === null) return;
+    const sequence = ++agentRequest.current;
+    v2.getAgent(agentId).then(({ agent }) => {
+      setAgentRead((last) => last?.agentId === agentId && sequence > last.sequence ? { agentId, sequence, agent } : last);
+    }, () => {
+      // A failure ends the initial wait without superseding any successful answer, including one still on its way.
+      setAgentRead((last) => last?.agentId === agentId && last.agent === undefined ? { ...last, agent: null } : last);
+    });
+  }, [v2, agentId, trigger]);
+  const agent = agentRead?.agentId === agentId ? agentRead.agent : undefined;
+  const awaitingAgent = agentId !== null && agent === undefined;
   const appServer = trigger?.source.kind === "composio" ? trigger.source.server : null;
   useEffect(() => {
     if (!appServer) return;
@@ -358,6 +364,17 @@ function ScheduleDetail({ v2, go, agentName, id, every, now, failuresToPause }: 
   const device = (trigger.source.kind === "device") && trigger.target.kind === "start_run" ? trigger.source : null;
   if (!device && !hook && !gh && !app && !feed && !mail && !isScheduleTrigger(trigger)) return <NotASchedule />;
   const runs = trigger as Trigger & { target: Extract<Trigger["target"], { kind: "start_run" }> };
+  const archived = agent?.archived_at != null;
+  // One turned off with its agent's archive keeps that reason after the agent is restored.
+  const offWithAgent = trigger.disabled?.reason === "agent_archived" ? trigger.disabled : null;
+  const disabled = offWithAgent && archived ? `Turned off: ${offWithAgent.detail}` : disabledWords(trigger, failuresToPause);
+  const archiveNotice = archived && trigger.disabled?.reason !== "agent_archived"
+    ? `The agent ${agent.definition.name || agent.agent_id} is archived: unarchive it, then turn the trigger on.`
+    : null;
+  // Only a trigger without its own cap inherits the agent's default.
+  const inherited = typeof runs.target.max_cost_usd !== "number" ? agent : null;
+  const connected = agentCapOf(inherited ?? undefined).connected;
+  const shownCap = inherited ? (inherited.definition.max_cost_usd ?? null) : undefined;
   // A one-time schedule whose time has passed: Done with when it ran (a started firing of its own time, the server's word:
   // nothing to resume), or that its time passed. Resume stays unless the server says it ran: the browser's clock alone
   // may run ahead of the server's.
@@ -420,7 +437,7 @@ function ScheduleDetail({ v2, go, agentName, id, every, now, failuresToPause }: 
           <p className="mt-2 break-words font-mono text-small text-muted-foreground">{hook ? `Webhook · ${hookWhen(hook.source)}` : gh ? `GitHub · ${githubWhen(gh.source)}` : app ? `App · ${composioWhen(app.source)}` : feed ? `Feed · ${feedWhen(feed.source)}` : mail ? `Email · ${emailWhen(mail.source)}` : device ? `${TRIGGER_KINDS[device.kind].label} · ${deviceWhen(device)}` : <span title={cronOf(trigger)}>{scheduleLine(runs.source as Schedule["source"], trigger.next_at, { instead: onceWords(done), now: now() })}</span>}</p>
         </div>
         <div className="ml-auto flex flex-wrap items-center justify-end gap-2">
-          {!(done && "ran" in done) && <Button size="sm" onClick={() => void toggle()} disabled={busy !== null}>{trigger.enabled ? <><Pause aria-hidden /> Pause</> : <><Play aria-hidden /> Resume</>}</Button>}
+          {(trigger.enabled || !archived) && !(done && "ran" in done) && <Button size="sm" onClick={() => void toggle()} disabled={busy !== null || (!trigger.enabled && awaitingAgent)}>{trigger.enabled ? <><Pause aria-hidden /> Pause</> : <><Play aria-hidden /> Resume</>}</Button>}
           {!device && !mail && <Button size="sm" onClick={() => go(`${hashOf(id)}/edit`)}><Pencil aria-hidden /> {hook || gh || app ? "Edit filter" : feed ? "Edit feed" : "Edit"}</Button>}
           {hook && stream && (!settingSecret ? <Button size="sm" onClick={() => setSettingSecret(true)} disabled={busy !== null || renewing}><KeyRound aria-hidden /> Set secret</Button> : (
             <form className="flex flex-wrap items-center gap-2" aria-label="Stream's signing secret" onSubmit={(e) => { e.preventDefault(); void giveSecret(); }}>
@@ -443,12 +460,12 @@ function ScheduleDetail({ v2, go, agentName, id, every, now, failuresToPause }: 
               <Button size="sm" variant="ghost" onClick={() => setConfirming(false)}>Keep</Button>
             </span>
           )}
-          {!device && <Button size="sm" variant="solid" onClick={() => void runNow()} disabled={busy === "fire"}><Zap aria-hidden /> {busy === "fire" ? "Starting" : "Run now"}</Button>}
+          {!device && !archived && <Button size="sm" variant="solid" onClick={() => void runNow()} disabled={busy === "fire" || awaitingAgent}><Zap aria-hidden /> {busy === "fire" ? "Starting" : "Run now"}</Button>}
         </div>
       </div>
-      {disabledWords(trigger, failuresToPause) && (
+      {(disabled || archiveNotice) && (
         <p role="status" data-disabled className="mt-4 border border-warning/50 bg-warning/10 px-3 py-2 text-body text-warning-text">
-          {disabledWords(trigger, failuresToPause)} {trigger.disabled?.reason === "source_unreadable" ? (feed ? "Edit its feeds, then Resume." : "Edit its when, then Resume.") : trigger.disabled?.reason === "auto_paused" ? (done && "passed" in done ? "Its time has passed: edit its time first, then Resume." : done ? "" : "Resume turns it on again.") : ""}
+          {disabled} {archiveNotice ?? (trigger.disabled?.reason === "source_unreadable" ? (feed ? "Edit its feeds, then Resume." : "Edit its when, then Resume.") : trigger.disabled?.reason === "auto_paused" ? (done && "passed" in done ? "Its time has passed: edit its time first, then Resume." : done ? "" : "Resume turns it on again.") : offWithAgent && agent && !archived && !done ? "Resume turns it on again." : "")}
         </p>
       )}
       {said && <ProblemCard problem={said} className="mt-4" />}

@@ -46,7 +46,7 @@ import { adapterRunSpecFromLaunch } from "../dist/runner/adapter-run-spec.js";
 import { cliRunSpecFromLaunch } from "../dist/runner/cli-run-spec.js";
 import { sendCommand } from "../dist/runner/commands.js";
 import { runTimeline } from "../dist/store-reads/journal.js";
-import { purgeAgent, purgeRun } from "../dist/agent-delete.js";
+import { deleteExternalAgent, purgeAgent, purgeRun } from "../dist/agent-delete.js";
 import * as settings from "../dist/store/store.js";
 import { earlierFolderKey, folderGoingKey } from "../dist/workspace/earlier-folder-row.js";
 import * as paths from "../dist/workspace/paths.js";
@@ -720,8 +720,9 @@ for (const harness of Object.keys(HARNESSES)) test(harness + " resumes its sessi
   assert.ok(answered > result && result >= 0 && rows.slice(answered + 1).some(row => row.kind === "final_answer"));
 });
 const ended = { state: "ended", outcome: "completed" };
-for (const agent of [false, true]) for (const writing of [false, true]) {
-  test("deleting a " + (agent ? "whole agent" : "run") + (writing ? " during publication" : " at rest") + " removes every pack", async t => {
+for (const agent of [false, true, "external"]) for (const writing of [false, true]) {
+  const external = agent === "external";
+  test("deleting a " + (external ? "host agent" : agent ? "whole agent" : "run") + (writing ? " during publication" : " at rest") + " removes every pack", async t => {
     const w = await withPack(t, "file", "one");
     assert.equal(w.packs().length, 1);
     const { disk, store } = w, b = await w.start();
@@ -748,7 +749,9 @@ for (const agent of [false, true]) for (const writing of [false, true]) {
     const host = { store, madeFrom: async () => [], forgetCopies: noop, forgetLeftMark: noop, forgetAgent: noop,
       forgetSignIns: noop, removeOwnComputer: noop, deleteLearning: noop, removeDisk: remove, forgetRun: agent ? noop : remove,
       kept: async () => ({ meters: null, spend: { usd: null }, learning: null }), turnOver: async () => false, waitMs: 0, pollMs: 20 };
-    const purging = agent ? purgeAgent(host, agentId) : purgeRun(host, id);
+    const purging = external
+      ? deleteExternalAgent({ ...host, refuse: id => store.agents.archive(id, true) }, agentId)
+      : agent ? purgeAgent(host, agentId) : purgeRun(host, id);
     if (writing) {
       await until(() => store.settings.get(folderGoingKey(id)), "delete has closed the folder");
       assert.equal((await store.runs.get(id)).purgedAt, null);
@@ -756,7 +759,8 @@ for (const agent of [false, true]) for (const writing of [false, true]) {
       gate.resolve();
     }
     await Promise.all([purging, saving]);
-    assert.notEqual((await store.runs.get(id)).purgedAt, null);
+    if (external) assert.equal(await store.runs.get(id), undefined);
+    else assert.notEqual((await store.runs.get(id)).purgedAt, null);
     assert.deepEqual(w.packs(), []);
     assert.equal(indexes(w).length, 0);
     assert.equal(await store.settings.get(settings.PACK_PREFIX + id), undefined);

@@ -403,7 +403,7 @@ export async function waitAtPark(tx: Pick<SqliteExecutor, "run" | "get">, runId:
  *  message waiting (the run read as going on from it, as a completed run a message opens again) is a cancel, waiting or
  *  taken in this commit, that message's run's: it ends cancelled, at this commit's time. Returns `cancelled` when a
  *  cancel changed the staged end, so its journal commit can record that decision. */
-export async function refuseLeftovers(tx: Pick<SqliteExecutor, "run" | "get" | "all">, runId: string, state: RunState | undefined, now: number, dialect: Dialect = SQLITE, keepsEnd = false, census?: RunPatch["census"], endEntry?: number, takes: readonly number[] = []): Promise<"cancelled" | void> {
+export async function refuseLeftovers(tx: Pick<SqliteExecutor, "run" | "get" | "all" | "runCounted">, runId: string, state: RunState | undefined, now: number, dialect: Dialect = SQLITE, keepsEnd = false, census?: RunPatch["census"], endEntry?: number, takes: readonly number[] = []): Promise<"cancelled" | void> {
   if (!isFinalRunState(state)) return;
   // A cancel the API accepted (202, not refused) promised a cancelled run, and the view reads cancelled from that 202 on.
   // A normal end that commits with it still waiting is the cancel's: the run is stopped with outcome 'cancelled' (stopEnd's
@@ -592,14 +592,16 @@ const stopIds = (d: Dialect): string =>
 
 /** Withdraw the person's untaken messages before the turn begins, or their unused answers to the open question
  *  once it begins. A message after the relevant stop is left to the end's usual handling. */
-async function withdrawBeforeTurn(tx: Pick<SqliteExecutor, "run" | "get" | "all">, runId: string, now: number, dialect: Dialect, endEntry: number | undefined, takes: readonly number[]): Promise<void> {
+async function withdrawBeforeTurn(tx: Pick<SqliteExecutor, "run" | "get" | "all" | "runCounted">, runId: string, now: number, dialect: Dialect, endEntry: number | undefined, takes: readonly number[]): Promise<void> {
   const stop = await tx.get<Stops>(`SELECT ${stopIds(dialect)} FROM commands, runs WHERE commands.run_id = ? AND runs.id = commands.run_id AND runs.state = 'stopped' AND runs.outcome = 'stopped' AND commands.kind = 'stop' AND commands.refused IS NULL AND (commands.taken_at IS NULL${takes.length ? ` OR commands.id IN (${takes.map(() => "?").join(", ")})` : ""})`, runId, ...takes);
   if (stop?.id === null || stop?.id === undefined) return;
   // A stop ends the run's own wakes (triggers.ts restWakes), so one whose message no turn took is refused with them, whether
   // a turn had begun or not, and one that came between the stop and this end too: none opens the run after a stop.
   // A team's message is refused so too: a stopped worker waits for its person, and no other agent's words open it.
-  await tx.run(`UPDATE commands SET taken_at = ?, refused = ?, ${settledBody(dialect)} WHERE run_id = ? AND taken_at IS NULL AND refused IS NULL AND kind = 'steer'
-    AND ${wakeOrTeamMessage(dialect)}`, now, endedReason("stopped"), runId, WAKE_OPENS);
+  const unread = await tx.all<{ id: number | string }>(`UPDATE commands SET taken_at = ?, refused = ?, ${settledBody(dialect)} WHERE run_id = ? AND taken_at IS NULL AND refused IS NULL AND kind = 'steer'
+    AND ${wakeOrTeamMessage(dialect)} RETURNING id`, now, endedReason("stopped"), runId, WAKE_OPENS);
+  // The host's stop ends no wake, so one of these reads as missed. A person's stop ends them instead.
+  if (stop.answers === null) for (const { id } of unread) await missWake(tx, dialect, runId, Number(id), now, endedReason("stopped"));
   const before = await sentBeforeStop(tx, runId, stop, dialect, endEntry);
   if (!before) return;
   if (before.sending.length > 0) {

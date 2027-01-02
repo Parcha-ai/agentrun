@@ -1,6 +1,7 @@
 // The answers of ended runs are built a few at a time (ended-builds.ts): 3 on the server, 2 of one workspace. These pin who
 // waits, who never does, what is shared, and that a place always comes back.
 import assert from "node:assert/strict";
+import { AsyncLocalStorage } from "node:async_hooks";
 import { randomBytes } from "node:crypto";
 import { test } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
@@ -8,7 +9,9 @@ import { end, seedRun } from "./read-work.mjs";
 import { storeOn } from "./store-helpers.mjs";
 import { call, cookieOf, serve, withEnv } from "./support.mjs";
 
-const { endedBuilds } = await import("../dist/ended-builds.js");
+const { EndedBuilds, endedBuilds } = await import("../dist/ended-builds.js");
+const { ApiError } = await import("../dist/errors.js");
+const { inWorkspace, outOfScope, workspaceNow } = await import("../dist/workspace-scope.js");
 const { KeptAnswers } = await import("../dist/kept-answers.js");
 const { streamOpens } = await import("../dist/routes/run-timeline.js");
 const { forgetServed } = await import("../dist/store-view.js");
@@ -385,6 +388,113 @@ async function server(t, options = {}) {
   return { ...made, state, go: () => { state.hold = false; gate.resolve(); } };
 }
 
+/** A server (server) with API tokens of workspaces `a` and `b` and one with none, an ended run of each (`a-1`, `b-1`,
+ *  `b-2`), one place of ended builds, and `lined(count)`: once `count` more requests wait or build in the line. */
+async function workspaces(t) {
+  const scoped = `not-a-secret-scoped-${"0".repeat(24)}`;
+  const host = `not-a-secret-host-${"0".repeat(24)}`;
+  const made = await server(t, { apiOnly: true, tokens: [{ id: "v2", token: scoped }, { id: "ops", token: host }], workspaceTokens: ["v2"] });
+  const { store } = made;
+  for (const id of ["a-1", "a-2", "b-1", "b-2"]) {
+    const workspace = id.split("-")[0];
+    if (!(await store.agents.get(workspace))) await store.agents.create({ id: workspace, name: workspace, workspace }, { id: `rev-${workspace}`, kind: "agentic", body: { instructions: "Answer." } });
+    await store.runs.create({ id, agentId: workspace, revisionId: `rev-${workspace}`, workspace }, { body: { input: { message: "Go." }, title: "Ended", place: { mode: "runner" } } });
+    await end(store, id);
+  }
+  const ask = (token, headers) => (path) => call(made.port, { method: "GET", path: `/v2${path}`, headers: { authorization: `Bearer ${token}`, ...headers } });
+  const { join } = EndedBuilds.prototype;
+  let joins = 0;
+  EndedBuilds.prototype.join = function (...args) {
+    const joined = join.apply(this, args);
+    joins++;
+    return joined;
+  };
+  t.after(() => (EndedBuilds.prototype.join = join));
+  const lined = async (count, send) => {
+    const before = joins;
+    const sent = send();
+    await until("in the line", () => joins === before + count);
+    return { sent };
+  };
+  bounds(t, { places: 1, perWorkspace: 1 });
+  return { ...made, lined, a: ask(scoped, { "agentrun-workspace": "a" }), b: ask(scoped, { "agentrun-workspace": "b" }), none: ask(host) };
+}
+
+test("a workspace's reads of its own ended run that waited behind another workspace's are answered", { timeout: 60_000 }, async (t) => {
+  const { a, b, state, go, lined } = await workspaces(t);
+  const first = b("/runs/b-1/usage");
+  await until("b's build", () => state.begun.length === 1);
+  const { sent } = await lined(2, () => ["usage", "trace"].map((read) => a(`/runs/a-1/${read}`)));
+  go();
+  assert.equal((await first).status, 200);
+  for (const answer of await Promise.all(sent)) assert.equal(answer.status, 200, answer.text.slice(0, 300));
+});
+
+test("two askers of one answer, one with a workspace and one without, get the same bytes", { timeout: 60_000 }, async (t) => {
+  const { a, b, none, state, go, lined } = await workspaces(t);
+  const first = b("/runs/b-1/usage");
+  await until("b's build", () => state.begun.length === 1);
+  // The workspace's request is the first of one answer's askers, and the other of the other's.
+  const usage = [(await lined(1, () => a("/runs/a-1/usage"))).sent, (await lined(1, () => none("/runs/a-1/usage"))).sent];
+  const trace = [(await lined(1, () => none("/runs/a-2/trace"))).sent, (await lined(1, () => a("/runs/a-2/trace"))).sent];
+  go();
+  await first;
+  for (const pair of [usage, trace]) {
+    const [one, other] = await Promise.all(pair);
+    assert.deepEqual([one.status, other.status], [200, 200], one.text);
+    assert.equal(one.text, other.text);
+  }
+  assert.deepEqual(state.begun.filter((build) => build.startsWith("a-")).sort(), ["a-1 usage", "a-2 trace"], "one build each");
+});
+
+test("a build that waited in line runs in the async context of the request that asked for it, not of the one whose end began it", async (t) => {
+  bounds(t, { places: 1, perWorkspace: 1 });
+  const builds = new EndedBuilds();
+  const request = new AsyncLocalStorage();
+  const gate = Promise.withResolvers();
+  const join = (name, build) => {
+    const asked = () => builds.join(`answer of ${name}`, builds.ask(), "w", build);
+    return name === undefined ? asked() : request.run(name, asked);
+  };
+  const first = join("first", () => gate.promise);
+  const others = ["one", undefined, "three"].map((name) => join(name, async () => {
+    const before = request.getStore();
+    await sleep(1);
+    return [before, request.getStore()];
+  }));
+  gate.resolve();
+  await first;
+  assert.deepEqual((await Promise.all(others)).map(({ made }) => made), [["one", "one"], [undefined, undefined], ["three", "three"]]);
+});
+
+test("two requests of two workspaces that share one build are each checked after the wait, in their own context", async (t) => {
+  const { store, builds, read } = await held(t, ["a-1", "a-2", "c-1"]);
+  bounds(t, { places: 1, perWorkspace: 1 });
+  for (const [run, order] of [["a-1", ["a", "b"]], ["a-2", ["b", "a"]]]) {
+    const checked = [];
+    const allowed = async () => {
+      checked.push(workspaceNow());
+      if (outOfScope(await store.runs.workspace(run))) throw new ApiError("not_found", `no run ${run}`);
+    };
+    const before = builds.length;
+    const holding = read("c-1", { key: `holds for ${run}` });
+    await until("the place is held", () => builds.length === before + 1);
+    const askers = order.map((workspace) => inWorkspace(workspace, () => read(run, { allowed })));
+    const answers = Object.fromEntries(order.map((workspace, at) => [workspace, askers[at]]));
+    const refused = refusedOf(answers.b);
+    await settled();
+    assert.equal(builds.length, before + 1, "both wait");
+    builds[before].go();
+    await holding;
+    await until("their build", () => builds.length === before + 2);
+    builds[before + 1].go();
+    assert.equal((await answers.a).id, run);
+    assert.equal((await refused).code, "not_found");
+    assert.equal(builds.length, before + 2, "one build for both");
+    assert.deepEqual(checked.sort(), ["a", "b"]);
+  }
+});
+
 test("two people of one workspace each open an old run: all eight reads are answered", { timeout: 60_000 }, async (t) => {
   const { api, store, state, go } = await server(t);
   const ids = [await seedRun(store, "run-1"), await seedRun(store, "run-2")];
@@ -614,4 +724,67 @@ test("an old run's graph, export and changes take a place too", { timeout: 60_00
     const { status, body } = await read(name);
     assert.deepEqual([status, body.error?.details], [503, { reason: "reads_full" }], name);
   }
+});
+
+// Advance only the monotonic clock, at the store boundary. The server can also read the
+// same journal for a listing in the background, outside the build under test.
+async function timedRead(t, { journal = 0, cost = 0, fail = false }) {
+  const lines = [];
+  const { api, store } = await serve(t, { runner: false, log: (line) => {
+    if (line.includes("event=ended_build_")) lines.push(line);
+  } });
+  await seedRun(store, "run-1", { pairs: 51 });
+  const building = new AsyncLocalStorage();
+  const { read } = KeptAnswers.prototype;
+  t.mock.method(KeptAnswers.prototype, "read", function (id, key, build, asker) {
+    return read.call(this, id, key, (from) => building.run(true, () => build(from)), asker);
+  });
+  const { LIGHT_JOURNAL } = await import("../dist/store-reads/journal.js");
+  const proto = Object.getPrototypeOf(store);
+  const { readJournal } = proto;
+  let now = 10_000;
+  t.mock.method(performance, "now", () => now);
+  t.mock.method(proto, "readJournal", function (id, options) {
+    if (building.getStore()) {
+      now += options === LIGHT_JOURNAL ? cost : journal;
+      if (fail) throw new Error("journal unavailable");
+    }
+    return readJournal.call(this, id, options);
+  });
+  const answer = await api("GET", "/runs/run-1");
+  assert.equal(answer.status, fail ? 500 : 200);
+  if (fail) assert.equal(answer.body.error.code, "internal");
+  else assert.equal(answer.body.result.final_answer, "Done.");
+  return lines;
+}
+
+for (const slow of ["journal_ms", "cost_ms"]) {
+  test(`an ended read between one and two seconds logs only its steps and charges the slow journal to ${slow}`, async (t) => {
+    const lines = await timedRead(t, slow === "cost_ms" ? { cost: 1_500 } : { journal: 1_500 });
+    assert.equal(lines.length, 1);
+    const fields = Object.fromEntries(lines[0].split(" ").map((pair) => pair.split("=")));
+    assert.match(fields.at, /^\S+Z$/);
+    assert.deepEqual(fields, {
+      at: fields.at, event: "ended_build_steps", took_ms: "1500", entries: "200",
+      journal_ms: "0", rows_ms: "0", view_ms: "0", computer_ms: "0", cost_ms: "0", [slow]: "1500",
+    });
+  });
+}
+
+test("rounding two reads up separately would exceed the build time", async (t) => {
+  const [line] = await timedRead(t, { journal: 500.6, cost: 500.6 });
+  const fields = Object.fromEntries(line.split(" ").map((pair) => pair.split("=")));
+  const sum = ["journal_ms", "rows_ms", "view_ms", "computer_ms", "cost_ms"].reduce((n, key) => n + Number(fields[key]), 0);
+  assert.equal(fields.took_ms, "1001");
+  assert.ok(sum <= Number(fields.took_ms));
+});
+
+test("an ended read under one second writes no build line", async (t) => {
+  assert.deepEqual(await timedRead(t, { journal: 999 }), []);
+});
+
+test("an ended read whose journal fails logs only the steps begun, once across retries", async (t) => {
+  const lines = await timedRead(t, { journal: 700, fail: true });
+  assert.equal(lines.length, 1);
+  assert.match(lines[0], /^at=\S+ event=ended_build_steps took_ms=1400 (?:view_ms=0 journal_ms=1400|journal_ms=1400 view_ms=0)$/);
 });

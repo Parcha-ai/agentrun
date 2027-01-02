@@ -56,15 +56,16 @@ async function open(v2: ReturnType<typeof createClient>, writable = true) {
   act(() => root!.render(createElement(SlackPage, { v2, writable })));
   const settle = async () => { for (let i = 0; i < 10; i++) await act(async () => { await new Promise((r) => setTimeout(r, 0)); }); };
   await settle();
-  const button = (label: RegExp) => [...host.querySelectorAll("button")].find((b) => label.test((b.textContent ?? "").trim()));
-  const click = async (label: RegExp) => { await act(async () => { button(label)!.click(); }); await settle(); };
+  const button = (label: RegExp, within: Element = host) => [...within.querySelectorAll("button")].find((b) => label.test((b.textContent ?? "").trim()));
+  const click = async (label: RegExp, within: Element = host) => { await act(async () => { button(label, within)!.click(); }); await settle(); };
   const input = () => host.querySelector('input[name="url"]') as HTMLInputElement;
   const type = async (value: string) => {
     await act(async () => { Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input(), value); input().dispatchEvent(new Event("input", { bubbles: true })); });
   };
   const switchOf = (label: string) => host.querySelector(`[role="switch"][aria-label="${label}"]`) as HTMLButtonElement;
   const flip = async (label: string) => { await act(async () => { switchOf(label).click(); }); await settle(); };
-  return { host, button, click, input, type, switchOf, flip, settle };
+  const rows = () => [...host.querySelectorAll('[aria-label="Deliveries"] li')];
+  return { host, button, click, input, type, switchOf, flip, rows, settle };
 }
 
 describe("SlackPage", () => {
@@ -96,11 +97,12 @@ describe("SlackPage", () => {
     expect(page.switchOf("A run needs you").getAttribute("aria-checked")).toBe("false");
   });
 
-  it("sends a test and shows how it went, and lists the deliveries with Slack's answer", async () => {
+  it("sends a test and shows how it went, and lists the deliveries with Slack's answer and Post again while on", async () => {
     const { v2 } = server({ slack: SET, attempts: [attempt({ status_code: 404, error: "answered 404 no_service" })] });
     const page = await open(v2);
-    const log = page.host.querySelector('[aria-label="Deliveries"]')!;
-    expect(log.textContent).toContain("answered 404 no_service");
+    expect(page.rows().length).toBe(1);
+    expect(page.rows()[0].textContent).toContain("answered 404 no_service");
+    expect(page.button(/^Post again$/, page.rows()[0])).toBeDefined();
     await page.click(/^Send a test$/);
     expect(page.host.querySelector('[aria-label="Test send"]')?.textContent).toContain("200, 42 ms");
     expect(page.host.querySelector('[aria-label="Deliveries"]')!.textContent).toContain("slack.test");
@@ -126,5 +128,26 @@ describe("SlackPage", () => {
     expect(page.input().disabled).toBe(true);
     expect(page.button(/^Save$/)!.disabled).toBe(true);
     expect(page.button(/^Remove$/)).toBeUndefined();
+  });
+
+  it("offers no test or Post again when Slack is off, while keeping the logged attempt", async () => {
+    const off: Slack = { ...SET, disabled: { at: "2026-11-18T12:02:00.000Z", reason: "Slack answered 404 no_service: the URL posts nowhere now" } };
+    const { v2 } = server({ slack: off, attempts: [attempt({ status_code: 404, error: "answered 404 no_service" })] });
+    const page = await open(v2);
+    expect(page.host.textContent).toContain("Off: Slack answered 404 no_service");
+    expect(page.rows().length).toBe(1);
+    expect(page.rows()[0].textContent).toContain("answered 404 no_service");
+    expect(page.button(/^Send a test$/)).toBeUndefined();
+    expect(page.button(/^Post again$/, page.rows()[0])).toBeUndefined();
+  });
+
+  it("offers no test or Post again when Slack is not set, while keeping the logged attempt", async () => {
+    const { v2 } = server({ slack: NONE, attempts: [attempt({ status_code: 500, error: "answered 500" })] });
+    const page = await open(v2);
+    expect(page.host.textContent).toContain("Slack is not set");
+    expect(page.rows().length).toBe(1);
+    expect(page.rows()[0].textContent).toContain("answered 500");
+    expect(page.button(/^Send a test$/)).toBeUndefined();
+    expect(page.button(/^Post again$/, page.rows()[0])).toBeUndefined();
   });
 });

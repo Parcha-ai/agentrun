@@ -53,7 +53,8 @@ export function world(t, model, script, { gate = async () => 'allow', call = asy
           ...(item.type === 'message' ? [{ type: 'response.output_item.added', output_index: i, item: { ...item, content: [] } }, { type: 'response.output_text.delta', item_id: item.id, output_index: i, content_index: 0, delta: item.content[0].text }] : []),
           { type: 'response.output_item.done', output_index: i, item },
         ]),
-        items.cut ? { type: 'response.incomplete', response: { id, status: 'incomplete', incomplete_details: { reason: 'max_output_tokens' }, usage } } : { type: 'response.completed', response: { id, usage } },
+        // `broken`: the stream ends after its items, with no end event.
+        ...(items.broken ? [] : [items.cut ? { type: 'response.incomplete', response: { id, status: 'incomplete', incomplete_details: { reason: 'max_output_tokens' }, usage } } : { type: 'response.completed', response: { id, usage } }]),
       ];
       return new Response(events.map((event) => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join(''), { status: 200, headers: { 'content-type': 'text/event-stream' } });
     },

@@ -13,8 +13,9 @@ import { endsCut } from "../redact.js";
 import { replayCliAsk } from "./look-back.js";
 
 /** The row of a turn stopped on a run its clients hold (HELD_FOR_CLIENTS), with the messages it gives back. `over`: those of
- *  the row it takes the place of. */
-export const heldRow = (givenBack: readonly string[], at: number, over: readonly string[] = []) => ({ kind: HOST_PHASE, data: { summary: HELD_FOR_CLIENTS, at, ...(givenBack.length || over.length ? { givenBack: [...givenBack] } : {}) } });
+ *  the row it takes the place of. `escapedAt`: when the Esc was pressed, on the row that its press itself writes
+ *  (team-person-stop.ts). */
+export const heldRow = (givenBack: readonly string[], at: number, over: readonly string[] = [], escapedAt?: number) => ({ kind: HOST_PHASE, data: { summary: HELD_FOR_CLIENTS, at, ...(escapedAt === undefined ? {} : { escapedAt }), ...(givenBack.length || over.length ? { givenBack: [...givenBack] } : {}) } });
 export const isHeldRow = ({ kind, data }: { readonly kind: string; readonly data?: unknown }): boolean => kind === HOST_PHASE && (data as { summary?: unknown } | undefined)?.summary === HELD_FOR_CLIENTS;
 
 /** Whether a person stopped the run's newest turn, by its record: its end says so, or, that end not written yet, the hold
@@ -78,7 +79,7 @@ export interface CliRecord {
   openTurn(): boolean;
   /** A person's stop of the turn the record has open, as that turn's hold row (HELD_FOR_CLIENTS) with the messages it gives
    *  back: once a turn and before its end, else nothing. One whose write failed is written by the next stop. */
-  stopped(givenBack: () => readonly string[]): Promise<void>;
+  stopped(givenBack: () => readonly string[], escapedAt?: number): Promise<void>;
   /** The messages that row gave back, an earlier claim's too; undefined with no such row since the turn's start. */
   stopKept(): readonly string[] | undefined;
   /** The error of a turn cut before it could end in it (a notice marked `error`), no turn started or ended and nothing
@@ -551,11 +552,11 @@ export async function openCliRecord(harness: Harness, journal: Gate["journal"], 
       stretch += 1;
     },
     openTurn: () => turnsOpen > 0,
-    stopped: (givenBack) =>
+    stopped: (givenBack, escapedAt) =>
       inTurn(async () => {
         if (turnsOpen === 0 || stopRow) return;
         const back = givenBack();
-        await harness.commit((tx) => tx.appendEntry(root.id, heldRow(back, now()) as never), context);
+        await harness.commit((tx) => tx.appendEntry(root.id, heldRow(back, now(), [], escapedAt) as never), context);
         stopRow = back;
       }),
     stopKept: () => stopRow,

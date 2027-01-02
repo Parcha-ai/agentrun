@@ -9,7 +9,9 @@ import { existsSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { test } from "node:test";
+import { Harness } from "@earendil-works/pi-durable";
 import { WebSocket } from "ws";
+import { HELD_FOR_CLIENTS, KINDS } from "../dist/runner/journal-kinds.js";
 import { teamCall } from "../dist/runner/team-rows.js";
 import { openStore } from "../dist/store/index.js";
 import { personStopOf } from "../dist/team-person-stop.js";
@@ -18,7 +20,9 @@ import { isMessageRow } from "../dist/timeline/index.js";
 import { runFolder } from "../dist/workspace/index.js";
 import { codexServe, dial } from "./codex-attach-support.mjs";
 import { fauxTable } from "./fixtures/faux-table.mjs";
+import { runEntries } from "./goes-on-support.mjs";
 import { streamingSandbox } from "./fixtures/streaming-sandbox.mjs";
+import { dial as dialCli, modelFor, NAMES, onWrite, storeOf, SUBJECTS, talking } from "./stop-after-message-support.mjs";
 import { serverStoreOnTarget } from "./store-target.mjs";
 import { agent, follow, scratch, serve, withEnv } from "./support.mjs";
 import { armed, fakeClock, until } from "./trigger-support.mjs";
@@ -68,7 +72,7 @@ async function teamed(t, { agents: own = {}, options: more = {} } = {}) {
   };
   const workers = () => server.store.runs.list({ labels: { started_by: lead } });
   const one = {
-    api, lead, tick, dir, clock, options,
+    api, lead, tick, dir, clock, options, data,
     server: () => server,
     store: () => server.store,
     /** The tool, called for run `run` as its runner calls it, over `store`. */
@@ -140,10 +144,16 @@ async function teamed(t, { agents: own = {}, options: more = {} } = {}) {
         if (opened) {
           await until(async () => got.some((frame) => Array.isArray(frame.history)), 30_000, "its history");
           let asked = 0;
+          const press = () => {
+            const ack = `esc-${++asked}`;
+            ws.send(JSON.stringify({ event: { type: "abort" }, ack }));
+            return ack;
+          };
           return {
+            /** Pressed, its answer not waited for. */
+            press,
             esc: async () => {
-              const ack = `esc-${++asked}`;
-              ws.send(JSON.stringify({ event: { type: "abort" }, ack }));
+              const ack = press();
               await until(async () => got.some((frame) => frame.ack === ack), 30_000, "the Esc answered");
             },
             close: async () => {
@@ -160,7 +170,7 @@ async function teamed(t, { agents: own = {}, options: more = {} } = {}) {
   return one;
 }
 
-const ESC_HELD = "Held for its terminal: the turn was stopped";
+const ESC_HELD = HELD_FOR_CLIENTS;
 
 /** The ways a person stops a turn. Each takes the worker's run, mid-turn, and resolves once the turn is over. */
 const WAYS = {
@@ -180,11 +190,36 @@ const WAYS = {
   },
 };
 
+/** Presses the Esc with `press` in run `run` at work, and hands its turn to another runner as the press is written: the
+ *  claim passes on with the turn still open. Resolves with the times the press lies between, once the turn is over. */
+async function escHandedOn({ store, data }, run, press, { pi = true } = {}) {
+  const { runs } = store;
+  const { epoch } = await runs.get(run);
+  const db = await storeOf(data);
+  const open = pi ? " AND EXISTS (SELECT 1 FROM pi_submissions WHERE run_id = NEW.run_id AND status NOT IN ('done', 'unanswered'))" : "";
+  await onWrite(db, "other_runner", "INSERT ON pi_entries", `NEW.run_id = '${run}' AND NEW.record LIKE '%${ESC_HELD}%'${open}`,
+    `UPDATE runs SET runner = NULL, claimed_until = 0, epoch = epoch + 1 WHERE id = NEW.run_id AND epoch = ${epoch}`);
+  await db.close();
+  const before = Date.now();
+  press()?.catch?.(() => {});
+  await until(async () => (await runs.get(run)).epoch > epoch + 1, 60_000, "another runner has the run");
+  const after = Date.now();
+  await until(async () => {
+    const entries = await runEntries(store, run);
+    const at = entries.findLastIndex(({ data }) => data?.summary === ESC_HELD);
+    return entries.slice(at + 1).some(({ kind }) => kind === KINDS.turnEnd || kind === KINDS.end);
+  }, 60_000, "the stopped turn over on the record");
+  return { before, after };
+}
+
+const ELSEWHERE = "Esc in its terminal, also under another runner";
+const ALL_WAYS = { ...WAYS, [ELSEWHERE]: async (one, run, terminal) => void (await escHandedOn({ store: one.store(), data: one.data }, run, () => void terminal.press())) };
+
 /** Worker `name` mid-turn, with its terminal where `way` needs one. */
 async function atWork(one, name, way) {
   const hold = one.hold(name);
   const run = await one.worker(name, hold.words);
-  const terminal = way === "Esc in its terminal" ? await one.terminal(run) : undefined;
+  const terminal = way.startsWith("Esc") ? await one.terminal(run) : undefined;
   await until(async () => (await one.said(run, "Hold until")) > 0, 60_000, `${name} at work`);
   await until(async () => (await one.store().runs.get(run)).state === "running", 60_000, `${name} running`);
   await sleep(1_000);
@@ -204,7 +239,7 @@ async function refusedThenWritten(t, way, between = async () => {}) {
   const other = await one.worker("b");
   await follow(one.api, other, ["completed"], { deadlineMs: 60_000 });
   const { run, terminal, hold } = await atWork(one, "a", way);
-  await WAYS[way](one, run, terminal);
+  await ALL_WAYS[way](one, run, terminal);
   hold.release();
   await one.settle();
   await between(one, run);
@@ -255,7 +290,7 @@ async function waitingAtTheStop(t, way, taken) {
     await sleep(1_500);
     assert.deepEqual((await steers()).map((row) => row.takenAt), [null, null], "not yet given to the model");
   } else assert.equal((await steers()).length, 0, "still in the engine");
-  await WAYS[way](one, run, terminal);
+  await ALL_WAYS[way](one, run, terminal);
   hold.release();
   await until(async () => (await one.tick(), (await one.heard(WORDS)) > 0), 60_000, "the lead hears its message's words");
   peer.release();
@@ -280,6 +315,16 @@ for (const way of ["the page's Stop", "Esc in its terminal"]) {
     });
   }
 }
+
+for (const taken of [false, true]) {
+  test(`b) Esc in its terminal: a team's message ${taken ? "taken and not yet given to the model" : "waiting"} at the stop opens no turn, and its sender hears once, also under another runner`, { timeout: 300_000, skip: NO_TERMINAL }, async (t) => {
+    await waitingAtTheStop(t, ELSEWHERE, taken);
+  });
+}
+
+test("a, c) Esc in its terminal: the lead's message and another worker's are refused and write nothing; once its person writes, both land, also under another runner", { timeout: 300_000, skip: NO_TERMINAL }, async (t) => {
+  await refusedThenWritten(t, ELSEWHERE);
+});
 
 const ROUNDS = 20;
 for (const way of ["the page's Stop", "Esc in its terminal"]) {
@@ -361,6 +406,7 @@ test("b) Esc in its terminal after a pause: the team's message that waits is ref
 test("b, c) Codex: a team's message handed to the turn under way, then Esc in the worker's terminal: the model never has it, its sender hears once, and the next one lands after its person writes", { timeout: 300_000 }, async (t) => {
   withEnv(t, { AGENTRUN_RUN_WAKES: "1", AGENTRUN_RUN_TEAMS: "1" });
   // `lost`: Codex answers the steer and never records it, so the model never has it until it is sent again.
+  await serverStoreOnTarget();
   const server = await codexServe(t, {}, {}, undefined, { FAKE_CODEX_STEER: "lost" });
   const { api, store, gw } = server;
   const made = await api("POST", "/agents", agent("lead", { harness: "codex", tools: ["team", "wake"], tool_settings: { team: { agents: ["coder"] } } }));
@@ -467,15 +513,18 @@ test("e) a worker its person cancelled takes no more messages, and its team is t
 // g) The lead's list, and what a lead that waits for the worker hears: a person's stop is told as a stopped worker's wait,
 // whichever way they stopped it.
 
-for (const way of Object.keys(WAYS)) {
-  const skip = way === "Esc in its terminal" ? NO_TERMINAL : false;
-  test(`g) ${way}: the lead's list says the worker waits, and the lead hears once that it waits for its person, a restart too`, { timeout: 300_000, skip }, async (t) => {
+for (const way of Object.keys(ALL_WAYS)) {
+  const skip = way.startsWith("Esc") ? NO_TERMINAL : false;
+  const name = way === ELSEWHERE
+    ? "g) Esc in its terminal: the lead's list says the worker waits, and the lead hears once that it waits for its person and not that it ended, a restart too, also under another runner"
+    : `g) ${way}: the lead's list says the worker waits, and the lead hears once that it waits for its person, a restart too`;
+  test(name, { timeout: 300_000, skip }, async (t) => {
     const one = await teamed(t);
     const { run, terminal, hold } = await atWork(one, "a", way);
     const told = () => one.heard(`Run ${run} waits: stopped.`);
     await one.settle();
     assert.equal(await told(), 0);
-    await WAYS[way](one, run, terminal);
+    await ALL_WAYS[way](one, run, terminal);
     hold.release();
     await until(async () => (await one.tick(), (await told()) > 0), 60_000, "the lead hears it");
     assert.equal(await one.state("a"), "waits");
@@ -485,6 +534,7 @@ for (const way of Object.keys(WAYS)) {
     await one.settle(10);
     assert.equal(await told(), 1, "once, over a restart");
     assert.equal(await one.heard("a waits for its person"), 0, "and not twice over");
+    assert.equal(await one.heard(`Run ${run} ended`), 0, "nor that it ended");
     // Its person writes: it works again, and ends: the lead waited, and hears the end.
     await one.say("Go on.", run);
     await until(async () => (await one.tick(), (await one.said(run, "Go on.")) > 0), 60_000, "the person's turn");
@@ -494,3 +544,328 @@ for (const way of Object.keys(WAYS)) {
     await terminal?.close();
   });
 }
+
+// The Esc is read off the record, whichever runner settles its turn.
+
+for (const [name, { skip }] of Object.entries(SUBJECTS)) {
+  test(`${name}: after an Esc the person's stop stands, with the time of the press, also under another runner`, { timeout: 300_000, skip }, async (t) => {
+    const talk = await talking(t, SUBJECTS[name]);
+    await talk.begins("drop 2");
+    await sleep(1_000);
+    const { before, after } = await escHandedOn(talk.server, talk.id, () => talk.stop(), { pi: name === "pi" });
+    const stopped = await personStopOf(talk.server.store, talk.id);
+    assert.equal(stopped?.stands?.escaped, true, JSON.stringify(stopped));
+    assert.ok(stopped.at >= before && stopped.at <= after, `pressed between ${before} and ${after}: ${stopped.at}`);
+  });
+}
+
+/** Holds the runner that takes run `run` over after `epoch` at its next look for an idle run, until `joined` is called. */
+function joinsLate(t, store, run, epoch) {
+  let joined = false;
+  const { open } = Harness;
+  t.mock.method(Harness, "open", async (...args) => {
+    const harness = await open.apply(Harness, args);
+    const { waitForIdle } = harness;
+    harness.waitForIdle = async (...asked) => {
+      if ((await store.runs.get(run)).epoch > epoch + 1) for (const end = Date.now() + 30_000; !joined && Date.now() < end; ) await sleep(20);
+      return waitForIdle.apply(harness, asked);
+    };
+    return harness;
+  });
+  return { joined: () => (joined = true) };
+}
+
+test("g) Esc in its terminal, which joins the run again: the run stays held for it, and the lead hears once that the worker waits for its person, also under another runner", { timeout: 300_000, skip: NO_TERMINAL }, async (t) => {
+  const one = await teamed(t);
+  const { run, terminal, hold } = await atWork(one, "a", ELSEWHERE);
+  const { runs } = one.store();
+  const { epoch } = await runs.get(run);
+  // The runner that takes the run over waits for the terminal before it finds the run idle, so the run is held for it.
+  const client = joinsLate(t, one.store(), run, epoch);
+  const db = await storeOf(one.data);
+  await onWrite(db, "other_runner", "INSERT ON pi_entries", `NEW.run_id = '${run}' AND NEW.record LIKE '%${ESC_HELD}%'`,
+    `UPDATE runs SET runner = NULL, claimed_until = 0, epoch = epoch + 1 WHERE id = NEW.run_id AND epoch = ${epoch}`);
+  await db.close();
+  terminal.press();
+  await until(async () => (await runs.get(run)).epoch > epoch + 1, 60_000, "another runner has the run");
+  await terminal.close();
+  const again = await one.terminal(run);
+  client.joined();
+  hold.release();
+  const told = () => one.heard(`Run ${run} waits: stopped.`);
+  await until(async () => (await one.tick(), (await told()) > 0), 60_000, "the lead hears it");
+  await one.settle();
+  assert.equal((await runs.get(run)).state, "running", "held for its terminal");
+  assert.equal(await one.state("a"), "waits");
+  assert.equal(await told(), 1);
+  assert.equal(await one.heard(`Run ${run} ended`), 0, "not that it ended");
+  await again.close();
+});
+
+/** What a person reads of a team message that was not given: once, whichever way. */
+const onceRefused = async (one) => assert.equal(await one.heard(WORDS), 1, "the lead, once");
+
+test("pi: a team's message sent before an Esc opens no turn once its person has written, also under another runner", { timeout: 300_000, skip: NO_TERMINAL }, async (t) => {
+  const one = await teamed(t);
+  const { run, terminal, hold } = await atWork(one, "a", ELSEWHERE);
+  assert.deepEqual(await one.call({ action: "message", name: "a", content: "LEAD-WAITING" }), { sent: "a" });
+  await ALL_WAYS[ELSEWHERE](one, run, terminal);
+  hold.release();
+  await one.say("Go on.", run);
+  await until(async () => (await one.tick(), (await one.said(run, "Go on.")) > 0), 60_000, "the person's turn");
+  await one.delivered();
+  await one.settle();
+  assert.equal(await one.said(run, "WAITING"), 0, "no turn of it");
+  await until(async () => (await one.tick(), (await one.heard(WORDS)) > 0), 60_000, "the lead hears its message's words");
+  await onceRefused(one);
+  await terminal.close();
+});
+
+/** A lead and its Codex worker, mid-turn with its terminal attached (codex-attach-support.mjs). */
+async function codexTeam(t, { content = "idle", steer } = {}) {
+  await serverStoreOnTarget();
+  withEnv(t, { AGENTRUN_RUN_WAKES: "1", AGENTRUN_RUN_TEAMS: "1" });
+  const server = await codexServe(t, {}, {}, undefined, steer ? { FAKE_CODEX_STEER: steer } : {});
+  const { api, store, gw, data } = server;
+  const made = await api("POST", "/agents", agent("lead", { harness: "codex", tools: ["team", "wake"], tool_settings: { team: { agents: ["coder"] } } }));
+  assert.equal(made.status, 201, JSON.stringify(made.body));
+  const lead = (await api("POST", "/agents/lead/runs", { input: { content: "Hello." } })).body.run_id;
+  await follow(api, lead, ["completed"], { deadlineMs: 60_000 });
+  const call = async (args) => {
+    const row = await store.runs.get(lead);
+    const answer = await teamCall({ store, env: process.env, data, sealKey: Buffer.from(process.env.AGENTRUN_SEAL_KEY, "base64") }, { runId: lead, agentId: row.agentId, labels: row.labels, money: { rate: 1 } }, args, randomBytes(8).toString("hex"), Date.now());
+    const text = answer.output.map((part) => part.text).join("");
+    return answer.isError ? text : JSON.parse(text);
+  };
+  assert.equal((await call({ action: "start", agent_id: "coder", name: "a", content })).name, "a");
+  const run = await until(async () => (await store.runs.list({ labels: { started_by: lead } }))[0]?.id, 60_000, "the worker");
+  const sent = (words) => gw.seen.some(({ body }) => JSON.stringify(body).includes(words));
+  const told = async () => JSON.stringify((await api("GET", `/runs/${lead}/timeline`)).body.rows).split(WORDS).length - 1;
+  const attached = async () => {
+    await until(async () => (await store.agentAttaches.of(run)).length > 0, 60_000, "its terminal's front");
+    const tui = await until(async () => {
+      const dialled = await dial(t, server, run);
+      return dialled?.resumed.result && dialled;
+    }, 60_000, "the terminal attached");
+    return { ...tui, thread: tui.resumed.result.thread.id };
+  };
+  return { server, api, store, data, run, call, sent, told, attached };
+}
+
+test("Codex: a team's message sent before an Esc opens no turn once its person has written, also under another runner", { timeout: 300_000 }, async (t) => {
+  // `lost`: Codex answers the steer and never records it, so the model never has it until it is sent again.
+  const { api, store, data, run, call, sent, told, attached } = await codexTeam(t, { steer: "lost" });
+  const tui = await attached();
+  await until(async () => sent("Working on it."), 60_000, "its turn under way");
+  assert.deepEqual(await call({ action: "message", name: "a", content: "LEAD-WAITING" }), { sent: "a" });
+  await until(async () => (await store.commands(run, 0)).some((row) => row.kind === "steer"), 60_000, "handed to its run");
+  await sleep(1_500);
+  await escHandedOn({ store, data }, run, () => void tui.ask("turn/interrupt", { threadId: tui.thread }).catch(() => {}), { pi: false });
+  await api("POST", `/runs/${run}/messages`, { content: "Go on." });
+  await until(async () => sent("Go on."), 60_000, "the person's turn");
+  await until(async () => (await told()) > 0, 90_000, "the lead hears its message's words");
+  await sleep(3_000);
+  assert.equal(await told(), 1, "once");
+  await follow(api, run, ["completed"], { deadlineMs: 60_000 });
+  // Its session had it already: the words go with the person's message, told as stopped, and open no turn of their own.
+  assert.equal((await runEntries(store, run)).filter(({ kind }) => kind === KINDS.turnStart).length, 2, "the stopped turn and the person's");
+  assert.deepEqual((await store.commands(run, 0)).filter((row) => row.body.mid_turn === true).map((row) => row.refused), [WORDS]);
+  await tui.close();
+});
+
+test("Claude Code: with a client on the worker's terminal, the lead's message is refused after the Esc and opens no turn; once its person writes, their turn runs and the lead's next lands once, also under another runner", { timeout: 300_000, skip: SUBJECTS["Claude Code"].skip }, async (t) => {
+  const subject = SUBJECTS["Claude Code"];
+  await serverStoreOnTarget();
+  const model = await modelFor(t);
+  withEnv(t, { AGENTRUN_RUN_WAKES: "1", AGENTRUN_RUN_TEAMS: "1", AGENTRUN_SEAL_KEY: randomBytes(32).toString("base64"), ...(await subject.env(model, t)) }, [...NAMES, "AGENTRUN_RUN_WAKES", "AGENTRUN_RUN_TEAMS", "AGENTRUN_SEAL_KEY"]);
+  const server = await serve(t, { faux: undefined });
+  const { api, store, data } = server;
+  for (const [id, more] of [["coder", {}], ["lead", { tools: ["team", "wake"], tool_settings: { team: { agents: ["coder"] } } }]]) {
+    const made = await api("POST", "/agents", agent(id, { ...subject.agent, ...more }));
+    assert.equal(made.status, 201, JSON.stringify(made.body));
+  }
+  const lead = (await api("POST", "/agents/lead/runs", { input: { content: "Hello." } })).body.run_id;
+  await follow(api, lead, ["completed"], { deadlineMs: 60_000 });
+  const call = async (args) => {
+    const row = await store.runs.get(lead);
+    const answer = await teamCall({ store, env: process.env, data, sealKey: Buffer.from(process.env.AGENTRUN_SEAL_KEY, "base64") }, { runId: lead, agentId: row.agentId, labels: row.labels, money: { rate: 1 } }, args, randomBytes(8).toString("hex"), Date.now());
+    const text = answer.output.map((part) => part.text).join("");
+    return answer.isError ? text : JSON.parse(text);
+  };
+  assert.equal((await call({ action: "start", agent_id: "coder", name: "a", content: "drop 2" })).name, "a");
+  const run = await until(async () => (await store.runs.list({ labels: { started_by: lead } }))[0]?.id, 60_000, "the worker");
+  const asked = (words) => model.bodies().then((bodies) => bodies.filter((body) => JSON.stringify(body).includes(words)).length);
+  const terminal = async () => subject.join(await dialCli(t, server, run, subject.cli));
+  const first = await terminal();
+  await until(async () => (await asked("drop 2")) > 0, 60_000, "its turn at work");
+  await sleep(1_000);
+  const { epoch } = await store.runs.get(run);
+  // The runner that takes the run over waits for the client before it finds the run idle, so the run stays open for it.
+  const client = joinsLate(t, store, run, epoch);
+  const db = await storeOf(data);
+  await onWrite(db, "other_runner", "INSERT ON pi_entries", `NEW.run_id = '${run}' AND NEW.record LIKE '%${ESC_HELD}%'`,
+    `UPDATE runs SET runner = NULL, claimed_until = 0, epoch = epoch + 1 WHERE id = NEW.run_id AND epoch = ${epoch}`);
+  await db.close();
+  first.stop().catch(() => {});
+  await until(async () => (await store.runs.get(run)).epoch > epoch + 1, 60_000, "another runner has the run");
+  const again = await terminal();
+  client.joined();
+  await until(async () => (await runEntries(store, run)).some(({ kind }) => kind === KINDS.turnEnd), 60_000, "the stopped turn over");
+  await sleep(2_000);
+  assert.equal((await store.runs.get(run)).state, "running", "held for its terminal");
+  const rows = async () => (await api("GET", `/runs/${run}/timeline`)).body.rows.map((row) => row.text ?? row.summary ?? "");
+  assert.equal(await call({ action: "message", name: "a", content: "say 3 LEAD-WHILE-STOPPED" }), REFUSED);
+  await sleep(3_000);
+  assert.deepEqual([await asked("LEAD-WHILE-STOPPED"), (await rows()).filter((text) => text.includes("LEAD-WHILE-STOPPED")).length], [0, 0], "no turn of it");
+  assert.equal(await again.say("say 4"), undefined);
+  await until(async () => (await rows()).includes("On say 4: done."), 60_000, "the person's turn");
+  assert.deepEqual(await call({ action: "message", name: "a", content: "say 5 LEAD-AFTER-PERSON" }), { sent: "a" });
+  await until(async () => (await rows()).includes("On say 5: done."), 60_000, "the lead's next message lands");
+  await sleep(3_000);
+  assert.equal((await rows()).filter((text) => text.includes("LEAD-AFTER-PERSON")).length, 1, "once");
+});
+
+// A turn that completed is no stopped one, and for one turn there is one stop: the record as its runner writes it.
+
+/** Writes `entries` at the end of run `run`'s record, in the journal's own rows. The run is at rest. */
+async function onRecord(data, run, ...entries) {
+  const db = await storeOf(data);
+  const meta = await db.get("SELECT next_id, next_seq FROM pi_metadata WHERE run_id = ?", run);
+  let [id, seq] = [Number(meta.next_id), Number(meta.next_seq)];
+  for (const entry of entries) {
+    await db.run("INSERT INTO pi_record_ids (run_id, id, record_type) VALUES (?, ?, 'entry')", run, id);
+    await db.run("INSERT INTO pi_entries (run_id, id, conversation_id, head, commit_seq, record) VALUES (?, ?, 1, NULL, ?, ?)", run, id, seq, JSON.stringify({ ...entry, id, conversationId: 1 }));
+    [id, seq] = [id + 1, seq + 1];
+  }
+  await db.run("UPDATE pi_metadata SET next_id = ?, next_seq = ? WHERE run_id = ?", String(id), seq, run);
+  await db.close();
+}
+
+const line = (escapedAt) => ({ kind: "agentrun.phase", data: { summary: ESC_HELD, at: escapedAt ?? Date.now(), ...(escapedAt === undefined ? {} : { escapedAt }) } });
+const ended = (status, escapedAt) => ({ kind: KINDS.turnEnd, data: { status, stop: null, ...(escapedAt === undefined ? {} : { escapedAt }) } });
+
+/** A pi worker at rest, with its one turn's message and finished answer as they stand on its record. */
+async function piAtRest(t) {
+  const one = await teamed(t);
+  const run = await one.worker("a");
+  await follow(one.api, run, ["completed"], { deadlineMs: 60_000 });
+  const entries = await runEntries(one.store(), run);
+  const asked = entries.findLast(({ kind }) => kind === KINDS.input);
+  const answer = entries.findLast(({ kind, model }) => kind === "pi.assistant" && model?.[0].stopReason === "stop");
+  assert.ok(asked && answer, entries.map(({ kind }) => kind).join(" "));
+  return { one, run, asked, answer, stop: () => personStopOf(one.store(), run) };
+}
+
+const landsAsEver = async (one, run, words) => {
+  assert.deepEqual(await one.call({ action: "message", name: "a", content: words }), { sent: "a" });
+  await until(async () => (await one.tick(), (await one.said(run, words)) > 0), 60_000, "it lands");
+  await until(async () => (await one.tick(), (await one.store().runs.get(run)).state !== "running"), 60_000, "at rest again");
+};
+
+test("pi: an Esc pressed as the turn completes by itself, its row after the finished answer or before it: no stop stands, and the team's message lands", { timeout: 300_000 }, async (t) => {
+  const { one, run, asked, answer, stop } = await piAtRest(t);
+  await onRecord(one.data, run, line(Date.now()));
+  assert.equal(await stop(), undefined, "after the answer");
+  await landsAsEver(one, run, "AFTER-THE-ANSWER");
+  await onRecord(one.data, run, asked, line(Date.now()), answer);
+  assert.equal(await stop(), undefined, "before the answer");
+  await landsAsEver(one, run, "BEFORE-THE-ANSWER");
+});
+
+test("pi: asked between the row of an Esc and the finished answer, and again after it: no stop stands", { timeout: 300_000 }, async (t) => {
+  const { one, run, asked, answer, stop } = await piAtRest(t);
+  await onRecord(one.data, run, asked, line(Date.now()));
+  assert.equal(await stop(), undefined, "between");
+  await onRecord(one.data, run, answer);
+  assert.equal(await stop(), undefined, "after");
+});
+
+test("pi: a finished answer alone keeps an Esc's row from counting: one that asks for a tool, or was cut, does not, also under another runner", { timeout: 300_000 }, async (t) => {
+  const { one, run, asked, answer, stop } = await piAtRest(t);
+  for (const reason of ["toolUse", "aborted", "error", "deferred"]) {
+    const at = Date.now();
+    await onRecord(one.data, run, asked, line(at), { ...answer, model: [{ ...answer.model[0], stopReason: reason }] }, ended("interrupted"));
+    assert.equal((await stop())?.at, at, reason);
+  }
+});
+
+test("pi: two Escs on one turn's record are one stop: the turn's end where it has the time, else the press's own row, also under another runner", { timeout: 300_000 }, async (t) => {
+  const { one, run, asked, stop } = await piAtRest(t);
+  const first = Date.now();
+  await onRecord(one.data, run, asked, line(first), ended("interrupted", first + 5));
+  assert.deepEqual(await stop(), { at: first + 5, stands: { mark: `esc ${first + 5}`, cancelled: false, escaped: true } });
+  await onRecord(one.data, run, asked, line(first + 10), ended("interrupted"));
+  assert.deepEqual(await stop(), { at: first + 10, stands: { mark: `esc ${first + 10}`, cancelled: false, escaped: true } });
+});
+
+test("pi: a row without the time, or a turn that ends failed, is no stop", { timeout: 300_000 }, async (t) => {
+  const { one, run, asked, stop } = await piAtRest(t);
+  await onRecord(one.data, run, asked, line(), ended("interrupted"));
+  assert.equal(await stop(), undefined, "a row without the time");
+  await onRecord(one.data, run, asked, line(Date.now()), ended("failed"));
+  assert.equal(await stop(), undefined, "a failed turn");
+});
+
+/** A Codex worker at rest, with its one turn's rows as they stand on its record. */
+async function codexAtRest(t) {
+  const team = await codexTeam(t, { content: "Hello." });
+  await follow(team.api, team.run, ["completed"], { deadlineMs: 60_000 });
+  const entries = await runEntries(team.store, team.run);
+  const [begun, asked, done] = [KINDS.turnStart, KINDS.input, KINDS.turnEnd].map((kind) => entries.findLast((entry) => entry.kind === kind));
+  assert.ok(begun && asked && done?.data.status === "completed", entries.map(({ kind }) => kind).join(" "));
+  const landsAsEver = async (words) => {
+    assert.deepEqual(await team.call({ action: "message", name: "a", content: words }), { sent: "a" });
+    await until(async () => team.sent(words), 60_000, "it lands");
+    await follow(team.api, team.run, ["completed"], { deadlineMs: 60_000 });
+  };
+  return { ...team, begun, asked, done, landsAsEver, stop: () => personStopOf(team.store, team.run) };
+}
+
+test("Codex: an Esc pressed as the turn completes by itself, its row after the turn's end or before it: no stop stands, and the team's message lands", { timeout: 300_000 }, async (t) => {
+  const { data, run, begun, asked, done, landsAsEver, stop } = await codexAtRest(t);
+  await onRecord(data, run, line(Date.now()));
+  assert.equal(await stop(), undefined, "after the end");
+  await landsAsEver("AFTER-THE-END");
+  await onRecord(data, run, begun, asked, line(Date.now()), done);
+  assert.equal(await stop(), undefined, "before the end");
+  await landsAsEver("BEFORE-THE-END");
+});
+
+test("Codex: asked between the row of an Esc and the turn's completed end, and again after it: no stop stands", { timeout: 300_000 }, async (t) => {
+  const { data, run, begun, asked, done, stop } = await codexAtRest(t);
+  await onRecord(data, run, begun, asked, line(Date.now()));
+  assert.equal(await stop(), undefined, "between");
+  await onRecord(data, run, done);
+  assert.equal(await stop(), undefined, "after");
+});
+
+// A person's Esc, on the runner that has the turn.
+
+for (const presses of [1, 2]) {
+  test(`${presses === 1 ? "an Esc" : "two Escs in one turn"}, the turn settled by its own runner: one stop, told once`, { timeout: 300_000, skip: NO_TERMINAL }, async (t) => {
+    const one = await teamed(t);
+    const { run, terminal, hold } = await atWork(one, "a", "Esc in its terminal");
+    for (let n = 0; n < presses; n++) terminal.press();
+    await until(async () => (await one.said(run, ESC_HELD)) > 0, 60_000, "the run holds for its terminal");
+    hold.release();
+    await until(async () => (await one.tick(), (await one.heard(`Run ${run} waits: stopped.`)) > 0), 60_000, "the lead hears it");
+    await one.settle();
+    assert.equal(await one.heard(`Run ${run} waits: stopped.`), 1);
+    const pressed = (await runEntries(one.store(), run)).filter(({ kind }) => kind === KINDS.turnEnd).map(({ data }) => data.escapedAt);
+    assert.equal(pressed.length, 1, "one turn's end");
+    assert.deepEqual((await personStopOf(one.store(), run)), { at: pressed[0], stands: { mark: `esc ${pressed[0]}`, cancelled: false, escaped: true } });
+    await terminal.close();
+  });
+}
+
+test("a stop through the API in a run held for its terminal is no Esc", { timeout: 300_000, skip: NO_TERMINAL }, async (t) => {
+  const one = await teamed(t);
+  const { run, terminal, hold } = await atWork(one, "a", "Esc in its terminal");
+  await WAYS["the page's Stop"](one, run);
+  hold.release();
+  await one.settle();
+  const stopped = await personStopOf(one.store(), run);
+  assert.equal(stopped?.stands?.escaped, false, JSON.stringify(stopped));
+  assert.deepEqual((await runEntries(one.store(), run)).filter(({ data }) => data?.escapedAt !== undefined), [], "no time of an Esc on its record");
+  await terminal.close();
+});

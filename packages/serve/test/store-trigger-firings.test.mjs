@@ -439,6 +439,7 @@ test("settlement refuses the wrong event or stale receipt without moving the fir
   const refused = { status: "skipped", reason: "Run refused the delivery.", receipt: { kind: "awaiting_host_delivery", runId, startBy } };
   const released = { status: "failed", error, receipt: { kind: "awaiting_host_start", startBy } };
   const restore = { ...start, startBy: startBy - 1, startByWas: startBy };
+  const extend = { ...delivery, startByWas: startBy, startBy: T0 + 45 * 60_000 };
   const cases = [
     ["a due retry lands", undefined, retry, true],
     ["a retry cannot overwrite a host start deadline", start, retry, false],
@@ -449,6 +450,13 @@ test("settlement refuses the wrong event or stale receipt without moving the fir
     ["a stale restore cannot move the start deadline", start, { ...restore, startByWas: startBy + 1 }, false],
     ["a restore can replace the deadline it read", start, restore, true],
     ["a restore cannot change a pending delivery", delivery, restore, false],
+    ["extend the pending delivery read", delivery, extend, true],
+    ["a stale deadline cannot extend a delivery", delivery, { ...extend, startByWas: startBy - 1 }, false],
+    ["another run cannot extend a delivery", delivery, { ...extend, runId: "other" }, false],
+    ["an extension cannot shorten a delivery", delivery, { ...extend, startBy: startBy - 1 }, false],
+    ["an extension cannot overwrite delivery", { status: "sent", runId }, extend, false],
+    ["an extension cannot take a due firing", undefined, extend, false],
+    ["an extension cannot take a start", start, extend, false],
     ["a refusal cannot retire a different recipient's receipt", delivery, { ...refused, receipt: { ...refused.receipt, runId: "another-run" } }, false],
     ["an archive skip cannot erase a started receipt", { status: "started", runId }, { status: "skipped", reason: "Agent archived." }, false],
     ["a notification cannot mark a delivered receipt", { status: "sent", runId }, { notified: true }, false],

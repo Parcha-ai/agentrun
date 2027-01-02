@@ -13,6 +13,10 @@
 // a place, or a kept answer, it gets as any other does. One whose client has gone waits no longer, and a build nobody waits
 // for any more never begins. One that has begun holds its place until it ends, whoever has gone, or for `holdMs`: one still
 // under way then goes on without a place, for those who took it alone, and a request that comes later begins another.
+//
+// A build runs in the async context of the request that asked for it (its workspace, workspace-scope.ts), also one that
+// waited in line and begins as another's ends. One that requests share runs in the first's.
+import { AsyncResource } from "node:async_hooks";
 import { ApiError } from "./errors.js";
 import { logLine } from "./log-line.js";
 
@@ -20,8 +24,42 @@ import { logLine } from "./log-line.js";
 export const endedBuilds = { places: 3, perWorkspace: 2, waiting: 8, waitMs: 15_000, holdMs: 60_000 };
 /** A wait for a place longer than this is said in the log. */
 const SAID_MS = 2_000;
+/** A full run read that took longer than this says where the time went. */
+const STEPS_MS = 1_000;
 /** What a request refused a place is told to wait. */
 export const RETRY_MS = 5_000;
+
+type Step = "journal_ms" | "rows_ms" | "view_ms" | "computer_ms" | "cost_ms";
+
+/** One clock per build. Charge each interval to the step being awaited, even if other work overlaps it.
+ *  Round elapsed boundaries, not durations, so the differences together never exceed the total. */
+export class EndedBuildSteps {
+  #start = 0;
+  #last = 0;
+  #step?: Step;
+  readonly #times: Partial<Record<Step, number>> = {};
+  entries?: number;
+
+  begin(): void {
+    this.#start = performance.now();
+  }
+
+  next(step?: Step, now = performance.now()): void {
+    const elapsed = Math.round(now - this.#start);
+    if (this.#step) this.#times[this.#step] = (this.#times[this.#step] ?? 0) + elapsed - this.#last;
+    this.#step = step;
+    this.#last = elapsed;
+  }
+
+  finish(log: (line: string) => void): void {
+    const now = performance.now();
+    if (now - this.#start <= STEPS_MS) return;
+    this.next(undefined, now);
+    const fields: Record<string, number> = { took_ms: this.#last, ...this.#times };
+    if (this.entries !== undefined) fields.entries = Math.ceil(this.entries / 100) * 100;
+    log(logLine("ended_build_steps", fields));
+  }
+}
 
 type Flight = {
   /** The requests that wait for it or take it. */
@@ -39,7 +77,7 @@ type Flight = {
 
 /** One request for a build. `signal`: aborted when its client has gone. `now`: it waits for no place and no other's build.
  *  `quiet`: it has an answer without this build, so its refusal is not said in the log. */
-export type Waiter = { readonly signal?: AbortSignal; readonly now?: boolean; readonly quiet?: boolean };
+export type Waiter = { readonly signal?: AbortSignal; readonly now?: boolean; readonly quiet?: boolean; readonly steps?: EndedBuildSteps };
 /** When a request asked: by the tick builds are counted with, and by the clock its wait is counted on. */
 export type Asked = { readonly tick: number; readonly at: number };
 
@@ -96,7 +134,7 @@ export class EndedBuilds {
       return { again: true, waited: true };
     }
     const shared = flight !== undefined;
-    flight ??= this.#start(key, workspace, build);
+    flight ??= this.#start(key, workspace, build, waiter.steps);
     flight.askers++;
     try {
       const waited = flight.begun === undefined;
@@ -147,7 +185,7 @@ export class EndedBuilds {
     if (performance.now() - asked.at > SAID_MS) this.#say("ended_build_waited", asked.at);
   }
 
-  #start<T>(key: string, workspace: string | undefined, build: () => Promise<T>): Flight {
+  #start<T>(key: string, workspace: string | undefined, build: () => Promise<T>, steps?: EndedBuildSteps): Flight {
     let started!: () => void;
     let ended!: () => void;
     let done!: (made: Promise<unknown>) => void;
@@ -158,7 +196,8 @@ export class EndedBuilds {
     made.catch(() => {});
     const flight: Flight = {
       askers: 0, workspace, started: begins, over, done: made,
-      begin: () => {
+      // Bound here, in the asking request's turn: #next calls it from the turn of the build that freed the place.
+      begin: AsyncResource.bind(() => {
         flight.begun = ++this.#ticks;
         started();
         let holds = true;
@@ -175,8 +214,15 @@ export class EndedBuilds {
           letGo();
         }, endedBuilds.holdMs);
         timer.unref();
-        done((async () => build())().finally(letGo));
-      },
+        steps?.begin();
+        done((async () => build())().finally(() => {
+          try {
+            steps?.finish(this.log);
+          } finally {
+            letGo();
+          }
+        }));
+      }),
     };
     this.#flights.set(key, flight);
     if (workspace === undefined) flight.begin();

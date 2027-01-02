@@ -1,5 +1,6 @@
 // EXPERIMENTAL. The server keeps the move journal outside both agent folders.
 // Only an open page keeps names. Completed writes keep hashes of the path and the kind-qualified identity.
+// The journal's row is its current part. Full parts lie in rows of their own, which only a close changes.
 import { createHash, randomUUID } from "node:crypto";
 import { setTimeout as sleep } from "node:timers/promises";
 import { dirname } from "node:path";
@@ -110,7 +111,7 @@ type Import = {
 type Plan = ([path: string, wanted: string, existing: string | null] | [path: string, wanted: null, failure: string])[];
 type Permit = [wanted: string, existing: string | null, temporary: string];
 type Held = Record<string, string | [string, string]>;
-type Journal = { held: Held; afterSwitch?: Held; pending?: Record<string, Permit>; cleanup?: string[] };
+type Journal = { held: Held; parts?: number; afterSwitch?: Held; pending?: Record<string, Permit>; cleanup?: string[] };
 type Report = {
   counts: Record<string, { count: number; bytes: number }>;
   programs: number;
@@ -121,13 +122,16 @@ type Report = {
   overlap: { count: number; same: boolean };
   refused: { count: number; paths: string[] };
   written: string[];
+  not_read?: number;
   /** Installed, but the page ended before the read-back. */
   unverified: string[];
   done: boolean;
   next: string | null;
 };
 
-const JOURNAL_MAX = 8 * 1024 * 1024;
+/** Over this size, the current row's list goes into a part before the next page is saved. */
+const ROW_MAX = 1024 * 1024;
+const PARTS_MAX = 16;
 const hash = (text: string) => createHash("sha256").update(text).digest("hex");
 const shortHash = (text: string) => hash(text).slice(0, 16);
 const unknown = () => new ApiError("upstream_failed", "The import result is not known. Try again with the same part and move.", { retryable: true });
@@ -286,6 +290,12 @@ function eitherSide(known: string | [string, string] | undefined, wanted: string
   return earlier && earlier !== candidate ? [earlier, candidate] : candidate;
 }
 
+/** What a move knows of a path: the entry of the first list that has one, the lists newest first. */
+const heldAt = (record: readonly Held[], pathHash: string) => record.find(held => Object.hasOwn(held, pathHash))?.[pathHash];
+
+/** The keys of a move's full parts, the oldest first. */
+const partKeys = (key: string, parts = 0) => Array.from({ length: parts }, (_, i) => key + "." + (i + 1));
+
 const stagedAt = (path: string, temporary: string) => path.slice(0, path.lastIndexOf("/") + 1) + temporary;
 
 // Keep a nonempty prefix if the complete command is too large. Measure
@@ -337,8 +347,15 @@ export async function copyAgentFolder(job: Import, options: PageOptions = {}) {
   for (const [path, [, , temp]] of Object.entries(previous?.pending ?? {})) cleanup.add(stagedAt(path, temp));
   if (job.close) {
     if (previous) await job.checkTarget?.();
-    if (previous) await removeStaged(job, deadline, [...cleanup]);
-    if (previous && !(await settings.removeIf(key, previous))) throw busy();
+    if (previous) {
+      await removeStaged(job, deadline, [...cleanup]);
+      // Every list is emptied in one step before a row goes.
+      const emptied = { held: {}, ...(previous.parts ? { parts: previous.parts } : {}) };
+      const parts = await Promise.all(partKeys(key, previous.parts).map(async part => ({ key: part, was: await settings.get(part), value: { held: {} } })));
+      if (!await settings.replaceManyIf([{ key, was: previous, value: emptied }, ...parts])) throw busy();
+      for (const part of parts) if (!await settings.removeIf(part.key, part.value)) throw busy();
+      if (!await settings.removeIf(key, emptied)) throw busy();
+    }
     return { ...empty(), closed: true };
   }
   const reason = await job.runReason();
@@ -350,19 +367,26 @@ export async function copyAgentFolder(job: Import, options: PageOptions = {}) {
   // Keep that identity only for records this move can already replace, under
   // the same path hash. Tree files keep their exact mode across the switch.
   const switched = job.page?.switched.has(disk.id);
-  const held = { ...previous?.held };
+  const parts = previous?.parts ?? 0;
+  const full = await Promise.all(partKeys(key, parts).reverse().map(async part => (await settings.get(part) as Journal | undefined)?.held ?? {}));
+  // This page's entries stay apart from the list it read.
+  const added: Held = {};
+  const record = [added, previous?.held ?? {}, ...full];
+  const note = (pathHash: string, entry: Held[string]) => {
+    if (String(heldAt(record, pathHash)) !== String(entry)) added[pathHash] = entry;
+  };
   const afterSwitch = { ...previous?.afterSwitch };
   const switchedIdentity = (wanted: string) => wanted.replace(/^file:[0-7]+:/, "file:600:");
   const isRecord = (path: string) => !path.includes("/") || /^runs\/[^/]+\/sync\.json$/.test(path);
   for (const [path, [wanted]] of Object.entries(previous?.pending ?? {})) {
     const pathHash = shortHash(path);
-    held[pathHash] = eitherSide(held[pathHash], wanted);
+    note(pathHash, eitherSide(heldAt(record, pathHash), wanted));
     if (isRecord(path) && previous?.afterSwitch) {
       afterSwitch[pathHash] = eitherSide(afterSwitch[pathHash], switchedIdentity(wanted));
     }
   }
 
-  if (switched) Object.assign(held, afterSwitch);
+  if (switched) for (const [pathHash, entry] of Object.entries(afterSwitch)) note(pathHash, entry);
 
   // Try both mounts first. A source-only plan confirms that the missing folder is the target.
   const runs = job.cursor ? [] : job.runs.map((id) => hash(id).slice(0, 24));
@@ -414,7 +438,7 @@ export async function copyAgentFolder(job: Import, options: PageOptions = {}) {
   for (const [path, wanted, old] of plan) {
     if (wanted === null) continue;
     if (old !== null) {
-      const known = held[shortHash(path)];
+      const known = heldAt(record, shortHash(path));
       const id = shortHash(old);
       if (Array.isArray(known) ? !known.includes(id) : known !== id) continue;
       observed.set(path, id);
@@ -441,18 +465,25 @@ export async function copyAgentFolder(job: Import, options: PageOptions = {}) {
     const id = observed.get(path);
     if (id === undefined || old === null) continue;
     const pathHash = shortHash(path);
-    held[pathHash] = id;
+    note(pathHash, id);
     if (!switched && path === sync) afterSwitch[pathHash] = shortHash(switchedIdentity(old));
   }
 
   // A run's part is on record before its first file, and the run is asked about after (run-copies.ts).
   const run = /^runs\/([^/]+)\/work$/.exec(job.part)?.[1];
   const trackSwitch = !switched && (allow[sync] !== undefined || Object.keys(afterSwitch).length > 0);
-  const pending = { held, pending: allow, cleanup: read.cleanup, ...(trackSwitch ? { afterSwitch } : {}) };
+  let pending: Journal = { held: { ...previous?.held, ...added }, ...(parts ? { parts } : {}), pending: allow, cleanup: read.cleanup, ...(trackSwitch ? { afterSwitch } : {}) };
+  // A page writes the record when it installs something, has an interrupted page to finish or has something new to
+  // note. With no page pending, every part in use and the current row full, a page that would write it is refused, also
+  // one that installs nothing and only narrows; a page with nothing to install and nothing new to note is not.
+  const noted = Object.keys(added).length > 0 ||
+    Object.entries(afterSwitch).some(([pathHash, entry]) => String(previous?.afterSwitch?.[pathHash]) !== String(entry));
+  const saves = Object.keys(allow).length > 0 || previous?.pending !== undefined || cleanup.size > 0 || noted;
+  const rolls = saves && previous?.pending === undefined && Object.keys(previous?.held ?? {}).length > 0 &&
+    Buffer.byteLength(JSON.stringify(pending)) > ROW_MAX;
   let copying;
   if (!job.dry) {
-    // An interrupted page still needs its staging names for cleanup.
-    if (previous?.pending === undefined && Buffer.byteLength(JSON.stringify(pending)) > JOURNAL_MAX) {
+    if (rolls && parts === PARTS_MAX) {
       throw new ApiError("precondition_failed", "The import move record is full. Close this move, then continue with a new move_id and the same cursor.", {
         details: { reason: "import_move_full" },
       });
@@ -471,17 +502,29 @@ export async function copyAgentFolder(job: Import, options: PageOptions = {}) {
     if (missing) {
       await withinDeadline(deadline, () => disk.createObject(agentFolderKey(agentId) + "/", new Uint8Array(0))).catch(diskFailure);
     }
-    if (!await settings.replaceManyIf([{ key, was: previous, value: pending }])) throw busy();
+    if (saves) {
+      let was = previous;
+      if (rolls) {
+        const part = key + "." + (parts + 1);
+        was = { ...previous!, held: {}, parts: parts + 1 };
+        // The part takes the place of whatever lies under its key.
+        if (!await settings.replaceManyIf([
+          { key, was: previous, value: was },
+          { key: part, was: await settings.get(part), value: { held: previous!.held } },
+        ])) throw busy();
+        pending = { ...pending, held: { ...added }, parts: was.parts };
+      }
+      if (!await settings.replaceManyIf([{ key, was, value: pending }])) throw busy();
+    }
   }
 
   // Recheck both identities under the write hold and verify each installed file.
   const report = await command.run() as Report;
   await copying?.over();
   checkReport(report);
-  if (!job.dry) {
-    const saved = { ...held };
-    for (const path of report.written) saved[shortHash(path)] = shortHash(allow[path]![0]);
-    for (const path of report.unverified) saved[shortHash(path)] = eitherSide(saved[shortHash(path)], allow[path]![0]);
+  if (!job.dry && saves) {
+    for (const path of report.written) note(shortHash(path), shortHash(allow[path]![0]));
+    for (const path of report.unverified) note(shortHash(path), eitherSide(heldAt(record, shortHash(path)), allow[path]![0]));
     const confirmed = { ...afterSwitch };
     if (trackSwitch && allow[sync]) {
       const next = switchedIdentity(allow[sync][0]);
@@ -489,7 +532,8 @@ export async function copyAgentFolder(job: Import, options: PageOptions = {}) {
       if (report.written.includes(sync)) confirmed[id] = shortHash(next);
       if (report.unverified.includes(sync)) confirmed[id] = eitherSide(confirmed[id], next);
     }
-    if (!await settings.replaceIf(key, pending, { held: saved, ...(trackSwitch ? { afterSwitch: confirmed } : {}) })) throw busy();
+    const saved: Journal = { held: { ...pending.held, ...added }, ...(pending.parts ? { parts: pending.parts } : {}), ...(trackSwitch ? { afterSwitch: confirmed } : {}) };
+    if (!await settings.replaceIf(key, pending, saved)) throw busy();
   }
   return pageReport(report, omitted, sync);
 }
@@ -498,13 +542,14 @@ function pageReport(report: Report, omitted: Record<string, number>, sync: strin
   const { counts, programs, same, different, extra, overlap, refused, written, done, next } = report;
   const left_out = { ...omitted };
   for (const [name, count] of Object.entries(report.left_out)) left_out[name] = (Object.hasOwn(left_out, name) ? left_out[name] : 0) + count;
-  return { counts, programs, left_out, same, different, extra, overlap, refused, written: written.filter(path => path !== sync).length, done, next };
+  return { counts, programs, left_out, same, different, extra, overlap, refused, written: written.filter(path => path !== sync).length,
+    ...(report.not_read ? { not_read: report.not_read } : {}), done, next };
 }
 
 type Page = Awaited<ReturnType<typeof copyAgentFolder>>;
 type SourceReport = { disk_id: string; parts: (Page & { part: string; run_id?: string })[]; closed?: boolean; source_absent?: boolean };
 
-function combine(total: ReturnType<typeof empty>, page: Page) {
+function combine(total: ReturnType<typeof empty> & Pick<Report, "not_read">, page: Page) {
   for (const kind of ["file", "folder", "link"] as const) {
     total.counts[kind].count += page.counts[kind].count;
     total.counts[kind].bytes += page.counts[kind].bytes;
@@ -515,6 +560,7 @@ function combine(total: ReturnType<typeof empty>, page: Page) {
   total.programs += page.programs;
   total.extra += page.extra;
   total.written += page.written;
+  if ("not_read" in page && page.not_read) total.not_read = (total.not_read ?? 0) + page.not_read;
   total.same &&= page.same && !("source_absent" in page);
   total.overlap.count += page.overlap.count;
   total.overlap.same &&= page.overlap.same;

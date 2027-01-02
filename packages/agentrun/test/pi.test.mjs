@@ -15,6 +15,7 @@ import { test } from "node:test";
 import xterm from "@xterm/headless";
 import { runLocal } from "../lib/cli.mjs";
 import { CLI_USER_AGENT } from "../lib/own.mjs";
+import { keepLastRun } from "../lib/pane.mjs";
 import { PI, PI_MODEL } from "../lib/pi.mjs";
 import { checkout, terminalEnds } from "./pane-support.mjs";
 import { scratch } from "./support.mjs";
@@ -83,7 +84,7 @@ async function standIn(t, { agents = {}, hosted = false, answers = [], closeWith
     }
     const agent = /^\/v2\/agents\/([^/]+)(\/runs)?$/.exec(req.url);
     if (agent && !Object.hasOwn(agents, agent[1])) return notFound();
-    if (agent && req.method === "GET" && !agent[2]) return json(200, { agent_id: agent[1], definition: agents[agent[1]] });
+    if (agent && req.method === "GET" && !agent[2]) return json(200, { agent_id: agent[1], revision: "rev-1", definition: agents[agent[1]] });
     if (agent && req.method === "POST") {
       const entry = { agent: agent[1], body: JSON.parse(body) };
       seen.creates.push(entry);
@@ -179,6 +180,50 @@ const drawn = (run) => until(async () => run.over() || (await run.term.screen())
 const within = (promise, ms = 10_000) => Promise.race([promise, sleep(ms, "still going", { ref: false })]);
 
 const SANDBOX = { harness: "pi", computer: { kind: "sandbox", provider: "docker" } };
+
+for (const [label, harness, computer] of [
+  ["pi on the runner", "pi"],
+  ["pi with a browser", "pi", { kind: "browser" }],
+  ["Claude Code on the runner", "claude-agent"],
+  ["an unreadable agent on the runner", undefined],
+]) {
+  for (const args of [["--run", "run-7"], ["--continue"]]) {
+    for (const task of [[], ["--task", "go on"]]) {
+      test(`pi ${[...args, ...task].join(" ")} names the next command for an ended run (${label})`, async (t) => {
+        const agents = harness ? { helper: { harness } } : {};
+        const { base, seen, run } = await standIn(t, { agents, status: "completed", answers: [403] });
+        Object.assign(run, { agent_id: "helper", revision: "rev-1", place: { mode: "runner" } });
+        if (computer) run.computer = computer;
+        const { env } = scratch("pi");
+        keepLastRun(env, "pi", { base }, run.run_id);
+        let err = "";
+        const io = { stdin: { isTTY: true }, stdout: { isTTY: true }, stderr: { write: (text) => (err += text) } };
+        const code = await runLocal(PI, ["pi", ...args, ...task, "--base-url", base], { ...env, AGENTRUN_API_KEY: TOKEN }, io);
+        assert.equal(code, 1);
+        assert.deepEqual(seen.requests, ["GET /v2/runs/run-7", "GET /v2/agents/helper"]);
+        assert.deepEqual(seen.upgrades, []);
+        assert.equal(err, harness === "claude-agent"
+          ? `This run is on Claude Code, which \`agentrun pi\` can't open. Use \`agentrun claude --run run-7 --base-url ${base}\`.\n`
+          : `\`agentrun pi\` can't open run run-7: pi's terminal needs a run in a sandbox.\nagentrun runs message run-7 --content TEXT --base-url ${base}\n`);
+      });
+    }
+  }
+}
+
+for (const [label, reads] of [
+  ["a sandbox", () => ({ status: "running", computer: { kind: "sandbox" } })],
+  ["a sandbox computer on the runner", () => ({ status: "running", computer: { kind: "sandbox" }, place: { mode: "runner" } })],
+  ["a sandbox place", () => ({ status: "running", place: { mode: "sandbox", box: "docker" } })],
+  ["neither computer nor place", () => ({ status: "running" })],
+  ["a failed read", (n) => n === 1 ? null : undefined],
+]) test(`pi --run attaches with ${label}`, async (t) => {
+  const { base } = await standIn(t, { reads });
+  const run = pi(t, ["--run", "run-7", "--base-url", base]);
+  await drawn(run);
+  assert.equal(run.over(), false, run.err());
+  run.term.type("\x04");
+  assert.equal(await within(run.code), 0, run.err());
+});
 
 test("agentrun pi with no flags on AgentRun cloud: the pi agent made for you on a sandbox, on particle-1, a blank run of it, its TUI attached at /attach/pi on the CLI's key; Ctrl+D leaves the run going and says how to come back", { timeout: 60_000 }, async (t) => {
   const { seen, base } = await standIn(t, { hosted: true });
@@ -298,6 +343,11 @@ terminalEnds("pi", "pi", async (t, run, watch) => {
     reads: (_, seen) => watch || seen.closed ? run : undefined,
   });
   const command = pi(t, ["--run", "run-7", "--base-url", base]);
+  if (run?.pending?.kind === "stopped") {
+    await shows(command, STOPPED_NOTICE);
+    assert.equal(command.over(), false, command.err());
+    command.term.type("\x04");
+  }
   return { code: await within(command.code), err: command.err(), base };
 });
 
@@ -490,6 +540,48 @@ test("a first frame arriving after the first-frame bound on an open connection s
 });
 
 const ENDED_NOTICE = "agentrun: the run has ended. Its conversation is kept; send a message to go on with it.";
+
+const STOPPED_NOTICE = "agentrun: the run was stopped. Its conversation is kept; send a message to go on with it.";
+const STOPPED = { status: "input_required", pending: { kind: "stopped" } };
+
+for (const how of ["on read", "on close", "with the socket still open"]) test(`a stopped run ${how} takes the next message once and rejoins`, { timeout: 60_000 }, async (t) => {
+  const stand = await standIn(t, {
+    ...(how === "on read" ? STOPPED : {}),
+    closeWith: how === "on close" ? { code: 1000, reason: "the run ended" } : undefined,
+    closeOnce: true,
+    reads: (_, seen) => seen.closed && !seen.messages.length ? STOPPED : undefined,
+    answers: (n, seen) => n > 1 && (how === "on read" || seen.closed) && !seen.messages.length ? 404 : undefined,
+    history: (n, seen) => seen.messages.length ? { ...HISTORY, history: [{ role: "user", content: "rejoined history", timestamp: 2 }] } : HISTORY,
+    onMessage: (_entry, { json, run }) => {
+      run.status = "running";
+      delete run.pending;
+      json(202, { message_id: "m-1", status: "queued" });
+    },
+  });
+  const run = joined(t, stand, { watchMs: how === "on close" ? 30_000 : 500 });
+  if (how === "with the socket still open") {
+    await drawn(run);
+    Object.assign(stand.run, STOPPED);
+  }
+  await shows(run, STOPPED_NOTICE);
+  assert.equal(run.over(), false, run.err());
+  const screen = await onOneLine(run);
+  assert.ok(screen.includes("ended, send a message to continue"), screen);
+  if (how !== "on read") assert.match(screen, /hello from the history/);
+  say(run, "continue the report");
+  await shows(run, "rejoined history");
+  assert.equal(run.over(), false, run.err());
+  assert.deepEqual(stand.seen.messages.map((m) => m.body), [{ content: "continue the report" }]);
+  assert.ok(stand.seen.messages[0].key);
+  assert.equal(stand.seen.ws.length, 0);
+});
+
+test("an expired run ends the terminal", async (t) => {
+  const stand = await standIn(t, { status: "expired" });
+  const run = joined(t, stand);
+  assert.equal(await within(run.code), 0, run.err());
+  assert.match(run.err(), /run run-7 ended \(expired\)/);
+});
 
 test("completed run while away keeps the terminal open with the notice once; next message is one POST with a key, rejoins once, and the same words later are a new message", { timeout: 60_000 }, async (t) => {
   let phase = "open";
@@ -782,9 +874,9 @@ test("a question answered elsewhere while text stands in the editor rejoins with
   assert.match(await run.term.screen(), /draft answer/, "editor text kept");
 });
 
-test("a line queued during a 1006 cut goes out as one POST when the run reads completed, and returns to the editor unsent on a question or an approval", { timeout: 90_000 }, async (t) => {
-  // Completed while queued -> one POST with a key.
-  {
+test("a line queued during a 1006 cut goes out as one POST when the run reads completed or stopped, and returns to the editor unsent on a question or an approval", { timeout: 90_000 }, async (t) => {
+  // Ended while queued -> one POST with a key.
+  for (const end of [{ status: "completed" }, STOPPED]) {
     let release;
     const gate = new Promise((resolve) => (release = resolve));
     t.after(() => release());
@@ -807,10 +899,11 @@ test("a line queued during a 1006 cut goes out as one POST when the run reads co
     run.term.type("queued on cut");
     run.term.type("\r");
     await until(async () => (await run.term.screen()).includes("Reconnecting: your message is sent once the run is back."), "the reconnecting notice");
-    stand.run.status = "completed";
+    Object.assign(stand.run, end);
     release();
     await until(() => run.over() || stand.seen.messages.length === 1, "the continuation POST");
-    assert.deepEqual(stand.seen.messages[0].body, { content: "queued on cut" });
+    await until(() => run.over() || stand.seen.upgrades.length >= 4, "the rejoin");
+    assert.deepEqual(stand.seen.messages.map((m) => m.body), [{ content: "queued on cut" }]);
     assert.ok(stand.seen.messages[0].key, "Idempotency-Key present");
     assert.equal(stand.seen.ws.length, 0);
   }
@@ -880,20 +973,22 @@ test("a connection that stays open with nothing on it once the run completed is 
   assert.equal(stand.seen.ws.length, 0, "nothing sent on the dead connection");
 });
 
-test("a lost answer, back on the run with the message not in its history: Enter sends it again by POST under the same key", { timeout: 60_000 }, async (t) => {
+for (const [end, notice] of [[{ status: "completed" }, ENDED_NOTICE], [STOPPED, STOPPED_NOTICE]]) test(`a lost answer after ${end.pending?.kind ?? end.status}, back on the run with the message not in its history: Enter sends it again by POST under the same key`, { timeout: 60_000 }, async (t) => {
   const stand = await standIn(t, {
-    answers: () => (stand.run.status === "completed" ? 404 : undefined),
+    answers: () => (stand.run.status === end.status ? 404 : undefined),
     onMessage: (_entry, { req, json, run, seen }) => {
       run.status = "running";
+      delete run.pending;
       return seen.messages.length === 1 ? void req.socket.destroy() : json(202, { message_id: "m-1", status: "queued" });
     },
   });
   const run = joined(t, stand);
   await drawn(run);
-  stand.run.status = "completed";
-  await shows(run, ENDED_NOTICE);
+  Object.assign(stand.run, end);
+  await shows(run, notice);
+  assert.equal(run.over(), false, run.err());
   say(run, "go on");
-  await until(async () => stand.seen.messages.length === 1 && !(await onOneLine(run)).includes(ENDED_NOTICE), "back on the run");
+  await until(async () => stand.seen.messages.length === 1 && !(await onOneLine(run)).includes(notice), "back on the run");
   await sleep(300);
   run.term.type("\r");
   await until(() => stand.seen.messages.length === 2, "sent again");
@@ -953,11 +1048,13 @@ test("a question read while the connection is still open: the foot waits for the
 test("left on a question or on an ended run: stderr says which", { timeout: 60_000 }, async (t) => {
   for (const [status, pending, words, said] of [
     ["input_required", PORT, "Which port?", /run run-7 waits for you in the console, and goes on once it has your answer/],
+    [STOPPED.status, STOPPED.pending, STOPPED_NOTICE, /run run-7 ended \(stopped\): its pi session with it\n {2}To go on with it: agentrun pi --run run-7/],
     ["completed", undefined, ENDED_NOTICE, /run run-7 ended \(completed\): its pi session with it\n {2}To go on with it: agentrun pi --run run-7/],
   ]) {
     const stand = await standIn(t, { answers: (n) => (n === 1 ? undefined : 404), status, pending });
     const run = joined(t, stand);
     await shows(run, words);
+    assert.equal(run.over(), false, run.err());
     run.term.type("\x04");
     assert.equal(await within(run.code), 0, run.err());
     assert.match(run.err(), said);

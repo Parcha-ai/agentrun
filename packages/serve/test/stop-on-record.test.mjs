@@ -11,6 +11,7 @@ import { Harness } from "@earendil-works/pi-durable";
 import { streamingSandbox } from "./fixtures/streaming-sandbox.mjs";
 import { dueWake, hasWoken } from "./goes-on-support.mjs";
 import { quickClock } from "./trigger-support.mjs";
+import { IDLE_PAUSED_WORDS } from "../dist/idle-pause.js";
 import { launchBody } from "../dist/run-launch.js";
 import { HELD_FOR_CLIENTS, KINDS } from "../dist/runner/journal-kinds.js";
 import { LoopStop } from "../dist/runner/loop/loop-stop.js";
@@ -316,7 +317,7 @@ export default function reply({ messages }, faux) {
 
 /** pi at work on "drop 2", on runners of the test's own; its first turn set a wake. A command of it ends once it is told to
  *  and `obeys` was called, no sooner. `runner`: more of its runners' own options. */
-async function piAtWork(t, command, { joins = true, before = false, finish, ...runner } = {}) {
+async function piAtWork(t, command, { joins = true, first, before = false, finish, ...runner } = {}) {
   let data, faux, folder, answers;
   const obeys = Promise.withResolvers();
   t.after(() => obeys.resolve());
@@ -337,10 +338,10 @@ async function piAtWork(t, command, { joins = true, before = false, finish, ...r
   }, undefined, { get faux() { return faux; }, fauxDocker: true, computerForClaim: box, runnerTiming: { drainMs: 0 }, ...runner });
   // At $10 per million output tokens, the first two requests use two each and the third uses the remaining 59,996.
   const run = finish === "cap" ? { max_cost_usd: 0.6, raises: "never" } : {};
-  const talk = await talking(t, on.subject, { runner: false, joins, run });
+  const talk = await talking(t, on.subject, { runner: false, joins, first, run });
   if (joins) await talk.begins("drop 2");
   else if (!before) {
-    assert.equal((await talk.api("POST", "/messages", { content: "drop 2" })).status, 202);
+    if (!first) assert.equal((await talk.api("POST", "/messages", { content: "drop 2" })).status, 202);
     await until(async () => (await talk.asked()).at(-1) === "drop 2", "the model asked");
   }
   if (command) await pause(1_000);
@@ -506,6 +507,85 @@ const atRest = async (talk) => {
   return state();
 };
 
+// A terminal that joined a run started with a message, or opened again after its end, at work on that message.
+for (const [how, opens] of [["started with a message", { joins: false, first: "drop 2" }], ["opened again after its end", { joins: false }]]) {
+  const overIn = async (talk) => {
+    await until(async () => ["parked", "stopped", "failed", "ended"].includes((await talk.server.store.runs.get(talk.id)).state), "the run at rest", 60_000);
+  };
+  /** At rest, its newest turn no stopped one. A run held for its terminal reads as working between turns. */
+  const wentOn = async (talk, what) => {
+    const { state, pending } = (await talk.server.api("GET", `/runs/${talk.id}`)).body;
+    assert.deepEqual([state, pending?.kind], ["idle", undefined], what);
+  };
+  const told = async (talk) => (await talk.last()).split(BEFORE_WORK).length - 1;
+  for (const [from, woken] of [["its terminal", false], ["its terminal after a pause", true], ["the run's page", false]]) {
+    test(`pi: a person's stop from ${from} in a run ${how}, also under another runner: the model is told of it once`, piTest, async (t) => {
+      const { talk } = await piAtWork(t, false, opens);
+      const terminal = await talk.rejoined();
+      const lostFrom = await lostAt(talk, from === "the run's page" ? undefined : `%${HELD_FOR_CLIENTS}%`);
+      if (woken) {
+        // The next claim reads the run as one that a message wakes.
+        const db = await storeOf(talk.server.data);
+        await onWrite(db, "paused_row", "UPDATE ON runs", `NEW.id = '${talk.id}' AND NEW.runner IS NULL AND NEW.epoch = ${lostFrom + 1} AND OLD.epoch = ${lostFrom}`, `UPDATE runs SET summary = '${IDLE_PAUSED_WORDS}' WHERE id = NEW.id`);
+        await db.close();
+      }
+      void (from === "the run's page" ? talk.api("POST", "/stop", {}) : terminal.stop()).catch(() => {});
+      await lostTo(talk, lostFrom);
+      await overIn(talk);
+      assert.notEqual((await talk.server.api("GET", `/runs/${talk.id}`)).body.status, "completed", "a stopped turn is no completed one");
+      for (const next of ["say 3", "say 4"]) {
+        assert.equal((await talk.api("POST", "/messages", { content: next })).status, 202);
+        await talk.answered(next);
+        assert.equal(await told(talk), 1, `told once, with ${next}`);
+        await overIn(talk);
+      }
+      assert.equal((await talk.asked()).filter((words) => words === "drop 2").length, 1, "the stopped turn is not taken up");
+      await wentOn(talk, "the turn after it is no stopped one");
+    });
+  }
+
+  test(`pi: a message sent right after a person's stop from the terminal of a run ${how}, also under another runner: it is answered once, as no stopped one`, piTest, async (t) => {
+    const { talk } = await piAtWork(t, false, opens);
+    const terminal = await talk.rejoined();
+    const lostFrom = await lostAt(talk, `%${HELD_FOR_CLIENTS}%`);
+    void terminal.stop().catch(() => {});
+    await until(async () => (await talk.server.store.runs.get(talk.id)).epoch > lostFrom, "the runner is lost", 60_000);
+    assert.equal((await talk.api("POST", "/messages", { content: "say 3" })).status, 202);
+    await lostTo(talk, lostFrom);
+    await eachOnce(t, talk, ["say 3"]);
+    const last = await talk.last();
+    assert.equal(last.split(BEFORE_WORK).length - 1, 1, "told once");
+    assert.ok(last.lastIndexOf(BEFORE_WORK) < last.lastIndexOf("say 3"), "the next message is not told as stopped");
+    await overIn(talk);
+    await wentOn(talk, "its own turn is no stopped one");
+    assert.equal((await talk.api("POST", "/messages", { content: "say 4" })).status, 202);
+    await talk.answered("say 4");
+    assert.equal(await told(talk), 1, "never told again");
+  });
+
+  test(`pi: an answer that was finished as a person stopped, in a run ${how}, also under another runner: it stays answered, and the model is told of no stop`, piTest, async (t) => {
+    const answered = cutOnceAnswered(t);
+    const { talk, ends, answers, stops } = await piAtWork(t, true, { ...opens, childRuns: undefined }); // this process holds its runner's answer
+    const terminal = await talk.rejoined();
+    assert.equal(await terminal.say("say 5"), undefined);
+    await pause(500);
+    await ends();
+    await until(async () => (await talk.asked()).at(-1) === "say 5", "the model asked with the message");
+    const lostFrom = await lostAt(talk, "%On say 5: done%");
+    void terminal.stop().catch(() => {});
+    await until(async () => (await stops()) === 1, "the stop on the record");
+    await answers();
+    await talk.answered("say 5");
+    answered.resolve();
+    await lostTo(talk, lostFrom);
+    await overIn(talk);
+    assert.equal((await talk.server.api("GET", `/runs/${talk.id}`)).body.status, "completed", "the run completed");
+    assert.equal((await talk.api("POST", "/messages", { content: "say 3" })).status, 202);
+    await eachOnce(t, talk, ["say 5", "say 3"]);
+    assert.doesNotMatch(await talk.last(), /stopped before any work|stopped the work above|stopped your answer/);
+  });
+}
+
 for (const [at, command] of [["the model is asked", false], ["a command runs", true]]) {
   for (const loses of [true, false]) test(`pi: a terminal stop after a pause while ${at}, ${loses ? "the run taken up by another runner" : "on the same runner"}: parked with one stop, the next message answered once in the same run`, piTest, async (t) => {
     const { talk, obeys, stops } = await piAtWork(t, command);
@@ -605,8 +685,8 @@ for (const [at, command] of [["the model is asked", false], ["a command runs", t
     assert.ok(last.lastIndexOf(line) < last.lastIndexOf("say 3"), "the next message is not told as stopped");
   });
 }
-test("pi: a person's stop as a turn's answer ends, a message in that turn, its runner lost: the message is not asked again, and the next one is answered", { timeout: 300_000, skip: SUBJECTS.pi.skip }, async (t) => {
-  // The cut comes once the answer is on the record.
+/** A stop's cut comes once `resolve` is called: the answer is on the record by then. */
+function cutOnceAnswered(t) {
   const answered = Promise.withResolvers();
   t.after(() => answered.resolve());
   const { open } = Harness;
@@ -623,6 +703,11 @@ test("pi: a person's stop as a turn's answer ends, a message in that turn, its r
     };
     return harness;
   });
+  return answered;
+}
+
+test("pi: a person's stop as a turn's answer ends, a message in that turn, its runner lost: the message is not asked again, and the next one is answered", { timeout: 300_000, skip: SUBJECTS.pi.skip }, async (t) => {
+  const answered = cutOnceAnswered(t);
   const { talk, ends, answers, stops } = await piAtWork(t, true, { childRuns: undefined }); // this process holds its runner's answer
   assert.equal(await talk.say("say 5"), undefined);
   await pause(500);

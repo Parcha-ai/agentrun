@@ -2304,6 +2304,7 @@ export interface components {
       };
       model_requests: null;
     };
+    pane?: string;
     factory?: {
       lifecycle_version: string;
       source: "managed" | "native" | "sdk" | "cli";
@@ -6769,6 +6770,7 @@ export interface operations {
       };
       done: boolean;
       next: string | null;
+      not_read?: number;
       compared?: false;
       why?: ("no_workspace_disk" | "other_region")[];
       source_absent?: true;
@@ -6812,6 +6814,7 @@ export interface operations {
           done: boolean;
           next: string | null;
           run_id?: string;
+          not_read?: number;
           compared?: false;
           why?: ("no_workspace_disk" | "other_region")[];
           source_absent?: true;

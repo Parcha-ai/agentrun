@@ -1288,6 +1288,7 @@ export type FiringChange =
   | { readonly status?: undefined; readonly notified: true }
   | ({ readonly status: "sent"; readonly reason?: string | null } & (
     | { readonly runId: string; readonly startBy?: number; /** Its payload stays too, for a wake its host may never deliver. */ readonly keepsPayload?: true; readonly startByWas?: undefined; readonly holdsAt?: undefined }
+    | { readonly runId: string; readonly startBy: number; readonly startByWas: number; readonly holdsAt?: undefined }
     | { readonly runId?: undefined; readonly startBy: number; readonly startByWas?: undefined; readonly holdsAt?: undefined }
     | { readonly runId?: undefined; readonly startBy: number; readonly startByWas: number; readonly holdsAt?: number }
   ))
@@ -2179,6 +2180,8 @@ export type AgentComputerRecordChange =
 export const OBSERVATION_MEASUREMENT_PREFIX = "observation.measurement.";
 
 export interface Settings {
+  /** In runs.every order, every run of this agent with a key equal to a supplied prefix followed by its id. */
+  runIdsWithSetting(agentId: string, prefix: string, also?: string): Promise<string[]>;
   /** The value saved under `key`, or undefined when none is (a value saved as null reads as null, told apart from none). */
   get(key: string): Promise<unknown | undefined>;
   /** Saves `value` (JSON) under `key`, inserted or replaced in place. */

@@ -1398,3 +1398,52 @@ test("a full team wake tells all 21 missed deliveries once as room opens", async
   assert.deepEqual(await store.triggers.pending(wake), []);
   assert.deepEqual(await store.triggers.teamAtHost(), []);
 });
+
+for (const kind of ["ordinary", "wake", "team", "late hand", "store error", "final refusal", "no refusal"]) {
+  test(`a host message's delivery deadline after refusal: ${kind}`, async (t) => {
+    const on = await shared(t, past(0));
+    const { store } = on;
+    await run9(store);
+    const id = "trg-message";
+    const key = firingKey("schedule", id, "once");
+    const target = { ...toRun9 };
+    if (kind === "wake") target.wake = { by: "run", reason: "Look again.", until: past(86_400) };
+    if (kind === "team") target.team = { lead: "lead", name: "worker", from: "lead" };
+    await store.triggers.create({ id, agentId: "a", name: "message", enabled: true, source: { kind: "schedule", at: past(-60) }, target, nextAt: null, catchupWindowS: 3600 });
+    await store.triggers.record(id, [{ key, by: "schedule", nominalAt: T - 60_000, status: "due", attrs: { event: "push" } }]);
+    const delay = kind === "late hand" ? 3600 : 0;
+    on.clocks.current.to(past(delay));
+    const runId = "run-9";
+    await store.triggers.settle(id, key, { status: "sent", runId, startBy: T + (delay + 600) * 1000, reason: "taken" });
+    const read = () => store.triggers.firing(id, key);
+    const before = await read();
+    const lines = [];
+    const { triggers, clock } = await engine(t, {
+      wakes: true, launchHook: { url: "http://127.0.0.1:9/", secret: mintSecret() }, say: (line) => lines.push(line),
+    }, { on, at: past(delay), gate: { settle: kind === "store error" ? 1 : 0 } });
+    const bring = (error) => triggers.handedMessage({ trigger_id: id, firing_id: key }, runId, async () => { throw error; });
+    if (kind === "final refusal") {
+      const error = new ApiError("input_invalid", "No.");
+      await assert.rejects(bring(error), (caught) => caught === error);
+      assert.equal((await read()).status, "failed");
+      return;
+    }
+    const refused = new ApiError("precondition_failed", "Wrong mode.", { details: { reason: "mode_not_expected" } });
+    if (kind !== "no refusal") await assert.rejects(bring(refused), (caught) => caught === refused);
+    if (kind === "store error") assert.ok(lines.some((line) => line.level === "error" && line.firing === key));
+    if (kind === "ordinary") {
+      const startBy = T + 45 * 60_000;
+      const extended = { ...before, startBy, state: { ...before.state, startBy } };
+      assert.deepEqual(await read(), extended);
+      clock.to(past(1200));
+      await assert.rejects(bring(refused), (caught) => caught === refused);
+      assert.deepEqual(await read(), extended);
+    } else assert.deepEqual(await read(), before);
+    if (kind === "ordinary" || kind === "no refusal") {
+      const saved = await read();
+      clock.to(past(kind === "ordinary" ? 46 * 60 : 601));
+      await assert.rejects(bring(refused), (error) => error.extra.fields[0].reason === "not_due");
+      assert.deepEqual(await read(), saved);
+    }
+  });
+}

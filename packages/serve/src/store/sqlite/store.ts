@@ -10,6 +10,7 @@ import { DatabaseSync } from "node:sqlite";
 import { setTimeout as wait } from "node:timers/promises";
 import { type BrowserWaitRow, endsBrowserWait } from "../run-life.js";
 import { REFLECT_PREFIX } from "../../runner/end-of-run.js";
+import { wakingStops } from "../../run-wake-standing.js";
 import { WAKE_BEHIND_TURN, wakeOf } from "../../run-wakes.js";
 import { type BudgetData, KINDS, TURN_FIGURE_FIELD } from "../../runner/journal-kinds.js";
 import { modelLoginKeyOf } from "../../model-access.js";
@@ -194,6 +195,13 @@ const listingBehind = (now: string) => ({
   sql: `(runs.listing_mark < runs.list_mark OR (runs.listing_live = 1 AND NOT ${heldAt(now)}) OR (runs.listing_until IS NOT NULL AND runs.listing_until <= ${now}))`,
   params: (at: readonly SqliteValue[]): SqliteValue[] => [...at, ...at],
 });
+/** A plain stop stays input_required indefinitely. Mirror interrupted() for needs_person and agent standing. */
+function interruptedStop(d: Dialect): string {
+  const listing = readableJson(d, "runs.listing");
+  const pending = (name: string) => d.jsonText(listing, ["item", "pending", name]);
+  return `(COALESCE(${pending("kind")}, '') = 'stopped'
+    AND ${pending("reason")} IS NULL AND ${pending("broke_off")} IS NULL AND ${pending("pause")} IS NULL)`;
+}
 /** The trigger's patch as columns: name -> [column, value]. */
 const TRIGGER_PATCH: { [K in keyof TriggerPatch]-?: (value: NonNullable<TriggerPatch[K]> | null) => [string, SqliteValue] } = {
   agentId: (v) => ["agent_id", v],
@@ -244,6 +252,8 @@ function acceptsSettlement(was: FiringRecord, change: FiringChange): boolean {
       return "notified" in change ? state.kind === "failed" && was.notified !== 1 : state.kind === "due";
     case "sent":
       if (change.startByWas === undefined) return state.kind === "due";
+      if (change.runId !== undefined) return state.kind === "awaiting_host_delivery" && state.runId === change.runId
+        && state.startBy === change.startByWas && change.startBy > state.startBy;
       return state.kind === "awaiting_host_start" && state.startBy === change.startByWas
         && (change.holdsAt === undefined || (state.startBy >= change.holdsAt && change.startBy > state.startBy));
     case "started":
@@ -2008,6 +2018,15 @@ class SqliteStore implements Store, LeaseStore {
           await d.lockRow(tx, "triggers", "id", triggerId);
           const was = await tx.get<FiringRecord>(`SELECT ${FIRING_COLUMNS} FROM trigger_firings WHERE trigger_id = ? AND key = ?`, triggerId, key);
           if (!was || !acceptsSettlement(was, change)) return undefined;
+          // Extending a pending delivery changes only its deadline, even on a conversation's older run.
+          if (change.status === "sent" && change.runId !== undefined && change.startByWas !== undefined) {
+            // Run deletion retires deliveries without taking the trigger lock.
+            const updated = await tx.runCounted(
+              "UPDATE trigger_firings SET retry_at = ? WHERE trigger_id = ? AND key = ? AND status = 'sent' AND run_id = ? AND retry_at = ?",
+              change.startBy, triggerId, key, change.runId, change.startByWas,
+            );
+            return updated ? { firing: firingOf({ ...was, retry_at: change.startBy }), paused: false } : undefined;
+          }
           const status = change.status;
           const runId = "runId" in change ? change.runId : undefined;
           const set: [string, SqliteValue][] = [];
@@ -2633,18 +2652,13 @@ class SqliteStore implements Store, LeaseStore {
               const n = clock();
               const behind = listingBehind(n.sql);
               const targets = `SELECT ${d.jsonText(readableJson(d, "target"), ["run_id"])} FROM triggers WHERE ${ownWake}`;
-              // A plain stop stays input_required indefinitely. Mirror interrupted() on current listings
-              // only. A stale listing may still name a stop the run has since left.
-              const listing = readableJson(d, "runs.listing");
-              const pending = (name: string) => d.jsonText(listing, ["item", "pending", name]);
-              const interrupted = `(COALESCE(${pending("kind")}, '') = 'stopped'
-                AND ${pending("reason")} IS NULL AND ${pending("broke_off")} IS NULL AND ${pending("pause")} IS NULL)`;
+              // A stale listing may still name a stop the run has since left.
               // A failure from before failedSince is left out here, so it takes no place in a page. One whose row holds
               // no end goes by its start, the run's created_at.
               const reviewed = failedSince === undefined ? review : `(${review} AND (state <> 'failed' OR COALESCE(ended_at, started_at) >= ?))`;
               where.push(`(${reviewed} OR (state = 'ended' AND id IN (${targets}))
                 OR (${activeRun} AND (${behind.sql} OR list_status = 'paused'
-                  OR (list_status = 'input_required' AND NOT ${interrupted}))))`);
+                  OR (list_status = 'input_required' AND NOT ${interruptedStop(d)}))))`);
               params.push(...(failedSince === undefined ? [] : [failedSince]), ...behind.params(n.params));
             }
           }
@@ -2866,42 +2880,62 @@ class SqliteStore implements Store, LeaseStore {
         // Each pending kind says when under a name of its own (run-view.ts Pending).
         const since = `COALESCE(${pending("asked_at")}, ${pending("requested_at")}, ${pending("at")})`;
         // Its listing's status. A run that moved since it was listed has none on its row (runs_list_moved) until it is listed
-        // again. What it last waited on still stands, unless a person stopped it; what else it was listed as does not count
-        // against its row: one a message reopened works, whatever its last turn ended as.
+        // again. A listed stop only stands while the row is stopped. A message reopens it, and a stop supersedes
+        // any earlier question or approval.
         const listed = d.jsonText(listing, ["item", "status"]);
-        const status = `COALESCE(runs.list_status, CASE WHEN runs.state = 'stopped' THEN NULL WHEN ${listed} = 'input_required' AND ${pending("kind")} <> 'stopped' THEN 'input_required'
+        const status = `COALESCE(runs.list_status, CASE
+              WHEN runs.state = 'stopped' THEN CASE WHEN ${pending("kind")} = 'stopped' THEN ${listed} END
+              WHEN ${listed} = 'input_required' AND ${pending("kind")} <> 'stopped' THEN 'input_required'
               WHEN runs.state = 'running' THEN 'working' WHEN runs.state = 'queued' THEN 'queued' WHEN ${listed} IN ('working', 'queued') THEN ${listed} END)`;
         // 1 asks, 2 waits for something else, 3 works, 4 is queued. A turn a person stopped waits for nobody, one its host
         // paused at its question asks.
-        const place = `CASE status WHEN 'input_required' THEN CASE kind WHEN 'question' THEN 1 WHEN 'stopped' THEN NULL ELSE CASE WHEN kind IS NOT NULL THEN 2 END END
+        const place = `CASE status WHEN 'input_required' THEN CASE kind WHEN 'question' THEN 1 ELSE CASE WHEN kind IS NOT NULL THEN 2 END END
               WHEN 'working' THEN 3 WHEN 'queued' THEN 4 END`;
         const marks = agentIds.map(() => "?").join(", ");
         const shown = `runs.${NOT_A_LEARNING_RUN} AND ${NOT_A_SHADOW_RUN} AND runs.purged_at IS NULL AND runs.archived_at IS NULL${workspace === undefined ? "" : " AND COALESCE(runs.workspace, agents.workspace) = ?"}`;
         const inWorkspace = workspace === undefined ? [] : [workspace];
         // Two short reads, neither of which grows with the runs that are over: those going, by runs_by_list_status and,
         // moved since they were listed, runs_listing_behind, and each agent's newest from runs_by_agent.
-        const rows = await db.all<{ agent_id: string; asks: number | null; waiting: number | null; working: number | null; queued: number | null; last_at: number | string | null; top: string | null }>(
-          `SELECT agents.id AS agent_id, stand.asks, stand.waiting, stand.working, stand.queued, stand.top,
+        // Keep each stopped wait separate until its wakes are known. The same ordering ranks all runs (turn)
+        // and counts those that need no wake check (fixed), so their first can take over from any sleeping runs.
+        const order = "PARTITION BY agent_id ORDER BY place, COALESCE(since, '') DESC, started_at DESC, id DESC ROWS UNBOUNDED PRECEDING";
+        const rows = await db.all<{ agent_id: string; stopped: string | null; asks: number | null; waiting: number | null; working: number | null; queued: number | null; last_at: number | string | null; top: string | null }>(
+          `SELECT agents.id AS agent_id, stand.stopped, stand.asks, stand.waiting, stand.working, stand.queued, stand.top,
                   (SELECT runs.started_at FROM runs WHERE runs.agent_id = agents.id AND ${shown} ORDER BY runs.started_at DESC LIMIT 1) AS last_at
              FROM agents LEFT JOIN (
-               SELECT agent_id, SUM(CASE WHEN place = 1 THEN 1 ELSE 0 END) AS asks, SUM(CASE WHEN place = 2 THEN 1 ELSE 0 END) AS waiting,
+               SELECT agent_id, stopped, MIN(turn) AS first_turn, SUM(CASE WHEN place = 1 THEN 1 ELSE 0 END) AS asks, SUM(CASE WHEN place = 2 THEN 1 ELSE 0 END) AS waiting,
                       SUM(CASE WHEN place = 3 THEN 1 ELSE 0 END) AS working, SUM(CASE WHEN place = 4 THEN 1 ELSE 0 END) AS queued,
-                      MAX(CASE WHEN turn = 1 THEN id END) AS top
-                 FROM (SELECT id, agent_id, place, ROW_NUMBER() OVER (PARTITION BY agent_id ORDER BY place, COALESCE(since, '') DESC, started_at DESC, id DESC) AS turn
-                         FROM (SELECT id, agent_id, started_at, ${place} AS place, CASE WHEN status = 'input_required' THEN since END AS since FROM (
-                               SELECT runs.id, runs.agent_id, runs.started_at, ${status} AS status, CASE WHEN ${pending("pause")} = 'question' THEN 'question' ELSE ${pending("kind")} END AS kind, ${since} AS since
+                      MAX(CASE WHEN fixed = 1 OR stopped IS NOT NULL THEN id END) AS top
+                 FROM (SELECT id, agent_id, place, stopped, ROW_NUMBER() OVER (${order}) AS turn,
+                              COUNT(CASE WHEN stopped IS NULL THEN 1 END) OVER (${order}) AS fixed
+                         FROM (SELECT id, agent_id, started_at, ${place} AS place,
+                                      CASE WHEN status = 'input_required' AND kind = 'stopped' THEN id END AS stopped,
+                                      CASE WHEN status = 'input_required' THEN since END AS since FROM (
+                               SELECT runs.id, runs.agent_id, runs.started_at, ${status} AS status, CASE WHEN ${interruptedStop(d)} THEN NULL
+                                 WHEN ${pending("pause")} = 'question' THEN 'question' ELSE ${pending("kind")} END AS kind, ${since} AS since
                                  FROM (SELECT id FROM runs WHERE list_status IN ('input_required', 'working', 'queued')
                                        UNION ALL SELECT id FROM runs WHERE listing_mark < list_mark AND list_status IS NULL) AS going
                                       CROSS JOIN runs JOIN agents ON agents.id = runs.agent_id
                                 WHERE runs.id = going.id AND runs.agent_id IN (${marks}) AND ${shown}) AS going_now) AS placed
                         WHERE place IS NOT NULL) AS turned
-                GROUP BY agent_id) AS stand ON stand.agent_id = agents.id
-            WHERE agents.id IN (${marks}) AND agents.archived_at IS NULL`,
+                GROUP BY agent_id, stopped) AS stand ON stand.agent_id = agents.id
+            WHERE agents.id IN (${marks}) AND agents.archived_at IS NULL ORDER BY stand.first_turn`,
           ...inWorkspace, ...agentIds, ...inWorkspace, ...agentIds,
         );
-        for (const row of rows) if (row.last_at !== null) out.set(row.agent_id, {
-          asks: Number(row.asks), waiting: Number(row.waiting), working: Number(row.working), queued: Number(row.queued), lastAt: Number(row.last_at), ...(row.top === null ? {} : { top: row.top }),
-        });
+        const stops = new Map<string, string>();
+        for (const row of rows) if (row.stopped !== null) stops.set(row.stopped, row.agent_id);
+        const waking = await wakingStops(this, stops);
+        for (const row of rows) {
+          if (row.last_at === null) continue;
+          const prior = out.get(row.agent_id);
+          const asleep = row.stopped !== null && waking.has(row.stopped);
+          const top = prior?.top ?? (asleep ? null : row.top);
+          out.set(row.agent_id, {
+            asks: (prior?.asks ?? 0) + Number(row.asks), waiting: (prior?.waiting ?? 0) + (asleep ? 0 : Number(row.waiting)),
+            working: (prior?.working ?? 0) + Number(row.working), queued: (prior?.queued ?? 0) + Number(row.queued),
+            lastAt: Number(row.last_at), ...(top === null ? {} : { top }),
+          });
+        }
         return out;
       },
       // The rows whose listing is behind, by the three ways one falls behind, each over its own partial index.
@@ -3794,6 +3828,15 @@ class SqliteStore implements Store, LeaseStore {
     };
 
     this.settings = {
+      runIdsWithSetting: async (agentId, prefix, also) => {
+        // A scalar probe keeps Postgres from hashing the whole settings table for a large agent.
+        const match = "(SELECT 1 FROM settings WHERE key = ? || runs.id) IS NOT NULL";
+        const rows = await db.all<{ id: string }>(
+          `SELECT id FROM runs WHERE agent_id = ? AND (${match}${also === undefined ? "" : " OR " + match}) ORDER BY started_at, id`,
+          agentId, prefix, ...(also === undefined ? [] : [also]),
+        );
+        return rows.map(row => row.id);
+      },
       get: async (key) => {
         const row = await db.get<{ value: string }>("SELECT value FROM settings WHERE key = ?", key);
         return row === undefined ? undefined : JSON.parse(row.value);

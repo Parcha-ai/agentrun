@@ -1341,6 +1341,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
     get session() { return session; },
     get specNow() { return specNow; },
     get turnsOver() { return turnsOver; },
+    get stopFound() { return stopFound; },
     get stopped() { return loopStop.snapshot.reason !== undefined || deps.signal.aborted; },
     get escaped() { return escapedNow(); },
     flush: () => deps.flush(),
@@ -2363,15 +2364,17 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
   };
   /** A client's stop of the turn at work, on the run's record. What it returns waits for its write. */
   const stopOnRecord = (from: "terminal" | "message"): (() => Promise<void>) => {
+    // A press in the terminal alone: a stop that may have come through the API has its own command row.
+    const escapedAt = from === "terminal" ? pressedAt : undefined;
     // At once, not at the turn's end, which a call that lets go late holds up. A claim that takes the turn up from then on
     // finds it stopped. pi's own is written ahead of the cut, whose mark in pi's record names nobody.
-    if (cliRecord || specNow?.record === "loop") return async () => cliRecord?.stopped(() => stopLeaves(true));
+    if (cliRecord || specNow?.record === "loop") return async () => cliRecord?.stopped(() => stopLeaves(true), escapedAt);
     if (!harness || !root || turnNow === undefined || session?.state !== "open_turn" || piStop?.turn === turnNow) return async () => {};
     // A press in the terminal is a person's stop. A message's stop may come from the API, so held() is asked.
     if (from === "message" && specNow?.attached?.held() !== true) return async () => {};
     const [on, conversation, givenBack] = [harness, root.id, stopLeaves(true)];
     piStop = { turn: turnNow, givenBack };
-    const written = on.commit((tx) => tx.appendEntry(conversation, heldRow(givenBack, now()) as never), context);
+    const written = on.commit((tx) => tx.appendEntry(conversation, heldRow(givenBack, now(), [], escapedAt) as never), context);
     // Its failure is the caller's, who waits for it once the turn is told to stop, and the row is the turn's end's to write.
     written.catch(() => void (piStop = undefined));
     return async () => void (await written);
@@ -3597,16 +3600,17 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
         // run's records at each call: its spend, each request in flight in any of its sessions at the lesser of its hold and
         // the reserve, a step that stays held at its hold (a hold-only step still open, a browser session's reserve, is no
         // spend in its records, but the cap holds it; a pending paid step). One a lost claim left open was given back or
-        // booked cut at this claim's open (bookCut, the paid and decision cuts above). Its answer is the words a call reads once the run wraps up (wrap-up.ts wrapUpText), with the cap it was
-        // judged under (read once, before the spend reads it awaits: a raise landing meanwhile is the next call's),
-        // undefined while it does not.
+        // booked cut at this claim's open (bookCut, the paid and decision cuts above). wrapUpAt's answer is the words a call reads once the run wraps up (wrap-up.ts wrapUpText), with the cap it was
+        // judged under, undefined while it does not. The cap and the ceiling are read once, together, before the spend reads
+        // it awaits: a raise landing meanwhile is the next call's.
         const wrapUpRead = async (callId?: string) => {
           // A run whose spec gives no cap (no runCap) has none to wrap up at, as overCap reads it.
           if (!spec.runCap) return undefined;
           const capUsd = capNow();
           if (capUsd === undefined) return undefined;
-          // Snapshot both the gate and its words before reading spend. Another admission or
-          // booking during those reads belongs to the next call.
+          // Snapshot both the gate and its words before reading spend. Another admission, booking
+          // or raise during those reads belongs to the next call.
+          const ceilingUsd = ceilingNow();
           const bound = figureNow && turnBinds(capUsd, figureNow) ? figureNow : undefined;
           const last = lastRequest;
           const figures = last && lastFigures(last, callId);
@@ -3620,7 +3624,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           const absorbed = runAbsorbed();
           for (const key of await capSessions.keys()) reads.push({ read: sessionSpendOf(withoutAbsorbed(await capSessions.read(key), absorbed)) });
           const takenUsd = wrapUpTaken(reads, beside, reserveUsd);
-          const bill = { last, needUsd, reserveUsd };
+          const bill = { last, needUsd, reserveUsd, ceilingUsd };
           // The turn's figure where it leaves no more room than the cap: the run's tools are held to it.
           if (bound) return { ...bill, capUsd: bound.usd, takenUsd: takenUsd === null ? null : Math.max(0, takenUsd - bound.fromUsd), turn: true };
           return { ...bill, capUsd, takenUsd, turn: false };
@@ -3630,7 +3634,7 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           if (read === undefined) return undefined;
           const { capUsd } = read;
           // Against how far the cap may reach (capReachOf): a host that may still raise it keeps the run's tools going.
-          const reachUsd = read.turn ? capUsd : capReachOf(capUsd, ceilingNow())!;
+          const reachUsd = read.turn ? capUsd : capReachOf(capUsd, read.ceilingUsd)!;
           if (!wrappingUp(reachUsd, read.takenUsd, read.reserveUsd)) return undefined;
           if (read.turn) return { words: TURN_WRAP_UP_TEXT, capUsd };
           // A cap below what the model needs for one more step and an answer is named in the words, by the same rule.
@@ -5257,10 +5261,13 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
           if (!record) await tellPiStopped(turnRoot);
           return await writeEnd(turnHarness, turnRoot, turnGate, stopped, [stopReason.commandId], cut);
         };
+        // Set before the turn's end is read: the stop its record holds says how it ended, with a terminal here or not.
+        const stopThere = ownTurn && !alone ? piStopFound : undefined;
+        if (stopThere) stopFound = true;
         let turn: Promise<WaitEnd> = alone ? new Promise<never>(() => {}) : firstFromClient ? firstClientTurn(gate) : fromRecord ?? (placed ? session!.turnEnd() : usagePaused ? Promise.resolve({ status: "failed" }) : idleTurnOf(harness, root));
         const firstTurn = takenUp ? turn : undefined;
         tookOver = recorded === undefined ? firstTurn : undefined;
-        if (piStopFound && ownTurn && !alone) [stopFound, piStop] = [true, { turn, givenBack: piStopFound }];
+        if (stopThere) piStop = { turn, givenBack: stopThere };
         // Set on every way out of the loop below but parkOn's, which returns before it is read.
         let data!: EndData;
         /** The first client's message, waited for while the run holds for its clients (codex-run-front.ts
@@ -5466,6 +5473,9 @@ function adapterLoop(specOf: (claim: Claim, run: AdapterRun) => AdapterRunSpec |
             for (const id of [...shutOut, ...(await withdrawTeam(session!, teamCommands))]) await deps.refuse?.(id, PERSON_STOPPED);
             deps.turnEscaped?.();
           }
+          // A stopped turn whose Esc an earlier claim saw pressed has its end now: the lead and the senders hear of the stop
+          // here, since a run held for its terminal tells nothing else of it. Each once, however often it is asked.
+          else if (byPerson || (turn === fromRecord && recorded?.byPerson)) deps.turnEscaped?.();
           pressedAt = undefined;
           const settledEntries = await entriesOf(gate.journal, root.id, context);
           // The last stopped answer alone, and only until the next message: read again at each turn's end.

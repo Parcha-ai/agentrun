@@ -351,7 +351,10 @@ export function disabledWords(t: Pick<Trigger, "disabled">, failuresToPause?: nu
   if (off.reason === "source_unreadable") return `Turned off: its source can't be read (${off.detail}).`;
   if (off.reason === "turned_off_by_person") return "Turned off by a person.";
   if (off.reason === "wake_rests") return `Turned off: ${wakeReason(off.detail)}`;
-  // The server's own words for the rest (its agent was archived, its connection was lost).
+  // The stored detail of this one says the agent is archived, which stops holding once it is restored: the trigger's page
+  // says it only while the agent it read is archived.
+  if (off.reason === "agent_archived") return "Turned off when its agent was archived.";
+  // The server's own words for the rest (its connection was lost).
   if (off.reason !== "auto_paused") return `Turned off: ${off.detail}`;
   return failuresToPause ? `Turned off after ${failuresToPause} failures in a row.` : "Turned off after failures in a row.";
 }

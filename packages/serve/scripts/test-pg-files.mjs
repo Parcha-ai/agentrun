@@ -19,7 +19,7 @@ export const NONE_OPENED = new Set([
   "mcp-listing-fan-out", "mcp-meta", "mcp-pin-at-save", "mcp-shared-schema-harness", "native-end-controls",
   "operator-github", "otel-agent-name", "otel-endpoint-refused", "otel-request-spans", "output-limit-answer",
   "owned-computers", "pane-loop-layers", "parse-apart", "person-day", "pi-summary-copy-note", "planted-run-reads",
-  "question-record", "remote-script", "replaced-process-cap", "run-allowances-used", "run-child-end-ledger-stop",
+  "question-record", "remote-script", "replaced-process-cap", "run-allowances-used",
   "run-end-cost", "run-end-repair", "run-end-teardown", "run-files-during-purge", "run-process-stop-signals",
   "run-purge-bytes", "run-purge-usage", "run-recordings-read", "run-tools-cost",
   "runner-browser-computer", "runner-call-nodes", "runner-claim-affinity", "runner-close-hung-computer",

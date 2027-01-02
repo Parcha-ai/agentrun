@@ -87,6 +87,7 @@ export function WebhookPage({ v2 }: { v2: Client }) {
   };
 
   const fromEnv = webhook?.configured === true && webhook.signing === "env";
+  const on = webhook?.configured === true && !webhook.disabled;
   if (!webhook) return loadError
     ? <Banner tone="error" className="m-8" actions={<Button type="button" size="xs" onClick={load}>Try again</Button>}><p className="font-mono">The webhook could not be read: {loadError.code}: {loadError.message}</p></Banner>
     : <p className="p-8 text-center font-mono text-body text-muted-foreground">Loading...</p>;
@@ -128,15 +129,17 @@ export function WebhookPage({ v2 }: { v2: Client }) {
             )}
             {fromEnv && <p className="mt-2 text-body text-muted-foreground" aria-label="Set where the server starts">Set where this server starts, with <span className="font-mono">AGENTRUN_WEBHOOK_URL</span> and <span className="font-mono">AGENTRUN_WEBHOOK_SECRET</span>: every message is signed with that secret. Change it there and start the server again.</p>}
             {fromEnv ? (
-              <div className="mt-4 flex flex-wrap gap-2">
-                <Button type="button" variant="outline" disabled={busy} onClick={() => act("The test was not sent", async () => setTested(await v2.testWebhook()))}>Send a test</Button>
-              </div>
+              on && (
+                <div className="mt-4 flex flex-wrap gap-2">
+                  <Button type="button" variant="outline" disabled={busy} onClick={() => act("The test was not sent", async () => setTested(await v2.testWebhook()))}>Send a test</Button>
+                </div>
+              )
             ) : (
             <form className="mt-4 flex flex-wrap gap-2" onSubmit={save}>
               <Input name="url" type="url" required maxLength={2048} placeholder={webhook.configured ? "The whole URL, to change it or save it again" : "https://..."} value={url} onChange={(e) => setUrl(e.target.value)}
                 className="h-9 min-w-[280px] flex-1" aria-label="Webhook URL" />
               <Button type="submit" variant="solid" disabled={busy || !url.trim()}>Save</Button>
-              {webhook.configured && <Button type="button" variant="outline" disabled={busy} onClick={() => act("The test was not sent", async () => setTested(await v2.testWebhook()))}>Send a test</Button>}
+              {on && <Button type="button" variant="outline" disabled={busy} onClick={() => act("The test was not sent", async () => setTested(await v2.testWebhook()))}>Send a test</Button>}
               {webhook.configured && !rotating && <Button ref={rotateButton} type="button" variant="outline" disabled={busy} onClick={() => { setRemoving(false); setRotating(true); }}>Rotate secret</Button>}
               {webhook.configured && !removing && <Button type="button" variant="outline" disabled={busy} onClick={() => { setRotating(false); setRemoving(true); }}>Remove</Button>}
             </form>
@@ -170,7 +173,7 @@ export function WebhookPage({ v2 }: { v2: Client }) {
                       <span className={a.error ? "min-w-0 flex-1 font-mono text-destructive-text" : "min-w-0 flex-1 font-mono"}>{outcome(a)}</span>
                       {a.redelivery && <Chip>redelivery</Chip>}
                       <span className="font-mono text-small text-muted-foreground" title={a.webhook_id}>{a.webhook_id.slice(0, 12)}…</span>
-                      <Button type="button" variant="outline" size="sm" disabled={busy} onClick={() => act("The message was not sent again", () => v2.redeliverWebhook(a.webhook_id))}>Redeliver</Button>
+                      {on && <Button type="button" variant="outline" size="sm" disabled={busy} onClick={() => act("The message was not sent again", () => v2.redeliverWebhook(a.webhook_id))}>Redeliver</Button>}
                     </li>
                   ))}
                 </ul>

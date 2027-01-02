@@ -16,7 +16,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { attachOf, refusal, refusedClose } from "./claude.mjs";
 import { endedFirst, runsEnd } from "./codex.mjs";
 import { printable, questionOf } from "./follow.mjs";
-import { AGENT_ID, againCommand, atCap, attachPath, call, endOf, endReason, endRead, goOn, ID, joinRun, keepLastRun, notYet, paneUp, PAUSED_POLL_MS, QUIET, READY_MS, REFUSED, refusedMessages, startPaneRun, targetFlags, waitingOn, waitProgress, WATCH_MS } from "./pane.mjs";
+import { AGENT_ID, againCommand, atCap, attachPath, call, endOf, endReason, endRead, GOES_ON, goOn, ID, joinRun, keepLastRun, notYet, paneUp, PAUSED_POLL_MS, QUIET, READY_MS, REFUSED, refusedMessages, startPaneRun, targetFlags, waitingOn, waitProgress, WATCH_MS } from "./pane.mjs";
 
 /** The model of the agent this command makes on AgentRun cloud when there is none to run, by its provider there: the
  *  cloud takes no bare id on pi. Any other server's own model is the one its agents are made on: it may reach no other. */
@@ -103,15 +103,20 @@ export const PI = {
     let over;
     let path;
     try {
-      ({ capLine, sent } = await joinRun({ cli, target, io, env, name: "pi", values, cap }));
+      const joined = await joinRun({ cli, target, io, env, name: "pi", values, cap });
+      ({ capLine, sent } = joined);
       runId = values.run;
+      if (joined.noTerminal) {
+        if (joined.other) io.stderr.write(`${joined.other}\n`);
+        else io.stderr.write(`\`agentrun pi\` can't open run ${runId}: pi's terminal needs a run in a sandbox.\nagentrun runs message ${runId} --content TEXT${targetFlags(values)}\n`);
+        return 1;
+      }
       if (runId === undefined) ({ runId, agent, ownRun, starting } = await startPaneRun({ cli, target, io, values, env, name: "pi", harness: "pi", label: "pi", variable: "AGENTRUN_PI_AGENT", madeOn: PI_MODEL }));
       path = attachPath(target, runId, "pi");
       // The wait for the run's session stops at a refusal of the attach route as the TUI's own dial does (a 4xx but 408 and
       // 429), but for its 404: a session not up yet. A --run already waiting on a pending question skips paneUp so the TUI
       // can show and answer it even if the session was released (404).
-      const initial = values.run !== undefined ? (await call(cli, target, QUIET, "GET", `/runs/${encodeURIComponent(runId)}`, undefined, { signal: AbortSignal.timeout(WATCH_MS) }).catch(() => undefined))?.answer : undefined;
-      if (parkOf(initial)?.park === "question") keepLastRun(env, "pi", target, runId);
+      if (parkOf(joined.initial)?.park === "question") keepLastRun(env, "pi", target, runId);
       else await paneUp({ cli, target, io, env, joined: values.run !== undefined, sent, runId, path, name: "pi", label: "pi session", flags: targetFlags(values), refusal: (status) => status !== 404 && refusal(status), ...(ownRun ? { refused: () => ownRun() } : {}), ...(values.task !== undefined ? { ended: (status) => void (over = status) } : {}) });
     } catch (error) {
       await ownRun?.("its terminal never attached");
@@ -150,11 +155,11 @@ export const PI = {
       const answer = (await readRun(AbortSignal.any([reads.signal, AbortSignal.timeout(WATCH_MS)])))?.answer;
       if (reads.signal.aborted) return;
       const status = endOf(answer);
-      const endedOut = status && status !== "completed";
+      const endedOut = status && !GOES_ON.has(status);
       for (const line of refused(answer)) endedOut ? unsaid.push(line) : pausing?.told(line);
       if (endedOut) end({ status, run: answer });
-      // A run just woken may still read as paused in the first; a completed run on an open socket closes on its own frame.
-      else if (first !== true || (answer?.idle_paused !== true && answer?.status !== "completed")) saw?.(answer);
+      // A run just woken may still read as paused in the first; a completed or stopped run on an open socket closes on its own frame.
+      else if (first !== true || (answer?.idle_paused !== true && !GOES_ON.has(status))) saw?.(answer);
       if (pausing?.asleep()) holdUnheard();
       watch = setTimeout(look, pausing?.asleep() ? pausedPollMs : watchMs);
     };
@@ -186,7 +191,7 @@ export const PI = {
     let dial;
     // What the run waits for while it has no session (waitingOn), said on a leave meanwhile.
     let waiting;
-    // The last final_answer shown from a completed run, so a new turn ending before rejoin is distinguished from it.
+    // The last final_answer shown from a completed or stopped run, so a new turn ending before rejoin is distinguished from it.
     let lastAnswer;
     // A message of the TUI's to the run without its session: undefined once taken, else why not. `send` keeps its key, so the
     // same one sent again after a lost answer is still one message.
@@ -252,7 +257,7 @@ export const PI = {
           if (unheard.signal.aborted) throw new Error(unheardWords);
           if (error?.status !== 404) throw error;
         }
-        // A 404: the run has no session now, and its read says why. Paused, completed, and pending-question runs park the
+        // A 404: the run has no session now, and its read says why. Paused, completed, stopped, and pending-question runs park the
         // TUI; other ends close it as the watch's does, and a cap is said with its raise.
         // The server has answered Enter's wake: the dials after it are by themselves, and wake nothing.
         wake = false;
@@ -261,7 +266,7 @@ export const PI = {
         if (read?.refused?.status === 404) throw new Error(`Run ${runId} was not found.`);
         const parked = parkOf(read?.answer);
         if (parked) {
-          const old = (parked.park === "completed" && (!parked.answer || parked.answer === beforeAnswer)) || (parked.park === "question" && parked.id === send?.id);
+          const old = (GOES_ON.has(parked.park) && (!parked.answer || parked.answer === beforeAnswer)) || (parked.park === "question" && parked.id === send?.id);
           if (!old || stale === 0) {
             if (parked.answer) lastAnswer = parked.answer;
             holdUnheard();
@@ -296,8 +301,12 @@ export const PI = {
     };
     const talk = (signal) => talkOf(async (after) => (await call(cli, target, QUIET, "GET", `/runs/${encodeURIComponent(runId)}/timeline?after=${after}&wait_ms=0`, undefined, { signal }).catch(() => undefined))?.answer, signal);
     const back = againCommand(say, values, runId, agent);
-    const asks = async ({ code, reason }) => runsEnd(code, reason) && questionOf(await endRead(async (signal) => (await readRun(signal))?.answer, true))?.pause;
-    const running = runPiTui({ runId, back, attach, post, ended, talk, talkMs: watchMs, asks, pausing: (tui) => (pausing = tui) });
+    const parkOnClose = async ({ code, reason }) => {
+      if (!runsEnd(code, reason)) return;
+      const answer = await endRead(async (signal) => (await readRun(signal))?.answer, true);
+      if (endOf(answer) === "stopped" || questionOf(answer)?.pause) return parkOf(answer);
+    };
+    const running = runPiTui({ runId, back, attach, post, ended, talk, talkMs: watchMs, parkOnClose, pausing: (tui) => (pausing = tui) });
     // The TUI's own handlers are in place (SIGTERM and SIGHUP leave it): the start's are off.
     starting?.off();
     const how = await running;
@@ -323,7 +332,7 @@ export const PI = {
     if (capLine) io.stderr.write(`${capLine}\n`);
     // A socket the server closed with 1000: the run's end when its read says so (read for its words alone, END_READ_MS),
     // or the server's close said it.
-    let finished = how.ended ?? (how.parked === "completed" ? { status: "completed" } : undefined);
+    let finished = how.ended ?? (GOES_ON.has(how.parked) ? { status: how.parked } : undefined);
     if (how.closed?.code === 1000) {
       const runEnded = how.closed.reason === "the run ended";
       const answer = await endRead(async (signal) => (await readRun(signal))?.answer, runEnded);

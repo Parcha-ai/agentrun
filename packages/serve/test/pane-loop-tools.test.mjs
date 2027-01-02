@@ -370,6 +370,50 @@ for (const policy of ["legacy", "strict"]) test(`a pane in a workspace started w
   assert.ok(apiSeen.includes("POST /graphql"), "and its App was asked there");
 });
 
+// The same workspace run where the pane gets no operator token (operator-github.ts paneGetsOperatorToken): the operator is
+// never asked, and a command the CLI starts has no GH_TOKEN. The run names a repository, so tokens the pane loop made by
+// mistake are asked at its clone, also under a bash policy, where no command is handed them.
+for (const [name, started, policy] of [
+  ["a pane started with github operator under a bash policy", { github: "operator" }, "read-only"],
+  ["a pane started without github operator", {}, undefined],
+]) storeTest(`${name}: the operator is never asked for a token, and its command has no GH_TOKEN`, { timeout: 120_000 }, async (t) => {
+  const { git, gitHttp, pullRepo } = await import("./fixtures/git-http.mjs");
+  const { hookServer } = await import("./trigger-support.mjs");
+  const { besideLearningJudge, writeLearningJudge } = await import("../dist/learning-judge.js");
+  const { mintSecret } = await import("../dist/standard-webhooks.js");
+  const schema = onPostgres ? await freshSchema() : undefined;
+  const gh = join(scratch(t, "pane-no-operator-gh"), "gh");
+  const pull = pullRepo(gh, "acme/widgets");
+  git(pull.bare, "config", "uploadpack.allowFilter", "true");
+  const site = await gitHttp(t, gh);
+  const token = `not-a-secret-${"pane-operator-token-0002"}`;
+  const hook = await hookServer(t, (res) => res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ token, expires_at: new Date(Date.now() + 3600_000).toISOString() })));
+  // A GitHub of the test's own, so a token given by mistake is never taken to the real one.
+  const github = createServer((_req, res) => res.writeHead(204).end());
+  await new Promise((resolve) => github.listen(0, "127.0.0.1", resolve));
+  t.after(() => (github.closeAllConnections(), github.close()));
+  const shown = join(scratch(t, "pane-no-operator-shown"), "shown.txt");
+  const { server, logged } = await paneRun(t, {
+    workspace: "team:acme",
+    instructions: `Code. [fake: run printenv GH_TOKEN into ${shown}]`,
+    launched: { repo: "acme/widgets", ...started },
+    hosted: { githubWeb: site.url, githubApi: `http://127.0.0.1:${github.address().port}` },
+    ...(policy ? { revised: async () => ({ body: { toolSettings: { bash: { policy } } } }) } : {}),
+    storeOpen: (options) => openStore({ ...options, url: PG_URL ?? "", env: { ...process.env, ...(schema && { AGENTRUN_STORE_SCHEMA: schema }) } }),
+    setup: async (stored, data) => {
+      await writeLearningJudge(stored.settings, { judged: false, relay: true });
+      t.after(besideLearningJudge(data, { url: hook.url, secret: mintSecret() }));
+    },
+  });
+  if (schema) t.after(() => dropSchema(schema));
+  const said = () => logged.join("\n");
+  await until(() => existsSync(shown) && /exit \d+$/.test(readFileSync(shown, "utf8")), `the command ran through the exec-server relay: ${said()}`);
+  await sendCommand(server, RUN, { kind: "stop" });
+  await until(async () => (await server.runs.get(RUN)).state === "stopped", `the stop ends the pane: ${said()}`);
+  assert.equal(hook.got.filter((ask) => ask.sent.kind === "github_token").length, 0, "the operator was never asked for a token");
+  assert.equal(readFileSync(shown, "utf8"), "exit 1", "the command's environment holds no GH_TOKEN");
+});
+
 // A pane run started with its own 1Password token (onepassword/run-token.ts): the claim carries it into the run's
 // redactor before the CLI starts and hands it to each command the CLI starts in the sandbox, cut from what the CLI is
 // shown; under a bash policy it is carried and handed to no command. `printenv` runs in the stand-in exec-server with the

@@ -1427,3 +1427,12 @@ test("a stop at the final write preserves a replacement result", async t => {
   assert.equal(await one.row(), undefined);
   assert.deepEqual(await one.store.settings.get(commandResultKey(id)), result);
 });
+
+test("archiving the agent signals its watched process and saves its last report", async t => {
+  const { Triggers } = await import("../dist/triggers.js");
+  const one = await world(t);
+  one.write();
+  await new Triggers({ store: one.store }).agentArchived(agent);
+  assert.deepEqual(one.signals, ["p0"]);
+  assert.equal(one.text("report.txt"), "last report");
+});

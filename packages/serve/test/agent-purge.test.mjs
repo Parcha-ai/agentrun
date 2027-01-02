@@ -10,11 +10,13 @@ import assert from "node:assert/strict";
 import { existsSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { request } from "node:http";
-import { DatabaseSync } from "node:sqlite";
-import { test } from "node:test";
+import { onPostgres, raw, serverStoreOnTarget } from "./store-target.mjs";
+import { beforeEach, test } from "node:test";
 import { shadowRunId } from "../dist/learn/audit.js";
 import { agentHomeFolder, runFolder } from "../dist/workspace/paths.js";
 import { agent, FAUX, follow, serve, startInProcessRunner, WINDOW } from "./support.mjs";
+
+beforeEach(serverStoreOnTarget);
 
 /** A server with a runner of the test's own beside it, which `halt()` closes: a run the test writes to the store after
  *  that is claimed by the test alone, never raced by a runner. */
@@ -28,21 +30,31 @@ async function haltable(t, options = {}) {
 }
 
 /** `table.column` of each row of the store's file whose value has `text`. */
-function mentions(data, text) {
-  const db = new DatabaseSync(join(data, "store.sqlite"), { readOnly: true });
+async function mentions(data, text, forgotten = []) {
+  // Postgres also records the names whose replay answers must stay forgotten.
+  const pending = new Set(onPostgres ? forgotten.map(id => "run:" + id) : []);
+  const db = await raw(onPostgres ? `pg:${process.env.AGENTRUN_STORE_SCHEMA}` : join(data, "store.sqlite"), { readOnly: true });
   try {
     const found = [];
-    for (const { name } of db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name").all()) {
-      for (const row of db.prepare(`SELECT * FROM "${name}"`).all()) {
+    for (const { name } of await db.all(onPostgres
+      ? "SELECT tablename AS name FROM pg_tables WHERE schemaname = current_schema() ORDER BY tablename"
+      : "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name")) {
+      for (const row of await db.all(`SELECT * FROM "${name}"`)) {
         for (const [column, value] of Object.entries(row)) {
           const held = typeof value === "string" ? value : value instanceof Uint8Array ? Buffer.from(value).toString("utf8") : undefined;
+          if (name === "idempotency" && column === "key" && pending.delete(held)) {
+            assert.equal(row.scope, "replay.forgotten");
+            assert.deepEqual(JSON.parse(row.response), {});
+            continue;
+          }
           if (held?.includes(text)) found.push(`${name}.${column}`);
         }
       }
     }
+    assert.deepEqual([...pending], []);
     return [...new Set(found)].sort();
   } finally {
-    db.close();
+    await db.close();
   }
 }
 
@@ -70,7 +82,7 @@ test("an archived agent made here is purged: its runs tombstones, its definition
   const agentRevision = (await store.agents.get("gone-agent")).currentRevision;
   await store.runs.create({ id: shadow, agentId: "gone-agent", revisionId: agentRevision }, { body: { input: { content: "Again." } } });
   await store.runs.update(await store.claim(shadow, "runner-test", { leaseMs: 60_000 }), { state: "ended", costUsd: 0.07 });
-  const keptBefore = { agent: (await api("GET", "/agents/kept-agent")).body, run: (await api("GET", `/runs/${kept}`)).body, where: mentions(data, "The other agent's instructions.") };
+  const keptBefore = { agent: (await api("GET", "/agents/kept-agent")).body, run: (await api("GET", `/runs/${kept}`)).body, where: await mentions(data, "The other agent's instructions.") };
 
   const live = await api("DELETE", "/agents/gone-agent");
   assert.deepEqual([live.status, live.body.error?.code], [409, "agent_not_archived"], JSON.stringify(live.body));
@@ -90,14 +102,14 @@ test("an archived agent made here is purged: its runs tombstones, its definition
   }
   for (const run of [gone, shadow]) assert.equal((await api("GET", `/runs/${run}`)).status, 410, `its run ${run} is a tombstone`);
   assert.ok(!(await api("GET", "/agents?archived=true")).body.agents?.some((one) => one.id === "gone-agent"), "no list shows it");
-  assert.deepEqual(mentions(data, "The instructions only this agent holds."), [], "its definition is gone");
-  assert.deepEqual(mentions(data, gone), ["runs.id"], "its run is named by its tombstone alone (its shadow's is named after it)");
+  assert.deepEqual(await mentions(data, "The instructions only this agent holds."), [], "its definition is gone");
+  assert.deepEqual(await mentions(data, gone, [gone, shadow]), ["runs.id"], "its run is named by its tombstone alone (its shadow's is named after it)");
   assert.ok(!existsSync(dirname(runFolder(data, "gone-agent", gone))), "its run's folder is gone");
 
   // The other agent is as it was.
   assert.deepEqual((await api("GET", "/agents/kept-agent")).body, keptBefore.agent);
   assert.deepEqual((await api("GET", `/runs/${kept}`)).body, keptBefore.run);
-  assert.deepEqual(mentions(data, "The other agent's instructions."), keptBefore.where);
+  assert.deepEqual(await mentions(data, "The other agent's instructions."), keptBefore.where);
   assert.ok(existsSync(dirname(runFolder(data, "kept-agent", kept))), "and its run's folder");
 
   assert.equal((await api("DELETE", "/agents/gone-agent")).status, 204, "a second DELETE is 204");
@@ -233,7 +245,7 @@ test("an agent being purged takes no unarchive and no write (its home, its defin
   assert.equal(deleted.status, 204, JSON.stringify(deleted.body));
   for (const [answer, what] of [[unarchived, "the unarchive"], [written, "the home write"], [edited, "the edit"], [moved, "the move"]]) assert.deepEqual([answer.status, answer.body.error?.code], [410, "purged"], `${what}: ${JSON.stringify(answer.body)}`);
   assert.ok(!existsSync(agentHomeFolder(data, "held")), "its home is not made again");
-  assert.deepEqual(mentions(data, LATE), [], "nor its definition written again");
+  assert.deepEqual(await mentions(data, LATE), [], "nor its definition written again");
   assert.equal(await store.settings.get("agent.purging.held"), undefined, "its purge's mark goes with it");
 });
 
@@ -295,7 +307,7 @@ test("an edit of an agent's definition, or a move of its current revision, whose
   assert.deepEqual((await store.agents.revisions("edited")).map((revision) => [revision.id, revision.body, revision.skills, revision.note]), [[first, {}, null, null], [current, {}, null, null]], "no revision is added, and each is blank");
   const row = await store.agents.get("edited");
   assert.deepEqual([row.currentRevision, row.name, row.description], [current, "", null], "its current revision is not moved, nor its description written");
-  assert.deepEqual(mentions(data, LATE), [], "nothing the edit sent is in the store");
+  assert.deepEqual(await mentions(data, LATE), [], "nothing the edit sent is in the store");
   assert.equal((await api("DELETE", "/agents/edited")).status, 204, "a second DELETE is 204");
   assert.equal((await api("GET", "/agents/edited")).status, 410);
 });
@@ -319,5 +331,5 @@ test("a trigger made for a purged agent, or moved to it, is 410 purged: nothing 
   }
   assert.deepEqual((await store.triggers.list("gone")).map((one) => one.id), [], "no trigger of it");
   assert.equal((await store.triggers.get(others.body.id)).agentId, "other", "the other's trigger stays the other's");
-  assert.deepEqual(mentions(data, LATE), [], "nothing of either is in the store");
+  assert.deepEqual(await mentions(data, LATE), [], "nothing of either is in the store");
 });

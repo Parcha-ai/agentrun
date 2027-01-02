@@ -133,7 +133,7 @@ export const rowWords = (told: string): string => {
 };
 
 // pi leaves assistant messages with these stop reasons out of its next request.
-const UNANSWERED_STOPS = new Set<unknown>(["aborted", "error", "deferred"]);
+export const UNANSWERED_STOPS = new Set<unknown>(["aborted", "error", "deferred"]);
 
 const answered = ({ kind, data, model }: Row): boolean =>
   (kind === "pi.assistant" && !UNANSWERED_STOPS.has((model?.[0] as { stopReason?: unknown } | undefined)?.stopReason)) ||

@@ -449,6 +449,7 @@ function threadView() {
   const answerListeners: ((exec?: string) => void)[] = [];
   const wordsListeners: ((id: string) => void)[] = [];
   const answeredListeners: ((callIds: readonly string[]) => void)[] = [];
+  const againListeners: ((again: boolean) => void)[] = [];
   let unclear: ((answer: string) => Promise<boolean>) | undefined;
   const announce: Announce = {
     lost: async (answer) => (await unclear?.(answer)) ?? false,
@@ -471,16 +472,20 @@ function threadView() {
     },
     failed: () => void (announced = UNWATCHED),
     end: () => void (open = Math.max(0, open - 1)),
+    askedAgain: (again) => {
+      for (const listener of againListeners) listener(again);
+    },
     answered: (callIds) => {
       for (const listener of answeredListeners) listener(callIds);
     },
   };
-  const reads: Pick<SessionMachine, "announcedExec" | "announcedInput" | "onRolloutLine" | "onAnswer" | "onWords" | "onAnswered" | "onUnclear"> = {
+  const reads: Pick<SessionMachine, "announcedExec" | "announcedInput" | "onRolloutLine" | "onAnswer" | "onAskedAgain" | "onWords" | "onAnswered" | "onUnclear"> = {
     onUnclear: (ask) => void (unclear = ask),
     announcedExec: () => announced,
     announcedInput: (callId) => (script?.callId === callId ? script.input : undefined),
     onRolloutLine: (listener) => void rolloutListeners.push(listener),
     onAnswer: (listener) => void answerListeners.push(listener),
+    onAskedAgain: (listener) => void againListeners.push(listener),
     onWords: (listener) => void wordsListeners.push(listener),
     onAnswered: (listener) => void answeredListeners.push(listener),
   };

@@ -366,3 +366,19 @@ test("releaseUnheld() with labels lists by the run and them, and holds each comp
 	assert.deepEqual(calls[0], ["list", { "agentrun.run": "run-1", ...labels }, false], "listed by the run and the labels");
 	assert.equal(Object.keys(calls[0][1])[0], "agentrun.run", "the run first: a vendor asked by its first label (Browserbase's query) is asked by the run");
 });
+
+test("sweep reports the count and earliest deadline of refused deletes and clears them on success", async () => {
+	const failRelease = ["first", "oldest"];
+	const { provider } = fakeProvider([
+		{ name: "first", deadline: at(-10_000) },
+		{ name: "deleted", deadline: at(-60_000) },
+		{ name: "oldest", deadline: at(-30_000) },
+	], { failRelease });
+	const failed = await sweep(provider, { now: NOW });
+	assert.equal(failed.ok, false);
+	assert.deepEqual(failed.error.overdue, { computers: 2, oldest: at(-30_000).getTime() });
+	failRelease.length = 0;
+	const clean = await sweep(provider, { now: NOW });
+	assert.equal(clean.ok, true);
+	assert.equal(clean.value.overdue, undefined);
+});

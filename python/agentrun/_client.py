@@ -29,6 +29,7 @@ from ._http import (
     Late,
     Origin,
     Response,
+    RestartWindow,
     Secret,
     attempt,
     backoff,
@@ -236,7 +237,7 @@ class AgentRun(Resources):
     AGENTRUN_API_KEY, else AGENTRUN_TOKEN when the server is on this machine (localhost, 127.0.0.1 or [::1]). `timeout` is
     how long one try of a request may take, its answer read included, in seconds; every method takes its own `timeout=` too, and that is how a call is cancelled.
     `max_retries` is how many times a GET, or a request with an Idempotency-Key, is tried again after a 429, a 5xx or a
-    dropped connection."""
+    dropped connection. An explicit server restart has its own two-minute window."""
 
     runs: Runs
 
@@ -336,7 +337,9 @@ class AgentRun(Resources):
         base URL's origin, and any answer but a success raised as its outcome. Returns the success, its body read
         unless the exchange streams it."""
         deadline = x.deadline if x.deadline is not None else math.inf
-        for tries in itertools.count(1):
+        restart = RestartWindow()
+        tries = 1
+        while True:
             left = deadline - time.monotonic()
             if left <= 0:
                 raise Late()
@@ -361,17 +364,25 @@ class AgentRun(Resources):
                 if failure.final or not x.retryable or never_reached or UNTRUSTED.search(cause) or cause == "timeout" or tries > self.max_retries:
                     raise AgentRunUnreachable(self.base_url, cause) from None
                 pause(min(backoff(tries), deadline - time.monotonic()))
+                tries += 1
                 continue
+            if response.ok:
+                return response
+            # Only a 503 needs its body before the retry decision. Keep the refusal if the body was cut or
+            # unreadable: the status and Retry-After still govern an ordinary retry.
+            refusal = None
+            if x.retryable and response.status == 503:
+                refusal = self._refusal(x, response, last, deadline)
+                if isinstance(refusal, AgentRunRefused) and restart.retry(refusal, deadline=deadline):
+                    continue
             # Retry-After is read only where it is used: never on a success's way out.
             wait = retry_after_of(response.headers) if x.retryable and response.status in RETRIABLE and tries <= self.max_retries else math.inf
             if wait <= MAX_RETRY_AFTER:
                 response.close()
                 pause(min(backoff(tries, wait), max(0.001, deadline - time.monotonic())))
+                tries += 1
                 continue
-            if response.ok:
-                return response
-            raise self._refusal(x, response, last, deadline)
-        raise AssertionError("unreachable")  # pragma: no cover - itertools.count never ends
+            raise refusal or self._refusal(x, response, last, deadline)
 
     def _follow(self, x: Exchange, seconds: float) -> Response:
         """One try with the key, following a redirect only for a GET and only within the base URL's origin: the key

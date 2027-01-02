@@ -34,7 +34,7 @@ function program({ source, target }: Records) {
     ...(target ? ["mounts.append(record_dst)"] : []),
   ];
   return String.raw`
-import base64, bisect, collections, hashlib, json, os, signal, stat, subprocess, sys, time, zlib
+import base64, bisect, collections, hashlib, json, os, shutil, signal, stat, subprocess, sys, time, zlib
 
 src, dst = "/mnt/archil/source", "/mnt/archil/target"
 uid = int(sys.argv[1])
@@ -331,6 +331,11 @@ def sync_body(s, report=False):
         raise ValueError()
     return body
 
+SMALL_FILE = 8 * 1024 * 1024
+
+def small_file(s):
+    return stat.S_ISREG(s.st_mode) and s.st_size <= SMALL_FILE
+
 def install(path, s, wanted, temporary, body):
     if not parents(${write}, path, True):
         return False
@@ -342,6 +347,13 @@ def install(path, s, wanted, temporary, body):
         if body is not None:
             with open(tmp, "xb") as stream:
                 stream.write(body)
+        elif stat.S_ISLNK(s.st_mode):
+            os.symlink(os.readlink(source), tmp)
+        elif small_file(s):
+            flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+            with os.fdopen(os.open(source, os.O_RDONLY | os.O_NOFOLLOW), "rb") as reader:
+                with os.fdopen(os.open(tmp, flags, 0o600), "wb") as writer:
+                    shutil.copyfileobj(reader, writer, 1024 * 1024)
         else:
             subprocess.run(["cp", "-a", "--no-preserve=ownership,mode,xattr", "--", source, tmp],
                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True, timeout=remaining())
@@ -435,7 +447,7 @@ class Replan(Exception):
 
 refused, different, written, installed, folders = {}, {}, [], [], {}
 temporary_modes = {}
-programs, extra = 0, 0
+programs, extra, not_read = 0, 0, 0
 overlap = dict(count=0, same=True)
 limit = decode(args["last"]).split("/") if args.get("last") else []
 last, more = cursor, args.get("more", False)
@@ -450,10 +462,18 @@ def refuse(path, timed_out=False):
 
 # An installed file counts as written once it is read back. The caller keeps both identities of the others.
 def copy(path, s):
+    global not_read
+    if preview:
+        old = target(path)
+        if old is None and path != sync and small_file(s):
+            different[path] = True
+            not_read += 1
+            return
     full = ${read} + "/" + path
     body = sync_body(s, True) if path == sync else None
     wanted = fingerprint(full, s, True, body)
-    old = target(path)
+    if not preview:
+        old = target(path)
     if old and old[0] != "blocked" and path != sync:
         overlap["count"] += 1
         overlap["same"] &= old == wanted
@@ -580,6 +600,6 @@ for path in sorted(folders, key=lambda p: p.count("/"), reverse=True):
 answer(counts=counts, programs=programs, left_out=left, same=not different,
        extra=extra, overlap=overlap, different=[json.dumps(p) for p in list(different)[:20]],
        written=written, unverified=[p for p in installed if p not in written], refused=dict(count=len(refused), paths=list(refused.values())[:20]),
-       done=not more, next=last if more else None)
+       done=not more, next=last if more else None, **({"not_read": not_read} if not_read else {}))
 `;
 }

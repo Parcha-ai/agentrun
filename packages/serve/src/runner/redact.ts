@@ -64,7 +64,7 @@ const NONE: readonly string[] = [];
 /** `text` cut by secret shapes alone, where no value is held. One that holds no shape is itself, read whole: an answer's
  *  read in pieces (redactedAnswer) withholds a long run it finds no place to cut, an image's base64 say, for a held
  *  value that may be split there, and here is none. One that holds a shape is cut as it is beside a held value. */
-const shapesCut = (text: string): string => (!text || redactSecrets(text, NONE, Number.POSITIVE_INFINITY) === text ? text : redactedAnswer(text, NONE));
+export const shapesCut = (text: string): string => (!text || redactSecrets(text, NONE, Number.POSITIVE_INFINITY) === text ? text : redactedAnswer(text, NONE));
 
 /** The redactor over `values`: each one, in every form, replaced with "[redacted]"; one shorter than MIN_SECRET,
  *  whitespace aside, is left out. Secret-shaped text is replaced too, whatever `values` holds: with none, by its shape

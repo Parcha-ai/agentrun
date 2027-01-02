@@ -33,6 +33,7 @@
       "paths": []
     },
     "written": 0,
+    "not_read": 1,
     "done": true,
     "next": null
   },

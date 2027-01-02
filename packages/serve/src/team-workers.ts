@@ -393,17 +393,18 @@ export const escapeEvent = (runId: string, mark: string): string => `${runId} ${
 export async function tellPersonStopped(store: Workers, runId: string, now: number): Promise<void> {
   const run = await store.runs.get(runId);
   const me = run && (await workerOf(store, run.id, run.labels));
-  const stopped = me && (await personStopOf(store, runId));
-  if (!me || !stopped) return;
+  if (!me) return;
+  const stopped = await personStopOf(store, runId);
   for (const row of await store.commands(runId, 0)) {
     const body = row.body as { mid_turn?: unknown; message_id?: unknown; origin?: { trigger_id?: unknown } } | null;
-    // Refused for it: by the runner or the loop in these words, or by the end of the stopped turn.
-    const refused = row.refused === PERSON_STOPPED || (row.refused === endedReason("stopped") && (stopped.stands !== undefined || row.createdAt <= stopped.at));
+    // Refused for it: by the runner or the loop in these words, the turn of an Esc perhaps not over yet, or by the end of
+    // the stopped turn.
+    const refused = row.refused === PERSON_STOPPED || (row.refused === endedReason("stopped") && stopped !== undefined && (stopped.stands !== undefined || row.createdAt <= stopped.at));
     if (body?.mid_turn !== true || !refused || typeof body.origin?.trigger_id !== "string" || typeof body.message_id !== "string") continue;
     const trigger = await store.triggers.get(body.origin.trigger_id);
     if (trigger) await tellNotDelivered(store, trigger, body.message_id, now);
   }
-  const { stands } = stopped;
+  const stands = stopped?.stands;
   const wake = stands?.escaped && !isFinalRunState(run.state) ? await teamWake(store, me.lead) : undefined;
   if (wake) await leadNews(store, wake, escapeEvent(runId, stands!.mark), runNewsLine(runId, run.state, "stopped"), { worker: me.name, ...newsAttrs({ run_id: runId, waits: "stopped" }) }, now);
 }

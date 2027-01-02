@@ -146,9 +146,13 @@ test("janitor log redaction preserves the typed outcome and raw repeat decisions
   await tick();
   assert.equal(attempts, 4);
   const line = "the computer janitor could not sweep e2b's computers: the sweep deleted none but could not delete late: Delete refused for [redacted].";
-  assert.deepEqual(said, [line, line, line], "the same raw failure is quiet, a new message or code is logged");
+  const overdue = "event=computers_overdue provider=e2b computers=1 oldest_seconds=0";
+  assert.deepEqual(said.map(text => text.replace(/^at=\S+ /, "")), [overdue, line, overdue, overdue, line, overdue, line],
+    "each sweep reports age and a new message or code is logged");
 
   failure = fail("unreachable", "Delete refused for maintenance.");
   const [sweep] = await sweepServerComputers(deps);
-  assert.deepEqual(sweep.swept, fail("unreachable", "the sweep deleted none but could not delete late: Delete refused for maintenance."), "the typed result carries only the provider's original code and words");
+  const expected = fail("unreachable", "the sweep deleted none but could not delete late: Delete refused for maintenance.");
+  expected.error.overdue = { computers: 1, oldest: clock.now - 1 };
+  assert.deepEqual(sweep.swept, expected, "the typed result carries the provider's code and words and the overdue summary");
 });

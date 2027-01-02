@@ -23,6 +23,7 @@ const ROWS: [string, object, string, string | null][] = [
   ["its model login stopped it, in no words", { status: "input_required", state: "idle", pending: { kind: "stopped", reason: "plan_limit_reached" } }, "Needs you", "Its model login could not go on."],
   ["its model key is spent", { status: "input_required", state: "idle", pending: { kind: "model_key_spent", said: "The key's budget is spent.", at: "2026-11-18T10:39:00Z" } }, "Needs you", "The key's budget is spent. It goes on once a message brings a new model key."],
   ["its lead stopped it", { status: "input_required", state: "idle", pending: { kind: "stopped", by_team: true } }, "Resting", "Stopped by its lead. Write to it to go on."],
+  ["a parked Codex session", { status: "input_required", state: "idle", pane: "codex" }, "Resting", "Its session goes on once somebody attaches to it in Codex."],
   ["between its turns", { status: "working", state: "idle" }, "Resting", null],
   ["at work", { status: "working", state: "working" }, "Working", null],
   ["asks", at({ kind: "question", question: "Which?", asked_at: "2026-11-18T10:39:00Z" }), "Needs you", null],

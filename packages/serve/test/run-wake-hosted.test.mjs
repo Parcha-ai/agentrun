@@ -2,6 +2,7 @@
 // "end"), how long that holds, and a wake the host took and never brought to the run. Every other trigger's receiver has
 // no such word.
 import assert from "node:assert/strict";
+import { existsSync } from "node:fs";
 import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -10,7 +11,7 @@ import { isMessageRow } from "../dist/timeline/index.js";
 import { WAKE_NOT_ITS_OWN, WAKE_REASON_MAX, wakeInput, WAKES_MAX } from "../dist/run-wakes.js";
 import { mintSecret } from "../dist/standard-webhooks.js";
 import { openStore } from "../dist/store/index.js";
-import { NEVER_DELIVERED } from "../dist/store/store.js";
+import { endedReason, NEVER_DELIVERED, WITHDRAWN_BY_STOP } from "../dist/store/store.js";
 import { serverStoreOnTarget } from "./store-target.mjs";
 import { notedRequests, REQUESTS_ENV } from "./fixtures/faux-requests.mjs";
 import { agent, follow, scratch, serve, withEnv } from "./support.mjs";
@@ -344,6 +345,83 @@ for (const when of ["before", "after"]) test(`a wake refused ${when} the first r
   assert.equal((await missed(at))?.reason, NEVER_DELIVERED);
 });
 
+/** The run's host stops it, through the API, and its stop's end is written by a runner started after it. */
+async function hostStops(at) {
+  const stopped = await at.api("POST", `/runs/${at.run}/stop?by_host=true`);
+  assert.deepEqual([stopped.status, stopped.body.stopped], [200, true], JSON.stringify(stopped.body));
+}
+const stateOf = (at, state) => until(async () => (await at.store().runs.get(at.run)).state === state, 60_000, `the run is ${state}`);
+const commandOf = async (at, key) => (await at.store().commands(at.run, 0)).find((row) => row.body?.message_id === key);
+/** What the store and the run's read say of the wakes `ids`, of the message `key` and of the miss. */
+const asKept = async (at, key, ids) => ({
+  firings: await Promise.all(ids.map(async (id) => (await at.fired(id)).map(({ status, reason, attrs }) => ({ status, reason, attrs })))),
+  message: await commandOf(at, key).then(({ takenAt, refused }) => ({ takenAt, refused })),
+  missed: await missed(at),
+});
+
+test("the run's own wakes the model was not given read as missed after the host's stop, and a second stop changes nothing", { timeout: 200_000 }, async (t) => {
+  const at = await hosted(t);
+  await at.wake("a", { reason: "First." });
+  await at.wake("b", { reason: "Second." });
+  await at.server().closeRunner();
+  await at.on(T + MINUTE, 1);
+  await until(async () => [...(await at.fired("a")), ...(await at.fired("b"))].some((f) => f.state.kind === "awaiting_host_delivery"), 10_000, "at the host");
+  const [hand] = at.hands();
+  assert.equal((await at.deliver(hand)).status, 202);
+  await hostStops(at);
+  await at.again();
+  await stateOf(at, "stopped");
+
+  const reason = endedReason("stopped");
+  const kept = await asKept(at, hand.firing_id, ["a", "b"]);
+  assert.equal(kept.message.refused, reason);
+  for (const [first, ...more] of kept.firings) {
+    assert.deepEqual(more, []);
+    assert.equal(first.status, "skipped");
+    assert.equal(first.attrs.over_at, kept.message.takenAt);
+  }
+  // The one told with the message's own takes its reason and time too.
+  assert.deepEqual(kept.firings.map(([one]) => one.reason), [reason, reason]);
+  assert.equal(kept.missed?.reason, reason);
+  assert.equal((await said(at, "input_required")).missed.reason, reason);
+
+  // Its host delivers the same firing again: the answer is the one it had, and nothing is sent a second time.
+  const again = await at.deliver(hand);
+  assert.deepEqual([again.status, again.headers.get("idempotent-replayed")], [202, "true"], JSON.stringify(again.body));
+  await at.api("POST", `/runs/${at.run}/stop?by_host=true`);
+  assert.deepEqual(await asKept(at, hand.firing_id, ["a", "b"]), kept);
+});
+
+test("a wake the model was given reads as told after the host's stop", { timeout: 120_000 }, async (t) => {
+  const go = join(await scratch(t), "go");
+  const at = await hosted(t, { faux: fixture("faux-held-note.mjs") });
+  await at.wake("w", { reason: `Hold until ${go}.` });
+  await at.on(T + MINUTE, 1);
+  await atHost(at);
+  const [hand] = at.hands();
+  assert.equal((await at.deliver(hand)).status, 202);
+  await until(() => existsSync(`${go}.asked`), 60_000, "the model was asked");
+  await hostStops(at);
+  await stateOf(at, "stopped");
+  await writeFile(go, "");
+  assert.equal((await commandOf(at, hand.firing_id)).refused, null);
+  assert.deepEqual((await at.fired("w")).map(({ status }) => status), ["sent"]);
+  assert.equal(await missed(at), undefined);
+});
+
+test("a person's message is withdrawn by the host's stop, and no wake reads as missed", { timeout: 200_000 }, async (t) => {
+  const at = await hosted(t);
+  await at.wake("w", { due: T + DAY });
+  await at.server().closeRunner();
+  assert.ok((await at.api("POST", `/runs/${at.run}/messages`, { content: "One more thing." })).status < 300);
+  await hostStops(at);
+  await at.again();
+  await stateOf(at, "stopped");
+  const message = (await at.store().commands(at.run, 0)).findLast((row) => row.kind === "steer");
+  assert.equal(message.refused, WITHDRAWN_BY_STOP);
+  assert.deepEqual([await at.fired("w"), (await at.row("w")).disabled, await missed(at)], [[], null, undefined]);
+});
+
 test("a wake its host took and has not delivered is asked about again by the same key and words, and stays deliverable all the time: one turn, however long the host's queue", { timeout: 120_000 }, async (t) => {
   const at = await hosted(t);
   await at.wake("w");
@@ -666,9 +744,9 @@ test("a server killed after a host's keep asks again when the time has come, not
 });
 
 /** `wake_missed` and `wake` as the run's own read and both lists say them: all three alike. */
-const said = async (at) => {
+const said = async (at, status = "completed") => {
   const run = (await at.api("GET", `/runs/${at.run}`)).body;
-  assert.equal(run.status, "completed");
+  assert.equal(run.status, status);
   for (const path of ["/runs", "/agents/chat/runs"]) {
     const row = (await at.api("GET", path)).body.runs.find((one) => one.run_id === at.run);
     assert.deepEqual([row.wake, row.wake_missed], [run.wake, run.wake_missed], path);

@@ -3,8 +3,12 @@
 import assert from "node:assert/strict";
 import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { test } from "node:test";
+import { beforeEach, test } from "node:test";
 import { agent, follow, scratch, serve, startRun } from "./support.mjs";
+
+import { serverStoreOnTarget } from "./store-target.mjs";
+
+beforeEach(serverStoreOnTarget);
 
 const ids = (list, key) => list.map((item) => item[key]);
 
@@ -209,4 +213,42 @@ test("openapi marks Run.archived_with with archivedwith/1 and keeps it off RunSu
   assert.match(field?.description ?? "", /both/i);
   assert.equal(runSchema.required.includes("archived_with"), false);
   assert.equal("archived_with" in doc.components.schemas.RunSummary.properties, false);
+});
+
+test("archive reads only kept commands and stops archived and learning runs, including a late row", async t => {
+  const { Triggers } = await import("../dist/triggers.js");
+  const { agentWithRevision, storeOn } = await import("./store-helpers.mjs");
+  const { store } = await storeOn(t);
+  await agentWithRevision(store);
+  await agentWithRevision(store, "other", "rev-2");
+  await store.runs.create({ id: "foreign", agentId: "other", revisionId: "rev-2" });
+  const create = (id, launch) => store.runs.create({ id, agentId: "agent-1", revisionId: "rev-1" }, launch);
+  for (let i = 0; i < 50; i++) await create("empty-" + i);
+  await create("archived");
+  await store.runs.archive("archived", true);
+  await create("learning", { body: { harness: "learning", input: { runId: "archived" } } });
+  const { settings } = store;
+  const keep = id => settings.put("computer_kept:" + id, {
+    provider: "fake", kind: "sandbox", id, name: id, epoch: 1, until: 10000, commands: { owner: id },
+  });
+  await keep("foreign");
+  await keep("learning");
+  await settings.put("computerXkept:empty-0", {});
+  const reads = [], get = settings.get;
+  const lookups = [], find = settings.runIdsWithSetting;
+  settings.runIdsWithSetting = async (...args) => {
+    const ids = await find(...args);
+    lookups.push(ids);
+    return ids;
+  };
+  settings.get = async key => {
+    if (key.startsWith("computer_kept:")) reads.push(key);
+    if (key === "computer_kept:learning") await keep("archived");
+    return get(key);
+  };
+  await new Triggers({ store }).agentArchived("agent-1");
+  assert.deepEqual(reads, ["computer_kept:learning", "computer_kept:archived"]);
+  assert.deepEqual(lookups, [["learning"], ["archived", "learning"], ["archived", "learning"]]);
+  for (const id of ["archived", "learning"]) assert.equal((await get("computer_kept:" + id)).commands.stop, "stop");
+  assert.equal((await get("computer_kept:foreign")).commands.stop, undefined);
 });

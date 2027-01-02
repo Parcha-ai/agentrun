@@ -258,16 +258,19 @@ export class RunIsolationRefused extends Error {
 /** The helper run once: its exit code and output, never a rejection. A spawn error Node throws from execFile itself
  *  (EPERM, say, where a platform forbids the helper's file capabilities; only EACCES, EAGAIN, EMFILE, ENFILE and ENOENT
  *  come to the callback) is `code` -1 with the error's words as `stderr`, so every caller reads it as the failure it is.
+ *  `said`: the helper's own words, trimmed: its error output, else its output, else the error's words.
  *  It reads no variable, so it is given a helper's (helper-env.ts): never the runner's whole environment. */
-const execText = (file: string, args: readonly string[], timeoutMs: number): Promise<{ code: number; stdout: string; stderr: string }> =>
+const execText = (file: string, args: readonly string[], timeoutMs: number): Promise<{ code: number; stdout: string; stderr: string; said: string }> =>
   new Promise((resolve) => {
     try {
       execFile(file, args, { timeout: timeoutMs, encoding: "utf8", env: helperEnv() }, (error, stdout, stderr) => {
         const code = error ? (typeof (error as { code?: unknown }).code === "number" ? ((error as { code: number }).code) : 1) : 0;
-        resolve({ code, stdout: String(stdout), stderr: String(stderr || (error && !stderr ? error.message : "")) });
+        const said = String(stderr).trim() || String(stdout).trim() || (error?.message ?? "");
+        resolve({ code, stdout: String(stdout), stderr: String(stderr || (error && !stderr ? error.message : "")), said });
       });
     } catch (error) {
-      resolve({ code: -1, stdout: "", stderr: (error as Error)?.message ?? String(error) });
+      const words = (error as Error)?.message ?? String(error);
+      resolve({ code: -1, stdout: "", stderr: words, said: words });
     }
   });
 
@@ -305,10 +308,12 @@ export async function runIsolationOf(env: NodeJS.ProcessEnv, loops: number | und
     );
   }
   if (checked.code !== 0) {
+    // The helper's words, whole: it knows what stopped it. The usual causes follow, none of them asserted.
     throw new RunIsolationRefused(
-      `This runner will not claim runs: it cannot start a run as a user of its own (${checked.stderr.trim() || `${helper} check exited ${checked.code}`}). ` +
-        `The platform strips the image's file capabilities, or starts the container with no-new-privileges (Docker's security_opt no-new-privileges:true, Kubernetes' allowPrivilegeEscalation: false). ` +
-        `Allow them, or set ${RUN_USER_ENV}=same to run every run as the runner's own user.`,
+      `This runner will not claim runs: it cannot start a run as a user of its own (${checked.said}). ` +
+        `The usual causes: the platform strips the image's file capabilities; it starts the container with no-new-privileges (Docker's security_opt no-new-privileges:true, Kubernetes' allowPrivilegeEscalation: false); ` +
+        `or the container's seccomp profile or an LSM (AppArmor, SELinux) blocks user namespaces. ` +
+        `Allow what the helper says it lacks, or set ${RUN_USER_ENV}=same to run every run as the runner's own user.`,
     );
   }
   const firstText = env[RUN_SLOT_FIRST_ENV];
@@ -868,8 +873,15 @@ async function journalRead(store: Store, args: readonly unknown[], cap?: PageCap
  *  margin of waiting, measured on `now` (monotonic), so a write that outlasts the first gets no second whole margin. Only
  *  the first wait's own time counts against it. The end's reads between the two take none of it, so a write asked after
  *  the first wait (one an amend that ended let go, with the changes queued behind it) still has what that wait left. An end
- *  commit with no ask before it, or one after the first took the end's share (a retried commit), has the whole margin. */
-export function endLedgerWaits(marginMs: number, flush: (boundMs: number) => Promise<boolean>, now: () => number = () => performance.now()) {
+ *  commit with no ask before it, or one after the first took the end's share (a retried commit), has the whole margin.
+ *
+ *  While the runner closes, neither wait goes past the close's releaseBy: `releaseLeftMs` says what is left before it
+ *  as each wait begins (undefined: not closing), and a wait has no more than that, never below 0. */
+export function endLedgerWaits(marginMs: number, flush: (boundMs: number) => Promise<boolean>, now: () => number = () => performance.now(), releaseLeftMs: () => number | undefined = () => undefined) {
+  const bounded = (ms: number): Promise<boolean> => {
+    const left = releaseLeftMs();
+    return flush(left === undefined ? ms : Math.min(ms, Math.max(0, left)));
+  };
   /** When the ask's wait began, and how long it took once it is over. */
   let asked: { from: number; took?: number } | undefined;
   return {
@@ -877,7 +889,7 @@ export function endLedgerWaits(marginMs: number, flush: (boundMs: number) => Pro
       const at: { from: number; took?: number } = { from: now() };
       asked = at;
       try {
-        return await flush(marginMs);
+        return await bounded(marginMs);
       } finally {
         at.took = now() - at.from;
       }
@@ -887,7 +899,7 @@ export function endLedgerWaits(marginMs: number, flush: (boundMs: number) => Pro
       asked = undefined;
       // An ask still waiting (its answer late on the process's side) has spent what has passed since it began.
       const spent = at === undefined ? 0 : at.took ?? now() - at.from;
-      return flush(Math.max(0, marginMs - spent));
+      return bounded(Math.max(0, marginMs - spent));
     },
   };
 }
@@ -3008,8 +3020,12 @@ export function childLoop(options: ChildLoopsOptions, slots: Slots | undefined, 
         const heldSide = isolatedHeldFor({ ...deps, env: claimEnv, resultCheck, claimedPlane: capped.plane }, { claim, run: runRow, launch, revision, claimed: gatewayKey ? withGatewayKey(claimed, gatewayKey) : claimed, signal: loopDeps.signal, ...(loopDeps.claimGone ? { claimGone: loopDeps.claimGone } : {}), stopped: AbortSignal.any([loopDeps.signal, personStop.signal]), mailStop, login, ...(onepasswordRead ? { onepassword: onepasswordRead } : {}), ...(loopDeps.incarnation ? { incarnation: loopDeps.incarnation } : {}), ...(loopDeps.handBack ? { handBack: loopDeps.handBack } : {}), ...(loopDeps.passOn ? { passOn: loopDeps.passOn } : {}), ...(loopDeps.waitForComputer ? { waitForComputer: loopDeps.waitForComputer } : {}), onPauseWait: (waiting) => { waitsForPause = waiting; loopDeps.heldForClients?.(handable()); }, onComputerSilent: (since) => { liveSaid.silent(since); loopDeps.live?.(liveSaid.read); }, ...(viewer ? { viewer: viewer.at } : {}), ...(front ? { front: front.at } : {}), ...(isolation.kind === "uid" && slot !== undefined ? { slotUid: slotId(slot) } : {}), archil: archilBegun, ...claimFlushBounds(loopDeps) }, cut, log, bigs);
         // A run's end asks for this claim's ledger writes before it reads its late stop (LoopDeps.ledgerSettled), and its
         // end commit asks again (journalTarget): the two waits share one release margin (endLedgerWaits), so a write that
-        // outlasted the first gets no second whole margin, and the end's reads between them take none of it.
-        const endWaits = endLedgerWaits(loopDeps.releaseMarginMs ?? RELEASE_MARGIN_MS, (boundMs) => heldSide.ledger.flush(boundMs));
+        // outlasted the first gets no second whole margin, and the end's reads between them take none of it. In a close both
+        // end at releaseBy, which is kept on the runner's monotonic clock and read onto the wall clock as it reads now.
+        const endWaits = endLedgerWaits(loopDeps.releaseMarginMs ?? RELEASE_MARGIN_MS, (boundMs) => heldSide.ledger.flush(boundMs), undefined, () => {
+          const by = loopDeps.releaseBy?.();
+          return by === undefined ? undefined : by - Date.now();
+        });
         // The run's trace: its process posts each call of it (tracer.ts postedTracing), and this runner's tracing makes the
         // spans and exports them in the background. No exporter, flush or OTLP setting is ever the process's, so neither
         // its exit nor this claim's release waits on a collector. Made inside the claim's cleanup, so nothing it waits on

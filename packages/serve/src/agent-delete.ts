@@ -1,3 +1,5 @@
+import { KEPT_PREFIX, PACK_PREFIX } from "./store/store.js";
+import { runsWithSettings } from "./workspace/run-settings.js";
 import { stopCommands } from "./workspace/command-watch.js";
 // DELETE /v2/agents/{agent_id} deletes an agent another system owns whole (deleteExternalAgent), for a host that must
 // delete what it sent, and purges an archived agent made here (purgeAgent). DELETE /v2/runs/{run_id} purges one run with
@@ -123,9 +125,10 @@ export async function deleteExternalAgent(host: AgentDeleteHost, agentId: string
   await host.refuseCopied?.((await host.store.runs.every(agentId)).map((run) => run.id));
   // 1. No new run, then none in flight.
   await host.refuse(agentId);
-  for (const run of await host.store.runs.every(agentId)) {
-    await drainPack(host.store.settings, run.id);
-    await stopCommands(host.store, run.id, "cancel");
+  // Runs can still publish after this pass. thingsGone drains packs again once the runs have ended.
+  for await (const id of runsWithSettings(host.store.settings, agentId, PACK_PREFIX, KEPT_PREFIX)) {
+    await drainPack(host.store.settings, id);
+    await stopCommands(host.store, id, "cancel");
   }
   await stopRuns(host, agentId);
   await host.at?.("after_step_1", agentId);
@@ -406,7 +409,9 @@ async function thingsGone(host: AgentDeleteHost, agentId: string): Promise<void>
   }
   await host.forgetSignIns(agentId);
   await host.removeOwnComputer(agentId);
-  for (const run of await host.store.runs.every(agentId)) await drainPack(host.store.settings, run.id);
+  for await (const id of runsWithSettings(host.store.settings, agentId, PACK_PREFIX)) {
+    await drainPack(host.store.settings, id);
+  }
   await host.removeDisk(agentId);
 }
 
