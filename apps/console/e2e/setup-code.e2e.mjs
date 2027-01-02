@@ -12,7 +12,8 @@
 // one, at its public address): the plain address shows the Setup code field and its note; the setup code (or the
 // server's API token) in F, with the owner's password in P, sets the password and signs in; over https the page carries
 // Strict-Transport-Security. Neither file's content is printed. --run ID then opens that run's page and checks the console
-// reads it completed, --screenshot FILE keeps that page as a PNG, and --proxy URL sends the browser's requests through
+// reads it completed and shows its answer (plain words, as the walk's model gives), --screenshot FILE keeps that page as
+// a PNG, and --proxy URL sends the browser's requests through
 // that HTTP proxy (a platform's proxy on this machine: deploy/selfhost/walk.sh).
 // No fixed sleeps: every wait is for a condition, with a bound. Exits 0 when every check holds, else 1.
 // Needs the repository built (npm run build). Chrome: CHROME_BIN, else playwright's own; playwright-core: PLAYWRIGHT_CORE
@@ -142,14 +143,23 @@ if (hosted) {
     await fill(page, code, password);
     await page.click('button[type="submit"]');
     check("the setup code (or token) sets the password and signs in", await signedIn(page).then(() => true, () => false));
-    // --run ID --screenshot FILE: that run's page, once the console has read it completed, saved as a PNG.
+    // --run ID --screenshot FILE: that run's page, once the console has read it completed and shows its answer, saved as a PNG.
     const runId = arg("--run");
     if (runId) {
       const runPath = `/v2/runs/${encodeURIComponent(runId)}`;
-      const completed = page.waitForResponse(async (r) => r.request().method() === "GET" && new URL(r.url()).pathname === runPath && r.ok() && (await r.json().catch(() => null))?.status === "completed", { timeout: 30_000 });
+      let answer = "";
+      const completed = page.waitForResponse(async (r) => {
+        if (r.request().method() !== "GET" || new URL(r.url()).pathname !== runPath || !r.ok()) return false;
+        const run = await r.json().catch(() => null);
+        if (run?.status !== "completed") return false;
+        answer = run.result?.final_answer?.trim() ?? "";
+        return true;
+      }, { timeout: 30_000 });
       await page.goto(`${url}/#/runs/${encodeURIComponent(runId)}`);
       check("the run's page reads it completed", await completed.then(() => true, () => false));
-      await page.getByText(/completed/i).first().waitFor({ timeout: 15_000 });
+      // The run's own answer, not a word for its state: the walk also meets an older release's console, which words states
+      // in its own way. An empty answer would match any page, so it fails.
+      check("and shows its answer", answer !== "" && await page.getByText(answer).first().waitFor({ timeout: 15_000 }).then(() => true, () => false));
       const shot = arg("--screenshot");
       if (shot) {
         await page.screenshot({ path: shot, fullPage: true });
