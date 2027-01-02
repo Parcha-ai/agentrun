@@ -345,7 +345,7 @@ function Live({ run, agentName, at, onStop }: { run: Run; agentName: string; at:
       <a href={runHref(run.run_id)} className="min-w-0 flex-1 truncate text-lead hover:underline">{runTitle(run)}</a>
       <span className="font-mono text-body text-run-active">working · {elapsed(at - Date.parse(run.created_at))}</span>
       <span className="font-mono text-small text-muted-foreground">{spent}</span>
-      {!run.native && <a href={runHref(run.run_id)} className="caps inline-flex h-8 items-center border px-3 text-small hover:bg-accent">Steer</a>}
+      {!run.native && run.kind !== "workflow" && <a href={runHref(run.run_id)} className="caps inline-flex h-8 items-center border px-3 text-small hover:bg-accent">Steer</a>}
       {/* Stop ends an agentic run's turn (runState's rule, as the run page offers it). A workflow run, or one not in a
           turn, doesn't stop: its page has Cancel. */}
       {runState(run.status, run.state, run.kind, NO_MESSAGES, true, run.error, run.review).canStop
