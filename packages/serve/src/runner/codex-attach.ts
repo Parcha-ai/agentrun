@@ -15,7 +15,7 @@
 //
 // Its model requests go through a model proxy of the run's own (the kernel's startModelProxy, Codex's policy), admitted
 // and booked by the pane's booking (`hooks`): on the run's ledger and under its cap. The proxy holds the provider's
-// credential; Codex holds only the proxy's key.
+// credential; Codex holds only the proxy's key, which the proxy takes from app-server alone (its peer check).
 //
 // The session answers on the front's ephemeral port (codex-front.ts) behind a capability token minted here (32 random
 // bytes): handed over sealed under the run's claim (`hand`), checked by the front, held in this process's memory alone.
@@ -40,7 +40,7 @@ import { npmEnv } from "../harness-install.js";
 import { codexRelay, GRANT_MS, secretRun } from "../onepassword/codex-secrets.js";
 import type { PaneSecrets } from "../onepassword/pane-secrets.js";
 import { CommandOutcomeUnknown, SESSION_GONE, type SessionEnd, startCodexFront } from "./codex-front.js";
-import { checkPaneFiles, requiresPaneJail, holdNetwork, installOf, jailRefusal, PANE_JAIL, paneIsolation, paneIsolationLine, portOf, spawnPane } from "./pane-jail.js";
+import { checkPaneFiles, requiresPaneJail, holdNetwork, inJail, installOf, jailedProcessOf, jailRefusal, type PaneAccount, PANE_JAIL, paneIsolation, paneIsolationLine, portOf, spawnPane } from "./pane-jail.js";
 import { activityClock, type ActivityClock } from "./activity-clock.js";
 import type { PaneCommon } from "./pane-drivers.js";
 import type { PaneGithub } from "./pane-bridge.js";
@@ -863,7 +863,7 @@ export async function startCodexAttach(opts: CodexAttachOptions): Promise<CodexA
   redact.hold([bridgeToken]);
   const { log } = opts;
   const codex = await import("@parcha/agentrun-harness-codex");
-  const { startModelProxy } = await import("@parcha/agentrun-kernel/host");
+  const { peerModeOf, startModelProxy } = await import("@parcha/agentrun-kernel/host");
   const version = ATTACH_CODEX_VERSION;
   const stops: (() => Promise<void>)[] = [];
   const lifetime = new AbortController();
@@ -970,6 +970,22 @@ export async function startCodexAttach(opts: CodexAttachOptions): Promise<CodexA
     const bridgePort = (bridge.address() as AddressInfo).port;
     bridge.on("connection", (ws) => bridgeConnection(ws, box, connections, { underClaim, ...(log ? { log } : {}), clock, ...(opts.secrets ? { secrets: opts.secrets } : {}), ...(opts.github ? { github: opts.github } : {}) }));
 
+    // app-server's working folder, and the pane's jail asked about it. The proxy's peer check is told the user app-server
+    // runs as, so the jail is asked before the proxy starts. On a reserved account that user is the slot's, and the jail is
+    // asked once the account has its home, written first (below).
+    await mkdir(opts.dir, { recursive: true, mode: 0o700 });
+    if (!opts.paneSlot) stops.push(() => rm(opts.dir, { recursive: true, force: true }));
+    const jail = opts.jail ?? PANE_JAIL;
+    const path = opts.path ?? "/usr/bin:/bin";
+    const check = async (account?: PaneAccount) => {
+      const probe = { requireLoopback: await requiresPaneJail(opts.serverFacts), ...(account ? { account } : {}), program: binary, args: ["--version"], cwd: opts.dir, env: { PATH: path }, read: [installOf(binary)] };
+      const files = await paneIsolation(jail, probe);
+      await checkPaneFiles(files, opts.serverFacts);
+      return holdNetwork(files, jail, probe);
+    };
+    const checked = opts.paneSlot ? undefined : await check();
+    const runUid = opts.paneSlot?.uid ?? checked?.uid;
+
     // The run's model proxy: the pane's booking admits and books each request.
     const proxyKey = randomBytes(32).toString("base64url");
     const setup = codexPaneSetup(opts, codex.codexPolicy);
@@ -987,6 +1003,10 @@ export async function startCodexAttach(opts: CodexAttachOptions): Promise<CodexA
         ...(opts.model.gateway ? { gateway: opts.model.gateway } : {}),
         redact,
         ...(log ? { log: (message: string, detail?: Record<string, unknown>) => log(proxyLogLine("codex-attach model: ", message, detail)) } : {}),
+        // The key from app-server alone, never from another process that read it (the proxy's peer check): app-server is
+        // admitted as it starts, below. A user other than the runner's (`runUid`) is admitted on the key alone. Enforced,
+        // unless the host's environment asks for log only or off (PEER_CHECK_ENV), as every adapter's proxy.
+        peers: { mode: peerModeOf(process.env), session: opts.runId, ...(runUid !== undefined ? { runUid } : {}) },
       },
       proxyKey,
     );
@@ -1008,9 +1028,7 @@ export async function startCodexAttach(opts: CodexAttachOptions): Promise<CodexA
       ['default = "box"', "include_local = false", "", "[[environments]]", 'id = "box"', `url = ${toml(`ws://127.0.0.1:${bridgePort}`)}`, `auth_bearer_token = ${toml(bridgeToken)}`, "initialize_timeout_sec = 120", ""].join("\n"),
       { mode: 0o600 },
     );
-    await mkdir(opts.dir, { recursive: true, mode: 0o700 });
     const token = randomBytes(32).toString("base64url");
-    if (!opts.paneSlot) stops.push(() => rm(opts.dir, { recursive: true, force: true }));
 
     // app-server on its stdin and stdout, each a pipe of this process's: it inherits nothing of the runner's own stdio,
     // and its environment is the names below alone. In the pane's jail where it holds here (pane-jail.ts paneIsolation,
@@ -1019,14 +1037,9 @@ export async function startCodexAttach(opts: CodexAttachOptions): Promise<CodexA
     const bind = opts.live?.bind ?? "127.0.0.1";
     const tmp = join(opts.dir, "tmp");
     await mkdir(tmp, { recursive: true, mode: 0o700 });
-    const jail = opts.jail ?? PANE_JAIL;
-    const path = opts.path ?? "/usr/bin:/bin";
     const account = await opts.paneSlot?.prepare();
-    const probe = { requireLoopback: await requiresPaneJail(opts.serverFacts), ...(account ? { account } : {}), program: binary, args: ["--version"], cwd: opts.dir, env: { PATH: path }, read: [installOf(binary)] };
-    const files = await paneIsolation(jail, probe);
-    await checkPaneFiles(files, opts.serverFacts);
-    const isolation = await holdNetwork(files, jail, probe);
-    // The network probe can take time. Check again before starting app-server.
+    const isolation = checked ?? await check(account);
+    // The jail's probes and the proxy's start can take time. Check again before starting app-server.
     const requireLoopback = await checkPaneFiles(isolation, opts.serverFacts);
     log?.(`codex-attach: ${paneIsolationLine(isolation)}`);
     const app: ChildProcess = spawnPane({
@@ -1040,6 +1053,8 @@ export async function startCodexAttach(opts: CodexAttachOptions): Promise<CodexA
       write: [home, opts.dir],
       connect: [portOf(proxy.url), bridgePort, ...(opts.mcp ? [portOf(opts.mcp.url)] : [])],
     }, isolation, jail);
+    // The process that calls the proxy: app-server, which the jail starts as its child where it runs one.
+    if (app.pid !== undefined) proxy.admitProcess(inJail(isolation) ? jailedProcessOf(app.pid) : app.pid);
     // The loop may still be mirroring when the child exits. Its bridge must end with it.
     app.once("exit", () => lifetime.abort());
     const spawned = new Promise<never>((_resolve, reject) => app.once("error", reject));
