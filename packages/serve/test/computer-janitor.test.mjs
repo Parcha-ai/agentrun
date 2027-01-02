@@ -1592,3 +1592,61 @@ for (const which of ["run", "agent", "gone"]) test(`a standing computer is accou
   assert.equal(ended.length, 1);
   assert.match(ended[0], which === "gone" ? /seconds=60/ : /seconds=90/);
 });
+
+async function refusingJanitor(t, deadline, others = []) {
+  const box = provider("slow", [{ name: "late", labels: labels("run-mine", 1), deadline }]);
+  const { release, list } = box.made;
+  box.made.release = async () => ({ ok: false, error: { code: "refused", message: "busy" } });
+  const lines = [];
+  let now = NOW;
+  t.mock.timers.enable({ apis: ["setInterval"] });
+  const job = startJanitor({
+    store: store(), computers: computers([box, ...others], { SLOW_KEY: "one", FAST_KEY: "two" }),
+    env: {}, log: line => lines.push(line), everyMs: 1, now: () => now,
+  });
+  t.after(job.close);
+  await job.first;
+  return {
+    box, release, list, lines,
+    overdue: () => lines.filter(line => line.includes("event=computers_overdue")).map(line => line.replace(/^at=\S+ /, "")),
+    async tick() {
+      now += 600_000;
+      t.mock.timers.tick(1);
+      await new Promise(setImmediate);
+    },
+  };
+}
+
+const overdueLine = seconds => `event=computers_overdue provider=slow computers=${seconds === null ? 0 : 1} oldest_seconds=${seconds ?? 0}`;
+
+test("each sweep reports the oldest refused delete, the failure once and recovery once", async t => {
+  const job = await refusingJanitor(t, PAST);
+  await job.tick();
+  await job.tick();
+  assert.deepEqual(job.overdue(), [60, 660, 1260].map(overdueLine));
+  assert.equal(job.lines.filter(line => line.includes("could not sweep slow's computers") && line.includes("busy")).length, 1);
+  job.box.made.release = job.release;
+  await job.tick();
+  await job.tick();
+  assert.deepEqual(job.overdue(), [60, 660, 1260, null].map(overdueLine));
+});
+
+test("only the provider with a refused delete reports overdue computers", async t => {
+  const fast = provider("fast", [{ name: "late", labels: labels("run-mine", 1), deadline: PAST }]);
+  const job = await refusingJanitor(t, PAST, [fast]);
+  assert.deepEqual(fast.released, [["late", "delete"]]);
+  assert.deepEqual(job.overdue(), [overdueLine(60)]);
+});
+
+test("an unreadable deadline ages from the first refusal across a failed list until the computer disappears", async t => {
+  const job = await refusingJanitor(t, new Date(NaN));
+  job.box.made.list = async () => ({ ok: false, error: { code: "unreachable", message: "offline" } });
+  await job.tick();
+  assert.deepEqual(job.overdue(), [overdueLine(0)]);
+  job.box.made.list = job.list;
+  await job.tick();
+  job.box.computers.length = 0;
+  await job.tick();
+  await job.tick();
+  assert.deepEqual(job.overdue(), [0, 1200, null].map(overdueLine));
+});
