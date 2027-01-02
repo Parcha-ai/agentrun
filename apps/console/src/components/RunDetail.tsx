@@ -222,7 +222,7 @@ export function RunDetail({ run, agentName, inFlight = [], decisionAt, messages,
   // A pane takes its messages in its CLI, never here (the server answers 409 not_continuable): no composer for it.
   const pane = paneCli(run.pane);
   const turnFollowUp = atTurnFigure(budget) && messages.follow_up ? "follow_up" as const : null;
-  const offered = sdk || cli || native || run.pane ? { ...state, canMessage: false, messageMode: null } : budget ? { ...state, canMessage: turnFollowUp !== null, messageMode: turnFollowUp } : ask ? { ...state, canMessage: askMode !== null, messageMode: askMode } : state;
+  const offered = sdk || cli || native || run.pane || run.imported_from ? { ...state, canMessage: false, messageMode: null } : budget ? { ...state, canMessage: turnFollowUp !== null, messageMode: turnFollowUp } : ask ? { ...state, canMessage: askMode !== null, messageMode: askMode } : state;
   // Archived, or resting on its caller's keys alone, it takes no message from here: a sentence stands where its box would.
   const noBox = !offered.canMessage ? null : run.archived_at ? archiveWords(run, "write") : keyOnlyWords(run);
   const view = noBox ? { ...offered, canMessage: false, messageMode: null } : offered;
@@ -487,6 +487,7 @@ export function RunDetail({ run, agentName, inFlight = [], decisionAt, messages,
             onTake={onTakeOver ? take : undefined} onHand={onHandBack ? () => hand() : undefined} recordings={run.recordings} fileUrl={fileUrl} rows={rows} working={view.live} onOpenCall={openInTrace} seek={seek} />}
         </div>
       </div>}
+      {run.imported_from && <p className="border-t px-5 py-4 text-small text-muted-foreground md:px-8">This run was imported from {run.imported_from.source}: it is history, not run here, so it takes no message. Start a new run of the agent.</p>}
       {native && <p className="border-t px-5 py-4 text-small text-muted-foreground md:px-8">Native sessions cannot receive steering or follow-up messages. <a href={`#/playground?agent=${encodeURIComponent(run.agent_id)}`} className="underline underline-offset-2">Start a new native run</a> for another task.</p>}
       {cli && <p className="border-t px-5 py-4 text-small text-muted-foreground md:px-8">{cliRunLabel(cli.runtime)} runs in your CLI. Continue, interrupt or retry the task in that original session. AgentRun records completed prompt windows and checked learning.</p>}
       {run.pane && !pane && !view.final && <p className="border-t px-5 py-4 text-small text-muted-foreground md:px-8">This pane kind is no longer supported. Stop this run and use a regular run instead.</p>}
