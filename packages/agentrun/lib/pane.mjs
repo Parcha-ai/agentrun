@@ -259,9 +259,18 @@ export function keepLastRun(env, name, target, runId) {
   }
 }
 
+// The computer takes precedence over the launch place. Older servers may report neither.
+function takesPiTerminal(run) {
+  if (run?.computer) return run.computer.kind === "sandbox";
+  if (run?.place?.mode === "runner") return false;
+  if (run?.place?.mode === "sandbox") return true;
+  return undefined;
+}
+
 /** The run a terminal command opens (`values.run`), and what is done with it before its session: `--continue` names the
  *  run last open in this folder, --task is sent as its next message (sendNext; a blank one is none, and taken out of
  *  `values`), and any start-only flag given beside it (cap via sayCapKept, others via `kept` and sayFlagsKept) is said.
+ *  For pi, read the run before sending anything and return early with noTerminal if it cannot attach.
  *  Returns those lines joined (`capLine`, to print again once the TUI is gone) and `sent` (sendNext); neither for a new run. */
 export async function joinRun({ cli, target, io, env, name, values, cap, kept }) {
   const say = `agentrun ${name}`;
@@ -278,9 +287,17 @@ export async function joinRun({ cli, target, io, env, name, values, cap, kept })
   }
   if (values.run === undefined) return {};
   if (!values.task?.trim()) delete values.task;
+  const readPiRun = async () => (await call(cli, target, QUIET, "GET", `/runs/${encodeURIComponent(values.run)}`, undefined, { signal: AbortSignal.timeout(WATCH_MS) }).catch(() => undefined))?.answer;
+  let initial = name === "pi" ? await readPiRun() : undefined;
+  if (takesPiTerminal(initial) === false) {
+    const other = await otherTool({ cli, target, io: QUIET, runId: values.run, run: initial, name, flags: targetFlags(values) });
+    return { noTerminal: true, other: initial.pane === undefined || initial.pane === "codex" ? other : undefined };
+  }
   const sent = values.task === undefined ? undefined : await sendNext({ cli, target, io, name, what: "--task", runId: values.run, flags: targetFlags(values), content: values.task });
   const lines = [await sayCapKept({ cli, target, io, say, runId: values.run, cap }), ...sayFlagsKept({ io, say, kept })].filter(Boolean);
-  return { sent, capLine: lines.length ? lines.join("\n") : undefined };
+  // A task can change the question pi opens on.
+  if (name === "pi" && values.task !== undefined) initial = await readPiRun();
+  return { initial, sent, capLine: lines.length ? lines.join("\n") : undefined };
 }
 /** What is said of a run that waits at its cap (its read's pending kind budget), with the raise its server suggests and what
  *  to do `then`; else undefined. */
@@ -1345,9 +1362,9 @@ const TERMINALS = {
  *  own revision, and pi's only on a sandbox (the one computer its terminal opens on). Null (the plain line, and no message
  *  goes to it: sendNext) for a run no command opens. Undefined (the plain line) for a run or an agent that token may not
  *  read, and for any other cause. */
-async function otherTool({ cli, target, io, runId, name, flags, signal }) {
+async function otherTool({ cli, target, io, runId, run, name, flags, signal }) {
   const read = async (path) => (await call(cli, target, io, "GET", path, undefined, { signal: AbortSignal.any([AbortSignal.timeout(READ_MS), ...(signal ? [signal] : [])]) }).catch(() => undefined))?.answer;
-  const run = await read(`/runs/${encodeURIComponent(runId)}`);
+  run ??= await read(`/runs/${encodeURIComponent(runId)}`);
   let harness = run?.pane;
   if (harness !== undefined && harness !== "codex") return "This pane kind is no longer supported. Start a regular run instead.";
   if (harness === undefined) {
@@ -1355,7 +1372,10 @@ async function otherTool({ cli, target, io, runId, name, flags, signal }) {
     const agent = await read(`/agents/${encodeURIComponent(run.agent_id)}`);
     if (agent?.revision !== run.revision || agent.definition === null || typeof agent.definition !== "object") return undefined;
     harness = harnessOf(agent);
-    if (harness === "pi" && run.computer?.kind !== "sandbox") return run.computer ? null : undefined;
+    if (harness === "pi") {
+      const sandbox = takesPiTerminal(run);
+      if (sandbox !== true) return sandbox === false ? null : undefined;
+    }
   }
   const runs = Object.hasOwn(TERMINALS, harness) ? TERMINALS[harness] : undefined;
   if (!runs) return null;
