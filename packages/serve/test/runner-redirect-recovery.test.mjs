@@ -149,7 +149,7 @@ for (const loss of ["after", undefined]) {
     const bill = loss ? 2.2 : 1.3;
     assert.deepEqual([cost.usd, cost.so_far_usd, cost.unpriced], [null, 1.3, 1]);
     assert.deepEqual([cost.tools_usd, cost.billable_usd, cost.learning_spend.bill_usd], [bill, bill, bill]);
-    assert.equal(line("independent").usd, 0.4, "usage keeps the runner report");
+    assert.equal(line("independent").usd, 0.9, "usage keeps the acknowledged booking, as the bill does");
   });
 
   test(`a unit-bound job without a price reconciles a redirect (${state})`, async t => {
@@ -318,15 +318,24 @@ test("a loss before the child write leaves no destination charge to bill", async
   assert.equal(view.line("other").usd, null);
 });
 
-test("an amount disagreement on the same receipt keeps the journal booking on the run read", async t => {
-  const f = await fixture(t);
-  await f.deliver(0.9, undefined, source);
-  assert.equal((await f.read()).pendingRedirects, undefined);
-  await f.finish({ independent: 0.9 });
-  const { cost, usage, line } = await f.view();
-  assert.equal(line("other").usd, 0.9);
-  assert.deepEqual([cost.usd, cost.tools_usd, cost.billable_usd, usage.total.usd], [1.8, 1.8, 1.8, 1.3]);
-});
+for (const acknowledged of [0.9, 0.4]) {
+  const disagreement = acknowledged !== 0.4;
+  test(`${disagreement ? "an amount disagreement" : "an agreed amount"} on the same receipt keeps the journal booking on the run read and /usage`, async t => {
+    const f = await fixture(t);
+    await f.deliver(acknowledged, undefined, source);
+    const row = await f.read();
+    assert.equal(row.pendingRedirects, undefined);
+    const own = receiptDigest(source);
+    // The ledger still records the runner's amount beside the acknowledged one.
+    assert.deepEqual((row.mismatches ?? []).filter(m => m.intended === own), disagreement ? [{ intended: own, observed: own, usd: 0.4 }] : []);
+    await f.finish({ independent: 0.9 });
+    const { cost, usage, line } = await f.view();
+    assert.equal(line("other").usd, 0.9);
+    const total = disagreement ? 1.8 : 1.3;
+    assert.deepEqual([cost.usd, cost.tools_usd, cost.billable_usd, usage.total.usd], [total, total, total, total]);
+    assert.equal(usage.total.usd, cost.usd, "/usage and the run read agree");
+  });
+}
 
 test("delivering the source on reclaim cannot confirm an earlier charge on another receipt", async t => {
   const f = await fixture(t);
