@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { choicesOf, failureGroups, hasOwnRun, mergeNeeded, mergeNeeds, type Needs, type NeedsPage, needsPerson, pollSettled, readNeeded, rerunBody } from "./needs";
+import { ago, choicesOf, failureGroups, hasOwnRun, mergeNeeded, mergeNeeds, type Needs, type NeedsPage, needsPerson, pollSettled, readNeeded, rerunBody } from "./needs";
 import type { Run } from "./v2";
 
 const run = (id: string, over: Partial<Run> = {}): Run => ({ sha: null, updated_at: "2026-11-04T00:00:00Z", poll_after_ms: 0, place: { mode: "runner" }, learning_work: { state: "none", runs: [], ended_at: null, deadline_at: null },
@@ -237,5 +237,14 @@ describe("pollSettled", () => {
     await vi.advanceTimersByTimeAsync(10_001);
     expect(calls).toBe(2);
     stop();
+  });
+});
+
+describe("ago", () => {
+  const now = Date.parse("2026-11-04T12:00:00Z");
+  const at = (hours: number) => new Date(now - hours * 3_600_000).toISOString();
+  it("reads 1 day for 24 hours and 2 days for 48 hours", () => {
+    expect(ago(at(24), now)).toBe("1 day");
+    expect(ago(at(48), now)).toBe("2 days");
   });
 });
