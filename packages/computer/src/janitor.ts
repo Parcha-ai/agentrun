@@ -9,6 +9,10 @@ export interface SweepOptions {
 	labels?: Record<string, string>;
 	/** The time to compare deadlines with; default now. */
 	now?: Date;
+	/** A run the caller knows is over, even if its computer's deadline is ahead. */
+	runEnded?: (info: ComputerInfo) => boolean;
+	/** First refused delete by name, in milliseconds since epoch. Reuse for the same listing scope only. */
+	firstRefused?: Map<string, number>;
 	/**
 	 * Whether an owner is gone, by the owner the computer carries (its agent, and its server when it names one): the
 	 * caller's answer (serve's: its own agent that no longer exists; another server's owner is never gone to it). An
@@ -27,6 +31,8 @@ export interface SweepOptions {
 }
 
 export interface Swept {
+	/** Refused deletes and the earliest due time in milliseconds since epoch. Absent on a clean sweep. */
+	overdue?: { computers: number; oldest: number };
 	/** The names of the computers deleted. */
 	deleted: string[];
 	/** How many of the listed computers the sweep left. */
@@ -82,7 +88,7 @@ async function ownerEnds(info: ComputerInfo, owner: ComputerOwner, at: number, o
  * ends them. A caller that opts into recoverTerminal instead sweeps only run computers it confirms are terminal,
  * regardless of deadline, and does not sweep leftovers.
  */
-export async function sweep(provider: ComputerProvider, { labels = {}, now, ownerGone, mine, recoverTerminal, signal }: SweepOptions = {}): Promise<Result<Swept>> {
+export async function sweep(provider: ComputerProvider, { labels = {}, now, runEnded, firstRefused, ownerGone, mine, recoverTerminal, signal }: SweepOptions = {}): Promise<Result<Swept, ComputerError & Pick<Swept, "overdue">>> {
 	const { lifetime, maxLifetimeMs, persistence } = provider.capabilities();
 	const recover = lifetime === "vendor" ? recoverTerminal : undefined;
 	if (lifetime !== "janitor" && persistence === undefined && recover === undefined) {
@@ -97,6 +103,8 @@ export async function sweep(provider: ComputerProvider, { labels = {}, now, owne
 	if (!listed.ok) return listed;
 	const deleted: string[] = [];
 	const failed: string[] = [];
+	const refused = new Map<string, number>();
+	let oldest = Number.POSITIVE_INFINITY;
 	let firstError: ComputerError | undefined;
 	let kept = 0;
 	for (const info of listed.value) {
@@ -106,7 +114,7 @@ export async function sweep(provider: ComputerProvider, { labels = {}, now, owne
 		// A run's goes by its deadline, and under lifetime "vendor" its vendor ends it.
 		const ends = recover ? !tenure.agent && (await recover(info)) === true
 			: tenure.agent ? tenure.owner !== undefined && (await ownerEnds(info, tenure.owner, at, ownerGone))
-			: lifetime === "janitor" && !alive(deadline, at, cap);
+			: lifetime === "janitor" && (runEnded?.(info) || !alive(deadline, at, cap));
 		if (!ends) {
 			kept++;
 			continue;
@@ -117,6 +125,10 @@ export async function sweep(provider: ComputerProvider, { labels = {}, now, owne
 		else {
 			firstError ??= released.error;
 			failed.push(`${ref.name}: ${released.error.message}`);
+			const since = firstRefused?.get(ref.name) ?? at;
+			refused.set(ref.name, since);
+			const time = deadline instanceof Date ? deadline.getTime() : Number.NaN;
+			oldest = Math.min(oldest, time <= at ? time : since);
 		}
 	}
 	// Then what the computers left behind (a provider's own parts whose computer is gone), after the computers, since a
@@ -132,9 +144,16 @@ export async function sweep(provider: ComputerProvider, { labels = {}, now, owne
 			leftBehind = left.error.message;
 		}
 	}
+	// A failed listing or a cut sweep tells us nothing about missing computers.
+	if (firstRefused && !signal?.aborted) {
+		firstRefused.clear();
+		for (const [name, since] of refused) firstRefused.set(name, since);
+	}
 	if (firstError) {
 		const words = [...(failed.length > 0 ? [`could not delete ${failed.join("; ")}`] : []), ...(leftBehind === undefined ? [] : [`could not remove what its computers left behind: ${leftBehind}`])];
-		return failAs(firstError, `the sweep deleted ${deleted.join(", ") || "none"} but ${words.join(", and ")}`);
+		const result = failAs(firstError, `the sweep deleted ${deleted.join(", ") || "none"} but ${words.join(", and ")}`);
+		if (result.ok || !refused.size) return result;
+		return { ok: false, error: { ...result.error, overdue: { computers: refused.size, oldest } } };
 	}
 	return ok({ deleted, kept, ...(leftovers === undefined ? {} : { leftovers }) });
 }

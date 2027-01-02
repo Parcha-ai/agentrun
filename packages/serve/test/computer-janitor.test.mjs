@@ -1592,3 +1592,173 @@ for (const which of ["run", "agent", "gone"]) test(`a standing computer is accou
   assert.equal(ended.length, 1);
   assert.match(ended[0], which === "gone" ? /seconds=60/ : /seconds=90/);
 });
+
+async function refusingJanitor(t, deadline, others = []) {
+  const box = provider("slow", [{ name: "late", labels: labels("run-mine", 1), deadline }]);
+  const { release, list } = box.made;
+  box.made.release = async () => ({ ok: false, error: { code: "refused", message: "busy" } });
+  const lines = [];
+  let now = NOW;
+  t.mock.timers.enable({ apis: ["setInterval"] });
+  const job = startJanitor({
+    store: store(), computers: computers([box, ...others], { SLOW_KEY: "one", FAST_KEY: "two" }),
+    env: {}, log: line => lines.push(line), everyMs: 1, now: () => now,
+  });
+  t.after(job.close);
+  await job.first;
+  return {
+    box, release, list, lines,
+    overdue: () => lines.filter(line => line.includes("event=computers_overdue")).map(line => line.replace(/^at=\S+ /, "")),
+    async tick() {
+      now += 600_000;
+      t.mock.timers.tick(1);
+      await new Promise(setImmediate);
+    },
+  };
+}
+
+const overdueLine = seconds => `event=computers_overdue provider=slow computers=${seconds === null ? 0 : 1} oldest_seconds=${seconds ?? 0}`;
+
+test("each sweep reports the oldest refused delete, the failure once and recovery once", async t => {
+  const job = await refusingJanitor(t, PAST);
+  await job.tick();
+  await job.tick();
+  assert.deepEqual(job.overdue(), [60, 660, 1260].map(overdueLine));
+  assert.equal(job.lines.filter(line => line.includes("could not sweep slow's computers") && line.includes("busy")).length, 1);
+  job.box.made.release = job.release;
+  await job.tick();
+  await job.tick();
+  assert.deepEqual(job.overdue(), [60, 660, 1260, null].map(overdueLine));
+});
+
+test("only the provider with a refused delete reports overdue computers", async t => {
+  const fast = provider("fast", [{ name: "late", labels: labels("run-mine", 1), deadline: PAST }]);
+  const job = await refusingJanitor(t, PAST, [fast]);
+  assert.deepEqual(fast.released, [["late", "delete"]]);
+  assert.deepEqual(job.overdue(), [overdueLine(60)]);
+});
+
+test("an unreadable deadline ages from the first refusal across a failed list until the computer disappears", async t => {
+  const job = await refusingJanitor(t, new Date(NaN));
+  job.box.made.list = async () => ({ ok: false, error: { code: "unreachable", message: "offline" } });
+  await job.tick();
+  assert.deepEqual(job.overdue(), [overdueLine(0)]);
+  job.box.made.list = job.list;
+  await job.tick();
+  job.box.computers.length = 0;
+  await job.tick();
+  await job.tick();
+  assert.deepEqual(job.overdue(), [0, 1200, null].map(overdueLine));
+});
+
+test("scoped recovery keeps a refused session's age across skipped runs and the one-delete limit", async t => {
+  const rows = ["first", "stuck", "next", "last"].map((id, i) => ({ ...RUNS["run-mine"], id, startedAt: START - i }));
+  const db = store(Object.fromEntries(rows.map(row => [row.id, row])));
+  db.runs.list = async ({ state, before, limit }) =>
+    rows.filter(row => row.state === state && (!before || row.startedAt < before.startedAt)).slice(0, limit);
+  const session = row => ({ name: row.id, labels: labels(row.id, 1, SERVER, row.startedAt) });
+  const account = provider("kernel", [session(rows[1])], { lifetime: "vendor", listing: "scoped" });
+  const visits = [], attempts = [], lines = [];
+  account.made.listForRecovery = async id => {
+    visits.push(id);
+    return account.made.list();
+  };
+  const release = account.made.release;
+  account.made.release = async (ref, how) => {
+    attempts.push(ref.name);
+    if (ref.name === "first") return release(ref, how);
+    return { ok: false, error: { code: "refused", message: "busy" } };
+  };
+  let now = NOW;
+  t.mock.timers.enable({ apis: ["setInterval"] });
+  const job = startJanitor({
+    store: db, computers: computers([account], { KERNEL_KEY: "one" }), env: {},
+    now: () => now, everyMs: 1, log: line => lines.push(line),
+  });
+  t.after(job.close);
+  await job.first;
+  const tick = async () => {
+    now += 600_000;
+    t.mock.timers.tick(1);
+    await new Promise(setImmediate);
+  };
+  const overdue = () => lines.filter(line => line.includes("event=computers_overdue")).map(line => line.replace(/^at=\S+ /, ""));
+  const count = seconds => `event=computers_overdue provider=kernel computers=1 oldest_seconds=${seconds}`;
+  await tick();
+  await tick();
+  assert.deepEqual(visits, ["first", "stuck", "next", "last", "first", "stuck"]);
+  assert.deepEqual(attempts, ["stuck", "stuck"]);
+  assert.deepEqual(overdue(), [0, 600, 1200].map(count));
+
+  account.computers.unshift(session(rows[0]));
+  await tick();
+  await tick();
+  assert.deepEqual(attempts, ["stuck", "stuck", "first"]);
+  assert.deepEqual(overdue(), [0, 600, 1200, 1800, 2400].map(count));
+  account.computers.length = 0;
+  await tick();
+  await tick();
+  assert.deepEqual(overdue().slice(5), [count(3000), "event=computers_overdue provider=kernel computers=0 oldest_seconds=0"]);
+});
+
+function refusedSession() {
+  const run = RUNS["run-mine"];
+  const rows = { [run.id]: run };
+  const db = store(rows);
+  db.runs.list = async ({ state }) => Object.values(rows).filter(row => row.state === state);
+  const short = provider("browserbase", [{ name: "session", labels: labels(run.id, 1) }], { lifetime: "vendor", listing: "scoped" });
+  short.made.recoveryLookbackMs = 15 * 60_000;
+  // The shared scan still covers the run after it leaves Browserbase's recovery window.
+  const long = provider("kernel", [], { lifetime: "vendor", listing: "scoped" });
+  long.made.listForRecovery = long.made.list;
+  const visits = [], lines = [];
+  short.made.listForRecovery = async id => {
+    visits.push(id);
+    return short.made.list();
+  };
+  short.made.release = async () => ({ ok: false, error: { code: "refused", message: "busy" } });
+  const configured = computers([short, long], { BROWSERBASE_KEY: "one", KERNEL_KEY: "two" });
+  const history = new Map();
+  const cursor = { state: 0, before: {} };
+  return {
+    db, rows, visits, lines,
+    async pass(at) {
+      const results = await sweepServerComputers({
+        store: db, computers: configured, now: () => at,
+        log: line => { if (line.includes("event=computers_overdue")) lines.push(line.replace(/^at=\S+ /, "")); },
+      }, undefined, cursor, undefined, history);
+      return results.find(result => result.provider === "browserbase").swept;
+    },
+  };
+}
+
+for (const [reason, deleted] of [["passes the provider's lookback", false], ["is deleted", true]]) {
+  test(`scoped recovery reports zero once when a refused session's run ${reason}`, async () => {
+    const { pass, rows, visits, lines } = refusedSession();
+    assert.equal((await pass(NOW)).error.code, "refused");
+    if (deleted) delete rows["run-mine"];
+    const later = NOW + (deleted ? 60_000 : 600_000);
+    await pass(later);
+    await pass(later + 60_000);
+    assert.deepEqual(visits, ["run-mine"]);
+    assert.deepEqual(lines, [
+      "event=computers_overdue provider=browserbase computers=1 oldest_seconds=0",
+      "event=computers_overdue provider=browserbase computers=0 oldest_seconds=0",
+    ]);
+  });
+}
+
+test("a failed store read keeps the refused session's age and the scoped sweep's answer", async () => {
+  const { pass, db, visits, lines } = refusedSession();
+  assert.equal((await pass(NOW)).error.code, "refused");
+  const { get, list } = db.runs;
+  db.runs.list = async () => [];
+  let reads = 0;
+  db.runs.get = async () => { reads++; throw new Error("store unavailable"); };
+  assert.deepEqual(await pass(NOW + 60_000), { ok: true, value: { deleted: [], kept: 0 } });
+  assert.equal(reads, 1);
+  assert.deepEqual(visits, ["run-mine"]);
+  Object.assign(db.runs, { get, list });
+  assert.equal((await pass(NOW + 120_000)).error.code, "refused");
+  assert.deepEqual(lines, [0, 60, 120].map(age => `event=computers_overdue provider=browserbase computers=1 oldest_seconds=${age}`));
+});
