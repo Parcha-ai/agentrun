@@ -70,6 +70,13 @@ async function open(v2: ReturnType<typeof createClient>) {
 }
 
 describe("WebhookPage", () => {
+  it("sets the two notice names of its intro in mono, and prints no backquote", async () => {
+    const { v2 } = server({ webhook: SET, attempts: [] });
+    const page = await open(v2);
+    expect(page.host.textContent).not.toContain("`");
+    expect([...page.host.querySelectorAll("p .font-mono")].map((e) => e.textContent)).toEqual(expect.arrayContaining(["run.needs_input", "run.ended"]));
+  });
+
   it("reads and tests a webhook the server was started with, says where it is changed, and offers no save, rotation or removal", async () => {
     const fromEnv: Webhook = { ...SET, signing: "env", secret: { name: "webhook:outbound", set: true, source: "env", changed_at: null } };
     const { v2, calls } = server({ webhook: fromEnv, attempts: [] });
