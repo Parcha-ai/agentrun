@@ -1959,7 +1959,18 @@
    "forwarded": {
     "type": "object",
     "properties": {
-     "p": {}
+     "p": {
+      "type": [
+       "string",
+       "number",
+       "boolean",
+       "object",
+       "array",
+       "null"
+      ],
+      "items": {},
+      "properties": {}
+     }
     }
    },
    "codex": "CHANGED",

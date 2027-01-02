@@ -7,11 +7,11 @@
 //    the DSL checks a submit against the original schema; only the model's copy is described. Since 0.180.0 a code-mode
 //    model also reads `minimum` and `maximum`, and no other bound, as a comment in the tool's declaration; a classic
 //    model still reads neither, so both stay described.
-//  - `propertyNames`, `contains` (with `minContains` and `maxContains`) and `dependentRequired` are stripped too, whole,
-//    and the node keeps its type (test/fixtures/schema-column.json, the codex-probe rows): they are DESCRIBED, their value
-//    written out, and a call to a tool whose schema holds one that says anything is checked against the original schema
-//    by the adapter before it runs (needsArgumentCheck), so a call that breaks what the model was not shown is refused,
-//    unrun. A schema that check cannot compile is refused with the shapes above.
+//  - `propertyNames`, `contains` (with `minContains` and `maxContains`), `dependentRequired` and `not` are stripped too,
+//    whole, and the node keeps its type (test/fixtures/schema-column.json): they are DESCRIBED, their value written out,
+//    and a call to a tool whose schema holds one that says anything is checked against the original schema by the adapter
+//    before it runs (needsArgumentCheck), so a call that breaks what the model was not shown is refused, unrun. A schema
+//    that check cannot compile is refused with the shapes above.
 //  - Two shapes Codex changes are OFFERED to it in a form of the same meaning that it carries (codexOffered): an array
 //    with no `items` (Codex makes it an array of strings) is given `items: {}`, and a position with no `type` (Codex
 //    forwards it `{}`, its description lost, or types it from its keywords: `maximum` a number, `format` a string,
@@ -51,18 +51,20 @@ const DESCRIBED: Readonly<Record<string, (value: unknown, node: Record<string, u
     const rules = isObject(v) ? Object.entries(v).filter((rule): rule is [string, string[]] => Array.isArray(rule[1]) && rule[1].length > 0) : [];
     return rules.length ? rules.map(([name, needs]) => `when ${name} is given, ${needs.join(" and ")} ${needs.length > 1 ? "are" : "is"} required too`).join("; ") : undefined;
   },
+  // `not: false` accepts every value and says nothing.
+  not: (v) => (v === false ? undefined : `must not match ${JSON.stringify(v)}`),
 });
 /** The keywords above whose value is a schema or a rule Codex drops whole: a call to a tool with one that says
  *  anything is checked by the adapter (needsArgumentCheck). */
-const DROPPED_WHOLE: readonly string[] = Object.freeze(["propertyNames", "contains", "minContains", "maxContains", "dependentRequired"]);
+const DROPPED_WHOLE: readonly string[] = Object.freeze(["propertyNames", "contains", "minContains", "maxContains", "dependentRequired", "not"]);
 /** Of those, the ones that carry a rule (minContains and maxContains are said with contains). */
-const DROPPED_RULES: readonly string[] = Object.freeze(["propertyNames", "contains", "dependentRequired"]);
+const DROPPED_RULES: readonly string[] = Object.freeze(["propertyNames", "contains", "dependentRequired", "not"]);
 /** Keywords Codex strips that mean nothing to a model: a comment for people, the dialect marker `$schema` (Codex drops it
  *  whatever it names, and the shared check has already refused one that names no dialect the harnesses take), and the
  *  DSL's own `criteria`, which the DSL removes from the model's copy itself. Dropped without a word. */
 const NOISE: readonly string[] = Object.freeze(["$comment", "$schema", "criteria"]);
 /** The order the words of one position are written in. */
-const ORDER = ["pattern", "format", "exclusiveMinimum", "exclusiveMaximum", "minimum", "maximum", "multipleOf", "minLength", "maxLength", "maxItems", "minProperties", "maxProperties", "propertyNames", "dependentRequired", "contains", "uniqueItems", "nullable", "readOnly", "writeOnly", "deprecated", "default", "examples", "title"];
+const ORDER = ["pattern", "format", "exclusiveMinimum", "exclusiveMaximum", "minimum", "maximum", "multipleOf", "minLength", "maxLength", "maxItems", "minProperties", "maxProperties", "propertyNames", "dependentRequired", "contains", "not", "uniqueItems", "nullable", "readOnly", "writeOnly", "deprecated", "default", "examples", "title"];
 export const CODEX_DESCRIBED_KEYWORDS: readonly string[] = Object.freeze(Object.keys(DESCRIBED));
 
 /** The heading the described constraints go under, in the tool's description. */
@@ -83,7 +85,7 @@ const containsWords = (schema: unknown, min: unknown, max: unknown): string | un
 };
 
 /** The keywords whose value is a map of schemas, a schema, or a list of schemas: where a schema position is. Not
- *  `contains` or `propertyNames`: Codex drops their schema whole, and it is described whole at its parent. */
+ *  `contains`, `propertyNames` or `not`: Codex drops their schema whole, and it is described whole at its parent. */
 const SCHEMA_MAPS = ["properties", "$defs", "definitions", "dependentSchemas"] as const;
 const SCHEMA_LISTS = ["anyOf", "oneOf", "allOf"] as const;
 const SCHEMA_ONES = ["items", "additionalProperties", "unevaluatedItems", "unevaluatedProperties"] as const;
@@ -113,8 +115,8 @@ function childrenOf({ pointer, path, node, inAllOf }: Position, wire: boolean): 
     else if (Array.isArray(sub)) sub.forEach((s, i) => add(s, `${pointer}/${key}/${i}`, `${path}[${i}]`));
   }
   // Pi shares the Responses policy but can forward schemas the Codex CLI strips whole.
-  if (wire) for (const key of ["contains", "propertyNames", "additionalItems"]) add(node[key], `${pointer}/${key}`, `${path}.${key}`);
-  for (const key of ["not", "if", "then", "else"]) add(node[key], `${pointer}/${key}`, `${path}${path ? "." : ""}(${key})`);
+  if (wire) for (const key of ["contains", "propertyNames", "additionalItems", "not"]) add(node[key], `${pointer}/${key}`, `${path}.${key}`);
+  for (const key of ["if", "then", "else"]) add(node[key], `${pointer}/${key}`, `${path}${path ? "." : ""}(${key})`);
   if (Array.isArray(node.prefixItems)) node.prefixItems.forEach((s, i) => add(s, `${pointer}/prefixItems/${i}`, `${path}[${i}]`));
   if (isObject(node.patternProperties)) for (const [name, sub] of Object.entries(node.patternProperties)) add(sub, `${pointer}/patternProperties/${esc(name)}`, `${path}.(${name})`);
   return out;
@@ -161,7 +163,6 @@ export function codexSchemaProblems(tool: string, schema: unknown): string[] {
     if (node.patternProperties !== undefined) refuse(`${pointer}/patternProperties`, "patternProperties");
     const conditional = ["if", "then", "else"].find((key) => node[key] !== undefined);
     if (conditional) refuse(`${pointer}/${conditional}`, "if/then/else");
-    if (node.not !== undefined) refuse(`${pointer}/not`, "not");
     if ((Array.isArray(node.enum) && node.enum.some((v) => !SCALAR(v))) || (node.const !== undefined && !SCALAR(node.const))) refuse(`${pointer}/${node.const !== undefined && !SCALAR(node.const) ? "const" : "enum"}`, "enum with a non-scalar value");
     // With no `type`, Codex types an enum or a const `string`: a number, a boolean or a null in it would be mistyped.
     const values = Array.isArray(node.enum) ? node.enum : node.const !== undefined ? [node.const] : [];
