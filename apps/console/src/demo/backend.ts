@@ -66,7 +66,6 @@ type DemoMissionEntry = {
   project_id: string | null;
   lead_agent_id: string;
   created_at: string;
-  workers: number;
 };
 
 const DEMO_PROJECT_SLUG = /^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$/;
@@ -108,7 +107,6 @@ function seedDemoMissions(world: World): Map<string, DemoMissionEntry> {
       project_id: "q3-launch",
       lead_agent_id: sampleRun.agent_id,
       created_at: sampleRun.created_at,
-      workers: 2,
     });
   }
   return map;
@@ -131,10 +129,10 @@ export function createDemoFetch({
     if (m.project_id) runProjects.set(m.run_id, m.project_id);
   }
   const suggestions = createSuggestions({ opened: world.opened, clock: world.clock, makeAgent: (definition) => world.createAgent(definition), holdScan: world.holdScan, readRun: (id) => world.run(id) });
+  // A mission's run leads a team. No worker starts in the demo, so the mission's card and the run's own page both say none.
+  const team = { workers: 0 };
   const missionSummaryOf = (entry: DemoMissionEntry, run: Run): MissionSummary => {
     const project = entry.project_id ? projects.get(entry.project_id)?.record : undefined;
-    const ended = run.ended_at !== null;
-    const team = { workers: ended ? 0 : entry.workers };
     return {
       id: entry.id,
       run_id: entry.run_id,
@@ -171,7 +169,7 @@ export function createDemoFetch({
   const missionDetailOf = (entry: DemoMissionEntry, run: Run): MissionDetail => {
     const summary = missionSummaryOf(entry, run);
     const project = entry.project_id ? projects.get(entry.project_id)?.record ?? null : null;
-    return { ...summary, run, workers: [], project };
+    return { ...summary, run: { ...run, team }, workers: [], project };
   };
   const handle = async (method: string, path: string, q: URLSearchParams, body: Record<string, unknown>, init: RequestInit | undefined, input: RequestInfo | URL): Promise<Response> => {
     if (path.startsWith("/auth/")) return real(input, init);
@@ -306,7 +304,7 @@ export function createDemoFetch({
       const run = world.run(id);
       if (!run) return notFound(`run ${id}`);
       if (!sub) {
-        if (get) return json(run);
+        if (get) return json(missions.has(id) ? { ...run, team } : run);
         if (method === "PATCH" && typeof body.max_cost_usd === "number") return json(world.raiseCap(id, body.max_cost_usd));
         return refused();
       }
@@ -444,7 +442,6 @@ export function createDemoFetch({
             project_id: projectId,
             lead_agent_id: leadAgentId,
             created_at: run.created_at,
-            workers: 1,
           };
           missions.set(entry.id, entry);
           if (projectId) runProjects.set(run.run_id, projectId);
@@ -529,6 +526,10 @@ export function createDemoFetch({
   };
 }
 
+/** A data URL that a viewer may add to: a download's link ends in `?download=1`, which after the `#` is no part of the file. */
+const addressOf = (dataUrl: string): string => `${dataUrl}#`;
+const textAddress = (text = ""): string => addressOf(`data:text/plain;charset=utf-8,${encodeURIComponent(text)}`);
+
 /** The demo for a console: its `fetch`, and where a run's or project's file is read from by an address (an image's `src`, a
  *  download's link), since no server holds the demo's files: the file itself, as a data URL. */
 export function createDemo({ real }: { real: typeof fetch }): {
@@ -542,13 +543,8 @@ export function createDemo({ real }: { real: typeof fetch }): {
     fetch: createDemoFetch({ real, world, projects }),
     fileUrl: (runId, path) => {
       const image = world.page(path);
-      if (image) return image;
-      const text = world.files(runId)?.[path];
-      return `data:text/plain;charset=utf-8,${encodeURIComponent(text ?? "")}`;
+      return image ? addressOf(image) : textAddress(world.files(runId)?.[path]);
     },
-    projectFileUrl: (projectId, path) => {
-      const text = projects.get(projectId)?.files[path];
-      return `data:text/plain;charset=utf-8,${encodeURIComponent(text ?? "")}`;
-    },
+    projectFileUrl: (projectId, path) => textAddress(projects.get(projectId)?.files[path]),
   };
 }

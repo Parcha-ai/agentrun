@@ -1,7 +1,9 @@
 import { describe, expect, it, vi } from "vitest";
 import { editBody } from "@/lib/agentForm";
 import { ClientError, createClient, follow } from "@/lib/client";
+import { leadsTeam, workersCount } from "@/lib/team";
 import { createDemo, createDemoFetch, DEMO_REFUSAL, demoCapabilities } from "./backend";
+import { fixturePages } from "./dwf/runs";
 import { AGENTS, heroes, history } from "./tale";
 import { demoUpload } from "./mode";
 import { CORRECTION_MS, createWorld } from "./world";
@@ -597,13 +599,29 @@ describe("demo mode's writes", () => {
     expect(createdMission).toMatchObject({ goal: "Audit launch checklist", project_id: "demo-docs" });
     expect((await v2.getMission(createdMission.id)).id).toBe(createdMission.id);
     expect((await v2.listMissions("demo-docs")).missions.map((m) => m.id)).toEqual([createdMission.id]);
+    // Open team reads the mission's run: it leads a team there too, or its page has no Team tab, and with as many workers.
+    for (const mission of [initialMissions.missions[0]!, createdMission]) {
+      const run = await v2.getRun(mission.run_id);
+      expect(leadsTeam(run), mission.title).toBe(true);
+      expect(workersCount(run), mission.title).toBe(mission.team.workers);
+    }
 
     const stopped = await v2.stopMission(createdMission.id, { idempotencyKey: "stop-demo-1" });
     expect(stopped).toMatchObject({ id: createdMission.id, stopped: true });
 
-    // createDemo exposes data URLs for seeded project files so ArtifactViewer downloads work offline.
-    const fullDemo = createDemo({ real: (async () => Response.json({})) as unknown as typeof fetch });
-    expect(decodeURIComponent(fullDemo.projectFileUrl("q3-launch", "brief.md"))).toContain("Q3 launch brief");
     expect(asked).toEqual([]);
+  });
+
+  it("a file's address gives the file's own bytes with the viewer's ?download=1 after it", async () => {
+    const made = createDemo({ real: (async () => Response.json({})) as unknown as typeof fetch });
+    const v2 = createClient({ fetch: made.fetch });
+    const download = async (address: string) => (await fetch(`${address}?download=1`)).text();
+    expect(await download(made.projectFileUrl("q3-launch", "brief.md"))).toBe(await v2.readProjectFile("q3-launch", "brief.md"));
+    const { runs } = await v2.listRuns();
+    const files = (await Promise.all(runs.map(async (run) => (await v2.listFiles(run.run_id)).files.map((file) => ({ run: run.run_id, path: file.path }))))).flat();
+    const text = files.find((file) => file.path.endsWith(".md"))!;
+    expect(await download(made.fileUrl(text.run, text.path))).toBe(await v2.readFile(text.run, text.path));
+    const page = Object.keys(fixturePages)[0]!;
+    expect(await download(made.fileUrl(text.run, page))).toBe(await (await fetch(fixturePages[page]!)).text());
   });
 });
