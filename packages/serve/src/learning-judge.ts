@@ -195,7 +195,7 @@ export type EmailSendAsk = EmailSendQuestion & { readonly event_id: string };
  *  `message_id`, the host's, when it gave one); refused (`category`, the host's name for why, when it gave one in CATEGORY's shape; `message`, its words for
  *  it, on one line; `fix`, an `email_send` host's words for what would send it); or unjudged, in words that say why (no
  *  hook, a status, no answer in time). */
-export type HostVerdict = ({ readonly keep: true; readonly terms?: KeepTerms; /** A phone call's answer, status and body, sealed under the server's seal key (phone-calls.ts). */ readonly sealed_call?: string; readonly items?: readonly ItemVerdict[]; readonly message_id?: string; readonly token?: string; readonly sealed_token?: string; readonly expires_at?: number; readonly login?: SealedLogin } | { readonly refused: true; readonly category?: string; readonly message?: string; readonly fix?: string; readonly result?: ConnectorResultAnswer } | { readonly unjudged: string }) & {
+export type HostVerdict = ({ readonly keep: true; readonly terms?: KeepTerms; /** A phone call's answer, status and body, sealed under the server's seal key (phone-calls.ts). */ readonly sealed_call?: string; readonly items?: readonly ItemVerdict[]; readonly message_id?: string; readonly token?: string; readonly sealed_token?: string; readonly expires_at?: number; readonly login?: SealedLogin } | { readonly refused: true; readonly category?: string; readonly message?: string; readonly fix?: string; readonly result?: ConnectorResultAnswer } | { readonly unjudged: string; readonly status?: number }) & {
   /** A `message_check` verdict's seal, as the server's relay writes it (message-check.ts sealVerdict): a runner takes
    *  the verdict only when it opens under its seal key, for its ask. */
   readonly seal?: string;
@@ -311,7 +311,7 @@ function termsOf(value: unknown): KeepTerms | undefined {
 
 function verdictRead(value: unknown): HostVerdict | undefined {
   if (typeof value !== "object" || value === null) return undefined;
-  const one = value as { keep?: unknown; message_id?: unknown; refused?: unknown; category?: unknown; message?: unknown; fix?: unknown; unjudged?: unknown; items?: unknown; result?: unknown; sealed_token?: unknown; expires_at?: unknown; login?: unknown };
+  const one = value as { keep?: unknown; message_id?: unknown; refused?: unknown; category?: unknown; message?: unknown; fix?: unknown; unjudged?: unknown; status?: unknown; items?: unknown; result?: unknown; sealed_token?: unknown; expires_at?: unknown; login?: unknown };
   if (one.keep === true) {
     const terms = termsOf((one as { terms?: unknown }).terms);
     if (terms) return { keep: true, terms };
@@ -329,7 +329,10 @@ function verdictRead(value: unknown): HostVerdict | undefined {
   }
   if (one.refused === true && one.result && typeof one.result === "object") return refusedResult(one.result);
   if (one.refused === true) return refusedOf(one);
-  if (typeof one.unjudged === "string") return { unjudged: one.unjudged.slice(0, 300) };
+  if (typeof one.unjudged === "string") {
+    const { status } = one;
+    return { unjudged: one.unjudged.slice(0, 300), ...(typeof status === "number" && Number.isInteger(status) && status >= 100 && status <= 599 && { status }) };
+  }
   return undefined;
 }
 
@@ -478,21 +481,23 @@ export async function askHost(hook: LaunchHook, ask: HostAsk, until: number, sto
   const signal = AbortSignal.any([AbortSignal.timeout(left), ...(hook.bound ? [hook.bound(left)] : []), ...(stop ? [stop] : [])]);
   try {
     const res = await undiciFetch(hook.url, { method: "POST", redirect: "manual", signal, headers, body });
+    const resultStatus = ask.kind === "connector_result" ? { status: res.status } : {};
     // A host from before one of these kinds refuses it 422 `{"code": "unknown_kind"}`: a refusal of its own, read from a
     // bounded body, so the run's failure says the host does not supply model logins, or machines, yet.
     if ((ask.kind === "model_login" || ask.kind === "computer_needed") && res.status === 422) return await unknownKindOf(res);
     // A GitHub token, a claimed wake, a model login and a second computer come on 200 alone (githuboperator/1, modellogin/1); every other kind takes any 2xx.
     if (res.status < 200 || res.status > 299 || ((ask.kind === "github_token" || ask.kind === "pull_request" || ask.kind === "connection" || ask.kind === "model_login" || ask.kind === "computer_check" || ask.kind === "computer_keep" || ask.kind === "computer_kept_ended") && res.status !== 200)) {
       await res.body?.cancel().catch(() => undefined);
-      return { unjudged: `the host answered ${res.status}` };
+      return { unjudged: `the host answered ${res.status}`, ...resultStatus };
     }
     if (ask.kind === "computer_kept_ended") {
       await res.body?.cancel().catch(() => undefined);
       return { keep: true };
     }
     const text = await boundedText(res);
-    if (text === undefined) return { unjudged: `the host answered more than ${ANSWER_MAX_BYTES} bytes` };
-    return answerVerdict(text, ask.kind);
+    if (text === undefined) return { unjudged: `the host answered more than ${ANSWER_MAX_BYTES} bytes`, ...resultStatus };
+    const answer = answerVerdict(text, ask.kind);
+    return "unjudged" in answer ? { ...answer, ...resultStatus } : answer;
   } catch (error) {
     if (stop?.aborted) return { unjudged: "the server stopped before the host answered" };
     if ((error as Error).name === "TimeoutError" || signal.aborted) return { unjudged: `the host did not answer within ${budget / 1000} s` };
@@ -872,7 +877,8 @@ export async function connectorResultCheckOf(
     const answer = await asked(settings, data, { ...question, event_id: `res_${randomUUID().replaceAll("-", "")}` }, until, clock, signal);
     if ("keep" in answer) return { verdict: "allow" };
     if ("refused" in answer) return answer.result ?? { verdict: "refuse" };
-    return answer.unjudged === RESULT_BUSY ? { verdict: "unjudged", skipped: "busy" } : { verdict: "unjudged" };
+    if (answer.unjudged === RESULT_BUSY) return { verdict: "unjudged", skipped: "busy" };
+    return { verdict: "unjudged", ...(answer.status !== undefined && { status: answer.status }) };
   };
 }
 

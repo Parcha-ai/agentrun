@@ -680,3 +680,62 @@ for (const state of ["taken", "answered"]) test("a result poll neither accepts n
   assert.equal(rows.length, 1);
   assert.deepEqual(rows[0].value, replacement);
 });
+
+for (const route of ["direct", "relay", "older relay", "child"]) test(`result check through ${route} logs only known numbers for a 503`, { timeout: 30_000 }, async t => {
+  const { guardResult } = await import("../dist/result-guard.js");
+  const { server, runner, dir } = await stores(t);
+  const hook = await hookServer(t, answerWith(503, "https://private.example/PLANTED"));
+  const target = { url: hook.url, secret: mintSecret() };
+  await writeLearningJudge(server.settings, { judged: false, relay: true });
+  const apart = await runner();
+  if (route === "direct" || route === "child") t.after(besideLearningJudge(dir, target));
+  else {
+    const settings = server.settings;
+    const relay = startLearningRelay({ hook: target, pollMs: 10, settings: {
+      ...settings, replaceIf(key, old, next) {
+        if (route === "older relay" && next.state === "answered") next = { ...next, verdict: { unjudged: next.verdict.unjudged } };
+        return settings.replaceIf(key, old, next);
+      },
+    } });
+    t.after(() => relay.close());
+  }
+  const check = await connectorResultCheckOf(apart.settings, dir, { pollMs: 10 });
+  const ask = { surface: "web", tool: "web_fetch", runId: "run", agentId: "agent", text: "RESULT-A" };
+  let line;
+  if (route === "child") {
+    const { spawn } = await import("node:child_process");
+    const { Channel } = await import("../dist/runner/run-channel.js");
+    const { checkedResultOf } = await import("../dist/runner/run-child-host.js");
+    const child = spawn(process.execPath, ["--input-type=module", "-e", `
+      import { Socket } from "node:net";
+      import { Channel } from "./dist/runner/run-channel.js";
+      import { childDeps } from "./dist/runner/run-child-deps.js";
+      import { guardResult } from "./dist/result-guard.js";
+      const channel = new Channel(new Socket({ fd: 4, readable: true, writable: true }));
+      channel.expose("loop", async (_, [ask]) => {
+        const init = { claim: { runId: ask.runId, epoch: 1 }, resultCheck: true, signal: new AbortController().signal };
+        const deps = childDeps(init, {}, {}, {}, channel);
+        let line;
+        await guardResult(ask, { mode: "gate", check: deps.resultCheck, log: value => line = value });
+        return line;
+      });
+    `], { stdio: ["ignore", "ignore", "inherit", "ignore", "pipe"] });
+    t.after(() => { child.kill(); });
+    const channel = new Channel(child.stdio[4]);
+    channel.expose("runner", (method, [page, signal]) => {
+      assert.equal(method, "resultCheck");
+      return check(checkedResultOf(page, { agentId: ask.agentId, labels: {} }, ask.runId), signal);
+    });
+    line = await channel.call("loop", "start", [ask]);
+  } else {
+    const result = await guardResult(ask, { mode: "gate", check, log: value => line = value });
+    assert.equal(result.harm.verdict, "unjudged");
+    assert.equal(result.action, "withhold");
+  }
+  assert.equal(hook.got.length, 1);
+  assert.doesNotMatch(line, /private|PLANTED|RESULT-A|page_status|page_tries/);
+  assert.match(line, / no_answer_from=host\b/);
+  assert.match(line, / host_tries=1\b/);
+  if (route === "older relay") assert.doesNotMatch(line, /host_status/);
+  else assert.match(line, / host_status=503\b/);
+});

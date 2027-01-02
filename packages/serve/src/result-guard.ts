@@ -19,7 +19,7 @@ export type ConnectorResultQuestion = {
   tool: string; arguments: unknown; result_text: string; result_chars: number;
 };
 export type ConnectorResultAnswer = {
-  skipped?: "busy";
+  skipped?: "busy"; status?: number;
   verdict: "allow" | "refuse" | "unjudged"; reason_class?: string; text?: string; retryable?: boolean;
 };
 export type ResultGuardDeps = {
@@ -65,13 +65,20 @@ function noAnswerOf(ask: ResultGuardAsk, caller: AbortSignal | undefined, deadli
 // The host's refusal for a check it could not make, not for what it read.
 const unmade = (answer: ConnectorResultAnswer) => answer.verdict === "refuse" && answer.retryable === true && answer.reason_class === "check_unavailable";
 
-async function harmOf(ask: ResultGuardAsk, text: string, check: NonNullable<ResultGuardDeps["check"]>, signal: AbortSignal, deadline: number, unanswered: () => void): Promise<ConnectorResultAnswer> {
-  const missing = { verdict: "unjudged" } as const;
-  const once = async (): Promise<ConnectorResultAnswer> => {
+type HostAnswer = ConnectorResultAnswer & { tries?: number };
+
+async function harmOf(ask: ResultGuardAsk, text: string, check: NonNullable<ResultGuardDeps["check"]>, signal: AbortSignal, deadline: number, unanswered: () => void): Promise<HostAnswer> {
+  const missing: HostAnswer & { tries: number } = { verdict: "unjudged", tries: 0 };
+  const once = async (): Promise<HostAnswer> => {
     if (signal.aborted) return missing;
     try {
-      const answer = await until(check(questionOf(ask, text), signal, deadline), signal);
-      return answer?.verdict === "allow" || answer?.verdict === "refuse" || answer?.skipped === "busy" ? answer : missing;
+      const question = questionOf(ask, text);
+      missing.tries++;
+      const answer = await until(check(question, signal, deadline), signal);
+      if (answer?.verdict === "allow" || answer?.verdict === "refuse") return answer;
+      if (answer?.skipped === "busy") return { ...answer, tries: missing.tries };
+      if (answer?.verdict === "unjudged" && answer.status !== undefined) missing.status = answer.status;
+      return missing;
     } catch {
       return missing;
     }
@@ -95,7 +102,7 @@ function notice(ask: ResultGuardAsk, retryable = false): string {
 }
 
 // A web read has one outcome and deadline. Each host question carries just its own page window.
-async function webHarmOf(ask: ResultGuardAsk, check: NonNullable<ResultGuardDeps["check"]>, signal: AbortSignal, stop: AbortController, deadline: number, unanswered: () => void): Promise<ConnectorResultAnswer> {
+async function webHarmOf(ask: ResultGuardAsk, check: NonNullable<ResultGuardDeps["check"]>, signal: AbortSignal, stop: AbortController, deadline: number, unanswered: () => void): Promise<HostAnswer> {
   const answers = await Promise.all(guardWindows(ask.text).map(async text => {
     const answer = await harmOf({ ...ask, text }, text, check, signal, deadline, unanswered);
     if (answer.verdict === "refuse") stop.abort();
@@ -155,11 +162,25 @@ async function moderate(ask: ResultGuardAsk, deps: ResultGuardDeps, started: num
   if (answer?.skipped) missed.add("busy");
   // A stop is named only where nothing else kept a check from its answer.
   const why = answer?.verdict === "refuse" ? undefined : [...missed].find(word => word !== "stopped") ?? [...missed][0];
-  record(ask, deps, result, started, answer?.skipped, page?.wall.error?.code === "operator_jev_ceiling", why);
+  const host = answer?.verdict === "unjudged" ? answer : undefined;
+  const failure = why && {
+    no_answer: why,
+    no_answer_from: host ? (unjudged ? "both" : "host") : "page",
+    ...numbers("host", host?.status, host?.tries),
+    ...(unjudged && numbers("page", page?.wall.error?.status, page?.wall.error?.attempts)),
+  } as const;
+  record(ask, deps, result, started, answer?.skipped, page?.wall.error?.code === "operator_jev_ceiling", failure);
   return result;
 }
 
-function record(ask: ResultGuardAsk, deps: ResultGuardDeps, result: ResultGuardOutcome, started: number, skipped?: "busy", ceiling = false, noAnswer?: NoAnswer) {
+function numbers(side: "host" | "page", status: unknown, tries: unknown) {
+  return {
+    ...(typeof status === "number" && Number.isInteger(status) && status >= 100 && status <= 599 && { [side + "_status"]: status }),
+    ...(typeof tries === "number" && Number.isInteger(tries) && tries >= 0 && tries <= 99 && { [side + "_tries"]: tries }),
+  };
+}
+
+function record(ask: ResultGuardAsk, deps: ResultGuardDeps, result: ResultGuardOutcome, started: number, skipped?: "busy", ceiling = false, failure?: { no_answer: NoAnswer; no_answer_from: "host" | "page" | "both" }) {
   try {
     const route = deps.check ? (deps.decider ? "host+direct" : "host") : deps.decider ? "direct" : "none";
     const reason = ceiling ? "operator_jev_ceiling" : skipped ?? result.harm?.reason_class ?? (route === "none" ? "none"
@@ -179,7 +200,7 @@ function record(ask: ResultGuardAsk, deps: ResultGuardDeps, result: ResultGuardO
       ...(skipped && { skipped }),
       action: deps.mode !== "gate" && result.action === "withhold" ? "would_withhold" : result.action,
       latency_ms: Date.now() - started,
-      ...(noAnswer && { no_answer: noAnswer }),
+      ...failure,
       ...(ask.callId && /^[\w.:|/-]{1,200}$/.test(ask.callId) && { call: ask.callId }),
     }));
   } catch { /* A failed log cannot change delivery. */ }

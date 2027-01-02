@@ -33,7 +33,7 @@ export const PIECE_REREAD_DISCLOSURE = 0.2;
 
 /** The page guard's verdict on what a page is, with each option's probability; "unjudged" when no side reached
  *  WALL_THRESHOLD or the guard failed. */
-export type WallVerdict = { verdict: "content" | Wall | "unjudged"; scores?: Record<string, number>; error?: { code: string; message: string } };
+export type WallVerdict = { verdict: "content" | Wall | "unjudged"; scores?: Record<string, number>; error?: { code: string; message: string; status?: number; attempts?: number } };
 /** The page guard's verdict at its lines, with p(injection) as `score`, p(disclosure), and `by`: the injection line
  *  alone, or both scores together. "unjudged" without p(injection), or without a p(disclosure) that could have marked it. */
 export type InjectionVerdict = "unjudged" | { verdict: "injection" | "none"; score: number; disclosure?: number; by?: "injection" | "both" };
@@ -239,7 +239,11 @@ async function scorePage(decider: Pick<WebDecider, "guard">, url: string, read: 
   const got = ended && "code" in ended && ended.code === "timeout" && seen.mark ? { wall: seen.wall, verdict: seen.mark } : ended;
   const looked = pieces ? { pieces } : {};
   if (!got) return { wall: { verdict: "unjudged" }, injection: "unjudged", ...looked };
-  if ("code" in got) return { ...(got.retryable && { retryable: got.retryable }), wall: { verdict: "unjudged", error: { code: got.code, message: got.message } }, injection: "unjudged", ...looked };
+  if ("code" in got) {
+    const { code, message, status, attempts, retryable } = got;
+    const error = { code, message, ...(status !== undefined && { status }), ...(attempts !== undefined && { attempts }) };
+    return { ...(retryable && { retryable }), wall: { verdict: "unjudged", error }, injection: "unjudged", ...looked };
+  }
   const scores = got.wall;
   const content = scores?.content ?? 0;
   const placed = scores && Object.values(scores).some((p) => p > 0);

@@ -226,3 +226,14 @@ test("the pieces cover the window, hold whole any text of the overlap's length a
     for (const part of guardPieces(text)) assert.ok(part.isWellFormed() && part.length <= PIECE_CHARS, `at ${at}`);
   }
 });
+
+test("the first failed window keeps provider numbers off the page_guard line", async () => {
+  const lines = [];
+  const guard = async (_url, _status, text) => {
+    if (text === "first") return score(0);
+    throw Object.assign(new Error("offline"), { code: "unavailable", status: text === "second" ? 529 : 503, attempts: 2 });
+  };
+  const page = await guardParts({ guard }, "tool", 200, ["first", "second", "third"], {}, guardPolicy("gate"), (_, fields) => lines.push(fields));
+  assert.deepEqual(page.wall.error, { code: "unavailable", message: "offline", status: 529, attempts: 2 });
+  assert.deepEqual(lines, [{ mode: "gate", chars: "6", action: "withhold", guard_error: "unavailable" }]);
+});
