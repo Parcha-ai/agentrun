@@ -107,6 +107,14 @@ test("asks and waiting together count the waiting and stopped runs listed by nee
   assert.deepEqual([asks, top], [1, "paused"]);
 });
 
+test("a stopped run keeps its listed wait until a fresh listing shows a person's stop", { timeout: 60_000 }, async (t) => {
+  const { api, store } = await quiet(t);
+  await agent(store, "mine");
+  await run(store, "mine", "held", 1, { state: "stopped", status: "input_required", pending: broken });
+  const { body: { runs } } = await api("GET", "/agents/mine");
+  assert.deepEqual([runs.waiting, runs.top], [0, null]);
+});
+
 test("an agent's read and the list say how its runs stand, as the document describes it", { timeout: 60_000 }, async (t) => {
   const { api, store, listingSettled } = await quiet(t);
   await agent(store, "mine");
@@ -138,13 +146,15 @@ test("the run to show is cut of a secret saved since its listing was built", { t
 
 test("a run that moved since it was listed stands by what it still waits on, else by its row", { timeout: 60_000 }, async (t) => {
   const { store } = await quiet(t);
-  const pending = { question: question(3), approval: { kind: "approval", requested_at: asked(3) }, stopped: { kind: "stopped" } };
+  const pending = { broken, login, question: question(3), approval: { kind: "approval", requested_at: asked(3) }, stopped: { kind: "stopped" } };
   const none = { asks: 0, waiting: 0, working: 0, queued: 0 };
-  // Listed as each of these while its runner held it, then moved: still at work, let go of, stopped by a person, and
+  // Listed as each of these while its runner held it, then moved: still at work, let go of, stopped, and
   // opened again by a message after that.
   for (const [name, status, held, letGo, stopped, reopened] of [
     ["question", "input_required", "asks", "asks", null, "asks"],
     ["approval", "input_required", "waiting", "waiting", null, "waiting"],
+    ["broken", "input_required", "working", null, "waiting", "working"],
+    ["login", "input_required", "working", null, "waiting", "working"],
     ["stopped", "input_required", "working", null, null, "working"],
     ["answered", "input_required", "working", null, null, "working"],
     ["working", "working", "working", "working", null, "working"],
