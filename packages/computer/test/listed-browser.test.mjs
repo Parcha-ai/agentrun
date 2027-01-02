@@ -9,6 +9,7 @@ import { connect, createServer } from "node:net";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import test, { after } from "node:test";
+import { ephemeralLow, freePort } from "../../serve/test/fixtures/ports.mjs";
 import { startBrowserEgress } from "../dist/browser-egress.js";
 import { configOf } from "../dist/listed-browser/config.js";
 import { RELAY_HEADER, RELAY_PATH, startDevToolsRelay } from "../dist/listed-browser/devtools-relay.js";
@@ -227,13 +228,6 @@ function chrome(setting = "FAKE_CHROME_LIST_PROBES=1") {
 	chmodSync(program, 0o755);
 	return program;
 }
-const freePort = () =>
-	new Promise((done) => {
-		const server = createServer().listen(0, LOOPBACK, () => {
-			const { port } = server.address();
-			server.close(() => done(port));
-		});
-	});
 const place = async (given = {}) => ({ dir: join(scratch, `b${++made}`), chrome: chrome(), relay: { host: LOOPBACK, port: 0 }, devtoolsPort: await freePort(), ...given });
 /** The processes whose arguments name `dir`, as [pid, what /proc says of its arguments and environment]. */
 const processesIn = (dir) =>
@@ -258,6 +252,16 @@ async function browser(where, config = {}) {
 	return { line: await first, lines, stop, ended };
 }
 const json = (...path) => JSON.parse(readFileSync(join(...path), "utf8"));
+
+test("each stand-in Chrome gets a distinct DevTools port below the host's ephemeral range", async () => {
+	const low = ephemeralLow();
+	const first = await place();
+	const second = await place();
+	for (const { devtoolsPort } of [first, second]) {
+		assert.ok(devtoolsPort > 0 && devtoolsPort < low, `DevTools port ${devtoolsPort} must be below ${low}`);
+	}
+	assert.notEqual(first.devtoolsPort, second.devtoolsPort);
+});
 
 test("a browser starts behind its gate and is driven through the relay; the secret is in no argument, environment or file; stopping it leaves no process", { timeout: 60_000 }, async () => {
 	const where = await place();

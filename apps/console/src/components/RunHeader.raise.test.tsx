@@ -2,6 +2,7 @@ import { act, createElement } from "react";
 import { createRoot } from "react-dom/client";
 import { afterEach, describe, expect, it } from "vitest";
 import { turnPause } from "@/fixtures/turnPause";
+import { asAsking } from "@/lib/pausedQuestion";
 import { RunHeader } from "./RunHeader";
 import type { RaiseAnswer, Run } from "@/lib/v2";
 
@@ -110,5 +111,42 @@ describe("RunHeader's Raise the cap", () => {
     }
     const paused = mount(run({ status: "input_required", state: "waiting", pending: { kind: "budget", cap_usd: 10, said: "Paused at its cap.", at: "2026-11-05T00:00:30Z" } }), raise);
     expect(paused.button("Raise the cap")).toBeDefined();
+  });
+
+  // A stopped run takes a message before it takes a raise (the server refuses the raise), whatever stopped it.
+  const stoppedRun = (pending: object = {}) => run({ status: "input_required", state: "idle", pending: { kind: "stopped", ...pending } as Run["pending"] });
+
+  it.each([
+    ["stopped", {}],
+    ["stopped by its lead", { by_team: true }],
+    ["whose turn broke off", { broke_off: true, message: "The model stopped answering." }],
+    ["whose model login could not go on", { reason: "plan_limit_reached", message: "The plan's limit is reached." }],
+  ] as const)("a run %s offers no raise", (_name, pending) => {
+    const t = mount(stoppedRun(pending), async () => { throw new Error("not raised here"); });
+    expect(t.button("Raise the cap")).toBeUndefined();
+  });
+
+  it("a run paused at a question that can't be read is a stopped run to the server: no raise", () => {
+    const r = asAsking(stoppedRun({ pause: "question" }));
+    expect([r.state, r.pending]).toEqual(["waiting", null]);
+    expect(mount(r, async () => { throw new Error("not raised here"); }).button("Raise the cap")).toBeUndefined();
+  });
+
+  it("an open form goes when the run stops, and the button is back once a message has it go on", async () => {
+    const onRaiseCap = async (): Promise<RaiseAnswer> => { throw new Error("not raised here"); };
+    const t = mount(run(), onRaiseCap);
+    await act(async () => { t.button("Raise the cap")!.click(); });
+    const form = () => t.host.querySelector('form[aria-label="Raise the cap"]');
+    expect(form()).not.toBeNull();
+    const render = (r: Run) => act(() => root!.render(createElement(RunHeader, { run: r, agentName: "Calc", actions: { onStop: () => {}, onCancel: () => {}, onRaiseCap } })));
+    render(stoppedRun());
+    expect(form()).toBeNull();
+    expect(t.button("Raise the cap")).toBeUndefined();
+    render(run());
+    expect(t.button("Raise the cap")).toBeDefined();
+  });
+
+  it("a run between turns with a cap offers a raise", () => {
+    expect(mount(run({ state: "idle" }), async () => { throw new Error("not raised here"); }).button("Raise the cap")).toBeDefined();
   });
 });

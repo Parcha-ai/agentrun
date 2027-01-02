@@ -196,6 +196,14 @@ describe("NeedsYouStrip, the live runs", () => {
     expect(html({ asking: [], failed: [], live })).toContain(">Stop<");
   });
 
+  it("offers Open to cancel and no Steer for a working workflow run", () => {
+    const wf = { ...live[0]!, run_id: "w2", kind: "workflow" as const, title: "Nightly invoice batch" };
+    const h = html({ asking: [], failed: [], live: [wf] });
+    expect(h).toContain(">Open to cancel<");
+    expect(h).not.toContain(">Steer<");
+    expect(html({ asking: [], failed: [], live })).toContain(">Steer<");
+  });
+
   it("shows each live run with how long it has worked, its cost so far, Steer (its page) and Stop", () => {
     const h = html();
     expect(h).toContain("Draft release notes for 2.15");

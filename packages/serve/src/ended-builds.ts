@@ -13,6 +13,10 @@
 // a place, or a kept answer, it gets as any other does. One whose client has gone waits no longer, and a build nobody waits
 // for any more never begins. One that has begun holds its place until it ends, whoever has gone, or for `holdMs`: one still
 // under way then goes on without a place, for those who took it alone, and a request that comes later begins another.
+//
+// A build runs in the async context of the request that asked for it (its workspace, workspace-scope.ts), also one that
+// waited in line and begins as another's ends. One that requests share runs in the first's.
+import { AsyncResource } from "node:async_hooks";
 import { ApiError } from "./errors.js";
 import { logLine } from "./log-line.js";
 
@@ -195,7 +199,8 @@ export class EndedBuilds {
     made.catch(() => {});
     const flight: Flight = {
       askers: 0, workspace, started: begins, over, done: made,
-      begin: () => {
+      // Bound here, in the asking request's turn: #next calls it from the turn of the build that freed the place.
+      begin: AsyncResource.bind(() => {
         flight.begun = ++this.#ticks;
         started();
         let holds = true;
@@ -220,7 +225,7 @@ export class EndedBuilds {
             letGo();
           }
         }));
-      },
+      }),
     };
     this.#flights.set(key, flight);
     if (workspace === undefined) flight.begin();

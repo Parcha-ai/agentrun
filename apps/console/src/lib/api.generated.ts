@@ -2324,6 +2324,7 @@ export interface components {
       };
       model_requests: null;
     };
+    pane?: string;
     factory?: {
       lifecycle_version: string;
       source: "managed" | "native" | "sdk" | "cli";

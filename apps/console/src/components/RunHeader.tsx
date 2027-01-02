@@ -19,6 +19,7 @@ import { basisNote, costOfCap, planNoDollars, planOf, runEnded, runLabel, soFar,
 import { agentArchived, NO_MESSAGES, runState, setbackWords, stateWords } from "@/lib/runState";
 import type { RaiseAnswer, Run, RunUsage } from "@/lib/v2";
 import { modelLabel, runModel } from "@/lib/models";
+import { questionUnread } from "@/lib/pausedQuestion";
 import { runPlaceWords } from "@/lib/place";
 import { isPast, missedWakeOf, missedWords, sleepParts, wakeOf } from "@/lib/wake";
 import { backendSdkLabel, backendSdkOf } from "@/lib/backendSdk";
@@ -78,8 +79,9 @@ export function RunHeader({ run, agentName, embedded = false, actions = {}, cost
   // A capped run that has not ended, agentic or workflow, takes a raise here too, so a working one is raised before it pauses.
   const cap = run.cost?.cap_usd;
   // A run that waits on the person for something other than its cap (its served `pending`: an approval, a question, its
-  // browser or computer) is not held by its cap: a raise changes nothing it waits on, so none is offered there.
-  const waitsOnOther = !!run.pending && run.pending.kind !== "budget" && run.pending.kind !== "stopped";
+  // browser or computer) is not held by its cap: a raise changes nothing it waits on, so none is offered there. Nor on a
+  // stopped one, whose raise the server refuses until a message has it go on.
+  const waitsOnOther = (!!run.pending && run.pending.kind !== "budget") || questionUnread(run);
   const model = useRunModel(run, readUsage, !sdk && !cli && run.kind !== "workflow", view.final);
   const raisable = !sdk && !cli && !!actions.onRaiseCap && !view.final && typeof cap === "number" && !waitsOnOther;
   const [raising, setRaising] = useState(false);

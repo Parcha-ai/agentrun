@@ -7,10 +7,12 @@
 // rented.
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
+import { writeFileSync } from "node:fs";
 import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
 import { claimSeam, heldServer, letGoSeen, mcpClient } from "./computers-held-fixture.mjs";
+import { heldClock } from "./held-clock.mjs";
 import { scratch, withEnv } from "./support.mjs";
 
 const { computerTools } = await import("../dist/mcp-computers.js");
@@ -213,12 +215,27 @@ const gated = () => {
 /** A few ticks for a call let go to end, and its script's place to come free. */
 const settle = () => new Promise((resolve) => setTimeout(resolve, 100));
 
-test("computers_code: a script has the endpoint's answer time less a margin; a start its end cut, and a computer it left held, are named in the answer", async () => {
-  // The start's route doesn't answer in time: the script's deadline ends it (before the start's own 1.5 s).
-  const route = gated();
-  const hung = recording((request) => (request.path === "/computers/held" && request.method === "POST" ? route.until(answered({ id: "run-6", state: "starting" }, 202)) : answered({})), { answerMs: 1_000, startMs: 2_000, stepMs: 500 });
-  const cut = await tool("computers_code").run({ code: "await computers.start({ kind: 'sandbox', idempotency_key: 'job-1' });" }, hung.context);
-  route.go();
+test("computers_code: a script has the endpoint's answer time less a margin; a start its end cut, and a computer it left held, are named in the answer", async (t) => {
+  // The start's route doesn't answer: the script's deadline, passed on the test's clock once the start is in the route,
+  // ends it (before the start's own 1.5 s).
+  const route = gated(), entered = Promise.withResolvers();
+  const hung = recording((request) => {
+    if (request.path !== "/computers/held" || request.method !== "POST") return answered({});
+    entered.resolve();
+    return route.until(answered({ id: "run-6", state: "starting" }, 202));
+  }, { answerMs: 1_000, startMs: 2_000, stepMs: 500 });
+  const clock = heldClock(t);
+  const result = tool("computers_code").run({ code: "await computers.start({ kind: 'sandbox', idempotency_key: 'job-1' });" }, hung.context);
+  let cut;
+  try {
+    await Promise.race([entered.promise, result.then((early) => assert.fail(textOf(early)))]);
+    assert.deepEqual(clock.waiting(), [900, 1_500], "the script's deadline, and the start's own time after it");
+    clock.tick(900);
+    cut = await result;
+  } finally {
+    clock.restore();
+    route.go();
+  }
   await settle();
   assert.equal(cut.isError, true, textOf(cut));
   assert.match(textOf(cut), /ran past 900 ms/);
@@ -232,38 +249,73 @@ test("computers_code: a script has the endpoint's answer time less a margin; a s
 });
 
 const JAILED = process.env.AGENTRUN_SCRIPT_JAIL === "required" && process.env.AGENTRUN_SCRIPT_JAIL_PATH ? process.env.AGENTRUN_SCRIPT_JAIL_PATH : undefined;
-/** The jail, its child ready `seconds` late: a cold engine start. */
-async function slowJail(t, seconds) {
+/** The jail, its child ready only once `ready()` is called: a cold engine start that ends when the test says. */
+async function slowJail(t) {
   const dir = await scratch(t);
-  const path = join(dir, "slow-jail");
-  await writeFile(path, `#!/bin/sh\nsleep ${seconds}\nexec ${JSON.stringify(JAILED)} "$@"\n`, { mode: 0o755 });
-  return path;
+  const path = join(dir, "slow-jail"), go = join(dir, "go");
+  await writeFile(path, `#!/bin/sh\nwhile [ ! -e ${JSON.stringify(go)} ]; do sleep 0.05; done\nexec ${JSON.stringify(JAILED)} "$@"\n`, { mode: 0o755 });
+  return { path, ready: () => writeFileSync(go, "") };
 }
 
 test("computers_code: a script's time counts from the call, its engine's start in it, so a cold start still answers before the endpoint's cut, naming what it left held; a start that takes all of it says so", { skip: JAILED ? false : "needs the script jail (AGENTRUN_SCRIPT_JAIL=required): a cold start is the jailed child's" }, async (t) => {
   const timing = { answerMs: 3_000, startMs: 6_000, stepMs: 500 };
   withEnv(t, { AGENTRUN_SCRIPT_JAIL_PATH: JAILED });
-  // A pause delays both timers. What matters is which answers first when the process resumes.
-  async function beforeCut(language, code, context) {
+  const { keepWarmChild, ScriptChild } = await import("../dist/runner/script-jail.js");
+  // No idle child is kept: each script starts its own, cold.
+  keepWarmChild(false);
+  t.after(() => keepWarmChild(true));
+  // Monty bounds its own time in the child by the real clock, which no test clock moves: the bound it was sent is kept,
+  // and the child is given room.
+  const bounds = [];
+  const send = ScriptChild.prototype.send;
+  t.mock.method(ScriptChild.prototype, "send", function (line) {
+    if (line.t !== "py") return send.call(this, line);
+    bounds.push(line.limits.maxFeedDurationSecs);
+    send.call(this, { ...line, limits: { ...line.limits, maxFeedDurationSecs: 600 } });
+  });
+  // One call on the test's clock, the endpoint's cut on it too: `drive` moves the clock once the engine is starting.
+  async function beforeCut(language, code, context, drive) {
+    const clock = heldClock(t);
+    const began = Date.now();
     const endpoint = Promise.withResolvers();
     const timer = setTimeout(endpoint.resolve, timing.answerMs);
     try {
-      const answer = await Promise.race([tool("computers_code").run({ code, language }, context), endpoint.promise]);
+      const starting = clock.armed();
+      const result = tool("computers_code").run({ code, language }, context);
+      const running = (step) => Promise.race([step, result.then((early) => assert.fail(`${language}: ${textOf(early)}`))]);
+      await running(starting);
+      assert.deepEqual(clock.waiting(), [timing.answerMs, 2_700], `${language}: the engine has the script's time to start in`);
+      await drive(clock, running);
+      const answer = await Promise.race([result, endpoint.promise]);
       assert.notEqual(answer, undefined, `${language}: the script must answer before the endpoint's cut`);
+      assert.ok(Date.now() - began < timing.answerMs, `${language}: answered ${Date.now() - began} ms in`);
       return answer;
     } finally {
       clearTimeout(timer);
+      clock.restore();
     }
   }
   for (const language of ["js", "python"]) {
-    // Longer than the 300 ms margin, but leaves the script about 2.1 s to start the held call.
-    process.env.AGENTRUN_SCRIPT_JAIL_PATH = await slowJail(t, 0.6);
-    const route = gated();
-    const hung = recording((request) => (request.path === "/computers/held" && request.method === "POST" ? route.until(answered({ id: "run-3", state: "starting" }, 202)) : answered({})), timing);
+    // Ready 600 ms in, longer than the 300 ms margin: the script has the 2100 ms left to start the held call.
+    let slow = await slowJail(t);
+    process.env.AGENTRUN_SCRIPT_JAIL_PATH = slow.path;
+    const route = gated(), entered = Promise.withResolvers();
+    const hung = recording((request) => {
+      if (request.path !== "/computers/held" || request.method !== "POST") return answered({});
+      entered.resolve();
+      return route.until(answered({ id: "run-3", state: "starting" }, 202));
+    }, timing);
     const code = language === "js" ? "await computers.start({ kind: 'sandbox', idempotency_key: 'cold-1' });" : "await computers.start(kind='sandbox', idempotency_key='cold-1')";
     let cut;
     try {
-      cut = await beforeCut(language, code, hung.context);
+      cut = await beforeCut(language, code, hung.context, async (clock, running) => {
+        clock.tick(600);
+        slow.ready();
+        await running(entered.promise);
+        // The endpoint's cut, the script's deadline, and the start's own time (startMs less a step), which ends after both.
+        assert.deepEqual(clock.waiting(), [timing.answerMs, 2_100, 5_500], `${language}: the deadline is armed with what the engine's start left`);
+        clock.tick(2_100);
+      });
     } finally {
       route.go();
       await settle();
@@ -272,19 +324,22 @@ test("computers_code: a script's time counts from the call, its engine's start i
     assert.match(textOf(cut), /ran past 2700 ms/, `${language}: ${textOf(cut)}`);
     assert.match(textOf(cut), /Still held, and billed until released: a start under idempotency_key "cold-1"/, `${language}: ${textOf(cut)}`);
 
-    // Ready only after the whole of the script's time: nothing ran, in words that say why.
-    process.env.AGENTRUN_SCRIPT_JAIL_PATH = await slowJail(t, 3.5);
-    const cold = await beforeCut(language, "return 1;", recording(undefined, timing).context);
+    // Not ready within the whole of the script's time: nothing ran, in words that say why.
+    slow = await slowJail(t);
+    process.env.AGENTRUN_SCRIPT_JAIL_PATH = slow.path;
+    const cold = await beforeCut(language, "return 1;", recording(undefined, timing).context, (clock) => clock.tick(2_700));
     assert.equal(cold.isError, true, textOf(cold));
     assert.match(textOf(cold), /did not start: its engine was not ready within the 2700 ms the script had \(a cold start\); nothing ran: call again/, `${language}: ${textOf(cold)}`);
   }
+  assert.deepEqual(bounds, [2.1], "the Python engine's own bound is what the start left too");
 });
 
 test(`computers_code: at most ${MAX_SCRIPTS} scripts run at once, a script's place held until every call it made has ended (waited on or not); one more is refused, retryable`, async (t) => {
   const route = gated();
   t.after(route.go);
-  // computers.list's reads wait on the gate; any other route answers at once.
-  const hung = recording((request) => (request.path === "/computers/held" ? route.until(answered({ computers: [] })) : answered({})), { answerMs: 3_000, startMs: 2_000, stepMs: 1_000 });
+  // computers.list's reads wait on the gate; any other route answers at once. The row counts places: its scripts are given
+  // time enough that none is cut.
+  const hung = recording((request) => (request.path === "/computers/held" ? route.until(answered({ computers: [] })) : answered({})), { answerMs: 600_000, startMs: 600_000, stepMs: 300_000 });
   // Half wait on their call; half return while it runs. A call the script makes after it has the host answering it
   // (jailed, a script that returns at once may end before its call ever reaches the host: no call, nothing left running).
   const waiting = Array.from({ length: MAX_SCRIPTS / 2 }, () => tool("computers_code").run({ code: "await computers.list({}); return 'waited';" }, hung.context));

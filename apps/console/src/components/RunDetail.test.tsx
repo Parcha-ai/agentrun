@@ -14,6 +14,31 @@ const page = (run: Run, rows: ReturnType<typeof runFixture>["page"]["rows"]) =>
     .replace(/<[^>]+>/g, " ").replace(/\s+/g, " ");
 const times = (haystack: string, needle: string) => haystack.split(needle).length - 1;
 
+describe("RunDetail, imported history", () => {
+  const completed: Run = { ...runFixture("run.with-files").run, status: "completed", imported_from: { source: "codex", session: "example" } };
+
+  const startable = (run: Run) => renderToStaticMarkup(
+    <RunDetail run={run} canStartAgent agentName="invoice-checker" actions={{}} messages={messageFeatures} harnessSteers rows={[]} files={[]} onMessage={() => {}} />
+  );
+
+  it("explains why a completed import takes no message and shows no textbox", () => {
+    const shown = startable(completed);
+    expect(shown).not.toContain("<textarea");
+    expect(shown).toContain("This run was imported from codex: it is history, not run here, so it takes no message. Start a new run of the agent.");
+  });
+
+  it("reports an empty answer without suggesting a follow-up", () => {
+    const shown = page({ ...completed, result: null }, []);
+    expect(shown).toContain("The agent finished without writing an answer.");
+    expect(shown).not.toContain("Send a follow-up below");
+  });
+
+  it("explains why a failed import takes no message", () => {
+    const shown = startable({ ...completed, status: "failed", result: null, imported_from: { source: "pi", session: "example" } });
+    expect(shown).toContain("This run was imported from pi: it is history, not run here, so it takes no message. Start a new run of the agent.");
+  });
+});
+
 // A run waiting on a question (recorded: run.input_required.waiting.1) asks it once: in the banner above, where it's
 // answered. The timeline's step for it points there instead of saying it again.
 describe("RunDetail, a run waiting on a question", () => {

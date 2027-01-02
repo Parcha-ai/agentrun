@@ -88,6 +88,20 @@ describe("LiveRun readback and timeline lifetime", () => {
     return { host, seen, click, publish };
   }
 
+  it("names the imported source and offers neither a message nor a start when connector launch is off", async () => {
+    const run = { ...at("completed", false), imported_from: { source: "codex" as const, session: "example" } };
+    const native = { connected: false, capabilities: { launch: false } };
+    const listRevisions = vi.fn(async () => ({ revisions: [
+      { revision: "rv2", current: true, definition: { native } },
+      { revision: run.revision, current: false, definition: {} },
+    ], next_cursor: null }));
+    const { host } = await mount({ run, messaging: true, actions: { listRevisions, getTimeline: async () => final("completed") } });
+    expect(listRevisions).toHaveBeenCalledTimes(1);
+    expect(host.textContent).toContain("This run was imported from codex: it is history, not run here, so it takes no message.");
+    expect(host.textContent).not.toContain("Start a new run");
+    expect(host.querySelector("textarea")).toBeNull();
+  });
+
   const rowChanges = [
     { name: "an approval id change reads the run once", before: [approval], after: [{ ...approval, id: "e7", seq: 7 }], count: 1 },
     { name: "an approval summary change reads the run once", before: [approval], after: [{ ...approval, summary: "Allow the edited tool?" }], count: 1 },
