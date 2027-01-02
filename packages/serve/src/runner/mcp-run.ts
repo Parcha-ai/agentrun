@@ -388,6 +388,7 @@ export async function mcpForClaim(options: McpForClaimOptions): Promise<ClaimMcp
       // Set by each call before it leaves (below).
       get resultGuard() { return resultGuard; },
       credentials: step.credentials,
+      modelGateway: options.modelGateway,
       // Each request's address checked as the server checks it at a save (mcp-oauth.ts mcpServerAt), with the owner's
       // private-network hosts read now, and dialled at the address checked: a name that resolves somewhere private since the
       // save, or a host the owner no longer allows, is refused unsent. A URL on loopback is reached only by a runner told
