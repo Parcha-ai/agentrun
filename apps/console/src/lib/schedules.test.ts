@@ -103,7 +103,7 @@ describe("why a trigger turned itself off", () => {
     expect(disabledWords(trigger({ enabled: false, failures_in_a_row: 0, disabled: off }), 5)).toBe("Turned off after 5 failures in a row.");
     expect(disabledWords(trigger({ enabled: false, failures_in_a_row: 6, disabled: off }))).toBe("Turned off after failures in a row.");
     expect(disabledWords(trigger({ enabled: false, disabled: { at: "2026-11-05T09:00:00Z", reason: "source_unreadable", detail: "unknown time zone Mars/Base" } }))).toBe("Turned off: its source can't be read (unknown time zone Mars/Base).");
-    expect(disabledWords(trigger({ enabled: false, disabled: { at: "2026-11-05T09:00:00Z", reason: "agent_archived", detail: "Its agent Triage is archived." } }))).toBe("Turned off: Its agent Triage is archived.");
+    expect(disabledWords(trigger({ enabled: false, disabled: { at: "2026-11-05T09:00:00Z", reason: "agent_archived", detail: "Its agent Triage is archived." } }))).toBe("Turned off when its agent was archived.");
     expect(disabledWords(trigger({ enabled: false, disabled: null }))).toBeNull();
   });
   it("says a person turned it off when the server names that, which comes with no detail", () => {
