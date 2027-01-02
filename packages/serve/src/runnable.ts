@@ -16,12 +16,12 @@ import type { BoxOffer } from "./place-offers.js";
 import { NO_SHELL_WORDS } from "./archil-settings.js";
 import { boxAvailability, newAgentPlace, type NoExecAsker, noExecIssue, noPlaceIssue, placeFix } from "./place.js";
 import { allows, BOUND_TOOLS, CALL_TOOLS, grantedTools, missingEnv, needsWords, NODE_TOOLS, nodeToolUnbound, placeRefusal, shellTools, toolOf, workflowTools } from "./tools.js";
-import { DENIED, isUnavailable, NO_FIRECRAWL_KEY, NO_PARALLEL_KEY, type Pickable, planeFor, type ToolSettingsMap, whyUnavailable } from "./tool-plane.js";
+import { DENIED, isUnavailable, NO_DEEPSEEK_KEY, NO_FIRECRAWL_KEY, NO_PARALLEL_KEY, type Pickable, planeFor, type ToolSettingsMap, whyUnavailable } from "./tool-plane.js";
 import type { LeftOut } from "./default-tools.js";
 import { computerDenied, denyPlace, permissionFrom, permissionKeys, permissionOf, toolEffect } from "./tool-gate.js";
 import { approvalsOf } from "./approvals.js";
 import { PARALLEL_KEY_ENV } from "./decisions.js";
-import { FIRECRAWL_KEY_ENV, keyNeeded } from "./key-words.js";
+import { DEEPSEEK_SEARCH_KEY_ENV, FIRECRAWL_KEY_ENV, keyNeeded } from "./key-words.js";
 import { MONID_KEY_ENV } from "./monid.js";
 import { mcpHeaderProblem, mcpUngrantable } from "./mcp-gateway.js";
 import { META_TOOLS } from "./meta-tool-names.js";
@@ -138,7 +138,7 @@ export async function blockersOf(env: NodeJS.ProcessEnv, revision: RevisionShape
     const resolved = planeFor(env, tooling, settings, { capped })[tool as Pickable];
     if (!isUnavailable(resolved) || resolved === DENIED) return undefined;
     const why = whyUnavailable(resolved);
-    return { field, reason: NOT_SET_UP, message: `The tool ${tool} does not run here on ${harness}: ${why}.`, host: true, ...(resolved === NO_PARALLEL_KEY ? { missing: { tool, vars: [PARALLEL_KEY_ENV] } } : resolved === NO_FIRECRAWL_KEY ? { missing: { tool, vars: [FIRECRAWL_KEY_ENV] } } : {}), leftOut: { tool, why } };
+    return { field, reason: NOT_SET_UP, message: `The tool ${tool} does not run here on ${harness}: ${why}.`, host: true, ...(resolved === NO_PARALLEL_KEY ? { missing: { tool, vars: [PARALLEL_KEY_ENV] } } : resolved === NO_FIRECRAWL_KEY ? { missing: { tool, vars: [FIRECRAWL_KEY_ENV] } } : resolved === NO_DEEPSEEK_KEY ? { missing: { tool, vars: [DEEPSEEK_SEARCH_KEY_ENV] } } : {}), leftOut: { tool, why } };
   };
   /** A bound tool whose variables this host does not set: a warning at save; `leftOut` as unavailable's. */
   const unset = (field: string, tool: string): Blocker | undefined => {

@@ -424,7 +424,7 @@ export interface components {
       default_permission: "allow" | "ask" | "deny";
       permissions: ("allow" | "ask" | "deny")[];
       ask_needs?: "password";
-      key?: "firecrawl" | "parallel" | "monid" | "browserbase" | "kernel" | "typesafe" | "fal" | "anthropic" | "openai" | "particle" | "google" | "xai" | "deepseek" | "openrouter" | "onepassword";
+      key?: "firecrawl" | "deepseek-search" | "parallel" | "monid" | "browserbase" | "kernel" | "typesafe" | "fal" | "anthropic" | "openai" | "particle" | "google" | "xai" | "deepseek" | "openrouter" | "onepassword";
     }[];
     workflows?: {
       nodes: string[];
@@ -650,12 +650,12 @@ export interface components {
         permission?: "allow" | "deny";
       };
       web_fetch?: {
-        provider?: "auto" | "firecrawl" | "firecrawl-keyless" | "parallel" | "kernel";
+        provider?: "auto" | "firecrawl" | "firecrawl-keyless" | "deepseek" | "parallel" | "kernel";
         permission?: "allow" | "ask" | "deny";
         jev?: "off";
       };
       web_search?: {
-        provider?: "auto" | "firecrawl" | "firecrawl-keyless" | "parallel" | "exa-keyless" | "native" | "off";
+        provider?: "auto" | "firecrawl" | "firecrawl-keyless" | "deepseek" | "parallel" | "exa-keyless" | "native" | "off";
         permission?: "allow" | "ask" | "deny";
         jev?: "off";
       };
@@ -747,11 +747,11 @@ export interface components {
       } | {
         permission?: "allow" | "deny";
       } | {
-        provider?: "auto" | "firecrawl" | "firecrawl-keyless" | "parallel" | "kernel";
+        provider?: "auto" | "firecrawl" | "firecrawl-keyless" | "deepseek" | "parallel" | "kernel";
         permission?: "allow" | "ask" | "deny";
         jev?: "off";
       } | {
-        provider?: "auto" | "firecrawl" | "firecrawl-keyless" | "parallel" | "exa-keyless" | "native" | "off";
+        provider?: "auto" | "firecrawl" | "firecrawl-keyless" | "deepseek" | "parallel" | "exa-keyless" | "native" | "off";
         permission?: "allow" | "ask" | "deny";
         jev?: "off";
       } | {
@@ -5947,11 +5947,11 @@ export interface operations {
     body: never;
     answer: {
       web_search: {
-        provider: "auto" | "firecrawl" | "firecrawl-keyless" | "parallel" | "exa-keyless" | "native" | "off";
+        provider: "auto" | "firecrawl" | "firecrawl-keyless" | "deepseek" | "parallel" | "exa-keyless" | "native" | "off";
         permission?: "allow" | "ask" | "deny";
       };
       web_fetch: {
-        provider: "auto" | "firecrawl" | "firecrawl-keyless" | "parallel" | "kernel";
+        provider: "auto" | "firecrawl" | "firecrawl-keyless" | "deepseek" | "parallel" | "kernel";
         permission?: "allow" | "ask" | "deny";
       };
       browser: {
@@ -5966,10 +5966,10 @@ export interface operations {
         pin_broken?: true;
         allow_reads?: true;
       } | {
-        provider: "auto" | "firecrawl" | "firecrawl-keyless" | "parallel" | "exa-keyless" | "native" | "off";
+        provider: "auto" | "firecrawl" | "firecrawl-keyless" | "deepseek" | "parallel" | "exa-keyless" | "native" | "off";
         permission?: "allow" | "ask" | "deny";
       } | {
-        provider: "auto" | "firecrawl" | "firecrawl-keyless" | "parallel" | "kernel";
+        provider: "auto" | "firecrawl" | "firecrawl-keyless" | "deepseek" | "parallel" | "kernel";
         permission?: "allow" | "ask" | "deny";
       } | {
         provider: "auto" | "browserbase" | "kernel" | "chrome";
@@ -8313,7 +8313,7 @@ export interface operations {
     body: never;
     answer: {
       keys: {
-        id: "firecrawl" | "parallel" | "monid" | "browserbase" | "kernel" | "typesafe" | "fal" | "anthropic" | "openai" | "particle" | "google" | "xai" | "deepseek" | "openrouter" | "onepassword";
+        id: "firecrawl" | "deepseek-search" | "parallel" | "monid" | "browserbase" | "kernel" | "typesafe" | "fal" | "anthropic" | "openai" | "particle" | "google" | "xai" | "deepseek" | "openrouter" | "onepassword";
         kind: "tool" | "model" | "vault";
         label: string;
         unlocks: string[];
@@ -8981,11 +8981,11 @@ export interface operations {
         permission?: "allow" | "deny";
       };
       web_fetch?: {
-        provider?: "auto" | "firecrawl" | "firecrawl-keyless" | "parallel" | "kernel";
+        provider?: "auto" | "firecrawl" | "firecrawl-keyless" | "deepseek" | "parallel" | "kernel";
         permission?: "allow" | "ask" | "deny";
       };
       web_search?: {
-        provider?: "auto" | "firecrawl" | "firecrawl-keyless" | "parallel" | "exa-keyless" | "native" | "off";
+        provider?: "auto" | "firecrawl" | "firecrawl-keyless" | "deepseek" | "parallel" | "exa-keyless" | "native" | "off";
         permission?: "allow" | "ask" | "deny";
       };
       web_save?: {
@@ -9064,10 +9064,10 @@ export interface operations {
       } | {
         permission?: "allow" | "deny";
       } | {
-        provider?: "auto" | "firecrawl" | "firecrawl-keyless" | "parallel" | "kernel";
+        provider?: "auto" | "firecrawl" | "firecrawl-keyless" | "deepseek" | "parallel" | "kernel";
         permission?: "allow" | "ask" | "deny";
       } | {
-        provider?: "auto" | "firecrawl" | "firecrawl-keyless" | "parallel" | "exa-keyless" | "native" | "off";
+        provider?: "auto" | "firecrawl" | "firecrawl-keyless" | "deepseek" | "parallel" | "exa-keyless" | "native" | "off";
         permission?: "allow" | "ask" | "deny";
       } | {
         provider?: "auto" | "browserbase" | "kernel" | "chrome";
@@ -9076,11 +9076,11 @@ export interface operations {
     };
     answer: {
       web_search: {
-        provider: "auto" | "firecrawl" | "firecrawl-keyless" | "parallel" | "exa-keyless" | "native" | "off";
+        provider: "auto" | "firecrawl" | "firecrawl-keyless" | "deepseek" | "parallel" | "exa-keyless" | "native" | "off";
         permission?: "allow" | "ask" | "deny";
       };
       web_fetch: {
-        provider: "auto" | "firecrawl" | "firecrawl-keyless" | "parallel" | "kernel";
+        provider: "auto" | "firecrawl" | "firecrawl-keyless" | "deepseek" | "parallel" | "kernel";
         permission?: "allow" | "ask" | "deny";
       };
       browser: {
@@ -9095,10 +9095,10 @@ export interface operations {
         pin_broken?: true;
         allow_reads?: true;
       } | {
-        provider: "auto" | "firecrawl" | "firecrawl-keyless" | "parallel" | "exa-keyless" | "native" | "off";
+        provider: "auto" | "firecrawl" | "firecrawl-keyless" | "deepseek" | "parallel" | "exa-keyless" | "native" | "off";
         permission?: "allow" | "ask" | "deny";
       } | {
-        provider: "auto" | "firecrawl" | "firecrawl-keyless" | "parallel" | "kernel";
+        provider: "auto" | "firecrawl" | "firecrawl-keyless" | "deepseek" | "parallel" | "kernel";
         permission?: "allow" | "ask" | "deny";
       } | {
         provider: "auto" | "browserbase" | "kernel" | "chrome";
