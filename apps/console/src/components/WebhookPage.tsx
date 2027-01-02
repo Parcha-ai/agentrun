@@ -170,7 +170,7 @@ export function WebhookPage({ v2 }: { v2: Client }) {
                     <li key={`${a.webhook_id}:${a.at}:${i}`} className="flex flex-wrap items-center gap-x-4 gap-y-1 border-b px-4 py-3 text-body last:border-b-0">
                       <span className="shrink-0 text-muted-foreground sm:w-[170px]">{when(a.at)}</span>
                       <span className="shrink-0 font-mono sm:w-[130px]">{a.type}</span>
-                      <span className={a.error ? "min-w-0 flex-1 basis-60 break-words font-mono text-destructive-text" : "min-w-0 flex-1 basis-60 break-words font-mono"}>{outcome(a)}</span>
+                      <span className={a.error ? "min-w-0 flex-1 basis-48 break-words font-mono text-destructive-text" : "min-w-0 flex-1 basis-48 break-words font-mono"}>{outcome(a)}</span>
                       {a.redelivery && <Chip>redelivery</Chip>}
                       <span className="font-mono text-small text-muted-foreground" title={a.webhook_id}>{a.webhook_id.slice(0, 12)}…</span>
                       {on && <Button type="button" variant="outline" size="sm" disabled={busy} onClick={() => act("The message was not sent again", () => v2.redeliverWebhook(a.webhook_id))}>Redeliver</Button>}
