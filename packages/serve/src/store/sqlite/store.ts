@@ -2358,6 +2358,11 @@ class SqliteStore implements Store, LeaseStore {
     this.usageSnapshots = usageSnapshots(db);
     const keepClock = async (tx: Tx) => d.nowSql ? Number((await tx.get<{ at: string | number }>(`SELECT ${d.nowSql} AS at`))!.at) : now();
     this.runs = {
+      switchRunDisk: async (request, expected) => {
+        const started = expected?.started ?? performance.now();
+        const { switchRunDisk } = await import("./run-switch.js");
+        return db.transaction(tx => switchRunDisk(tx, request, expected, started, now, lockCommandsOf));
+      },
       openImportPage: (disks, deadline) => openImportPage(db, clock, disks, deadline),
       diskStep: (disk, holder, step, budget) => db.transaction(tx => diskStep(tx, clock, disk, holder, step, budget)),
       // runs.disk records caller-named launches alone. A workspace disk

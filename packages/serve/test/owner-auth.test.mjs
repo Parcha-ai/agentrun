@@ -460,7 +460,7 @@ test("every route, called with no credential, enforces its public, owner, API or
       else if (route.name === "quoteFalJob" && headers.cookie) assert.equal(res.status, 403, `${route.method} ${path} with the session: ${res.status} ${res.text}`);
       // An import onto a workspace's disk (workspace/disk-import.ts) takes the server's own token in a workspace alone: the
       // session, and the token in none, are 403.
-      else if (route.name === "importWorkspaceDiskFolder") assert.equal(res.status, 403, `${route.method} ${path}: ${res.status} ${res.text}`);
+      else if (route.name === "importWorkspaceDiskFolder" || route.name === "switchWorkspaceDiskRuns") assert.equal(res.status, 403, `${route.method} ${path}: ${res.status} ${res.text}`);
       // Removing a person's computers takes a token listed for a backend that names the workspace and the person: the
       // session, and the server's own token, are 403.
       else if (route.name === "withdrawOwnedComputers") assert.equal(res.status, 403, `${route.method} ${path}: ${res.status} ${res.text}`);

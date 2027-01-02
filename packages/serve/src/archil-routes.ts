@@ -46,6 +46,7 @@ import { putSealedKey, removeSealedKey } from "./server-keys.js";
 import { clearLastStart } from "./workspace/provider-last-start.js";
 import type { RunState, Store } from "./store/index.js";
 import { ID, unknownFields } from "./validate.js";
+import { switchRunsOnDisk } from "./workspace/run-switch.js";
 import type { RunCopyPlace } from "./workspace/run-copies.js";
 import { externalKey } from "./agents-store.js";
 import { uuidv7 } from "./ids.js";
@@ -93,6 +94,7 @@ registerNotSecretWrite("deleteWorkspaceDiskFile", "A file people delete on the w
 /** The most runs one import names. */
 const IMPORT_RUNS_MAX = 1000;
 
+registerNotSecretWrite("switchWorkspaceDiskRuns", "The switch reads the saved key and updates only run placement records.");
 registerNotSecretWrite("importWorkspaceDiskFolder", "An import copies an agent's files between disks and reads the saved key: no secret is written.");
 registerNotSecretWrite("ensureWorkspaceDisk", "Making the workspace's disk reads the saved key and writes none: the disk keeps no token.");
 registerNotSecretWrite("deleteWorkspaceDisk", "Deleting the workspace's disk reads the saved key and writes none: the disk keeps no token.");
@@ -917,7 +919,12 @@ export function createArchilRoutes(options: ArchilRoutesOptions) {
 
   return { view, save, off, test, agentView, removeAgentDisk, launchDiskRegion, checkLaunchDisk, removeRunFolder, removeRunCopy, removeAgentFolder, workspaceDiskView,
     ensureWorkspaceDisk: (workspace: string | null, agents: readonly string[], signal?: AbortSignal) => inTurn(workspaceDiskKey(workspace), () => ensureWorkspaceDiskNow(workspace, agents, signal)),
-    deleteWorkspaceDisk, workspaceDiskFiles, importAgentFolder };
+    deleteWorkspaceDisk, workspaceDiskFiles, importAgentFolder,
+    switchRuns: (workspace: string, body: unknown) => switchRunsOnDisk(store, workspace, body, env, async (settings, disk, region) => {
+      const account = await accountFor(settings, region, "The disks can't be opened for comparison");
+      return (options.control?.makeDisk ?? archilDisk)({ disk, region, s3BaseUrl: account.s3Url, key: account.control.key });
+    }),
+  };
 }
 
 export type ArchilRoutes = ReturnType<typeof createArchilRoutes>;

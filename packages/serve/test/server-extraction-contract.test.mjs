@@ -81,6 +81,11 @@ test("dispatch keeps the order and match conditions of every route", () => {
   const routes = ROUTES.map(({ method, pattern, name, capability, raw }) => [
     method, pattern.source, pattern.flags, name, capability, raw,
   ]);
+  assert.equal(routes.length, 299);
+  const index = routes.findIndex(([, , , name]) => name === "importWorkspaceDiskFolder");
+  assert.deepEqual(routes.splice(index - 1, 1), [
+    ["POST", /^\/workspace\/disk\/runs\/switch$/.source, "", "switchWorkspaceDiskRuns", undefined, undefined],
+  ]);
   assert.equal(routes.length, 298);
   assert.deepEqual(routes.filter(([, , , name]) => name.includes("KeptComputer")), [
     ["GET", /^\/kept-computers$/.source, "", "listKeptComputers", undefined, undefined],

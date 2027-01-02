@@ -46,7 +46,7 @@ import { FAILURE_CAUSES } from "./runner/failure-cause.js";
 import { MAX_NEEDS, NEED_NAME } from "./computer-needs.js";
 import { CHATGPT_LOGIN_FLOOR, EXISTING_COMPUTER_FLOOR, EXPECT_MODE_FLOOR, FILES_FROM_RUN_FLOOR, LEARN_FLOOR, MESSAGE_FILES_FLOOR, OPENCODE_LOGIN_FLOOR, OPERATOR_SYSTEM_FLOOR, RUN_ONEPASSWORD_FLOOR, RUN_TOOL_DENIES_FLOOR, RUNNER_REFUSED_CODE, SAID_FLOOR, TURN_COST_FLOOR } from "./runner/presence.js";
 import { FINAL_RUN_STATES } from "./store/run-states.js";
-import { RUNNER_STALE_MS } from "./store/store.js";
+import { RUNNER_STALE_MS, SWITCH_STATUSES } from "./store/store.js";
 import { HARNESS_NOT_ALLOWED } from "./harness-allow.js";
 import { CODE_NODE_FAILED_CODE, CODE_NODES_OFF_CODE } from "./runner/code-nodes-off.js";
 import { MEDIA_FAILED, MEDIA_MAX_CALLS } from "./runner/media-failure.js";
@@ -4561,6 +4561,23 @@ const EXTENSIONS: Record<string, Record<string, Json>> = {
         }), "The source listing or comparison, omissions and conflicts."),
         ...errors(400, 401, 403, 404, 412, 422, 429, 500, 503),
         "424": { description: "The folder is in use or the import result is unknown. Try the same move and cursor again.", content: { "application/json": { schema: ref("schemas/Error") } } },
+      },
+      ...ARCHIL_MARK,
+    },
+  },
+  "/workspace/disk/runs/switch": {
+    post: {
+      operationId: "switchWorkspaceDiskRuns", tags: ["agents"], summary: "EXPERIMENTAL: continue runs at rest on their workspace's disk",
+      description: "Only the server token in a workspace without a caller header can switch runs. The next claim uses the imported folder of the same agent. Each run is checked separately. No files change. Supply the import start time to allow a newer workspace home when the old disk has stayed idle. Otherwise both shared folders must match. Use back before the next claim to restore the previous disk. Use dry to check either direction without writing.",
+      requestBody: { required: true, content: { "application/json": { schema: closedWith({
+        agent_id: { type: "string", pattern: ID.source },
+        run_ids: { type: "array", minItems: 1, maxItems: 50, items: { type: "string", pattern: ID.source } },
+      }, { since: { type: "string", format: "date-time" }, back: { const: true }, dry: { const: true } }) } } },
+      responses: {
+        "200": json(closed({ runs: { type: "array", items: closed({
+          run_id: { type: "string" }, status: { enum: [...SWITCH_STATUSES] }, left_out: IMPORT_PAGE.left_out,
+        }) } }), "One result per run in request order, with the import's omission counts."),
+        ...errors(400, 401, 403, 404, 412, 422, 429, 500, 503),
       },
       ...ARCHIL_MARK,
     },
