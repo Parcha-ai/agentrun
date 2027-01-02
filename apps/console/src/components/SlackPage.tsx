@@ -148,7 +148,7 @@ export function SlackPage({ v2, writable, whyNot = "sign_in" }: {
                     <li key={`${a.webhook_id}:${a.at}:${i}`} className="flex flex-wrap items-center gap-x-4 gap-y-1 border-b px-4 py-3 text-body last:border-b-0">
                       <span className="shrink-0 text-muted-foreground">{when(a.at)}</span>
                       <span className="shrink-0 font-mono">{a.type}</span>
-                      <span className={a.error ? "min-w-0 flex-1 font-mono text-destructive-text" : "min-w-0 flex-1 font-mono"}>{outcome(a)}</span>
+                      <span className={a.error ? "min-w-0 flex-1 basis-60 break-words font-mono text-destructive-text" : "min-w-0 flex-1 basis-60 break-words font-mono"}>{outcome(a)}</span>
                       {a.redelivery && <Chip>redelivery</Chip>}
                       {on && <Button type="button" variant="outline" size="sm" disabled={busy} onClick={() => act("The message was not posted again", () => v2.redeliverSlack(a.webhook_id))}>Post again</Button>}
                     </li>
