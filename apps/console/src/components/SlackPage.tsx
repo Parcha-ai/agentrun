@@ -73,6 +73,7 @@ export function SlackPage({ v2, writable, whyNot = "sign_in" }: {
     void act("The event was not changed", async () => setSlack(await v2.saveSlack({ events: { [event]: on } })));
   };
 
+  const on = slack?.configured === true && !slack.disabled;
   if (!slack) return loadError
     ? <Banner tone="error" className="m-8" actions={<Button type="button" size="xs" onClick={load}>Try again</Button>}><p className="font-mono">Slack could not be read: {loadError.code}: {loadError.message}</p></Banner>
     : <p className="p-8 text-center font-mono text-body text-muted-foreground">Loading...</p>;
@@ -110,7 +111,7 @@ export function SlackPage({ v2, writable, whyNot = "sign_in" }: {
                   <Input name="url" type="url" required maxLength={2048} autoComplete="off" spellCheck={false} placeholder="https://hooks.slack.com/services/..." value={url} disabled={!writable} onChange={(e) => setUrl(e.target.value)} />
                 </Field>
                 <div className="flex flex-wrap gap-2">
-                  {slack.configured && <Button type="button" variant="outline" disabled={busy} onClick={() => act("The test was not sent", async () => setTested(await v2.testSlack()))}>Send a test</Button>}
+                  {on && <Button type="button" variant="outline" disabled={busy} onClick={() => act("The test was not sent", async () => setTested(await v2.testSlack()))}>Send a test</Button>}
                   {slack.configured && !removing && writable && <Button ref={removeButton} type="button" variant="outline" disabled={busy} onClick={() => setRemoving(true)}>Remove</Button>}
                   <Button type="submit" variant="primary" disabled={busy || !writable || !url.trim()}>Save</Button>
                 </div>
@@ -149,7 +150,7 @@ export function SlackPage({ v2, writable, whyNot = "sign_in" }: {
                       <span className="shrink-0 font-mono">{a.type}</span>
                       <span className={a.error ? "min-w-0 flex-1 font-mono text-destructive-text" : "min-w-0 flex-1 font-mono"}>{outcome(a)}</span>
                       {a.redelivery && <Chip>redelivery</Chip>}
-                      <Button type="button" variant="outline" size="sm" disabled={busy} onClick={() => act("The message was not posted again", () => v2.redeliverSlack(a.webhook_id))}>Post again</Button>
+                      {on && <Button type="button" variant="outline" size="sm" disabled={busy} onClick={() => act("The message was not posted again", () => v2.redeliverSlack(a.webhook_id))}>Post again</Button>}
                     </li>
                   ))}
                 </ul>
