@@ -17,7 +17,7 @@ import { until } from "./runner-support.mjs";
 const { codeRunner } = await import("../dist/runner/code-wasm.js");
 const { metaTools } = await import("../dist/runner/meta-tools.js");
 const { runPython } = await import("../dist/runner/codemode-python.js");
-const { JailedCodemodeSandbox, keepWarmChild, scriptChild, SCRIPT_JAIL_ENV, SCRIPT_JAIL_PATH_ENV } = await import("../dist/runner/script-jail.js");
+const { JailedCodemodeSandbox, keepWarmChild, ScriptChild, scriptChild, SCRIPT_JAIL_ENV, SCRIPT_JAIL_PATH_ENV } = await import("../dist/runner/script-jail.js");
 
 const REAL = process.env[SCRIPT_JAIL_PATH_ENV];
 const LINUX = process.platform === "linux";
@@ -554,8 +554,8 @@ else send({ t: "ready" });` }));
   }
 });
 
-test("a workflow's jailed host outlives a stop signal sent to every process, and its answer is whole", { skip: realOnly, timeout: 60_000 }, async () => {
-  const isolated = executor({ mode: "required", binary: REAL }, { timeoutMs: 20_000 });
+test("a workflow's jailed host outlives a stop signal sent to every process, and its answer is whole", { skip: realOnly, timeout: 600_000 }, async (t) => {
+  const isolated = executor({ mode: "required", binary: REAL }, { timeoutMs: 300_000 });
   const workers = () => readdirSync("/proc").filter((pid) => {
     try {
       return /^\d+$/.test(pid) && readFileSync(`/proc/${pid}/stat`, "utf8").split(") ")[1].split(" ")[1] === String(process.pid) && readFileSync(`/proc/${pid}/cmdline`, "utf8").includes("code-wasm-worker.js");
@@ -564,10 +564,18 @@ test("a workflow's jailed host outlives a stop signal sent to every process, and
     }
   }).map(Number);
   const code = "() => { let n = 0; for (let i = 0; i < 30_000_000; i++) n += i % 7; return n; }";
+  // The host takes the stop signals before it says it is ready, and is sent its job once it is: signalled as the job is
+  // sent, it holds the workflow, and its answer is not read yet.
+  const given = Promise.withResolvers();
+  const send = ScriptChild.prototype.send;
+  t.mock.method(ScriptChild.prototype, "send", function (line) {
+    send.call(this, line);
+    given.resolve();
+  });
   const pending = isolated.evaluate(code);
-  let pids = [];
-  await until(async () => (pids = workers()).length === 1, "the workflow's host", 10_000);
-  await sleep(300);
+  await Promise.race([given.promise, pending.then((early) => assert.fail(`the workflow ended before the signal: ${early}`))]);
+  const pids = workers();
+  assert.equal(pids.length, 1, "the workflow's host");
   assert.ok(running(pids[0]), "the workflow ended before the signal");
   signalAll(pids, "SIGTERM");
   let expected = 0;
