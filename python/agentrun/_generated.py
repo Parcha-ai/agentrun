@@ -4505,6 +4505,7 @@ class RunSummary(_RunSummaryRequired, total=False):
     cli_learning: RunSummaryCliLearning
     native: RunSummaryNative
     pane: str
+    on_model_key_spent: Literal["wait"]
     factory: RunSummaryFactory
     console_url: str
     labels: dict[str, str]
@@ -8612,6 +8613,7 @@ class Run(_RunRequired, total=False):
     sdk: RunSdk | RunSdk2
     cli_learning: RunCliLearning
     native: RunNative
+    on_model_key_spent: Literal["wait"]
     factory: RunFactory
     console_url: str
     labels: dict[str, str]
@@ -8627,7 +8629,6 @@ class Run(_RunRequired, total=False):
     github: Literal["operator"]
     egress: Literal["none", "open"]
     cap_pricing: Literal["expected"]
-    on_model_key_spent: Literal["wait"]
     raises: Literal["never"]
     idle_paused: Literal[True]
     files_writing: Literal[True]

@@ -1769,6 +1769,7 @@ export function summaryOfView(view: Record<string, unknown>): Record<string, unk
     ...(view.native ? {native:view.native} : {}),
     ...(view.pane ? { pane: view.pane } : {}),
     ...(effort ? { effort } : {}),
+    ...(view.on_model_key_spent === "wait" ? { on_model_key_spent: "wait" } : {}),
     ...(view.idle_paused ? { idle_paused: true } : {}),
     created_at, ended_at, error, review, pending: listedPending(pending as Pending), cost, stopped_for, budget_refused_calls, archived_at, imported_from, trigger, labels,
     learning: learning ? shortOf(learning as Parameters<typeof shortOf>[0]) : null,
@@ -1878,8 +1879,8 @@ function cutAtServe(listing: KeptListing, value: unknown, page: PageCut): unknow
 }
 
 /** What listingOverStore stamps its listings with. It tells apart listings whose items alone read alike. 1: a held run that
- *  its host stopped says `broke_off`. 2: a session in a CLI carries `pane`. */
-const LISTING_VERSION = 2;
+ *  its host stopped says `broke_off`. 2: a session in a CLI carries `pane`. 3: a run can name its model key wait. */
+const LISTING_VERSION = 3;
 
 /** Whether `listing` says only that its run was stopped, with no version: a held run that its host stopped may read so,
  *  and the list of runs that need a person leaves such a row out. */
@@ -1891,12 +1892,18 @@ const unversionedStop = ({ item, version }: KeptListing): boolean =>
 const restUnpaned = ({ item, version }: KeptListing): boolean =>
   (version ?? 0) < 2 && item.status === "input_required" && item.state === "idle" && item.pending === null;
 
+/** A stop or a missed wake can ask for a new model key. Wakes are read at request time, so any completed
+ *  agentic run can show one. The field itself is optional even on a fresh listing. */
+const restWithoutKeyPolicy = ({ item, version }: KeptListing): boolean =>
+  (version ?? 0) < 3 && item.kind === "agentic" && item.state === "idle" &&
+  (item.status === "completed" || (item.status === "input_required" && isObject(item.pending) && item.pending.kind === "stopped"));
+
 /** Whether `listing` is cut of the server's secrets as they are now, but for the passing ones (listingDigest), and built
- *  by a server that knew every field its item carries now, is no plain stop without a version, and is no rest that may lack its `pane`. A list builds any
+ *  by a server that knew every field its item carries now, including the details of a stopped or resting run. A list builds any
  *  other again before it shows it (routes/run-list.ts runsPage): the run's view cuts a value whole where it holds a secret (a note's name reads
  *  [redacted]), which cutting the built item again could not do. */
 export function builtOfNow(listing: KeptListing, page: PageCut): boolean {
-  return listing.cut === page.digest && LISTING_SINCE.every((field) => field in listing.item) && !capEndUnnamed(listing.item) && !unversionedStop(listing) && !restUnpaned(listing);
+  return listing.cut === page.digest && LISTING_SINCE.every((field) => field in listing.item) && !capEndUnnamed(listing.item) && !unversionedStop(listing) && !restUnpaned(listing) && !restWithoutKeyPolicy(listing);
 }
 
 /** Whether a list item is a run a limit ended, listed by an earlier server without the limit that ended it
