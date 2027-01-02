@@ -51,7 +51,7 @@ import { withFolderRelease, releaseMode, sweepStanding } from "./release-folder.
 import timers from "node:timers/promises";
 import { createHash } from "node:crypto";
 // Without the store's settings this server has no id, so no run's computer is this server's either, and none is ended.
-import { type ComputerInfo, type ComputerProvider, DEADLINE_LABEL, epochOf, fail, ok, OWNER_LABEL, ownerOf, RUN_HASH_LABEL, RUN_LABEL, RUN_ROLE_LABEL, RUN_START_LABEL, type Result, runHashOf, RUN_SERVER_LABEL, sweep, type Swept } from "@parcha/agentrun-computer";
+import { type ComputerInfo, type ComputerProvider, DEADLINE_LABEL, epochOf, fail, ok, OWNER_LABEL, ownerOf, RUN_HASH_LABEL, RUN_LABEL, RUN_ROLE_LABEL, RUN_START_LABEL, type Result, runHashOf, RUN_SERVER_LABEL, sweep } from "@parcha/agentrun-computer";
 import { ARCHIL_S3_URLS, archilBoxRegion, archilRegionsEnabled, checkDeletedDisk, loadArchilSettings, providerSettingsNow, UNUSED_DISK_PREFIX, unusedDiskOf, withArchilRegion } from "../archil-settings.js";
 import { KEY_TABLE, type KeyTable, type ProviderSettings, providerOptions } from "../computer-keys.js";
 import { envValue } from "../key-meta.js";
@@ -142,7 +142,7 @@ export interface JanitorDeps {
 }
 
 /** One provider's sweep: what it ended, or why it could not sweep, in words. */
-export type ProviderSweep = { readonly provider: string; readonly region?: string; readonly swept: Result<Swept>; readonly terminalRecovery?: true };
+export type ProviderSweep = { readonly provider: string; readonly region?: string; readonly swept: Awaited<ReturnType<typeof sweep>>; readonly terminalRecovery?: true };
 
 /** This store's runs (each its id and start) by their hash with this server's id and the run's start (runHashOf), read
  *  once per sweep and only when a provider lists a hash. */
@@ -354,7 +354,7 @@ function sayLeft(id: string, region: string | undefined, left: readonly Left[], 
 }
 
 /** `provider` as the sweep sees it: its list cut to this server's computers that no claim holds (sweepable), and its leftovers pass (where it has one) cut to this server's (leftoverMine).
- *  A computer of a run that is over is listed past its deadline (the run's end is its deadline), so the sweep ends it
+ *  A computer of a run that is over is marked by runEnded, so the sweep ends it
  *  now: a server that stopped before its run's end let go of an earlier claim's computer (run-end-computers.ts) leaves
  *  it for this sweep, never for its day-long deadline. Each call goes to the provider itself, so its own state is used
  *  as it is. */
@@ -362,6 +362,7 @@ function thisServers(provider: ComputerProvider, store: JanitorDeps["store"], ou
   // The agents' own computers the list kept, by id: their delete goes under the agent's hold (deleteUnderHold), which
   // also clears the agent's record of it, so its view no longer shows it deleting.
   const ownedBy = new Map<string, string>();
+  const over = new Set<ComputerInfo>();
   const owners = new Map<string, RunRow>();
   // The machines the list kept that their run's park row keeps, by id: the row is marked ending before
   // the delete (endingKeptMachine), and a row a claim has is left with its machine. A machine whose run's row could not
@@ -489,13 +490,14 @@ function thisServers(provider: ComputerProvider, store: JanitorDeps["store"], ou
         const label = ownerOf(info.labels);
         const owner = info.owner ?? (label.ok ? label.value : undefined);
         if (owner !== undefined) ownedBy.set(info.ref.id, owner.agent);
-        kept.push(mine === "over" ? { ...info, deadline: new Date(at - 1) } : info);
+        if (mine === "over") over.add(info);
+        kept.push(info);
       }
       if (!context?.signal?.aborted) tellLeft?.(left);
       return ok(kept);
     },
   };
-  return { scoped, recoverTerminal };
+  return { scoped, recoverTerminal, runEnded: (info: ComputerInfo) => over.has(info) };
 }
 
 /** `work` given a signal cut at `ms` (or with `signal`), answered at the cut whether or not `work` heeds it: a call that
@@ -556,7 +558,7 @@ async function sayCredit(id: string, provider: ComputerProvider, log: (line: str
 
 /** One sweep of each configured provider: expiry on janitor providers, terminal-run recovery on supported vendor
  *  providers. A provider that fails is answered in its words. */
-export async function sweepServerComputers(deps: Pick<JanitorDeps, "store" | "computers" | "now" | "providerMs"> & Partial<Pick<JanitorDeps, "env" | "sealKey" | "mountControl">> & { readonly log?: (line: string) => void }, signal?: AbortSignal, cursor: ScopedCursor = { state: 0, before: {} }, secrets?: Set<string>): Promise<ProviderSweep[]> {
+export async function sweepServerComputers(deps: Pick<JanitorDeps, "store" | "computers" | "now" | "providerMs"> & Partial<Pick<JanitorDeps, "env" | "sealKey" | "mountControl">> & { readonly log?: (line: string) => void }, signal?: AbortSignal, cursor: ScopedCursor = { state: 0, before: {} }, secrets?: Set<string>, overdue = new Map<string, Map<string, number>>()): Promise<ProviderSweep[]> {
   const { store, computers } = deps;
   const writes = intervalWrites(store, deps.log, deps.now);
   const at = (deps.now ?? Date.now)();
@@ -595,9 +597,22 @@ export async function sweepServerComputers(deps: Pick<JanitorDeps, "store" | "co
     const { log } = deps;
     const region = account && !account.byDefault ? account.region : undefined;
     const sayListed = log && ((listed: readonly ComputerInfo[]) => sayNoServer(id, region, listed, at, log));
-    const { scoped, recoverTerminal } = thisServers(provider, store, ours, ownerServer, at, (machine) => writes.ended(id, machine), keeps, terminalRecovery, scopedList, bulkList, sayListed, log && ((left) => sayLeft(id, region, left, log)), log);
+    const { scoped, recoverTerminal, runEnded } = thisServers(provider, store, ours, ownerServer, at, (machine) => writes.ended(id, machine), keeps, terminalRecovery, scopedList, bulkList, sayListed, log && ((left) => sayLeft(id, region, left, log)), log);
     const ms = scopedList ? Math.min(deps.providerMs ?? SCOPED_PROVIDER_MS, SCOPED_PROVIDER_MS) : deps.providerMs ?? JANITOR_PROVIDER_MS;
-    const swept = await bounded(ms, signal, (cut) => sweep(scoped, { now: new Date(at), signal: cut, ...(ownerGone ? { ownerGone } : {}), ...(recoverTerminal ? { recoverTerminal } : {}) }));
+    const key = JSON.stringify([id, account?.region]);
+    const firstRefused = overdue.get(key) ?? new Map<string, number>();
+    const hadRefusals = firstRefused.size > 0;
+    const swept: ProviderSweep["swept"] = await bounded(ms, signal, (cut) => sweep(scoped, { now: new Date(at), signal: cut, runEnded, firstRefused, ...(ownerGone ? { ownerGone } : {}), ...(recoverTerminal ? { recoverTerminal } : {}) }));
+    const summary = swept.ok ? swept.value.overdue : swept.error.overdue;
+    // Only a completed listing and delete pass clears firstRefused, even if leftovers fail.
+    if (!signal?.aborted && (summary || (hadRefusals && !firstRefused.size))) {
+      if (summary) overdue.set(key, firstRefused);
+      else overdue.delete(key);
+      log?.(logLine("computers_overdue", {
+        provider: id, ...(account ? { region: account.region } : {}), computers: summary?.computers ?? 0,
+        oldest_seconds: summary ? Math.max(0, Math.floor((at - summary.oldest) / 1000)) : 0,
+      }));
+    }
     out.push({ provider: id, ...(region ? { region } : {}), swept, ...(terminalRecovery ? { terminalRecovery: true } : {}) });
   };
   for (const entry of computers.kinds.PROVIDERS) {
@@ -845,6 +860,7 @@ export function startJanitor(deps: JanitorDeps): { readonly first: Promise<void>
   /** Where the kept pass's next pass over the left removes starts (mount-revoke-left.ts MountRevokeStart). */
   const leftStart: MountRevokeStart = {};
   const unusedCursor: { after?: string } = {};
+  const overdue = new Map<string, Map<string, number>>();
   const scopedCursor: ScopedCursor = { state: 0, before: {} };
   const keptPass = async (secrets: Set<string>): Promise<void> => {
     const kept = await sweepKeptComputers({ ...deps, leftStart }, secrets);
@@ -952,7 +968,7 @@ export function startJanitor(deps: JanitorDeps): { readonly first: Promise<void>
       // Start both together and wait for both even if one fails, so passes never overlap.
       const [disks, boxes] = await Promise.allSettled([
         archilRegionsEnabled(deps.env) ? sweepUnusedDisks(deps, unusedCursor, cut.signal, secrets, said) : undefined,
-        sweepServerComputers(deps, cut.signal, scopedCursor, secrets),
+        sweepServerComputers(deps, cut.signal, scopedCursor, secrets, overdue),
       ]);
       if (disks.status === "rejected" && !cut.signal.aborted) deps.log(`the computer janitor could not sweep unused Archil disks: ${redactedProviderText(disks.reason, [...secrets])}`);
       if (boxes.status === "rejected") throw boxes.reason;
