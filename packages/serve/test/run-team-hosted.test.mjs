@@ -659,14 +659,17 @@ for (const [what, off, window] of [
     const at = await hosted(t, { tools: ["wake"] });
     const a = await at.worker("a", `Calls ${JSON.stringify([["wake", { action: "set", reason: "Look again.", in_s: 60 }]])}`);
     await follow(at.api, a, ["completed"], { deadlineMs: 60_000 });
-    const news = async () => (await at.store.triggers.firings(teamWakeId(at.lead))).length;
+    const news = async (worker) => (await at.store.triggers.firings(teamWakeId(at.lead))).filter(({ attrs }) => attrs?.worker === worker).length;
     const wake = (await at.store.triggers.list("w1")).find(({ target }) => target.wake && target.run_id === a);
     await until(async () => (await at.tick(61_000), (await at.store.triggers.wakesAtHost(a)).length > 0), 60_000, "its host has the wake");
-    assert.equal(await news(), 0, "it sleeps");
+    // A later worker's end told: the server has read this one's end, with its wake as it stood.
+    await follow(at.api, await at.worker("b"), ["completed"], { deadlineMs: 60_000 });
+    await until(async () => (await at.tick(), (await news("b")) > 0), 60_000, "the lead hears of a later one");
+    assert.equal(await news("a"), 0, "it sleeps");
     await off(at, wake);
-    await until(async () => (window && (await at.tick(window)), (await news()) > 0), 30_000, "the lead hears of it");
+    await until(async () => (window && (await at.tick(window)), (await news("a")) > 0), 30_000, "the lead hears of it");
     for (let n = 0; n < 2; n++) await at.tick();
-    assert.equal(await news(), 1);
+    assert.equal(await news("a"), 1);
   });
 }
 
