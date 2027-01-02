@@ -103,15 +103,19 @@ export const PI = {
     let over;
     let path;
     try {
-      ({ capLine, sent } = await joinRun({ cli, target, io, env, name: "pi", values, cap }));
+      const joined = await joinRun({ cli, target, io, env, name: "pi", values, cap });
+      ({ capLine, sent } = joined);
       runId = values.run;
+      if (joined.noTerminal) {
+        io.stderr.write(`Run ${runId} has no terminal: pi's opens on a run in a sandbox.\nagentrun runs message ${runId} --content TEXT${targetFlags(values)}\n`);
+        return 1;
+      }
       if (runId === undefined) ({ runId, agent, ownRun, starting } = await startPaneRun({ cli, target, io, values, env, name: "pi", harness: "pi", label: "pi", variable: "AGENTRUN_PI_AGENT", madeOn: PI_MODEL }));
       path = attachPath(target, runId, "pi");
       // The wait for the run's session stops at a refusal of the attach route as the TUI's own dial does (a 4xx but 408 and
       // 429), but for its 404: a session not up yet. A --run already waiting on a pending question skips paneUp so the TUI
       // can show and answer it even if the session was released (404).
-      const initial = values.run !== undefined ? (await call(cli, target, QUIET, "GET", `/runs/${encodeURIComponent(runId)}`, undefined, { signal: AbortSignal.timeout(WATCH_MS) }).catch(() => undefined))?.answer : undefined;
-      if (parkOf(initial)?.park === "question") keepLastRun(env, "pi", target, runId);
+      if (parkOf(joined.initial)?.park === "question") keepLastRun(env, "pi", target, runId);
       else await paneUp({ cli, target, io, env, joined: values.run !== undefined, sent, runId, path, name: "pi", label: "pi session", flags: targetFlags(values), refusal: (status) => status !== 404 && refusal(status), ...(ownRun ? { refused: () => ownRun() } : {}), ...(values.task !== undefined ? { ended: (status) => void (over = status) } : {}) });
     } catch (error) {
       await ownRun?.("its terminal never attached");

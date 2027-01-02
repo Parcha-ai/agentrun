@@ -259,9 +259,13 @@ export function keepLastRun(env, name, target, runId) {
   }
 }
 
+// Only a sandbox takes pi's terminal. An omitted computer leaves that decision to the server.
+const takesPiTerminal = (run) => run.computer?.kind === "sandbox";
+
 /** The run a terminal command opens (`values.run`), and what is done with it before its session: `--continue` names the
  *  run last open in this folder, --task is sent as its next message (sendNext; a blank one is none, and taken out of
  *  `values`), and any start-only flag given beside it (cap via sayCapKept, others via `kept` and sayFlagsKept) is said.
+ *  For pi, read the run before sending anything and return early with noTerminal if it cannot attach.
  *  Returns those lines joined (`capLine`, to print again once the TUI is gone) and `sent` (sendNext); neither for a new run. */
 export async function joinRun({ cli, target, io, env, name, values, cap, kept }) {
   const say = `agentrun ${name}`;
@@ -278,9 +282,14 @@ export async function joinRun({ cli, target, io, env, name, values, cap, kept })
   }
   if (values.run === undefined) return {};
   if (!values.task?.trim()) delete values.task;
+  const readPiRun = async () => (await call(cli, target, QUIET, "GET", `/runs/${encodeURIComponent(values.run)}`, undefined, { signal: AbortSignal.timeout(WATCH_MS) }).catch(() => undefined))?.answer;
+  let initial = name === "pi" ? await readPiRun() : undefined;
+  if (initial?.computer !== undefined && !takesPiTerminal(initial)) return { noTerminal: true };
   const sent = values.task === undefined ? undefined : await sendNext({ cli, target, io, name, what: "--task", runId: values.run, flags: targetFlags(values), content: values.task });
   const lines = [await sayCapKept({ cli, target, io, say, runId: values.run, cap }), ...sayFlagsKept({ io, say, kept })].filter(Boolean);
-  return { sent, capLine: lines.length ? lines.join("\n") : undefined };
+  // A task can change the question pi opens on.
+  if (name === "pi" && values.task !== undefined) initial = await readPiRun();
+  return { initial, sent, capLine: lines.length ? lines.join("\n") : undefined };
 }
 /** What is said of a run that waits at its cap (its read's pending kind budget), with the raise its server suggests and what
  *  to do `then`; else undefined. */
@@ -1355,7 +1364,7 @@ async function otherTool({ cli, target, io, runId, name, flags, signal }) {
     const agent = await read(`/agents/${encodeURIComponent(run.agent_id)}`);
     if (agent?.revision !== run.revision || agent.definition === null || typeof agent.definition !== "object") return undefined;
     harness = harnessOf(agent);
-    if (harness === "pi" && run.computer?.kind !== "sandbox") return run.computer ? null : undefined;
+    if (harness === "pi" && !takesPiTerminal(run)) return run.computer ? null : undefined;
   }
   const runs = Object.hasOwn(TERMINALS, harness) ? TERMINALS[harness] : undefined;
   if (!runs) return null;
