@@ -556,6 +556,7 @@ test("pi: a terminal stop after a pause is on record while the command still run
 for (const before of [false, true]) test(`pi: API stop ${before ? "before the message begins" : "while the model is asked"} with no terminal ever joined: stopped without a hold`, piTest, async (t) => {
   const { talk, stops, closes, next } = await piAtWork(t, false, { joins: false, before });
   if (before) {
+    await until(async () => (await talk.server.store.runs.get(talk.id)).state === "ended", "the first turn's end on the record");
     await closes();
     assert.equal((await talk.api("POST", "/messages", { content: "drop 2" })).status, 202);
   }
