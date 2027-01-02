@@ -1632,7 +1632,7 @@ Say for many runs whether they are at rest.
 
 Route: `GET /runs/rest`.
 
-- `--run STRING` (string, required): A run's id: `run=<id>&run=<id>`, 1 to 50, each once. Anything else in the query is 422.
+- `--run STRING` (string, required): A run's id: `run=<id>&run=<id>`, 1 to 50, each once. Anything else in the query is 422. Give the flag once for each value: all are sent, in the order given.
 
 ### `agentrun runs resume RUN_ID`
 

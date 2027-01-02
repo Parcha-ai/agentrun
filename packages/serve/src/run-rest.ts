@@ -243,8 +243,28 @@ export function runRestReads({ store, context, page, runOutOfScope, teams, log }
     }
   }
 
+  /** The request's own check of the runs it names, outside the line, whose build keeps its own too. `look` asks it, before
+   *  the line and again after a wait, from the request; `cover` puts over the build's answer each run a look refused, or
+   *  couldn't tell. */
+  function sightOf(ids: readonly string[]) {
+    const refused = new Map<string, RunRest>();
+    return {
+      async look(): Promise<void> {
+        for (const id of ids) {
+          try {
+            if (!ID.test(id) || (await runOutOfScope(id))) refused.set(id, { run_id: id, found: "no" });
+          } catch (error) {
+            say(id, "found", error);
+            refused.set(id, unread(id, "not_known"));
+          }
+        }
+      },
+      cover: ({ runs }: { runs: RunRest[] }): { runs: RunRest[] } => ({ runs: runs.map((item) => refused.get(item.run_id) ?? item) }),
+    };
+  }
+
   /** The answer for `ids`, reading runs until `until` (runsRest.now's clock). `signal`: its caller has left. */
-  return async function readRest(ids: readonly string[], until: number, signal?: AbortSignal): Promise<{ runs: RunRest[] }> {
+  async function read(ids: readonly string[], until: number, signal?: AbortSignal): Promise<{ runs: RunRest[] }> {
     const items: RunRest[] = ids.map((id) => unread(id, "not_known"));
     // Whether each run is there comes first: cheap, so a run the time does not reach still says it.
     for (const [at, id] of ids.entries()) {
@@ -260,7 +280,7 @@ export function runRestReads({ store, context, page, runOutOfScope, teams, log }
         say(id, "found", error);
       }
     }
-    const read: { at: number; id: string; moment?: string; labels?: RunRow["labels"] }[] = [];
+    const asked: { at: number; id: string; moment?: string; labels?: RunRow["labels"] }[] = [];
     const covering = page();
     for (const [at, id] of ids.entries()) {
       if (items[at]!.found !== "yes") continue;
@@ -270,12 +290,14 @@ export function runRestReads({ store, context, page, runOutOfScope, teams, log }
       try {
         const { item, ...rows } = await store.snapshot((snapshot) => readIn(snapshot, id, covering, until, signal));
         items[at] = item;
-        if (item.found === "yes") read.push({ at, id, ...rows });
+        if (item.found === "yes") asked.push({ at, id, ...rows });
       } catch (error) {
         say(id, "snapshot", error);
       }
     }
-    await withTeams(items, read);
+    await withTeams(items, asked);
     return { runs: items };
-  };
+  }
+
+  return { read, sightOf };
 }

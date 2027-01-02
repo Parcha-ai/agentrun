@@ -7876,7 +7876,7 @@ export type ListRunRecordingsResponse = {
 
 /** Say for many runs whether they are at rest (GET /runs/rest). */
 export interface GetRunsRestParams {
-  run: Array<unknown>;
+  run: Array<string>;
 }
 export type GetRunsRestResponse = {
   runs: Array<RunRest>;
@@ -10890,7 +10890,7 @@ export const OPERATIONS: Readonly<Record<string, Operation>> = {
   raiseRunCap: {"method":"PATCH","path":"/runs/{run_id}","pathParams":["run_id"],"multiSegment":[],"query":[],"headers":[],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},
   readRunFile: {"method":"GET","path":"/runs/{run_id}/files/{path}","pathParams":["run_id","path"],"multiSegment":["path"],"query":["download","cut"],"headers":["Range"],"body":null,"answer":"bytes","secret":false,"publicFields":[],"tagged":false},
   listRunRecordings: {"method":"GET","path":"/runs/{run_id}/recordings","pathParams":["run_id"],"multiSegment":[],"query":[],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
-  getRunsRest: {"method":"GET","path":"/runs/rest","pathParams":[],"multiSegment":[],"query":["run"],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
+  getRunsRest: {"method":"GET","path":"/runs/rest","pathParams":[],"multiSegment":[],"query":["run"],"lists":["run"],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   resumeRun: {"method":"POST","path":"/runs/{run_id}/resume","pathParams":["run_id"],"multiSegment":[],"query":[],"headers":["Idempotency-Key"],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   listRunRollouts: {"method":"GET","path":"/runs/{run_id}/rollouts","pathParams":["run_id"],"multiSegment":[],"query":["after","limit"],"headers":[],"body":null,"answer":"json","secret":false,"publicFields":[],"tagged":false},
   createRun: {"method":"POST","path":"/agents/{agent_id}/runs","pathParams":["agent_id"],"multiSegment":[],"query":[],"headers":["Idempotency-Key","AgentRun-Replay-Only","AgentRun-Fetch-Group","AgentRun-Browser-Sends","AgentRun-Browser-Sends-Note"],"body":{"required":true,"types":["application/json"]},"answer":"json","secret":false,"publicFields":[],"tagged":false},

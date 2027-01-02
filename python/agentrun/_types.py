@@ -47,6 +47,8 @@ class Operation:
     """A secret body's string fields that are no secret, by their full path."""
     tagged: bool
     """The answer carries an ETag: it comes back as Tagged(body, etag)."""
+    lists: Tuple[str, ...] = ()
+    """The query parameters that are lists: each is sent once for each value, in the order given."""
 
 
 class Call(Protocol):

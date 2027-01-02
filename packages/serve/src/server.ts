@@ -5169,8 +5169,15 @@ async function startHolding(options: ServeOptions, data: string, checked: { maxR
         const until = runsRest.now() + runsRest.budgetMs;
         const ids = restIdsOf(url);
         const { signal, now } = asker();
-        // The call asks no one run's rights again after its wait: it reads each run's after it.
-        return send(res, 200, await keptAnswers.inPlace(workspaceNow() ?? "", () => readRunsRest(ids, until, signal), { signal, now, allowed: async () => keyStillTaken() }), { "cache-control": "no-store" });
+        // Each named run's workspace is asked here, by the request, before its place and again after a wait.
+        const sight = readRunsRest.sightOf(ids);
+        await sight.look();
+        const allowed = async () => {
+          keyStillTaken();
+          await sight.look();
+        };
+        const answer = await keptAnswers.inPlace(workspaceNow() ?? "", () => readRunsRest.read(ids, until, signal), { signal, now, allowed });
+        return send(res, 200, sight.cover(answer), { "cache-control": "no-store" });
       }
       case "getRun":
         return getRun(res, url, id, linkOrigin(req), ended, byHost(req), !(MCP_CALL in req) && (env[KEEP_ENV] === "1" || keptRuns?.has(id) !== false), asker());

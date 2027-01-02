@@ -15,6 +15,7 @@ import { until } from "./runner-support.mjs";
 const { openStore } = await import("../dist/store/index.js");
 const { runsRest } = await import("../dist/run-rest.js");
 const { endedBuilds } = await import("../dist/ended-builds.js");
+const { KeptAnswers } = await import("../dist/kept-answers.js");
 const { timelineRenders } = await import("../dist/store-reads/journal.js");
 const { mintSecret } = await import("../dist/standard-webhooks.js");
 const { keptKeyOf } = await import("../dist/workspace/computer-kept.js");
@@ -318,6 +319,75 @@ test("a deleted run, an unknown one, one of another workspace and one the caller
   for (const [at, id] of ids.entries()) assert.equal((await mine("GET", `/runs/${encodeURIComponent(id)}`)).status, { deleted: 410, no: 404, yes: 200 }[items[at].found], id);
   // The operator's unscoped token reads every workspace's, as the single read does.
   assert.deepEqual((await restOf(operator, [kept, other])).map((item) => item.found), ["yes", "yes"]);
+});
+
+/** A scoped server with an ended run of workspace `team:a` (`runs.a`) and one of `team:b` (`runs.b`), two places of
+ *  ended builds, and `behind(holder, held, api)`: `api`'s call for both runs once it has waited for the places two calls
+ *  of `holder` held, each at its run `held`. */
+async function twoWorkspaces(t) {
+  const scoped = `not-a-secret-scoped-${"0".repeat(24)}`;
+  const server = await served(t, { runner: false, apiOnly: true, tokens: [{ id: "v2", token: scoped }, { id: "ops", token: HOST }], workspaceTokens: ["v2"] });
+  const caller = client(server.baseUrl, scoped);
+  const operator = client(server.baseUrl, HOST);
+  const [a, b] = ["team:a", "team:b"].map((name) => (method, path, body) => caller(method, path, body, { "agentrun-workspace": name }));
+  const runs = {};
+  for (const [name, api] of [["a", a], ["b", b]]) {
+    const created = await api("POST", "/agents", { definition: { version: 1, name: "One", instructions: "Answer.", skills: [], tools: [] } });
+    assert.equal(created.status, 201, JSON.stringify(created.body));
+    runs[name] = await start(api, created.body.agent_id, "Hello.");
+    await laid(server.store, runs[name], 2);
+  }
+  await server.listingSettled();
+  const ids = [runs.a, runs.b];
+
+  const bounds = { ...endedBuilds };
+  const { inPlace } = KeptAnswers.prototype;
+  let lined = 0;
+  KeptAnswers.prototype.inPlace = function (...args) {
+    const answer = inPlace.apply(this, args);
+    lined++;
+    return answer;
+  };
+  t.after(() => (Object.assign(endedBuilds, bounds), (KeptAnswers.prototype.inPlace = inPlace)));
+  Object.assign(endedBuilds, { places: 2, perWorkspace: 2 });
+
+  const behind = async (holder, held, api) => {
+    const gate = Promise.withResolvers();
+    let holding = 0;
+    server.on.snapshot = (run) => (holding < 2 ? (holding++, gate.promise.then(run)) : run());
+    const holders = [1, 2].map(() => restOf(holder, [held]));
+    await until(() => holding === 2, "both places are held");
+    const before = lined;
+    const waiting = restOf(api, ids);
+    await until(() => lined > before, "the call is in the line");
+    gate.resolve();
+    const [items] = await Promise.all([waiting, ...holders]);
+    delete server.on.snapshot;
+    return items;
+  };
+  return { server, runs, ids, a, b, operator, behind };
+}
+const found = (items) => items.map((item) => item.found);
+
+test("a call of a workspace that waited behind calls with no workspace reads another's run as missing", { timeout: 120_000 }, async (t) => {
+  const { runs, ids, a, operator, behind } = await twoWorkspaces(t);
+  const alone = await restOf(a, ids);
+  assert.deepEqual(found(alone), ["yes", "no"]);
+  assert.deepEqual(await behind(operator, runs.a, a), alone);
+});
+
+test("a call of a workspace that waited behind another workspace's calls reads as its own", { timeout: 120_000 }, async (t) => {
+  const { runs, ids, a, b, behind } = await twoWorkspaces(t);
+  const alone = await restOf(a, ids);
+  assert.deepEqual(found(alone), ["yes", "no"]);
+  assert.deepEqual(await behind(b, runs.b, a), alone);
+});
+
+test("a call with no workspace that waited behind a workspace's calls reads as it would without waiting", { timeout: 120_000 }, async (t) => {
+  const { runs, ids, a, operator, behind } = await twoWorkspaces(t);
+  const alone = await restOf(operator, ids);
+  assert.deepEqual(found(alone), ["yes", "yes"]);
+  assert.deepEqual(await behind(a, runs.a, operator), alone);
 });
 
 test("no id, more than 50, one twice, or anything else in the query is 422; `rest` is never a run's id", { timeout: 120_000 }, async (t) => {

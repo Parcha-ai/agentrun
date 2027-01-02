@@ -142,8 +142,9 @@ export function clientText(ops, map, commandOf) {
     if (op.body?.type) lines.push(`export type ${P}Body = ${types.ts(op.body.type)};`);
     const params = [...query, ...headers];
     if (params.length) {
+      const one = (shape) => (shape.enum ? shape.enum.map((v) => JSON.stringify(v)).join(' | ') : types.ts({ type: shape.type }));
       const field = (p) => {
-        const type = p.in === 'header' ? 'string' : p.enum ? p.enum.map((v) => JSON.stringify(v)).join(' | ') : types.ts({ type: p.type });
+        const type = p.in === 'header' ? 'string' : p.items ? `Array<${one(p.items)}>` : one(p);
         return `  ${key(p.name)}${p.required ? '' : '?'}: ${type};`;
       };
       lines.push(`export interface ${P}Params {\n${params.map(field).join('\n')}\n}`);
@@ -213,7 +214,7 @@ export function clientText(ops, map, commandOf) {
     table.push(`  ${id}: ${JSON.stringify({
       method: op.method, path: op.path, pathParams,
       multiSegment: map.multiSegment[id] ? [map.multiSegment[id]] : [],
-      query: query.map((p) => p.name), headers: headers.map((p) => p.name),
+      query: query.map((p) => p.name), ...(query.some((p) => p.items) ? { lists: query.filter((p) => p.items).map((p) => p.name) } : {}), headers: headers.map((p) => p.name),
       body: op.body ? { required: op.body.required, types: op.body.types } : null,
       answer, secret, publicFields: secret ? map.publicFields[id] ?? [] : [], tagged: tagged && !download,
     })},`);

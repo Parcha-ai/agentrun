@@ -895,7 +895,8 @@ function terminalRequest() {
 
 async function command(entry, argv, env, io) {
   const options = { ...GLOBAL };
-  for (const f of [...entry.query, ...entry.headers, ...entry.bodyFlags]) options[flag(f.name)] = { type: f.type === "boolean" ? "boolean" : "string" };
+  // A list's flag may be given several times: every value is kept, in order. Any other keeps its last.
+  for (const f of [...entry.query, ...entry.headers, ...entry.bodyFlags]) options[flag(f.name)] = { type: f.type === "boolean" ? "boolean" : "string", ...(f.list ? { multiple: true } : {}) };
   if (entry.hasBody) Object.assign(options, { body: { type: "string" }, "body-type": { type: "string" } });
   Object.assign(options, FLAGS[entry.operationId]?.options);
   if (ALL.listing(entry)) options.all = { type: "boolean" };
@@ -924,7 +925,7 @@ async function command(entry, argv, env, io) {
   const query = new URLSearchParams();
   for (const q of entry.query) {
     const value = values[flag(q.name)];
-    if (value !== undefined) query.set(q.name, String(coerce(q, value)));
+    if (value !== undefined) for (const one of q.list ? value : [value]) query.append(q.name, String(coerce(q, one)));
     else if (q.required) throw usageError(`${usageOf(entry)} needs --${flag(q.name)}.`);
   }
   const headers = {};

@@ -139,7 +139,11 @@ export class AgentRun {
     const path = op.path.replace(/\{([^}]+)\}/g, (_, name: string) => segmentOf(args[op.pathParams.indexOf(name)], name, op.multiSegment.includes(name)));
     const given = (params ?? {}) as Record<string, unknown>;
     const query = new URLSearchParams();
-    for (const name of op.query) if (given[name] !== undefined && given[name] !== null) query.set(name, String(given[name]));
+    for (const name of op.query) {
+      const value = given[name];
+      if (value === undefined || value === null) continue;
+      for (const one of op.lists?.includes(name) && Array.isArray(value) ? value : [value]) query.append(name, String(one));
+    }
     const headers: Record<string, string> = {};
     for (const name of op.headers) {
       const value = given[name];

@@ -5176,8 +5176,9 @@ export const COMMANDS = [
       {
         "name": "run",
         "type": "string",
+        "list": true,
         "required": true,
-        "description": "A run's id: `run=<id>&run=<id>`, 1 to 50, each once. Anything else in the query is 422."
+        "description": "A run's id: `run=<id>&run=<id>`, 1 to 50, each once. Anything else in the query is 422. Give the flag once for each value: all are sent, in the order given."
       }
     ],
     "headers": [],
