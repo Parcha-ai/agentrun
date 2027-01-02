@@ -347,7 +347,7 @@ export interface LaunchDisk {
 }
 
 /** The disk a launch body names, as read back, or undefined. */
-function readDisk(value: unknown): LaunchDisk | undefined {
+export function readDisk(value: unknown): LaunchDisk | undefined {
   if (!isObject(value) || typeof value.disk_id !== "string") return undefined;
   const { kind, region } = value;
   if (kind !== "launch" && kind !== "agent" && kind !== "workspace") return undefined;

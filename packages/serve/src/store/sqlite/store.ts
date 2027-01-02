@@ -638,6 +638,12 @@ const mcpServerOf = (r: McpServerRecord, at: number = Number((r as McpServerReco
 });
 const mcpPinOf = (r: McpPinRecord): McpPinRow => ({ runId: r.run_id, body: JSON.parse(r.mcp_pin), pinnedAt: Number(r.created_at) });
 
+function fetchScopeOf(row: { workspace: string | null; fetch_group: string | null }) {
+  // A workspace wins over a group: COALESCE(runs.workspace, agents.workspace, runs.fetch_group).
+  if (row.workspace !== null) return { name: row.workspace, by: "workspace" as const };
+  return row.fetch_group !== null ? { name: row.fetch_group, by: "group" as const } : null;
+}
+
 type SettingRecord = { key: string; value: string; updated_at: number };
 const settingOf = (r: SettingRecord): SettingRow => ({ key: r.key, value: JSON.parse(r.value), updatedAt: r.updated_at });
 
@@ -658,11 +664,13 @@ function settingsPrefix(prefix: string) {
     params: [prefix, ...(upper === undefined ? [] : [upper]), prefix, prefix],
   };
 }
-async function settingsRows(db: Pick<SqliteExecutor, "all">, filter?: { readonly prefix: string; readonly connectorId?: string }): Promise<SettingRow[]> {
+async function settingsRows(db: Pick<SqliteExecutor, "all">, d: Dialect, filter?: Parameters<Settings["all"]>[0]): Promise<SettingRow[]> {
   if (filter?.connectorId !== undefined && !validConnectorId(filter.connectorId)) return [];
   const range = filter ? settingsPrefix(filter.prefix) : undefined;
-  const selection = `SELECT key, value, updated_at FROM settings${range ? ` WHERE ${range.clause}` : ""}`;
+  const disk = filter?.diskId === undefined ? "" : ` AND ${d.jsonText(readableJson(d, "settings.value"), ["diskId"])} = ?`;
+  const selection = `SELECT key, value, updated_at FROM settings${range ? ` WHERE ${range.clause}` : ""}${disk}`;
   const params = range?.params ?? [];
+  if (filter?.diskId !== undefined) params.push(filter.diskId);
   // UNION ALL keeps both branches in one snapshot. An OR can make SQLite scan every connector's payload in the namespace.
   // Null metadata can come from a legacy write. Checking the JSON owner in both branches keeps those rows scoped.
   const query = filter?.connectorId === undefined ? `${selection} ORDER BY key`
@@ -2501,10 +2509,39 @@ class SqliteStore implements Store, LeaseStore {
       },
       fetchScope: async (id) => {
         const row = await db.get<{ workspace: string | null; fetch_group: string | null }>("SELECT COALESCE(runs.workspace, agents.workspace) AS workspace, runs.fetch_group AS fetch_group FROM runs JOIN agents ON agents.id = runs.agent_id WHERE runs.id = ?", id);
-        if (!row) return undefined;
-        // A workspace wins over a group: COALESCE(runs.workspace, agents.workspace, runs.fetch_group).
-        if (row.workspace !== null) return { name: row.workspace, by: "workspace" as const };
-        return row.fetch_group !== null ? { name: row.fetch_group, by: "group" as const } : null;
+        return row && fetchScopeOf(row);
+      },
+      importRuns: async (agentId) => {
+        const body = readableJson(d, "l.body");
+        // Extract both paths together. Materialize only the small pair so reading each disk
+        // field never repeats the launch projection. json_to_record requires an object.
+        const parts = d.name === "postgres"
+          ? `(SELECT json_build_array(fields.archil_disk, fields.pane)
+              FROM json_to_record(CASE WHEN substr(l.body, 1, 1) = '{' OR l.body ~ '^[[:space:]]+[{]'
+                THEN ${body}::json END)
+                AS fields(archil_disk json, pane text))`
+          : `json_extract(${body}, '$.archil_disk', '$.pane')`;
+        const field = (key: string) => d.jsonValue("(parts -> 0)", [key]);
+        const rows = await db.all<{
+          id: string; purged_at: number | null; disk: string | null; workspace: string | null; fetch_group: string | null;
+          launched: number | boolean; pane: number | boolean; disk_id: string | null; kind: string | null; region: string | null; kept: string | null;
+        }>(`WITH selected AS MATERIALIZED (
+            SELECT r.id, r.started_at, r.purged_at, r.disk, COALESCE(r.workspace, a.workspace) AS workspace, r.fetch_group,
+              l.run_id IS NOT NULL AS launched, ${parts} AS parts
+            FROM runs r JOIN agents a ON a.id = r.agent_id
+            LEFT JOIN run_launch l ON l.run_id = r.id
+            WHERE r.agent_id = ? AND r.${NOT_A_LEARNING_RUN}
+          )
+          SELECT s.id, s.purged_at, s.disk, s.workspace, s.fetch_group, s.launched, COALESCE(parts ->> 1, '') <> '' AS pane,
+            ${field("disk_id")} AS disk_id, ${field("kind")} AS kind, ${field("region")} AS region, p.value AS kept
+          FROM selected s LEFT JOIN settings p ON p.key = 'archil.run.' || s.id
+          ORDER BY s.started_at DESC, s.id DESC`, agentId);
+        const decode = (text: string | null): unknown => text === null ? undefined : JSON.parse(text);
+        return rows.map(row => ({
+          id: row.id, purgedAt: row.purged_at, disk: row.disk, scope: fetchScopeOf(row),
+          hasLaunch: Boolean(row.launched), pane: Boolean(row.pane), kept: decode(row.kept),
+          archilDisk: { disk_id: decode(row.disk_id), kind: decode(row.kind), region: decode(row.region) },
+        }));
       },
       launch: (runId) => readLaunch(db, runId),
       launchWithCensus: (runId) => readLaunchWithCensus(db, runId),
@@ -3922,7 +3959,7 @@ class SqliteStore implements Store, LeaseStore {
       remove: async (key) => {
         await db.write([{ sql: "DELETE FROM settings WHERE key = ?", params: [key] }]);
       },
-      all: (filter) => settingsRows(db, filter),
+      all: (filter) => settingsRows(db, d, filter),
       marks: async (watched) => {
         const mark = "CAST(COUNT(*) AS TEXT) || ':' || CAST(COALESCE(SUM(updated_at), 0) AS TEXT) AS mark";
         const groups = (Object.entries(watched) as [string, SettingGroup][]).map(([name, group]) => {
@@ -3944,7 +3981,7 @@ class SqliteStore implements Store, LeaseStore {
         if (!validConnectorId(owner) || !validConnectorId(command.command_id)) throw new TypeError("Invalid remote command or connector ID.");
         return db.transaction(async (tx) => {
           await d.lockKey(tx, `native.remote.admit:${owner}`);
-          const rows = await settingsRows(tx, { prefix: NATIVE_COMMAND_PREFIX, connectorId: owner });
+          const rows = await settingsRows(tx, d, { prefix: NATIVE_COMMAND_PREFIX, connectorId: owner });
           let active = 0;
           for (const { value } of rows) {
             const state = (value as { state?: unknown }).state;

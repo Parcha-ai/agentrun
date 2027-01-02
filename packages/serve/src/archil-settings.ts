@@ -17,7 +17,7 @@ import { ARCHIL_API_KEY_ROW, envValue, type KeyEnv } from "./key-meta.js";
 import { errLine } from "./line-out.js";
 import { logLine } from "./print.js";
 import type { Claim, Runs, Settings } from "./store/index.js";
-import type { LaunchDisk, RunLaunch } from "./run-launch.js";
+import type { LaunchDisk } from "./run-launch.js";
 import { pinnedImage } from "./workspace/archil-disk.js";
 import { ARCHIL_CONTROL_URLS, archilHasExec } from "./workspace/archil-mount-credential.js";
 
@@ -332,10 +332,10 @@ export async function runDiskRegion(store: { settings: Pick<Settings, "get"> }, 
   return placedDiskRegion("agent", stored?.region ?? launch?.region, defaults, env);
 }
 
-/** The agents whose own disk (agentDiskOf) is `diskId`, read from every agent's disk row. */
+/** The agents whose own disk (agentDiskOf) is `diskId`, in settings key order. */
 export async function agentsOnDisk(store: { settings: Pick<Settings, "all"> }, diskId: string): Promise<string[]> {
   const prefix = agentDiskKey("");
-  const rows = await store.settings.all({ prefix });
+  const rows = await store.settings.all({ prefix, diskId });
   return rows.filter((row) => typeof row.value === "object" && row.value !== null && (row.value as Record<string, unknown>).diskId === diskId).map((row) => row.key.slice(prefix.length));
 }
 
@@ -448,10 +448,11 @@ export async function storePendingDisk(
 
 /** The disk a run used. A pane may have found a ready workspace disk after admission picked
  *  the agent's disk. Every other named disk remains pinned by the launch. */
-export async function runDiskKept(store: { settings: Pick<Settings, "get"> }, runId: string, launch?: RunLaunch): Promise<LaunchDisk | undefined> {
+export async function runDiskKept(store: { settings: Pick<Settings, "get"> }, runId: string,
+    launch?: { archilDisk?: LaunchDisk; pane?: string | boolean }, record?: { kept: unknown }): Promise<LaunchDisk | undefined> {
   const named = launch?.archilDisk;
   if (named && (!launch?.pane || named.kind !== "agent")) return named;
-  const read = await store.settings.get(runDiskKey(runId));
+  const read = record ? record.kept : await store.settings.get(runDiskKey(runId));
   const { diskId, region, kind } = typeof read === "object" && read !== null ? read as Record<string, unknown> : {};
   if (typeof diskId !== "string" || !ARCHIL_DISK_ID.test(diskId)) return named;
   if (kind === "workspace" && nonEmpty(region)) return { diskId, region, kind };
