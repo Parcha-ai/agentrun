@@ -516,6 +516,30 @@ describe("a new schedule", () => {
 });
 
 describe("one schedule", () => {
+  const archiveMessage = "The agent Triage is archived: unarchive it, then turn the trigger on.";
+  const archived = { at: NIGHTLY.updated_at, reason: "agent_archived", detail: archiveMessage } as const;
+  it.each([
+    ["turned off with its agent", archived],
+    ["paused without a reason", null],
+  ] as const)("explains the archive once and hides Resume and Run now for a trigger %s", async (_, disabled) => {
+    const agents = [{ ...AGENTS[0], archived_at: archived.at }];
+    const triggers = [{ ...NIGHTLY, enabled: false, next_at: null, disabled }];
+    const t = await open(server({ agents, triggers }).v2, { trigger: NIGHTLY.id });
+    expect(t.button(/^Resume$/)).toBeUndefined();
+    expect(t.button(/^Run now$/)).toBeUndefined();
+    expect(t.host.querySelector("[data-disabled]")?.textContent).toContain(archiveMessage);
+    expect(t.text().split(archiveMessage)).toHaveLength(2);
+    expect(t.button(/^Edit$/)).toBeDefined();
+    expect(t.button(/^Delete$/)).toBeDefined();
+  });
+
+  it("offers Resume and Run now for a restored agent with an archive reason on the trigger", async () => {
+    const triggers = [{ ...NIGHTLY, enabled: false, next_at: null, disabled: archived }];
+    const t = await open(server({ triggers }).v2, { trigger: NIGHTLY.id });
+    expect(t.button(/^Resume$/)).toBeDefined();
+    expect(t.button(/^Run now$/)).toBeDefined();
+  });
+
   it("lists its firings, newest first: what came of each, its time, by hand or not, and its run", async () => {
     const firings = { trg_1: [
       firing({ key: "f3", status: "started", by: "manual", run_id: "01a1a88f-5f5c-7ce4-a912-fb765b62e88b" }),
