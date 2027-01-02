@@ -1135,6 +1135,11 @@ export function mcpGateway(options: McpGatewayOptions): McpGateway {
             if (limits?.countUpToUsd !== undefined) {
               if (falFailed(entry)) return 0;
               if (limits.limitUsd !== undefined) return gatewayEstimateCost(entry, { ...limits, unitUsd: unit });
+              // An exact bound can carry a verified rate without estimate limits.
+              if (unit !== undefined) {
+                const usd = reportedJobCost(entry, unit);
+                return usd === undefined ? undefined : countedReport(usd, limits);
+              }
             }
             if (limits?.limitUsd !== undefined || limits?.unitLimit !== undefined) return estimatedEntryCost(entry, unit, limits, (why) => logEstimateKept(options.run, "mcp", why));
             judged = ceiling !== undefined;

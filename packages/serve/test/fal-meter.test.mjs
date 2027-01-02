@@ -16,7 +16,7 @@ import { memorySessionStore } from "@parcha/agentrun-kernel/testing";
 import { mcpGateway, mcpPinOf } from "../dist/mcp-gateway.js";
 import { keepText } from "../dist/runner/redact.js";
 import { bookedIn, paidStep } from "../dist/paid-calls.js";
-import { falResults } from "../dist/fal-price.js";
+import { falResults, FAL_OMITTED_PRICES } from "../dist/fal-price.js";
 import { givingBackTwice } from "../dist/fal-batch.js";
 import { startFakeMcp } from "./fixtures/fake-mcp-server.mjs";
 import { falLengthRules } from "../dist/fal-length-rule.js";
@@ -3186,6 +3186,78 @@ for (const [what, extra, usd] of [
   assert.deepEqual(await run.turns(), [usd]);
   if (usd !== null) near(run.capSpent(), usd);
   if (what === "no report") near(run.capSpent(), 0);
+});
+
+// Vidu normally uses the omitted price above. Simulate a missing entry only for
+// these requests so the flat-rate rule also runs through the gateway reader.
+const viduJob = { endpoint_id: "fal-ai/vidu/image-to-video", input: {} };
+const qualityJob = { endpoint_id: "ideogram/v4.5", input: { quality: "high", num_images: 1 } };
+const fluxJob = duration => ({ endpoint_id: "blackforestlabs/flux-3/text-to-video", input: { resolution: "720p", duration } });
+
+for (const [what, job, rate, unit, hold, expected] of [
+  ["flat credits", viduJob, 0.05, "credits", 0.2, 0.2],
+  ["quality and count", qualityJob, 0.001, "units", 0.1, 0.1],
+  ["named duration", fluxJob(5), 0.085, "seconds", 0.85, 0.85],
+  ["automatic duration", fluxJob("auto"), 0.085, "seconds", 3.4, null],
+  ["unread video", { endpoint_id: "fal-ai/recast-pro", input: { resolution: "720p" } }, 0.05, "units", 10.8, null],
+]) {
+  const { endpoint_id } = job;
+  const done = { request_id: "req-1", endpoint_id, status: "completed", terminal: true, result: {} };
+  for (const end of ["completed", "lost", "later claim"]) test(`gateway settlement for ${what}, ${end}`, async t => {
+    if (job === viduJob) t.mock.method(FAL_OMITTED_PRICES, "get", () => undefined);
+    const options = end === "lost"
+      ? { gate: (_, message) => message?.params?.name === "run_model" ? { status: 502, body: {} } : undefined }
+      : { run: () => end === "completed" ? asText(done) : submittedReply("req-1", endpoint_id) };
+    for (const listed of [false, true]) {
+      const pricing = () => asText({ prices: [{ endpoint_id, currency: "USD", unit, unit_price: rate }] });
+      const run = await gatewayMeter(t, { rate, unit, capUsd: 20, ...options, ...(listed ? { pricing } : {}) });
+      await run.call(end === "later claim" ? "submit_job" : "run_model", job);
+      assert.equal(run.reads.length, listed ? 0 : 1);
+      assert.equal(run.admits[0].holdUsd, hold);
+      const usd = listed ? hold : expected;
+      if (end === "later claim") {
+        const next = await reclaim(t, run, () => waitedReply(done));
+        assert.deepEqual(await next.turns(), [usd]);
+        await wait(next);
+        await wait(next);
+        assert.deepEqual(await chargesOf(next), []);
+        assert.equal((await batchUsage(next)).usd, usd);
+      } else {
+        assert.deepEqual(await run.turns(), [usd]);
+      }
+    }
+  });
+}
+
+for (const [what, report, usd] of [
+  ["reported cost", { result: { usage: { cost: 0.07 } }, billable_units: 30 }, 0.07],
+  ["verified units", { billable_units: 30 }, 0.03],
+]) test(`gateway settlement prefers ${what} to an exact price`, async t => {
+  const { endpoint_id } = qualityJob;
+  const price = { rate: 0.001, unit: "units", verifiedUnits: new Set([endpoint_id]) };
+  const done = { request_id: "req-1", endpoint_id, status: "completed", terminal: true, result: {}, ...report };
+  const run = await gatewayMeter(t, { ...price, run: () => asText(done) });
+  await run.call("run_model", qualityJob);
+  assert.deepEqual(await run.turns(), [usd]);
+  const first = await gatewayMeter(t, { ...price, run: () => submittedReply("req-1", endpoint_id) });
+  await first.call("submit_job", qualityJob);
+  const next = await reclaim(t, first, () => waitedReply(done));
+  assert.deepEqual(await next.turns(), [0.1]);
+  await wait(next);
+  await wait(next);
+  assert.deepEqual(await chargesOf(next), [usd]);
+  assert.equal((await batchUsage(next)).usd, usd);
+});
+
+for (const [job, rate, unit, hold] of [
+  [{ endpoint_id: "alibaba/qwen-image-3/edit", input: { num_images: 1 } }, 1, "units", 0.075],
+  [{ endpoint_id: "google/gemini-omni-flash/v1.2/text-to-video", input: { duration: 5, resolution: "360p" } }, 0.0273, "seconds", 0.333109],
+  [{ endpoint_id: "minimax/music-3", input: { duration: 60 } }, 0.002, "seconds", 0.12],
+]) test(`gateway settlement keeps the maximum for ${job.endpoint_id} as a reservation`, async t => {
+  const run = await gatewayMeter(t, { rate, unit, run: () => asText({ request_id: "req-1", endpoint_id: job.endpoint_id, status: "completed", result: {} }) });
+  await run.call("run_model", job);
+  assert.equal(run.admits[0].holdUsd, hold);
+  assert.deepEqual(await run.turns(), [null]);
 });
 
 // Recast reserves 45 seconds at $0.24. Nano Banana 3 reserves image, text and thinking
