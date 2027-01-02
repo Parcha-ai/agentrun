@@ -149,13 +149,43 @@ describe("WebhookPage", () => {
     expect(page.host.querySelector('[aria-label="Test send"]')?.textContent).toContain("200");
   });
 
-  it("says why nothing is sent: a webhook a 410 turned off, a secret that doesn't open here, and a refused redelivery", async () => {
+  it("says why nothing is sent when off or unreadable, keeps the logged attempt, and offers no test or redelivery", async () => {
     const off: Webhook = { ...SET, signing: "unreadable", disabled: { at: "2026-11-03T12:02:00.000Z", reason: "the receiver answered 410 Gone" } };
-    const { v2 } = server({ webhook: off, attempts: [attempt({ status_code: 410, error: "answered 410" })] },
-      () => json(409, { error: { code: "webhook_off", message: "the webhook is off (the receiver answered 410 Gone): set it again with PUT /v2/settings/webhook", retryable: false } }));
+    const { v2 } = server({ webhook: off, attempts: [attempt({ status_code: 410, error: "answered 410" })] });
     const page = await open(v2);
     expect(page.host.textContent).toContain("Off: the receiver answered 410 Gone");
     expect(page.host.textContent).toContain("can't sign here");
+    expect(page.rows().length).toBe(1);
+    expect(page.rows()[0].textContent).toContain("answered 410");
+    expect(page.button(/^Send a test$/)).toBeUndefined();
+    expect(page.button(/^Redeliver$/, page.rows()[0])).toBeUndefined();
+  });
+
+  it("offers no test or redelivery when an env webhook is off, while keeping the logged attempt", async () => {
+    const fromEnvOff: Webhook = { ...SET, signing: "env", secret: { name: "webhook:outbound", set: true, source: "env", changed_at: null }, disabled: { at: "2026-11-03T12:02:00.000Z", reason: "the receiver answered 410 Gone" } };
+    const { v2 } = server({ webhook: fromEnvOff, attempts: [attempt({ status_code: 410, error: "answered 410" })] });
+    const page = await open(v2);
+    expect(page.host.textContent).toContain("Off: the receiver answered 410 Gone");
+    expect(page.rows().length).toBe(1);
+    expect(page.rows()[0].textContent).toContain("answered 410");
+    expect(page.button(/^Send a test$/)).toBeUndefined();
+    expect(page.button(/^Redeliver$/, page.rows()[0])).toBeUndefined();
+  });
+
+  it("offers no test or redelivery when no webhook is set, while keeping the logged attempt", async () => {
+    const { v2 } = server({ webhook: NONE, attempts: [attempt({ status_code: 503, error: "answered 503" })] });
+    const page = await open(v2);
+    expect(page.host.textContent).toContain("No webhook is set");
+    expect(page.rows().length).toBe(1);
+    expect(page.rows()[0].textContent).toContain("answered 503");
+    expect(page.button(/^Send a test$/)).toBeUndefined();
+    expect(page.button(/^Redeliver$/, page.rows()[0])).toBeUndefined();
+  });
+
+  it("shows the server's error when a redelivery is refused", async () => {
+    const { v2 } = server({ webhook: SET, attempts: [attempt({ status_code: 503, error: "answered 503" })] },
+      () => json(409, { error: { code: "webhook_off", message: "the webhook is off (the receiver answered 410 Gone): set it again with PUT /v2/settings/webhook", retryable: false } }));
+    const page = await open(v2);
     await page.click(/^Redeliver$/, page.rows()[0]);
     expect(page.host.querySelector('[role="alert"]')?.textContent).toContain("webhook_off");
   });
