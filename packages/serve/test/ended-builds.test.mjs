@@ -1,6 +1,7 @@
 // The answers of ended runs are built a few at a time (ended-builds.ts): 3 on the server, 2 of one workspace. These pin who
 // waits, who never does, what is shared, and that a place always comes back.
 import assert from "node:assert/strict";
+import { AsyncLocalStorage } from "node:async_hooks";
 import { randomBytes } from "node:crypto";
 import { test } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
@@ -614,4 +615,67 @@ test("an old run's graph, export and changes take a place too", { timeout: 60_00
     const { status, body } = await read(name);
     assert.deepEqual([status, body.error?.details], [503, { reason: "reads_full" }], name);
   }
+});
+
+// Advance only the monotonic clock, at the store boundary. The server can also read the
+// same journal for a listing in the background, outside the build under test.
+async function timedRead(t, { journal = 0, cost = 0, fail = false }) {
+  const lines = [];
+  const { api, store } = await serve(t, { runner: false, log: (line) => {
+    if (line.includes("event=ended_build_")) lines.push(line);
+  } });
+  await seedRun(store, "run-1", { pairs: 51 });
+  const building = new AsyncLocalStorage();
+  const { read } = KeptAnswers.prototype;
+  t.mock.method(KeptAnswers.prototype, "read", function (id, key, build, asker) {
+    return read.call(this, id, key, (from) => building.run(true, () => build(from)), asker);
+  });
+  const { LIGHT_JOURNAL } = await import("../dist/store-reads/journal.js");
+  const proto = Object.getPrototypeOf(store);
+  const { readJournal } = proto;
+  let now = 10_000;
+  t.mock.method(performance, "now", () => now);
+  t.mock.method(proto, "readJournal", function (id, options) {
+    if (building.getStore()) {
+      now += options === LIGHT_JOURNAL ? cost : journal;
+      if (fail) throw new Error("journal unavailable");
+    }
+    return readJournal.call(this, id, options);
+  });
+  const answer = await api("GET", "/runs/run-1");
+  assert.equal(answer.status, fail ? 500 : 200);
+  if (fail) assert.equal(answer.body.error.code, "internal");
+  else assert.equal(answer.body.result.final_answer, "Done.");
+  return lines;
+}
+
+for (const slow of ["journal_ms", "cost_ms"]) {
+  test(`an ended read between one and two seconds logs only its steps and charges the slow journal to ${slow}`, async (t) => {
+    const lines = await timedRead(t, slow === "cost_ms" ? { cost: 1_500 } : { journal: 1_500 });
+    assert.equal(lines.length, 1);
+    const fields = Object.fromEntries(lines[0].split(" ").map((pair) => pair.split("=")));
+    assert.match(fields.at, /^\S+Z$/);
+    assert.deepEqual(fields, {
+      at: fields.at, event: "ended_build_steps", took_ms: "1500", entries: "200",
+      journal_ms: "0", rows_ms: "0", view_ms: "0", computer_ms: "0", cost_ms: "0", [slow]: "1500",
+    });
+  });
+}
+
+test("rounding two reads up separately would exceed the build time", async (t) => {
+  const [line] = await timedRead(t, { journal: 500.6, cost: 500.6 });
+  const fields = Object.fromEntries(line.split(" ").map((pair) => pair.split("=")));
+  const sum = ["journal_ms", "rows_ms", "view_ms", "computer_ms", "cost_ms"].reduce((n, key) => n + Number(fields[key]), 0);
+  assert.equal(fields.took_ms, "1001");
+  assert.ok(sum <= Number(fields.took_ms));
+});
+
+test("an ended read under one second writes no build line", async (t) => {
+  assert.deepEqual(await timedRead(t, { journal: 999 }), []);
+});
+
+test("an ended read whose journal fails logs only the steps begun, once across retries", async (t) => {
+  const lines = await timedRead(t, { journal: 700, fail: true });
+  assert.equal(lines.length, 1);
+  assert.match(lines[0], /^at=\S+ event=ended_build_steps took_ms=1400 (?:view_ms=0 journal_ms=1400|journal_ms=1400 view_ms=0)$/);
 });
